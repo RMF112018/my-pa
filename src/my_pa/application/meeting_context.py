@@ -65,18 +65,24 @@ the Meetings.
 * identifiers: the title, prep, notes and description, each scanned to 20,000
   characters, `gmp`/`fpl` excluded, at most 20 (rulings D4, D14);
 * the Project number as one exact `simple` term (ruling D6);
-* the title terms, each under `english`, as the lowest tier (D13, A-3).
+* the title terms, each under `english` (D13, A-3); since WP5-2 a match is
+  `strong` (two distinct terms, or the only one) or `weak`, and ranks by it.
 
 **The answer of a Meeting.** Its window (`lookback_window`, clipped at the read
 instant), the counts of its inputs (never the addresses or the terms), the
-closed `missing[]` codes, at most `per_meeting_limit` messages in the D5 order
-collapsed by conversation, each with its `matched_by` reasons, its matched
+closed `missing[]` codes, at most `per_meeting_limit` messages in the
+`meeting_context_rank_v2` order (WP5-2: a listed automated sender's messages
+last, then the seven tiers; `versions.ranking_rule`, `automated_senders_count`)
+collapsed by conversation, each with its `matched_by` reasons, `title_match`,
+`automated`, its matched
 attendees and identifiers, a plain 300-character snippet of the derived text
 (never a raw body; `null` for a withheld or truncated one, ruling D8) and its
 lanes, and the coverage of the window with its gaps.
 
 **Errors.** A malformed request is `invalid_request` with one SafeDetail token
-(`meeting_ids`, `lookback_days`, `per_meeting_limit`). An unknown and a foreign
+naming the field and the rule (WP5-2 V2-3: `meeting_ids_count`,
+`meeting_ids_format`, `lookback_days_range`, `per_meeting_limit_range`; the MCP
+boundary adds `meeting_ids_duplicate`). An unknown and a foreign
 Meeting are both listed in `not_found`, indistinguishably, and never fail the
 batch; there is no per-Meeting authorization beyond the Principal partition.
 """

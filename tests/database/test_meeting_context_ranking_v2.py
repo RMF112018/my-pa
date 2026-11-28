@@ -244,7 +244,7 @@ def test_one_message_per_tier_in_the_v2_order(scene: Scene) -> None:
 
 def test_every_reason_at_once_is_tier_1(scene: Scene) -> None:
     """A participant, the number and a strong title: the first rung wins over the second."""
-    meeting, _ids_ = _ladder(scene)
+    meeting, _ = _ladder(scene)
     everything = scene.mail.message(
         41,
         subject="Curtain wall",

@@ -1549,29 +1549,29 @@ def _context_parts(principal_id: str, query: MeetingContextCandidateQuery) -> Su
         .cte("title_terms")
         .prefix_with("MATERIALIZED")
     )
-    first, second = title_terms.alias("first_term"), title_terms.alias("second_term")
+    first_term, second_term = title_terms.alias("first_term"), title_terms.alias("second_term")
     # `NULL` for a Meeting with one distinct term: any title match is strong.
     title_pairs = (
         select(
-            first.c.ord,
+            first_term.c.ord,
             func.cast(
                 func.string_agg(
-                    "(" + first.c.tq_text + ") & (" + second.c.tq_text + ")",
+                    "(" + first_term.c.tq_text + ") & (" + second_term.c.tq_text + ")",
                     literal(" | ", Text),
                 ),
                 TSQUERY,
             ).label("pairs"),
         )
         .select_from(
-            first.join(
-                second,
+            first_term.join(
+                second_term,
                 and_(
-                    second.c.ord == first.c.ord,
-                    first.c.tq_text.collate("C") < second.c.tq_text.collate("C"),
+                    second_term.c.ord == first_term.c.ord,
+                    first_term.c.tq_text.collate("C") < second_term.c.tq_text.collate("C"),
                 ),
             )
         )
-        .group_by(first.c.ord)
+        .group_by(first_term.c.ord)
         .subquery("title_pairs")
     )
 

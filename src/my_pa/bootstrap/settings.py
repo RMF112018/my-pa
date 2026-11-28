@@ -81,6 +81,7 @@ from my_pa.domain.identity.webauthn_relying_party import (
     WebAuthnRelyingPartyError,
     parse_allowed_origins,
 )
+from my_pa.domain.meeting.context import parse_automated_senders
 from my_pa.domain.source.enrollment import MAX_ENROLLMENT_DEPTH
 
 __all__ = [
@@ -702,6 +703,14 @@ class Settings(StrictModel):
     communications_identifier_version: Literal["comms_identifiers_v1", "comms_identifiers_v2"] = (
         "comms_identifiers_v2"
     )
+    #: The owner's automated senders (WP5-2 V2-2), env
+    #: `MY_PA_COMMUNICATIONS_AUTOMATED_SENDERS`: comma-separated exact email
+    #: addresses, at most 50, each a syntactically valid ASCII address,
+    #: case-folded. Default empty (no message is automated). A message from one
+    #: sorts after every other in `meetings.context.read` (demoted, never
+    #: hidden); `communications.search` is unchanged. An invalid value refuses
+    #: to start; the error never names an address.
+    communications_automated_senders: str = Field(default="", repr=False)
     #: Project-reports ingestion poll switch (WP3P ruling D5), env
     #: `MY_PA_PROJECT_REPORTS_INGEST_ENABLED`. Default off. On, the `cycles`
     #: plane runs its own step (`project_reports_ingest`, under its own lock):
@@ -885,6 +894,10 @@ class Settings(StrictModel):
     #: docstring and the tests.
     database_url: str = Field(repr=False)
 
+    def communications_automated_sender_addresses(self) -> tuple[str, ...]:
+        """The automated senders, case-folded, distinct and sorted (validated at load)."""
+        return parse_automated_senders(self.communications_automated_senders)
+
     def mcp_database_ro_clients(self) -> frozenset[str]:
         return frozenset(_split_allowlist(self.mcp_database_ro_client_ids))
 
@@ -983,6 +996,10 @@ class Settings(StrictModel):
     @model_validator(mode="after")
     def _check(self) -> Settings:
         self._parsed_database_url = _parse_database_url(self.database_url)
+        try:
+            parse_automated_senders(self.communications_automated_senders)
+        except ValueError as error:
+            raise SettingsError(f"MY_PA_COMMUNICATIONS_AUTOMATED_SENDERS: {error}") from None
         try:
             ZoneInfo(self.cycle_scheduler_timezone)
         except (ZoneInfoNotFoundError, ValueError):

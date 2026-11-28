@@ -5118,6 +5118,7 @@ class ApplicationService:
         file_workspace: FileWorkspaceApplication | None = None,
         communications_enabled: bool = False,
         communications_identifier_version: str | None = None,
+        communications_automated_senders: Sequence[str] = (),
         schedule_p6_enabled: bool = False,
         schedule_p6_unit_of_work: Callable[[], ScheduleP6UnitOfWork] | None = None,
         schedule_p6_limits: P6AdmissionLimits | None = None,
@@ -5148,6 +5149,9 @@ class ApplicationService:
         #: is the version ingestion writes.
         self._communications_enabled = communications_enabled
         self._communications_identifier_version = communications_identifier_version
+        #: `MY_PA_COMMUNICATIONS_AUTOMATED_SENDERS` (WP5-2 V2-2), parsed: the
+        #: senders `meetings.context.read` demotes. `communications.search` ignores it.
+        self._communications_automated_senders = tuple(communications_automated_senders)
         #: Files workspace (files-workspace contract section 9): the handlers over
         #: the composed store, or `None` -- what an unset
         #: `MY_PA_FILES_WORKSPACE_ROOT` composes -- which withholds the 17
@@ -18404,6 +18408,7 @@ class ApplicationService:
                 unit_of_work=lambda: nullcontext(unit_of_work),
                 clock=lambda: authorization.at,
                 project_reports_enabled=self._project_reports_enabled,
+                automated_senders=self._communications_automated_senders,
             )
             if version is None
             else MeetingContextReads(
@@ -18411,6 +18416,7 @@ class ApplicationService:
                 identifier_version=version,
                 clock=lambda: authorization.at,
                 project_reports_enabled=self._project_reports_enabled,
+                automated_senders=self._communications_automated_senders,
             )
         )
         with _translated():

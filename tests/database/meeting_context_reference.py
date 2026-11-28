@@ -6,12 +6,19 @@ pre-filter; the message columns joined to the page only). The operator's
 direction on F-1 requires the rewrite to be result-equivalent, proven against
 the old formulation: this is that formulation, as it stood at `bc8464fe2`,
 changed only in its name. Test code only; never imported by `src`.
+
+WP5-2 (ranking `meeting_context_rank_v2`) changed the production order on
+purpose, so this reference keeps the v1 order (ruling D5) as its own
+`_v1_order`, states the two v2 columns as their v1 meaning (`title_match`
+`none`, `automated` false; they are not compared), and also answers its
+pre-collapse candidate set (`per_pair_candidate_set`): the membership the
+equivalence test proves unchanged.
 """
 
 from __future__ import annotations
 
 from datetime import timedelta
-from typing import Any
+from typing import Any, Final
 
 from sqlalchemy import (
     BigInteger,
@@ -32,6 +39,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import ARRAY, TSQUERY
 from sqlalchemy.engine import Connection
+from sqlalchemy.sql.base import ReadOnlyColumnCollection
 
 from my_pa.contracts.ports import MeetingContextCandidateQuery, MeetingContextCandidateRow
 from my_pa.infrastructure.persistence.communications import (
@@ -39,7 +47,6 @@ from my_pa.infrastructure.persistence.communications import (
     SNIPPET_CHARACTERS,
     _array,
     _config,
-    _context_order,
     _integer_rank,
     _mine,
     _simple_document,
@@ -53,7 +60,50 @@ from my_pa.infrastructure.persistence.tables import (
     communication_participants,
 )
 
-__all__ = ["per_pair_candidates"]
+__all__ = ["CANDIDATE_SET_COLUMNS", "per_pair_candidate_set", "per_pair_candidates"]
+
+#: The pre-collapse columns the equivalence test compares: membership and reasons.
+CANDIDATE_SET_COLUMNS: Final = (
+    "ord",
+    "message_id",
+    "group_key",
+    "overlap",
+    "rank",
+    "matched_keys",
+    "matched_identifiers",
+    "title_hit",
+    "number_hit",
+    "conversation_hits",
+)
+
+
+def _v1_order(columns: ReadOnlyColumnCollection[str, Any]) -> tuple[ColumnElement[Any], ...]:
+    """Ruling D5 (v1): tier, participant overlap, title rank, time, then id."""
+    return (
+        columns.tier.asc(),
+        columns.overlap.desc(),
+        columns.rank.desc(),
+        columns.message_time.desc(),
+        columns.message_id.collate("C").desc(),
+    )
+
+
+def per_pair_candidate_set(
+    connection: Connection, principal_id: str, query: MeetingContextCandidateQuery
+) -> frozenset[tuple[object, ...]]:
+    """The v1 statement's candidates before the collapse, as comparable tuples."""
+    if not query.meetings:
+        return frozenset()
+    statement = _per_pair_statement(principal_id, query, candidates_only=True)
+    return frozenset(
+        tuple(
+            tuple(sorted(row._mapping[name]))
+            if isinstance(row._mapping[name], list)
+            else (row._mapping[name])
+            for name in CANDIDATE_SET_COLUMNS
+        )
+        for row in connection.execute(statement)
+    )
 
 
 def per_pair_candidates(
@@ -67,7 +117,9 @@ def per_pair_candidates(
     )
 
 
-def _per_pair_statement(principal_id: str, query: MeetingContextCandidateQuery) -> Select[Any]:
+def _per_pair_statement(
+    principal_id: str, query: MeetingContextCandidateQuery, *, candidates_only: bool = False
+) -> Select[Any]:
     """One statement for every Meeting of the batch (module docstring; WP5 design #16).
 
     The inputs are arrays unnested into `inputs` (one row per Meeting),
@@ -264,6 +316,8 @@ def _per_pair_statement(principal_id: str, query: MeetingContextCandidateQuery) 
             messages.c.participants_disagreed,
             messages.c.source_unavailable,
             tier.label("tier"),
+            literal("none", Text).label("title_match"),
+            literal(False, Boolean).label("automated"),
             grouped.c.overlap,
             grouped.c.rank,
             grouped.c.matched_keys,
@@ -284,17 +338,19 @@ def _per_pair_statement(principal_id: str, query: MeetingContextCandidateQuery) 
         )
         .subquery("candidates")
     )
+    if candidates_only:
+        return select(candidates)
     # D5 (iii): each conversation's representative is its best message.
     representatives = (
         select(candidates)
         .distinct(candidates.c.ord, candidates.c.group_key)
-        .order_by(candidates.c.ord, candidates.c.group_key, *_context_order(candidates.c))
+        .order_by(candidates.c.ord, candidates.c.group_key, *_v1_order(candidates.c))
         .subquery("representatives")
     )
     numbered = select(
         representatives,
         func.row_number()
-        .over(partition_by=representatives.c.ord, order_by=_context_order(representatives.c))
+        .over(partition_by=representatives.c.ord, order_by=_v1_order(representatives.c))
         .label("position"),
         func.count().over(partition_by=representatives.c.ord).label("matched_total"),
     ).subquery("numbered")

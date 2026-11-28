@@ -73,6 +73,7 @@ from my_pa.application.meeting_context import (
     PulseContext,
     PulseState,
     RfiSource,
+    RfisReason,
     SelfAddresses,
     SelfAddressState,
     _pulse,
@@ -123,7 +124,7 @@ from my_pa.domain.identity.operation import (
 )
 from my_pa.domain.identity.principal import Principal, PrincipalKind
 from my_pa.domain.identity.purpose import Purpose
-from my_pa.domain.meeting.context import ContextTextSource, ContextWindow
+from my_pa.domain.meeting.context import ContextTextSource, ContextWindow, TitleMatch
 from my_pa.domain.meeting.model import (
     AttendeeResponseStatus,
     MeetingCreateRequest,
@@ -516,6 +517,7 @@ def test_the_field_descriptions_state_inert_data_and_every_state_and_code() -> N
         ProviderBindingState: ids,
         PulseState: ids,
         RfiSource: ids,
+        RfisReason: ids,
         SelfAddressState: ids,
     }
     # A new enum of the context answer must be placed (and so published) here.
@@ -546,7 +548,7 @@ def test_the_field_descriptions_state_inert_data_and_every_state_and_code() -> N
     closed("RECALL_NOTES", ids, RECALL_NOTES)
     for enum in (ContextTextSource, RangeState, FolderRole, SourceLane, CoverageState):
         closed(enum.__name__, lookback, enum)
-    for enum in (BodyState, FolderRole, LaneVerification, SearchTextFlag):
+    for enum in (BodyState, FolderRole, LaneVerification, SearchTextFlag, TitleMatch):
         closed(f"{enum.__name__} (messages)", limit, enum)
     # What the sample's counts state of themselves: their basis and unit.
     meetings: list[dict[str, Any]] = payload["meetings"]  # type: ignore[assignment]
@@ -568,20 +570,27 @@ def test_the_field_descriptions_state_inert_data_and_every_state_and_code() -> N
 @pytest.mark.parametrize(
     ("payload", "detail"),
     [
-        ({"meeting_ids": []}, SafeDetail.MEETING_IDS),
-        ({"meeting_ids": [f"mtg_bounds{n:08d}" for n in range(11)]}, SafeDetail.MEETING_IDS),
-        ({"meeting_ids": ["mtg_boundsdup00001", "mtg_boundsdup00001"]}, SafeDetail.MEETING_IDS),
-        ({"meeting_ids": ["not-an-id"]}, SafeDetail.MEETING_IDS),
-        ({"meeting_ids": ["mser_boundsseries01"]}, SafeDetail.MEETING_IDS),
-        ({"meeting_ids": [7]}, SafeDetail.MEETING_IDS),
-        ({"meeting_ids": "mtg_boundsstring01"}, SafeDetail.MEETING_IDS),
-        ({"meeting_ids": [UNKNOWN], "lookback_days": 0}, SafeDetail.LOOKBACK_DAYS),
-        ({"meeting_ids": [UNKNOWN], "lookback_days": 91}, SafeDetail.LOOKBACK_DAYS),
-        ({"meeting_ids": [UNKNOWN], "lookback_days": True}, SafeDetail.LOOKBACK_DAYS),
-        ({"meeting_ids": [UNKNOWN], "lookback_days": "7"}, SafeDetail.LOOKBACK_DAYS),
-        ({"meeting_ids": [UNKNOWN], "per_meeting_limit": 0}, SafeDetail.PER_MEETING_LIMIT),
-        ({"meeting_ids": [UNKNOWN], "per_meeting_limit": 51}, SafeDetail.PER_MEETING_LIMIT),
-        ({"meeting_ids": [UNKNOWN], "per_meeting_limit": 2.5}, SafeDetail.PER_MEETING_LIMIT),
+        # WP5-2 V2-3: one token per error, naming the field and the rule it broke.
+        ({"meeting_ids": []}, SafeDetail.MEETING_IDS_COUNT),
+        ({"meeting_ids": [f"mtg_bounds{n:08d}" for n in range(11)]}, SafeDetail.MEETING_IDS_COUNT),
+        (
+            {"meeting_ids": ["mtg_boundsdup00001", "mtg_boundsdup00001"]},
+            SafeDetail.MEETING_IDS_DUPLICATE,
+        ),
+        ({"meeting_ids": ["not-an-id"]}, SafeDetail.MEETING_IDS_FORMAT),
+        ({"meeting_ids": ["mser_boundsseries01"]}, SafeDetail.MEETING_IDS_FORMAT),
+        ({"meeting_ids": [7]}, SafeDetail.MEETING_IDS_FORMAT),
+        ({"meeting_ids": "mtg_boundsstring01"}, SafeDetail.MEETING_IDS_FORMAT),
+        ({"meeting_ids": [UNKNOWN], "lookback_days": 0}, SafeDetail.LOOKBACK_DAYS_RANGE),
+        ({"meeting_ids": [UNKNOWN], "lookback_days": 91}, SafeDetail.LOOKBACK_DAYS_RANGE),
+        ({"meeting_ids": [UNKNOWN], "lookback_days": True}, SafeDetail.LOOKBACK_DAYS_RANGE),
+        ({"meeting_ids": [UNKNOWN], "lookback_days": "7"}, SafeDetail.LOOKBACK_DAYS_RANGE),
+        ({"meeting_ids": [UNKNOWN], "per_meeting_limit": 0}, SafeDetail.PER_MEETING_LIMIT_RANGE),
+        ({"meeting_ids": [UNKNOWN], "per_meeting_limit": 51}, SafeDetail.PER_MEETING_LIMIT_RANGE),
+        (
+            {"meeting_ids": [UNKNOWN], "per_meeting_limit": 2.5},
+            SafeDetail.PER_MEETING_LIMIT_RANGE,
+        ),
     ],
 )
 def test_a_payload_outside_its_bounds_is_refused_naming_only_its_field(

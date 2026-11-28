@@ -544,6 +544,9 @@ class ContextSummary:
     availability: Availability
     summary: ProjectSummary
     rfis: tuple[RfiNumberMatch, ...]
+    #: WP5-2 V2-3: the Project has a current classified RFI-family version to
+    #: match against (only stated when numbers were asked; `False` otherwise).
+    rfi_report: bool = False
 
 
 # --- normalization --------------------------------------------------------------------------
@@ -1905,6 +1908,7 @@ class ProjectReportReads:
                 )
                 if numbers
                 else (),
+                rfi_report=bool(numbers) and bool(readable[project_id]),
             )
             for project_id, numbers in asked
         )

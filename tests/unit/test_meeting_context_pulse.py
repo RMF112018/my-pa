@@ -21,6 +21,7 @@ from my_pa.application.meeting_context import (
     MAX_PULSE_RFI_NUMBERS,
     PulseState,
     RfiSource,
+    RfisReason,
     _pulse,
     _pulse_payload,
     pulse_rfi_numbers,
@@ -177,3 +178,22 @@ def test_each_truncation_flag_is_true_exactly_past_its_cap() -> None:
         answered = payload(1, numbers)
         assert answered["rfi_numbers_total"] == numbers
         assert answered["rfi_numbers_truncated"] is truncated, numbers
+
+
+def test_an_empty_rfis_says_why_when_numbers_were_asked() -> None:
+    """WP5-2 V2-3: `no_rfi_report` without an RFI version, `no_match` with one, else null."""
+    rfis, _observations = _summaries()
+    none = (RfiNumberMatch(None, 9, "none", ()),)
+    hit = (RfiNumberMatch(None, 176, "exact", (("GMP", 176, "r3"),)),)
+
+    def reason(report: bool, matches: tuple[RfiNumberMatch, ...], asked: bool) -> object:
+        summary = ContextSummary(
+            RFI_PROJECT[1], rfis.availability, rfis, matches, rfi_report=report
+        )
+        numbers = ((matches[0].suffix, M),) if asked else ()
+        return _pulse_payload(_pulse(summary, numbers, len(numbers)))["rfis_reason"]
+
+    assert reason(False, none, asked=True) == RfisReason.NO_RFI_REPORT.value == "no_rfi_report"
+    assert reason(True, none, asked=True) == RfisReason.NO_MATCH.value == "no_match"
+    assert reason(True, hit, asked=True) is None
+    assert reason(True, none, asked=False) is None

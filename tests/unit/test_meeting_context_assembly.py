@@ -202,15 +202,16 @@ def _row(ordinal: int, n: int, **fields: object) -> MeetingContextCandidateRow:
 @pytest.mark.parametrize(
     ("fields", "token"),
     [
-        ({"meeting_ids": []}, SafeDetail.MEETING_IDS),
-        ({"meeting_ids": "mtg_" + "0" * 26}, SafeDetail.MEETING_IDS),
-        ({"meeting_ids": ["mtg_" + "0" * 26] * 11}, SafeDetail.MEETING_IDS),
-        ({"meeting_ids": ["mser_" + "0" * 26]}, SafeDetail.MEETING_IDS),
-        ({"lookback_days": 0}, SafeDetail.LOOKBACK_DAYS),
-        ({"lookback_days": 91}, SafeDetail.LOOKBACK_DAYS),
-        ({"lookback_days": True}, SafeDetail.LOOKBACK_DAYS),
-        ({"per_meeting_limit": 0}, SafeDetail.PER_MEETING_LIMIT),
-        ({"per_meeting_limit": 51}, SafeDetail.PER_MEETING_LIMIT),
+        # WP5-2 V2-3: each token names the field and the rule it broke.
+        ({"meeting_ids": []}, SafeDetail.MEETING_IDS_COUNT),
+        ({"meeting_ids": "mtg_" + "0" * 26}, SafeDetail.MEETING_IDS_FORMAT),
+        ({"meeting_ids": ["mtg_" + "0" * 26] * 11}, SafeDetail.MEETING_IDS_COUNT),
+        ({"meeting_ids": ["mser_" + "0" * 26]}, SafeDetail.MEETING_IDS_FORMAT),
+        ({"lookback_days": 0}, SafeDetail.LOOKBACK_DAYS_RANGE),
+        ({"lookback_days": 91}, SafeDetail.LOOKBACK_DAYS_RANGE),
+        ({"lookback_days": True}, SafeDetail.LOOKBACK_DAYS_RANGE),
+        ({"per_meeting_limit": 0}, SafeDetail.PER_MEETING_LIMIT_RANGE),
+        ({"per_meeting_limit": 51}, SafeDetail.PER_MEETING_LIMIT_RANGE),
     ],
 )
 def test_the_request_bounds(fields: dict[str, object], token: SafeDetail) -> None:
@@ -350,3 +351,30 @@ def test_the_payload_has_no_input_address_or_term() -> None:
     assert SELF not in rendered
     (entry,) = payload["meetings"]  # type: ignore[misc]
     assert "curtain" not in repr(entry["communications"]["inputs"]).lower()  # type: ignore[index]
+
+
+def test_an_all_not_found_answer_still_has_an_empty_meetings_array() -> None:
+    """WP5-2 V2-3 (F3): every id unknown answers `meetings: []`, never omits it."""
+    unknown = ["mtg_" + "0" * 26, "mtg_" + "1" * 26]
+    payload = context_payload(Fixture().read(unknown))  # type: ignore[arg-type]
+    assert payload["meetings"] == []
+    assert payload["not_found"] == unknown
+
+
+def test_automated_senders_reach_the_query_and_only_their_count_the_answer() -> None:
+    """WP5-2 V2-2: case-folded and distinct in the query; the answer states the count."""
+    f = Fixture()
+    meeting = f.meeting(emails=(A,))
+    reads = MeetingContextReads(
+        unit_of_work=lambda: f.unit,
+        clock=lambda: NOW,
+        automated_senders=("Robot@Example.org", "robot@example.org", "b@example.com"),
+    )
+    answer = reads.read(P, MeetingContextRequest(meeting_ids=[meeting]))
+    (query,) = f.mail.context_calls
+    assert query.automated_senders == ("b@example.com", "robot@example.org")
+    versions = context_payload(answer)["versions"]
+    assert isinstance(versions, dict)
+    assert versions["automated_senders_count"] == 2
+    assert versions["ranking_rule"] == "meeting_context_rank_v2"
+    assert "robot" not in repr(context_payload(answer)).lower()

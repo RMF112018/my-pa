@@ -1146,3 +1146,38 @@ def test_schedule_switch_defaults_off() -> None:
     assert load_settings({DATABASE_URL: _A_URL}).schedule_enabled is False
     enabled = load_settings({DATABASE_URL: _A_URL, f"{ENV_PREFIX}SCHEDULE_ENABLED": "true"})
     assert enabled.schedule_enabled is True
+
+
+def test_automated_senders_are_case_folded_bounded_and_never_echoed() -> None:
+    """WP5-2 V2-2: exact ASCII addresses, at most 50; an invalid value refuses to start."""
+    name = f"{ENV_PREFIX}COMMUNICATIONS_AUTOMATED_SENDERS"
+    assert load_settings({DATABASE_URL: _A_URL}).communications_automated_sender_addresses() == ()
+    parsed = load_settings(
+        {DATABASE_URL: _A_URL, name: " Digest.NoReply@Example.org , b@example.com,b@EXAMPLE.com"}
+    )
+    assert parsed.communications_automated_sender_addresses() == (
+        "b@example.com",
+        "digest.noreply@example.org",
+    )
+    fifty = ",".join(f"s{n}@example.com" for n in range(50))
+    assert (
+        len(
+            load_settings(
+                {DATABASE_URL: _A_URL, name: fifty}
+            ).communications_automated_sender_addresses()
+        )
+        == 50
+    )
+    for invalid in (
+        "secret-local-part",
+        "secret@localhost",
+        "secret@example.com,,other@example.com",
+        "secret@example.com other@example.com",
+        "straße.secret@example.com",
+        f"{fifty},s50@example.com",
+    ):
+        with pytest.raises(SettingsError) as refused:
+            load_settings({DATABASE_URL: _A_URL, name: invalid})
+        rendered = str(refused.value) + repr(refused.value)
+        assert "AUTOMATED_SENDERS" in rendered
+        assert "secret" not in rendered and "s50@" not in rendered

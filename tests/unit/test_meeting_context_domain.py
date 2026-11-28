@@ -27,15 +27,19 @@ from my_pa.domain.meeting.context import (
     EXCLUDED_IDENTIFIER_KINDS,
     GENERIC_MEETING_TERMS,
     IDENTIFIER_SCAN_CHARACTERS,
+    MAX_AUTOMATED_SENDERS,
     MAX_CONTEXT_IDENTIFIERS,
     MAX_CONTEXT_MEETINGS,
     MAX_LOOKBACK_DAYS,
     MAX_PER_MEETING_LIMIT,
     MAX_TITLE_TERMS,
+    RANKING_RULE,
     TITLE_TERMS_RULE,
     ContextText,
     ContextTextSource,
+    TitleMatch,
     lookback_window,
+    parse_automated_senders,
     select_context_identifiers,
     title_terms,
 )
@@ -256,3 +260,26 @@ def test_the_extractor_version_is_honoured() -> None:
         ).identifiers
         == ()
     )
+
+
+# ---- WP5-2: ranking v2 and the automated senders ----------------------------------------
+
+
+def test_the_ranking_rule_and_title_match_vocabulary() -> None:
+    assert RANKING_RULE == "meeting_context_rank_v2"
+    assert [m.value for m in TitleMatch] == ["strong", "weak", "none"]
+
+
+def test_automated_senders_parse_to_distinct_case_folded_addresses() -> None:
+    assert parse_automated_senders("") == parse_automated_senders("  ") == ()
+    assert parse_automated_senders("B@Example.com, a@example.org ,b@example.COM") == (
+        "a@example.org",
+        "b@example.com",
+    )
+    many = ",".join(f"s{n}@example.com" for n in range(MAX_AUTOMATED_SENDERS))
+    assert len(parse_automated_senders(many)) == MAX_AUTOMATED_SENDERS
+    for invalid in ("a", "a@b", "@example.com", "a@example.com,", "a b@example.com", "é@x.com"):
+        with pytest.raises(ValueError, match="automated sender"):
+            parse_automated_senders(invalid)
+    with pytest.raises(ValueError, match="at most 50"):
+        parse_automated_senders(f"{many},extra@example.com")

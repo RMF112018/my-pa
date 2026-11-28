@@ -1526,9 +1526,11 @@ def _context_parts(principal_id: str, query: MeetingContextCandidateQuery) -> Su
         .render_derived()
     ).subquery("wanted")
 
-    # V2-1: each title term on its own, as the server normalizes it, so that a
-    # match counts the distinct terms it holds (two spellings of one stem are one
-    # term; a term the configuration drops is none).
+    # V2-1: each title term on its own, as the server normalizes it (two
+    # spellings of one stem are one term; a term the configuration drops is
+    # none). A message matches strongly when it holds two distinct terms, or a
+    # Meeting's only one: per Meeting, one query that ORs every pair of its
+    # distinct terms, evaluated once on the document the title branch reads.
     term_rows = select(
         func.unnest(
             _array([m.ordinal for m in meetings for _ in m.title_terms], Integer),
@@ -1541,23 +1543,36 @@ def _context_parts(principal_id: str, query: MeetingContextCandidateQuery) -> Su
     ).subquery("term_rows")
     term_query = func.to_tsquery(_config("english"), term_rows.c.term_q, type_=TSQUERY)
     title_terms = (
-        select(
-            term_rows.c.ord,
-            term_query.label("tq"),
-            func.cast(term_query, Text).label("tq_text"),
-        )
+        select(term_rows.c.ord, func.cast(term_query, Text).label("tq_text"))
         .where(func.numnode(term_query) > 0)
+        .distinct()
         .cte("title_terms")
         .prefix_with("MATERIALIZED")
     )
-    # A strong match needs two distinct terms, or the one a Meeting has.
-    title_needs = (
+    first, second = title_terms.alias("first_term"), title_terms.alias("second_term")
+    # `NULL` for a Meeting with one distinct term: any title match is strong.
+    title_pairs = (
         select(
-            title_terms.c.ord,
-            func.least(2, func.count(title_terms.c.tq_text.distinct())).label("need"),
+            first.c.ord,
+            func.cast(
+                func.string_agg(
+                    "(" + first.c.tq_text + ") & (" + second.c.tq_text + ")",
+                    literal(" | ", Text),
+                ),
+                TSQUERY,
+            ).label("pairs"),
         )
-        .group_by(title_terms.c.ord)
-        .subquery("title_needs")
+        .select_from(
+            first.join(
+                second,
+                and_(
+                    second.c.ord == first.c.ord,
+                    first.c.tq_text.collate("C") < second.c.tq_text.collate("C"),
+                ),
+            )
+        )
+        .group_by(first.c.ord)
+        .subquery("title_pairs")
     )
 
     def windowed(messages: Table) -> ColumnElement[bool]:
@@ -1579,8 +1594,7 @@ def _context_parts(principal_id: str, query: MeetingContextCandidateQuery) -> Su
             no.label("title_hit"),
             no.label("number_hit"),
             zero.label("rank"),
-            zero.label("terms"),
-            zero.label("need"),
+            no.label("strong"),
         )
         .select_from(
             addresses.join(
@@ -1611,8 +1625,7 @@ def _context_parts(principal_id: str, query: MeetingContextCandidateQuery) -> Su
             no.label("title_hit"),
             no.label("number_hit"),
             zero.label("rank"),
-            zero.label("terms"),
-            zero.label("need"),
+            no.label("strong"),
         )
         .select_from(
             wanted.join(
@@ -1637,13 +1650,9 @@ def _context_parts(principal_id: str, query: MeetingContextCandidateQuery) -> Su
     )
     # Title terms: `english`, the stored document (its GIN index), per Meeting window.
     title_query = func.to_tsquery(_config("english"), inputs.c.title_q, type_=TSQUERY)
-    terms_matched = (
-        select(func.count(title_terms.c.tq_text.distinct()))
-        .where(
-            title_terms.c.ord == inputs.c.ord,
-            title_messages.c.search_document.bool_op("@@")(title_terms.c.tq),
-        )
-        .scalar_subquery()
+    strong = case(
+        (title_pairs.c.pairs.is_(None), literal(True, Boolean)),
+        else_=title_messages.c.search_document.bool_op("@@")(title_pairs.c.pairs),
     )
     by_title = (
         select(
@@ -1654,13 +1663,12 @@ def _context_parts(principal_id: str, query: MeetingContextCandidateQuery) -> Su
             literal(True, Boolean).label("title_hit"),
             no.label("number_hit"),
             _integer_rank(title_messages.c.search_document, title_query).label("rank"),
-            terms_matched.label("terms"),
-            title_needs.c.need.label("need"),
+            strong.label("strong"),
         )
         .select_from(
             inputs.join(
                 title_messages, and_(_mine(title_messages, principal_id), windowed(title_messages))
-            ).join(title_needs, title_needs.c.ord == inputs.c.ord)
+            ).outerjoin(title_pairs, title_pairs.c.ord == inputs.c.ord)
         )
         .where(
             inputs.c.title_q.is_not(None),
@@ -1744,8 +1752,7 @@ def _context_parts(principal_id: str, query: MeetingContextCandidateQuery) -> Su
         no.label("title_hit"),
         literal(True, Boolean).label("number_hit"),
         zero.label("rank"),
-        zero.label("terms"),
-        zero.label("need"),
+        no.label("strong"),
     ).select_from(
         inputs.join(
             number_hits,
@@ -1774,8 +1781,7 @@ def _context_parts(principal_id: str, query: MeetingContextCandidateQuery) -> Su
             func.bool_or(hits.c.title_hit).label("title_hit"),
             func.bool_or(hits.c.number_hit).label("number_hit"),
             func.max(hits.c.rank).label("rank"),
-            func.max(hits.c.terms).label("terms"),
-            func.max(hits.c.need).label("need"),
+            func.bool_or(hits.c.strong).label("strong"),
         )
         .group_by(hits.c.ord, hits.c.message_id)
         .subquery("grouped")
@@ -1783,7 +1789,7 @@ def _context_parts(principal_id: str, query: MeetingContextCandidateQuery) -> Su
     # V2-1: the seven-rung ladder (`CONTEXT_TIERS`).
     participant = grouped.c.overlap > 0
     named = or_(grouped.c.id_hit > 0, grouped.c.number_hit)
-    strong_title = and_(grouped.c.title_hit, grouped.c.terms > 0, grouped.c.terms >= grouped.c.need)
+    strong_title = and_(grouped.c.title_hit, grouped.c.strong)
     tier = case(
         (and_(participant, named), 1),
         (and_(participant, strong_title), 2),

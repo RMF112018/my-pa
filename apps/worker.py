@@ -103,6 +103,19 @@ accept.
     (`project_reports_ingest.run`, `project_reports.rederive`). Its workspace
     stores are composed eagerly, as for the communications poll.
 
+  Either ingestion step polls at fixed daily slots instead of every interval
+  when its `MY_PA_COMMUNICATIONS_INGEST_POLL_AT` or
+  `MY_PA_PROJECT_REPORTS_INGEST_POLL_AT` is set (WP-POLLSCHED ruling S-1:
+  comma-separated `HH:MM` local times in `MY_PA_CYCLE_SCHEDULER_TIMEZONE`; it
+  wins over that step's `*_POLL_SECONDS`, and a `<step>.schedule` start-up line
+  says so). Each slot, and once at start, is one slot run
+  (`infrastructure.jobs.cycle_scheduler.SlotStep`): a poll and its post-step,
+  repeated at least `MY_PA_INGEST_SLOT_SETTLE_SECONDS` apart while a file is
+  `skipped_unstable` or `skipped_changing`, up to
+  `MY_PA_INGEST_SLOT_MAX_CONFIRMS` more polls, ending with one counts-only
+  `<step>.slot` line. The settle is not a sleep, so one step's run never
+  blocks the other's slot beyond a poll actually in progress.
+
   With every switch off the plane is refused (exit 2, `plane cycles
   disabled`, before an engine is built). It prints one JSON line per run,
   codes and counts only; `--lease-seconds` does not apply to it.

@@ -133,6 +133,20 @@ class DiagnosticCode(StrEnum):
     MULTI_LANE_ITEM = "multi_lane_item"
     WINDOW_RULE_UNRECOGNIZED = "window_rule_unrecognized"
     OUT_OF_WINDOW = "out_of_window"
+    # The collector 2.1 signals (WP-MS1). Each degrades nothing: the value is
+    # stored with its state (`communication_observation_signals`) or dropped.
+    SIGNAL_GROUP_INVALID = "signal_group_invalid"
+    LAST_VERB_INVALID = "last_verb_invalid"
+    LAST_VERB_NAME_MISMATCH = "last_verb_name_mismatch"
+    SIGNAL_TIME_INVALID = "signal_time_invalid"
+    FLAG_STATUS_INVALID = "flag_status_invalid"
+    FLAG_STATUS_UNRECOGNIZED = "flag_status_unrecognized"
+    FLAG_TIME_INVALID = "flag_time_invalid"
+    CONVERSATION_INDEX_INVALID = "conversation_index_invalid"
+    IN_REPLY_TO_INVALID = "in_reply_to_invalid"
+    REFERENCES_INVALID = "references_invalid"
+    REFERENCES_TRUNCATED = "references_truncated"
+    SUPPLEMENTARY_INVALID = "supplementary_invalid"
 
 
 type Code = PublicationRejection | ReasonCode | DiagnosticCode

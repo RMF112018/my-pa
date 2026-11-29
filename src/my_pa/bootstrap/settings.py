@@ -51,7 +51,9 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
+from datetime import time
 from enum import StrEnum
+from itertools import pairwise
 from typing import Final, Literal
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -88,6 +90,7 @@ __all__ = [
     "DATABASE_URL_SCHEME",
     "ENV_PREFIX",
     "MAX_FETCH_BYTES_CEILING",
+    "MAX_POLL_SLOTS",
     "AuthMode",
     "Environment",
     "GatewayBindMode",
@@ -97,6 +100,7 @@ __all__ = [
     "SettingsError",
     "compact_chatllm_publication",
     "load_settings",
+    "parse_poll_at",
 ]
 
 ENV_PREFIX: Final = "MY_PA_"
@@ -189,6 +193,43 @@ class GoodNotesRolloutStage(StrEnum):
     OPERATOR_REVIEWED_DELIVERY_CANARY = "operator-reviewed-delivery-canary"
     BOUNDED_SCHEDULED_OPERATION = "bounded-scheduled-operation"
     OPTIONAL_TBR_BRIDGE = "optional-tbr-bridge"
+
+
+#: The most fixed daily slots one `*_INGEST_POLL_AT` may name (ruling S-1).
+MAX_POLL_SLOTS: Final = 24
+
+
+def parse_poll_at(raw: str) -> tuple[time, ...]:
+    """A `*_INGEST_POLL_AT` value as its local slot times (WP-POLLSCHED ruling S-1).
+
+    Comma-separated `HH:MM` (24-hour, two digits each), blanks around an entry
+    ignored; empty is none. Raises `ValueError` for an empty or malformed
+    entry, more than `MAX_POLL_SLOTS` entries, or entries not distinct and in
+    ascending order.
+    """
+    if not raw.strip():
+        return ()
+    entries = [entry.strip() for entry in raw.split(",")]
+    if len(entries) > MAX_POLL_SLOTS:
+        raise ValueError(f"at most {MAX_POLL_SLOTS} slots")
+    slots: list[time] = []
+    for entry in entries:
+        hours, colon, minutes = entry.partition(":")
+        if not (
+            colon
+            and len(hours) == len(minutes) == 2
+            and hours.isascii()
+            and minutes.isascii()
+            and hours.isdigit()
+            and minutes.isdigit()
+            and int(hours) < 24
+            and int(minutes) < 60
+        ):
+            raise ValueError("each slot is a 24-hour HH:MM time")
+        slots.append(time(int(hours), int(minutes)))
+    if any(earlier >= later for earlier, later in pairwise(slots)):
+        raise ValueError("slots must be distinct and in ascending order")
+    return tuple(slots)
 
 
 class SettingsError(ValueError):
@@ -687,6 +728,14 @@ class Settings(StrictModel):
     #: across two consecutive polls, so one is ingested 1-2 intervals after
     #: the collector finishes writing it.
     communications_ingest_poll_seconds: int = Field(default=900, ge=60, le=86_400)
+    #: The poll step's fixed daily slots (WP-POLLSCHED ruling S-1), env
+    #: `MY_PA_COMMUNICATIONS_INGEST_POLL_AT`: comma-separated `HH:MM` local
+    #: times in `MY_PA_CYCLE_SCHEDULER_TIMEZONE`, at most 24, distinct and
+    #: sorted. Default empty: the interval above. Set, it replaces the
+    #: interval for this step (the start-up line says so); each slot is one
+    #: slot run (`MY_PA_INGEST_SLOT_*`), and one runs at start. Invalid
+    #: refuses to start.
+    communications_ingest_poll_at: str = ""
     #: Communications read switch (communications contract section 16, WP4
     #: ruling D7), env `MY_PA_COMMUNICATIONS_ENABLED`. Default off. On, the
     #: `communications.search`, `communications.read` and
@@ -722,6 +771,19 @@ class Settings(StrictModel):
     #: The project-reports step's interval in seconds, env
     #: `MY_PA_PROJECT_REPORTS_INGEST_POLL_SECONDS` (900 by default, 60..86,400).
     project_reports_ingest_poll_seconds: int = Field(default=900, ge=60, le=86_400)
+    #: The project-reports step's fixed daily slots, env
+    #: `MY_PA_PROJECT_REPORTS_INGEST_POLL_AT`, exactly as
+    #: `communications_ingest_poll_at` (WP-POLLSCHED ruling S-1).
+    project_reports_ingest_poll_at: str = ""
+    #: In a slot run, the wait before a confirming poll while the last poll
+    #: left a file `skipped_unstable` or `skipped_changing` (ruling S-2), env
+    #: `MY_PA_INGEST_SLOT_SETTLE_SECONDS`, 5..600, default 60. A minimum: the
+    #: confirm runs on the first scheduler poll at or after it.
+    ingest_slot_settle_seconds: int = Field(default=60, ge=5, le=600)
+    #: The most confirming polls one slot run makes (ruling S-2), env
+    #: `MY_PA_INGEST_SLOT_MAX_CONFIRMS`, 1..20, default 5. A file still
+    #: changing after them is left for the next slot.
+    ingest_slot_max_confirms: int = Field(default=5, ge=1, le=20)
     #: Project-report read switch (WP4P-W1 design section 2.9), env
     #: `MY_PA_PROJECT_REPORTS_ENABLED`. Default off. On, the five
     #: `project_reports.*` reads are served; off, they are withheld and answer
@@ -1000,6 +1062,14 @@ class Settings(StrictModel):
             parse_automated_senders(self.communications_automated_senders)
         except ValueError as error:
             raise SettingsError(f"MY_PA_COMMUNICATIONS_AUTOMATED_SENDERS: {error}") from None
+        for env, raw in (
+            ("MY_PA_COMMUNICATIONS_INGEST_POLL_AT", self.communications_ingest_poll_at),
+            ("MY_PA_PROJECT_REPORTS_INGEST_POLL_AT", self.project_reports_ingest_poll_at),
+        ):
+            try:
+                parse_poll_at(raw)
+            except ValueError as error:
+                raise SettingsError(f"{env}: {error}") from None
         try:
             ZoneInfo(self.cycle_scheduler_timezone)
         except (ZoneInfoNotFoundError, ValueError):

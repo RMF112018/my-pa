@@ -35,6 +35,7 @@ from my_pa.domain.project_reports.model import (
     LineKind,
     NotReportableReason,
     QuarantineReason,
+    ReconciliationOutcome,
     RecordFamily,
     ReportQualifier,
     StatusClass,
@@ -615,3 +616,17 @@ def test_record_counts_are_distinct_records_per_status_class() -> None:
     rows = plan_measure(MEASURES["open_outstanding.row_count"], rfis, CLASSIFIED).total
     assert records is not None and records.value == Decimal(1)
     assert rows is not None and rows.value == Decimal(3)
+
+
+def test_a_mismatch_dominates_a_rounded_match() -> None:
+    """WP4P-2 Amendment A1: any mismatch withholds; a rounded match alone only discloses."""
+    within = ReconciliationOutcome.MATCH_WITHIN_ROUNDING.value
+    mismatch = ReconciliationOutcome.MISMATCH.value
+    both = {"grand": {within: 1, mismatch: 1}}
+    split = {"grand": {within: 1}, "column_groups": {mismatch: 1}}
+    for summary in (both, split):
+        assert reconciliation_outcomes(summary) == {ReconciliationOutcome.MISMATCH}
+    assert reconciliation_outcomes({"grand": {within: 1, mismatch: 0}}) == {
+        ReconciliationOutcome.MATCH_WITHIN_ROUNDING
+    }
+    assert reconciliation_outcomes({"grand": {within: 0, mismatch: 0}}) == frozenset()

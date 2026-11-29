@@ -471,6 +471,7 @@ def test_a_rounded_total_is_only_an_inexact_grand_sum(engine: Engine) -> None:
     refused_cases = (
         ("a_rounded_stated_total_is_an_inexact_grand_sum", {"computed_value": Decimal("3.01")}),
         ("a_rounded_stated_total_is_an_inexact_grand_sum", {"value": None, "raw_text": ""}),
+        ("a_rounded_stated_total_is_an_inexact_grand_sum", {"computed_value": None}),
         (
             "a_rounded_stated_total_is_an_inexact_grand_sum",
             {

@@ -236,7 +236,9 @@ What to expect:
 - **Rounding in the change-events grand total is allowed and disclosed.** The export rounds
   each cell, so its Revenue ROM grand total can differ from the sum of its rows by a cent
   (observed: exactly $0.01). For `change_event_lines` only, a grand total within $0.005 per
-  non-empty cell of that column (8 cells: $0.04) is a match: the money is answered, the stated
+  non-empty cell of that column is a match. The bound scales with N, the column's non-empty
+  detail cells: the synthetic test fixture's 8 Revenue ROM cells give $0.04, and a real export
+  with about 560 non-empty Revenue ROM cells gives roughly $2.80. The money is answered, the stated
   total's outcome is `match_within_rounding`, and every measure of that version carries the
   `total_matched_within_rounding` qualifier. An exact total carries no qualifier.
 - **Beyond that bound it is a mismatch**: every money measure of the version (Revenue ROM and

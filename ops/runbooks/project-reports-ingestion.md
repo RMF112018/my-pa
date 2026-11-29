@@ -234,11 +234,51 @@ reads them, and digests already held link `already_known` without a write. With
 - **`lock_held`**: a writing command or `bindings apply` found the poll lock held (the scheduled
   step or another operator run). It wrote nothing; run it again when that run has finished.
 
+### 9.1 The change-event and reconciliation-with-IDs exports (WP4P-2)
+
+Two exports are recognised from migration `106f6d1e620b` and its code on (ADR-024,
+"WP4P-2"): the **change events** export (16 columns, family `change_events`, view
+`change_event_lines`) and the **change order reconciliation with IDs** export (14 columns, view
+`reconciliation_with_ids` of `change_order_reconciliation`). Save them in Procore with the
+column set unchanged; a renamed, added, removed or reordered column is a new signature and
+quarantines.
+
+1. Deploy the code and apply `106f6d1e620b` (it only widens CHECKs; no backfill).
+2. Put the files in the Project's bound folder; no bindings change is needed. The next poll
+   ingests them; a file ingested before the deploy is already stored, quarantined
+   `unknown_header_signature`, and the next sweep re-derives it (`derivations_written_rederive_adapter`
+   in the counts). `rederive --dry-run` shows it as `derivations_due_rederive_adapter` first.
+3. Check with `coverage` or `aggregate`: the two views appear under their families.
+
+What to expect:
+
+- **Rounding in the change-events grand total is allowed and disclosed.** The export rounds
+  each cell, so its Revenue ROM grand total can differ from the sum of its rows by a cent
+  (observed: exactly $0.01). For `change_event_lines` only, a grand total within $0.005 per
+  non-empty cell of that column is a match. The bound scales with N, the column's non-empty
+  detail cells: the synthetic test fixture's 8 Revenue ROM cells give $0.04, and a real export
+  with about 560 non-empty Revenue ROM cells gives roughly $2.80. The money is answered, the stated
+  total's outcome is `match_within_rounding`, and every measure of that version carries the
+  `total_matched_within_rounding` qualifier. An exact total carries no qualifier.
+- **Beyond that bound it is a mismatch**: every money measure of the version (Revenue ROM and
+  Cost ROM alike) is `not_reportable` with `reconciliation_mismatch` and the counts are answered
+  with that qualifier. The reconciliation-with-IDs export and every other view are exact: any
+  difference is a mismatch.
+- **A line item can have two rows** (a full row and a revenue-only row). Both are kept and
+  summed; they are one record, so `change_event_lines.record_count` counts the line item once.
+- Records key on the exported IDs, so a renumbered change event or PCO keeps its history.
+- The buyout cross-report check still pairs with the 11-column `reconciliation` export only.
+
+Downgrading `106f6d1e620b` refuses while any derivation, record or line of the new views, or
+any `match_within_rounding` stated total, exists;
+nothing is deleted to make it pass.
+
 ## 10. Consolidated activation entry (R-OP-7)
 
 In the order of the communications contract section 20.6, after the comms steps:
 
-1. stop the cycles service; apply the migrations (which include `0d4e247d03cb`); section 3;
+1. stop the cycles service; apply the migrations (which include `0d4e247d03cb` and, for the
+   WP4P-2 exports, `106f6d1e620b`); section 3;
 2. place the bindings file (section 4); `bindings check`, then `bindings apply` (section 6);
 3. dry-run backfill, backfill and the `aggregate --expect` check per section 6;
 4. set `MY_PA_PROJECT_REPORTS_INGEST_ENABLED` and recreate the cycles service (section 8).

@@ -1,0 +1,16 @@
+Change Event > ID,Change Event > Number,Change Event > Title,Change Event > Description,Change Event > Scope,Change Event > Reference,Change Event > Status,Change Event > Type,Change Event Line Item > ID,Change Event Line Item > Description,Change Event Line Item > Revenue ROM,Change Event Line Item > Cost ROM,Prime Contract Potential Change Order > ID,Prime Contract Potential Change Order > Number,Prime Contract Change Order > ID,Prime Contract Change Order > Number
+900000000000011,001,"Synthetic event one","Synthetic scope
+second synthetic line",In Scope,,Open,Owner Directive,900000000000101,Synthetic line A1,"$1,000.00",$800.00,,,,
+900000000000011,001,"Synthetic event one","Synthetic scope
+second synthetic line",In Scope,,Open,Owner Directive,900000000000102,"Synthetic line
+A2",($250.50),,,,,
+900000000000012,002,"Synthetic event
+two",Synthetic description,Out of Scope,,Pending,Allowance,900000000000201,Synthetic line B1,$500.00,$450.25,900000000000501,001,,
+900000000000011,001,"Synthetic event one","Synthetic scope
+second synthetic line",In Scope,,Open,Owner Directive,900000000000101,,$120.00,,,,,
+900000000000013,003,Synthetic event three,"Synthetic ""quoted"" text",TBD,,Closed,Budget Transfer,900000000000301,Synthetic line C1,$75.00,($75.00),900000000000502,002,900000000000601,001
+900000000000012,002,"Synthetic event
+two",Synthetic description,Out of Scope,,Pending,Allowance,900000000000201,,$30.00,,900000000000501,001,,
+900000000000014,004,Synthetic event four,,In Scope,,Void,Contingency,900000000000401,Synthetic line D1,$0.00,$10.00,,,,
+900000000000015,005,Synthetic event five,Synthetic description,Out of Scope,,Pending,Backcharge,900000000000402,Synthetic line E1,($40.00),,,,,
+Grand Totals,,,,,,,,,,"$1,434.50","$1,185.25",,,,

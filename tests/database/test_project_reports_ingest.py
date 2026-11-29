@@ -374,6 +374,64 @@ def test_an_unknown_signature_is_rederived_after_its_adapter_is_registered(
     assert "derivations_written_rederive_adapter" not in sweep.sweep(operator.principal).counts
 
 
+_WP4P2_VIEWS: Final = (FamilyView.CHANGE_EVENT_LINES, FamilyView.RECONCILIATION_WITH_IDS)
+
+
+def test_wp4p_2_exports_quarantined_before_registration_rederive_after_it(
+    operator: Operator,
+) -> None:
+    """Ruling P2-9: snapshots of the two WP4P-2 headers ingested by a reader that
+    did not register them are quarantined `unknown_header_signature`; once the
+    signatures are registered the existing sweep re-derives them, with no
+    manual database edit, and the paired change-event rows are two lines of one
+    record."""
+    before_wp4p2 = {s: a for s, a in pulse_csv.REGISTRY.items() if a.view not in _WP4P2_VIEWS}
+    assert len(before_wp4p2) == len(pulse_csv.REGISTRY) - 2
+    operator.bind(("signatures",))
+    lifecycle = project_reports_lifecycle(
+        load_settings(), operator.engine, reader=PulseExportReader(before_wp4p2)
+    )
+    report = lifecycle.backfill(operator.principal, operator.source("signatures"))
+    assert report.counts["snapshots_failed"] == 0
+    quarantined = operator.rows(
+        "SELECT quarantine_reason FROM knowledge.project_report_current_derivations "
+        "WHERE state = 'quarantined'"
+    )
+    assert [r.quarantine_reason for r in quarantined] == ["unknown_header_signature"] * 2
+    sweep = ProjectReportsRederiver(
+        unit_of_work=project_reports_unit_of_work(operator.engine), reader=PulseExportReader()
+    )
+    assert sweep.sweep(operator.principal).counts["derivations_written_rederive_adapter"] == 2
+    current = operator.rows(
+        "SELECT record_family, family_view, trigger FROM "
+        "knowledge.project_report_current_derivations WHERE family_view = ANY(:views) "
+        "ORDER BY family_view",
+        views=[v.value for v in _WP4P2_VIEWS],
+    )
+    assert [(r.record_family, r.family_view, r.trigger) for r in current] == [
+        ("change_events", "change_event_lines", "rederive_adapter"),
+        ("change_order_reconciliation", "reconciliation_with_ids", "rederive_adapter"),
+    ]
+    assert not operator.rows(
+        "SELECT 1 FROM knowledge.project_report_current_derivations WHERE state = 'quarantined'"
+    )
+    lines = operator.rows(
+        "SELECT l.family_view, l.record_id, r.identity_key FROM knowledge.project_report_lines l "
+        "JOIN knowledge.project_report_current_derivations d USING (principal_id, derivation_id) "
+        "LEFT JOIN knowledge.project_report_records r USING (principal_id, record_id) "
+        "WHERE l.family_view = ANY(:views) ORDER BY l.family_view, l.row_ordinal",
+        views=[v.value for v in _WP4P2_VIEWS],
+    )
+    events = [line for line in lines if line.family_view == "change_event_lines"]
+    assert len(events) == 8 and len({line.record_id for line in events}) == 6
+    pair = [line for line in events if line.identity_key.endswith("@900000000000101")]
+    assert len(pair) == 2 and pair[0].record_id == pair[1].record_id
+    with_ids = [line for line in lines if line.family_view == "reconciliation_with_ids"]
+    assert len(with_ids) == 10 and all(line.record_id for line in with_ids)
+    # Version current now: a second sweep writes nothing.
+    assert "derivations_written_rederive_adapter" not in sweep.sweep(operator.principal).counts
+
+
 def test_a_rebind_rederives_and_the_number_check_quarantines_then_clears(
     operator: Operator,
 ) -> None:

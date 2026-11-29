@@ -92,6 +92,8 @@ UNKNOWN_PROJECT: Final = "prj_synreads0099x"
 #: Ruling B1 (amended): a reconciled reconciliation export, and one whose grand total mismatches.
 SOLO_PROJECT: Final = ("solo", "prj_synreads0007x", "SYN-7107")
 MISMATCH_PROJECT: Final = ("mismatch", "prj_synreads0008x", "SYN-7108")
+#: WP4P-2: a Project with the change-event and the reconciliation-with-IDs exports.
+CHANGE_EVENT_PROJECT: Final = ("changeevents", "prj_synreads0010x", "SYN-7110")
 PRIME: Final = "reconciliation.prime_co_line.amount"
 COMMITMENT: Final = "reconciliation.commitment_co_line.amount"
 
@@ -1194,6 +1196,184 @@ def case_measures_are_identical_across_pages_of_one_query(scene: ReadsScene) -> 
     assert _amounts(pages[0], PRIME)["pending"] == "0.00"  # PCO 2 has no description
 
 
+# --- WP4P-2: the change-event family and the reconciliation view with IDs ---------------
+
+_REVENUE: Final = "change_event_lines.change_event_line.revenue_rom"
+_COST: Final = "change_event_lines.change_event_line.cost_rom"
+_EVENTS: Final = "change_event_lines.record_count"
+_PAIRED: Final = "change_event_line:900000000000011@900000000000101"
+
+
+def _change_event_project(scene: ReadsScene) -> None:
+    scene.bind(*CHANGE_EVENT_PROJECT)
+    key = CHANGE_EVENT_PROJECT[0]
+    scene.ingest(key, "20261120-qxevents.csv", _signature_bytes("change_event_lines"))
+    scene.ingest(key, "20261120-qxrecids.csv", _signature_bytes("reconciliation_with_ids"))
+
+
+def _events_query(**fields: object) -> QueryRequest:
+    return QueryRequest(project_id=CHANGE_EVENT_PROJECT[1], record_family="change_events", **fields)
+
+
+def _counted(payload: dict[str, object], name: str) -> dict[str, object]:
+    by_status = _measure(payload, name)["by_status"]
+    assert isinstance(by_status, dict)
+    return {status: value.get("value") for status, value in by_status.items()}
+
+
+def case_change_events_read_through_the_generic_paths(scene: ReadsScene) -> None:
+    """Rulings P2-4, P2-6 and P2-7: every row summed, paired rows one record."""
+    _change_event_project(scene)
+    reads = service(scene)
+    payload = query_payload(
+        reads.query(scene.principal, _events_query(measures=(_REVENUE, _COST, _EVENTS)))
+    )
+    assert len(payload["rows"]) == 8
+    # Both rows of the paired line item contribute: 1,000.00 - 250.50 + 120.00.
+    assert _amounts(payload, _REVENUE) == {
+        "pending": "490.00",
+        "void": "0.00",
+        "open": "869.50",
+        "closed": "75.00",
+        "unknown": "0.00",
+    }
+    assert _amounts(payload, _COST) == {
+        "pending": "450.25",
+        "void": "10.00",
+        "open": "800.00",
+        "closed": "-75.00",
+        "unknown": "0.00",
+    }
+    # Two lines, one record: the paired line item is counted once.
+    counts = _counted(payload, _EVENTS)
+    assert (counts["open"], counts["pending"], counts["closed"], counts["void"]) == (
+        "2",
+        "2",
+        "1",
+        "1",
+    )
+    for kind, value, lines in (
+        ("change_event", "001", 3),
+        ("pco", "001", 2),
+        ("prime_co", "001", 1),
+    ):
+        found = query_payload(
+            reads.query(scene.principal, _events_query(identifiers=[IdentifierItem(kind, value)]))
+        )
+        assert len(found["rows"]) == lines, kind
+    history = record_history_payload(
+        reads.record_history(
+            scene.principal,
+            RecordHistoryRequest(
+                project_id=CHANGE_EVENT_PROJECT[1],
+                record_family="change_events",
+                identity_key=_PAIRED,
+            ),
+        )
+    )
+    (record,) = history["records"]
+    assert len(record["observations"]) == 2
+    # A later export changes the revenue-only row of the pair: one record changed.
+    later = (
+        _signature_bytes("change_event_lines")
+        .replace(b",$120.00,", b",$125.00,", 1)
+        .replace(b'"$1,434.50"', b'"$1,439.50"', 1)
+    )
+    scene.ingest(CHANGE_EVENT_PROJECT[0], "20261121-qxevents.csv", later)
+    series = _series_of(scene, "qxevents", CHANGE_EVENT_PROJECT[1])
+    compared = compare_payload(reads.compare(scene.principal, CompareRequest(series)))
+    assert compared["comparable"] is True
+    assert compared["added"] == compared["not_observed"] == compared["lines"] == []
+    assert [(c["identity_key"], c["changed_fields"]) for c in compared["changed"]] == [
+        (_PAIRED, ["change_event_line.revenue_rom"])
+    ]
+
+
+_ROUNDED: Final = "total_matched_within_rounding"
+
+
+def _events_with_revenue_total(scene: ReadsScene, stated: bytes) -> dict[str, Any]:
+    _change_event_project(scene)
+    data = _signature_bytes("change_event_lines").replace(b'"$1,434.50"', stated, 1)
+    scene.ingest(CHANGE_EVENT_PROJECT[0], "20261121-qxevents.csv", data)
+    request = _events_query(measures=(_REVENUE, _COST, _EVENTS))
+    return dict(query_payload(service(scene).query(scene.principal, request)))
+
+
+def case_a_one_cent_rounding_difference_is_answered_and_disclosed(scene: ReadsScene) -> None:
+    """Amendment A1: within $0.005 x N the money is answered, with the qualifier."""
+    payload = _events_with_revenue_total(scene, b'"$1,434.51"')
+    assert _amounts(payload, _REVENUE)["open"] == "869.50"
+    assert _amounts(payload, _COST)["pending"] == "450.25"
+    for name in (_REVENUE, _COST, _EVENTS):
+        assert _measure(payload, name)["qualifiers"] == [_ROUNDED], name
+    stated = {
+        entry["field_key"]: entry["outcome"]
+        for entry in payload["source_totals"]["entries"]
+        if entry["scope"] == "grand"
+    }
+    assert stated == {
+        "change_event_line.revenue_rom": "match_within_rounding",
+        "change_event_line.cost_rom": "match",
+    }
+    # A compare across the exact and the rounded version: every delta discloses it.
+    series = _series_of(scene, "qxevents", CHANGE_EVENT_PROJECT[1])
+    compared = compare_payload(service(scene).compare(scene.principal, CompareRequest(series)))
+    deltas = [d for d in compared["measures_delta"] if d["measure"] in (_REVENUE, _COST, _EVENTS)]
+    assert deltas and all(_ROUNDED in d["qualifiers"] for d in deltas)
+    assert all(d["state"] == "reportable" for d in deltas)
+
+
+def case_a_difference_beyond_the_rounding_bound_withholds_change_event_money(
+    scene: ReadsScene,
+) -> None:
+    """Amendment A1: beyond the bound (8 cells: $0.04) it is a mismatch, as before."""
+    payload = _events_with_revenue_total(scene, b'"$1,434.55"')
+    # The version mismatched, so every money measure of it is withheld (Cost ROM too).
+    for name in (_REVENUE, _COST):
+        assert set(map(str, _amounts(payload, name).values())) == {"['reconciliation_mismatch']"}
+    count = _measure(payload, _EVENTS)
+    assert count["qualifiers"] == ["reconciliation_mismatch"]
+    assert _counted(payload, _EVENTS)["open"] == "2"
+
+
+def case_an_exact_change_event_total_carries_no_qualifier(scene: ReadsScene) -> None:
+    payload = _events_with_revenue_total(scene, b'"$1,434.50"')
+    for name in (_REVENUE, _COST, _EVENTS):
+        assert _measure(payload, name)["qualifiers"] == [], name
+    assert _ROUNDED not in payload["qualifiers"]
+
+
+def case_reconciliation_kinds_resolve_in_both_views(scene: ReadsScene) -> None:
+    """Ruling P2-7: `pco` and `prime_co` resolve in `reconciliation_with_ids` too."""
+    _change_event_project(scene)
+    reads = service(scene)
+    with_ids = "reconciliation_with_ids"
+    request = QueryRequest(
+        project_id=CHANGE_EVENT_PROJECT[1],
+        record_family="change_order_reconciliation",
+        measures=(f"{with_ids}.prime_co_line.amount", f"{with_ids}.commitment_co_line.amount"),
+    )
+    payload = query_payload(reads.query(scene.principal, request))
+    assert _amounts(payload, f"{with_ids}.prime_co_line.amount") == {
+        "approved": "150.00",
+        "pending": "30.00",
+        "void": "10.00",
+        "unknown": "0.00",
+    }
+    assert _amounts(payload, f"{with_ids}.commitment_co_line.amount")["approved"] == "45.00"
+    for kind, value, lines in (("pco", "002", 1), ("prime_co", "001", 2)):
+        found = query_payload(
+            reads.query(
+                scene.principal,
+                dataclasses.replace(
+                    request, measures=(), identifiers=[IdentifierItem(kind, value)]
+                ),
+            )
+        )
+        assert len(found["rows"]) == lines, kind
+
+
 CASES: Final = (
     case_catalog_lists_series_with_their_latest_version,
     case_query_pages_are_disjoint_and_complete,
@@ -1222,6 +1402,11 @@ CASES: Final = (
     case_a_mismatched_version_blocks_money_under_either_scope,
     case_a_filtered_answer_never_claims_its_sum_matches_a_stated_total,
     case_measures_are_identical_across_pages_of_one_query,
+    case_change_events_read_through_the_generic_paths,
+    case_a_one_cent_rounding_difference_is_answered_and_disclosed,
+    case_a_difference_beyond_the_rounding_bound_withholds_change_event_money,
+    case_an_exact_change_event_total_carries_no_qualifier,
+    case_reconciliation_kinds_resolve_in_both_views,
 )
 
 __all__ = ["CASES", "extend_world", "service"]

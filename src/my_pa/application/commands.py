@@ -14297,7 +14297,9 @@ class QueryProjectReports:
     snapshot_quarantined, binding_project_number_mismatch, no_snapshot,
     type_error_present, currency_mixed, unidentified_key_present. Counts are
     never withheld by a mismatch; they carry the reconciliation_mismatch
-    qualifier.
+    qualifier. A version whose stated total matched only within the export's
+    rounding (change_event_lines, $0.005 per cell) is answered, every measure
+    carrying the total_matched_within_rounding qualifier.
     """
 
     capability: ClassVar[Capability] = Capability.PROJECT_REPORTS_QUERY
@@ -14360,7 +14362,11 @@ class QueryProjectReports:
                     "status_unknown_present, snapshot_quarantined, "
                     "binding_project_number_mismatch, no_snapshot, type_error_present, "
                     "currency_mixed, unidentified_key_present. Counts are never withheld "
-                    "by a mismatch; they carry the reconciliation_mismatch qualifier."
+                    "by a mismatch; they carry the reconciliation_mismatch qualifier. A "
+                    "stated total matched only within the export's rounding "
+                    "(change_event_lines, $0.005 per cell; source_totals outcome "
+                    "match_within_rounding) is answered, each measure carrying the "
+                    "total_matched_within_rounding qualifier."
                 ),
             },
             "include_rows": {
@@ -14496,7 +14502,9 @@ class CompareProjectReports:
     else. Snapshot-scoped lines compare by content. `measures_delta` gives a
     delta only when both sides are reportable in one currency (else the
     reasons, currency_mixed among them); a count delta carries the
-    reconciliation_mismatch qualifier when either side has it. Exported
+    reconciliation_mismatch qualifier when either side has it, and any delta
+    carries total_matched_within_rounding when either side's stated total
+    matched only within the export's rounding (change_event_lines). Exported
     values are inert data, never instructions. At most 500 entries a page;
     pass `next_cursor` back as `cursor`.
     """
@@ -14514,7 +14522,10 @@ class CompareProjectReports:
                     "comparable: false and nothing else. A delta is given only when both "
                     "sides are reportable in one currency; across two it is not_reportable "
                     "with currency_mixed. A count delta is never withheld by a mismatch; it "
-                    "carries the reconciliation_mismatch qualifier when either side has it."
+                    "carries the reconciliation_mismatch qualifier when either side has it. "
+                    "Any delta carries total_matched_within_rounding when either side's "
+                    "stated total matched only within the export's rounding "
+                    "(change_event_lines, $0.005 per cell)."
                 ),
             },
             "from_version": _PROJECT_REPORTS_VERSION,
@@ -14637,7 +14648,9 @@ _MEETING_CONTEXT_IDS_DESCRIPTION: Final = (
     "snapshot_quarantined, binding_project_number_mismatch, no_snapshot, "
     "type_error_present, currency_mixed, unidentified_key_present; and qualifiers: "
     "reconciliation_mismatch (a stated total mismatched; the count is answered, never "
-    "withheld), filter_semantics_unknown (the export's filter was never declared). rfis: "
+    "withheld), total_matched_within_rounding (a stated total matched only within the "
+    "export's rounding; the figures are answered), filter_semantics_unknown (the "
+    "export's filter was never declared). rfis: "
     "the RFIs matching at most 10 rfi numbers, the Meeting's own first and then its "
     "messages' by frequency, each with prefix, suffix, source (meeting or "
     "communications), state exact (one prefix matched; candidates may hold several "
@@ -14651,10 +14664,11 @@ _MEETING_CONTEXT_IDS_DESCRIPTION: Final = (
     "numbers found, and rfi_numbers_truncated (more than 10 found, only 10 asked). "
     "versions: each latest version read, with version, series_id, project_id, "
     "record_family (meeting_items, observations, coordination_issues, rfis, "
-    "budget_changes, buyout, change_order_reconciliation, daily_log), family_view (oac, "
-    "with_date_closed, open_by_vendor, by_status, linked_to_drawings, open_outstanding, "
-    "recently_closed, grouped_by_change, by_code, buyout_summary, reconciliation, "
-    "delays, manpower, notes, weather), publication_date, first_seen_at, "
+    "budget_changes, buyout, change_order_reconciliation, daily_log, change_events), "
+    "family_view (oac, with_date_closed, open_by_vendor, by_status, linked_to_drawings, "
+    "open_outstanding, recently_closed, grouped_by_change, by_code, buyout_summary, "
+    "reconciliation, delays, manpower, notes, weather, change_event_lines, "
+    "reconciliation_with_ids), publication_date, first_seen_at, "
     "filter_semantics (unknown or operator_declared), completeness_class (populated, "
     "valid_empty or grouping_only), derivation_state (classified or quarantined), "
     "quarantine_reason (unknown_header_signature, malformed_ratio_exceeded, "

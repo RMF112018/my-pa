@@ -311,15 +311,35 @@ _EMPTY: Final[Mapping[StatusClass, MeasureValue]] = MappingProxyType({})
 def reconciliation_outcomes(
     reconciliation: Mapping[str, object] | None,
 ) -> frozenset[ReconciliationOutcome]:
-    """`{mismatch}` when any stated total of the derivation mismatched (ruling D9)."""
+    """`{mismatch}` when any stated total of the derivation mismatched (ruling D9).
+
+    Otherwise `{match_within_rounding}` when any matched only within its
+    rounding bound (WP4P-2 Amendment A1), which blocks nothing and is disclosed.
+    """
     if reconciliation is None:
         return frozenset()
+    found: set[ReconciliationOutcome] = set()
     for unit in ("column_groups", "grand"):
         counts = reconciliation.get(unit)
         if isinstance(counts, Mapping):
-            mismatches = counts.get(ReconciliationOutcome.MISMATCH.value, 0)
-            if isinstance(mismatches, int) and mismatches > 0:
-                return frozenset({ReconciliationOutcome.MISMATCH})
+            for outcome in (
+                ReconciliationOutcome.MISMATCH,
+                ReconciliationOutcome.MATCH_WITHIN_ROUNDING,
+            ):
+                seen = counts.get(outcome.value, 0)
+                if isinstance(seen, int) and seen > 0:
+                    found.add(outcome)
+    if ReconciliationOutcome.MISMATCH in found:
+        return frozenset({ReconciliationOutcome.MISMATCH})
+    return frozenset(found)
+
+
+def _rounding_qualifiers(
+    reconciliation: frozenset[ReconciliationOutcome],
+) -> frozenset[ReportQualifier]:
+    """Amendment A1: a total matched within rounding is disclosed on every measure."""
+    if ReconciliationOutcome.MATCH_WITHIN_ROUNDING in reconciliation:
+        return frozenset({ReportQualifier.TOTAL_MATCHED_WITHIN_ROUNDING})
     return frozenset()
 
 
@@ -388,6 +408,7 @@ def plan_measure(
     """
     reasons = _blockers(spec, inputs)
     reconciliation = reconciliation_outcomes(inputs.reconciliation)
+    rounding = _rounding_qualifiers(reconciliation)
 
     def measured(found: Sequence[PlannedLine]) -> list[PlannedLine]:
         return [line for line in found if not spec.line_kinds or line.line_kind in spec.line_kinds]
@@ -400,7 +421,7 @@ def plan_measure(
             if ReconciliationOutcome.MISMATCH in reconciliation
             else frozenset()
         )
-        return _counts(spec, chosen, reasons, qualifiers)
+        return _counts(spec, chosen, reasons, qualifiers | rounding)
     if spec.field_key is None:
         raise ValueError("a column measure names its column")
     column = MeasureColumn(
@@ -438,6 +459,7 @@ def plan_measure(
             None,
             MappingProxyType({status: separated[status] for status in STATUS_CLASSES[view]}),
             MappingProxyType({}),
+            rounding,
         )
     if spec.basis is MeasureBasis.KEYED_DETAIL_SUM:
         # Ruling R1-10: a line without an identifier is never keyed (no shared
@@ -468,7 +490,7 @@ def plan_measure(
             total = MeasureValue(
                 None, total.reasons | {NotReportableReason.UNIDENTIFIED_KEY_PRESENT}
             )
-        return MeasureAnswer(spec, total, _EMPTY, keyed, unidentified_lines=unidentified)
+        return MeasureAnswer(spec, total, _EMPTY, keyed, rounding, unidentified_lines=unidentified)
     total = detail_sum(
         rows,
         column,
@@ -477,4 +499,4 @@ def plan_measure(
         blockers=blockers,
         judged_over=whole,
     )
-    return MeasureAnswer(spec, total, _EMPTY, MappingProxyType({}))
+    return MeasureAnswer(spec, total, _EMPTY, MappingProxyType({}), rounding)

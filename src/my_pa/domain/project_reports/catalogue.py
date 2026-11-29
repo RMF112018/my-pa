@@ -197,6 +197,40 @@ VIEW_FIELDS: Final[Mapping[FamilyView, tuple[FieldEntry, ...]]] = MappingProxyTy
             ("commitment_co_line.description", _TEXT),
             ("commitment_co_line.amount", _MONEY, _ADD),
         ),
+        FamilyView.RECONCILIATION_WITH_IDS: _entries(
+            ("prime_co.id", _ID),
+            ("prime_co.number", _ID),
+            ("pco.id", _ID),
+            ("pco.number", _ID),
+            ("pco.date_created", _DATE),
+            ("pco.status", _TEXT),
+            ("prime_co_line.description", _TEXT),
+            ("prime_co_line.amount", _MONEY, _ADD),
+            ("prime_co_line.date_created", _DATE),
+            ("commitment_co.id", _ID),
+            ("commitment_co.number", _ID),
+            ("commitment_co.status", _TEXT),
+            ("commitment_co_line.description", _TEXT),
+            ("commitment_co_line.amount", _MONEY, _ADD),
+        ),
+        FamilyView.CHANGE_EVENT_LINES: _entries(
+            ("change_event.id", _ID),
+            ("change_event.number", _ID),
+            ("change_event.title", _TEXT),
+            ("change_event.description", _TEXT),
+            ("change_event.scope", _TEXT),
+            ("change_event.reference", _TEXT),
+            ("change_event.status", _TEXT),
+            ("change_event.type", _TEXT),
+            ("change_event_line.id", _ID),
+            ("change_event_line.description", _TEXT),
+            ("change_event_line.revenue_rom", _MONEY, _ADD),
+            ("change_event_line.cost_rom", _MONEY, _ADD),
+            ("pco.id", _ID),
+            ("pco.number", _ID),
+            ("prime_co.id", _ID),
+            ("prime_co.number", _ID),
+        ),
         FamilyView.DELAYS: _entries(
             ("delay.date", _DATE),
             ("delay.type", _TEXT),
@@ -237,8 +271,19 @@ STATUS_CLASSES: Final[Mapping[FamilyView, tuple[StatusClass, ...]]] = MappingPro
             (StatusClass.OPEN, StatusClass.CLOSED, StatusClass.UNKNOWN),
         ),
         **dict.fromkeys(
-            (FamilyView.GROUPED_BY_CHANGE, FamilyView.RECONCILIATION),
+            (
+                FamilyView.GROUPED_BY_CHANGE,
+                FamilyView.RECONCILIATION,
+                FamilyView.RECONCILIATION_WITH_IDS,
+            ),
             (StatusClass.APPROVED, StatusClass.PENDING, StatusClass.VOID, StatusClass.UNKNOWN),
+        ),
+        FamilyView.CHANGE_EVENT_LINES: (
+            StatusClass.OPEN,
+            StatusClass.PENDING,
+            StatusClass.CLOSED,
+            StatusClass.VOID,
+            StatusClass.UNKNOWN,
         ),
     }
 )
@@ -256,6 +301,13 @@ IDENTIFIER_KINDS: Final[Mapping[RecordFamily, Mapping[str, str]]] = MappingProxy
             {"pco": "pco.number", "prime_co": "prime_co.number"}
         ),
         RecordFamily.DAILY_LOG: MappingProxyType({}),
+        RecordFamily.CHANGE_EVENTS: MappingProxyType(
+            {
+                "change_event": "change_event.number",
+                "pco": "pco.number",
+                "prime_co": "prime_co.number",
+            }
+        ),
     }
 )
 
@@ -328,6 +380,22 @@ _RULES: Final[Mapping[tuple[FamilyView, str], _Rule]] = MappingProxyType(
         (FamilyView.RECONCILIATION, "commitment_co_line.amount"): _Rule(
             MeasureBasis.PER_STATUS_CLASS, frozenset({LineKind.COMMITMENT_CO_LINE})
         ),
+        # WP4P-2 ruling P2-4: the same bases as `reconciliation`. No cross-report
+        # check concerns this view (the buyout pair reads `reconciliation` only).
+        (FamilyView.RECONCILIATION_WITH_IDS, "prime_co_line.amount"): _Rule(
+            MeasureBasis.PER_STATUS_CLASS, frozenset({LineKind.PRIME_PCO_LINE})
+        ),
+        (FamilyView.RECONCILIATION_WITH_IDS, "commitment_co_line.amount"): _Rule(
+            MeasureBasis.PER_STATUS_CLASS, frozenset({LineKind.COMMITMENT_CO_LINE})
+        ),
+        # WP4P-2 ruling P2-4: every detail row contributes; the paired rows of one
+        # line item are never deduplicated.
+        (FamilyView.CHANGE_EVENT_LINES, "change_event_line.revenue_rom"): _Rule(
+            MeasureBasis.PER_STATUS_CLASS
+        ),
+        (FamilyView.CHANGE_EVENT_LINES, "change_event_line.cost_rom"): _Rule(
+            MeasureBasis.PER_STATUS_CLASS
+        ),
         (FamilyView.GROUPED_BY_CHANGE, "adjustment.amount"): _Rule(MeasureBasis.PER_STATUS_CLASS),
         (FamilyView.BY_CODE, "adjustment.amount"): _Rule(
             MeasureBasis.DETAIL_SUM, status_basis=StatusBasis.NOT_EXPORTED
@@ -344,6 +412,7 @@ _RECORD_COUNTED: Final = (
     FamilyView.LINKED_TO_DRAWINGS,
     FamilyView.OPEN_OUTSTANDING,
     FamilyView.RECENTLY_CLOSED,
+    FamilyView.CHANGE_EVENT_LINES,
 )
 _ROW_COUNTED: Final = frozenset(
     view for view in _RECORD_COUNTED if FAMILY_OF_VIEW[view] is RecordFamily.RFIS

@@ -48,6 +48,30 @@ from my_pa.domain.project_reports.model import IdentityBasis, IdentityState
             IdentityBasis.EXPORTED_COMPOSITE,
         ),
         (RecordKeyKind.WEATHER, ("1/2/2030",), "weather:1/2/2030", IdentityBasis.EXPORTED_NUMBER),
+        (
+            RecordKeyKind.CHANGE_EVENT_LINE,
+            ("900000000000001", "900000000000101"),
+            "change_event_line:900000000000001@900000000000101",
+            IdentityBasis.EXPORTED_COMPOSITE,
+        ),
+        (
+            RecordKeyKind.PCO_ID,
+            ("900000000000201",),
+            "pco_id:900000000000201",
+            IdentityBasis.EXPORTED_NUMBER,
+        ),
+        (
+            RecordKeyKind.PRIME_CO_ID,
+            ("900000000000301",),
+            "prime_co_id:900000000000301",
+            IdentityBasis.EXPORTED_NUMBER,
+        ),
+        (
+            RecordKeyKind.COMMITMENT_CO_ID,
+            ("900000000000401",),
+            "commitment_co_id:900000000000401",
+            IdentityBasis.EXPORTED_NUMBER,
+        ),
     ],
 )
 def test_family_record_keys(

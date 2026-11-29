@@ -444,6 +444,12 @@ def _a_matched_stated_total_with_unequal_values(r: ProjectReportsRepository) -> 
     _children(r, totals=(_total(computed_value=Decimal("2.5")),))
 
 
+def _an_exact_total_claimed_within_rounding(r: ProjectReportsRepository) -> None:
+    """Amendment A1: `match_within_rounding` is only an inexact grand total."""
+    rounded = ReconciliationOutcome.MATCH_WITHIN_ROUNDING
+    _children(r, totals=(_total(outcome=rounded),))
+
+
 def _a_grand_scope_on_a_group_row(r: ProjectReportsRepository) -> None:
     _children(r, totals=(_total(row_ordinal=1, row_role=RowRole.GROUP_HEADER),))
 
@@ -648,6 +654,12 @@ CASES: Final = (
         CHECK,
         "a_matched_stated_total_equals_its_sum",
         _a_matched_stated_total_with_unequal_values,
+    ),
+    _Case(
+        "an_exact_total_claimed_within_rounding",
+        CHECK,
+        "a_rounded_stated_total_is_an_inexact_grand_sum",
+        _an_exact_total_claimed_within_rounding,
     ),
     _Case(
         "a_grand_scope_on_a_group_row",

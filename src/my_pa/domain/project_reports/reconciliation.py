@@ -146,8 +146,10 @@ def reconcile_totals(
 ) -> tuple[StatedTotalCheck, ...]:
     """One check per (group header or grand total row, catalogued column).
 
-    `grand_rounding_per_cell` applies to the grand total of a view without
-    level-1 headers only (Amendment A1); every other check is exact.
+    `grand_rounding_per_cell` applies to the grand total's detail check only
+    (Amendment A1); group subtotals are always exact, and with level-1 headers
+    the grand total must also equal their exact sum, which `_combine` requires
+    to agree, so a grouped grand total is never `match_within_rounding`.
     """
     if len(rows) != len(cells):
         raise ValueError("every classified row needs its cells")
@@ -175,7 +177,7 @@ def reconcile_totals(
                     stated,
                     parts,
                     column.additivity,
-                    rounding_per_cell=None if level1 else grand_rounding_per_cell,
+                    rounding_per_cell=grand_rounding_per_cell,
                 )
                 if level1 and outcome is not ReconciliationOutcome.NOT_CHECKED:
                     headers = [_cell(cells, h, column) for h in level1]

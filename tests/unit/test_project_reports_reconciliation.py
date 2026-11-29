@@ -227,11 +227,13 @@ def test_the_bound_reaches_the_flat_grand_total_only() -> None:
     (check,) = reconcile_totals(classified, flat, [AMOUNT], grand_rounding_per_cell=HALF_CENT)
     assert check.outcome is WITHIN
     assert reconcile_totals(classified, flat, [AMOUNT])[0].outcome is MISMATCH
-    # With level-1 headers the bound is never applied (group subtotals stay exact).
+    # With level-1 headers the grand total must also equal their exact sum: the
+    # detail sum is within the bound (N = 2: $0.01) but the headers' is not.
     grouped = [
-        ["G1", "", "$3.00", ""],
-        ["", "a", "$3.00", ""],
-        [GRAND_TOTAL_MARKER, "", "$3.01", ""],
+        ["G1", "", "$2.99", ""],
+        ["", "a", "$1.50", ""],
+        ["", "b", "$1.49", ""],
+        [GRAND_TOTAL_MARKER, "", "$3.00", ""],
     ]
     rows = classify_rows(grouped, width=4, keys=GroupKeys(level1=0))
     outcomes = {

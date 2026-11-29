@@ -492,6 +492,10 @@ STACKED_ABOVE: Final[frozenset[str]] = frozenset(
         # Communications WP-MS1 stacks the collector 2.1 signal tables.
         "communication_observation_signals",
         "communication_signal_passes",
+        # Communications WP-MS2 stacks the mail status projection.
+        "communication_status_messages",
+        "communication_status_conversations",
+        "communication_status_state",
     }
 )
 

@@ -386,6 +386,10 @@ def test_downgrading_one_step_removes_exactly_these_two_tables(migrated_engine: 
         # Communications WP-MS1 stacks the collector 2.1 signal tables.
         "communication_observation_signals",
         "communication_signal_passes",
+        # Communications WP-MS2 stacks the mail status projection.
+        "communication_status_messages",
+        "communication_status_conversations",
+        "communication_status_state",
     }
     assert {
         "entities",

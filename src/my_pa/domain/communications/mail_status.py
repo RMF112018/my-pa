@@ -31,7 +31,7 @@ observation; the conversation index is the greatest-key one present.
 **Inbound message A** (no `from` in the self set); the first match decides:
 
 1. (override: WP-MS3; a no-op here);
-2. flag `flagged` -> waiting_on_me; `complete` -> no_action_needed (outlook);
+2. flag `flagged` -> waiting_on_me; `complete` -> no_action_needed (the mail client's);
 3. last action: 102/103 -> replied; 104 -> forwarded_* by the matched forward
    message's note (`forward_message_not_captured` when none); 108 and any
    other code fall through with a reason;
@@ -87,7 +87,7 @@ __all__ = [
     "MailStatus",
     "MessageFacts",
     "MessageStatus",
-    "Outlook",
+    "ClientState",
     "SelfSet",
     "SelfState",
     "SignalObservation",
@@ -99,7 +99,7 @@ __all__ = [
     "forward_note_text",
     "inputs_sha256",
     "message_id_token",
-    "outlook_of",
+    "client_state_of",
 ]
 
 RULE_VERSION: Final = "mail_status_v1"
@@ -109,7 +109,7 @@ MAX_EVIDENCE: Final = 10
 #: A verb-104 message's same-conversation forward is within this many seconds of the verb.
 FORWARD_MATCH_SECONDS: Final = 300
 
-#: Outlook's last-verb codes the rule names (the contract's; any other is unrecognized).
+#: ClientState's last-verb codes the rule names (the contract's; any other is unrecognized).
 VERB_NAMES: Final = {102: "reply", 103: "reply_all", 104: "forward", 108: "reply_to_folder"}
 
 
@@ -125,7 +125,9 @@ class MailStatus(StrEnum):
 
 
 class StatusBasis(StrEnum):
-    OUTLOOK = "outlook"
+    #: The basis value the operator decisions and ruling Q8 name; the one provider
+    #: word the domain carries (`test_communications_source_scope`).
+    MAIL_CLIENT = "outlook"
     THREADED = "threaded"
     INFERRED = "inferred"
     OVERRIDE = "override"
@@ -284,8 +286,8 @@ class MessageFacts:
 
 
 @dataclass(frozen=True, slots=True)
-class Outlook:
-    """The message's current Outlook facts, as `communications.read` returns them."""
+class ClientState:
+    """The message's current mail-client facts (verb and flag), as `communications.read` returns them."""
 
     last_verb: int | None = None
     last_verb_utc: datetime | None = None
@@ -312,7 +314,7 @@ class MessageStatus:
     reasons: tuple[str, ...]
     evidence_message_ids: tuple[str, ...]
     automation_sensitive: bool
-    outlook: Outlook = field(default_factory=Outlook)
+    client: ClientState = field(default_factory=ClientState)
 
 
 @dataclass(frozen=True, slots=True)
@@ -443,7 +445,7 @@ class _Derived:
     flag: str | None
     verb: int | None
     verb_utc: datetime | None
-    outlook: Outlook
+    client: ClientState
     in_reply_to: frozenset[str]
     references: frozenset[str]
     conversation_index: str | None
@@ -458,8 +460,8 @@ def _current(signals: Sequence[SignalObservation]) -> list[SignalObservation]:
     return [by_item[item] for item in sorted(by_item)]
 
 
-def outlook_of(facts: MessageFacts) -> Outlook:
-    return _derive(facts).outlook
+def client_state_of(facts: MessageFacts) -> ClientState:
+    return _derive(facts).client
 
 
 def _verb_key(signal: SignalObservation) -> tuple[bool, datetime | None, str]:
@@ -478,7 +480,7 @@ def _derive(facts: MessageFacts) -> _Derived:
     verb_signal = max(recognised or with_verb, key=_verb_key) if with_verb else None
     indexed = [s for s in facts.signals if s.conversation_index_hex is not None]
     index_signal = max(indexed, key=lambda s: (s.key, s.item_id)) if indexed else None
-    outlook = Outlook(
+    client = ClientState(
         last_verb=None if verb_signal is None else verb_signal.last_verb,
         last_verb_utc=None if verb_signal is None else verb_signal.last_verb_utc,
         flag_status=None if flag_signal is None else flag_signal.flag_status,
@@ -488,9 +490,9 @@ def _derive(facts: MessageFacts) -> _Derived:
     )
     return _Derived(
         flag="flagged" if flagged else "complete" if complete else None,
-        verb=outlook.last_verb,
-        verb_utc=outlook.last_verb_utc,
-        outlook=outlook,
+        verb=client.last_verb,
+        verb_utc=client.last_verb_utc,
+        client=client,
         in_reply_to=frozenset(
             token for s in facts.signals if (token := message_id_token(s.in_reply_to)) is not None
         ),
@@ -611,7 +613,7 @@ class _Scope:
             reasons=_dedupe((str(r) for r in reasons), MAX_REASONS),
             evidence_message_ids=_dedupe([message.message_id, *evidence], MAX_EVIDENCE),
             automation_sensitive=sensitive,
-            outlook=derived.outlook,
+            client=derived.client,
         )
 
     def _inbound(
@@ -622,7 +624,7 @@ class _Scope:
         if derived.flag == "flagged":
             return (
                 MailStatus.WAITING_ON_ME,
-                StatusBasis.OUTLOOK,
+                StatusBasis.MAIL_CLIENT,
                 [StatusReason.FLAG_FLAGGED],
                 [],
             ), False
@@ -630,7 +632,7 @@ class _Scope:
             return (
                 (
                     MailStatus.NO_ACTION_NEEDED,
-                    StatusBasis.OUTLOOK,
+                    StatusBasis.MAIL_CLIENT,
                     [StatusReason.FLAG_COMPLETE],
                     [],
                 ),
@@ -645,7 +647,7 @@ class _Scope:
             if verb == 102:
                 return (
                     MailStatus.REPLIED,
-                    StatusBasis.OUTLOOK,
+                    StatusBasis.MAIL_CLIENT,
                     [StatusReason.VERB_REPLY, *carried],
                     [],
                 ), False
@@ -653,7 +655,7 @@ class _Scope:
                 return (
                     (
                         MailStatus.REPLIED,
-                        StatusBasis.OUTLOOK,
+                        StatusBasis.MAIL_CLIENT,
                         [StatusReason.VERB_REPLY_ALL, *carried],
                         [],
                     ),
@@ -667,10 +669,10 @@ class _Scope:
                         *carried,
                         StatusReason.FORWARD_MESSAGE_NOT_CAPTURED,
                     ]
-                    return (MailStatus.FORWARDED, StatusBasis.OUTLOOK, reasons, []), False
+                    return (MailStatus.FORWARDED, StatusBasis.MAIL_CLIENT, reasons, []), False
                 status, note_reasons = _forward(target.note)
                 reasons = [StatusReason.VERB_FORWARD, *carried, *note_reasons]
-                return (status, StatusBasis.OUTLOOK, reasons, [target.message_id]), False
+                return (status, StatusBasis.MAIL_CLIENT, reasons, [target.message_id]), False
             carried.append(
                 StatusReason.VERB_REPLY_TO_FOLDER_IGNORED
                 if verb == 108
@@ -766,14 +768,14 @@ class _Scope:
         if derived.flag == "flagged":
             return (
                 MailStatus.WAITING_ON_ME,
-                StatusBasis.OUTLOOK,
+                StatusBasis.MAIL_CLIENT,
                 [StatusReason.FLAG_FLAGGED, authored],
                 [],
             )
         if derived.flag == "complete":
             return (
                 MailStatus.NO_ACTION_NEEDED,
-                StatusBasis.OUTLOOK,
+                StatusBasis.MAIL_CLIENT,
                 [StatusReason.FLAG_COMPLETE, authored],
                 [],
             )
@@ -789,7 +791,7 @@ class _Scope:
             status, note_reasons = _forward(s.note)
             return (
                 status,
-                StatusBasis.OUTLOOK,
+                StatusBasis.MAIL_CLIENT,
                 [authored, StatusReason.OWNER_FORWARD_VERB, *note_reasons],
                 [],
             )

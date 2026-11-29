@@ -139,10 +139,10 @@ def test_a_flagged_message_waits_on_me_even_when_replied() -> None:
     got = status_of(a.message_id, a, owned())
     assert (got.status, got.basis, got.reasons) == (
         MailStatus.WAITING_ON_ME,
-        StatusBasis.OUTLOOK,
+        StatusBasis.MAIL_CLIENT,
         ("flag_flagged",),
     )
-    assert got.outlook.verb_name == "reply"  # the reply stays visible (Q7)
+    assert got.client.verb_name == "reply"  # the reply stays visible (Q7)
 
 
 def test_a_complete_flag_beats_a_reply() -> None:
@@ -172,7 +172,7 @@ def test_reply_verbs(verb: int, reason: str) -> None:
     got = status_of(a.message_id, a)
     assert (got.status, got.basis, got.reasons) == (
         MailStatus.REPLIED,
-        StatusBasis.OUTLOOK,
+        StatusBasis.MAIL_CLIENT,
         (reason,),
     )
 
@@ -197,7 +197,7 @@ def test_a_forward_verb_reads_the_matched_forward_note(
     a = inbound(signals=(signal(verb=104, verb_minutes=10),))
     b = owned(subject="FW: Budget", note=note, minutes=10)
     got = status_of(a.message_id, a, b)
-    assert (got.status, got.basis) == (status, StatusBasis.OUTLOOK)
+    assert (got.status, got.basis) == (status, StatusBasis.MAIL_CLIENT)
     assert got.reasons == ("verb_forward", *reasons)
     assert got.evidence_message_ids == (a.message_id, b.message_id)
 
@@ -234,7 +234,7 @@ def test_an_unrecognized_verb_falls_through() -> None:
     got = status_of(a.message_id, a)
     assert got.status is MailStatus.WAITING_ON_ME
     assert "verb_unrecognized" in got.reasons
-    assert got.outlook.verb_name == "unrecognized"
+    assert got.client.verb_name == "unrecognized"
 
 
 def test_a_verb_with_no_time_still_counts() -> None:
@@ -427,7 +427,7 @@ def test_an_owner_forward_by_prefix_and_by_verb_match() -> None:
         subject="Budget", note="please approve", signals=(signal(in_reply_to="<a1@example.org>"),)
     )
     got = status_of(plain.message_id, a, plain)
-    assert (got.status, got.basis) == (MailStatus.FORWARDED_FOR_ACTION, StatusBasis.OUTLOOK)
+    assert (got.status, got.basis) == (MailStatus.FORWARDED_FOR_ACTION, StatusBasis.MAIL_CLIENT)
     assert "owner_forward_verb" in got.reasons
 
 

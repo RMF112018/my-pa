@@ -9,6 +9,10 @@ in `tables.py`, which the schema tests prove equal to the revision.
 WP-MS1 adds the two signal tables (D0 finding F-D): Outlook's last verb is
 stored as its code, never its name, so no signal column says `name`; and every
 text column of the two is argued below, so a new one has to be argued here.
+
+WP-MS2 adds the three status tables (D0 section 3, "Guards"): closed codes,
+message ids, Outlook's verb code and flag times, and digests. Every text column
+of the three is argued below too; none holds a subject, a note or an address.
 """
 
 from __future__ import annotations
@@ -21,9 +25,14 @@ from sqlalchemy import ARRAY, Text
 from my_pa.infrastructure.persistence.tables import (
     COMMUNICATIONS_INGESTION_TABLES,
     COMMUNICATIONS_SIGNAL_TABLES,
+    COMMUNICATIONS_STATUS_TABLES,
 )
 
-_TABLES: Final = (*COMMUNICATIONS_INGESTION_TABLES, *COMMUNICATIONS_SIGNAL_TABLES)
+_TABLES: Final = (
+    *COMMUNICATIONS_INGESTION_TABLES,
+    *COMMUNICATIONS_SIGNAL_TABLES,
+    *COMMUNICATIONS_STATUS_TABLES,
+)
 
 #: Every column of the twelve tables whose name says `body`, `html`, `name`,
 #: `display`, `content` or `raw`, and why it is not content.
@@ -62,11 +71,58 @@ _SIGNAL_TEXT_COLUMNS: Final = {
 }
 
 
+#: Every text column of the WP-MS2 status tables, and why it is not content.
+_STATUS_TEXT_COLUMNS: Final = {
+    **{
+        (table, column): "an opaque identifier"
+        for table in ("communication_status_messages", "communication_status_conversations")
+        for column in ("principal_id", "evidence_message_ids")
+    },
+    ("communication_status_messages", "message_id"): "an opaque identifier",
+    ("communication_status_messages", "conversation_id"): "the provider's conversation key",
+    ("communication_status_conversations", "conversation_id"): "the provider's conversation key",
+    ("communication_status_conversations", "latest_message_id"): "an opaque identifier",
+    **{
+        (table, column): "a closed token"
+        for table in ("communication_status_messages", "communication_status_conversations")
+        for column in ("rule_version", "status", "basis", "reasons")
+    },
+    ("communication_status_messages", "outlook_flag_status"): "a closed status",
+    **{
+        (table, column): "a digest"
+        for table in ("communication_status_messages", "communication_status_conversations")
+        for column in ("self_fingerprint", "inputs_sha256")
+    },
+    ("communication_status_state", "principal_id"): "an opaque identifier",
+    ("communication_status_state", "rule_version"): "a closed token",
+    ("communication_status_state", "full_pass_rule_version"): "a closed token",
+    ("communication_status_state", "self_state"): "a closed state",
+    ("communication_status_state", "self_fingerprint"): "a digest",
+}
+
+
+def test_every_status_text_column_is_argued() -> None:
+    """Text (or text-array) columns of the status tables, exactly (D0 section 3, "Guards")."""
+    text_columns = {
+        (table.name, column.name)
+        for table in COMMUNICATIONS_STATUS_TABLES
+        for column in table.c
+        if isinstance(column.type, Text)
+        or (isinstance(column.type, ARRAY) and isinstance(column.type.item_type, Text))
+    }
+    assert text_columns == set(_STATUS_TEXT_COLUMNS)
+
+
 def test_the_fourteen_tables_are_the_ones_checked() -> None:
     assert len(COMMUNICATIONS_INGESTION_TABLES) == 12
     assert [t.name for t in COMMUNICATIONS_SIGNAL_TABLES] == [
         "communication_observation_signals",
         "communication_signal_passes",
+    ]
+    assert [t.name for t in COMMUNICATIONS_STATUS_TABLES] == [
+        "communication_status_messages",
+        "communication_status_conversations",
+        "communication_status_state",
     ]
 
 

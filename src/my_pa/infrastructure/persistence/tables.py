@@ -158,6 +158,15 @@ from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.common.provenance import TrustLevel
 from my_pa.domain.communications.diagnostics import QUARANTINE_REASONS, ReasonCode
 from my_pa.domain.communications.identifiers import IdentifierKind
+from my_pa.domain.communications.mail_status import MAX_EVIDENCE as MAX_STATUS_EVIDENCE
+from my_pa.domain.communications.mail_status import MAX_REASONS as MAX_STATUS_REASONS
+from my_pa.domain.communications.mail_status import RULE_VERSION as MAIL_STATUS_RULE_VERSION
+from my_pa.domain.communications.mail_status import (
+    MailStatus,
+    SelfState,
+    StatusBasis,
+    StatusReason,
+)
 from my_pa.domain.communications.model import (
     MAX_CONVERSATION_INDEX_HEX,
     MAX_MESSAGE_ID_REFERENCE_CHARACTERS,
@@ -16912,6 +16921,185 @@ communication_signal_passes = Table(
 COMMUNICATIONS_SIGNAL_TABLES: Final = (
     communication_observation_signals,
     communication_signal_passes,
+)
+
+# --- Communications intelligence WP-MS2: the mail status projection -------------
+#
+# D0 section 3 "Migration B" and the WP-MS2 revision on `dfbe616e7ccd`, which
+# also creates what a `Table` cannot declare: each table changes only its named
+# projection columns (never its keys), DELETE is refused and TRUNCATE is
+# refused. The projection is materialised by one pure reference
+# (`domain.communications.mail_status`, `mail_status_v1`): ingest, the
+# rederives and `restatus` write it, and the reads only filter on it, after
+# stage B (the automated senders, at read time; ruling Q10). No column holds a
+# body, a subject, a note or an address: closed codes, message ids, Outlook's
+# verb code and flag times, and digests.
+
+#: The rule versions of the projection rows; one today.
+COMMUNICATION_STATUS_RULES: Final = frozenset({MAIL_STATUS_RULE_VERSION})
+#: Override is a WP-MS3 basis; the column admits the whole closed vocabulary.
+_STATUS_HEX64: Final = "^[0-9a-f]{64}$"
+_STATUS_MESSAGE_OF_PRINCIPAL: Final = (
+    f"{SCHEMA}.communication_messages.message_id",
+    f"{SCHEMA}.communication_messages.principal_id",
+)
+
+communication_status_messages = Table(
+    "communication_status_messages",
+    METADATA,
+    Column("message_id", Text, primary_key=True),
+    Column("principal_id", Text, nullable=False),
+    Column("conversation_id", Text),
+    Column("rule_version", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("basis", Text, nullable=False),
+    Column("reasons", ARRAY(Text), nullable=False),
+    Column("evidence_message_ids", ARRAY(Text), nullable=False),
+    Column("automation_sensitive", Boolean, nullable=False),
+    Column("outlook_last_verb", Integer),
+    Column("outlook_last_verb_utc", DateTime(timezone=True)),
+    Column("outlook_flag_status", Text),
+    Column("outlook_flag_start_utc", DateTime(timezone=True)),
+    Column("outlook_flag_due_utc", DateTime(timezone=True)),
+    Column("outlook_flag_completed_utc", DateTime(timezone=True)),
+    Column("self_fingerprint", Text, nullable=False),
+    Column("inputs_sha256", Text, nullable=False),
+    Column("computed_at", DateTime(timezone=True), nullable=False),
+    _is_identifier("message_id", IdKind.COMMUNICATION_MESSAGE),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    CheckConstraint(
+        "conversation_id IS NULL OR length(conversation_id) BETWEEN 1 AND "
+        f"{MAX_COMMUNICATION_KEY_CHARACTERS}",
+        name="a_message_status_conversation_id_is_bounded",
+    ),
+    _one_of("rule_version", COMMUNICATION_STATUS_RULES, name="a_message_status_rule_is_known"),
+    _one_of("status", MailStatus, name="a_message_status_is_known"),
+    _one_of("basis", StatusBasis, name="a_message_status_basis_is_known"),
+    _each_one_of("reasons", StatusReason, name="a_message_status_reason_is_known"),
+    CheckConstraint(
+        f"cardinality(reasons) <= {MAX_STATUS_REASONS}",
+        name="a_message_status_has_at_most_twelve_reasons",
+    ),
+    CheckConstraint(
+        f"cardinality(evidence_message_ids) BETWEEN 1 AND {MAX_STATUS_EVIDENCE}",
+        name="a_message_status_has_bounded_evidence",
+    ),
+    CheckConstraint(
+        "NOT automation_sensitive OR status = 'waiting_on_me'",
+        name="only_a_waiting_message_status_is_automation_sensitive",
+    ),
+    CheckConstraint(
+        "outlook_last_verb_utc IS NULL OR outlook_last_verb IS NOT NULL",
+        name="a_message_status_verb_time_has_its_verb",
+    ),
+    _one_of("outlook_flag_status", FlagStatus, name="a_message_status_flag_is_known"),
+    CheckConstraint(
+        "outlook_flag_status IS NOT NULL OR (outlook_flag_start_utc IS NULL AND "
+        "outlook_flag_due_utc IS NULL AND outlook_flag_completed_utc IS NULL)",
+        name="a_message_status_flag_time_has_its_flag",
+    ),
+    CheckConstraint(
+        f"self_fingerprint ~ '{_STATUS_HEX64}'",
+        name="a_message_status_self_fingerprint_is_sha256",
+    ),
+    CheckConstraint(
+        f"inputs_sha256 ~ '{_STATUS_HEX64}'", name="a_message_status_inputs_digest_is_sha256"
+    ),
+    ForeignKeyConstraint(
+        ["message_id", "principal_id"],
+        list(_STATUS_MESSAGE_OF_PRINCIPAL),
+        ondelete="RESTRICT",
+        name="a_message_status_names_a_message_of_its_principal",
+    ),
+    Index(
+        "communication_status_messages_by_conversation",
+        "principal_id",
+        "conversation_id",
+        "status",
+    ),
+)
+
+communication_status_conversations = Table(
+    "communication_status_conversations",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("conversation_id", Text, nullable=False),
+    Column("rule_version", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("basis", Text, nullable=False),
+    Column("reasons", ARRAY(Text), nullable=False),
+    Column("evidence_message_ids", ARRAY(Text), nullable=False),
+    Column("latest_message_id", Text, nullable=False),
+    Column("latest_message_time", DateTime(timezone=True), nullable=False),
+    Column("self_fingerprint", Text, nullable=False),
+    Column("inputs_sha256", Text, nullable=False),
+    Column("computed_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id", "conversation_id", name="communication_status_conversations_pkey"
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("latest_message_id", IdKind.COMMUNICATION_MESSAGE),
+    CheckConstraint(
+        f"length(conversation_id) BETWEEN 1 AND {MAX_COMMUNICATION_KEY_CHARACTERS}",
+        name="a_conversation_status_conversation_id_is_bounded",
+    ),
+    _one_of("rule_version", COMMUNICATION_STATUS_RULES, name="a_conversation_status_rule_is_known"),
+    _one_of("status", MailStatus, name="a_conversation_status_is_known"),
+    _one_of("basis", StatusBasis, name="a_conversation_status_basis_is_known"),
+    _each_one_of("reasons", StatusReason, name="a_conversation_status_reason_is_known"),
+    CheckConstraint(
+        f"cardinality(reasons) <= {MAX_STATUS_REASONS}",
+        name="a_conversation_status_has_at_most_twelve_reasons",
+    ),
+    CheckConstraint(
+        f"cardinality(evidence_message_ids) BETWEEN 1 AND {MAX_STATUS_EVIDENCE}",
+        name="a_conversation_status_has_bounded_evidence",
+    ),
+    CheckConstraint(
+        f"self_fingerprint ~ '{_STATUS_HEX64}'",
+        name="a_conversation_status_self_fingerprint_is_sha256",
+    ),
+    CheckConstraint(
+        f"inputs_sha256 ~ '{_STATUS_HEX64}'",
+        name="a_conversation_status_inputs_digest_is_sha256",
+    ),
+    ForeignKeyConstraint(
+        ["latest_message_id", "principal_id"],
+        list(_STATUS_MESSAGE_OF_PRINCIPAL),
+        ondelete="RESTRICT",
+        name="a_conversation_status_names_a_latest_message_of_its_principal",
+    ),
+    Index("communication_status_conversations_by_status", "principal_id", "status"),
+)
+
+communication_status_state = Table(
+    "communication_status_state",
+    METADATA,
+    Column("principal_id", Text, primary_key=True),
+    Column("rule_version", Text, nullable=False),
+    Column("self_fingerprint", Text, nullable=False),
+    Column("self_state", Text, nullable=False),
+    Column("full_pass_rule_version", Text),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _one_of("rule_version", COMMUNICATION_STATUS_RULES, name="a_status_state_rule_is_known"),
+    _one_of(
+        "full_pass_rule_version",
+        COMMUNICATION_STATUS_RULES,
+        name="a_status_state_full_pass_rule_is_known",
+    ),
+    _one_of("self_state", SelfState, name="a_status_state_self_state_is_known"),
+    CheckConstraint(
+        f"self_fingerprint ~ '{_STATUS_HEX64}'",
+        name="a_status_state_self_fingerprint_is_sha256",
+    ),
+)
+
+#: The three WP-MS2 tables (the revision's creation order).
+COMMUNICATIONS_STATUS_TABLES: Final = (
+    communication_status_messages,
+    communication_status_conversations,
+    communication_status_state,
 )
 
 # --- Communications intelligence WP3b: meeting sync staging and reconciliation ---

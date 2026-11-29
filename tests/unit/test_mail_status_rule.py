@@ -125,7 +125,10 @@ def signal(
 
 
 def status_of(
-    target: str, *messages: MessageFacts, linked: tuple[MessageFacts, ...] = (), self_set=SELF
+    target: str,
+    *messages: MessageFacts,
+    linked: tuple[MessageFacts, ...] = (),
+    self_set: SelfSet = SELF,
 ) -> MessageStatus:
     statuses, _ = compute_conversation(messages, linked, self_set)
     return next(s for s in statuses if s.message_id == target)
@@ -479,7 +482,7 @@ def test_flags_combine_across_items() -> None:
 def test_the_conversation_waits_when_any_message_does() -> None:
     a = inbound(minutes=0)
     s = owned("cmsg_b0000009", minutes=-30, subject="Earlier")
-    statuses, conversation = compute_conversation([a, s], [], SELF)
+    _, conversation = compute_conversation([a, s], [], SELF)
     assert conversation is not None
     assert conversation.status is MailStatus.WAITING_ON_ME
     assert conversation.latest_message_id == a.message_id
@@ -569,7 +572,7 @@ def test_shuffled_inputs_give_an_identical_projection_and_digest() -> None:
     corpus = _corpus()
     reference = compute_conversation(corpus, [], SELF)
     digest = inputs_sha256(corpus, [], SELF)
-    rng = random.Random(20261129)
+    rng = random.Random(20261129)  # noqa: S311 - a shuffle, not security
     for _ in range(25):
         shuffled = corpus[:]
         rng.shuffle(shuffled)

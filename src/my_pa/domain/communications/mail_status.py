@@ -82,24 +82,24 @@ __all__ = [
     "RULE_VERSION",
     "SELF_RULE",
     "VERB_NAMES",
+    "ClientState",
     "ConversationStatus",
     "FinalStatus",
     "MailStatus",
     "MessageFacts",
     "MessageStatus",
-    "ClientState",
     "SelfSet",
     "SelfState",
     "SignalObservation",
     "StatusBasis",
     "StatusReason",
+    "client_state_of",
     "compute_conversation",
     "finalize_conversation",
     "finalize_message",
     "forward_note_text",
     "inputs_sha256",
     "message_id_token",
-    "client_state_of",
 ]
 
 RULE_VERSION: Final = "mail_status_v1"
@@ -287,7 +287,7 @@ class MessageFacts:
 
 @dataclass(frozen=True, slots=True)
 class ClientState:
-    """The message's current mail-client facts (verb and flag), as `communications.read` returns them."""
+    """The message's current mail-client facts (verb and flag), as the read returns them."""
 
     last_verb: int | None = None
     last_verb_utc: datetime | None = None

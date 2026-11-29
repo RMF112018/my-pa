@@ -937,6 +937,12 @@ class SafeDetail(StrEnum):
     MEETING_IDS = "meeting_ids"
     LOOKBACK_DAYS = "lookback_days"
     PER_MEETING_LIMIT = "per_meeting_limit"
+    #: `meetings.context.read` (WP5-2 V2-3): the field and the rule it broke.
+    MEETING_IDS_COUNT = "meeting_ids_count"
+    MEETING_IDS_DUPLICATE = "meeting_ids_duplicate"
+    MEETING_IDS_FORMAT = "meeting_ids_format"
+    LOOKBACK_DAYS_RANGE = "lookback_days_range"
+    PER_MEETING_LIMIT_RANGE = "per_meeting_limit_range"
 
 
 #: The complete set of sentences a public error may carry. Flat on purpose: a

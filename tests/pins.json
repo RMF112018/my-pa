@@ -148,13 +148,13 @@
   },
   "census": {
     "architecture": 10586,
-    "database": 7615,
+    "database": 7623,
     "evaluation": 2,
-    "fast_collected": 57400,
+    "fast_collected": 57406,
     "fast_skipped": 138,
     "mypy_files": 821,
     "src_modules": 616,
-    "test_modules": 1122
+    "test_modules": 1123
   },
   "chatllm": {
     "classes": {
@@ -174,7 +174,7 @@
     "chatllm_policy_entries": 317,
     "id_kind": 197,
     "purpose": 74,
-    "safe_detail": 478
+    "safe_detail": 483
   },
   "vocabulary": {
     "capability": [
@@ -1021,6 +1021,7 @@
       "linked_external_identifier_id",
       "location_text",
       "lookback_days",
+      "lookback_days_range",
       "max_bytes",
       "max_capture_characters",
       "max_characters",
@@ -1035,6 +1036,9 @@
       "meeting_already_provider_bound",
       "meeting_id",
       "meeting_ids",
+      "meeting_ids_count",
+      "meeting_ids_duplicate",
+      "meeting_ids_format",
       "meeting_not_provider_bound",
       "meeting_series_change_refused_provider_bound",
       "meeting_series_id",
@@ -1092,6 +1096,7 @@
       "payload",
       "pending_change_id",
       "per_meeting_limit",
+      "per_meeting_limit_range",
       "period",
       "person_entity_id",
       "pinned",

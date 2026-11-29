@@ -65,18 +65,24 @@ the Meetings.
 * identifiers: the title, prep, notes and description, each scanned to 20,000
   characters, `gmp`/`fpl` excluded, at most 20 (rulings D4, D14);
 * the Project number as one exact `simple` term (ruling D6);
-* the title terms, each under `english`, as the lowest tier (D13, A-3).
+* the title terms, each under `english` (D13, A-3); since WP5-2 a match is
+  `strong` (two distinct terms, or the only one) or `weak`, and ranks by it.
 
 **The answer of a Meeting.** Its window (`lookback_window`, clipped at the read
 instant), the counts of its inputs (never the addresses or the terms), the
-closed `missing[]` codes, at most `per_meeting_limit` messages in the D5 order
-collapsed by conversation, each with its `matched_by` reasons, its matched
+closed `missing[]` codes, at most `per_meeting_limit` messages in the
+`meeting_context_rank_v2` order (WP5-2: a listed automated sender's messages
+last, then the seven tiers; `versions.ranking_rule`, `automated_senders_count`)
+collapsed by conversation, each with its `matched_by` reasons, `title_match`,
+`automated`, its matched
 attendees and identifiers, a plain 300-character snippet of the derived text
 (never a raw body; `null` for a withheld or truncated one, ruling D8) and its
 lanes, and the coverage of the window with its gaps.
 
 **Errors.** A malformed request is `invalid_request` with one SafeDetail token
-(`meeting_ids`, `lookback_days`, `per_meeting_limit`). An unknown and a foreign
+naming the field and the rule (WP5-2 V2-3: `meeting_ids_count`,
+`meeting_ids_format`, `lookback_days_range`, `per_meeting_limit_range`; the MCP
+boundary adds `meeting_ids_duplicate`). An unknown and a foreign
 Meeting are both listed in `not_found`, indistinguishably, and never fail the
 batch; there is no per-Meeting authorization beyond the Principal partition.
 """
@@ -142,10 +148,12 @@ from my_pa.domain.meeting.context import (
     MAX_CONTEXT_MEETINGS,
     MAX_LOOKBACK_DAYS,
     MAX_PER_MEETING_LIMIT,
+    RANKING_RULE,
     TITLE_TERMS_RULE,
     ContextText,
     ContextTextSource,
     ContextWindow,
+    TitleMatch,
     lookback_window,
     select_context_identifiers,
     title_terms,
@@ -179,6 +187,7 @@ __all__ = [
     "PulseRfi",
     "PulseState",
     "RfiSource",
+    "RfisReason",
     "SelfAddressState",
     "check_context_request",
     "context_payload",
@@ -196,10 +205,15 @@ MAX_BRIDGE_ADDRESSES: Final = 1000
 #: What the identifier inputs cannot recall, stated on every answer (WP4P report 2.12).
 RECALL_NOTES: Final = ("rfi_prefixed_number_unrecognized", "identifier_recall_bounded_by_extractor")
 _NO_TEXT_BODY_STATES: Final = frozenset({"withheld", "truncated"})
-#: A message's `tier` (ruling D5; the candidate statement's CASE): 1 an identifier
-#: or the Project number and a participant, 2 an identifier or the number only,
-#: 3 participants only, 4 title terms only. The published text states each.
-CONTEXT_TIERS: Final = (1, 2, 3, 4)
+#: A message's `tier` (ranking `meeting_context_rank_v2`, WP5-2 V2-1; the
+#: candidate statement's CASE): 1 a participant and an identifier or the Project
+#: number, 2 a participant and a strong title match, 3 an identifier or the
+#: number and a strong title match, 4 participants only (a weak title match
+#: besides), 5 an identifier or the number only (a weak title match besides),
+#: 6 a strong title match only, 7 a weak title match only. The published text
+#: states each. (v1, ruling D5, had four: 1, 2 the identifier or number only,
+#: 3 participants only, 4 title terms only.)
+CONTEXT_TIERS: Final = (1, 2, 3, 4, 5, 6, 7)
 #: The `pulse` section's bounds (PULSE plan section 10): at most this many
 #: counts and this many RFI numbers asked per Meeting.
 MAX_PULSE_COUNTS: Final = 5
@@ -262,6 +276,15 @@ class PulseState(StrEnum):
     NOT_LINKED = "not_linked"
 
 
+class RfisReason(StrEnum):
+    """Why an available `pulse` lists no RFI although numbers were asked (WP5-2 V2-3)."""
+
+    #: The Project has no current classified RFI-family report version.
+    NO_RFI_REPORT = "no_rfi_report"
+    #: It has one, and none of the asked numbers is in it.
+    NO_MATCH = "no_match"
+
+
 class RfiSource(StrEnum):
     """Where a `pulse` RFI number came from: the Meeting's own text, or its messages."""
 
@@ -290,24 +313,25 @@ class MeetingContextRequest:
 def check_context_request(request: MeetingContextRequest) -> tuple[tuple[str, ...], int, int]:
     """The deduplicated ids (first occurrence kept) and the two bounds; `invalid_request` else."""
     value: object = request.meeting_ids
+    # WP5-2 V2-3: one token per error, naming the field and the rule it broke.
     if isinstance(value, str) or not isinstance(value, Sequence):
-        raise InvalidRequestError(SafeDetail.MEETING_IDS)
+        raise InvalidRequestError(SafeDetail.MEETING_IDS_FORMAT)
     if not 1 <= len(value) <= MAX_CONTEXT_MEETINGS:
-        raise InvalidRequestError(SafeDetail.MEETING_IDS)
+        raise InvalidRequestError(SafeDetail.MEETING_IDS_COUNT)
     ids: list[str] = []
     for item in value:
         try:
             validate_identifier(item, IdKind.MEETING)
         except InvalidIdentifierError:
-            raise InvalidRequestError(SafeDetail.MEETING_IDS) from None
+            raise InvalidRequestError(SafeDetail.MEETING_IDS_FORMAT) from None
         if item not in ids:
             ids.append(item)
     lookback: object = request.lookback_days
     if type(lookback) is not int or not 1 <= lookback <= MAX_LOOKBACK_DAYS:
-        raise InvalidRequestError(SafeDetail.LOOKBACK_DAYS)
+        raise InvalidRequestError(SafeDetail.LOOKBACK_DAYS_RANGE)
     limit: object = request.per_meeting_limit
     if type(limit) is not int or not 1 <= limit <= MAX_PER_MEETING_LIMIT:
-        raise InvalidRequestError(SafeDetail.PER_MEETING_LIMIT)
+        raise InvalidRequestError(SafeDetail.PER_MEETING_LIMIT_RANGE)
     return tuple(ids), lookback, limit
 
 
@@ -367,6 +391,10 @@ class ContextMessage:
     search_text_version: str
     flags: Flags
     lanes: tuple[Lane, ...]
+    #: V2-1: the title match strength (`none` without a title match).
+    title_match: TitleMatch = TitleMatch.NONE
+    #: V2-2: the sender is a listed automated sender; the message sorts last.
+    automated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -401,6 +429,8 @@ class PulseContext:
     rfis: tuple[PulseRfi, ...] = ()
     #: Distinct RFI numbers found for the Meeting before the cap (asked or not).
     rfi_numbers_total: int = 0
+    #: V2-3: why `rfis` is empty although numbers were asked; `None` otherwise.
+    rfis_reason: RfisReason | None = None
 
 
 #: The section with the project-report reads off: nothing is read (ruling D8).
@@ -422,6 +452,8 @@ class ContextVersions:
     search_text_versions: tuple[str, ...]
     identifier_version: str
     identifier_version_pending: int
+    #: V2-2: how many automated sender addresses are configured (never which).
+    automated_senders_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -603,6 +635,8 @@ def _message(
             search_text_flags=row.search_text_flags,
         ),
         lanes=tuple(Lane(role, verification) for role, verification in lanes),
+        title_match=TitleMatch(row.title_match),
+        automated=row.automated,
     )
 
 
@@ -659,18 +693,21 @@ def _pulse(
         ),
     )
     sources = dict(numbers)
+    rfis = tuple(
+        PulseRfi(match, sources[match.suffix]) for match in summary.rfis if match.state != RFI_NONE
+    )
+    reason = None
+    if numbers and not rfis:
+        reason = RfisReason.NO_MATCH if summary.rfi_report else RfisReason.NO_RFI_REPORT
     return PulseContext(
         PulseState.AVAILABLE,
         project_id=summary.project_id,
         summary=summary.summary,
         counts=tuple(ranked[:MAX_PULSE_COUNTS]),
         counts_total=len(ranked),
-        rfis=tuple(
-            PulseRfi(match, sources[match.suffix])
-            for match in summary.rfis
-            if match.state != RFI_NONE
-        ),
+        rfis=rfis,
         rfi_numbers_total=found,
+        rfis_reason=reason,
     )
 
 
@@ -687,8 +724,12 @@ class MeetingContextReads:
         identifier_version: str = IDENTIFIER_VERSION,
         clock: Callable[[], datetime] = utc_now,
         project_reports_enabled: bool = False,
+        automated_senders: Sequence[str] = (),
     ) -> None:
         self._unit_of_work = unit_of_work
+        #: `MY_PA_COMMUNICATIONS_AUTOMATED_SENDERS` (WP5-2 V2-2), already parsed
+        #: (`parse_automated_senders`): case-folded, distinct; demoted, never hidden.
+        self._automated_senders = tuple(sorted({a.casefold() for a in automated_senders}))
         self._identifier_version = identifier_version
         self._clock = clock
         #: `MY_PA_PROJECT_REPORTS_ENABLED` (ruling D8): off, no `pulse` read is made.
@@ -750,6 +791,7 @@ class MeetingContextReads:
             identifier_version_pending=communications.count_identifier_version_pending(
                 principal_id, self._identifier_version
             ),
+            automated_senders_count=len(self._automated_senders),
         )
         summary = summarize_coverage(
             coverage_facts(unit, principal_id, communications_source_ids(unit, principal_id)),
@@ -808,6 +850,7 @@ class MeetingContextReads:
                     meetings=tuple(asked),
                     identifier_version=self._identifier_version,
                     limit=limit,
+                    automated_senders=self._automated_senders,
                 ),
             )
         lanes: Mapping[str, tuple[tuple[str, str], ...]] = {}
@@ -957,6 +1000,8 @@ def _communications_payload(section: CommunicationsContext) -> dict[str, object]
                 "participant_overlap": message.participant_overlap,
                 "rank": message.rank,
                 "matched_by": [reason.value for reason in message.matched_by],
+                "title_match": message.title_match.value,
+                "automated": message.automated,
                 "matched_attendee_ids": list(message.matched_attendee_ids),
                 "matched_identifiers": list(message.matched_identifiers),
                 "snippet": message.snippet,
@@ -998,6 +1043,7 @@ def _pulse_payload(section: PulseContext) -> dict[str, object]:
         "rfis": [
             {**rfi_match_payload(rfi.match), "source": rfi.source.value} for rfi in section.rfis
         ],
+        "rfis_reason": None if section.rfis_reason is None else section.rfis_reason.value,
         "rfi_numbers_total": section.rfi_numbers_total,
         "rfi_numbers_truncated": section.rfi_numbers_total > MAX_PULSE_RFI_NUMBERS,
         "versions": [version_block_payload(block) for block in summary.versions],
@@ -1060,6 +1106,8 @@ def context_payload(answer: MeetingContextAnswer) -> dict[str, object]:
             "identifier_version_pending": answer.versions.identifier_version_pending,
             "address_rule": ADDRESS_RULE,
             "title_terms_rule": TITLE_TERMS_RULE,
+            "ranking_rule": RANKING_RULE,
+            "automated_senders_count": answer.versions.automated_senders_count,
             "recall_notes": list(RECALL_NOTES),
         },
         "self_addresses": {

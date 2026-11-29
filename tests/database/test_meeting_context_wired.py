@@ -41,7 +41,11 @@ NAME: Final = "meetings.context.read"
 
 
 def _service(
-    engine: Engine, *, communications: bool, project_reports: bool = False
+    engine: Engine,
+    *,
+    communications: bool,
+    project_reports: bool = False,
+    automated: tuple[str, ...] = (),
 ) -> ApplicationService:
     return ApplicationService(
         unit_of_work=lambda: SqlAlchemyUnitOfWork(engine, audit=SqlAlchemyAuditSink(engine)),
@@ -49,6 +53,7 @@ def _service(
         clock=lambda: NOW,
         communications_enabled=communications,
         project_reports_enabled=project_reports,
+        communications_automated_senders=automated,
     )
 
 
@@ -141,6 +146,43 @@ def test_the_wired_read_answers_through_the_service_in_its_own_unit_of_work(
         assert off.error is not None and off.error.code.value == "unsupported"
 
 
+def test_the_service_demotes_the_configured_automated_senders(scene: Scene) -> None:
+    """WP5-2 V2-2: the service hands its setting to the read; only the count is answered."""
+    robot = "robot.wired@example.org"
+    automated = scene.mail.message(
+        1,
+        subject="RFI 174",
+        text="RFI 174 notice.",
+        when=at(17, 12),
+        participants=(("from", robot),),
+    )
+    person = scene.mail.message(
+        2, subject="Lunch", text="Plain.", when=at(17, 10), participants=(("from", A),)
+    )
+    meeting = scene.meeting("wired-auto", emails=(A,), description="See RFI 174")
+    plain = _invoke(
+        _service(scene.engine, communications=True), scene.principal_id, {"meeting_ids": [meeting]}
+    )
+    assert plain.result is not None
+    assert [m["message_id"] for m in plain.result["meetings"][0]["communications"]["messages"]] == [
+        person,
+        automated,
+    ]  # v2: participants (4) above an identifier only (5)
+    answer = _invoke(
+        _service(scene.engine, communications=True, automated=(robot,)),
+        scene.principal_id,
+        {"meeting_ids": [meeting]},
+    )
+    assert answer.error is None and answer.result is not None
+    messages = answer.result["meetings"][0]["communications"]["messages"]
+    assert [(m["message_id"], m["automated"]) for m in messages] == [
+        (person, False),
+        (automated, True),
+    ]
+    assert answer.result["versions"]["automated_senders_count"] == 1
+    assert robot not in repr(answer.result["versions"])
+
+
 def test_a_restricted_profile_composition_never_serves_the_context_read(
     cloned_database_url: str, migrated_engine: Engine
 ) -> None:
@@ -154,7 +196,10 @@ def test_a_restricted_profile_composition_never_serves_the_context_read(
     from my_pa.bootstrap.settings import Settings
 
     settings = Settings(
-        database_url=cloned_database_url, communications_enabled=True, project_reports_enabled=True
+        database_url=cloned_database_url,
+        communications_enabled=True,
+        project_reports_enabled=True,
+        communications_automated_senders="Robot.Wired@Example.org",
     )
     control = build_gateway_runtime(settings)
     profile = build_gateway_runtime(
@@ -168,6 +213,8 @@ def test_a_restricted_profile_composition_never_serves_the_context_read(
     try:
         assert NAME in {c.value for c in control.service.available_capabilities}
         assert NAME not in {c.value for c in profile.service.available_capabilities}
+        # WP5-2 V2-2: the gateway composes the parsed setting into the service.
+        assert control.service._communications_automated_senders == ("robot.wired@example.org",)
     finally:
         for engine in {control.work_engine, control.audit_engine}:
             engine.dispose()

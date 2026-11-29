@@ -126,6 +126,11 @@ class Scene:
 
 @pytest.fixture
 def scene(disposable_database: str) -> Iterator[Scene]:
+    yield from scene_for(disposable_database)
+
+
+def scene_for(disposable_database: str) -> Iterator[Scene]:
+    """The scene, for another module's fixture (WP5-2 `test_meeting_context_ranking_v2`)."""
     runtime = Runtime(disposable_database)
     try:
         with runtime.work_engine.begin() as connection:
@@ -203,8 +208,11 @@ def test_the_union_is_deduplicated_with_every_reason_and_tiered(scene: Scene) ->
     meeting = scene.meeting("union", title="Slab pour", emails=(A, B), description="See RFI 174")
     context = scene.one(meeting)
     section = context.communications
-    assert _ids(context) == [both, identifier, participant, title]
-    assert [m.tier for m in section.messages] == [1, 2, 3, 4]
+    # Ranking v2 (WP5-2 V2-1): participants only (4) before an identifier only (5);
+    # "Slab" is one of the title's two terms, a weak match (7).
+    assert _ids(context) == [both, participant, identifier, title]
+    assert [m.tier for m in section.messages] == [1, 4, 5, 7]
+    assert [m.title_match.value for m in section.messages] == ["strong", "none", "none", "weak"]
     reasons = {m.message_id: [r.value for r in m.matched_by] for m in section.messages}
     assert reasons == {
         both: ["participants", "identifiers", "title_terms"],
@@ -217,7 +225,7 @@ def test_the_union_is_deduplicated_with_every_reason_and_tiered(scene: Scene) ->
     assert first.matched_identifiers == ("rfi:174",)
     attendees = {a.email: a.attendee_id for a in context.attendees}
     assert set(first.matched_attendee_ids) == {attendees[A], attendees[B]}
-    assert first.rank > 0 and section.messages[1].rank == 0
+    assert first.rank > 0 and section.messages[2].rank == 0
     assert (section.state.value, section.matched_total, section.truncated) == ("ok", 4, False)
     assert [i.identifier for i in section.inputs.identifiers] == ["rfi:174"]
     assert section.inputs.identifiers[0].sources == ("description",)
@@ -465,7 +473,7 @@ def test_the_project_number_is_one_exact_term(scene: Scene) -> None:
     section = context.communications
     assert _ids(context) == [exact]
     assert [r.value for r in section.messages[0].matched_by] == ["project_number"]
-    assert section.messages[0].tier == 2
+    assert section.messages[0].tier == 5
     assert section.inputs.project_number.value == "used"
 
 
@@ -752,7 +760,11 @@ def test_non_ascii_title_terms_match_as_the_stored_text_is_normalized(scene: Sce
 
 
 def test_overlap_orders_before_title_rank(scene: Scene) -> None:
-    """Ruling D5: section 14 ranks text first; the context ranks the attendees first."""
+    """Ruling D5, kept by v2 within a tier: the attendees first, then the text rank.
+
+    Both are tier 4 (participants, the second with a weak title match: one of
+    the title's two terms), so overlap decides before the rank does.
+    """
     two = scene.mail.message(
         1,
         subject="Plain",
@@ -762,15 +774,16 @@ def test_overlap_orders_before_title_rank(scene: Scene) -> None:
     )
     ranked = scene.mail.message(
         2,
-        subject="Curtain wall curtain wall",
-        text="Curtain wall mockup curtain wall.",
+        subject="Curtain curtain",
+        text="Curtain mockup curtain.",
         when=at(17, 11),
         participants=(("from", A),),
     )
     context = scene.one(scene.meeting("order", title="Curtain wall", emails=(A, B)))
     messages = context.communications.messages
     assert _ids(context) == [two, ranked]
-    assert [m.tier for m in messages] == [3, 3]
+    assert [m.tier for m in messages] == [4, 4]
+    assert [m.title_match.value for m in messages] == ["none", "weak"]
     assert messages[0].participant_overlap == 2 and messages[0].rank == 0
     assert messages[1].participant_overlap == 1 and messages[1].rank > 0
 

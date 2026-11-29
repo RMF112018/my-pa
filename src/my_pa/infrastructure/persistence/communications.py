@@ -84,6 +84,7 @@ from my_pa.contracts.ports import (
     MeetingContextCandidateRow,
     RepositoryFailureError,
 )
+from my_pa.domain.meeting.context import TitleMatch
 from my_pa.infrastructure.persistence.principal_scope import (
     capture_context,
     matching_partition_criterion,
@@ -1364,8 +1365,14 @@ def _array(values: Sequence[object], item: Any) -> ColumnElement[Any]:  # noqa: 
 
 
 def _context_order(columns: _Columns) -> tuple[ColumnElement[Any], ...]:
-    """Ruling D5: tier, participant overlap, title rank, time, then id -- a total order."""
+    """`meeting_context_rank_v2` (WP5-2 V2-1, V2-2): a total order.
+
+    A message from a listed automated sender after every other one, then the
+    v2 tier, participant overlap, title rank, time, then id. (v1, ruling D5,
+    was the same without the automated key and with the four-tier ladder.)
+    """
     return (
+        columns.automated.asc(),
         columns.tier.asc(),
         columns.overlap.desc(),
         columns.rank.desc(),
@@ -1376,6 +1383,17 @@ def _context_order(columns: _Columns) -> tuple[ColumnElement[Any], ...]:
 
 def _messages_alias(name: str) -> Table:
     return cast(Table, communication_messages.alias(name))
+
+
+def _context_candidates(principal_id: str, query: MeetingContextCandidateQuery) -> Subquery:
+    """Every Meeting's candidates before the collapse: one row per (Meeting, message).
+
+    The candidate set of `_context_statement` (its docstring), with each row's
+    reasons, tier, title strength and automated flag; ranking v2 changed the
+    order of this set, never its membership
+    (`tests/database/test_meeting_context_equivalence.py`).
+    """
+    return _context_parts(principal_id, query)
 
 
 def _context_statement(principal_id: str, query: MeetingContextCandidateQuery) -> Select[Any]:
@@ -1395,7 +1413,66 @@ def _context_statement(principal_id: str, query: MeetingContextCandidateQuery) -
     (distinct number, message), never per (Meeting, message), and only behind
     a `strpos` superset pre-filter. The answer is row-for-row that of the
     per-pair form it replaced (`tests/database/test_meeting_context_equivalence.py`).
+
+    WP5-2 (ranking `meeting_context_rank_v2`, V2-1 and V2-2): the title match is
+    `strong` when at least two of the Meeting's distinct title terms match (or
+    its one term does), `weak` when one of several does; the tier ladder is
+    seven rungs over participants, identifiers or the number, and title
+    strength; and a message from a listed automated sender sorts after every
+    other (`_context_order`).
     """
+    candidates = _context_parts(principal_id, query)
+    page_messages = _messages_alias("page_messages")
+    # D5 (iii): each conversation's representative is its best message. The rows
+    # sorted here are narrow; the message's other columns join the page only.
+    representatives = (
+        select(candidates)
+        .distinct(candidates.c.ord, candidates.c.group_key)
+        .order_by(candidates.c.ord, candidates.c.group_key, *_context_order(candidates.c))
+        .subquery("representatives")
+    )
+    numbered = select(
+        representatives,
+        func.row_number()
+        .over(partition_by=representatives.c.ord, order_by=_context_order(representatives.c))
+        .label("position"),
+        func.count().over(partition_by=representatives.c.ord).label("matched_total"),
+    ).subquery("numbered")
+    page = select(numbered).where(numbered.c.position <= query.limit).subquery("page")
+    snippet = case(
+        (page_messages.c.body_state.in_(_NO_TEXT_BODY_STATES), literal(None, Text)),
+        else_=func.left(page_messages.c.search_text, SNIPPET_CHARACTERS),
+    )
+    return (
+        select(
+            page,
+            page_messages.c.subject,
+            page_messages.c.sender_address,
+            page_messages.c.has_attachments,
+            page_messages.c.body_state,
+            page_messages.c.search_text_version,
+            page_messages.c.search_text_flags,
+            page_messages.c.identity_conflict,
+            page_messages.c.participants_reconciled,
+            page_messages.c.participants_disagreed,
+            page_messages.c.source_unavailable,
+            snippet.label("snippet"),
+        )
+        .select_from(
+            page.join(
+                page_messages,
+                and_(
+                    _mine(page_messages, principal_id),
+                    page_messages.c.message_id == page.c.message_id,
+                ),
+            )
+        )
+        .order_by(page.c.ord, page.c.position)
+    )
+
+
+def _context_parts(principal_id: str, query: MeetingContextCandidateQuery) -> Subquery:
+    """The candidates subquery `_context_statement` collapses and pages."""
     participants = communication_participants
     identifiers = communication_identifiers
     # WP5-R1 F-5: each occurrence of the messages table is its own alias, so each
@@ -1405,10 +1482,9 @@ def _context_statement(principal_id: str, query: MeetingContextCandidateQuery) -
         _messages_alias("identifier_messages"),
         _messages_alias("title_messages"),
     )
-    number_messages, candidate_messages, page_messages = (
+    number_messages, candidate_messages = (
         _messages_alias("number_messages"),
         _messages_alias("candidate_messages"),
-        _messages_alias("page_messages"),
     )
     meetings = query.meetings
     second = timedelta(seconds=1)
@@ -1450,6 +1526,55 @@ def _context_statement(principal_id: str, query: MeetingContextCandidateQuery) -
         .render_derived()
     ).subquery("wanted")
 
+    # V2-1: each title term on its own, as the server normalizes it (two
+    # spellings of one stem are one term; a term the configuration drops is
+    # none). A message matches strongly when it holds two distinct terms, or a
+    # Meeting's only one: per Meeting, one query that ORs every pair of its
+    # distinct terms, evaluated once on the document the title branch reads.
+    term_rows = select(
+        func.unnest(
+            _array([m.ordinal for m in meetings for _ in m.title_terms], Integer),
+            _array(
+                [_title_tsquery_text((term,)) for m in meetings for term in m.title_terms], Text
+            ),
+        )
+        .table_valued(column("ord", Integer), column("term_q", Text))
+        .render_derived()
+    ).subquery("term_rows")
+    term_query = func.to_tsquery(_config("english"), term_rows.c.term_q, type_=TSQUERY)
+    title_terms = (
+        select(term_rows.c.ord, func.cast(term_query, Text).label("tq_text"))
+        .where(func.numnode(term_query) > 0)
+        .distinct()
+        .cte("title_terms")
+        .prefix_with("MATERIALIZED")
+    )
+    first_term, second_term = title_terms.alias("first_term"), title_terms.alias("second_term")
+    # `NULL` for a Meeting with one distinct term: any title match is strong.
+    title_pairs = (
+        select(
+            first_term.c.ord,
+            func.cast(
+                func.string_agg(
+                    "(" + first_term.c.tq_text + ") & (" + second_term.c.tq_text + ")",
+                    literal(" | ", Text),
+                ),
+                TSQUERY,
+            ).label("pairs"),
+        )
+        .select_from(
+            first_term.join(
+                second_term,
+                and_(
+                    second_term.c.ord == first_term.c.ord,
+                    first_term.c.tq_text.collate("C") < second_term.c.tq_text.collate("C"),
+                ),
+            )
+        )
+        .group_by(first_term.c.ord)
+        .subquery("title_pairs")
+    )
+
     def windowed(messages: Table) -> ColumnElement[bool]:
         return and_(
             messages.c.message_time >= inputs.c.w_start,
@@ -1469,6 +1594,7 @@ def _context_statement(principal_id: str, query: MeetingContextCandidateQuery) -
             no.label("title_hit"),
             no.label("number_hit"),
             zero.label("rank"),
+            no.label("strong"),
         )
         .select_from(
             addresses.join(
@@ -1499,6 +1625,7 @@ def _context_statement(principal_id: str, query: MeetingContextCandidateQuery) -
             no.label("title_hit"),
             no.label("number_hit"),
             zero.label("rank"),
+            no.label("strong"),
         )
         .select_from(
             wanted.join(
@@ -1523,6 +1650,10 @@ def _context_statement(principal_id: str, query: MeetingContextCandidateQuery) -
     )
     # Title terms: `english`, the stored document (its GIN index), per Meeting window.
     title_query = func.to_tsquery(_config("english"), inputs.c.title_q, type_=TSQUERY)
+    strong = case(
+        (title_pairs.c.pairs.is_(None), literal(True, Boolean)),
+        else_=title_messages.c.search_document.bool_op("@@")(title_pairs.c.pairs),
+    )
     by_title = (
         select(
             inputs.c.ord,
@@ -1532,11 +1663,12 @@ def _context_statement(principal_id: str, query: MeetingContextCandidateQuery) -
             literal(True, Boolean).label("title_hit"),
             no.label("number_hit"),
             _integer_rank(title_messages.c.search_document, title_query).label("rank"),
+            strong.label("strong"),
         )
         .select_from(
             inputs.join(
                 title_messages, and_(_mine(title_messages, principal_id), windowed(title_messages))
-            )
+            ).outerjoin(title_pairs, title_pairs.c.ord == inputs.c.ord)
         )
         .where(
             inputs.c.title_q.is_not(None),
@@ -1620,6 +1752,7 @@ def _context_statement(principal_id: str, query: MeetingContextCandidateQuery) -
         no.label("title_hit"),
         literal(True, Boolean).label("number_hit"),
         zero.label("rank"),
+        no.label("strong"),
     ).select_from(
         inputs.join(
             number_hits,
@@ -1648,16 +1781,35 @@ def _context_statement(principal_id: str, query: MeetingContextCandidateQuery) -
             func.bool_or(hits.c.title_hit).label("title_hit"),
             func.bool_or(hits.c.number_hit).label("number_hit"),
             func.max(hits.c.rank).label("rank"),
+            func.bool_or(hits.c.strong).label("strong"),
         )
         .group_by(hits.c.ord, hits.c.message_id)
         .subquery("grouped")
     )
-    strong = or_(grouped.c.id_hit > 0, grouped.c.number_hit)
+    # V2-1: the seven-rung ladder (`CONTEXT_TIERS`).
+    participant = grouped.c.overlap > 0
+    named = or_(grouped.c.id_hit > 0, grouped.c.number_hit)
+    strong_title = and_(grouped.c.title_hit, grouped.c.strong)
     tier = case(
-        (and_(strong, grouped.c.overlap > 0), 1),
-        (strong, 2),
-        (grouped.c.overlap > 0, 3),
-        else_=4,
+        (and_(participant, named), 1),
+        (and_(participant, strong_title), 2),
+        (and_(named, strong_title), 3),
+        (participant, 4),
+        (named, 5),
+        (strong_title, 6),
+        else_=7,
+    )
+    title_match = case(
+        (strong_title, literal(TitleMatch.STRONG.value, Text)),
+        (grouped.c.title_hit, literal(TitleMatch.WEAK.value, Text)),
+        else_=literal(TitleMatch.NONE.value, Text),
+    )
+    # V2-2: the stored sender is lower case; the listed addresses are ASCII and
+    # case-folded (settings), so equality is the case-folded match.
+    automated = (
+        candidate_messages.c.sender_address == any_(_array(query.automated_senders, Text))
+        if query.automated_senders
+        else literal(False, Boolean)
     )
     group = func.coalesce(candidate_messages.c.conversation_id, candidate_messages.c.message_id)
     candidates = (
@@ -1667,6 +1819,8 @@ def _context_statement(principal_id: str, query: MeetingContextCandidateQuery) -
             candidate_messages.c.conversation_id,
             candidate_messages.c.message_time,
             tier.label("tier"),
+            title_match.label("title_match"),
+            func.coalesce(automated, False).label("automated"),
             grouped.c.overlap,
             grouped.c.rank,
             grouped.c.matched_keys,
@@ -1687,52 +1841,7 @@ def _context_statement(principal_id: str, query: MeetingContextCandidateQuery) -
         )
         .subquery("candidates")
     )
-    # D5 (iii): each conversation's representative is its best message. The rows
-    # sorted here are narrow; the message's other columns join the page only.
-    representatives = (
-        select(candidates)
-        .distinct(candidates.c.ord, candidates.c.group_key)
-        .order_by(candidates.c.ord, candidates.c.group_key, *_context_order(candidates.c))
-        .subquery("representatives")
-    )
-    numbered = select(
-        representatives,
-        func.row_number()
-        .over(partition_by=representatives.c.ord, order_by=_context_order(representatives.c))
-        .label("position"),
-        func.count().over(partition_by=representatives.c.ord).label("matched_total"),
-    ).subquery("numbered")
-    page = select(numbered).where(numbered.c.position <= query.limit).subquery("page")
-    snippet = case(
-        (page_messages.c.body_state.in_(_NO_TEXT_BODY_STATES), literal(None, Text)),
-        else_=func.left(page_messages.c.search_text, SNIPPET_CHARACTERS),
-    )
-    return (
-        select(
-            page,
-            page_messages.c.subject,
-            page_messages.c.sender_address,
-            page_messages.c.has_attachments,
-            page_messages.c.body_state,
-            page_messages.c.search_text_version,
-            page_messages.c.search_text_flags,
-            page_messages.c.identity_conflict,
-            page_messages.c.participants_reconciled,
-            page_messages.c.participants_disagreed,
-            page_messages.c.source_unavailable,
-            snippet.label("snippet"),
-        )
-        .select_from(
-            page.join(
-                page_messages,
-                and_(
-                    _mine(page_messages, principal_id),
-                    page_messages.c.message_id == page.c.message_id,
-                ),
-            )
-        )
-        .order_by(page.c.ord, page.c.position)
-    )
+    return candidates
 
 
 def _to_candidate(row: Row[Any]) -> MeetingContextCandidateRow:
@@ -1753,6 +1862,8 @@ def _to_candidate(row: Row[Any]) -> MeetingContextCandidateRow:
         participants_disagreed=row.participants_disagreed,
         source_unavailable=row.source_unavailable,
         tier=row.tier,
+        title_match=row.title_match,
+        automated=row.automated,
         overlap=row.overlap,
         rank=row.rank,
         matched_keys=tuple(sorted(row.matched_keys)),

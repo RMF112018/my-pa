@@ -40,6 +40,7 @@ workspace. my-pa **reads** them; it never writes, renames or trashes them.
 | `MY_PA_FILES_WORKSPACES` | unset | Set by the overlay to `mcp=/srv/my-pa/workspaces/mcp;mode=read_only`. |
 | `MY_PA_COMMUNICATIONS_ENABLED` | `false` | The read switch for `communications.search`, `.read` and `.coverage` (WP4, section 12.3). Off, the three are withheld from `capabilities.get`, the tool list, readiness, the remote profile and the ChatLLM composition, and a call answers the standard `unsupported`. It is read by the gateway (HTTP and MCP), not by the cycles plane, and changes no row. |
 | `MY_PA_COMMUNICATIONS_IDENTIFIER_VERSION` | `comms_identifiers_v2` | The identifier version the reads match and normalize queries with. `comms_identifiers_v1` is a rollback lever that answers only for messages that still carry v1 rows. |
+| `MY_PA_COMMUNICATIONS_AUTOMATED_SENDERS` | empty | Comma-separated exact email addresses (at most 50, ASCII) whose messages `meetings.context.read` lists after every other message (section 13.4). Read by the gateway and the remote MCP service; an invalid value refuses to start. |
 
 ## 3. Prerequisites
 
@@ -613,6 +614,29 @@ prints an address, subject, snippet, name, title, Project number, identifier or 
 `database_unreachable`; any other database error during the measurement is
 `read_only_violation` (a write was attempted), `evidence_unavailable` (a store read failed) or
 `measurement_failed`, counts-only codes.
+
+### 13.4 Automated senders (WP5-2)
+
+The owner's own automated mail (a digest from one no-reply sender, say) can match a Meeting on
+its Project number and crowd the attendees' threads out of the first 15 messages. Ranking
+`meeting_context_rank_v2` (communications contract section 15, "As built in WP5-2") lists the
+messages of the senders in `MY_PA_COMMUNICATIONS_AUTOMATED_SENDERS` after every other message,
+whatever their tier; they are still returned (`automated: true`), never hidden.
+
+- **Value.** Comma-separated exact email addresses, blanks around an entry ignored, compared
+  case-folded with the message's stored `from` address: no wildcard, no domain match. At most 50
+  entries, each a syntactically valid ASCII address. An empty entry, an invalid address or a
+  51st entry refuses to start with a settings error that names the variable and never the
+  value. Empty (the default) demotes nothing.
+- **Disclosure.** The answer states `versions.automated_senders_count` only, never an address.
+  `communications.search` ignores the setting.
+- **Setting it in production.** Add the variable to the environment of every process that
+  serves `meetings.context.read`: the gateway service and the remote MCP service (their env
+  overlays), with the same value in both, for example
+  `MY_PA_COMMUNICATIONS_AUTOMATED_SENDERS: "digest.noreply@example.org"`, then recreate both.
+  The cycles plane does not read it. A read afterwards states
+  `versions.automated_senders_count` equal to the number of distinct addresses set; check that
+  number, not the addresses. To undo, remove the variable (or set it empty) and recreate.
 
 ## 14. Residuals
 

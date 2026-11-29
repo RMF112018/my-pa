@@ -24,7 +24,15 @@ What a Meeting contributes to its communications context, decided without IO
   `scan_truncated`). The bare project-wide kinds `gmp` and `fpl` are never
   context inputs (D4). They are ordered by their first source (title, prep,
   notes, description), then `(kind, value)`, and at most
-  `MAX_CONTEXT_IDENTIFIERS` are kept.
+  `MAX_CONTEXT_IDENTIFIERS` are kept;
+* **the ranking rule** (`RANKING_RULE`, WP5-2 V2-1): `meeting_context_rank_v2`,
+  a seven-rung tier ladder over participants, identifiers or the Project
+  number, and the title match strength (`TitleMatch`: `strong` when at least
+  two distinct title terms match, or a Meeting's one term does; `weak` when
+  one of several does). v1 was ruling D5's four tiers;
+* **the automated senders** (`parse_automated_senders`, WP5-2 V2-2): the
+  setting's exact addresses, case-folded; a message from one is demoted
+  after every other, never hidden.
 
 Pure: no IO, no clock (`now` is a parameter), no persistence.
 """
@@ -52,18 +60,22 @@ __all__ = [
     "EXCLUDED_IDENTIFIER_KINDS",
     "GENERIC_MEETING_TERMS",
     "IDENTIFIER_SCAN_CHARACTERS",
+    "MAX_AUTOMATED_SENDERS",
     "MAX_CONTEXT_IDENTIFIERS",
     "MAX_CONTEXT_MEETINGS",
     "MAX_LOOKBACK_DAYS",
     "MAX_PER_MEETING_LIMIT",
     "MAX_TITLE_TERMS",
+    "RANKING_RULE",
     "TITLE_TERMS_RULE",
     "ContextIdentifier",
     "ContextIdentifiers",
     "ContextText",
     "ContextTextSource",
     "ContextWindow",
+    "TitleMatch",
     "lookback_window",
+    "parse_automated_senders",
     "select_context_identifiers",
     "title_terms",
 ]
@@ -320,6 +332,50 @@ def title_terms(title: str) -> tuple[str, ...]:
             if len(terms) == MAX_TITLE_TERMS:
                 break
     return tuple(terms)
+
+
+# -------------------------------------------------------------------- ranking
+
+#: The versioned ranking rule an answer states (`versions.ranking_rule`, WP5-2 V2-1).
+RANKING_RULE: Final = "meeting_context_rank_v2"
+
+
+class TitleMatch(StrEnum):
+    """How strongly a message matches its Meeting's title terms (V2-1)."""
+
+    STRONG = "strong"
+    WEAK = "weak"
+    NONE = "none"
+
+
+#: At most this many automated sender addresses (V2-2).
+MAX_AUTOMATED_SENDERS: Final = 50
+#: A syntactically valid address: ASCII, one `@`, a dotted domain, no space.
+#: ASCII only, so that the stored (lower-cased) sender and the case-folded
+#: setting agree exactly (`str.lower` and `str.casefold` differ only outside ASCII).
+_AUTOMATED_ADDRESS: Final = re.compile(
+    r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+"
+)
+
+
+def parse_automated_senders(raw: str) -> tuple[str, ...]:
+    """`MY_PA_COMMUNICATIONS_AUTOMATED_SENDERS` as distinct case-folded addresses, sorted.
+
+    Comma separated, blanks around an entry ignored; empty is none. Raises
+    `ValueError` (never naming an address) for an empty entry, an entry that
+    is not a syntactically valid ASCII address, or more than
+    `MAX_AUTOMATED_SENDERS` entries.
+    """
+    if not raw.strip():
+        return ()
+    entries = [entry.strip() for entry in raw.split(",")]
+    if len(entries) > MAX_AUTOMATED_SENDERS:
+        raise ValueError(f"at most {MAX_AUTOMATED_SENDERS} automated senders")
+    for entry in entries:
+        if not entry.isascii() or _AUTOMATED_ADDRESS.fullmatch(entry) is None:
+            raise ValueError("each automated sender is one ASCII email address")
+    return tuple(sorted({entry.casefold() for entry in entries}))
 
 
 # ---------------------------------------------------------------- identifiers

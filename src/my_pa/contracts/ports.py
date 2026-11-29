@@ -15123,16 +15123,24 @@ class MeetingContextCandidateQuery:
     meetings: tuple[MeetingContextCandidateInput, ...]
     identifier_version: str
     limit: int
+    #: WP5-2 V2-2: case-folded ASCII sender addresses whose messages sort last.
+    automated_senders: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class MeetingContextCandidateRow:
     """One returned message of one Meeting, collapsed by conversation (ruling D5).
 
-    `tier`: 1 an identifier or project-number match and a participant match,
-    2 the former only, 3 a participant match only, 4 title terms only.
-    `overlap` counts the distinct attendee keys matched (`matched_keys`);
-    `rank` is the integer title-terms rank (0 without a title match).
+    `tier` (ranking `meeting_context_rank_v2`, WP5-2 V2-1): 1 a participant and
+    an identifier or the Project number, 2 a participant and a strong title
+    match, 3 an identifier or the number and a strong title match, 4 a
+    participant only (or with a weak title match), 5 an identifier or the
+    number only (or with a weak title match), 6 a strong title match only,
+    7 a weak title match only. `title_match` is `strong`, `weak` or `none`;
+    `automated` says the sender is a listed automated sender (V2-2), which
+    sorts the message after every other. `overlap` counts the distinct
+    attendee keys matched (`matched_keys`); `rank` is the integer
+    title-terms rank (0 without a title match).
     `conversation_hits` counts the Meeting's matches in the conversation before
     the collapse; `matched_total` the Meeting's messages after it. `snippet` is
     the first 300 characters of the derived text, `None` for a withheld or
@@ -15163,6 +15171,8 @@ class MeetingContextCandidateRow:
     conversation_hits: int
     matched_total: int
     snippet: str | None
+    title_match: str = "none"
+    automated: bool = False
 
 
 class CommunicationsRepository(ABC):
@@ -15428,9 +15438,10 @@ class CommunicationsRepository(ABC):
 
         A Meeting's candidates are the union of its participant, identifier,
         project-number and title-term matches inside its window, one row per
-        message; collapsed by conversation to the best by the D5 total order
-        (tier, overlap descending, rank descending, time descending, id
-        descending); at most `query.limit` per Meeting.
+        message; collapsed by conversation to the best by the
+        `meeting_context_rank_v2` total order (automated last, then tier,
+        overlap descending, rank descending, time descending, id descending);
+        at most `query.limit` per Meeting.
         """
 
     @abstractmethod

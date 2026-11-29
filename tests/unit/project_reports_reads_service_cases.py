@@ -864,6 +864,16 @@ def case_the_batched_facade_answers_as_the_per_project_methods(scene: ReadsScene
         UNKNOWN_PROJECT: "unbound",
     }
     assert {m.state for m in whole[0].rfis} == {"exact", "ambiguous_prefix", "none"}
+    # WP5-2 V2-3: whether a current classified RFI version was there to match.
+    assert {a.project_id: a.rfi_report for a in whole} == {
+        RFI_PROJECT[1]: True,
+        OBS_PROJECT[1]: False,
+        NOTE_PROJECT[1]: False,
+        PAIR_PROJECT[1]: False,
+        QUARANTINED_PROJECT[1]: False,
+        NEVER_PROJECT[1]: False,
+        UNKNOWN_PROJECT: False,
+    }
     assert whole[0].summary.counts and whole[1].summary.counts
     disabled = service(scene, reads_enabled=False)
     off = disabled.context_summaries(scene.principal, _BATCH)

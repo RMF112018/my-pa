@@ -1807,6 +1807,8 @@ def build_gateway_runtime(
             # version (rulings D3, R10).
             communications_enabled=settings.communications_enabled and data_engine is None,
             communications_identifier_version=settings.communications_identifier_version,
+            # WP5-2 V2-2: the automated senders `meetings.context.read` demotes.
+            communications_automated_senders=settings.communications_automated_sender_addresses(),
             # Project-report reads WP4P-S4 (design section 2.9): the read switch,
             # never in a restricted composition -- an injected `data_engine` is a
             # fixed MCP database role holding no privilege on the project-report

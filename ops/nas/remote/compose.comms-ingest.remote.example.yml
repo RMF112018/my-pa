@@ -12,6 +12,9 @@
 # MY_PA_FILES_WORKSPACE_ROOT is exclusive with MY_PA_FILES_WORKSPACES, and an SDCR policy file
 # requires a direct mcp workspace. MY_PA_REMOTE_UID needs read access to the subtree.
 # Ingestion stays OFF until the operator uncomments the switch below (default false).
+# MY_PA_COMMUNICATIONS_INGEST_POLL_AT (WP-POLLSCHED), uncommented, replaces the 900 s interval
+# with fixed daily slot runs at those local times in MY_PA_CYCLE_SCHEDULER_TIMEZONE, and one
+# at start.
 services:
   my-pa-cycle-scheduler:
     environment:
@@ -21,6 +24,7 @@ services:
       MY_PA_FILES_APPLY_ROOTS: ""
       MY_PA_COMMUNICATIONS_INGEST_POLL_SECONDS: "900"
 #      MY_PA_COMMUNICATIONS_INGEST_ENABLED: "true"
+#      MY_PA_COMMUNICATIONS_INGEST_POLL_AT: "03:00,12:00"
     volumes:
       - type: bind
         source: /volume1/homes/bfetting/MCP

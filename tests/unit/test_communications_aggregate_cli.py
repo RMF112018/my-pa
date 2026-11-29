@@ -34,6 +34,7 @@ CANARIES = (
     "Canary/Zone",
     "CANARY-MAILBOX",
     "CANARY-DERIVED",
+    "CANARY-VERB",
 )
 
 
@@ -70,7 +71,13 @@ def canary_publication() -> dict[str, Any]:
     conflict["internet_message_id"] = "<CANARY-IMID-1@example.invalid>"
     conflict["from"]["value"]["address_normalized"] = "canary-other@example.invalid"
     no_imid = record(5, imid=None)
-    outside = record(6, selected="2026-11-19T00:00:00Z")
+    # WP-MS1: the collector 2.1 signals, with canaries in every string they carry.
+    outside = s.with_signals(
+        record(6, selected="2026-11-19T00:00:00Z"),
+        verb_name="CANARY-VERB",
+        in_reply_to="<CANARY-IMID-9@example.invalid>",
+        references=["<CANARY-IMID-8@example.invalid>"],
+    )
     document = s.publication(
         [good, withheld, bad, conflict, no_imid, outside, "CANARY-SUBJECT-xyz"],
         s.window("2026-11-17T05:00:00Z", "2026-11-18T04:59:59Z", 24, "CANARY-RULE"),
@@ -117,6 +124,8 @@ def test_the_cli_output_contains_no_canary(tmp_path: Path) -> None:
     assert records["by_classification"]["out_of_window"] == 1
     assert records["by_body_state"]["withheld"] == 1
     assert records["identifier_kind_messages"]["rfi"] >= 1
+    assert report["signals"]["records"] == 1
+    assert report["signals"]["states"]["in_reply_to_present"] == 1
     assert report["window"]["tz"] is None
     assert report["window"]["rule"] == "unrecognized"
     assert report["coverage"]["sources"][0]["key_kind"] == "other"

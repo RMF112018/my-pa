@@ -489,6 +489,9 @@ STACKED_ABOVE: Final[frozenset[str]] = frozenset(
         "schedule_p6_field_values",
         "schedule_p6_observed_fields",
         "smoke_fixture_retirements",
+        # Communications WP-MS1 stacks the collector 2.1 signal tables.
+        "communication_observation_signals",
+        "communication_signal_passes",
     }
 )
 

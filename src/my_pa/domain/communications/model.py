@@ -25,6 +25,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Final
 
 from my_pa.domain.communications.diagnostics import ReasonCode
@@ -38,6 +39,8 @@ __all__ = [
     "ConversationState",
     "CoverageState",
     "Dialect",
+    "FlagState",
+    "FlagStatus",
     "FolderRole",
     "IdentityState",
     "IntegrityOutcome",
@@ -45,6 +48,7 @@ __all__ = [
     "LaneObservation",
     "LaneVerification",
     "MailboxItem",
+    "MessageSignals",
     "MessageTimeBasis",
     "MessageTimestamps",
     "NormalizedMessage",
@@ -58,6 +62,7 @@ __all__ = [
     "RecordClassification",
     "RecordOutcome",
     "SchemaVersion",
+    "SignalState",
     "SourceCoverage",
     "SourceLane",
     "TimestampField",
@@ -70,6 +75,26 @@ __all__ = [
 SCHEMA_NAME: Final = "communications_evidence_v2"
 #: The one major version this contract accepts; any other major is refused.
 SUPPORTED_MAJOR: Final = 2
+#: The newest minor this parser knows (2.1: the mail-status signals, WP-MS1).
+#: A newer minor is still accepted and reported (`schema_minor_newer`).
+SUPPORTED_MINOR: Final = 1
+
+#: The version of the stored signal rows (`communication_observation_signals`).
+SIGNALS_VERSION: Final = "comms_signals_v1"
+#: The client's last-verb codes the contract names. Any other integer is
+#: stored as it came and is not recognised.
+LAST_VERB_NAMES: Final = MappingProxyType(
+    {102: "reply", 103: "reply_all", 104: "forward", 108: "reply_to_folder"}
+)
+#: A threading header value (`in_reply_to`, each `references` token) is at
+#: most this long (RFC 5322's line limit).
+MAX_MESSAGE_ID_REFERENCE_CHARACTERS: Final = 998
+#: At most this many `references` tokens are kept: the last ones (the nearest
+#: ancestors).
+MAX_REFERENCES: Final = 100
+#: A conversation index is 22 bytes plus 5 per child block; stored as at most
+#: this many lower-case hex digits.
+MAX_CONVERSATION_INDEX_HEX: Final = 4096
 
 #: The window end bound is inclusive: a message at exactly `end_utc` is in it.
 #: One second is the producer's resolution (backfill windows end at `:59:59`),
@@ -322,6 +347,71 @@ class ProducerDerivedText:
     usable: bool
 
 
+class SignalState(StrEnum):
+    """State of one collector 2.1 signal value on an observation.
+
+    `absent`: the key is missing or null (older files, or a value the
+    collector could not read) -- nothing is inferred; `invalid`: present but
+    not of the contract's shape (a diagnostic says which); `present`: parsed.
+    """
+
+    ABSENT = "absent"
+    PRESENT = "present"
+    INVALID = "invalid"
+
+
+class FlagStatus(StrEnum):
+    """The mail client's follow-up flag: not flagged, flagged, or complete."""
+
+    NOT_FLAGGED = "not_flagged"
+    FLAGGED = "flagged"
+    COMPLETE = "complete"
+
+
+class FlagState(StrEnum):
+    """`unrecognized`: a string the contract does not name; it is ignored."""
+
+    ABSENT = "absent"
+    PRESENT = "present"
+    INVALID = "invalid"
+    UNRECOGNIZED = "unrecognized"
+
+
+@dataclass(frozen=True, slots=True)
+class MessageSignals:
+    """The collector 2.1 mail-status signals of one observation (contract section 2.1).
+
+    Facts as the producer reported them, never inferred: the client's last verb
+    (code only; its name is cross-checked, never kept) and its time, the item's
+    last modification (the newest-wins key), the follow-up flag, the
+    conversation index (lower-case hex), the threading headers and the
+    `supplementary` marker. A value is set exactly when its state is
+    `present`; the flag date-times and the threading values are `None` when
+    absent or invalid. Signals never change a record's classification.
+    """
+
+    last_verb: int | None
+    last_verb_state: SignalState
+    last_verb_utc: datetime | None
+    last_verb_time_state: SignalState
+    item_modified_utc: datetime | None
+    item_modified_state: SignalState
+    flag_status: FlagStatus | None
+    flag_state: FlagState
+    flag_start_utc: datetime | None
+    flag_due_utc: datetime | None
+    flag_completed_utc: datetime | None
+    conversation_index_hex: str | None
+    in_reply_to: str | None
+    references: tuple[str, ...]
+    supplementary: bool
+    #: The `unique_body` declarations (Manager ruling F1): whether its derivation
+    #: is the collector's new-only one (`None` when not declared), and whether it
+    #: was cut at a quote marker. The derivation string itself is never kept.
+    unique_body_new_only: bool | None = None
+    unique_body_truncated_at_quote: bool | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class CanonicalKey:
     """A message identity. `kind` separates the two key spaces so they never merge."""
@@ -360,6 +450,9 @@ class NormalizedMessage:
     #: `classification.classify_records` (lane identity degradation); the
     #: record's own `identity_state` and `internet_message_id` stay as evidence.
     lifted_internet_message_id: str | None = None
+    #: The collector 2.1 signals (parser v2), or `None` when the record carries
+    #: none of their keys. Never read by classification or reconciliation.
+    signals: MessageSignals | None = None
 
     @property
     def canonical_key(self) -> CanonicalKey:

@@ -585,7 +585,7 @@ def test_a_rejected_publication_is_a_rejected_snapshot_with_its_code() -> None:
     assert report.counts["snapshots_rejected"] == 1
     (snapshot,) = scene.world.snapshots.values()
     assert snapshot.rejection_code == "unknown_schema"
-    assert snapshot.parser_version == "communications_evidence_v2_parser_v1"
+    assert snapshot.parser_version == "communications_evidence_v2_parser_v2"
     assert scene.world.messages == {}
     assert scene.world.coverage == {}
 

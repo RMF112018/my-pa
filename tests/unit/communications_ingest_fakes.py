@@ -33,6 +33,7 @@ from my_pa.contracts.ports import (
     CommunicationMailboxItemRecord,
     CommunicationMessageRecord,
     CommunicationObservationRecord,
+    CommunicationObservationSignalsRecord,
     CommunicationParticipantRecord,
     CommunicationProjection,
     CommunicationQuarantineRecord,
@@ -41,12 +42,14 @@ from my_pa.contracts.ports import (
     CommunicationSearchQueryShape,
     CommunicationSearchRow,
     CommunicationSelfAddresses,
+    CommunicationSignalPassRecord,
     CommunicationSnapshotTally,
     CommunicationsRepository,
     FileWorkspaceEntry,
     FileWorkspacePage,
     FileWorkspaceReader,
     FileWorkspaceStore,
+    IngestConsumer,
     IngestCoverageWindowRecord,
     IngestionRepository,
     IngestRunOutcome,
@@ -71,6 +74,66 @@ class GuardRefusalError(Exception):
     """What a database guard would have refused (a trigger or a unique index)."""
 
 
+_STATES = frozenset({"absent", "invalid", "present"})
+_FLAG_STATES = frozenset({"absent", "invalid", "present", "unrecognized"})
+_FLAG_STATUSES = frozenset({"complete", "flagged", "not_flagged"})
+_HEX = re.compile(r"[0-9a-f]+")
+
+
+def signal_row_violations(row: CommunicationObservationSignalsRecord) -> list[str]:
+    """Every CHECK of `communication_observation_signals` (revision `dfbe616e7ccd`) the
+    row breaks, by constraint name, in declaration order. Parity-tested against the
+    revision (`tests/database/test_communications_signals.py`)."""
+    broken: list[str] = []
+
+    def check(name: str, holds: bool) -> None:
+        if not holds:
+            broken.append(name)
+
+    check("a_communication_signal_version_is_known", row.signals_version == "comms_signals_v1")
+    check("a_communication_signal_verb_state_is_known", row.last_verb_state in _STATES)
+    check("a_communication_signal_verb_time_state_is_known", row.last_verb_time_state in _STATES)
+    check("a_communication_signal_modified_state_is_known", row.item_modified_state in _STATES)
+    check(
+        "a_communication_signal_flag_status_is_known",
+        row.flag_status is None or row.flag_status in _FLAG_STATUSES,
+    )
+    check("a_communication_signal_flag_state_is_known", row.flag_state in _FLAG_STATES)
+    check(
+        "a_communication_signal_verb_matches_its_state",
+        (row.last_verb_state == "present") == (row.last_verb is not None),
+    )
+    check(
+        "a_communication_signal_verb_time_matches_its_state",
+        (row.last_verb_time_state == "present") == (row.last_verb_utc is not None),
+    )
+    check(
+        "a_communication_signal_modified_time_matches_its_state",
+        (row.item_modified_state == "present") == (row.item_modified_utc is not None),
+    )
+    check(
+        "a_communication_signal_flag_matches_its_state",
+        (row.flag_state == "present") == (row.flag_status is not None),
+    )
+    index = row.conversation_index_hex
+    check(
+        "a_communication_signal_conversation_index_is_hex_blocks",
+        index is None
+        or (
+            _HEX.fullmatch(index) is not None
+            and 44 <= len(index) <= 4096
+            and (len(index) - 44) % 10 == 0
+        ),
+    )
+    check(
+        "a_communication_signal_in_reply_to_is_bounded",
+        row.in_reply_to is None or 1 <= len(row.in_reply_to) <= 998,
+    )
+    # `reference_ids` is NULL when there is no token, so an empty tuple is NULL.
+    check("a_communication_signal_references_are_bounded", len(row.references) <= 100)
+    return broken
+
+
 @dataclass
 class IngestWorld:
     sources: dict[tuple[str, str], IngestSourceRecord] = field(default_factory=dict)
@@ -91,6 +154,14 @@ class IngestWorld:
         default_factory=dict
     )
     quarantine: dict[tuple[str, str], CommunicationQuarantineRecord] = field(default_factory=dict)
+    #: WP-MS1: signal rows by `(principal, observation_id)`, passes by
+    #: `(principal, snapshot_id, signals_version)`.
+    signals: dict[tuple[str, str], CommunicationObservationSignalsRecord] = field(
+        default_factory=dict
+    )
+    signal_passes: dict[tuple[str, str, str], CommunicationSignalPassRecord] = field(
+        default_factory=dict
+    )
     writes: list[str] = field(default_factory=list)
     commits: int = 0
     rollbacks: int = 0
@@ -129,6 +200,8 @@ class IngestWorld:
                 self.participants,
                 self.identifiers,
                 self.quarantine,
+                self.signals,
+                self.signal_passes,
             )
         )
 
@@ -149,6 +222,8 @@ _ROWS = (
     "participants",
     "identifiers",
     "quarantine",
+    "signals",
+    "signal_passes",
 )
 
 
@@ -657,6 +732,93 @@ class FakeCommunications(CommunicationsRepository):
                 principal_id, search_text_version, identifiers_version, ingest_source_id
             )
         )
+
+    # --- the WP-MS1 signals: the revision's guards, modelled --------------------------
+
+    def insert_observation_signals(
+        self, principal_id: str, rows: Sequence[CommunicationObservationSignalsRecord]
+    ) -> int:
+        self.w.write("insert_observation_signals")
+        for row in rows:
+            key = (principal_id, row.observation_id)
+            if key in self.w.signals:
+                raise GuardRefusalError("communication_observation_signals_pkey")
+            if key not in self.w.observations:
+                raise GuardRefusalError("a signal row names an observation of its principal")
+            refused = signal_row_violations(row)
+            if refused:
+                raise GuardRefusalError(refused[0])
+            self.w.signals[key] = row
+        return len(rows)
+
+    def insert_signal_pass(
+        self, principal_id: str, signal_pass: CommunicationSignalPassRecord
+    ) -> None:
+        self.w.write("insert_signal_pass")
+        key = (principal_id, signal_pass.snapshot_id, signal_pass.signals_version)
+        if key in self.w.signal_passes:
+            raise GuardRefusalError("communication_signal_passes_pkey")
+        if (principal_id, signal_pass.snapshot_id) not in self.w.snapshots:
+            raise GuardRefusalError("a signal pass names a snapshot of its principal")
+        self.w.signal_passes[key] = signal_pass
+
+    def has_signal_pass(self, principal_id: str, snapshot_id: str, signals_version: str) -> bool:
+        return (principal_id, snapshot_id, signals_version) in self.w.signal_passes
+
+    def _signal_pass_due(
+        self, principal_id: str, signals_version: str, ingest_source_id: str | None
+    ) -> list[str]:
+        sources = {
+            source.ingest_source_id
+            for source in self.w.mine(principal_id, self.w.sources)
+            if source.consumer is IngestConsumer.COMMUNICATIONS_EVIDENCE_V2
+        }
+        return sorted(
+            snapshot.snapshot_id
+            for snapshot in self.w.mine(principal_id, self.w.snapshots)
+            if snapshot.status is IngestSnapshotStatus.INGESTED
+            and snapshot.ingest_source_id in sources
+            and (ingest_source_id is None or snapshot.ingest_source_id == ingest_source_id)
+            and not self.has_signal_pass(principal_id, snapshot.snapshot_id, signals_version)
+        )
+
+    def list_signal_pass_due(
+        self,
+        principal_id: str,
+        *,
+        signals_version: str,
+        ingest_source_id: str | None = None,
+        limit: int,
+    ) -> tuple[str, ...]:
+        return tuple(self._signal_pass_due(principal_id, signals_version, ingest_source_id)[:limit])
+
+    def count_signal_pass_due(
+        self, principal_id: str, *, signals_version: str, ingest_source_id: str | None = None
+    ) -> int:
+        return len(self._signal_pass_due(principal_id, signals_version, ingest_source_id))
+
+    def list_snapshot_observations(
+        self, principal_id: str, snapshot_id: str
+    ) -> tuple[CommunicationObservationRecord, ...]:
+        rows = [
+            o
+            for o in self.w.mine(principal_id, self.w.observations)
+            if o.snapshot_id == snapshot_id
+        ]
+        return tuple(sorted(rows, key=lambda o: o.record_ordinal))
+
+    def list_observation_signals(
+        self, principal_id: str, snapshot_id: str
+    ) -> tuple[CommunicationObservationSignalsRecord, ...]:
+        observations = {
+            o.observation_id
+            for o in self.w.mine(principal_id, self.w.observations)
+            if o.snapshot_id == snapshot_id
+        }
+        rows = [
+            r for r in self.w.mine(principal_id, self.w.signals) if r.observation_id in observations
+        ]
+        return tuple(sorted(rows, key=lambda r: r.observation_id))
 
     # --- the WP4 reads: the plain ones modelled; the SQL ones canned on the world ----------
 

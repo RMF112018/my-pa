@@ -106,10 +106,13 @@ def _declared(table: str, name: str) -> str:
 # ---- the graph --------------------------------------------------------------
 
 
-def test_the_revision_is_the_single_head_on_7f4d9ac28631() -> None:
+def test_the_revision_is_on_the_one_chain_on_7f4d9ac28631() -> None:
     script = ScriptDirectory.from_config(_config())
     assert script.get_revision(REVISION).down_revision == PREVIOUS
-    assert script.get_heads() == [REVISION] == [ALEMBIC_HEAD]
+    # WP-MS1 (`dfbe616e7ccd`) stacks on this revision: it is on the one chain,
+    # no longer the head.
+    assert script.get_heads() == [ALEMBIC_HEAD]
+    assert REVISION in {r.revision for r in script.walk_revisions("base", ALEMBIC_HEAD)}
     assert [path.name for path in MIGRATIONS.glob(f"*_{REVISION}_*.py")] == [MIGRATION.name]
     assert len(list(MIGRATIONS.glob("*.py"))) == ALEMBIC_REVISION_COUNT
 
@@ -232,8 +235,9 @@ def test_the_offline_downgrade_refuses_before_it_restores(
 
 @pytest.fixture
 def engine(cloned_database_url: str) -> Iterator[Engine]:
-    """A current-head clone."""
+    """A current-head clone, downgraded to this revision (later revisions unwound, empty)."""
     built = create_database_engine(cloned_database_url)
+    command.downgrade(_config(), REVISION)
     try:
         yield built
     finally:

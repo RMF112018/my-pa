@@ -30,6 +30,19 @@ as `dialect_markers_incomplete`). Records are parsed field-driven, so either
 dialect's per-message fields are understood wherever they appear. Unknown keys
 are tolerated and counted, never fatal.
 
+**Parser v2 (contract minor 1, WP-MS1).** A record may carry the collector 2.1
+mail-status signals: `last_action {last_verb_executed, last_verb_name,
+last_verb_executed_time, last_modified_date_time}`, `follow_up_flag
+{flag_status, start_date_time, due_date_time, completed_date_time}`,
+`conversation_index` (base64), `reply_headers {in_reply_to, references}` and
+`supplementary`. They are parsed into `NormalizedMessage.signals` by
+`_SignalParser`, which runs only after the record is normalized and usable, and
+which can add diagnostics but never a `ReasonCode`: every record keeps exactly
+the classification, reasons and observation parser v1 gave it. A missing or
+null key is `absent` and nothing is inferred; a malformed value is `invalid`
+(or `unrecognized` for an unknown flag status) with a diagnostic. Only the
+verb code is kept; `last_verb_name` is cross-checked against it and dropped.
+
 Provider vocabulary handled here and nowhere else: id formats
 (`graph_default_mutable`, `graph_immutable_verified`), selected timestamp
 fields (`receivedDateTime`, `sentDateTime`), body completeness
@@ -44,11 +57,13 @@ bounded, content-free `DiagnosticCollector`.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from types import MappingProxyType
@@ -66,8 +81,12 @@ from my_pa.domain.communications.diagnostics import (
 )
 from my_pa.domain.communications.integrity import check_content, check_text_digest, is_sha256_hex
 from my_pa.domain.communications.model import (
+    MAX_CONVERSATION_INDEX_HEX,
+    MAX_MESSAGE_ID_REFERENCE_CHARACTERS,
+    MAX_REFERENCES,
     SCHEMA_NAME,
     SUPPORTED_MAJOR,
+    SUPPORTED_MINOR,
     BodyCompleteness,
     BodyPart,
     BodyState,
@@ -75,10 +94,13 @@ from my_pa.domain.communications.model import (
     ConversationState,
     CoverageState,
     Dialect,
+    FlagState,
+    FlagStatus,
     FolderRole,
     IdentityState,
     IntegrityOutcome,
     LaneVerification,
+    MessageSignals,
     MessageTimestamps,
     NormalizedMessage,
     ParticipantField,
@@ -88,6 +110,7 @@ from my_pa.domain.communications.model import (
     Publication,
     QuarantinedRecord,
     SchemaVersion,
+    SignalState,
     SourceCoverage,
     SourceLane,
     TimestampField,
@@ -105,7 +128,7 @@ __all__ = [
     "parse_publication",
 ]
 
-PARSER_VERSION: Final = "communications_evidence_v2_parser_v1"
+PARSER_VERSION: Final = "communications_evidence_v2_parser_v2"
 MAX_PUBLICATION_BYTES: Final = 64 * 1024 * 1024
 
 REQUIRED_TOP_LEVEL: Final = (
@@ -134,7 +157,14 @@ KNOWN_RECORD_KEYS: Final = frozenset(
         "shares_internet_message_id_with", "source_folder", "source_folders_observed",
         "source_lane", "subject", "timestamps", "to", "unique_body",
     }
+) | frozenset(
+    # Contract minor 1 (collector 2.1, WP-MS1): the mail-status signals.
+    {"conversation_index", "follow_up_flag", "last_action", "reply_headers", "supplementary"}
 )  # fmt: skip
+#: The record keys that carry signals; a record with any of them has `signals`.
+SIGNAL_RECORD_KEYS: Final = frozenset(
+    {"conversation_index", "follow_up_flag", "last_action", "reply_headers", "supplementary"}
+)
 
 PARTICIPANT_FIELDS: Final = ("from", "sender", "to", "cc", "bcc", "reply_to")
 
@@ -143,6 +173,30 @@ _ISO_DATE: Final = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _ISO_TIMESTAMP: Final = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})"
 )
+#: A Graph `dateTimeTimeZone.dateTime`: a local date-time with no offset.
+_GRAPH_DATE_TIME: Final = re.compile(
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?"
+)
+#: One Message-ID token of a `References` header.
+_REFERENCE_TOKEN: Final = re.compile(r"<[^<>\s]+>")
+#: A stored Message-ID value is printable ASCII only (RFC 5322 msg-id,
+#: 0x21-0x7E): no NUL, no control character, no surrogate, no non-ASCII.
+_PRINTABLE_ASCII: Final = re.compile(r"[\x21-\x7e]+")
+#: The `unique_body.derivation` the collector writes for new-only text.
+NEW_ONLY_DERIVATION: Final = "html_to_text_new_only_v1"
+#: The `unique_body` keys that are signals (Manager ruling F1); either one present
+#: gives the record a signal row, like a `SIGNAL_RECORD_KEYS` key.
+UNIQUE_BODY_SIGNAL_KEYS: Final = frozenset({"derivation", "truncated_at_quote"})
+#: Normalized `last_verb_name` spellings accepted for each recognised code.
+_VERB_NAME_SPELLINGS: Final = MappingProxyType(
+    {
+        102: frozenset({"reply", "replytosender"}),
+        103: frozenset({"replyall", "replytoall"}),
+        104: frozenset({"forward"}),
+        108: frozenset({"replytofolder"}),
+    }
+)
+_INT32: Final = (-(2**31), 2**31 - 1)
 _TZ_NAME: Final = re.compile(r"UTC|[A-Z][A-Za-z_]{1,30}(?:/[A-Za-z_\-+0-9]{1,30}){1,2}")
 _HOURS_TOLERANCE_SECONDS: Final = 60
 # A declared `window.hours` outside this closed range (or non-finite) is
@@ -182,6 +236,13 @@ _PARTICIPANT_STATES: Final = MappingProxyType(
         "provider_returned": ParticipantState.PROVIDER_RETURNED,
         "not_exposed": ParticipantState.NOT_EXPOSED,
         "not_returned": ParticipantState.NOT_RETURNED,
+    }
+)
+_FLAG_STATUSES: Final = MappingProxyType(
+    {
+        "notFlagged": FlagStatus.NOT_FLAGGED,
+        "flagged": FlagStatus.FLAGGED,
+        "complete": FlagStatus.COMPLETE,
     }
 )
 _WINDOW_RULES: Final = MappingProxyType(
@@ -323,7 +384,7 @@ def _schema_version(document: Mapping[str, object], d: DiagnosticCollector) -> S
     if version.major != SUPPORTED_MAJOR:
         d.add(PublicationRejection.UNSUPPORTED_MAJOR_VERSION, "schema_version", major=version.major)
         raise _RejectedError(PublicationRejection.UNSUPPORTED_MAJOR_VERSION)
-    if version.minor > 0:
+    if version.minor > SUPPORTED_MINOR:
         d.add(DiagnosticCode.SCHEMA_MINOR_NEWER, "schema_version", minor=version.minor)
     return version
 
@@ -573,7 +634,10 @@ class _RecordParser:
         message = self._normalize(record)
         if message is None or any(r in QUARANTINE_REASONS for r in self.reasons):
             return QuarantinedRecord(self.ordinal, tuple(self.reasons))
-        return message
+        # Parser v2: the signals of a usable record only. `_SignalParser` has
+        # no access to `self.reasons`, so it cannot change the outcome above.
+        signals = _SignalParser(self.ordinal, self.d).parse(record)
+        return message if signals is None else replace(message, signals=signals)
 
     def required(self, record: Mapping[str, object], key: str, path: str) -> object:
         value = record.get(key)
@@ -911,6 +975,245 @@ class _RecordParser:
             and integrity is IntegrityOutcome.VERIFIED
         )
         return ProducerDerivedText(text, integrity, usable)
+
+
+class _SignalParser:
+    """The collector 2.1 signals of one usable record (module docstring, contract 2.1).
+
+    Records diagnostics only; it holds no reason list, so it cannot degrade or
+    quarantine. Every path is a constant naming the contract field.
+    """
+
+    def __init__(self, ordinal: int, diagnostics: DiagnosticCollector) -> None:
+        self.ordinal = ordinal
+        self.d = diagnostics
+
+    def note(self, code: DiagnosticCode, path: str) -> None:
+        self.d.add(code, path, self.ordinal)
+
+    def group(self, record: Mapping[str, object], key: str) -> tuple[Mapping[str, object], bool]:
+        """The object at `key` (empty when absent or null), and whether it was not an object."""
+        raw = record.get(key)
+        if raw is None:
+            return {}, False
+        if not isinstance(raw, dict):
+            self.note(DiagnosticCode.SIGNAL_GROUP_INVALID, f"messages[].{key}")
+            return {}, True
+        return raw, False
+
+    def parse(self, record: Mapping[str, object]) -> MessageSignals | None:
+        unique_body = record.get("unique_body")
+        unique = unique_body if isinstance(unique_body, dict) else {}
+        if not SIGNAL_RECORD_KEYS & record.keys() and not UNIQUE_BODY_SIGNAL_KEYS & unique.keys():
+            return None
+        action, action_invalid = self.group(record, "last_action")
+        verb, verb_state = self._verb(action, action_invalid=action_invalid)
+        verb_utc, verb_time_state = self._instant(
+            action, "last_verb_executed_time", invalid=action_invalid
+        )
+        modified_utc, modified_state = self._instant(
+            action, "last_modified_date_time", invalid=action_invalid
+        )
+        flag, flag_invalid = self.group(record, "follow_up_flag")
+        status, flag_state = self._flag_status(flag, invalid=flag_invalid)
+        headers, _ = self.group(record, "reply_headers")
+        return MessageSignals(
+            last_verb=verb,
+            last_verb_state=verb_state,
+            last_verb_utc=verb_utc,
+            last_verb_time_state=verb_time_state,
+            item_modified_utc=modified_utc,
+            item_modified_state=modified_state,
+            flag_status=status,
+            flag_state=flag_state,
+            flag_start_utc=self._flag_time(flag, "start_date_time"),
+            flag_due_utc=self._flag_time(flag, "due_date_time"),
+            flag_completed_utc=self._flag_time(flag, "completed_date_time"),
+            conversation_index_hex=self._conversation_index(record.get("conversation_index")),
+            in_reply_to=self._in_reply_to(headers),
+            references=self._references(headers),
+            supplementary=self._supplementary(record.get("supplementary")),
+            unique_body_new_only=self._new_only(unique.get("derivation")),
+            unique_body_truncated_at_quote=self._truncated_at_quote(
+                unique.get("truncated_at_quote")
+            ),
+        )
+
+    def _verb(
+        self, action: Mapping[str, object], *, action_invalid: bool
+    ) -> tuple[int | None, SignalState]:
+        path = "messages[].last_action.last_verb_executed"
+        if action_invalid:
+            return None, SignalState.INVALID
+        raw = action.get("last_verb_executed")
+        if raw is None:
+            return None, SignalState.ABSENT
+        # Strict: a JSON boolean is an `int` in Python and is not a verb code.
+        if not isinstance(raw, int) or isinstance(raw, bool) or not _INT32[0] <= raw <= _INT32[1]:
+            self.note(DiagnosticCode.LAST_VERB_INVALID, path)
+            return None, SignalState.INVALID
+        name = action.get("last_verb_name")
+        spellings = _VERB_NAME_SPELLINGS.get(raw)
+        if isinstance(name, str) and spellings is not None:
+            normalized = re.sub(r"[^a-z]", "", name.casefold()).removeprefix("exchiverb")
+            if normalized not in spellings:
+                self.note(
+                    DiagnosticCode.LAST_VERB_NAME_MISMATCH, "messages[].last_action.last_verb_name"
+                )
+        return raw, SignalState.PRESENT
+
+    def _instant(
+        self, action: Mapping[str, object], key: str, *, invalid: bool
+    ) -> tuple[datetime | None, SignalState]:
+        if invalid:
+            return None, SignalState.INVALID
+        raw = action.get(key)
+        if raw is None:
+            return None, SignalState.ABSENT
+        parsed = _parse_utc(raw)
+        if parsed is None:
+            self.note(DiagnosticCode.SIGNAL_TIME_INVALID, f"messages[].last_action.{key}")
+            return None, SignalState.INVALID
+        return parsed, SignalState.PRESENT
+
+    def _flag_status(
+        self, flag: Mapping[str, object], *, invalid: bool
+    ) -> tuple[FlagStatus | None, FlagState]:
+        path = "messages[].follow_up_flag.flag_status"
+        if invalid:
+            return None, FlagState.INVALID
+        raw = flag.get("flag_status")
+        if raw is None:
+            return None, FlagState.ABSENT
+        if not isinstance(raw, str):
+            self.note(DiagnosticCode.FLAG_STATUS_INVALID, path)
+            return None, FlagState.INVALID
+        status = _FLAG_STATUSES.get(raw)
+        if status is None:
+            self.note(DiagnosticCode.FLAG_STATUS_UNRECOGNIZED, path)
+            return None, FlagState.UNRECOGNIZED
+        return status, FlagState.PRESENT
+
+    def _flag_time(self, flag: Mapping[str, object], key: str) -> datetime | None:
+        """RFC 3339, or a Graph `{dateTime, timeZone: "UTC"}`; anything else `None` (noted)."""
+        raw = flag.get(key)
+        if raw is None:
+            return None
+        parsed: datetime | None = None
+        if isinstance(raw, str):
+            parsed = _parse_utc(raw)
+        elif isinstance(raw, dict):
+            local, zone = raw.get("dateTime"), raw.get("timeZone")
+            if zone == "UTC" and isinstance(local, str):
+                parsed = _graph_utc(local)
+        if parsed is None:
+            self.note(DiagnosticCode.FLAG_TIME_INVALID, f"messages[].follow_up_flag.{key}")
+        return parsed
+
+    def _conversation_index(self, raw: object) -> str | None:
+        """Strict base64 of 22 bytes plus whole 5-byte blocks, as lower-case hex."""
+        if raw is None:
+            return None
+        decoded: bytes | None = None
+        if isinstance(raw, str):
+            try:
+                decoded = base64.b64decode(raw, validate=True)
+            except (binascii.Error, ValueError):
+                decoded = None
+        if (
+            decoded is None
+            or len(decoded) < 22
+            or (len(decoded) - 22) % 5
+            or len(decoded) * 2 > MAX_CONVERSATION_INDEX_HEX
+        ):
+            self.note(DiagnosticCode.CONVERSATION_INDEX_INVALID, "messages[].conversation_index")
+            return None
+        return decoded.hex()
+
+    def _in_reply_to(self, headers: Mapping[str, object]) -> str | None:
+        raw = headers.get("in_reply_to")
+        if raw is None:
+            return None
+        value = raw.strip() if isinstance(raw, str) else None
+        if value == "":
+            return None  # whitespace only: absent, nothing inferred
+        if (
+            value is None
+            or len(value) > MAX_MESSAGE_ID_REFERENCE_CHARACTERS
+            or _PRINTABLE_ASCII.fullmatch(value) is None
+        ):
+            self.note(DiagnosticCode.IN_REPLY_TO_INVALID, "messages[].reply_headers.in_reply_to")
+            return None
+        return value
+
+    def _references(self, headers: Mapping[str, object]) -> tuple[str, ...]:
+        """The `<...>` tokens of a list or a whitespace-separated string, the last 100 kept."""
+        path = "messages[].reply_headers.references"
+        raw = headers.get("references")
+        if raw is None:
+            return ()
+        if isinstance(raw, str):
+            text = raw
+        elif isinstance(raw, list) and all(isinstance(entry, str) for entry in raw):
+            text = " ".join(raw)
+        else:
+            self.note(DiagnosticCode.REFERENCES_INVALID, path)
+            return ()
+        found = _REFERENCE_TOKEN.findall(text)
+        tokens = [
+            t
+            for t in found
+            if len(t) <= MAX_MESSAGE_ID_REFERENCE_CHARACTERS
+            and _PRINTABLE_ASCII.fullmatch(t) is not None
+        ]
+        if len(tokens) != len(found) or (text.strip() and not tokens):
+            self.note(DiagnosticCode.REFERENCES_INVALID, path)
+        if len(tokens) > MAX_REFERENCES:
+            self.note(DiagnosticCode.REFERENCES_TRUNCATED, path)
+            tokens = tokens[-MAX_REFERENCES:]
+        return tuple(tokens)
+
+    def _new_only(self, raw: object) -> bool | None:
+        """`unique_body.derivation`: new-only (true), another (false), absent (None).
+
+        Only the comparison is kept, never the string.
+        """
+        if raw is None:
+            return None
+        if not isinstance(raw, str):
+            self.note(
+                DiagnosticCode.UNIQUE_BODY_DERIVATION_INVALID, "messages[].unique_body.derivation"
+            )
+            return None
+        return raw == NEW_ONLY_DERIVATION
+
+    def _truncated_at_quote(self, raw: object) -> bool | None:
+        if raw is None or isinstance(raw, bool):
+            return raw
+        self.note(
+            DiagnosticCode.UNIQUE_BODY_TRUNCATED_AT_QUOTE_INVALID,
+            "messages[].unique_body.truncated_at_quote",
+        )
+        return None
+
+    def _supplementary(self, raw: object) -> bool:
+        if raw is None or isinstance(raw, bool):
+            return raw is True
+        self.note(DiagnosticCode.SUPPLEMENTARY_INVALID, "messages[].supplementary")
+        return False
+
+
+def _graph_utc(local: str) -> datetime | None:
+    """A Graph local `dateTime` in zone UTC (up to 9 fraction digits, truncated to 6)."""
+    match = _GRAPH_DATE_TIME.fullmatch(local)
+    if match is None:
+        return None
+    fraction = (match.group(2) or "")[:6].ljust(6, "0")
+    try:
+        parsed = datetime.fromisoformat(f"{match.group(1)}.{fraction}").replace(tzinfo=UTC)
+    except ValueError:
+        return None
+    return parsed if _MIN_UTC <= parsed <= _MAX_UTC else None
 
 
 def _participant_address(entry: object) -> str | None:

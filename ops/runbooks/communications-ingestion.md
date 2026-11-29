@@ -666,7 +666,94 @@ whatever their tier; they are still returned (`automated: true`), never hidden.
   `versions.automated_senders_count` equal to the number of distinct addresses set; check that
   number, not the addresses. To undo, remove the variable (or set it empty) and recreate.
 
-## 14. Residuals
+## 14. Mail-status signals (WP-MS1)
+
+Collector 2.1 (`communications_evidence_v2` minor 1) adds per message Outlook's last verb and
+its time, the item's last modification, the follow-up flag, the conversation index, the
+`In-Reply-To` and `References` headers and the `supplementary` marker (contract section 2.1).
+Parser v2 stores them as facts, one row per observation in `communication_observation_signals`,
+and records one `communication_signal_passes` row per snapshot (contract section 5.5). Nothing
+computes, reads or exposes a status yet (WP-MS2); there is no switch, capability or grant here.
+The revision `dfbe616e7ccd` must be applied first.
+
+### 14.1 Before the first 2.1.0 file (Manager ruling Q2)
+
+The collector must keep `body` unchanged and put the new-only text in `unique_body`. A new-only
+`body` disagrees with the body digest of the same message's other lane or earlier file, and is
+quarantined (`provider_id_conflict`, or `identity_conflict` across publications). Check the
+file aggregate before the first 2.1.0 backfill (counts only):
+
+```sh
+PYTHONPATH=src python -m my_pa.infrastructure.communications.aggregate_cli <FILES>
+```
+
+Each file's `records.by_reason` must show no `provider_id_conflict` and the run's
+`records_identity_conflict_cross_publication` must stay 0; otherwise stop (WP-MS1 STOP
+condition). Its `signals` block counts the usable records with signals, `supplementary`, the
+last verb by name (`absent`, `invalid`, `unrecognized` otherwise), the flag by status (or state)
+and each signal's state. The `diagnostics.code_counts` name every malformed signal
+(`last_verb_invalid`, `flag_status_unrecognized`, `conversation_index_invalid`, ...); a
+malformed signal never degrades or quarantines a record.
+
+### 14.2 Ingestion
+
+From the deployment of parser v2, every applied snapshot writes its signal rows and its pass
+row in its own transaction (a 2.0.x file writes a pass with `observations_with_signals = 0`).
+The run counts gain `observation_signals_added` and `records_supplementary` when non-zero.
+`records_supplementary` counts the supplementary records that receive an observation. A
+`backfill --dry-run` counts it before the cross-publication identity checks, so a record that
+the real run then quarantines (`identity_conflict`, `identity_kind_mismatch`) is counted by the
+dry run only. The signal rows also carry the two `unique_body` declarations
+(`unique_body_new_only`, `unique_body_truncated_at_quote`: true, false or null; the derivation
+string is never stored), and `aggregate` counts each as `true`, `false` and `null`. A
+`Message-ID` value (`in_reply_to`, a `references` token) is stored only when it is printable
+ASCII; anything else is dropped with its diagnostic and the record still ingests.
+`aggregate` gains a `signals` block: rows, `supplementary`, `by_last_verb`, `by_flag`, the two
+time states, and `snapshots_with_pass` / `snapshots_without_pass` over the sources' ingested
+snapshots.
+
+### 14.3 Backfilling signals for snapshots ingested before WP-MS1
+
+Snapshots ingested before parser v2 have observations but no pass row, and are never re-applied
+(`already_known`). `rederive --signals` writes their signal rows. Dry run first; it reads only
+the due set, reads no file, writes nothing and takes no lock:
+
+```sh
+python apps/cli/communications_ingest.py <assertions> rederive --signals --dry-run
+python apps/cli/communications_ingest.py <assertions> rederive --signals [--source <ID>] [--limit N]
+```
+
+- **Due.** An ingested snapshot of a `communications_evidence_v2` source with no pass row for
+  `comms_signals_v1`. At most `--limit` per run (default 1,000, at most 20,000), by snapshot id;
+  the rest are `snapshots_deferred`. Run it again until `snapshots_checked` is `0`; a finished
+  rerun writes nothing.
+- **The file is re-read and verified** exactly as in section 12.1 (current path first, bound to
+  its version, SHA-256 equal to the snapshot's). Each stored observation is matched to its record
+  by ordinal, classification and body digest; then the signal rows and the pass row are written
+  in one transaction (`snapshots_backfilled`, `signal_rows_added`, `observations_checked`). The
+  observations themselves are never touched.
+- **Left due (exit `3`).** `snapshots_unavailable` (no path yields the original bytes),
+  `snapshots_unparseable` (the parser now rejects them), `snapshots_mismatch` (a stored
+  observation has no matching record) and `snapshots_failed` (the transaction failed) write
+  nothing for that snapshot. `snapshots_current` means another run wrote the pass first.
+- Under the poll's lock `COMMS_INGEST_LOCK_KEY` (`lock_held`, exit `1`, while a poll runs).
+  Output is one JSON line with `mode: "signals"`, `signals_version` and the closed counts.
+
+Read-only check afterwards (counts only):
+
+```sql
+SELECT signals_version, count(*), sum(observations_with_signals)
+FROM knowledge.communication_signal_passes GROUP BY 1;
+SELECT flag_state, flag_status, count(*)
+FROM knowledge.communication_observation_signals GROUP BY 1, 2 ORDER BY 1, 2;
+```
+
+### 14.4 Downgrade
+
+`dfbe616e7ccd`'s downgrade refuses (`restrict_violation`) while either table holds a row; it
+deletes nothing. Both tables are append-only and refuse TRUNCATE.
+
+## 15. Residuals
 
 - `poll_enabled` stops at the first source whose workspace is unavailable; the poll is then
   logged `comms_ingest.failed` and retried after the interval.
@@ -708,3 +795,14 @@ whatever their tier; they are still returned (`automated: true`), never hidden.
   section 13.3).
 - Meeting context: synced Meetings carry no attendees, so their context has no participant
   match (`no_attendee_address`); attendee sync is a follow-up WP (ruling D1).
+- Signals (WP-MS1): a snapshot whose file stays missing or changed stays due for
+  `rederive --signals`, and the lowest snapshot ids are visited first, so such a snapshot is
+  re-read on every run; `snapshots_deferred` and the exit `3` show it. The flag date-times and
+  the threading headers carry no state of their own: a malformed one is dropped (with its
+  diagnostic) and reads as absent.
+- Untrusted text in v1 fields (WP-MS1 review, ruling F2; pre-existing, unchanged): `subject`,
+  `conversation_id` and `internet_message_id` are stored as the producer sent them. A NUL or a
+  lone surrogate there cannot be stored in PostgreSQL text, so such a snapshot is expected to fail
+  to apply (`snapshots_failed`) rather than be sanitized (not measured in WP-MS1). The signal
+  values are printable-ASCII only; the v1 fields keep their v1 behaviour until a separate work
+  package changes it.

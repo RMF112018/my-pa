@@ -109,6 +109,10 @@ LATER_TRUNCATE_GUARDED: Final = (
     "project_report_line_values",
     "project_report_stated_totals",
     "project_report_cross_checks",
+    # Communications WP-MS1 (`dfbe616e7ccd`): the signal rows reach the
+    # observations, the passes the snapshots.
+    "communication_observation_signals",
+    "communication_signal_passes",
 )
 INDEXES: Final = frozenset(
     {

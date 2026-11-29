@@ -11,6 +11,7 @@ must equal `encode(builder())`, which `test_communications_fixtures.py` checks.
 
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import json
@@ -184,6 +185,53 @@ def richen(record: Doc, *, withheld: bool = False, in_window: bool | None = True
     else:
         rich["body_preview"] = "synthetic preview"
     return rich
+
+
+def conversation_index(children: int = 0, *, seed: int = 1) -> str:
+    """A synthetic base64 conversation index: 22 header bytes and `children` 5-byte blocks."""
+    raw = bytes((seed + i) % 256 for i in range(22)) + bytes(
+        (seed * 7 + i) % 256 for i in range(5 * children)
+    )
+    return base64.b64encode(raw).decode("ascii")
+
+
+def signals(
+    *,
+    verb: object = 102,
+    verb_name: object = "reply",
+    verb_time: object = "2026-11-17T12:30:00Z",
+    modified: object = "2026-11-17T12:31:00Z",
+    flag_status: object = "notFlagged",
+    flag_due: object = None,
+    index: object = "",
+    in_reply_to: object = None,
+    references: object = None,
+    supplementary: object = False,
+) -> Doc:
+    """The collector 2.1 signal keys of one record (contract minor 1). `index=""` derives one."""
+    return {
+        "last_action": {
+            "last_verb_executed": verb,
+            "last_verb_name": verb_name,
+            "last_verb_executed_time": verb_time,
+            "last_modified_date_time": modified,
+        },
+        "follow_up_flag": {
+            "flag_status": flag_status,
+            "start_date_time": None,
+            "due_date_time": flag_due,
+            "completed_date_time": None,
+        },
+        "conversation_index": conversation_index() if index == "" else index,
+        "reply_headers": {"in_reply_to": in_reply_to, "references": references},
+        "supplementary": supplementary,
+    }
+
+
+def with_signals(record: Doc, **overrides: object) -> Doc:
+    signalled = copy.deepcopy(record)
+    signalled.update(signals(**overrides))
+    return signalled
 
 
 def window(start: str, end: str, hours: float, rule: str, *, backfill: bool = False) -> Doc:
@@ -466,6 +514,36 @@ def weekend_48h_publication() -> Doc:
     return document
 
 
+def signals_publication() -> Doc:
+    """A 2.1.0 publication: every signal path once, an old-shape record and a supplementary one."""
+    end = "2026-11-18T04:59:59Z"
+    parent = "<synthetic-0300@example.invalid>"
+    messages = [
+        with_signals(message(300, selected="2026-11-17T09:00:00Z"), verb=None, verb_name=None,
+                     verb_time=None, flag_status="flagged",
+                     flag_due={"dateTime": "2026-11-20T17:00:00.0000000", "timeZone": "UTC"}),
+        with_signals(
+            message(301, folder="sent", selected="2026-11-17T10:00:00Z",
+                    selected_field="sentDateTime", subject="RE: Synthetic subject"),
+            verb=None, verb_name=None, verb_time=None, index=conversation_index(1),
+            in_reply_to=f"  {parent} ", references=[parent],
+        ),
+        with_signals(message(302, selected="2026-11-17T11:00:00Z"), verb=104,
+                     verb_name="forward", flag_status="complete",
+                     references=f"{parent} <synthetic-0301@example.invalid>"),
+        with_signals(message(303, selected="2026-11-17T11:30:00Z"), verb=True, verb_name="reply",
+                     index="not base64!", flag_status="someday"),
+        message(304, selected="2026-11-17T12:00:00Z"),
+        with_signals(message(305, selected="2026-11-10T12:00:00Z"), verb=108,
+                     verb_name="reply_to_folder", supplementary=True),
+    ]  # fmt: skip
+    return publication(
+        messages,
+        window("2026-11-17T05:00:00Z", end, 24, "weekday_prior_24h"),
+        version="2.1.0",
+    )
+
+
 COMMITTED = {
     "lean_publication.json": lean_publication,
     "rich_publication.json": rich_publication,
@@ -473,8 +551,11 @@ COMMITTED = {
     "weekend_49h_lanes_publication.json": weekend_49h_publication,
     "weekend_48h_publication.json": weekend_48h_publication,
 }
+#: The 2.1.0 fixture (WP-MS1), kept apart so the 2.0.0 corpus aggregates stay as
+#: they were; `test_communications_signals_parser.py` checks its bytes.
+SIGNALS_COMMITTED = {"signals_publication.json": signals_publication}
 
 
 def write_committed() -> None:  # pragma: no cover - regeneration helper
-    for name, builder in COMMITTED.items():
+    for name, builder in {**COMMITTED, **SIGNALS_COMMITTED}.items():
         (HERE / name).write_bytes(encode(builder()))

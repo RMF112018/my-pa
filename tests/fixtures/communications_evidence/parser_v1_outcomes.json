@@ -1,0 +1,66 @@
+{
+ "fixtures": {
+  "friday_publication.json": {
+   "classifications": {
+    "accepted": 2
+   },
+   "digest": "ad3e8f8ceccef13ec931ea0b76da3c4f783df2f4f251a642bcc69742336b39a4",
+   "items": 2,
+   "records": 2,
+   "status": "accepted"
+  },
+  "lean_publication.json": {
+   "classifications": {
+    "accepted": 7,
+    "accepted_degraded": 2,
+    "duplicate_observation": 1,
+    "out_of_window": 1,
+    "quarantined": 2
+   },
+   "digest": "751767908cb578dc27ce04e91f49f204169bd3d73db822fcaec29b353ce6c065",
+   "items": 10,
+   "records": 13,
+   "status": "accepted"
+  },
+  "malformed.json": {
+   "classifications": null,
+   "digest": "fae55d6e77534b72f4c01df51257df66366af37389a1879b52791de431bc68d7",
+   "items": null,
+   "records": null,
+   "status": "rejected"
+  },
+  "rich_publication.json": {
+   "classifications": {
+    "accepted": 4,
+    "accepted_degraded": 1,
+    "quarantined": 3
+   },
+   "digest": "5c1fe9e94ca2e67866b74674c914e90e5c7a130dd391c8bef2b0a3cb1df1a957",
+   "items": 5,
+   "records": 8,
+   "status": "accepted"
+  },
+  "weekend_48h_publication.json": {
+   "classifications": {
+    "accepted": 1
+   },
+   "digest": "d427e0068a1a816ced209df14df8332f8c0dd3e4ab7162f30f94c85be974b493",
+   "items": 1,
+   "records": 1,
+   "status": "accepted"
+  },
+  "weekend_49h_lanes_publication.json": {
+   "classifications": {
+    "accepted": 6,
+    "accepted_degraded": 2,
+    "duplicate_observation": 1,
+    "lane_observation_merged": 2
+   },
+   "digest": "fa3aa51ad414c5a1ce91e8dedbbe45ab62d0c10a4bf1bf86790ef5f961716b3b",
+   "items": 8,
+   "records": 11,
+   "status": "accepted"
+  }
+ },
+ "parser_version": "communications_evidence_v2_parser_v1"
+}

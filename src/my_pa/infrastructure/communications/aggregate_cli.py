@@ -14,7 +14,9 @@ declared/actual hours, coverage, and counts (records per classification,
 reason, folder role, identity state, body state, content type, integrity
 outcome, searchable-text basis and flag, identifier kind, diagnostic code);
 mailbox-item counts (multi-lane pairs, participant reconciliations and
-disagreements, message-time basis); then a cross-file summary (observations,
+disagreements, message-time basis); the collector 2.1 signal counts of usable
+records (records with signals, supplementary, last verb by name, flag by
+status or state, and each signal's state); then a cross-file summary (observations,
 unique identities and provider ids, cross-file repeats, Inbox+Sent identity
 pairs under distinct provider ids, multi-lane items, reconciliations, lane
 verification states, null-from records, empty subjects, window rules seen and
@@ -53,9 +55,12 @@ from my_pa.domain.communications.corpus import ADJACENCY_TOLERANCE_SECONDS, summ
 from my_pa.domain.communications.diagnostics import PublicationRejection
 from my_pa.domain.communications.identifiers import IDENTIFIER_VERSION, extract_identifiers
 from my_pa.domain.communications.model import (
+    LAST_VERB_NAMES,
+    FlagState,
     ItemFlag,
     Publication,
     RecordClassification,
+    SignalState,
     SourceCoverage,
 )
 from my_pa.domain.communications.search_text import SEARCH_TEXT_VERSION, derive_search_text
@@ -142,6 +147,52 @@ def _records(publication: Publication) -> Json:
     return result
 
 
+def _signals(publication: Publication) -> Json:
+    """The collector 2.1 signals of usable records, as closed names and counts (WP-MS1)."""
+    verbs: Counter[str] = Counter()
+    flags: Counter[str] = Counter()
+    states: Counter[str] = Counter()
+    records = supplementary = 0
+    for record in publication.records:
+        message = record.message
+        if record.classification is RecordClassification.QUARANTINED or message is None:
+            continue
+        signals = message.signals
+        if signals is None:
+            continue
+        records += 1
+        supplementary += signals.supplementary
+        if signals.last_verb_state is SignalState.PRESENT and signals.last_verb is not None:
+            verbs[LAST_VERB_NAMES.get(signals.last_verb, "unrecognized")] += 1
+        else:
+            verbs[signals.last_verb_state.value] += 1
+        flags[
+            signals.flag_status.value
+            if signals.flag_state is FlagState.PRESENT and signals.flag_status is not None
+            else signals.flag_state.value
+        ] += 1
+        states[f"last_verb_time_{signals.last_verb_time_state.value}"] += 1
+        states[f"item_modified_{signals.item_modified_state.value}"] += 1
+        for name, value in (
+            ("conversation_index", signals.conversation_index_hex),
+            ("in_reply_to", signals.in_reply_to),
+            ("references", signals.references or None),
+        ):
+            states[f"{name}_{'present' if value is not None else 'none'}"] += 1
+        for name, flag in (
+            ("unique_body_new_only", signals.unique_body_new_only),
+            ("unique_body_truncated_at_quote", signals.unique_body_truncated_at_quote),
+        ):
+            states[f"{name}_{'null' if flag is None else str(flag).lower()}"] += 1
+    return {
+        "records": records,
+        "supplementary": supplementary,
+        "last_verb": _counts(verbs),
+        "flag": _counts(flags),
+        "states": _counts(states),
+    }
+
+
 def _items(publication: Publication) -> Json:
     """Mailbox-item aggregates: lane merges and participant reconciliation (counts only)."""
     flags: Counter[str] = Counter()
@@ -212,6 +263,7 @@ def _file_report(name: str, data: bytes | None, parsed: PublicationParse | None)
                 "record": publication.unknown_record_keys,
             },
             "records": _records(publication),
+            "signals": _signals(publication),
             "items": _items(publication),
         }
     )

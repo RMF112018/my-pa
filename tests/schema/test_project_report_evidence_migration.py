@@ -1638,7 +1638,8 @@ def test_every_check_refuses_its_case_alone(seeded: tuple[Engine, _Seed]) -> Non
         if type(constraint).__name__ == "CheckConstraint"
         and not str(constraint.name).endswith("_is_an_opaque_identifier")
     }
-    assert declared - covered == set()
+    # The CHECK a later revision adds (WP4P-2 A1) is proved alone by that revision's test.
+    assert declared - covered == {WP4P2_ADDED}
 
 
 def _identifier_cases(s: _Seed) -> list[tuple[str, str, dict[str, object]]]:

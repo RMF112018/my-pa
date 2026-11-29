@@ -21,6 +21,20 @@ shapes exist:
   default 900 s). Due at once on start and then every `interval_seconds` after
   the previous *attempt* (success or not): the poll is idempotent and a failing
   source must not be hammered once a minute.
+* `SlotStep` -- an ingestion poll at fixed local times (WP-POLLSCHED, rulings
+  S-1 to S-6), used instead of `IntervalStep` when a plane's `*_POLL_AT` is
+  set. Each slot starts a *slot run*: a poll, then, while that poll left a file
+  `skipped_unstable` or `skipped_changing`, a confirming poll at least
+  `settle_seconds` after that poll ended, up to `max_confirms` of them. The settle is not a
+  sleep: between polls the step is simply not due, so the loop keeps serving
+  every other step, and a confirm runs on the first loop poll at or after its
+  time (so a settle is rounded up to the loop's poll interval). A process that
+  starts runs one slot run at once (the start-up catch-up). Slot times are
+  wall-clock times in `zone`: a time in a DST gap resolves to the first instant
+  after the gap, a time in an overlap to its first occurrence. Each slot runs
+  at most once per local date and runs are never stacked: a slot that passes
+  while a run is still confirming runs once when that run ends, if the local
+  date is unchanged. A failed or raising poll abandons the rest of its run.
 
 **Single flight, per step.** A step runs holding a PostgreSQL *session*
 advisory lock on its own key, on its own connection, for the whole run.
@@ -40,7 +54,7 @@ import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Final, Protocol
 from zoneinfo import ZoneInfo
 
@@ -58,11 +72,15 @@ __all__ = [
     "DailyStep",
     "IntervalStep",
     "SchedulerStep",
+    "SlotPoll",
+    "SlotStep",
     "StepCounts",
     "advisory_lock_key",
+    "latest_slot",
     "run_cycle_scheduler",
     "run_scheduler_steps",
     "single_flight",
+    "slot_instant",
 ]
 
 #: How often an idle scheduler looks at the clock. A minute late at midnight is
@@ -168,6 +186,129 @@ class IntervalStep:
     def run(self, now: datetime, context: Mapping[str, object]) -> bool:
         self.last_attempt = now
         return self.run_once()
+
+
+def slot_instant(day: date, at: time, zone: ZoneInfo) -> datetime:
+    """The UTC instant of the wall-clock time `at` on the local date `day` in `zone`.
+
+    A time that occurs twice (a DST overlap) resolves to its first occurrence; a
+    time that does not occur (a DST gap) to the first instant after the gap.
+    """
+    wall = datetime.combine(day, at)
+    folds = [wall.replace(tzinfo=zone, fold=fold).astimezone(UTC) for fold in (0, 1)]
+    real = [u for u in folds if u.astimezone(zone).replace(tzinfo=None) == wall]
+    if real:
+        return min(real)
+    # In a gap: the earlier candidate is before it on the wall clock and the later
+    # one after it; the gap's end is the first second whose wall time is >= `wall`.
+    low, high = min(folds), max(folds)
+    while high - low > timedelta(seconds=1):
+        middle = low + timedelta(seconds=(high - low).total_seconds() // 2)
+        if middle.astimezone(zone).replace(tzinfo=None) >= wall:
+            high = middle
+        else:
+            low = middle
+    return high
+
+
+def latest_slot(now: datetime, slots: Sequence[time], zone: ZoneInfo) -> datetime | None:
+    """The latest slot instant of `now`'s local date in `zone` at or before `now`."""
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    today = now.astimezone(zone).date()
+    passed = [
+        instant for instant in (slot_instant(today, at, zone) for at in slots) if instant <= now
+    ]
+    return max(passed, default=None)
+
+
+@dataclass(frozen=True, slots=True)
+class SlotPoll:
+    """One poll inside a slot run: did it complete, and how many files did it leave unsettled."""
+
+    completed: bool
+    unsettled: int
+
+
+@dataclass(slots=True)
+class SlotStep:
+    """An ingestion poll at fixed local times, each a slot run (module docstring)."""
+
+    name: str
+    event: str
+    lock_key: int
+    zone: ZoneInfo
+    slots: tuple[time, ...]
+    settle_seconds: float
+    max_confirms: int
+    poll_once: Callable[[], SlotPoll]
+    log: Log
+    #: Read after each poll: a settle is measured from the poll's end, so two
+    #: observations of a file are always at least `settle_seconds` apart.
+    clock: Callable[[], datetime]
+    #: The latest slot instant a run was started for (`None`: none yet).
+    consumed: datetime | None = None
+    started: bool = False
+    #: While a run is confirming: when its next poll is due, and its state.
+    confirm_at: datetime | None = None
+    trigger: str = ""
+    slot_label: str | None = None
+    polls: int = 0
+
+    def __post_init__(self) -> None:
+        if not self.slots:
+            raise ValueError("slots must not be empty")
+        if list(self.slots) != sorted(set(self.slots)):
+            raise ValueError("slots must be distinct and sorted")
+        if self.settle_seconds <= 0 or self.max_confirms < 1:
+            raise ValueError("settle_seconds and max_confirms must be positive")
+
+    def due(self, now: datetime) -> Mapping[str, object] | None:
+        if self.confirm_at is not None:
+            if now < self.confirm_at:
+                return None
+            return {"trigger": self.trigger, "confirm": self.polls}
+        if not self.started:
+            return {"trigger": "startup"}
+        latest = latest_slot(now, self.slots, self.zone)
+        if latest is None or (self.consumed is not None and latest <= self.consumed):
+            return None
+        return {"trigger": "slot", "slot": latest.astimezone(self.zone).strftime("%H:%M")}
+
+    def run(self, now: datetime, context: Mapping[str, object]) -> bool:
+        if self.confirm_at is None:
+            # A new slot run: the slot it covers is spent before the first poll,
+            # so a raising or failed poll never makes the same slot due again.
+            self.started = True
+            latest = latest_slot(now, self.slots, self.zone)
+            if latest is not None and (self.consumed is None or latest > self.consumed):
+                self.consumed = latest
+            self.trigger = str(context["trigger"])
+            self.slot_label = None if context.get("slot") is None else str(context["slot"])
+            self.polls = 0
+        self.confirm_at = None
+        self.polls += 1
+        result = self.poll_once()
+        if not result.completed:
+            self._close("failed", result.unsettled)
+            return False
+        if result.unsettled and self.polls <= self.max_confirms:
+            self.confirm_at = self.clock() + timedelta(seconds=self.settle_seconds)
+            return True
+        self._close("completed", result.unsettled)
+        return True
+
+    def _close(self, outcome: str, unsettled: int) -> None:
+        self.log(
+            {
+                "event": f"{self.event}.slot",
+                "trigger": self.trigger,
+                "slot": self.slot_label,
+                "polls": self.polls,
+                "left_unsettled": unsettled,
+                "outcome": outcome,
+            }
+        )
 
 
 @dataclass(frozen=True, slots=True)

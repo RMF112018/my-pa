@@ -103,6 +103,19 @@ accept.
     (`project_reports_ingest.run`, `project_reports.rederive`). Its workspace
     stores are composed eagerly, as for the communications poll.
 
+  Either ingestion step polls at fixed daily slots instead of every interval
+  when its `MY_PA_COMMUNICATIONS_INGEST_POLL_AT` or
+  `MY_PA_PROJECT_REPORTS_INGEST_POLL_AT` is set (WP-POLLSCHED ruling S-1:
+  comma-separated `HH:MM` local times in `MY_PA_CYCLE_SCHEDULER_TIMEZONE`; it
+  wins over that step's `*_POLL_SECONDS`, and a `<step>.schedule` start-up line
+  says so). Each slot, and once at start, is one slot run
+  (`infrastructure.jobs.cycle_scheduler.SlotStep`): a poll and its post-step,
+  repeated at least `MY_PA_INGEST_SLOT_SETTLE_SECONDS` apart while a file is
+  `skipped_unstable` or `skipped_changing`, up to
+  `MY_PA_INGEST_SLOT_MAX_CONFIRMS` more polls, ending with one counts-only
+  `<step>.slot` line. The settle is not a sleep, so one step's run never
+  blocks the other's slot beyond a poll actually in progress.
+
   With every switch off the plane is refused (exit 2, `plane cycles
   disabled`, before an engine is built). It prints one JSON line per run,
   codes and counts only; `--lease-seconds` does not apply to it.
@@ -141,8 +154,9 @@ import json
 import signal
 import sys
 import threading
-from collections.abc import Mapping
-from datetime import date
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import date, time
 from types import FrameType, MappingProxyType
 from zoneinfo import ZoneInfo
 
@@ -157,7 +171,7 @@ from my_pa.application.service import ApplicationService
 from my_pa.bootstrap.communications_ingest import ingestion_lifecycle, meeting_sync_applier
 from my_pa.bootstrap.gateway import local_principal
 from my_pa.bootstrap.project_reports import project_reports_lifecycle, rederiver
-from my_pa.bootstrap.settings import AuthMode, load_settings
+from my_pa.bootstrap.settings import AuthMode, Settings, load_settings, parse_poll_at
 from my_pa.contracts.ports import FileWorkspaceRootError, IngestRunOutcome
 from my_pa.domain.common.time import utc_now
 from my_pa.infrastructure.database.engine import create_database_engine
@@ -173,6 +187,8 @@ from my_pa.infrastructure.jobs.cycle_scheduler import (
     DailyStep,
     IntervalStep,
     SchedulerStep,
+    SlotPoll,
+    SlotStep,
     run_scheduler_steps,
 )
 from my_pa.infrastructure.jobs.extraction import extract_enrollment
@@ -384,33 +400,84 @@ def meeting_sync_apply_log_fields(report: MeetingSyncApplyReport) -> dict[str, o
     return {"event": "meeting_sync.apply", "counts": dict(sorted(report.counts.items()))}
 
 
+def _unsettled(reports: tuple[IngestRunReport, ...]) -> int:
+    """Files a poll left for a later one: `skipped_unstable` plus `skipped_changing`."""
+    return sum(
+        report.counts.get("skipped_unstable", 0) + report.counts.get("skipped_changing", 0)
+        for report in reports
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _Slots:
+    """A plane's fixed daily slots (WP-POLLSCHED ruling S-1) and its slot-run bounds."""
+
+    slots: tuple[time, ...]
+    zone: ZoneInfo
+    settle_seconds: int
+    max_confirms: int
+
+
+def _ingest_step(
+    *,
+    name: str,
+    lock_key: int,
+    seconds: int,
+    slots: _Slots | None,
+    poll: Callable[[], SlotPoll],
+) -> IntervalStep | SlotStep:
+    """The interval step, or -- when the plane names slots -- the slot step (ruling S-1)."""
+    if slots is None:
+        return IntervalStep(
+            name=name,
+            event=name,
+            lock_key=lock_key,
+            interval_seconds=seconds,
+            run_once=lambda: poll().completed,
+        )
+    return SlotStep(
+        name=name,
+        event=name,
+        lock_key=lock_key,
+        zone=slots.zone,
+        slots=slots.slots,
+        settle_seconds=slots.settle_seconds,
+        max_confirms=slots.max_confirms,
+        poll_once=poll,
+        log=_log_line,
+        clock=utc_now,
+    )
+
+
 def _comms_ingest_step(
     lifecycle: IngestionLifecycle,
     applier: MeetingSyncApplier,
     principal_id: str,
     seconds: int,
-) -> IntervalStep:
+    slots: _Slots | None = None,
+) -> IntervalStep | SlotStep:
     """The ingestion poll step over one long-lived lifecycle (its stability memory).
 
     After the poll, the staged meeting-sync publications are applied (WP3b-S3,
     ruling D1), under the same step lock; nothing applies before the latch.
     """
 
-    def poll() -> bool:
+    def poll() -> SlotPoll:
         reports = lifecycle.poll_enabled(principal_id)
         _log_line(comms_ingest_log_fields(reports))
         applied = applier.apply_pending(principal_id)
         _log_line(meeting_sync_apply_log_fields(applied))
-        return all(
+        completed = all(
             report.outcome is not IngestRunOutcome.FAILED for report in reports
         ) and not applied.counts.get("publications_failed")
+        return SlotPoll(completed=completed, unsettled=_unsettled(reports))
 
-    return IntervalStep(
+    return _ingest_step(
         name="comms_ingest",
-        event="comms_ingest",
         lock_key=COMMS_INGEST_LOCK_KEY,
-        interval_seconds=seconds,
-        run_once=poll,
+        seconds=seconds,
+        slots=slots,
+        poll=poll,
     )
 
 
@@ -431,7 +498,8 @@ def _project_reports_step(
     sweep: ProjectReportsRederiver,
     principal_id: str,
     seconds: int,
-) -> IntervalStep:
+    slots: _Slots | None = None,
+) -> IntervalStep | SlotStep:
     """The project-reports poll step (ruling D5), then the re-derivation sweep (D9).
 
     One long-lived lifecycle (its stability memory) and one lock, the
@@ -439,21 +507,50 @@ def _project_reports_step(
     fails the step.
     """
 
-    def poll() -> bool:
+    def poll() -> SlotPoll:
         reports = lifecycle.poll_enabled(principal_id)
         _log_line(project_reports_ingest_log_fields(reports))
         swept = sweep.sweep(principal_id)
         _log_line(project_reports_rederive_log_fields(swept))
-        return all(
+        completed = all(
             report.outcome is not IngestRunOutcome.FAILED for report in reports
         ) and not swept.counts.get("derivations_failed")
+        return SlotPoll(completed=completed, unsettled=_unsettled(reports))
 
-    return IntervalStep(
+    return _ingest_step(
         name="project_reports_ingest",
-        event="project_reports_ingest",
         lock_key=PROJECT_REPORTS_POLL_LOCK_KEY,
-        interval_seconds=seconds,
-        run_once=poll,
+        seconds=seconds,
+        slots=slots,
+        poll=poll,
+    )
+
+
+def _slots(settings: Settings, *, event: str, poll_at: str, seconds_field: str) -> _Slots | None:
+    """The plane's slots, or `None` (interval mode); slot mode logs one start-up line.
+
+    The line names the slots and says whether the plane's `*_POLL_SECONDS` was
+    set too, in which case it is unused (ruling S-1: `POLL_AT` wins).
+    """
+    slots = parse_poll_at(poll_at)
+    if not slots:
+        return None
+    _log_line(
+        {
+            "event": f"{event}.schedule",
+            "mode": "slots",
+            "slots": [slot.strftime("%H:%M") for slot in slots],
+            "timezone": settings.cycle_scheduler_timezone,
+            "settle_seconds": settings.ingest_slot_settle_seconds,
+            "max_confirms": settings.ingest_slot_max_confirms,
+            "poll_seconds_set_but_unused": seconds_field in settings.model_fields_set,
+        }
+    )
+    return _Slots(
+        slots=slots,
+        zone=ZoneInfo(settings.cycle_scheduler_timezone),
+        settle_seconds=settings.ingest_slot_settle_seconds,
+        max_confirms=settings.ingest_slot_max_confirms,
     )
 
 
@@ -522,6 +619,12 @@ def _run_cycles(args: argparse.Namespace) -> int:
                     meeting_sync_applier(engine),
                     local_principal().principal_id,
                     settings.communications_ingest_poll_seconds,
+                    _slots(
+                        settings,
+                        event="comms_ingest",
+                        poll_at=settings.communications_ingest_poll_at,
+                        seconds_field="communications_ingest_poll_seconds",
+                    ),
                 )
             )
         if settings.project_reports_ingest_enabled:
@@ -536,6 +639,12 @@ def _run_cycles(args: argparse.Namespace) -> int:
                     rederiver(engine),
                     local_principal().principal_id,
                     settings.project_reports_ingest_poll_seconds,
+                    _slots(
+                        settings,
+                        event="project_reports_ingest",
+                        poll_at=settings.project_reports_ingest_poll_at,
+                        seconds_field="project_reports_ingest_poll_seconds",
+                    ),
                 )
             )
         stop = threading.Event()

@@ -33,6 +33,17 @@ calls Procore.
   default, under its own session advisory lock (`PROJECT_REPORTS_POLL_LOCK_KEY`). A scheduled
   poll reads a file once its size and version token held still across two consecutive polls,
   then runs the bounded re-derivation sweep (at most 100 snapshots per poll).
+- **Fixed daily slots (WP-POLLSCHED).** With `MY_PA_PROJECT_REPORTS_INGEST_POLL_AT` set (for
+  example `03:30`) the step polls at those local times in `MY_PA_CYCLE_SCHEDULER_TIMEZONE`
+  instead of every interval, and once at start. Each slot is a slot run exactly as for the
+  communications step ([`communications-ingestion.md`](communications-ingestion.md) section 1):
+  a poll, then confirming polls at least `MY_PA_INGEST_SLOT_SETTLE_SECONDS` apart while a file
+  is `skipped_unstable` or `skipped_changing`, up to `MY_PA_INGEST_SLOT_MAX_CONFIRMS`, with the
+  re-derivation sweep after every poll. One slot run covers every enabled source and has no cap
+  on the number of files, so every new file complete before the slot is ingested in it. The two
+  steps schedule independently: a communications slot run that is still confirming never holds
+  up this step's slot; only a communications poll actually in progress at the slot instant
+  delays it, by that poll's duration, as in interval mode.
 - **Money is source evidence** (ADR-024 decision 2): stored in `NUMERIC(20,4)`, never written to
   any product-owned record, and not the ADR-018 controlled financial source.
 
@@ -41,7 +52,9 @@ calls Procore.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `MY_PA_PROJECT_REPORTS_INGEST_ENABLED` | `false` | Off: the cycles plane runs no project-reports step. Any one of `MY_PA_CYCLE_SCHEDULER_ENABLED`, `MY_PA_COMMUNICATIONS_INGEST_ENABLED` and this one starts the plane; with all three off it exits 2 (`plane cycles disabled`). It withholds no capability. |
-| `MY_PA_PROJECT_REPORTS_INGEST_POLL_SECONDS` | `900` | The step interval, 60 to 86,400 s. |
+| `MY_PA_PROJECT_REPORTS_INGEST_POLL_SECONDS` | `900` | The step interval, 60 to 86,400 s. Unused when `MY_PA_PROJECT_REPORTS_INGEST_POLL_AT` is set. |
+| `MY_PA_PROJECT_REPORTS_INGEST_POLL_AT` | empty | Fixed daily slots (section 1): comma-separated `HH:MM` local times, at most 24, distinct and ascending. Empty keeps the interval; set, it wins over `…_POLL_SECONDS` and the start-up line `project_reports_ingest.schedule` says so. An invalid value refuses to start. Not secret. |
+| `MY_PA_INGEST_SLOT_SETTLE_SECONDS`, `MY_PA_INGEST_SLOT_MAX_CONFIRMS` | `60`, `5` | The slot-run bounds, shared with the communications step ([`communications-ingestion.md`](communications-ingestion.md) section 2). |
 | `MY_PA_FILES_WORKSPACES` | unset | Set by the read-only overlay to `mcp=/srv/my-pa/workspaces/mcp;mode=read_only` ([`communications-ingestion.md`](communications-ingestion.md) section 3). |
 
 No overlay line sets `MY_PA_PROJECT_REPORTS_INGEST_ENABLED` yet: the operator adds it to the
@@ -162,6 +175,11 @@ snapshots, 0 failed, 0 quarantined; project-number check `match` 3; cross-report
   `project_reports_ingest.skipped` means another process held the poll lock (an operator run or
   `bindings apply`); `project_reports_ingest.failed` means the step raised and is retried after
   the interval. Lines hold codes and counts only.
+- With slots set: one `project_reports_ingest.schedule` line at start, and one
+  `project_reports_ingest.slot` line per slot run (`trigger`, `slot`, `polls`, `left_unsettled`,
+  `outcome`). `left_unsettled` above 0 means a file was still changing after the last confirm
+  and waits for the next slot; a failed poll abandons the rest of the run and the next slot
+  retries.
 - `coverage` per source: `freshness_seconds` per series (now minus the latest version's first
   seen), `versions`, `completeness` and `quarantined`.
 - The stored cross-report check pairs a buyout summary with a reconciliation only when both
@@ -195,7 +213,8 @@ over 16 MiB is `skipped_too_large` and writes nothing.
 
 Add `MY_PA_PROJECT_REPORTS_INGEST_ENABLED: "true"` to the cycles service environment and recreate
 the service. The first poll after a start only observes files (`skipped_unstable`); the second
-reads them, and digests already held link `already_known` without a write.
+reads them, and digests already held link `already_known` without a write. With
+`MY_PA_PROJECT_REPORTS_INGEST_POLL_AT` set, the start-up slot run does both in one run.
 
 ## 9. Day-2 operations
 
@@ -237,7 +256,7 @@ The reads follow in the same activation: section 12.4.
   only moves forward, `TRUNCATE` is refused, and the downgrade refuses while any project-report
   row exists. Recovery is switch-off with rows kept, or a binding correction; never a delete.
 - **Restart.** Stability memory lives in the process: after a restart the first poll observes and
-  the second reads.
+  the second reads. With slots set, the start-up slot run does both and covers a missed slot.
 
 ## 12. Reads (WP4P)
 

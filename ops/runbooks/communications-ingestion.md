@@ -30,13 +30,29 @@ workspace. my-pa **reads** them; it never writes, renames or trashes them.
   by default, under its own session advisory lock. A scheduled poll reads a file only once its
   size and version token held still across two consecutive polls, so a new file is ingested one
   to two intervals after the collector finishes it.
+- **Fixed daily slots (WP-POLLSCHED).** With `MY_PA_COMMUNICATIONS_INGEST_POLL_AT` set (for
+  example `03:00,12:00`) the step polls at those local times in
+  `MY_PA_CYCLE_SCHEDULER_TIMEZONE` instead of every interval, and once at start. Each slot is a
+  *slot run*: one poll, then, while that poll left a file `skipped_unstable` or
+  `skipped_changing`, a confirming poll at least `MY_PA_INGEST_SLOT_SETTLE_SECONDS` later (it runs
+  on the first scheduler poll at or after that, so within about a minute more), up to
+  `MY_PA_INGEST_SLOT_MAX_CONFIRMS` of them. A file complete before the slot is therefore ingested
+  in that slot, about one settle after it; a file still changing after the last confirm is left
+  for the next slot. The meeting sync apply follows every poll, as in interval mode. Between
+  polls the step is not due, so the settle never holds up the daily cycle or the project-reports
+  step. A slot that passes while a run is still confirming runs once when it ends, if the local
+  date is unchanged; each slot runs at most once per local date. A slot inside a DST gap runs
+  at the first instant after the gap, one inside an overlap at its first occurrence.
 
 ## 2. Configuration
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `MY_PA_COMMUNICATIONS_INGEST_ENABLED` | `false` | Off: the cycles plane runs no ingestion poll, and so no scheduled meeting sync staging or apply (section 11.8). With it, `MY_PA_CYCLE_SCHEDULER_ENABLED` and `MY_PA_PROJECT_REPORTS_INGEST_ENABLED` all off, the plane exits 2 (`plane cycles disabled`). |
-| `MY_PA_COMMUNICATIONS_INGEST_POLL_SECONDS` | `900` | The poll interval, 60 to 86,400 s. |
+| `MY_PA_COMMUNICATIONS_INGEST_POLL_SECONDS` | `900` | The poll interval, 60 to 86,400 s. Unused when `MY_PA_COMMUNICATIONS_INGEST_POLL_AT` is set. |
+| `MY_PA_COMMUNICATIONS_INGEST_POLL_AT` | empty | Fixed daily slots (section 1): comma-separated `HH:MM` local times in `MY_PA_CYCLE_SCHEDULER_TIMEZONE`, at most 24, distinct and ascending. Empty keeps the interval. Set, it wins over `…_POLL_SECONDS` and the start-up line `comms_ingest.schedule` says so (`poll_seconds_set_but_unused`). An invalid value refuses to start. Not secret. |
+| `MY_PA_INGEST_SLOT_SETTLE_SECONDS` | `60` | In a slot run, the least wait before a confirming poll, 5 to 600 s. Shared with the project-reports step. |
+| `MY_PA_INGEST_SLOT_MAX_CONFIRMS` | `5` | The most confirming polls in one slot run, 1 to 20. Shared with the project-reports step. |
 | `MY_PA_FILES_WORKSPACES` | unset | Set by the overlay to `mcp=/srv/my-pa/workspaces/mcp;mode=read_only`. |
 | `MY_PA_COMMUNICATIONS_ENABLED` | `false` | The read switch for `communications.search`, `.read` and `.coverage` (WP4, section 12.3). Off, the three are withheld from `capabilities.get`, the tool list, readiness, the remote profile and the ChatLLM composition, and a call answers the standard `unsupported`. It is read by the gateway (HTTP and MCP), not by the cycles plane, and changes no row. |
 | `MY_PA_COMMUNICATIONS_IDENTIFIER_VERSION` | `comms_identifiers_v2` | The identifier version the reads match and normalize queries with. `comms_identifiers_v1` is a rollback lever that answers only for messages that still carry v1 rows. |
@@ -167,6 +183,12 @@ python apps/cli/communications_ingest.py <assertions> aggregate \
 - The poll's log line is `{"event": "comms_ingest.run", "sources": N, "outcomes": {...},
   "counts": {...}}`. `comms_ingest.skipped` means another process held the poll's lock;
   `comms_ingest.failed` means the poll raised and is retried after the interval.
+- With slots set, a start logs `{"event": "comms_ingest.schedule", "mode": "slots", "slots":
+  [...], ...}` once, and every slot run ends with `{"event": "comms_ingest.slot", "trigger":
+  "startup"|"slot", "slot": "HH:MM"|null, "polls": N, "left_unsettled": N, "outcome":
+  "completed"|"failed"}`. `left_unsettled` above 0 means a file was still changing after the
+  last confirm and waits for the next slot. A failed or raising poll abandons the rest of its
+  slot run (`outcome: failed`, or a `comms_ingest.failed` line); the next slot retries.
 
 Read-only checks over the run log (the operator's read-only `psql` route):
 
@@ -183,6 +205,8 @@ Uncomment `MY_PA_COMMUNICATIONS_INGEST_ENABLED: "true"` in the overlay and recre
 service. The first poll after a start only observes files (`skipped_unstable`); the second reads
 them, and known bytes link `already_known` without a write. Each poll also runs the meeting sync
 applier (section 11), which writes nothing to Meetings until the reconciliation latch exists.
+To poll at fixed times instead, also set `MY_PA_COMMUNICATIONS_INGEST_POLL_AT` (section 1); the
+start-up slot run observes and confirms within the same run, so a restart needs no second slot.
 
 ## 9. Failure recovery
 
@@ -219,7 +243,8 @@ applier (section 11), which writes nothing to Meetings until the reconciliation 
   other provider ids that carry it. The quarantined records stay out of the communications rows.
   No operator action.
 - **Restart.** Stability memory lives in the process. After a restart the first poll observes
-  and the second reads; already-ingested digests are only linked.
+  and the second reads; already-ingested digests are only linked. With slots set, the start-up
+  slot run does both, and covers a slot missed while the service was down.
 - **Too large or unreadable.** Over the consumer's byte limit is `skipped_too_large`; an
   unreadable or hard-linked file is `skipped_unreadable`. Neither writes a snapshot.
 

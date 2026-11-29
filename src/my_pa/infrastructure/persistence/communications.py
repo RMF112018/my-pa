@@ -1671,18 +1671,37 @@ def _message_status_values(row: CommunicationMessageStatusRecord) -> dict[str, o
     return {
         "message_id": row.message_id,
         "conversation_id": row.conversation_id,
-        **{name: getattr(row, name) for name in _MESSAGE_STATUS_MUTABLE},
+        "rule_version": row.rule_version,
+        "status": row.status,
+        "basis": row.basis,
         "reasons": list(row.reasons),
         "evidence_message_ids": list(row.evidence_message_ids),
+        "automation_sensitive": row.automation_sensitive,
+        "outlook_last_verb": row.outlook_last_verb,
+        "outlook_last_verb_utc": row.outlook_last_verb_utc,
+        "outlook_flag_status": row.outlook_flag_status,
+        "outlook_flag_start_utc": row.outlook_flag_start_utc,
+        "outlook_flag_due_utc": row.outlook_flag_due_utc,
+        "outlook_flag_completed_utc": row.outlook_flag_completed_utc,
+        "self_fingerprint": row.self_fingerprint,
+        "inputs_sha256": row.inputs_sha256,
+        "computed_at": row.computed_at,
     }
 
 
 def _conversation_status_values(row: CommunicationConversationStatusRecord) -> dict[str, object]:
     return {
         "conversation_id": row.conversation_id,
-        **{name: getattr(row, name) for name in _CONVERSATION_STATUS_MUTABLE},
+        "rule_version": row.rule_version,
+        "status": row.status,
+        "basis": row.basis,
         "reasons": list(row.reasons),
         "evidence_message_ids": list(row.evidence_message_ids),
+        "latest_message_id": row.latest_message_id,
+        "latest_message_time": row.latest_message_time,
+        "self_fingerprint": row.self_fingerprint,
+        "inputs_sha256": row.inputs_sha256,
+        "computed_at": row.computed_at,
     }
 
 

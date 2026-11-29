@@ -545,7 +545,7 @@ class _Scope:
     def owner(self, message: MessageFacts) -> bool:
         return not _keys(message.from_addresses).isdisjoint(self.self_set.addresses)
 
-    def link(self, b: MessageFacts, a: MessageFacts) -> str | None:
+    def link_kind(self, b: MessageFacts, a: MessageFacts) -> str | None:
         """How owner message `b` is threaded to `a`, or `None`."""
         if b.message_id == a.message_id:
             return None
@@ -573,7 +573,7 @@ class _Scope:
         threaded = [
             b
             for b in self.owners
-            if self.link(b, a) is not None and b.message_time >= a.message_time
+            if self.link_kind(b, a) is not None and b.message_time >= a.message_time
         ]
         if threaded:
             forwards = [b for b in threaded if _prefix(b.subject) == "fw"]
@@ -682,7 +682,7 @@ class _Scope:
         threaded = [
             (b, link)
             for b in self.owners
-            if (link := self.link(b, a)) is not None and b.message_time >= a.message_time
+            if (link := self.link_kind(b, a)) is not None and b.message_time >= a.message_time
         ]
         if threaded:
             b, link = max(threaded, key=lambda pair: (pair[0].message_time, pair[0].message_id))

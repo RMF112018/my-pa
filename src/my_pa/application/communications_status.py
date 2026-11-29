@@ -40,7 +40,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Final
 
@@ -273,17 +273,9 @@ def _same(
     b: CommunicationMessageStatusRecord | CommunicationConversationStatusRecord,
 ) -> bool:
     """Equal in every field but `computed_at`."""
-    if a is None:
+    if a is None or type(a) is not type(b):
         return False
-    return type(a) is type(b) and _without_time(a) == _without_time(b)
-
-
-def _without_time(
-    row: CommunicationMessageStatusRecord | CommunicationConversationStatusRecord,
-) -> tuple[object, ...]:
-    return tuple(
-        getattr(row, name) for name in type(row).__dataclass_fields__ if name != "computed_at"
-    )
+    return replace(a, computed_at=b.computed_at) == b
 
 
 def compute_keys(

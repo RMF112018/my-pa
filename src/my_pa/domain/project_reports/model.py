@@ -68,10 +68,12 @@ class RecordFamily(StrEnum):
     BUYOUT = "buyout"
     CHANGE_ORDER_RECONCILIATION = "change_order_reconciliation"
     DAILY_LOG = "daily_log"
+    #: WP4P-2 ruling P2-1: the change-event line export.
+    CHANGE_EVENTS = "change_events"
 
 
 class FamilyView(StrEnum):
-    """One view per registered header signature (15)."""
+    """One view per registered header signature (17)."""
 
     OAC = "oac"
     WITH_DATE_CLOSED = "with_date_closed"
@@ -88,6 +90,10 @@ class FamilyView(StrEnum):
     MANPOWER = "manpower"
     NOTES = "notes"
     WEATHER = "weather"
+    #: WP4P-2 ruling P2-1: the change-event line export (family `change_events`).
+    CHANGE_EVENT_LINES = "change_event_lines"
+    #: WP4P-2 ruling P2-1: `reconciliation` plus the three exported `> ID` columns.
+    RECONCILIATION_WITH_IDS = "reconciliation_with_ids"
 
 
 #: Each view belongs to exactly one family.
@@ -108,6 +114,8 @@ FAMILY_OF_VIEW: Final = MappingProxyType(
         FamilyView.MANPOWER: RecordFamily.DAILY_LOG,
         FamilyView.NOTES: RecordFamily.DAILY_LOG,
         FamilyView.WEATHER: RecordFamily.DAILY_LOG,
+        FamilyView.CHANGE_EVENT_LINES: RecordFamily.CHANGE_EVENTS,
+        FamilyView.RECONCILIATION_WITH_IDS: RecordFamily.CHANGE_ORDER_RECONCILIATION,
     }
 )
 
@@ -143,6 +151,11 @@ class ReconciliationOutcome(StrEnum):
     MISMATCH = "mismatch"
     BOTH_EMPTY = "both_empty"
     NOT_CHECKED = "not_checked"
+    #: WP4P-2 Amendment A1, `change_event_lines` grand totals only: inexact, but
+    #: within the export's per-cell rounding bound. Counts as a match (never a
+    #: mismatch) and is disclosed (`total_matched_within_rounding`). Stated
+    #: totals only, never a cross-check.
+    MATCH_WITHIN_ROUNDING = "match_within_rounding"
 
 
 class TotalScope(StrEnum):
@@ -199,6 +212,8 @@ class LineKind(StrEnum):
     WEATHER = "weather"
     DELAY = "delay"
     NOTE = "note"
+    #: WP4P-2: one change-event line item row (a line item may span two rows).
+    CHANGE_EVENT_LINE = "change_event_line"
 
 
 class ObservationState(StrEnum):
@@ -305,6 +320,10 @@ class ReportQualifier(StrEnum):
     #: (WP4P ruling A2): a mismatch concerns reconciled amounts, not counts, so
     #: the count is answered and qualified, never withheld.
     RECONCILIATION_MISMATCH = "reconciliation_mismatch"
+    #: WP4P-2 Amendment A1: a stated grand total of the version matched its
+    #: detail sum only within the export's rounding bound, not exactly; the
+    #: figures are answered and this says so.
+    TOTAL_MATCHED_WITHIN_ROUNDING = "total_matched_within_rounding"
 
 
 class VersionPresence(StrEnum):

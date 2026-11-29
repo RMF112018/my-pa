@@ -1,0 +1,12 @@
+Prime Contract Change Order > ID,Prime Contract Change Order > Number,Prime Contract Potential Change Order > ID,Prime Contract Potential Change Order > Number,Prime Contract Potential Change Order > Date Created,Prime Contract Potential Change Order > Status,Prime Contract Change Order Line Item > Description,Prime Contract Change Order Line Item > Amount,Prime Contract Change Order Line Item > Date Created,Commitment Change Order > ID,Commitment Change Order > Number,Commitment Change Order > Status,Commitment Change Order Line Item > Description,Commitment Change Order Line Item > Amount
+900000000000601,001,900000000000501,001,6/1/2026,Approved,Synthetic line,$100.00,6/1/2026,,,,,
+900000000000601,001,900000000000501,001,6/1/2026,Approved,Synthetic second line,$50.00,6/1/2026,,,,,
+,,900000000000502,002,6/2/2026,Pending - In Review,,$40.00,6/2/2026,,,,,
+,,900000000000503,003,6/2/2026,Pending - Revised,Synthetic line,($15.00),6/2/2026,,,,,
+,,900000000000504,004,6/3/2026,Void,Synthetic line,$10.00,6/3/2026,,,,,
+,,900000000000505,005,6/3/2026,Pending - Pricing,,$5.00,,,,,,
+,,900000000000506,006,6/4/2026,Pending - Not Pricing,,$0.00,,,,,,
+,,,,,,,,,900000000000701,1,Approved,Synthetic commitment line,$20.00
+,,,,,,,,,900000000000702,1,Approved,Synthetic commitment line,$30.00
+,,,,,,,,,900000000000703,2,Approved,Synthetic commitment line,($5.00)
+Grand Totals,,,,,,,$190.00,,,,,,$45.00

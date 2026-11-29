@@ -35,6 +35,7 @@ from my_pa.domain.project_reports.model import (
     LineKind,
     NotReportableReason,
     QuarantineReason,
+    ReconciliationOutcome,
     RecordFamily,
     ReportQualifier,
     StatusClass,
@@ -113,7 +114,20 @@ def test_the_measure_set_per_family_is_closed() -> None:
     assert measure_names(RecordFamily.CHANGE_ORDER_RECONCILIATION) == (
         "reconciliation.commitment_co_line.amount",
         "reconciliation.prime_co_line.amount",
+        "reconciliation_with_ids.commitment_co_line.amount",
+        "reconciliation_with_ids.prime_co_line.amount",
     )
+    # WP4P-2 ruling P2-4: the v2 view's measures are the v1 view's, basis for basis.
+    for column in ("commitment_co_line.amount", "prime_co_line.amount"):
+        v1, v2 = MEASURES[f"reconciliation.{column}"], MEASURES[f"reconciliation_with_ids.{column}"]
+        assert (v1.basis, v1.line_kinds) == (v2.basis, v2.line_kinds)
+    assert measure_names(RecordFamily.CHANGE_EVENTS) == (
+        "change_event_lines.change_event_line.cost_rom",
+        "change_event_lines.change_event_line.revenue_rom",
+        "change_event_lines.record_count",
+    )
+    for name in measure_names(RecordFamily.CHANGE_EVENTS):
+        assert MEASURES[name].basis in (MeasureBasis.PER_STATUS_CLASS, MeasureBasis.RECORD_COUNT)
     assert measure_names(RecordFamily.BUDGET_CHANGES) == (
         "by_code.adjustment.amount",
         "grouped_by_change.adjustment.amount",
@@ -602,3 +616,17 @@ def test_record_counts_are_distinct_records_per_status_class() -> None:
     rows = plan_measure(MEASURES["open_outstanding.row_count"], rfis, CLASSIFIED).total
     assert records is not None and records.value == Decimal(1)
     assert rows is not None and rows.value == Decimal(3)
+
+
+def test_a_mismatch_dominates_a_rounded_match() -> None:
+    """WP4P-2 Amendment A1: any mismatch withholds; a rounded match alone only discloses."""
+    within = ReconciliationOutcome.MATCH_WITHIN_ROUNDING.value
+    mismatch = ReconciliationOutcome.MISMATCH.value
+    both = {"grand": {within: 1, mismatch: 1}}
+    split = {"grand": {within: 1}, "column_groups": {mismatch: 1}}
+    for summary in (both, split):
+        assert reconciliation_outcomes(summary) == {ReconciliationOutcome.MISMATCH}
+    assert reconciliation_outcomes({"grand": {within: 1, mismatch: 0}}) == {
+        ReconciliationOutcome.MATCH_WITHIN_ROUNDING
+    }
+    assert reconciliation_outcomes({"grand": {within: 0, mismatch: 0}}) == frozenset()

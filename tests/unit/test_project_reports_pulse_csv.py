@@ -1,4 +1,4 @@
-"""Project reports: the strict CSV reader, the signature registry and the 15 adapters (WP3P-S2).
+"""Project reports: the strict CSV reader, the signature registry and the 17 adapters (WP3P-S2).
 
 Synthetic fixtures only (`tests/fixtures/project_reports/csv`). Every fixture
 reconstructs byte-exact from its Layer A plan; every rejection code has a
@@ -56,7 +56,8 @@ FIXTURES: Final = Path(__file__).resolve().parents[1] / "fixtures" / "project_re
 SIGNATURES: Final = FIXTURES / "signatures"
 PROJECT: Final = "SYN-0001"
 
-#: The 15 full signatures of the schema catalog (docs/evidence/pulse, sections 3-10).
+#: The 15 full signatures of the schema catalog (docs/evidence/pulse, sections 3-10), plus
+#: the 2 WP4P-2 headers (`briefs/WP4P-2-headers.md`, the Manager's verbatim header rows).
 EVIDENCE_SIGNATURES: Final = {
     "bc395d0f219ab8e2dded2c9b2ba23a984221e16e28016944d20c77a18160664d": FamilyView.OAC,
     "4ddbf6c5cfbd42a41651a25b0cb377c76f4113e57367f62200012b310006a5af": (
@@ -79,6 +80,12 @@ EVIDENCE_SIGNATURES: Final = {
     "cb7292a935751ef3b55575a2197a7cef5e172a3e275af8fd7e1b86db2bd81bcd": FamilyView.MANPOWER,
     "ea8b8dc551db37ce8539f24bfcebbe9eb579648eaaa6dcc6090c9c6092458f52": FamilyView.NOTES,
     "9aece52bb01e577ef20ba5e978951e3be8c09c16bd57407d40665c536dd17f2c": FamilyView.WEATHER,
+    "751dc796050d99758d970b4bd4b5d63a725cc16cc397643690ee799f2c5c68b9": (
+        FamilyView.CHANGE_EVENT_LINES
+    ),
+    "d4f3d184daa927279c1200da8a74849727398bf49bd4836f23dce6a92ef09a97": (
+        FamilyView.RECONCILIATION_WITH_IDS
+    ),
 }
 
 M, N, D, B, T, ID = (
@@ -146,6 +153,21 @@ CATALOGUE: Final = {
         ("commitment_co.status", T), ("commitment_co_line.description", T),
         ("commitment_co_line.amount", M),
     ),
+    FamilyView.RECONCILIATION_WITH_IDS: (
+        ("prime_co.id", ID), ("prime_co.number", ID), ("pco.id", ID), ("pco.number", ID),
+        ("pco.date_created", D), ("pco.status", T), ("prime_co_line.description", T),
+        ("prime_co_line.amount", M), ("prime_co_line.date_created", D),
+        ("commitment_co.id", ID), ("commitment_co.number", ID), ("commitment_co.status", T),
+        ("commitment_co_line.description", T), ("commitment_co_line.amount", M),
+    ),
+    FamilyView.CHANGE_EVENT_LINES: (
+        ("change_event.id", ID), ("change_event.number", ID), ("change_event.title", T),
+        ("change_event.description", T), ("change_event.scope", T),
+        ("change_event.reference", T), ("change_event.status", T), ("change_event.type", T),
+        ("change_event_line.id", ID), ("change_event_line.description", T),
+        ("change_event_line.revenue_rom", M), ("change_event_line.cost_rom", M),
+        ("pco.id", ID), ("pco.number", ID), ("prime_co.id", ID), ("prime_co.number", ID),
+    ),
     FamilyView.DELAYS: (
         ("delay.date", D), ("delay.type", T), ("delay.start_time", T), ("delay.end_time", T),
         ("delay.comments", T), ("weather.is_weather_delay", B),
@@ -189,9 +211,9 @@ def _fixture(view: FamilyView) -> Path:
 # --- registry --------------------------------------------------------------
 
 
-def test_the_registry_is_exactly_the_15_evidence_signatures() -> None:
+def test_the_registry_is_exactly_the_17_evidence_signatures() -> None:
     assert {s: a.view for s, a in REGISTRY.items()} == EVIDENCE_SIGNATURES
-    assert len({a.view for a in REGISTRY.values()}) == len(FamilyView) == 15
+    assert len({a.view for a in REGISTRY.values()}) == len(FamilyView) == 17
     for signature, adapter in REGISTRY.items():
         assert header_signature(adapter.header) == signature == adapter.signature
         assert adapter.family is FAMILY_OF_VIEW[adapter.view]
@@ -613,3 +635,210 @@ def test_a_vendor_beside_only_the_original_budget_cell_is_vendor_only() -> None:
     assert _buyout_line(budget_only) is LineKind.BUDGET_LINE
     assert _buyout_line(with_vendor) is LineKind.VENDOR_ONLY
     assert _buyout_line(vendor_only) is LineKind.VENDOR_ONLY
+
+
+# --- WP4P-2: change events and the reconciliation view with IDs ---------------
+
+_CHANGE_EVENTS: Final = FamilyView.CHANGE_EVENT_LINES
+_WITH_IDS: Final = FamilyView.RECONCILIATION_WITH_IDS
+
+
+def test_change_event_fixture_mirrors_the_export_shape() -> None:
+    data = _fixture(_CHANGE_EVENTS).read_bytes()
+    plan = derive(prepare_export(data))
+    # Quoted cells carry embedded line breaks: more physical lines than records.
+    assert data.count(b"\n") > len(plan.layer_a.records)
+    assert sum(r.embedded_line_breaks for r in plan.layer_a.rows) == 6
+    assert plan.role_counts[RowRole.GRAND_TOTAL.value] == 1
+    grand = plan.layer_a.rows[-1].cells
+    assert grand[0] == "Grand Totals"
+    assert [i for i, cell in enumerate(grand) if cell != ""] == [0, 10, 11]
+    values = {v.raw_text for line in plan.lines for v in line.values}
+    assert "($250.50)" in values and "$1,000.00" in values
+    assert all(len(line.values[0].raw_text) == 15 for line in plan.lines)
+    cost = [line.values[11].value for line in plan.lines]
+    assert None in cost  # an empty Cost ROM is no value, never a zero
+
+
+def test_paired_change_event_rows_are_two_lines_of_one_record() -> None:
+    """Ruling P2-6: one key, two lines; both kept and both summed (P2-4)."""
+    plan = derive(_prepare(_fixture(_CHANGE_EVENTS)))
+    keys = [line.identity.key for line in plan.lines]
+    assert all(line.identity.state is IdentityState.IDENTIFIED for line in plan.lines)
+    pair = "change_event_line:900000000000011@900000000000101"
+    assert [line.ordinal for line in plan.lines if line.identity.key == pair] == [1, 4]
+    assert len(keys) == 8 and len(set(keys)) == 6
+    # The pair's two rows differ (full row, revenue-only row); neither is dropped.
+    first, second = (line for line in plan.lines if line.identity.key == pair)
+    assert first.values[10].value == Decimal("1000.0000")
+    assert second.values[10].value == Decimal("120.0000")
+    assert second.values[9].raw_text == "" and second.values[11].value is None
+    revenue = [c for c in plan.stated_totals if c.field_key == "change_event_line.revenue_rom"]
+    assert revenue[0].computed_value == Decimal("1434.5000")
+    assert revenue[0].outcome is ReconciliationOutcome.MATCH
+
+
+def test_the_change_event_identity_keys_on_the_ids_not_the_numbers() -> None:
+    plan = derive(_prepare(_fixture(_CHANGE_EVENTS)))
+    for line in plan.lines:
+        event_id, line_id = line.values[0].raw_text, line.values[8].raw_text
+        assert line.identity.key == f"change_event_line:{event_id}@{line_id}"
+
+
+def test_the_change_event_status_map() -> None:
+    plan = derive(_prepare(_fixture(_CHANGE_EVENTS)))
+    assert [line.status_class for line in plan.lines] == [
+        StatusClass.OPEN,
+        StatusClass.OPEN,
+        StatusClass.PENDING,
+        StatusClass.OPEN,
+        StatusClass.CLOSED,
+        StatusClass.PENDING,
+        StatusClass.VOID,
+        StatusClass.PENDING,
+    ]
+    adapter = next(a for a in REGISTRY.values() if a.view is _CHANGE_EVENTS)
+    assert dict(adapter.status_exact) == {
+        "Open": StatusClass.OPEN,
+        "Pending": StatusClass.PENDING,
+        "Closed": StatusClass.CLOSED,
+        "Void": StatusClass.VOID,
+    }
+    assert not adapter.status_prefixes
+    data = _fixture(_CHANGE_EVENTS).read_bytes().replace(b",Void,", b",Voided,", 1)
+    voided = derive(prepare_export(data))
+    assert voided.lines[6].status_class is StatusClass.UNKNOWN
+
+
+def _revenue_total(stated: bytes) -> tuple[ReconciliationOutcome, ReconciliationOutcome]:
+    data = _fixture(_CHANGE_EVENTS).read_bytes()
+    assert data.count(b'"$1,434.50"') == 1
+    plan = derive(prepare_export(data.replace(b'"$1,434.50"', stated)))
+    assert plan.state is DerivationState.CLASSIFIED
+    outcomes = {c.field_key: c.outcome for c in plan.stated_totals}
+    return outcomes["change_event_line.revenue_rom"], outcomes["change_event_line.cost_rom"]
+
+
+def test_a_one_cent_rounding_difference_matches_within_rounding() -> None:
+    """Amendment A1: |computed - stated| <= $0.005 x N (8 revenue cells: $0.04)."""
+    within = ReconciliationOutcome.MATCH_WITHIN_ROUNDING
+    assert _revenue_total(b'"$1,434.50"') == (ReconciliationOutcome.MATCH,) * 2
+    assert _revenue_total(b'"$1,434.51"') == (within, ReconciliationOutcome.MATCH)
+    # The bound is inclusive: exactly $0.04 off is within; the next cent is not.
+    assert _revenue_total(b'"$1,434.54"')[0] is within
+    assert _revenue_total(b'"$1,434.46"')[0] is within
+    assert _revenue_total(b'"$1,434.55"')[0] is ReconciliationOutcome.MISMATCH
+    assert _revenue_total(b'"$1,434.45"')[0] is ReconciliationOutcome.MISMATCH
+
+
+def test_cost_rom_counts_only_its_non_empty_cells() -> None:
+    """N is the column's own non-empty cells: 4 Cost ROM cells bound it at $0.02.
+
+    Counted over every detail row (8) the bound would be $0.04 and admit $0.03.
+    """
+    data = _fixture(_CHANGE_EVENTS).read_bytes()
+    assert data.count(b'"$1,185.25"') == 1
+    costs = [
+        derive(prepare_export(data.replace(b'"$1,185.25"', stated))).stated_totals[1].outcome
+        for stated in (b'"$1,185.27"', b'"$1,185.28"')
+    ]
+    assert costs == [ReconciliationOutcome.MATCH_WITHIN_ROUNDING, ReconciliationOutcome.MISMATCH]
+
+
+def test_every_other_view_keeps_exact_matching() -> None:
+    """Amendment A1 is scoped to `change_event_lines`; v1 and v2 reconciliation stay exact."""
+    assert {a.view for a in REGISTRY.values() if a.grand_rounding_per_cell is not None} == {
+        _CHANGE_EVENTS
+    }
+    adapter = next(a for a in REGISTRY.values() if a.view is _CHANGE_EVENTS)
+    assert adapter.grand_rounding_per_cell == Decimal("0.005")
+    for view, stated, off in (
+        (_WITH_IDS, b"$190.00", b"$190.01"),
+        (FamilyView.RECONCILIATION, b"Grand Totals,,,,,$350.00", b"Grand Totals,,,,,$350.01"),
+    ):
+        data = _fixture(view).read_bytes()
+        assert data.count(stated) == 1
+        plan = derive(prepare_export(data.replace(stated, off)))
+        outcomes = {c.outcome for c in plan.stated_totals if c.scope.value == "grand"}
+        assert ReconciliationOutcome.MISMATCH in outcomes, view
+        assert ReconciliationOutcome.MATCH_WITHIN_ROUNDING not in outcomes, view
+
+
+def test_the_grand_totals_row_is_the_grand_total_role_in_both_new_views() -> None:
+    for view in (_CHANGE_EVENTS, _WITH_IDS):
+        plan = derive(_prepare(_fixture(view)))
+        roles = [row.role for row in plan.rows]
+        assert roles[-1] is RowRole.GRAND_TOTAL and roles.count(RowRole.GRAND_TOTAL) == 1
+        assert all(role is RowRole.DETAIL for role in roles[:-1])
+        assert len(plan.lines) == len(roles) - 1
+        assert {c.scope.value for c in plan.stated_totals} == {"grand"}
+
+
+def test_reconciliation_with_ids_lines_status_and_identity() -> None:
+    plan = derive(_prepare(_fixture(_WITH_IDS)))
+    assert [(line.line_kind, line.status_class, line.identity.key) for line in plan.lines] == [
+        (LineKind.PRIME_PCO_LINE, StatusClass.APPROVED, "pco_id:900000000000501"),
+        (LineKind.PRIME_PCO_LINE, StatusClass.APPROVED, "pco_id:900000000000501"),
+        (LineKind.PRIME_PCO_LINE, StatusClass.PENDING, "pco_id:900000000000502"),
+        (LineKind.PRIME_PCO_LINE, StatusClass.PENDING, "pco_id:900000000000503"),
+        (LineKind.PRIME_PCO_LINE, StatusClass.VOID, "pco_id:900000000000504"),
+        (LineKind.PRIME_PCO_LINE, StatusClass.PENDING, "pco_id:900000000000505"),
+        (LineKind.PRIME_PCO_LINE, StatusClass.PENDING, "pco_id:900000000000506"),
+        (LineKind.COMMITMENT_CO_LINE, StatusClass.APPROVED, "commitment_co_id:900000000000701"),
+        (LineKind.COMMITMENT_CO_LINE, StatusClass.APPROVED, "commitment_co_id:900000000000702"),
+        (LineKind.COMMITMENT_CO_LINE, StatusClass.APPROVED, "commitment_co_id:900000000000703"),
+    ]
+    # Rows without a Prime CO exist; commitment-only rows have no PCO and no Prime CO.
+    assert any(line.values[0].raw_text == "" for line in plan.lines[:7])
+    for line in plan.lines[7:]:
+        assert all(v.raw_text == "" for v in line.values[:9])
+    # Non-unique commitment numbers, unique commitment IDs: no ambiguity reason.
+    numbers = [line.values[10].raw_text for line in plan.lines[7:]]
+    assert numbers.count("1") == 2
+    assert len({line.identity.key for line in plan.lines[7:]}) == 3
+    assert all(line.identity_reason is None for line in plan.lines)
+
+
+def test_reconciliation_with_ids_identity_falls_back_to_the_prime_co_id() -> None:
+    from my_pa.infrastructure.project_reports.pulse_csv import _reconciliation_ids_identity
+
+    row = derive(_prepare(_fixture(_WITH_IDS))).rows[0]
+    prime_only = (
+        "900000000000601",
+        "001",
+        "",
+        "",
+        "",
+        "Approved",
+        "",
+        "$1.00",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+    )
+    neither = ("", "", "", "", "", "Approved", "", "$1.00", "", "", "", "", "", "")
+    identity, reason = _reconciliation_ids_identity(prime_only, row, LineKind.PRIME_PCO_LINE)
+    assert (identity.key, reason) == ("prime_co_id:900000000000601", None)
+    identity, reason = _reconciliation_ids_identity(neither, row, LineKind.PRIME_PCO_LINE)
+    assert (identity.state, reason) == (IdentityState.IDENTITY_MISSING, RowReason.IDENTITY_MISSING)
+
+
+def test_the_v1_reconciliation_view_is_unchanged_by_wp4p_2() -> None:
+    """Ruling P2-1: `reconciliation` keeps its 11 columns, grouping and snapshot scope."""
+    adapter = next(a for a in REGISTRY.values() if a.view is FamilyView.RECONCILIATION)
+    assert len(adapter.fields) == 11 and adapter.keys.level1 == 0
+    plan = derive(_prepare(_fixture(FamilyView.RECONCILIATION)))
+    assert all(line.identity.state is IdentityState.SNAPSHOT_SCOPED for line in plan.lines)
+
+
+def test_the_new_views_carry_no_project_number_cross_check() -> None:
+    for view in (_CHANGE_EVENTS, _WITH_IDS):
+        plan = derive(_prepare(_fixture(view)), project_number="SYN-0002")
+        assert plan.cross_check is None and plan.state is DerivationState.CLASSIFIED
+    buyout = derive(_prepare(_fixture(FamilyView.BUYOUT_SUMMARY)), project_number=PROJECT)
+    with_ids = derive(_prepare(_fixture(_WITH_IDS)))
+    # The buyout pair reads the v1 view only.
+    assert pair_cross_report(buyout, with_ids).outcome is ReconciliationOutcome.NOT_CHECKED

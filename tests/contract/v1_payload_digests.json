@@ -167,9 +167,81 @@
       "reason": "WP5-2 V2-1..V2-4: ranking v2, automated senders, rfis_reason and clarity descriptions (communications contract section 15 'As built in WP5-2', ADR-022)",
       "section": "tools",
       "to": "d02319f379780ed9ec78236d2c1517448403d7ddfcb3c42a71b410315d8e7998"
+    },
+    {
+      "date": "2026-11-29",
+      "from": "2d678389c451245076ddb69b6e1eaf59f717c4b0c060c6107272a9fda24f2564",
+      "kind": "changed",
+      "name": "project_reports.catalog",
+      "reason": "WP4P-2 P2-7: the record_family enum gains change_events (additive; no capability or purpose)",
+      "section": "tools",
+      "to": "9a9a09277c3d85397d88a5eb41b1af5d4121e192aa3a516035b09f4d5a74c5cd"
+    },
+    {
+      "date": "2026-11-29",
+      "from": "5251ab29c5d3ad55c0e7b0dacf28a9bfc5743a5e8a413fbb1e6114dc8c208951",
+      "kind": "changed",
+      "name": "project_reports.coverage",
+      "reason": "WP4P-2 P2-7: the record_family enum gains change_events (additive; no capability or purpose)",
+      "section": "tools",
+      "to": "008cc963027cac19b7fc4ed9dca0ca1859691e80d63a5e7e6a77472a3b8bac25"
+    },
+    {
+      "date": "2026-11-29",
+      "from": "8beaa5bcf34786805697ba08ef7fbdd2c6dc7df628969b22759012ebb24c0dd5",
+      "kind": "changed",
+      "name": "project_reports.query",
+      "reason": "WP4P-2 P2-7: the record_family enum gains change_events and the measures enum grows from 22 to 27 names (change_event_lines.change_event_line.revenue_rom, .cost_rom and .record_count; reconciliation_with_ids.prime_co_line.amount and .commitment_co_line.amount); additive, no capability or purpose",
+      "section": "tools",
+      "to": "781a16503f43dccef73834559778996b0f96b50877e45e8e9fa5030e9b0e3fba"
+    },
+    {
+      "date": "2026-11-29",
+      "from": "73da67ebf86b626db86f0fa3a4c7bbd08ef4eca390c4736239ddabc4a8e325ac",
+      "kind": "changed",
+      "name": "project_reports.record_history",
+      "reason": "WP4P-2 P2-7: the record_family enum gains change_events (additive; no capability or purpose)",
+      "section": "tools",
+      "to": "28ec901af7682e1a7b260d6b1d57cece8e07ad88da81fa50224ebc6c681bd0c2"
+    },
+    {
+      "date": "2026-11-29",
+      "from": "d02319f379780ed9ec78236d2c1517448403d7ddfcb3c42a71b410315d8e7998",
+      "kind": "changed",
+      "name": "meetings.context.read",
+      "reason": "WP4P-2 P2-7: the versions vocabulary text names the change_events family and the change_event_lines and reconciliation_with_ids views (description only; meeting context still reads RFI-family counts only)",
+      "section": "tools",
+      "to": "f2a84f447b76899fc3a8f5c34899549dcc7bf1b646b322beccb5175e5bc9fee4"
+    },
+    {
+      "date": "2026-11-29",
+      "from": "f2a84f447b76899fc3a8f5c34899549dcc7bf1b646b322beccb5175e5bc9fee4",
+      "kind": "changed",
+      "name": "meetings.context.read",
+      "reason": "WP4P-2 Amendment A1: the counts qualifier vocabulary names total_matched_within_rounding (description only; meeting context still counts the RFI families only)",
+      "section": "tools",
+      "to": "155f8f6c4b32e8008d9eb9226c47ff880756ab86b39ffa2094761d7439a45df5"
+    },
+    {
+      "date": "2026-11-29",
+      "from": "781a16503f43dccef73834559778996b0f96b50877e45e8e9fa5030e9b0e3fba",
+      "kind": "changed",
+      "name": "project_reports.query",
+      "reason": "WP4P-2 Amendment A1: the description and measures text state the change_event_lines rounding bound (at most $0.005 per non-empty cell, inclusive), the source_totals outcome match_within_rounding and the total_matched_within_rounding qualifier on every measure of such a version; additive",
+      "section": "tools",
+      "to": "117ddd2aa3ed520d045110e779859d6b477c49877f71f02c371688b5fe696ba3"
+    },
+    {
+      "date": "2026-11-29",
+      "from": "9af167b6128bd2d040317297e004b6339bd28884405251d2db7912d27771588c",
+      "kind": "changed",
+      "name": "project_reports.compare",
+      "reason": "WP4P-2 Amendment A1: the description and series_id text state that any measures_delta carries total_matched_within_rounding when either side's stated total matched only within the export's rounding (change_event_lines, $0.005 per cell); additive",
+      "section": "tools",
+      "to": "19a537deffff51b062af77cb7d4fd8b8c077dd7f00e119e568bc369dfc3f943e"
     }
   ],
-  "seal": "2df054bc672ac2b806f06c9f2185211b959c0aa18c451b91c763853b68b6d704",
+  "seal": "1251f36894818cbe3f658372f789f595bc0cad01beaab1172303fb4ffef483c1",
   "tools": {
     "canvas.workspace.get": "65876ad8f7197a4e8465b3a9019dd234b782f605dfda37d10c1026b660941fb3",
     "canvas.workspace.put": "985bbd6cd28bbaffe0520daa1883b0503a592f4369171a366ca14de8b43a5a8b",
@@ -361,7 +433,7 @@
     "knowledge.read": "3fd14338a32589a1bac799a547ebc1b76245035791ec25f08545b001e6236d85",
     "knowledge.reveal": "3b6382065901930ab2bd17a4c5e2f0c03e9a562e73917a77373e9d6cbf9ef580",
     "knowledge.search": "91bfa2a647992147e862a63622fdddada3a845228e80812ab1509836de0a6960",
-    "meetings.context.read": "d02319f379780ed9ec78236d2c1517448403d7ddfcb3c42a71b410315d8e7998",
+    "meetings.context.read": "155f8f6c4b32e8008d9eb9226c47ff880756ab86b39ffa2094761d7439a45df5",
     "meetings.create": "91e75e369dd1b3890f5963a5f8193e94c121292aa1a2365c3d223ca1a93ef4d7",
     "meetings.list": "fd6b857004d8905d125a22fc4afba8ee5121cac22c7d87a34bd9c47ddba18cb2",
     "meetings.notes.read_version": "6d33ed547df8c869cd05db054a28740fd7f0be2d107ab9b64e152441d7b753ea",
@@ -377,11 +449,11 @@
     "programs.overview": "28a20ac098b923d152829f14e24f75d94014fe225cd04f84e9df80500b09f850",
     "project_controls.configure": "3a3c2ca1101aec02551e33f9a77685599984d32b134b0fa417d9fd157d590751",
     "project_controls.status": "bf7f9192978f1785b0939d890a89c3b562db9125d34cb44f988d990e2bbc509c",
-    "project_reports.catalog": "2d678389c451245076ddb69b6e1eaf59f717c4b0c060c6107272a9fda24f2564",
-    "project_reports.compare": "9af167b6128bd2d040317297e004b6339bd28884405251d2db7912d27771588c",
-    "project_reports.coverage": "5251ab29c5d3ad55c0e7b0dacf28a9bfc5743a5e8a413fbb1e6114dc8c208951",
-    "project_reports.query": "8beaa5bcf34786805697ba08ef7fbdd2c6dc7df628969b22759012ebb24c0dd5",
-    "project_reports.record_history": "73da67ebf86b626db86f0fa3a4c7bbd08ef4eca390c4736239ddabc4a8e325ac",
+    "project_reports.catalog": "9a9a09277c3d85397d88a5eb41b1af5d4121e192aa3a516035b09f4d5a74c5cd",
+    "project_reports.compare": "19a537deffff51b062af77cb7d4fd8b8c077dd7f00e119e568bc369dfc3f943e",
+    "project_reports.coverage": "008cc963027cac19b7fc4ed9dca0ca1859691e80d63a5e7e6a77472a3b8bac25",
+    "project_reports.query": "117ddd2aa3ed520d045110e779859d6b477c49877f71f02c371688b5fe696ba3",
+    "project_reports.record_history": "28ec901af7682e1a7b260d6b1d57cece8e07ad88da81fa50224ebc6c681bd0c2",
     "record_events.list": "1efe7e2fb210ad5cec490222b0c221377e2df62ca4bcaf0f05b9c791a896ced1",
     "record_events.provenance": "3f30d92e5aedac32468ebb2271dda8fd5742d4afbcdf20ef4b26a95997f9ff7c",
     "records.associations.assert": "539f2144d0157da5d87e912812de345d0af90774f6043c495cf21dc95eb7b149",

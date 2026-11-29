@@ -57,14 +57,14 @@ def test_the_signature_fixtures_aggregate(capsys: pytest.CaptureFixture[str]) ->
     assert document["tool"] == "project_reports_file_aggregate"
     assert document["reader_version"] == READER_VERSION
     counts = document["counts"]
-    assert counts["files.total"] == counts["files.prepared"] == 15
-    assert counts["signatures.distinct"] == counts["signatures.registered_distinct"] == 15
-    assert counts["derivations.classified"] == 15
+    assert counts["files.total"] == counts["files.prepared"] == 17
+    assert counts["signatures.distinct"] == counts["signatures.registered_distinct"] == 17
+    assert counts["derivations.classified"] == 17
     assert counts["rows.data"] == sum(
         counts[f"rows.by_role.{r}"]
         for r in ("detail", "group_header", "grand_total", "spacer", "grouping_only", "malformed")
     )
-    assert counts["completeness.populated"] == 13
+    assert counts["completeness.populated"] == 15
     assert counts["completeness.valid_empty"] == counts["completeness.grouping_only"] == 1
     assert counts["cross_checks.match"] == 3 and counts["cross_report.match"] == 1
     assert counts["reconciliation.mismatch_total"] == 0
@@ -145,7 +145,7 @@ def _expect_file(tmp_path: Path, counts: dict[str, int]) -> Path:
 
 def test_expect_match_exits_zero(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     expected = _expect_file(
-        tmp_path, {"files.total": 15, "cross_report.match": 1, "rows.by_role.malformed": 0}
+        tmp_path, {"files.total": 17, "cross_report.match": 1, "rows.by_role.malformed": 0}
     )
     code, document, _ = _run(capsys, str(SIGNATURES), "--expect", str(expected))
     assert code == 0
@@ -155,12 +155,12 @@ def test_expect_match_exits_zero(tmp_path: Path, capsys: pytest.CaptureFixture[s
 def test_expect_mismatch_exits_non_zero_with_only_keys_and_integers(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    expected = _expect_file(tmp_path, {"files.total": 16, "cross_report.match": 1})
+    expected = _expect_file(tmp_path, {"files.total": 18, "cross_report.match": 1})
     code, document, _ = _run(capsys, str(SIGNATURES), "--expect", str(expected))
     assert code == 1
     assert document["expect"] == {
         "asserted": 2,
-        "differing": [{"key": "files.total", "expected": 16, "actual": 15}],
+        "differing": [{"key": "files.total", "expected": 18, "actual": 17}],
     }
 
 
@@ -280,7 +280,7 @@ def test_an_internal_error_is_counted_without_content(
 
     monkeypatch.setattr(aggregate_cli, "derive", boom)
     code, document, out = _run(capsys, str(SIGNATURES))
-    assert code == 1 and document["counts"]["files.internal_error"] == 15
+    assert code == 1 and document["counts"]["files.internal_error"] == 17
     assert "Synthetic" not in out
 
 

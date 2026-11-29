@@ -10874,6 +10874,14 @@ class _ProjectReports(ProjectReportsRepository):
                 or (total.computed_value is not None and total.computed_value != total.value)
             ):
                 self._refuse(_CHECK, "a_matched_stated_total_equals_its_sum")
+            # Every operand is NOT NULL-tested, so a NULL value or sum is refused.
+            if total.outcome is outcome.MATCH_WITHIN_ROUNDING and (
+                total.scope is not ProjectReportTotalScope.GRAND
+                or total.value is None
+                or total.computed_value is None
+                or total.computed_value == total.value
+            ):
+                self._refuse(_CHECK, "a_rounded_stated_total_is_an_inexact_grand_sum")
             if (total.additivity.value == "additive") != (total.outcome is not outcome.NOT_CHECKED):
                 self._refuse(_CHECK, "a_stated_total_is_checked_exactly_when_additive")
             group = total.scope is ProjectReportTotalScope.GROUP

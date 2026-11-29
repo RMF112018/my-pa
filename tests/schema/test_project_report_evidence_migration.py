@@ -55,6 +55,15 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import Engine, Table, delete, insert, select, text, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DBAPIError
+from tests.schema.project_report_change_events_vocabulary_contract import (
+    WP4P2_ADDED,
+    WP4P2_FAMILIES,
+    WP4P2_LINE_KINDS,
+    WP4P2_OUTCOMES,
+    WP4P2_PAIRS,
+    WP4P2_RESTATED,
+    WP4P2_VIEWS,
+)
 
 from my_pa.domain.project_reports import model
 from my_pa.domain.project_reports.reconciliation import CROSS_CHECK_KIND
@@ -209,7 +218,8 @@ def test_the_frozen_ddl_names_every_declared_column_constraint_and_index(table: 
     for column in table.c:
         assert re.search(rf"\b{column.name}\b", source), column.name
     for constraint in table.constraints:
-        if constraint.name is not None:
+        # The CHECK a later revision adds (WP4P-2 A1) is that revision's to name.
+        if constraint.name is not None and (table.name, constraint.name) != WP4P2_ADDED:
             assert str(constraint.name) in source, constraint.name
     for index in table.indexes:
         assert f"INDEX {index.name} ON knowledge.{table.name}" in flat, index.name
@@ -233,7 +243,8 @@ def test_every_new_name_fits_a_postgresql_identifier() -> None:
 
 
 #: `(constraint, live closed set)`: each frozen IN-list equals the domain's set,
-#: so a member added on either side is a reviewed change on both.
+#: so a member added on either side is a reviewed change on both. The names a
+#: later revision admits (WP4P-2, `106f6d1e620b`) are set aside.
 _FROZEN_SETS: Final = (
     ("a_binding_revision_state_is_known", _values(model.BindingState)),
     ("a_binding_state_is_known", _values(model.BindingState)),
@@ -242,24 +253,24 @@ _FROZEN_SETS: Final = (
     ("a_report_row_terminator_is_known", _values(Terminator)),
     ("a_derivation_state_is_known", _values(model.DerivationState)),
     ("a_derivation_quarantine_reason_is_known", _values(model.QuarantineReason)),
-    ("a_derivation_family_is_known", _values(model.RecordFamily)),
-    ("a_derivation_view_is_known", _values(model.FamilyView)),
+    ("a_derivation_family_is_known", _values(model.RecordFamily) - WP4P2_FAMILIES),
+    ("a_derivation_view_is_known", _values(model.FamilyView) - WP4P2_VIEWS),
     ("a_derivation_completeness_is_known", _values(model.CompletenessClass)),
     ("a_derivation_trigger_is_known", _values(model.DerivationTrigger)),
     ("a_row_role_is_known", _values(model.RowRole)),
-    ("a_report_record_family_is_known", _values(model.RecordFamily)),
+    ("a_report_record_family_is_known", _values(model.RecordFamily) - WP4P2_FAMILIES),
     ("a_report_record_identity_basis_is_known", _values(model.IdentityBasis)),
-    ("a_report_line_family_is_known", _values(model.RecordFamily)),
-    ("a_report_line_view_is_known", _values(model.FamilyView)),
-    ("a_report_line_kind_is_known", _values(model.LineKind)),
+    ("a_report_line_family_is_known", _values(model.RecordFamily) - WP4P2_FAMILIES),
+    ("a_report_line_view_is_known", _values(model.FamilyView) - WP4P2_VIEWS),
+    ("a_report_line_kind_is_known", _values(model.LineKind) - WP4P2_LINE_KINDS),
     ("a_report_line_identity_state_is_known", _values(model.IdentityState)),
     ("a_report_line_observation_state_is_known", _values(model.ObservationState)),
     ("a_report_line_status_class_is_known", _values(model.StatusClass)),
     ("a_line_value_kind_is_known", _values(model.ValueKind)),
     ("a_stated_total_scope_is_known", _values(model.TotalScope)),
     ("a_stated_total_additivity_is_known", _values(model.Additivity)),
-    ("a_stated_total_outcome_is_known", _values(model.ReconciliationOutcome)),
-    ("a_cross_check_outcome_is_known", _values(model.ReconciliationOutcome)),
+    ("a_stated_total_outcome_is_known", _values(model.ReconciliationOutcome) - WP4P2_OUTCOMES),
+    ("a_cross_check_outcome_is_known", _values(model.ReconciliationOutcome) - WP4P2_OUTCOMES),
     ("a_cross_check_kind_is_known", {CROSS_CHECK_KIND}),
 )
 
@@ -276,7 +287,8 @@ def test_the_frozen_literals() -> None:
     assert "SET LOCAL lock_timeout = '10s'" in flat
     # The view pairs are exactly the domain's view-to-family map.
     pairs = set(re.findall(r"\('([a-z_]+)', '([a-z_]+)'\)", flat))
-    assert {(f.value, v.value) for v, f in model.FAMILY_OF_VIEW.items()} <= pairs
+    live = {(f.value, v.value) for v, f in model.FAMILY_OF_VIEW.items()}
+    assert live - WP4P2_PAIRS <= pairs and not WP4P2_PAIRS & pairs
     # Money and numbers at four decimal places.
     assert flat.count("NUMERIC(20, 4)") == 5
     # The cross-check role guard names the kind and the two views by their values.
@@ -464,6 +476,10 @@ def test_the_revision_builds_exactly_the_catalog_tables_py_declares(engine: Engi
         declared = _shape(engine)
     finally:
         METADATA.drop_all(engine, tables=list(PROJECT_REPORT_TABLES))
+    # The CHECKs a later revision restates (WP4P-2) are that revision's to prove.
+    restated = {(table, name) for table, name in WP4P2_RESTATED} | {WP4P2_ADDED}
+    for shape in (migrated, declared):
+        shape["constraints"] = {r for r in shape["constraints"] if (r[0], r[1]) not in restated}
     for key in _CATALOG_QUERIES:
         assert migrated[key] == declared[key], (
             key,
@@ -1622,7 +1638,8 @@ def test_every_check_refuses_its_case_alone(seeded: tuple[Engine, _Seed]) -> Non
         if type(constraint).__name__ == "CheckConstraint"
         and not str(constraint.name).endswith("_is_an_opaque_identifier")
     }
-    assert declared - covered == set()
+    # The CHECK a later revision adds (WP4P-2 A1) is proved alone by that revision's test.
+    assert declared - covered == {WP4P2_ADDED}
 
 
 def _identifier_cases(s: _Seed) -> list[tuple[str, str, dict[str, object]]]:

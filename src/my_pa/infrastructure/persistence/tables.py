@@ -17115,6 +17115,14 @@ def _report_token(column: str, *, name: str, nullable: bool = False) -> CheckCon
     return CheckConstraint(f"{column} IS NULL OR {rule}" if nullable else rule, name=name)
 
 
+#: A cross-check is exact: `match_within_rounding` is a stated-total outcome only.
+_PROJECT_REPORT_CROSS_CHECK_OUTCOMES: Final = frozenset(
+    outcome.value
+    for outcome in ReconciliationOutcome
+    if outcome is not ReconciliationOutcome.MATCH_WITHIN_ROUNDING
+)
+
+
 def _report_view_pairs() -> str:
     return ", ".join(
         f"('{family.value}', '{view.value}')" for view, family in FAMILY_OF_VIEW.items()
@@ -17988,6 +17996,13 @@ project_report_stated_totals = Table(
         f"outcome <> '{ReconciliationOutcome.NOT_CHECKED.value}' OR computed_value IS NULL",
         name="an_unchecked_stated_total_holds_no_sum",
     ),
+    # WP4P-2 Amendment A1: only a grand total, inexact, with both values.
+    CheckConstraint(
+        f"outcome <> '{ReconciliationOutcome.MATCH_WITHIN_ROUNDING.value}' "
+        f"OR (scope = '{TotalScope.GRAND.value}' AND value IS NOT NULL "
+        "AND computed_value IS NOT NULL AND computed_value <> value)",
+        name="a_rounded_stated_total_is_an_inexact_grand_sum",
+    ),
     ForeignKeyConstraint(
         ["principal_id", "derivation_id", "row_ordinal", "row_role"],
         [
@@ -18038,7 +18053,7 @@ project_report_cross_checks = Table(
         "date_label IS NULL OR date_label ~ '^[0-9]{8}$'",
         name="a_cross_check_date_label_is_a_date_prefix",
     ),
-    _one_of("outcome", ReconciliationOutcome, name="a_cross_check_outcome_is_known"),
+    _one_of("outcome", _PROJECT_REPORT_CROSS_CHECK_OUTCOMES, name="a_cross_check_outcome_is_known"),
     CheckConstraint(
         "left_derivation_id <> right_derivation_id", name="a_cross_check_names_two_derivations"
     ),

@@ -471,6 +471,16 @@ def test_a_rounded_total_is_only_an_inexact_grand_sum(engine: Engine) -> None:
     refused_cases = (
         ("a_rounded_stated_total_is_an_inexact_grand_sum", {"computed_value": Decimal("3.01")}),
         ("a_rounded_stated_total_is_an_inexact_grand_sum", {"value": None, "raw_text": ""}),
+        (
+            "a_rounded_stated_total_is_an_inexact_grand_sum",
+            {
+                "row_ordinal": 1,
+                "row_role": "group_header",
+                "scope": "group",
+                "group_level": 1,
+                "group_key": "Group A",
+            },
+        ),
         ("a_matched_stated_total_equals_its_sum", {"outcome": "match"}),
     )
     for constraint, overrides in refused_cases:

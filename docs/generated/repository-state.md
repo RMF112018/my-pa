@@ -21,8 +21,8 @@ plans link here instead of restating them.
 
 | Figure | Current |
 |---|---|
-| Alembic head | `7f4d9ac28631` |
-| Alembic revisions | 139 |
+| Alembic head | `106f6d1e620b` |
+| Alembic revisions | 140 |
 
 ## Vocabulary
 
@@ -47,7 +47,7 @@ plans link here instead of restating them.
 |---|---|
 | Published tools with an accepted payload digest | 317 |
 | v1 view models with an accepted field digest | 40 |
-| Acceptance ledger entries | 18 |
+| Acceptance ledger entries | 22 |
 
 ## Test tiers and corpora
 

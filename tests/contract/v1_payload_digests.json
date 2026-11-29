@@ -167,9 +167,45 @@
       "reason": "WP5-2 V2-1..V2-4: ranking v2, automated senders, rfis_reason and clarity descriptions (communications contract section 15 'As built in WP5-2', ADR-022)",
       "section": "tools",
       "to": "d02319f379780ed9ec78236d2c1517448403d7ddfcb3c42a71b410315d8e7998"
+    },
+    {
+      "date": "2026-11-29",
+      "from": "2d678389c451245076ddb69b6e1eaf59f717c4b0c060c6107272a9fda24f2564",
+      "kind": "changed",
+      "name": "project_reports.catalog",
+      "reason": "WP4P-2 P2-7: the record_family enum gains change_events (additive; no capability or purpose)",
+      "section": "tools",
+      "to": "9a9a09277c3d85397d88a5eb41b1af5d4121e192aa3a516035b09f4d5a74c5cd"
+    },
+    {
+      "date": "2026-11-29",
+      "from": "5251ab29c5d3ad55c0e7b0dacf28a9bfc5743a5e8a413fbb1e6114dc8c208951",
+      "kind": "changed",
+      "name": "project_reports.coverage",
+      "reason": "WP4P-2 P2-7: the record_family enum gains change_events (additive; no capability or purpose)",
+      "section": "tools",
+      "to": "008cc963027cac19b7fc4ed9dca0ca1859691e80d63a5e7e6a77472a3b8bac25"
+    },
+    {
+      "date": "2026-11-29",
+      "from": "8beaa5bcf34786805697ba08ef7fbdd2c6dc7df628969b22759012ebb24c0dd5",
+      "kind": "changed",
+      "name": "project_reports.query",
+      "reason": "WP4P-2 P2-7: the record_family enum gains change_events (additive; no capability or purpose)",
+      "section": "tools",
+      "to": "781a16503f43dccef73834559778996b0f96b50877e45e8e9fa5030e9b0e3fba"
+    },
+    {
+      "date": "2026-11-29",
+      "from": "73da67ebf86b626db86f0fa3a4c7bbd08ef4eca390c4736239ddabc4a8e325ac",
+      "kind": "changed",
+      "name": "project_reports.record_history",
+      "reason": "WP4P-2 P2-7: the record_family enum gains change_events (additive; no capability or purpose)",
+      "section": "tools",
+      "to": "28ec901af7682e1a7b260d6b1d57cece8e07ad88da81fa50224ebc6c681bd0c2"
     }
   ],
-  "seal": "2df054bc672ac2b806f06c9f2185211b959c0aa18c451b91c763853b68b6d704",
+  "seal": "80925862398763e4dd004287215584a1f0ad753ab67a4b3d96db007d880f9ada",
   "tools": {
     "canvas.workspace.get": "65876ad8f7197a4e8465b3a9019dd234b782f605dfda37d10c1026b660941fb3",
     "canvas.workspace.put": "985bbd6cd28bbaffe0520daa1883b0503a592f4369171a366ca14de8b43a5a8b",
@@ -377,11 +413,11 @@
     "programs.overview": "28a20ac098b923d152829f14e24f75d94014fe225cd04f84e9df80500b09f850",
     "project_controls.configure": "3a3c2ca1101aec02551e33f9a77685599984d32b134b0fa417d9fd157d590751",
     "project_controls.status": "bf7f9192978f1785b0939d890a89c3b562db9125d34cb44f988d990e2bbc509c",
-    "project_reports.catalog": "2d678389c451245076ddb69b6e1eaf59f717c4b0c060c6107272a9fda24f2564",
+    "project_reports.catalog": "9a9a09277c3d85397d88a5eb41b1af5d4121e192aa3a516035b09f4d5a74c5cd",
     "project_reports.compare": "9af167b6128bd2d040317297e004b6339bd28884405251d2db7912d27771588c",
-    "project_reports.coverage": "5251ab29c5d3ad55c0e7b0dacf28a9bfc5743a5e8a413fbb1e6114dc8c208951",
-    "project_reports.query": "8beaa5bcf34786805697ba08ef7fbdd2c6dc7df628969b22759012ebb24c0dd5",
-    "project_reports.record_history": "73da67ebf86b626db86f0fa3a4c7bbd08ef4eca390c4736239ddabc4a8e325ac",
+    "project_reports.coverage": "008cc963027cac19b7fc4ed9dca0ca1859691e80d63a5e7e6a77472a3b8bac25",
+    "project_reports.query": "781a16503f43dccef73834559778996b0f96b50877e45e8e9fa5030e9b0e3fba",
+    "project_reports.record_history": "28ec901af7682e1a7b260d6b1d57cece8e07ad88da81fa50224ebc6c681bd0c2",
     "record_events.list": "1efe7e2fb210ad5cec490222b0c221377e2df62ca4bcaf0f05b9c791a896ced1",
     "record_events.provenance": "3f30d92e5aedac32468ebb2271dda8fd5742d4afbcdf20ef4b26a95997f9ff7c",
     "records.associations.assert": "539f2144d0157da5d87e912812de345d0af90774f6043c495cf21dc95eb7b149",

@@ -67,8 +67,11 @@ from my_pa.application.errors import (
 )
 from my_pa.contracts.ports import (
     CommunicationMessageRecord,
+    CommunicationMessageStatusRecord,
     CommunicationSearchQuery,
     CommunicationSearchRow,
+    CommunicationStatusSummary,
+    CommunicationStatusViewRecord,
     UnitOfWork,
 )
 from my_pa.domain.common.identifiers import IdKind, InvalidIdentifierError, validate_identifier
@@ -95,12 +98,28 @@ from my_pa.domain.communications.cursor import (
     search_position,
     thread_position,
 )
+from my_pa.domain.communications.forward_keywords import FORWARD_KEYWORDS_VERSION
 from my_pa.domain.communications.identifiers import (
     IDENTIFIER_VERSION,
     IdentifierKind,
     TechnicalIdentifier,
     extract_identifiers,
     normalize_identifier_query,
+)
+from my_pa.domain.communications.mail_status import (
+    RULE_VERSION,
+    VERB_NAMES,
+    FinalStatus,
+    MailStatus,
+    StatusReason,
+    finalize_conversation,
+    finalize_message,
+)
+from my_pa.domain.communications.mail_status import (
+    MessageStatus as StoredMessageStatus,
+)
+from my_pa.domain.communications.mail_status import (
+    StatusBasis as StoredBasis,
 )
 from my_pa.domain.communications.model import FolderRole
 from my_pa.domain.communications.search_query import (
@@ -124,10 +143,15 @@ __all__ = [
     "MAX_QUERY_CHARACTERS",
     "MAX_READ_IDS",
     "MAX_SEARCH_LIMIT",
+    "MAX_STATUS_FILTER",
     "MAX_TERMS",
     "PARTICIPANT_MODES",
     "SCOPE_CHANGED_RESTART_REQUIRED",
     "SNIPPET_CHARACTERS",
+    "STATUSES",
+    "STATUS_NOT_COMPUTED",
+    "STATUS_PARTIAL_STALE",
+    "STATUS_READY",
     "TEXT_FALLBACK_SIMPLE_STOPWORDS",
     "THREAD_PAGE_SIZE",
     "CommunicationsReads",
@@ -185,6 +209,13 @@ _NO_TEXT_BODY_STATES: Final = frozenset({"withheld", "truncated"})
 PARTICIPANT_MODES: Final = ("any", "all")
 COLLAPSE_MODES: Final = ("conversation", "none")
 FOLDER_ROLES: Final = tuple(role.value for role in FolderRole)
+#: WP-MS2 (D0 section 5): a search filters on 1 to 8 distinct final statuses.
+STATUSES: Final = tuple(status.value for status in MailStatus)
+MAX_STATUS_FILTER: Final = 8
+#: `status_state`: no full pass yet (statuses null), some rows stale, or ready.
+STATUS_NOT_COMPUTED: Final = "not_computed"
+STATUS_PARTIAL_STALE: Final = "partial_stale"
+STATUS_READY: Final = "ready"
 _ADDRESS: Final = re.compile(r"\A[^\s@]+@[^\s@]+\Z")
 
 
@@ -204,6 +235,8 @@ class SearchRequest:
     collapse: str = "conversation"
     limit: int = DEFAULT_SEARCH_LIMIT
     cursor: str | None = None
+    #: WP-MS2: keep only conversations whose final status is one of these.
+    status: Sequence[str] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,6 +282,50 @@ class Versions:
     identifier_version: str
     #: Messages whose identifier rows are not (yet) of `identifier_version`.
     identifier_version_pending: int
+    #: WP-MS2: the status rule, the forward keyword list and how many automated
+    #: senders stage B applied (a count, never an address).
+    status_rule: str = RULE_VERSION
+    forward_keywords: str = FORWARD_KEYWORDS_VERSION
+    automated_senders_count: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class StatusPart:
+    """One level of a status after stage B (D0 section 5); `override` is WP-MS3's."""
+
+    status: str
+    basis: str
+    reasons: tuple[str, ...]
+    evidence_message_ids: tuple[str, ...]
+    stale: bool
+
+
+@dataclass(frozen=True, slots=True)
+class StatusView:
+    """A message's status and its conversation's (the message's own when it has none)."""
+
+    conversation: StatusPart | None
+    message: StatusPart | None
+
+
+@dataclass(frozen=True, slots=True)
+class OutlookView:
+    """The message's current client facts: its last action and its follow-up flag."""
+
+    last_verb: int | None
+    last_verb_utc: datetime | None
+    flag_status: str | None
+    flag_start_utc: datetime | None
+    flag_due_utc: datetime | None
+    flag_completed_utc: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class StatusState:
+    """`ready`, `not_computed` or `partial_stale`, with how many messages lack a current row."""
+
+    state: str
+    stale: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,6 +373,7 @@ class SearchResult:
     search_text_version: str
     flags: Flags
     lanes: tuple[Lane, ...]
+    status: StatusView | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,6 +390,7 @@ class SearchAnswer:
     identifiers: tuple[str, ...]
     versions: Versions
     coverage: RangeCoverageView
+    status_state: StatusState = StatusState(STATUS_NOT_COMPUTED, 0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -377,6 +456,8 @@ class ReadMessage:
     search_text: str | None
     truncated: bool
     text_omitted: str | None
+    status: StatusView | None = None
+    outlook: OutlookView | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -386,6 +467,8 @@ class ReadAnswer:
     next_cursor: str | None
     cursor_state: str | None
     identifier_version: str
+    status_state: StatusState = StatusState(STATUS_NOT_COMPUTED, 0)
+    automated_senders_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -443,9 +526,14 @@ class _Search:
     conversation_id: str | None
     collapse: str
     limit: int
+    statuses: tuple[str, ...] = ()
 
     def document(self) -> dict[str, object]:
-        """The request without cursor and limit, as the binding covers it."""
+        """The request without cursor and limit, as the binding covers it.
+
+        WP-MS2: the status filter and the status rule are bound too, so a cursor
+        never continues under another filter or rule.
+        """
         return {
             "collapse": self.collapse,
             "conversation_id": self.conversation_id,
@@ -455,6 +543,8 @@ class _Search:
             "participant_mode": self.participant_mode,
             "participants": list(self.participants),
             "query": self.query,
+            "status": list(self.statuses),
+            "status_rule": RULE_VERSION,
             "to_utc": None if self.to_utc is None else instant_token(self.to_utc),
         }
 
@@ -507,6 +597,7 @@ def normalize_search(request: SearchRequest, identifier_version: str | None) -> 
         raise InvalidRequestError(SafeDetail.LIMIT)
     if request.cursor is not None and not isinstance(request.cursor, str):
         raise InvalidRequestError(SafeDetail.CURSOR)
+    statuses = _statuses(request.status)
     return _Search(
         query=query,
         identifiers=tuple(sorted(requested)),
@@ -518,7 +609,23 @@ def normalize_search(request: SearchRequest, identifier_version: str | None) -> 
         conversation_id=conversation_id,
         collapse=collapse,
         limit=limit,
+        statuses=statuses,
     )
+
+
+def _statuses(value: object) -> tuple[str, ...]:
+    """WP-MS2: 0 (no filter) or 1 to 8 distinct status values; `invalid_request` otherwise."""
+    if isinstance(value, str) or not isinstance(value, Sequence):
+        raise InvalidRequestError(SafeDetail.STATUS)
+    items = tuple(value)
+    if len(items) > MAX_STATUS_FILTER or len(set(items)) != len(items):
+        raise InvalidRequestError(SafeDetail.STATUS)
+    for item in items:
+        if not isinstance(item, str) or item not in STATUSES:
+            raise InvalidRequestError(
+                SafeDetail.STATUS, allowed_values={SafeDetail.STATUS: STATUSES}
+            )
+    return tuple(sorted(items))
 
 
 def check_read_request(request: ReadRequest) -> tuple[str | None, tuple[str, ...]]:
@@ -640,10 +747,14 @@ class CommunicationsReads:
         unit_of_work: Callable[[], AbstractContextManager[UnitOfWork]],
         identifier_version: str = IDENTIFIER_VERSION,
         clock: Callable[[], datetime] = utc_now,
+        automated_senders: Sequence[str] = (),
     ) -> None:
         self._unit_of_work = unit_of_work
         self._identifier_version = identifier_version
         self._clock = clock
+        #: `MY_PA_COMMUNICATIONS_AUTOMATED_SENDERS`, parsed (case-folded ASCII):
+        #: stage B of the status at read time (ruling Q10), never stored.
+        self._automated = tuple(sorted({a.casefold() for a in automated_senders}))
 
     # --- cursors --------------------------------------------------------------------------
 
@@ -684,6 +795,7 @@ class CommunicationsReads:
             identifier_version_pending=repository.count_identifier_version_pending(
                 principal_id, self._identifier_version
             ),
+            automated_senders_count=len(self._automated),
         )
 
     # --- search ---------------------------------------------------------------------------
@@ -707,20 +819,23 @@ class CommunicationsReads:
         with self._unit_of_work() as unit:
             repository = unit.communications
             versions = self._versions(unit, principal_id)
-            coverage = range_view(
-                self._coverage(unit, principal_id), normalized.from_utc, normalized.to_utc
-            )
+            summary = self._coverage(unit, principal_id)
+            coverage = range_view(summary, normalized.from_utc, normalized.to_utc)
             identifiers = tuple(identifier.normalized for identifier in normalized.identifiers)
-            if after is False:
+            status_summary = repository.status_summary(principal_id, rule_version=RULE_VERSION)
+            state = _status_state(status_summary)
+            if after is False or (normalized.statuses and state.state == STATUS_NOT_COMPUTED):
+                # A status filter before the first full pass matches nothing (D0 section 5).
                 return SearchAnswer(
                     results=(),
                     next_cursor=None,
-                    cursor_state=SCOPE_CHANGED_RESTART_REQUIRED,
+                    cursor_state=SCOPE_CHANGED_RESTART_REQUIRED if after is False else None,
                     query_state=None,
                     text_fallback=None,
                     identifiers=identifiers,
                     versions=versions,
                     coverage=coverage,
+                    status_state=state,
                 )
             query, query_state, fallback, english_terms = normalized.query, None, False, False
             if query is not None:
@@ -752,6 +867,8 @@ class CommunicationsReads:
                     folder_role=normalized.folder_role,
                     conversation_id=normalized.conversation_id,
                     collapse=normalized.collapse == "conversation",
+                    statuses=normalized.statuses,
+                    automated_senders=self._automated,
                     after=None
                     if position is None
                     else (
@@ -766,6 +883,13 @@ class CommunicationsReads:
             )
             page = rows[: normalized.limit]
             lanes = repository.list_message_lanes(principal_id, [row.message_id for row in page])
+            statuses = self._statuses(
+                repository.list_status_views(principal_id, [row.message_id for row in page])
+                if page and state.state != STATUS_NOT_COMPUTED
+                else (),
+                status_summary,
+                summary,
+            )
         next_cursor = None
         if len(rows) > normalized.limit and page:
             last = page[-1]
@@ -779,7 +903,10 @@ class CommunicationsReads:
                 )
             )
         return SearchAnswer(
-            results=tuple(_result(row, lanes.get(row.message_id, ())) for row in page),
+            results=tuple(
+                _result(row, lanes.get(row.message_id, ()), statuses.get(row.message_id))
+                for row in page
+            ),
             next_cursor=next_cursor,
             cursor_state=None,
             query_state=query_state,
@@ -787,7 +914,70 @@ class CommunicationsReads:
             identifiers=identifiers,
             versions=versions,
             coverage=coverage,
+            status_state=state,
         )
+
+    # --- status (WP-MS2, D0 section 5) ---------------------------------------------------
+
+    def _statuses(
+        self,
+        views: Sequence[CommunicationStatusViewRecord],
+        status_summary: CommunicationStatusSummary,
+        coverage: CoverageSummary | None,
+    ) -> dict[str, tuple[StatusView, OutlookView]]:
+        """Per message: its status after stage B (and, on a search, the coverage reasons)."""
+        fingerprint = (
+            None if status_summary.state is None else status_summary.state.self_fingerprint
+        )
+        automated = frozenset(self._automated)
+        members: dict[str, list[CommunicationStatusViewRecord]] = {}
+        for view in views:
+            if view.status.conversation_id is not None:
+                members.setdefault(view.status.conversation_id, []).append(view)
+        answers: dict[str, tuple[StatusView, OutlookView]] = {}
+        for view in views:
+            row = view.status
+            stale = row.rule_version != RULE_VERSION or row.self_fingerprint != fingerprint
+            final = finalize_message(
+                row.status,
+                row.basis,
+                row.reasons,
+                row.evidence_message_ids,
+                automation_sensitive=row.automation_sensitive,
+                sender_address=view.sender_address,
+                automated=automated,
+            )
+            message = _part(final, stale, view.message_time, coverage)
+            conversation: StatusPart | None = message
+            if row.conversation_id is not None:
+                stored = view.conversation
+                if stored is None:
+                    conversation = None
+                else:
+                    group = members.get(row.conversation_id, [])
+                    whole = finalize_conversation(
+                        [(_stored(v.status), v.message_time, v.sender_address) for v in group],
+                        automated=automated,
+                    )
+                    conversation = _part(
+                        whole,
+                        stored.rule_version != RULE_VERSION
+                        or stored.self_fingerprint != fingerprint,
+                        stored.latest_message_time,
+                        coverage,
+                    )
+            answers[row.message_id] = (
+                StatusView(conversation=conversation, message=message),
+                OutlookView(
+                    last_verb=row.outlook_last_verb,
+                    last_verb_utc=row.outlook_last_verb_utc,
+                    flag_status=row.outlook_flag_status,
+                    flag_start_utc=row.outlook_flag_start_utc,
+                    flag_due_utc=row.outlook_flag_due_utc,
+                    flag_completed_utc=row.outlook_flag_completed_utc,
+                ),
+            )
+        return answers
 
     # --- read -----------------------------------------------------------------------------
 
@@ -813,13 +1003,15 @@ class CommunicationsReads:
                 for message in unit.communications.list_messages(principal_id, message_ids)
             }
             ordered = [found[message_id] for message_id in message_ids if message_id in found]
-            messages = self._assemble(unit, principal_id, ordered, request.include_text)
+            messages, state = self._assemble(unit, principal_id, ordered, request.include_text)
         return ReadAnswer(
             messages=messages,
             not_found=tuple(message_id for message_id in message_ids if message_id not in found),
             next_cursor=None,
             cursor_state=None,
             identifier_version=self._identifier_version,
+            status_state=state,
+            automated_senders_count=len(self._automated),
         )
 
     def _read_thread(
@@ -844,6 +1036,7 @@ class CommunicationsReads:
                 next_cursor=None,
                 cursor_state=SCOPE_CHANGED_RESTART_REQUIRED,
                 identifier_version=self._identifier_version,
+                automated_senders_count=len(self._automated),
             )
         position = after if isinstance(after, ThreadPosition) else None
         with self._unit_of_work() as unit:
@@ -854,7 +1047,7 @@ class CommunicationsReads:
                 limit=THREAD_PAGE_SIZE + 1,
             )
             page = rows[:THREAD_PAGE_SIZE]
-            messages = self._assemble(unit, principal_id, page, request.include_text)
+            messages, state = self._assemble(unit, principal_id, page, request.include_text)
         next_cursor = None
         if len(rows) > THREAD_PAGE_SIZE:
             last = page[-1]
@@ -872,6 +1065,8 @@ class CommunicationsReads:
             next_cursor=next_cursor,
             cursor_state=None,
             identifier_version=self._identifier_version,
+            status_state=state,
+            automated_senders_count=len(self._automated),
         )
 
     def _assemble(
@@ -880,8 +1075,19 @@ class CommunicationsReads:
         principal_id: str,
         messages: Sequence[CommunicationMessageRecord],
         include_text: bool,
-    ) -> tuple[ReadMessage, ...]:
+    ) -> tuple[tuple[ReadMessage, ...], StatusState]:
         repository = unit.communications
+        status_summary = repository.status_summary(principal_id, rule_version=RULE_VERSION)
+        state = _status_state(status_summary)
+        # The read loads no coverage summary, so the coverage reasons are the
+        # search's alone (D0 section 5: at most 2 extra statements).
+        statuses = self._statuses(
+            repository.list_status_views(principal_id, [m.message_id for m in messages])
+            if messages and state.state != STATUS_NOT_COMPUTED
+            else (),
+            status_summary,
+            None,
+        )
         windows: dict[str, MessageCoverage] = {}
         budget = MAX_ANSWER_TEXT_CHARACTERS
         assembled: list[ReadMessage] = []
@@ -982,9 +1188,11 @@ class CommunicationsReads:
                     search_text=text,
                     truncated=truncated,
                     text_omitted=omitted,
+                    status=status[0] if (status := statuses.get(message.message_id)) else None,
+                    outlook=status[1] if status else None,
                 )
             )
-        return tuple(assembled)
+        return tuple(assembled), state
 
     # --- coverage -------------------------------------------------------------------------
 
@@ -1006,7 +1214,60 @@ def _counted(values: Iterable[str]) -> Mapping[str, int]:
     return dict(sorted(Counter(values).items()))
 
 
-def _result(row: CommunicationSearchRow, lanes: Sequence[tuple[str, str]]) -> SearchResult:
+def _status_state(summary: CommunicationStatusSummary) -> StatusState:
+    state = summary.state
+    if state is None or state.full_pass_rule_version is None:
+        return StatusState(STATUS_NOT_COMPUTED, summary.stale)
+    if state.full_pass_rule_version != RULE_VERSION or summary.stale:
+        return StatusState(STATUS_PARTIAL_STALE, summary.stale)
+    return StatusState(STATUS_READY, 0)
+
+
+def _stored(row: CommunicationMessageStatusRecord) -> StoredMessageStatus:
+    return StoredMessageStatus(
+        message_id=row.message_id,
+        conversation_id=row.conversation_id,
+        status=MailStatus(row.status),
+        basis=StoredBasis(row.basis),
+        reasons=row.reasons,
+        evidence_message_ids=row.evidence_message_ids,
+        automation_sensitive=row.automation_sensitive,
+    )
+
+
+def _part(final: object, stale: bool, at: datetime, coverage: CoverageSummary | None) -> StatusPart:
+    """A final status as answered; on a search, with the read-time coverage reasons."""
+
+    assert isinstance(final, FinalStatus)  # noqa: S101 - the two finalizers' type
+    reasons = list(final.reasons)
+    if coverage is not None:
+        moment = at.replace(microsecond=0)
+        earliest = coverage.intervals[0].start if coverage.intervals else None
+        if earliest is None or moment < earliest:
+            reasons.append(StatusReason.OUTSIDE_COVERAGE.value)
+        if final.status is MailStatus.WAITING_ON_OTHERS:
+            latest = coverage.latest_covered
+            if (
+                latest is None
+                or latest < moment
+                or range_coverage(coverage.intervals, start=moment, end=latest).state
+                is not RangeState.COMPLETE
+            ):
+                reasons.append(StatusReason.COVERAGE_INCOMPLETE_SINCE.value)
+    return StatusPart(
+        status=final.status.value,
+        basis=final.basis.value,
+        reasons=tuple(dict.fromkeys(reasons)),
+        evidence_message_ids=final.evidence_message_ids,
+        stale=stale,
+    )
+
+
+def _result(
+    row: CommunicationSearchRow,
+    lanes: Sequence[tuple[str, str]],
+    status: tuple[StatusView, OutlookView] | None = None,
+) -> SearchResult:
     no_text = row.body_state in _NO_TEXT_BODY_STATES
     return SearchResult(
         message_id=row.message_id,
@@ -1032,6 +1293,7 @@ def _result(row: CommunicationSearchRow, lanes: Sequence[tuple[str, str]]) -> Se
             search_text_flags=row.search_text_flags,
         ),
         lanes=tuple(Lane(role, verification) for role, verification in lanes),
+        status=None if status is None else status[0],
     )
 
 
@@ -1060,6 +1322,46 @@ def _flags(flags: Flags) -> dict[str, object]:
         "participants_disagreed": flags.participants_disagreed,
         "source_unavailable": flags.source_unavailable,
         "search_text_flags": list(flags.search_text_flags),
+    }
+
+
+def _status_part(part: StatusPart | None) -> dict[str, object] | None:
+    if part is None:
+        return None
+    return {
+        "status": part.status,
+        "basis": part.basis,
+        "reasons": list(part.reasons),
+        "evidence_message_ids": list(part.evidence_message_ids),
+        "stale": part.stale,
+        "override": None,
+    }
+
+
+def _status_view(view: StatusView | None) -> dict[str, object] | None:
+    if view is None:
+        return None
+    return {"conversation": _status_part(view.conversation), "message": _status_part(view.message)}
+
+
+def _outlook(view: OutlookView | None) -> dict[str, object] | None:
+    if view is None:
+        return None
+    return {
+        "last_action": None
+        if view.last_verb is None
+        else {
+            "verb": VERB_NAMES.get(view.last_verb, "unrecognized"),
+            "at": _when(view.last_verb_utc),
+        },
+        "flag": None
+        if view.flag_status is None
+        else {
+            "status": view.flag_status,
+            "start": _when(view.flag_start_utc),
+            "due": _when(view.flag_due_utc),
+            "completed": _when(view.flag_completed_utc),
+        },
     }
 
 
@@ -1113,6 +1415,7 @@ def search_payload(answer: SearchAnswer) -> dict[str, object]:
                     {"folder_role": lane.folder_role, "lane_verification": lane.lane_verification}
                     for lane in result.lanes
                 ],
+                "status": _status_view(result.status),
             }
             for result in answer.results
         ],
@@ -1125,8 +1428,13 @@ def search_payload(answer: SearchAnswer) -> dict[str, object]:
             "search_text_versions": list(answer.versions.search_text_versions),
             "identifier_version": answer.versions.identifier_version,
             "identifier_version_pending": answer.versions.identifier_version_pending,
+            "status_rule": answer.versions.status_rule,
+            "forward_keywords": answer.versions.forward_keywords,
+            "automated_senders_count": answer.versions.automated_senders_count,
         },
         "coverage": _range_coverage(answer.coverage),
+        "status_state": answer.status_state.state,
+        "status_stale": answer.status_state.stale,
     }
 
 
@@ -1187,6 +1495,8 @@ def _read_message(message: ReadMessage) -> dict[str, object]:
         "search_text": message.search_text,
         "truncated": message.truncated,
         "text_omitted": message.text_omitted,
+        "status": _status_view(message.status),
+        "outlook": _outlook(message.outlook),
     }
 
 
@@ -1198,6 +1508,13 @@ def read_payload(answer: ReadAnswer) -> dict[str, object]:
         "next_cursor": answer.next_cursor,
         "cursor_state": answer.cursor_state,
         "identifier_version": answer.identifier_version,
+        "status_state": answer.status_state.state,
+        "status_stale": answer.status_state.stale,
+        "status_versions": {
+            "status_rule": RULE_VERSION,
+            "forward_keywords": FORWARD_KEYWORDS_VERSION,
+            "automated_senders_count": answer.automated_senders_count,
+        },
     }
 
 

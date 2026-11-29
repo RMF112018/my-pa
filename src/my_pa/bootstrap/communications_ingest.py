@@ -57,6 +57,11 @@ from my_pa.application.communications_rederive import (
     MAX_REDERIVE_LIMIT,
     CommunicationsRederiver,
 )
+from my_pa.application.communications_status import (
+    DEFAULT_RESTATUS_LIMIT,
+    MAX_RESTATUS_LIMIT,
+    CommunicationsRestatus,
+)
 from my_pa.application.ingestion import IngestionLifecycle, StabilityMemory
 from my_pa.application.meeting_context_measure import DEFAULT_RUNS as DEFAULT_CONTEXT_RUNS
 from my_pa.application.meeting_context_measure import (
@@ -99,14 +104,17 @@ __all__ = [
     "DEFAULT_LOOKBACK_DAYS",
     "DEFAULT_PER_MEETING_LIMIT",
     "DEFAULT_REDERIVE_LIMIT",
+    "DEFAULT_RESTATUS_LIMIT",
     "IDENTIFIER_VERSION",
     "MAX_CONTEXT_MEETINGS",
     "MAX_CONTEXT_RUNS",
     "MAX_LOOKBACK_DAYS",
     "MAX_PER_MEETING_LIMIT",
     "MAX_REDERIVE_LIMIT",
+    "MAX_RESTATUS_LIMIT",
     "communications_handler",
     "communications_rederiver",
+    "communications_restatus",
     "coverage_reader",
     "ingest_unit_of_work",
     "ingest_workspace_stores",
@@ -235,6 +243,11 @@ def communications_rederiver(settings: Settings, engine: Engine) -> Communicatio
         parse=parse_for_ingestion,
         max_bytes=MAX_PUBLICATION_BYTES,
     )
+
+
+def communications_restatus(engine: Engine) -> CommunicationsRestatus:
+    """The WP-MS2 status restatus, verify and sweep over the ingestion transactions (no audit)."""
+    return CommunicationsRestatus(unit_of_work=ingest_unit_of_work(engine))
 
 
 def meeting_context_measurement(

@@ -17,6 +17,7 @@ python apps/cli/communications_ingest.py <assertions> rederive [--source isrc_..
     [--limit N] [--dry-run]
 python apps/cli/communications_ingest.py <assertions> rederive --signals [--source isrc_...] \\
     [--limit N] [--dry-run]
+python apps/cli/communications_ingest.py <assertions> restatus [--limit N] [--dry-run | --verify]
 python apps/cli/communications_ingest.py <assertions> measure-fts [--source isrc_...] [--limit N]
 python apps/cli/communications_ingest.py <assertions> measure-context [--meetings 10] \\
     [--runs 40] [--lookback-days 14] [--per-meeting-limit 15]
@@ -103,6 +104,17 @@ takes no lock. Its counts are the closed `SIGNALS_REDERIVE_COUNT_KEYS`; any
 snapshot left due (`snapshots_unavailable`, `snapshots_unparseable`,
 `snapshots_mismatch`, `snapshots_failed`) makes the exit `3`.
 
+**Restatus (WP-MS2, D0 section 4).** `restatus` recomputes the mail status
+projection (`mail_status_v1`, `application.communications_status`) for at most
+`--limit` due keys (a conversation, or a message without one; default 20,000):
+those with a message lacking a status row, or a row of another rule version or
+self fingerprint. It holds `COMMS_INGEST_LOCK_KEY` for the run (refusing
+`lock_held`); when it leaves nothing due, the state row records the full pass.
+`--dry-run` counts the due keys and writes nothing; `--verify` recomputes every
+key (at most `--limit`) and compares it with what is stored, writing nothing:
+any `verify_mismatches` makes the exit `3`, as does any `batches_failed`. Both
+take no lock. Counts are the closed `RESTATUS_COUNT_KEYS`.
+
 **The FTS measurement (WP4 ruling D4).** `measure-fts` is read-only:
 per-class counts (`identifier`, `name`) of probe terms over stored messages,
 `english` against `simple`, and whether the `english` misses no index covers
@@ -156,13 +168,16 @@ from my_pa.bootstrap.communications_ingest import (
     DEFAULT_LOOKBACK_DAYS,
     DEFAULT_PER_MEETING_LIMIT,
     DEFAULT_REDERIVE_LIMIT,
+    DEFAULT_RESTATUS_LIMIT,
     IDENTIFIER_VERSION,
     MAX_CONTEXT_MEETINGS,
     MAX_CONTEXT_RUNS,
     MAX_LOOKBACK_DAYS,
     MAX_PER_MEETING_LIMIT,
     MAX_REDERIVE_LIMIT,
+    MAX_RESTATUS_LIMIT,
     communications_rederiver,
+    communications_restatus,
     coverage_reader,
     ingest_unit_of_work,
     ingestion_lifecycle,
@@ -477,6 +492,32 @@ def _rederive(
         return run()
 
 
+def _restatus(engine: Engine, principal_id: str, args: argparse.Namespace) -> int:
+    restatus = communications_restatus(engine)
+
+    def run() -> int:
+        report = restatus.restatus(
+            principal_id, limit=args.limit, dry_run=args.dry_run, verify=args.verify
+        )
+        _emit(
+            {
+                "command": "restatus",
+                "dry_run": report.dry_run,
+                "verify": report.verify,
+                "rule_version": report.rule_version,
+                "self_state": report.self_state,
+                "counts": dict(report.counts),
+            }
+        )
+        failed = report.counts.get("batches_failed") or report.counts.get("verify_mismatches")
+        return EXIT_RUN_INCOMPLETE if failed else EXIT_OK
+
+    if args.dry_run or args.verify:  # writes nothing, so it takes no lock
+        return run()
+    with _poll_lock(engine):
+        return run()
+
+
 def _measure_fts(engine: Engine, principal_id: str, args: argparse.Namespace) -> int:
     if args.source is not None:
         _require_source(engine, principal_id, args.source)
@@ -549,6 +590,8 @@ def _dispatch(engine: Engine, settings: Settings, args: argparse.Namespace) -> i
             return _aggregate(engine, principal_id, args)
         case "rederive":
             return _rederive(engine, settings, principal_id, args)
+        case "restatus":
+            return _restatus(engine, principal_id, args)
         case "measure-fts":
             return _measure_fts(engine, principal_id, args)
         case "measure-context":
@@ -714,6 +757,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--signals",
         action="store_true",
         help="backfill the collector 2.1 signal rows of snapshots that have none",
+    )
+
+    restatus = commands.add_parser(
+        "restatus", help="recompute the mail status projection of the due conversations"
+    )
+    restatus.add_argument(
+        "--limit", type=_bounded(MAX_RESTATUS_LIMIT), default=DEFAULT_RESTATUS_LIMIT
+    )
+    restatus_mode = restatus.add_mutually_exclusive_group()
+    restatus_mode.add_argument("--dry-run", action="store_true")
+    restatus_mode.add_argument(
+        "--verify",
+        action="store_true",
+        help="recompute every conversation and compare it with what is stored; write nothing",
     )
 
     measure = commands.add_parser(

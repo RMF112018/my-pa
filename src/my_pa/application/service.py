@@ -18337,13 +18337,16 @@ class ApplicationService:
         version = self._communications_identifier_version
         reads: CommunicationsReads = (
             CommunicationsReads(
-                unit_of_work=lambda: nullcontext(unit_of_work), clock=lambda: authorization.at
+                unit_of_work=lambda: nullcontext(unit_of_work),
+                clock=lambda: authorization.at,
+                automated_senders=self._communications_automated_senders,
             )
             if version is None
             else CommunicationsReads(
                 unit_of_work=lambda: nullcontext(unit_of_work),
                 identifier_version=version,
                 clock=lambda: authorization.at,
+                automated_senders=self._communications_automated_senders,
             )
         )
         principal_id = authorization.principal.principal_id

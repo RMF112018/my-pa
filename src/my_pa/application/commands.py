@@ -72,10 +72,16 @@ from my_pa.application.communications_search import (
     MAX_SEARCH_LIMIT as COMMUNICATIONS_MAX_SEARCH_LIMIT,
 )
 from my_pa.application.communications_search import (
+    MAX_STATUS_FILTER as COMMUNICATIONS_MAX_STATUS_FILTER,
+)
+from my_pa.application.communications_search import (
     MAX_TERMS as COMMUNICATIONS_MAX_TERMS,
 )
 from my_pa.application.communications_search import (
     PARTICIPANT_MODES as COMMUNICATIONS_PARTICIPANT_MODES,
+)
+from my_pa.application.communications_search import (
+    STATUSES as COMMUNICATIONS_STATUSES,
 )
 from my_pa.application.communications_search import (
     CoverageRequest as CommunicationsCoverageRequest,
@@ -13981,7 +13987,12 @@ class SearchCommunications:
     states the search text and identifier versions and the coverage of the
     range searched; `text_fallback` says the stop-word fallback applied and
     `query_state` that the query had no searchable term. Snippets are derived
-    text, at most 300 characters; a withheld body has none.
+    text, at most 300 characters; a withheld body has none. Each result carries
+    its `status` (`mail_status_v1`: replied, forwarded_for_action,
+    forwarded_for_reference, forwarded, waiting_on_me, waiting_on_others,
+    no_action_needed or unknown, with its basis, reasons and evidence ids) for
+    its conversation and itself; `status` filters on the conversation's, and
+    `status_state` says whether every status is current.
     """
 
     capability: ClassVar[Capability] = Capability.COMMUNICATIONS_SEARCH
@@ -14030,6 +14041,18 @@ class SearchCommunications:
                 "default": COMMUNICATIONS_DEFAULT_SEARCH_LIMIT,
             },
             "cursor": _COMMUNICATIONS_CURSOR,
+            "status": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": COMMUNICATIONS_MAX_STATUS_FILTER,
+                "uniqueItems": True,
+                "items": {"type": "string", "enum": list(COMMUNICATIONS_STATUSES)},
+                "description": (
+                    "Keep only conversations whose final status (mail_status_v1, after "
+                    "the automated senders) is one of these; a message without a "
+                    "conversation by its own status."
+                ),
+            },
         }
     )
 
@@ -14044,6 +14067,7 @@ class SearchCommunications:
     collapse: str = "conversation"
     limit: int = COMMUNICATIONS_DEFAULT_SEARCH_LIMIT
     cursor: str | None = None
+    status: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         normalize_communications_search(self.search_request(), None)
@@ -14062,6 +14086,7 @@ class SearchCommunications:
             collapse=self.collapse,
             limit=self.limit,
             cursor=self.cursor,
+            status=self.status,
         )
 
 
@@ -14078,7 +14103,10 @@ class ReadCommunications:
     `text_omitted`). A withheld body has no text, and no raw body is ever
     returned. Unknown ids are listed in `not_found`. A conversation is read in
     time order, 25 per page: pass `next_cursor` back as `cursor`.
-    `include_text: false` omits the text.
+    `include_text: false` omits the text. Each message carries its `status`
+    (`mail_status_v1`, for its conversation and itself, with basis, reasons and
+    evidence ids) and its `outlook` facts (the mail client's last action and
+    follow-up flag); `status_state` says whether every status is current.
     """
 
     capability: ClassVar[Capability] = Capability.COMMUNICATIONS_READ

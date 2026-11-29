@@ -1745,6 +1745,12 @@ def test_the_span_cardinality_triggers_are_deferred_and_leave_no_residue(
             "a_p6_capture_event_extends_its_chain",
             "refuse_smoke_retirement_change",
             "refuse_smoke_retirement_truncate",
+            # Communications WP-MS1 (`dfbe616e7ccd`): append-only and TRUNCATE
+            # refusal on the two signal tables.
+            "communication_observation_signals_are_append_only",
+            "communication_signal_passes_are_append_only",
+            "communication_observation_signals_refuse_truncate",
+            "communication_signal_passes_refuse_truncate",
             "meeting_series_history_rows_are_append_only",
             "meeting_write_requests_complete_once",
             # WP-RE-01. The Record Event revision installs the feed's append-only

@@ -47,7 +47,7 @@ plans link here instead of restating them.
 |---|---|
 | Published tools with an accepted payload digest | 317 |
 | v1 view models with an accepted field digest | 40 |
-| Acceptance ledger entries | 26 |
+| Acceptance ledger entries | 27 |
 
 ## Test tiers and corpora
 
@@ -57,10 +57,10 @@ measurable at collection and is carried (`regen --measure --fast-skipped N`).
 
 | Tier or corpus | Selection | Collected | A green execution requires |
 | --- | --- | --- | --- |
-| FAST | `pytest -m "not slow and not database and not network and not connector and not evaluation and not e2e and not recovery"` | 57,673 | 57,535 passed, 138 skipped |
-| Architecture | `pytest tests/architecture` | 10,589 | 10,589 passed, 0 skipped |
-| Database | `pytest -m "database or recovery or e2e"` | 7,662 | 7,662 passed, 0 skipped |
+| FAST | `pytest -m "not slow and not database and not network and not connector and not evaluation and not e2e and not recovery"` | 57,817 | 57,679 passed, 138 skipped |
+| Architecture | `pytest tests/architecture` | 10,630 | 10,630 passed, 0 skipped |
+| Database | `pytest -m "database or recovery or e2e"` | 7,685 | 7,685 passed, 0 skipped |
 | Evaluation | `pytest -m "evaluation"` | 2 | 2 passed |
-| mypy corpus | `mypy` (`[tool.mypy] files`) | 823 files | no issues found |
-| Source modules | `find src/my_pa -name "*.py"` | 616 |  |
-| Test modules | `find tests -name "test_*.py"` | 1,131 |  |
+| mypy corpus | `mypy` (`[tool.mypy] files`) | 827 files | no issues found |
+| Source modules | `find src/my_pa -name "*.py"` | 619 |  |
+| Test modules | `find tests -name "test_*.py"` | 1,136 |  |

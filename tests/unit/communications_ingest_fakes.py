@@ -74,6 +74,66 @@ class GuardRefusalError(Exception):
     """What a database guard would have refused (a trigger or a unique index)."""
 
 
+_STATES = frozenset({"absent", "invalid", "present"})
+_FLAG_STATES = frozenset({"absent", "invalid", "present", "unrecognized"})
+_FLAG_STATUSES = frozenset({"complete", "flagged", "not_flagged"})
+_HEX = re.compile(r"[0-9a-f]+")
+
+
+def signal_row_violations(row: CommunicationObservationSignalsRecord) -> list[str]:
+    """Every CHECK of `communication_observation_signals` (revision `dfbe616e7ccd`) the
+    row breaks, by constraint name, in declaration order. Parity-tested against the
+    revision (`tests/database/test_communications_signals.py`)."""
+    broken: list[str] = []
+
+    def check(name: str, holds: bool) -> None:
+        if not holds:
+            broken.append(name)
+
+    check("a_communication_signal_version_is_known", row.signals_version == "comms_signals_v1")
+    check("a_communication_signal_verb_state_is_known", row.last_verb_state in _STATES)
+    check("a_communication_signal_verb_time_state_is_known", row.last_verb_time_state in _STATES)
+    check("a_communication_signal_modified_state_is_known", row.item_modified_state in _STATES)
+    check(
+        "a_communication_signal_flag_status_is_known",
+        row.flag_status is None or row.flag_status in _FLAG_STATUSES,
+    )
+    check("a_communication_signal_flag_state_is_known", row.flag_state in _FLAG_STATES)
+    check(
+        "a_communication_signal_verb_matches_its_state",
+        (row.last_verb_state == "present") == (row.last_verb is not None),
+    )
+    check(
+        "a_communication_signal_verb_time_matches_its_state",
+        (row.last_verb_time_state == "present") == (row.last_verb_utc is not None),
+    )
+    check(
+        "a_communication_signal_modified_time_matches_its_state",
+        (row.item_modified_state == "present") == (row.item_modified_utc is not None),
+    )
+    check(
+        "a_communication_signal_flag_matches_its_state",
+        (row.flag_state == "present") == (row.flag_status is not None),
+    )
+    index = row.conversation_index_hex
+    check(
+        "a_communication_signal_conversation_index_is_hex_blocks",
+        index is None
+        or (
+            _HEX.fullmatch(index) is not None
+            and 44 <= len(index) <= 4096
+            and (len(index) - 44) % 10 == 0
+        ),
+    )
+    check(
+        "a_communication_signal_in_reply_to_is_bounded",
+        row.in_reply_to is None or 1 <= len(row.in_reply_to) <= 998,
+    )
+    # `reference_ids` is NULL when there is no token, so an empty tuple is NULL.
+    check("a_communication_signal_references_are_bounded", len(row.references) <= 100)
+    return broken
+
+
 @dataclass
 class IngestWorld:
     sources: dict[tuple[str, str], IngestSourceRecord] = field(default_factory=dict)
@@ -685,10 +745,9 @@ class FakeCommunications(CommunicationsRepository):
                 raise GuardRefusalError("communication_observation_signals_pkey")
             if key not in self.w.observations:
                 raise GuardRefusalError("a signal row names an observation of its principal")
-            if len(row.references) > 100 or (row.last_verb_state == "present") != (
-                row.last_verb is not None
-            ):
-                raise GuardRefusalError("a signal row's CHECKs")
+            refused = signal_row_violations(row)
+            if refused:
+                raise GuardRefusalError(refused[0])
             self.w.signals[key] = row
         return len(rows)
 

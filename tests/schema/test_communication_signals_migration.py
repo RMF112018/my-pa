@@ -160,7 +160,9 @@ def test_the_frozen_literals() -> None:
     assert "('complete', 'flagged', 'not_flagged')" in source
     assert "('absent', 'invalid', 'present', 'unrecognized')" in source
     assert "cardinality(reference_ids) BETWEEN 1 AND 100" in source
-    assert "length(in_reply_to) BETWEEN 1 AND 998" in source
+    assert "char_length(in_reply_to) BETWEEN 1 AND 998" in source
+    assert "char_length(conversation_index_hex) BETWEEN 44 AND 4096" in source
+    assert " length(" not in source and "(length(" not in source
     for absent in ("GRANT", "REVOKE", "capability_is_known", "purpose_is_known", "verb_name"):
         assert absent not in source, absent
 

@@ -147,6 +147,8 @@ class DiagnosticCode(StrEnum):
     REFERENCES_INVALID = "references_invalid"
     REFERENCES_TRUNCATED = "references_truncated"
     SUPPLEMENTARY_INVALID = "supplementary_invalid"
+    UNIQUE_BODY_DERIVATION_INVALID = "unique_body_derivation_invalid"
+    UNIQUE_BODY_TRUNCATED_AT_QUOTE_INVALID = "unique_body_truncated_at_quote_invalid"
 
 
 type Code = PublicationRejection | ReasonCode | DiagnosticCode

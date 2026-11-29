@@ -436,3 +436,132 @@ def test_the_committed_signals_fixture() -> None:
         "last_verb_invalid": 1,
         "out_of_window": 1,
     }
+
+
+# ---- corrective cycle 1: the `unique_body` declarations (ruling F1) ----------------
+
+
+def _rich_record(**unique: object) -> dict[str, Any]:
+    record = s.richen(s.message(1))
+    record["unique_body"].update(unique)
+    return record
+
+
+def _parsed_rich(record: dict[str, Any]) -> tuple[Any, dict[str, int]]:
+    parsed = parse_publication(
+        json.dumps(s.publication([record], copy.deepcopy(WINDOW), version="2.1.0")).encode()
+    )
+    assert parsed.publication is not None
+    (outcome,) = parsed.publication.records
+    assert outcome.message is not None
+    return outcome, dict(parsed.diagnostics.code_counts)
+
+
+@pytest.mark.parametrize(
+    ("derivation", "expected"),
+    [("html_to_text_new_only_v1", True), ("html_to_text_v1", False), ("", False), (None, None)],
+)
+def test_the_new_only_derivation_is_a_comparison_never_the_string(
+    derivation: object, expected: bool | None
+) -> None:
+    outcome, counts = _parsed_rich(_rich_record(derivation=derivation))
+    signals = outcome.message.signals
+    assert signals is not None  # the key alone gives the record a signal row
+    assert signals.unique_body_new_only is expected
+    assert "html_to_text" not in repr(signals)
+    assert counts == {}
+
+
+def test_a_non_string_derivation_is_null_with_a_diagnostic() -> None:
+    outcome, counts = _parsed_rich(_rich_record(derivation=7))
+    assert outcome.message.signals.unique_body_new_only is None
+    assert counts == {"unique_body_derivation_invalid": 1}
+
+
+@pytest.mark.parametrize(("raw", "expected"), [(True, True), (False, False), (None, None)])
+def test_truncated_at_quote_is_a_strict_bool(raw: object, expected: bool | None) -> None:
+    outcome, counts = _parsed_rich(_rich_record(truncated_at_quote=raw))
+    assert outcome.message.signals.unique_body_truncated_at_quote is expected
+    assert counts == {}
+
+
+@pytest.mark.parametrize("raw", ["true", 1, 0])
+def test_a_non_bool_truncated_at_quote_is_null_with_a_diagnostic(raw: object) -> None:
+    outcome, counts = _parsed_rich(_rich_record(truncated_at_quote=raw))
+    assert outcome.message.signals.unique_body_truncated_at_quote is None
+    assert counts == {"unique_body_truncated_at_quote_invalid": 1}
+
+
+def test_the_declarations_change_nothing_in_the_unique_body_parse() -> None:
+    plain, _ = _parsed_rich(s.richen(s.message(1)))
+    declared, _ = _parsed_rich(
+        _rich_record(derivation="html_to_text_new_only_v1", truncated_at_quote=True)
+    )
+    assert plain.message.signals is None
+    assert declared.message.unique_body == plain.message.unique_body
+    assert declared.message.unique_body.integrity is plain.message.unique_body.integrity
+    assert (declared.classification, declared.reasons) == (plain.classification, plain.reasons)
+    assert dataclasses.replace(declared.message, signals=None) == plain.message
+
+
+def test_without_unique_body_keys_the_declarations_are_null() -> None:
+    signals, _ = _signals()
+    assert (signals.unique_body_new_only, signals.unique_body_truncated_at_quote) == (None, None)
+
+
+# ---- corrective cycle 1: printable-ASCII Message-IDs (ruling F2) and bounds (F3) -----
+
+
+def _ascii_signals(**overrides: Any) -> tuple[MessageSignals, dict[str, int]]:  # noqa: ANN401
+    """As `_signals`, but encoded with escapes, so a lone surrogate survives encoding."""
+    record = s.with_signals(s.message(1), **overrides)
+    parsed = parse_publication(
+        json.dumps(s.publication([record], copy.deepcopy(WINDOW), version="2.1.0")).encode()
+    )
+    assert parsed.publication is not None
+    (outcome,) = parsed.publication.records
+    assert outcome.classification is RecordClassification.ACCEPTED
+    assert outcome.message is not None and outcome.message.signals is not None
+    return outcome.message.signals, dict(parsed.diagnostics.code_counts)
+
+
+UNPRINTABLE: Final = {
+    "nul": "<a\x00b@example.invalid>",
+    "lone_surrogate": "<a\ud800b@example.invalid>",
+    "bell": "<a\x07b@example.invalid>",
+    "delete": "<a\x7fb@example.invalid>",
+    "non_ascii": "<café@example.invalid>",
+    "inner_space": "<a b@example.invalid>",
+}
+
+
+@pytest.mark.parametrize("value", list(UNPRINTABLE.values()), ids=list(UNPRINTABLE))
+def test_an_in_reply_to_that_is_not_printable_ascii_is_dropped(value: str) -> None:
+    signals, counts = _ascii_signals(in_reply_to=value)
+    assert signals.in_reply_to is None
+    assert counts == {"in_reply_to_invalid": 1}
+
+
+@pytest.mark.parametrize(
+    "value", [v for k, v in UNPRINTABLE.items() if k != "inner_space"], ids=lambda v: repr(v)
+)
+def test_a_reference_token_that_is_not_printable_ascii_is_dropped(value: str) -> None:
+    signals, counts = _ascii_signals(references=[value, "<ok@example.invalid>"])
+    assert signals.references == ("<ok@example.invalid>",)
+    assert counts == {"references_invalid": 1}
+
+
+@pytest.mark.parametrize("value", ["   ", "\t\n", ""])
+def test_a_whitespace_only_in_reply_to_is_absent(value: str) -> None:
+    signals, counts = _signals(in_reply_to=value)
+    assert signals.in_reply_to is None
+    assert counts == {}
+
+
+def test_a_reference_token_longer_than_998_is_dropped() -> None:
+    longest = "<" + "x" * 996 + ">"
+    too_long = "<" + "y" * 997 + ">"
+    assert (len(longest), len(too_long)) == (998, 999)
+    signals, counts = _signals(references=[too_long, longest])
+    assert signals.references == (longest,)
+    assert counts == {"references_invalid": 1}

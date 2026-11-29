@@ -16810,6 +16810,8 @@ communication_observation_signals = Table(
     Column("in_reply_to", Text),
     Column("reference_ids", ARRAY(Text)),
     Column("supplementary", Boolean, nullable=False, server_default="false"),
+    Column("unique_body_new_only", Boolean),
+    Column("unique_body_truncated_at_quote", Boolean),
     Column("recorded_at", DateTime(timezone=True), nullable=False),
     _is_identifier("observation_id", IdKind.COMMUNICATION_OBSERVATION),
     _is_identifier("principal_id", IdKind.PRINCIPAL),
@@ -16849,12 +16851,12 @@ communication_observation_signals = Table(
     ),
     CheckConstraint(
         "conversation_index_hex IS NULL OR (conversation_index_hex ~ '^[0-9a-f]+$' AND "
-        f"length(conversation_index_hex) BETWEEN 44 AND {MAX_CONVERSATION_INDEX_HEX} AND "
-        "mod(length(conversation_index_hex) - 44, 10) = 0)",
+        f"char_length(conversation_index_hex) BETWEEN 44 AND {MAX_CONVERSATION_INDEX_HEX} AND "
+        "mod(char_length(conversation_index_hex) - 44, 10) = 0)",
         name="a_communication_signal_conversation_index_is_hex_blocks",
     ),
     CheckConstraint(
-        "in_reply_to IS NULL OR length(in_reply_to) BETWEEN 1 AND "
+        "in_reply_to IS NULL OR char_length(in_reply_to) BETWEEN 1 AND "
         f"{MAX_MESSAGE_ID_REFERENCE_CHARACTERS}",
         name="a_communication_signal_in_reply_to_is_bounded",
     ),

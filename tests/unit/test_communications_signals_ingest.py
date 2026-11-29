@@ -16,6 +16,7 @@ Everything is synthetic.
 from __future__ import annotations
 
 import copy
+import json
 from dataclasses import fields, replace
 from datetime import UTC, datetime
 from typing import Any, Final
@@ -230,3 +231,31 @@ def test_a_failed_signal_write_rolls_the_whole_snapshot_back() -> None:
     assert scene.world.messages == {}
     assert scene.world.signals == {}
     assert scene.world.signal_passes == {}
+
+
+def test_a_record_whose_only_signals_are_the_unique_body_declarations_gets_a_row() -> None:
+    """Ruling F1: `unique_body.derivation` / `truncated_at_quote` alone give a signal row."""
+    scene = Scene()
+    record = s.richen(s.message(1, selected=at(17)))
+    record["unique_body"]["derivation"] = "html_to_text_new_only_v1"
+    record["unique_body"]["truncated_at_quote"] = False
+    scene.ingest("20261117-comms.json", pub21(17, [record]))
+    (row,) = scene.world.signals.values()
+    assert (row.unique_body_new_only, row.unique_body_truncated_at_quote) == (True, False)
+    assert (row.last_verb_state, row.flag_state, row.supplementary) == ("absent", "absent", False)
+    assert "html_to_text" not in repr(row)
+
+
+def test_unprintable_message_ids_ingest_with_no_value_stored() -> None:
+    """Ruling F2: NUL, a lone surrogate and non-ASCII never reach a signal value."""
+    scene = Scene()
+    record = s.with_signals(
+        s.message(1, selected=at(17)),
+        in_reply_to="<a\x00b@example.invalid>",
+        references=["<a\ud800b@example.invalid>", "<caf\u00e9@example.invalid>"],
+    )
+    data = json.dumps(s.publication([record], day_window(17), version=V21)).encode()
+    report = scene.ingest("20261117-comms.json", data)
+    assert report.counts["snapshots_ingested"] == 1
+    (row,) = scene.world.signals.values()
+    assert (row.in_reply_to, row.references) == (None, ())

@@ -700,6 +700,14 @@ malformed signal never degrades or quarantines a record.
 From the deployment of parser v2, every applied snapshot writes its signal rows and its pass
 row in its own transaction (a 2.0.x file writes a pass with `observations_with_signals = 0`).
 The run counts gain `observation_signals_added` and `records_supplementary` when non-zero.
+`records_supplementary` counts the supplementary records that receive an observation. A
+`backfill --dry-run` counts it before the cross-publication identity checks, so a record that
+the real run then quarantines (`identity_conflict`, `identity_kind_mismatch`) is counted by the
+dry run only. The signal rows also carry the two `unique_body` declarations
+(`unique_body_new_only`, `unique_body_truncated_at_quote`: true, false or null; the derivation
+string is never stored), and `aggregate` counts each as `true`, `false` and `null`. A
+`Message-ID` value (`in_reply_to`, a `references` token) is stored only when it is printable
+ASCII; anything else is dropped with its diagnostic and the record still ingests.
 `aggregate` gains a `signals` block: rows, `supplementary`, `by_last_verb`, `by_flag`, the two
 time states, and `snapshots_with_pass` / `snapshots_without_pass` over the sources' ingested
 snapshots.
@@ -792,3 +800,9 @@ deletes nothing. Both tables are append-only and refuse TRUNCATE.
   re-read on every run; `snapshots_deferred` and the exit `3` show it. The flag date-times and
   the threading headers carry no state of their own: a malformed one is dropped (with its
   diagnostic) and reads as absent.
+- Untrusted text in v1 fields (WP-MS1 review, ruling F2; pre-existing, unchanged): `subject`,
+  `conversation_id` and `internet_message_id` are stored as the producer sent them. A NUL or a
+  lone surrogate there cannot be stored in PostgreSQL text, so such a snapshot is expected to fail
+  to apply (`snapshots_failed`) rather than be sanitized (not measured in WP-MS1). The signal
+  values are printable-ASCII only; the v1 fields keep their v1 behaviour until a separate work
+  package changes it.

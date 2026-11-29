@@ -13,7 +13,9 @@ head `106f6d1e620b`. It creates two Principal-partitioned tables in
    whose record carried any collector 2.1 signal key: Outlook's last verb code
    (never its name), its time, the item's last modification, the follow-up
    flag and its three date-times, the conversation index as lower-case hex,
-   `in_reply_to`, the last 100 `references` tokens and `supplementary`. Each
+   `in_reply_to`, the last 100 `references` tokens, `supplementary` and the
+   two `unique_body` declarations (new-only derivation, cut at a quote; the
+   derivation string itself is never stored). Each
    value's nullness is paired with its state by a CHECK. The primary key is
    the observation; the foreign key `(observation_id, principal_id)` is onto
    `communication_observations`, so the observation itself is never changed;
@@ -72,6 +74,8 @@ _SIGNALS_DDL: Final = """
       in_reply_to TEXT,
       reference_ids TEXT[],
       supplementary BOOLEAN DEFAULT false NOT NULL,
+      unique_body_new_only BOOLEAN,
+      unique_body_truncated_at_quote BOOLEAN,
       recorded_at TIMESTAMP WITH TIME ZONE NOT NULL,
       PRIMARY KEY (observation_id),
       CONSTRAINT observation_id_is_an_opaque_identifier CHECK (observation_id ~
@@ -100,10 +104,10 @@ _SIGNALS_DDL: Final = """
           'present') = (flag_status IS NOT NULL)),
       CONSTRAINT a_communication_signal_conversation_index_is_hex_blocks CHECK
           (conversation_index_hex IS NULL OR (conversation_index_hex ~ '^[0-9a-f]+$' AND
-          length(conversation_index_hex) BETWEEN 44 AND 4096 AND
-          mod(length(conversation_index_hex) - 44, 10) = 0)),
+          char_length(conversation_index_hex) BETWEEN 44 AND 4096 AND
+          mod(char_length(conversation_index_hex) - 44, 10) = 0)),
       CONSTRAINT a_communication_signal_in_reply_to_is_bounded CHECK (in_reply_to IS NULL OR
-          length(in_reply_to) BETWEEN 1 AND 998),
+          char_length(in_reply_to) BETWEEN 1 AND 998),
       CONSTRAINT a_communication_signal_references_are_bounded CHECK (reference_ids IS NULL OR
           cardinality(reference_ids) BETWEEN 1 AND 100),
       CONSTRAINT a_communication_signal_names_an_observation_of_its_principal FOREIGN KEY

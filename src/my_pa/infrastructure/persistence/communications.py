@@ -777,6 +777,8 @@ class SqlCommunicationsRepository(CommunicationsRepository):
                         "in_reply_to": row.in_reply_to,
                         "reference_ids": list(row.references) or None,
                         "supplementary": row.supplementary,
+                        "unique_body_new_only": row.unique_body_new_only,
+                        "unique_body_truncated_at_quote": row.unique_body_truncated_at_quote,
                         "recorded_at": row.recorded_at,
                     },
                 )
@@ -1183,6 +1185,8 @@ def _to_signals(row: Row[Any]) -> CommunicationObservationSignalsRecord:
         references=tuple(row.reference_ids or ()),
         supplementary=row.supplementary,
         recorded_at=row.recorded_at,
+        unique_body_new_only=row.unique_body_new_only,
+        unique_body_truncated_at_quote=row.unique_body_truncated_at_quote,
     )
 
 
@@ -2113,7 +2117,8 @@ def communications_aggregate(
     * `signals` (WP-MS1) -- the scoped observations' signal rows: total,
       supplementary, by last verb (the contract's names, `unrecognized` for
       another code, else the state), by flag (the status, else the state), the
-      states of the two times, and the scoped snapshots with and without a pass.
+      states of the two times, the two `unique_body` declarations (`true`,
+      `false`, `null`), and the scoped snapshots with and without a pass.
     """
     ids = sorted(set(ingest_source_ids))
     observations = communication_observations
@@ -2225,6 +2230,11 @@ def communications_aggregate(
     }
 
 
+def _tristate(column: ColumnElement[Any]) -> ColumnElement[Any]:
+    """A nullable boolean as the closed key `true`, `false` or `null`."""
+    return case((column.is_(True), "true"), (column.is_(False), "false"), else_="null")
+
+
 def _signal_counts(
     connection: Connection,
     principal_id: str,
@@ -2283,6 +2293,10 @@ def _signal_counts(
         "by_flag": grouped(flag),
         "by_last_verb_time_state": grouped(signals.c.last_verb_time_state),
         "by_item_modified_state": grouped(signals.c.item_modified_state),
+        "by_unique_body_new_only": grouped(_tristate(signals.c.unique_body_new_only)),
+        "by_unique_body_truncated_at_quote": grouped(
+            _tristate(signals.c.unique_body_truncated_at_quote)
+        ),
         "snapshots_with_pass": with_pass,
         "snapshots_without_pass": ingested - with_pass,
     }

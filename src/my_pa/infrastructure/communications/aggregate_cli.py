@@ -179,6 +179,11 @@ def _signals(publication: Publication) -> Json:
             ("references", signals.references or None),
         ):
             states[f"{name}_{'present' if value is not None else 'none'}"] += 1
+        for name, flag in (
+            ("unique_body_new_only", signals.unique_body_new_only),
+            ("unique_body_truncated_at_quote", signals.unique_body_truncated_at_quote),
+        ):
+            states[f"{name}_{'null' if flag is None else str(flag).lower()}"] += 1
     return {
         "records": records,
         "supplementary": supplementary,

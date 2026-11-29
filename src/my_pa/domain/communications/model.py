@@ -405,6 +405,11 @@ class MessageSignals:
     in_reply_to: str | None
     references: tuple[str, ...]
     supplementary: bool
+    #: The `unique_body` declarations (Manager ruling F1): whether its derivation
+    #: is the collector's new-only one (`None` when not declared), and whether it
+    #: was cut at a quote marker. The derivation string itself is never kept.
+    unique_body_new_only: bool | None = None
+    unique_body_truncated_at_quote: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)

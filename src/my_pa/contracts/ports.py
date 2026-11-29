@@ -15028,6 +15028,8 @@ class CommunicationObservationSignalsRecord:
     references: tuple[str, ...]
     supplementary: bool
     recorded_at: datetime
+    unique_body_new_only: bool | None = None
+    unique_body_truncated_at_quote: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)

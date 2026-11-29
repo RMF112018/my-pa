@@ -34,6 +34,10 @@ _DESCRIBES_CONTENT_WITHOUT_HOLDING_IT: Final = {
     ("communication_messages", "content_type"): "a closed media kind",
     ("communication_observations", "body_sha256"): "a digest",
     ("communication_observations", "unique_body_sha256"): "a digest",
+    # WP-MS1 ruling F1: two booleans about the unique body, never its text or
+    # the collector's derivation string.
+    ("communication_observation_signals", "unique_body_new_only"): "a boolean",
+    ("communication_observation_signals", "unique_body_truncated_at_quote"): "a boolean",
 }
 
 _CONTENT_WORD: Final = re.compile(r"(^|_)(body|html|name|names|display|content|raw)($|_)")

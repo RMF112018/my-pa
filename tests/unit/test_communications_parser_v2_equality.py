@@ -51,8 +51,19 @@ SIGNAL_CODES: Final = frozenset(
         DiagnosticCode.REFERENCES_INVALID,
         DiagnosticCode.REFERENCES_TRUNCATED,
         DiagnosticCode.SUPPLEMENTARY_INVALID,
+        DiagnosticCode.UNIQUE_BODY_DERIVATION_INVALID,
+        DiagnosticCode.UNIQUE_BODY_TRUNCATED_AT_QUOTE_INVALID,
     }
 )
+#: The `unique_body` declarations each variant adds to every record that has one
+#: (ruling F1): they must not change the `unique_body` parse either.
+UNIQUE_DECLARATIONS: Final[dict[str, dict[str, Any]]] = {
+    "replied_flagged": {"derivation": "html_to_text_new_only_v1", "truncated_at_quote": True},
+    "forwarded_complete_supplementary": {"derivation": "html_to_text_v1"},
+    "all_null": {"derivation": None, "truncated_at_quote": None},
+    "malformed": {"derivation": 7, "truncated_at_quote": "yes"},
+    "bool_verb_bad_times": {"truncated_at_quote": False},
+}
 
 #: Signal shapes applied to every record in turn: well-formed, absent, malformed.
 VARIANTS: Final[dict[str, dict[str, Any]]] = {
@@ -97,6 +108,15 @@ def _outcome(parsed: PublicationParse) -> object:
     )
 
 
+def test_the_rich_fixtures_carry_a_unique_body_for_the_declarations() -> None:
+    """The declarations variant is exercised: some committed record has a `unique_body`."""
+    rich = json.loads((s.HERE / "rich_publication.json").read_bytes())
+    assert any(
+        isinstance(r, dict) and isinstance(r.get("unique_body"), dict) for r in rich["messages"]
+    )
+    assert set(UNIQUE_DECLARATIONS) == set(VARIANTS)
+
+
 def test_the_parser_is_v2_and_the_golden_was_taken_from_v1() -> None:
     assert PARSER_VERSION == "communications_evidence_v2_parser_v2"
     assert GOLDEN["parser_version"] == "communications_evidence_v2_parser_v1"
@@ -130,11 +150,13 @@ def test_v2_equals_v1_on_every_committed_fixture(name: str) -> None:
     assert all(r.message is None or r.message.signals is None for r in publication.records)
 
 
-def _signalled(document: dict[str, Any], variant: dict[str, Any]) -> bytes:
+def _signalled(document: dict[str, Any], variant: dict[str, Any], unique: dict[str, Any]) -> bytes:
     changed = copy.deepcopy(document)
     for record in changed["messages"]:
         if isinstance(record, dict):
             record.update(copy.deepcopy(variant))
+            if isinstance(record.get("unique_body"), dict):
+                record["unique_body"].update(unique)
     return json.dumps(changed).encode()
 
 
@@ -143,7 +165,9 @@ def _signalled(document: dict[str, Any], variant: dict[str, Any]) -> bytes:
 def test_signals_change_no_classification_reason_or_total(name: str, variant: str) -> None:
     document = json.loads((s.HERE / name).read_bytes())
     plain = parse_publication(json.dumps(document).encode())
-    signalled = parse_publication(_signalled(document, VARIANTS[variant]))
+    signalled = parse_publication(
+        _signalled(document, VARIANTS[variant], UNIQUE_DECLARATIONS[variant])
+    )
     assert plain.publication is not None and signalled.publication is not None
     assert _outcome(signalled) == _outcome(plain)
     assert _without_signal_diagnostics(signalled) == _without_signal_diagnostics(plain)

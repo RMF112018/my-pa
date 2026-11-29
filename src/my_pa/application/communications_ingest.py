@@ -79,7 +79,8 @@ and supplementary observations alike -- and every applied snapshot gets one
 `communication_signal_passes` row (with zero signal rows for a 2.0 file), all
 inside the snapshot's transaction. The signals change nothing else: no
 classification, no coverage, no projection. Counts `observation_signals_added`
-and `records_supplementary` appear only when non-zero.
+and `records_supplementary` (records that receive an observation; a dry run's
+count can exceed it, see `supplementary_records`) appear only when non-zero.
 
 Counts are closed tokens and integers; nothing here logs or returns content.
 """
@@ -238,6 +239,8 @@ def signals_record(
         references=signals.references,
         supplementary=signals.supplementary,
         recorded_at=recorded_at,
+        unique_body_new_only=signals.unique_body_new_only,
+        unique_body_truncated_at_quote=signals.unique_body_truncated_at_quote,
     )
 
 
@@ -253,7 +256,14 @@ def signal_pass(
 
 
 def supplementary_records(records: Sequence[RecordOutcome]) -> int:
-    """How many usable records the collector marked `supplementary`."""
+    """How many records marked `supplementary` the parse leaves usable (the prepare count).
+
+    `records_supplementary` means "records that receive an observation". The
+    applied count (`_Apply.write_signals`) is exact: the stored observations. A
+    dry run counts here, before the cross-publication checks: a record that
+    apply then quarantines (`identity_conflict` or `identity_kind_mismatch`
+    against the stored messages) is counted by the dry run and not by the run.
+    """
     return sum(
         1
         for record in records

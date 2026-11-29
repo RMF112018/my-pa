@@ -179,6 +179,14 @@ _GRAPH_DATE_TIME: Final = re.compile(
 )
 #: One Message-ID token of a `References` header.
 _REFERENCE_TOKEN: Final = re.compile(r"<[^<>\s]+>")
+#: A stored Message-ID value is printable ASCII only (RFC 5322 msg-id,
+#: 0x21-0x7E): no NUL, no control character, no surrogate, no non-ASCII.
+_PRINTABLE_ASCII: Final = re.compile(r"[\x21-\x7e]+")
+#: The `unique_body.derivation` the collector writes for new-only text.
+NEW_ONLY_DERIVATION: Final = "html_to_text_new_only_v1"
+#: The `unique_body` keys that are signals (Manager ruling F1); either one present
+#: gives the record a signal row, like a `SIGNAL_RECORD_KEYS` key.
+UNIQUE_BODY_SIGNAL_KEYS: Final = frozenset({"derivation", "truncated_at_quote"})
 #: Normalized `last_verb_name` spellings accepted for each recognised code.
 _VERB_NAME_SPELLINGS: Final = MappingProxyType(
     {
@@ -994,7 +1002,9 @@ class _SignalParser:
         return raw, False
 
     def parse(self, record: Mapping[str, object]) -> MessageSignals | None:
-        if not SIGNAL_RECORD_KEYS & record.keys():
+        unique_body = record.get("unique_body")
+        unique = unique_body if isinstance(unique_body, dict) else {}
+        if not SIGNAL_RECORD_KEYS & record.keys() and not UNIQUE_BODY_SIGNAL_KEYS & unique.keys():
             return None
         action, action_invalid = self.group(record, "last_action")
         verb, verb_state = self._verb(action, action_invalid=action_invalid)
@@ -1023,6 +1033,10 @@ class _SignalParser:
             in_reply_to=self._in_reply_to(headers),
             references=self._references(headers),
             supplementary=self._supplementary(record.get("supplementary")),
+            unique_body_new_only=self._new_only(unique.get("derivation")),
+            unique_body_truncated_at_quote=self._truncated_at_quote(
+                unique.get("truncated_at_quote")
+            ),
         )
 
     def _verb(
@@ -1121,10 +1135,16 @@ class _SignalParser:
         if raw is None:
             return None
         value = raw.strip() if isinstance(raw, str) else None
-        if value is None or len(value) > MAX_MESSAGE_ID_REFERENCE_CHARACTERS:
+        if value == "":
+            return None  # whitespace only: absent, nothing inferred
+        if (
+            value is None
+            or len(value) > MAX_MESSAGE_ID_REFERENCE_CHARACTERS
+            or _PRINTABLE_ASCII.fullmatch(value) is None
+        ):
             self.note(DiagnosticCode.IN_REPLY_TO_INVALID, "messages[].reply_headers.in_reply_to")
             return None
-        return value or None
+        return value
 
     def _references(self, headers: Mapping[str, object]) -> tuple[str, ...]:
         """The `<...>` tokens of a list or a whitespace-separated string, the last 100 kept."""
@@ -1140,13 +1160,41 @@ class _SignalParser:
             self.note(DiagnosticCode.REFERENCES_INVALID, path)
             return ()
         found = _REFERENCE_TOKEN.findall(text)
-        tokens = [t for t in found if len(t) <= MAX_MESSAGE_ID_REFERENCE_CHARACTERS]
+        tokens = [
+            t
+            for t in found
+            if len(t) <= MAX_MESSAGE_ID_REFERENCE_CHARACTERS
+            and _PRINTABLE_ASCII.fullmatch(t) is not None
+        ]
         if len(tokens) != len(found) or (text.strip() and not tokens):
             self.note(DiagnosticCode.REFERENCES_INVALID, path)
         if len(tokens) > MAX_REFERENCES:
             self.note(DiagnosticCode.REFERENCES_TRUNCATED, path)
             tokens = tokens[-MAX_REFERENCES:]
         return tuple(tokens)
+
+    def _new_only(self, raw: object) -> bool | None:
+        """`unique_body.derivation`: new-only (true), another (false), absent (None).
+
+        Only the comparison is kept, never the string.
+        """
+        if raw is None:
+            return None
+        if not isinstance(raw, str):
+            self.note(
+                DiagnosticCode.UNIQUE_BODY_DERIVATION_INVALID, "messages[].unique_body.derivation"
+            )
+            return None
+        return raw == NEW_ONLY_DERIVATION
+
+    def _truncated_at_quote(self, raw: object) -> bool | None:
+        if raw is None or isinstance(raw, bool):
+            return raw
+        self.note(
+            DiagnosticCode.UNIQUE_BODY_TRUNCATED_AT_QUOTE_INVALID,
+            "messages[].unique_body.truncated_at_quote",
+        )
+        return None
 
     def _supplementary(self, raw: object) -> bool:
         if raw is None or isinstance(raw, bool):

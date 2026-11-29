@@ -23,8 +23,11 @@ Synthetic only.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from collections.abc import Iterator
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
 
@@ -32,18 +35,24 @@ import pytest
 from apps.cli import communications_ingest as cli
 from sqlalchemy import Engine, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import DBAPIError
 
 from my_pa.application import communications_ingest as ingest_module
 from my_pa.application.communications_rederive import CommunicationsRederiver
 from my_pa.bootstrap.communications_ingest import parse_for_ingestion
-from my_pa.contracts.ports import CommunicationsRepository
+from my_pa.contracts.ports import CommunicationObservationSignalsRecord, CommunicationsRepository
 from my_pa.domain.communications.model import SIGNALS_VERSION
 from my_pa.infrastructure.communications.evidence_v2 import MAX_PUBLICATION_BYTES
 from my_pa.infrastructure.jobs.cycle_scheduler import COMMS_INGEST_LOCK_KEY
 from my_pa.infrastructure.persistence.communications import SqlCommunicationsRepository
+from my_pa.infrastructure.persistence.tables import communication_observation_signals
 from tests.database.test_communications_ingest_cli import COMMS_TABLES, Operator, _lock, _unlock
 from tests.fixtures.communications_evidence import synthetic as s
-from tests.unit.communications_ingest_fakes import FakeCommunications, unit_of_work_factory
+from tests.unit.communications_ingest_fakes import (
+    FakeCommunications,
+    signal_row_violations,
+    unit_of_work_factory,
+)
 from tests.unit.test_communications_ingest import P as FAKE_P
 from tests.unit.test_communications_ingest import Scene
 
@@ -393,3 +402,140 @@ def test_the_fake_repository_agrees_with_the_sql_one(
         direct.ingest(name, data)
     direct_digests = {k[1]: v.file_sha256 for k, v in direct.world.snapshots.items()}
     assert stored(FakeCommunications(direct.world), FAKE_P, direct_digests) == sql_rows
+
+
+# ---- corrective cycle 1 (rulings F2 and F3) -------------------------------------------
+
+
+def test_unprintable_message_ids_ingest_on_postgresql_with_no_value_stored(
+    migrated_engine: Engine, workspace: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Ruling F2: NUL, a lone surrogate, a control character and non-ASCII in
+    `in_reply_to` or a `references` token: the snapshot ingests, nothing of them is stored."""
+    record = s.with_signals(
+        s.message(500, selected="2026-11-19T12:00:00Z"),
+        in_reply_to="<a\x00b@example.invalid>",
+        references=[
+            "<a\ud800b@example.invalid>",
+            "<a\x07b@example.invalid>",
+            "<café@example.invalid>",
+        ],
+    )
+    data = json.dumps(s.publication([record], _window(19), version="2.1.0")).encode()
+    _unlock(workspace)
+    for name in list(FILES):
+        (workspace / FOLDER / name).unlink()
+    (workspace / FOLDER / "20261119-comms.json").write_bytes(data)
+    _lock(workspace)
+    operator = Operator(migrated_engine, capsys)
+    code, report, _ = operator("backfill", "--source", _admit(operator))
+    assert (code, report["counts"]["snapshots_ingested"]) == (cli.EXIT_OK, 1), report
+    assert _rows(
+        migrated_engine,
+        "SELECT in_reply_to, reference_ids FROM knowledge.communication_observation_signals",
+    ) == [(None, None)]
+
+
+def _valid_row(observation_id: str) -> CommunicationObservationSignalsRecord:
+    return CommunicationObservationSignalsRecord(
+        observation_id=observation_id,
+        signals_version=SIGNALS_VERSION,
+        last_verb=102,
+        last_verb_state="present",
+        last_verb_utc=WHEN,
+        last_verb_time_state="present",
+        item_modified_utc=WHEN,
+        item_modified_state="present",
+        flag_status="flagged",
+        flag_state="present",
+        flag_start_utc=None,
+        flag_due_utc=None,
+        flag_completed_utc=None,
+        conversation_index_hex="0" * 54,
+        in_reply_to="<parent@example.invalid>",
+        references=("<parent@example.invalid>",),
+        supplementary=False,
+        recorded_at=WHEN,
+        unique_body_new_only=True,
+        unique_body_truncated_at_quote=None,
+    )
+
+
+WHEN: Final = datetime(2026, 11, 29, 12, tzinfo=UTC)
+#: One row per CHECK of the signals table (and two accepted shapes), each a
+#: change of `_valid_row`: the fake and PostgreSQL must agree on every one.
+CHECK_CASES: Final[dict[str, dict[str, object]]] = {
+    "valid": {},
+    "valid_nulls": {
+        "last_verb": None,
+        "last_verb_state": "absent",
+        "last_verb_utc": None,
+        "last_verb_time_state": "invalid",
+        "item_modified_utc": None,
+        "item_modified_state": "absent",
+        "flag_status": None,
+        "flag_state": "unrecognized",
+        "conversation_index_hex": None,
+        "in_reply_to": None,
+        "references": (),
+        "unique_body_new_only": None,
+        "unique_body_truncated_at_quote": False,
+    },
+    "version": {"signals_version": "comms_signals_v2"},
+    "verb_state": {"last_verb_state": "maybe", "last_verb": None},
+    "verb_time_state": {"last_verb_time_state": "maybe", "last_verb_utc": None},
+    "modified_state": {"item_modified_state": "maybe", "item_modified_utc": None},
+    "flag_status": {"flag_status": "notFlagged"},
+    "flag_state": {"flag_state": "maybe", "flag_status": None},
+    "verb_pair_value": {"last_verb_state": "absent"},
+    "verb_pair_state": {"last_verb": None},
+    "verb_time_pair": {"last_verb_time_state": "invalid"},
+    "modified_pair": {"item_modified_utc": None},
+    "flag_pair_value": {"flag_state": "unrecognized"},
+    "flag_pair_state": {"flag_status": None},
+    "index_upper": {"conversation_index_hex": "A" * 44},
+    "index_blocks": {"conversation_index_hex": "0" * 46},
+    "index_short": {"conversation_index_hex": "0" * 42},
+    "index_long": {"conversation_index_hex": "0" * 4104},
+    "in_reply_to_empty": {"in_reply_to": ""},
+    "in_reply_to_long": {"in_reply_to": "x" * 999},
+    "references_101": {"references": tuple(f"<r{n}@example.invalid>" for n in range(101))},
+}
+
+
+def test_the_fake_models_every_signals_check_as_postgresql_does(
+    migrated_engine: Engine, workspace: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Ruling F3: for every CHECK, the fake refuses (by name) exactly when PostgreSQL does."""
+    operator = Operator(migrated_engine, capsys)
+    _backfill(operator, _admit(operator), before_ms1=True)
+    ((principal, observation_id),) = _rows(
+        migrated_engine,
+        "SELECT principal_id, observation_id FROM knowledge.communication_observations"
+        " ORDER BY observation_id LIMIT 1",
+    )
+    sql_names = {
+        str(c.name)
+        for c in communication_observation_signals.constraints
+        if type(c).__name__ == "CheckConstraint"
+    } - {"observation_id_is_an_opaque_identifier", "principal_id_is_an_opaque_identifier"}
+    covered: set[str] = set()
+    for case, changes in CHECK_CASES.items():
+        row = replace(_valid_row(observation_id), **changes)  # type: ignore[arg-type]
+        fake = signal_row_violations(row)
+        with migrated_engine.connect() as connection:
+            transaction = connection.begin()
+            try:
+                SqlCommunicationsRepository(connection).insert_observation_signals(principal, [row])
+                refused = None
+            except DBAPIError as error:
+                diag = getattr(error.orig, "diag", None)
+                refused = None if diag is None else diag.constraint_name
+                assert refused is not None, case
+            finally:
+                transaction.rollback()
+        assert (fake[0] if fake else None) == refused, case
+        if refused is not None:
+            assert fake == [refused], case  # each case breaks exactly one CHECK
+            covered.add(refused)
+    assert covered == sql_names

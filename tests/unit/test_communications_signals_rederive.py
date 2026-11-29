@@ -234,3 +234,21 @@ def test_a_bad_limit_is_refused(scene: SignalsScene) -> None:
     for limit in (0, 20_001, True):
         with pytest.raises(ValueError, match="limit"):
             scene.rederiver.rederive_signals(P, limit=limit)
+
+
+def test_a_stored_classification_that_differs_with_the_same_digest_writes_nothing(
+    scene: SignalsScene,
+) -> None:
+    """Ruling F3: the classification comparison is pinned, not only the body digest."""
+    key = next(iter(scene.world.observations))
+    observation = scene.world.observations[key]
+    changed = (
+        "accepted_degraded" if observation.classification != "accepted_degraded" else "accepted"
+    )
+    scene.world.observations[key] = replace(observation, classification=changed)
+    report = scene.run()
+    assert report.counts["snapshots_mismatch"] == 1
+    assert report.counts["snapshots_backfilled"] == 2
+    assert not any(
+        p.snapshot_id == observation.snapshot_id for p in scene.world.signal_passes.values()
+    )

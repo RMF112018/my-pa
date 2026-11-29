@@ -113,7 +113,20 @@ def test_the_measure_set_per_family_is_closed() -> None:
     assert measure_names(RecordFamily.CHANGE_ORDER_RECONCILIATION) == (
         "reconciliation.commitment_co_line.amount",
         "reconciliation.prime_co_line.amount",
+        "reconciliation_with_ids.commitment_co_line.amount",
+        "reconciliation_with_ids.prime_co_line.amount",
     )
+    # WP4P-2 ruling P2-4: the v2 view's measures are the v1 view's, basis for basis.
+    for column in ("commitment_co_line.amount", "prime_co_line.amount"):
+        v1, v2 = MEASURES[f"reconciliation.{column}"], MEASURES[f"reconciliation_with_ids.{column}"]
+        assert (v1.basis, v1.line_kinds) == (v2.basis, v2.line_kinds)
+    assert measure_names(RecordFamily.CHANGE_EVENTS) == (
+        "change_event_lines.change_event_line.cost_rom",
+        "change_event_lines.change_event_line.revenue_rom",
+        "change_event_lines.record_count",
+    )
+    for name in measure_names(RecordFamily.CHANGE_EVENTS):
+        assert MEASURES[name].basis in (MeasureBasis.PER_STATUS_CLASS, MeasureBasis.RECORD_COUNT)
     assert measure_names(RecordFamily.BUDGET_CHANGES) == (
         "by_code.adjustment.amount",
         "grouped_by_change.adjustment.amount",

@@ -4,6 +4,12 @@
   family-local part, built only from an exported number (or, for a daily-log
   record, its own date and vendor). Never from a title, subject, description,
   amount or other date.
+* Where an export carries the provider's stable `> ID` columns (WP4P-2 ruling
+  P2-6: `change_event_lines`, `reconciliation_with_ids`), the key is built
+  from those IDs, never from a number, so it survives a renumbering. A key
+  names a record, not a row: two rows with one key (a change-event line item
+  exported as a full row and a revenue-only row) are two lines of one record,
+  both kept and both summed, never merged, refused or overwritten.
 * An identifier is stored as exported; normalization is for matching only and
   is versioned (`commitment_number_v1`).
 * An empty identifier is `identity_missing`; a composite part that would make
@@ -57,6 +63,12 @@ class RecordKeyKind(StrEnum):
     PCO = "pco"
     MANPOWER = "manpower"
     WEATHER = "weather"
+    #: WP4P-2 ruling P2-6: the views exporting stable `> ID` columns key on
+    #: them, never on a number. A change-event line is `(event id, line id)`.
+    CHANGE_EVENT_LINE = "change_event_line"
+    PCO_ID = "pco_id"
+    PRIME_CO_ID = "prime_co_id"
+    COMMITMENT_CO_ID = "commitment_co_id"
 
 
 _BASIS: Final = MappingProxyType(
@@ -71,12 +83,21 @@ _BASIS: Final = MappingProxyType(
         RecordKeyKind.PCO: IdentityBasis.EXPORTED_NUMBER,
         RecordKeyKind.MANPOWER: IdentityBasis.EXPORTED_COMPOSITE,
         RecordKeyKind.WEATHER: IdentityBasis.EXPORTED_NUMBER,
+        RecordKeyKind.CHANGE_EVENT_LINE: IdentityBasis.EXPORTED_COMPOSITE,
+        RecordKeyKind.PCO_ID: IdentityBasis.EXPORTED_NUMBER,
+        RecordKeyKind.PRIME_CO_ID: IdentityBasis.EXPORTED_NUMBER,
+        RecordKeyKind.COMMITMENT_CO_ID: IdentityBasis.EXPORTED_NUMBER,
     }
 )
 #: The number of exported parts each key takes.
 _ARITY: Final = MappingProxyType(
     {
-        kind: (2 if kind in (RecordKeyKind.COMMITMENT, RecordKeyKind.MANPOWER) else 1)
+        kind: (
+            2
+            if kind
+            in (RecordKeyKind.COMMITMENT, RecordKeyKind.MANPOWER, RecordKeyKind.CHANGE_EVENT_LINE)
+            else 1
+        )
         for kind in RecordKeyKind
     }
 )

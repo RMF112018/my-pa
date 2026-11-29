@@ -1,4 +1,4 @@
-"""The exported-report CSV reader, the header-signature registry and the 15 adapters.
+"""The exported-report CSV reader, the header-signature registry and the 17 adapters.
 
 This is the **only** module that names the export provider's header strings
 (WP3P rulings, plan section 12.2). Everything else in the project-reports slice
@@ -452,6 +452,15 @@ _NON = Additivity.NON_ADDITIVE
 _OPEN_CLOSED: Final = MappingProxyType({"Open": StatusClass.OPEN, "Closed": StatusClass.CLOSED})
 _APPROVAL: Final = MappingProxyType({"Approved": StatusClass.APPROVED, "Void": StatusClass.VOID})
 _APPROVAL_PREFIXES: Final = MappingProxyType({"Pending": StatusClass.PENDING})
+#: WP4P-2 ruling P2-3: the change-event statuses, exact; anything else is `unknown`.
+_CHANGE_EVENT_STATUS: Final = MappingProxyType(
+    {
+        "Open": StatusClass.OPEN,
+        "Pending": StatusClass.PENDING,
+        "Closed": StatusClass.CLOSED,
+        "Void": StatusClass.VOID,
+    }
+)
 
 
 def _inherited(row: ClassifiedRow, level: int) -> str:
@@ -554,6 +563,51 @@ def _reconciliation_identity(
 
 def _reconciliation_status(cells: Cells, _row: ClassifiedRow, line: LineKind) -> str | None:
     return cells[8] if line is LineKind.COMMITMENT_CO_LINE else cells[3]
+
+
+# --- change-order reconciliation with IDs (WP4P-2) ---------------------------
+#
+# Flat: every row carries its own Prime CO and PCO columns (about half the rows
+# have none), so no column is a group key; a row is a PCO line unless a
+# commitment column is filled, exactly as in `reconciliation`.
+
+_IDS_PRIME_CO_ID: Final = 0
+_IDS_PCO_ID: Final = 2
+_IDS_PCO_STATUS: Final = 5
+_IDS_COMMITMENT_CO_ID: Final = 9
+_IDS_COMMITMENT_CO_STATUS: Final = 11
+_IDS_COMMITMENT_COLUMNS: Final = (9, 10, 11, 12, 13)
+
+
+def _reconciliation_ids_line(cells: Cells) -> LineKind:
+    if any(cells[c] != "" for c in _IDS_COMMITMENT_COLUMNS):
+        return LineKind.COMMITMENT_CO_LINE
+    return LineKind.PRIME_PCO_LINE
+
+
+def _reconciliation_ids_identity(
+    cells: Cells, _row: ClassifiedRow, line: LineKind
+) -> tuple[RecordIdentity, RowReason | None]:
+    """The stable ID present on the row (ruling P2-6), never a number.
+
+    A commitment line keys on its commitment change order's ID (the number is
+    not unique); a PCO line on its PCO's ID, or on its Prime CO's ID when it
+    names no PCO. A PCO's ID is chosen over the pair with its Prime CO, so a
+    PCO later placed on a Prime CO keeps its record.
+    """
+    if line is LineKind.COMMITMENT_CO_LINE:
+        return _with_reason(
+            record_identity(RecordKeyKind.COMMITMENT_CO_ID, cells[_IDS_COMMITMENT_CO_ID])
+        )
+    if normalize_whitespace(cells[_IDS_PCO_ID]) != "":
+        return _with_reason(record_identity(RecordKeyKind.PCO_ID, cells[_IDS_PCO_ID]))
+    return _with_reason(record_identity(RecordKeyKind.PRIME_CO_ID, cells[_IDS_PRIME_CO_ID]))
+
+
+def _reconciliation_ids_status(cells: Cells, _row: ClassifiedRow, line: LineKind) -> str | None:
+    if line is LineKind.COMMITMENT_CO_LINE:
+        return cells[_IDS_COMMITMENT_CO_STATUS]
+    return cells[_IDS_PCO_STATUS]
 
 
 # --- daily log --------------------------------------------------------------
@@ -823,6 +877,88 @@ _ADAPTERS: Final = (
         status=_reconciliation_status,
         status_exact=_APPROVAL,
         status_prefixes=_APPROVAL_PREFIXES,
+    ),
+    FamilyAdapter(
+        view=FamilyView.RECONCILIATION_WITH_IDS,
+        fields=_fields(
+            ("Prime Contract Change Order > ID", "prime_co.id", _ID),
+            ("Prime Contract Change Order > Number", "prime_co.number", _ID),
+            ("Prime Contract Potential Change Order > ID", "pco.id", _ID),
+            ("Prime Contract Potential Change Order > Number", "pco.number", _ID),
+            (
+                "Prime Contract Potential Change Order > Date Created",
+                "pco.date_created",
+                _DATE_KIND,
+            ),
+            ("Prime Contract Potential Change Order > Status", "pco.status", _TEXT),
+            (
+                "Prime Contract Change Order Line Item > Description",
+                "prime_co_line.description",
+                _TEXT,
+            ),
+            (
+                "Prime Contract Change Order Line Item > Amount",
+                "prime_co_line.amount",
+                _MONEY,
+                _ADD,
+            ),
+            (
+                "Prime Contract Change Order Line Item > Date Created",
+                "prime_co_line.date_created",
+                _DATE_KIND,
+            ),
+            ("Commitment Change Order > ID", "commitment_co.id", _ID),
+            ("Commitment Change Order > Number", "commitment_co.number", _ID),
+            ("Commitment Change Order > Status", "commitment_co.status", _TEXT),
+            (
+                "Commitment Change Order Line Item > Description",
+                "commitment_co_line.description",
+                _TEXT,
+            ),
+            (
+                "Commitment Change Order Line Item > Amount",
+                "commitment_co_line.amount",
+                _MONEY,
+                _ADD,
+            ),
+        ),
+        keys=GroupKeys(),
+        line_kinds=(LineKind.PRIME_PCO_LINE, LineKind.COMMITMENT_CO_LINE),
+        line_kind=_reconciliation_ids_line,
+        identity=_reconciliation_ids_identity,
+        status=_reconciliation_ids_status,
+        status_exact=_APPROVAL,
+        status_prefixes=_APPROVAL_PREFIXES,
+    ),
+    FamilyAdapter(
+        view=FamilyView.CHANGE_EVENT_LINES,
+        fields=_fields(
+            ("Change Event > ID", "change_event.id", _ID),
+            ("Change Event > Number", "change_event.number", _ID),
+            ("Change Event > Title", "change_event.title", _TEXT),
+            ("Change Event > Description", "change_event.description", _TEXT),
+            ("Change Event > Scope", "change_event.scope", _TEXT),
+            ("Change Event > Reference", "change_event.reference", _TEXT),
+            ("Change Event > Status", "change_event.status", _TEXT),
+            ("Change Event > Type", "change_event.type", _TEXT),
+            ("Change Event Line Item > ID", "change_event_line.id", _ID),
+            ("Change Event Line Item > Description", "change_event_line.description", _TEXT),
+            ("Change Event Line Item > Revenue ROM", "change_event_line.revenue_rom", _MONEY, _ADD),
+            ("Change Event Line Item > Cost ROM", "change_event_line.cost_rom", _MONEY, _ADD),
+            ("Prime Contract Potential Change Order > ID", "pco.id", _ID),
+            ("Prime Contract Potential Change Order > Number", "pco.number", _ID),
+            ("Prime Contract Change Order > ID", "prime_co.id", _ID),
+            ("Prime Contract Change Order > Number", "prime_co.number", _ID),
+        ),
+        keys=GroupKeys(),
+        line_kinds=(LineKind.CHANGE_EVENT_LINE,),
+        line_kind=_constant(LineKind.CHANGE_EVENT_LINE),
+        # WP4P-2 ruling P2-6: `(event ID, line-item ID)`. The pair is not unique
+        # per row: a line item's full row and its revenue-only row are two lines
+        # of one record, both kept and both summed.
+        identity=_identified(RecordKeyKind.CHANGE_EVENT_LINE, 0, 8),
+        status=_status_column(6),
+        status_exact=_CHANGE_EVENT_STATUS,
     ),
     FamilyAdapter(
         view=FamilyView.DELAYS,

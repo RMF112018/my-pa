@@ -672,8 +672,8 @@ Collector 2.1 (`communications_evidence_v2` minor 1) adds per message Outlook's 
 its time, the item's last modification, the follow-up flag, the conversation index, the
 `In-Reply-To` and `References` headers and the `supplementary` marker (contract section 2.1).
 Parser v2 stores them as facts, one row per observation in `communication_observation_signals`,
-and records one `communication_signal_passes` row per snapshot (contract section 5.5). Nothing
-computes, reads or exposes a status yet (WP-MS2); there is no switch, capability or grant here.
+and records one `communication_signal_passes` row per snapshot (contract section 5.5). WP-MS2
+computes and reads the status from them (section 16); there is no switch, capability or grant here.
 The revision `dfbe616e7ccd` must be applied first.
 
 ### 14.1 Before the first 2.1.0 file (Manager ruling Q2)
@@ -806,3 +806,64 @@ deletes nothing. Both tables are append-only and refuse TRUNCATE.
   to apply (`snapshots_failed`) rather than be sanitized (not measured in WP-MS1). The signal
   values are printable-ASCII only; the v1 fields keep their v1 behaviour until a separate work
   package changes it.
+
+## 16. Mail status (WP-MS2)
+
+The revision `4c1d7e0b9a52` adds the status projection (contract section 5.6). Every applied
+snapshot recomputes its touched conversations in its own transaction; `rederive --signals` and
+`rederive` recompute theirs. A self-set change (a new owner address in a verified sent lane)
+makes the other rows stale until the sweep or `restatus` reaches them. Until a run leaves
+nothing due, both reads answer `status_state: "not_computed"` with statuses null.
+
+### 16.1 Restatus
+
+```sh
+python apps/cli/communications_ingest.py <assertions> restatus --dry-run
+python apps/cli/communications_ingest.py <assertions> restatus [--limit N]
+```
+
+- **Due.** A conversation (or a message without one) with a message lacking a status row, or
+  holding one of another rule version or self fingerprint. At most `--limit` per run (default
+  20,000), by key; the rest `keys_deferred`. Run it again until `keys_checked` is `0`; a
+  finished rerun writes nothing (`messages_written` and `conversations_written` 0).
+- **Full pass.** When a run leaves nothing due, `full_pass_recorded` is `1` and the reads answer
+  `ready` from then on (`partial_stale` with a count while any row is stale).
+- One transaction per 200 keys; a failed batch rolls back alone (`batches_failed`, exit `3`).
+- Under `COMMS_INGEST_LOCK_KEY` (`lock_held`, exit `1`, while a poll runs); the dry run takes no
+  lock. Output is one JSON line: `rule_version`, `self_state` and the closed
+  `RESTATUS_COUNT_KEYS`.
+
+### 16.2 Verify (the determinism proof)
+
+```sh
+python apps/cli/communications_ingest.py <assertions> restatus --verify
+```
+
+Recomputes every key from the stored facts and compares it with the stored rows, field by field
+(all but `computed_at`); it writes nothing and takes no lock. `verify_mismatches` must be `0`
+(exit `0`); any mismatch is exit `3`. Run it after `restatus` has left nothing due: a stale row
+is a mismatch by definition.
+
+### 16.3 The sweep
+
+The cycles plane's comms step, after each poll and the meeting-sync apply, still under its lock,
+recomputes at most 2,000 due keys and logs one counts-only line (`comms_status.sweep`). A failed
+batch fails the step; the next poll retries.
+
+### 16.4 Automated senders and the reads
+
+`MY_PA_COMMUNICATIONS_AUTOMATED_SENDERS` is applied at read time (stage B): a change needs no
+recompute and takes effect on the next read. The answers state `automated_senders_count`, never
+an address.
+
+Read-only check (counts only):
+
+```sql
+SELECT status, basis, count(*) FROM knowledge.communication_status_messages GROUP BY 1, 2 ORDER BY 1, 2;
+SELECT rule_version, self_state, full_pass_rule_version FROM knowledge.communication_status_state;
+```
+
+### 16.5 Downgrade
+
+`4c1d7e0b9a52`'s downgrade refuses (`restrict_violation`) while any status table holds a row; it
+deletes nothing. The tables refuse DELETE and TRUNCATE.

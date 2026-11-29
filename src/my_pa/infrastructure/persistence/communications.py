@@ -68,9 +68,11 @@ from sqlalchemy.sql.base import ReadOnlyColumnCollection
 from sqlalchemy.sql.selectable import Subquery
 
 from my_pa.contracts.ports import (
+    CommunicationConversationStatusRecord,
     CommunicationIdentifierRecord,
     CommunicationMailboxItemRecord,
     CommunicationMessageRecord,
+    CommunicationMessageStatusRecord,
     CommunicationObservationRecord,
     CommunicationObservationSignalsRecord,
     CommunicationParticipantRecord,
@@ -84,6 +86,11 @@ from my_pa.contracts.ports import (
     CommunicationSignalPassRecord,
     CommunicationSnapshotTally,
     CommunicationsRepository,
+    CommunicationStatusFactsRecord,
+    CommunicationStatusSignalRecord,
+    CommunicationStatusStateRecord,
+    CommunicationStatusSummary,
+    CommunicationStatusViewRecord,
     IngestConsumer,
     IngestSnapshotStatus,
     MeetingContextCandidateQuery,
@@ -110,6 +117,10 @@ from my_pa.infrastructure.persistence.tables import (
     communication_participants,
     communication_quarantine,
     communication_signal_passes,
+    communication_status_conversations,
+    communication_status_messages,
+    communication_status_state,
+    ingest_coverage_windows,
     ingest_snapshots,
     ingest_sources,
 )
@@ -877,6 +888,418 @@ class SqlCommunicationsRepository(CommunicationsRepository):
         )
         return tuple(_to_signals(row) for row in rows)
 
+    def list_snapshot_message_keys(
+        self, principal_id: str, snapshot_id: str
+    ) -> tuple[tuple[str, str | None], ...]:
+        observations, items = communication_observations, communication_mailbox_items
+        messages = communication_messages
+        rows = self._connection.execute(
+            select(messages.c.message_id, messages.c.conversation_id)
+            .distinct()
+            .select_from(
+                observations.join(
+                    items,
+                    matching_partition_criterion(items, observations)
+                    & (items.c.item_id == observations.c.item_id),
+                ).join(
+                    messages,
+                    matching_partition_criterion(messages, items)
+                    & (messages.c.message_id == items.c.message_id),
+                )
+            )
+            .where(_mine(observations, principal_id), observations.c.snapshot_id == snapshot_id)
+            .order_by(messages.c.message_id.collate("C"))
+        )
+        return tuple((row.message_id, row.conversation_id) for row in rows)
+
+    # --- the WP-MS2 status projection ----------------------------------------------
+
+    def list_status_facts(
+        self,
+        principal_id: str,
+        *,
+        conversation_ids: Sequence[str] = (),
+        message_ids: Sequence[str] = (),
+    ) -> tuple[CommunicationStatusFactsRecord, ...]:
+        if not conversation_ids and not message_ids:
+            return ()
+        messages, participants = communication_messages, communication_participants
+        chosen: list[ColumnElement[bool]] = []
+        if conversation_ids:
+            chosen.append(messages.c.conversation_id.in_(sorted(set(conversation_ids))))
+        if message_ids:
+            chosen.append(messages.c.message_id.in_(sorted(set(message_ids))))
+        rows = self._connection.execute(
+            select(*_STATUS_FACT_COLUMNS)
+            .where(_mine(messages, principal_id), or_(*chosen))
+            .order_by(messages.c.message_id.collate("C"))
+        ).all()
+        if not rows:
+            return ()
+        found: dict[str, dict[str, list[str]]] = {row.message_id: {} for row in rows}
+        for row in self._connection.execute(
+            select(participants.c.message_id, participants.c.field, participants.c.address)
+            .where(
+                _mine(participants, principal_id),
+                participants.c.message_id.in_(sorted(found)),
+                participants.c.field.in_(_STATUS_FIELDS),
+            )
+            .order_by(participants.c.message_id, participants.c.field, participants.c.address)
+        ):
+            found[row.message_id].setdefault(row.field, []).append(row.address)
+        return tuple(
+            CommunicationStatusFactsRecord(
+                message_id=row.message_id,
+                conversation_id=row.conversation_id,
+                message_time=row.message_time,
+                identity_kind=row.identity_kind,
+                identity_value=row.identity_value,
+                subject=row.subject,
+                sender_address=row.sender_address,
+                search_text=row.search_text,
+                search_text_basis=row.search_text_basis,
+                search_text_flags=tuple(row.search_text_flags),
+                text_snapshot_id=row.text_snapshot_id,
+                text_record_ordinal=row.text_record_ordinal,
+                participants={
+                    field: tuple(addresses)
+                    for field, addresses in sorted(found[row.message_id].items())
+                },
+            )
+            for row in rows
+        )
+
+    def list_status_signals(
+        self, principal_id: str, message_ids: Sequence[str]
+    ) -> tuple[CommunicationStatusSignalRecord, ...]:
+        if not message_ids:
+            return ()
+        signals, observations = communication_observation_signals, communication_observations
+        items, windows, snapshots = (
+            communication_mailbox_items,
+            ingest_coverage_windows,
+            ingest_snapshots,
+        )
+        rows = self._connection.execute(
+            select(
+                signals,
+                items.c.message_id.label("signal_message_id"),
+                items.c.item_id.label("signal_item_id"),
+                observations.c.snapshot_id.label("signal_snapshot_id"),
+                observations.c.record_ordinal.label("signal_record_ordinal"),
+                windows.c.start_utc.label("signal_window_start"),
+                windows.c.end_utc.label("signal_window_end"),
+                snapshots.c.file_sha256.label("signal_file_sha256"),
+            )
+            .select_from(
+                signals.join(
+                    observations,
+                    matching_partition_criterion(observations, signals)
+                    & (observations.c.observation_id == signals.c.observation_id),
+                )
+                .join(
+                    items,
+                    matching_partition_criterion(items, observations)
+                    & (items.c.item_id == observations.c.item_id),
+                )
+                .outerjoin(
+                    windows,
+                    matching_partition_criterion(windows, observations)
+                    & (windows.c.snapshot_id == observations.c.snapshot_id),
+                )
+                .join(
+                    snapshots,
+                    matching_partition_criterion(snapshots, observations)
+                    & (snapshots.c.snapshot_id == observations.c.snapshot_id),
+                )
+            )
+            .where(
+                _mine(signals, principal_id),
+                items.c.message_id.in_(sorted(set(message_ids))),
+            )
+            .order_by(items.c.message_id.collate("C"), signals.c.observation_id.collate("C"))
+        )
+        return tuple(
+            CommunicationStatusSignalRecord(
+                message_id=row.signal_message_id,
+                item_id=row.signal_item_id,
+                snapshot_id=row.signal_snapshot_id,
+                record_ordinal=row.signal_record_ordinal,
+                window_start=row.signal_window_start,
+                window_end=row.signal_window_end,
+                file_sha256=row.signal_file_sha256,
+                signals=_to_signals(row),
+            )
+            for row in rows
+        )
+
+    def list_messages_linking_to(self, principal_id: str, tokens: Sequence[str]) -> tuple[str, ...]:
+        if not tokens:
+            return ()
+        spellings = _spellings(tokens)
+        signals, observations = communication_observation_signals, communication_observations
+        items = communication_mailbox_items
+        rows = self._connection.execute(
+            select(items.c.message_id)
+            .distinct()
+            .select_from(
+                signals.join(
+                    observations,
+                    matching_partition_criterion(observations, signals)
+                    & (observations.c.observation_id == signals.c.observation_id),
+                ).join(
+                    items,
+                    matching_partition_criterion(items, observations)
+                    & (items.c.item_id == observations.c.item_id),
+                )
+            )
+            .where(
+                _mine(signals, principal_id),
+                or_(
+                    signals.c.in_reply_to.in_(spellings),
+                    signals.c.reference_ids.bool_op("&&")(_array(spellings, Text)),
+                ),
+            )
+            .order_by(items.c.message_id.collate("C"))
+        )
+        return tuple(rows.scalars())
+
+    def list_message_keys_by_message_id(
+        self, principal_id: str, tokens: Sequence[str]
+    ) -> tuple[tuple[str, str | None], ...]:
+        if not tokens:
+            return ()
+        messages = communication_messages
+        rows = self._connection.execute(
+            select(messages.c.message_id, messages.c.conversation_id)
+            .where(
+                _mine(messages, principal_id),
+                messages.c.identity_kind == "provider_returned",
+                messages.c.identity_value.in_(_spellings(tokens)),
+            )
+            .order_by(messages.c.message_id.collate("C"))
+        )
+        return tuple((row.message_id, row.conversation_id) for row in rows)
+
+    def list_message_statuses(
+        self, principal_id: str, message_ids: Sequence[str]
+    ) -> tuple[CommunicationMessageStatusRecord, ...]:
+        if not message_ids:
+            return ()
+        table = communication_status_messages
+        rows = self._connection.execute(
+            select(table).where(
+                _mine(table, principal_id), table.c.message_id.in_(sorted(set(message_ids)))
+            )
+        )
+        return tuple(_to_message_status(row) for row in rows)
+
+    def list_conversation_statuses(
+        self, principal_id: str, conversation_ids: Sequence[str]
+    ) -> tuple[CommunicationConversationStatusRecord, ...]:
+        if not conversation_ids:
+            return ()
+        table = communication_status_conversations
+        rows = self._connection.execute(
+            select(table).where(
+                _mine(table, principal_id),
+                table.c.conversation_id.in_(sorted(set(conversation_ids))),
+            )
+        )
+        return tuple(_to_conversation_status(row) for row in rows)
+
+    def upsert_message_statuses(
+        self, principal_id: str, rows: Sequence[CommunicationMessageStatusRecord]
+    ) -> int:
+        if not rows:
+            return 0
+        table = communication_status_messages
+        statement = pg_insert(table).values(
+            [_bound(table, principal_id, _message_status_values(row)) for row in rows]
+        )
+        self._connection.execute(
+            statement.on_conflict_do_update(
+                index_elements=[table.c.message_id],
+                set_={name: statement.excluded[name] for name in _MESSAGE_STATUS_MUTABLE},
+            )
+        )
+        return len(rows)
+
+    def upsert_conversation_statuses(
+        self, principal_id: str, rows: Sequence[CommunicationConversationStatusRecord]
+    ) -> int:
+        if not rows:
+            return 0
+        table = communication_status_conversations
+        statement = pg_insert(table).values(
+            [_bound(table, principal_id, _conversation_status_values(row)) for row in rows]
+        )
+        self._connection.execute(
+            statement.on_conflict_do_update(
+                index_elements=[table.c.principal_id, table.c.conversation_id],
+                set_={name: statement.excluded[name] for name in _CONVERSATION_STATUS_MUTABLE},
+            )
+        )
+        return len(rows)
+
+    def get_status_state(self, principal_id: str) -> CommunicationStatusStateRecord | None:
+        table = communication_status_state
+        row = self._connection.execute(
+            select(table).where(_mine(table, principal_id))
+        ).one_or_none()
+        return None if row is None else _to_status_state(row)
+
+    def put_status_state(self, principal_id: str, state: CommunicationStatusStateRecord) -> None:
+        table = communication_status_state
+        values: dict[str, object] = {
+            "rule_version": state.rule_version,
+            "self_fingerprint": state.self_fingerprint,
+            "self_state": state.self_state,
+            "full_pass_rule_version": state.full_pass_rule_version,
+            "updated_at": state.updated_at,
+        }
+        statement = pg_insert(table).values(_bound(table, principal_id, values))
+        self._connection.execute(
+            statement.on_conflict_do_update(
+                index_elements=[table.c.principal_id],
+                set_={name: statement.excluded[name] for name in values},
+            )
+        )
+
+    def list_status_due(
+        self,
+        principal_id: str,
+        *,
+        rule_version: str,
+        self_fingerprint: str,
+        every: bool = False,
+        after: str | None = None,
+        limit: int,
+    ) -> tuple[tuple[str | None, str | None], ...]:
+        keys = _status_due_keys(principal_id, rule_version, self_fingerprint, every=every)
+        statement = select(keys.c.conversation_id, keys.c.lone_message_id, keys.c.sort_key)
+        if after is not None:
+            statement = statement.where(keys.c.sort_key > after)
+        rows = self._connection.execute(statement.order_by(keys.c.sort_key).limit(limit))
+        return tuple((row.conversation_id, row.lone_message_id) for row in rows)
+
+    def count_status_due(
+        self, principal_id: str, *, rule_version: str, self_fingerprint: str
+    ) -> int:
+        keys = _status_due_keys(principal_id, rule_version, self_fingerprint, every=False)
+        return int(self._connection.execute(select(func.count()).select_from(keys)).scalar_one())
+
+    def status_summary(self, principal_id: str, *, rule_version: str) -> CommunicationStatusSummary:
+        state, status = communication_status_state, communication_status_messages
+        messages = communication_messages
+        stale = (
+            select(func.count())
+            .select_from(
+                messages.outerjoin(
+                    status,
+                    matching_partition_criterion(status, messages)
+                    & (status.c.message_id == messages.c.message_id),
+                )
+            )
+            .where(
+                _mine(messages, principal_id),
+                or_(
+                    status.c.message_id.is_(None),
+                    status.c.rule_version != rule_version,
+                    status.c.self_fingerprint != state.c.self_fingerprint,
+                ),
+            )
+            .scalar_subquery()
+        )
+        row = self._connection.execute(
+            select(state, stale.label("stale")).where(_mine(state, principal_id))
+        ).one_or_none()
+        if row is None:
+            # Before any recompute: every message lacks a row.
+            total = self._connection.execute(
+                select(func.count()).where(_mine(messages, principal_id))
+            ).scalar_one()
+            return CommunicationStatusSummary(state=None, stale=int(total))
+        return CommunicationStatusSummary(state=_to_status_state(row), stale=int(row.stale))
+
+    def list_status_views(
+        self, principal_id: str, message_ids: Sequence[str]
+    ) -> tuple[CommunicationStatusViewRecord, ...]:
+        if not message_ids:
+            return ()
+        status, conversations = communication_status_messages, communication_status_conversations
+        messages = communication_messages
+        page = sorted(set(message_ids))
+        page_conversations = (
+            select(status.c.conversation_id)
+            .where(
+                _mine(status, principal_id),
+                status.c.message_id.in_(page),
+                status.c.conversation_id.is_not(None),
+            )
+            .scalar_subquery()
+        )
+        rows = self._connection.execute(
+            select(
+                status,
+                messages.c.message_time.label("view_message_time"),
+                messages.c.sender_address.label("view_sender_address"),
+                *(
+                    column.label(f"conversation_{column.name}")
+                    for column in conversations.c
+                    if column.name != "principal_id"
+                ),
+            )
+            .select_from(
+                status.join(
+                    messages,
+                    matching_partition_criterion(messages, status)
+                    & (messages.c.message_id == status.c.message_id),
+                ).outerjoin(
+                    conversations,
+                    matching_partition_criterion(conversations, status)
+                    & (conversations.c.conversation_id == status.c.conversation_id),
+                )
+            )
+            .where(
+                _mine(status, principal_id),
+                or_(
+                    status.c.message_id.in_(page),
+                    and_(
+                        status.c.conversation_id.in_(page_conversations),
+                        or_(
+                            status.c.status == "waiting_on_me",
+                            status.c.message_id == conversations.c.latest_message_id,
+                        ),
+                    ),
+                ),
+            )
+            .order_by(status.c.message_id.collate("C"))
+        )
+        return tuple(
+            CommunicationStatusViewRecord(
+                status=_to_message_status(row),
+                message_time=row.view_message_time,
+                sender_address=row.view_sender_address,
+                conversation=None
+                if row.conversation_conversation_id is None
+                else CommunicationConversationStatusRecord(
+                    conversation_id=row.conversation_conversation_id,
+                    rule_version=row.conversation_rule_version,
+                    status=row.conversation_status,
+                    basis=row.conversation_basis,
+                    reasons=tuple(row.conversation_reasons),
+                    evidence_message_ids=tuple(row.conversation_evidence_message_ids),
+                    latest_message_id=row.conversation_latest_message_id,
+                    latest_message_time=row.conversation_latest_message_time,
+                    self_fingerprint=row.conversation_self_fingerprint,
+                    inputs_sha256=row.conversation_inputs_sha256,
+                    computed_at=row.conversation_computed_at,
+                ),
+            )
+            for row in rows
+        )
+
     # --- the WP4 reads (contract sections 13, 14 and 16; WP4-S4) ---------------
 
     def search_query_shape(self, query: str) -> CommunicationSearchQueryShape:
@@ -1190,6 +1613,241 @@ def _to_signals(row: Row[Any]) -> CommunicationObservationSignalsRecord:
     )
 
 
+# --- the WP-MS2 status projection ------------------------------------------------------
+
+_STATUS_FIELDS: Final = ("from", "to", "cc", "bcc")
+_STATUS_FACT_COLUMNS: Final = (
+    communication_messages.c.message_id,
+    communication_messages.c.conversation_id,
+    communication_messages.c.message_time,
+    communication_messages.c.identity_kind,
+    communication_messages.c.identity_value,
+    communication_messages.c.subject,
+    communication_messages.c.sender_address,
+    communication_messages.c.search_text,
+    communication_messages.c.search_text_basis,
+    communication_messages.c.search_text_flags,
+    communication_messages.c.text_snapshot_id,
+    communication_messages.c.text_record_ordinal,
+)
+#: The projection columns an upsert replaces; the keys never move (the revision's trigger).
+_MESSAGE_STATUS_MUTABLE: Final = (
+    "rule_version",
+    "status",
+    "basis",
+    "reasons",
+    "evidence_message_ids",
+    "automation_sensitive",
+    "outlook_last_verb",
+    "outlook_last_verb_utc",
+    "outlook_flag_status",
+    "outlook_flag_start_utc",
+    "outlook_flag_due_utc",
+    "outlook_flag_completed_utc",
+    "self_fingerprint",
+    "inputs_sha256",
+    "computed_at",
+)
+_CONVERSATION_STATUS_MUTABLE: Final = (
+    "rule_version",
+    "status",
+    "basis",
+    "reasons",
+    "evidence_message_ids",
+    "latest_message_id",
+    "latest_message_time",
+    "self_fingerprint",
+    "inputs_sha256",
+    "computed_at",
+)
+
+
+def _spellings(tokens: Sequence[str]) -> list[str]:
+    """Each Message-ID token bare and in angle brackets (how either may be stored)."""
+    return sorted({spelling for token in tokens for spelling in (token, f"<{token}>")})
+
+
+def _message_status_values(row: CommunicationMessageStatusRecord) -> dict[str, object]:
+    return {
+        "message_id": row.message_id,
+        "conversation_id": row.conversation_id,
+        **{name: getattr(row, name) for name in _MESSAGE_STATUS_MUTABLE},
+        "reasons": list(row.reasons),
+        "evidence_message_ids": list(row.evidence_message_ids),
+    }
+
+
+def _conversation_status_values(row: CommunicationConversationStatusRecord) -> dict[str, object]:
+    return {
+        "conversation_id": row.conversation_id,
+        **{name: getattr(row, name) for name in _CONVERSATION_STATUS_MUTABLE},
+        "reasons": list(row.reasons),
+        "evidence_message_ids": list(row.evidence_message_ids),
+    }
+
+
+def _to_message_status(row: Row[Any]) -> CommunicationMessageStatusRecord:
+    return CommunicationMessageStatusRecord(
+        message_id=row.message_id,
+        conversation_id=row.conversation_id,
+        rule_version=row.rule_version,
+        status=row.status,
+        basis=row.basis,
+        reasons=tuple(row.reasons),
+        evidence_message_ids=tuple(row.evidence_message_ids),
+        automation_sensitive=row.automation_sensitive,
+        outlook_last_verb=row.outlook_last_verb,
+        outlook_last_verb_utc=row.outlook_last_verb_utc,
+        outlook_flag_status=row.outlook_flag_status,
+        outlook_flag_start_utc=row.outlook_flag_start_utc,
+        outlook_flag_due_utc=row.outlook_flag_due_utc,
+        outlook_flag_completed_utc=row.outlook_flag_completed_utc,
+        self_fingerprint=row.self_fingerprint,
+        inputs_sha256=row.inputs_sha256,
+        computed_at=row.computed_at,
+    )
+
+
+def _to_conversation_status(row: Row[Any]) -> CommunicationConversationStatusRecord:
+    return CommunicationConversationStatusRecord(
+        conversation_id=row.conversation_id,
+        rule_version=row.rule_version,
+        status=row.status,
+        basis=row.basis,
+        reasons=tuple(row.reasons),
+        evidence_message_ids=tuple(row.evidence_message_ids),
+        latest_message_id=row.latest_message_id,
+        latest_message_time=row.latest_message_time,
+        self_fingerprint=row.self_fingerprint,
+        inputs_sha256=row.inputs_sha256,
+        computed_at=row.computed_at,
+    )
+
+
+def _to_status_state(row: Row[Any]) -> CommunicationStatusStateRecord:
+    return CommunicationStatusStateRecord(
+        rule_version=row.rule_version,
+        self_fingerprint=row.self_fingerprint,
+        self_state=row.self_state,
+        full_pass_rule_version=row.full_pass_rule_version,
+        updated_at=row.updated_at,
+    )
+
+
+def _status_due_keys(
+    principal_id: str, rule_version: str, self_fingerprint: str, *, every: bool
+) -> Subquery:
+    """The distinct status keys (a conversation, or a lone message) due, or all of them."""
+    messages, status = communication_messages, communication_status_messages
+    criteria: list[ColumnElement[bool]] = [_mine(messages, principal_id)]
+    if not every:
+        criteria.append(
+            or_(
+                status.c.message_id.is_(None),
+                status.c.rule_version != rule_version,
+                status.c.self_fingerprint != self_fingerprint,
+            )
+        )
+    lone = case((messages.c.conversation_id.is_(None), messages.c.message_id), else_=None)
+    return (
+        select(
+            messages.c.conversation_id.label("conversation_id"),
+            lone.label("lone_message_id"),
+            func.coalesce(messages.c.conversation_id, messages.c.message_id)
+            .collate("C")
+            .label("sort_key"),
+        )
+        .distinct()
+        .select_from(
+            messages.outerjoin(
+                status,
+                matching_partition_criterion(status, messages)
+                & (status.c.message_id == messages.c.message_id),
+            )
+        )
+        .where(*criteria)
+        .subquery("status_due")
+    )
+
+
+def _final_status(
+    principal_id: str, status: Table, messages: Table, automated: Sequence[str]
+) -> ColumnElement[Any]:
+    """Stage B in SQL (Q10): an automated sender's sensitive waiting is no action needed."""
+    if not automated:
+        return status.c.status
+    knocked = and_(
+        status.c.status == "waiting_on_me",
+        status.c.automation_sensitive.is_(True),
+        messages.c.sender_address == any_(_array(automated, Text)),
+    )
+    return case((knocked, literal("no_action_needed", Text)), else_=status.c.status)
+
+
+def _status_filter(
+    principal_id: str, statuses: Sequence[str], automated: Sequence[str]
+) -> ColumnElement[bool]:
+    """The candidate's final conversation status (its own for no conversation) is in `statuses`.
+
+    Waiting on me when any member's final status is; otherwise the final
+    status of the conversation's latest member. `finalize_conversation` is the
+    Python reference; the parity is tested.
+    """
+    candidate = communication_messages
+    waiting_status = cast(Table, communication_status_messages.alias("status_waiting"))
+    waiting_message = _messages_alias("status_waiting_message")
+    still_waiting = (
+        exists()
+        .select_from(
+            waiting_status.join(
+                waiting_message,
+                matching_partition_criterion(waiting_message, waiting_status)
+                & (waiting_message.c.message_id == waiting_status.c.message_id),
+            )
+        )
+        .where(
+            _mine(waiting_status, principal_id),
+            waiting_status.c.conversation_id == candidate.c.conversation_id,
+            _final_status(principal_id, waiting_status, waiting_message, automated)
+            == "waiting_on_me",
+        )
+    )
+    conversations = communication_status_conversations
+    latest_status = cast(Table, communication_status_messages.alias("status_latest"))
+    latest_message = _messages_alias("status_latest_message")
+    latest = (
+        select(_final_status(principal_id, latest_status, latest_message, automated))
+        .select_from(
+            conversations.join(
+                latest_status,
+                matching_partition_criterion(latest_status, conversations)
+                & (latest_status.c.message_id == conversations.c.latest_message_id),
+            ).join(
+                latest_message,
+                matching_partition_criterion(latest_message, latest_status)
+                & (latest_message.c.message_id == latest_status.c.message_id),
+            )
+        )
+        .where(
+            _mine(conversations, principal_id),
+            conversations.c.conversation_id == candidate.c.conversation_id,
+        )
+        .scalar_subquery()
+    )
+    own_status = cast(Table, communication_status_messages.alias("status_own"))
+    own = (
+        select(_final_status(principal_id, own_status, candidate, automated))
+        .where(_mine(own_status, principal_id), own_status.c.message_id == candidate.c.message_id)
+        .scalar_subquery()
+    )
+    final = case(
+        (candidate.c.conversation_id.is_(None), own),
+        (still_waiting, literal("waiting_on_me", Text)),
+        else_=latest,
+    )
+    return final.in_(list(statuses))
+
+
 # --- the search statement (contract sections 13 and 14; WP4 D4-final, D9, R6-R8) ------
 
 #: Quoted phrases are confirmed by exact substring over this fold of both
@@ -1453,6 +2111,9 @@ def _search_statement(principal_id: str, query: CommunicationSearchQuery) -> Sel
                 )
             )
         )
+    if query.statuses:
+        # WP-MS2 (D0 section 5): before the collapse and the keyset.
+        criteria.append(_status_filter(principal_id, query.statuses, query.automated_senders))
     overlap: ColumnElement[Any] = literal(0)
     if query.participants:
         overlap = (

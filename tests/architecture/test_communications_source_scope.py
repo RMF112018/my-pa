@@ -127,6 +127,9 @@ IMPORTERS = {
     # WP-MS1: the operator aggregate counts signal rows by the contract's
     # last-verb names and the signal pass version.
     "infrastructure/persistence/communications.py",
+    # WP-MS2: the status recompute runs the pure `mail_status_v1` over the
+    # stored facts and writes its output to the status tables.
+    "application/communications_status.py",
 }
 
 

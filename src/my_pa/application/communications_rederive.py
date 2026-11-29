@@ -67,6 +67,12 @@ the due set only.
 
 Counts are the closed `REDERIVE_COUNT_KEYS` and `SIGNALS_REDERIVE_COUNT_KEYS`,
 never content; nothing here logs.
+
+**Status (WP-MS2, D0 section 4).** The signals backfill recomputes the status
+of the backfilled snapshot's messages' conversations, and a text rederive the
+conversations of the messages whose text, basis or flags changed, each inside
+its own transaction (`communications_status.recompute_touched`). No count key
+moves.
 No audit row is written and no capability is involved: this is an operator
 step over the ingestion transactions.
 """
@@ -85,6 +91,7 @@ from my_pa.application.communications_ingest import (
     signal_pass,
     signals_record,
 )
+from my_pa.application.communications_status import recompute_touched
 from my_pa.contracts.ports import (
     CommunicationIdentifierRecord,
     CommunicationMessageRecord,
@@ -354,6 +361,11 @@ class CommunicationsRederiver:
                 )
         added = repository.insert_observation_signals(principal_id, rows)
         repository.insert_signal_pass(principal_id, signal_pass(snapshot_id, rows, recorded_at))
+        if added:
+            # WP-MS2: the snapshot's messages' status reads the new signals.
+            recompute_touched(
+                unit, principal_id, repository.list_snapshot_message_keys(principal_id, snapshot_id)
+            )
         counts["snapshots_backfilled"] += 1
         counts["observations_checked"] += len(observations)
         counts["signal_rows_added"] += added
@@ -427,10 +439,14 @@ class CommunicationsRederiver:
         local: Counter[str] = Counter()
         try:
             with self._unit_of_work() as unit:
+                changed: list[tuple[str, str | None]] = []
                 for message_id in message_ids:
                     self._write_message(
-                        unit, principal_id, snapshot_id, message_id, publication, local
+                        unit, principal_id, snapshot_id, message_id, publication, local, changed
                     )
+                if changed:
+                    # WP-MS2: a changed text may change a forward note, in this group.
+                    recompute_touched(unit, principal_id, changed)
         except Exception:  # this group rolls back; the run continues
             counts["messages_failed"] += len(message_ids)
             return
@@ -444,6 +460,7 @@ class CommunicationsRederiver:
         message_id: str,
         publication: Publication | None,
         counts: Counter[str],
+        changed: list[tuple[str, str | None]],
     ) -> None:
         repository = unit.communications
         message = repository.get_message(principal_id, message_id, for_update=True)
@@ -474,6 +491,12 @@ class CommunicationsRederiver:
         )
         if projection.search_text != message.projection.search_text:
             counts["messages_text_changed"] += 1
+        if (projection.search_text, projection.search_text_basis, projection.search_text_flags) != (
+            message.projection.search_text,
+            message.projection.search_text_basis,
+            message.projection.search_text_flags,
+        ):
+            changed.append((message_id, message.conversation_id))
         if message.source_unavailable:
             repository.set_source_unavailable(principal_id, message_id, source_unavailable=False)
             counts["messages_source_restored"] += 1

@@ -33,7 +33,11 @@ from sqlalchemy.exc import OperationalError
 
 from my_pa.application import communications_ingest as ingest_module
 from my_pa.application.communications_ingest import CommunicationsCoverageReader
-from my_pa.application.communications_rederive import REDERIVE_COUNT_KEYS, CommunicationsRederiver
+from my_pa.application.communications_rederive import (
+    REDERIVE_COUNT_KEYS,
+    SIGNALS_REDERIVE_COUNT_KEYS,
+    CommunicationsRederiver,
+)
 from my_pa.application.ingestion import IngestionLifecycle, StabilityMemory
 from my_pa.application.meeting_sync_apply import MeetingSyncApplier
 from my_pa.bootstrap.communications_ingest import communications_handler, parse_for_ingestion
@@ -770,6 +774,97 @@ def test_rederive_exits_3_when_a_group_failed(
     code, out = run(capsys, "rederive")
     assert code == cli.EXIT_RUN_INCOMPLETE
     assert out["counts"]["messages_failed"] >= 1
+
+
+# ---- rederive --signals (WP-MS1) ------------------------------------------------------
+
+
+def _pre_ms1_backfill(
+    scene: _Scene, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> str:
+    """Admit and backfill the fixtures as a database before WP-MS1: no signal or pass row."""
+    source = scene.admit(capsys)
+    scene.put_fixtures()
+    scene.store.put(
+        f"{DIRECTORY}/d-signals-comms.json",
+        s.encode(s.SIGNALS_COMMITTED["signals_publication.json"]()),
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(ingest_module._Apply, "write_signals", lambda self: None)
+        assert run(capsys, "backfill", "--source", source)[0] == cli.EXIT_OK
+    assert scene.world.signal_passes == {}
+    return source
+
+
+def test_rederive_signals_under_the_poll_lock_prints_closed_counts_only(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    scene = _Scene(monkeypatch)
+    source = _pre_ms1_backfill(scene, capsys, monkeypatch)
+    calls = scene.engine.connection.lock_calls
+    calls.clear()
+    code, out = run(capsys, "rederive", "--signals", "--source", source, "--limit", "3")
+    assert code == cli.EXIT_OK
+    assert calls == ["try", "unlock"]
+    assert set(out) == {
+        "command",
+        "mode",
+        "ingest_source_id",
+        "dry_run",
+        "signals_version",
+        "counts",
+    }
+    assert (out["command"], out["mode"], out["signals_version"]) == (
+        "rederive",
+        "signals",
+        "comms_signals_v1",
+    )
+    assert set(out["counts"]) == set(SIGNALS_REDERIVE_COUNT_KEYS)
+    assert all(type(value) is int for value in out["counts"].values())
+    assert (out["counts"]["snapshots_checked"], out["counts"]["snapshots_deferred"]) == (3, 1)
+    code, rest = run(capsys, "rederive", "--signals")
+    assert code == cli.EXIT_OK
+    assert rest["counts"]["snapshots_backfilled"] == 1
+    # Only the 2.1.0 file carries signals, whichever batch its snapshot id falls in.
+    assert out["counts"]["signal_rows_added"] + rest["counts"]["signal_rows_added"] == 5
+    assert len(scene.world.signal_passes) == 4
+    before = (scene.world.row_count(), list(scene.world.writes))
+    code, again = run(capsys, "rederive", "--signals")
+    assert (code, again["counts"]["snapshots_checked"]) == (cli.EXIT_OK, 0)
+    assert (scene.world.row_count(), list(scene.world.writes)) == before
+    raw = json.dumps([out, rest, again])
+    assert sorted(value for value in _content_strings() if value in raw) == []
+    assert "synthetic-0300" not in raw and "Daily Intelligence" not in raw
+
+
+def test_rederive_signals_refuses_lock_held_and_a_dry_run_takes_no_lock(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    scene = _Scene(monkeypatch)
+    _pre_ms1_backfill(scene, capsys, monkeypatch)
+    calls = scene.engine.connection.lock_calls
+    calls.clear()
+    scene.engine.connection.lock_free = False
+    before = (scene.world.row_count(), list(scene.world.writes))
+    assert run(capsys, "rederive", "--signals") == (
+        cli.EXIT_REFUSED,
+        {"command": "rederive", "refused": "lock_held"},
+    )
+    code, dry = run(capsys, "rederive", "--signals", "--dry-run")
+    assert (code, dry["dry_run"], dry["counts"]["snapshots_checked"]) == (cli.EXIT_OK, True, 4)
+    assert calls == ["try"]
+    assert (scene.world.row_count(), list(scene.world.writes)) == before
+
+
+def test_rederive_signals_exits_3_while_a_snapshot_stays_due(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    scene = _Scene(monkeypatch)
+    _pre_ms1_backfill(scene, capsys, monkeypatch)
+    scene.store.remove(f"{DIRECTORY}/d-signals-comms.json")
+    code, out = run(capsys, "rederive", "--signals")
+    assert code == cli.EXIT_RUN_INCOMPLETE
+    assert (out["counts"]["snapshots_unavailable"], out["counts"]["snapshots_backfilled"]) == (1, 3)
 
 
 @pytest.mark.parametrize("command", ["rederive", "measure-fts"])

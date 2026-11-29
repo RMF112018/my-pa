@@ -483,6 +483,7 @@ __all__ = [
     "CommunicationMailboxItemRecord",
     "CommunicationMessageRecord",
     "CommunicationObservationRecord",
+    "CommunicationObservationSignalsRecord",
     "CommunicationParticipantRecord",
     "CommunicationProjection",
     "CommunicationQuarantineRecord",
@@ -491,6 +492,7 @@ __all__ = [
     "CommunicationSearchQueryShape",
     "CommunicationSearchRow",
     "CommunicationSelfAddresses",
+    "CommunicationSignalPassRecord",
     "CommunicationSnapshotTally",
     "CommunicationsRepository",
     "ConstraintManagementRepository",
@@ -15001,6 +15003,44 @@ class CommunicationQuarantineRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class CommunicationObservationSignalsRecord:
+    """One observation's collector 2.1 signals (WP-MS1, `communication_observation_signals`).
+
+    Closed states and values only: Outlook's verb code (never its name), UTC
+    times, the conversation index as hex and the threading Message-IDs.
+    """
+
+    observation_id: str
+    signals_version: str
+    last_verb: int | None
+    last_verb_state: str
+    last_verb_utc: datetime | None
+    last_verb_time_state: str
+    item_modified_utc: datetime | None
+    item_modified_state: str
+    flag_status: str | None
+    flag_state: str
+    flag_start_utc: datetime | None
+    flag_due_utc: datetime | None
+    flag_completed_utc: datetime | None
+    conversation_index_hex: str | None
+    in_reply_to: str | None
+    references: tuple[str, ...]
+    supplementary: bool
+    recorded_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class CommunicationSignalPassRecord:
+    """A snapshot's signals were written under `signals_version` (the backfill's due rule)."""
+
+    snapshot_id: str
+    signals_version: str
+    observations_with_signals: int
+    recorded_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class CommunicationSnapshotTally:
     """How many rows one snapshot left: observations and quarantined records."""
 
@@ -15360,6 +15400,57 @@ class CommunicationsRepository(ABC):
         ingest_source_id: str | None = None,
     ) -> int:
         """How many messages `list_rederive_due` would answer with no limit."""
+
+    # --- the WP-MS1 signals (D0 sections 3 and 4) ----------------------------------
+
+    @abstractmethod
+    def insert_observation_signals(
+        self, principal_id: str, rows: Sequence[CommunicationObservationSignalsRecord]
+    ) -> int:
+        """Record observations' signals (append-only, one row per observation); the count."""
+
+    @abstractmethod
+    def insert_signal_pass(
+        self, principal_id: str, signal_pass: CommunicationSignalPassRecord
+    ) -> None:
+        """Record that a snapshot's signals were written (one per snapshot and version)."""
+
+    @abstractmethod
+    def has_signal_pass(self, principal_id: str, snapshot_id: str, signals_version: str) -> bool:
+        """Whether the snapshot has a pass row for `signals_version`."""
+
+    @abstractmethod
+    def list_signal_pass_due(
+        self,
+        principal_id: str,
+        *,
+        signals_version: str,
+        ingest_source_id: str | None = None,
+        limit: int,
+    ) -> tuple[str, ...]:
+        """The first `limit` ingested communications snapshots with no pass row, by id.
+
+        Only snapshots of `communications_evidence_v2` sources (optionally of
+        one source) whose status is `ingested`; ordered by `snapshot_id`.
+        """
+
+    @abstractmethod
+    def count_signal_pass_due(
+        self, principal_id: str, *, signals_version: str, ingest_source_id: str | None = None
+    ) -> int:
+        """How many snapshots `list_signal_pass_due` would answer with no limit."""
+
+    @abstractmethod
+    def list_snapshot_observations(
+        self, principal_id: str, snapshot_id: str
+    ) -> tuple[CommunicationObservationRecord, ...]:
+        """Every observation one snapshot left, by record ordinal."""
+
+    @abstractmethod
+    def list_observation_signals(
+        self, principal_id: str, snapshot_id: str
+    ) -> tuple[CommunicationObservationSignalsRecord, ...]:
+        """The signal rows of one snapshot's observations, by observation id."""
 
     # --- the WP4 reads (contract sections 13, 14 and 16; WP4-S4) -------------------
 

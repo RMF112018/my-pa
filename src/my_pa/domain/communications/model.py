@@ -81,8 +81,8 @@ SUPPORTED_MINOR: Final = 1
 
 #: The version of the stored signal rows (`communication_observation_signals`).
 SIGNALS_VERSION: Final = "comms_signals_v1"
-#: Outlook's last-verb codes (PidTagLastVerbExecuted) the contract names. Any
-#: other integer is stored as it came and is not recognised.
+#: The client's last-verb codes the contract names. Any other integer is
+#: stored as it came and is not recognised.
 LAST_VERB_NAMES: Final = MappingProxyType(
     {102: "reply", 103: "reply_all", 104: "forward", 108: "reply_to_folder"}
 )
@@ -361,7 +361,7 @@ class SignalState(StrEnum):
 
 
 class FlagStatus(StrEnum):
-    """The Outlook follow-up flag (Graph `notFlagged`, `flagged`, `complete`)."""
+    """The mail client's follow-up flag: not flagged, flagged, or complete."""
 
     NOT_FLAGGED = "not_flagged"
     FLAGGED = "flagged"
@@ -381,7 +381,7 @@ class FlagState(StrEnum):
 class MessageSignals:
     """The collector 2.1 mail-status signals of one observation (contract section 2.1).
 
-    Facts as the producer reported them, never inferred: Outlook's last verb
+    Facts as the producer reported them, never inferred: the client's last verb
     (code only; its name is cross-checked, never kept) and its time, the item's
     last modification (the newest-wins key), the follow-up flag, the
     conversation index (lower-case hex), the threading headers and the

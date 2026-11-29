@@ -72,6 +72,15 @@ producer-key mapping lives here, not in the domain), `role`, `lane`,
 `authorized`, `state`. The lifecycle stores it as the snapshot's coverage
 window; `CommunicationsCoverageReader` reads it back.
 
+**Signals (WP-MS1, D0 sections 3 and 4).** Every observation whose record
+carries collector 2.1 signals (`NormalizedMessage.signals`, parser v2) gets one
+`communication_observation_signals` row -- `out_of_window`, duplicate, merged
+and supplementary observations alike -- and every applied snapshot gets one
+`communication_signal_passes` row (with zero signal rows for a 2.0 file), all
+inside the snapshot's transaction. The signals change nothing else: no
+classification, no coverage, no projection. Counts `observation_signals_added`
+and `records_supplementary` appear only when non-zero.
+
 Counts are closed tokens and integers; nothing here logs or returns content.
 """
 
@@ -89,9 +98,11 @@ from my_pa.contracts.ports import (
     CommunicationMailboxItemRecord,
     CommunicationMessageRecord,
     CommunicationObservationRecord,
+    CommunicationObservationSignalsRecord,
     CommunicationParticipantRecord,
     CommunicationProjection,
     CommunicationQuarantineRecord,
+    CommunicationSignalPassRecord,
     CommunicationsRepository,
     IngestApplied,
     IngestConsumer,
@@ -117,8 +128,10 @@ from my_pa.domain.communications.coverage import (
 from my_pa.domain.communications.diagnostics import PublicationRejection, ReasonCode
 from my_pa.domain.communications.identifiers import IDENTIFIER_VERSION, extract_identifiers
 from my_pa.domain.communications.model import (
+    SIGNALS_VERSION,
     ItemFlag,
     MailboxItem,
+    MessageSignals,
     NormalizedMessage,
     Publication,
     RecordClassification,
@@ -137,6 +150,9 @@ __all__ = [
     "communications_source_ids",
     "coverage_facts",
     "message_projection",
+    "signal_pass",
+    "signals_record",
+    "supplementary_records",
     "window_fact",
 ]
 
@@ -199,6 +215,55 @@ def message_projection(
     )
 
 
+def signals_record(
+    observation_id: str, signals: MessageSignals, recorded_at: datetime
+) -> CommunicationObservationSignalsRecord:
+    """The stored signal row of one observation (ingestion and `rederive --signals` alike)."""
+    return CommunicationObservationSignalsRecord(
+        observation_id=observation_id,
+        signals_version=SIGNALS_VERSION,
+        last_verb=signals.last_verb,
+        last_verb_state=signals.last_verb_state.value,
+        last_verb_utc=signals.last_verb_utc,
+        last_verb_time_state=signals.last_verb_time_state.value,
+        item_modified_utc=signals.item_modified_utc,
+        item_modified_state=signals.item_modified_state.value,
+        flag_status=None if signals.flag_status is None else signals.flag_status.value,
+        flag_state=signals.flag_state.value,
+        flag_start_utc=signals.flag_start_utc,
+        flag_due_utc=signals.flag_due_utc,
+        flag_completed_utc=signals.flag_completed_utc,
+        conversation_index_hex=signals.conversation_index_hex,
+        in_reply_to=signals.in_reply_to,
+        references=signals.references,
+        supplementary=signals.supplementary,
+        recorded_at=recorded_at,
+    )
+
+
+def signal_pass(
+    snapshot_id: str, rows: Sequence[CommunicationObservationSignalsRecord], recorded_at: datetime
+) -> CommunicationSignalPassRecord:
+    return CommunicationSignalPassRecord(
+        snapshot_id=snapshot_id,
+        signals_version=SIGNALS_VERSION,
+        observations_with_signals=len(rows),
+        recorded_at=recorded_at,
+    )
+
+
+def supplementary_records(records: Sequence[RecordOutcome]) -> int:
+    """How many usable records the collector marked `supplementary`."""
+    return sum(
+        1
+        for record in records
+        if record.classification is not RecordClassification.QUARANTINED
+        and record.message is not None
+        and record.message.signals is not None
+        and record.message.signals.supplementary
+    )
+
+
 @dataclass
 class _Candidate:
     """The text candidate one snapshot offers one message (its best item primary)."""
@@ -242,6 +307,9 @@ class _Apply:
         self.flagged: set[str] = set()
         self.observations = 0
         self.quarantined = 0
+        self.recorded_at = utc_now()
+        self.signal_rows: list[CommunicationObservationSignalsRecord] = []
+        self.supplementary = 0
         self._window_keys: dict[str, _WindowKey] = {snapshot.snapshot_id: self.window_key}
 
     # --- keys ------------------------------------------------------------------
@@ -440,7 +508,24 @@ class _Apply:
             ),
         )
         self.observations += 1
+        if message.signals is not None:
+            self.signal_rows.append(
+                signals_record(observation_id, message.signals, self.recorded_at)
+            )
+            self.supplementary += message.signals.supplementary
         return observation_id
+
+    def write_signals(self) -> None:
+        """The snapshot's signal rows and its pass row (D0 section 4), in its transaction."""
+        added = self.repo.insert_observation_signals(self.principal_id, self.signal_rows)
+        self.repo.insert_signal_pass(
+            self.principal_id,
+            signal_pass(self.snapshot.snapshot_id, self.signal_rows, self.recorded_at),
+        )
+        if added:
+            self.counts["observation_signals_added"] += added
+        if self.supplementary:
+            self.counts["records_supplementary"] += self.supplementary
 
     def participants(
         self, message_id: str, item: MailboxItem, observation_ids: Mapping[int, str]
@@ -579,6 +664,8 @@ class CommunicationsEvidenceHandler(IngestConsumerHandler):
         counts.update(
             {f"diagnostics_{code}": count for code, count in parsed.diagnostic_counts.items()}
         )
+        if supplementary := supplementary_records(publication.records):
+            counts["records_supplementary"] = supplementary
         window = publication.window
         return IngestPrepared(
             rejection_code=None,
@@ -667,6 +754,7 @@ class CommunicationsEvidenceHandler(IngestConsumerHandler):
             run.offer(touched, primary)
         for touched in run.touched.values():
             run.settle(touched)
+        run.write_signals()
         total = len(publication.records)
         tally = unit.communications.tally_snapshot(principal_id, snapshot.snapshot_id)
         if run.observations + run.quarantined != total or (

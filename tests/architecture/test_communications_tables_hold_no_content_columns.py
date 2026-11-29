@@ -1,10 +1,14 @@
-"""The WP3a tables hold no raw body, no raw HTML and no display name (ADR-022 decision 10).
+"""The communications tables hold no raw body, no raw HTML and no display name (ADR-022 dec. 10).
 
 Manager ruling m13. `communication_messages.search_text` is the one text column
 the plane stores beyond the subject: the bounded, derived projection of contract
 section 6, never the body. The `body_*` columns that do exist describe a body --
 its state, digest and byte count -- and never hold it. Read off the declarations
 in `tables.py`, which the schema tests prove equal to the revision.
+
+WP-MS1 adds the two signal tables (D0 finding F-D): Outlook's last verb is
+stored as its code, never its name, so no signal column says `name`; and every
+text column of the two is argued below, so a new one has to be argued here.
 """
 
 from __future__ import annotations
@@ -12,7 +16,14 @@ from __future__ import annotations
 import re
 from typing import Final
 
-from my_pa.infrastructure.persistence.tables import COMMUNICATIONS_INGESTION_TABLES
+from sqlalchemy import ARRAY, Text
+
+from my_pa.infrastructure.persistence.tables import (
+    COMMUNICATIONS_INGESTION_TABLES,
+    COMMUNICATIONS_SIGNAL_TABLES,
+)
+
+_TABLES: Final = (*COMMUNICATIONS_INGESTION_TABLES, *COMMUNICATIONS_SIGNAL_TABLES)
 
 #: Every column of the twelve tables whose name says `body`, `html`, `name`,
 #: `display`, `content` or `raw`, and why it is not content.
@@ -28,14 +39,37 @@ _DESCRIBES_CONTENT_WITHOUT_HOLDING_IT: Final = {
 _CONTENT_WORD: Final = re.compile(r"(^|_)(body|html|name|names|display|content|raw)($|_)")
 
 
-def test_the_twelve_tables_are_the_ones_checked() -> None:
+#: Every text column of the WP-MS1 signal tables, and why it is not content.
+_SIGNAL_TEXT_COLUMNS: Final = {
+    ("communication_observation_signals", "observation_id"): "an opaque identifier",
+    ("communication_observation_signals", "principal_id"): "an opaque identifier",
+    ("communication_observation_signals", "signals_version"): "a closed version token",
+    ("communication_observation_signals", "last_verb_state"): "a closed state",
+    ("communication_observation_signals", "last_verb_time_state"): "a closed state",
+    ("communication_observation_signals", "item_modified_state"): "a closed state",
+    ("communication_observation_signals", "flag_status"): "a closed status",
+    ("communication_observation_signals", "flag_state"): "a closed state",
+    ("communication_observation_signals", "conversation_index_hex"): "binary threading key, hex",
+    ("communication_observation_signals", "in_reply_to"): "a Message-ID, like identity_value",
+    ("communication_observation_signals", "reference_ids"): "Message-IDs, like identity_value",
+    ("communication_signal_passes", "principal_id"): "an opaque identifier",
+    ("communication_signal_passes", "snapshot_id"): "an opaque identifier",
+    ("communication_signal_passes", "signals_version"): "a closed version token",
+}
+
+
+def test_the_fourteen_tables_are_the_ones_checked() -> None:
     assert len(COMMUNICATIONS_INGESTION_TABLES) == 12
+    assert [t.name for t in COMMUNICATIONS_SIGNAL_TABLES] == [
+        "communication_observation_signals",
+        "communication_signal_passes",
+    ]
 
 
 def test_no_column_holds_a_body_html_or_display_name() -> None:
     flagged = {
         (table.name, column.name)
-        for table in COMMUNICATIONS_INGESTION_TABLES
+        for table in _TABLES
         for column in table.c
         if _CONTENT_WORD.search(column.name)
     }
@@ -46,7 +80,7 @@ def test_the_only_free_text_columns_are_the_subject_and_the_derived_search_text(
     """Every unbounded-by-vocabulary text column, listed, so a new one is argued here."""
     free_text = {
         (table.name, column.name)
-        for table in COMMUNICATIONS_INGESTION_TABLES
+        for table in _TABLES
         for column in table.c
         if column.name in {"subject", "search_text", "description", "text", "notes", "summary"}
     }
@@ -56,9 +90,24 @@ def test_the_only_free_text_columns_are_the_subject_and_the_derived_search_text(
     }
 
 
+def test_every_signal_text_column_is_argued() -> None:
+    """Text (or text-array) columns of the signal tables, exactly; the verb name is not one."""
+    text_columns = {
+        (table.name, column.name)
+        for table in COMMUNICATIONS_SIGNAL_TABLES
+        for column in table.c
+        if isinstance(column.type, Text)
+        or (isinstance(column.type, ARRAY) and isinstance(column.type.item_type, Text))
+    }
+    assert text_columns == set(_SIGNAL_TEXT_COLUMNS)
+    assert not any("verb_name" in name for _table, name in text_columns)
+
+
 def test_the_planted_html_column_would_be_caught() -> None:
     """Prove-red for the matcher: content-shaped names are flagged."""
-    for name in ("body", "body_html", "raw_body", "display_name", "sender_name", "html"):
+    for name in (
+        "body", "body_html", "raw_body", "display_name", "sender_name", "html", "last_verb_name",
+    ):  # fmt: skip
         assert _CONTENT_WORD.search(name), name
     for name in ("body_sha256", "subject", "search_text", "sender_address"):
         assert (name in {"body_sha256"}) == bool(_CONTENT_WORD.search(name)), name

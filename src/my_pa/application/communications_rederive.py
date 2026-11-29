@@ -47,7 +47,26 @@ poll lock for the run (the operator CLI's `rederive`), so no ingest
 interleaves. A **dry run** reads the due set, counts and writes nothing; it
 reads no file.
 
-Counts are the closed `REDERIVE_COUNT_KEYS`, never content; nothing here logs.
+**Signals backfill (`rederive_signals`, WP-MS1, D0 section 4).** A snapshot
+ingested before parser v2 has observations but no signal rows, and it is
+never re-applied (`already_known`). A snapshot is **due** while it has no
+`communication_signal_passes` row for `comms_signals_v1`: ingested, of a
+`communications_evidence_v2` source, at most `limit` by `snapshot_id` (the
+rest counted `snapshots_deferred`). Each due snapshot's bytes are read and
+digest-checked exactly as above and parsed with the injected parser; then, in
+one transaction per snapshot, the pass row is re-checked (another run may
+have written it: `snapshots_current`), every stored observation of the
+snapshot is matched to its record by ordinal and body digest (any stored
+observation without its usable record is `snapshots_mismatch` and the
+snapshot writes nothing), and one signal row per observation whose record
+carries signals is inserted, then the pass row. The observations themselves
+are never touched. A missing or changed file is `snapshots_unavailable`, a
+file the parser now rejects `snapshots_unparseable`; both write nothing and
+stay due. A rerun finds no due snapshot and writes nothing. A dry run counts
+the due set only.
+
+Counts are the closed `REDERIVE_COUNT_KEYS` and `SIGNALS_REDERIVE_COUNT_KEYS`,
+never content; nothing here logs.
 No audit row is written and no capability is involved: this is an operator
 step over the ingestion transactions.
 """
@@ -60,18 +79,30 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 
-from my_pa.application.communications_ingest import ParsedPublication, message_projection
+from my_pa.application.communications_ingest import (
+    ParsedPublication,
+    message_projection,
+    signal_pass,
+    signals_record,
+)
 from my_pa.contracts.ports import (
     CommunicationIdentifierRecord,
     CommunicationMessageRecord,
+    CommunicationObservationSignalsRecord,
     CommunicationRederiveDueRecord,
     FileWorkspaceStore,
     FileWorkspaceUnavailableError,
     IngestSnapshotPathRecord,
     UnitOfWork,
 )
+from my_pa.domain.common.time import utc_now
 from my_pa.domain.communications.identifiers import IDENTIFIER_VERSION, extract_identifiers
-from my_pa.domain.communications.model import NormalizedMessage, Publication
+from my_pa.domain.communications.model import (
+    SIGNALS_VERSION,
+    NormalizedMessage,
+    Publication,
+    RecordClassification,
+)
 from my_pa.domain.communications.search_text import SEARCH_TEXT_VERSION, derive_search_text
 from my_pa.domain.files.errors import FilesDomainError
 from my_pa.domain.files.versions import EntryKind
@@ -80,8 +111,10 @@ __all__ = [
     "DEFAULT_REDERIVE_LIMIT",
     "MAX_REDERIVE_LIMIT",
     "REDERIVE_COUNT_KEYS",
+    "SIGNALS_REDERIVE_COUNT_KEYS",
     "CommunicationsRederiver",
     "RederiveReport",
+    "SignalsRederiveReport",
 ]
 
 DEFAULT_REDERIVE_LIMIT: Final = 1_000
@@ -106,6 +139,19 @@ REDERIVE_COUNT_KEYS: Final = (
     "snapshots_unparseable",
     "identifiers_added",
 )
+#: Every key a signals backfill's counts carry (always all of them).
+SIGNALS_REDERIVE_COUNT_KEYS: Final = (
+    "snapshots_checked",
+    "snapshots_deferred",
+    "snapshots_backfilled",
+    "snapshots_current",
+    "snapshots_unavailable",
+    "snapshots_unparseable",
+    "snapshots_mismatch",
+    "snapshots_failed",
+    "observations_checked",
+    "signal_rows_added",
+)
 _READ_CHUNK: Final = 1024 * 1024
 
 
@@ -114,6 +160,13 @@ class RederiveReport:
     dry_run: bool
     search_text_version: str
     identifier_version: str
+    counts: Mapping[str, int]
+
+
+@dataclass(frozen=True, slots=True)
+class SignalsRederiveReport:
+    dry_run: bool
+    signals_version: str
     counts: Mapping[str, int]
 
 
@@ -211,6 +264,99 @@ class CommunicationsRederiver:
             identifier_version=IDENTIFIER_VERSION,
             counts=dict(sorted(counts.items())),
         )
+
+    # --- the signals backfill (WP-MS1) ------------------------------------------------
+
+    def rederive_signals(
+        self,
+        principal_id: str,
+        *,
+        limit: int = DEFAULT_REDERIVE_LIMIT,
+        ingest_source_id: str | None = None,
+        dry_run: bool = False,
+    ) -> SignalsRederiveReport:
+        if type(limit) is not int or not 1 <= limit <= MAX_REDERIVE_LIMIT:
+            raise ValueError("a rederive limit is an integer in [1, MAX_REDERIVE_LIMIT]")
+        counts: Counter[str] = Counter(dict.fromkeys(SIGNALS_REDERIVE_COUNT_KEYS, 0))
+        with self._unit_of_work() as unit:
+            repository = unit.communications
+            due = repository.list_signal_pass_due(
+                principal_id,
+                signals_version=SIGNALS_VERSION,
+                ingest_source_id=ingest_source_id,
+                limit=limit,
+            )
+            total = repository.count_signal_pass_due(
+                principal_id, signals_version=SIGNALS_VERSION, ingest_source_id=ingest_source_id
+            )
+        counts["snapshots_checked"] = len(due)
+        counts["snapshots_deferred"] = max(total - len(due), 0)
+        if not dry_run:
+            for snapshot_id in due:
+                self._signals_snapshot(principal_id, snapshot_id, counts)
+        return SignalsRederiveReport(
+            dry_run=dry_run, signals_version=SIGNALS_VERSION, counts=dict(sorted(counts.items()))
+        )
+
+    def _signals_snapshot(self, principal_id: str, snapshot_id: str, counts: Counter[str]) -> None:
+        try:
+            data = self._verified_bytes(principal_id, snapshot_id)
+        except _UnavailableError:
+            counts["snapshots_unavailable"] += 1
+            return
+        parsed = self._parse(data)
+        publication = parsed.publication
+        if publication is None:
+            counts["snapshots_unparseable"] += 1
+            return
+        local: Counter[str] = Counter()
+        try:
+            with self._unit_of_work() as unit:
+                self._write_signals(unit, principal_id, snapshot_id, publication, local)
+        except _MismatchError:
+            counts["snapshots_mismatch"] += 1
+            return
+        except Exception:  # this snapshot rolls back; the run continues
+            counts["snapshots_failed"] += 1
+            return
+        counts.update(local)
+
+    @staticmethod
+    def _write_signals(
+        unit: UnitOfWork,
+        principal_id: str,
+        snapshot_id: str,
+        publication: Publication,
+        counts: Counter[str],
+    ) -> None:
+        """One snapshot's signal rows and pass row; `_MismatchError` rolls it back whole."""
+        repository = unit.communications
+        if repository.has_signal_pass(principal_id, snapshot_id, SIGNALS_VERSION):
+            counts["snapshots_current"] += 1
+            return
+        by_ordinal = {record.ordinal: record for record in publication.records}
+        recorded_at = utc_now()
+        rows: list[CommunicationObservationSignalsRecord] = []
+        observations = repository.list_snapshot_observations(principal_id, snapshot_id)
+        for observation in observations:
+            record = by_ordinal.get(observation.record_ordinal)
+            if (
+                record is None
+                or record.message is None
+                or record.classification is RecordClassification.QUARANTINED
+                or record.classification.value != observation.classification
+                or record.message.body.sha256 != observation.body_sha256
+            ):
+                raise _MismatchError
+            if record.message.signals is not None:
+                rows.append(
+                    signals_record(observation.observation_id, record.message.signals, recorded_at)
+                )
+        added = repository.insert_observation_signals(principal_id, rows)
+        repository.insert_signal_pass(principal_id, signal_pass(snapshot_id, rows, recorded_at))
+        counts["snapshots_backfilled"] += 1
+        counts["observations_checked"] += len(observations)
+        counts["signal_rows_added"] += added
 
     # --- one snapshot group ----------------------------------------------------------
 

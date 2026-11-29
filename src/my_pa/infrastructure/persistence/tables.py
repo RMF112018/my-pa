@@ -159,15 +159,22 @@ from my_pa.domain.common.provenance import TrustLevel
 from my_pa.domain.communications.diagnostics import QUARANTINE_REASONS, ReasonCode
 from my_pa.domain.communications.identifiers import IdentifierKind
 from my_pa.domain.communications.model import (
+    MAX_CONVERSATION_INDEX_HEX,
+    MAX_MESSAGE_ID_REFERENCE_CHARACTERS,
+    MAX_REFERENCES,
+    SIGNALS_VERSION,
     BodyState,
     ContentType,
     CoverageState,
+    FlagState,
+    FlagStatus,
     FolderRole,
     IdentityState,
     LaneVerification,
     MessageTimeBasis,
     ProviderIdFormat,
     RecordClassification,
+    SignalState,
     TimestampField,
     TimestampState,
 )
@@ -16766,6 +16773,143 @@ COMMUNICATIONS_INGESTION_TABLES: Final = (
     communication_participants,
     communication_identifiers,
     communication_quarantine,
+)
+
+# --- Communications intelligence WP-MS1: the collector 2.1 mail-status signals ---
+#
+# D0 section 3 "Migration A" and the WP-MS1 revision on `106f6d1e620b`, which
+# also creates what a `Table` cannot declare: both tables are append-only and
+# refuse TRUNCATE. A side table rather than observation columns, because the
+# observations are append-only and a snapshot ingested before parser v2 is
+# never re-applied: its signals are inserted later (`rederive --signals`)
+# beside the untouched observation. Each value's nullness is paired with its
+# state. Only Outlook's verb code is kept, never its name, and no column holds
+# a body, a subject or an address.
+
+#: The versions of the signal rows; one today.
+COMMUNICATION_SIGNALS_VERSIONS: Final = frozenset({SIGNALS_VERSION})
+
+communication_observation_signals = Table(
+    "communication_observation_signals",
+    METADATA,
+    Column("observation_id", Text, primary_key=True),
+    Column("principal_id", Text, nullable=False),
+    Column("signals_version", Text, nullable=False),
+    Column("last_verb", Integer),
+    Column("last_verb_state", Text, nullable=False),
+    Column("last_verb_utc", DateTime(timezone=True)),
+    Column("last_verb_time_state", Text, nullable=False),
+    Column("item_modified_utc", DateTime(timezone=True)),
+    Column("item_modified_state", Text, nullable=False),
+    Column("flag_status", Text),
+    Column("flag_state", Text, nullable=False),
+    Column("flag_start_utc", DateTime(timezone=True)),
+    Column("flag_due_utc", DateTime(timezone=True)),
+    Column("flag_completed_utc", DateTime(timezone=True)),
+    Column("conversation_index_hex", Text),
+    Column("in_reply_to", Text),
+    Column("reference_ids", ARRAY(Text)),
+    Column("supplementary", Boolean, nullable=False, server_default="false"),
+    Column("recorded_at", DateTime(timezone=True), nullable=False),
+    _is_identifier("observation_id", IdKind.COMMUNICATION_OBSERVATION),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _one_of(
+        "signals_version",
+        COMMUNICATION_SIGNALS_VERSIONS,
+        name="a_communication_signal_version_is_known",
+    ),
+    _one_of("last_verb_state", SignalState, name="a_communication_signal_verb_state_is_known"),
+    _one_of(
+        "last_verb_time_state",
+        SignalState,
+        name="a_communication_signal_verb_time_state_is_known",
+    ),
+    _one_of(
+        "item_modified_state",
+        SignalState,
+        name="a_communication_signal_modified_state_is_known",
+    ),
+    _one_of("flag_status", FlagStatus, name="a_communication_signal_flag_status_is_known"),
+    _one_of("flag_state", FlagState, name="a_communication_signal_flag_state_is_known"),
+    CheckConstraint(
+        "(last_verb_state = 'present') = (last_verb IS NOT NULL)",
+        name="a_communication_signal_verb_matches_its_state",
+    ),
+    CheckConstraint(
+        "(last_verb_time_state = 'present') = (last_verb_utc IS NOT NULL)",
+        name="a_communication_signal_verb_time_matches_its_state",
+    ),
+    CheckConstraint(
+        "(item_modified_state = 'present') = (item_modified_utc IS NOT NULL)",
+        name="a_communication_signal_modified_time_matches_its_state",
+    ),
+    CheckConstraint(
+        "(flag_state = 'present') = (flag_status IS NOT NULL)",
+        name="a_communication_signal_flag_matches_its_state",
+    ),
+    CheckConstraint(
+        "conversation_index_hex IS NULL OR (conversation_index_hex ~ '^[0-9a-f]+$' AND "
+        f"length(conversation_index_hex) BETWEEN 44 AND {MAX_CONVERSATION_INDEX_HEX} AND "
+        "mod(length(conversation_index_hex) - 44, 10) = 0)",
+        name="a_communication_signal_conversation_index_is_hex_blocks",
+    ),
+    CheckConstraint(
+        "in_reply_to IS NULL OR length(in_reply_to) BETWEEN 1 AND "
+        f"{MAX_MESSAGE_ID_REFERENCE_CHARACTERS}",
+        name="a_communication_signal_in_reply_to_is_bounded",
+    ),
+    CheckConstraint(
+        f"reference_ids IS NULL OR cardinality(reference_ids) BETWEEN 1 AND {MAX_REFERENCES}",
+        name="a_communication_signal_references_are_bounded",
+    ),
+    ForeignKeyConstraint(
+        ["observation_id", "principal_id"],
+        [
+            f"{SCHEMA}.communication_observations.observation_id",
+            f"{SCHEMA}.communication_observations.principal_id",
+        ],
+        ondelete="RESTRICT",
+        name="a_communication_signal_names_an_observation_of_its_principal",
+    ),
+)
+
+communication_signal_passes = Table(
+    "communication_signal_passes",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("snapshot_id", Text, nullable=False),
+    Column("signals_version", Text, nullable=False),
+    Column("observations_with_signals", Integer, nullable=False),
+    Column("recorded_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id",
+        "snapshot_id",
+        "signals_version",
+        name="communication_signal_passes_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("snapshot_id", IdKind.INGEST_SNAPSHOT),
+    _one_of(
+        "signals_version",
+        COMMUNICATION_SIGNALS_VERSIONS,
+        name="a_communication_signal_pass_version_is_known",
+    ),
+    CheckConstraint(
+        "observations_with_signals >= 0",
+        name="a_communication_signal_pass_count_is_non_negative",
+    ),
+    ForeignKeyConstraint(
+        ["snapshot_id", "principal_id"],
+        list(_SNAPSHOT_OF_PRINCIPAL),
+        ondelete="RESTRICT",
+        name="a_communication_signal_pass_names_a_snapshot_of_its_principal",
+    ),
+)
+
+#: The two WP-MS1 tables, parent before child (the revision's creation order).
+COMMUNICATIONS_SIGNAL_TABLES: Final = (
+    communication_observation_signals,
+    communication_signal_passes,
 )
 
 # --- Communications intelligence WP3b: meeting sync staging and reconciliation ---

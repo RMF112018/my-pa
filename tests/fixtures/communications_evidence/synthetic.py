@@ -230,7 +230,7 @@ def signals(
 
 def with_signals(record: Doc, **overrides: object) -> Doc:
     signalled = copy.deepcopy(record)
-    signalled.update(signals(**overrides))  # type: ignore[arg-type]
+    signalled.update(signals(**overrides))
     return signalled
 
 
@@ -550,10 +550,12 @@ COMMITTED = {
     "friday_publication.json": friday_publication,
     "weekend_49h_lanes_publication.json": weekend_49h_publication,
     "weekend_48h_publication.json": weekend_48h_publication,
-    "signals_publication.json": signals_publication,
 }
+#: The 2.1.0 fixture (WP-MS1), kept apart so the 2.0.0 corpus aggregates stay as
+#: they were; `test_communications_signals_parser.py` checks its bytes.
+SIGNALS_COMMITTED = {"signals_publication.json": signals_publication}
 
 
 def write_committed() -> None:  # pragma: no cover - regeneration helper
-    for name, builder in COMMITTED.items():
+    for name, builder in {**COMMITTED, **SIGNALS_COMMITTED}.items():
         (HERE / name).write_bytes(encode(builder()))

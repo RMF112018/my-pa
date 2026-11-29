@@ -118,6 +118,9 @@ IMPORTERS = {
     # WP5-S6: `measure-context` keys its in-memory probe attendees, bridges
     # them and writes their identifiers in a surface form the extractor reads.
     "application/meeting_context_measure.py",
+    # WP-MS1: the operator aggregate counts signal rows by the contract's
+    # last-verb names and the signal pass version.
+    "infrastructure/persistence/communications.py",
 }
 
 

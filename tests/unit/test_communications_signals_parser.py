@@ -415,6 +415,7 @@ def test_an_out_of_window_supplementary_record_keeps_its_signals() -> None:
 
 def test_the_committed_signals_fixture() -> None:
     data = (s.HERE / "signals_publication.json").read_bytes()
+    assert data == s.encode(s.SIGNALS_COMMITTED["signals_publication.json"]())
     assert json.loads(data)["schema_version"] == "2.1.0"
     parsed = parse_publication(data)
     assert parsed.publication is not None

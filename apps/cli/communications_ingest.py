@@ -15,6 +15,8 @@ python apps/cli/communications_ingest.py <assertions> coverage --source isrc_...
 python apps/cli/communications_ingest.py <assertions> aggregate --source isrc_... [--source ...]
 python apps/cli/communications_ingest.py <assertions> rederive [--source isrc_...] \\
     [--limit N] [--dry-run]
+python apps/cli/communications_ingest.py <assertions> rederive --signals [--source isrc_...] \\
+    [--limit N] [--dry-run]
 python apps/cli/communications_ingest.py <assertions> measure-fts [--source isrc_...] [--limit N]
 python apps/cli/communications_ingest.py <assertions> measure-context [--meetings 10] \\
     [--runs 40] [--lookback-days 14] [--per-meeting-limit 15]
@@ -87,6 +89,19 @@ counts the due set, reads no file, writes nothing and takes no lock. Its
 counts are the closed `REDERIVE_COUNT_KEYS`; any `messages_failed` makes the
 exit `3`. There is no prune (ruling R4): earlier versions' identifier rows
 stay, and reads filter by version.
+
+**Signals backfill (WP-MS1, D0 section 4).** `rederive --signals` writes the
+collector 2.1 signal rows of snapshots ingested before parser v2
+(`CommunicationsRederiver.rederive_signals`): at most `--limit` due snapshots
+(those with no `communication_signal_passes` row; default 1,000, at most
+20,000), the rest counted `snapshots_deferred`. Each file is re-read through
+the read-only workspace store and accepted only when its SHA-256 equals the
+snapshot's; each snapshot is its own transaction, so a stopped run resumes and
+a rerun writes nothing. It holds `COMMS_INGEST_LOCK_KEY` for the run (refusing
+`lock_held`); `--dry-run` counts the due set, reads no file, writes nothing and
+takes no lock. Its counts are the closed `SIGNALS_REDERIVE_COUNT_KEYS`; any
+snapshot left due (`snapshots_unavailable`, `snapshots_unparseable`,
+`snapshots_mismatch`, `snapshots_failed`) makes the exit `3`.
 
 **The FTS measurement (WP4 ruling D4).** `measure-fts` is read-only:
 per-class counts (`identifier`, `name`) of probe terms over stored messages,
@@ -185,6 +200,14 @@ STATEMENT_TIMEOUT_MS: Final = 60_000
 DEFAULT_MEASURE_LIMIT: Final = 20_000
 MAX_MEASURE_LIMIT: Final = 100_000
 
+
+#: The signals backfill counts of snapshots it left due; any makes the exit 3.
+_SIGNALS_LEFT_DUE: Final = (
+    "snapshots_unavailable",
+    "snapshots_unparseable",
+    "snapshots_mismatch",
+    "snapshots_failed",
+)
 
 #: SQLSTATE `query_canceled`, raised when `statement_timeout` cancels a statement.
 _QUERY_CANCELED: Final = "57014"
@@ -413,7 +436,26 @@ def _rederive(
         _require_source(engine, principal_id, args.source)
     rederiver = communications_rederiver(settings, engine)
 
+    def signals() -> int:
+        report = rederiver.rederive_signals(
+            principal_id, limit=args.limit, ingest_source_id=args.source, dry_run=args.dry_run
+        )
+        _emit(
+            {
+                "command": "rederive",
+                "mode": "signals",
+                "ingest_source_id": args.source,
+                "dry_run": report.dry_run,
+                "signals_version": report.signals_version,
+                "counts": dict(report.counts),
+            }
+        )
+        left_due = sum(report.counts.get(key, 0) for key in _SIGNALS_LEFT_DUE)
+        return EXIT_RUN_INCOMPLETE if left_due else EXIT_OK
+
     def run() -> int:
+        if args.signals:
+            return signals()
         report = rederiver.rederive(
             principal_id, limit=args.limit, ingest_source_id=args.source, dry_run=args.dry_run
         )
@@ -668,6 +710,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--limit", type=_bounded(MAX_REDERIVE_LIMIT), default=DEFAULT_REDERIVE_LIMIT
     )
     rederive.add_argument("--dry-run", action="store_true")
+    rederive.add_argument(
+        "--signals",
+        action="store_true",
+        help="backfill the collector 2.1 signal rows of snapshots that have none",
+    )
 
     measure = commands.add_parser(
         "measure-fts", help="counts only: english against simple over stored messages"

@@ -38,6 +38,7 @@ from my_pa.application.communications_rederive import (
     SIGNALS_REDERIVE_COUNT_KEYS,
     CommunicationsRederiver,
 )
+from my_pa.application.communications_status import RESTATUS_COUNT_KEYS, CommunicationsRestatus
 from my_pa.application.ingestion import IngestionLifecycle, StabilityMemory
 from my_pa.application.meeting_sync_apply import MeetingSyncApplier
 from my_pa.bootstrap.communications_ingest import communications_handler, parse_for_ingestion
@@ -177,6 +178,12 @@ class _Scene:
             cli,
             "meeting_sync_applier",
             lambda *_a, **_k: MeetingSyncApplier(unit_of_work=unit),
+        )
+        # WP-MS2: the restatus over the same world.
+        monkeypatch.setattr(
+            cli,
+            "communications_restatus",
+            lambda *_a, **_k: CommunicationsRestatus(unit_of_work=unit),
         )
         # WP4-S3: the rederive over the same world and store.
         monkeypatch.setattr(
@@ -932,3 +939,60 @@ def test_measure_fts_maps_a_statement_timeout_to_its_own_code(
         cli.EXIT_REFUSED,
         {"command": "measure-fts", "refused": refused},
     )
+
+
+# ---- restatus (WP-MS2) -----------------------------------------------------------------
+
+
+def test_restatus_under_the_poll_lock_prints_closed_counts_only(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    scene = _Scene(monkeypatch)
+    source = scene.admit(capsys)
+    scene.put_fixtures()
+    assert run(capsys, "backfill", "--source", source)[0] == cli.EXIT_OK
+    calls = scene.engine.connection.lock_calls
+    calls.clear()
+    code, out = run(capsys, "restatus", "--limit", "1")
+    assert code == cli.EXIT_OK
+    assert calls == ["try", "unlock"]
+    assert set(out) == {"command", "dry_run", "verify", "rule_version", "self_state", "counts"}
+    assert (out["command"], out["dry_run"], out["verify"]) == ("restatus", False, False)
+    assert out["rule_version"] == "mail_status_v1"
+    assert set(out["counts"]) == set(RESTATUS_COUNT_KEYS)
+    assert all(type(value) is int for value in out["counts"].values())
+    code, rest = run(capsys, "restatus")
+    assert code == cli.EXIT_OK
+    code, verify = run(capsys, "restatus", "--verify")
+    assert (code, verify["verify"], verify["counts"]["verify_mismatches"]) == (cli.EXIT_OK, True, 0)
+    raw = json.dumps([out, rest, verify])
+    leaked = sorted(value for value in _content_strings() if value in raw)
+    assert leaked == []
+    assert not any(part in raw for part in DSN_PARTS)
+
+
+def test_restatus_refuses_lock_held_and_dry_run_and_verify_take_no_lock(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    scene = _Scene(monkeypatch)
+    source = scene.admit(capsys)
+    scene.put_fixtures()
+    assert run(capsys, "backfill", "--source", source)[0] == cli.EXIT_OK
+    calls = scene.engine.connection.lock_calls
+    calls.clear()
+    scene.engine.connection.lock_free = False
+    before = (scene.world.row_count(), list(scene.world.writes))
+    assert run(capsys, "restatus") == (
+        cli.EXIT_REFUSED,
+        {"command": "restatus", "refused": "lock_held"},
+    )
+    assert run(capsys, "restatus", "--dry-run")[0] == cli.EXIT_OK
+    # Before a restatus the rows computed under the earlier self set mismatch.
+    assert run(capsys, "restatus", "--verify")[0] == cli.EXIT_RUN_INCOMPLETE
+    assert calls == ["try"]
+    assert (scene.world.row_count(), list(scene.world.writes)) == before
+
+
+def test_restatus_dry_run_and_verify_are_exclusive(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args([*EXPECT, "restatus", "--dry-run", "--verify"])

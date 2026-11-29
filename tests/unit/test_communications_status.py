@@ -16,6 +16,7 @@ address is synthetic (example.com / example.org).
 from __future__ import annotations
 
 import itertools
+import json
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, Final
@@ -501,3 +502,30 @@ def test_a_stale_row_reads_partial_stale(scene: Scene) -> None:
     assert (answer.status_state.state, answer.status_state.stale) == ("partial_stale", 1)
     stale = [r for r in answer.results if r.status and r.status.message and r.status.message.stale]
     assert len(stale) == 1
+
+
+# --- the worker's post-poll sweep ---------------------------------------------------------
+
+
+def test_the_comms_poll_step_sweeps_after_the_apply(capsys: pytest.CaptureFixture[str]) -> None:
+    from apps import worker as worker_app
+
+    from my_pa.application.meeting_sync_apply import MeetingSyncApplier
+
+    scene = Scene()
+    _two_conversations(scene)
+    unit = unit_of_work_factory(scene.world)
+    step = worker_app._comms_ingest_step(
+        scene.lifecycle, MeetingSyncApplier(unit_of_work=unit), P, 900, None, restatus(scene)
+    )
+    assert step.run_once() is True
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [line["event"] for line in lines] == [
+        "comms_ingest.run",
+        "meeting_sync.apply",
+        "comms_status.sweep",
+    ]
+    sweep = lines[-1]
+    assert sweep["rule_version"] == "mail_status_v1"
+    assert sweep["counts"]["keys_recomputed"] == 2 and sweep["counts"]["full_pass_recorded"] == 1
+    assert scene.world.status_state[(P,)].full_pass_rule_version == RULE_VERSION

@@ -673,6 +673,8 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
         }
     ),
     "7f4d9ac28631": frozenset({"smoke_fixture_retirements"}),
+    # Communications WP-MS1: the collector 2.1 signals and their passes.
+    "dfbe616e7ccd": frozenset({"communication_observation_signals", "communication_signal_passes"}),
 }
 
 #: The union of the two lists above. Stated as a name because two tests compare

@@ -1295,9 +1295,11 @@ def case_a_one_cent_rounding_mismatch_withholds_change_event_money(scene: ReadsS
     off = _signature_bytes("change_event_lines").replace(b'"$1,434.50"', b'"$1,434.51"', 1)
     scene.ingest(CHANGE_EVENT_PROJECT[0], "20261121-qxevents.csv", off)
     payload = query_payload(
-        service(scene).query(scene.principal, _events_query(measures=(_REVENUE, _EVENTS)))
+        service(scene).query(scene.principal, _events_query(measures=(_REVENUE, _COST, _EVENTS)))
     )
-    assert set(map(str, _amounts(payload, _REVENUE).values())) == {"['reconciliation_mismatch']"}
+    # The version mismatched, so every money measure of it is withheld (Cost ROM too).
+    for name in (_REVENUE, _COST):
+        assert set(map(str, _amounts(payload, name).values())) == {"['reconciliation_mismatch']"}
     count = _measure(payload, _EVENTS)
     assert count["qualifiers"] == ["reconciliation_mismatch"]
     assert _counted(payload, _EVENTS)["open"] == "2"

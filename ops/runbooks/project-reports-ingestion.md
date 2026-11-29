@@ -215,11 +215,43 @@ reads them, and digests already held link `already_known` without a write.
 - **`lock_held`**: a writing command or `bindings apply` found the poll lock held (the scheduled
   step or another operator run). It wrote nothing; run it again when that run has finished.
 
+### 9.1 The change-event and reconciliation-with-IDs exports (WP4P-2)
+
+Two exports are recognised from migration `106f6d1e620b` and its code on (ADR-024,
+"WP4P-2"): the **change events** export (16 columns, family `change_events`, view
+`change_event_lines`) and the **change order reconciliation with IDs** export (14 columns, view
+`reconciliation_with_ids` of `change_order_reconciliation`). Save them in Procore with the
+column set unchanged; a renamed, added, removed or reordered column is a new signature and
+quarantines.
+
+1. Deploy the code and apply `106f6d1e620b` (it only widens CHECKs; no backfill).
+2. Put the files in the Project's bound folder; no bindings change is needed. The next poll
+   ingests them; a file ingested before the deploy is already stored, quarantined
+   `unknown_header_signature`, and the next sweep re-derives it (`derivations_written_rederive_adapter`
+   in the counts). `rederive --dry-run` shows it as `derivations_due_rederive_adapter` first.
+3. Check with `coverage` or `aggregate`: the two views appear under their families.
+
+What to expect:
+
+- **The money may be `not_reportable` with `reconciliation_mismatch`.** The export's grand
+  total of Revenue ROM can differ from the sum of its rows by 1 cent (export rounding). There is
+  no tolerance: a mismatch on any stated total withholds every money measure of that version
+  (Revenue ROM and Cost ROM alike, the existing rule), and the counts are answered with the
+  `reconciliation_mismatch` qualifier. The rows and their values are still answered.
+- **A line item can have two rows** (a full row and a revenue-only row). Both are kept and
+  summed; they are one record, so `change_event_lines.record_count` counts the line item once.
+- Records key on the exported IDs, so a renumbered change event or PCO keeps its history.
+- The buyout cross-report check still pairs with the 11-column `reconciliation` export only.
+
+Downgrading `106f6d1e620b` refuses while any derivation, record or line of the new views exists;
+nothing is deleted to make it pass.
+
 ## 10. Consolidated activation entry (R-OP-7)
 
 In the order of the communications contract section 20.6, after the comms steps:
 
-1. stop the cycles service; apply the migrations (which include `0d4e247d03cb`); section 3;
+1. stop the cycles service; apply the migrations (which include `0d4e247d03cb` and, for the
+   WP4P-2 exports, `106f6d1e620b`); section 3;
 2. place the bindings file (section 4); `bindings check`, then `bindings apply` (section 6);
 3. dry-run backfill, backfill and the `aggregate --expect` check per section 6;
 4. set `MY_PA_PROJECT_REPORTS_INGEST_ENABLED` and recreate the cycles service (section 8).

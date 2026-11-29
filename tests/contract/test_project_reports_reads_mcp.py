@@ -104,6 +104,10 @@ FROZEN_MEASURES: Final = (
     "buyout_summary.prime_co_line.approved_amount",
     "by_code.adjustment.amount",
     "by_status.record_count",
+    # WP4P-2 ruling P2-4: per status class, every detail row (paired rows too).
+    "change_event_lines.change_event_line.cost_rom",
+    "change_event_lines.change_event_line.revenue_rom",
+    "change_event_lines.record_count",
     "grouped_by_change.adjustment.amount",
     "linked_to_drawings.record_count",
     "linked_to_drawings.row_count",
@@ -118,6 +122,9 @@ FROZEN_MEASURES: Final = (
     "recently_closed.row_count",
     "reconciliation.commitment_co_line.amount",
     "reconciliation.prime_co_line.amount",
+    # WP4P-2 ruling P2-4: the same measures as `reconciliation`.
+    "reconciliation_with_ids.commitment_co_line.amount",
+    "reconciliation_with_ids.prime_co_line.amount",
     "with_date_closed.record_count",
 )
 

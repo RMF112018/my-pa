@@ -895,7 +895,6 @@ class SqlCommunicationsRepository(CommunicationsRepository):
         messages = communication_messages
         rows = self._connection.execute(
             select(messages.c.message_id, messages.c.conversation_id)
-            .distinct()
             .select_from(
                 observations.join(
                     items,
@@ -908,6 +907,7 @@ class SqlCommunicationsRepository(CommunicationsRepository):
                 )
             )
             .where(_mine(observations, principal_id), observations.c.snapshot_id == snapshot_id)
+            .group_by(messages.c.message_id, messages.c.conversation_id)
             .order_by(messages.c.message_id.collate("C"))
         )
         return tuple((row.message_id, row.conversation_id) for row in rows)
@@ -1041,7 +1041,6 @@ class SqlCommunicationsRepository(CommunicationsRepository):
         items = communication_mailbox_items
         rows = self._connection.execute(
             select(items.c.message_id)
-            .distinct()
             .select_from(
                 signals.join(
                     observations,
@@ -1060,6 +1059,7 @@ class SqlCommunicationsRepository(CommunicationsRepository):
                     signals.c.reference_ids.bool_op("&&")(_array(spellings, Text)),
                 ),
             )
+            .group_by(items.c.message_id)
             .order_by(items.c.message_id.collate("C"))
         )
         return tuple(rows.scalars())

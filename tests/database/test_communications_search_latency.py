@@ -30,6 +30,7 @@ import pytest
 from sqlalchemy import Engine, insert
 
 from my_pa.application.communications_search import ReadRequest, SearchRequest
+from my_pa.application.communications_status import CommunicationsRestatus
 from my_pa.infrastructure.persistence.tables import (
     communication_identifiers,
     communication_mailbox_items,
@@ -37,7 +38,7 @@ from my_pa.infrastructure.persistence.tables import (
     communication_observations,
     communication_participants,
 )
-from tests.database.communications_search_world import P, World, at, reads
+from tests.database.communications_search_world import P, World, at, reads, unit_of_work
 
 pytestmark = pytest.mark.database
 
@@ -255,6 +256,29 @@ def test_the_latency_record_at_real_corpus_size(
     }
     figures = {}
     for name, call in shapes.items():
+        p50, p95 = _timed(call)
+        figures[name] = (round(p50 * 1000, 1), round(p95 * 1000, 1))
+        record_property(name, f"p50={p50 * 1000:.1f}ms p95={p95 * 1000:.1f}ms")
+    # WP-MS2: the same shapes once the status projection is computed (the
+    # state row and the status join run), plus the status filter (stage B over
+    # one listed automated sender).
+    report = CommunicationsRestatus(unit_of_work=unit_of_work(migrated_engine)).restatus(P)
+    assert report.counts["full_pass_recorded"] == 1, report.counts
+    with migrated_engine.begin() as connection:
+        connection.exec_driver_sql("ANALYZE knowledge.communication_status_messages")
+        connection.exec_driver_sql("ANALYZE knowledge.communication_status_conversations")
+    status_service = reads(migrated_engine, automated_senders=("person7@example.invalid",))
+    assert status_service.search(P, SearchRequest(limit=20)).status_state.state == "ready"
+    with_status: dict[str, Callable[[], object]] = {
+        **{f"{name}_status": call for name, call in shapes.items()},
+        "search_20_browse_status_filter": lambda: status_service.search(
+            P, SearchRequest(limit=20, status=["waiting_on_me", "waiting_on_others"])
+        ),
+        "search_20_english_status_filter": lambda: status_service.search(
+            P, SearchRequest(query="concrete inspection", limit=20, status=["replied"])
+        ),
+    }
+    for name, call in with_status.items():
         p50, p95 = _timed(call)
         figures[name] = (round(p50 * 1000, 1), round(p95 * 1000, 1))
         record_property(name, f"p50={p50 * 1000:.1f}ms p95={p95 * 1000:.1f}ms")

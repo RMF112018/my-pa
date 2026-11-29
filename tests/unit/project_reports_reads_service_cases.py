@@ -1316,6 +1316,12 @@ def case_a_one_cent_rounding_difference_is_answered_and_disclosed(scene: ReadsSc
         "change_event_line.revenue_rom": "match_within_rounding",
         "change_event_line.cost_rom": "match",
     }
+    # A compare across the exact and the rounded version: every delta discloses it.
+    series = _series_of(scene, "qxevents", CHANGE_EVENT_PROJECT[1])
+    compared = compare_payload(service(scene).compare(scene.principal, CompareRequest(series)))
+    deltas = [d for d in compared["measures_delta"] if d["measure"] in (_REVENUE, _COST, _EVENTS)]
+    assert deltas and all(_ROUNDED in d["qualifiers"] for d in deltas)
+    assert all(d["state"] == "reportable" for d in deltas)
 
 
 def case_a_difference_beyond_the_rounding_bound_withholds_change_event_money(

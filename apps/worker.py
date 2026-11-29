@@ -445,6 +445,7 @@ def _ingest_step(
         max_confirms=slots.max_confirms,
         poll_once=poll,
         log=_log_line,
+        clock=utc_now,
     )
 
 

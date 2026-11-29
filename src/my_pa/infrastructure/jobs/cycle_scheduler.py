@@ -25,7 +25,7 @@ shapes exist:
   S-1 to S-6), used instead of `IntervalStep` when a plane's `*_POLL_AT` is
   set. Each slot starts a *slot run*: a poll, then, while that poll left a file
   `skipped_unstable` or `skipped_changing`, a confirming poll at least
-  `settle_seconds` later, up to `max_confirms` of them. The settle is not a
+  `settle_seconds` after that poll ended, up to `max_confirms` of them. The settle is not a
   sleep: between polls the step is simply not due, so the loop keeps serving
   every other step, and a confirm runs on the first loop poll at or after its
   time (so a settle is rounded up to the loop's poll interval). A process that
@@ -243,6 +243,9 @@ class SlotStep:
     max_confirms: int
     poll_once: Callable[[], SlotPoll]
     log: Log
+    #: Read after each poll: a settle is measured from the poll's end, so two
+    #: observations of a file are always at least `settle_seconds` apart.
+    clock: Callable[[], datetime]
     #: The latest slot instant a run was started for (`None`: none yet).
     consumed: datetime | None = None
     started: bool = False
@@ -290,7 +293,7 @@ class SlotStep:
             self._close("failed", result.unsettled)
             return False
         if result.unsettled and self.polls <= self.max_confirms:
-            self.confirm_at = now + timedelta(seconds=self.settle_seconds)
+            self.confirm_at = self.clock() + timedelta(seconds=self.settle_seconds)
             return True
         self._close("completed", result.unsettled)
         return True

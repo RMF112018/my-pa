@@ -174,6 +174,13 @@ class _Polls:
         self.answers = list(answers) or [SlotPoll(completed=True, unsettled=0)]
         self.at: list[datetime] = []
         self.now: datetime | None = None
+        #: How long each poll takes on the injected clock.
+        self.took = timedelta(0)
+
+    def ended(self) -> datetime:
+        """The injected clock after the poll: its start plus `took`."""
+        assert self.now is not None
+        return self.now + self.took
 
     def __call__(self) -> SlotPoll:
         assert self.now is not None
@@ -200,6 +207,7 @@ def _slot_step(
         max_confirms=confirms,
         poll_once=polls,
         log=lambda fields: log.append(dict(fields)),
+        clock=polls.ended,
     )
 
 
@@ -365,6 +373,36 @@ def test_a_slot_passing_during_a_run_is_not_stacked(locks: _Locks) -> None:
     assert [(line["slot"], line["polls"]) for line in log[1:]] == [("03:00", 4), ("03:02", 1)]
 
 
+def test_a_slot_passing_inside_a_waiting_settle_runs_once_after_the_run(
+    locks: _Locks,
+) -> None:
+    # The 03:05 slot passes while the 03:00 run's confirm still waits its 600 s
+    # settle: the confirm is not pulled forward, and 03:05 runs once, after it.
+    polls = _Polls(SlotPoll(True, 0), SlotPoll(True, 1), SlotPoll(True, 0))
+    log: list[dict[str, object]] = []
+    step = _slot_step(polls, log, time(3, 0), time(3, 5), settle=600)
+    _tick([step], _ny(2026, 11, 29, 2, 0), polls)
+    _ticks([step], _ny(2026, 11, 29, 3, 0), _ny(2026, 11, 29, 3, 30), polls)
+    assert polls.at[1:] == [
+        _ny(2026, 11, 29, 3, 0),
+        _ny(2026, 11, 29, 3, 10),  # the confirm, a full settle later
+        _ny(2026, 11, 29, 3, 11),  # the 03:05 slot, once
+    ]
+    assert [(line["slot"], line["polls"]) for line in log[1:]] == [("03:00", 2), ("03:05", 1)]
+
+
+def test_the_settle_is_measured_from_the_end_of_a_slow_poll(locks: _Locks) -> None:
+    polls = _Polls(SlotPoll(True, 0), SlotPoll(True, 1), SlotPoll(True, 0))
+    step = _slot_step(polls, [], time(3, 0), settle=60)
+    _tick([step], _ny(2026, 11, 29, 2, 0), polls)
+    polls.took = timedelta(seconds=90)  # each poll now takes 90 s
+    slot = _ny(2026, 11, 29, 3, 0)
+    for seconds in (0, 60, 120, 149, 150):
+        _tick([step], slot + timedelta(seconds=seconds), polls)
+    # Ended at +90 s, so the confirm is due at +150 s, not +60 s or +120 s.
+    assert polls.at[1:] == [slot, slot + timedelta(seconds=150)]
+
+
 def test_a_slot_passed_during_a_run_is_dropped_once_the_date_changes(locks: _Locks) -> None:
     polls = _Polls(SlotPoll(True, 0), SlotPoll(True, 1))
     step = _slot_step(polls, [], time(23, 58), time(23, 59), confirms=3)
@@ -398,6 +436,7 @@ def test_a_failed_poll_abandons_its_run_and_the_next_slot_retries(
         max_confirms=5,
         poll_once=poll,
         log=lambda fields: log.append(dict(fields)),
+        clock=lambda: clock[-1],
     )
     failed = 0
     for now in (

@@ -34,8 +34,8 @@ workspace. my-pa **reads** them; it never writes, renames or trashes them.
   example `03:00,12:00`) the step polls at those local times in
   `MY_PA_CYCLE_SCHEDULER_TIMEZONE` instead of every interval, and once at start. Each slot is a
   *slot run*: one poll, then, while that poll left a file `skipped_unstable` or
-  `skipped_changing`, a confirming poll at least `MY_PA_INGEST_SLOT_SETTLE_SECONDS` later (it runs
-  on the first scheduler poll at or after that, so within about a minute more), up to
+  `skipped_changing`, a confirming poll at least `MY_PA_INGEST_SLOT_SETTLE_SECONDS` after that poll ended (it
+  runs on the first scheduler poll at or after that, so within about a minute more), up to
   `MY_PA_INGEST_SLOT_MAX_CONFIRMS` of them. A file complete before the slot is therefore ingested
   in that slot, about one settle after it; a file still changing after the last confirm is left
   for the next slot. The meeting sync apply follows every poll, as in interval mode. Between
@@ -43,6 +43,9 @@ workspace. my-pa **reads** them; it never writes, renames or trashes them.
   step. A slot that passes while a run is still confirming runs once when it ends, if the local
   date is unchanged; each slot runs at most once per local date. A slot inside a DST gap runs
   at the first instant after the gap, one inside an overlap at its first occurrence.
+  Known limits: a poll that raises ends its slot run with a `comms_ingest.failed` line and no
+  `comms_ingest.slot` line; and a confirm waits for its wall-clock time, so a backwards jump of
+  the host clock (not DST, which is handled in UTC) delays a waiting confirm by the jump.
 
 ## 2. Configuration
 

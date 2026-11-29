@@ -47,7 +47,7 @@ plans link here instead of restating them.
 |---|---|
 | Published tools with an accepted payload digest | 317 |
 | v1 view models with an accepted field digest | 40 |
-| Acceptance ledger entries | 23 |
+| Acceptance ledger entries | 25 |
 
 ## Test tiers and corpora
 
@@ -57,9 +57,9 @@ measurable at collection and is carried (`regen --measure --fast-skipped N`).
 
 | Tier or corpus | Selection | Collected | A green execution requires |
 | --- | --- | --- | --- |
-| FAST | `pytest -m "not slow and not database and not network and not connector and not evaluation and not e2e and not recovery"` | 57,441 | 57,303 passed, 138 skipped |
+| FAST | `pytest -m "not slow and not database and not network and not connector and not evaluation and not e2e and not recovery"` | 57,448 | 57,310 passed, 138 skipped |
 | Architecture | `pytest tests/architecture` | 10,588 | 10,588 passed, 0 skipped |
-| Database | `pytest -m "database or recovery or e2e"` | 7,633 | 7,633 passed, 0 skipped |
+| Database | `pytest -m "database or recovery or e2e"` | 7,638 | 7,638 passed, 0 skipped |
 | Evaluation | `pytest -m "evaluation"` | 2 | 2 passed |
 | mypy corpus | `mypy` (`[tool.mypy] files`) | 822 files | no issues found |
 | Source modules | `find src/my_pa -name "*.py"` | 616 |  |

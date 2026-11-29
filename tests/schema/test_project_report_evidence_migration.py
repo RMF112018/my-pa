@@ -56,8 +56,10 @@ from sqlalchemy import Engine, Table, delete, insert, select, text, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DBAPIError
 from tests.schema.project_report_change_events_vocabulary_contract import (
+    WP4P2_ADDED,
     WP4P2_FAMILIES,
     WP4P2_LINE_KINDS,
+    WP4P2_OUTCOMES,
     WP4P2_PAIRS,
     WP4P2_RESTATED,
     WP4P2_VIEWS,
@@ -216,7 +218,8 @@ def test_the_frozen_ddl_names_every_declared_column_constraint_and_index(table: 
     for column in table.c:
         assert re.search(rf"\b{column.name}\b", source), column.name
     for constraint in table.constraints:
-        if constraint.name is not None:
+        # The CHECK a later revision adds (WP4P-2 A1) is that revision's to name.
+        if constraint.name is not None and (table.name, constraint.name) != WP4P2_ADDED:
             assert str(constraint.name) in source, constraint.name
     for index in table.indexes:
         assert f"INDEX {index.name} ON knowledge.{table.name}" in flat, index.name
@@ -266,8 +269,8 @@ _FROZEN_SETS: Final = (
     ("a_line_value_kind_is_known", _values(model.ValueKind)),
     ("a_stated_total_scope_is_known", _values(model.TotalScope)),
     ("a_stated_total_additivity_is_known", _values(model.Additivity)),
-    ("a_stated_total_outcome_is_known", _values(model.ReconciliationOutcome)),
-    ("a_cross_check_outcome_is_known", _values(model.ReconciliationOutcome)),
+    ("a_stated_total_outcome_is_known", _values(model.ReconciliationOutcome) - WP4P2_OUTCOMES),
+    ("a_cross_check_outcome_is_known", _values(model.ReconciliationOutcome) - WP4P2_OUTCOMES),
     ("a_cross_check_kind_is_known", {CROSS_CHECK_KIND}),
 )
 
@@ -474,7 +477,7 @@ def test_the_revision_builds_exactly_the_catalog_tables_py_declares(engine: Engi
     finally:
         METADATA.drop_all(engine, tables=list(PROJECT_REPORT_TABLES))
     # The CHECKs a later revision restates (WP4P-2) are that revision's to prove.
-    restated = {(table, name) for table, name in WP4P2_RESTATED}
+    restated = {(table, name) for table, name in WP4P2_RESTATED} | {WP4P2_ADDED}
     for shape in (migrated, declared):
         shape["constraints"] = {r for r in shape["constraints"] if (r[0], r[1]) not in restated}
     for key in _CATALOG_QUERIES:

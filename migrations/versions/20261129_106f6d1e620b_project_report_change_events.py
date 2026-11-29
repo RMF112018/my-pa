@@ -12,19 +12,28 @@ function, `GRANT`, `REVOKE` or backfill. It admits
 * the family views `change_event_lines` (family `change_events`) and
   `reconciliation_with_ids` (family `change_order_reconciliation`),
 * the line kind `change_event_line`,
+* and (Amendment A1) the stated-total outcome `match_within_rounding`,
 
-by restating, in order, the seven CHECKs of `0d4e247d03cb` that enumerate a
-family, a view, the view-to-family pairs or a line kind (the `_restate`
-precedent: `DROP CONSTRAINT` then `ADD CONSTRAINT ... CHECK`):
+by restating, in order, the eight CHECKs of `0d4e247d03cb` that enumerate a
+family, a view, the view-to-family pairs, a line kind or a stated-total
+outcome (the `_restate` precedent: `DROP CONSTRAINT` then `ADD CONSTRAINT ...
+CHECK`), and adding one CHECK:
 
 1. `SET LOCAL lock_timeout = '10s'`, then `ACCESS EXCLUSIVE` on
-   `project_report_derivations`, `project_report_records` and
-   `project_report_lines`, in that order, held to commit;
+   `project_report_derivations`, `project_report_records`,
+   `project_report_lines` and `project_report_stated_totals`, in that order,
+   held to commit;
 2. `project_report_derivations`: `a_derivation_family_is_known`,
    `a_derivation_view_is_known`, `a_derivation_view_belongs_to_its_family`;
 3. `project_report_records`: `a_report_record_family_is_known`;
 4. `project_report_lines`: `a_report_line_family_is_known`,
-   `a_report_line_view_is_known`, `a_report_line_kind_is_known`.
+   `a_report_line_view_is_known`, `a_report_line_kind_is_known`;
+5. `project_report_stated_totals`: `a_stated_total_outcome_is_known`, then the
+   new `a_rounded_stated_total_is_an_inexact_grand_sum` (a
+   `match_within_rounding` total is a grand total holding both values, which
+   differ). `a_matched_stated_total_equals_its_sum` is untouched, so `match`
+   stays exact. The cross-check outcome CHECK is untouched: a cross-check is
+   never `match_within_rounding`.
 
 Every AT set is a frozen literal, sorted as `tables.py` renders it (the pairs
 in the domain's view order), and every BEFORE text is a byte copy (whitespace
@@ -35,9 +44,10 @@ The cross-check role guard is unchanged: the buyout pair still reads the
 `reconciliation` view only.
 
 `downgrade` takes the same locks and refuses with `restrict_violation`,
-deleting nothing, while any derivation, record or line names a value this
-revision admits (the `3b3373d8268e` precedent: refuse rather than delete
-evidence). Otherwise it restores the seven BEFORE checks in reverse order.
+deleting nothing, while any derivation, record, line or stated total names a
+value this revision admits (the `3b3373d8268e` precedent: refuse rather than
+delete evidence). Otherwise it drops the added CHECK and restores the eight
+BEFORE checks in reverse order.
 
 Applying this revision to a persistent, shared or production database requires
 separate operator authority; nothing here grants it.
@@ -59,7 +69,8 @@ SCHEMA: Final = "knowledge"
 _LOCK_TIMEOUT: Final = "SET LOCAL lock_timeout = '10s'"
 _LOCK_TABLES: Final = (
     "LOCK TABLE knowledge.project_report_derivations, knowledge.project_report_records, "
-    "knowledge.project_report_lines IN ACCESS EXCLUSIVE MODE"
+    "knowledge.project_report_lines, knowledge.project_report_stated_totals "
+    "IN ACCESS EXCLUSIVE MODE"
 )
 
 # ---- the closed sets, frozen ----------------------------------------------------
@@ -110,6 +121,9 @@ _LINE_KINDS_AT: Final = (
     "'rfi_drawing_link', 'rfi_row', 'vendor_only', 'weather'"
 )
 
+_OUTCOMES_BEFORE: Final = "'both_empty', 'match', 'mismatch', 'not_checked'"
+_OUTCOMES_AT: Final = "'both_empty', 'match', 'match_within_rounding', 'mismatch', 'not_checked'"
+
 #: `(table, constraint, BEFORE expression, AT expression)`, in upgrade order.
 _RESTATED: Final = (
     (
@@ -154,6 +168,20 @@ _RESTATED: Final = (
         f"line_kind IN ({_LINE_KINDS_BEFORE})",
         f"line_kind IN ({_LINE_KINDS_AT})",
     ),
+    (
+        "project_report_stated_totals",
+        "a_stated_total_outcome_is_known",
+        f"outcome IN ({_OUTCOMES_BEFORE})",
+        f"outcome IN ({_OUTCOMES_AT})",
+    ),
+)
+
+#: `(table, constraint, expression)` of the CHECK this revision adds (Amendment A1).
+_ADDED: Final = (
+    "project_report_stated_totals",
+    "a_rounded_stated_total_is_an_inexact_grand_sum",
+    "outcome <> 'match_within_rounding' OR (scope = 'grand' AND value IS NOT NULL "
+    "AND computed_value IS NOT NULL AND computed_value <> value)",
 )
 
 # ---- downgrade -------------------------------------------------------------------
@@ -174,7 +202,10 @@ _REFUSE_DOWNGRADE: Final = """
            SELECT 1 FROM knowledge.project_report_lines
             WHERE record_family IN ('change_events')
                OR family_view IN ('change_event_lines', 'reconciliation_with_ids')
-               OR line_kind IN ('change_event_line')) THEN
+               OR line_kind IN ('change_event_line'))
+         OR EXISTS (
+           SELECT 1 FROM knowledge.project_report_stated_totals
+            WHERE outcome IN ('match_within_rounding')) THEN
         RAISE EXCEPTION 'change-event project-report rows exist; refusing to downgrade 106f6d1e620b'
           USING ERRCODE = 'restrict_violation';
       END IF;
@@ -192,11 +223,15 @@ def upgrade() -> None:
     op.execute(_LOCK_TABLES)
     for table, name, _before, at in _RESTATED:
         _restate(table, name, at)
+    table, name, expression = _ADDED
+    op.create_check_constraint(name, table, expression, schema=SCHEMA)
 
 
 def downgrade() -> None:
     op.execute(_LOCK_TIMEOUT)
     op.execute(_LOCK_TABLES)
     op.execute(_REFUSE_DOWNGRADE)
+    table, name, _expression = _ADDED
+    op.drop_constraint(name, table, schema=SCHEMA, type_="check")
     for table, name, before, _at in reversed(_RESTATED):
         _restate(table, name, before)

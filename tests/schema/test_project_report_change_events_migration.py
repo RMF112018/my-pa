@@ -29,6 +29,7 @@ import ast
 import io
 import re
 from collections.abc import Callable, Iterator
+from decimal import Decimal
 from pathlib import Path
 from typing import Final
 
@@ -41,8 +42,10 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DBAPIError
 from tests.pins import ALEMBIC_HEAD, ALEMBIC_REVISION_COUNT
 from tests.schema.project_report_change_events_vocabulary_contract import (
+    WP4P2_ADDED,
     WP4P2_FAMILIES,
     WP4P2_LINE_KINDS,
+    WP4P2_OUTCOMES,
     WP4P2_PAIRS,
     WP4P2_RESTATED,
     WP4P2_VIEWS,
@@ -138,8 +141,14 @@ def test_the_revision_writes_no_row_and_creates_nothing() -> None:
     assert "AUDIT_EVENTS" not in code
 
 
-def test_it_restates_exactly_the_seven_enumerating_checks() -> None:
+def test_it_restates_exactly_the_eight_enumerating_checks_and_adds_one() -> None:
     assert tuple((table, name) for table, name, _b, _a in _restated()) == WP4P2_RESTATED
+    table, name, expression = _namespace()["_ADDED"]  # type: ignore[misc]
+    assert (table, name) == WP4P2_ADDED
+    assert expression == _declared(table, name)
+    assert name not in _source(EVIDENCE)
+    # `match` stays exact: its CHECK is not restated.
+    assert "a_matched_stated_total_equals_its_sum" not in _code()
 
 
 def test_before_texts_are_the_evidence_revisions_texts() -> None:
@@ -163,6 +172,7 @@ def test_at_sets_admit_exactly_the_wp4p_2_names() -> None:
         "a_report_line_family_is_known": set(WP4P2_FAMILIES),
         "a_report_line_view_is_known": set(WP4P2_VIEWS),
         "a_report_line_kind_is_known": set(WP4P2_LINE_KINDS),
+        "a_stated_total_outcome_is_known": set(WP4P2_OUTCOMES),
     }
     by_name = {name: at for _t, name, _b, at in _restated()}
     assert _literals(by_name["a_derivation_family_is_known"]) == {
@@ -183,7 +193,7 @@ def test_the_downgrade_refusal_names_every_wp4p_2_value() -> None:
     refusal = str(_namespace()["_REFUSE_DOWNGRADE"])
     named = _literals(refusal) - {"restrict_violation"}
     named = {literal for literal in named if not literal.startswith("change-event")}
-    assert named == WP4P2_FAMILIES | WP4P2_VIEWS | WP4P2_LINE_KINDS
+    assert named == WP4P2_FAMILIES | WP4P2_VIEWS | WP4P2_LINE_KINDS | WP4P2_OUTCOMES
     assert REFUSAL in refusal
 
 
@@ -236,7 +246,7 @@ def _version(engine: Engine) -> str:
 
 
 def _checks(engine: Engine) -> dict[str, str]:
-    names = [name for _table, name in WP4P2_RESTATED]
+    names = [name for _table, name in (*WP4P2_RESTATED, WP4P2_ADDED)]
     with engine.connect() as connection:
         rows = connection.execute(
             text(
@@ -257,7 +267,8 @@ def _rendered(engine: Engine, expressions: dict[str, str]) -> dict[str, str]:
         connection.execute(
             text(
                 "CREATE TEMP TABLE wp4p2_render (record_family text, family_view text, "
-                "line_kind text)"
+                "line_kind text, outcome text, scope text, value numeric(20, 4), "
+                "computed_value numeric(20, 4))"
             )
         )
         for index, (key, expression) in enumerate(sorted(expressions.items())):
@@ -383,7 +394,9 @@ def test_the_new_names_are_refused_before_and_admitted_at_head(engine: Engine) -
 
 @pytest.mark.database
 def test_the_server_renders_each_restated_check_as_tables_py(engine: Engine) -> None:
-    declared = {f"{table}.{name}": _declared(table, name) for table, name in WP4P2_RESTATED}
+    declared = {
+        f"{table}.{name}": _declared(table, name) for table, name in (*WP4P2_RESTATED, WP4P2_ADDED)
+    }
     assert _checks(engine) == _rendered(engine, declared)
 
 
@@ -414,11 +427,70 @@ def _line_kind_only(connection: Connection) -> None:
     )
 
 
+def _rounded_total(seed: _Seed, **overrides: object) -> dict[str, object]:
+    """An Amendment A1 grand total on the seed's grand-total row (ordinal 4)."""
+    row: dict[str, object] = {
+        "row_ordinal": 4,
+        "row_role": "grand_total",
+        "scope": "grand",
+        "group_level": None,
+        "group_key": None,
+        "field_key": "change_event_line.revenue_rom",
+        "raw_text": "$3.01",
+        "value": Decimal("3.01"),
+        "additivity": "additive",
+        "computed_value": Decimal("3.00"),
+        "outcome": "match_within_rounding",
+    }
+    return seed.total(7, **{**row, **overrides})
+
+
+def _rounded_total_only(connection: Connection) -> None:
+    seed = _plant(connection)
+    connection.execute(
+        insert(_TABLES["project_report_stated_totals"]).values(**_rounded_total(seed))
+    )
+
+
 _REFUSAL_CASES: Final[dict[str, Callable[[Connection], None]]] = {
     "derivation": _derivation_only,
     "record": _record_only,
     "line": _line_kind_only,
+    "stated_total": _rounded_total_only,
 }
+
+
+@pytest.mark.database
+def test_a_rounded_total_is_only_an_inexact_grand_sum(engine: Engine) -> None:
+    """Amendment A1's CHECK, each refused case alone; `match` stays exact."""
+    with engine.begin() as connection:
+        seed = _plant(connection)
+        connection.execute(
+            insert(_TABLES["project_report_stated_totals"]).values(**_rounded_total(seed))
+        )
+    refused_cases = (
+        ("a_rounded_stated_total_is_an_inexact_grand_sum", {"computed_value": Decimal("3.01")}),
+        ("a_rounded_stated_total_is_an_inexact_grand_sum", {"value": None, "raw_text": ""}),
+        ("a_matched_stated_total_equals_its_sum", {"outcome": "match"}),
+    )
+    for constraint, overrides in refused_cases:
+        with pytest.raises(DBAPIError) as refused, engine.begin() as connection:
+            connection.execute(
+                insert(_TABLES["project_report_stated_totals"]).values(
+                    **_rounded_total(_Seed(), column_index=8, **overrides)
+                )
+            )
+        assert getattr(refused.value.orig, "sqlstate", None) == CHECK_VIOLATION, overrides
+        diag = getattr(refused.value.orig, "diag", None)
+        assert getattr(diag, "constraint_name", None) == constraint, overrides
+    # A cross-check is never `match_within_rounding`.
+    with pytest.raises(DBAPIError) as refused, engine.begin() as connection:
+        connection.execute(
+            insert(_TABLES["project_report_cross_checks"]).values(
+                **_Seed().cross_check(outcome="match_within_rounding")
+            )
+        )
+    assert getattr(refused.value.orig, "sqlstate", None) == CHECK_VIOLATION
 
 
 def _counts(engine: Engine) -> tuple[int, ...]:
@@ -459,7 +531,7 @@ def test_a_clean_downgrade_restores_the_before_checks_and_upgrades_again(
     assert _version(engine) == PREVIOUS
     restored = _checks(engine)
     before = {f"{table}.{name}": b for table, name, b, _a in _restated()}
-    assert restored == _rendered(engine, before)
+    assert restored == _rendered(engine, before)  # the added CHECK is gone
     assert restored != at_head
     command.upgrade(_config(), REVISION)
     assert _checks(engine) == at_head

@@ -147,11 +147,23 @@ def test_the_summary_reports_both_units() -> None:
         [GRAND_TOTAL_MARKER, "", "$4.00", "$3.00"],
     ]
     summary = summarize(_checks(rows, GroupKeys(level1=0), [AMOUNT, OTHER]))
-    assert summary.group_columns == {"match": 3, "mismatch": 1, "both_empty": 2, "not_checked": 0}
+    assert summary.group_columns == {
+        "match": 3,
+        "mismatch": 1,
+        "both_empty": 2,
+        "not_checked": 0,
+        "match_within_rounding": 0,
+    }
     assert summary.groups_checked == 3
     assert summary.groups_all_columns_match == 2
     # The amount grand total equals its detail but not its level-1 headers.
-    assert summary.grand_columns == {"match": 1, "mismatch": 1, "both_empty": 0, "not_checked": 0}
+    assert summary.grand_columns == {
+        "match": 1,
+        "mismatch": 1,
+        "both_empty": 0,
+        "not_checked": 0,
+        "match_within_rounding": 0,
+    }
 
 
 def test_the_cross_report_check_takes_approved_blank_lines_only() -> None:
@@ -178,3 +190,57 @@ def test_the_cross_report_check_without_its_pair_is_not_checked() -> None:
     check = cross_report_check(None, [("1", _money("$1.00"))], [])
     assert check.outcome is NOT_CHECKED
     assert check.left_value is None and check.right_value is None
+
+
+# --- WP4P-2 Amendment A1: the per-cell rounding bound -------------------------------------
+
+HALF_CENT = Decimal("0.005")
+WITHIN = ReconciliationOutcome.MATCH_WITHIN_ROUNDING
+
+
+def test_the_rounding_bound_is_half_a_cent_per_non_empty_cell_inclusive() -> None:
+    parts = [_money("$1.00"), _money(""), _money("$2.00")]  # N = 2: the bound is $0.01
+    exact = compare(_money("$3.00"), parts, Additivity.ADDITIVE, rounding_per_cell=HALF_CENT)
+    assert exact == (MATCH, Decimal("3.0000"))
+    for stated in ("$3.01", "$2.99"):
+        outcome = compare(_money(stated), parts, Additivity.ADDITIVE, rounding_per_cell=HALF_CENT)
+        assert outcome == (WITHIN, Decimal("3.0000")), stated
+    # Just beyond the bound (0.0101 > 0.0100) is a mismatch, as without a bound.
+    beyond = NumericCell("3.0101", Decimal("3.0101"))
+    assert compare(beyond, parts, Additivity.ADDITIVE, rounding_per_cell=HALF_CENT)[0] is MISMATCH
+    # The empty cell is not counted: with it N would be 3 and $3.015 would pass.
+    over = NumericCell("3.015", Decimal("3.0150"))
+    assert compare(over, parts, Additivity.ADDITIVE, rounding_per_cell=HALF_CENT)[0] is MISMATCH
+    # Without a bound every inexact sum is a mismatch (every other view).
+    assert compare(_money("$3.01"), parts, Additivity.ADDITIVE)[0] is MISMATCH
+    # A refused cell still fails closed.
+    failed = [*parts, _money("x")]
+    assert (
+        compare(_money("$3.01"), failed, Additivity.ADDITIVE, rounding_per_cell=HALF_CENT)[0]
+        is MISMATCH
+    )
+
+
+def test_the_bound_reaches_the_flat_grand_total_only() -> None:
+    flat = [["", "a", "$1.00", ""], ["", "b", "$2.00", ""], [GRAND_TOTAL_MARKER, "", "$3.01", ""]]
+    classified = classify_rows(flat, width=4, keys=GroupKeys())
+    (check,) = reconcile_totals(classified, flat, [AMOUNT], grand_rounding_per_cell=HALF_CENT)
+    assert check.outcome is WITHIN
+    assert reconcile_totals(classified, flat, [AMOUNT])[0].outcome is MISMATCH
+    # With level-1 headers the bound is never applied (group subtotals stay exact).
+    grouped = [
+        ["G1", "", "$3.00", ""],
+        ["", "a", "$3.00", ""],
+        [GRAND_TOTAL_MARKER, "", "$3.01", ""],
+    ]
+    rows = classify_rows(grouped, width=4, keys=GroupKeys(level1=0))
+    outcomes = {
+        c.scope.value: c.outcome
+        for c in reconcile_totals(rows, grouped, [AMOUNT], grand_rounding_per_cell=HALF_CENT)
+    }
+    assert outcomes == {"group": MATCH, "grand": MISMATCH}
+    summary = summarize(
+        reconcile_totals(classified, flat, [AMOUNT], grand_rounding_per_cell=HALF_CENT)
+    )
+    assert summary.grand_columns["match_within_rounding"] == 1
+    assert summary.grand_columns["mismatch"] == 0

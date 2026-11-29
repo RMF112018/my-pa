@@ -1289,20 +1289,53 @@ def case_change_events_read_through_the_generic_paths(scene: ReadsScene) -> None
     ]
 
 
-def case_a_one_cent_rounding_mismatch_withholds_change_event_money(scene: ReadsScene) -> None:
-    """Ruling P2-5: no tolerance; the money is withheld, the count answered and qualified."""
+_ROUNDED: Final = "total_matched_within_rounding"
+
+
+def _events_with_revenue_total(scene: ReadsScene, stated: bytes) -> dict[str, Any]:
     _change_event_project(scene)
-    off = _signature_bytes("change_event_lines").replace(b'"$1,434.50"', b'"$1,434.51"', 1)
-    scene.ingest(CHANGE_EVENT_PROJECT[0], "20261121-qxevents.csv", off)
-    payload = query_payload(
-        service(scene).query(scene.principal, _events_query(measures=(_REVENUE, _COST, _EVENTS)))
-    )
+    data = _signature_bytes("change_event_lines").replace(b'"$1,434.50"', stated, 1)
+    scene.ingest(CHANGE_EVENT_PROJECT[0], "20261121-qxevents.csv", data)
+    request = _events_query(measures=(_REVENUE, _COST, _EVENTS))
+    return dict(query_payload(service(scene).query(scene.principal, request)))
+
+
+def case_a_one_cent_rounding_difference_is_answered_and_disclosed(scene: ReadsScene) -> None:
+    """Amendment A1: within $0.005 x N the money is answered, with the qualifier."""
+    payload = _events_with_revenue_total(scene, b'"$1,434.51"')
+    assert _amounts(payload, _REVENUE)["open"] == "869.50"
+    assert _amounts(payload, _COST)["pending"] == "450.25"
+    for name in (_REVENUE, _COST, _EVENTS):
+        assert _measure(payload, name)["qualifiers"] == [_ROUNDED], name
+    stated = {
+        entry["field_key"]: entry["outcome"]
+        for entry in payload["source_totals"]["entries"]
+        if entry["scope"] == "grand"
+    }
+    assert stated == {
+        "change_event_line.revenue_rom": "match_within_rounding",
+        "change_event_line.cost_rom": "match",
+    }
+
+
+def case_a_difference_beyond_the_rounding_bound_withholds_change_event_money(
+    scene: ReadsScene,
+) -> None:
+    """Amendment A1: beyond the bound (8 cells: $0.04) it is a mismatch, as before."""
+    payload = _events_with_revenue_total(scene, b'"$1,434.55"')
     # The version mismatched, so every money measure of it is withheld (Cost ROM too).
     for name in (_REVENUE, _COST):
         assert set(map(str, _amounts(payload, name).values())) == {"['reconciliation_mismatch']"}
     count = _measure(payload, _EVENTS)
     assert count["qualifiers"] == ["reconciliation_mismatch"]
     assert _counted(payload, _EVENTS)["open"] == "2"
+
+
+def case_an_exact_change_event_total_carries_no_qualifier(scene: ReadsScene) -> None:
+    payload = _events_with_revenue_total(scene, b'"$1,434.50"')
+    for name in (_REVENUE, _COST, _EVENTS):
+        assert _measure(payload, name)["qualifiers"] == [], name
+    assert _ROUNDED not in payload["qualifiers"]
 
 
 def case_reconciliation_kinds_resolve_in_both_views(scene: ReadsScene) -> None:
@@ -1364,7 +1397,9 @@ CASES: Final = (
     case_a_filtered_answer_never_claims_its_sum_matches_a_stated_total,
     case_measures_are_identical_across_pages_of_one_query,
     case_change_events_read_through_the_generic_paths,
-    case_a_one_cent_rounding_mismatch_withholds_change_event_money,
+    case_a_one_cent_rounding_difference_is_answered_and_disclosed,
+    case_a_difference_beyond_the_rounding_bound_withholds_change_event_money,
+    case_an_exact_change_event_total_carries_no_qualifier,
     case_reconciliation_kinds_resolve_in_both_views,
 )
 

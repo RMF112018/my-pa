@@ -401,6 +401,9 @@ class FamilyAdapter:
     status_prefixes: Mapping[str, StatusClass] = MappingProxyType({})
     #: Columns whose non-empty identifier cells must carry the bound project number (D11).
     cross_check_columns: tuple[int, ...] = ()
+    #: WP4P-2 Amendment A1: the export's per-cell rounding of its grand total;
+    #: `None` (every view but `change_event_lines`) reconciles exactly.
+    grand_rounding_per_cell: Decimal | None = None
     adapter_version: str = ADAPTER_VERSION
 
     @property
@@ -453,6 +456,8 @@ _OPEN_CLOSED: Final = MappingProxyType({"Open": StatusClass.OPEN, "Closed": Stat
 _APPROVAL: Final = MappingProxyType({"Approved": StatusClass.APPROVED, "Void": StatusClass.VOID})
 _APPROVAL_PREFIXES: Final = MappingProxyType({"Pending": StatusClass.PENDING})
 #: WP4P-2 ruling P2-3: the change-event statuses, exact; anything else is `unknown`.
+#: WP4P-2 Amendment A1: half a cent per rounded cell.
+_HALF_CENT: Final = Decimal("0.005")
 _CHANGE_EVENT_STATUS: Final = MappingProxyType(
     {
         "Open": StatusClass.OPEN,
@@ -959,6 +964,9 @@ _ADAPTERS: Final = (
         identity=_identified(RecordKeyKind.CHANGE_EVENT_LINE, 0, 8),
         status=_status_column(6),
         status_exact=_CHANGE_EVENT_STATUS,
+        # Amendment A1: each cell is rounded to the cent and the stated total is
+        # the rounded sum of the unrounded values, so each cell may be $0.005 off.
+        grand_rounding_per_cell=_HALF_CENT,
     ),
     FamilyAdapter(
         view=FamilyView.DELAYS,
@@ -1209,7 +1217,9 @@ def derive(
     )
     # Only header, grand-total and detail cells are read, and those rows always
     # have the header's width; a malformed row of any width is never indexed.
-    checks = reconcile_totals(rows, cells, adapter.total_columns)
+    checks = reconcile_totals(
+        rows, cells, adapter.total_columns, grand_rounding_per_cell=adapter.grand_rounding_per_cell
+    )
     return DerivationPlan(
         layer_a=layer_a,
         state=DerivationState.CLASSIFIED,

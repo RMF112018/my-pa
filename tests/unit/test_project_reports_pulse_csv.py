@@ -710,19 +710,58 @@ def test_the_change_event_status_map() -> None:
     assert voided.lines[6].status_class is StatusClass.UNKNOWN
 
 
-def test_a_one_cent_rounding_difference_is_an_honest_mismatch() -> None:
-    """Ruling P2-5: no tolerance; the export's 1-cent rounding is a mismatch."""
+def _revenue_total(stated: bytes) -> tuple[ReconciliationOutcome, ReconciliationOutcome]:
     data = _fixture(_CHANGE_EVENTS).read_bytes()
     assert data.count(b'"$1,434.50"') == 1
-    plan = derive(prepare_export(data.replace(b'"$1,434.50"', b'"$1,434.51"')))
+    plan = derive(prepare_export(data.replace(b'"$1,434.50"', stated)))
     assert plan.state is DerivationState.CLASSIFIED
     outcomes = {c.field_key: c.outcome for c in plan.stated_totals}
-    assert outcomes == {
-        "change_event_line.revenue_rom": ReconciliationOutcome.MISMATCH,
-        "change_event_line.cost_rom": ReconciliationOutcome.MATCH,
+    return outcomes["change_event_line.revenue_rom"], outcomes["change_event_line.cost_rom"]
+
+
+def test_a_one_cent_rounding_difference_matches_within_rounding() -> None:
+    """Amendment A1: |computed - stated| <= $0.005 x N (8 revenue cells: $0.04)."""
+    within = ReconciliationOutcome.MATCH_WITHIN_ROUNDING
+    assert _revenue_total(b'"$1,434.50"') == (ReconciliationOutcome.MATCH,) * 2
+    assert _revenue_total(b'"$1,434.51"') == (within, ReconciliationOutcome.MATCH)
+    # The bound is inclusive: exactly $0.04 off is within; the next cent is not.
+    assert _revenue_total(b'"$1,434.54"')[0] is within
+    assert _revenue_total(b'"$1,434.46"')[0] is within
+    assert _revenue_total(b'"$1,434.55"')[0] is ReconciliationOutcome.MISMATCH
+    assert _revenue_total(b'"$1,434.45"')[0] is ReconciliationOutcome.MISMATCH
+
+
+def test_cost_rom_counts_only_its_non_empty_cells() -> None:
+    """N is the column's own non-empty cells: 4 Cost ROM cells bound it at $0.02.
+
+    Counted over every detail row (8) the bound would be $0.04 and admit $0.03.
+    """
+    data = _fixture(_CHANGE_EVENTS).read_bytes()
+    assert data.count(b'"$1,185.25"') == 1
+    costs = [
+        derive(prepare_export(data.replace(b'"$1,185.25"', stated))).stated_totals[1].outcome
+        for stated in (b'"$1,185.27"', b'"$1,185.28"')
+    ]
+    assert costs == [ReconciliationOutcome.MATCH_WITHIN_ROUNDING, ReconciliationOutcome.MISMATCH]
+
+
+def test_every_other_view_keeps_exact_matching() -> None:
+    """Amendment A1 is scoped to `change_event_lines`; v1 and v2 reconciliation stay exact."""
+    assert {a.view for a in REGISTRY.values() if a.grand_rounding_per_cell is not None} == {
+        _CHANGE_EVENTS
     }
-    assert plan.reconciliation is not None
-    assert plan.reconciliation.grand_columns["mismatch"] == 1
+    adapter = next(a for a in REGISTRY.values() if a.view is _CHANGE_EVENTS)
+    assert adapter.grand_rounding_per_cell == Decimal("0.005")
+    for view, stated, off in (
+        (_WITH_IDS, b"$190.00", b"$190.01"),
+        (FamilyView.RECONCILIATION, b"Grand Totals,,,,,$350.00", b"Grand Totals,,,,,$350.01"),
+    ):
+        data = _fixture(view).read_bytes()
+        assert data.count(stated) == 1
+        plan = derive(prepare_export(data.replace(stated, off)))
+        outcomes = {c.outcome for c in plan.stated_totals if c.scope.value == "grand"}
+        assert ReconciliationOutcome.MISMATCH in outcomes, view
+        assert ReconciliationOutcome.MATCH_WITHIN_ROUNDING not in outcomes, view
 
 
 def test_the_grand_totals_row_is_the_grand_total_role_in_both_new_views() -> None:

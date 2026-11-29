@@ -14297,7 +14297,9 @@ class QueryProjectReports:
     snapshot_quarantined, binding_project_number_mismatch, no_snapshot,
     type_error_present, currency_mixed, unidentified_key_present. Counts are
     never withheld by a mismatch; they carry the reconciliation_mismatch
-    qualifier.
+    qualifier. A version whose stated total matched only within the export's
+    rounding (change_event_lines, $0.005 per cell) is answered, every measure
+    carrying the total_matched_within_rounding qualifier.
     """
 
     capability: ClassVar[Capability] = Capability.PROJECT_REPORTS_QUERY
@@ -14360,7 +14362,11 @@ class QueryProjectReports:
                     "status_unknown_present, snapshot_quarantined, "
                     "binding_project_number_mismatch, no_snapshot, type_error_present, "
                     "currency_mixed, unidentified_key_present. Counts are never withheld "
-                    "by a mismatch; they carry the reconciliation_mismatch qualifier."
+                    "by a mismatch; they carry the reconciliation_mismatch qualifier. A "
+                    "stated total matched only within the export's rounding "
+                    "(change_event_lines, $0.005 per cell; source_totals outcome "
+                    "match_within_rounding) is answered, each measure carrying the "
+                    "total_matched_within_rounding qualifier."
                 ),
             },
             "include_rows": {
@@ -14637,7 +14643,9 @@ _MEETING_CONTEXT_IDS_DESCRIPTION: Final = (
     "snapshot_quarantined, binding_project_number_mismatch, no_snapshot, "
     "type_error_present, currency_mixed, unidentified_key_present; and qualifiers: "
     "reconciliation_mismatch (a stated total mismatched; the count is answered, never "
-    "withheld), filter_semantics_unknown (the export's filter was never declared). rfis: "
+    "withheld), total_matched_within_rounding (a stated total matched only within the "
+    "export's rounding; the figures are answered), filter_semantics_unknown (the "
+    "export's filter was never declared). rfis: "
     "the RFIs matching at most 10 rfi numbers, the Meeting's own first and then its "
     "messages' by frequency, each with prefix, suffix, source (meeting or "
     "communications), state exact (one prefix matched; candidates may hold several "

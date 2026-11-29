@@ -151,6 +151,11 @@ class ReconciliationOutcome(StrEnum):
     MISMATCH = "mismatch"
     BOTH_EMPTY = "both_empty"
     NOT_CHECKED = "not_checked"
+    #: WP4P-2 Amendment A1, `change_event_lines` grand totals only: inexact, but
+    #: within the export's per-cell rounding bound. Counts as a match (never a
+    #: mismatch) and is disclosed (`total_matched_within_rounding`). Stated
+    #: totals only, never a cross-check.
+    MATCH_WITHIN_ROUNDING = "match_within_rounding"
 
 
 class TotalScope(StrEnum):
@@ -315,6 +320,10 @@ class ReportQualifier(StrEnum):
     #: (WP4P ruling A2): a mismatch concerns reconciled amounts, not counts, so
     #: the count is answered and qualified, never withheld.
     RECONCILIATION_MISMATCH = "reconciliation_mismatch"
+    #: WP4P-2 Amendment A1: a stated grand total of the version matched its
+    #: detail sum only within the export's rounding bound, not exactly; the
+    #: figures are answered and this says so.
+    TOTAL_MATCHED_WITHIN_ROUNDING = "total_matched_within_rounding"
 
 
 class VersionPresence(StrEnum):

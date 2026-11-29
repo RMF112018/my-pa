@@ -10,7 +10,11 @@ catalogued numeric column:
 * any other empty side, or any refused cell in scope, is `mismatch`
   (fail-closed);
 * otherwise the stated value against the exact decimal sum of the detail
-  values in scope is `match` or `mismatch`.
+  values in scope is `match` or `mismatch`;
+* one exception (WP4P-2 Amendment A1): a view may declare a per-cell rounding
+  bound for its grand total (only `change_event_lines` does, $0.005), and an
+  inexact sum within `bound * N` (N the non-empty detail cells of the column)
+  is `match_within_rounding`: a match, disclosed as such.
 
 A group header's scope is the detail rows whose group path passes through it,
 so a level-1 subtotal covers the detail under its level-2 groups once and the
@@ -90,9 +94,19 @@ def _sum(cells: Sequence[NumericCell]) -> Decimal | None:
 
 
 def compare(
-    stated: NumericCell, parts: Sequence[NumericCell], additivity: Additivity
+    stated: NumericCell,
+    parts: Sequence[NumericCell],
+    additivity: Additivity,
+    *,
+    rounding_per_cell: Decimal | None = None,
 ) -> tuple[ReconciliationOutcome, Decimal | None]:
-    """The outcome of one stated value against the parts it should total, and their sum."""
+    """The outcome of one stated value against the parts it should total, and their sum.
+
+    Exact by default. With `rounding_per_cell` (WP4P-2 Amendment A1, the
+    `change_event_lines` grand totals only), an inexact sum within
+    `rounding_per_cell * N` inclusive, N the non-empty parts, is
+    `match_within_rounding`; beyond it is `mismatch` as always.
+    """
     if additivity is not Additivity.ADDITIVE:
         return ReconciliationOutcome.NOT_CHECKED, None
     computed = _sum(parts)
@@ -100,9 +114,15 @@ def compare(
         return ReconciliationOutcome.MISMATCH, computed
     if stated.value is None and computed is None:
         return ReconciliationOutcome.BOTH_EMPTY, None
-    if stated.value is None or computed is None or stated.value != computed:
+    if stated.value is None or computed is None:
         return ReconciliationOutcome.MISMATCH, computed
-    return ReconciliationOutcome.MATCH, computed
+    if stated.value == computed:
+        return ReconciliationOutcome.MATCH, computed
+    if rounding_per_cell is not None:
+        populated = sum(1 for part in parts if part.value is not None)
+        if abs(computed - stated.value) <= rounding_per_cell * populated:
+            return ReconciliationOutcome.MATCH_WITHIN_ROUNDING, computed
+    return ReconciliationOutcome.MISMATCH, computed
 
 
 def _cell(cells: Sequence[Sequence[str]], row: ClassifiedRow, column: TotalColumn) -> NumericCell:
@@ -121,8 +141,14 @@ def reconcile_totals(
     rows: Sequence[ClassifiedRow],
     cells: Sequence[Sequence[str]],
     columns: Sequence[TotalColumn],
+    *,
+    grand_rounding_per_cell: Decimal | None = None,
 ) -> tuple[StatedTotalCheck, ...]:
-    """One check per (group header or grand total row, catalogued column)."""
+    """One check per (group header or grand total row, catalogued column).
+
+    `grand_rounding_per_cell` applies to the grand total of a view without
+    level-1 headers only (Amendment A1); every other check is exact.
+    """
     if len(rows) != len(cells):
         raise ValueError("every classified row needs its cells")
     details = [row for row in rows if row.role is RowRole.DETAIL]
@@ -145,7 +171,12 @@ def reconcile_totals(
             else:
                 scope = TotalScope.GRAND
                 parts = [_cell(cells, d, column) for d in details]
-                outcome, computed = compare(stated, parts, column.additivity)
+                outcome, computed = compare(
+                    stated,
+                    parts,
+                    column.additivity,
+                    rounding_per_cell=None if level1 else grand_rounding_per_cell,
+                )
                 if level1 and outcome is not ReconciliationOutcome.NOT_CHECKED:
                     headers = [_cell(cells, h, column) for h in level1]
                     by_headers, _ = compare(stated, headers, column.additivity)

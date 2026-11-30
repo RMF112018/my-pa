@@ -28,6 +28,24 @@ one-head unique refuse a writer that lost the race, which is answered
   request's: the original event, nothing written; the same key with another
   digest is `conflict` `idempotency_key`.
 
+**The key is bound to the chain tip** (WP-MS3 C1, ruling I-1). The stored
+`idempotency_key` is `chain_idempotency_key(caller_key, tip)`: the SHA-256 of
+the caller's key and the target's current tip event id (`"none"` for a target
+with no chain), for every caller alike (the remote stamped key and an explicit
+one). So an identical request against the same tip is one request (a
+concurrent duplicate loses `ON CONFLICT` and replays), any intervening write
+makes a new request (a re-set after a clear applies), and a retry after its
+own success reads its own event as the tip and answers `unchanged` (set) or
+`not_set` (clear) truthfully. Reusing one explicit key against a different tip
+is a new request, not a key conflict (accepted, ruling I-1.4).
+
+**Serialized** (ruling I-2): the write first takes the Principal's status
+writer lock (`lock_status_writers`) with a bounded wait of
+`OVERRIDE_LOCK_TIMEOUT_MS`; when it expires the answer is the retryable
+`conflict` `override` and nothing is written. Every other projection writer
+takes the same lock (without a bound) before it reads a tip or a fact, so no
+recompute works from a tip an override write has since moved.
+
 An override never sets `unknown`. The request digest is the SHA-256 of the
 canonical `{capability, target_kind, target, status, reason}` (the reason as
 normalized); the key is not part of it.
@@ -70,12 +88,14 @@ __all__ = [
     "COMMUNICATIONS_STATUS_SET_OVERRIDE",
     "MAX_OVERRIDE_CONVERSATION_ID_CHARACTERS",
     "MAX_OVERRIDE_REASON_CHARACTERS",
+    "OVERRIDE_LOCK_TIMEOUT_MS",
     "SETTABLE_STATUS_VALUES",
     "OverrideAction",
     "OverrideAnswer",
     "OverrideOutcome",
     "OverrideRequest",
     "apply_override",
+    "chain_idempotency_key",
     "check_override_request",
     "override_request_sha256",
 ]
@@ -87,6 +107,12 @@ SETTABLE_STATUS_VALUES: Final = tuple(status.value for status in SETTABLE_STATUS
 #: A conversation id is at most this long (the read's bound).
 MAX_OVERRIDE_CONVERSATION_ID_CHARACTERS: Final = 2048
 _MAX_KEY_CHARACTERS: Final = 128
+#: The override write's bounded wait for the Principal's status writer lock
+#: (ruling I-2): an ingest snapshot, a rederive group or a restatus batch holds
+#: it for one transaction; past this the write answers `conflict` `override`.
+OVERRIDE_LOCK_TIMEOUT_MS: Final = 5_000
+#: The tip of a target with no chain, in `chain_idempotency_key`.
+_NO_TIP: Final = "none"
 
 
 class OverrideOutcome(StrEnum):
@@ -196,6 +222,21 @@ def override_request_sha256(checked: _Checked) -> str:
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
+def chain_idempotency_key(caller_key: str, tip_event_id: str | None) -> str:
+    """The stored key: the caller's key bound to the target's current tip (ruling I-1).
+
+    The SHA-256 (hex, 64 characters) of the canonical JSON array
+    `[caller_key, tip_event_id or "none"]`: injective (an event id is a `csov_`
+    id, never `"none"`), applied to every caller alike.
+    """
+    encoded = json.dumps(
+        [caller_key, _NO_TIP if tip_event_id is None else tip_event_id],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
 def _replay(
     prior: CommunicationStatusOverrideEventRecord,
     digest: str,
@@ -227,6 +268,9 @@ def apply_override(
     """Set or clear one override inside the caller's transaction (module docstring)."""
     checked = check_override_request(request)
     repository = unit.communications
+    # Ruling I-2: the status writer lock before any tip or fact read, bounded.
+    if not repository.lock_status_writers(principal_id, timeout_ms=OVERRIDE_LOCK_TIMEOUT_MS):
+        raise ConflictError(SafeDetail.OVERRIDE)
     found = repository.find_status_target(
         principal_id,
         message_id=checked.target if checked.kind is OverrideTarget.MESSAGE else None,
@@ -240,9 +284,6 @@ def apply_override(
         )
     message_id, conversation_id = found
     digest = override_request_sha256(checked)
-    prior = repository.get_status_override_by_key(principal_id, checked.idempotency_key)
-    if prior is not None:
-        return _replay(prior, digest, checked, message_id, conversation_id)
     tips = repository.list_status_override_tips(
         principal_id,
         message_ids=(checked.target,) if checked.kind is OverrideTarget.MESSAGE else (),
@@ -250,6 +291,13 @@ def apply_override(
     )
     tip = tips[0] if tips else None
     active = tip if tip is not None and tip.action == OverrideAction.SET.value else None
+    # Ruling I-1: the key is bound to the tip just read, for every caller.
+    stored_key = chain_idempotency_key(
+        checked.idempotency_key, None if tip is None else tip.event_id
+    )
+    prior = repository.get_status_override_by_key(principal_id, stored_key)
+    if prior is not None:
+        return _replay(prior, digest, checked, message_id, conversation_id)
 
     def answer(
         outcome: OverrideOutcome, event: CommunicationStatusOverrideEventRecord | None
@@ -276,7 +324,7 @@ def apply_override(
         action=checked.action.value,
         status=checked.status,
         reason=checked.reason,
-        idempotency_key=checked.idempotency_key,
+        idempotency_key=stored_key,
         request_sha256=digest,
         supersedes_event_id=None if tip is None else tip.event_id,
         correlation_id=correlation_id,
@@ -285,7 +333,7 @@ def apply_override(
     if not repository.append_status_override_event(principal_id, event):
         # A concurrent writer won: the same key (replay or key conflict), or the
         # chain (the compare-and-swap; retry reads the new tip).
-        raced = repository.get_status_override_by_key(principal_id, checked.idempotency_key)
+        raced = repository.get_status_override_by_key(principal_id, stored_key)
         if raced is not None:
             return _replay(raced, digest, checked, message_id, conversation_id)
         raise ConflictError(SafeDetail.OVERRIDE)

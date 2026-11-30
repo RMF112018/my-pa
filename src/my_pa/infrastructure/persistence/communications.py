@@ -2592,15 +2592,26 @@ def _context_statement(principal_id: str, query: MeetingContextCandidateQuery) -
         .over(partition_by=representatives.c.ord, order_by=_context_order(representatives.c))
         .label("position"),
         func.count().over(partition_by=representatives.c.ord).label("matched_total"),
+        # WP-MCS: every representative of the Meeting, for the status summary over
+        # the whole matched set; answered on its first row only. It neither
+        # filters nor orders: the page is the same rows in the same order.
+        func.array_agg(representatives.c.message_id)
+        .over(partition_by=representatives.c.ord)
+        .label("matched_message_ids"),
     ).subquery("numbered")
     page = select(numbered).where(numbered.c.position <= query.limit).subquery("page")
     snippet = case(
         (page_messages.c.body_state.in_(_NO_TEXT_BODY_STATES), literal(None, Text)),
         else_=func.left(page_messages.c.search_text, SNIPPET_CHARACTERS),
     )
+    first_only = case(
+        (page.c.position == 1, page.c.matched_message_ids),
+        else_=literal([], ARRAY(Text)),
+    )
     return (
         select(
-            page,
+            *(column for column in page.c if column.name != "matched_message_ids"),
+            first_only.label("matched_message_ids"),
             page_messages.c.subject,
             page_messages.c.sender_address,
             page_messages.c.has_attachments,
@@ -3030,6 +3041,8 @@ def _to_candidate(row: Row[Any]) -> MeetingContextCandidateRow:
         conversation_hits=row.conversation_hits,
         matched_total=row.matched_total,
         snippet=row.snippet,
+        # WP-MCS; the WP5 equivalence reference's statement predates the column.
+        matched_message_ids=tuple(row._mapping.get("matched_message_ids") or ()),
     )
 
 

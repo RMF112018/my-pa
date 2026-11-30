@@ -15348,6 +15348,11 @@ class MeetingContextCandidateRow:
     the collapse; `matched_total` the Meeting's messages after it. `snippet` is
     the first 300 characters of the derived text, `None` for a withheld or
     truncated body (ruling D8).
+
+    WP-MCS: `matched_message_ids` is, on the Meeting's first row only, the
+    message id of every one of its `matched_total` conversations' representatives
+    (the page's and the rest, unordered); empty on every other row. The status
+    summary reads the whole matched set through it, in no extra statement.
     """
 
     ordinal: int
@@ -15376,6 +15381,7 @@ class MeetingContextCandidateRow:
     snippet: str | None
     title_match: str = "none"
     automated: bool = False
+    matched_message_ids: tuple[str, ...] = ()
 
 
 class CommunicationsRepository(ABC):

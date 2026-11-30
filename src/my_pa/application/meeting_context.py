@@ -9,12 +9,15 @@ Meeting core, the provider binding state, the communications section and the
 (`ProjectReportReads.context_summaries`, ruling D7), which reads every version
 through `project_report_current_derivations`.
 
-**Set-based.** A batch costs 14 statements plus one per communications source,
+**Set-based.** A batch costs 16 statements plus one per communications source,
 constant in the number of Meetings (1 to `MAX_CONTEXT_MEETINGS`): the seven of
 `read_context_inputs`, the two version reads, the coverage reads (one plus one
 per source), the self addresses, the C9 bridge, the one candidate statement
-for every Meeting, and the lanes of the returned messages. The last two are
-skipped when nothing is asked or nothing is returned. A constant count is not
+for every Meeting, the lanes of the returned messages, and (WP-MCS) the mail
+status state row and the status join of every matched conversation's
+representative. The candidate statement and the lanes are skipped when
+nothing is asked or nothing is returned, and the status join when nothing
+matched or no status is computed yet. A constant count is not
 a constant cost: the candidate statement's work grows with the Meetings and
 their windows (WP5-R1 F-1, F-9). With the project-report reads on and a
 Meeting linked to a Project, the `pulse` section adds the `rfi` identifiers of
@@ -79,6 +82,17 @@ attendees and identifiers, a plain 300-character snippet of the derived text
 (never a raw body; `null` for a withheld or truncated one, ruling D8) and its
 lanes, and the coverage of the window with its gaps.
 
+**Mail status (WP-MCS; resolves WP-MAILSTATUS ruling Q14).** Each returned
+message carries `status`, exactly the part `communications.search` answers for
+it: built by the same `message_statuses` (stage B under the configured
+automated senders, the search's read-time coverage reasons, an override's
+event but never its reason). Each Meeting's `status_summary` counts the final
+conversation statuses of its whole matched set, not only the page, and says
+`truncated_waiting_on_me` when a waiting conversation was cut. The answer
+states `status_state` (`ready`, `partial_stale`, `not_computed`, as a search
+does) and `versions.status_rule`. Ranking and selection are unchanged: the
+same messages, in the same order, only fields added.
+
 **Errors.** A malformed request is `invalid_request` with one SafeDetail token
 naming the field and the rule (WP5-2 V2-3: `meeting_ids_count`,
 `meeting_ids_format`, `lookback_days_range`, `per_meeting_limit_range`; the MCP
@@ -100,11 +114,17 @@ from typing import Final
 from my_pa.application.communications_ingest import communications_source_ids, coverage_facts
 from my_pa.application.communications_search import (
     SNIPPET_CHARACTERS,
+    STATUS_NOT_COMPUTED,
     Flags,
     Lane,
     RangeCoverageView,
+    StatusState,
+    StatusView,
     _range_coverage,
+    message_statuses,
     range_view,
+    status_state_of,
+    status_view_payload,
 )
 from my_pa.application.errors import InvalidRequestError, SafeDetail
 from my_pa.application.project_reports_reads import (
@@ -142,6 +162,7 @@ from my_pa.domain.communications.identifiers import (
     IdentifierKind,
     TechnicalIdentifier,
 )
+from my_pa.domain.communications.mail_status import RULE_VERSION, MailStatus
 from my_pa.domain.meeting.context import (
     DEFAULT_LOOKBACK_DAYS,
     DEFAULT_PER_MEETING_LIMIT,
@@ -175,6 +196,7 @@ __all__ = [
     "ContextInputs",
     "ContextMessage",
     "ContextState",
+    "ContextStatusSummary",
     "MatchReason",
     "MeetingContext",
     "MeetingContextAnswer",
@@ -218,6 +240,8 @@ CONTEXT_TIERS: Final = (1, 2, 3, 4, 5, 6, 7)
 #: counts and this many RFI numbers asked per Meeting.
 MAX_PULSE_COUNTS: Final = 5
 MAX_PULSE_RFI_NUMBERS: Final = MAX_RFI_NUMBERS
+#: WP-MCS: the answer's `status_state` before any status is computed.
+NOT_COMPUTED: Final = StatusState(STATUS_NOT_COMPUTED, 0)
 #: The family order of the `pulse` counts (WP5 design 3.5).
 _PULSE_FAMILIES: Final = (
     RecordFamily.OBSERVATIONS,
@@ -395,6 +419,30 @@ class ContextMessage:
     title_match: TitleMatch = TitleMatch.NONE
     #: V2-2: the sender is a listed automated sender; the message sorts last.
     automated: bool = False
+    #: WP-MCS: the message's and its conversation's status, exactly the part
+    #: `communications.search` answers for it (`message_statuses`); `None`
+    #: before the first full pass or without a stored row.
+    status: StatusView | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ContextStatusSummary:
+    """WP-MCS: the final conversation statuses of a Meeting's whole matched set.
+
+    Over every matched conversation (a message without one is its own), not
+    only the returned page: `conversations_total` is `matched_total`;
+    `by_status` counts them by their conversation part's status (every
+    `mail_status_v1` value, zero included); `without_status` those with no
+    stored row; `stale` those whose part is stale. `truncated_waiting_on_me`:
+    a `waiting_on_me` conversation is not among the returned messages.
+    """
+
+    conversations_total: int
+    by_status: Mapping[str, int]
+    without_status: int
+    stale: int
+    waiting_on_me_conversations_total: int
+    truncated_waiting_on_me: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -407,6 +455,8 @@ class CommunicationsContext:
     truncated: bool
     messages: tuple[ContextMessage, ...]
     coverage: RangeCoverageView
+    #: WP-MCS: `None` while `status_state` is `not_computed`.
+    status_summary: ContextStatusSummary | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -472,6 +522,8 @@ class MeetingContextAnswer:
     per_meeting_limit: int
     versions: ContextVersions
     self_addresses: SelfAddresses
+    #: WP-MCS: `communications.search`'s `status_state` (and its stale count).
+    status_state: StatusState = NOT_COMPUTED
 
 
 # --- the per-Meeting plan (pure) ---------------------------------------------------------
@@ -590,7 +642,10 @@ def _binding_state(meeting: MeetingContextInput) -> ProviderBindingState:
 
 
 def _message(
-    plan: _Plan, row: MeetingContextCandidateRow, lanes: Sequence[tuple[str, str]]
+    plan: _Plan,
+    row: MeetingContextCandidateRow,
+    lanes: Sequence[tuple[str, str]],
+    status: StatusView | None = None,
 ) -> ContextMessage:
     reasons: list[MatchReason] = []
     if row.matched_keys:
@@ -637,6 +692,42 @@ def _message(
         lanes=tuple(Lane(role, verification) for role, verification in lanes),
         title_match=TitleMatch(row.title_match),
         automated=row.automated,
+        status=status,
+    )
+
+
+def _status_summary(
+    page: Sequence[MeetingContextCandidateRow],
+    statuses: Mapping[str, tuple[StatusView, object]],
+) -> ContextStatusSummary:
+    """A Meeting's status summary over its whole matched set (`ContextStatusSummary`).
+
+    Each matched conversation has exactly one representative, so counting the
+    representatives counts the conversations; and the page is the first of
+    them, so a waiting conversation is returned exactly when its
+    representative is.
+    """
+    matched = page[0].matched_message_ids if page else ()
+    returned = {row.message_id for row in page}
+    by_status = dict.fromkeys((status.value for status in MailStatus), 0)
+    without, stale, truncated = 0, 0, False
+    for message_id in matched:
+        found = statuses.get(message_id)
+        part = None if found is None else found[0].conversation
+        if part is None:
+            without += 1
+            continue
+        by_status[part.status] += 1
+        stale += part.stale
+        if part.status == MailStatus.WAITING_ON_ME.value and message_id not in returned:
+            truncated = True
+    return ContextStatusSummary(
+        conversations_total=len(matched),
+        by_status=by_status,
+        without_status=without,
+        stale=stale,
+        waiting_on_me_conversations_total=by_status[MailStatus.WAITING_ON_ME.value],
+        truncated_waiting_on_me=truncated,
     )
 
 
@@ -862,6 +953,29 @@ class MeetingContextReads:
         for row in rows:
             by_ordinal.setdefault(row.ordinal, []).append(row)
         pages = {ordinal: by_ordinal.get(ordinal, [])[:limit] for ordinal in range(len(plans))}
+        # WP-MCS: the status parts, by `communications.search`'s own builder (its
+        # coverage reasons, stage B, no override reason), of every matched
+        # conversation's representative: 2 statements, the state row and the join.
+        recorded = communications.status_summary(principal_id, rule_version=RULE_VERSION)
+        status_state = status_state_of(recorded)
+        matched = sorted(
+            {
+                message_id
+                for page in pages.values()
+                if page
+                for message_id in page[0].matched_message_ids
+            }
+            | {row.message_id for page in pages.values() for row in page}
+        )
+        statuses = message_statuses(
+            communications.list_status_views(principal_id, matched)
+            if matched and status_state.state != STATUS_NOT_COMPUTED
+            else (),
+            recorded,
+            summary,
+            automated=frozenset(self._automated_senders),
+        )
+        computed = status_state.state != STATUS_NOT_COMPUTED
         # PULSE-AC-16: everything above is communications; the pulse reads follow.
         pulse = self._pulse(unit, principal_id, plans, pages)
         contexts = []
@@ -882,9 +996,16 @@ class MeetingContextReads:
                         matched_total=total,
                         truncated=total > len(mine),
                         messages=tuple(
-                            _message(plan, row, lanes.get(row.message_id, ())) for row in mine
+                            _message(
+                                plan,
+                                row,
+                                lanes.get(row.message_id, ()),
+                                status[0] if (status := statuses.get(row.message_id)) else None,
+                            )
+                            for row in mine
                         ),
                         coverage=range_view(summary, plan.window.start, plan.window.end),
+                        status_summary=_status_summary(mine, statuses) if computed else None,
                     ),
                     pulse=pulse[ordinal],
                 )
@@ -901,6 +1022,7 @@ class MeetingContextReads:
                 count=owner.total,
                 used=len(owner.addresses),
             ),
+            status_state=status_state,
         )
 
     def _pulse(
@@ -1017,10 +1139,25 @@ def _communications_payload(section: CommunicationsContext) -> dict[str, object]
                     {"folder_role": lane.folder_role, "lane_verification": lane.lane_verification}
                     for lane in message.lanes
                 ],
+                "status": status_view_payload(message.status),
             }
             for message in section.messages
         ],
+        "status_summary": _status_summary_payload(section.status_summary),
         "coverage": _range_coverage(section.coverage),
+    }
+
+
+def _status_summary_payload(summary: ContextStatusSummary | None) -> dict[str, object] | None:
+    if summary is None:
+        return None
+    return {
+        "conversations_total": summary.conversations_total,
+        "by_status": dict(summary.by_status),
+        "without_status": summary.without_status,
+        "stale": summary.stale,
+        "waiting_on_me_conversations_total": summary.waiting_on_me_conversations_total,
+        "truncated_waiting_on_me": summary.truncated_waiting_on_me,
     }
 
 
@@ -1107,6 +1244,7 @@ def context_payload(answer: MeetingContextAnswer) -> dict[str, object]:
             "address_rule": ADDRESS_RULE,
             "title_terms_rule": TITLE_TERMS_RULE,
             "ranking_rule": RANKING_RULE,
+            "status_rule": RULE_VERSION,
             "automated_senders_count": answer.versions.automated_senders_count,
             "recall_notes": list(RECALL_NOTES),
         },
@@ -1116,4 +1254,6 @@ def context_payload(answer: MeetingContextAnswer) -> dict[str, object]:
             "count": answer.self_addresses.count,
             "used": answer.self_addresses.used,
         },
+        "status_state": answer.status_state.state,
+        "status_stale": answer.status_state.stale,
     }

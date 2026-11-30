@@ -463,7 +463,7 @@ from my_pa.application.communications_search import (
     read_payload,
     search_payload,
 )
-from my_pa.application.communications_status_overrides import apply_override
+from my_pa.application.communications_status_overrides import apply_override, lock_timed_out
 from my_pa.application.constraint_management import (
     ConstraintCategoryMutationResult,
     ConstraintCategoryNotFoundError,
@@ -18423,7 +18423,19 @@ class ApplicationService:
                 now=authorization.at,
                 correlation_id=authorization.correlation_id,
             )
-            view, state = reads.status_view(principal_id, answer.message_id)
+        # The write's transaction-local `lock_timeout` still bounds this read
+        # (WP-MS3 C2 N-b): an expiry here is the same retryable `conflict`
+        # `override`, and the invocation rolls back with nothing written.
+        timed_out = False
+        try:
+            with _translated():
+                view, state = reads.status_view(principal_id, answer.message_id)
+        except Exception as error:
+            if not lock_timed_out(error):
+                raise
+            timed_out = True
+        if timed_out:
+            raise ConflictError(SafeDetail.OVERRIDE)
         event = answer.event
         payload = override_status_payload(
             outcome=answer.outcome.value,

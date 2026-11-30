@@ -97,6 +97,7 @@ __all__ = [
     "apply_override",
     "chain_idempotency_key",
     "check_override_request",
+    "lock_timed_out",
     "override_request_sha256",
 ]
 
@@ -111,6 +112,8 @@ _MAX_KEY_CHARACTERS: Final = 128
 #: (ruling I-2): an ingest snapshot, a rederive group or a restatus batch holds
 #: it for one transaction; past this the write answers `conflict` `override`.
 OVERRIDE_LOCK_TIMEOUT_MS: Final = 5_000
+#: SQLSTATE `lock_not_available`: a `lock_timeout` expired.
+_LOCK_NOT_AVAILABLE: Final = "55P03"
 #: The tip of a target with no chain, in `chain_idempotency_key`.
 _NO_TIP: Final = "none"
 
@@ -256,6 +259,30 @@ def _replay(
     )
 
 
+def lock_timed_out(error: BaseException) -> bool:
+    """Whether `error` or anything on its cause/context chain is a `lock_timeout` expiry.
+
+    SQLSTATE 55P03 (`lock_not_available`), duck-typed like
+    `contracts.ports.is_transaction_conflict` so this layer imports no driver: a
+    SQLAlchemy `DBAPIError` exposes the driver exception as `.orig`, which
+    carries `.sqlstate`. Cycle-safe.
+    """
+    seen: set[int] = set()
+    pending: list[BaseException] = [error]
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        for candidate in (getattr(current, "orig", None), current):
+            if getattr(candidate, "sqlstate", None) == _LOCK_NOT_AVAILABLE:
+                return True
+        for linked in (current.__cause__, current.__context__):
+            if linked is not None:
+                pending.append(linked)
+    return False
+
+
 def apply_override(
     unit: UnitOfWork,
     principal_id: str,
@@ -265,7 +292,40 @@ def apply_override(
     correlation_id: str,
     issue_id: Callable[[IdKind], str] = issue_identifier,
 ) -> OverrideAnswer:
-    """Set or clear one override inside the caller's transaction (module docstring)."""
+    """Set or clear one override inside the caller's transaction (module docstring).
+
+    The bounded `lock_timeout` the writer lock sets is transaction-local, so it
+    also bounds every later lock wait in this transaction (a row lock the
+    recompute or the append's foreign key meets, WP-MS3 C2 N-b). An expiry
+    anywhere here is the same retryable `conflict` `override`: the caller's
+    unit of work rolls back, so nothing is written.
+    """
+    try:
+        return _apply_override(
+            unit,
+            principal_id,
+            request,
+            now=now,
+            correlation_id=correlation_id,
+            issue_id=issue_id,
+        )
+    except Exception as error:
+        if not lock_timed_out(error):
+            raise
+    # Only a lock timeout reaches here. Raised outside the handler, so the driver
+    # error (its statement and parameters) is not kept in `__context__`.
+    raise ConflictError(SafeDetail.OVERRIDE)
+
+
+def _apply_override(
+    unit: UnitOfWork,
+    principal_id: str,
+    request: OverrideRequest,
+    *,
+    now: datetime,
+    correlation_id: str,
+    issue_id: Callable[[IdKind], str],
+) -> OverrideAnswer:
     checked = check_override_request(request)
     repository = unit.communications
     # Ruling I-2: the status writer lock before any tip or fact read, bounded.

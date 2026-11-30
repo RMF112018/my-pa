@@ -37,8 +37,9 @@ from typing import Any, Final
 
 import pytest
 from apps.cli import communications_ingest as cli
-from sqlalchemy import Engine, text
+from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.engine import Connection
+from sqlalchemy.pool import StaticPool
 
 from my_pa.application.communications_search import (
     CommunicationsReads,
@@ -420,7 +421,57 @@ def test_a_lock_timeout_answers_conflict_override_and_writes_nothing(
     assert OVERRIDE_LOCK_TIMEOUT_MS / 1000 - 0.5 <= waited < OVERRIDE_LOCK_TIMEOUT_MS / 1000 + 5
     assert _events(engine) == 0
     assert (_row(engine, target), _conversation_row(engine, "conv-3")) == before
-    # The timeout was local to that transaction: the next write waits as usual.
+    assert _write(engine, principal, message=target).outcome is OverrideOutcome.SET
+
+
+def test_the_lock_timeout_is_transaction_local(ingested: tuple[Engine, str, Operator]) -> None:
+    """A committed override write leaves its connection's `lock_timeout` as it found it.
+
+    One pooled connection, so the write and the check share a session: a
+    session-scoped `set_config(..., false)` would survive the commit and bound
+    every later unbounded writer on that connection (ingest, rederive, restatus).
+    """
+    engine, principal, _ = ingested
+    single = create_engine(engine.url, poolclass=StaticPool)
+    try:
+        with single.connect() as connection:
+            default = connection.execute(text("SHOW lock_timeout")).scalar_one()
+        assert default == "0"
+        written = _write(single, principal, message=_message(engine, 3))
+        assert written.outcome is OverrideOutcome.SET
+        with single.connect() as connection:
+            assert connection.execute(text("SHOW lock_timeout")).scalar_one() == default
+    finally:
+        single.dispose()
+
+
+def test_a_row_lock_timeout_answers_conflict_override_and_writes_nothing(
+    ingested: tuple[Engine, str, Operator],
+) -> None:
+    """Ruling N-b (WP-MS3 C2): the bound covers every lock wait in the write, not only the
+    writer lock. Another transaction holds the target message `FOR UPDATE` (no status
+    lock), so the write's foreign-key share lock waits out the `lock_timeout`."""
+    engine, principal, _ = ingested
+    target = _message(engine, 3)
+    before = _row(engine, target), _conversation_row(engine, "conv-3")
+    holder = engine.connect()
+    holder.execute(
+        text("SELECT 1 FROM knowledge.communication_messages WHERE message_id = :m FOR UPDATE"),
+        {"m": target},
+    )
+    try:
+        started = time.monotonic()
+        with pytest.raises(ConflictError) as raised:
+            _write(engine, principal, message=target)
+        waited = time.monotonic() - started
+    finally:
+        holder.rollback()
+        holder.close()
+    assert raised.value.safe_details == (SafeDetail.OVERRIDE,)
+    assert raised.value.__context__ is None and raised.value.__cause__ is None
+    assert OVERRIDE_LOCK_TIMEOUT_MS / 1000 - 0.5 <= waited < OVERRIDE_LOCK_TIMEOUT_MS / 1000 + 5
+    assert _events(engine) == 0
+    assert (_row(engine, target), _conversation_row(engine, "conv-3")) == before
     assert _write(engine, principal, message=target).outcome is OverrideOutcome.SET
 
 

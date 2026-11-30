@@ -36,6 +36,9 @@ from typing import Any, Final
 import apps.gateway as gateway
 import pytest
 from tests.communications_reads_samples import COMMUNICATIONS_READ_CAPABILITIES
+from tests.communications_status_override_samples import (
+    STATUS_OVERRIDE_CAPABILITIES,
+)
 from tests.conftest import (
     FakeProviders,
     Scene,
@@ -163,6 +166,7 @@ def test_tools_list_publishes_exactly_the_local_capability_set(
         and capability not in SCHEDULE_P6_CAPABILITIES
         and capability not in PROJECT_REPORTS_READ_CAPABILITIES
         and capability not in MEETING_CONTEXT_CAPABILITIES
+        and capability not in STATUS_OVERRIDE_CAPABILITIES
     ]
     # WP05b: the 4 custody names are listed over stdio as the attested confirms
     # are; the handler denies them there (no operator surface). WP06: the 4
@@ -658,6 +662,7 @@ _COMPOSED_CAPABILITIES: Final = (
     | PROJECT_REPORTS_READ_CAPABILITIES
     # Meeting context WP5-S5: the one read, composed only with `MY_PA_COMMUNICATIONS_ENABLED`.
     | MEETING_CONTEXT_CAPABILITIES
+    | STATUS_OVERRIDE_CAPABILITIES
 )
 
 #: WP06 T14: the transfer uploads this module's in-memory world never composes.

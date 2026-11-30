@@ -154,6 +154,7 @@ from my_pa.application.commands import (
     BulkConfirmTasks,
     BulkPreviewTasks,
     CheckpointKnowledgeDiscovery,
+    ClearCommunicationStatusOverride,
     CloseCommitment,
     CloseConstraint,
     CloseConstraintWithFollowUp,
@@ -411,6 +412,7 @@ from my_pa.application.commands import (
     SearchPortfolioConstraints,
     SearchRelationshipMemories,
     SearchTasks,
+    SetCommunicationStatusOverride,
     SetGoverningScheduleBaseline,
     SetReportRetention,
     SetScheduleP6CapturedFields,
@@ -457,9 +459,11 @@ from my_pa.application.commitments_v2 import (
 from my_pa.application.communications_search import (
     CommunicationsReads,
     coverage_payload,
+    override_status_payload,
     read_payload,
     search_payload,
 )
+from my_pa.application.communications_status_overrides import apply_override, lock_timed_out
 from my_pa.application.constraint_management import (
     ConstraintCategoryMutationResult,
     ConstraintCategoryNotFoundError,
@@ -18386,6 +18390,76 @@ class ApplicationService:
             ),
         )
 
+    def _communications_status_override(
+        self, unit_of_work: UnitOfWork, authorization: Authorization, command: Command
+    ) -> _Result:
+        """The 2 mail status override writes (WP-MS3, D0 section 6; ADR-022 as amended).
+
+        `unsupported` when `MY_PA_COMMUNICATIONS_ENABLED` is off, before anything
+        is read (no switch of their own, ruling Q9), and for a remote caller
+        without a grant on the name. The event is appended and the target's
+        conversation recomputed in this invocation's unit of work, so the
+        audit row, the event (sharing the correlation id) and the projection
+        commit together; the answer carries the effective status after stage B.
+        """
+        if not self._communications_enabled:
+            raise UnsupportedError()
+        if not isinstance(
+            command, SetCommunicationStatusOverride | ClearCommunicationStatusOverride
+        ):  # pragma: no cover - bound to exactly the 2 names below
+            raise UnsupportedError()
+        require_write_grant(authorization.capability_grants, command.capability)
+        principal_id = authorization.principal.principal_id
+        reads = CommunicationsReads(
+            unit_of_work=lambda: nullcontext(unit_of_work),
+            clock=lambda: authorization.at,
+            automated_senders=self._communications_automated_senders,
+        )
+        with _translated():
+            answer = apply_override(
+                unit_of_work,
+                principal_id,
+                command.override_request(),
+                now=authorization.at,
+                correlation_id=authorization.correlation_id,
+            )
+        # The write's transaction-local `lock_timeout` still bounds this read
+        # (WP-MS3 C2 N-b): an expiry here is the same retryable `conflict`
+        # `override`, and the invocation rolls back with nothing written.
+        timed_out = False
+        try:
+            with _translated():
+                view, state = reads.status_view(principal_id, answer.message_id)
+        except Exception as error:
+            if not lock_timed_out(error):
+                raise
+            timed_out = True
+        if timed_out:
+            raise ConflictError(SafeDetail.OVERRIDE)
+        event = answer.event
+        payload = override_status_payload(
+            outcome=answer.outcome.value,
+            target_kind=answer.target_kind.value,
+            target=answer.target,
+            event=None
+            if event is None
+            else {
+                "event_id": event.event_id,
+                "action": event.action,
+                "status": event.status,
+                "recorded_at": format_rfc3339(event.recorded_at),
+                "supersedes_event_id": event.supersedes_event_id,
+            },
+            view=view,
+            state=state,
+        )
+        return _Result(
+            payload=payload,
+            disclosure=unenrolled_disclosure(
+                authorization.at, trust_basis=_COMMUNICATIONS_TRUST_BASIS
+            ),
+        )
+
     def _meetings_context(
         self, unit_of_work: UnitOfWork, authorization: Authorization, command: Command
     ) -> _Result:
@@ -20306,6 +20380,12 @@ _HANDLERS: Final[Mapping[Capability, Callable[..., _Result]]] = MappingProxyType
         Capability.COMMUNICATIONS_SEARCH: ApplicationService._communications,
         Capability.COMMUNICATIONS_READ: ApplicationService._communications,
         Capability.COMMUNICATIONS_COVERAGE: ApplicationService._communications,
+        Capability.COMMUNICATIONS_STATUS_SET_OVERRIDE: (
+            ApplicationService._communications_status_override
+        ),
+        Capability.COMMUNICATIONS_STATUS_CLEAR_OVERRIDE: (
+            ApplicationService._communications_status_override
+        ),
         # Project-report reads WP4P-S4: one binding for the 5 reads.
         Capability.PROJECT_REPORTS_CATALOG: ApplicationService._project_reports,
         Capability.PROJECT_REPORTS_QUERY: ApplicationService._project_reports,
@@ -21006,6 +21086,9 @@ _COMMUNICATIONS_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
         Capability.COMMUNICATIONS_READ,
         Capability.COMMUNICATIONS_COVERAGE,
         Capability.MEETINGS_CONTEXT_READ,
+        # WP-MS3 (ruling Q9): the 2 override writes, on the same switch.
+        Capability.COMMUNICATIONS_STATUS_SET_OVERRIDE,
+        Capability.COMMUNICATIONS_STATUS_CLEAR_OVERRIDE,
     }
 )
 

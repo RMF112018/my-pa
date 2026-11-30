@@ -120,6 +120,7 @@ def test_classification_counts_match_the_approved_plan() -> None:
     # (chatllm-data-v19): the 7 P6 names, 179 -> 186. Project-report reads
     # WP4P-S4 (chatllm-data-v20): the 5 `project_reports.*` reads, 186 -> 191.
     # Meeting context WP5 (chatllm-data-v21): `meetings.context.read`, 191 -> 192.
+    # WP-MS3 (chatllm-data-v22): the 2 mail status override writes, 192 -> 194.
     assert (
         counts[ChatLLMCapabilityClass.DATA_CONDITIONAL]
         == pins.CHATLLM_CLASS_COUNTS[ChatLLMCapabilityClass.DATA_CONDITIONAL.value]

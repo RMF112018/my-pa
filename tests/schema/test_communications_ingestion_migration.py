@@ -116,6 +116,8 @@ LATER_TRUNCATE_GUARDED: Final = (
     # Communications WP-MS2 (`4c1d7e0b9a52`): the status rows reach the messages.
     "communication_status_messages",
     "communication_status_conversations",
+    # Communications WP-MS3 (`e8c38d87a8c4`): a message override event reaches its message.
+    "communication_status_override_events",
 )
 INDEXES: Final = frozenset(
     {

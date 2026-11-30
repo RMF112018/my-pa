@@ -818,6 +818,8 @@ _NONEXISTENT_NEXT_VERSION: Final = _PROFILE_VERSION_PREFIX + str(
         "chatllm-data-v19",
         # Project-report reads WP4P-S4; superseded by v21 (meeting context WP5-S5).
         "chatllm-data-v20",
+        # Meeting context WP5-S5; superseded by v22 (the WP-MS3 override writes).
+        "chatllm-data-v21",
         _NONEXISTENT_NEXT_VERSION,
     ],
 )
@@ -943,7 +945,8 @@ def test_v17_profile_plan_adds_the_3_communications_grants_only_with_the_switch(
     A client converged with `MY_PA_COMMUNICATIONS_ENABLED` off stays healthy;
     with it on, the plan adds exactly the 3 `communications.*` reads -- and,
     since meeting context WP5-S5 (v21, ruling D2), `meetings.context.read` --
-    under `communications_read`, none a write, none operator-only. Synthetic
+    under `communications_read` (and, since WP-MS3 v22, the 2 override writes
+    under `communications_status_authoring`), none operator-only. Synthetic
     in-memory store only; nothing is granted outside it.
     """
     from my_pa.domain.identity.chatllm_capability_policy import COMMUNICATIONS_DATA_NAMES
@@ -958,7 +961,7 @@ def test_v17_profile_plan_adds_the_3_communications_grants_only_with_the_switch(
         assert code == 0 and off["healthy"] is True
         # v17 introduced the 3 reads; P6 XER import S7-4a moved the profile to v19,
         # project-report reads WP4P-S4 to v20 and meeting context WP5-S5 to v21.
-        assert off["profile_version"] == CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v21"
+        assert off["profile_version"] == CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v22"
         code, plan = _run(repository, "profile-plan", switched, capsys)
         assert code == 1
         actions = plan["actions"]
@@ -972,6 +975,9 @@ def test_v17_profile_plan_adds_the_3_communications_grants_only_with_the_switch(
             "communications.read": ("communications_read", False),
             "communications.coverage": ("communications_read", False),
             "meetings.context.read": ("communications_read", False),
+            # WP-MS3 (v22, ruling Q9): the 2 override writes, write grants.
+            "communications.status.set_override": ("communications_status_authoring", True),
+            "communications.status.clear_override": ("communications_status_authoring", True),
         }
 
 
@@ -1000,7 +1006,7 @@ def test_v19_profile_plan_adds_the_7_p6_grants_only_with_both_switches(
         assert code == 0 and off["healthy"] is True
         # v19 introduced the 7; project-report reads WP4P-S4 moved the profile to v20
         # and meeting context WP5-S5 to v21.
-        assert off["profile_version"] == CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v21"
+        assert off["profile_version"] == CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v22"
         code, alone = _run(repository, "profile-diff", p6_alone, capsys)
         assert alone["healthy"] is True
         code, plan = _run(repository, "profile-plan", both, capsys)
@@ -1043,7 +1049,7 @@ def test_v20_profile_plan_adds_the_5_project_report_grants_only_with_the_switch(
         code, off = _run(repository, "profile-diff", _FULL_PLANE_SETTINGS, capsys)
         assert code == 0 and off["healthy"] is True
         # v20 introduced the 5; meeting context WP5-S5 moved the profile to v21.
-        assert off["profile_version"] == CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v21"
+        assert off["profile_version"] == CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v22"
         code, plan = _run(repository, "profile-plan", switched, capsys)
         assert code == 1
         actions = plan["actions"]
@@ -1108,7 +1114,7 @@ def test_v21_profile_with_the_communications_switch_off_desires_exactly_v20(
         assert code == 0
         code, off_diff = _run(repository, "profile-diff", _FULL_PLANE_SETTINGS, capsys)
         assert code == 0 and off_diff["healthy"] is True
-        assert off_diff["profile_version"] == CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v21"
+        assert off_diff["profile_version"] == CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v22"
         code, reports = _run(repository, "profile-plan", reports_only, capsys)
         assert code == 1
         assert "meetings.context.read" not in {
@@ -1121,4 +1127,88 @@ def test_v21_profile_with_the_communications_switch_off_desires_exactly_v20(
             for action in plan["actions"]
         }
         assert added["meetings.context.read"] == ("add", "communications_read", False)
+        assert set(added) == {capability.value for capability in COMMUNICATIONS_DATA_NAMES}
+
+
+def test_v22_profile_with_the_communications_switch_off_desires_exactly_v21(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """WP-MS3 (ruling Q9): v22 = v21 + the 2 mail status override writes.
+
+    Both are `DATA_CONDITIONAL` on the existing `COMMUNICATIONS` prerequisite,
+    so with `MY_PA_COMMUNICATIONS_ENABLED` off the v22 composition -- and the
+    profile's desired grants -- are exactly v21's (the composition without
+    them), for every other plane setting; a client converged with the switch
+    off stays healthy. With the switch on, the plan adds both as write grants
+    under `communications_status_authoring` (`--write`), beside the 4 reads
+    under `communications_read`, none operator-only. The same plan serves
+    ChatLLM, ChatGPT and Grok (grant parity): it is one profile. Synthetic
+    in-memory store only; nothing is granted outside it.
+    """
+    import itertools
+
+    from my_pa.application.chatllm_data_profile import (
+        ChatLLMCompositionPlanes,
+        composed_capabilities,
+        desired_effective_capabilities,
+    )
+    from my_pa.domain.identity.chatllm_capability_policy import (
+        CHATLLM_CAPABILITY_POLICY,
+        COMMUNICATIONS_DATA_NAMES,
+    )
+    from my_pa.domain.identity.operation import Capability, is_operator_only
+
+    writes = frozenset(
+        {
+            Capability.COMMUNICATIONS_STATUS_SET_OVERRIDE,
+            Capability.COMMUNICATIONS_STATUS_CLEAR_OVERRIDE,
+        }
+    )
+    assert writes <= COMMUNICATIONS_DATA_NAMES
+    assert not any(is_operator_only(capability) for capability in writes)
+    v22 = frozenset(CHATLLM_CAPABILITY_POLICY)
+    v21 = v22 - writes
+    switches = (
+        "managed_documents",
+        "relationship_intelligence",
+        "relationship_intelligence_writes",
+        "relationship_memory",
+        "project_reports",
+        "schedule",
+        "files_workspace",
+    )
+    for values in itertools.product((False, True), repeat=len(switches)):
+        planes = ChatLLMCompositionPlanes(
+            constraints=True, communications=False, **dict(zip(switches, values, strict=True))
+        )
+        off_v22 = composed_capabilities(v22, planes)
+        off_v21 = composed_capabilities(v21, planes)
+        assert off_v22 == off_v21
+        assert desired_effective_capabilities(off_v22) == desired_effective_capabilities(off_v21)
+        assert not off_v22 & writes
+
+    switched = SimpleNamespace(**{**vars(_FULL_PLANE_SETTINGS), "communications_enabled": True})
+    with _repository() as (_, repository):
+        _grant_v2_catalog(repository)
+        code, _ = _run(repository, "profile-apply", _FULL_PLANE_SETTINGS, capsys)
+        assert code == 0
+        code, off_diff = _run(repository, "profile-diff", _FULL_PLANE_SETTINGS, capsys)
+        assert code == 0 and off_diff["healthy"] is True
+        assert off_diff["profile_version"] == CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v22"
+        code, plan = _run(repository, "profile-plan", switched, capsys)
+        assert code == 1
+        added = {
+            action["capability"]: (action["kind"], action["purpose"], action["write"])
+            for action in plan["actions"]
+        }
+        assert added["communications.status.set_override"] == (
+            "add",
+            "communications_status_authoring",
+            True,
+        )
+        assert added["communications.status.clear_override"] == (
+            "add",
+            "communications_status_authoring",
+            True,
+        )
         assert set(added) == {capability.value for capability in COMMUNICATIONS_DATA_NAMES}

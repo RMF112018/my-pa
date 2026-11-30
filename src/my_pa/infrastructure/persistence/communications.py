@@ -61,9 +61,11 @@ from sqlalchemy import (
     union_all,
     update,
 )
+from sqlalchemy import cast as sql_cast
 from sqlalchemy.dialects.postgresql import ARRAY, REGCONFIG, TSQUERY
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection, Result, Row
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.sql.base import ReadOnlyColumnCollection
 from sqlalchemy.sql.selectable import Subquery
 
@@ -87,6 +89,7 @@ from my_pa.contracts.ports import (
     CommunicationSnapshotTally,
     CommunicationsRepository,
     CommunicationStatusFactsRecord,
+    CommunicationStatusOverrideEventRecord,
     CommunicationStatusSignalRecord,
     CommunicationStatusStateRecord,
     CommunicationStatusSummary,
@@ -119,6 +122,7 @@ from my_pa.infrastructure.persistence.tables import (
     communication_signal_passes,
     communication_status_conversations,
     communication_status_messages,
+    communication_status_override_events,
     communication_status_state,
     ingest_coverage_windows,
     ingest_snapshots,
@@ -126,6 +130,7 @@ from my_pa.infrastructure.persistence.tables import (
 )
 
 __all__ = [
+    "COMMUNICATIONS_STATUS_LOCK_CLASS",
     "FTS_COUNT_KEYS",
     "FTS_MATERIAL_SHARE",
     "FTS_PROBE_CLASSES",
@@ -140,6 +145,16 @@ __all__ = [
     "number_prefilter_needle",
     "quarantined_reason_count",
 ]
+
+
+#: The advisory-lock class of the per-Principal mail status writer lock (WP-MS3
+#: C1, ruling I-2): `pg_advisory_xact_lock(class, hashtext(principal_id))`, the
+#: two-key form, so it shares no key space with any one-key lock (the poll's
+#: session `COMMS_INGEST_LOCK_KEY` among them). ASCII "CMST" (communications mail
+#: status), distinct from every other two-key class (`LINE`, `SCPM`, `SSCP`, `MPSB`).
+COMMUNICATIONS_STATUS_LOCK_CLASS: Final = 0x434D5354
+#: SQLSTATE `lock_not_available`: a `lock_timeout` expired.
+_LOCK_NOT_AVAILABLE: Final = "55P03"
 
 
 def _mine(table: Table, principal_id: str) -> ColumnElement[bool]:
@@ -1241,11 +1256,17 @@ class SqlCommunicationsRepository(CommunicationsRepository):
             )
             .scalar_subquery()
         )
+        own_override = cast(Table, communication_status_override_events.alias("view_override"))
+        whole_override = cast(
+            Table, communication_status_override_events.alias("view_conversation_override")
+        )
         rows = self._connection.execute(
             select(
                 status,
                 messages.c.message_time.label("view_message_time"),
                 messages.c.sender_address.label("view_sender_address"),
+                own_override.c.reason.label("view_override_reason"),
+                whole_override.c.reason.label("view_conversation_override_reason"),
                 *(
                     column.label(f"conversation_{column.name}")
                     for column in conversations.c
@@ -1257,10 +1278,21 @@ class SqlCommunicationsRepository(CommunicationsRepository):
                     messages,
                     matching_partition_criterion(messages, status)
                     & (messages.c.message_id == status.c.message_id),
-                ).outerjoin(
+                )
+                .outerjoin(
                     conversations,
                     matching_partition_criterion(conversations, status)
                     & (conversations.c.conversation_id == status.c.conversation_id),
+                )
+                .outerjoin(
+                    own_override,
+                    matching_partition_criterion(own_override, status)
+                    & (own_override.c.event_id == status.c.active_override_event_id),
+                )
+                .outerjoin(
+                    whole_override,
+                    matching_partition_criterion(whole_override, status)
+                    & (whole_override.c.event_id == conversations.c.active_override_event_id),
                 )
             )
             .where(
@@ -1297,10 +1329,143 @@ class SqlCommunicationsRepository(CommunicationsRepository):
                     self_fingerprint=row.conversation_self_fingerprint,
                     inputs_sha256=row.conversation_inputs_sha256,
                     computed_at=row.conversation_computed_at,
+                    active_override_event_id=row.conversation_active_override_event_id,
+                    active_override_recorded_at=row.conversation_active_override_recorded_at,
+                    newer_activity_since_override=row.conversation_newer_activity_since_override,
                 ),
+                override_reason=row.view_override_reason,
+                conversation_override_reason=row.view_conversation_override_reason,
             )
             for row in rows
         )
+
+    # --- the WP-MS3 overrides --------------------------------------------------------
+
+    def lock_status_writers(self, principal_id: str, *, timeout_ms: int | None = None) -> bool:
+        if timeout_ms is not None:
+            if type(timeout_ms) is not int or timeout_ms < 1:
+                raise ValueError("a lock timeout is a positive number of milliseconds")
+            self._connection.execute(
+                select(func.set_config("lock_timeout", f"{timeout_ms}ms", True))
+            ).all()
+        try:
+            self._connection.execute(
+                select(
+                    func.pg_advisory_xact_lock(
+                        sql_cast(literal(COMMUNICATIONS_STATUS_LOCK_CLASS), Integer),
+                        func.hashtext(literal(principal_id, Text)),
+                    )
+                )
+            ).all()
+        except DBAPIError as error:
+            if (
+                timeout_ms is None
+                or getattr(getattr(error, "orig", None), "sqlstate", None) != _LOCK_NOT_AVAILABLE
+            ):
+                raise
+            return False
+        return True
+
+    def find_status_target(
+        self,
+        principal_id: str,
+        *,
+        message_id: str | None = None,
+        conversation_id: str | None = None,
+    ) -> tuple[str, str | None] | None:
+        if (message_id is None) == (conversation_id is None):
+            raise ValueError("exactly one target")
+        messages = communication_messages
+        chosen = (
+            messages.c.message_id == message_id
+            if message_id is not None
+            else messages.c.conversation_id == conversation_id
+        )
+        row = self._connection.execute(
+            select(messages.c.message_id, messages.c.conversation_id)
+            .where(_mine(messages, principal_id), chosen)
+            .order_by(messages.c.message_id.collate("C"))
+            .limit(1)
+        ).one_or_none()
+        return None if row is None else (row.message_id, row.conversation_id)
+
+    def list_status_override_tips(
+        self,
+        principal_id: str,
+        *,
+        message_ids: Sequence[str] = (),
+        conversation_ids: Sequence[str] = (),
+    ) -> tuple[CommunicationStatusOverrideEventRecord, ...]:
+        if not message_ids and not conversation_ids:
+            return ()
+        events = communication_status_override_events
+        successor = cast(Table, communication_status_override_events.alias("tip_successor"))
+        chosen: list[ColumnElement[bool]] = []
+        if message_ids:
+            chosen.append(
+                and_(
+                    events.c.target_kind == "message", events.c.target_key == _any_text(message_ids)
+                )
+            )
+        if conversation_ids:
+            chosen.append(
+                and_(
+                    events.c.target_kind == "conversation",
+                    events.c.target_key == _any_text(conversation_ids),
+                )
+            )
+        rows = self._connection.execute(
+            select(events)
+            .where(
+                _mine(events, principal_id),
+                or_(*chosen),
+                ~exists().where(
+                    _mine(successor, principal_id),
+                    successor.c.supersedes_event_id == events.c.event_id,
+                ),
+            )
+            .order_by(events.c.target_kind, events.c.target_key.collate("C"))
+        )
+        return tuple(_to_override_event(row) for row in rows)
+
+    def get_status_override_by_key(
+        self, principal_id: str, idempotency_key: str
+    ) -> CommunicationStatusOverrideEventRecord | None:
+        events = communication_status_override_events
+        row = self._connection.execute(
+            select(events).where(
+                _mine(events, principal_id), events.c.idempotency_key == idempotency_key
+            )
+        ).one_or_none()
+        return None if row is None else _to_override_event(row)
+
+    def append_status_override_event(
+        self, principal_id: str, event: CommunicationStatusOverrideEventRecord
+    ) -> bool:
+        events = communication_status_override_events
+        values: dict[str, object] = {
+            "event_id": event.event_id,
+            "target_kind": event.target_kind,
+            "message_id": event.message_id,
+            "conversation_id": event.conversation_id,
+            "action": event.action,
+            "status": event.status,
+            "reason": event.reason,
+            "idempotency_key": event.idempotency_key,
+            "request_sha256": event.request_sha256,
+            "supersedes_event_id": event.supersedes_event_id,
+            "correlation_id": event.correlation_id,
+            "recorded_at": event.recorded_at,
+        }
+        # No conflict target: any of the key, one-successor or one-head uniques
+        # refuses the row without aborting the transaction (the compare-and-swap).
+        written = self._connection.execute(
+            pg_insert(events)
+            .values(_bound(events, principal_id, values))
+            .on_conflict_do_nothing()
+            .returning(events.c.event_id)
+        ).scalar_one_or_none()
+        return written is not None
 
     # --- the WP4 reads (contract sections 13, 14 and 16; WP4-S4) ---------------
 
@@ -1649,6 +1814,9 @@ _MESSAGE_STATUS_MUTABLE: Final = (
     "self_fingerprint",
     "inputs_sha256",
     "computed_at",
+    "active_override_event_id",
+    "active_override_recorded_at",
+    "newer_activity_since_override",
 )
 _CONVERSATION_STATUS_MUTABLE: Final = (
     "rule_version",
@@ -1661,6 +1829,9 @@ _CONVERSATION_STATUS_MUTABLE: Final = (
     "self_fingerprint",
     "inputs_sha256",
     "computed_at",
+    "active_override_event_id",
+    "active_override_recorded_at",
+    "newer_activity_since_override",
 )
 
 
@@ -1705,6 +1876,7 @@ def _message_status_values(row: CommunicationMessageStatusRecord) -> dict[str, o
         "self_fingerprint": row.self_fingerprint,
         "inputs_sha256": row.inputs_sha256,
         "computed_at": row.computed_at,
+        **_override_values(row),
     }
 
 
@@ -1721,6 +1893,17 @@ def _conversation_status_values(row: CommunicationConversationStatusRecord) -> d
         "self_fingerprint": row.self_fingerprint,
         "inputs_sha256": row.inputs_sha256,
         "computed_at": row.computed_at,
+        **_override_values(row),
+    }
+
+
+def _override_values(
+    row: CommunicationMessageStatusRecord | CommunicationConversationStatusRecord,
+) -> dict[str, object]:
+    return {
+        "active_override_event_id": row.active_override_event_id,
+        "active_override_recorded_at": row.active_override_recorded_at,
+        "newer_activity_since_override": row.newer_activity_since_override,
     }
 
 
@@ -1743,6 +1926,9 @@ def _to_message_status(row: Row[Any]) -> CommunicationMessageStatusRecord:
         self_fingerprint=row.self_fingerprint,
         inputs_sha256=row.inputs_sha256,
         computed_at=row.computed_at,
+        active_override_event_id=row.active_override_event_id,
+        active_override_recorded_at=row.active_override_recorded_at,
+        newer_activity_since_override=row.newer_activity_since_override,
     )
 
 
@@ -1759,6 +1945,48 @@ def _to_conversation_status(row: Row[Any]) -> CommunicationConversationStatusRec
         self_fingerprint=row.self_fingerprint,
         inputs_sha256=row.inputs_sha256,
         computed_at=row.computed_at,
+        active_override_event_id=row.active_override_event_id,
+        active_override_recorded_at=row.active_override_recorded_at,
+        newer_activity_since_override=row.newer_activity_since_override,
+    )
+
+
+def _to_override_event(row: Row[Any]) -> CommunicationStatusOverrideEventRecord:
+    return CommunicationStatusOverrideEventRecord(
+        event_id=row.event_id,
+        target_kind=row.target_kind,
+        message_id=row.message_id,
+        conversation_id=row.conversation_id,
+        action=row.action,
+        status=row.status,
+        reason=row.reason,
+        idempotency_key=row.idempotency_key,
+        request_sha256=row.request_sha256,
+        supersedes_event_id=row.supersedes_event_id,
+        correlation_id=row.correlation_id,
+        recorded_at=row.recorded_at,
+    )
+
+
+def _active_override(
+    principal_id: str, kind: str, target: ColumnElement[Any], name: str
+) -> ScalarSelect[Any]:
+    """The active override event id of one target (its chain tip when a `set`), or NULL."""
+    events = cast(Table, communication_status_override_events.alias(f"{name}_tip"))
+    successor = cast(Table, communication_status_override_events.alias(f"{name}_next"))
+    return (
+        select(events.c.event_id)
+        .where(
+            _mine(events, principal_id),
+            events.c.target_kind == kind,
+            events.c.target_key == target,
+            events.c.action == "set",
+            ~exists().where(
+                _mine(successor, principal_id),
+                successor.c.supersedes_event_id == events.c.event_id,
+            ),
+        )
+        .scalar_subquery()
     )
 
 
@@ -1779,12 +2007,34 @@ def _status_due_keys(
     messages, status = communication_messages, communication_status_messages
     criteria: list[ColumnElement[bool]] = [_mine(messages, principal_id)]
     if not every:
+        conversations = communication_status_conversations
+        stored_conversation_override = (
+            select(conversations.c.active_override_event_id)
+            .where(
+                _mine(conversations, principal_id),
+                conversations.c.conversation_id == messages.c.conversation_id,
+            )
+            .scalar_subquery()
+        )
         criteria.append(
             or_(
                 status.c.message_id.is_(None),
                 # Untestable today (equivalent): the CHECK admits only `mail_status_v1`.
                 status.c.rule_version != rule_version,
                 status.c.self_fingerprint != self_fingerprint,
+                # WP-MS3: a row whose stored override is not the target's active one
+                # (the message's, or its conversation's) is due too.
+                status.c.active_override_event_id.is_distinct_from(
+                    _active_override(principal_id, "message", messages.c.message_id, "due_m")
+                ),
+                and_(
+                    messages.c.conversation_id.is_not(None),
+                    stored_conversation_override.is_distinct_from(
+                        _active_override(
+                            principal_id, "conversation", messages.c.conversation_id, "due_c"
+                        )
+                    ),
+                ),
             )
         )
     lone = case((messages.c.conversation_id.is_(None), messages.c.message_id), else_=None)
@@ -1879,8 +2129,20 @@ def _status_filter(
         .where(_mine(own_status, principal_id), own_status.c.message_id == candidate.c.message_id)
         .scalar_subquery()
     )
+    overridden = cast(Table, communication_status_conversations.alias("status_overridden"))
+    conversation_override = (
+        select(overridden.c.status)
+        .where(
+            _mine(overridden, principal_id),
+            overridden.c.conversation_id == candidate.c.conversation_id,
+            overridden.c.active_override_event_id.is_not(None),
+        )
+        .scalar_subquery()
+    )
     final = case(
         (candidate.c.conversation_id.is_(None), own),
+        # WP-MS3 (precedence step 1): the conversation's active override, as stored.
+        (conversation_override.is_not(None), conversation_override),
         (still_waiting, literal("waiting_on_me", Text)),
         else_=latest,
     )

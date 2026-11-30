@@ -76,6 +76,7 @@ from my_pa.application.commands import (
     BulkConfirmTasks,
     BulkPreviewTasks,
     CheckpointKnowledgeDiscovery,
+    ClearCommunicationStatusOverride,
     CloseCommitment,
     CloseConstraint,
     CloseConstraintWithFollowUp,
@@ -338,6 +339,7 @@ from my_pa.application.commands import (
     SearchPortfolioConstraints,
     SearchRelationshipMemories,
     SearchTasks,
+    SetCommunicationStatusOverride,
     SetGoverningScheduleBaseline,
     SetReportRetention,
     SetScheduleP6CapturedFields,
@@ -837,6 +839,10 @@ def _requested_scope(
             # WP5-S5: the Meeting context batch names the caller's own Meetings
             # and reads the caller's own rows, never a configured source.
             | ReadMeetingContext()
+            # WP-MS3: the override writes name the caller's own message or
+            # conversation, never a configured source.
+            | SetCommunicationStatusOverride()
+            | ClearCommunicationStatusOverride()
             # `record_events.list` (WP-RE-06) names only the acting Principal's
             # own change feed, never a configured source (G1-RD-011).
             | ListRecordEvents()

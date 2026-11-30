@@ -231,7 +231,13 @@ def test_non_lineage_tool_annotations_are_unchanged() -> None:
     # Non-vacuous: keyed non-lineage writes exist, and none is annotated idempotent.
     # Schedule Scenarios S6-3 (S6-3-D06): the 6 client-bound plane writes are
     # idempotent-hinted by their own registry and pinned by their own closure test.
-    keyed = {c.value for c in _IDEMPOTENT_REMOTE_CAPABILITIES} - plane - schedule
+    # WP-MS3: the 2 client-bound mail status override writes likewise
+    # (`tests/contract/test_communications_status_overrides_mcp.py`).
+    overrides = {
+        Capability.COMMUNICATIONS_STATUS_SET_OVERRIDE.value,
+        Capability.COMMUNICATIONS_STATUS_CLEAR_OVERRIDE.value,
+    }
+    keyed = {c.value for c in _IDEMPOTENT_REMOTE_CAPABILITIES} - plane - schedule - overrides
     assert keyed
     assert not any(_tools()[name].annotations.idempotent_hint for name in keyed)
     rows = _annotation_rows(others)
@@ -296,6 +302,9 @@ def test_the_remote_key_binds_the_client_for_open_writes_only() -> None:
         # P6 XER import S7-4a (contract section 10.7): the 2 P6 writes.
         Capability.SCHEDULE_PUBLICATIONS_IMPORT_P6.value,
         Capability.SCHEDULE_P6_FIELDS_SET_CAPTURED.value,
+        # WP-MS3 (D0 section 6): the 2 mail status override writes.
+        Capability.COMMUNICATIONS_STATUS_SET_OVERRIDE.value,
+        Capability.COMMUNICATIONS_STATUS_CLEAR_OVERRIDE.value,
     }
     end = {
         "link_id": "irl_lineages31parta01",

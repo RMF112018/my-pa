@@ -458,6 +458,8 @@ def test_downgrading_one_step_removes_exactly_this_table_and_restores_the_origin
         "communication_status_messages",
         "communication_status_conversations",
         "communication_status_state",
+        # Communications WP-MS3 stacks the mail status override events.
+        "communication_status_override_events",
     }
     # The rest of the entity plane survives the downgrade of this revision alone.
     assert {

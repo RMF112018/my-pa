@@ -63,6 +63,9 @@ from typing import Any
 
 import pytest
 from tests.communications_reads_samples import COMMUNICATIONS_READ_CAPABILITIES
+from tests.communications_status_override_samples import (
+    STATUS_OVERRIDE_CAPABILITIES,
+)
 from tests.conftest import (
     DEFAULT_LIMITS,
     WHEN,
@@ -660,6 +663,7 @@ SCOPED_CAPABILITIES = [
         *PROJECT_REPORTS_READ_CAPABILITIES,
         # Meeting context WP5-S5: the one read (scopeless, communications switch off).
         *MEETING_CONTEXT_CAPABILITIES,
+        *STATUS_OVERRIDE_CAPABILITIES,
     }
 ]
 

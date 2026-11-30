@@ -390,6 +390,8 @@ def test_downgrading_one_step_removes_exactly_these_two_tables(migrated_engine: 
         "communication_status_messages",
         "communication_status_conversations",
         "communication_status_state",
+        # Communications WP-MS3 stacks the mail status override events.
+        "communication_status_override_events",
     }
     assert {
         "entities",

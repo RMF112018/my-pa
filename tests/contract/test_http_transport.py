@@ -45,6 +45,11 @@ from tests.communications_reads_samples import (
     communications_commands,
     communications_payloads,
 )
+from tests.communications_status_override_samples import (
+    STATUS_OVERRIDE_CAPABILITIES,
+    status_override_commands,
+    status_override_payloads,
+)
 from tests.conftest import (
     DEFAULT_LIMITS,
     WHEN,
@@ -594,6 +599,7 @@ _UNCOMPOSED_CAPABILITIES = frozenset(
         *PROJECT_REPORTS_READ_CAPABILITIES,
         # Meeting context WP5-S5: the one read (scopeless, communications switch off).
         *MEETING_CONTEXT_CAPABILITIES,
+        *STATUS_OVERRIDE_CAPABILITIES,
         # Reports Modernization WP06 T14: the 4 transfer uploads need a report
         # content store and the transfer staging; this harness composes neither.
         Capability.REPORTS_TRANSFER_BEGIN,
@@ -2074,6 +2080,7 @@ def payloads_for(scene: Scene, record: KnowledgeRecord) -> dict[Capability, dict
         **schedule_p6_payloads("http"),
         **project_reports_payloads("http"),
         **meeting_context_payloads("http"),
+        **status_override_payloads("http"),
     }
 
 
@@ -3458,6 +3465,7 @@ def commands_for(
         **schedule_p6_commands("http"),
         **project_reports_commands("http"),
         **meeting_context_commands("http"),
+        **status_override_commands("http"),
     }
 
 

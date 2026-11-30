@@ -98,6 +98,7 @@ from my_pa.application.commands import (
     BulkConfirmTasks,
     BulkPreviewTasks,
     CheckpointKnowledgeDiscovery,
+    ClearCommunicationStatusOverride,
     CloseCommitment,
     CloseConstraint,
     CloseConstraintWithFollowUp,
@@ -362,6 +363,7 @@ from my_pa.application.commands import (
     SearchPortfolioConstraints,
     SearchRelationshipMemories,
     SearchTasks,
+    SetCommunicationStatusOverride,
     SetGoverningScheduleBaseline,
     SetReportRetention,
     SetScheduleP6CapturedFields,
@@ -3253,6 +3255,12 @@ _BUILDERS: Mapping[Capability, Callable[[Mapping[str, Any]], Command]] = Mapping
         ),
         Capability.COMMUNICATIONS_COVERAGE: lambda payload: CommunicationsCoverage(
             **_communications_shapes(payload)
+        ),
+        Capability.COMMUNICATIONS_STATUS_SET_OVERRIDE: lambda payload: (
+            SetCommunicationStatusOverride(**payload)
+        ),
+        Capability.COMMUNICATIONS_STATUS_CLEAR_OVERRIDE: lambda payload: (
+            ClearCommunicationStatusOverride(**payload)
         ),
         Capability.PROJECT_REPORTS_CATALOG: lambda payload: ProjectReportsCatalog(
             **_project_reports_shapes(payload)

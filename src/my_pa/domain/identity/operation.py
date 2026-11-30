@@ -1275,6 +1275,18 @@ class Capability(StrEnum):
     #: purpose of its own, ruling D2); scopeless; not operator-only; withheld
     #: unless `MY_PA_COMMUNICATIONS_ENABLED` (no switch of its own).
     MEETINGS_CONTEXT_READ = "meetings.context.read"
+    #: WP-MS3 (ADR-022 amendment, Manager rulings Q1, Q9, Q15; D0 section 6): set
+    #: the owner's status override on one of the Principal's own messages or
+    #: conversations, with a reason. Appends one event to the target's
+    #: compare-and-swap chain (none when the status is unchanged) and recomputes
+    #: the target's conversation in the same transaction. A client-usable
+    #: additive write under `Purpose.COMMUNICATIONS_STATUS_AUTHORING` only;
+    #: scopeless; not operator-only; idempotent and client-bound remotely;
+    #: withheld unless `MY_PA_COMMUNICATIONS_ENABLED` (no switch of its own).
+    COMMUNICATIONS_STATUS_SET_OVERRIDE = "communications.status.set_override"
+    #: WP-MS3: clear the active override of a message or conversation, with a
+    #: reason (no event when none is set). Same purpose, scope and switch.
+    COMMUNICATIONS_STATUS_CLEAR_OVERRIDE = "communications.status.clear_override"
 
 
 class NativeSourceCapability(StrEnum):
@@ -2033,6 +2045,14 @@ _PERMITTED_PURPOSES: Mapping[AuthorizedCapability, frozenset[Purpose]] = Mapping
         # Meeting context WP5-S5 (ruling D2): the communications read purpose,
         # reused; never a purpose of its own.
         Capability.MEETINGS_CONTEXT_READ: frozenset({Purpose.COMMUNICATIONS_READ}),
+        # WP-MS3 (ruling Q9): the two override writes, each to exactly the one
+        # write purpose of their own.
+        Capability.COMMUNICATIONS_STATUS_SET_OVERRIDE: frozenset(
+            {Purpose.COMMUNICATIONS_STATUS_AUTHORING}
+        ),
+        Capability.COMMUNICATIONS_STATUS_CLEAR_OVERRIDE: frozenset(
+            {Purpose.COMMUNICATIONS_STATUS_AUTHORING}
+        ),
         NativeSourceCapability.DISCOVER: frozenset({Purpose.SOURCE_INSPECTION}),
         NativeSourceCapability.CONFIGURE: frozenset({Purpose.BOUNDED_ENROLLMENT}),
         NativeSourceCapability.PREFLIGHT: frozenset({Purpose.SECURITY_VALIDATION}),
@@ -2279,6 +2299,11 @@ _WRITE_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
         # publication and queues its job; the selection appends one event.
         Capability.SCHEDULE_PUBLICATIONS_IMPORT_P6,
         Capability.SCHEDULE_P6_FIELDS_SET_CAPTURED,
+        # WP-MS3 (D0 section 6): a set or a clear appends one immutable event to
+        # the target's override chain (or nothing: `unchanged`, `not_set`) and
+        # rewrites only the derived status projection; no evidence changes.
+        Capability.COMMUNICATIONS_STATUS_SET_OVERRIDE,
+        Capability.COMMUNICATIONS_STATUS_CLEAR_OVERRIDE,
     }
 )
 
@@ -2434,6 +2459,11 @@ _ADDITIVE_WRITE_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
         # Series' chain and changes nothing already captured.
         Capability.SCHEDULE_PUBLICATIONS_IMPORT_P6,
         Capability.SCHEDULE_P6_FIELDS_SET_CAPTURED,
+        # WP-MS3 (D0 section 6): a set or a clear appends one immutable event to
+        # the target's override chain (or nothing: `unchanged`, `not_set`) and
+        # rewrites only the derived status projection; no evidence changes.
+        Capability.COMMUNICATIONS_STATUS_SET_OVERRIDE,
+        Capability.COMMUNICATIONS_STATUS_CLEAR_OVERRIDE,
     }
 )
 

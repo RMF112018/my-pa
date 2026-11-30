@@ -159,14 +159,18 @@ from my_pa.domain.common.provenance import TrustLevel
 from my_pa.domain.communications.diagnostics import QUARANTINE_REASONS, ReasonCode
 from my_pa.domain.communications.identifiers import IdentifierKind
 from my_pa.domain.communications.mail_status import MAX_EVIDENCE as MAX_STATUS_EVIDENCE
-from my_pa.domain.communications.mail_status import MAX_REASONS as MAX_STATUS_REASONS
-from my_pa.domain.communications.mail_status import RULE_VERSION as MAIL_STATUS_RULE_VERSION
 from my_pa.domain.communications.mail_status import (
+    MAX_OVERRIDE_REASON_CHARACTERS,
+    SETTABLE_STATUSES,
     MailStatus,
+    OverrideAction,
+    OverrideTarget,
     SelfState,
     StatusBasis,
     StatusReason,
 )
+from my_pa.domain.communications.mail_status import MAX_REASONS as MAX_STATUS_REASONS
+from my_pa.domain.communications.mail_status import RULE_VERSION as MAIL_STATUS_RULE_VERSION
 from my_pa.domain.communications.model import (
     MAX_CONVERSATION_INDEX_HEX,
     MAX_MESSAGE_ID_REFERENCE_CHARACTERS,
@@ -16939,10 +16943,191 @@ COMMUNICATIONS_SIGNAL_TABLES: Final = (
 COMMUNICATION_STATUS_RULES: Final = frozenset({MAIL_STATUS_RULE_VERSION})
 #: Override is a WP-MS3 basis; the column admits the whole closed vocabulary.
 _STATUS_HEX64: Final = "^[0-9a-f]{64}$"
+_OVERRIDE_HEX64: Final = _STATUS_HEX64
+#: The override event's idempotency key bound (the command's `_idempotency_key`).
+MAX_OVERRIDE_IDEMPOTENCY_KEY_CHARACTERS: Final = 128
 _STATUS_MESSAGE_OF_PRINCIPAL: Final = (
     f"{SCHEMA}.communication_messages.message_id",
     f"{SCHEMA}.communication_messages.principal_id",
 )
+
+# --- Communications intelligence WP-MS3: the mail status override events -------
+#
+# D0 section 3 "Migration C" and the WP-MS3 revision on `4c1d7e0b9a52`, which
+# also creates what a `Table` cannot declare: the events are append-only
+# (UPDATE, DELETE and TRUNCATE are refused). Compare-and-swap without mutation:
+# one successor per event (`UNIQUE (principal_id, supersedes_event_id)`) and one
+# chain head per target (a partial UNIQUE where `supersedes_event_id IS NULL`);
+# a successor names an event of the same target (the composite foreign key).
+# The active override of a target is its chain tip when that is a `set`.
+# `reason` is the one owner-authored free-text column (ADR-022 amendment, ruling
+# Q1): a product annotation, never mail content.
+
+communication_status_override_events = Table(
+    "communication_status_override_events",
+    METADATA,
+    Column("event_id", Text, primary_key=True),
+    Column("principal_id", Text, nullable=False),
+    Column("target_kind", Text, nullable=False),
+    Column("message_id", Text),
+    Column("conversation_id", Text),
+    Column(
+        "target_key",
+        Text,
+        Computed("COALESCE(message_id, conversation_id)", persisted=True),
+        nullable=False,
+    ),
+    Column("action", Text, nullable=False),
+    Column("status", Text),
+    Column("reason", Text, nullable=False),
+    Column("idempotency_key", Text, nullable=False),
+    Column("request_sha256", Text, nullable=False),
+    Column("supersedes_event_id", Text),
+    Column("correlation_id", Text, nullable=False),
+    Column("recorded_at", DateTime(timezone=True), nullable=False),
+    _is_identifier("event_id", IdKind.COMMUNICATION_STATUS_OVERRIDE_EVENT),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("message_id", IdKind.COMMUNICATION_MESSAGE),
+    _is_identifier("supersedes_event_id", IdKind.COMMUNICATION_STATUS_OVERRIDE_EVENT),
+    _is_identifier("correlation_id", IdKind.CORRELATION),
+    _one_of("target_kind", OverrideTarget, name="an_override_target_kind_is_known"),
+    CheckConstraint(
+        "(target_kind = 'message' AND message_id IS NOT NULL AND conversation_id IS NULL) OR "
+        "(target_kind = 'conversation' AND conversation_id IS NOT NULL AND message_id IS NULL)",
+        name="an_override_names_exactly_its_one_target",
+    ),
+    CheckConstraint(
+        "conversation_id IS NULL OR length(conversation_id) BETWEEN 1 AND "
+        f"{MAX_COMMUNICATION_KEY_CHARACTERS}",
+        name="an_override_conversation_id_is_bounded",
+    ),
+    _one_of("action", OverrideAction, name="an_override_action_is_known"),
+    _one_of(
+        "status",
+        frozenset(status.value for status in SETTABLE_STATUSES),
+        name="an_override_status_is_settable",
+    ),
+    CheckConstraint(
+        "(action = 'set') = (status IS NOT NULL)",
+        name="an_override_status_is_present_exactly_when_set",
+    ),
+    CheckConstraint(
+        "action = 'set' OR supersedes_event_id IS NOT NULL",
+        name="an_override_clear_supersedes_an_event",
+    ),
+    CheckConstraint(
+        f"char_length(reason) BETWEEN 1 AND {MAX_OVERRIDE_REASON_CHARACTERS}",
+        name="an_override_reason_is_bounded",
+    ),
+    CheckConstraint(
+        f"char_length(idempotency_key) BETWEEN 1 AND {MAX_OVERRIDE_IDEMPOTENCY_KEY_CHARACTERS}",
+        name="an_override_idempotency_key_is_bounded",
+    ),
+    CheckConstraint(
+        f"request_sha256 ~ '{_OVERRIDE_HEX64}'", name="an_override_request_digest_is_sha256"
+    ),
+    CheckConstraint(
+        "supersedes_event_id IS NULL OR supersedes_event_id <> event_id",
+        name="an_override_never_supersedes_itself",
+    ),
+    UniqueConstraint(
+        "event_id", "principal_id", name="an_override_event_is_identified_within_its_principal"
+    ),
+    UniqueConstraint(
+        "principal_id", "idempotency_key", name="an_override_idempotency_key_is_scoped"
+    ),
+    UniqueConstraint(
+        "principal_id", "supersedes_event_id", name="an_override_event_has_one_successor"
+    ),
+    UniqueConstraint(
+        "principal_id",
+        "target_kind",
+        "target_key",
+        "event_id",
+        name="an_override_event_is_keyed_by_its_target",
+    ),
+    ForeignKeyConstraint(
+        ["message_id", "principal_id"],
+        [
+            f"{SCHEMA}.communication_messages.message_id",
+            f"{SCHEMA}.communication_messages.principal_id",
+        ],
+        ondelete="RESTRICT",
+        name="an_override_names_a_message_of_its_principal",
+    ),
+    ForeignKeyConstraint(
+        ["principal_id", "target_kind", "target_key", "supersedes_event_id"],
+        [
+            f"{SCHEMA}.communication_status_override_events.principal_id",
+            f"{SCHEMA}.communication_status_override_events.target_kind",
+            f"{SCHEMA}.communication_status_override_events.target_key",
+            f"{SCHEMA}.communication_status_override_events.event_id",
+        ],
+        ondelete="RESTRICT",
+        name="an_override_supersedes_an_event_of_its_target",
+    ),
+    Index(
+        "communication_status_override_events_one_head_per_target",
+        "principal_id",
+        "target_kind",
+        "target_key",
+        unique=True,
+        postgresql_where=text("supersedes_event_id IS NULL"),
+    ),
+)
+
+#: The WP-MS3 table.
+COMMUNICATIONS_STATUS_OVERRIDE_TABLES: Final = (communication_status_override_events,)
+_OVERRIDE_EVENT_OF_PRINCIPAL: Final = (
+    f"{SCHEMA}.communication_status_override_events.event_id",
+    f"{SCHEMA}.communication_status_override_events.principal_id",
+)
+
+
+def _override_columns(
+    prefix: str,
+) -> tuple[Column[Any] | CheckConstraint | ForeignKeyConstraint, ...]:
+    """WP-MS3's three projection columns of a status table and their CHECKs.
+
+    `active_override_event_id` names the override that decided the row (basis
+    `override` then; for a message row, exactly then); `newer_activity_since_override`
+    is the stored-fact comparison of ruling Q5.
+    """
+    return (
+        Column("active_override_event_id", Text),
+        Column("active_override_recorded_at", DateTime(timezone=True)),
+        Column(
+            "newer_activity_since_override",
+            Boolean,
+            nullable=False,
+            server_default=text("false"),
+        ),
+        _is_identifier("active_override_event_id", IdKind.COMMUNICATION_STATUS_OVERRIDE_EVENT),
+        CheckConstraint(
+            "(active_override_event_id IS NULL) = (active_override_recorded_at IS NULL)",
+            name=f"a_{prefix}_status_override_time_has_its_event",
+        ),
+        # A message row's basis is `override` exactly when its own override decided
+        # it; a conversation's may also be `override` through a member's override
+        # (its latest or waiting member), so only the implication holds there.
+        CheckConstraint(
+            "(active_override_event_id IS NOT NULL) = (basis = 'override')"
+            if prefix == "message"
+            else "active_override_event_id IS NULL OR basis = 'override'",
+            name=f"a_{prefix}_status_override_basis_has_its_event",
+        ),
+        CheckConstraint(
+            "active_override_event_id IS NOT NULL OR NOT newer_activity_since_override",
+            name=f"a_{prefix}_status_newer_activity_has_its_override",
+        ),
+        ForeignKeyConstraint(
+            ["active_override_event_id", "principal_id"],
+            list(_OVERRIDE_EVENT_OF_PRINCIPAL),
+            ondelete="RESTRICT",
+            name=f"a_{prefix}_status_override_names_an_event_of_its_principal",
+        ),
+    )
+
 
 communication_status_messages = Table(
     "communication_status_messages",
@@ -17017,6 +17202,7 @@ communication_status_messages = Table(
         "conversation_id",
         "status",
     ),
+    *_override_columns("message"),
 )
 
 communication_status_conversations = Table(
@@ -17070,6 +17256,7 @@ communication_status_conversations = Table(
         name="a_conversation_status_names_a_latest_message_of_its_principal",
     ),
     Index("communication_status_conversations_by_status", "principal_id", "status"),
+    *_override_columns("conversation"),
 )
 
 communication_status_state = Table(

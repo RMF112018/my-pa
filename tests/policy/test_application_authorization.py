@@ -40,6 +40,10 @@ from tests.communications_reads_samples import (
     COMMUNICATIONS_READ_CAPABILITIES,
     communications_commands,
 )
+from tests.communications_status_override_samples import (
+    STATUS_OVERRIDE_CAPABILITIES,
+    status_override_commands,
+)
 from tests.conftest import (
     DEFAULT_LIMITS,
     WHEN,
@@ -1685,6 +1689,7 @@ def commands_for(scene: Scene) -> dict[Capability, Command]:
         **schedule_p6_commands("policy"),
         **project_reports_commands("policy"),
         **meeting_context_commands("policy"),
+        **status_override_commands("policy"),
     }
 
 
@@ -2210,6 +2215,7 @@ SCOPED_CAPABILITIES = [
         *PROJECT_REPORTS_READ_CAPABILITIES,
         # Meeting context WP5-S5: the one read (scopeless, communications switch off).
         *MEETING_CONTEXT_CAPABILITIES,
+        *STATUS_OVERRIDE_CAPABILITIES,
     }
 ]
 
@@ -2585,6 +2591,7 @@ def test_the_capabilities_outside_the_scope_matrix_are_the_domains_own() -> None
         *PROJECT_REPORTS_READ_CAPABILITIES,
         # Meeting context WP5-S5: the one read (scopeless, communications switch off).
         *MEETING_CONTEXT_CAPABILITIES,
+        *STATUS_OVERRIDE_CAPABILITIES,
     }
     excluded = set(Capability) - set(SCOPED_CAPABILITIES)
     assert excluded == {Capability.SOURCES_ENROLL, *scopeless_capabilities}

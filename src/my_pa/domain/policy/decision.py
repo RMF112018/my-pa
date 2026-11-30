@@ -521,6 +521,11 @@ _SCOPELESS: frozenset[Capability] = frozenset(
         # reads the caller's own communications and project-report rows, never a
         # configured source or an enrollment.
         Capability.MEETINGS_CONTEXT_READ,
+        # WP-MS3 (D0 section 6): the two override writes name the caller's own
+        # message or conversation (an unknown or foreign one is `not_found`),
+        # never a configured source or an enrollment.
+        Capability.COMMUNICATIONS_STATUS_SET_OVERRIDE,
+        Capability.COMMUNICATIONS_STATUS_CLEAR_OVERRIDE,
         # `context.feedback` names a ranking preference, not a source. The rows
         # it writes belong to the acting Principal's partition and carry no
         # `enrollment_id` and no grant a scope could be compared against.

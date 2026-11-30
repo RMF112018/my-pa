@@ -338,6 +338,8 @@ class CommunicationsRederiver:
     ) -> None:
         """One snapshot's signal rows and pass row; `_MismatchError` rolls it back whole."""
         repository = unit.communications
+        # WP-MS3 C1 (ruling I-2): the status writer lock first (no bound).
+        repository.lock_status_writers(principal_id)
         if repository.has_signal_pass(principal_id, snapshot_id, SIGNALS_VERSION):
             counts["snapshots_current"] += 1
             return
@@ -439,6 +441,8 @@ class CommunicationsRederiver:
         local: Counter[str] = Counter()
         try:
             with self._unit_of_work() as unit:
+                # WP-MS3 C1 (ruling I-2): the status writer lock first (no bound).
+                unit.communications.lock_status_writers(principal_id)
                 changed: list[tuple[str, str | None]] = []
                 for message_id in message_ids:
                     self._write_message(

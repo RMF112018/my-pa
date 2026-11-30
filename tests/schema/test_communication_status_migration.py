@@ -41,11 +41,15 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import CheckConstraint, ColumnElement, Engine, Table, delete, insert, text, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DBAPIError
+from tests.schema.status_override_additions import (
+    OVERRIDE_COLUMNS,
+    OVERRIDE_CONSTRAINTS,
+    status_tables_before_overrides,
+)
 
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.persistence.tables import (
     COMMUNICATIONS_STATUS_TABLES,
-    METADATA,
     communication_messages,
     communication_status_conversations,
     communication_status_messages,
@@ -143,10 +147,15 @@ def test_the_declared_tables_are_exactly_the_revisions_three() -> None:
 def test_the_frozen_ddl_names_every_declared_column_constraint_and_index(table: Table) -> None:
     source = _source()
     assert f"CREATE TABLE knowledge.{table.name} (" in source
+    # WP-MS3's override columns and constraints are `e8c38d87a8c4`'s, not this revision's.
     for column in table.c:
+        if column.name in OVERRIDE_COLUMNS:
+            continue
         assert re.search(rf"\b{column.name}\b", source), column.name
     for constraint in table.constraints:
-        if constraint.name is not None:
+        if constraint.name is not None and str(constraint.name) not in OVERRIDE_CONSTRAINTS.get(
+            table.name, frozenset()
+        ):
             assert str(constraint.name) in source, constraint.name
     for index in table.indexes:
         assert f"CREATE INDEX {index.name}" in source
@@ -304,18 +313,21 @@ def _assert_absent(engine: Engine) -> None:
 def test_the_revision_builds_exactly_the_catalog_tables_py_declares(engine: Engine) -> None:
     migrated = _shape(engine)
     command.downgrade(_config(), PREVIOUS)
-    METADATA.create_all(engine, tables=list(COMMUNICATIONS_STATUS_TABLES))
+    # `tables.py` without WP-MS3's override additions (`e8c38d87a8c4`).
+    before = status_tables_before_overrides()
+    metadata = before[0].metadata
+    metadata.create_all(engine, tables=list(before))
     try:
         declared = _shape(engine)
     finally:
-        METADATA.drop_all(engine, tables=list(COMMUNICATIONS_STATUS_TABLES))
+        metadata.drop_all(engine, tables=list(before))
     for key in _CATALOG_QUERIES:
         assert migrated[key] == declared[key], (
             key,
             sorted(migrated[key] - declared[key]),
             sorted(declared[key] - migrated[key]),
         )
-    assert len(migrated["columns"]) == sum(len(t.c) for t in COMMUNICATIONS_STATUS_TABLES)
+    assert len(migrated["columns"]) == sum(len(t.c) for t in before)
 
 
 @pytest.mark.database
@@ -631,6 +643,7 @@ def test_every_check_refuses_its_case_alone(engine: Engine) -> None:
         for table in COMMUNICATIONS_STATUS_TABLES
         for constraint in table.constraints
         if isinstance(constraint, CheckConstraint)
+        and str(constraint.name) not in OVERRIDE_CONSTRAINTS.get(table.name, frozenset())
     }
     assert {(table, constraint) for table, constraint, _ in _CHECK_CASES} == declared
 

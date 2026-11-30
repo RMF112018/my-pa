@@ -533,3 +533,10 @@ class Purpose(StrEnum):
     # Principal's ingested project reports. One purpose of its own, implied by
     # no other, for exactly the 5 `project_reports.*` reads.
     PROJECT_REPORTS_READ = "project_reports_read"
+    # WP-MS3 mail status overrides (ADR-022 amendment, Manager ruling Q9), on
+    # `D-91`: would reuse widen the grant? Every existing purpose would:
+    # `communications_read` is a read, and no purpose authors an annotation on the
+    # Principal's ingested communications. One write purpose of its own, implied
+    # by no other, for exactly `communications.status.set_override` and
+    # `communications.status.clear_override`.
+    COMMUNICATIONS_STATUS_AUTHORING = "communications_status_authoring"

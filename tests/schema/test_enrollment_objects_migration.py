@@ -464,6 +464,8 @@ TABLES_ABOVE: Final[frozenset[str]] = frozenset(
         "communication_status_messages",
         "communication_status_conversations",
         "communication_status_state",
+        # Communications WP-MS3 stacks the mail status override events.
+        "communication_status_override_events",
     }
 )
 

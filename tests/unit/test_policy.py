@@ -595,6 +595,9 @@ PERMITTED_PAIRS: frozenset[tuple[Capability, Purpose]] = frozenset(
         (Capability.PROJECT_REPORTS_COVERAGE, Purpose.PROJECT_REPORTS_READ),
         # Meeting context WP5-S5 (ruling D2): the communications read purpose, reused.
         (Capability.MEETINGS_CONTEXT_READ, Purpose.COMMUNICATIONS_READ),
+        # WP-MS3 (ruling Q9): each override write under its one write purpose.
+        (Capability.COMMUNICATIONS_STATUS_SET_OVERRIDE, Purpose.COMMUNICATIONS_STATUS_AUTHORING),
+        (Capability.COMMUNICATIONS_STATUS_CLEAR_OVERRIDE, Purpose.COMMUNICATIONS_STATUS_AUTHORING),
     }
 )
 

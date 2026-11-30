@@ -130,6 +130,9 @@ IMPORTERS = {
     # WP-MS2: the status recompute runs the pure `mail_status_v1` over the
     # stored facts and writes its output to the status tables.
     "application/communications_status.py",
+    # WP-MS3: the override writes check the settable statuses and the reason
+    # bound of `mail_status_v1` (D0 section 6); the commands read them from here.
+    "application/communications_status_overrides.py",
 }
 
 

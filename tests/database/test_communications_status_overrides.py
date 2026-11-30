@@ -49,7 +49,7 @@ from my_pa.application.communications_status_overrides import (
     OverrideRequest,
     apply_override,
 )
-from my_pa.application.errors import ConflictError, SafeDetail
+from my_pa.application.errors import ConflictError, NotFoundError, SafeDetail
 from my_pa.bootstrap.communications_ingest import ingest_unit_of_work
 from my_pa.domain.communications.mail_status import (
     FinalStatus,
@@ -228,6 +228,23 @@ def test_a_conversation_override_and_newer_activity(
     )
     calm = _write(engine, principal, conversation="conv-3", status="replied", key="k-2")
     assert calm.event is not None and _conversation_row(engine, "conv-3")[3] is False
+
+
+def test_unknown_and_foreign_targets_are_alike_not_found(
+    ingested: tuple[Engine, str, Operator],
+) -> None:
+    engine, principal, _ = ingested
+    stranger = "prn_msovdbstranger0001"
+    target = _message(engine, 3)
+    for who, message, conversation in (
+        (principal, "cmsg_msovunknown0001", None),
+        (principal, None, "conv-404"),
+        (stranger, target, None),
+        (stranger, None, "conv-3"),
+    ):
+        with pytest.raises(NotFoundError):
+            _write(engine, who, message=message, conversation=conversation)
+    assert _events(engine) == 0
 
 
 # ---- the compare-and-swap race on two connections ---------------------------------------

@@ -113,6 +113,9 @@ LATER_TRUNCATE_GUARDED: Final = (
     # observations, the passes the snapshots.
     "communication_observation_signals",
     "communication_signal_passes",
+    # Communications WP-MS2 (`4c1d7e0b9a52`): the status rows reach the messages.
+    "communication_status_messages",
+    "communication_status_conversations",
 )
 INDEXES: Final = frozenset(
     {

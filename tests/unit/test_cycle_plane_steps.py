@@ -25,6 +25,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from my_pa.application.communications_status import RESTATUS_COUNT_KEYS, RestatusReport
 from my_pa.application.ingestion import IngestRunReport
 from my_pa.application.meeting_sync_apply import MeetingSyncApplyReport
 from my_pa.bootstrap.settings import load_settings
@@ -292,6 +293,24 @@ class _Applier:
         return MeetingSyncApplyReport(counts=self.counts)
 
 
+class _Restatus:
+    """The WP-MS2 status sweep the step runs after the apply."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def sweep(self, principal_id: str) -> RestatusReport:
+        self.calls.append(principal_id)
+        return RestatusReport(
+            dry_run=False,
+            verify=False,
+            complete=True,
+            rule_version="mail_status_v1",
+            self_state="derived",
+            counts=dict.fromkeys(RESTATUS_COUNT_KEYS, 0),
+        )
+
+
 def _env(monkeypatch: pytest.MonkeyPatch, env: dict[str, str]) -> None:
     for key in [key for key in os.environ if key.startswith("MY_PA_")]:
         monkeypatch.delenv(key)
@@ -316,6 +335,7 @@ def _plane(
     monkeypatch.setattr(worker_app, "create_database_engine", lambda *a, **k: _Engine())
     monkeypatch.setattr(worker_app, "ingestion_lifecycle", lambda *a, **k: lifecycle)
     monkeypatch.setattr(worker_app, "meeting_sync_applier", lambda *a, **k: applying)
+    monkeypatch.setattr(worker_app, "communications_restatus", lambda *a, **k: _Restatus())
     monkeypatch.setattr(worker_app, "_install_stop_handlers", lambda stop: None)
     if real_loop:
         monkeypatch.setattr(cycle_scheduler, "single_flight", _Locks())

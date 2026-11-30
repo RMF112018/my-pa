@@ -29,9 +29,11 @@ from types import TracebackType
 from typing import Any
 
 from my_pa.contracts.ports import (
+    CommunicationConversationStatusRecord,
     CommunicationIdentifierRecord,
     CommunicationMailboxItemRecord,
     CommunicationMessageRecord,
+    CommunicationMessageStatusRecord,
     CommunicationObservationRecord,
     CommunicationObservationSignalsRecord,
     CommunicationParticipantRecord,
@@ -45,6 +47,11 @@ from my_pa.contracts.ports import (
     CommunicationSignalPassRecord,
     CommunicationSnapshotTally,
     CommunicationsRepository,
+    CommunicationStatusFactsRecord,
+    CommunicationStatusSignalRecord,
+    CommunicationStatusStateRecord,
+    CommunicationStatusSummary,
+    CommunicationStatusViewRecord,
     FileWorkspaceEntry,
     FileWorkspacePage,
     FileWorkspaceReader,
@@ -162,6 +169,13 @@ class IngestWorld:
     signal_passes: dict[tuple[str, str, str], CommunicationSignalPassRecord] = field(
         default_factory=dict
     )
+    #: WP-MS2: status rows by `(principal, message_id)`, conversation rows by
+    #: `(principal, conversation_id)`, the state row by `(principal,)`.
+    statuses: dict[tuple[str, str], CommunicationMessageStatusRecord] = field(default_factory=dict)
+    conversation_statuses: dict[tuple[str, str], CommunicationConversationStatusRecord] = field(
+        default_factory=dict
+    )
+    status_state: dict[tuple[str], CommunicationStatusStateRecord] = field(default_factory=dict)
     writes: list[str] = field(default_factory=list)
     commits: int = 0
     rollbacks: int = 0
@@ -202,6 +216,9 @@ class IngestWorld:
                 self.quarantine,
                 self.signals,
                 self.signal_passes,
+                self.statuses,
+                self.conversation_statuses,
+                self.status_state,
             )
         )
 
@@ -224,6 +241,9 @@ _ROWS = (
     "quarantine",
     "signals",
     "signal_passes",
+    "statuses",
+    "conversation_statuses",
+    "status_state",
 )
 
 
@@ -820,6 +840,291 @@ class FakeCommunications(CommunicationsRepository):
         ]
         return tuple(sorted(rows, key=lambda r: r.observation_id))
 
+    def list_snapshot_message_keys(
+        self, principal_id: str, snapshot_id: str
+    ) -> tuple[tuple[str, str | None], ...]:
+        items = {i.item_id: i.message_id for i in self.w.mine(principal_id, self.w.items)}
+        ids = {
+            items[o.item_id]
+            for o in self.w.mine(principal_id, self.w.observations)
+            if o.snapshot_id == snapshot_id
+        }
+        return tuple((m, self.w.messages[(principal_id, m)].conversation_id) for m in sorted(ids))
+
+    # --- the WP-MS2 status projection (the SQL's fake parity, D0 section 3) ---------------
+
+    def list_status_facts(
+        self,
+        principal_id: str,
+        *,
+        conversation_ids: Sequence[str] = (),
+        message_ids: Sequence[str] = (),
+    ) -> tuple[CommunicationStatusFactsRecord, ...]:
+        rows = []
+        for m in sorted(self.w.mine(principal_id, self.w.messages), key=lambda m: m.message_id):
+            if not (
+                (m.conversation_id is not None and m.conversation_id in conversation_ids)
+                or m.message_id in message_ids
+            ):
+                continue
+            fields: dict[str, list[str]] = {}
+            for p in sorted(
+                self.w.mine(principal_id, self.w.participants), key=lambda p: (p.field, p.address)
+            ):
+                if p.message_id == m.message_id and p.field in ("from", "to", "cc", "bcc"):
+                    fields.setdefault(p.field, []).append(p.address)
+            projection = m.projection
+            rows.append(
+                CommunicationStatusFactsRecord(
+                    message_id=m.message_id,
+                    conversation_id=m.conversation_id,
+                    message_time=m.message_time,
+                    identity_kind=m.identity_kind,
+                    identity_value=m.identity_value,
+                    subject=m.subject,
+                    sender_address=m.sender_address,
+                    search_text=projection.search_text,
+                    search_text_basis=projection.search_text_basis,
+                    search_text_flags=tuple(sorted(projection.search_text_flags)),
+                    text_snapshot_id=projection.text_snapshot_id,
+                    text_record_ordinal=projection.text_record_ordinal,
+                    participants={f: tuple(a) for f, a in sorted(fields.items())},
+                )
+            )
+        return tuple(rows)
+
+    def list_status_signals(
+        self, principal_id: str, message_ids: Sequence[str]
+    ) -> tuple[CommunicationStatusSignalRecord, ...]:
+        items = {i.item_id: i for i in self.w.mine(principal_id, self.w.items)}
+        rows = []
+        for signal in self.w.mine(principal_id, self.w.signals):
+            observation = self.w.observations[(principal_id, signal.observation_id)]
+            item = items[observation.item_id]
+            if item.message_id not in message_ids:
+                continue
+            window = self.w.coverage.get((principal_id, observation.snapshot_id))
+            snapshot = self.w.snapshots[(principal_id, observation.snapshot_id)]
+            rows.append(
+                CommunicationStatusSignalRecord(
+                    message_id=item.message_id,
+                    item_id=item.item_id,
+                    snapshot_id=observation.snapshot_id,
+                    record_ordinal=observation.record_ordinal,
+                    window_start=None if window is None else window.start_utc,
+                    window_end=None if window is None else window.end_utc,
+                    file_sha256=snapshot.file_sha256,
+                    signals=signal,
+                )
+            )
+        return tuple(sorted(rows, key=lambda r: (r.message_id, r.signals.observation_id)))
+
+    @staticmethod
+    def _spellings(tokens: Sequence[str]) -> set[str]:
+        return {spelling for token in tokens for spelling in (token, f"<{token}>")}
+
+    def list_messages_linking_to(self, principal_id: str, tokens: Sequence[str]) -> tuple[str, ...]:
+        spellings = self._spellings(tokens)
+        items = {i.item_id: i.message_id for i in self.w.mine(principal_id, self.w.items)}
+        found = set()
+        for signal in self.w.mine(principal_id, self.w.signals):
+            if signal.in_reply_to in spellings or spellings & set(signal.references):
+                observation = self.w.observations[(principal_id, signal.observation_id)]
+                found.add(items[observation.item_id])
+        return tuple(sorted(found))
+
+    def list_message_keys_by_message_id(
+        self, principal_id: str, tokens: Sequence[str]
+    ) -> tuple[tuple[str, str | None], ...]:
+        spellings = self._spellings(tokens)
+        return tuple(
+            sorted(
+                (m.message_id, m.conversation_id)
+                for m in self.w.mine(principal_id, self.w.messages)
+                if m.identity_kind == "provider_returned" and m.identity_value in spellings
+            )
+        )
+
+    def list_message_statuses(
+        self, principal_id: str, message_ids: Sequence[str]
+    ) -> tuple[CommunicationMessageStatusRecord, ...]:
+        return tuple(
+            r for r in self.w.mine(principal_id, self.w.statuses) if r.message_id in message_ids
+        )
+
+    def list_conversation_statuses(
+        self, principal_id: str, conversation_ids: Sequence[str]
+    ) -> tuple[CommunicationConversationStatusRecord, ...]:
+        return tuple(
+            r
+            for r in self.w.mine(principal_id, self.w.conversation_statuses)
+            if r.conversation_id in conversation_ids
+        )
+
+    def upsert_message_statuses(
+        self, principal_id: str, rows: Sequence[CommunicationMessageStatusRecord]
+    ) -> int:
+        if not rows:
+            return 0
+        self.w.write("upsert_message_statuses")
+        for row in rows:
+            message = self.w.messages.get((principal_id, row.message_id))
+            if message is None:
+                raise GuardRefusalError("a_message_status_names_a_message_of_its_principal")
+            held = self.w.statuses.get((principal_id, row.message_id))
+            if held is not None and held.conversation_id != row.conversation_id:
+                raise GuardRefusalError("communication_status_messages changes only its projection")
+            if row.automation_sensitive and row.status != "waiting_on_me":
+                raise GuardRefusalError("only_a_waiting_message_status_is_automation_sensitive")
+            if not 1 <= len(row.evidence_message_ids) <= 10 or len(row.reasons) > 12:
+                raise GuardRefusalError("a_message_status_has_bounded_evidence")
+            self.w.statuses[(principal_id, row.message_id)] = row
+        return len(rows)
+
+    def upsert_conversation_statuses(
+        self, principal_id: str, rows: Sequence[CommunicationConversationStatusRecord]
+    ) -> int:
+        if not rows:
+            return 0
+        self.w.write("upsert_conversation_statuses")
+        for row in rows:
+            if (principal_id, row.latest_message_id) not in self.w.messages:
+                raise GuardRefusalError(
+                    "a_conversation_status_names_a_latest_message_of_its_principal"
+                )
+            self.w.conversation_statuses[(principal_id, row.conversation_id)] = row
+        return len(rows)
+
+    def get_status_state(self, principal_id: str) -> CommunicationStatusStateRecord | None:
+        return self.w.status_state.get((principal_id,))
+
+    def put_status_state(self, principal_id: str, state: CommunicationStatusStateRecord) -> None:
+        self.w.write("put_status_state")
+        self.w.status_state[(principal_id,)] = state
+
+    def _due_keys(
+        self, principal_id: str, rule_version: str, self_fingerprint: str, *, every: bool
+    ) -> list[tuple[str, tuple[str | None, str | None]]]:
+        keys: dict[str, tuple[str | None, str | None]] = {}
+        for m in self.w.mine(principal_id, self.w.messages):
+            row = self.w.statuses.get((principal_id, m.message_id))
+            due = (
+                every
+                or row is None
+                or row.rule_version != rule_version
+                or row.self_fingerprint != self_fingerprint
+            )
+            if not due:
+                continue
+            if m.conversation_id is not None:
+                keys[m.conversation_id] = (m.conversation_id, None)
+            else:
+                keys[m.message_id] = (None, m.message_id)
+        return sorted(keys.items(), key=lambda pair: pair[0].encode())
+
+    def list_status_due(
+        self,
+        principal_id: str,
+        *,
+        rule_version: str,
+        self_fingerprint: str,
+        every: bool = False,
+        after: str | None = None,
+        limit: int,
+    ) -> tuple[tuple[str | None, str | None], ...]:
+        keys = self._due_keys(principal_id, rule_version, self_fingerprint, every=every)
+        if after is not None:
+            keys = [pair for pair in keys if pair[0].encode() > after.encode()]
+        return tuple(key for _, key in keys[:limit])
+
+    def count_status_due(
+        self, principal_id: str, *, rule_version: str, self_fingerprint: str, every: bool = False
+    ) -> int:
+        return len(self._due_keys(principal_id, rule_version, self_fingerprint, every=every))
+
+    def status_summary(self, principal_id: str, *, rule_version: str) -> CommunicationStatusSummary:
+        state = self.get_status_state(principal_id)
+        stale = 0
+        for m in self.w.mine(principal_id, self.w.messages):
+            row = self.w.statuses.get((principal_id, m.message_id))
+            if (
+                row is None
+                or state is None
+                or row.rule_version != rule_version
+                or row.self_fingerprint != state.self_fingerprint
+            ):
+                stale += 1
+        return CommunicationStatusSummary(state=state, stale=stale)
+
+    def list_status_views(
+        self, principal_id: str, message_ids: Sequence[str]
+    ) -> tuple[CommunicationStatusViewRecord, ...]:
+        rows = self.w.mine(principal_id, self.w.statuses)
+        conversations = {
+            r.conversation_id
+            for r in rows
+            if r.message_id in message_ids and r.conversation_id is not None
+        }
+        views = []
+        for r in sorted(rows, key=lambda r: r.message_id):
+            conversation = (
+                None
+                if r.conversation_id is None
+                else self.w.conversation_statuses.get((principal_id, r.conversation_id))
+            )
+            wanted = r.message_id in message_ids or (
+                r.conversation_id in conversations
+                and (
+                    r.status == "waiting_on_me"
+                    or (conversation is not None and conversation.latest_message_id == r.message_id)
+                )
+            )
+            if not wanted:
+                continue
+            message = self.w.messages[(principal_id, r.message_id)]
+            views.append(
+                CommunicationStatusViewRecord(
+                    status=r,
+                    message_time=message.message_time,
+                    sender_address=message.sender_address,
+                    conversation=conversation,
+                )
+            )
+        return tuple(views)
+
+    def final_conversation_status(
+        self, principal_id: str, message_id: str, automated: Sequence[str]
+    ) -> str | None:
+        """The stage-B filter's Python twin over the world (`_status_filter`'s fake)."""
+        message = self.w.messages[(principal_id, message_id)]
+        automated_set = frozenset(automated)
+
+        def final(row: CommunicationMessageStatusRecord) -> str:
+            sender = self.w.messages[(principal_id, row.message_id)].sender_address
+            knocked = (
+                row.status == "waiting_on_me"
+                and row.automation_sensitive
+                and sender is not None
+                and sender in automated_set
+            )
+            return "no_action_needed" if knocked else row.status
+
+        if message.conversation_id is None:
+            own = self.w.statuses.get((principal_id, message_id))
+            return None if own is None else final(own)
+        members = [
+            r
+            for r in self.w.mine(principal_id, self.w.statuses)
+            if r.conversation_id == message.conversation_id
+        ]
+        if any(final(r) == "waiting_on_me" for r in members):
+            return "waiting_on_me"
+        conversation = self.w.conversation_statuses.get((principal_id, message.conversation_id))
+        if conversation is None:
+            return None
+        latest = self.w.statuses.get((principal_id, conversation.latest_message_id))
+        return None if latest is None else final(latest)
+
     # --- the WP4 reads: the plain ones modelled; the SQL ones canned on the world ----------
 
     def search_query_shape(self, query: str) -> CommunicationSearchQueryShape:
@@ -830,7 +1135,17 @@ class FakeCommunications(CommunicationsRepository):
         self, principal_id: str, query: CommunicationSearchQuery
     ) -> tuple[CommunicationSearchRow, ...]:
         self.w.search_calls.append(query)
-        return tuple(self.w.search_rows[: query.limit])
+        rows = self.w.search_rows
+        if query.statuses:
+            rows = [
+                row
+                for row in rows
+                if self.final_conversation_status(
+                    principal_id, row.message_id, query.automated_senders
+                )
+                in query.statuses
+            ]
+        return tuple(rows[: query.limit])
 
     def list_message_lanes(
         self, principal_id: str, message_ids: Sequence[str]

@@ -239,9 +239,18 @@
       "reason": "WP4P-2 Amendment A1: the description and series_id text state that any measures_delta carries total_matched_within_rounding when either side's stated total matched only within the export's rounding (change_event_lines, $0.005 per cell); additive",
       "section": "tools",
       "to": "19a537deffff51b062af77cb7d4fd8b8c077dd7f00e119e568bc369dfc3f943e"
+    },
+    {
+      "date": "2026-11-29",
+      "from": "c77a238a49c8a937551c853821d4c0eebe7d88a152defb9ad295fd6f2f0c9f0e",
+      "kind": "changed",
+      "name": "communications.search",
+      "reason": "WP-MS2 (D0 section 5; ADR-022 implementation status, contract section 16 'As built in WP-MS2'): the optional status filter (1-8 distinct mail_status_v1 values) and the description of the status fields; additive",
+      "section": "tools",
+      "to": "8c66458342dbd3ca9e0d4cc187bed57c1d62ac7f174d061688d65714b6ffeb72"
     }
   ],
-  "seal": "1251f36894818cbe3f658372f789f595bc0cad01beaab1172303fb4ffef483c1",
+  "seal": "3633c5bf4d206adf38a6123f94a2893dfa6ac3b8b84a81df56cbf3d3289dd045",
   "tools": {
     "canvas.workspace.get": "65876ad8f7197a4e8465b3a9019dd234b782f605dfda37d10c1026b660941fb3",
     "canvas.workspace.put": "985bbd6cd28bbaffe0520daa1883b0503a592f4369171a366ca14de8b43a5a8b",
@@ -267,7 +276,7 @@
     "commitments.waiting_on": "bc218ddd5d3f8241f86eebf3ff40abd870066e2790d37f6bd2ffe1cb38793360",
     "communications.coverage": "52d40b147526c06f93cfcdae745e87e713784355d247419850518de00df1336c",
     "communications.read": "7c1beb128005b0b98a7de44eec51fe96e3485f3cb850dc7328603f5fa758d0b4",
-    "communications.search": "c77a238a49c8a937551c853821d4c0eebe7d88a152defb9ad295fd6f2f0c9f0e",
+    "communications.search": "8c66458342dbd3ca9e0d4cc187bed57c1d62ac7f174d061688d65714b6ffeb72",
     "constraint_categories.create": "bb1b5439c85d65f1c3a794bea5d08882eab161bae6340b59463bab7194b0a680",
     "constraint_categories.deactivate": "fc26e7aba5203032175e0d08571352af41e91ed539371bf05870b299d1673b9a",
     "constraint_categories.list": "3eae328f415522d78455ddecabfafcd5e1dde94f92b548897b29dfee7fb1967f",

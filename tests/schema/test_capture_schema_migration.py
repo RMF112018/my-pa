@@ -1751,6 +1751,14 @@ def test_the_span_cardinality_triggers_are_deferred_and_leave_no_residue(
             "communication_signal_passes_are_append_only",
             "communication_observation_signals_refuse_truncate",
             "communication_signal_passes_refuse_truncate",
+            # Communications WP-MS2 (`4c1d7e0b9a52`): the named-mutable guard
+            # and TRUNCATE refusal on the three status tables.
+            "communication_status_messages_change_only_their_projection",
+            "communication_status_conversations_change_only_their_projection",
+            "communication_status_state_change_only_their_projection",
+            "communication_status_messages_refuse_truncate",
+            "communication_status_conversations_refuse_truncate",
+            "communication_status_state_refuse_truncate",
             "meeting_series_history_rows_are_append_only",
             "meeting_write_requests_complete_once",
             # WP-RE-01. The Record Event revision installs the feed's append-only

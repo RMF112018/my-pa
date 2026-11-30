@@ -479,9 +479,11 @@ __all__ = [
     "CommitmentManagementRepository",
     "CommitmentManagementUnitOfWork",
     "CommitmentReferenceOwners",
+    "CommunicationConversationStatusRecord",
     "CommunicationIdentifierRecord",
     "CommunicationMailboxItemRecord",
     "CommunicationMessageRecord",
+    "CommunicationMessageStatusRecord",
     "CommunicationObservationRecord",
     "CommunicationObservationSignalsRecord",
     "CommunicationParticipantRecord",
@@ -494,6 +496,11 @@ __all__ = [
     "CommunicationSelfAddresses",
     "CommunicationSignalPassRecord",
     "CommunicationSnapshotTally",
+    "CommunicationStatusFactsRecord",
+    "CommunicationStatusSignalRecord",
+    "CommunicationStatusStateRecord",
+    "CommunicationStatusSummary",
+    "CommunicationStatusViewRecord",
     "CommunicationsRepository",
     "ConstraintManagementRepository",
     "ConstraintManagementUnitOfWork",
@@ -15043,6 +15050,113 @@ class CommunicationSignalPassRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class CommunicationStatusFactsRecord:
+    """The stored facts of one message the status rule reads (WP-MS2, D0 section 1).
+
+    `participants` maps each of `from`, `to`, `cc` and `bcc` to its canonical
+    addresses. Read only by the status recompute; never returned by a read.
+    """
+
+    message_id: str
+    conversation_id: str | None
+    message_time: datetime
+    identity_kind: str
+    identity_value: str
+    subject: str | None
+    sender_address: str | None
+    search_text: str | None
+    search_text_basis: str
+    search_text_flags: tuple[str, ...]
+    text_snapshot_id: str
+    text_record_ordinal: int
+    participants: Mapping[str, tuple[str, ...]]
+
+
+@dataclass(frozen=True, slots=True)
+class CommunicationStatusSignalRecord:
+    """One observation's signal row with what orders it within its mailbox item (WP-MS2)."""
+
+    message_id: str
+    item_id: str
+    snapshot_id: str
+    record_ordinal: int
+    #: `None` for the snapshot being applied: its window is stored after its rows.
+    window_start: datetime | None
+    window_end: datetime | None
+    file_sha256: str
+    signals: CommunicationObservationSignalsRecord
+
+
+@dataclass(frozen=True, slots=True)
+class CommunicationMessageStatusRecord:
+    """One `communication_status_messages` row (WP-MS2, migration B)."""
+
+    message_id: str
+    conversation_id: str | None
+    rule_version: str
+    status: str
+    basis: str
+    reasons: tuple[str, ...]
+    evidence_message_ids: tuple[str, ...]
+    automation_sensitive: bool
+    outlook_last_verb: int | None
+    outlook_last_verb_utc: datetime | None
+    outlook_flag_status: str | None
+    outlook_flag_start_utc: datetime | None
+    outlook_flag_due_utc: datetime | None
+    outlook_flag_completed_utc: datetime | None
+    self_fingerprint: str
+    inputs_sha256: str
+    computed_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class CommunicationConversationStatusRecord:
+    """One `communication_status_conversations` row (WP-MS2, migration B)."""
+
+    conversation_id: str
+    rule_version: str
+    status: str
+    basis: str
+    reasons: tuple[str, ...]
+    evidence_message_ids: tuple[str, ...]
+    latest_message_id: str
+    latest_message_time: datetime
+    self_fingerprint: str
+    inputs_sha256: str
+    computed_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class CommunicationStatusStateRecord:
+    """The Principal's `communication_status_state` row (WP-MS2, migration B)."""
+
+    rule_version: str
+    self_fingerprint: str
+    self_state: str
+    full_pass_rule_version: str | None
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class CommunicationStatusSummary:
+    """The state row and how many messages lack a current status row (one statement)."""
+
+    state: CommunicationStatusStateRecord | None
+    stale: int
+
+
+@dataclass(frozen=True, slots=True)
+class CommunicationStatusViewRecord:
+    """One stored message status with what stage B reads, and its conversation's row."""
+
+    status: CommunicationMessageStatusRecord
+    message_time: datetime
+    sender_address: str | None
+    conversation: CommunicationConversationStatusRecord | None
+
+
+@dataclass(frozen=True, slots=True)
 class CommunicationSnapshotTally:
     """How many rows one snapshot left: observations and quarantined records."""
 
@@ -15088,6 +15202,10 @@ class CommunicationSearchQuery:
     collapse: bool
     after: tuple[int, int, int, datetime, str] | None
     limit: int
+    #: WP-MS2 (D0 section 5): the final conversation statuses kept (none: no
+    #: filter), after stage B over `automated_senders` (case-folded ASCII).
+    statuses: tuple[str, ...] = ()
+    automated_senders: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -15453,6 +15571,114 @@ class CommunicationsRepository(ABC):
         self, principal_id: str, snapshot_id: str
     ) -> tuple[CommunicationObservationSignalsRecord, ...]:
         """The signal rows of one snapshot's observations, by observation id."""
+
+    @abstractmethod
+    def list_snapshot_message_keys(
+        self, principal_id: str, snapshot_id: str
+    ) -> tuple[tuple[str, str | None], ...]:
+        """`(message_id, conversation_id)` of every message one snapshot observed, by id."""
+
+    # --- the WP-MS2 status projection (D0 sections 3 and 4) ---------------------------
+
+    @abstractmethod
+    def list_status_facts(
+        self,
+        principal_id: str,
+        *,
+        conversation_ids: Sequence[str] = (),
+        message_ids: Sequence[str] = (),
+    ) -> tuple[CommunicationStatusFactsRecord, ...]:
+        """The facts of the messages of `conversation_ids` and of `message_ids`, by id."""
+
+    @abstractmethod
+    def list_status_signals(
+        self, principal_id: str, message_ids: Sequence[str]
+    ) -> tuple[CommunicationStatusSignalRecord, ...]:
+        """Every signal row of the messages' observations, with its ordering facts."""
+
+    @abstractmethod
+    def list_messages_linking_to(self, principal_id: str, tokens: Sequence[str]) -> tuple[str, ...]:
+        """Messages whose signals' `in_reply_to` or `references` name a token (Q11), by id.
+
+        A token is a Message-ID without its `<...>`; both spellings match.
+        """
+
+    @abstractmethod
+    def list_message_keys_by_message_id(
+        self, principal_id: str, tokens: Sequence[str]
+    ) -> tuple[tuple[str, str | None], ...]:
+        """`(message_id, conversation_id)` of the messages a token names (either spelling)."""
+
+    @abstractmethod
+    def list_message_statuses(
+        self, principal_id: str, message_ids: Sequence[str]
+    ) -> tuple[CommunicationMessageStatusRecord, ...]:
+        """The stored status rows of `message_ids` (absent ones omitted)."""
+
+    @abstractmethod
+    def list_conversation_statuses(
+        self, principal_id: str, conversation_ids: Sequence[str]
+    ) -> tuple[CommunicationConversationStatusRecord, ...]:
+        """The stored conversation rows of `conversation_ids` (absent ones omitted)."""
+
+    @abstractmethod
+    def upsert_message_statuses(
+        self, principal_id: str, rows: Sequence[CommunicationMessageStatusRecord]
+    ) -> int:
+        """Insert or replace the projection of each row (never its keys); the count."""
+
+    @abstractmethod
+    def upsert_conversation_statuses(
+        self, principal_id: str, rows: Sequence[CommunicationConversationStatusRecord]
+    ) -> int:
+        """Insert or replace the projection of each row (never its keys); the count."""
+
+    @abstractmethod
+    def get_status_state(self, principal_id: str) -> CommunicationStatusStateRecord | None:
+        """The Principal's status state row, or `None` before the first recompute."""
+
+    @abstractmethod
+    def put_status_state(self, principal_id: str, state: CommunicationStatusStateRecord) -> None:
+        """Insert or replace the Principal's status state row."""
+
+    @abstractmethod
+    def list_status_due(
+        self,
+        principal_id: str,
+        *,
+        rule_version: str,
+        self_fingerprint: str,
+        every: bool = False,
+        after: str | None = None,
+        limit: int,
+    ) -> tuple[tuple[str | None, str | None], ...]:
+        """The first `limit` status keys due, after `after`, by key (`COLLATE "C"`).
+
+        A key is `(conversation_id, None)`, or `(None, message_id)` for a message
+        without a conversation; it sorts by whichever is set. Due: a message
+        with no status row, or one whose `rule_version` or `self_fingerprint`
+        differs. `every` lists every key (`restatus --verify`).
+        """
+
+    @abstractmethod
+    def count_status_due(
+        self, principal_id: str, *, rule_version: str, self_fingerprint: str, every: bool = False
+    ) -> int:
+        """How many distinct keys `list_status_due` (with `every`) would answer with no limit."""
+
+    @abstractmethod
+    def status_summary(self, principal_id: str, *, rule_version: str) -> CommunicationStatusSummary:
+        """The state row and the messages lacking a current row, in one statement."""
+
+    @abstractmethod
+    def list_status_views(
+        self, principal_id: str, message_ids: Sequence[str]
+    ) -> tuple[CommunicationStatusViewRecord, ...]:
+        """One statement: the rows of `message_ids` and what their conversations' stage B reads.
+
+        For each of the messages' conversations, also every waiting member and
+        the latest member, each with its conversation row.
+        """
 
     # --- the WP4 reads (contract sections 13, 14 and 16; WP4-S4) -------------------
 

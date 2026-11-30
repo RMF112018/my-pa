@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from my_pa.application.communications_status import RESTATUS_COUNT_KEYS, RestatusReport
 from my_pa.application.ingestion import IngestRunReport
 from my_pa.application.meeting_sync_apply import MeetingSyncApplyReport
 from my_pa.bootstrap.settings import load_settings, parse_poll_at
@@ -530,6 +531,20 @@ class _Lifecycle:
         )
 
 
+class _Restatus:
+    """The WP-MS2 status sweep after the apply: nothing due."""
+
+    def sweep(self, principal_id: str) -> RestatusReport:
+        return RestatusReport(
+            dry_run=False,
+            verify=False,
+            complete=True,
+            rule_version="mail_status_v1",
+            self_state="derived",
+            counts=dict.fromkeys(RESTATUS_COUNT_KEYS, 0),
+        )
+
+
 class _Applier:
     def apply_pending(self, principal_id: str) -> MeetingSyncApplyReport:
         return MeetingSyncApplyReport(counts={})
@@ -546,6 +561,7 @@ def _composed(
     monkeypatch.setattr(worker_app, "create_database_engine", lambda *a, **k: _Engine())
     monkeypatch.setattr(worker_app, "ingestion_lifecycle", lambda *a, **k: lifecycle)
     monkeypatch.setattr(worker_app, "meeting_sync_applier", lambda *a, **k: _Applier())
+    monkeypatch.setattr(worker_app, "communications_restatus", lambda *a, **k: _Restatus())
     monkeypatch.setattr(worker_app, "_install_stop_handlers", lambda stop: None)
 
     def capture(engine: object, *, steps: list[object], **kwargs: object) -> CycleSchedulerRun:

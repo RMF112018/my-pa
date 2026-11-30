@@ -454,6 +454,10 @@ def test_downgrading_one_step_removes_exactly_this_table_and_restores_the_origin
         # Communications WP-MS1 stacks the collector 2.1 signal tables.
         "communication_observation_signals",
         "communication_signal_passes",
+        # Communications WP-MS2 stacks the mail status projection.
+        "communication_status_messages",
+        "communication_status_conversations",
+        "communication_status_state",
     }
     # The rest of the entity plane survives the downgrade of this revision alone.
     assert {

@@ -90,7 +90,9 @@ accept.
     between polls. After each poll the staged `meeting_sync_v1` publications
     are applied (`MeetingSyncApplier.apply_pending`, WP3b-S3) under the same
     step lock, once the reconciliation latch exists, with a second
-    counts-only line (`meeting_sync.apply`). The workspace stores are composed from
+    counts-only line (`meeting_sync.apply`), and then the bounded mail status
+    sweep (`CommunicationsRestatus.sweep`, WP-MS2: at most 2,000 stale status
+    keys) with a third (`comms_status.sweep`). The workspace stores are composed from
     `MY_PA_FILES_WORKSPACES` at start; a misconfigured root refuses the plane
     (exit 2, `plane cycles workspace_misconfigured`);
   - the project-reports ingestion poll (`MY_PA_PROJECT_REPORTS_INGEST_ENABLED`,
@@ -163,12 +165,18 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 
 from my_pa.application.capture_lifecycle import always_eligible
+from my_pa.application.communications_status import CommunicationsRestatus
+from my_pa.application.communications_status import RestatusReport as StatusSweepReport
 from my_pa.application.daily_cycle import DailyCycleRunner
 from my_pa.application.ingestion import IngestionLifecycle, IngestRunReport
 from my_pa.application.meeting_sync_apply import MeetingSyncApplier, MeetingSyncApplyReport
 from my_pa.application.project_reports_rederive import ProjectReportsRederiver, RederiveReport
 from my_pa.application.service import ApplicationService
-from my_pa.bootstrap.communications_ingest import ingestion_lifecycle, meeting_sync_applier
+from my_pa.bootstrap.communications_ingest import (
+    communications_restatus,
+    ingestion_lifecycle,
+    meeting_sync_applier,
+)
 from my_pa.bootstrap.gateway import local_principal
 from my_pa.bootstrap.project_reports import project_reports_lifecycle, rederiver
 from my_pa.bootstrap.settings import AuthMode, Settings, load_settings, parse_poll_at
@@ -449,17 +457,31 @@ def _ingest_step(
     )
 
 
+def comms_status_sweep_log_fields(report: StatusSweepReport) -> dict[str, object]:
+    """The status sweep's one log line after a poll: closed count names, never an id."""
+    return {
+        "event": "comms_status.sweep",
+        "rule_version": report.rule_version,
+        "self_state": report.self_state,
+        "counts": dict(sorted(report.counts.items())),
+    }
+
+
 def _comms_ingest_step(
     lifecycle: IngestionLifecycle,
     applier: MeetingSyncApplier,
     principal_id: str,
     seconds: int,
     slots: _Slots | None = None,
+    restatus: CommunicationsRestatus | None = None,
 ) -> IntervalStep | SlotStep:
     """The ingestion poll step over one long-lived lifecycle (its stability memory).
 
     After the poll, the staged meeting-sync publications are applied (WP3b-S3,
     ruling D1), under the same step lock; nothing applies before the latch.
+    Then (WP-MS2, D0 section 4) the bounded status sweep recomputes at most
+    `SWEEP_LIMIT` stale status keys, still under the lock; a failed batch
+    fails the step.
     """
 
     def poll() -> SlotPoll:
@@ -467,9 +489,15 @@ def _comms_ingest_step(
         _log_line(comms_ingest_log_fields(reports))
         applied = applier.apply_pending(principal_id)
         _log_line(meeting_sync_apply_log_fields(applied))
-        completed = all(
-            report.outcome is not IngestRunOutcome.FAILED for report in reports
-        ) and not applied.counts.get("publications_failed")
+        swept = None
+        if restatus is not None:
+            swept = restatus.sweep(principal_id)
+            _log_line(comms_status_sweep_log_fields(swept))
+        completed = (
+            all(report.outcome is not IngestRunOutcome.FAILED for report in reports)
+            and not applied.counts.get("publications_failed")
+            and not (swept is not None and swept.counts.get("batches_failed"))
+        )
         return SlotPoll(completed=completed, unsettled=_unsettled(reports))
 
     return _ingest_step(
@@ -625,6 +653,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
                         poll_at=settings.communications_ingest_poll_at,
                         seconds_field="communications_ingest_poll_seconds",
                     ),
+                    communications_restatus(engine),
                 )
             )
         if settings.project_reports_ingest_enabled:

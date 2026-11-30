@@ -94,6 +94,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Final
 
+from my_pa.application.communications_status import recompute_touched
 from my_pa.contracts.ports import (
     CommunicationIdentifierRecord,
     CommunicationMailboxItemRecord,
@@ -765,6 +766,16 @@ class CommunicationsEvidenceHandler(IngestConsumerHandler):
         for touched in run.touched.values():
             run.settle(touched)
         run.write_signals()
+        # WP-MS2 (D0 section 4): the touched conversations' status, in this
+        # transaction; no count moves (the projection is not a record count).
+        recompute_touched(
+            unit,
+            principal_id,
+            [(t.record.message_id, t.record.conversation_id) for t in run.touched.values()],
+            pending={
+                snapshot.snapshot_id: (publication.window.start_utc, publication.window.end_utc)
+            },
+        )
         total = len(publication.records)
         tally = unit.communications.tally_snapshot(principal_id, snapshot.snapshot_id)
         if run.observations + run.quarantined != total or (

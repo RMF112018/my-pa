@@ -2941,7 +2941,7 @@ def _communications_shapes(payload: Mapping[str, Any]) -> dict[str, Any]:
     for name in ("from_utc", "to_utc"):
         if name in converted:
             converted[name] = _meeting_instant(converted[name])
-    for name in ("identifiers", "participants", "message_ids"):
+    for name in ("identifiers", "participants", "message_ids", "status"):
         supplied = converted.get(name)
         if isinstance(supplied, list):
             converted[name] = tuple(supplied)

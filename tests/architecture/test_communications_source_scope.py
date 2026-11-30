@@ -32,6 +32,11 @@ IO_MODULES = frozenset(
 )
 #: Provider and producer vocabulary that belongs to the parser alone.
 PROVIDER_WORDS = ("graph", "outlook", "receivedDateTime", "sentDateTime", "emailAddress", "procore")
+#: Exact string values a domain module may carry although they are provider
+#: words, each because a ruling names it as published vocabulary. WP-MS2: the
+#: status basis `outlook` (operator decisions 1, ruling Q8) is the one; its
+#: member, class and function names stay neutral (`StatusBasis.MAIL_CLIENT`).
+RULED_PROVIDER_VALUES = {"mail_status.py": frozenset({"outlook"})}
 
 
 def _imports(path: Path) -> set[str]:
@@ -78,7 +83,8 @@ def test_domain_names_no_provider(path: Path) -> None:
             words.append(node.attr)
     for word in PROVIDER_WORDS:
         pattern = re.compile(rf"(?<![a-z]){word}(?![a-z])", re.I)
-        assert not any(pattern.search(w) for w in words), (path.name, word)
+        allowed = RULED_PROVIDER_VALUES.get(path.name, frozenset())
+        assert not any(pattern.search(w) and w not in allowed for w in words), (path.name, word)
 
 
 @pytest.mark.parametrize("path", _modules(INFRASTRUCTURE), ids=lambda p: p.name)
@@ -121,6 +127,9 @@ IMPORTERS = {
     # WP-MS1: the operator aggregate counts signal rows by the contract's
     # last-verb names and the signal pass version.
     "infrastructure/persistence/communications.py",
+    # WP-MS2: the status recompute runs the pure `mail_status_v1` over the
+    # stored facts and writes its output to the status tables.
+    "application/communications_status.py",
 }
 
 

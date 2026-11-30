@@ -1206,7 +1206,14 @@ class SqlCommunicationsRepository(CommunicationsRepository):
         keys = _status_due_keys(principal_id, rule_version, self_fingerprint, every=every)
         return int(self._connection.execute(select(func.count()).select_from(keys)).scalar_one())
 
-    def status_summary(self, principal_id: str, *, rule_version: str) -> CommunicationStatusSummary:
+    def status_summary(
+        self,
+        principal_id: str,
+        *,
+        rule_version: str,
+        finals_of: Sequence[str] = (),
+        automated_senders: Sequence[str] = (),
+    ) -> CommunicationStatusSummary:
         state, status = communication_status_state, communication_status_messages
         messages = communication_messages
         stale = (
@@ -1228,8 +1235,15 @@ class SqlCommunicationsRepository(CommunicationsRepository):
             )
             .scalar_subquery()
         )
+        columns: list[Any] = [state, stale.label("stale")]
+        if finals_of:
+            columns.append(
+                _status_finals(principal_id, finals_of, automated_senders, rule_version).label(
+                    "finals"
+                )
+            )
         row = self._connection.execute(
-            select(state, stale.label("stale")).where(_mine(state, principal_id))
+            select(*columns).where(_mine(state, principal_id))
         ).one_or_none()
         if row is None:
             # Before any recompute: every message lacks a row.
@@ -1237,7 +1251,15 @@ class SqlCommunicationsRepository(CommunicationsRepository):
                 select(func.count()).where(_mine(messages, principal_id))
             ).scalar_one()
             return CommunicationStatusSummary(state=None, stale=int(total))
-        return CommunicationStatusSummary(state=_to_status_state(row), stale=int(row.stale))
+        return CommunicationStatusSummary(
+            state=_to_status_state(row),
+            stale=int(row.stale),
+            finals=tuple(
+                (str(message_id), str(final), bool(stale))
+                for message_id, final, stale in (row.finals if finals_of else None) or ()
+                if final is not None
+            ),
+        )
 
     def list_status_views(
         self, principal_id: str, message_ids: Sequence[str]
@@ -1247,12 +1269,15 @@ class SqlCommunicationsRepository(CommunicationsRepository):
         status, conversations = communication_status_messages, communication_status_conversations
         messages = communication_messages
         page = _any_text(message_ids)
+        # WP-MCS: the subquery's occurrence of the table is its own alias, so it
+        # reaches the partition through its own name (the WP5-R1 F-5 discipline).
+        page_status = cast(Table, communication_status_messages.alias("page_status"))
         page_conversations = (
-            select(status.c.conversation_id)
+            select(page_status.c.conversation_id)
             .where(
-                _mine(status, principal_id),
-                status.c.message_id == page,
-                status.c.conversation_id.is_not(None),
+                _mine(page_status, principal_id),
+                page_status.c.message_id == page,
+                page_status.c.conversation_id.is_not(None),
             )
             .scalar_subquery()
         )
@@ -2076,13 +2101,22 @@ def _final_status(
 def _status_filter(
     principal_id: str, statuses: Sequence[str], automated: Sequence[str]
 ) -> ColumnElement[bool]:
-    """The candidate's final conversation status (its own for no conversation) is in `statuses`.
+    """The candidate's final conversation status (its own for no conversation) is in `statuses`."""
+    return _final_conversation_status(principal_id, communication_messages, automated).in_(
+        list(statuses)
+    )
+
+
+def _final_conversation_status(
+    principal_id: str, candidate: Table, automated: Sequence[str]
+) -> ColumnElement[Any]:
+    """The candidate message's final conversation status (its own for no conversation).
 
     Waiting on me when any member's final status is; otherwise the final
     status of the conversation's latest member. `finalize_conversation` is the
-    Python reference; the parity is tested.
+    Python reference; the parity is tested. `NULL` without a stored row.
+    WP-MCS: the search status filter and the context status summary share it.
     """
-    candidate = communication_messages
     waiting_status = cast(Table, communication_status_messages.alias("status_waiting"))
     waiting_message = _messages_alias("status_waiting_message")
     still_waiting = (
@@ -2139,14 +2173,72 @@ def _status_filter(
         )
         .scalar_subquery()
     )
-    final = case(
+    # WP-MS3 (precedence step 1): the conversation's active override, as stored;
+    # WP-MCS: named once (`coalesce`), so its alias occurs once in the statement.
+    return case(
         (candidate.c.conversation_id.is_(None), own),
-        # WP-MS3 (precedence step 1): the conversation's active override, as stored.
-        (conversation_override.is_not(None), conversation_override),
-        (still_waiting, literal("waiting_on_me", Text)),
-        else_=latest,
+        else_=func.coalesce(
+            conversation_override,
+            case((still_waiting, literal("waiting_on_me", Text)), else_=latest),
+        ),
     )
-    return final.in_(list(statuses))
+
+
+#: Joins a row's rule version and self fingerprint (neither holds it) for one compare.
+_VERSION_SEPARATOR: Final = " "
+
+
+def _status_finals(
+    principal_id: str, message_ids: Sequence[str], automated: Sequence[str], rule_version: str
+) -> ScalarSelect[Any]:
+    """WP-MCS: `[message_id, final conversation status, stale]` per asked message, as JSON.
+
+    The deciding row (the conversation's, or a lone message's own) is stale
+    when its rule or self fingerprint is not the state row's.
+    """
+    state = cast(Table, communication_status_state.alias("summary_state"))
+    fingerprint = (
+        select(state.c.self_fingerprint).where(_mine(state, principal_id)).scalar_subquery()
+    )
+    representative = _messages_alias("summary_representative")
+    conversation = cast(Table, communication_status_conversations.alias("summary_conversation"))
+    own = cast(Table, communication_status_messages.alias("summary_own"))
+
+    def version(row: Table) -> ColumnElement[Any]:
+        """The row's rule and self fingerprint, as one value compared once."""
+        return row.c.rule_version + _VERSION_SEPARATOR + row.c.self_fingerprint
+
+    conversation_version = (
+        select(version(conversation))
+        .where(
+            _mine(conversation, principal_id),
+            conversation.c.conversation_id == representative.c.conversation_id,
+        )
+        .scalar_subquery()
+    )
+    own_version = (
+        select(version(own))
+        .where(_mine(own, principal_id), own.c.message_id == representative.c.message_id)
+        .scalar_subquery()
+    )
+    deciding = case(
+        (representative.c.conversation_id.is_(None), own_version),
+        else_=conversation_version,
+    )
+    current = literal(rule_version, Text) + _VERSION_SEPARATOR + fingerprint
+    entry = func.json_build_array(
+        representative.c.message_id,
+        _final_conversation_status(principal_id, representative, automated),
+        func.coalesce(deciding != current, True),
+    )
+    return (
+        select(func.json_agg(entry))
+        .where(
+            _mine(representative, principal_id),
+            representative.c.message_id == _any_text(message_ids),
+        )
+        .scalar_subquery()
+    )
 
 
 # --- the search statement (contract sections 13 and 14; WP4 D4-final, D9, R6-R8) ------

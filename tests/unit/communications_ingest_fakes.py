@@ -1153,7 +1153,14 @@ class FakeCommunications(CommunicationsRepository):
     ) -> int:
         return len(self._due_keys(principal_id, rule_version, self_fingerprint, every=every))
 
-    def status_summary(self, principal_id: str, *, rule_version: str) -> CommunicationStatusSummary:
+    def status_summary(
+        self,
+        principal_id: str,
+        *,
+        rule_version: str,
+        finals_of: Sequence[str] = (),
+        automated_senders: Sequence[str] = (),
+    ) -> CommunicationStatusSummary:
         state = self.get_status_state(principal_id)
         stale = 0
         for m in self.w.mine(principal_id, self.w.messages):
@@ -1165,7 +1172,31 @@ class FakeCommunications(CommunicationsRepository):
                 or row.self_fingerprint != state.self_fingerprint
             ):
                 stale += 1
-        return CommunicationStatusSummary(state=state, stale=stale)
+        finals: list[tuple[str, str, bool]] = []
+        for message_id in [] if state is None else sorted(set(finals_of)):
+            message = self.w.messages.get((principal_id, message_id))
+            if message is None:
+                continue
+            final = self.final_conversation_status(principal_id, message_id, automated_senders)
+            if final is None:
+                continue
+            deciding: (
+                CommunicationMessageStatusRecord | CommunicationConversationStatusRecord | None
+            )
+            if message.conversation_id is None:
+                deciding = self.w.statuses.get((principal_id, message_id))
+            else:
+                deciding = self.w.conversation_statuses.get((principal_id, message.conversation_id))
+            finals.append(
+                (
+                    message_id,
+                    final,
+                    deciding is None
+                    or deciding.rule_version != rule_version
+                    or deciding.self_fingerprint != state.self_fingerprint,
+                )
+            )
+        return CommunicationStatusSummary(state=state, stale=stale, finals=tuple(finals))
 
     def list_status_views(
         self, principal_id: str, message_ids: Sequence[str]

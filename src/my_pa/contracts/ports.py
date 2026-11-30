@@ -15179,10 +15179,18 @@ class CommunicationStatusStateRecord:
 
 @dataclass(frozen=True, slots=True)
 class CommunicationStatusSummary:
-    """The state row and how many messages lack a current status row (one statement)."""
+    """The state row and how many messages lack a current status row (one statement).
+
+    WP-MCS: `finals`, when asked (`finals_of`), is per asked message that has a
+    final status: `(message_id, its conversation's final status after stage B,
+    that conversation row's staleness)` -- a message without a conversation by
+    its own row -- in the same statement; unordered, and empty when not asked
+    or when there is no state row.
+    """
 
     state: CommunicationStatusStateRecord | None
     stale: int
+    finals: tuple[tuple[str, str, bool], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -15716,8 +15724,20 @@ class CommunicationsRepository(ABC):
         """How many distinct keys `list_status_due` (with `every`) would answer with no limit."""
 
     @abstractmethod
-    def status_summary(self, principal_id: str, *, rule_version: str) -> CommunicationStatusSummary:
-        """The state row and the messages lacking a current row, in one statement."""
+    def status_summary(
+        self,
+        principal_id: str,
+        *,
+        rule_version: str,
+        finals_of: Sequence[str] = (),
+        automated_senders: Sequence[str] = (),
+    ) -> CommunicationStatusSummary:
+        """The state row and the messages lacking a current row, in one statement.
+
+        WP-MCS: with `finals_of`, also the final conversation status of each of
+        those messages (the search status filter's stage-B expression, under
+        `automated_senders`), in the same statement.
+        """
 
     @abstractmethod
     def list_status_views(

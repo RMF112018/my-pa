@@ -901,6 +901,14 @@ class SafeDetail(StrEnum):
     MESSAGE_IDS = "message_ids"
     INCLUDE_TEXT = "include_text"
     SOURCE = "source"
+    #: WP-MS3 (D0 section 6): the override writes' target (exactly one of
+    #: `message_id` and `conversation_id`; `target` when both or neither is
+    #: named) and the compare-and-swap on a target's override chain (`conflict`
+    #: `override`, retryable). `STATUS`, `REASON`, `CONVERSATION_ID` and
+    #: `IDEMPOTENCY_KEY` are reused.
+    MESSAGE_ID = "message_id"
+    TARGET = "target"
+    OVERRIDE = "override"
     #: P6 XER import S7-4a (schedule XER import contract sections 7.7, 10.3 and
     #: 10.6): a captured-field key outside the 7.7 grammar, not selectable or
     #: not served to this caller (`field_keys`, `fields`); a filter or sort

@@ -666,6 +666,13 @@ class IdKind(StrEnum):
     #: prior member and no prior member is a prefix of one.
     SCHEDULE_P6_SNAPSHOT = "sp6n"
     SCHEDULE_P6_CAPTURE_EVENT = "sp6e"
+    #: WP-MS3 (D0 section 3, "Migration C"): one owner-authored mail status
+    #: override event (`knowledge.communication_status_override_events`).
+    #: Checked against every prior member (a grep of `csov` over `src`, `tests`,
+    #: `web/src` and `migrations`, and the prefix-freeness assertion in
+    #: `tests/unit/test_identifiers.py`): none collides, none is a prefix of a
+    #: prior member and no prior member is a prefix of it.
+    COMMUNICATION_STATUS_OVERRIDE_EVENT = "csov"
 
 
 class InvalidIdentifierError(ValueError):

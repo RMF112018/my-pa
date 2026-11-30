@@ -19,6 +19,12 @@ is unique per Principal), read at the defaults with
 `MY_PA_PROJECT_REPORTS_ENABLED` on, as a batch of 10 and of 1 (WP5-S6: every
 shape is measured with PULSE off and on).
 
+WP-MCS: every shape is measured again once the mail status projection is
+computed (`restatus`), so the state row and the status join over every matched
+conversation run (`*_status`); and on this seed, the candidate statement is
+proved to answer, row for row and in order, what the pre-WP-MCS statement
+answers for every batch the shapes ask (`assert_selection_unchanged`).
+
 The p50 and p95 over `RUNS` runs are recorded (`record_property`, printed under
 `-s`). The assertion is the loose test ceiling of ruling D15 (3 s at p95); the
 D15 budget itself is evidence, and the Manager's real-corpus run its authority.
@@ -38,16 +44,20 @@ import pytest
 from sqlalchemy import update
 
 from my_pa.application.commands import CreateMeeting
+from my_pa.application.communications_status import CommunicationsRestatus
 from my_pa.application.meeting_context import (
     MeetingContextReads,
     MeetingContextRequest,
     PulseState,
 )
 from my_pa.bootstrap.project_reports import project_reports_unit_of_work
+from my_pa.contracts.ports import MeetingContextCandidateQuery
+from my_pa.infrastructure.persistence.communications import SqlCommunicationsRepository
 from my_pa.infrastructure.persistence.tables import projects
 from tests.contract.test_meeting_mcp import _insert_partition
 from tests.database.communications_search_world import NOW, unit_of_work
 from tests.database.test_communications_search_latency import _seed
+from tests.database.test_meeting_context_status import assert_selection_unchanged
 from tests.database.test_task_record_events import Runtime
 from tests.unit.project_report_reads_scene import (
     OBS_PROJECT,
@@ -80,7 +90,9 @@ def _timed(call: Callable[[], object]) -> tuple[float, float]:
 
 
 def test_the_context_latency_on_the_wp4_seed(
-    disposable_database: str, record_property: Callable[[str, object], None]
+    disposable_database: str,
+    record_property: Callable[[str, object], None],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runtime = Runtime(disposable_database)
     try:
@@ -175,6 +187,43 @@ def test_the_context_latency_on_the_wp4_seed(
             p50, p95 = _timed(call)
             figures[name] = (round(p50 * 1000, 1), round(p95 * 1000, 1))
             record_property(name, f"p50={p50 * 1000:.1f}ms p95={p95 * 1000:.1f}ms")
+        # WP-MCS: the same shapes with the status projection computed.
+        CommunicationsRestatus(unit_of_work=unit_of_work(runtime.work_engine)).restatus(
+            principal_id
+        )
+        with runtime.work_engine.begin() as connection:
+            for table in ("status_messages", "status_conversations"):
+                connection.exec_driver_sql(f"ANALYZE knowledge.communication_{table}")
+        computed = service.read(principal_id, MeetingContextRequest(meeting_ids=ids))
+        assert computed.status_state.state == "ready"
+        summaries = [context.communications.status_summary for context in computed.meetings]
+        assert all(
+            s is not None and s.conversations_total == c.communications.matched_total
+            for s, c in zip(summaries, computed.meetings, strict=True)
+        )
+        for name, call in list(shapes.items()):
+            p50, p95 = _timed(call)
+            figures[f"{name}_status"] = (round(p50 * 1000, 1), round(p95 * 1000, 1))
+            record_property(f"{name}_status", f"p50={p50 * 1000:.1f}ms p95={p95 * 1000:.1f}ms")
+        # Ranking and selection unchanged on the seed: every batch the shapes asked.
+        asked: list[MeetingContextCandidateQuery] = []
+        original = SqlCommunicationsRepository.context_candidates
+
+        def recording(
+            self: SqlCommunicationsRepository, principal: str, query: MeetingContextCandidateQuery
+        ) -> object:
+            asked.append(query)
+            return original(self, principal, query)
+
+        monkeypatch.setattr(SqlCommunicationsRepository, "context_candidates", recording)
+        for call in shapes.values():
+            call()
+        monkeypatch.undo()
+        assert len(asked) == len(shapes)
+        compared = sum(
+            assert_selection_unchanged(runtime.work_engine, principal_id, query) for query in asked
+        )
+        assert compared > 100
         print(f"\ncontext latency (ms, p50/p95) over {RUNS} runs:")
         for name, (p50, p95) in figures.items():
             print(f"  {name}: {p50} / {p95}")

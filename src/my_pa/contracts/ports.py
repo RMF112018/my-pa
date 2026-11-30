@@ -15179,10 +15179,20 @@ class CommunicationStatusStateRecord:
 
 @dataclass(frozen=True, slots=True)
 class CommunicationStatusSummary:
-    """The state row and how many messages lack a current status row (one statement)."""
+    """The state row and how many messages lack a current status row (one statement).
+
+    WP-MCS: `finals`, when asked (`finals_of`) after a full pass, maps each
+    asked message that has a final status to `(its conversation's final status
+    after stage B, that conversation row's staleness)` -- a message without a
+    conversation by its own row -- in the same statement; empty when not
+    asked, when there is no state row, or before the first full pass (WP-MCS
+    C1, F-2: then nothing is computed). Its values are shared between the
+    messages that have the same one (WP-MCS C1, F-1).
+    """
 
     state: CommunicationStatusStateRecord | None
     stale: int
+    finals: Mapping[str, tuple[str, bool]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -15348,6 +15358,11 @@ class MeetingContextCandidateRow:
     the collapse; `matched_total` the Meeting's messages after it. `snippet` is
     the first 300 characters of the derived text, `None` for a withheld or
     truncated body (ruling D8).
+
+    WP-MCS: `matched_message_ids` is, on the Meeting's first row only, the
+    message id of every one of its `matched_total` conversations' representatives
+    (the page's and the rest, unordered); empty on every other row. The status
+    summary reads the whole matched set through it, in no extra statement.
     """
 
     ordinal: int
@@ -15376,6 +15391,7 @@ class MeetingContextCandidateRow:
     snippet: str | None
     title_match: str = "none"
     automated: bool = False
+    matched_message_ids: tuple[str, ...] = ()
 
 
 class CommunicationsRepository(ABC):
@@ -15710,8 +15726,21 @@ class CommunicationsRepository(ABC):
         """How many distinct keys `list_status_due` (with `every`) would answer with no limit."""
 
     @abstractmethod
-    def status_summary(self, principal_id: str, *, rule_version: str) -> CommunicationStatusSummary:
-        """The state row and the messages lacking a current row, in one statement."""
+    def status_summary(
+        self,
+        principal_id: str,
+        *,
+        rule_version: str,
+        finals_of: Collection[str] = (),
+        automated_senders: Sequence[str] = (),
+    ) -> CommunicationStatusSummary:
+        """The state row and the messages lacking a current row, in one statement.
+
+        WP-MCS: with `finals_of`, also the final conversation status of each of
+        those messages (the search status filter's stage-B expression, under
+        `automated_senders`), in the same statement, evaluated only after a
+        full pass (WP-MCS C1, F-2).
+        """
 
     @abstractmethod
     def list_status_views(

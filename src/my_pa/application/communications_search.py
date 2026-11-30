@@ -52,7 +52,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -170,14 +170,20 @@ __all__ = [
     "SearchAnswer",
     "SearchRequest",
     "SearchResult",
+    "StatusPart",
+    "StatusState",
+    "StatusView",
     "Versions",
     "check_coverage_request",
     "check_read_request",
     "coverage_payload",
+    "message_statuses",
     "normalize_search",
     "override_status_payload",
     "read_payload",
     "search_payload",
+    "status_state_of",
+    "status_view_payload",
 ]
 
 COMMUNICATIONS_SEARCH: Final = "communications.search"
@@ -842,7 +848,7 @@ class CommunicationsReads:
             coverage = range_view(summary, normalized.from_utc, normalized.to_utc)
             identifiers = tuple(identifier.normalized for identifier in normalized.identifiers)
             status_summary = repository.status_summary(principal_id, rule_version=RULE_VERSION)
-            state = _status_state(status_summary)
+            state = status_state_of(status_summary)
             if after is False or (normalized.statuses and state.state == STATUS_NOT_COMPUTED):
                 # A status filter before the first full pass matches nothing (D0 section 5).
                 return SearchAnswer(
@@ -946,96 +952,14 @@ class CommunicationsReads:
         *,
         with_reasons: bool = False,
     ) -> dict[str, tuple[StatusView, OutlookView]]:
-        """Per message: its status after stage B (and, on a search, the coverage reasons).
-
-        WP-MS3: a level decided by an override carries it (`override`), with the
-        owner's reason only `with_reasons` (`communications.read`); a
-        conversation override is answered as stored, stage B never reaching it.
-        A conversation whose basis is `override` through a member's message
-        override names that member's event (C1, N-2), from the same rows.
-        """
-        fingerprint = (
-            None if status_summary.state is None else status_summary.state.self_fingerprint
+        """`message_statuses` under this service's automated senders (stage B)."""
+        return message_statuses(
+            views,
+            status_summary,
+            coverage,
+            automated=frozenset(self._automated),
+            with_reasons=with_reasons,
         )
-        automated = frozenset(self._automated)
-        members: dict[str, list[CommunicationStatusViewRecord]] = {}
-        for view in views:
-            if view.status.conversation_id is not None:
-                members.setdefault(view.status.conversation_id, []).append(view)
-        answers: dict[str, tuple[StatusView, OutlookView]] = {}
-        for view in views:
-            row = view.status
-            stale = row.rule_version != RULE_VERSION or row.self_fingerprint != fingerprint
-            final = finalize_message(
-                row.status,
-                row.basis,
-                row.reasons,
-                row.evidence_message_ids,
-                automation_sensitive=row.automation_sensitive,
-                sender_address=view.sender_address,
-                automated=automated,
-            )
-            message = _part(
-                final,
-                stale,
-                view.message_time,
-                coverage,
-                _override_part(row, view.override_reason if with_reasons else None),
-            )
-            conversation: StatusPart | None = message
-            if row.conversation_id is not None:
-                stored = view.conversation
-                if stored is None:
-                    conversation = None
-                else:
-                    group = members.get(row.conversation_id, [])
-                    facts = [(_stored(v.status), v.message_time, v.sender_address) for v in group]
-                    whole = finalize_conversation(
-                        facts,
-                        automated=automated,
-                        override=None
-                        if stored.active_override_event_id is None
-                        else FinalStatus(
-                            MailStatus(stored.status),
-                            StoredBasis(stored.basis),
-                            stored.reasons,
-                            stored.evidence_message_ids,
-                        ),
-                    )
-                    decided = _override_part(
-                        stored,
-                        view.conversation_override_reason if with_reasons else None,
-                    )
-                    if decided is None and whole.basis is StoredBasis.OVERRIDE:
-                        # N-2: a member's message override decided the conversation;
-                        # name that event (its row is in the same statement's answer).
-                        decider = conversation_decider(facts, automated=automated)
-                        member = next((v for v in group if v.status.message_id == decider), None)
-                        if member is not None:
-                            decided = _override_part(
-                                member.status,
-                                member.override_reason if with_reasons else None,
-                            )
-                    conversation = _part(
-                        whole,
-                        stored.rule_version != RULE_VERSION
-                        or stored.self_fingerprint != fingerprint,
-                        stored.latest_message_time,
-                        coverage,
-                        decided,
-                    )
-            answers[row.message_id] = (
-                StatusView(conversation=conversation, message=message),
-                OutlookView(
-                    last_verb=row.outlook_last_verb,
-                    last_verb_utc=row.outlook_last_verb_utc,
-                    flag_status=row.outlook_flag_status,
-                    flag_start_utc=row.outlook_flag_start_utc,
-                    flag_due_utc=row.outlook_flag_due_utc,
-                    flag_completed_utc=row.outlook_flag_completed_utc,
-                ),
-            )
-        return answers
 
     # --- read -----------------------------------------------------------------------------
 
@@ -1136,7 +1060,7 @@ class CommunicationsReads:
     ) -> tuple[tuple[ReadMessage, ...], StatusState]:
         repository = unit.communications
         status_summary = repository.status_summary(principal_id, rule_version=RULE_VERSION)
-        state = _status_state(status_summary)
+        state = status_state_of(status_summary)
         # The read loads no coverage summary, so the coverage reasons are the
         # search's alone (D0 section 5: at most 2 extra statements).
         statuses = self._statuses(
@@ -1266,7 +1190,7 @@ class CommunicationsReads:
         with self._unit_of_work() as unit:
             repository = unit.communications
             status_summary = repository.status_summary(principal_id, rule_version=RULE_VERSION)
-            state = _status_state(status_summary)
+            state = status_state_of(status_summary)
             statuses = self._statuses(
                 repository.list_status_views(principal_id, [message_id]),
                 status_summary,
@@ -1290,11 +1214,120 @@ class CommunicationsReads:
         return CoverageAnswer(source=source, coverage=range_view(summary, start, end))
 
 
+def message_statuses(
+    views: Sequence[CommunicationStatusViewRecord],
+    status_summary: CommunicationStatusSummary,
+    coverage: CoverageSummary | None,
+    *,
+    automated: frozenset[str],
+    with_reasons: bool = False,
+    only: Collection[str] | None = None,
+) -> dict[str, tuple[StatusView, OutlookView]]:
+    """Per message: its status after stage B (and, on a search, the coverage reasons).
+
+    The one builder of every answered status part: `communications.search`,
+    `communications.read`, the override writes and, since WP-MCS,
+    `meetings.context.read` (which answers a search's parts: `coverage` given,
+    no reasons) all call it.
+
+    WP-MS3: a level decided by an override carries it (`override`), with the
+    owner's reason only `with_reasons` (`communications.read`); a
+    conversation override is answered as stored, stage B never reaching it.
+    A conversation whose basis is `override` through a member's message
+    override names that member's event (C1, N-2), from the same rows.
+
+    WP-MCS C1 (F-1): with `only`, the parts of those messages alone (every
+    row still a member of its conversation's facts), so a context does not
+    build the parts of the members it does not answer; each answered part is
+    the one built without it.
+    """
+    fingerprint = None if status_summary.state is None else status_summary.state.self_fingerprint
+    members: dict[str, list[CommunicationStatusViewRecord]] = {}
+    for view in views:
+        if view.status.conversation_id is not None:
+            members.setdefault(view.status.conversation_id, []).append(view)
+    answers: dict[str, tuple[StatusView, OutlookView]] = {}
+    for view in views:
+        row = view.status
+        if only is not None and row.message_id not in only:
+            continue
+        stale = row.rule_version != RULE_VERSION or row.self_fingerprint != fingerprint
+        final = finalize_message(
+            row.status,
+            row.basis,
+            row.reasons,
+            row.evidence_message_ids,
+            automation_sensitive=row.automation_sensitive,
+            sender_address=view.sender_address,
+            automated=automated,
+        )
+        message = _part(
+            final,
+            stale,
+            view.message_time,
+            coverage,
+            _override_part(row, view.override_reason if with_reasons else None),
+        )
+        conversation: StatusPart | None = message
+        if row.conversation_id is not None:
+            stored = view.conversation
+            if stored is None:
+                conversation = None
+            else:
+                group = members.get(row.conversation_id, [])
+                facts = [(_stored(v.status), v.message_time, v.sender_address) for v in group]
+                whole = finalize_conversation(
+                    facts,
+                    automated=automated,
+                    override=None
+                    if stored.active_override_event_id is None
+                    else FinalStatus(
+                        MailStatus(stored.status),
+                        StoredBasis(stored.basis),
+                        stored.reasons,
+                        stored.evidence_message_ids,
+                    ),
+                )
+                decided = _override_part(
+                    stored,
+                    view.conversation_override_reason if with_reasons else None,
+                )
+                if decided is None and whole.basis is StoredBasis.OVERRIDE:
+                    # N-2: a member's message override decided the conversation;
+                    # name that event (its row is in the same statement's answer).
+                    decider = conversation_decider(facts, automated=automated)
+                    member = next((v for v in group if v.status.message_id == decider), None)
+                    if member is not None:
+                        decided = _override_part(
+                            member.status,
+                            member.override_reason if with_reasons else None,
+                        )
+                conversation = _part(
+                    whole,
+                    stored.rule_version != RULE_VERSION or stored.self_fingerprint != fingerprint,
+                    stored.latest_message_time,
+                    coverage,
+                    decided,
+                )
+        answers[row.message_id] = (
+            StatusView(conversation=conversation, message=message),
+            OutlookView(
+                last_verb=row.outlook_last_verb,
+                last_verb_utc=row.outlook_last_verb_utc,
+                flag_status=row.outlook_flag_status,
+                flag_start_utc=row.outlook_flag_start_utc,
+                flag_due_utc=row.outlook_flag_due_utc,
+                flag_completed_utc=row.outlook_flag_completed_utc,
+            ),
+        )
+    return answers
+
+
 def _counted(values: Iterable[str]) -> Mapping[str, int]:
     return dict(sorted(Counter(values).items()))
 
 
-def _status_state(summary: CommunicationStatusSummary) -> StatusState:
+def status_state_of(summary: CommunicationStatusSummary) -> StatusState:
     state = summary.state
     if state is None or state.full_pass_rule_version is None:
         return StatusState(STATUS_NOT_COMPUTED, summary.stale)
@@ -1462,7 +1495,7 @@ def _override_payload(override: OverridePart | None) -> dict[str, object] | None
     return payload
 
 
-def _status_view(view: StatusView | None) -> dict[str, object] | None:
+def status_view_payload(view: StatusView | None) -> dict[str, object] | None:
     if view is None:
         return None
     return {"conversation": _status_part(view.conversation), "message": _status_part(view.message)}
@@ -1539,7 +1572,7 @@ def search_payload(answer: SearchAnswer) -> dict[str, object]:
                     {"folder_role": lane.folder_role, "lane_verification": lane.lane_verification}
                     for lane in result.lanes
                 ],
-                "status": _status_view(result.status),
+                "status": status_view_payload(result.status),
             }
             for result in answer.results
         ],
@@ -1619,7 +1652,7 @@ def _read_message(message: ReadMessage) -> dict[str, object]:
         "search_text": message.search_text,
         "truncated": message.truncated,
         "text_omitted": message.text_omitted,
-        "status": _status_view(message.status),
+        "status": status_view_payload(message.status),
         "outlook": _outlook(message.outlook),
     }
 
@@ -1664,7 +1697,7 @@ def override_status_payload(
         "target": {"kind": target_kind, f"{target_kind}_id": target},
         "event": None if event is None else dict(event),
         "status": _status_part(level),
-        "statuses": _status_view(view),
+        "statuses": status_view_payload(view),
         "status_state": state.state,
         "status_stale": state.stale,
         "status_versions": {

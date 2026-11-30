@@ -666,6 +666,21 @@ whatever their tier; they are still returned (`automated: true`), never hidden.
   `versions.automated_senders_count` equal to the number of distinct addresses set; check that
   number, not the addresses. To undo, remove the variable (or set it empty) and recreate.
 
+### 13.5 Mail status in the context (WP-MCS)
+
+`meetings.context.read` answers each returned message's `status` (the part `communications.search`
+answers), each Meeting's `communications.status_summary` over its whole matched set (with
+`truncated_waiting_on_me`), and `status_state` (communications contract section 15, "As built in
+WP-MCS"). Nothing to enable: it reads the WP-MS2 projection, so before the first `restatus` the
+statuses and summaries are `null` and `status_state` is `not_computed` (section 16.1).
+
+- **Clients refresh their tool lists.** The tool's published field descriptions changed (the
+  payload digest was re-accepted), so after the deploy each connected client (ChatLLM, ChatGPT,
+  Grok) should refresh or reconnect to re-read the tool list; no grant or profile changes.
+- **Check (counts only).** A read states `versions.status_rule` `mail_status_v1` and
+  `status_state` `ready`; compare a Meeting's `status_summary.conversations_total` with its
+  `matched_total` (equal by construction).
+
 ## 14. Mail-status signals (WP-MS1)
 
 Collector 2.1 (`communications_evidence_v2` minor 1) adds per message Outlook's last verb and

@@ -22,7 +22,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import re
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from types import TracebackType
@@ -1153,7 +1153,14 @@ class FakeCommunications(CommunicationsRepository):
     ) -> int:
         return len(self._due_keys(principal_id, rule_version, self_fingerprint, every=every))
 
-    def status_summary(self, principal_id: str, *, rule_version: str) -> CommunicationStatusSummary:
+    def status_summary(
+        self,
+        principal_id: str,
+        *,
+        rule_version: str,
+        finals_of: Collection[str] = (),
+        automated_senders: Sequence[str] = (),
+    ) -> CommunicationStatusSummary:
         state = self.get_status_state(principal_id)
         stale = 0
         for m in self.w.mine(principal_id, self.w.messages):
@@ -1165,7 +1172,31 @@ class FakeCommunications(CommunicationsRepository):
                 or row.self_fingerprint != state.self_fingerprint
             ):
                 stale += 1
-        return CommunicationStatusSummary(state=state, stale=stale)
+        finals: dict[str, tuple[str, bool]] = {}
+        # WP-MCS C1 (F-2): nothing is computed before the first full pass.
+        computed = state is not None and state.full_pass_rule_version is not None
+        for message_id in sorted(set(finals_of)) if computed else []:
+            message = self.w.messages.get((principal_id, message_id))
+            if message is None:
+                continue
+            final = self.final_conversation_status(principal_id, message_id, automated_senders)
+            if final is None:
+                continue
+            deciding: (
+                CommunicationMessageStatusRecord | CommunicationConversationStatusRecord | None
+            )
+            if message.conversation_id is None:
+                deciding = self.w.statuses.get((principal_id, message_id))
+            else:
+                deciding = self.w.conversation_statuses.get((principal_id, message.conversation_id))
+            assert state is not None  # `computed`
+            finals[message_id] = (
+                final,
+                deciding is None
+                or deciding.rule_version != rule_version
+                or deciding.self_fingerprint != state.self_fingerprint,
+            )
+        return CommunicationStatusSummary(state=state, stale=stale, finals=finals)
 
     def list_status_views(
         self, principal_id: str, message_ids: Sequence[str]

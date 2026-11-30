@@ -24,7 +24,9 @@ sections 3.4 and 3.8-3.11; rulings D3-D6, D8, D11, D13, A-3):
   a withheld or truncated body even with the table CHECK dropped;
 * coverage `complete`, `partial` and `none` with the gaps, per Meeting;
 * the `no_inputs` state and the `missing[]` codes; foreign rows never read;
-* the statement count: 1 Meeting costs exactly what 10 cost;
+* the statement count: 1 Meeting costs exactly what 10 cost (WP-MCS: 2 more,
+  the mail status, computed or not; 1 more with a state row but no full pass,
+  WP-MCS C1 F-2);
 * every statement reaches the partition for every table it names.
 
 Every identifier, subject, text, address and number here is synthetic.
@@ -44,6 +46,7 @@ from sqlalchemy import Engine, event, text, update
 from sqlalchemy.engine import Connection
 
 from my_pa.application.commands import Command, CreateMeeting
+from my_pa.application.communications_status import CommunicationsRestatus
 from my_pa.application.meeting_context import (
     MAX_BRIDGE_ADDRESSES,
     MeetingContext,
@@ -1026,8 +1029,33 @@ def test_one_meeting_costs_the_same_statements_as_ten(scene: Scene) -> None:
     with _statements(scene.engine) as ten:
         assert len(scene.read(ids).meetings) == 10
     # WP5-R1 F-9: 14 + 1 per source -- 7 inputs + 2 versions + 1 + 1 per source
-    # (coverage) + self + bridge + the candidate statement + the lanes.
-    assert len(one) == len(ten) == 14 + _SOURCES
+    # (coverage) + self + bridge + the candidate statement + the lanes; WP-MCS: + 2,
+    # the mail status. Before any status pass: the state row's read and the
+    # count of messages lacking a row (the join is skipped, nothing is computed);
+    # with a state row but no full pass, + 1 (WP-MCS C1, F-2).
+    assert len(one) == len(ten) == 16 + _SOURCES
+    # WP-MCS C1 (F-2): a state row but no full pass yet (a run that left keys due):
+    # the state row's read alone -- its finals not evaluated, the join skipped.
+    restatus = CommunicationsRestatus(unit_of_work=unit_of_work(scene.engine))
+    restatus.restatus(scene.principal_id, limit=1)
+    with _statements(scene.engine) as one:
+        answer = scene.read(ids[:1])
+        assert answer.status_state.state == "not_computed"
+        assert answer.meetings[0].communications.status_summary is None
+    with _statements(scene.engine) as ten:
+        assert len(scene.read(ids).meetings) == 10
+    assert len(one) == len(ten) == 15 + _SOURCES
+    # Computed: the state row (with its stale count) and the status join.
+    restatus.restatus(scene.principal_id)
+    with _statements(scene.engine) as one:
+        answer = scene.read(ids[:1])
+        assert answer.status_state.state == "ready"
+        assert answer.meetings[0].communications.messages[0].status is not None
+    with _statements(scene.engine) as ten:
+        answer = scene.read(ids)
+        assert all(m.communications.status_summary for m in answer.meetings)
+    assert len(one) == len(ten) == 16 + _SOURCES
+    assert sum("communication_status_messages" in s for s, _ in ten) == 2
 
 
 _TABLE: Final = re.compile(r"(?:FROM|JOIN) knowledge\.(\w+)(?: AS (\w+))?")
@@ -1040,9 +1068,11 @@ def test_every_statement_reaches_the_partition_for_every_table_it_names(scene: S
     table, so one occurrence's predicate cannot stand in for another's (M3).
     """
     ids = _count_world(scene)
+    # WP-MCS: with the status computed, so the status join is among them.
+    CommunicationsRestatus(unit_of_work=unit_of_work(scene.engine)).restatus(scene.principal_id)
     with _statements(scene.engine) as seen:
         scene.read(ids[:2])
-    assert len(seen) == 14 + _SOURCES
+    assert len(seen) == 16 + _SOURCES
     (candidate,) = [s for s, _ in seen if "number_hits" in s]
     aliases = [
         alias for table, alias in _TABLE.findall(candidate) if table == "communication_messages"

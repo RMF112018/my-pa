@@ -52,7 +52,19 @@ from my_pa.application.chatllm_data_profile import (
     desired_effective_capabilities,
 )
 from my_pa.application.commands import Command, ReadMeetingContext
-from my_pa.application.communications_search import Flags, Lane, LaneState, RangeCoverageView
+from my_pa.application.communications_search import (
+    STATUS_NOT_COMPUTED,
+    STATUS_PARTIAL_STALE,
+    STATUS_READY,
+    Flags,
+    Lane,
+    LaneState,
+    OverridePart,
+    RangeCoverageView,
+    StatusPart,
+    StatusState,
+    StatusView,
+)
 from my_pa.application.errors import ErrorCode, InvalidRequestError, SafeDetail, UnsupportedError
 from my_pa.application.meeting_context import (
     CONTEXT_TIERS,
@@ -63,6 +75,7 @@ from my_pa.application.meeting_context import (
     ContextInputs,
     ContextMessage,
     ContextState,
+    ContextStatusSummary,
     ContextVersions,
     MatchReason,
     MeetingContext,
@@ -100,6 +113,8 @@ from my_pa.contracts.v1.envelope import ResponseEnvelope
 from my_pa.contracts.v1.meetings import MeetingProviderBindingView
 from my_pa.domain.communications.corpus import Interval
 from my_pa.domain.communications.coverage import RangeState
+from my_pa.domain.communications.mail_status import MailStatus
+from my_pa.domain.communications.mail_status import StatusBasis as MailStatusBasis
 from my_pa.domain.communications.model import (
     BodyState,
     CoverageState,
@@ -377,6 +392,18 @@ def _sample_answer() -> MeetingContextAnswer:
         search_text_version="comms_search_text_v2",
         flags=Flags(False, False, False, False, ("text_capped",)),
         lanes=(Lane("inbox", "verified"),),
+        # WP-MCS: both levels filled, the conversation's decided by an override.
+        status=StatusView(
+            conversation=StatusPart(
+                "waiting_on_me",
+                "override",
+                (),
+                ("cmsg_ctxsample000001",),
+                stale=False,
+                override=OverridePart("csov_sample0000001", "waiting_on_me", START, True),
+            ),
+            message=StatusPart("replied", "threaded", ("threaded_in_reply_to",), (), True),
+        ),
     )
     communications = CommunicationsContext(
         state=ContextState.OK,
@@ -396,6 +423,16 @@ def _sample_answer() -> MeetingContextAnswer:
         truncated=False,
         messages=(message,),
         coverage=coverage,
+        status_summary=ContextStatusSummary(
+            conversations_total=1,
+            by_status={
+                status.value: int(status is MailStatus.WAITING_ON_ME) for status in MailStatus
+            },
+            without_status=0,
+            stale=0,
+            waiting_on_me_conversations_total=1,
+            truncated_waiting_on_me=False,
+        ),
     )
     meeting = MeetingContextInput(
         meeting_id="mtg_ctxsample000001",
@@ -430,6 +467,7 @@ def _sample_answer() -> MeetingContextAnswer:
         per_meeting_limit=15,
         versions=ContextVersions(("comms_search_text_v2",), "v", 0),
         self_addresses=SelfAddresses(SelfAddressState.DERIVED, 1, 1),
+        status_state=StatusState(STATUS_PARTIAL_STALE, 1),
     )
 
 
@@ -476,7 +514,8 @@ def test_the_field_descriptions_state_inert_data_and_every_state_and_code() -> N
         the communications section, or everything else."""
         if len(path) < 3 or path[:2] != ("meetings", "communications"):
             return ids
-        return limit if path[2] in {"messages", "matched_total", "truncated"} else lookback
+        page = {"messages", "matched_total", "truncated", "status_summary"}
+        return limit if path[2] in page else lookback
 
     payload = context_payload(_sample_answer())
     paths = _fields(payload)
@@ -493,6 +532,20 @@ def test_the_field_descriptions_state_inert_data_and_every_state_and_code() -> N
         ("meetings", "communications", "coverage", "lanes", "latest_state"),
         ("meetings", "communications", "messages", "lanes", "lane_verification"),
         ("self_addresses", "state"),
+        # WP-MCS: the status parts, the override and the summary.
+        (
+            "meetings",
+            "communications",
+            "messages",
+            "status",
+            "conversation",
+            "override",
+            "event_id",
+        ),
+        ("meetings", "communications", "messages", "status", "message", "evidence_message_ids"),
+        ("meetings", "communications", "status_summary", "truncated_waiting_on_me"),
+        ("status_state",),
+        ("versions", "status_rule"),
     ):
         assert needed in paths, needed
     unnamed = [path for path in sorted(paths) if not _word(path[-1], section(path))]
@@ -551,6 +604,10 @@ def test_the_field_descriptions_state_inert_data_and_every_state_and_code() -> N
         closed(enum.__name__, lookback, enum)
     for enum in (BodyState, FolderRole, LaneVerification, SearchTextFlag, TitleMatch):
         closed(f"{enum.__name__} (messages)", limit, enum)
+    # WP-MCS: the mail status vocabulary, its basis and the answer's status state.
+    closed("MailStatus (messages)", limit, MailStatus)
+    closed("mail StatusBasis (messages)", limit, MailStatusBasis)
+    closed("status_state", ids, (STATUS_READY, STATUS_PARTIAL_STALE, STATUS_NOT_COMPUTED))
     # What the sample's counts state of themselves: their basis and unit.
     meetings: list[dict[str, Any]] = payload["meetings"]  # type: ignore[assignment]
     counts = [entry for context in meetings for entry in context["pulse"].get("counts", ())]

@@ -87,8 +87,9 @@ from tests.unit.project_reports_reads_service_cases import (
 
 pytestmark = pytest.mark.database
 
-#: The communications part of a batch (WP5-C ruling C-1): 14 + 1 per source.
-COMMUNICATIONS_STATEMENTS: Final = 14 + _SOURCES
+#: The communications part of a batch (WP5-C ruling C-1): 14 + 1 per source; WP-MCS: + 2,
+#: the mail status (the state row, then the count lacking one or the status join).
+COMMUNICATIONS_STATEMENTS: Final = 16 + _SOURCES
 
 
 @pytest.fixture(autouse=True)

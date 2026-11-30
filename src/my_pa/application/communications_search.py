@@ -113,6 +113,7 @@ from my_pa.domain.communications.mail_status import (
     FinalStatus,
     MailStatus,
     StatusReason,
+    conversation_decider,
     finalize_conversation,
     finalize_message,
 )
@@ -950,6 +951,8 @@ class CommunicationsReads:
         WP-MS3: a level decided by an override carries it (`override`), with the
         owner's reason only `with_reasons` (`communications.read`); a
         conversation override is answered as stored, stage B never reaching it.
+        A conversation whose basis is `override` through a member's message
+        override names that member's event (C1, N-2), from the same rows.
         """
         fingerprint = (
             None if status_summary.state is None else status_summary.state.self_fingerprint
@@ -986,8 +989,9 @@ class CommunicationsReads:
                     conversation = None
                 else:
                     group = members.get(row.conversation_id, [])
+                    facts = [(_stored(v.status), v.message_time, v.sender_address) for v in group]
                     whole = finalize_conversation(
-                        [(_stored(v.status), v.message_time, v.sender_address) for v in group],
+                        facts,
                         automated=automated,
                         override=None
                         if stored.active_override_event_id is None
@@ -998,16 +1002,27 @@ class CommunicationsReads:
                             stored.evidence_message_ids,
                         ),
                     )
+                    decided = _override_part(
+                        stored,
+                        view.conversation_override_reason if with_reasons else None,
+                    )
+                    if decided is None and whole.basis is StoredBasis.OVERRIDE:
+                        # N-2: a member's message override decided the conversation;
+                        # name that event (its row is in the same statement's answer).
+                        decider = conversation_decider(facts, automated=automated)
+                        member = next((v for v in group if v.status.message_id == decider), None)
+                        if member is not None:
+                            decided = _override_part(
+                                member.status,
+                                member.override_reason if with_reasons else None,
+                            )
                     conversation = _part(
                         whole,
                         stored.rule_version != RULE_VERSION
                         or stored.self_fingerprint != fingerprint,
                         stored.latest_message_time,
                         coverage,
-                        _override_part(
-                            stored,
-                            view.conversation_override_reason if with_reasons else None,
-                        ),
+                        decided,
                     )
             answers[row.message_id] = (
                 StatusView(conversation=conversation, message=message),

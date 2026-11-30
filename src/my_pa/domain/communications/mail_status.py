@@ -116,6 +116,7 @@ __all__ = [
     "StatusReason",
     "client_state_of",
     "compute_conversation",
+    "conversation_decider",
     "finalize_conversation",
     "finalize_message",
     "forward_note_text",
@@ -1076,6 +1077,29 @@ def finalize_conversation(
         raise ValueError("a conversation has a member")
     if override is not None:
         return override
+    return _decide_conversation(members, automated)[0]
+
+
+def conversation_decider(
+    members: Sequence[tuple[MessageStatus, datetime, str | None]],
+    *,
+    automated: frozenset[str],
+) -> str:
+    """The member whose final status an override-free conversation takes (WP-MS3 C1, N-2).
+
+    The newest member still waiting on me, else the latest member: the one
+    `finalize_conversation` answers the basis and reasons of, so a
+    conversation decided by a member's message override can name that event.
+    """
+    if not members:
+        raise ValueError("a conversation has a member")
+    return _decide_conversation(members, automated)[1]
+
+
+def _decide_conversation(
+    members: Sequence[tuple[MessageStatus, datetime, str | None]],
+    automated: frozenset[str],
+) -> tuple[FinalStatus, str]:
     finals = [
         (
             finalize_message(
@@ -1096,10 +1120,13 @@ def finalize_conversation(
     waiting = [entry for entry in finals if entry[0].status is MailStatus.WAITING_ON_ME]
     if waiting:
         newest = waiting[0][0]
-        return FinalStatus(
-            MailStatus.WAITING_ON_ME,
-            newest.basis,
-            newest.reasons,
-            _dedupe((message_id for _, _, message_id in waiting), MAX_EVIDENCE),
+        return (
+            FinalStatus(
+                MailStatus.WAITING_ON_ME,
+                newest.basis,
+                newest.reasons,
+                _dedupe((message_id for _, _, message_id in waiting), MAX_EVIDENCE),
+            ),
+            waiting[0][2],
         )
-    return finals[0][0]
+    return finals[0][0], finals[0][2]

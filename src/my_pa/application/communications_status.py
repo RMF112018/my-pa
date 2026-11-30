@@ -111,6 +111,8 @@ type StatusKey = tuple[str | None, str | None]
 class RestatusReport:
     dry_run: bool
     verify: bool
+    #: Whether the run reached every key it was asked about (`keys_deferred` is 0).
+    complete: bool
     rule_version: str
     self_state: str
     counts: Mapping[str, int]
@@ -513,61 +515,64 @@ class CommunicationsRestatus:
         self,
         principal_id: str,
         *,
-        limit: int = DEFAULT_RESTATUS_LIMIT,
+        limit: int | None = None,
         dry_run: bool = False,
         verify: bool = False,
     ) -> RestatusReport:
-        if type(limit) is not int or not 1 <= limit <= MAX_RESTATUS_LIMIT:
+        """Recompute (or, with `verify`, compare) the due keys.
+
+        `limit` bounds the keys of one run: `DEFAULT_RESTATUS_LIMIT` when `None`,
+        except under `verify`, where `None` means every key (paged by
+        `STATUS_BATCH`, no cap) and an explicit `limit` that leaves keys
+        unchecked reports them in `keys_deferred` with `complete` false.
+        """
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= MAX_RESTATUS_LIMIT):
             raise ValueError("a restatus limit is an integer in [1, MAX_RESTATUS_LIMIT]")
         counts: Counter[str] = Counter(dict.fromkeys(RESTATUS_COUNT_KEYS, 0))
         now = self._clock()
+        if verify and not dry_run:
+            return self._verify(principal_id, limit, counts, now)
+        bound = DEFAULT_RESTATUS_LIMIT if limit is None else limit
         with self._unit_of_work() as unit:
             repository = unit.communications
             self_set = current_self(repository, principal_id)
-            if (
-                not dry_run
-                and not verify
-                and _refresh_state(repository, principal_id, self_set, now)
-            ):
+            if dry_run:
+                total = repository.count_status_due(
+                    principal_id,
+                    rule_version=RULE_VERSION,
+                    self_fingerprint=self_set.fingerprint,
+                    every=verify,
+                )
+                checked = total if verify and limit is None else min(total, bound)
+                counts["keys_checked"] = checked
+                counts["keys_deferred"] = total - checked
+                return self._report(dry_run=True, verify=verify, self_set=self_set, counts=counts)
+            if _refresh_state(repository, principal_id, self_set, now):
                 counts["self_changed"] += 1
             keys = repository.list_status_due(
                 principal_id,
                 rule_version=RULE_VERSION,
                 self_fingerprint=self_set.fingerprint,
-                every=verify,
-                limit=limit,
+                limit=bound,
             )
-            total = (
-                len(keys)
-                if verify
-                else repository.count_status_due(
-                    principal_id,
-                    rule_version=RULE_VERSION,
-                    self_fingerprint=self_set.fingerprint,
-                )
+            total = repository.count_status_due(
+                principal_id, rule_version=RULE_VERSION, self_fingerprint=self_set.fingerprint
             )
         counts["keys_checked"] = len(keys)
-        counts["keys_deferred"] = max(total - len(keys), 0) if not verify else 0
-        if dry_run:
-            return self._report(dry_run=True, verify=verify, self_set=self_set, counts=counts)
+        counts["keys_deferred"] = max(total - len(keys), 0)
         for batch in _batches(keys, STATUS_BATCH):
             local: Counter[str] = Counter()
             try:
                 with self._unit_of_work() as unit:
                     repository = unit.communications
                     computed = compute_keys(repository, principal_id, batch, self_set, now)
-                    if verify:
-                        local["verify_mismatches"] += _mismatches(
-                            repository, principal_id, computed
-                        )
-                    else:
-                        local["keys_recomputed"] += len(batch)
-                        _write(repository, principal_id, computed, local)
+                    local["keys_recomputed"] += len(batch)
+                    _write(repository, principal_id, computed, local)
             except Exception:  # this batch rolls back; the run continues
                 counts["batches_failed"] += 1
                 continue
             counts.update(local)
-        if not verify and not counts["batches_failed"]:
+        if not counts["batches_failed"]:
             with self._unit_of_work() as unit:
                 repository = unit.communications
                 remaining = repository.count_status_due(
@@ -579,7 +584,51 @@ class CommunicationsRestatus:
                 ):
                     _refresh_state(repository, principal_id, self_set, now, full_pass=True)
                     counts["full_pass_recorded"] = 1
-        return self._report(dry_run=False, verify=verify, self_set=self_set, counts=counts)
+        return self._report(dry_run=False, verify=False, self_set=self_set, counts=counts)
+
+    def _verify(
+        self, principal_id: str, limit: int | None, counts: Counter[str], now: datetime
+    ) -> RestatusReport:
+        """Every key (or the first `limit`), a page of `STATUS_BATCH` per transaction."""
+        with self._unit_of_work() as unit:
+            repository = unit.communications
+            self_set = current_self(repository, principal_id)
+            total = repository.count_status_due(
+                principal_id,
+                rule_version=RULE_VERSION,
+                self_fingerprint=self_set.fingerprint,
+                every=True,
+            )
+        after: str | None = None
+        while limit is None or counts["keys_checked"] < limit:
+            left = None if limit is None else limit - counts["keys_checked"]
+            size = STATUS_BATCH if left is None else min(STATUS_BATCH, left)
+            with self._unit_of_work() as unit:
+                page = unit.communications.list_status_due(
+                    principal_id,
+                    rule_version=RULE_VERSION,
+                    self_fingerprint=self_set.fingerprint,
+                    every=True,
+                    after=after,
+                    limit=size,
+                )
+            if not page:
+                break
+            counts["keys_checked"] += len(page)
+            after = page[-1][0] or page[-1][1]
+            try:
+                with self._unit_of_work() as unit:
+                    repository = unit.communications
+                    computed = compute_keys(repository, principal_id, page, self_set, now)
+                    mismatches = _mismatches(repository, principal_id, computed)
+            except Exception:  # this batch rolls back; the run continues
+                counts["batches_failed"] += 1
+            else:
+                counts["verify_mismatches"] += mismatches
+            if len(page) < size:
+                break
+        counts["keys_deferred"] = 0 if limit is None else max(total - counts["keys_checked"], 0)
+        return self._report(dry_run=False, verify=True, self_set=self_set, counts=counts)
 
     @staticmethod
     def _report(
@@ -588,6 +637,7 @@ class CommunicationsRestatus:
         return RestatusReport(
             dry_run=dry_run,
             verify=verify,
+            complete=counts["keys_deferred"] == 0,
             rule_version=RULE_VERSION,
             self_state=self_set.state.value,
             counts=dict(sorted(counts.items())),

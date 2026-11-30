@@ -304,6 +304,7 @@ class _Restatus:
         return RestatusReport(
             dry_run=False,
             verify=False,
+            complete=True,
             rule_version="mail_status_v1",
             self_state="derived",
             counts=dict.fromkeys(RESTATUS_COUNT_KEYS, 0),

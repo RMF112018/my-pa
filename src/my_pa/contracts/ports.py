@@ -15662,9 +15662,9 @@ class CommunicationsRepository(ABC):
 
     @abstractmethod
     def count_status_due(
-        self, principal_id: str, *, rule_version: str, self_fingerprint: str
+        self, principal_id: str, *, rule_version: str, self_fingerprint: str, every: bool = False
     ) -> int:
-        """How many distinct keys `list_status_due` would answer with no limit."""
+        """How many distinct keys `list_status_due` (with `every`) would answer with no limit."""
 
     @abstractmethod
     def status_summary(self, principal_id: str, *, rule_version: str) -> CommunicationStatusSummary:

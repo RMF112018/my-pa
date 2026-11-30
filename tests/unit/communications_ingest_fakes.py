@@ -1038,9 +1038,9 @@ class FakeCommunications(CommunicationsRepository):
         return tuple(key for _, key in keys[:limit])
 
     def count_status_due(
-        self, principal_id: str, *, rule_version: str, self_fingerprint: str
+        self, principal_id: str, *, rule_version: str, self_fingerprint: str, every: bool = False
     ) -> int:
-        return len(self._due_keys(principal_id, rule_version, self_fingerprint, every=False))
+        return len(self._due_keys(principal_id, rule_version, self_fingerprint, every=every))
 
     def status_summary(self, principal_id: str, *, rule_version: str) -> CommunicationStatusSummary:
         state = self.get_status_state(principal_id)

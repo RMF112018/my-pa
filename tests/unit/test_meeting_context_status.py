@@ -100,6 +100,11 @@ class Mail:
                 ],
             ),
         )
+        # A later day, so day 18 is a coverage gap after conv-9's owner message.
+        self.scene.ingest(
+            "b-comms.json",
+            pub(19, [rec(8, conv="conv-8", when="2026-11-19T12:00:00Z")]),
+        )
         self.restatus()
         self.override(7)
 
@@ -264,6 +269,8 @@ def test_each_returned_message_carries_exactly_the_search_status(mail: Mail) -> 
     replied = context[mail.id(1)]["message"]
     assert (replied["status"], replied["basis"]) == ("replied", "outlook")
     assert context[mail.id(9)]["message"]["status"] == "waiting_on_others"
+    # The search's read-time coverage reason (never stored, never on a read).
+    assert "coverage_incomplete_since" in context[mail.id(9)]["message"]["reasons"]
 
 
 def test_the_status_agrees_with_the_read_and_never_answers_the_override_reason(

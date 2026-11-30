@@ -873,3 +873,63 @@ SELECT rule_version, self_state, full_pass_rule_version FROM knowledge.communica
 
 `4c1d7e0b9a52`'s downgrade refuses (`restrict_violation`) while any status table holds a row; it
 deletes nothing. The tables refuse DELETE and TRUNCATE.
+
+## 17. Mail status overrides (WP-MS3)
+
+The revision `e8c38d87a8c4` adds the owner's status overrides (contract sections 0.9, 5.7 and
+16; ADR-022 decision 15a): the append-only `communication_status_override_events`, the override
+projection columns on both status tables and the audit vocabulary (330 capabilities, 75
+purposes). The two writes `communications.status.set_override` and
+`communications.status.clear_override` are served only with `MY_PA_COMMUNICATIONS_ENABLED` on;
+there is no switch of their own. A write appends at most one event and recomputes the target's
+conversation in the same transaction; it never touches the evidence tables.
+
+### 17.1 Activation (operator-gated; WP-MS4)
+
+1. Back up, then migrate to `e8c38d87a8c4` (after `4c1d7e0b9a52`). The revision rewrites no
+   existing row: the three new columns are nullable or default `false`, and an override-free
+   row's inputs digest is unchanged, so `restatus --verify` stays `0` across the upgrade.
+2. `restatus --verify` (section 16.2): `verify_mismatches` `0`, `complete` `true`.
+3. Apply ChatLLM `chatllm-data-v22` with `profile-plan` then `profile-apply` for **each** of
+   ChatLLM, ChatGPT and Grok (grant parity): with the switch on the plan adds exactly the two
+   writes, as write grants (`--write`) under `communications_status_authoring`, beside the four
+   reads under `communications_read`. With the switch off v22 desires exactly v21, so a client
+   converged at v21 with the switch off stays healthy.
+4. Grants require remote writes enabled for the client: the purpose is a remote write purpose,
+   so without them the two names are not published.
+
+### 17.2 Operations
+
+- **Who set what.** Counts only, never a reason:
+
+  ```sql
+  SELECT target_kind, action, status, count(*)
+    FROM knowledge.communication_status_override_events GROUP BY 1, 2, 3 ORDER BY 1, 2, 3;
+  SELECT count(*) FILTER (WHERE active_override_event_id IS NOT NULL),
+         count(*) FILTER (WHERE newer_activity_since_override)
+    FROM knowledge.communication_status_conversations;
+  ```
+
+  Each event carries the invocation's `correlation_id`, which joins its `audit_events` row
+  (capability, purpose, outcome). The event cannot say which client wrote it: every remote
+  client is the operator Principal.
+- **Outcomes.** `set`, `unchanged` (no event), `cleared`, `not_set` (no event), `replayed`;
+  `conflict` / `idempotency_key` (the key named another request) and `conflict` / `override`
+  (a concurrent writer won the chain; retry). A remote retry is client-bound: one client's
+  identical retry replays, another client's identical set reaches `unchanged`.
+- **Undo.** An override is undone by `clear_override`, never by a database edit: the events
+  refuse UPDATE, DELETE and TRUNCATE.
+- **Verify.** `restatus --verify` covers the override columns; a status row whose stored override
+  is not its target's active one is due and `restatus` restores it.
+
+### 17.3 Rollback
+
+- **Withhold, keep the data.** Turning `MY_PA_COMMUNICATIONS_ENABLED` off withholds the two
+  writes with the reads (`unsupported`). Revoking the two grants per client (or applying v21)
+  withdraws them from that client only. Existing overrides keep deciding the projection.
+- **Remove the overrides' effect.** Clear each active override with `clear_override`; the
+  projection returns to the rule.
+- **Downgrade.** `e8c38d87a8c4`'s downgrade refuses (`restrict_violation`) while any override
+  event exists, any status row names one, or any audit event names either capability or the
+  purpose; it deletes nothing. Downgrading is therefore only possible before the first override
+  write; after one, roll forward.

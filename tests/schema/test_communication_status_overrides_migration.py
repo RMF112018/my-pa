@@ -2,7 +2,7 @@
 
 `e8c38d87a8c4` is additive on `4c1d7e0b9a52`: it creates the append-only
 `communication_status_override_events`, adds the override projection columns
-to the two status tables, two Q11 link indexes on the signal rows, and restates
+to the two status tables, and restates
 the audit capability (330) and purpose (75) sets. This module proves:
 
 * **the graph** -- directly on `4c1d7e0b9a52` on the one chain; no test here
@@ -68,13 +68,7 @@ MIGRATION: Final = (
 EVENTS: Final = "communication_status_override_events"
 GUARD: Final = "communication_status_override_events_are_append_only"
 TRIGGERS: Final = frozenset({GUARD, "communication_status_override_events_refuse_truncate"})
-INDEXES: Final = frozenset(
-    {
-        "communication_status_override_events_one_head_per_target",
-        "communication_observation_signals_by_reference",
-        "communication_observation_signals_by_in_reply_to",
-    }
-)
+INDEXES: Final = frozenset({"communication_status_override_events_one_head_per_target"})
 NEW_CAPABILITIES: Final = frozenset(
     {"communications.status.set_override", "communications.status.clear_override"}
 )

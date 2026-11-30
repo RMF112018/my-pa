@@ -10,7 +10,11 @@ rulings Q1, Q5, Q9, Q15), on the sole head `4c1d7e0b9a52`. In order it:
 1. sets `lock_timeout` to 10 s for this revision's transaction only
    (`SET LOCAL`), so a lock that cannot be taken aborts the whole revision with
    `55P03` and leaves the database at `4c1d7e0b9a52`; then takes `ACCESS
-   EXCLUSIVE` on `audit_events` and the two WP-MS2 status tables it alters;
+   EXCLUSIVE` on `audit_events` and the two WP-MS2 status tables it alters.
+   It adds no index on the signal rows: on a 4,000-row seed the planner keeps
+   the sequential scan of the Q11 link read with or without a GIN on
+   `reference_ids` and a btree on `in_reply_to` (WP-MS2 R2 debt; the plans are
+   in the WP-MS3 report);
 2. creates `communication_status_override_events` -- one append-only row per
    owner-authored override `set` or `clear` of a message or a conversation:
    the target (exactly one of `message_id`, `conversation_id`, by
@@ -33,10 +37,7 @@ rulings Q1, Q5, Q9, Q15), on the sole head `4c1d7e0b9a52`. In order it:
    admit every non-key column, so the guards are unchanged;
 4. creates the event guards: UPDATE and DELETE refused per row, TRUNCATE
    refused per statement (the `52a829ef718a` precedent);
-5. creates two indexes on `communication_observation_signals` for the Q11 link
-   read (`list_messages_linking_to`): GIN on `reference_ids` and btree on
-   `(principal_id, in_reply_to)` (WP-MS2 R2 debt; EXPLAIN in the WP-MS3 report);
-6. restates `audit_events.capability_is_known` (the `_restate` precedent: `DROP
+5. restates `audit_events.capability_is_known` (the `_restate` precedent: `DROP
    CONSTRAINT` then `ADD CONSTRAINT ... CHECK`) with the frozen sorted set of
    330 names: the 328 `859e93b47a21` left plus exactly
    `communications.status.clear_override` and
@@ -147,24 +148,6 @@ _EVENT_INDEXES: Final = (
         CREATE UNIQUE INDEX communication_status_override_events_one_head_per_target
           ON knowledge.communication_status_override_events
           (principal_id, target_kind, target_key) WHERE supersedes_event_id IS NULL
-        """,
-    ),
-)
-
-#: The Q11 link read's two indexes (WP-MS2 R2 debt).
-_SIGNAL_INDEXES: Final = (
-    (
-        "communication_observation_signals_by_reference",
-        """
-        CREATE INDEX communication_observation_signals_by_reference
-          ON knowledge.communication_observation_signals USING gin (reference_ids)
-        """,
-    ),
-    (
-        "communication_observation_signals_by_in_reply_to",
-        """
-        CREATE INDEX communication_observation_signals_by_in_reply_to
-          ON knowledge.communication_observation_signals (principal_id, in_reply_to)
         """,
     ),
 )
@@ -573,8 +556,6 @@ def upgrade() -> None:
     for table, prefix in _STATUS_TABLES:
         op.execute(_add_override_columns(table, prefix))
     op.execute(_GUARD)
-    for _name, ddl in _SIGNAL_INDEXES:
-        op.execute(ddl)
     _restate("audit_events", "capability_is_known", _CAPABILITIES_AT_THIS_REVISION)
     _restate("audit_events", "purpose_is_known", _PURPOSES_AT_THIS_REVISION)
 
@@ -586,8 +567,6 @@ def downgrade() -> None:
     op.execute(_REFUSE_DOWNGRADE)
     _restate("audit_events", "purpose_is_known", _PURPOSES_BEFORE_THIS_REVISION)
     _restate("audit_events", "capability_is_known", _CAPABILITIES_BEFORE_THIS_REVISION)
-    for name, _ddl in reversed(_SIGNAL_INDEXES):
-        op.execute(f"DROP INDEX {SCHEMA}.{name}")
     op.execute(
         "DROP TRIGGER communication_status_override_events_refuse_truncate "
         f"ON {SCHEMA}.communication_status_override_events"

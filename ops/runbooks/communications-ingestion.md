@@ -304,7 +304,7 @@ Everything here is part of the R-OP-7 consolidated activation and is unexecuted.
      `coverage` is omitted. Never an empty or partial object: it rejects the whole publication
      (`invalid_coverage`). Without `coverage` my-pa never marks a binding `not_seen`.
 3. **The client (R-OP-2, D13).** The reconciliation pass runs through the operator's connected
-   client: activate ChatLLM profile `chatllm-data-v21` (instead of v15; it contains v16 and v17) and grant
+   client: activate ChatLLM profile `chatllm-data-v22` (instead of v15; it contains v16, v17 and v21) and grant
    `meetings.provider.review` and `meetings.provider.reconcile`, with
    `meetings.provider.bind`, to the **operator profile only**, as part of the consolidated
    activation's grants.
@@ -537,7 +537,7 @@ is the operator's:
    names `available`. A restricted MCP database role composition never serves them (its roles
    hold no privilege on the communications tables).
 4. **The grants and the profile.** The client is the operator's connected client. Activate the
-   ChatLLM profile `chatllm-data-v21` (it contains v16 and v17) and grant, to the **operator profile
+   ChatLLM profile `chatllm-data-v22` (it contains v16, v17 and v21) and grant, to the **operator profile
    only**, each with purpose `communications_read`:
 
    | Capability | Purpose |
@@ -594,7 +594,7 @@ counts and the RFIs whose numbers the Meeting or its messages name.
   answers `unsupported`. The `pulse` section is read only with `MY_PA_PROJECT_REPORTS_ENABLED`
   on; off, each Meeting answers `pulse.state` `unavailable` with reason `reads_disabled`.
 - **Purpose.** `communications_read`, the only purpose it permits; no new purpose.
-- **Profile.** ChatLLM `chatllm-data-v21` is v20 plus `meetings.context.read`, `DATA_CONDITIONAL`
+- **Profile.** ChatLLM `chatllm-data-v22` is v21 plus the two WP-MS3 override writes (section 17); v21 is v20 plus `meetings.context.read`, `DATA_CONDITIONAL`
   on the existing `COMMUNICATIONS` prerequisite. With the switch off, v21 desires exactly the
   v20 set.
 - **Grants (documented, not issued).** At the consolidated activation, after the read switch,

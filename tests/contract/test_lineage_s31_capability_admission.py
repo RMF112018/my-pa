@@ -700,18 +700,20 @@ def test_existing_non_lineage_v1_shapes_are_unchanged_by_s31() -> None:
     # Communications intelligence WP4-S5 appends `communications_read` after them.
     # P6 XER import S7-4a appends `schedule_p6_import` and
     # `schedule_p6_configuration` after them, and project-report reads WP4P-S4
-    # `project_reports_read` after those.
-    assert published[-3:] == [
+    # `project_reports_read` after those, and WP-MS3
+    # `communications_status_authoring` last.
+    assert published[-1] == "communications_status_authoring"
+    assert published[-4:-1] == [
         "schedule_p6_import",
         "schedule_p6_configuration",
         "project_reports_read",
     ]
-    assert published[-6:-3] == [
+    assert published[-7:-4] == [
         "file_workspace_read",
         "file_workspace_authoring",
         "communications_read",
     ]
-    assert published[-16:-6] == [
+    assert published[-17:-7] == [
         "lineage_backfill",
         "program_reporting_read",
         "schedule_import",

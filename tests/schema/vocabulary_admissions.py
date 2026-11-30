@@ -87,6 +87,14 @@ CAPABILITY_ADMISSIONS: Final[Mapping[str, tuple[str, frozenset[str]]]] = Mapping
         # Communications intelligence WP5-S1 (ADR-022): the Meeting context read
         # revision admits the name ahead of the domain, which declares it in WP5-S5.
         "meetings_context_read": ("859e93b47a21", frozenset({"meetings.context.read"})),
+        # WP-MS3 (ADR-022 decision 15a): the mail status override revision. The
+        # domain declares the names in the same change.
+        "communications_status_overrides": (
+            "e8c38d87a8c4",
+            frozenset(
+                {"communications.status.set_override", "communications.status.clear_override"}
+            ),
+        ),
     }
 )
 
@@ -104,6 +112,11 @@ PURPOSE_ADMISSIONS: Final[Mapping[str, tuple[str, frozenset[str]]]] = MappingPro
         "communications_read": ("fa18ef3d9bc0", frozenset({"communications_read"})),
         # Project-report reads WP4P-S4: the read vocabulary revision.
         "project_reports_read": ("3b3373d8268e", frozenset({"project_reports_read"})),
+        # WP-MS3 (ADR-022 decision 15a): the mail status override revision.
+        "communications_status_authoring": (
+            "e8c38d87a8c4",
+            frozenset({"communications_status_authoring"}),
+        ),
     }
 )
 

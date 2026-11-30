@@ -344,6 +344,12 @@ def test_every_projection_writer_takes_the_unbounded_lock_before_a_tip_or_a_writ
     scene = Scene()
     _thread(scene)
     assert scene.world.status_locks and all(t is None for _, t in scene.world.status_locks)
+    # restatus's first transaction writes the state row under the lock too.
+    scene.world.status_state.clear()
+    CommunicationsRestatus(
+        unit_of_work=unit_of_work_factory(scene.world), clock=lambda: NOW
+    ).restatus(P)
+    assert scene.world.status_state
     with (
         pytest.raises(AssertionError, match="before lock_status_writers"),
         IngestUnitOfWork(scene.world) as unit,

@@ -31,6 +31,7 @@ from my_pa.domain.communications.mail_status import (
     OverrideFact,
     StatusBasis,
     compute_conversation,
+    conversation_decider,
     finalize_conversation,
     finalize_message,
     inputs_sha256,
@@ -321,3 +322,26 @@ def test_determinism_with_overrides_in_any_order() -> None:
             == digest
         )
     assert members[0].conversation_id == CONV
+
+
+def test_the_conversation_decider_is_the_member_finalize_conversation_takes() -> None:
+    """C1 N-2: the newest member still waiting on me, else the latest member."""
+
+    def stored(message_id: str, status: MailStatus, basis: StatusBasis) -> MessageStatus:
+        return MessageStatus(message_id, CONV, status, basis, (), (message_id,), False)
+
+    older = stored("cmsg_a0000001", MailStatus.WAITING_ON_ME, StatusBasis.INFERRED)
+    newer = stored("cmsg_a0000002", MailStatus.WAITING_ON_ME, StatusBasis.OVERRIDE)
+    latest = stored("cmsg_b0000001", MailStatus.WAITING_ON_OTHERS, StatusBasis.INFERRED)
+    members = [
+        (latest, T0 + timedelta(minutes=20), None),
+        (older, T0, None),
+        (newer, T0 + timedelta(minutes=10), None),
+    ]
+    whole = finalize_conversation(members, automated=frozenset())
+    assert (whole.status, whole.basis) == (MailStatus.WAITING_ON_ME, StatusBasis.OVERRIDE)
+    assert conversation_decider(members, automated=frozenset()) == newer.message_id
+    calm = [m for m in members if m[0] is not newer and m[0] is not older]
+    assert conversation_decider(calm, automated=frozenset()) == latest.message_id
+    with pytest.raises(ValueError):
+        conversation_decider([], automated=frozenset())

@@ -49,6 +49,7 @@ from my_pa.contracts.ports import (
     CommunicationMessageStatusRecord,
     CommunicationsRepository,
     CommunicationStatusFactsRecord,
+    CommunicationStatusOverrideEventRecord,
     CommunicationStatusSignalRecord,
     CommunicationStatusStateRecord,
     UnitOfWork,
@@ -57,8 +58,10 @@ from my_pa.domain.common.time import utc_now
 from my_pa.domain.communications.mail_status import (
     RULE_VERSION,
     ConversationStatus,
+    MailStatus,
     MessageFacts,
     MessageStatus,
+    OverrideFact,
     SelfSet,
     SignalObservation,
     compute_conversation,
@@ -77,7 +80,9 @@ __all__ = [
     "CommunicationsRestatus",
     "RestatusReport",
     "StatusKey",
+    "active_overrides",
     "current_self",
+    "recompute_keys",
     "recompute_touched",
 ]
 
@@ -231,6 +236,7 @@ def _message_row(
     status: MessageStatus, self_set: SelfSet, digest: str, now: datetime
 ) -> CommunicationMessageStatusRecord:
     client = status.client
+    override = status.override
     return CommunicationMessageStatusRecord(
         message_id=status.message_id,
         conversation_id=status.conversation_id,
@@ -249,12 +255,16 @@ def _message_row(
         self_fingerprint=self_set.fingerprint,
         inputs_sha256=digest,
         computed_at=now,
+        active_override_event_id=None if override is None else override.event_id,
+        active_override_recorded_at=None if override is None else override.recorded_at,
+        newer_activity_since_override=status.newer_activity_since_override,
     )
 
 
 def _conversation_row(
     conversation: ConversationStatus, self_set: SelfSet, digest: str, now: datetime
 ) -> CommunicationConversationStatusRecord:
+    override = conversation.override
     return CommunicationConversationStatusRecord(
         conversation_id=conversation.conversation_id,
         rule_version=RULE_VERSION,
@@ -267,7 +277,24 @@ def _conversation_row(
         self_fingerprint=self_set.fingerprint,
         inputs_sha256=digest,
         computed_at=now,
+        active_override_event_id=None if override is None else override.event_id,
+        active_override_recorded_at=None if override is None else override.recorded_at,
+        newer_activity_since_override=conversation.newer_activity_since_override,
     )
+
+
+def active_overrides(
+    tips: Iterable[CommunicationStatusOverrideEventRecord],
+) -> tuple[dict[str, OverrideFact], dict[str, OverrideFact]]:
+    """`(by message_id, by conversation_id)`: the chain tips that are a `set` (ruling Q5)."""
+    messages: dict[str, OverrideFact] = {}
+    conversations: dict[str, OverrideFact] = {}
+    for tip in tips:
+        if tip.action != "set" or tip.status is None:
+            continue
+        fact = OverrideFact(tip.event_id, MailStatus(tip.status), tip.recorded_at)
+        (messages if tip.target_kind == "message" else conversations)[tip.target_key] = fact
+    return messages, conversations
 
 
 def _same(
@@ -317,6 +344,15 @@ def compute_keys(
         )
     linked_candidates = [facts[m] for m in sorted(set(linking))]
     owners = self_set.addresses
+    # WP-MS3 (precedence step 1): the active overrides of the members and their
+    # conversations, one statement.
+    message_overrides, conversation_overrides = active_overrides(
+        repository.list_status_override_tips(
+            principal_id,
+            message_ids=sorted(member_ids),
+            conversation_ids=sorted({c for c in (m.conversation_id for m in members) if c}),
+        )
+    )
     computed: list[_Computed] = []
     for key in sorted(groups, key=lambda k: k[0] or k[1] or ""):
         group = groups[key]
@@ -331,8 +367,14 @@ def compute_keys(
             and not {a.strip().casefold() for a in m.from_addresses}.isdisjoint(owners)
             and not _link_tokens(m).isdisjoint(group_tokens)
         ]
-        statuses, conversation = compute_conversation(group, linked, self_set)
-        digest = inputs_sha256(group, linked, self_set)
+        own = {m: message_overrides[m] for m in sorted(group_ids) if m in message_overrides}
+        whole = None if key[0] is None else conversation_overrides.get(key[0])
+        statuses, conversation = compute_conversation(
+            group, linked, self_set, message_overrides=own, conversation_override=whole
+        )
+        digest = inputs_sha256(
+            group, linked, self_set, message_overrides=own, conversation_override=whole
+        )
         computed.append(
             _Computed(
                 messages=tuple(_message_row(s, self_set, digest, now) for s in statuses),
@@ -455,6 +497,34 @@ def affected_keys(
             )
         }
     return keys
+
+
+def recompute_keys(
+    unit: UnitOfWork,
+    principal_id: str,
+    keys: Iterable[StatusKey],
+    *,
+    now: datetime,
+) -> Counter[str]:
+    """Recompute exactly `keys` inside the caller's transaction (the override write, D0 section 4).
+
+    An override changes only its target's status, so no linked conversation
+    (Q11) is recomputed with it.
+    """
+    repository = unit.communications
+    counts: Counter[str] = Counter()
+    self_set = current_self(repository, principal_id)
+    if _refresh_state(repository, principal_id, self_set, now):
+        counts["self_changed"] += 1
+    wanted = set(keys)
+    counts["keys_recomputed"] += len(wanted)
+    _write(
+        repository,
+        principal_id,
+        compute_keys(repository, principal_id, wanted, self_set, now),
+        counts,
+    )
+    return counts
 
 
 def recompute_touched(

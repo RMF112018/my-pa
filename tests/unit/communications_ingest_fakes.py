@@ -26,7 +26,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from types import TracebackType
-from typing import Any
+from typing import Any, Final
 
 from my_pa.contracts.ports import (
     CommunicationConversationStatusRecord,
@@ -48,6 +48,7 @@ from my_pa.contracts.ports import (
     CommunicationSnapshotTally,
     CommunicationsRepository,
     CommunicationStatusFactsRecord,
+    CommunicationStatusOverrideEventRecord,
     CommunicationStatusSignalRecord,
     CommunicationStatusStateRecord,
     CommunicationStatusSummary,
@@ -85,6 +86,61 @@ _STATES = frozenset({"absent", "invalid", "present"})
 _FLAG_STATES = frozenset({"absent", "invalid", "present", "unrecognized"})
 _FLAG_STATUSES = frozenset({"complete", "flagged", "not_flagged"})
 _HEX = re.compile(r"[0-9a-f]+")
+
+
+_SETTABLE: Final = frozenset(
+    {
+        "replied",
+        "forwarded_for_action",
+        "forwarded_for_reference",
+        "forwarded",
+        "waiting_on_me",
+        "waiting_on_others",
+        "no_action_needed",
+    }
+)
+_CSOV: Final = re.compile(r"^csov_[A-Za-z0-9]{8,64}$")
+
+
+def override_event_violations(event: CommunicationStatusOverrideEventRecord) -> list[str]:
+    """The migration C CHECKs an override event row breaks, by constraint name."""
+    found: list[str] = []
+
+    def check(name: str, holds: bool) -> None:
+        if not holds:
+            found.append(name)
+
+    check("event_id_is_an_opaque_identifier", bool(_CSOV.match(event.event_id)))
+    check(
+        "supersedes_event_id_is_an_opaque_identifier",
+        event.supersedes_event_id is None or bool(_CSOV.match(event.supersedes_event_id)),
+    )
+    check("an_override_target_kind_is_known", event.target_kind in {"message", "conversation"})
+    check(
+        "an_override_names_exactly_its_one_target",
+        (event.target_kind == "message")
+        == (event.message_id is not None and event.conversation_id is None)
+        and (event.target_kind == "conversation")
+        == (event.conversation_id is not None and event.message_id is None),
+    )
+    check("an_override_action_is_known", event.action in {"set", "clear"})
+    check("an_override_status_is_settable", event.status is None or event.status in _SETTABLE)
+    check(
+        "an_override_status_is_present_exactly_when_set",
+        (event.action == "set") == (event.status is not None),
+    )
+    check(
+        "an_override_clear_supersedes_an_event",
+        event.action == "set" or event.supersedes_event_id is not None,
+    )
+    check("an_override_reason_is_bounded", 1 <= len(event.reason) <= 500)
+    check("an_override_idempotency_key_is_bounded", 1 <= len(event.idempotency_key) <= 128)
+    check(
+        "an_override_request_digest_is_sha256",
+        bool(re.fullmatch(r"[0-9a-f]{64}", event.request_sha256)),
+    )
+    check("an_override_never_supersedes_itself", event.supersedes_event_id != event.event_id)
+    return found
 
 
 def signal_row_violations(row: CommunicationObservationSignalsRecord) -> list[str]:
@@ -176,6 +232,10 @@ class IngestWorld:
         default_factory=dict
     )
     status_state: dict[tuple[str], CommunicationStatusStateRecord] = field(default_factory=dict)
+    #: WP-MS3: override events by `(principal, event_id)`, in append order.
+    overrides: dict[tuple[str, str], CommunicationStatusOverrideEventRecord] = field(
+        default_factory=dict
+    )
     writes: list[str] = field(default_factory=list)
     commits: int = 0
     rollbacks: int = 0
@@ -219,6 +279,7 @@ class IngestWorld:
                 self.statuses,
                 self.conversation_statuses,
                 self.status_state,
+                self.overrides,
             )
         )
 
@@ -244,6 +305,7 @@ _ROWS = (
     "statuses",
     "conversation_statuses",
     "status_state",
+    "overrides",
 )
 
 
@@ -978,6 +1040,7 @@ class FakeCommunications(CommunicationsRepository):
                 raise GuardRefusalError("only_a_waiting_message_status_is_automation_sensitive")
             if not 1 <= len(row.evidence_message_ids) <= 10 or len(row.reasons) > 12:
                 raise GuardRefusalError("a_message_status_has_bounded_evidence")
+            self._override_columns(principal_id, "message", row)
             self.w.statuses[(principal_id, row.message_id)] = row
         return len(rows)
 
@@ -992,8 +1055,26 @@ class FakeCommunications(CommunicationsRepository):
                 raise GuardRefusalError(
                     "a_conversation_status_names_a_latest_message_of_its_principal"
                 )
+            self._override_columns(principal_id, "conversation", row)
             self.w.conversation_statuses[(principal_id, row.conversation_id)] = row
         return len(rows)
+
+    def _override_columns(
+        self,
+        principal_id: str,
+        prefix: str,
+        row: CommunicationMessageStatusRecord | CommunicationConversationStatusRecord,
+    ) -> None:
+        """Migration C's CHECKs and foreign key on the override projection columns."""
+        event = row.active_override_event_id
+        if (event is None) != (row.active_override_recorded_at is None):
+            raise GuardRefusalError(f"a_{prefix}_status_override_time_has_its_event")
+        if (event is not None) != (row.basis == "override"):
+            raise GuardRefusalError(f"a_{prefix}_status_override_basis_has_its_event")
+        if event is None and row.newer_activity_since_override:
+            raise GuardRefusalError(f"a_{prefix}_status_newer_activity_has_its_override")
+        if event is not None and (principal_id, event) not in self.w.overrides:
+            raise GuardRefusalError(f"a_{prefix}_status_override_names_an_event_of_its_principal")
 
     def get_status_state(self, principal_id: str) -> CommunicationStatusStateRecord | None:
         return self.w.status_state.get((principal_id,))
@@ -1008,11 +1089,28 @@ class FakeCommunications(CommunicationsRepository):
         keys: dict[str, tuple[str | None, str | None]] = {}
         for m in self.w.mine(principal_id, self.w.messages):
             row = self.w.statuses.get((principal_id, m.message_id))
+            conversation_row = (
+                None
+                if m.conversation_id is None
+                else self.w.conversation_statuses.get((principal_id, m.conversation_id))
+            )
             due = (
                 every
                 or row is None
                 or row.rule_version != rule_version
                 or row.self_fingerprint != self_fingerprint
+                # WP-MS3: the stored override is not the target's active one.
+                or row.active_override_event_id
+                != self._active_override(principal_id, "message", m.message_id)
+                or (
+                    m.conversation_id is not None
+                    and (
+                        None
+                        if conversation_row is None
+                        else conversation_row.active_override_event_id
+                    )
+                    != self._active_override(principal_id, "conversation", m.conversation_id)
+                )
             )
             if not due:
                 continue
@@ -1088,9 +1186,116 @@ class FakeCommunications(CommunicationsRepository):
                     message_time=message.message_time,
                     sender_address=message.sender_address,
                     conversation=conversation,
+                    override_reason=self._reason(principal_id, r.active_override_event_id),
+                    conversation_override_reason=self._reason(
+                        principal_id,
+                        None if conversation is None else conversation.active_override_event_id,
+                    ),
                 )
             )
         return tuple(views)
+
+    def _reason(self, principal_id: str, event_id: str | None) -> str | None:
+        event = None if event_id is None else self.w.overrides.get((principal_id, event_id))
+        return None if event is None else event.reason
+
+    # --- WP-MS3: the overrides (the migration C uniques and CHECKs, modelled) ----------
+
+    def _tips(
+        self, principal_id: str
+    ) -> dict[tuple[str, str], CommunicationStatusOverrideEventRecord]:
+        events = self.w.mine(principal_id, self.w.overrides)
+        superseded = {e.supersedes_event_id for e in events if e.supersedes_event_id is not None}
+        return {(e.target_kind, e.target_key): e for e in events if e.event_id not in superseded}
+
+    def _active_override(self, principal_id: str, kind: str, key: str) -> str | None:
+        tip = self._tips(principal_id).get((kind, key))
+        return None if tip is None or tip.action != "set" else tip.event_id
+
+    def find_status_target(
+        self,
+        principal_id: str,
+        *,
+        message_id: str | None = None,
+        conversation_id: str | None = None,
+    ) -> tuple[str, str | None] | None:
+        if (message_id is None) == (conversation_id is None):
+            raise ValueError("exactly one target")
+        found = sorted(
+            (
+                (m.message_id, m.conversation_id)
+                for m in self.w.mine(principal_id, self.w.messages)
+                if (
+                    m.message_id == message_id
+                    if message_id is not None
+                    else m.conversation_id == conversation_id
+                )
+            ),
+            key=lambda pair: pair[0].encode(),
+        )
+        return found[0] if found else None
+
+    def list_status_override_tips(
+        self,
+        principal_id: str,
+        *,
+        message_ids: Sequence[str] = (),
+        conversation_ids: Sequence[str] = (),
+    ) -> tuple[CommunicationStatusOverrideEventRecord, ...]:
+        wanted = {("message", m) for m in message_ids} | {
+            ("conversation", c) for c in conversation_ids
+        }
+        tips = self._tips(principal_id)
+        return tuple(tips[key] for key in sorted(tips) if key in wanted)
+
+    def get_status_override_by_key(
+        self, principal_id: str, idempotency_key: str
+    ) -> CommunicationStatusOverrideEventRecord | None:
+        return next(
+            (
+                e
+                for e in self.w.mine(principal_id, self.w.overrides)
+                if e.idempotency_key == idempotency_key
+            ),
+            None,
+        )
+
+    def append_status_override_event(
+        self, principal_id: str, event: CommunicationStatusOverrideEventRecord
+    ) -> bool:
+        self.w.write("append_status_override_event")
+        violations = override_event_violations(event)
+        if (
+            event.target_kind == "message"
+            and (principal_id, event.target_key) not in self.w.messages
+        ):
+            violations.append("an_override_names_a_message_of_its_principal")
+        events = self.w.mine(principal_id, self.w.overrides)
+        if event.supersedes_event_id is not None:
+            prior = self.w.overrides.get((principal_id, event.supersedes_event_id))
+            if prior is None or (prior.target_kind, prior.target_key) != (
+                event.target_kind,
+                event.target_key,
+            ):
+                violations.append("an_override_supersedes_an_event_of_its_target")
+        if violations:
+            raise GuardRefusalError(violations[0])
+        if (principal_id, event.event_id) in self.w.overrides:
+            return False
+        if any(e.idempotency_key == event.idempotency_key for e in events):
+            return False
+        if event.supersedes_event_id is not None and any(
+            e.supersedes_event_id == event.supersedes_event_id for e in events
+        ):
+            return False
+        if event.supersedes_event_id is None and any(
+            e.supersedes_event_id is None
+            and (e.target_kind, e.target_key) == (event.target_kind, event.target_key)
+            for e in events
+        ):
+            return False
+        self.w.overrides[(principal_id, event.event_id)] = event
+        return True
 
     def final_conversation_status(
         self, principal_id: str, message_id: str, automated: Sequence[str]
@@ -1117,9 +1322,11 @@ class FakeCommunications(CommunicationsRepository):
             for r in self.w.mine(principal_id, self.w.statuses)
             if r.conversation_id == message.conversation_id
         ]
+        conversation = self.w.conversation_statuses.get((principal_id, message.conversation_id))
+        if conversation is not None and conversation.active_override_event_id is not None:
+            return conversation.status
         if any(final(r) == "waiting_on_me" for r in members):
             return "waiting_on_me"
-        conversation = self.w.conversation_statuses.get((principal_id, message.conversation_id))
         if conversation is None:
             return None
         latest = self.w.statuses.get((principal_id, conversation.latest_message_id))

@@ -497,6 +497,7 @@ __all__ = [
     "CommunicationSignalPassRecord",
     "CommunicationSnapshotTally",
     "CommunicationStatusFactsRecord",
+    "CommunicationStatusOverrideEventRecord",
     "CommunicationStatusSignalRecord",
     "CommunicationStatusStateRecord",
     "CommunicationStatusSummary",
@@ -15108,6 +15109,10 @@ class CommunicationMessageStatusRecord:
     self_fingerprint: str
     inputs_sha256: str
     computed_at: datetime
+    #: WP-MS3 (migration C): the override that decided the row, and ruling Q5's flag.
+    active_override_event_id: str | None = None
+    active_override_recorded_at: datetime | None = None
+    newer_activity_since_override: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -15125,6 +15130,40 @@ class CommunicationConversationStatusRecord:
     self_fingerprint: str
     inputs_sha256: str
     computed_at: datetime
+    #: WP-MS3 (migration C): the override that decided the row, and ruling Q5's flag.
+    active_override_event_id: str | None = None
+    active_override_recorded_at: datetime | None = None
+    newer_activity_since_override: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class CommunicationStatusOverrideEventRecord:
+    """One `communication_status_override_events` row (WP-MS3, migration C).
+
+    Exactly one of `message_id` and `conversation_id`, by `target_kind`;
+    `status` is present exactly for a `set`. `reason` is the owner's
+    annotation (ADR-022 amendment), never mail content.
+    """
+
+    event_id: str
+    target_kind: str
+    message_id: str | None
+    conversation_id: str | None
+    action: str
+    status: str | None
+    reason: str
+    idempotency_key: str
+    request_sha256: str
+    supersedes_event_id: str | None
+    correlation_id: str
+    recorded_at: datetime
+
+    @property
+    def target_key(self) -> str:
+        key = self.message_id if self.target_kind == "message" else self.conversation_id
+        if key is None:  # pragma: no cover - the table's CHECK
+            raise ValueError("an override event names its target")
+        return key
 
 
 @dataclass(frozen=True, slots=True)
@@ -15154,6 +15193,10 @@ class CommunicationStatusViewRecord:
     message_time: datetime
     sender_address: str | None
     conversation: CommunicationConversationStatusRecord | None
+    #: WP-MS3: the reasons of the message's and the conversation's active
+    #: overrides (owner-authored annotations; `communications.read` only).
+    override_reason: str | None = None
+    conversation_override_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -15678,6 +15721,46 @@ class CommunicationsRepository(ABC):
 
         For each of the messages' conversations, also every waiting member and
         the latest member, each with its conversation row.
+        """
+
+    # --- the WP-MS3 overrides (D0 sections 3 and 6) -----------------------------------
+
+    @abstractmethod
+    def find_status_target(
+        self,
+        principal_id: str,
+        *,
+        message_id: str | None = None,
+        conversation_id: str | None = None,
+    ) -> tuple[str, str | None] | None:
+        """`(message_id, conversation_id)` of the named message, or of the lowest-id
+        message of the named conversation; `None` when the Principal has none."""
+
+    @abstractmethod
+    def list_status_override_tips(
+        self,
+        principal_id: str,
+        *,
+        message_ids: Sequence[str] = (),
+        conversation_ids: Sequence[str] = (),
+    ) -> tuple[CommunicationStatusOverrideEventRecord, ...]:
+        """The chain tip (the event with no successor) of each named target that has one."""
+
+    @abstractmethod
+    def get_status_override_by_key(
+        self, principal_id: str, idempotency_key: str
+    ) -> CommunicationStatusOverrideEventRecord | None:
+        """The event recorded under `idempotency_key`, if any."""
+
+    @abstractmethod
+    def append_status_override_event(
+        self, principal_id: str, event: CommunicationStatusOverrideEventRecord
+    ) -> bool:
+        """Append `event`; `False` when a uniqueness arbitration refused it.
+
+        The idempotency key, the one-successor unique or the one-head unique
+        (a concurrent writer won the compare-and-swap) -- the caller reads the
+        key again to tell them apart. Nothing else is written either way.
         """
 
     # --- the WP4 reads (contract sections 13, 14 and 16; WP4-S4) -------------------

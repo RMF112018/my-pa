@@ -265,7 +265,8 @@ def _stale_tips(
 def test_an_identical_request_against_the_same_tip_replays(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The concurrent duplicate: it read the tip its twin wrote against; nothing is written."""
+    """The concurrent duplicate: it read the tip its twin wrote against, so the append's
+    unique refuses its one stored key and it replays the twin; nothing is written."""
     scene = Scene()
     _thread(scene)
     write = Writer(scene)
@@ -274,25 +275,7 @@ def test_an_identical_request_against_the_same_tip_replays(
     writes = len(scene.world.writes)
     replay = write(message_id=_id(scene, 1))
     assert replay.outcome is OverrideOutcome.REPLAYED and replay.event == first.event
-    assert len(scene.world.writes) == writes and len(_events(scene)) == 1
-
-
-def test_a_duplicate_that_loses_on_conflict_replays(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The key read missed its twin (not yet committed); the append's unique refuses it."""
-    scene = Scene()
-    _thread(scene)
-    write = Writer(scene)
-    first = write(message_id=_id(scene, 1))
-    _stale_tips(monkeypatch, None)
-    reads = iter([None])
-    by_key = FakeCommunications.get_status_override_by_key
-    monkeypatch.setattr(
-        FakeCommunications,
-        "get_status_override_by_key",
-        lambda self, principal_id, key: next(reads, by_key(self, principal_id, key)),
-    )
-    replay = write(message_id=_id(scene, 1))
-    assert replay.outcome is OverrideOutcome.REPLAYED and replay.event == first.event
+    assert scene.world.writes[writes:] == ["append_status_override_event"]  # refused
     assert len(_events(scene)) == 1
 
 

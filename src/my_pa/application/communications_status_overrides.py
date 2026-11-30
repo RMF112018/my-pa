@@ -291,13 +291,12 @@ def apply_override(
     )
     tip = tips[0] if tips else None
     active = tip if tip is not None and tip.action == OverrideAction.SET.value else None
-    # Ruling I-1: the key is bound to the tip just read, for every caller.
+    # Ruling I-1: the key is bound to the tip just read, for every caller. No
+    # event can already hold it: one that did would supersede this tip. So the
+    # one arbiter of a duplicate is the append's unique (below).
     stored_key = chain_idempotency_key(
         checked.idempotency_key, None if tip is None else tip.event_id
     )
-    prior = repository.get_status_override_by_key(principal_id, stored_key)
-    if prior is not None:
-        return _replay(prior, digest, checked, message_id, conversation_id)
 
     def answer(
         outcome: OverrideOutcome, event: CommunicationStatusOverrideEventRecord | None
@@ -331,8 +330,9 @@ def apply_override(
         recorded_at=now,
     )
     if not repository.append_status_override_event(principal_id, event):
-        # A concurrent writer won: the same key (replay or key conflict), or the
-        # chain (the compare-and-swap; retry reads the new tip).
+        # Another event holds this stored key (a duplicate against the same tip:
+        # a replay or a key conflict), or a concurrent writer won the chain (the
+        # compare-and-swap; the retry reads the new tip).
         raced = repository.get_status_override_by_key(principal_id, stored_key)
         if raced is not None:
             return _replay(raced, digest, checked, message_id, conversation_id)

@@ -890,13 +890,79 @@ conversation in the same transaction; it never touches the evidence tables.
    existing row: the three new columns are nullable or default `false`, and an override-free
    row's inputs digest is unchanged, so `restatus --verify` stays `0` across the upgrade.
 2. `restatus --verify` (section 16.2): `verify_mismatches` `0`, `complete` `true`.
-3. Apply ChatLLM `chatllm-data-v22` with `profile-plan` then `profile-apply` for **each** of
-   ChatLLM, ChatGPT and Grok (grant parity): with the switch on the plan adds exactly the two
-   writes, as write grants (`--write`) under `communications_status_authoring`, beside the four
-   reads under `communications_read`. With the switch off v22 desires exactly v21, so a client
-   converged at v21 with the switch off stays healthy.
-4. Grants require remote writes enabled for the client: the purpose is a remote write purpose,
-   so without them the two names are not published.
+3. **The three remote write gates.** The two writes are remote writes (their purpose
+   `communications_status_authoring` is a remote write purpose), so a client is offered them
+   only when all three gates are open for it, beside its two grants
+   ([`remote-mcp-cloudflare.md`](remote-mcp-cloudflare.md), the switch matrix):
+   - the process gate `MY_PA_REMOTE_WRITES_ENABLED=true` on the remote MCP service;
+   - the durable global gate, `python apps/cli/remote_mcp.py control --remote-enabled
+     --writes-enabled`;
+   - the per-client gate, `python apps/cli/remote_mcp.py set-client-writes --oauth-client-id
+     "$CLIENT" --writes-enabled`.
+
+   This section opens none of them; each is the operator's, and each widens every active
+   write grant of the client it opens (see the switch matrix).
+4. **The v22 profile for each of ChatLLM, ChatGPT and Grok (grant parity).** Run with
+   `MY_PA_COMMUNICATIONS_ENABLED=true` in the CLI environment (the planner reads the plane
+   from it; with it unset v22 desires exactly v21 and the plan adds nothing). For each client,
+   `profile-diff` must report `"healthy": true` before the plan and again after the apply;
+   stop on anything else. With the switch on, the plan adds exactly the two writes, as write
+   grants under `communications_status_authoring`, beside the four reads under
+   `communications_read`, and removes nothing.
+
+   ChatLLM:
+
+   ```sh
+   CLIENT="$CHATLLM_OAUTH_CLIENT_ID"
+   python apps/cli/remote_mcp.py profile-diff --oauth-client-id "$CLIENT" --scope my-pa.read \
+       --resource "$OAUTH_AUDIENCE" --profile-version chatllm-data-v22   # healthy: true
+   python apps/cli/remote_mcp.py profile-plan --oauth-client-id "$CLIENT" --scope my-pa.read \
+       --resource "$OAUTH_AUDIENCE" --profile-version chatllm-data-v22
+   python apps/cli/remote_mcp.py profile-apply --oauth-client-id "$CLIENT" --scope my-pa.read \
+       --resource "$OAUTH_AUDIENCE" --profile-version chatllm-data-v22 --apply
+   python apps/cli/remote_mcp.py profile-diff --oauth-client-id "$CLIENT" --scope my-pa.read \
+       --resource "$OAUTH_AUDIENCE" --profile-version chatllm-data-v22   # healthy: true
+   ```
+
+   ChatGPT:
+
+   ```sh
+   CLIENT="$CHATGPT_OAUTH_CLIENT_ID"
+   python apps/cli/remote_mcp.py profile-diff --oauth-client-id "$CLIENT" --scope my-pa.read \
+       --resource "$OAUTH_AUDIENCE" --profile-version chatllm-data-v22   # healthy: true
+   python apps/cli/remote_mcp.py profile-plan --oauth-client-id "$CLIENT" --scope my-pa.read \
+       --resource "$OAUTH_AUDIENCE" --profile-version chatllm-data-v22
+   python apps/cli/remote_mcp.py profile-apply --oauth-client-id "$CLIENT" --scope my-pa.read \
+       --resource "$OAUTH_AUDIENCE" --profile-version chatllm-data-v22 --apply
+   python apps/cli/remote_mcp.py profile-diff --oauth-client-id "$CLIENT" --scope my-pa.read \
+       --resource "$OAUTH_AUDIENCE" --profile-version chatllm-data-v22   # healthy: true
+   ```
+
+   Grok:
+
+   ```sh
+   CLIENT="$GROK_OAUTH_CLIENT_ID"
+   python apps/cli/remote_mcp.py profile-diff --oauth-client-id "$CLIENT" --scope my-pa.read \
+       --resource "$OAUTH_AUDIENCE" --profile-version chatllm-data-v22   # healthy: true
+   python apps/cli/remote_mcp.py profile-plan --oauth-client-id "$CLIENT" --scope my-pa.read \
+       --resource "$OAUTH_AUDIENCE" --profile-version chatllm-data-v22
+   python apps/cli/remote_mcp.py profile-apply --oauth-client-id "$CLIENT" --scope my-pa.read \
+       --resource "$OAUTH_AUDIENCE" --profile-version chatllm-data-v22 --apply
+   python apps/cli/remote_mcp.py profile-diff --oauth-client-id "$CLIENT" --scope my-pa.read \
+       --resource "$OAUTH_AUDIENCE" --profile-version chatllm-data-v22   # healthy: true
+   ```
+
+5. **Grok's writes are recorded as OFF.** Grok's per-client gate (`set-client-writes`) is
+   recorded as off. With it off, the two grants issued in step 4 are held but **not published
+   to Grok**: Grok is offered neither write, and the four reads are unaffected. Whether to
+   enable Grok's writes is an operator decision, and this runbook does not make it. The two
+   states are:
+   - **Grok writes off (as recorded):** the grants exist; `tools/list` for Grok has neither
+     write, and a call to either is refused. ChatLLM and ChatGPT (writes on) are offered both.
+   - **Grok writes on (only if the operator decides it):** after
+     `set-client-writes --oauth-client-id "$GROK_OAUTH_CLIENT_ID" --writes-enabled`, Grok is
+     offered both writes, and every other active write grant Grok holds opens with them (the
+     switch matrix); run the read-only recon of `remote-mcp-cloudflare.md` first.
 
 ### 17.2 Operations
 
@@ -912,11 +978,28 @@ conversation in the same transaction; it never touches the evidence tables.
 
   Each event carries the invocation's `correlation_id`, which joins its `audit_events` row
   (capability, purpose, outcome). The event cannot say which client wrote it: every remote
-  client is the operator Principal.
+  client is the operator Principal. Its stored `idempotency_key` is a digest, not the key the
+  caller sent.
 - **Outcomes.** `set`, `unchanged` (no event), `cleared`, `not_set` (no event), `replayed`;
-  `conflict` / `idempotency_key` (the key named another request) and `conflict` / `override`
-  (a concurrent writer won the chain; retry). A remote retry is client-bound: one client's
-  identical retry replays, another client's identical set reaches `unchanged`.
+  `conflict` / `idempotency_key` (the key named another request against the same tip) and
+  `conflict` / `override` (a concurrent writer won the chain, or the write waited 5 s for the
+  status writer lock; retry).
+- **Idempotency is bound to the chain tip** (contract section 0.9, deviation 16). The key a
+  write stores is the caller's key bound to the target's current tip. So:
+  - a retry after the write succeeded answers `unchanged` (a set) or `not_set` (a clear),
+    truthfully, and writes nothing;
+  - after any other write to the target, the same request is a new one: re-setting the same
+    status with the same reason after a clear applies, and so do `X`, `Y`, `X` and a second
+    clear with the same reason;
+  - a concurrent duplicate of a write against the same tip replays it;
+  - reusing one explicit key against another tip is a new request, not a key conflict.
+
+  A remote client never sends a key: the server stamps one from the payload and the client,
+  so another client's identical set reaches `unchanged` while the first's override is active.
+- **Lock waits.** The write takes the Principal's status writer lock first and waits at most
+  5 s; an ingest snapshot, a rederive group or a restatus or verify batch holds it for one
+  transaction. A `conflict` / `override` during a long backfill is expected and retryable. The
+  reads take no lock.
 - **Undo.** An override is undone by `clear_override`, never by a database edit: the events
   refuse UPDATE, DELETE and TRUNCATE.
 - **Verify.** `restatus --verify` covers the override columns; a status row whose stored override

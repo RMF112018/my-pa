@@ -50,6 +50,10 @@ from tests.communications_reads_samples import (
     COMMUNICATIONS_READ_CAPABILITIES,
     communications_payloads,
 )
+from tests.communications_status_override_samples import (
+    STATUS_OVERRIDE_CAPABILITIES,
+    status_override_payloads,
+)
 from tests.conftest import (
     DEFAULT_LIMITS,
     WHEN,
@@ -375,6 +379,7 @@ UNCOMPOSED_HERE: frozenset[Capability] = frozenset(
         *PROJECT_REPORTS_READ_CAPABILITIES,
         # Meeting context WP5-S5: the one read (scopeless, communications switch off).
         *MEETING_CONTEXT_CAPABILITIES,
+        *STATUS_OVERRIDE_CAPABILITIES,
     }
 )
 
@@ -1794,6 +1799,7 @@ def payloads_for(marked: Scene, record: KnowledgeRecord) -> dict[Capability, dic
         **schedule_p6_payloads("wire"),
         **project_reports_payloads("wire"),
         **meeting_context_payloads("wire"),
+        **status_override_payloads("wire"),
     }
 
 
@@ -2562,6 +2568,7 @@ SCOPED_CAPABILITIES = [
         *PROJECT_REPORTS_READ_CAPABILITIES,
         # Meeting context WP5-S5: the one read (scopeless, communications switch off).
         *MEETING_CONTEXT_CAPABILITIES,
+        *STATUS_OVERRIDE_CAPABILITIES,
     }
 ]
 

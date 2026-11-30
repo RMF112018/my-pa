@@ -13,6 +13,11 @@ text column of the two is argued below, so a new one has to be argued here.
 WP-MS2 adds the three status tables (D0 section 3, "Guards"): closed codes,
 message ids, Outlook's verb code and flag times, and digests. Every text column
 of the three is argued below too; none holds a subject, a note or an address.
+
+WP-MS3 adds the override events table and the override projection columns
+(D0 section 3, "Guards"; the ADR-022 amendment, ruling Q1). Every text column
+is argued below; `reason` is the one owner-authored free-text column: a product
+annotation the owner writes, never mail content.
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ from sqlalchemy import ARRAY, Text
 from my_pa.infrastructure.persistence.tables import (
     COMMUNICATIONS_INGESTION_TABLES,
     COMMUNICATIONS_SIGNAL_TABLES,
+    COMMUNICATIONS_STATUS_OVERRIDE_TABLES,
     COMMUNICATIONS_STATUS_TABLES,
 )
 
@@ -32,6 +38,7 @@ _TABLES: Final = (
     *COMMUNICATIONS_INGESTION_TABLES,
     *COMMUNICATIONS_SIGNAL_TABLES,
     *COMMUNICATIONS_STATUS_TABLES,
+    *COMMUNICATIONS_STATUS_OVERRIDE_TABLES,
 )
 
 #: Every column of the twelve tables whose name says `body`, `html`, `name`,
@@ -98,6 +105,32 @@ _STATUS_TEXT_COLUMNS: Final = {
     ("communication_status_state", "full_pass_rule_version"): "a closed token",
     ("communication_status_state", "self_state"): "a closed state",
     ("communication_status_state", "self_fingerprint"): "a digest",
+    # WP-MS3: the override that decided the row.
+    ("communication_status_messages", "active_override_event_id"): "an opaque identifier",
+    ("communication_status_conversations", "active_override_event_id"): "an opaque identifier",
+}
+
+#: Every text column of the WP-MS3 override events table, and why it is not content.
+_OVERRIDE_TEXT_COLUMNS: Final = {
+    **{
+        ("communication_status_override_events", column): "an opaque identifier"
+        for column in (
+            "event_id",
+            "principal_id",
+            "message_id",
+            "supersedes_event_id",
+            "correlation_id",
+        )
+    },
+    ("communication_status_override_events", "conversation_id"): "the provider's conversation key",
+    ("communication_status_override_events", "target_key"): "a message id or conversation key",
+    ("communication_status_override_events", "target_kind"): "a closed token",
+    ("communication_status_override_events", "action"): "a closed token",
+    ("communication_status_override_events", "status"): "a closed token",
+    ("communication_status_override_events", "idempotency_key"): "a caller's opaque key",
+    ("communication_status_override_events", "request_sha256"): "a digest",
+    # Ruling Q1: the owner's own annotation (1-500 code points), never mail content.
+    ("communication_status_override_events", "reason"): "the owner's annotation",
 }
 
 
@@ -113,6 +146,18 @@ def test_every_status_text_column_is_argued() -> None:
     assert text_columns == set(_STATUS_TEXT_COLUMNS)
 
 
+def test_every_override_text_column_is_argued() -> None:
+    """Text columns of the override events table, exactly; `reason` the one free text."""
+    text_columns = {
+        (table.name, column.name)
+        for table in COMMUNICATIONS_STATUS_OVERRIDE_TABLES
+        for column in table.c
+        if isinstance(column.type, Text)
+        or (isinstance(column.type, ARRAY) and isinstance(column.type.item_type, Text))
+    }
+    assert text_columns == set(_OVERRIDE_TEXT_COLUMNS)
+
+
 def test_the_fourteen_tables_are_the_ones_checked() -> None:
     assert len(COMMUNICATIONS_INGESTION_TABLES) == 12
     assert [t.name for t in COMMUNICATIONS_SIGNAL_TABLES] == [
@@ -123,6 +168,9 @@ def test_the_fourteen_tables_are_the_ones_checked() -> None:
         "communication_status_messages",
         "communication_status_conversations",
         "communication_status_state",
+    ]
+    assert [t.name for t in COMMUNICATIONS_STATUS_OVERRIDE_TABLES] == [
+        "communication_status_override_events",
     ]
 
 
@@ -148,6 +196,14 @@ def test_the_only_free_text_columns_are_the_subject_and_the_derived_search_text(
         ("communication_messages", "subject"),
         ("communication_messages", "search_text"),
     }
+    # WP-MS3 (ruling Q1): the owner's override reason is the one owner-authored
+    # free text, on the override events table only.
+    assert {
+        (table.name, column.name)
+        for table in _TABLES
+        for column in table.c
+        if column.name == "reason"
+    } == {("communication_status_override_events", "reason")}
 
 
 def test_every_signal_text_column_is_argued() -> None:

@@ -142,12 +142,13 @@
       "7f4d9ac28631",
       "106f6d1e620b",
       "dfbe616e7ccd",
-      "4c1d7e0b9a52"
+      "4c1d7e0b9a52",
+      "e8c38d87a8c4"
     ],
     "heads": [
-      "4c1d7e0b9a52"
+      "e8c38d87a8c4"
     ],
-    "revision_files": 142
+    "revision_files": 143
   },
   "census": {
     "architecture": 10630,
@@ -163,21 +164,21 @@
     "classes": {
       "CHATLLM_COMPATIBILITY_ONLY": 2,
       "CHATLLM_CONTROL_PLANE_EXCLUDED": 33,
-      "CHATLLM_DATA_CONDITIONAL": 192,
+      "CHATLLM_DATA_CONDITIONAL": 194,
       "CHATLLM_DATA_REQUIRED": 88,
       "CHATLLM_OPERATOR_DECISION_REQUIRED": 2,
       "CHATLLM_RETIRED": 0
     },
-    "policy_sha256": "c3c82bee4af541c8ecff1ea56adfd763f6147cdf57f67f132256e4c5d37f301f",
-    "version": "chatllm-data-v21"
+    "policy_sha256": "1b5c6844dd7e2c9bb09f4a0b343f3291ca4f6ba03d01f2ed260fcfee2f405550",
+    "version": "chatllm-data-v22"
   },
   "counts": {
-    "alembic_revisions": 142,
-    "capability": 317,
-    "chatllm_policy_entries": 317,
-    "id_kind": 197,
-    "purpose": 74,
-    "safe_detail": 483
+    "alembic_revisions": 143,
+    "capability": 319,
+    "chatllm_policy_entries": 319,
+    "id_kind": 198,
+    "purpose": 75,
+    "safe_detail": 486
   },
   "vocabulary": {
     "capability": [
@@ -206,6 +207,8 @@
       "communications.coverage",
       "communications.read",
       "communications.search",
+      "communications.status.clear_override",
+      "communications.status.set_override",
       "constraint_categories.create",
       "constraint_categories.deactivate",
       "constraint_categories.list",
@@ -696,7 +699,8 @@
       "prrec",
       "prdrv",
       "sp6n",
-      "sp6e"
+      "sp6e",
+      "csov"
     ],
     "purpose": [
       "bounded_enrollment",
@@ -707,6 +711,7 @@
       "commitment_authoring",
       "commitment_read",
       "communications_read",
+      "communications_status_authoring",
       "constraint_authoring",
       "constraint_read",
       "constraint_sync_authoring",
@@ -1050,6 +1055,7 @@
       "memory_kind",
       "mention_display_name",
       "merged_away",
+      "message_id",
       "message_ids",
       "metadata",
       "method_type_code",
@@ -1086,6 +1092,7 @@
       "outcome",
       "output",
       "output_id",
+      "override",
       "page_size",
       "page_version_id",
       "parents",
@@ -1220,6 +1227,7 @@
       "supersedes_baseline_id",
       "supersedes_publication_id",
       "tags",
+      "target",
       "target_id",
       "task_id",
       "text",

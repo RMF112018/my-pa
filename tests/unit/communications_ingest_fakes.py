@@ -1069,7 +1069,9 @@ class FakeCommunications(CommunicationsRepository):
         event = row.active_override_event_id
         if (event is None) != (row.active_override_recorded_at is None):
             raise GuardRefusalError(f"a_{prefix}_status_override_time_has_its_event")
-        if (event is not None) != (row.basis == "override"):
+        if (event is not None and row.basis != "override") or (
+            prefix == "message" and event is None and row.basis == "override"
+        ):
             raise GuardRefusalError(f"a_{prefix}_status_override_basis_has_its_event")
         if event is None and row.newer_activity_since_override:
             raise GuardRefusalError(f"a_{prefix}_status_newer_activity_has_its_override")

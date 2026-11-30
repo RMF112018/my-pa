@@ -74,6 +74,14 @@ READS: Final = (SEARCH, READ, COVERAGE)
 #: Meeting context WP5-S5 (ruling D2): served under the same switch and purpose,
 #: proved in `tests/contract/test_meeting_context_mcp.py`.
 CONTEXT: Final = Capability.MEETINGS_CONTEXT_READ
+#: WP-MS3 (ruling Q9): the 2 override writes, on the same switch, proved in
+#: `tests/contract/test_communications_status_overrides_mcp.py`.
+OVERRIDES: Final = frozenset(
+    {
+        Capability.COMMUNICATIONS_STATUS_SET_OVERRIDE,
+        Capability.COMMUNICATIONS_STATUS_CLEAR_OVERRIDE,
+    }
+)
 NOW: Final = datetime(2026, 11, 21, 12, tzinfo=UTC)
 WHEN: Final = datetime(2026, 11, 17, 12, tzinfo=UTC)
 OPERATOR: Final = Principal(P, PrincipalKind.OPERATOR, authenticated=True)
@@ -91,7 +99,7 @@ def test_the_three_are_declared_dispatched_built_and_published_as_reads() -> Non
         "communications.coverage",
     ]
     assert frozenset(READS) == COMMUNICATIONS_READ_CAPABILITIES
-    assert {*READS, CONTEXT} == COMMUNICATIONS_DATA_NAMES
+    assert {*READS, CONTEXT, *OVERRIDES} == COMMUNICATIONS_DATA_NAMES
     commands = {member.capability: member for member in get_args(Command.__value__)}
     assert commands[SEARCH] is SearchCommunications
     assert commands[READ] is ReadCommunications
@@ -131,7 +139,7 @@ def test_chatllm_classifies_the_three_conditional_on_communications() -> None:
     off = composed_capabilities(everything, ChatLLMCompositionPlanes(**base))
     on = composed_capabilities(everything, ChatLLMCompositionPlanes(**base, communications=True))
     assert not off & set(READS)
-    assert on - off == {*READS, CONTEXT}
+    assert on - off == {*READS, CONTEXT, *OVERRIDES}
 
 
 def test_the_tool_schemas_publish_the_section_16_bounds() -> None:
@@ -242,7 +250,11 @@ def test_switch_on_serves_the_three(scene: Scene) -> None:
     on = _service(IngestWorld(), enabled=True)
     off = _service(IngestWorld(), enabled=False)
     assert set(READS) <= on.available_capabilities
-    assert on.available_capabilities - off.available_capabilities == {*READS, CONTEXT}
+    assert on.available_capabilities - off.available_capabilities == {
+        *READS,
+        CONTEXT,
+        *OVERRIDES,
+    }
 
 
 # ---- answers with the switch on -----------------------------------------------------------

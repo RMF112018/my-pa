@@ -218,7 +218,8 @@ def test_no_mcp_database_profile_names_it() -> None:
 
 
 def test_chatllm_classifies_it_conditional_on_communications_at_v21() -> None:
-    assert CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v21"
+    # Introduced at v21; v22 (the WP-MS3 override writes) contains it.
+    assert int(CHATLLM_DATA_PROFILE_VERSION.removeprefix("chatllm-data-v")) >= 21
     policy = CHATLLM_CAPABILITY_POLICY[CONTEXT]
     assert policy.classification is ChatLLMCapabilityClass.DATA_CONDITIONAL
     assert policy.composition_prerequisite is ChatLLMCompositionPrerequisite.COMMUNICATIONS

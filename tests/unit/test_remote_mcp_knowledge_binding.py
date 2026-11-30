@@ -67,6 +67,7 @@ from my_pa.domain.identity.operation import Capability, is_write_capability, per
 from my_pa.domain.identity.purpose import Purpose
 from my_pa.infrastructure.persistence.remote_identity import (
     REMOTE_IDENTITY_METADATA,
+    RemoteGrantConflictError,
     RemoteIdentityRepository,
     remote_clients,
 )
@@ -656,3 +657,34 @@ def test_raw_grant_names_both_installers_for_the_discovery_pair() -> None:
         assert refusal is not None
         assert "knowledge-profile-apply (discovery)" in refusal
         assert "profile-apply (Knowledge Manager)" in refusal
+
+
+def test_knowledge_profile_apply_loses_a_concurrent_grant_with_a_clean_error(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WP-GRANTFIX: a grant another apply inserted first is a parser error, not a traceback."""
+
+    def lost(**_: object) -> UUID:
+        raise RemoteGrantConflictError("an unrevoked grant already exists for synthetic")
+
+    with _repository() as repository:
+        monkeypatch.setattr(repository, "grant", lost)
+        args = argparse.Namespace(
+            command="knowledge-profile-apply",
+            oauth_client_id=DISCOVERY_CLIENT,
+            scope=SCOPE,
+            resource=RESOURCE,
+            profile=DISCOVERY_PROFILE,
+            apply=True,
+        )
+        with pytest.raises(SystemExit) as raised:
+            _run_knowledge_profile_command(
+                argparse.ArgumentParser(prog="remote_mcp"),
+                args,
+                repository,
+                _bound_settings(),
+                WHEN,
+            )
+    assert raised.value.code == 2
+    error = capsys.readouterr().err
+    assert "knowledge-profile-apply rolled back: an unrevoked grant already exists" in error

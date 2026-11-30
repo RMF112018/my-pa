@@ -41,6 +41,7 @@ from my_pa.domain.identity.operation import Capability, is_write_capability, per
 from my_pa.domain.identity.purpose import Purpose
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.persistence.remote_identity import (
+    RemoteGrantConflictError,
     RemoteIdentityRepository,
     remote_capability_grants,
     remote_clients,
@@ -291,16 +292,22 @@ def _run_profile_command(
             ):
                 parser.error(f"failed to renew {action.capability.value}")
             continue
-        repository.grant(
-            remote_client_id=remote_client_id,
-            external_scope=args.scope,
-            capability=action.capability,
-            now=now,
-            is_write=action.is_write,
-            resource=args.resource,
-            expires_at=None,
-            purpose=action.purpose,
-        )
+        try:
+            # WP-GRANTFIX: a revoked row never blocks this fresh row; only a
+            # concurrent apply that inserted the same tuple first does, and
+            # then the whole plan rolls back with a clean error (re-plan).
+            repository.grant(
+                remote_client_id=remote_client_id,
+                external_scope=args.scope,
+                capability=action.capability,
+                now=now,
+                is_write=action.is_write,
+                resource=args.resource,
+                expires_at=None,
+                purpose=action.purpose,
+            )
+        except RemoteGrantConflictError as conflict:
+            parser.error(f"profile-apply rolled back: {conflict}; re-run profile-plan")
     print(json.dumps({"applied": True, **payload}, indent=2, sort_keys=True))
     return 0
 
@@ -407,16 +414,19 @@ def _run_knowledge_profile_command(
     for action in actions:
         capability = Capability(str(action["capability"]))
         purpose, is_write = _knowledge_profile_grant(capability)
-        repository.grant(
-            remote_client_id=remote_client_id,
-            external_scope=args.scope,
-            capability=capability,
-            now=now,
-            is_write=is_write,
-            resource=args.resource,
-            expires_at=None,
-            purpose=purpose,
-        )
+        try:
+            repository.grant(
+                remote_client_id=remote_client_id,
+                external_scope=args.scope,
+                capability=capability,
+                now=now,
+                is_write=is_write,
+                resource=args.resource,
+                expires_at=None,
+                purpose=purpose,
+            )
+        except RemoteGrantConflictError as conflict:
+            parser.error(f"knowledge-profile-apply rolled back: {conflict}; re-run the plan")
     print(json.dumps({"applied": True, **payload}, indent=2, sort_keys=True))
     return 0
 
@@ -569,16 +579,19 @@ def main(argv: list[str] | None = None) -> int:
                 ).scalar_one_or_none()
                 if remote_client_id is None:
                     parser.error("remote client not found")
-                identifier = repository.grant(
-                    remote_client_id=remote_client_id,
-                    external_scope=args.scope,
-                    capability=args.capability,
-                    now=now,
-                    is_write=args.write,
-                    purpose=args.purpose,
-                    resource=args.resource,
-                    expires_at=args.expires_at,
-                )
+                try:
+                    identifier = repository.grant(
+                        remote_client_id=remote_client_id,
+                        external_scope=args.scope,
+                        capability=args.capability,
+                        now=now,
+                        is_write=args.write,
+                        purpose=args.purpose,
+                        resource=args.resource,
+                        expires_at=args.expires_at,
+                    )
+                except RemoteGrantConflictError as conflict:
+                    parser.error(str(conflict))
                 print(identifier)
             elif args.command == "revoke":
                 if not repository.revoke_client(
@@ -590,11 +603,16 @@ def main(argv: list[str] | None = None) -> int:
             elif args.command == "revoke-grant":
                 result = connection.execute(
                     remote_capability_grants.update()
-                    .where(remote_capability_grants.c.id == args.grant_uuid)
+                    .where(
+                        remote_capability_grants.c.id == args.grant_uuid,
+                        # WP-GRANTFIX: a revoked row is history; its revoked_at
+                        # is never overwritten by a second revoke.
+                        remote_capability_grants.c.revoked_at.is_(None),
+                    )
                     .values(revoked_at=now)
                 )
                 if result.rowcount != 1:
-                    parser.error("remote grant not found")
+                    parser.error("remote grant not found or already revoked")
                 print("remote MCP grant revoked")
             elif args.command == "set-client-writes":
                 if not repository.set_client_writes(

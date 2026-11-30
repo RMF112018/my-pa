@@ -263,6 +263,23 @@ def test_the_digest_of_an_override_free_conversation_is_unchanged() -> None:
     ) != inputs_sha256(
         [a, b], (), SELF, message_overrides={a.message_id: _override(MailStatus.REPLIED)}
     )
+    # C1 N-1: `overrides.conversation` is the conversation override's canonical
+    # document, spelled independently (another event is another digest).
+    whole = _override(MailStatus.REPLIED)
+    with_conversation = {
+        **ms2_document,
+        "overrides": {"conversation": whole.canonical(), "messages": {}},
+    }
+    encoded = json.dumps(
+        with_conversation, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    assert (
+        inputs_sha256([a, b], (), SELF, conversation_override=whole)
+        == hashlib.sha256(encoded.encode()).hexdigest()
+    )
+    assert inputs_sha256([a, b], (), SELF, conversation_override=whole) != inputs_sha256(
+        [a, b], (), SELF, conversation_override=_override(MailStatus.REPLIED, event="csov_e0000009")
+    )
 
 
 def test_determinism_with_overrides_in_any_order() -> None:

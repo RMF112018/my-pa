@@ -30,12 +30,14 @@ from my_pa.application.communications_search import (
     read_payload,
     search_payload,
 )
-from my_pa.application.communications_status import CommunicationsRestatus
+from my_pa.application.communications_status import CommunicationsRestatus, recompute_keys
 from my_pa.application.communications_status_overrides import (
+    OVERRIDE_LOCK_TIMEOUT_MS,
     OverrideAnswer,
     OverrideOutcome,
     OverrideRequest,
     apply_override,
+    chain_idempotency_key,
     check_override_request,
     override_request_sha256,
 )
@@ -219,38 +221,152 @@ def test_not_set_on_a_target_that_never_had_one() -> None:
     assert answer.outcome is OverrideOutcome.NOT_SET and _events(scene) == []
 
 
-def test_replay_answers_the_original_event_and_writes_nothing() -> None:
+def test_a_retry_after_its_own_success_answers_unchanged_and_not_set() -> None:
+    """Ruling I-1: the retry reads its own event as the tip, so it is a new request."""
+    scene = Scene()
+    _thread(scene)
+    write = Writer(scene)
+    first = write(message_id=_id(scene, 1), key="k-set")
+    writes = len(scene.world.writes)
+    again = write(message_id=_id(scene, 1), key="k-set")
+    assert again.outcome is OverrideOutcome.UNCHANGED and again.event is None
+    assert len(scene.world.writes) == writes and _events(scene) == [first.event.event_id]  # type: ignore[union-attr]
+    cleared = write(action=OverrideAction.CLEAR, message_id=_id(scene, 1), key="k-clear")
+    assert cleared.outcome is OverrideOutcome.CLEARED
+    retried = write(action=OverrideAction.CLEAR, message_id=_id(scene, 1), key="k-clear")
+    assert retried.outcome is OverrideOutcome.NOT_SET and retried.event is None
+    assert len(_events(scene)) == 2
+
+
+def test_the_stored_key_is_bound_to_the_tip_it_was_written_against() -> None:
+    scene = Scene()
+    _thread(scene)
+    write = Writer(scene)
+    first = write(message_id=_id(scene, 1), key="k-1")
+    second = write(message_id=_id(scene, 1), status="replied", key="k-1")
+    assert first.event is not None and second.event is not None
+    assert first.event.idempotency_key == chain_idempotency_key("k-1", None)
+    assert second.event.idempotency_key == chain_idempotency_key("k-1", first.event.event_id)
+    assert chain_idempotency_key("k-1", None) != chain_idempotency_key("k-1", "none-ish")
+    assert len(chain_idempotency_key("k" * 128, "csov_x")) == 64
+
+
+def _stale_tips(
+    monkeypatch: pytest.MonkeyPatch, tip: CommunicationStatusOverrideEventRecord | None
+) -> None:
+    """Answer `tip` as every target's chain tip: a writer that read before another committed."""
+    monkeypatch.setattr(
+        FakeCommunications,
+        "list_status_override_tips",
+        lambda self, principal_id, **kw: () if tip is None else (tip,),
+    )
+
+
+def test_an_identical_request_against_the_same_tip_replays(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The concurrent duplicate: it read the tip its twin wrote against; nothing is written."""
     scene = Scene()
     _thread(scene)
     write = Writer(scene)
     first = write(message_id=_id(scene, 1))
-    cleared = write(action=OverrideAction.CLEAR, message_id=_id(scene, 1), key="k-2")
+    _stale_tips(monkeypatch, None)
     writes = len(scene.world.writes)
     replay = write(message_id=_id(scene, 1))
-    assert replay.outcome is OverrideOutcome.REPLAYED
-    assert replay.event == first.event
-    assert len(scene.world.writes) == writes
-    # The override stays cleared: a replay changes nothing.
-    assert _status(scene, 1)[2] is None
-    assert cleared.event is not None
+    assert replay.outcome is OverrideOutcome.REPLAYED and replay.event == first.event
+    assert len(scene.world.writes) == writes and len(_events(scene)) == 1
 
 
-def test_the_same_key_with_another_request_is_a_key_conflict() -> None:
+def test_a_duplicate_that_loses_on_conflict_replays(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The key read missed its twin (not yet committed); the append's unique refuses it."""
+    scene = Scene()
+    _thread(scene)
+    write = Writer(scene)
+    first = write(message_id=_id(scene, 1))
+    _stale_tips(monkeypatch, None)
+    reads = iter([None])
+    by_key = FakeCommunications.get_status_override_by_key
+    monkeypatch.setattr(
+        FakeCommunications,
+        "get_status_override_by_key",
+        lambda self, principal_id, key: next(reads, by_key(self, principal_id, key)),
+    )
+    replay = write(message_id=_id(scene, 1))
+    assert replay.outcome is OverrideOutcome.REPLAYED and replay.event == first.event
+    assert len(_events(scene)) == 1
+
+
+def test_the_same_key_with_another_request_against_the_same_tip_is_a_key_conflict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     scene = Scene()
     _thread(scene)
     write = Writer(scene)
     write(message_id=_id(scene, 1))
+    _stale_tips(monkeypatch, None)
     for changed in (
         {"status": "replied"},
         {"reason": "Other."},
         {"message_id": _id(scene, 3)},
-        {"action": OverrideAction.CLEAR},
     ):
         arguments = {"message_id": _id(scene, 1), **changed}
         with pytest.raises(ConflictError) as raised:
             write(**arguments)  # type: ignore[arg-type]
         assert raised.value.safe_details == (SafeDetail.IDEMPOTENCY_KEY,)
     assert len(_events(scene)) == 1
+
+
+def test_one_explicit_key_against_another_tip_is_a_new_request() -> None:
+    """Ruling I-1.4 (accepted): reusing a key after any write is not a key conflict."""
+    scene = Scene()
+    _thread(scene)
+    write = Writer(scene)
+    write(message_id=_id(scene, 1), key="k-1")
+    other = write(message_id=_id(scene, 1), status="replied", reason="Other.", key="k-1")
+    assert other.outcome is OverrideOutcome.SET
+    cleared = write(action=OverrideAction.CLEAR, message_id=_id(scene, 1), key="k-1")
+    assert cleared.outcome is OverrideOutcome.CLEARED
+    # Two targets without a chain share the tip "none": one key on both is a key conflict.
+    with pytest.raises(ConflictError) as raised:
+        write(message_id=_id(scene, 3), key="k-1")
+    assert raised.value.safe_details == (SafeDetail.IDEMPOTENCY_KEY,)
+    assert len(_events(scene)) == 3
+
+
+def test_every_projection_writer_takes_the_unbounded_lock_before_a_tip_or_a_write() -> None:
+    """Ruling I-2, over the fakes: a tip read or a status write without the lock fails.
+
+    The fake models the rule (`FakeCommunications._locked`), so every fake test of
+    the ingest, the rederives, restatus, verify and the override write proves it;
+    here the ingest and restatus record unbounded acquisitions, and a recompute
+    outside a writer is refused.
+    """
+    scene = Scene()
+    _thread(scene)
+    assert scene.world.status_locks and all(t is None for _, t in scene.world.status_locks)
+    with (
+        pytest.raises(AssertionError, match="before lock_status_writers"),
+        IngestUnitOfWork(scene.world) as unit,
+    ):
+        recompute_keys(unit, P, [("conv-1", None)], now=NOW)
+    assert scene.world.status_lock_held is False
+
+
+def test_the_write_takes_the_status_writer_lock_bounded_first() -> None:
+    """Ruling I-2: one bounded acquisition per write; a timeout writes nothing."""
+    scene = Scene()
+    _thread(scene)
+    write = Writer(scene)
+    scene.world.status_locks.clear()
+    write(message_id=_id(scene, 1))
+    assert scene.world.status_locks == [(P, OVERRIDE_LOCK_TIMEOUT_MS)]
+    scene.world.status_lock_busy = True
+    writes, events = len(scene.world.writes), len(_events(scene))
+    with pytest.raises(ConflictError) as raised:
+        write(message_id=_id(scene, 1), status="replied", key="k-2")
+    assert raised.value.safe_details == (SafeDetail.OVERRIDE,)
+    assert len(scene.world.writes) == writes and len(_events(scene)) == events
+    assert 1_000 <= OVERRIDE_LOCK_TIMEOUT_MS <= 10_000
 
 
 def test_a_lost_compare_and_swap_is_a_retryable_override_conflict(
@@ -408,13 +524,17 @@ def test_the_read_answers_the_override_with_its_reason_and_the_search_without() 
         "reason": "Handled by phone.",
     }
     assert message["status"]["message"]["basis"] == "override"
-    assert message["status"]["conversation"]["override"] is None
+    # N-2: the conversation's basis is `override` through its member's message
+    # override, and its `override` names that deciding event.
+    assert message["status"]["conversation"]["basis"] == "override"
+    assert message["status"]["conversation"]["override"] == override
     scene.world.search_rows = [_search_row(scene.world, 1)]
     searched = search_payload(_reads(scene).search(P, SearchRequest(query="budget")))
     (result,) = searched["results"]  # type: ignore[misc]
     searched_override = result["status"]["message"]["override"]
     assert "reason" not in searched_override
     assert searched_override["event_id"] == answer.event.event_id
+    assert result["status"]["conversation"]["override"] == searched_override
 
 
 def test_newer_activity_is_answered_after_a_later_message_arrives() -> None:

@@ -7,7 +7,9 @@ idempotent (and client-bound) remotely; `DATA_CONDITIONAL` on the
 `COMMUNICATIONS` prerequisite at `chatllm-data-v22`. With
 `MY_PA_COMMUNICATIONS_ENABLED` off every one is withheld and answers
 `unsupported`; on, a set answers the effective status after the override, a
-replay its original event, and the refusals name only SafeDetail tokens. Every
+retry after its own success `unchanged` / `not_set` (the key is bound to the
+chain tip, ruling I-1: R1's 4 remote cases below), and the refusals name only
+SafeDetail tokens. Every
 value is synthetic; the database evidence is
 `tests/database/test_communications_status_overrides.py`.
 """
@@ -245,7 +247,7 @@ def _message(scene: IngestScene, n: int) -> str:
     return next(m.message_id for m in scene.world.messages.values() if m.identity_value == imid(n))
 
 
-def test_set_answers_the_effective_status_and_a_replay_its_event() -> None:
+def test_set_answers_the_effective_status_and_a_retry_unchanged() -> None:
     scene = _scene()
     service = _service(scene)
     payload = {
@@ -269,9 +271,10 @@ def test_set_answers_the_effective_status_and_a_replay_its_event() -> None:
     assert result["statuses"]["conversation"]["status"] == "no_action_needed"
     (stored,) = scene.world.overrides.values()
     assert stored.correlation_id == answer.correlation_id
-    replay = _invoke(service, OPERATOR, SET, payload)
-    assert replay.result is not None and replay.result["outcome"] == "replayed"
-    assert replay.result["event"] == event
+    # Ruling I-1: the identical retry reads its own event as the tip.
+    retry = _invoke(service, OPERATOR, SET, payload)
+    assert retry.result is not None and retry.result["outcome"] == "unchanged"
+    assert retry.result["event"] is None
     unchanged = _invoke(service, OPERATOR, SET, {**payload, "idempotency_key": "idk_msov0002"})
     assert unchanged.result is not None and unchanged.result["outcome"] == "unchanged"
     assert unchanged.result["event"] is None
@@ -294,6 +297,99 @@ def test_set_answers_the_effective_status_and_a_replay_its_event() -> None:
     assert len(scene.world.overrides) == 2
 
 
+# ---- ruling I-1: R1's 4 remote cases, with the keys `compose_remote_arguments` stamps -------
+
+
+def _stamped(capability: Capability, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """`payload` with the key the remote server stamps for one client's call."""
+    grants = frozenset({(capability, Purpose.COMMUNICATIONS_STATUS_AUTHORING)})
+    composed = compose_remote_arguments(
+        capability_name=capability.value,
+        arguments={"payload": dict(payload)},
+        principal=OPERATOR,
+        grants=grants,
+        authenticated_client_id="client-a",
+    )
+    key = composed["payload"]["idempotency_key"]
+    assert isinstance(key, str) and key
+    return {**payload, "idempotency_key": key}
+
+
+def _remote_set(
+    service: ApplicationService, message_id: str, status: str, reason: str
+) -> ResponseEnvelope:
+    payload = {"message_id": message_id, "status": status, "reason": reason}
+    return _invoke(service, OPERATOR, SET, _stamped(SET, payload))
+
+
+def _remote_clear(service: ApplicationService, message_id: str, reason: str) -> ResponseEnvelope:
+    payload = {"message_id": message_id, "reason": reason}
+    return _invoke(service, OPERATOR, CLEAR, _stamped(CLEAR, payload))
+
+
+def _outcome(answer: ResponseEnvelope) -> tuple[str, str, str | None]:
+    assert answer.error is None and answer.result is not None, answer.error
+    message = answer.result["statuses"]["message"]
+    override = message["override"]
+    return (
+        str(answer.result["outcome"]),
+        str(message["status"]),
+        None if override is None else str(override["event_id"]),
+    )
+
+
+def test_r1_set_clear_set_with_the_same_reason_applies() -> None:
+    scene = _scene()
+    service = _service(scene)
+    m = _message(scene, 1)
+    assert _outcome(_remote_set(service, m, "no_action_needed", "Done."))[0] == "set"
+    assert _outcome(_remote_clear(service, m, "Undo."))[:2] == ("cleared", "waiting_on_me")
+    outcome, status, event = _outcome(_remote_set(service, m, "no_action_needed", "Done."))
+    assert (outcome, status) == ("set", "no_action_needed") and event is not None
+    assert len(scene.world.overrides) == 3
+
+
+def test_r1_set_x_set_y_set_x_applies() -> None:
+    scene = _scene()
+    service = _service(scene)
+    m = _message(scene, 1)
+    _remote_set(service, m, "no_action_needed", "R.")
+    assert _outcome(_remote_set(service, m, "replied", "R."))[:2] == ("set", "replied")
+    assert _outcome(_remote_set(service, m, "no_action_needed", "R."))[:2] == (
+        "set",
+        "no_action_needed",
+    )
+    assert len(scene.world.overrides) == 3
+
+
+def test_r1_a_second_clear_with_the_same_reason_clears() -> None:
+    scene = _scene()
+    service = _service(scene)
+    m = _message(scene, 1)
+    _remote_set(service, m, "no_action_needed", "A.")
+    assert _outcome(_remote_clear(service, m, "Undo."))[0] == "cleared"
+    _remote_set(service, m, "replied", "B.")
+    outcome, status, event = _outcome(_remote_clear(service, m, "Undo."))
+    assert (outcome, status, event) == ("cleared", "waiting_on_me", None)
+    assert len(scene.world.overrides) == 4
+
+
+def test_r1_a_retry_after_its_own_success_answers_unchanged_or_not_set() -> None:
+    scene = _scene()
+    service = _service(scene)
+    m = _message(scene, 1)
+    first = _outcome(_remote_set(service, m, "no_action_needed", "Done."))
+    assert first[0] == "set"
+    assert _outcome(_remote_set(service, m, "no_action_needed", "Done.")) == (
+        "unchanged",
+        "no_action_needed",
+        first[2],
+    )
+    assert _outcome(_remote_clear(service, m, "Undo."))[0] == "cleared"
+    assert _outcome(_remote_clear(service, m, "Undo.")) == ("not_set", "waiting_on_me", None)
+    assert len(scene.world.overrides) == 2
+
+
 def test_refusals_name_only_safe_detail_tokens() -> None:
     scene = _scene()
     service = _service(scene)
@@ -304,7 +400,9 @@ def test_refusals_name_only_safe_detail_tokens() -> None:
         "idempotency_key": "idk_msovrefuse0001",
     }
     assert _invoke(service, OPERATOR, SET, base).error is None
-    conflict = _invoke(service, OPERATOR, SET, {**base, "status": "forwarded"})
+    # A message with no chain shares the first write's tip ("none"), so the
+    # same key with that other request is a key conflict (ruling I-1).
+    conflict = _invoke(service, OPERATOR, SET, {**base, "message_id": _message(scene, 9)})
     assert conflict.error is not None and conflict.error.code is ErrorCode.CONFLICT
     assert conflict.error.safe_details == (SafeDetail.IDEMPOTENCY_KEY.value,)
     foreign = _invoke(service, STRANGER, SET, {**base, "idempotency_key": "idk_msov9"})

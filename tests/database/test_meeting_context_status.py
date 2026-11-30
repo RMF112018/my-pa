@@ -90,10 +90,11 @@ def scene(disposable_database: str) -> Iterator[Scene]:
 
 
 def _mail(scene: Scene) -> dict[str, str]:
-    """Six conversations of two messages each, two lone messages; all match "Slab pour".
+    """Six conversations of two messages each, three lone messages; all match "Slab pour".
 
     c-0, c-1: A writes, the owner replies (no longer waiting on the owner);
-    c-2..c-4: A writes twice (waiting on me); c-5: an automated sender (stage B).
+    c-2..c-4: A writes twice (waiting on me); c-5: an automated sender (stage B);
+    lone.bot: a lone message from the automated sender (stage B on its own key).
     """
     w, ids = scene.mail, {}
     n = 100
@@ -133,6 +134,13 @@ def _mail(scene: Scene) -> dict[str, str]:
         text="lone cc",
         when=at(19, 10),
         participants=(("from", A), ("cc", SELF)),
+    )
+    ids["lone.bot"] = w.message(
+        152,
+        subject="Slab pour",
+        text="lone bot",
+        when=at(19, 11),
+        participants=(("from", BOT), ("to", SELF)),
     )
     return ids
 
@@ -191,12 +199,12 @@ def _world(scene: Scene) -> tuple[dict[str, str], str]:
 
 
 def test_every_returned_status_is_the_searchs_and_agrees_with_the_read(scene: Scene) -> None:
-    _ids, meeting = _world(scene)
+    ids, meeting = _world(scene)
     payload = context_payload(_read(scene, meeting, per_meeting_limit=50))
     assert payload["status_state"] == "ready"
     messages = payload["meetings"][0]["communications"]["messages"]
     context = {m["message_id"]: m["status"] for m in messages}
-    assert len(context) == 8 and all(status is not None for status in context.values())
+    assert len(context) == 9 and all(status is not None for status in context.values())
     searched = search_payload(
         reads(scene.engine, automated_senders=(BOT,)).search(
             scene.principal_id, SearchRequest(collapse="none", limit=50), grants=GRANTS
@@ -231,6 +239,7 @@ def test_every_returned_status_is_the_searchs_and_agrees_with_the_read(scene: Sc
     # Stage B: the automated sender's conversation is no action, its stored rows waiting.
     bot = [s for s in context.values() if "automated_sender" in s["message"]["reasons"]]
     assert bot and all(s["conversation"]["status"] == "no_action_needed" for s in bot)
+    assert context[ids["lone.bot"]] in bot  # the lone automated message, on its own key
 
 
 # ---- the summary over the whole matched set ------------------------------------------------
@@ -242,15 +251,21 @@ def test_the_summary_is_over_the_matched_set_whatever_the_limit(scene: Scene) ->
     full = context_payload(_read(scene, meeting, per_meeting_limit=50))["meetings"][0]
     cut = context_payload(_read(scene, meeting, per_meeting_limit=2))["meetings"][0]
     section, cut_section = full["communications"], cut["communications"]
-    # 6 conversations and 2 lone messages: 8 conversations of 16 matched messages.
-    assert section["matched_total"] == cut_section["matched_total"] == 8
+    # 6 conversations and 3 lone messages: 9 conversations of 17 matched messages.
+    assert section["matched_total"] == cut_section["matched_total"] == 9
     assert len(cut_section["messages"]) == 2
     # At 50 every conversation is returned: count them from their returned parts.
     counted = Counter(m["status"]["conversation"]["status"] for m in section["messages"])
     summary = section["status_summary"]
-    assert summary["conversations_total"] == 8
+    assert summary["conversations_total"] == 9
     assert {k: v for k, v in summary["by_status"].items() if v} == dict(counted)
     assert summary["waiting_on_me_conversations_total"] == counted["waiting_on_me"] == 3
+    # Stage B on a lone key: the lone automated message (stored waiting on me) is
+    # counted no action, with c-5, by its own sender (WP-MCS C2, F-B).
+    lone_bot = next(m for m in section["messages"] if m["message_id"] == ids["lone.bot"])
+    assert lone_bot["status"]["conversation"]["status"] == "no_action_needed"
+    assert "automated_sender" in lone_bot["status"]["message"]["reasons"]
+    assert summary["by_status"]["no_action_needed"] == counted["no_action_needed"] == 3
     assert summary["truncated_waiting_on_me"] is False
     cut_summary = cut_section["status_summary"]
     assert {k: v for k, v in cut_summary.items() if k != "truncated_waiting_on_me"} == {

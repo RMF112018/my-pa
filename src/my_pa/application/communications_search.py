@@ -52,7 +52,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -1221,6 +1221,7 @@ def message_statuses(
     *,
     automated: frozenset[str],
     with_reasons: bool = False,
+    only: Collection[str] | None = None,
 ) -> dict[str, tuple[StatusView, OutlookView]]:
     """Per message: its status after stage B (and, on a search, the coverage reasons).
 
@@ -1234,6 +1235,11 @@ def message_statuses(
     conversation override is answered as stored, stage B never reaching it.
     A conversation whose basis is `override` through a member's message
     override names that member's event (C1, N-2), from the same rows.
+
+    WP-MCS C1 (F-1): with `only`, the parts of those messages alone (every
+    row still a member of its conversation's facts), so a context does not
+    build the parts of the members it does not answer; each answered part is
+    the one built without it.
     """
     fingerprint = None if status_summary.state is None else status_summary.state.self_fingerprint
     members: dict[str, list[CommunicationStatusViewRecord]] = {}
@@ -1243,6 +1249,8 @@ def message_statuses(
     answers: dict[str, tuple[StatusView, OutlookView]] = {}
     for view in views:
         row = view.status
+        if only is not None and row.message_id not in only:
+            continue
         stale = row.rule_version != RULE_VERSION or row.self_fingerprint != fingerprint
         final = finalize_message(
             row.status,

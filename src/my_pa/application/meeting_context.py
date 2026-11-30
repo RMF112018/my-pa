@@ -9,19 +9,21 @@ Meeting core, the provider binding state, the communications section and the
 (`ProjectReportReads.context_summaries`, ruling D7), which reads every version
 through `project_report_current_derivations`.
 
-**Set-based.** A batch costs 16 statements plus one per communications source,
+**Set-based.** A batch costs 14 statements plus one per communications source,
 constant in the number of Meetings (1 to `MAX_CONTEXT_MEETINGS`): the seven of
 `read_context_inputs`, the two version reads, the coverage reads (one plus one
 per source), the self addresses, the C9 bridge, the one candidate statement
-for every Meeting, the lanes of the returned messages, and (WP-MCS) the mail
-status: the state row, which also answers the final conversation status of
-every matched conversation's representative (without a state row, a count
-follows it instead), and the status join of the returned messages. The
-candidate statement, the lanes and the status join are skipped when nothing
-is asked or nothing is returned, and the status join also when no status is
-computed yet. A constant count is not
-a constant cost: the candidate statement's work grows with the Meetings and
-their windows (WP5-R1 F-1, F-9). With the project-report reads on and a
+for every Meeting and the lanes of the returned messages (both skipped when
+nothing is asked or nothing is returned); and (WP-MCS) the mail status, 1 or
+2 more by its state (WP-MCS C1, F-2). Computed (a full pass recorded): the
+state row, which also answers the final conversation status of every matched
+conversation, and the status join of the returned messages (skipped when
+none is returned): 16 plus one per source. A state row but no full pass yet:
+the state row alone, its finals not evaluated and no join (nothing is
+answered): 15 plus one per source. No state row: its read, then a count of
+the messages lacking a row, and no join: 16 plus one per source. A constant
+count is not a constant cost: the candidate statement's work grows with the
+Meetings and their windows (WP5-R1 F-1, F-9). With the project-report reads on and a
 Meeting linked to a Project, the `pulse` section adds the `rfi` identifiers of
 the linked Meetings' returned messages (one statement, skipped when none
 returned any) and the facade's reads: 4 for the batch (bindings; versions,
@@ -713,19 +715,24 @@ def _status_summary(
     representative is.
     """
     matched = page[0].matched_message_ids if page else ()
-    returned = {row.message_id for row in page}
+    # WP-MCS C1 (F-1): counted by value (a C loop over the matched set), not per id.
+    counted = Counter(map(finals.get, matched))
     by_status = dict.fromkeys((status.value for status in MailStatus), 0)
-    without, stale, truncated = 0, 0, False
-    for message_id in matched:
-        found = finals.get(message_id)
+    without, stale = 0, 0
+    for found, count in counted.items():
         if found is None:
-            without += 1
+            without += count
             continue
         final, is_stale = found
-        by_status[final] += 1
-        stale += is_stale
-        if final == MailStatus.WAITING_ON_ME.value and message_id not in returned:
-            truncated = True
+        by_status[final] += count
+        stale += count if is_stale else 0
+    waiting = MailStatus.WAITING_ON_ME.value
+    # The page is the first of the representatives, so a waiting conversation was
+    # cut exactly when fewer waiting ones are returned than are matched.
+    returned_waiting = sum(
+        1 for row in page if (finals.get(row.message_id) or ("", False))[0] == waiting
+    )
+    truncated = by_status[waiting] > returned_waiting
     return ContextStatusSummary(
         conversations_total=len(matched),
         by_status=by_status,
@@ -958,18 +965,17 @@ class MeetingContextReads:
         for row in rows:
             by_ordinal.setdefault(row.ordinal, []).append(row)
         pages = {ordinal: by_ordinal.get(ordinal, [])[:limit] for ordinal in range(len(plans))}
-        # WP-MCS, 2 statements: the state row with the final conversation status of
-        # every matched conversation's representative (the search status filter's
-        # stage-B expression), then the returned messages' status parts by the
-        # search's own builder (its coverage reasons, stage B, no override reason).
+        # WP-MCS, at most 2 statements: the state row with the final conversation
+        # status of every matched conversation (the search status filter's stage-B
+        # expression, once per conversation, and only after a full pass: WP-MCS C1),
+        # then, when computed, the returned messages' status parts by the search's
+        # own builder (its coverage reasons, stage B, no override reason).
         returned = sorted({row.message_id for page in pages.values() for row in page})
         recorded = communications.status_summary(
             principal_id,
             rule_version=RULE_VERSION,
-            finals_of=sorted(
-                {m for page in pages.values() if page for m in page[0].matched_message_ids}
-                | set(returned)
-            ),
+            finals_of={m for page in pages.values() if page for m in page[0].matched_message_ids}
+            | set(returned),
             automated_senders=self._automated_senders,
         )
         status_state = status_state_of(recorded)
@@ -981,8 +987,8 @@ class MeetingContextReads:
             recorded,
             summary,
             automated=frozenset(self._automated_senders),
+            only=frozenset(returned),
         )
-        finals = {message_id: (final, stale) for message_id, final, stale in recorded.finals}
         # PULSE-AC-16: everything above is communications; the pulse reads follow.
         pulse = self._pulse(unit, principal_id, plans, pages)
         contexts = []
@@ -1012,7 +1018,7 @@ class MeetingContextReads:
                             for row in mine
                         ),
                         coverage=range_view(summary, plan.window.start, plan.window.end),
-                        status_summary=_status_summary(mine, finals) if computed else None,
+                        status_summary=_status_summary(mine, recorded.finals) if computed else None,
                     ),
                     pulse=pulse[ordinal],
                 )

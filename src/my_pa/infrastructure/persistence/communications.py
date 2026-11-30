@@ -31,7 +31,7 @@ address, a provider id, an identifier value or a row id.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Any, Final, cast
 
@@ -57,6 +57,7 @@ from sqlalchemy import (
     not_,
     or_,
     select,
+    true,
     tuple_,
     union_all,
     update,
@@ -1211,7 +1212,7 @@ class SqlCommunicationsRepository(CommunicationsRepository):
         principal_id: str,
         *,
         rule_version: str,
-        finals_of: Sequence[str] = (),
+        finals_of: Collection[str] = (),
         automated_senders: Sequence[str] = (),
     ) -> CommunicationStatusSummary:
         state, status = communication_status_state, communication_status_messages
@@ -1237,10 +1238,15 @@ class SqlCommunicationsRepository(CommunicationsRepository):
         )
         columns: list[Any] = [state, stale.label("stale")]
         if finals_of:
+            # WP-MCS C1 (F-2): evaluated only after a full pass; before one, no
+            # summary is answered (`status_state` not_computed), so nothing is computed.
             columns.append(
-                _status_finals(principal_id, finals_of, automated_senders, rule_version).label(
-                    "finals"
-                )
+                case(
+                    (
+                        state.c.full_pass_rule_version.is_not(None),
+                        _status_finals(principal_id, finals_of, automated_senders, rule_version),
+                    ),
+                ).label("finals")
             )
         row = self._connection.execute(
             select(*columns).where(_mine(state, principal_id))
@@ -1254,11 +1260,7 @@ class SqlCommunicationsRepository(CommunicationsRepository):
         return CommunicationStatusSummary(
             state=_to_status_state(row),
             stale=int(row.stale),
-            finals=tuple(
-                (str(message_id), str(final), bool(stale))
-                for message_id, final, stale in (row.finals if finals_of else None) or ()
-                if final is not None
-            ),
+            finals=_finals_by_message(row.finals if finals_of else None),
         )
 
     def list_status_views(
@@ -1323,7 +1325,8 @@ class SqlCommunicationsRepository(CommunicationsRepository):
             .where(
                 _mine(status, principal_id),
                 or_(
-                    status.c.message_id == page,
+                    # WP-MCS C1 (F-1): hashed under a generic plan too (`_unnest_text`).
+                    status.c.message_id.in_(_unnest_text(message_ids)),
                     and_(
                         status.c.conversation_id.in_(page_conversations),
                         or_(
@@ -1335,15 +1338,18 @@ class SqlCommunicationsRepository(CommunicationsRepository):
             )
             .order_by(status.c.message_id.collate("C"))
         )
-        return tuple(
-            CommunicationStatusViewRecord(
-                status=_to_message_status(row),
-                message_time=row.view_message_time,
-                sender_address=row.view_sender_address,
-                conversation=None
-                if row.conversation_conversation_id is None
-                else CommunicationConversationStatusRecord(
-                    conversation_id=row.conversation_conversation_id,
+        # WP-MCS C1 (F-1): a conversation's row is the same on each of its members'
+        # rows, so it is built once per conversation.
+        built: dict[str, CommunicationConversationStatusRecord] = {}
+
+        def conversation(row: Row[Any]) -> CommunicationConversationStatusRecord | None:
+            conversation_id = row.conversation_conversation_id
+            if conversation_id is None:
+                return None
+            record = built.get(conversation_id)
+            if record is None:
+                record = built[conversation_id] = CommunicationConversationStatusRecord(
+                    conversation_id=conversation_id,
                     rule_version=row.conversation_rule_version,
                     status=row.conversation_status,
                     basis=row.conversation_basis,
@@ -1357,7 +1363,15 @@ class SqlCommunicationsRepository(CommunicationsRepository):
                     active_override_event_id=row.conversation_active_override_event_id,
                     active_override_recorded_at=row.conversation_active_override_recorded_at,
                     newer_activity_since_override=row.conversation_newer_activity_since_override,
-                ),
+                )
+            return record
+
+        return tuple(
+            CommunicationStatusViewRecord(
+                status=_to_message_status(row),
+                message_time=row.view_message_time,
+                sender_address=row.view_sender_address,
+                conversation=conversation(row),
                 override_reason=row.view_override_reason,
                 conversation_override_reason=row.view_conversation_override_reason,
             )
@@ -1877,6 +1891,16 @@ def _any_text(values: Iterable[str]) -> ColumnElement[Any]:
     return any_(_array(sorted(set(values)), Text))
 
 
+def _unnest_text(values: Iterable[str]) -> Select[Any]:
+    """`IN (SELECT unnest(:array))`: one bind parameter, and hashed under a generic plan.
+
+    WP-MCS C1 (F-1): a generic plan cannot hash `= ANY(:array)` (only a
+    constant array is), so a filter over many rows compares each row with
+    every key; a semi-join over the unnested array is hashed whatever the plan.
+    """
+    return select(func.unnest(_array(sorted(set(values)), Text)))
+
+
 def _spellings(tokens: Sequence[str]) -> list[str]:
     """Each Message-ID token bare and in angle brackets (how either may be stored)."""
     return sorted({spelling for token in tokens for spelling in (token, f"<{token}>")})
@@ -2189,18 +2213,47 @@ _VERSION_SEPARATOR: Final = " "
 
 
 def _status_finals(
-    principal_id: str, message_ids: Sequence[str], automated: Sequence[str], rule_version: str
+    principal_id: str, message_ids: Collection[str], automated: Sequence[str], rule_version: str
 ) -> ScalarSelect[Any]:
-    """WP-MCS: `[message_id, final conversation status, stale]` per asked message, as JSON.
+    """WP-MCS: `[final conversation status, stale, [message_id, ...]]` per answer, as JSON.
 
-    The deciding row (the conversation's, or a lone message's own) is stale
-    when its rule or self fingerprint is not the state row's.
+    The asked messages are grouped by their key first (their conversation, or
+    a lone message itself), so each conversation's final status is evaluated
+    once however many asked messages (one per Meeting that matched it) it
+    has: the final conversation status depends on the conversation alone
+    (`_final_conversation_status`), so the key's answer is each member's.
+    The keys' answers are evaluated once (a materialized CTE, never re-run
+    per member) and answered grouped by value, so the answer is a handful of
+    entries, not one per message (WP-MCS C1, F-1). The deciding row (the
+    conversation's, or a lone message's own) is stale when its rule or self
+    fingerprint is not the state row's; a key without a final status
+    (no stored row) is not answered.
     """
     state = cast(Table, communication_status_state.alias("summary_state"))
     fingerprint = (
         select(state.c.self_fingerprint).where(_mine(state, principal_id)).scalar_subquery()
     )
     representative = _messages_alias("summary_representative")
+    lone = representative.c.conversation_id.is_(None)
+    lone_id = case((lone, representative.c.message_id), else_=literal(None, Text))
+    lone_sender = case((lone, representative.c.sender_address), else_=literal(None, Text))
+    # One row per key: the asked messages are an IN over the unnested array (a
+    # hashed semi-join under a generic plan too, never `= ANY` scanned per row).
+    groups = (
+        select(
+            representative.c.conversation_id,
+            lone_id.label("message_id"),
+            lone_sender.label("sender_address"),
+            func.array_agg(representative.c.message_id).label("members"),
+        )
+        .where(
+            _mine(representative, principal_id),
+            representative.c.message_id.in_(_unnest_text(message_ids)),
+        )
+        .group_by(representative.c.conversation_id, lone_id, lone_sender)
+        .subquery("summary_key")
+    )
+    key = cast(Table, groups)
     conversation = cast(Table, communication_status_conversations.alias("summary_conversation"))
     own = cast(Table, communication_status_messages.alias("summary_own"))
 
@@ -2212,33 +2265,62 @@ def _status_finals(
         select(version(conversation))
         .where(
             _mine(conversation, principal_id),
-            conversation.c.conversation_id == representative.c.conversation_id,
+            conversation.c.conversation_id == key.c.conversation_id,
         )
         .scalar_subquery()
     )
     own_version = (
         select(version(own))
-        .where(_mine(own, principal_id), own.c.message_id == representative.c.message_id)
+        .where(_mine(own, principal_id), own.c.message_id == key.c.message_id)
         .scalar_subquery()
     )
-    deciding = case(
-        (representative.c.conversation_id.is_(None), own_version),
-        else_=conversation_version,
-    )
+    deciding = case((key.c.conversation_id.is_(None), own_version), else_=conversation_version)
     current = literal(rule_version, Text) + _VERSION_SEPARATOR + fingerprint
-    entry = func.json_build_array(
-        representative.c.message_id,
-        _final_conversation_status(principal_id, representative, automated),
-        func.coalesce(deciding != current, True),
+    answered = (
+        select(
+            key.c.members,
+            _final_conversation_status(principal_id, key, automated).label("final"),
+            func.coalesce(deciding != current, True).label("stale"),
+        )
+        .select_from(key)
+        .cte("summary_final")
+        .prefix_with("MATERIALIZED")
+    )
+    member = (
+        func.unnest(answered.c.members)
+        .table_valued("message_id")
+        .render_derived(name="summary_member")
+    )
+    by_value = (
+        select(
+            answered.c.final,
+            answered.c.stale,
+            func.array_agg(member.c.message_id).label("members"),
+        )
+        .select_from(answered.join(member, true()))
+        .where(answered.c.final.is_not(None))
+        .group_by(answered.c.final, answered.c.stale)
+        .subquery("summary_value")
     )
     return (
-        select(func.json_agg(entry))
-        .where(
-            _mine(representative, principal_id),
-            representative.c.message_id == _any_text(message_ids),
+        select(
+            func.json_agg(
+                func.json_build_array(by_value.c.final, by_value.c.stale, by_value.c.members)
+            )
         )
+        .select_from(by_value)
         .scalar_subquery()
     )
+
+
+def _finals_by_message(answered: object) -> dict[str, tuple[str, bool]]:
+    """`_status_finals`' entries as each message's `(final status, stale)` (shared values)."""
+    finals: dict[str, tuple[str, bool]] = {}
+    for final, stale, members in cast(list[tuple[str, bool, list[str]]], answered or ()):
+        value = (str(final), bool(stale))
+        for message_id in members:
+            finals[str(message_id)] = value
+    return finals
 
 
 # --- the search statement (contract sections 13 and 14; WP4 D4-final, D9, R6-R8) ------

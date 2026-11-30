@@ -15181,16 +15181,18 @@ class CommunicationStatusStateRecord:
 class CommunicationStatusSummary:
     """The state row and how many messages lack a current status row (one statement).
 
-    WP-MCS: `finals`, when asked (`finals_of`), is per asked message that has a
-    final status: `(message_id, its conversation's final status after stage B,
-    that conversation row's staleness)` -- a message without a conversation by
-    its own row -- in the same statement; unordered, and empty when not asked
-    or when there is no state row.
+    WP-MCS: `finals`, when asked (`finals_of`) after a full pass, maps each
+    asked message that has a final status to `(its conversation's final status
+    after stage B, that conversation row's staleness)` -- a message without a
+    conversation by its own row -- in the same statement; empty when not
+    asked, when there is no state row, or before the first full pass (WP-MCS
+    C1, F-2: then nothing is computed). Its values are shared between the
+    messages that have the same one (WP-MCS C1, F-1).
     """
 
     state: CommunicationStatusStateRecord | None
     stale: int
-    finals: tuple[tuple[str, str, bool], ...] = ()
+    finals: Mapping[str, tuple[str, bool]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -15729,14 +15731,15 @@ class CommunicationsRepository(ABC):
         principal_id: str,
         *,
         rule_version: str,
-        finals_of: Sequence[str] = (),
+        finals_of: Collection[str] = (),
         automated_senders: Sequence[str] = (),
     ) -> CommunicationStatusSummary:
         """The state row and the messages lacking a current row, in one statement.
 
         WP-MCS: with `finals_of`, also the final conversation status of each of
         those messages (the search status filter's stage-B expression, under
-        `automated_senders`), in the same statement.
+        `automated_senders`), in the same statement, evaluated only after a
+        full pass (WP-MCS C1, F-2).
         """
 
     @abstractmethod

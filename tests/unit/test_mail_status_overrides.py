@@ -11,13 +11,17 @@ example.com / example.org.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import random
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from my_pa.domain.communications.forward_keywords import FORWARD_KEYWORDS_VERSION
 from my_pa.domain.communications.mail_status import (
+    RULE_VERSION,
     SETTABLE_STATUSES,
     ConversationStatus,
     FinalStatus,
@@ -233,6 +237,16 @@ def test_the_digest_of_an_override_free_conversation_is_unchanged() -> None:
     assert inputs_sha256([a, b], (), SELF) == inputs_sha256(
         [a, b], (), SELF, message_overrides={}, conversation_override=None
     )
+    # The WP-MS2 document, spelled independently: no `overrides` member at all.
+    ms2_document = {
+        "forward_keywords": FORWARD_KEYWORDS_VERSION,
+        "linked": [],
+        "members": sorted((m.canonical() for m in (a, b)), key=lambda d: str(d["message_id"])),
+        "rule": RULE_VERSION,
+        "self": SELF.fingerprint,
+    }
+    encoded = json.dumps(ms2_document, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    assert inputs_sha256([a, b], (), SELF) == hashlib.sha256(encoded.encode()).hexdigest()
     with_override = inputs_sha256(
         [a, b], (), SELF, message_overrides={a.message_id: _override(MailStatus.REPLIED)}
     )

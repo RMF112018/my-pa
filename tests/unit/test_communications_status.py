@@ -627,3 +627,18 @@ def test_the_search_answers_outside_coverage_and_coverage_incomplete_since() -> 
         assert all(incomplete not in part for part in reasons[n]), n
     # A waiting-on-me message never carries the waiting-on-others reason.
     assert all(incomplete not in part for part in reasons[1])
+
+
+def test_the_status_write_chunk_stays_well_below_the_bind_limit() -> None:
+    """WP-MS2 C1 F1: the widest status row times the chunk is far from 65,535 parameters."""
+    from my_pa.infrastructure.persistence.communications import (
+        POSTGRESQL_MAX_BIND_PARAMETERS,
+        STATUS_WRITE_CHUNK,
+    )
+    from my_pa.infrastructure.persistence.tables import (
+        communication_status_conversations,
+        communication_status_messages,
+    )
+
+    widest = max(len(communication_status_messages.c), len(communication_status_conversations.c))
+    assert widest * STATUS_WRITE_CHUNK <= POSTGRESQL_MAX_BIND_PARAMETERS // 2

@@ -830,19 +830,25 @@ python apps/cli/communications_ingest.py <assertions> restatus [--limit N]
   `ready` from then on (`partial_stale` with a count while any row is stale).
 - One transaction per 200 keys; a failed batch rolls back alone (`batches_failed`, exit `3`).
 - Under `COMMS_INGEST_LOCK_KEY` (`lock_held`, exit `1`, while a poll runs); the dry run takes no
-  lock. Output is one JSON line: `rule_version`, `self_state` and the closed
-  `RESTATUS_COUNT_KEYS`.
+  lock. Output is one JSON line: `complete` (`keys_deferred` is `0`), `rule_version`,
+  `self_state` and the closed `RESTATUS_COUNT_KEYS`.
 
 ### 16.2 Verify (the determinism proof)
 
 ```sh
 python apps/cli/communications_ingest.py <assertions> restatus --verify
+python apps/cli/communications_ingest.py <assertions> restatus --verify --limit N   # a sample
 ```
 
 Recomputes every key from the stored facts and compares it with the stored rows, field by field
-(all but `computed_at`); it writes nothing and takes no lock. `verify_mismatches` must be `0`
-(exit `0`); any mismatch is exit `3`. Run it after `restatus` has left nothing due: a stale row
-is a mismatch by definition.
+(all but `computed_at`); it writes nothing and takes no lock. With no `--limit` it pages through
+**every** key (200 per transaction, no default cap: the 20,000 default applies to `restatus`
+only). `verify_mismatches` must be `0` and `complete` `true` (exit `0`); any mismatch, or any
+`batches_failed`, is exit `3`. With `--limit N` short of the key count it checks the first `N`
+keys only and says so: `keys_deferred` is the unchecked count, `complete` is `false` and the
+exit is `4` (a mismatch in the sample is still `3`). An exit `4` is never a pass; rerun without
+`--limit` for the proof. Run it after `restatus` has left nothing due: a stale row is a mismatch
+by definition.
 
 ### 16.3 The sweep
 

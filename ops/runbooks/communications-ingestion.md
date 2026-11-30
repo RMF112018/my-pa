@@ -900,8 +900,9 @@ conversation in the same transaction; it never touches the evidence tables.
    - the per-client gate, `python apps/cli/remote_mcp.py set-client-writes --oauth-client-id
      "$CLIENT" --writes-enabled`.
 
-   This section opens none of them; each is the operator's, and each widens every active
-   write grant of the client it opens (see the switch matrix).
+   This step opens none of them; step 5 opens Grok's per-client gate. Each gate is the
+   operator's, and each widens every active write grant of the client it opens (see the switch
+   matrix).
 4. **The v22 profile for each of ChatLLM, ChatGPT and Grok (grant parity).** Run with
    `MY_PA_COMMUNICATIONS_ENABLED=true` in the CLI environment (the planner reads the plane
    from it; with it unset v22 desires exactly v21 and the plan adds nothing). For each client,
@@ -952,17 +953,29 @@ conversation in the same transaction; it never touches the evidence tables.
        --resource "$OAUTH_AUDIENCE" --profile-version chatllm-data-v22   # healthy: true
    ```
 
-5. **Grok's writes are recorded as OFF.** Grok's per-client gate (`set-client-writes`) is
-   recorded as off. With it off, the two grants issued in step 4 are held but **not published
-   to Grok**: Grok is offered neither write, and the four reads are unaffected. Whether to
-   enable Grok's writes is an operator decision, and this runbook does not make it. The two
-   states are:
-   - **Grok writes off (as recorded):** the grants exist; `tools/list` for Grok has neither
-     write, and a call to either is refused. ChatLLM and ChatGPT (writes on) are offered both.
-   - **Grok writes on (only if the operator decides it):** after
-     `set-client-writes --oauth-client-id "$GROK_OAUTH_CLIENT_ID" --writes-enabled`, Grok is
-     offered both writes, and every other active write grant Grok holds opens with them (the
-     switch matrix); run the read-only recon of `remote-mcp-cloudflare.md` first.
+5. **Enable Grok's writes (operator decision: on at activation).** In this order:
+   1. Run the read-only recon of [`remote-mcp-cloudflare.md`](remote-mcp-cloudflare.md)
+      (read-only recon before any environment change or write gate opens), with Grok as a
+      third named client beside ChatLLM and ChatGPT. Record Grok's `writes_enabled` flag and
+      every active write grant it holds. Stop, and open nothing, if Grok holds an active write
+      grant that ChatLLM and ChatGPT do not also hold (grant parity), or an active grant on a
+      withheld name.
+   2. Open Grok's per-client gate:
+
+      ```sh
+      python apps/cli/remote_mcp.py set-client-writes --oauth-client-id "$GROK_OAUTH_CLIENT_ID" \
+          --writes-enabled
+      ```
+
+   3. For each of ChatLLM, ChatGPT and Grok, reconnect the client so it reloads its
+      publication, then check that publication (the façade `my_pa.describe` or the canonical
+      `tools/list`, per the client's allowlist membership) lists both
+      `communications.status.set_override` and `communications.status.clear_override`. Stop on
+      any client that lists neither or only one.
+
+   Opening Grok's per-client gate also publishes every other active write grant Grok holds
+   (its parity write grants with ChatLLM and ChatGPT, see the switch matrix), which the
+   operator has accepted.
 
 ### 17.2 Operations
 

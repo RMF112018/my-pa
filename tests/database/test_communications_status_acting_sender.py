@@ -1,0 +1,251 @@
+"""WP-SELFADDR: the owner's addresses and authorship come from the acting address.
+
+The `database` tier, on a disposable head-migrated clone, through
+`apps.cli.communications_ingest.main` as an operator runs it, over a read-only
+workspace of synthetic 2.1.0 files. A message's acting address is its `sender`
+participant when present, else its `from` (`self_from_sent_lane_v3`). Proved
+here, for a verified and for an unverified sent lane:
+
+* **the self set** -- a send on behalf of a colleague (`from` the colleague,
+  `sender` the owner) puts the owner in the set, never the colleague; a sent
+  message with no `sender` falls back to its `from`;
+* **the status rule** -- the colleague's own mail to the owner waits on the
+  owner (it is not the owner's); an on-behalf reply is the owner replying, in
+  the same conversation and linked from another one (Q11); the on-behalf
+  message itself is owner-authored;
+* **the recompute** -- rows stored under the v2 self rule (planted: the v2
+  status of the colleague's conversation, a v2 fingerprint) are due, `restatus`
+  rewrites them to the v3 statuses and `--verify` answers 0 mismatches.
+
+Synthetic only (example.com / example.org; the fixture builder's ids are
+example.invalid).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any, Final
+
+import pytest
+from apps.cli import communications_ingest as cli
+from sqlalchemy import Engine, text
+
+from my_pa.bootstrap.communications_ingest import ingest_unit_of_work
+from tests.database.test_communications_ingest_cli import Operator, _lock, _unlock
+from tests.database.test_communications_status import (
+    ALICE,
+    FOLDER,
+    OWNER,
+    _admit,
+    _by_number,
+    _principal,
+    _rows,
+    _window,
+    imid,
+    rec,
+)
+from tests.fixtures.communications_evidence import synthetic as s
+
+pytestmark = pytest.mark.database
+
+COLLEAGUE: Final = "colleague@example.org"
+#: Sorts before OWNER under any collation the statement could use (it orders by "C").
+ALIAS: Final = "owner-alias@example.com"
+
+
+def _on_behalf(record: dict[str, Any], sender: str | None) -> dict[str, Any]:
+    """`record`'s `sender` participant: `sender`, or not returned (`None`)."""
+    if sender is None:
+        record["sender"] = {"state": "not_returned", "value": None}
+    else:
+        record["sender"] = s.field(s.person(sender))
+    from_value = record["from"]["value"]
+    record["from_sender_differ"] = sender is None or from_value["address"] != sender
+    return record
+
+
+def _records(verified: bool) -> list[dict[str, Any]]:
+    records = [
+        # 1: the owner sends on behalf of the colleague (a new conversation).
+        _on_behalf(
+            rec(1, folder="sent", sender=COLLEAGUE, to=(ALICE,), conv="conv-a", subject="Plan"),
+            OWNER,
+        ),
+        # 2 and 3: Alice writes to the owner; the owner replies on the colleague's behalf.
+        rec(2, conv="conv-b", when="2026-11-17T11:00:00Z"),
+        _on_behalf(
+            rec(
+                3,
+                folder="sent",
+                sender=COLLEAGUE,
+                to=(ALICE,),
+                conv="conv-b",
+                subject="RE: Budget",
+                when="2026-11-17T11:30:00Z",
+                in_reply_to=imid(2),
+            ),
+            OWNER,
+        ),
+        # 4: the colleague's own mail to the owner (sender = from = the colleague).
+        _on_behalf(
+            rec(
+                4, sender=COLLEAGUE, conv="conv-c", subject="Question", when="2026-11-17T13:00:00Z"
+            ),
+            COLLEAGUE,
+        ),
+        # 5: a sent message with no `sender`: its `from` is the acting address.
+        _on_behalf(
+            rec(5, folder="sent", sender=ALIAS, to=(ALICE,), conv="conv-d", subject="Note"),
+            None,
+        ),
+        # 6: mail to the alias waits on the owner (the alias is self).
+        rec(6, to=(ALIAS,), conv="conv-e", subject="Alias", when="2026-11-17T14:00:00Z"),
+        # 7 and 8: an on-behalf reply in another conversation, linked by In-Reply-To (Q11).
+        rec(7, conv="conv-f", subject="Report", when="2026-11-17T15:00:00Z"),
+        _on_behalf(
+            rec(
+                8,
+                folder="sent",
+                sender=COLLEAGUE,
+                to=(ALICE,),
+                conv="conv-g",
+                subject="RE: Report",
+                when="2026-11-17T16:00:00Z",
+                in_reply_to=imid(7),
+            ),
+            OWNER,
+        ),
+    ]
+    if not verified:
+        for record in records:
+            record["source_folder"]["folder_id"] = None
+            record["source_folder"]["parent_folder_id_returned"] = None
+    return records
+
+
+EXPECTED: Final = {
+    1: ("waiting_on_others", "inferred"),
+    2: ("replied", "threaded"),
+    3: ("waiting_on_others", "inferred"),
+    4: ("waiting_on_me", "inferred"),
+    5: ("waiting_on_others", "inferred"),
+    6: ("waiting_on_me", "inferred"),
+    7: ("replied", "threaded"),
+    8: ("waiting_on_others", "inferred"),
+}
+
+
+@pytest.fixture(params=[True, False], ids=["verified", "unverified"])
+def verified(request: pytest.FixtureRequest) -> bool:
+    return bool(request.param)
+
+
+@pytest.fixture
+def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verified: bool) -> Iterator[Path]:
+    root = tmp_path / "workspace"
+    (root / FOLDER).mkdir(parents=True)
+    publication = s.publication(_records(verified), _window(17), rich=True, version="2.1.0")
+    (root / FOLDER / "20261117-comms.json").write_bytes(s.encode(publication))
+    _lock(root)
+    monkeypatch.setenv("MY_PA_FILES_WORKSPACES", f"mcp={root};mode=direct")
+    monkeypatch.delenv("MY_PA_FILES_WORKSPACE_ROOT", raising=False)
+    try:
+        yield root
+    finally:
+        _unlock(root)
+
+
+def _ingested(operator: Operator) -> str:
+    code, report, _ = operator("backfill", "--source", _admit(operator))
+    assert (code, report["counts"]["snapshots_ingested"]) == (cli.EXIT_OK, 1), report
+    return _principal(operator.engine)
+
+
+def _conversations(engine: Engine) -> dict[str, str]:
+    return dict(
+        _rows(
+            engine,
+            "SELECT conversation_id, status FROM knowledge.communication_status_conversations",
+        )
+    )
+
+
+def test_the_self_set_and_the_statuses_follow_the_acting_address(
+    migrated_engine: Engine,
+    workspace: Path,
+    verified: bool,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    operator = Operator(migrated_engine, capsys)
+    principal = _ingested(operator)
+    with ingest_unit_of_work(migrated_engine)() as unit:
+        owner = unit.communications.context_self_addresses(principal, limit=20)
+    assert (owner.addresses, owner.total, owner.verified) == ((ALIAS, OWNER), 2, verified)
+    # The sender rows are stored: the guard is the rule, not a missing participant.
+    assert _rows(
+        migrated_engine,
+        "SELECT count(*) FROM knowledge.communication_participants"
+        " WHERE field = 'sender' AND address = 'colleague@example.org'",
+    ) == [(1,)]
+    assert _by_number(migrated_engine) == EXPECTED
+    conversations = _conversations(migrated_engine)
+    assert conversations["conv-c"] == "waiting_on_me"  # the colleague's own mail
+    assert conversations["conv-b"] == "waiting_on_others"  # the owner replied on behalf
+    assert conversations["conv-f"] == "replied"  # linked from conv-g (Q11)
+    state = _rows(migrated_engine, "SELECT self_state FROM knowledge.communication_status_state")
+    assert state == [("derived" if verified else "derived_unverified",)]
+
+
+@pytest.mark.parametrize("verified", [True], ids=["verified"])
+def test_restatus_recomputes_rows_stored_under_the_v2_self_rule(
+    migrated_engine: Engine, workspace: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """WP-SELFADDR (3): a v2 fingerprint is stale; restatus rewrites, verify answers 0."""
+    operator = Operator(migrated_engine, capsys)
+    _ingested(operator)
+    v2 = "0" * 64  # any fingerprint but the v3 one: the stored v2 rows (deploy day)
+    with migrated_engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE knowledge.communication_status_messages s"
+                " SET self_fingerprint = :f,"
+                "  status = CASE WHEN m.identity_value = :four THEN 'waiting_on_others'"
+                "   ELSE s.status END,"
+                "  reasons = CASE WHEN m.identity_value = :four"
+                "   THEN ARRAY['owner_authored', 'no_reply_since'] ELSE s.reasons END,"
+                "  automation_sensitive = s.automation_sensitive AND m.identity_value <> :four"
+                " FROM knowledge.communication_messages m"
+                " WHERE m.principal_id = s.principal_id AND m.message_id = s.message_id"
+            ),
+            {"f": v2, "four": imid(4)},
+        )
+        connection.execute(
+            text(
+                "UPDATE knowledge.communication_status_conversations SET self_fingerprint = :f,"
+                " status = CASE WHEN conversation_id = 'conv-c' THEN 'waiting_on_others'"
+                "  ELSE status END"
+            ),
+            {"f": v2},
+        )
+        connection.execute(
+            text("UPDATE knowledge.communication_status_state SET self_fingerprint = :f"),
+            {"f": v2},
+        )
+    assert _by_number(migrated_engine)[4] == ("waiting_on_others", "inferred")
+    assert _conversations(migrated_engine)["conv-c"] == "waiting_on_others"
+    code, dry, _ = operator("restatus", "--dry-run")
+    assert (code, dry["counts"]["keys_checked"]) == (cli.EXIT_OK, 7)  # every key is due
+    code, report, raw = operator("restatus")
+    assert code == cli.EXIT_OK
+    counts = report["counts"]
+    assert (counts["self_changed"], counts["keys_checked"], counts["keys_deferred"]) == (1, 7, 0)
+    assert _by_number(migrated_engine) == EXPECTED
+    assert _conversations(migrated_engine)["conv-c"] == "waiting_on_me"
+    code, verify, _ = operator("restatus", "--verify")
+    assert (code, verify["counts"]["verify_mismatches"], verify["counts"]["keys_checked"]) == (
+        cli.EXIT_OK,
+        0,
+        7,
+    )
+    assert "example" not in raw

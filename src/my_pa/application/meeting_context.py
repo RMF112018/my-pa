@@ -60,8 +60,9 @@ the Meetings.
 **The inputs of a Meeting.**
 
 * participants: the active attendees' stored EMAIL keys, minus the mailbox
-  owner's own (rulings D3 and B-3, `self_from_sent_lane_v2`: the distinct
-  `from` addresses of messages with a verified `sent` observation, or, only
+  owner's own (rulings D3 and B-3, `self_from_sent_lane_v3`: the distinct
+  acting addresses -- `sender` when present, else `from` (WP-SELFADDR) -- of
+  messages with a verified `sent` observation, or, only
   when there is none, with an `unverified_lane_claim` one -- then
   `self_addresses.state` is `derived_unverified` and every Meeting says
   `self_unverified`; at most `MAX_SELF_ADDRESSES`); each key matched under
@@ -226,7 +227,7 @@ MEETINGS_CONTEXT_READ: Final = "meetings.context.read"
 
 #: Rulings D3 and B-3: the owner's addresses are evidence-derived, verified
 #: sent lanes first, at most this many.
-SELF_ADDRESS_RULE: Final = "self_from_sent_lane_v2"
+SELF_ADDRESS_RULE: Final = "self_from_sent_lane_v3"
 MAX_SELF_ADDRESSES: Final = 20
 #: Ruling D11: the bridge reads at most this many stored addresses that need it.
 MAX_BRIDGE_ADDRESSES: Final = 1000

@@ -174,7 +174,7 @@ def test_the_self_address_tiers_answer_alike(
     lanes: tuple[tuple[str, str], ...],
     expected: tuple[tuple[str, ...], int, bool],
 ) -> None:
-    """`self_from_sent_lane_v2` with no verified sent lane: the fallback tier, or none."""
+    """`self_from_sent_lane_v3` with no verified sent lane: the fallback tier, or none."""
     mail = MailWorld(migrated_engine, principal_id=principal, tag="t")
     ids = [
         mail.message(
@@ -193,6 +193,49 @@ def test_the_self_address_tiers_answer_alike(
         owner = sql.context_self_addresses(principal, limit=20)
         assert (owner.addresses, owner.total, owner.verified) == expected
         for limit in (1, 2, 20):
+            assert fake.context_self_addresses(principal, limit=limit) == (
+                sql.context_self_addresses(principal, limit=limit)
+            )
+
+
+@pytest.mark.parametrize("verification", ["verified", "unverified_lane_claim"])
+def test_the_self_set_is_the_acting_address_of_the_sent_lane(
+    migrated_engine: Engine, principal: str, verification: str
+) -> None:
+    """WP-SELFADDR (`self_from_sent_lane_v3`): `sender` when present, else `from`.
+
+    A send on behalf of a colleague (`from` the colleague, `sender` the owner)
+    adds the owner, never the colleague; a message with no `sender` row falls
+    back to its `from`; the colleague's own mail is not in the sent lane.
+    """
+    owner, alias, colleague = (
+        "owner.self@example.test",
+        "owner.alias@example.test",
+        "colleague@example.test",
+    )
+    mail = MailWorld(migrated_engine, principal_id=principal, tag="o")
+    sent = (("sent", verification),)
+    shapes: list[tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]] = [
+        ((("from", colleague), ("sender", owner), ("to", "to@example.test")), sent),
+        ((("from", alias), ("to", "to@example.test")), sent),
+        ((("from", colleague), ("sender", colleague), ("to", owner)), (("inbox", "verified"),)),
+    ]
+    ids = [
+        mail.message(
+            n, subject="Plain", text="x", when=at(17, 10 + n), participants=shape, lanes=lanes
+        )
+        for n, (shape, lanes) in enumerate(shapes, start=1)
+    ]
+    fake = FakeCommunications(_copy_into_fake(migrated_engine, principal, ids))
+    with _unit(migrated_engine) as unit:
+        sql = unit.communications
+        found = sql.context_self_addresses(principal, limit=20)
+        assert (found.addresses, found.total, found.verified) == (
+            (alias, owner),
+            2,
+            verification == "verified",
+        )
+        for limit in (1, 20):
             assert fake.context_self_addresses(principal, limit=limit) == (
                 sql.context_self_addresses(principal, limit=limit)
             )

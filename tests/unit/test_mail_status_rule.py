@@ -6,6 +6,8 @@ example.com / example.org; nothing here is real mail.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import random
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -22,6 +24,7 @@ from my_pa.domain.communications.mail_status import (
     SelfState,
     SignalObservation,
     StatusBasis,
+    StatusReason,
     compute_conversation,
     finalize_conversation,
     finalize_message,
@@ -761,7 +764,8 @@ def test_a_verb_104_takes_the_earliest_of_two_threaded_forwards() -> None:
 
 
 #: The digest of `_corpus()` under SELF (a golden: the stored `inputs_sha256`).
-CORPUS_DIGEST: Final = "19bbe0f17165e29f8f7c457d347f1e3b42ff21022b5f673fe7204fd4ab20aa24"
+#: WP-SELFADDR moved it: the `sender` key and the self rule `self_from_sent_lane_v3`.
+CORPUS_DIGEST: Final = "3b447c0a87454c18a780d44f99aa9d918bc66def04512d8cf5ef42299c790ef9"
 
 
 def test_the_digest_canonical_document_is_pinned() -> None:
@@ -775,9 +779,87 @@ def test_the_digest_canonical_document_is_pinned() -> None:
         "message_id",
         "message_time",
         "note_sha256",
+        "sender",
         "sender_address",
         "signals",
         "subject_prefix",
         "to",
     }
     assert inputs_sha256(_corpus(), [], SELF) == CORPUS_DIGEST
+
+
+# --- the acting address (WP-SELFADDR, `self_from_sent_lane_v3`) -----------------------
+
+COLLEAGUE: Final = "colleague@example.org"
+
+
+def test_the_acting_address_is_the_sender_when_present_else_the_from() -> None:
+    on_behalf = replace(owned(), from_addresses=(COLLEAGUE,), sender_addresses=(OWNER,))
+    assert on_behalf.acting_addresses == (OWNER,)
+    assert owned().acting_addresses == (OWNER,)  # no sender: the from
+    assert SELF.authored(on_behalf)
+    own_mail = replace(inbound(sender=COLLEAGUE), sender_addresses=(COLLEAGUE,))
+    assert not SELF.authored(own_mail)
+
+
+def test_a_reply_sent_on_behalf_is_the_owner_replying() -> None:
+    """`from` the colleague, `sender` the owner: A is replied, the reply waits on others."""
+    a = inbound()
+    b = replace(
+        owned(signals=(signal(in_reply_to="<a1@example.org>"),)),
+        from_addresses=(COLLEAGUE,),
+        sender_addresses=(OWNER,),
+    )
+    got = status_of(a.message_id, a, b)
+    assert (got.status, got.basis, got.evidence_message_ids) == (
+        MailStatus.REPLIED,
+        StatusBasis.THREADED,
+        (a.message_id, b.message_id),
+    )
+    assert status_of(b.message_id, a, b).status is MailStatus.WAITING_ON_OTHERS
+
+
+def test_the_colleagues_own_mail_is_not_the_owners_even_when_from_is_in_the_set() -> None:
+    """A from address in the set does not make the message the owner's when the sender is not."""
+    both = SelfSet.of([OWNER, COLLEAGUE], verified=True)
+    a = replace(inbound(sender=COLLEAGUE), sender_addresses=(ALICE,))
+    got = status_of(a.message_id, a, self_set=both)
+    assert StatusReason.OWNER_AUTHORED not in got.reasons
+
+
+def test_a_linked_reply_sent_on_behalf_in_another_conversation_answers() -> None:
+    """Q11 over the acting address: the linked owner message of another conversation."""
+    a = inbound()
+    b = replace(
+        owned(conversation_id="conv-2", signals=(signal(in_reply_to="<a1@example.org>"),)),
+        from_addresses=(COLLEAGUE,),
+        sender_addresses=(OWNER,),
+    )
+    got = status_of(a.message_id, a, linked=(b,))
+    assert (got.status, got.basis) == (MailStatus.REPLIED, StatusBasis.THREADED)
+
+
+def test_no_acting_address_is_sender_absent_and_a_sender_alone_is_enough() -> None:
+    nobody = inbound(sender=None, to=("list@example.org",))
+    assert status_of(nobody.message_id, nobody).reasons[0] == "sender_absent"
+    sender_only = replace(nobody, sender_addresses=(ALICE,))
+    assert status_of(sender_only.message_id, sender_only).reasons[0] == "owner_not_addressed"
+
+
+def test_the_sender_is_an_input_of_the_digest() -> None:
+    a = inbound()
+    assert inputs_sha256([a], [], SELF) != inputs_sha256(
+        [replace(a, sender_addresses=(OWNER,))], [], SELF
+    )
+
+
+def test_the_self_fingerprint_names_rule_v3_so_every_v2_row_is_stale() -> None:
+    """WP-SELFADDR (3): the stored v2 fingerprint never equals a v3 one, same addresses."""
+
+    def fingerprint(rule: str) -> str:
+        document = {"addresses": [OWNER], "rule": rule, "state": "derived"}
+        encoded = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha256(encoded.encode()).hexdigest()
+
+    v2, v3 = fingerprint("self_from_sent_lane_v2"), fingerprint("self_from_sent_lane_v3")
+    assert SELF.fingerprint == v3 != v2

@@ -1634,14 +1634,22 @@ class SqlCommunicationsRepository(CommunicationsRepository):
     def context_self_addresses(
         self, principal_id: str, *, limit: int
     ) -> CommunicationSelfAddresses:
-        """`self_from_sent_lane_v2` (ruling B-3): one statement, both tiers, the total per tier.
+        """`self_from_sent_lane_v3` (ruling B-3, WP-SELFADDR): one statement, both tiers.
 
-        Each `from` address of a message with a `sent` observation, with
-        whether any such observation is `verified`. The verified tier is used
-        when it is not empty, else the unverified one; the tier's total is
-        counted before the cap.
+        Each acting address of a message with a `sent` observation -- its
+        `sender` participants when it has one, else its `from` ones (so a
+        message the owner sent on behalf of a colleague yields the owner,
+        never the colleague) -- with whether any such observation is
+        `verified`. The verified tier is used when it is not empty, else the
+        unverified one; the tier's total is counted before the cap.
         """
         participants = communication_participants
+        senders = cast(Table, communication_participants.alias("acting_sender"))
+        has_sender = exists().where(
+            matching_partition_criterion(senders, participants),
+            senders.c.message_id == participants.c.message_id,
+            senders.c.field == "sender",
+        )
         observations, items = communication_observations, communication_mailbox_items
         lanes = (
             select(
@@ -1662,7 +1670,10 @@ class SqlCommunicationsRepository(CommunicationsRepository):
             .where(
                 _mine(participants, principal_id),
                 _mine(observations, principal_id),
-                participants.c.field == "from",
+                or_(
+                    participants.c.field == "sender",
+                    and_(participants.c.field == "from", ~has_sender),
+                ),
                 observations.c.folder_role == "sent",
             )
             .group_by(participants.c.address)
@@ -1821,7 +1832,8 @@ def _to_signals(row: Row[Any]) -> CommunicationObservationSignalsRecord:
 
 # --- the WP-MS2 status projection ------------------------------------------------------
 
-_STATUS_FIELDS: Final = ("from", "to", "cc", "bcc")
+#: `sender` is the acting address when present (WP-SELFADDR, `MessageFacts.acting_addresses`).
+_STATUS_FIELDS: Final = ("from", "sender", "to", "cc", "bcc")
 _STATUS_FACT_COLUMNS: Final = (
     communication_messages.c.message_id,
     communication_messages.c.conversation_id,

@@ -136,7 +136,7 @@ class RestatusReport:
 
 
 def current_self(repository: CommunicationsRepository, principal_id: str) -> SelfSet:
-    """The self set under `self_from_sent_lane_v2` (one statement)."""
+    """The self set under `self_from_sent_lane_v3` (one statement)."""
     owner = repository.context_self_addresses(principal_id, limit=SELF_ADDRESS_LIMIT)
     return SelfSet.of(owner.addresses, verified=owner.verified)
 
@@ -200,6 +200,7 @@ def _facts(
         subject=record.subject,
         sender_address=record.sender_address,
         from_addresses=tuple(participants.get("from", ())),
+        sender_addresses=tuple(participants.get("sender", ())),
         to_addresses=tuple(participants.get("to", ())),
         cc_addresses=tuple(participants.get("cc", ())),
         bcc_addresses=tuple(participants.get("bcc", ())),
@@ -352,7 +353,6 @@ def compute_keys(
             facts[member.message_id]
         )
     linked_candidates = [facts[m] for m in sorted(set(linking))]
-    owners = self_set.addresses
     # WP-MS3 (precedence step 1): the active overrides of the members and their
     # conversations, one statement.
     message_overrides, conversation_overrides = active_overrides(
@@ -373,7 +373,7 @@ def compute_keys(
             m
             for m in linked_candidates
             if m.message_id not in group_ids
-            and not {a.strip().casefold() for a in m.from_addresses}.isdisjoint(owners)
+            and self_set.authored(m)
             and not _link_tokens(m).isdisjoint(group_tokens)
         ]
         own = {m: message_overrides[m] for m in sorted(group_ids) if m in message_overrides}

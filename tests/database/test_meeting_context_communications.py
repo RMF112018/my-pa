@@ -11,7 +11,7 @@ sections 3.4 and 3.8-3.11; rulings D3-D6, D8, D11, D13, A-3):
 * the owner's derived address is never a participant criterion; only
   verified sent lanes derive it, an unverified one only when there is no
   verified one (`derived_unverified`, `self_unverified`), and without a sent
-  lane every Meeting says `self_unknown` (ruling B-3, `self_from_sent_lane_v2`);
+  lane every Meeting says `self_unknown` (ruling B-3, `self_from_sent_lane_v3`);
 * the C9 bridge: a stored `lower` spelling matches its attendee's casefold key
   (run on the C and the en_US.UTF-8 clusters alike);
 * bare `gmp` is never an input; the Project number is one exact term;
@@ -335,7 +335,7 @@ def test_only_unverified_sent_lanes_derive_the_owner_unverified(disposable_datab
         )
         assert context_payload(answer)["self_addresses"] == {
             "state": "derived_unverified",
-            "rule": "self_from_sent_lane_v2",
+            "rule": "self_from_sent_lane_v3",
             "count": 2,
             "used": 2,
         }
@@ -1123,7 +1123,7 @@ def test_the_payload_states_rules_and_never_an_input_address(scene: Scene) -> No
     )
     assert payload["self_addresses"] == {
         "state": "derived",
-        "rule": "self_from_sent_lane_v2",
+        "rule": "self_from_sent_lane_v3",
         "count": 1,
         "used": 1,
     }

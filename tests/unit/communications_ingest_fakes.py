@@ -86,6 +86,8 @@ _STATES = frozenset({"absent", "invalid", "present"})
 _FLAG_STATES = frozenset({"absent", "invalid", "present", "unrecognized"})
 _FLAG_STATUSES = frozenset({"complete", "flagged", "not_flagged"})
 _HEX = re.compile(r"[0-9a-f]+")
+#: The participant fields the status facts read (`sender` makes the acting address).
+_STATUS_FIELDS: Final = ("from", "sender", "to", "cc", "bcc")
 
 
 _SETTABLE: Final = frozenset(
@@ -941,7 +943,7 @@ class FakeCommunications(CommunicationsRepository):
             for p in sorted(
                 self.w.mine(principal_id, self.w.participants), key=lambda p: (p.field, p.address)
             ):
-                if p.message_id == m.message_id and p.field in ("from", "to", "cc", "bcc"):
+                if p.message_id == m.message_id and p.field in _STATUS_FIELDS:
                     fields.setdefault(p.field, []).append(p.address)
             projection = m.projection
             rows.append(
@@ -1474,7 +1476,7 @@ class FakeCommunications(CommunicationsRepository):
     def context_self_addresses(
         self, principal_id: str, *, limit: int
     ) -> CommunicationSelfAddresses:
-        # `self_from_sent_lane_v2`: message -> whether any of its `sent` lanes is verified.
+        # `self_from_sent_lane_v3`: message -> whether any of its `sent` lanes is verified.
         sent: dict[str, bool] = {}
         for item in self.w.mine(principal_id, self.w.items):
             for observation in self.w.mine(principal_id, self.w.observations):
@@ -1482,9 +1484,13 @@ class FakeCommunications(CommunicationsRepository):
                     sent[item.message_id] = sent.get(item.message_id, False) or (
                         observation.lane_verification == "verified"
                     )
+        # The acting address: `sender` when the message has one, else `from`.
+        mine = self.w.mine(principal_id, self.w.participants)
+        with_sender = {p.message_id for p in mine if p.field == "sender"}
         verified: dict[str, bool] = {}
-        for p in self.w.mine(principal_id, self.w.participants):
-            if p.field == "from" and p.message_id in sent:
+        for p in mine:
+            acting = p.field == "sender" or (p.field == "from" and p.message_id not in with_sender)
+            if acting and p.message_id in sent:
                 verified[p.address] = verified.get(p.address, False) or sent[p.message_id]
         any_verified = any(verified.values())
         owners = sorted(a for a, v in verified.items() if v == any_verified)

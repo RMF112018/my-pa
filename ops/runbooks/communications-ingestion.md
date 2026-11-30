@@ -583,7 +583,8 @@ counts and the RFIs whose numbers the Meeting or its messages name.
 - **Synced Meetings have no attendees** (WP5 ruling D1, risk K1): calendar sync stores none, so
   a synced Meeting's context rests on its identifiers, its Project number and its title, and
   says `no_attendee_address`. Attendees added by hand are used.
-- The owner's own addresses are excluded from the participant match (`self_from_sent_lane_v2`);
+- The owner's own addresses are excluded from the participant match (`self_from_sent_lane_v3`:
+  the sent lane's acting addresses, `sender` when present, else `from`);
   without a sent lane every Meeting says `self_unknown`.
 - A PULSE read error fails the whole request (ruling D-7): it is never answered as a partial.
 
@@ -888,6 +889,25 @@ SELECT rule_version, self_state, full_pass_rule_version FROM knowledge.communica
 
 `4c1d7e0b9a52`'s downgrade refuses (`restrict_violation`) while any status table holds a row; it
 deletes nothing. The tables refuse DELETE and TRUNCATE.
+
+### 16.6 After the self-rule change to `self_from_sent_lane_v3` (WP-SELFADDR; operator)
+
+The self set and authorship now use the acting address (`sender` when present, else `from`;
+contract section 5.6). The rule version stays `mail_status_v1`, but the self fingerprint hashes
+the self rule's name, so on deploy every stored row is stale: the reads answer
+`partial_stale` with the stale count, and each poll's sweep recomputes up to 2,000 keys. Do not
+wait for the sweep:
+
+1. `restatus --dry-run`: `keys_checked` is every key (all are due).
+2. `restatus` until `keys_checked` is `0`; the first run reports `self_changed` `1`, and
+   `full_pass_recorded` is `0` (the `mail_status_v1` full pass already stands; the reads answer
+   `ready` again once no row is stale).
+   Expect the conversations of a colleague the owner sent on behalf of to move (their own mail
+   stops being owner-authored).
+3. `restatus --verify` (section 16.2): `verify_mismatches` `0`, `complete` `true`.
+
+`meetings.context.read` needs no step: it reads the self set at request time, so the colleague
+stops being labelled `is_self` at once.
 
 ## 17. Mail status overrides (WP-MS3)
 

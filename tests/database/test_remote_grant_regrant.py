@@ -237,6 +237,37 @@ def test_raw_grant_refuses_a_second_unrevoked_row_cleanly(
     assert len(_rows(engine, client)) == 1
 
 
+def test_a_refused_grant_leaves_the_callers_transaction_usable(engine: Engine) -> None:
+    """The conflict is raised from a savepoint: PostgreSQL does not abort the transaction."""
+    client = _client(engine, "grantfix-savepoint")
+    _grant(engine, client)
+    with engine.begin() as connection:
+        repository = RemoteIdentityRepository(connection)
+        with pytest.raises(RemoteGrantConflictError):
+            repository.grant(
+                remote_client_id=client,
+                external_scope=SCOPE,
+                capability=REGRANT,
+                now=WHEN,
+                is_write=False,
+                resource=RESOURCE,
+                purpose=chatllm_grant_purpose(REGRANT),
+            )
+        repository.grant(
+            remote_client_id=client,
+            external_scope=SCOPE,
+            capability=OTHER,
+            now=WHEN,
+            is_write=False,
+            resource=RESOURCE,
+            purpose=chatllm_grant_purpose(OTHER),
+        )
+    assert sorted(row.capability for row in _rows(engine, client)) == [
+        REGRANT.value,
+        OTHER.value,
+    ]
+
+
 def test_revoke_grant_never_overwrites_a_revoked_rows_history(
     engine: Engine, disposable_database: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

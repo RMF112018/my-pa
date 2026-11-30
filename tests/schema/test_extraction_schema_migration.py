@@ -683,6 +683,8 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
             "communication_status_state",
         }
     ),
+    # Communications WP-MS3: the mail status override events.
+    "e8c38d87a8c4": frozenset({"communication_status_override_events"}),
 }
 
 #: The union of the two lists above. Stated as a name because two tests compare

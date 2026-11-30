@@ -1759,6 +1759,10 @@ def test_the_span_cardinality_triggers_are_deferred_and_leave_no_residue(
             "communication_status_messages_refuse_truncate",
             "communication_status_conversations_refuse_truncate",
             "communication_status_state_refuse_truncate",
+            # Communications WP-MS3 (`e8c38d87a8c4`): the append-only guard and
+            # TRUNCATE refusal on the override events.
+            "communication_status_override_events_are_append_only",
+            "communication_status_override_events_refuse_truncate",
             "meeting_series_history_rows_are_append_only",
             "meeting_write_requests_complete_once",
             # WP-RE-01. The Record Event revision installs the feed's append-only

@@ -30,7 +30,9 @@ observation; the conversation index is the greatest-key one present.
 
 **Inbound message A** (no `from` in the self set); the first match decides:
 
-1. (override: WP-MS3; a no-op here);
+1. override (WP-MS3, ruling Q5): the message's active override (`OverrideFact`,
+   the tip of its chain when that is a `set`) decides, basis `override`, until
+   it is cleared; it is never `automation_sensitive`, so stage B leaves it;
 2. flag `flagged` -> waiting_on_me; `complete` -> no_action_needed (the mail client's);
 3. last action: 102/103 -> replied; 104 -> forwarded_* by the matched forward
    message's note (`forward_message_not_captured` when none); 108 and any
@@ -44,14 +46,23 @@ observation; the conversation index is the greatest-key one present.
    `automation_sensitive`, for stage B); CC- or BCC-only -> no_action_needed;
    not addressed (a distribution list) -> unknown (Q4).
 
-**Owner-authored message S:** flag as above (Q7, literal); a forward (FW/Fwd
-prefix, or the matched forward message of a verb-104 message of its
-conversation) -> forwarded_* by its own note; otherwise waiting_on_others when
-no non-owner message of the conversation is since S, else no_action_needed.
+**Owner-authored message S:** an active override as above; then the flag as
+above (Q7, literal); a forward (FW/Fwd prefix, or the matched forward message
+of a verb-104 message of its conversation) -> forwarded_* by its own note;
+otherwise waiting_on_others when no non-owner message of the conversation is
+since S, else no_action_needed.
 
-**Conversation:** waiting_on_me when any message is (evidence: those, newest
-first); otherwise the status of the latest message by `(time, message_id)`.
-A message with no conversation is its own conversation.
+**Conversation:** the conversation's active override, when one is set (WP-MS3,
+ruling Q5; basis `override`, evidence the latest message); otherwise
+waiting_on_me when any message is (evidence: those, newest first); otherwise
+the status of the latest message by `(time, message_id)`. A message with no
+conversation is its own conversation.
+
+**Newer activity since an override** (ruling Q5) is a comparison of stored
+facts, never the clock: a message of the target's conversation (the message
+itself when it has none) whose canonical time is strictly after the override
+event's `recorded_at`. The override still decides; the flag only says that
+mail arrived or was sent after the owner set it.
 
 The forward-matched message (verb 104): an owner message threaded to A at or
 after A's time (an FW/Fwd one first, then any; the earliest), else an owner
@@ -67,7 +78,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -82,10 +93,12 @@ from my_pa.domain.communications.forward_keywords import (
 __all__ = [
     "FORWARD_MATCH_SECONDS",
     "MAX_EVIDENCE",
+    "MAX_OVERRIDE_REASON_CHARACTERS",
     "MAX_REASONS",
     "REPLY_SUBJECT_PREFIXES",
     "RULE_VERSION",
     "SELF_RULE",
+    "SETTABLE_STATUSES",
     "VERB_NAMES",
     "ClientState",
     "ConversationStatus",
@@ -93,6 +106,9 @@ __all__ = [
     "MailStatus",
     "MessageFacts",
     "MessageStatus",
+    "OverrideAction",
+    "OverrideFact",
+    "OverrideTarget",
     "SelfSet",
     "SelfState",
     "SignalObservation",
@@ -105,6 +121,7 @@ __all__ = [
     "forward_note_text",
     "inputs_sha256",
     "message_id_token",
+    "newer_activity_since",
 ]
 
 RULE_VERSION: Final = "mail_status_v1"
@@ -127,6 +144,12 @@ class MailStatus(StrEnum):
     WAITING_ON_OTHERS = "waiting_on_others"
     NO_ACTION_NEEDED = "no_action_needed"
     UNKNOWN = "unknown"
+
+
+#: The statuses an override may set (ruling Q15: never `unknown`), in vocabulary order.
+SETTABLE_STATUSES: Final = tuple(
+    status for status in MailStatus if status is not MailStatus.UNKNOWN
+)
 
 
 class StatusBasis(StrEnum):
@@ -287,6 +310,53 @@ class MessageFacts:
         }
 
 
+class OverrideTarget(StrEnum):
+    """What an override event names (D0 section 3, "Migration C")."""
+
+    MESSAGE = "message"
+    CONVERSATION = "conversation"
+
+
+class OverrideAction(StrEnum):
+    SET = "set"
+    CLEAR = "clear"
+
+
+#: An override's reason holds 1 to this many code points (the `normalize_reason` precedent).
+MAX_OVERRIDE_REASON_CHARACTERS: Final = 500
+
+
+@dataclass(frozen=True, slots=True)
+class OverrideFact:
+    """A target's active override: the tip of its event chain, when that is a `set`.
+
+    `recorded_at` is the stored time the event was recorded (a fact, not a
+    clock reading of this rule). Never `unknown` (ruling Q15).
+    """
+
+    event_id: str
+    status: MailStatus
+    recorded_at: datetime
+
+    def __post_init__(self) -> None:
+        if MailStatus(self.status) is MailStatus.UNKNOWN:
+            raise ValueError("an override never sets unknown")
+
+    def canonical(self) -> dict[str, object]:
+        return {
+            "event_id": self.event_id,
+            "recorded_at": self.recorded_at.isoformat(),
+            "status": MailStatus(self.status).value,
+        }
+
+
+def newer_activity_since(override: OverrideFact | None, times: Iterable[datetime]) -> bool:
+    """Whether any of `times` is strictly after the override's `recorded_at` (stored facts)."""
+    if override is None:
+        return False
+    return any(moment > override.recorded_at for moment in times)
+
+
 # --- outputs -----------------------------------------------------------------------------
 
 
@@ -320,6 +390,9 @@ class MessageStatus:
     evidence_message_ids: tuple[str, ...]
     automation_sensitive: bool
     client: ClientState = field(default_factory=ClientState)
+    #: WP-MS3: the active override that decided this status, if any.
+    override: OverrideFact | None = None
+    newer_activity_since_override: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,6 +406,9 @@ class ConversationStatus:
     evidence_message_ids: tuple[str, ...]
     latest_message_id: str
     latest_message_time: datetime
+    #: WP-MS3: the conversation's active override, if any.
+    override: OverrideFact | None = None
+    newer_activity_since_override: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -549,8 +625,10 @@ class _Scope:
         members: Sequence[MessageFacts],
         linked: Sequence[MessageFacts],
         self_set: SelfSet,
+        overrides: Mapping[str, OverrideFact] | None = None,
     ) -> None:
         self.self_set = self_set
+        self.overrides: Mapping[str, OverrideFact] = overrides or {}
         self.members = sorted(members, key=lambda m: (m.message_time, m.message_id))
         member_ids = {m.message_id for m in self.members}
         everyone = [*self.members, *(m for m in linked if m.message_id not in member_ids)]
@@ -610,6 +688,23 @@ class _Scope:
 
     def status(self, message: MessageFacts) -> MessageStatus:
         derived = self.derived[message.message_id]
+        override = self.overrides.get(message.message_id)
+        if override is not None:
+            # 1. override (ruling Q5): wins until cleared, whoever authored the message.
+            return MessageStatus(
+                message_id=message.message_id,
+                conversation_id=message.conversation_id,
+                status=MailStatus(override.status),
+                basis=StatusBasis.OVERRIDE,
+                reasons=(),
+                evidence_message_ids=(message.message_id,),
+                automation_sensitive=False,
+                client=derived.client,
+                override=override,
+                newer_activity_since_override=newer_activity_since(
+                    override, (m.message_time for m in self.members)
+                ),
+            )
         result: _Result
         if self.self_set.state is SelfState.UNKNOWN:
             result = (MailStatus.UNKNOWN, StatusBasis.INFERRED, [StatusReason.SELF_UNKNOWN], [])
@@ -635,7 +730,7 @@ class _Scope:
     def _inbound(
         self, a: MessageFacts, derived: _Derived
     ) -> tuple[tuple[MailStatus, StatusBasis, list[str], list[str]], bool]:
-        # 1. override: WP-MS3.
+        # 1. override: `status` (above).
         # 2. the flag.
         if derived.flag == "flagged":
             return (
@@ -780,7 +875,7 @@ class _Scope:
         self, s: MessageFacts, derived: _Derived
     ) -> tuple[MailStatus, StatusBasis, list[str], list[str]]:
         authored = StatusReason.OWNER_AUTHORED
-        # 1. override: WP-MS3.
+        # 1. override: `status` (above).
         if derived.flag == "flagged":
             return (
                 MailStatus.WAITING_ON_ME,
@@ -837,28 +932,53 @@ def compute_conversation(
     members: Sequence[MessageFacts],
     linked: Sequence[MessageFacts],
     self_set: SelfSet,
+    *,
+    message_overrides: Mapping[str, OverrideFact] | None = None,
+    conversation_override: OverrideFact | None = None,
 ) -> tuple[tuple[MessageStatus, ...], ConversationStatus | None]:
     """Every member's status and the conversation's (stage A).
 
     `members` are the conversation's messages (or the one message with no
     conversation, which then has no conversation status); `linked` are the
     owner messages of other conversations threaded to a member (Q11).
+    `message_overrides` maps a member's id to its active override and
+    `conversation_override` is the conversation's (WP-MS3, precedence step 1).
     """
     if not members:
         return (), None
     conversation_ids = {m.conversation_id for m in members}
     if len(conversation_ids) != 1 or (None in conversation_ids and len(members) != 1):
         raise ValueError("one conversation's messages, or one message without a conversation")
-    scope = _Scope(members, linked, self_set)
+    member_ids = {m.message_id for m in members}
+    overrides = dict(message_overrides or {})
+    if not set(overrides) <= member_ids:
+        raise ValueError("a message override names a member")
+    scope = _Scope(members, linked, self_set, overrides)
     statuses = tuple(scope.status(message) for message in scope.members)
     conversation_id = members[0].conversation_id
     if conversation_id is None:
+        if conversation_override is not None:
+            raise ValueError("a message without a conversation has no conversation override")
         return statuses, None
+    latest = scope.members[-1]
+    if conversation_override is not None:
+        return statuses, ConversationStatus(
+            conversation_id=conversation_id,
+            status=MailStatus(conversation_override.status),
+            basis=StatusBasis.OVERRIDE,
+            reasons=(),
+            evidence_message_ids=(latest.message_id,),
+            latest_message_id=latest.message_id,
+            latest_message_time=latest.message_time,
+            override=conversation_override,
+            newer_activity_since_override=newer_activity_since(
+                conversation_override, (m.message_time for m in scope.members)
+            ),
+        )
     times = {m.message_id: m.message_time for m in scope.members}
     final = finalize_conversation(
         [(s, times[s.message_id], None) for s in statuses], automated=frozenset()
     )
-    latest = scope.members[-1]
     return statuses, ConversationStatus(
         conversation_id=conversation_id,
         status=final.status,
@@ -871,24 +991,43 @@ def compute_conversation(
 
 
 def inputs_sha256(
-    members: Sequence[MessageFacts], linked: Sequence[MessageFacts], self_set: SelfSet
+    members: Sequence[MessageFacts],
+    linked: Sequence[MessageFacts],
+    self_set: SelfSet,
+    *,
+    message_overrides: Mapping[str, OverrideFact] | None = None,
+    conversation_override: OverrideFact | None = None,
 ) -> str:
-    """The digest of a conversation's canonical facts, the self set and the versions."""
+    """The digest of a conversation's canonical facts, the self set and the versions.
+
+    WP-MS3: the active overrides are inputs too. The `overrides` member is
+    present only when one is, so the digest of an override-free conversation
+    is byte-identical to the WP-MS2 digest (no stored row moves on deploy).
+    """
     member_ids = {m.message_id for m in members}
     linked_documents = sorted(
         (m.canonical() for m in linked if m.message_id not in member_ids),
         key=lambda d: str(d["message_id"]),
     )
     member_documents = sorted((m.canonical() for m in members), key=lambda d: str(d["message_id"]))
-    return _digest(
-        {
-            "forward_keywords": FORWARD_KEYWORDS_VERSION,
-            "linked": linked_documents,
-            "members": member_documents,
-            "rule": RULE_VERSION,
-            "self": self_set.fingerprint,
+    document: dict[str, object] = {
+        "forward_keywords": FORWARD_KEYWORDS_VERSION,
+        "linked": linked_documents,
+        "members": member_documents,
+        "rule": RULE_VERSION,
+        "self": self_set.fingerprint,
+    }
+    messages = message_overrides or {}
+    if messages or conversation_override is not None:
+        document["overrides"] = {
+            "conversation": None
+            if conversation_override is None
+            else conversation_override.canonical(),
+            "messages": {
+                message_id: messages[message_id].canonical() for message_id in sorted(messages)
+            },
         }
-    )
+    return _digest(document)
 
 
 # --- stage B (Q10): the automated senders, at read time ---------------------------------
@@ -924,14 +1063,19 @@ def finalize_conversation(
     members: Sequence[tuple[MessageStatus, datetime, str | None]],
     *,
     automated: frozenset[str],
+    override: FinalStatus | None = None,
 ) -> FinalStatus:
     """A conversation's status from its members' `(status, time, sender)` after stage B.
 
-    Waiting on me when any member still is (evidence: those, newest first, the
-    basis and reasons of the newest); otherwise the latest member's.
+    The conversation's active override (WP-MS3, precedence step 1), when given,
+    is the answer as stored: stage B never reaches it. Otherwise waiting on me
+    when any member still is (evidence: those, newest first, the basis and
+    reasons of the newest); otherwise the latest member's.
     """
     if not members:
         raise ValueError("a conversation has a member")
+    if override is not None:
+        return override
     finals = [
         (
             finalize_message(

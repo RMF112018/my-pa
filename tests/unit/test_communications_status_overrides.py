@@ -358,6 +358,60 @@ def test_the_write_takes_the_status_writer_lock_bounded_first() -> None:
     assert 1_000 <= OVERRIDE_LOCK_TIMEOUT_MS <= 10_000
 
 
+class _DriverError(Exception):
+    def __init__(self, sqlstate: str) -> None:
+        super().__init__(sqlstate)
+        self.sqlstate = sqlstate
+
+
+class _WrappedError(Exception):
+    """A SQLAlchemy `DBAPIError`'s shape: the driver exception as `.orig`."""
+
+    def __init__(self, sqlstate: str) -> None:
+        super().__init__("statement")
+        self.orig = _DriverError(sqlstate)
+
+
+@pytest.mark.parametrize("hidden", [False, True], ids=["direct", "in_context"])
+def test_a_lock_timeout_anywhere_in_the_write_is_a_retryable_override_conflict(
+    monkeypatch: pytest.MonkeyPatch, hidden: bool
+) -> None:
+    """WP-MS3 C2 N-b: SQLSTATE 55P03 past the writer lock (a row lock the append or the
+    recompute waited on) is `conflict` `override`, with no driver error kept."""
+    scene = Scene()
+    _thread(scene)
+    write = Writer(scene)
+
+    def timed_out(self: FakeCommunications, *args: object, **kwargs: object) -> bool:
+        if not hidden:
+            raise _WrappedError("55P03")
+        try:
+            raise _WrappedError("55P03")
+        except _WrappedError:
+            raise RuntimeError("port") from None
+
+    monkeypatch.setattr(FakeCommunications, "append_status_override_event", timed_out)
+    with pytest.raises(ConflictError) as raised:
+        write(message_id=_id(scene, 1))
+    assert raised.value.safe_details == (SafeDetail.OVERRIDE,)
+    assert raised.value.__context__ is None and raised.value.__cause__ is None
+    assert _events(scene) == []
+
+
+def test_another_driver_failure_in_the_write_is_not_a_conflict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scene = Scene()
+    _thread(scene)
+
+    def failed(self: FakeCommunications, *args: object, **kwargs: object) -> bool:
+        raise _WrappedError("57014")  # query_canceled (statement_timeout), not a lock timeout
+
+    monkeypatch.setattr(FakeCommunications, "append_status_override_event", failed)
+    with pytest.raises(_WrappedError):
+        Writer(scene)(message_id=_id(scene, 1))
+
+
 def test_a_lost_compare_and_swap_is_a_retryable_override_conflict(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

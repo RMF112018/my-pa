@@ -1241,6 +1241,10 @@ def _part(final: object, stale: bool, at: datetime, coverage: CoverageSummary | 
     assert isinstance(final, FinalStatus)  # noqa: S101 - the two finalizers' type
     reasons = list(final.reasons)
     if coverage is not None:
+        # Coverage is stored at whole-second precision: window bounds are floored to
+        # their second at parse (`evidence_v2`, `WINDOW_RESOLUTION`) and an interval
+        # covers each of its seconds inclusively, so an instant is compared as the
+        # second it falls in (the first and the last covered second are covered).
         moment = at.replace(microsecond=0)
         earliest = coverage.intervals[0].start if coverage.intervals else None
         if earliest is None or moment < earliest:

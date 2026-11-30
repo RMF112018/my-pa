@@ -15,6 +15,7 @@ address is synthetic (example.com / example.org).
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 from dataclasses import replace
@@ -529,3 +530,100 @@ def test_the_comms_poll_step_sweeps_after_the_apply(capsys: pytest.CaptureFixtur
     assert sweep["rule_version"] == "mail_status_v1"
     assert sweep["counts"]["keys_recomputed"] == 2 and sweep["counts"]["full_pass_recorded"] == 1
     assert scene.world.status_state[(P,)].full_pass_rule_version == RULE_VERSION
+
+
+# --- WP-MS2 C1: the collector's new-only declaration reaches the rule (F4) ---------------
+
+
+def test_a_sent_forward_declared_new_only_reads_its_keyword_note() -> None:
+    """The text pointer's `unique_body_new_only IS TRUE` alone makes the note readable."""
+    scene = Scene()
+    forward = rec(
+        2,
+        folder="sent",
+        sender=OWNER,
+        to=("carol@example.org",),
+        subject="FW: Budget",
+        when="2026-11-17T13:00:30Z",
+        content="<p>Please handle this today.</p>",
+        in_reply_to=imid(1),
+    )
+    # Body-mirror form: no separate new-only content, only the declaration.
+    forward["unique_body"].update(
+        content="",
+        sha256=hashlib.sha256(b"").hexdigest(),
+        utf8_bytes=0,
+        derivation="html_to_text_new_only_v1",
+    )
+    inbound = rec(1, verb=104, verb_name="forward", verb_time="2026-11-17T13:00:00Z")
+    assert (
+        scene.ingest("a-comms.json", pub(17, [inbound, forward])).counts["snapshots_ingested"] == 1
+    )
+    sent = next(m for m in scene.world.messages.values() if m.identity_value == imid(2))
+    # Neither the basis nor a cut chain would make the note readable on its own.
+    assert sent.projection.search_text_basis == "body_content"
+    assert "quoted_chain_removed" not in sent.projection.search_text_flags
+    signal = next(g for g in scene.world.signals.values() if g.unique_body_new_only is not None)
+    assert signal.unique_body_new_only is True
+    assert (status_of(scene, 1), row_of(scene, 1).reasons) == (
+        "forwarded_for_action",
+        ("verb_forward", "keyword_for_action"),
+    )
+    assert status_of(scene, 2) == "forwarded_for_action"
+
+
+# --- WP-MS2 C1: the read-time coverage reasons on a search (F3, Q13) ---------------------
+
+
+def test_the_search_answers_outside_coverage_and_coverage_incomplete_since() -> None:
+    """Windows 17 and 19 (a gap on the 18th), compared at the stored whole-second precision."""
+    scene = Scene()
+    before = rec(1, conv="conv-1", when="2026-11-17T04:59:59.500000Z")  # just before the window
+    first = rec(2, conv="conv-2", when="2026-11-17T05:00:00.500000Z")  # in its first second
+    asked = rec(3, folder="sent", sender=OWNER, to=(ALICE,), conv="conv-3", subject="Q1")
+    scene.ingest("a-comms.json", pub(17, [before, first, asked]))
+    last = rec(  # in the last covered second
+        4,
+        folder="sent",
+        sender=OWNER,
+        to=(ALICE,),
+        conv="conv-4",
+        subject="Q2",
+        when="2026-11-20T04:59:59.500000Z",
+    )
+    later = rec(
+        5,
+        folder="sent",
+        sender=OWNER,
+        to=(ALICE,),
+        conv="conv-5",
+        subject="Q3",
+        when="2026-11-19T12:00:00Z",
+    )
+    scene.ingest("b-comms.json", pub(19, [last, later]))
+    restatus(scene).restatus(P)
+    scene.world.search_rows = [_search_row(scene.world, n) for n in (1, 2, 3, 4, 5)]
+    answer = _reads(scene.world).search(P, SearchRequest(), grants=GRANTS)
+    reasons = {}
+    for result in answer.results:
+        assert result.status is not None
+        assert result.status.message is not None and result.status.conversation is not None
+        number = next(
+            int(m.identity_value[11:15])
+            for m in scene.world.messages.values()
+            if m.message_id == result.message_id
+        )
+        reasons[number] = (result.status.message.reasons, result.status.conversation.reasons)
+    outside, incomplete = "outside_coverage", "coverage_incomplete_since"
+    for part in reasons[1]:
+        assert outside in part
+    for n in (2, 3, 4, 5):
+        assert all(outside not in part for part in reasons[n]), n
+    assert status_of(scene, 3) == "waiting_on_others"
+    for part in reasons[3]:  # the 18th is not covered since
+        assert incomplete in part
+    for n in (4, 5):
+        assert status_of(scene, n) == "waiting_on_others"
+        assert all(incomplete not in part for part in reasons[n]), n
+    # A waiting-on-me message never carries the waiting-on-others reason.
+    assert all(incomplete not in part for part in reasons[1])

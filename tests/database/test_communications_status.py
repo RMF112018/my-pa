@@ -582,3 +582,234 @@ def test_the_fake_and_postgresql_agree_in_any_ingest_order(
             assert scene.ingest(name, data).counts["snapshots_ingested"] == 1
         CommunicationsRestatus(unit_of_work=unit_of_work_factory(scene.world)).restatus(FAKE_P)
         assert _fake_projection(scene) == sql
+
+
+# ---- WP-MS2 C1 F1: above the PostgreSQL bind-parameter limit -------------------------------
+
+#: More status rows than one multi-row statement could bind (18 columns x 3,641 > 65,535).
+LARGE: Final = 4_000
+#: More conversation rows than one statement could bind (12 columns x 5,462 > 65,535).
+LARGE_CONVERSATIONS: Final = 5_500
+#: The owner's one Sent message: the self set is derived from it.
+OWNER_SENT: Final = (("waiting_on_others", "inferred"), 1)
+
+
+def _owner_sent() -> dict[str, Any]:
+    return rec(9999, folder="sent", sender=OWNER, to=(ALICE,), subject="Hello")
+
+
+def _files_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: dict[str, bytes]
+) -> Path:
+    root = tmp_path / "workspace"
+    (root / FOLDER).mkdir(parents=True)
+    for name, data in files.items():
+        (root / FOLDER / name).write_bytes(data)
+    _lock(root)
+    monkeypatch.setenv("MY_PA_FILES_WORKSPACES", f"mcp={root};mode=direct")
+    monkeypatch.delenv("MY_PA_FILES_WORKSPACE_ROOT", raising=False)
+    return root
+
+
+@contextmanager
+def _large_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, records: list[dict[str, Any]]
+) -> Iterator[None]:
+    data = s.encode(
+        s.publication([*records, _owner_sent()], _window(17), rich=True, version="2.1.0")
+    )
+    root = _files_workspace(tmp_path, monkeypatch, {"20261117-comms.json": data})
+    try:
+        yield
+    finally:
+        _unlock(root)
+
+
+def _large_snapshot(operator: Operator, *, recompute: bool, signals: bool) -> dict[str, Any]:
+    from my_pa.application import communications_ingest as ingest_module
+
+    with pytest.MonkeyPatch.context() as patch:
+        if not recompute:
+            patch.setattr(ingest_module, "recompute_touched", lambda *_a, **_k: None)
+        if not signals:
+            patch.setattr(ingest_module._Apply, "write_signals", lambda self: None)
+        code, report, _ = operator("backfill", "--source", _admit(operator))
+    assert (code, report["counts"]["snapshots_ingested"]) == (cli.EXIT_OK, 1), report["counts"]
+    return report
+
+
+def _status_by_basis(operator: Operator) -> dict[tuple[str, str], int]:
+    return {
+        (str(status), str(basis)): int(n)
+        for status, basis, n in _rows(
+            operator.engine,
+            "SELECT status, basis, count(*) FROM knowledge.communication_status_messages"
+            " GROUP BY status, basis",
+        )
+    }
+
+
+def test_a_snapshot_above_the_bind_limit_ingests_and_recomputes(
+    migrated_engine: Engine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """One snapshot of 5,500 conversations: the recompute writes them all in its transaction."""
+    records = [rec(n, flag_status="flagged") for n in range(1, LARGE_CONVERSATIONS + 1)]
+    with _large_workspace(tmp_path, monkeypatch, records):
+        operator = Operator(migrated_engine, capsys)
+        _large_snapshot(operator, recompute=True, signals=True)
+        assert _status_by_basis(operator) == dict(
+            [(("waiting_on_me", "outlook"), LARGE_CONVERSATIONS), OWNER_SENT]
+        )
+        assert (
+            _status_counts(operator)["communication_status_conversations"]
+            == LARGE_CONVERSATIONS + 1
+        )
+
+
+def test_the_signals_rederive_of_a_large_snapshot_recomputes_it(
+    migrated_engine: Engine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`rederive --signals` over LARGE messages: their status moves to the flag, in one write."""
+    records = [rec(n, flag_status="flagged") for n in range(1, LARGE + 1)]
+    with _large_workspace(tmp_path, monkeypatch, records):
+        operator = Operator(migrated_engine, capsys)
+        # Before MS1 and MS2: no signal rows and no status rows.
+        _large_snapshot(operator, recompute=False, signals=False)
+        assert _status_counts(operator)["communication_status_messages"] == 0
+        code, report, _ = operator("rederive", "--signals")
+        added = report["counts"]["signal_rows_added"]
+        assert (code, added) == (cli.EXIT_OK, LARGE), report["counts"]
+        assert _status_by_basis(operator) == dict(
+            [(("waiting_on_me", "outlook"), LARGE), OWNER_SENT]
+        )
+
+
+def test_a_restatus_batch_above_the_bind_limit(
+    migrated_engine: Engine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Two conversations of LARGE / 2 + 100 messages each: one batch, every row written."""
+    half = LARGE // 2 + 100
+    records = [rec(n, conv=f"conv-big-{n % 2}") for n in range(1, 2 * half + 1)]
+    with _large_workspace(tmp_path, monkeypatch, records):
+        operator = Operator(migrated_engine, capsys)
+        _large_snapshot(operator, recompute=False, signals=True)
+        code, report, _ = operator("restatus")
+        assert code == cli.EXIT_OK, report
+        counts = report["counts"]
+        assert (counts["keys_checked"], counts["batches_failed"]) == (3, 0)
+        assert (counts["messages_written"], counts["conversations_written"]) == (2 * half + 1, 3)
+        assert counts["full_pass_recorded"] == 1
+        expected = dict([(("waiting_on_me", "inferred"), 2 * half), OWNER_SENT])
+        assert _status_by_basis(operator) == expected
+        code, verify, _ = operator("restatus", "--verify")
+        assert (code, verify["complete"], verify["counts"]["verify_mismatches"]) == (
+            cli.EXIT_OK,
+            True,
+            0,
+        )
+
+
+#: More keys than an expanding `IN (...)` could bind.
+MANY: Final = 70_000
+
+
+def test_every_status_key_read_binds_one_parameter(migrated_engine: Engine) -> None:
+    """Each MS2 read by key takes `= ANY(:array)`: MANY keys is one statement, no error."""
+    principal = FAKE_P
+    ids = [f"cmsg_{n:026d}" for n in range(MANY)]
+    with migrated_engine.connect() as connection:
+        repository = SqlCommunicationsRepository(connection)
+        assert repository.list_status_facts(principal, conversation_ids=ids, message_ids=ids) == ()
+        assert repository.list_status_signals(principal, ids) == ()
+        assert repository.list_messages_linking_to(principal, ids) == ()
+        assert repository.list_message_keys_by_message_id(principal, ids) == ()
+        assert repository.list_message_statuses(principal, ids) == ()
+        assert repository.list_conversation_statuses(principal, ids) == ()
+        assert repository.list_status_views(principal, ids) == ()
+
+
+# ---- WP-MS2 C1 F2: adversarial stage-B parity, against the displayed status too -------------
+
+CAROL: Final = "carol@example.org"
+#: R1's shapes: an earlier waiting message then a later non-waiting one (T1); members at
+#: equal times with different statuses (T3); an automated sender's waiting, then a later
+#: message (T4); automated-sender pairs at equal times (T5).
+DAY_19: Final = [
+    rec(20, conv="conv-T1", when="2026-11-19T09:00:00Z", flag_status="flagged"),
+    rec(
+        21,
+        folder="sent",
+        sender=OWNER,
+        to=(ALICE,),
+        subject="RE: Budget",
+        conv="conv-T1",
+        when="2026-11-19T10:00:00Z",
+    ),
+    rec(24, conv="conv-T3", to=(CAROL,), cc=(OWNER,), when="2026-11-19T09:00:00Z"),
+    rec(25, conv="conv-T3", to=("all-staff@example.org",), when="2026-11-19T09:00:00Z"),
+    rec(26, conv="conv-T4", sender=BOT, when="2026-11-19T09:00:00Z"),
+    rec(27, conv="conv-T4", to=(CAROL,), cc=(OWNER,), when="2026-11-19T10:00:00Z"),
+    rec(28, conv="conv-T5", sender=BOT, when="2026-11-19T09:00:00Z"),
+    rec(29, conv="conv-T5", sender=BOT, when="2026-11-19T09:00:00Z", subject="Other"),
+    rec(30, conv="conv-T6", sender=BOT, when="2026-11-19T09:00:00Z"),
+    rec(31, conv="conv-T6", sender=ALICE, when="2026-11-19T09:00:00Z", subject="Other"),
+]
+
+
+@pytest.mark.parametrize("automated", [(), (BOT,), (BOT, ALICE)])
+def test_sql_filter_python_finalize_and_the_displayed_status_agree_on_adversarial_shapes(
+    migrated_engine: Engine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    automated: tuple[str, ...],
+) -> None:
+    files = dict(FILES)
+    files["20261119-comms.json"] = s.encode(
+        s.publication(DAY_19, _window(19), rich=True, version="2.1.0")
+    )
+    root = _files_workspace(tmp_path, monkeypatch, files)
+    try:
+        operator = Operator(migrated_engine, capsys)
+        code, report, _ = operator("backfill", "--source", _admit(operator))
+        assert (code, report["counts"]["snapshots_ingested"]) == (cli.EXIT_OK, 3)
+        principal = _principal(migrated_engine)
+        assert operator("restatus")[0] == cli.EXIT_OK
+        final = _python_final(migrated_engine, principal, frozenset(automated))
+        reads = CommunicationsReads(
+            unit_of_work=ingest_unit_of_work(migrated_engine), automated_senders=automated
+        )
+        whole = reads.search(principal, SearchRequest(collapse="none", limit=50))
+        assert whole.status_state.state == "ready" and whole.next_cursor is None
+        shown: dict[str, str] = {}
+        for result in whole.results:
+            assert result.status is not None and result.status.conversation is not None
+            shown[result.message_id] = result.status.conversation.status
+        assert shown == final and len(final) == 11 + len(DAY_19)
+        bad = {}
+        for status in MailStatus:
+            want = {m for m, value in final.items() if value == status.value}
+            got = _sql_filtered(migrated_engine, principal, (status.value,), automated)
+            page = reads.search(
+                principal, SearchRequest(collapse="none", limit=50, status=(status.value,))
+            )
+            filtered = {r.message_id for r in page.results}
+            if got != want or filtered != want:
+                bad[status.value] = (sorted(got ^ want), sorted(filtered ^ want))
+        assert not bad, bad
+        # The shapes are present: T1 waits although its latest member does not.
+        by_number = _by_number(migrated_engine)
+        assert by_number[20][0] == "waiting_on_me" and by_number[21][0] == "waiting_on_others"
+        assert by_number[24][0] != by_number[25][0]
+        assert by_number[30][0] == by_number[31][0] == "waiting_on_me"
+    finally:
+        _unlock(root)

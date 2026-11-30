@@ -29,6 +29,8 @@ from __future__ import annotations
 import itertools
 import threading
 import time
+from collections.abc import Callable, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
@@ -36,6 +38,7 @@ from typing import Any, Final
 import pytest
 from apps.cli import communications_ingest as cli
 from sqlalchemy import Engine, text
+from sqlalchemy.engine import Connection
 
 from my_pa.application.communications_search import (
     CommunicationsReads,
@@ -44,13 +47,16 @@ from my_pa.application.communications_search import (
 )
 from my_pa.application.communications_status import CommunicationsRestatus
 from my_pa.application.communications_status_overrides import (
+    OVERRIDE_LOCK_TIMEOUT_MS,
     OverrideAnswer,
     OverrideOutcome,
     OverrideRequest,
     apply_override,
+    chain_idempotency_key,
 )
 from my_pa.application.errors import ConflictError, NotFoundError, SafeDetail
 from my_pa.bootstrap.communications_ingest import ingest_unit_of_work
+from my_pa.contracts.ports import CommunicationStatusOverrideEventRecord
 from my_pa.domain.communications.mail_status import (
     FinalStatus,
     MailStatus,
@@ -60,17 +66,25 @@ from my_pa.domain.communications.mail_status import (
     finalize_conversation,
 )
 from my_pa.domain.source.registry import issue_identifier
-from tests.database.test_communications_ingest_cli import Operator
+from my_pa.infrastructure.persistence.communications import (
+    COMMUNICATIONS_STATUS_LOCK_CLASS,
+    SqlCommunicationsRepository,
+)
+from tests.database.test_communications_ingest_cli import Operator, _lock, _unlock
 from tests.database.test_communications_status import (
     ALICE,
     BOT,
     FILES,
+    FOLDER,
     _ingested,
     _sql_filtered,
     _statements,
+    _window,
     imid,
+    rec,
     workspace,
 )
+from tests.fixtures.communications_evidence import synthetic as s
 from tests.unit.communications_ingest_fakes import (
     IngestUnitOfWork,
     IngestWorld,
@@ -173,27 +187,36 @@ def ingested(
 # ---- the outcomes end to end ----------------------------------------------------------------
 
 
-def test_set_unchanged_clear_not_set_and_replay(ingested: tuple[Engine, str, Operator]) -> None:
+def test_set_unchanged_clear_not_set_and_a_retry(ingested: tuple[Engine, str, Operator]) -> None:
     engine, principal, _ = ingested
     target = _message(engine, 3)  # waiting on me (the automated sender's)
     assert _row(engine, target)[:2] == ("waiting_on_me", "inferred")
     first = _write(engine, principal, message=target)
     assert first.outcome is OverrideOutcome.SET and first.event is not None
+    assert first.event.idempotency_key == chain_idempotency_key("k-1", None)
     assert _row(engine, target) == ("no_action_needed", "override", first.event.event_id, False)
     assert _conversation_row(engine, "conv-3")[:2] == ("no_action_needed", "override")
     unchanged = _write(engine, principal, message=target, reason="Again.", key="k-2")
     assert unchanged.outcome is OverrideOutcome.UNCHANGED and _events(engine) == 1
-    replay = _write(engine, principal, message=target)
-    assert replay.outcome is OverrideOutcome.REPLAYED and replay.event == first.event
-    with pytest.raises(ConflictError) as raised:
-        _write(engine, principal, message=target, status="replied")
-    assert raised.value.safe_details == (SafeDetail.IDEMPOTENCY_KEY,)
+    # Ruling I-1: the identical retry reads its own event as the tip.
+    retry = _write(engine, principal, message=target)
+    assert retry.outcome is OverrideOutcome.UNCHANGED and _events(engine) == 1
     cleared = _write(engine, principal, action=OverrideAction.CLEAR, message=target, key="k-3")
     assert cleared.outcome is OverrideOutcome.CLEARED
     assert cleared.event is not None and cleared.event.supersedes_event_id == first.event.event_id
     assert _row(engine, target) == ("waiting_on_me", "inferred", None, False)
-    not_set = _write(engine, principal, action=OverrideAction.CLEAR, message=target, key="k-4")
+    not_set = _write(engine, principal, action=OverrideAction.CLEAR, message=target, key="k-3")
     assert not_set.outcome is OverrideOutcome.NOT_SET and _events(engine) == 2
+    # The first set's key, after the clear: a new request, and it applies.
+    again = _write(engine, principal, message=target)
+    assert again.outcome is OverrideOutcome.SET and again.event is not None
+    assert again.event.supersedes_event_id == cleared.event.event_id
+    assert _row(engine, target)[:3] == ("no_action_needed", "override", again.event.event_id)
+    # Two targets without a chain share the tip "none": one key on both conflicts.
+    with pytest.raises(ConflictError) as raised:
+        _write(engine, principal, message=_message(engine, 4))
+    assert raised.value.safe_details == (SafeDetail.IDEMPOTENCY_KEY,)
+    assert _events(engine) == 3
 
 
 def test_a_rolled_back_write_leaves_neither_the_event_nor_the_projection(
@@ -298,6 +321,43 @@ def _race(
     return won, outcome[0]
 
 
+@pytest.fixture
+def lockless(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A writer that does not take the status writer lock: the uniques alone arbitrate."""
+    monkeypatch.setattr(
+        SqlCommunicationsRepository, "lock_status_writers", lambda self, *a, **k: True
+    )
+
+
+@pytest.mark.parametrize("prior", [False, True], ids=["first_set", "successor"])
+def test_the_lock_serializes_two_override_writers(
+    ingested: tuple[Engine, str, Operator], prior: bool
+) -> None:
+    """Ruling I-2: the second writer waits on the lock, then reads the first's tip."""
+    engine, principal, _ = ingested
+    target = _message(engine, 4)
+    if prior:
+        _write(engine, principal, message=target, status="replied", key="k-0")
+    before = _events(engine)
+    a = OverrideRequest(OverrideAction.SET, target, None, "waiting_on_me", "Mine.", "k-a")
+    b = OverrideRequest(OverrideAction.SET, target, None, "no_action_needed", "Mine.", "k-b")
+    won, second = _race(engine, principal, a, b)
+    assert won.outcome is OverrideOutcome.SET and won.event is not None
+    assert isinstance(second, OverrideAnswer) and second.outcome is OverrideOutcome.SET
+    assert second.event is not None and second.event.supersedes_event_id == won.event.event_id
+    assert _events(engine) == before + 2
+    assert _row(engine, target)[:3] == ("no_action_needed", "override", second.event.event_id)
+    same, retry = _race(
+        engine,
+        principal,
+        replace(a, status="replied", idempotency_key="k-c"),
+        replace(a, status="replied", idempotency_key="k-c"),
+    )
+    assert same.outcome is OverrideOutcome.SET
+    assert isinstance(retry, OverrideAnswer) and retry.outcome is OverrideOutcome.UNCHANGED
+
+
+@pytest.mark.usefixtures("lockless")
 @pytest.mark.parametrize("prior", [False, True], ids=["first_set", "successor"])
 def test_the_compare_and_swap_race_leaves_one_event(
     ingested: tuple[Engine, str, Operator], prior: bool
@@ -320,13 +380,212 @@ def test_the_compare_and_swap_race_leaves_one_event(
     assert retried.event.supersedes_event_id == won.event.event_id  # type: ignore[union-attr]
 
 
+@pytest.mark.usefixtures("lockless")
 def test_the_same_key_racing_replays(ingested: tuple[Engine, str, Operator]) -> None:
+    """Both read the same tip, so one stored key: the loser's `ON CONFLICT` replays."""
     engine, principal, _ = ingested
     target = _message(engine, 4)
     a = OverrideRequest(OverrideAction.SET, target, None, "replied", "Mine.", "k-same")
     won, again = _race(engine, principal, a, a)
     assert isinstance(again, OverrideAnswer) and again.outcome is OverrideOutcome.REPLAYED
     assert again.event == won.event and _events(engine) == 1
+
+
+def _hold_status_lock(engine: Engine, principal: str) -> Connection:
+    """Another transaction holding the Principal's status writer lock (the caller ends it)."""
+    holder = engine.connect()
+    holder.execute(
+        text("SELECT pg_advisory_xact_lock(CAST(:k AS integer), hashtext(:p))"),
+        {"k": COMMUNICATIONS_STATUS_LOCK_CLASS, "p": principal},
+    )
+    return holder
+
+
+def test_a_lock_timeout_answers_conflict_override_and_writes_nothing(
+    ingested: tuple[Engine, str, Operator],
+) -> None:
+    engine, principal, _ = ingested
+    target = _message(engine, 3)
+    before = _row(engine, target), _conversation_row(engine, "conv-3")
+    holder = _hold_status_lock(engine, principal)
+    try:
+        started = time.monotonic()
+        with pytest.raises(ConflictError) as raised:
+            _write(engine, principal, message=target)
+        waited = time.monotonic() - started
+    finally:
+        holder.rollback()
+        holder.close()
+    assert raised.value.safe_details == (SafeDetail.OVERRIDE,)
+    assert OVERRIDE_LOCK_TIMEOUT_MS / 1000 - 0.5 <= waited < OVERRIDE_LOCK_TIMEOUT_MS / 1000 + 5
+    assert _events(engine) == 0
+    assert (_row(engine, target), _conversation_row(engine, "conv-3")) == before
+    # The timeout was local to that transaction: the next write waits as usual.
+    assert _write(engine, principal, message=target).outcome is OverrideOutcome.SET
+
+
+# ---- ruling I-2: a projection writer racing the override write, both directions -----------
+
+
+def _blocked_or_done(engine: Engine, thread: threading.Thread, deadline: float = 10.0) -> None:
+    end = time.monotonic() + deadline
+    with engine.connect() as watcher:
+        while time.monotonic() < end and thread.is_alive():
+            waiting = watcher.execute(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'"
+                    " AND datname = current_database()"
+                )
+            ).scalar_one()
+            watcher.commit()
+            if waiting:
+                return
+            time.sleep(0.05)
+
+
+def _held_at_the_tips(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> tuple[threading.Event, threading.Event]:
+    """In thread `name`, pause just after the recompute read the chain tips."""
+    read, go = threading.Event(), threading.Event()
+    original = SqlCommunicationsRepository.list_status_override_tips
+
+    def hooked(
+        self: SqlCommunicationsRepository,
+        principal_id: str,
+        *,
+        message_ids: Sequence[str] = (),
+        conversation_ids: Sequence[str] = (),
+    ) -> tuple[CommunicationStatusOverrideEventRecord, ...]:
+        out = original(
+            self, principal_id, message_ids=message_ids, conversation_ids=conversation_ids
+        )
+        if threading.current_thread().name == name and not read.is_set():
+            read.set()
+            go.wait(30)
+        return out
+
+    monkeypatch.setattr(SqlCommunicationsRepository, "list_status_override_tips", hooked)
+    return read, go
+
+
+def _race_a_writer(
+    engine: Engine, principal: str, writer: Callable[[], object], override: dict[str, Any]
+) -> OverrideAnswer | BaseException:
+    """`writer` reads the tips and pauses; the override write runs; then both finish."""
+    with pytest.MonkeyPatch.context() as patch:
+        return _raced(
+            engine, principal, writer, override, *_held_at_the_tips(patch, "projection-writer")
+        )
+
+
+def _raced(
+    engine: Engine,
+    principal: str,
+    writer: Callable[[], object],
+    override: dict[str, Any],
+    read: threading.Event,
+    go: threading.Event,
+) -> OverrideAnswer | BaseException:
+    errors: list[BaseException] = []
+    answers: list[OverrideAnswer | BaseException] = []
+
+    def run_writer() -> None:
+        try:
+            writer()
+        except BaseException as error:
+            errors.append(error)
+            read.set()
+
+    def run_override() -> None:
+        try:
+            answers.append(_write(engine, principal, **override))
+        except BaseException as error:
+            answers.append(error)
+
+    first = threading.Thread(target=run_writer, name="projection-writer")
+    first.start()
+    assert read.wait(30) and not errors, errors
+    second = threading.Thread(target=run_override, name="override-writer")
+    second.start()
+    _blocked_or_done(engine, second)  # with the lock it waits; without, it commits
+    go.set()
+    first.join(60)
+    second.join(60)
+    assert not first.is_alive() and not second.is_alive() and not errors, errors
+    return answers[0]
+
+
+def _settled(operator: Operator) -> None:
+    """Nothing is due and every stored row is what a recompute gives."""
+    code, dry, _ = operator("restatus", "--dry-run")
+    assert (code, dry.get("counts", {}).get("keys_checked")) == (cli.EXIT_OK, 0), dry
+    code, verify, _ = operator("restatus", "--verify")
+    assert (code, verify["counts"]["verify_mismatches"]) == (cli.EXIT_OK, 0)
+
+
+def test_a_recompute_that_read_the_tips_first_keeps_the_override(
+    ingested: tuple[Engine, str, Operator],
+) -> None:
+    """Direction A: a restatus batch read the tips before the override committed."""
+    engine, principal, operator = ingested
+    target = _message(engine, 3)
+    with engine.begin() as connection:  # conv-3 due, so the batch recomputes it
+        connection.execute(
+            text(
+                "UPDATE knowledge.communication_status_messages SET self_fingerprint = :f"
+                " WHERE conversation_id = 'conv-3'"
+            ),
+            {"f": "0" * 64},
+        )
+    restatus = CommunicationsRestatus(unit_of_work=ingest_unit_of_work(engine))
+    answer = _race_a_writer(
+        engine, principal, lambda: restatus.restatus(principal), {"message": target}
+    )
+    assert isinstance(answer, OverrideAnswer) and answer.outcome is OverrideOutcome.SET
+    assert answer.event is not None
+    assert _row(engine, target)[:3] == ("no_action_needed", "override", answer.event.event_id)
+    assert _conversation_row(engine, "conv-3")[:2] == ("no_action_needed", "override")
+    _settled(operator)
+
+
+def test_an_override_racing_an_ingest_that_adds_a_member_leaves_no_stale_row(
+    ingested: tuple[Engine, str, Operator],
+    workspace: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Direction B: the ingest adds a conv-3 member and read the tips before the override."""
+    engine, principal, operator = ingested
+    later = rec(12, conv="conv-3", when="2026-11-19T09:00:00Z")
+    data = s.encode(s.publication([later], _window(19), rich=True, version="2.1.0"))
+    _unlock(workspace)
+    (workspace / FOLDER / "20261119-comms.json").write_bytes(data)
+    _lock(workspace)
+    with engine.connect() as connection:
+        source = str(
+            connection.execute(
+                text("SELECT ingest_source_id FROM knowledge.ingest_sources")
+            ).scalar_one()
+        )
+    answer = _race_a_writer(
+        engine,
+        principal,
+        lambda: cli.main([*operator.expect, "backfill", "--source", source]),
+        {"conversation": "conv-3", "status": "replied"},
+    )
+    capsys.readouterr()
+    assert isinstance(answer, OverrideAnswer) and answer.outcome is OverrideOutcome.SET
+    assert answer.event is not None
+    assert _conversation_row(engine, "conv-3")[:3] == ("replied", "override", answer.event.event_id)
+    with engine.connect() as connection:
+        members = connection.execute(
+            text(
+                "SELECT count(*) FROM knowledge.communication_status_messages"
+                " WHERE conversation_id = 'conv-3'"
+            )
+        ).scalar_one()
+    assert members == 2  # the new member has its row
+    _settled(operator)
 
 
 # ---- restatus, verify and the due set -------------------------------------------------------
@@ -366,6 +625,39 @@ def test_restatus_verify_covers_the_overrides(ingested: tuple[Engine, str, Opera
     code, fixed, _ = operator("restatus")
     assert code == cli.EXIT_OK and fixed["counts"]["keys_checked"] >= 1
     assert _row(engine, target)[:2] == ("no_action_needed", "override")
+
+
+def test_a_conversation_row_stripped_of_its_override_is_due(
+    ingested: tuple[Engine, str, Operator],
+) -> None:
+    """C1 I-3 (R1 `sql_due_conv_clause`): the conversation row's own override is compared."""
+    engine, principal, operator = ingested
+    _write(engine, principal, conversation="conv-3", status="replied")
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE knowledge.communication_status_conversations SET status = 'waiting_on_me',"
+                " basis = 'inferred', active_override_event_id = NULL,"
+                " active_override_recorded_at = NULL, newer_activity_since_override = false"
+                " WHERE conversation_id = 'conv-3'"
+            )
+        )
+    code, dry, _ = operator("restatus", "--dry-run")
+    assert (code, dry["counts"]["keys_checked"]) == (cli.EXIT_OK, 1)
+    assert operator("restatus")[0] == cli.EXIT_OK
+    assert _conversation_row(engine, "conv-3")[:2] == ("replied", "override")
+
+
+def test_nothing_is_due_after_a_clear(ingested: tuple[Engine, str, Operator]) -> None:
+    """C1 I-3 (R1 `sql_active_ignores_action`): a cleared tip is no active override."""
+    engine, principal, operator = ingested
+    target = _message(engine, 3)
+    _write(engine, principal, message=target)
+    _write(engine, principal, action=OverrideAction.CLEAR, message=target, key="k-2")
+    _write(engine, principal, conversation="conv-3", status="replied", key="k-3")
+    _write(engine, principal, action=OverrideAction.CLEAR, conversation="conv-3", key="k-4")
+    code, dry, _ = operator("restatus", "--dry-run")
+    assert (code, dry["counts"]["keys_checked"]) == (cli.EXIT_OK, 0)
 
 
 # ---- SQL stage B against the Python reference, with overrides -----------------------------
@@ -485,6 +777,35 @@ def test_a_computed_read_with_overrides_costs_at_most_two_more_statements(
     with _statements(engine) as read:
         reads.read(principal, ReadRequest(message_ids=tuple(ids)))
     assert len(status_statements(read)) == 2
+
+
+def test_a_member_override_that_decides_its_conversation_is_named_within_the_bound(
+    ingested: tuple[Engine, str, Operator],
+) -> None:
+    """C1 N-2: the conversation part names the deciding member's event, in the same 2 statements."""
+    engine, principal, _ = ingested
+    target = _message(engine, 3)
+    answer = _write(engine, principal, message=target, reason="Handled by phone.")
+    assert answer.event is not None
+    assert _conversation_row(engine, "conv-3")[1:3] == ("override", None)
+    reads = CommunicationsReads(unit_of_work=ingest_unit_of_work(engine))
+    with _statements(engine) as seen:
+        (message,) = reads.read(principal, ReadRequest(message_ids=(target,))).messages
+    assert len([q for q in seen if "communication_status_" in q]) == 2
+    conversation = message.status.conversation  # type: ignore[union-attr]
+    assert conversation is not None and conversation.basis == "override"
+    assert conversation.override is not None
+    assert (
+        conversation.override.event_id,
+        conversation.override.status,
+        conversation.override.recorded_at,
+        conversation.override.reason,
+    ) == (answer.event.event_id, "no_action_needed", answer.event.recorded_at, "Handled by phone.")
+    searched = reads.search(principal, SearchRequest(limit=20))
+    (hit,) = [r for r in searched.results if r.message_id == target]
+    assert hit.status.conversation.override is not None  # type: ignore[union-attr]
+    assert hit.status.conversation.override.event_id == answer.event.event_id  # type: ignore[union-attr]
+    assert hit.status.conversation.override.reason is None  # type: ignore[union-attr]
 
 
 # ---- fake parity -----------------------------------------------------------------------------

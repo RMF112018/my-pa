@@ -25,7 +25,8 @@ sections 3.4 and 3.8-3.11; rulings D3-D6, D8, D11, D13, A-3):
 * coverage `complete`, `partial` and `none` with the gaps, per Meeting;
 * the `no_inputs` state and the `missing[]` codes; foreign rows never read;
 * the statement count: 1 Meeting costs exactly what 10 cost (WP-MCS: 2 more,
-  the mail status, computed or not);
+  the mail status, computed or not; 1 more with a state row but no full pass,
+  WP-MCS C1 F-2);
 * every statement reaches the partition for every table it names.
 
 Every identifier, subject, text, address and number here is synthetic.
@@ -1030,10 +1031,22 @@ def test_one_meeting_costs_the_same_statements_as_ten(scene: Scene) -> None:
     # WP5-R1 F-9: 14 + 1 per source -- 7 inputs + 2 versions + 1 + 1 per source
     # (coverage) + self + bridge + the candidate statement + the lanes; WP-MCS: + 2,
     # the mail status. Before any status pass: the state row's read and the
-    # count of messages lacking a row (the join is skipped, nothing is computed).
+    # count of messages lacking a row (the join is skipped, nothing is computed);
+    # with a state row but no full pass, + 1 (WP-MCS C1, F-2).
     assert len(one) == len(ten) == 16 + _SOURCES
+    # WP-MCS C1 (F-2): a state row but no full pass yet (a run that left keys due):
+    # the state row's read alone -- its finals not evaluated, the join skipped.
+    restatus = CommunicationsRestatus(unit_of_work=unit_of_work(scene.engine))
+    restatus.restatus(scene.principal_id, limit=1)
+    with _statements(scene.engine) as one:
+        answer = scene.read(ids[:1])
+        assert answer.status_state.state == "not_computed"
+        assert answer.meetings[0].communications.status_summary is None
+    with _statements(scene.engine) as ten:
+        assert len(scene.read(ids).meetings) == 10
+    assert len(one) == len(ten) == 15 + _SOURCES
     # Computed: the state row (with its stale count) and the status join.
-    CommunicationsRestatus(unit_of_work=unit_of_work(scene.engine)).restatus(scene.principal_id)
+    restatus.restatus(scene.principal_id)
     with _statements(scene.engine) as one:
         answer = scene.read(ids[:1])
         assert answer.status_state.state == "ready"

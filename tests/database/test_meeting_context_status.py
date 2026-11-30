@@ -12,7 +12,10 @@ Proved here (the WP-MCS brief's design items 1, 2 and 4):
 * each Meeting's `status_summary` is over its whole matched set: the same at a
   limit of 2 as at 50, counting conversations (a two-message conversation
   once, a lone message as its own), and `truncated_waiting_on_me` says the cut;
-* before any status pass the statuses and summaries are null;
+* before any status pass the statuses and summaries are null, and before the
+  first full pass no final status is evaluated (WP-MCS C1, F-2);
+* over a coverage gap, the search's read-time coverage reasons are in the
+  context's parts exactly as the search answers them (WP-MCS C1, F-4);
 * ranking and selection are unchanged: the candidate statement answers row for
   row, in order, what the statement as it stood before WP-MCS answers
   (`_before_statement`, its outer select kept verbatim from `4917905d0`), here
@@ -46,10 +49,14 @@ from my_pa.application.meeting_context import (
     MeetingContextRequest,
     context_payload,
 )
-from my_pa.contracts.ports import MeetingContextCandidateInput, MeetingContextCandidateQuery
+from my_pa.contracts.ports import (
+    CommunicationStatusSummary,
+    MeetingContextCandidateInput,
+    MeetingContextCandidateQuery,
+)
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.communications.identifiers import IDENTIFIER_VERSION
-from my_pa.domain.communications.mail_status import OverrideAction
+from my_pa.domain.communications.mail_status import RULE_VERSION, OverrideAction
 from my_pa.infrastructure.persistence.communications import (
     _NO_TEXT_BODY_STATES,
     SNIPPET_CHARACTERS,
@@ -288,6 +295,80 @@ def test_before_any_status_pass_statuses_and_summaries_are_null(scene: Scene) ->
     section = payload["meetings"][0]["communications"]
     assert section["status_summary"] is None and section["messages"]
     assert {m["status"] is None for m in section["messages"]} == {True}
+
+
+def test_no_final_status_is_evaluated_before_the_first_full_pass(scene: Scene) -> None:
+    """WP-MCS C1 (F-2): a state row but no full pass: no summary, so no finals."""
+    ids = _mail(scene)
+    meeting = scene.meeting("status-4", title="Slab pour", emails=(A,), start_at=NOW)
+    restatus = CommunicationsRestatus(unit_of_work=unit_of_work(scene.engine), clock=lambda: NOW)
+    restatus.restatus(scene.principal_id, limit=1)
+
+    def recorded() -> CommunicationStatusSummary:
+        with unit_of_work(scene.engine)() as unit:
+            return unit.communications.status_summary(
+                scene.principal_id,
+                rule_version=RULE_VERSION,
+                finals_of=list(ids.values()),
+                automated_senders=(BOT,),
+            )
+
+    partial = recorded()
+    assert partial.state is not None and partial.state.full_pass_rule_version is None
+    assert partial.finals == {}
+    payload = context_payload(_read(scene, meeting))
+    assert payload["status_state"] == "not_computed"
+    assert payload["meetings"][0]["communications"]["status_summary"] is None
+    # After the full pass the same call answers every asked message.
+    restatus.restatus(scene.principal_id)
+    assert set(recorded().finals) == set(ids.values())
+
+
+def test_the_coverage_reasons_are_the_searchs_over_a_coverage_gap(scene: Scene) -> None:
+    """WP-MCS C1 (F-4): the context's parts carry the search's read-time coverage reasons.
+
+    A message before the earliest covered day (`outside_coverage`) and a reply
+    of the owner's followed by uncovered days (`coverage_incomplete_since`, on
+    its message and on its conversation).
+    """
+    _mail(scene)
+    w = scene.mail
+    w.snapshot(8, covered=False)
+    w.snapshot(12, covered=False)
+    early = w.message(
+        160,
+        subject="Slab pour",
+        text="Slab pour early",
+        when=at(8, 9),
+        participants=(("from", A), ("to", SELF)),
+    )
+    sent = w.message(
+        161,
+        subject="Slab pour",
+        text="Slab pour sent",
+        when=at(12, 9),
+        conversation="c-gap",
+        participants=(("from", SELF), ("to", A)),
+        lanes=(("sent", "verified"),),
+    )
+    meeting = scene.meeting("status-gap", title="Slab pour", emails=(A,), start_at=NOW)
+    _restatus(scene)
+    payload = context_payload(_read(scene, meeting, per_meeting_limit=50))
+    context = {
+        m["message_id"]: m["status"] for m in payload["meetings"][0]["communications"]["messages"]
+    }
+    assert {early, sent} <= set(context)
+    searched = search_payload(
+        reads(scene.engine, automated_senders=(BOT,)).search(
+            scene.principal_id, SearchRequest(collapse="none", limit=50), grants=GRANTS
+        )
+    )
+    by_search = {r["message_id"]: r["status"] for r in searched["results"]}
+    for message_id, status in context.items():
+        assert status == by_search[message_id], message_id
+    assert "outside_coverage" in context[early]["message"]["reasons"]
+    for level in ("message", "conversation"):
+        assert "coverage_incomplete_since" in context[sent][level]["reasons"], level
 
 
 # ---- ranking and selection are unchanged ----------------------------------------------------

@@ -172,7 +172,7 @@ def check_override_request(request: OverrideRequest) -> _Checked:
         raise InvalidRequestError(SafeDetail.REASON) from None
     if len(reason) > MAX_OVERRIDE_REASON_CHARACTERS:  # pragma: no cover - the same bound
         raise InvalidRequestError(SafeDetail.REASON)
-    key = request.idempotency_key
+    key: object = request.idempotency_key  # what a transport sent, checked not assumed
     if not isinstance(key, str) or not key or len(key) > _MAX_KEY_CHARACTERS:
         raise InvalidRequestError(SafeDetail.IDEMPOTENCY_KEY)
     return _Checked(request.action, kind, target, status, reason, key)

@@ -101,6 +101,15 @@ from my_pa.application.communications_search import (
 from my_pa.application.communications_search import (
     normalize_search as normalize_communications_search,
 )
+from my_pa.application.communications_status_overrides import (
+    MAX_OVERRIDE_REASON_CHARACTERS,
+    OverrideAction,
+    OverrideRequest,
+    check_override_request,
+)
+from my_pa.application.communications_status_overrides import (
+    SETTABLE_STATUS_VALUES as OVERRIDE_SETTABLE_STATUS_VALUES,
+)
 from my_pa.application.errors import (
     ApplicationError,
     InvalidRequestError,
@@ -638,6 +647,7 @@ __all__ = [
     "BindMeetingProvider",
     "BulkConfirmTasks",
     "BulkPreviewTasks",
+    "ClearCommunicationStatusOverride",
     "CloseCommitment",
     "CloseProject",
     "CloseSituationCommand",
@@ -744,6 +754,7 @@ __all__ = [
     "SearchIntelligenceArtifacts",
     "SearchKnowledge",
     "SearchTasks",
+    "SetCommunicationStatusOverride",
     "StartGsqsB0",
     "StatFile",
     "SubmitGoodNotesProposal",
@@ -14183,6 +14194,111 @@ class CommunicationsCoverage:
         )
 
 
+# --- WP-MS3: the two mail status override writes (D0 section 6) ---------------------
+#
+# The commands check the request by the application's own check
+# (`application.communications_status_overrides.check_override_request`), which
+# the handler runs again.
+
+_OVERRIDE_TARGET_PROPERTIES: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "message_id": {
+            "type": "string",
+            "pattern": "^cmsg_",
+            "description": "A message_id a search or read answered (not with conversation_id).",
+        },
+        "conversation_id": _COMMUNICATIONS_CONVERSATION,
+        "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": MAX_OVERRIDE_REASON_CHARACTERS,
+            "description": "Why, in your words (kept with the override; never mail content).",
+        },
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SetCommunicationStatusOverride:
+    """Set your own status on one of your messages or conversations; it wins until you clear it.
+
+    `communications.status.set_override`: name exactly one of `message_id` and
+    `conversation_id`, a `status` (replied, forwarded_for_action,
+    forwarded_for_reference, forwarded, waiting_on_me, waiting_on_others or
+    no_action_needed; never unknown) and a `reason` (1 to 500 characters). The
+    answer's `outcome` is `set`, `unchanged` (that status is already set: no
+    change) or `replayed`, with the effective `status` after the override. A
+    later message does not clear it; `newer_activity_since_override` says one
+    arrived. An unknown target is not found.
+    """
+
+    capability: ClassVar[Capability] = Capability.COMMUNICATIONS_STATUS_SET_OVERRIDE
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            **_OVERRIDE_TARGET_PROPERTIES,
+            "status": {"type": "string", "enum": list(OVERRIDE_SETTABLE_STATUS_VALUES)},
+        }
+    )
+
+    status: str
+    reason: str
+    idempotency_key: str
+    message_id: str | None = None
+    conversation_id: str | None = None
+
+    def __post_init__(self) -> None:
+        _idempotency_key(self.idempotency_key)
+        check_override_request(self.override_request())
+
+    def override_request(self) -> OverrideRequest:
+        """The application request this command states."""
+        return OverrideRequest(
+            action=OverrideAction.SET,
+            message_id=self.message_id,
+            conversation_id=self.conversation_id,
+            status=self.status,
+            reason=self.reason,
+            idempotency_key=self.idempotency_key,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ClearCommunicationStatusOverride:
+    """Clear your own status override on one of your messages or conversations.
+
+    `communications.status.clear_override`: name exactly one of `message_id`
+    and `conversation_id` and a `reason` (1 to 500 characters). The answer's
+    `outcome` is `cleared`, `not_set` (none was set: no change) or `replayed`,
+    with the effective `status` the rule now derives. An unknown target is not
+    found.
+    """
+
+    capability: ClassVar[Capability] = Capability.COMMUNICATIONS_STATUS_CLEAR_OVERRIDE
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = _OVERRIDE_TARGET_PROPERTIES
+
+    reason: str
+    idempotency_key: str
+    message_id: str | None = None
+    conversation_id: str | None = None
+
+    def __post_init__(self) -> None:
+        _idempotency_key(self.idempotency_key)
+        check_override_request(self.override_request())
+
+    def override_request(self) -> OverrideRequest:
+        """The application request this command states."""
+        return OverrideRequest(
+            action=OverrideAction.CLEAR,
+            message_id=self.message_id,
+            conversation_id=self.conversation_id,
+            status=None,
+            reason=self.reason,
+            idempotency_key=self.idempotency_key,
+        )
+
+
 # --- Project-report reads WP4P-S4: the five project_reports.* reads -----------------
 #
 # WP4P-W1 design sections 2.1-2.10 and the Manager's rulings. The commands
@@ -20864,6 +20980,8 @@ type Command = (
     | SearchCommunications
     | ReadCommunications
     | CommunicationsCoverage
+    | SetCommunicationStatusOverride
+    | ClearCommunicationStatusOverride
     | ProjectReportsCatalog
     | QueryProjectReports
     | ProjectReportRecordHistory

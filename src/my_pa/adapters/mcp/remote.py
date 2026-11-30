@@ -143,6 +143,11 @@ _WRITE_PURPOSES: Final = frozenset(
         # reads -- published while writes are disabled and routed to `my_pa.read`.
         Purpose.SCHEDULE_P6_IMPORT,
         Purpose.SCHEDULE_P6_CONFIGURATION,
+        # WP-MS3 (D0 section 6): the 2 mail status override writes' purpose.
+        # Without it they would be classified remote reads -- published while
+        # writes are disabled and routed to `my_pa.read`. `communications_read`
+        # stays out.
+        Purpose.COMMUNICATIONS_STATUS_AUTHORING,
         Purpose.RELATIONSHIP_MEMORY_AUTHORING,
         Purpose.ENTITY_OBSERVATION_INGEST,
         Purpose.ENTITY_AUTHORING,

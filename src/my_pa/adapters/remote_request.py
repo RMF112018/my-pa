@@ -78,7 +78,8 @@ def is_remote_idempotent(capability: Capability) -> bool:
     server-derived key a remote caller's identical retry reuses. Schedule
     Scenarios S6-3 (S6-3-D06): the 6 client-usable plane writes too, whose
     client-bound stamped key replays a client's identical retry. P6 XER import
-    S7-4a: the 2 P6 writes likewise. Every other keyed write keeps its unchanged
+    S7-4a: the 2 P6 writes likewise, and WP-MS3's 2 mail status override
+    writes. Every other keyed write keeps its unchanged
     annotation (a pre-existing residual).
     """
     return (
@@ -86,6 +87,7 @@ def is_remote_idempotent(capability: Capability) -> bool:
         or capability.value in LINEAGE_WRITE_CAPABILITIES
         or capability in _CLIENT_BOUND_SCENARIO_WRITES
         or capability in _CLIENT_BOUND_P6_WRITES
+        or capability in _CLIENT_BOUND_STATUS_WRITES
     )
 
 
@@ -436,6 +438,11 @@ _IDEMPOTENT_REMOTE_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
         # (`_CLIENT_BOUND_P6_WRITES`).
         Capability.SCHEDULE_PUBLICATIONS_IMPORT_P6,
         Capability.SCHEDULE_P6_FIELDS_SET_CAPTURED,
+        # WP-MS3 (D0 section 6): the 2 mail status override writes require the
+        # key their `(principal_id, idempotency_key)` unique arbitrates, so the
+        # server stamps it. Also client-bound (`_CLIENT_BOUND_STATUS_WRITES`).
+        Capability.COMMUNICATIONS_STATUS_SET_OVERRIDE,
+        Capability.COMMUNICATIONS_STATUS_CLEAR_OVERRIDE,
         # **No keyless proposal or identity-correction write is here, and the reason is this set's
         # mechanism rather than a judgement about how replayable they are.**
         # Membership makes `compose_remote_arguments` derive a key and *insert it
@@ -554,6 +561,17 @@ _CLIENT_BOUND_P6_WRITES: Final[frozenset[Capability]] = frozenset(
         Capability.SCHEDULE_P6_FIELDS_SET_CAPTURED,
     }
 )
+#: WP-MS3 (D0 section 6): the 2 mail status override writes. Every remote client
+#: acts for the one operator Principal, so an unbound key would let client B's
+#: identical set replay client A's event; binding the client makes B's identical
+#: set reach the chain on its own key (`unchanged` while A's override is active),
+#: while one client's own retry replays.
+_CLIENT_BOUND_STATUS_WRITES: Final[frozenset[Capability]] = frozenset(
+    {
+        Capability.COMMUNICATIONS_STATUS_SET_OVERRIDE,
+        Capability.COMMUNICATIONS_STATUS_CLEAR_OVERRIDE,
+    }
+)
 _CLIENT_BOUND_KEY_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
     capability
     for capability in _IDEMPOTENT_REMOTE_CAPABILITIES
@@ -561,6 +579,7 @@ _CLIENT_BOUND_KEY_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
     or capability in _CLIENT_BOUND_REPORT_WRITES
     or capability in _CLIENT_BOUND_SCENARIO_WRITES
     or capability in _CLIENT_BOUND_P6_WRITES
+    or capability in _CLIENT_BOUND_STATUS_WRITES
 )
 
 #: When more than one permitted purpose remains after grant intersection, the

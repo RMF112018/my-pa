@@ -176,6 +176,14 @@ _STATUS_TABLES: Final = (
 )
 
 
+#: A message row's basis is `override` exactly when its own override decided it;
+#: a conversation's may also be `override` through a member's override.
+_BASIS_RULE: Final = {
+    "message": "(active_override_event_id IS NOT NULL) = (basis = 'override')",
+    "conversation": "active_override_event_id IS NULL OR basis = 'override'",
+}
+
+
 def _add_override_columns(table: str, prefix: str) -> str:
     return f"""
     ALTER TABLE knowledge.{table}
@@ -187,7 +195,7 @@ def _add_override_columns(table: str, prefix: str) -> str:
       ADD CONSTRAINT a_{prefix}_status_override_time_has_its_event CHECK
           ((active_override_event_id IS NULL) = (active_override_recorded_at IS NULL)),
       ADD CONSTRAINT a_{prefix}_status_override_basis_has_its_event CHECK
-          ((active_override_event_id IS NOT NULL) = (basis = 'override')),
+          ({_BASIS_RULE[prefix]}),
       ADD CONSTRAINT a_{prefix}_status_newer_activity_has_its_override CHECK
           (active_override_event_id IS NOT NULL OR NOT newer_activity_since_override),
       ADD CONSTRAINT a_{prefix}_status_override_names_an_event_of_its_principal FOREIGN

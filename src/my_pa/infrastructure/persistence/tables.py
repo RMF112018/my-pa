@@ -17090,8 +17090,8 @@ def _override_columns(
     """WP-MS3's three projection columns of a status table and their CHECKs.
 
     `active_override_event_id` names the override that decided the row (basis
-    `override` exactly then); `newer_activity_since_override` is the stored-fact
-    comparison of ruling Q5.
+    `override` then; for a message row, exactly then); `newer_activity_since_override`
+    is the stored-fact comparison of ruling Q5.
     """
     return (
         Column("active_override_event_id", Text),
@@ -17107,8 +17107,13 @@ def _override_columns(
             "(active_override_event_id IS NULL) = (active_override_recorded_at IS NULL)",
             name=f"a_{prefix}_status_override_time_has_its_event",
         ),
+        # A message row's basis is `override` exactly when its own override decided
+        # it; a conversation's may also be `override` through a member's override
+        # (its latest or waiting member), so only the implication holds there.
         CheckConstraint(
-            "(active_override_event_id IS NOT NULL) = (basis = 'override')",
+            "(active_override_event_id IS NOT NULL) = (basis = 'override')"
+            if prefix == "message"
+            else "active_override_event_id IS NULL OR basis = 'override'",
             name=f"a_{prefix}_status_override_basis_has_its_event",
         ),
         CheckConstraint(

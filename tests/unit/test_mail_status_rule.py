@@ -9,6 +9,7 @@ from __future__ import annotations
 import random
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from typing import Final
 
 import pytest
 
@@ -590,3 +591,188 @@ def test_the_digest_moves_with_the_facts_and_the_self_set() -> None:
     changed = [replace(corpus[0], note="x"), *corpus[1:]]
     assert inputs_sha256(changed, [], SELF) != digest
     assert RULE_VERSION == "mail_status_v1"
+
+
+# --- WP-MS2 C1: a reply is never a forward (F7) ---------------------------------------
+
+
+@pytest.mark.parametrize("subject", ["RE: Budget", "re: Budget", "AW: Budget", " Re: RE: Budget"])
+def test_a_verb_104_with_only_a_threaded_reply_stays_forwarded(subject: str) -> None:
+    a = inbound(signals=(signal(verb=104, verb_minutes=10),))
+    reply = owned(
+        subject=subject,
+        note="please handle this",
+        minutes=10,
+        signals=(signal(in_reply_to="<a1@example.org>"),),
+    )
+    statuses, _ = compute_conversation([a, reply], [], SELF)
+    got = {s.message_id: s for s in statuses}
+    assert (got[a.message_id].status, got[a.message_id].reasons) == (
+        MailStatus.FORWARDED,
+        ("verb_forward", "forward_message_not_captured"),
+    )
+    assert got[a.message_id].evidence_message_ids == (a.message_id,)
+    # The reply keeps its owner-reply status: no forward classification.
+    assert (got[reply.message_id].status, got[reply.message_id].reasons) == (
+        MailStatus.WAITING_ON_OTHERS,
+        ("owner_authored", "no_reply_since"),
+    )
+
+
+def test_a_reply_is_skipped_for_a_later_threaded_forward() -> None:
+    a = inbound(signals=(signal(verb=104, verb_minutes=10),))
+    reply = owned(
+        "cmsg_b0000001",
+        subject="RE: Budget",
+        note="please handle",
+        minutes=10,
+        signals=(signal(in_reply_to="<a1@example.org>"),),
+    )
+    forward = owned(
+        "cmsg_b0000002",
+        subject="Budget",
+        note="FYI",
+        minutes=20,
+        imid="<b2@example.com>",
+        signals=(signal(in_reply_to="<a1@example.org>"),),
+    )
+    got = status_of(a.message_id, a, reply, forward)
+    assert (got.status, got.evidence_message_ids) == (
+        MailStatus.FORWARDED_FOR_REFERENCE,
+        (a.message_id, forward.message_id),
+    )
+
+
+# --- WP-MS2 C1: rule-branch fixtures (F5) ---------------------------------------------
+
+
+def test_an_inbound_at_the_same_time_does_not_supersede_an_owner_message() -> None:
+    """`owner_since_ge`: since is strict for the owner precedence too."""
+    s = owned(minutes=10, subject="Question")
+    same = inbound("cmsg_a0000009", minutes=10, subject="RE: Question")
+    got = status_of(s.message_id, s, same)
+    assert (got.status, got.reasons) == (
+        MailStatus.WAITING_ON_OTHERS,
+        ("owner_authored", "no_reply_since"),
+    )
+
+
+def test_a_flag_reads_the_flagged_item_over_a_newer_not_flagged_one() -> None:
+    """`flag_only_newest_item`: any item's current `flagged` wins over another's newer state."""
+    a = inbound(
+        signals=(
+            signal(item="citm_00000001", flag="flagged", modified_minutes=1),
+            signal(item="citm_00000002", flag="not_flagged", modified_minutes=50),
+        )
+    )
+    got = status_of(a.message_id, a)
+    assert (got.status, got.reasons) == (MailStatus.WAITING_ON_ME, ("flag_flagged",))
+    assert got.client.flag_status == "flagged"
+
+
+def test_within_one_file_the_lowest_ordinal_wins() -> None:
+    """`ordinal_highest`: equal item, time, window and file: the lowest ordinal is current."""
+    first = signal(flag="complete", ordinal=1)
+    second = signal(flag="flagged", ordinal=2)
+    for order in ((first, second), (second, first)):
+        got = status_of("cmsg_a0000001", inbound(signals=order))
+        assert (got.status, got.client.flag_status) == (MailStatus.NO_ACTION_NEEDED, "complete")
+
+
+def test_a_conversation_index_child_in_another_conversation_is_not_threaded() -> None:
+    """`index_cross_conv`: the index link holds within A's conversation only (Q11)."""
+    parent = "01" * 22
+    a = inbound(signals=(signal(index=parent),))
+    other = owned(
+        conversation_id="conv-other",
+        subject="Budget",
+        signals=(signal(index=parent + "ab" * 5),),
+    )
+    got = status_of(a.message_id, a, linked=(other,))
+    assert (got.status, got.reasons) == (MailStatus.WAITING_ON_ME, ("owner_on_to", "no_response"))
+
+
+def test_an_equal_conversation_index_is_not_a_child() -> None:
+    """`index_equal_links`: the same index is not threaded; inference answers instead."""
+    parent = "01" * 22
+    a = inbound(signals=(signal(index=parent),))
+    b = owned(subject="Budget", signals=(signal(index=parent),))
+    got = status_of(a.message_id, a, b)
+    assert (got.status, got.basis, got.reasons) == (
+        MailStatus.REPLIED,
+        StatusBasis.INFERRED,
+        ("inferred_default_reply",),
+    )
+
+
+def test_a_verb_104_prefers_a_threaded_fw_over_an_earlier_plain_one() -> None:
+    """`fw_pref_removed`: among threaded candidates an FW/Fwd one first."""
+    a = inbound(signals=(signal(verb=104, verb_minutes=10),))
+    plain = owned(
+        "cmsg_b0000001",
+        subject="Budget",
+        note="please approve",
+        minutes=10,
+        signals=(signal(in_reply_to="<a1@example.org>"),),
+    )
+    forward = owned(
+        "cmsg_b0000002",
+        subject="FW: Budget",
+        note="FYI",
+        minutes=30,
+        imid="<b2@example.com>",
+        signals=(signal(in_reply_to="<a1@example.org>"),),
+    )
+    got = status_of(a.message_id, a, plain, forward)
+    assert (got.status, got.evidence_message_ids) == (
+        MailStatus.FORWARDED_FOR_REFERENCE,
+        (a.message_id, forward.message_id),
+    )
+
+
+def test_a_verb_104_takes_the_earliest_of_two_threaded_forwards() -> None:
+    """`fw_latest_not_earliest`: the earliest matched forward."""
+    a = inbound(signals=(signal(verb=104, verb_minutes=10),))
+    early = owned(
+        "cmsg_b0000002",
+        subject="FW: Budget",
+        note="FYI",
+        minutes=10,
+        signals=(signal(in_reply_to="<a1@example.org>"),),
+    )
+    late = owned(
+        "cmsg_b0000001",
+        subject="FW: Budget",
+        note="please approve",
+        minutes=40,
+        imid="<b2@example.com>",
+        signals=(signal(in_reply_to="<a1@example.org>"),),
+    )
+    got = status_of(a.message_id, a, early, late)
+    assert (got.status, got.evidence_message_ids) == (
+        MailStatus.FORWARDED_FOR_REFERENCE,
+        (a.message_id, early.message_id),
+    )
+
+
+#: The digest of `_corpus()` under SELF (a golden: the stored `inputs_sha256`).
+CORPUS_DIGEST: Final = "19bbe0f17165e29f8f7c457d347f1e3b42ff21022b5f673fe7204fd4ab20aa24"
+
+
+def test_the_digest_canonical_document_is_pinned() -> None:
+    """`digest_no_signals`: every canonical key, and the corpus digest itself, are fixed."""
+    assert set(_corpus()[0].canonical()) == {
+        "bcc",
+        "cc",
+        "conversation_id",
+        "from",
+        "internet_message_id",
+        "message_id",
+        "message_time",
+        "note_sha256",
+        "sender_address",
+        "signals",
+        "subject_prefix",
+        "to",
+    }
+    assert inputs_sha256(_corpus(), [], SELF) == CORPUS_DIGEST

@@ -56,6 +56,10 @@ A message with no conversation is its own conversation.
 The forward-matched message (verb 104): an owner message threaded to A at or
 after A's time (an FW/Fwd one first, then any; the earliest), else an owner
 FW/Fwd message of A's conversation within 300 s of the verb time (the earliest).
+An owner message whose subject starts with a reply prefix (`REPLY_SUBJECT_PREFIXES`:
+RE or AW, any case, optionally repeated) is never a forward candidate (WP-MS2 C1
+F7, contract section 0.8): with no other candidate A stays `forwarded`
+(`forward_message_not_captured`) and the reply keeps its owner-reply status.
 """
 
 from __future__ import annotations
@@ -79,6 +83,7 @@ __all__ = [
     "FORWARD_MATCH_SECONDS",
     "MAX_EVIDENCE",
     "MAX_REASONS",
+    "REPLY_SUBJECT_PREFIXES",
     "RULE_VERSION",
     "SELF_RULE",
     "VERB_NAMES",
@@ -343,6 +348,12 @@ class FinalStatus:
 # --- helpers -----------------------------------------------------------------------------
 
 _PREFIX: Final = re.compile(r"^\s*(re|fw|fwd)\s*:")
+#: A subject starting with one of these (any case, then `:`, optionally repeated) is a
+#: reply, never a verb-104 forward candidate (WP-MS2 C1 F7).
+REPLY_SUBJECT_PREFIXES: Final = ("re", "aw")
+_REPLY_SUBJECT: Final = re.compile(
+    r"^\s*(?:(?:" + "|".join(REPLY_SUBJECT_PREFIXES) + r")\s*:\s*)+", re.IGNORECASE
+)
 
 
 def _digest(document: object) -> str:
@@ -362,6 +373,10 @@ def _prefix(subject: str | None) -> str | None:
     if found is None:
         return None
     return "re" if found.group(1) == "re" else "fw"
+
+
+def _reply_subject(subject: str | None) -> bool:
+    return subject is not None and _REPLY_SUBJECT.match(subject) is not None
 
 
 def _when(moment: datetime | None) -> str | None:
@@ -570,9 +585,10 @@ class _Scope:
 
     def forward_target(self, a: MessageFacts, verb_utc: datetime | None) -> MessageFacts | None:
         """The owner message a verb-104 message was forwarded as (module docstring)."""
+        candidates = [b for b in self.owners if not _reply_subject(b.subject)]
         threaded = [
             b
-            for b in self.owners
+            for b in candidates
             if self.link_kind(b, a) is not None and b.message_time >= a.message_time
         ]
         if threaded:
@@ -583,7 +599,7 @@ class _Scope:
         window = timedelta(seconds=FORWARD_MATCH_SECONDS)
         return _earliest(
             b
-            for b in self.owners
+            for b in candidates
             if b.conversation_id == a.conversation_id
             and b.message_id != a.message_id
             and _prefix(b.subject) == "fw"

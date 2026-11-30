@@ -23,9 +23,11 @@ from sqlalchemy import (
     Uuid,
     func,
     select,
+    text,
     update,
 )
 from sqlalchemy.engine import Row
+from sqlalchemy.exc import IntegrityError
 
 from my_pa.domain.identity.binding import LOCAL_OPERATOR_UUID
 from my_pa.domain.identity.operation import Capability
@@ -33,8 +35,10 @@ from my_pa.domain.identity.purpose import Purpose
 from my_pa.infrastructure.persistence.user_accounts import IDENTITY_METADATA
 
 __all__ = [
+    "ACTIVE_REMOTE_GRANT_INDEX",
     "REFRESH_REVOKE_REASONS",
     "REMOTE_IDENTITY_METADATA",
+    "RemoteGrantConflictError",
     "RemoteGrantResolution",
     "RemoteIdentityRepository",
     "oauth_access_tokens",
@@ -47,6 +51,10 @@ __all__ = [
 ]
 
 REMOTE_IDENTITY_METADATA = IDENTITY_METADATA
+
+#: WP-GRANTFIX (`23f8c68fb349`): at most one unrevoked grant per tuple; revoked
+#: rows are history and never block a fresh grant of the same tuple.
+ACTIVE_REMOTE_GRANT_INDEX = "one_active_remote_capability_grant"
 
 REFRESH_REVOKE_REASONS: frozenset[str] = frozenset(
     {"replay_detected", "client_revoked", "operator_revoked", "refresh_disabled"}
@@ -175,6 +183,18 @@ remote_capability_grants = Table(
     Column("expires_at", DateTime(timezone=True)),
     Column("revoked_at", DateTime(timezone=True)),
     Column("created_at", DateTime(timezone=True), nullable=False),
+    Index(
+        ACTIVE_REMOTE_GRANT_INDEX,
+        "remote_client_id",
+        "external_scope",
+        "capability",
+        "capability_version",
+        "purpose",
+        "resource",
+        unique=True,
+        postgresql_where=text("revoked_at IS NULL"),
+        sqlite_where=text("revoked_at IS NULL"),
+    ),
 )
 
 remote_security_controls = Table(
@@ -185,6 +205,24 @@ remote_security_controls = Table(
     Column("writes_enabled", Boolean, nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
 )
+
+
+class RemoteGrantConflictError(ValueError):
+    """An unrevoked grant already holds this tuple (the partial UNIQUE arbitrated).
+
+    Raised by `RemoteIdentityRepository.grant` in place of the driver's
+    `IntegrityError`, inside a savepoint, so the caller's transaction is intact.
+    """
+
+
+def _is_active_grant_conflict(error: IntegrityError) -> bool:
+    diagnostic = getattr(error.orig, "diag", None)
+    name = getattr(diagnostic, "constraint_name", None)
+    if name is not None:
+        return bool(name == ACTIVE_REMOTE_GRANT_INDEX)
+    # SQLite (the FAST tier) reports no constraint name, only the columns.
+    message = str(error.orig)
+    return "UNIQUE constraint failed: remote_capability_grants." in message
 
 
 @dataclass(frozen=True, slots=True)
@@ -469,20 +507,36 @@ class RemoteIdentityRepository:
         expires_at: datetime | None = None,
         purpose: Purpose | None = None,
     ) -> UUID:
+        """Insert one fresh unrevoked grant row.
+
+        Revoked rows of the same tuple are history and never block it; an
+        unrevoked row (active or expired) does, and the loser of a concurrent
+        double grant gets `RemoteGrantConflictError`, never a second row.
+        """
         identifier = uuid4()
-        self._connection.execute(
-            remote_capability_grants.insert().values(
-                id=identifier,
-                remote_client_id=remote_client_id,
-                external_scope=external_scope,
-                capability=capability.value,
-                capability_version="v1",
-                purpose=None if purpose is None else purpose.value,
-                resource=resource,
-                is_write=is_write,
-                expires_at=expires_at,
-                revoked_at=None,
-                created_at=now,
-            )
-        )
+        try:
+            with self._connection.begin_nested():
+                self._connection.execute(
+                    remote_capability_grants.insert().values(
+                        id=identifier,
+                        remote_client_id=remote_client_id,
+                        external_scope=external_scope,
+                        capability=capability.value,
+                        capability_version="v1",
+                        purpose=None if purpose is None else purpose.value,
+                        resource=resource,
+                        is_write=is_write,
+                        expires_at=expires_at,
+                        revoked_at=None,
+                        created_at=now,
+                    )
+                )
+        except IntegrityError as error:
+            if not _is_active_grant_conflict(error):
+                raise
+            raise RemoteGrantConflictError(
+                f"an unrevoked grant already exists for {capability.value} "
+                f"(purpose {None if purpose is None else purpose.value}); revoke it "
+                "first or renew it with profile-apply"
+            ) from error
         return identifier

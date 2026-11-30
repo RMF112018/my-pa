@@ -171,7 +171,25 @@ python apps/cli/remote_mcp.py control --remote-enabled --no-writes-enabled
 
 Emergency withdrawal is durable: run `control --no-remote-enabled
 --no-writes-enabled`; revoke one client with `revoke --oauth-client-id ...`.
-Revoke an individual grant with `revoke-grant --grant-uuid ...`. Ordinary
+Revoke an individual grant with `revoke-grant --grant-uuid ...`.
+
+Re-granting after a revoke (from Alembic `23f8c68fb349`). A revoked grant
+stays in `identity.remote_capability_grants` as history with its `revoked_at`;
+it is never un-revoked. Granting the same tuple again (client, scope,
+capability, version, purpose, resource) inserts a fresh active row beside it,
+through raw `grant` or through `profile-apply` (for example after a plane that
+was off is switched back on). `profile-diff` then reports the name
+`IMPLEMENTED_COMPOSED_GRANTED`, and only the active row authorizes. The partial
+unique index `one_active_remote_capability_grant` still allows only one
+*unrevoked* row per tuple. If one exists, including an expired one, `grant`
+refuses with "an unrevoked grant already exists". In that case renew it with
+`profile-apply`, or revoke it first. `revoke-grant` on a row that is already
+revoked is refused ("not found or already revoked"), so its timestamp is kept.
+Before that revision, a re-grant failed with `UniqueViolation`, and
+`profile-apply` rolled back its whole plan. The revision's downgrade refuses
+while any tuple has more than one row.
+
+Ordinary
 production grants may include a UTC `--expires-at` timestamp. The dedicated
 ChatLLM full-data-management profile is the exception: required application-data
 grants for that client use omitted `--expires-at` (`NULL`). Reconcile that

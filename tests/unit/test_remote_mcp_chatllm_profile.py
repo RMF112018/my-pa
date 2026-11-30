@@ -13,7 +13,7 @@ from uuid import UUID
 
 import pytest
 from apps.cli.remote_mcp import _run_profile_command
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, update
 from sqlalchemy.engine import Connection
 
 from my_pa.application.chatllm_data_profile import (
@@ -29,7 +29,9 @@ from my_pa.domain.identity.operation import Capability, is_write_capability
 from my_pa.domain.identity.purpose import Purpose
 from my_pa.infrastructure.persistence.remote_identity import (
     REMOTE_IDENTITY_METADATA,
+    RemoteGrantConflictError,
     RemoteIdentityRepository,
+    remote_capability_grants,
     remote_clients,
 )
 
@@ -1212,3 +1214,108 @@ def test_v22_profile_with_the_communications_switch_off_desires_exactly_v21(
             True,
         )
         assert set(added) == {capability.value for capability in COMMUNICATIONS_DATA_NAMES}
+
+
+# ---- WP-GRANTFIX: a revoked grant can be granted again -----------------------------
+
+_REGRANT = Capability.TASKS_LIST
+
+
+def _grant_one(
+    repository: RemoteIdentityRepository,
+    capability: Capability = _REGRANT,
+    *,
+    expires_at: datetime | None = None,
+) -> UUID:
+    return repository.grant(
+        remote_client_id=CLIENT_UUID,
+        external_scope=SCOPE,
+        capability=capability,
+        now=WHEN,
+        is_write=is_write_capability(capability),
+        resource=RESOURCE,
+        expires_at=expires_at,
+        purpose=chatllm_grant_purpose(capability),
+    )
+
+
+def _revoke(connection: Connection, grant_id: UUID, at: datetime = WHEN) -> None:
+    connection.execute(
+        update(remote_capability_grants)
+        .where(remote_capability_grants.c.id == grant_id)
+        .values(revoked_at=at)
+    )
+
+
+def test_a_revoked_grant_is_granted_again_beside_its_history() -> None:
+    with _repository() as (connection, repository):
+        first = _grant_one(repository)
+        _revoke(connection, first)
+        second = _grant_one(repository)
+        assert second != first
+        rows = {
+            row.id: row for row in repository.list_capability_grants(remote_client_id=CLIENT_UUID)
+        }
+        assert set(rows) == {first, second}
+        # History is intact: the revoked row is never un-revoked by the re-grant.
+        assert rows[first].revoked_at is not None
+        assert rows[second].revoked_at is None
+        # A second revoke-and-regrant cycle works the same way.
+        _revoke(connection, second)
+        third = _grant_one(repository)
+        assert len(repository.list_capability_grants(remote_client_id=CLIENT_UUID)) == 3
+        assert third not in {first, second}
+
+
+@pytest.mark.parametrize("expired", [False, True], ids=["active", "expired-unrevoked"])
+def test_an_unrevoked_grant_still_holds_its_tuple(expired: bool) -> None:
+    with _repository() as (_, repository):
+        holder = _grant_one(repository, expires_at=EXPIRED_AT if expired else None)
+        with pytest.raises(RemoteGrantConflictError, match=_REGRANT.value):
+            _grant_one(repository)
+        # The savepoint kept the caller's transaction usable and wrote no row.
+        rows = repository.list_capability_grants(remote_client_id=CLIENT_UUID)
+        assert [row.id for row in rows] == [holder]
+        # A different tuple on the same transaction still succeeds.
+        _grant_one(repository, Capability.CONTEXT_PREPARE)
+
+
+def test_profile_apply_regrants_revoked_tuples_beside_new_grants_then_is_healthy(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with _repository() as (connection, repository):
+        desired = _grant_v2_catalog(repository)
+        rows = repository.list_capability_grants(remote_client_id=CLIENT_UUID)
+        revoked = sorted(rows, key=lambda row: row.capability)[:5]
+        for row in revoked:
+            _revoke(connection, row.id)
+        revoked_names = {row.capability for row in revoked}
+
+        code, diff = _profile(repository, "profile-diff", capsys)
+        assert code == 1
+        for name in revoked_names:
+            assert diff["outcomes"][name] == "IMPLEMENTED_COMPOSED_GRANT_REVOKED"  # type: ignore[index]
+
+        code, applied = _profile(repository, "profile-apply", capsys)
+        assert code == 0, applied
+        added = {action["capability"] for action in applied["actions"]}  # type: ignore[union-attr]
+        # The plan mixes the 5 re-grants with the never-granted Meetings names.
+        assert added == revoked_names | {capability.value for capability in _MEETING_PURPOSES}
+
+        after = repository.list_capability_grants(remote_client_id=CLIENT_UUID)
+        assert len(after) == len(desired) + len(revoked)
+        history = {row.id: row for row in after if row.revoked_at is not None}
+        assert set(history) == {row.id for row in revoked}
+        active = [row for row in after if row.revoked_at is None]
+        assert sorted(row.capability for row in active) == sorted(c.value for c in desired)
+
+        code, diff = _profile(repository, "profile-diff", capsys)
+        assert code == 0
+        assert diff["healthy"] is True
+        assert diff["failing"] == []
+        for name in revoked_names:
+            assert diff["outcomes"][name] == "IMPLEMENTED_COMPOSED_GRANTED"  # type: ignore[index]
+
+        code, again = _profile(repository, "profile-apply", capsys)
+        assert code == 0
+        assert again["actions"] == []

@@ -31,7 +31,7 @@ address, a provider id, an identifier value or a row id.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Any, Final, cast
 
@@ -926,9 +926,9 @@ class SqlCommunicationsRepository(CommunicationsRepository):
         messages, participants = communication_messages, communication_participants
         chosen: list[ColumnElement[bool]] = []
         if conversation_ids:
-            chosen.append(messages.c.conversation_id.in_(sorted(set(conversation_ids))))
+            chosen.append(messages.c.conversation_id == _any_text(conversation_ids))
         if message_ids:
-            chosen.append(messages.c.message_id.in_(sorted(set(message_ids))))
+            chosen.append(messages.c.message_id == _any_text(message_ids))
         rows = self._connection.execute(
             select(*_STATUS_FACT_COLUMNS)
             .where(_mine(messages, principal_id), or_(*chosen))
@@ -941,7 +941,7 @@ class SqlCommunicationsRepository(CommunicationsRepository):
             select(participants.c.message_id, participants.c.field, participants.c.address)
             .where(
                 _mine(participants, principal_id),
-                participants.c.message_id.in_(sorted(found)),
+                participants.c.message_id == _any_text(found),
                 participants.c.field.in_(_STATUS_FIELDS),
             )
             .order_by(participants.c.message_id, participants.c.field, participants.c.address)
@@ -1015,7 +1015,7 @@ class SqlCommunicationsRepository(CommunicationsRepository):
             )
             .where(
                 _mine(signals, principal_id),
-                items.c.message_id.in_(sorted(set(message_ids))),
+                items.c.message_id == _any_text(message_ids),
             )
             .order_by(items.c.message_id.collate("C"), signals.c.observation_id.collate("C"))
         )
@@ -1055,7 +1055,7 @@ class SqlCommunicationsRepository(CommunicationsRepository):
             .where(
                 _mine(signals, principal_id),
                 or_(
-                    signals.c.in_reply_to.in_(spellings),
+                    signals.c.in_reply_to == _any_text(spellings),
                     signals.c.reference_ids.bool_op("&&")(_array(spellings, Text)),
                 ),
             )
@@ -1075,7 +1075,7 @@ class SqlCommunicationsRepository(CommunicationsRepository):
             .where(
                 _mine(messages, principal_id),
                 messages.c.identity_kind == "provider_returned",
-                messages.c.identity_value.in_(_spellings(tokens)),
+                messages.c.identity_value == _any_text(_spellings(tokens)),
             )
             .order_by(messages.c.message_id.collate("C"))
         )
@@ -1089,7 +1089,7 @@ class SqlCommunicationsRepository(CommunicationsRepository):
         table = communication_status_messages
         rows = self._connection.execute(
             select(table).where(
-                _mine(table, principal_id), table.c.message_id.in_(sorted(set(message_ids)))
+                _mine(table, principal_id), table.c.message_id == _any_text(message_ids)
             )
         )
         return tuple(_to_message_status(row) for row in rows)
@@ -1103,7 +1103,7 @@ class SqlCommunicationsRepository(CommunicationsRepository):
         rows = self._connection.execute(
             select(table).where(
                 _mine(table, principal_id),
-                table.c.conversation_id.in_(sorted(set(conversation_ids))),
+                table.c.conversation_id == _any_text(conversation_ids),
             )
         )
         return tuple(_to_conversation_status(row) for row in rows)
@@ -1114,15 +1114,16 @@ class SqlCommunicationsRepository(CommunicationsRepository):
         if not rows:
             return 0
         table = communication_status_messages
-        statement = pg_insert(table).values(
-            [_bound(table, principal_id, _message_status_values(row)) for row in rows]
-        )
-        self._connection.execute(
-            statement.on_conflict_do_update(
-                index_elements=[table.c.message_id],
-                set_={name: statement.excluded[name] for name in _MESSAGE_STATUS_MUTABLE},
+        for chunk in _chunks(rows):
+            statement = pg_insert(table).values(
+                [_bound(table, principal_id, _message_status_values(row)) for row in chunk]
             )
-        )
+            self._connection.execute(
+                statement.on_conflict_do_update(
+                    index_elements=[table.c.message_id],
+                    set_={name: statement.excluded[name] for name in _MESSAGE_STATUS_MUTABLE},
+                )
+            )
         return len(rows)
 
     def upsert_conversation_statuses(
@@ -1131,15 +1132,16 @@ class SqlCommunicationsRepository(CommunicationsRepository):
         if not rows:
             return 0
         table = communication_status_conversations
-        statement = pg_insert(table).values(
-            [_bound(table, principal_id, _conversation_status_values(row)) for row in rows]
-        )
-        self._connection.execute(
-            statement.on_conflict_do_update(
-                index_elements=[table.c.principal_id, table.c.conversation_id],
-                set_={name: statement.excluded[name] for name in _CONVERSATION_STATUS_MUTABLE},
+        for chunk in _chunks(rows):
+            statement = pg_insert(table).values(
+                [_bound(table, principal_id, _conversation_status_values(row)) for row in chunk]
             )
-        )
+            self._connection.execute(
+                statement.on_conflict_do_update(
+                    index_elements=[table.c.principal_id, table.c.conversation_id],
+                    set_={name: statement.excluded[name] for name in _CONVERSATION_STATUS_MUTABLE},
+                )
+            )
         return len(rows)
 
     def get_status_state(self, principal_id: str) -> CommunicationStatusStateRecord | None:
@@ -1184,9 +1186,9 @@ class SqlCommunicationsRepository(CommunicationsRepository):
         return tuple((row.conversation_id, row.lone_message_id) for row in rows)
 
     def count_status_due(
-        self, principal_id: str, *, rule_version: str, self_fingerprint: str
+        self, principal_id: str, *, rule_version: str, self_fingerprint: str, every: bool = False
     ) -> int:
-        keys = _status_due_keys(principal_id, rule_version, self_fingerprint, every=False)
+        keys = _status_due_keys(principal_id, rule_version, self_fingerprint, every=every)
         return int(self._connection.execute(select(func.count()).select_from(keys)).scalar_one())
 
     def status_summary(self, principal_id: str, *, rule_version: str) -> CommunicationStatusSummary:
@@ -1229,12 +1231,12 @@ class SqlCommunicationsRepository(CommunicationsRepository):
             return ()
         status, conversations = communication_status_messages, communication_status_conversations
         messages = communication_messages
-        page = sorted(set(message_ids))
+        page = _any_text(message_ids)
         page_conversations = (
             select(status.c.conversation_id)
             .where(
                 _mine(status, principal_id),
-                status.c.message_id.in_(page),
+                status.c.message_id == page,
                 status.c.conversation_id.is_not(None),
             )
             .scalar_subquery()
@@ -1264,7 +1266,7 @@ class SqlCommunicationsRepository(CommunicationsRepository):
             .where(
                 _mine(status, principal_id),
                 or_(
-                    status.c.message_id.in_(page),
+                    status.c.message_id == page,
                     and_(
                         status.c.conversation_id.in_(page_conversations),
                         or_(
@@ -1662,6 +1664,23 @@ _CONVERSATION_STATUS_MUTABLE: Final = (
 )
 
 
+#: PostgreSQL binds at most 65,535 parameters per statement. A multi-row status
+#: upsert writes at most this many rows per statement: the widest row
+#: (`communication_status_messages`, 18 columns) binds 18,000 (WP-MS2 C1 F1).
+STATUS_WRITE_CHUNK: Final = 1_000
+#: The PostgreSQL bind-parameter limit the chunk is sized against.
+POSTGRESQL_MAX_BIND_PARAMETERS: Final = 65_535
+
+
+def _chunks[T](rows: Sequence[T]) -> list[Sequence[T]]:
+    return [rows[i : i + STATUS_WRITE_CHUNK] for i in range(0, len(rows), STATUS_WRITE_CHUNK)]
+
+
+def _any_text(values: Iterable[str]) -> ColumnElement[Any]:
+    """`= ANY(:array)`: one bind parameter however many keys (never an expanding IN)."""
+    return any_(_array(sorted(set(values)), Text))
+
+
 def _spellings(tokens: Sequence[str]) -> list[str]:
     """Each Message-ID token bare and in angle brackets (how either may be stored)."""
     return sorted({spelling for token in tokens for spelling in (token, f"<{token}>")})
@@ -1763,6 +1782,7 @@ def _status_due_keys(
         criteria.append(
             or_(
                 status.c.message_id.is_(None),
+                # Untestable today (equivalent): the CHECK admits only `mail_status_v1`.
                 status.c.rule_version != rule_version,
                 status.c.self_fingerprint != self_fingerprint,
             )

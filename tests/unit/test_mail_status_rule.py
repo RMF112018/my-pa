@@ -658,7 +658,12 @@ def test_an_inbound_at_the_same_time_does_not_supersede_an_owner_message() -> No
 
 
 def test_a_flag_reads_the_flagged_item_over_a_newer_not_flagged_one() -> None:
-    """`flag_only_newest_item`: any item's current `flagged` wins over another's newer state."""
+    """Any item's current `flagged` wins over another item's newer state.
+
+    R1's `flag_only_newest_item` mutant is equivalent to the rule as written (the
+    deciding signal is drawn from the flagged items first; checked exhaustively over
+    1,885 signal sets of up to three items in WP-MS2 C1), so this pins the behaviour.
+    """
     a = inbound(
         signals=(
             signal(item="citm_00000001", flag="flagged", modified_minutes=1),

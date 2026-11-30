@@ -236,6 +236,14 @@ class IngestWorld:
     overrides: dict[tuple[str, str], CommunicationStatusOverrideEventRecord] = field(
         default_factory=dict
     )
+    #: WP-MS3 C1 (ruling I-2): each `lock_status_writers` call as
+    #: `(principal, timeout_ms)`, and whether a bounded acquisition times out.
+    status_locks: list[tuple[str, int | None]] = field(default_factory=list)
+    status_lock_busy: bool = False
+    #: Whether the open unit of work holds the lock (released at its end), and
+    #: whether a tip read or a status write without it fails (the order rule).
+    status_lock_held: bool = False
+    enforce_status_lock: bool = True
     writes: list[str] = field(default_factory=list)
     commits: int = 0
     rollbacks: int = 0
@@ -1028,6 +1036,7 @@ class FakeCommunications(CommunicationsRepository):
     ) -> int:
         if not rows:
             return 0
+        self._locked("upsert_message_statuses")
         self.w.write("upsert_message_statuses")
         for row in rows:
             message = self.w.messages.get((principal_id, row.message_id))
@@ -1049,6 +1058,7 @@ class FakeCommunications(CommunicationsRepository):
     ) -> int:
         if not rows:
             return 0
+        self._locked("upsert_conversation_statuses")
         self.w.write("upsert_conversation_statuses")
         for row in rows:
             if (principal_id, row.latest_message_id) not in self.w.messages:
@@ -1082,6 +1092,7 @@ class FakeCommunications(CommunicationsRepository):
         return self.w.status_state.get((principal_id,))
 
     def put_status_state(self, principal_id: str, state: CommunicationStatusStateRecord) -> None:
+        self._locked("put_status_state")
         self.w.write("put_status_state")
         self.w.status_state[(principal_id,)] = state
 
@@ -1214,6 +1225,18 @@ class FakeCommunications(CommunicationsRepository):
         tip = self._tips(principal_id).get((kind, key))
         return None if tip is None or tip.action != "set" else tip.event_id
 
+    def lock_status_writers(self, principal_id: str, *, timeout_ms: int | None = None) -> bool:
+        self.w.status_locks.append((principal_id, timeout_ms))
+        if timeout_ms is not None and self.w.status_lock_busy:
+            return False
+        self.w.status_lock_held = True
+        return True
+
+    def _locked(self, name: str) -> None:
+        """Ruling I-2, modelled: a tip read or a status write needs the writer lock first."""
+        if self.w.enforce_status_lock and not self.w.status_lock_held:
+            raise AssertionError(f"{name} before lock_status_writers")
+
     def find_status_target(
         self,
         principal_id: str,
@@ -1244,6 +1267,7 @@ class FakeCommunications(CommunicationsRepository):
         message_ids: Sequence[str] = (),
         conversation_ids: Sequence[str] = (),
     ) -> tuple[CommunicationStatusOverrideEventRecord, ...]:
+        self._locked("list_status_override_tips")
         wanted = {("message", m) for m in message_ids} | {
             ("conversation", c) for c in conversation_ids
         }
@@ -1495,6 +1519,7 @@ class IngestUnitOfWork(FakeUnitOfWork):
         traceback: TracebackType | None,
     ) -> None:
         super().__exit__(exc_type, exc, traceback)
+        self._ingest_world.status_lock_held = False  # a transaction-scoped lock
         if exc is None:
             self._ingest_world.commits += 1
         else:

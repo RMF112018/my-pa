@@ -701,6 +701,10 @@ class CommunicationsEvidenceHandler(IngestConsumerHandler):
         publication = prepared.payload
         if not isinstance(publication, Publication):
             raise TypeError("a communications snapshot carries its parsed publication")
+        # WP-MS3 C1 (ruling I-2): the status writer lock before any message,
+        # tip or fact is read; the lifecycle's statements before this one wrote
+        # only this snapshot's own ingest rows. Waits without a bound.
+        unit.communications.lock_status_writers(principal_id)
         run = _Apply(unit, principal_id, snapshot, publication)
         final: Counter[str] = Counter()
         by_provider_id: dict[str, list[RecordOutcome]] = {}

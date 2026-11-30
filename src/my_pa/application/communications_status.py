@@ -34,6 +34,15 @@ stored rows are the same whichever writer computed them (ruling Q10).
 
 Every batch of keys is its own transaction; a failed batch rolls back alone
 (`batches_failed`). Counts are closed names and integers; nothing here logs.
+
+**Serialized** (WP-MS3 C1, ruling I-2). Every transaction that recomputes or
+writes status rows takes the Principal's status writer lock
+(`CommunicationsRepository.lock_status_writers`, a transaction-scoped advisory
+lock) before it reads a tip or a fact: the ingest's snapshot apply, the
+signals and text rederive, the restatus state, batch, verify and full-pass
+transactions (so the sweep), and the override write. Order: the poll's session
+`COMMS_INGEST_LOCK_KEY` (its own connection), then this lock, then row locks.
+Only the override write bounds its wait; the reads take no lock.
 """
 
 from __future__ import annotations
@@ -605,6 +614,9 @@ class CommunicationsRestatus:
         bound = DEFAULT_RESTATUS_LIMIT if limit is None else limit
         with self._unit_of_work() as unit:
             repository = unit.communications
+            if not dry_run:
+                # WP-MS3 C1 (ruling I-2): the status writer lock first (no bound).
+                repository.lock_status_writers(principal_id)
             self_set = current_self(repository, principal_id)
             if dry_run:
                 total = repository.count_status_due(
@@ -635,6 +647,7 @@ class CommunicationsRestatus:
             try:
                 with self._unit_of_work() as unit:
                     repository = unit.communications
+                    repository.lock_status_writers(principal_id)
                     computed = compute_keys(repository, principal_id, batch, self_set, now)
                     local["keys_recomputed"] += len(batch)
                     _write(repository, principal_id, computed, local)
@@ -645,6 +658,7 @@ class CommunicationsRestatus:
         if not counts["batches_failed"]:
             with self._unit_of_work() as unit:
                 repository = unit.communications
+                repository.lock_status_writers(principal_id)
                 remaining = repository.count_status_due(
                     principal_id, rule_version=RULE_VERSION, self_fingerprint=self_set.fingerprint
                 )
@@ -689,6 +703,9 @@ class CommunicationsRestatus:
             try:
                 with self._unit_of_work() as unit:
                     repository = unit.communications
+                    # The verify compares under the lock too, so no override write
+                    # lands between its recompute and the stored rows it reads.
+                    repository.lock_status_writers(principal_id)
                     computed = compute_keys(repository, principal_id, page, self_set, now)
                     mismatches = _mismatches(repository, principal_id, computed)
             except Exception:  # this batch rolls back; the run continues

@@ -15726,6 +15726,29 @@ class CommunicationsRepository(ABC):
     # --- the WP-MS3 overrides (D0 sections 3 and 6) -----------------------------------
 
     @abstractmethod
+    def lock_status_writers(self, principal_id: str, *, timeout_ms: int | None = None) -> bool:
+        """Serialize this Principal's mail status projection writers (WP-MS3 C1, ruling I-2).
+
+        A transaction-scoped advisory lock on a key derived from the Principal,
+        held to the end of the caller's transaction. Every transaction that
+        recomputes or writes status rows takes it before it reads a tip or a
+        fact: the ingest's snapshot apply, the signals and text rederive, each
+        restatus and verify batch (and the sweep), and the override write.
+
+        **The one acquisition order.** The poll's session lock
+        (`COMMS_INGEST_LOCK_KEY`, on its own connection, before any of these
+        transactions opens), then this lock, then any row lock. No holder of this
+        lock waits for the session lock, and the statements a transaction runs
+        before it (the ingest lifecycle's snapshot and path rows) lock no row
+        another holder needs, so the order admits no cycle.
+
+        `timeout_ms` bounds the wait (`SET LOCAL lock_timeout`, for the rest of
+        the transaction): `False` when it expires, and the caller's transaction
+        is then aborted and must be rolled back. `None` waits without a bound
+        and always answers `True`.
+        """
+
+    @abstractmethod
     def find_status_target(
         self,
         principal_id: str,

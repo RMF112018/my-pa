@@ -61,9 +61,11 @@ from sqlalchemy import (
     union_all,
     update,
 )
+from sqlalchemy import cast as sql_cast
 from sqlalchemy.dialects.postgresql import ARRAY, REGCONFIG, TSQUERY
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection, Result, Row
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.sql.base import ReadOnlyColumnCollection
 from sqlalchemy.sql.selectable import Subquery
 
@@ -128,6 +130,7 @@ from my_pa.infrastructure.persistence.tables import (
 )
 
 __all__ = [
+    "COMMUNICATIONS_STATUS_LOCK_CLASS",
     "FTS_COUNT_KEYS",
     "FTS_MATERIAL_SHARE",
     "FTS_PROBE_CLASSES",
@@ -142,6 +145,16 @@ __all__ = [
     "number_prefilter_needle",
     "quarantined_reason_count",
 ]
+
+
+#: The advisory-lock class of the per-Principal mail status writer lock (WP-MS3
+#: C1, ruling I-2): `pg_advisory_xact_lock(class, hashtext(principal_id))`, the
+#: two-key form, so it shares no key space with any one-key lock (the poll's
+#: session `COMMS_INGEST_LOCK_KEY` among them). ASCII "CMST" (communications mail
+#: status), distinct from every other two-key class (`LINE`, `SCPM`, `SSCP`, `MPSB`).
+COMMUNICATIONS_STATUS_LOCK_CLASS: Final = 0x434D5354
+#: SQLSTATE `lock_not_available`: a `lock_timeout` expired.
+_LOCK_NOT_AVAILABLE: Final = "55P03"
 
 
 def _mine(table: Table, principal_id: str) -> ColumnElement[bool]:
@@ -1327,6 +1340,31 @@ class SqlCommunicationsRepository(CommunicationsRepository):
         )
 
     # --- the WP-MS3 overrides --------------------------------------------------------
+
+    def lock_status_writers(self, principal_id: str, *, timeout_ms: int | None = None) -> bool:
+        if timeout_ms is not None:
+            if type(timeout_ms) is not int or timeout_ms < 1:
+                raise ValueError("a lock timeout is a positive number of milliseconds")
+            self._connection.execute(
+                select(func.set_config("lock_timeout", f"{timeout_ms}ms", True))
+            ).all()
+        try:
+            self._connection.execute(
+                select(
+                    func.pg_advisory_xact_lock(
+                        sql_cast(literal(COMMUNICATIONS_STATUS_LOCK_CLASS), Integer),
+                        func.hashtext(literal(principal_id, Text)),
+                    )
+                )
+            ).all()
+        except DBAPIError as error:
+            if (
+                timeout_ms is None
+                or getattr(getattr(error, "orig", None), "sqlstate", None) != _LOCK_NOT_AVAILABLE
+            ):
+                raise
+            return False
+        return True
 
     def find_status_target(
         self,

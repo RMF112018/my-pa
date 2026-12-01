@@ -81,9 +81,18 @@ class Fixture:
         return created.meeting.meeting_id
 
     def participant(
-        self, n: int, address: str, *, sent: bool = False, verification: str = "verified"
+        self,
+        n: int,
+        address: str,
+        *,
+        sent: bool = False,
+        verification: str = "verified",
+        sender: str | None = None,
     ) -> None:
-        """One synthetic message whose `from` is `address` (in the sent lane when `sent`)."""
+        """One synthetic message whose `from` is `address` (in the sent lane when `sent`).
+
+        `sender`, when given, is its `sender` participant (a send on behalf of `address`).
+        """
         message_id, item_id, observation_id = (
             f"cmsg_ctxfast{n:06d}",
             f"cmitm_ctxfast{n:06d}",
@@ -150,13 +159,18 @@ class Fixture:
                 sent_state="present",
                 body_sha256="0" * 64,
                 unique_body_sha256=None,
-                participants={"from": (address,)},
+                participants={
+                    "from": (address,),
+                    "sender": () if sender is None else (sender,),
+                },
             ),
         )
-        communications.insert_participants(
-            P,
-            [CommunicationParticipantRecord(message_id, "from", address, observation_id)],
-        )
+        rows = [CommunicationParticipantRecord(message_id, "from", address, observation_id)]
+        if sender is not None:
+            rows.append(
+                CommunicationParticipantRecord(message_id, "sender", sender, observation_id)
+            )
+        communications.insert_participants(P, rows)
 
     def reads(self) -> MeetingContextReads:
         return MeetingContextReads(unit_of_work=lambda: self.unit, clock=lambda: NOW)
@@ -248,7 +262,7 @@ def test_one_query_for_the_batch_with_self_excluded_and_the_bridge_added() -> No
 
 
 def test_an_unverified_lane_is_self_only_without_a_verified_one() -> None:
-    """Ruling B-3 (`self_from_sent_lane_v2`) over the FAST fake."""
+    """Ruling B-3 (`self_from_sent_lane_v3`) over the FAST fake."""
     f = Fixture()
     f.participant(1, A, sent=True, verification="unverified_lane_claim")
     meeting = f.meeting(emails=(A, B))
@@ -263,6 +277,22 @@ def test_an_unverified_lane_is_self_only_without_a_verified_one() -> None:
     assert answer.self_addresses.state.value == "derived"  # type: ignore[attr-defined]
     assert {a.email: a.is_self for a in context.attendees} == {A: False, B: False}
     assert "self_unverified" not in [c.value for c in context.communications.missing]
+    assert set(f.mail.context_calls[-1].meetings[0].addresses) == {(A, A), (B, B)}
+
+
+@pytest.mark.parametrize("verification", ["verified", "unverified_lane_claim"])
+def test_a_send_on_behalf_makes_the_sender_self_never_the_colleague(verification: str) -> None:
+    """WP-SELFADDR: the acting address (`sender`, else `from`) of the sent lane is self."""
+    f = Fixture()
+    f.participant(1, A, sent=True, verification=verification, sender=SELF)
+    f.participant(2, A, sender=A)  # the colleague's own inbound mail
+    meeting = f.meeting(emails=(A, B, SELF))
+    answer = f.read([meeting])
+    (context,) = answer.meetings  # type: ignore[attr-defined]
+    owner = answer.self_addresses  # type: ignore[attr-defined]
+    assert (owner.count, owner.used) == (1, 1)
+    assert {a.email: a.is_self for a in context.attendees} == {A: False, B: False, SELF: True}
+    assert context_payload(answer)["self_addresses"]["rule"] == "self_from_sent_lane_v3"  # type: ignore[arg-type,index]
     assert set(f.mail.context_calls[-1].meetings[0].addresses) == {(A, A), (B, B)}
 
 

@@ -174,7 +174,7 @@ def test_the_self_address_tiers_answer_alike(
     lanes: tuple[tuple[str, str], ...],
     expected: tuple[tuple[str, ...], int, bool],
 ) -> None:
-    """`self_from_sent_lane_v2` with no verified sent lane: the fallback tier, or none."""
+    """`self_from_sent_lane_v3` with no verified sent lane: the fallback tier, or none."""
     mail = MailWorld(migrated_engine, principal_id=principal, tag="t")
     ids = [
         mail.message(
@@ -196,6 +196,146 @@ def test_the_self_address_tiers_answer_alike(
             assert fake.context_self_addresses(principal, limit=limit) == (
                 sql.context_self_addresses(principal, limit=limit)
             )
+
+
+@pytest.mark.parametrize("verification", ["verified", "unverified_lane_claim"])
+def test_the_self_set_is_the_acting_address_of_the_sent_lane(
+    migrated_engine: Engine, principal: str, verification: str
+) -> None:
+    """WP-SELFADDR (`self_from_sent_lane_v3`): `sender` when present, else `from`.
+
+    A send on behalf of a colleague (`from` the colleague, `sender` the owner)
+    adds the owner, never the colleague; a message with no `sender` row falls
+    back to its `from`; the colleague's own mail is not in the sent lane.
+    """
+    owner, alias, colleague = (
+        "owner.self@example.test",
+        "owner.alias@example.test",
+        "colleague@example.test",
+    )
+    mail = MailWorld(migrated_engine, principal_id=principal, tag="o")
+    sent = (("sent", verification),)
+    shapes: list[tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]] = [
+        ((("from", colleague), ("sender", owner), ("to", "to@example.test")), sent),
+        ((("from", alias), ("to", "to@example.test")), sent),
+        ((("from", colleague), ("sender", colleague), ("to", owner)), (("inbox", "verified"),)),
+    ]
+    ids = [
+        mail.message(
+            n, subject="Plain", text="x", when=at(17, 10 + n), participants=shape, lanes=lanes
+        )
+        for n, (shape, lanes) in enumerate(shapes, start=1)
+    ]
+    fake = FakeCommunications(_copy_into_fake(migrated_engine, principal, ids))
+    with _unit(migrated_engine) as unit:
+        sql = unit.communications
+        found = sql.context_self_addresses(principal, limit=20)
+        assert (found.addresses, found.total, found.verified) == (
+            (alias, owner),
+            2,
+            verification == "verified",
+        )
+        for limit in (1, 20):
+            assert fake.context_self_addresses(principal, limit=limit) == (
+                sql.context_self_addresses(principal, limit=limit)
+            )
+
+
+_OWNER: Final = "owner.self@example.test"
+_COLLEAGUE: Final = "colleague@example.test"
+_BOUNCE: Final = "list-bounces@lists.example.test"
+_SENT_V: Final = ("sent", "verified")
+_SENT_U: Final = ("sent", "unverified_lane_claim")
+_INBOX: Final = ("inbox", "verified")
+
+
+@pytest.mark.parametrize(
+    ("lanes", "participants", "carriers", "expected"),
+    [
+        pytest.param(  # the sent copy's `sender`; the echo's bounce is never read
+            (_SENT_V, _INBOX),
+            (("from", _OWNER), ("sender", _OWNER), ("sender", _BOUNCE)),
+            ((0, 1), (0,), (1,)),
+            ((_OWNER,), 1, True),
+            id="echo_after_sent_with_sender",
+        ),
+        pytest.param(  # the echo stored first; the sent copy carries its own `sender`
+            (_INBOX, _SENT_V),
+            (("from", _OWNER), ("sender", _BOUNCE), ("sender", _OWNER)),
+            ((0, 1), (0,), (1,)),
+            ((_OWNER,), 1, True),
+            id="echo_before_sent_with_sender",
+        ),
+        pytest.param(  # the sent copy has no `sender`: its own `from`
+            (_SENT_V, _INBOX),
+            (("from", _OWNER), ("sender", _BOUNCE)),
+            ((0, 1), (1,)),
+            ((_OWNER,), 1, True),
+            id="echo_after_sent_without_sender",
+        ),
+        pytest.param(  # the echo first, the sent copy no `sender`: its own `from`
+            (_INBOX, _SENT_U),
+            (("from", _OWNER), ("sender", _BOUNCE)),
+            ((0, 1), (0,)),
+            ((_OWNER,), 1, False),
+            id="echo_before_sent_without_sender",
+        ),
+        pytest.param(  # the prod pattern: on behalf, the inbox copy stored first (all its rows)
+            (_INBOX, _SENT_V),
+            (("from", _COLLEAGUE), ("sender", _OWNER)),
+            ((0, 1), (0, 1)),
+            ((_OWNER,), 1, True),
+            id="on_behalf_inbox_copy_first",
+        ),
+        pytest.param(  # the tier is the sent observation's, not the row's contributor
+            (_SENT_U, _SENT_V),
+            (("from", _OWNER), ("sender", _OWNER)),
+            ((0, 1), (0, 1)),
+            ((_OWNER,), 1, True),
+            id="verified_tier_though_an_unverified_copy_contributed",
+        ),
+        pytest.param(  # ... and an inbox copy contributed the row
+            (_INBOX, _SENT_V),
+            (("from", _OWNER),),
+            ((0, 1),),
+            ((_OWNER,), 1, True),
+            id="verified_tier_though_an_inbox_copy_contributed",
+        ),
+    ],
+)
+def test_the_self_set_reads_each_sent_observation_s_own_participants(
+    migrated_engine: Engine,
+    principal: str,
+    lanes: tuple[tuple[str, str], ...],
+    participants: tuple[tuple[str, str], ...],
+    carriers: tuple[tuple[int, ...], ...],
+    expected: tuple[tuple[str, ...], int, bool],
+) -> None:
+    """C2: per sent observation, its own `sender` else `from`, in its own tier; fake alike."""
+    mail = MailWorld(migrated_engine, principal_id=principal, tag="e")
+    ids = [
+        mail.message(
+            1,
+            subject="Agenda",
+            text="x",
+            when=at(17, 10),
+            participants=participants,
+            lanes=lanes,
+            carriers=carriers,
+        )
+    ]
+    fake = FakeCommunications(_copy_into_fake(migrated_engine, principal, ids))
+    with _unit(migrated_engine) as unit:
+        sql = unit.communications
+        found = sql.context_self_addresses(principal, limit=20)
+        assert (found.addresses, found.total, found.verified) == expected
+        for limit in (1, 20):
+            assert fake.context_self_addresses(principal, limit=limit) == (
+                sql.context_self_addresses(principal, limit=limit)
+            )
+        facts = sql.list_status_facts(principal, message_ids=ids)
+        assert facts == fake.list_status_facts(principal, message_ids=ids)
+        assert (facts[0].sent_lane, facts[0].sent_acting) == (True, (_OWNER,))
 
 
 def _requests(project_id: str | None) -> list[MeetingCreateRequest]:

@@ -10,8 +10,17 @@ at read time (`finalize_message`, `finalize_conversation`; stage B, Q10).
 Every status carries closed `StatusReason` codes (at most 12) and evidence
 message ids (at most 10).
 
-**Self set.** `self_from_sent_lane_v2` (the existing owner read). Owner-authored
-means a `from` address of the message is in the set (case-folded). An empty
+**Self set.** `self_from_sent_lane_v3` (the existing owner read, WP-SELFADDR).
+A message's **acting address** is its `sender` participant when it has one,
+else its `from` (`MessageFacts.acting_addresses`): mail the owner sends on
+behalf of a colleague (`from` the colleague, `sender` the owner) is the
+owner's; the colleague's own mail (`sender` = `from` = the colleague, or no
+`sender`) is not. A message with a `sent` observation takes its acting
+addresses only from its `sent` observations' own participants (each one's
+`sender` when non-empty, else its `from`; C2), so a list echo's bounce
+`sender` merged into the owner's own post is never the author, whichever copy
+was stored first. Owner-authored means an acting
+address of the message is in the set (case-folded). An empty
 set is `unknown`: every status is `unknown/self_unknown`. An unverified set
 (`derived_unverified`) adds `self_unverified` to every status.
 
@@ -28,7 +37,7 @@ current signals (`unrecognized` only when no recognised one exists). The
 threading facts (`in_reply_to`, `references`) are the union over every signal
 observation; the conversation index is the greatest-key one present.
 
-**Inbound message A** (no `from` in the self set); the first match decides:
+**Inbound message A** (no acting address in the self set); the first match decides:
 
 1. override (WP-MS3, ruling Q5): the message's active override (`OverrideFact`,
    the tip of its chain when that is a `set`) decides, basis `override`, until
@@ -42,9 +51,10 @@ observation; the conversation index is the greatest-key one present.
    FW/Fwd prefix -> forwarded_* by its note, else replied;
 5. inferred: the latest owner message of A's conversation since A; FW/Fwd ->
    forwarded_*, RE or no prefix -> replied;
-6. no response: no `from` -> unknown; the owner on To -> waiting_on_me (and
-   `automation_sensitive`, for stage B); CC- or BCC-only -> no_action_needed;
-   not addressed (a distribution list) -> unknown (Q4).
+6. no response: no acting address (no `sender`, no `from`) -> unknown; the
+   owner on To -> waiting_on_me (and `automation_sensitive`, for stage B); CC-
+   or BCC-only -> no_action_needed; not addressed (a distribution list) ->
+   unknown (Q4).
 
 **Owner-authored message S:** an active override as above; then the flag as
 above (Q7, literal); a forward (FW/Fwd prefix, or the matched forward message
@@ -126,7 +136,7 @@ __all__ = [
 ]
 
 RULE_VERSION: Final = "mail_status_v1"
-SELF_RULE: Final = "self_from_sent_lane_v2"
+SELF_RULE: Final = "self_from_sent_lane_v3"
 MAX_REASONS: Final = 12
 MAX_EVIDENCE: Final = 10
 #: A verb-104 message's same-conversation forward is within this many seconds of the verb.
@@ -214,7 +224,7 @@ class StatusReason(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class SelfSet:
-    """The owner's addresses (case-folded) under `self_from_sent_lane_v2`."""
+    """The owner's addresses (case-folded) under `self_from_sent_lane_v3`."""
 
     addresses: frozenset[str]
     state: SelfState
@@ -231,6 +241,10 @@ class SelfSet:
         """SHA-256 of the rule, the state and the sorted addresses (the stale test)."""
         document = {"addresses": sorted(self.addresses), "rule": SELF_RULE, "state": self.state}
         return _digest(document)
+
+    def authored(self, message: MessageFacts) -> bool:
+        """Whether the owner wrote `message`: one of its acting addresses is in the set."""
+        return not _keys(message.acting_addresses).isdisjoint(self.addresses)
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,6 +287,17 @@ class MessageFacts:
     `internet_message_id` is the stored Message-ID (`None` for a provider-id-only
     message). `note` is the forward-note text to scan (`forward_note_text`), or
     `None` when the note cannot be separated from the forwarded content.
+    `sender_address` is the stored first `from` address (stage B's automated
+    sender); `sender_addresses` are the `sender` participants, which make the
+    acting address (`acting_addresses`) when present.
+
+    `sent_lane` is whether the message has a `sent` observation;
+    `sent_acting_addresses` is the union of its `sent` observations' own acting
+    addresses (each observation's `sender` when non-empty, else its `from`; C2).
+    A sent-lane message's acting addresses are exactly those, because the
+    participants merge across observations: the inbox echo of the owner's own
+    list post adds the list's bounce address as a `sender`, which never wrote
+    the message, and an inbox copy stored first contributes the `from` rows.
     """
 
     message_id: str
@@ -287,6 +312,21 @@ class MessageFacts:
     bcc_addresses: tuple[str, ...] = ()
     note: str | None = None
     signals: tuple[SignalObservation, ...] = ()
+    sender_addresses: tuple[str, ...] = ()
+    sent_lane: bool = False
+    sent_acting_addresses: tuple[str, ...] = ()
+
+    @property
+    def acting_addresses(self) -> tuple[str, ...]:
+        """Who wrote the message (`self_from_sent_lane_v3`'s rule, C2).
+
+        A sent-lane message: its `sent` observations' own acting addresses
+        (`sent_acting_addresses`). Any other message: its `sender` addresses
+        when present, else its `from`.
+        """
+        if self.sent_lane:
+            return self.sent_acting_addresses
+        return self.sender_addresses or self.from_addresses
 
     def canonical(self) -> dict[str, object]:
         """The facts as one canonical document (the `inputs_sha256` input)."""
@@ -301,6 +341,8 @@ class MessageFacts:
             "note_sha256": None
             if self.note is None
             else hashlib.sha256(self.note.encode()).hexdigest(),
+            "acting": sorted(_keys(self.acting_addresses)),
+            "sender": sorted(_keys(self.sender_addresses)),
             "sender_address": self.sender_address,
             "signals": sorted(
                 (_signal_document(signal) for signal in self.signals),
@@ -637,7 +679,7 @@ class _Scope:
         self.owners = [m for m in everyone if self.owner(m)]
 
     def owner(self, message: MessageFacts) -> bool:
-        return not _keys(message.from_addresses).isdisjoint(self.self_set.addresses)
+        return self.self_set.authored(message)
 
     def link_kind(self, b: MessageFacts, a: MessageFacts) -> str | None:
         """How owner message `b` is threaded to `a`, or `None`."""
@@ -837,7 +879,7 @@ class _Scope:
                     [later.message_id],
                 ), False
         # 6. no response.
-        if not a.from_addresses:
+        if not a.acting_addresses:
             return (
                 MailStatus.UNKNOWN,
                 StatusBasis.INFERRED,

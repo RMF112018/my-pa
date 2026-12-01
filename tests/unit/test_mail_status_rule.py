@@ -6,6 +6,8 @@ example.com / example.org; nothing here is real mail.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import random
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -22,6 +24,7 @@ from my_pa.domain.communications.mail_status import (
     SelfState,
     SignalObservation,
     StatusBasis,
+    StatusReason,
     compute_conversation,
     finalize_conversation,
     finalize_message,
@@ -761,12 +764,15 @@ def test_a_verb_104_takes_the_earliest_of_two_threaded_forwards() -> None:
 
 
 #: The digest of `_corpus()` under SELF (a golden: the stored `inputs_sha256`).
-CORPUS_DIGEST: Final = "19bbe0f17165e29f8f7c457d347f1e3b42ff21022b5f673fe7204fd4ab20aa24"
+#: WP-SELFADDR moved it: the `sender` key and the self rule `self_from_sent_lane_v3`;
+#: C1 (R1 F1) again: the `acting` key (the sent-lane acting address is an input).
+CORPUS_DIGEST: Final = "ac0d7a1638dfaeab5c12129506deb9d5e3aed50bdcd9484be49ab771cb31c351"
 
 
 def test_the_digest_canonical_document_is_pinned() -> None:
     """`digest_no_signals`: every canonical key, and the corpus digest itself, are fixed."""
     assert set(_corpus()[0].canonical()) == {
+        "acting",
         "bcc",
         "cc",
         "conversation_id",
@@ -775,9 +781,156 @@ def test_the_digest_canonical_document_is_pinned() -> None:
         "message_id",
         "message_time",
         "note_sha256",
+        "sender",
         "sender_address",
         "signals",
         "subject_prefix",
         "to",
     }
     assert inputs_sha256(_corpus(), [], SELF) == CORPUS_DIGEST
+
+
+# --- the acting address (WP-SELFADDR, `self_from_sent_lane_v3`) -----------------------
+
+COLLEAGUE: Final = "colleague@example.org"
+
+
+def test_the_acting_address_is_the_sender_when_present_else_the_from() -> None:
+    on_behalf = replace(owned(), from_addresses=(COLLEAGUE,), sender_addresses=(OWNER,))
+    assert on_behalf.acting_addresses == (OWNER,)
+    assert owned().acting_addresses == (OWNER,)  # no sender: the from
+    assert SELF.authored(on_behalf)
+    own_mail = replace(inbound(sender=COLLEAGUE), sender_addresses=(COLLEAGUE,))
+    assert not SELF.authored(own_mail)
+
+
+def test_a_reply_sent_on_behalf_is_the_owner_replying() -> None:
+    """`from` the colleague, `sender` the owner: A is replied, the reply waits on others."""
+    a = inbound()
+    b = replace(
+        owned(signals=(signal(in_reply_to="<a1@example.org>"),)),
+        from_addresses=(COLLEAGUE,),
+        sender_addresses=(OWNER,),
+    )
+    got = status_of(a.message_id, a, b)
+    assert (got.status, got.basis, got.evidence_message_ids) == (
+        MailStatus.REPLIED,
+        StatusBasis.THREADED,
+        (a.message_id, b.message_id),
+    )
+    assert status_of(b.message_id, a, b).status is MailStatus.WAITING_ON_OTHERS
+
+
+def test_the_colleagues_own_mail_is_not_the_owners_even_when_from_is_in_the_set() -> None:
+    """A from address in the set does not make the message the owner's when the sender is not."""
+    both = SelfSet.of([OWNER, COLLEAGUE], verified=True)
+    a = replace(inbound(sender=COLLEAGUE), sender_addresses=(ALICE,))
+    got = status_of(a.message_id, a, self_set=both)
+    assert StatusReason.OWNER_AUTHORED not in got.reasons
+
+
+def test_a_linked_reply_sent_on_behalf_in_another_conversation_answers() -> None:
+    """Q11 over the acting address: the linked owner message of another conversation."""
+    a = inbound()
+    b = replace(
+        owned(conversation_id="conv-2", signals=(signal(in_reply_to="<a1@example.org>"),)),
+        from_addresses=(COLLEAGUE,),
+        sender_addresses=(OWNER,),
+    )
+    got = status_of(a.message_id, a, linked=(b,))
+    assert (got.status, got.basis) == (MailStatus.REPLIED, StatusBasis.THREADED)
+
+
+def test_no_acting_address_is_sender_absent_and_a_sender_alone_is_enough() -> None:
+    nobody = inbound(sender=None, to=("list@example.org",))
+    assert status_of(nobody.message_id, nobody).reasons[0] == "sender_absent"
+    sender_only = replace(nobody, sender_addresses=(ALICE,))
+    assert status_of(sender_only.message_id, sender_only).reasons[0] == "owner_not_addressed"
+
+
+def test_the_sender_is_an_input_of_the_digest() -> None:
+    a = inbound()
+    assert inputs_sha256([a], [], SELF) != inputs_sha256(
+        [replace(a, sender_addresses=(OWNER,))], [], SELF
+    )
+
+
+def test_the_self_fingerprint_names_rule_v3_so_every_v2_row_is_stale() -> None:
+    """WP-SELFADDR (3): the stored v2 fingerprint never equals a v3 one, same addresses."""
+
+    def fingerprint(rule: str) -> str:
+        document = {"addresses": [OWNER], "rule": rule, "state": "derived"}
+        encoded = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha256(encoded.encode()).hexdigest()
+
+    v2, v3 = fingerprint("self_from_sent_lane_v2"), fingerprint("self_from_sent_lane_v3")
+    assert SELF.fingerprint == v3 != v2
+
+
+# --- C1/C2: the sent-lane acting address and the authorship case-fold (R1 F3) ----------
+
+BOUNCE: Final = "list-bounces@lists.example.net"
+
+
+def test_a_sent_lane_message_acts_only_through_its_sent_observations() -> None:
+    """C2: a sent-lane message's acting addresses are its sent observations' own, only."""
+    # The echo's bounce `sender` (merged in) never authors the owner's own post.
+    echo = replace(
+        owned(), sender_addresses=(BOUNCE,), sent_lane=True, sent_acting_addresses=(OWNER,)
+    )
+    assert echo.acting_addresses == (OWNER,)
+    assert SELF.authored(echo)
+    # The on-behalf post whose inbox copy came first: the merged rows say `from` the
+    # colleague and no `sender`, the sent observation says the owner.
+    on_behalf = replace(
+        owned(),
+        from_addresses=(COLLEAGUE,),
+        sent_lane=True,
+        sent_acting_addresses=(OWNER,),
+    )
+    assert on_behalf.acting_addresses == (OWNER,)
+    assert SELF.authored(on_behalf)
+    # No fallback to the merged rows: a sent observation with no address acts for nobody.
+    assert replace(echo, sent_acting_addresses=()).acting_addresses == ()
+    # Off the sent lane, the `sender` acts (WP-SELFADDR): the list relays a colleague.
+    relayed = replace(
+        inbound(sender=COLLEAGUE), sender_addresses=(BOUNCE,), sent_acting_addresses=(OWNER,)
+    )
+    assert relayed.acting_addresses == (BOUNCE,)
+    assert not SELF.authored(relayed)
+
+
+def test_the_owners_own_list_post_waits_on_others_despite_the_echo() -> None:
+    """The status of the echoed post is the owner's, not an unaddressed inbound one."""
+    echo = replace(
+        owned(),
+        sender_addresses=(BOUNCE,),
+        sent_lane=True,
+        sent_acting_addresses=(OWNER,),
+        to_addresses=("team@lists.example.net",),
+    )
+    got = status_of(echo.message_id, echo)
+    assert got.status is MailStatus.WAITING_ON_OTHERS
+    assert StatusReason.OWNER_AUTHORED in got.reasons
+
+
+def test_the_acting_address_is_an_input_of_the_digest() -> None:
+    a = replace(owned(), sender_addresses=(BOUNCE,), sent_lane=True, sent_acting_addresses=(OWNER,))
+    assert inputs_sha256([a], [], SELF) != inputs_sha256(
+        [replace(a, sent_acting_addresses=(BOUNCE,))], [], SELF
+    )
+
+
+def test_authorship_case_folds_the_acting_address() -> None:
+    """R1 F3: `SelfSet.authored` folds the message's addresses as the set folds its own.
+
+    The German sharp s is where case-folding and `.lower()` differ: `"ß".lower()`
+    stays `"ß"`, `"ß".casefold()` is `"ss"`. Dropping the fold (or using
+    `.lower()`) leaves `straße@...` outside a set that holds `strasse@...`.
+    """
+    owner = "straße@example.com"
+    assert owner.lower() != owner.casefold()
+    folded = SelfSet.of([owner], verified=True)
+    assert folded.addresses == frozenset({"strasse@example.com"})
+    assert folded.authored(replace(owned(), from_addresses=(owner,)))
+    assert folded.authored(replace(owned(), from_addresses=("  STRASSE@EXAMPLE.COM ",)))

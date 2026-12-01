@@ -86,6 +86,15 @@ _STATES = frozenset({"absent", "invalid", "present"})
 _FLAG_STATES = frozenset({"absent", "invalid", "present", "unrecognized"})
 _FLAG_STATUSES = frozenset({"complete", "flagged", "not_flagged"})
 _HEX = re.compile(r"[0-9a-f]+")
+#: The participant fields the status facts read (`sender` makes the acting address).
+_STATUS_FIELDS: Final = ("from", "sender", "to", "cc", "bcc")
+
+
+def _acting(observation: CommunicationObservationRecord) -> tuple[str, ...]:
+    """An observation's own acting addresses (C2): `sender` when non-empty, else `from`."""
+    return tuple(observation.participants.get("sender", ())) or tuple(
+        observation.participants.get("from", ())
+    )
 
 
 _SETTABLE: Final = frozenset(
@@ -930,6 +939,7 @@ class FakeCommunications(CommunicationsRepository):
         conversation_ids: Sequence[str] = (),
         message_ids: Sequence[str] = (),
     ) -> tuple[CommunicationStatusFactsRecord, ...]:
+        items = {i.item_id: i for i in self.w.mine(principal_id, self.w.items)}
         rows = []
         for m in sorted(self.w.mine(principal_id, self.w.messages), key=lambda m: m.message_id):
             if not (
@@ -941,8 +951,13 @@ class FakeCommunications(CommunicationsRepository):
             for p in sorted(
                 self.w.mine(principal_id, self.w.participants), key=lambda p: (p.field, p.address)
             ):
-                if p.message_id == m.message_id and p.field in ("from", "to", "cc", "bcc"):
+                if p.message_id == m.message_id and p.field in _STATUS_FIELDS:
                     fields.setdefault(p.field, []).append(p.address)
+            sent = [
+                o
+                for o in self.w.mine(principal_id, self.w.observations)
+                if o.folder_role == "sent" and items[o.item_id].message_id == m.message_id
+            ]
             projection = m.projection
             rows.append(
                 CommunicationStatusFactsRecord(
@@ -959,6 +974,8 @@ class FakeCommunications(CommunicationsRepository):
                     text_snapshot_id=projection.text_snapshot_id,
                     text_record_ordinal=projection.text_record_ordinal,
                     participants={f: tuple(a) for f, a in sorted(fields.items())},
+                    sent_lane=bool(sent),
+                    sent_acting=tuple(sorted({a for o in sent for a in _acting(o)})),
                 )
             )
         return tuple(rows)
@@ -1474,18 +1491,15 @@ class FakeCommunications(CommunicationsRepository):
     def context_self_addresses(
         self, principal_id: str, *, limit: int
     ) -> CommunicationSelfAddresses:
-        # `self_from_sent_lane_v2`: message -> whether any of its `sent` lanes is verified.
-        sent: dict[str, bool] = {}
-        for item in self.w.mine(principal_id, self.w.items):
-            for observation in self.w.mine(principal_id, self.w.observations):
-                if observation.item_id == item.item_id and observation.folder_role == "sent":
-                    sent[item.message_id] = sent.get(item.message_id, False) or (
-                        observation.lane_verification == "verified"
-                    )
+        # `self_from_sent_lane_v3` (C2): each `sent` observation's own acting
+        # addresses (its `sender` when non-empty, else its `from`), in its tier.
         verified: dict[str, bool] = {}
-        for p in self.w.mine(principal_id, self.w.participants):
-            if p.field == "from" and p.message_id in sent:
-                verified[p.address] = verified.get(p.address, False) or sent[p.message_id]
+        for observation in self.w.mine(principal_id, self.w.observations):
+            if observation.folder_role != "sent":
+                continue
+            tier = observation.lane_verification == "verified"
+            for address in _acting(observation):
+                verified[address] = verified.get(address, False) or tier
         any_verified = any(verified.values())
         owners = sorted(a for a, v in verified.items() if v == any_verified)
         return CommunicationSelfAddresses(

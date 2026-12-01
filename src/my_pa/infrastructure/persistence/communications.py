@@ -945,24 +945,66 @@ class SqlCommunicationsRepository(CommunicationsRepository):
             chosen.append(messages.c.conversation_id == _any_text(conversation_ids))
         if message_ids:
             chosen.append(messages.c.message_id == _any_text(message_ids))
+        items, observations = communication_mailbox_items, communication_observations
+        sent_lane = (
+            exists()
+            .where(
+                matching_partition_criterion(items, messages),
+                items.c.message_id == messages.c.message_id,
+                matching_partition_criterion(observations, items),
+                observations.c.item_id == items.c.item_id,
+                observations.c.folder_role == "sent",
+            )
+            .label("sent_lane")
+        )
         rows = self._connection.execute(
-            select(*_STATUS_FACT_COLUMNS)
+            select(*_STATUS_FACT_COLUMNS, sent_lane)
             .where(_mine(messages, principal_id), or_(*chosen))
             .order_by(messages.c.message_id.collate("C"))
         ).all()
         if not rows:
             return ()
         found: dict[str, dict[str, list[str]]] = {row.message_id: {} for row in rows}
-        for row in self._connection.execute(
-            select(participants.c.message_id, participants.c.field, participants.c.address)
-            .where(
-                _mine(participants, principal_id),
-                participants.c.message_id == _any_text(found),
-                participants.c.field.in_(_STATUS_FIELDS),
+        acting: dict[str, set[str]] = {row.message_id: set() for row in rows}
+        # The participant rows, and each `sent` observation's own acting addresses
+        # (its `participants` JSON: `sender` when non-empty, else `from`; C2).
+        stored = select(
+            participants.c.message_id, participants.c.field, participants.c.address
+        ).where(
+            _mine(participants, principal_id),
+            participants.c.message_id == _any_text(found),
+            participants.c.field.in_(_STATUS_FIELDS),
+        )
+        sent_acting = (
+            select(
+                items.c.message_id,
+                literal_column(f"'{_SENT_ACTING}'").label("field"),
+                func.jsonb_array_elements_text(_acting_json(observations)).label("address"),
             )
-            .order_by(participants.c.message_id, participants.c.field, participants.c.address)
+            .select_from(
+                items.join(
+                    observations,
+                    matching_partition_criterion(observations, items)
+                    & (observations.c.item_id == items.c.item_id),
+                )
+            )
+            .where(
+                _mine(items, principal_id),
+                _mine(observations, principal_id),
+                items.c.message_id == _any_text(found),
+                observations.c.folder_role == "sent",
+            )
+        )
+        both = union_all(stored, sent_acting).subquery("status_participants")
+        for row in self._connection.execute(
+            select(both.c.message_id, both.c.field, both.c.address).order_by(
+                both.c.message_id, both.c.field, both.c.address
+            )
         ):
-            found[row.message_id].setdefault(row.field, []).append(row.address)
+            if row.field == _SENT_ACTING:
+                acting[row.message_id].add(row.address)
+            else:
+                found[row.message_id].setdefault(row.field, []).append(row.address)
         return tuple(
             CommunicationStatusFactsRecord(
                 message_id=row.message_id,
@@ -981,6 +1023,8 @@ class SqlCommunicationsRepository(CommunicationsRepository):
                     field: tuple(addresses)
                     for field, addresses in sorted(found[row.message_id].items())
                 },
+                sent_lane=bool(row.sent_lane),
+                sent_acting=tuple(sorted(acting[row.message_id])),
             )
             for row in rows
         )
@@ -1634,38 +1678,45 @@ class SqlCommunicationsRepository(CommunicationsRepository):
     def context_self_addresses(
         self, principal_id: str, *, limit: int
     ) -> CommunicationSelfAddresses:
-        """`self_from_sent_lane_v2` (ruling B-3): one statement, both tiers, the total per tier.
+        """`self_from_sent_lane_v3` (ruling B-3, WP-SELFADDR, C2): one statement, both tiers.
 
-        Each `from` address of a message with a `sent` observation, with
-        whether any such observation is `verified`. The verified tier is used
-        when it is not empty, else the unverified one; the tier's total is
-        counted before the cap.
+        Each `sent` observation's own acting addresses, read from that
+        observation's `participants` evidence (never the merged participant
+        rows): its `sender` addresses when non-empty, else its `from` ones, in
+        that observation's tier (`lane_verification`). A message the owner sent
+        on behalf of a colleague yields the owner, never the colleague, in
+        whichever order its inbox and sent copies were stored; an inbox echo's
+        `sender` (a list's bounce address) is never read.
+
+        The verified tier is used when it is not empty, else the unverified
+        one; the tier's total is counted before the cap. Observations carry no
+        fixture key, so the statement reaches the smoke-fixture retirement
+        marker through the observation's mailbox item (C3, R2-F1): a retired
+        fixture's sent observation is never read.
         """
-        participants = communication_participants
         observations, items = communication_observations, communication_mailbox_items
-        lanes = (
+        acting = (
             select(
-                participants.c.address,
-                func.bool_or(observations.c.lane_verification == "verified").label("verified"),
+                func.jsonb_array_elements_text(_acting_json(observations)).label("address"),
+                (observations.c.lane_verification == "verified").label("verified"),
             )
             .select_from(
-                participants.join(
-                    items,
-                    matching_partition_criterion(items, participants)
-                    & (items.c.message_id == participants.c.message_id),
-                ).join(
+                items.join(
                     observations,
                     matching_partition_criterion(observations, items)
                     & (observations.c.item_id == items.c.item_id),
                 )
             )
             .where(
-                _mine(participants, principal_id),
+                _mine(items, principal_id),
                 _mine(observations, principal_id),
-                participants.c.field == "from",
                 observations.c.folder_role == "sent",
             )
-            .group_by(participants.c.address)
+            .subquery("owner_acting")
+        )
+        lanes = (
+            select(acting.c.address, func.bool_or(acting.c.verified).label("verified"))
+            .group_by(acting.c.address)
             .subquery("owner_lanes")
         )
         tiers = select(
@@ -1821,7 +1872,34 @@ def _to_signals(row: Row[Any]) -> CommunicationObservationSignalsRecord:
 
 # --- the WP-MS2 status projection ------------------------------------------------------
 
-_STATUS_FIELDS: Final = ("from", "to", "cc", "bcc")
+#: `sender` is the acting address when present (WP-SELFADDR, `MessageFacts.acting_addresses`).
+_STATUS_FIELDS: Final = ("from", "sender", "to", "cc", "bcc")
+#: The pseudo-field that carries a `sent` observation's acting addresses in the facts read (C2).
+_SENT_ACTING: Final = "sent_acting"
+_EMPTY_JSON_ARRAY: Final[ColumnElement[Any]] = literal_column("'[]'::jsonb")
+
+
+def _acting_json(observations: Table) -> ColumnElement[Any]:
+    """An observation's own acting addresses (C2): its `sender` array when non-empty, else `from`.
+
+    `participants` is the observation's own evidence (`_participants_json`),
+    written from the same normalized `ParticipantField.addresses` as the
+    participant rows, so its strings equal `communication_participants.address`.
+    A `sender` that is not an array counts as absent, and a `from` that is not
+    an array yields no address (C3, R2-F2), so a malformed entry never raises.
+    """
+    stored = observations.c.participants
+    sender, sent_from = stored["sender"], stored["from"]
+    return case(
+        (
+            (func.jsonb_typeof(sender) == "array") & (sender != _EMPTY_JSON_ARRAY),
+            sender,
+        ),
+        (func.jsonb_typeof(sent_from) == "array", sent_from),
+        else_=_EMPTY_JSON_ARRAY,
+    )
+
+
 _STATUS_FACT_COLUMNS: Final = (
     communication_messages.c.message_id,
     communication_messages.c.conversation_id,

@@ -15054,8 +15054,13 @@ class CommunicationSignalPassRecord:
 class CommunicationStatusFactsRecord:
     """The stored facts of one message the status rule reads (WP-MS2, D0 section 1).
 
-    `participants` maps each of `from`, `to`, `cc` and `bcc` to its canonical
-    addresses. Read only by the status recompute; never returned by a read.
+    `participants` maps each of `from`, `sender`, `to`, `cc` and `bcc` to its
+    canonical addresses (`sender` makes the acting address when present,
+    WP-SELFADDR). `sent_lane` is whether the message has a `sent` observation;
+    `sent_acting` is the union, sorted, of its `sent` observations' own acting
+    addresses (each observation's `participants` evidence: `sender` when
+    non-empty, else `from`), which are a sent-lane message's acting addresses
+    (C2). Read only by the status recompute; never returned by a read.
     """
 
     message_id: str
@@ -15071,6 +15076,8 @@ class CommunicationStatusFactsRecord:
     text_snapshot_id: str
     text_record_ordinal: int
     participants: Mapping[str, tuple[str, ...]]
+    sent_lane: bool
+    sent_acting: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -15288,13 +15295,16 @@ class CommunicationSearchRow:
 
 @dataclass(frozen=True, slots=True)
 class CommunicationSelfAddresses:
-    """The mailbox owner's addresses under `self_from_sent_lane_v2` (WP5 rulings D3, B-3).
+    """The mailbox owner's addresses under `self_from_sent_lane_v3` (WP5 rulings D3, B-3).
 
-    Two tiers, chosen in the one statement. When any message's `sent`
-    observation is `verified`, the tier is the distinct `from` participant
-    addresses of messages with a verified `sent` observation, and `verified` is
-    true. Only when there is none, the tier falls back to the `from` addresses
-    of messages with any (`unverified_lane_claim`) `sent` observation, and
+    Each `sent` observation's acting addresses are read from its own
+    `participants` evidence: its `sender` when non-empty, else its `from`
+    (WP-SELFADDR, C2: mail sent on behalf of a colleague names the owner, never
+    the colleague, whichever copy was stored first). Two tiers, chosen in the
+    one statement. When any `sent` observation is `verified`, the tier is the
+    distinct acting addresses of the verified `sent` observations, and
+    `verified` is true. Only when there is none, the tier falls back to the
+    acting addresses of the (`unverified_lane_claim`) `sent` observations, and
     `verified` is false. `addresses` are the first `limit` of the tier by
     address, in their stored form; `total` is the tier's size before the cap.
     No address at all is `addresses == ()`, `total == 0`, `verified` false.
@@ -15868,7 +15878,7 @@ class CommunicationsRepository(ABC):
     def context_self_addresses(
         self, principal_id: str, *, limit: int
     ) -> CommunicationSelfAddresses:
-        """The owner's addresses under `self_from_sent_lane_v2`, at most `limit` (one statement)."""
+        """The owner's addresses under `self_from_sent_lane_v3`, at most `limit` (one statement)."""
 
     @abstractmethod
     def bridge_participant_addresses(

@@ -57,6 +57,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Final
+from urllib.parse import quote
 
 from my_pa.application.communications_ingest import communications_source_ids, coverage_facts
 from my_pa.application.errors import (
@@ -147,6 +148,7 @@ __all__ = [
     "MAX_SEARCH_LIMIT",
     "MAX_STATUS_FILTER",
     "MAX_TERMS",
+    "OUTLOOK_OPEN_URL_BASE",
     "PARTICIPANT_MODES",
     "SCOPE_CHANGED_RESTART_REQUIRED",
     "SNIPPET_CHARACTERS",
@@ -179,6 +181,7 @@ __all__ = [
     "coverage_payload",
     "message_statuses",
     "normalize_search",
+    "outlook_open_url",
     "override_status_payload",
     "read_payload",
     "search_payload",
@@ -226,6 +229,15 @@ STATUS_NOT_COMPUTED: Final = "not_computed"
 STATUS_PARTIAL_STALE: Final = "partial_stale"
 STATUS_READY: Final = "ready"
 _ADDRESS: Final = re.compile(r"\A[^\s@]+@[^\s@]+\Z")
+#: WP-OPENURL: a read message's `open_url` is this Outlook on the web deep link
+#: plus its chosen item's provider id, percent-encoded whole (`quote(id, safe="")`).
+#: Neither desktop Outlook nor Outlook for iOS has a link that opens one message,
+#: so the operator chose the web client (it opens the message in a browser).
+OUTLOOK_OPEN_URL_BASE: Final = "https://outlook.office.com/mail/deeplink/read/"
+#: An Exchange REST item id: the `AAMk` or `AQMk` prefix, then URL-safe base64
+#: (`-` and `_`, never `+` or `/`), with `=` padding at the end only. Any other id
+#: (a synthetic fixture's, another provider's) has no link.
+_EXCHANGE_REST_ID: Final = re.compile(r"\A(?:AAMk|AQMk)[A-Za-z0-9_-]*={0,2}\Z")
 
 
 # --- requests ----------------------------------------------------------------------------
@@ -483,6 +495,8 @@ class ReadMessage:
     text_omitted: str | None
     status: StatusView | None = None
     outlook: OutlookView | None = None
+    #: WP-OPENURL: the Outlook on the web link to the message's chosen item, or None.
+    open_url: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1071,6 +1085,10 @@ class CommunicationsReads:
             None,
             with_reasons=True,
         )
+        # WP-OPENURL: one statement per read, whatever the page size (none when empty).
+        provider_ids = repository.list_open_provider_ids(
+            principal_id, [m.message_id for m in messages]
+        )
         windows: dict[str, MessageCoverage] = {}
         budget = MAX_ANSWER_TEXT_CHARACTERS
         assembled: list[ReadMessage] = []
@@ -1173,6 +1191,7 @@ class CommunicationsReads:
                     text_omitted=omitted,
                     status=status[0] if (status := statuses.get(message.message_id)) else None,
                     outlook=status[1] if status else None,
+                    open_url=outlook_open_url(provider_ids.get(message.message_id)),
                 )
             )
         return tuple(assembled), state
@@ -1522,6 +1541,19 @@ def _outlook(view: OutlookView | None) -> dict[str, object] | None:
     }
 
 
+def outlook_open_url(provider_id: str | None) -> str | None:
+    """The Outlook on the web link that opens the item, or None (WP-OPENURL).
+
+    None when there is no item or its id is not an Exchange REST id
+    (`_EXCHANGE_REST_ID`), so a synthetic or other-provider id never yields a
+    broken link. The whole id is percent-encoded: `=` padding becomes `%3D`,
+    while `-` and `_` are unreserved and kept.
+    """
+    if provider_id is None or _EXCHANGE_REST_ID.fullmatch(provider_id) is None:
+        return None
+    return OUTLOOK_OPEN_URL_BASE + quote(provider_id, safe="")
+
+
 def _range_coverage(view: RangeCoverageView) -> dict[str, object]:
     return {
         "state": view.state,
@@ -1654,6 +1686,7 @@ def _read_message(message: ReadMessage) -> dict[str, object]:
         "text_omitted": message.text_omitted,
         "status": status_view_payload(message.status),
         "outlook": _outlook(message.outlook),
+        "open_url": message.open_url,
     }
 
 

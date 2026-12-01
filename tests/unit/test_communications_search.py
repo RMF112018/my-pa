@@ -23,10 +23,13 @@ import pytest
 from my_pa.application.communications_search import (
     MAX_ANSWER_TEXT_CHARACTERS,
     MAX_MESSAGE_TEXT_CHARACTERS,
+    OUTLOOK_OPEN_URL_BASE,
     CommunicationsReads,
     CoverageRequest,
     ReadRequest,
     SearchRequest,
+    outlook_open_url,
+    read_payload,
 )
 from my_pa.application.errors import (
     ConflictError,
@@ -455,6 +458,63 @@ def test_a_read_never_returns_text_for_a_withheld_or_truncated_body(state: str) 
         "no_text",
         state,
     )
+
+
+# ---- WP-OPENURL: the Outlook on the web link ----------------------------------------------
+
+
+def test_the_open_url_base_is_the_outlook_web_read_deeplink() -> None:
+    assert OUTLOOK_OPEN_URL_BASE == "https://outlook.office.com/mail/deeplink/read/"
+
+
+@pytest.mark.parametrize(
+    ("provider_id", "encoded"),
+    [
+        ("AAMkAGI2-synthetic_00==", "AAMkAGI2-synthetic_00%3D%3D"),
+        ("AQMkADAw-x_y=", "AQMkADAw-x_y%3D"),
+        ("AAMkAbc123", "AAMkAbc123"),
+    ],
+)
+def test_the_open_url_quotes_the_whole_rest_id(provider_id: str, encoded: str) -> None:
+    """`=` is percent-encoded; `-` and `_` are unreserved and kept as they are."""
+    assert outlook_open_url(provider_id) == OUTLOOK_OPEN_URL_BASE + encoded
+
+
+@pytest.mark.parametrize(
+    "provider_id",
+    [
+        None,
+        "SYNT-fixture-0001",  # a synthetic fixture's id
+        "AAMkAG+I2/standard",  # standard base64, not URL-safe
+        "AAMkAG I2",
+        "AAMkAG=I2",  # padding only at the end
+        "AAMkAGI2===",
+        "aamkAGI2",
+        "BAMkAGI2",
+        "<message@example.invalid>",
+        "",
+    ],
+)
+def test_a_non_rest_id_has_no_open_url(provider_id: str | None) -> None:
+    assert outlook_open_url(provider_id) is None
+
+
+def test_a_read_answers_open_url_from_the_message_item() -> None:
+    scene, ids = _ingested(["first", "second"])
+    for key, item in list(scene.world.items.items()):
+        rest = "AAMkFAST-" + item.message_id.removeprefix("cmsg_") + "=="
+        scene.world.items[key] = replace(item, provider_id=rest)
+    synthetic = next(i for i in scene.world.items.values() if i.message_id == ids[1])
+    scene.world.items[(P, synthetic.item_id)] = replace(synthetic, provider_id="SYNT-0001")
+    payload = read_payload(service(scene.world).read(P, ReadRequest(message_ids=ids)))
+    messages = payload["messages"]
+    assert isinstance(messages, list)
+    first, second = messages
+    assert first["open_url"] == (
+        OUTLOOK_OPEN_URL_BASE + "AAMkFAST-" + ids[0].removeprefix("cmsg_") + "%3D%3D"
+    )
+    assert second["open_url"] is None
+    assert list(first)[-2:] == ["outlook", "open_url"]
 
 
 def test_the_thread_view_pages_and_binds_its_cursor() -> None:

@@ -150,13 +150,17 @@ class World:
         body_state: str = "present",
         identifiers_version: str | None = IDENTIFIER_VERSION,
         extra_identifiers: Sequence[tuple[str, str, str]] = (),
+        provider_id: str | None = None,
+        with_item: bool = True,
     ) -> str:
         """One message with its item, observations, participants and current identifiers.
 
         `carriers` names, per participant, the indexes of the lanes whose
         observation's own `participants` evidence carries it (default: every
         lane); the first one named first contributed its row
-        (`first_observation_id`).
+        (`first_observation_id`). `provider_id` replaces the item's default
+        `AAMk-<tag>-<n>`; `with_item=False` writes the message alone (no item,
+        observation or participant).
         """
         snapshot_id = self.snapshot(when.day)
         message_id = f"cmsg_srch{self.tag}{n:06d}"
@@ -196,13 +200,15 @@ class World:
         with unit_of_work(self.engine)() as unit:
             repository = unit.communications
             repository.insert_message(self.principal_id, record)
+            if not with_item:
+                return message_id
             repository.insert_item(
                 self.principal_id,
                 CommunicationMailboxItemRecord(
                     item_id=item_id,
                     message_id=message_id,
                     mailbox_ref="mbx-synthetic",
-                    provider_id=f"AAMk-{self.tag}-{n}",
+                    provider_id=provider_id or f"AAMk-{self.tag}-{n}",
                     provider_id_format="mutable",
                     first_snapshot_id=snapshot_id,
                 ),

@@ -1442,6 +1442,30 @@ class FakeCommunications(CommunicationsRepository):
                     )
         return {message_id: tuple(sorted(found)) for message_id, found in lanes.items()}
 
+    def list_open_provider_ids(
+        self, principal_id: str, message_ids: Sequence[str]
+    ) -> Mapping[str, str]:
+        # The SQL rule: per message, the item whose newest observation's snapshot
+        # was first seen last, then the lowest item id.
+        best: dict[str, tuple[datetime, str, str]] = {}
+        for (owner, _), item in self.w.items.items():
+            if owner != principal_id or item.message_id not in message_ids:
+                continue
+            seen = [
+                snapshot.first_seen_at
+                for observation in self.w.mine(principal_id, self.w.observations)
+                if observation.item_id == item.item_id
+                and (snapshot := self.w.snapshots.get((principal_id, observation.snapshot_id)))
+                is not None
+            ]
+            if not seen:
+                continue
+            candidate = (max(seen), item.item_id, item.provider_id)
+            held = best.get(item.message_id)
+            if held is None or (candidate[0], held[1]) > (held[0], candidate[1]):
+                best[item.message_id] = candidate
+        return {message_id: chosen[2] for message_id, chosen in best.items()}
+
     def list_messages(
         self, principal_id: str, message_ids: Sequence[str]
     ) -> tuple[CommunicationMessageRecord, ...]:

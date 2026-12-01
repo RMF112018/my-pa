@@ -679,7 +679,7 @@ Neutral names, accepted as proposals by Manager ruling 2026-11-21 (R4, section 2
 | Name | Request | Response | Bounds |
 | --- | --- | --- | --- |
 | `communications.search` | `query?`, `identifiers?[]`, `participants?[]`, `participant_mode` (`any`/`all`), `from_utc?`, `to_utc?`, `folder_role?`, `conversation_id?`, `collapse` (default `conversation`), `limit`, `cursor?` | `results[]` (`message_id`, `message_time`, `subject`, `sender_address`, `tier`, `rank`, `matched_identifier_kinds`, `snippet`, flags), `next_cursor`, `coverage`, versions | `limit` 1–50 (default 20); query ≤ 512 chars; ≤ 20 identifiers; ≤ 20 participants; snippet ≤ 300 chars |
-| `communications.read` | `message_ids[]` or `conversation_id`, `include_text` (default true) | `messages[]` (metadata, participants with provenance, observations summary, source pointer, `search_text` with `truncated`), `not_found[]` | ≤ 25 ids; text ≤ 20,000 chars per message, ≤ 200,000 per answer |
+| `communications.read` | `message_ids[]` or `conversation_id`, `include_text` (default true) | `messages[]` (metadata, participants with provenance, observations summary, source pointer, `search_text` with `truncated`, `open_url` (WP-OPENURL)), `not_found[]` | ≤ 25 ids; text ≤ 20,000 chars per message, ≤ 200,000 per answer |
 | `communications.coverage` | `from_utc`, `to_utc`, `source?` | `state`, `intervals[]`, `gaps[]`, `freshness_seconds`, `snapshot_count`, lane states | range ≤ 366 days |
 | `meetings.context.read` | `meeting_ids[]`, `lookback_days?`, `per_meeting_limit?` | `meetings[]` as section 15 | ≤ 10 meetings; lookback ≤ 90 |
 
@@ -705,6 +705,13 @@ Cursors are opaque, grant-bound and keyed on the section 14 order (precedent: S3
 - Audit: the ordinary invoke row in `audit_events` (capability, purpose, outcome) and the event row share the correlation id; logs carry codes only. Cost: the reads stay at exactly 2 more statements (the override columns and the reasons come in the same status join).
 
 **As built in WP-MCS (delivers ruling Q14).** `meetings.context.read` gains mail status, additively and with no capability, purpose, switch or profile change: each returned message's `status` (the search's part), each Meeting's `communications.status_summary` over its whole matched set, and the answer's `status_state`, `status_stale` and `versions.status_rule` (section 15, "As built in WP-MCS"). Still withheld with `MY_PA_COMMUNICATIONS_ENABLED` off. Ruling Q14 (meeting-context status deferred) is **delivered**.
+
+**As built in WP-OPENURL.** Each `communications.read` message gains `open_url`: a string or `null`, with no capability, purpose, grant, switch or profile change (it rides on the read grant; the request schema and its v1 payload digest are unchanged).
+- **Value.** `OUTLOOK_OPEN_URL_BASE` (`https://outlook.office.com/mail/deeplink/read/`, `application/communications_search.py`) followed by the chosen item's `provider_id` percent-encoded whole (`urllib.parse.quote(id, safe="")`: `=` becomes `%3D`, `-` and `_` stay). Outlook on the web was chosen because neither desktop Outlook nor Outlook for iOS has a link that opens one message.
+- **Which item.** Of the message's own mailbox items (the fixture-retirement anti-join applied to the items, observations and snapshots), the item whose newest observation's snapshot has the latest `ingest_snapshots.first_seen_at`; an equal time falls to the lowest `item_id` in binary (`C`) order, so the choice is the same under every collation. There is no deleted or junk preference: the observed folder roles are `inbox`, `sent` and `other` only, so no such role exists to prefer against. One statement per read (`list_open_provider_ids`, `DISTINCT ON` the message), none when no message is found.
+- **`null` when** the message has no observed visible item, or the chosen item's id is not an Exchange REST id (`AAMk` or `AQMk`, then URL-safe base64 with `=` padding at the end only): a synthetic or other-provider id never yields a broken link, and a newest non-REST item is `null`, never an older item's link.
+- **The mutable-id caveat.** A `mutable` provider id changes when the item moves; the next capture records the new item, so a link answered between the move and that capture may not open the message.
+- `meetings.context.read` builds its messages with its own payload builder and does not answer `open_url`; `communications.search` does not either.
 
 ## 17. Authorization and principal isolation
 

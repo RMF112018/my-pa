@@ -1613,6 +1613,48 @@ class SqlCommunicationsRepository(CommunicationsRepository):
             lanes.setdefault(row.message_id, []).append((row.folder_role, row.lane_verification))
         return {message_id: tuple(found) for message_id, found in lanes.items()}
 
+    def list_open_provider_ids(
+        self, principal_id: str, message_ids: Sequence[str]
+    ) -> Mapping[str, str]:
+        # WP-OPENURL: one statement per read. `DISTINCT ON` keeps, per message,
+        # the first row of the order: the item whose newest observation's
+        # snapshot was first seen last, then the lowest item id (binary, so the
+        # choice is the same under every collation).
+        if not message_ids:
+            return {}
+        items, observations, snapshots = (
+            communication_mailbox_items,
+            communication_observations,
+            ingest_snapshots,
+        )
+        rows = self._connection.execute(
+            select(items.c.message_id, items.c.provider_id)
+            .distinct(items.c.message_id)
+            .select_from(
+                items.join(
+                    observations,
+                    matching_partition_criterion(observations, items)
+                    & (observations.c.item_id == items.c.item_id),
+                ).join(
+                    snapshots,
+                    matching_partition_criterion(snapshots, observations)
+                    & (snapshots.c.snapshot_id == observations.c.snapshot_id),
+                )
+            )
+            .where(
+                _mine(items, principal_id),
+                _mine(observations, principal_id),
+                _mine(snapshots, principal_id),
+                items.c.message_id == _any_text(message_ids),
+            )
+            .order_by(
+                items.c.message_id,
+                snapshots.c.first_seen_at.desc(),
+                items.c.item_id.collate("C"),
+            )
+        )
+        return {row.message_id: row.provider_id for row in rows}
+
     def list_messages(
         self, principal_id: str, message_ids: Sequence[str]
     ) -> tuple[CommunicationMessageRecord, ...]:

@@ -15848,6 +15848,18 @@ class CommunicationsRepository(ABC):
         """Per message, its distinct observed `(folder_role, lane_verification)`, sorted."""
 
     @abstractmethod
+    def list_open_provider_ids(
+        self, principal_id: str, message_ids: Sequence[str]
+    ) -> Mapping[str, str]:
+        """Per message, the provider id of the item to open (WP-OPENURL), in one statement.
+
+        The message's own visible items (the fixture-retirement anti-join
+        applied); of them, the one whose latest observation's snapshot was
+        first seen last, ties broken by the lowest `item_id` (binary order).
+        A message with no observed item is absent.
+        """
+
+    @abstractmethod
     def list_messages(
         self, principal_id: str, message_ids: Sequence[str]
     ) -> tuple[CommunicationMessageRecord, ...]:

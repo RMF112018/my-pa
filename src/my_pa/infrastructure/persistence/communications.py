@@ -1689,15 +1689,29 @@ class SqlCommunicationsRepository(CommunicationsRepository):
         `sender` (a list's bounce address) is never read.
 
         The verified tier is used when it is not empty, else the unverified
-        one; the tier's total is counted before the cap.
+        one; the tier's total is counted before the cap. Observations carry no
+        fixture key, so the statement reaches the smoke-fixture retirement
+        marker through the observation's mailbox item (C3, R2-F1): a retired
+        fixture's sent observation is never read.
         """
-        observations = communication_observations
+        observations, items = communication_observations, communication_mailbox_items
         acting = (
             select(
                 func.jsonb_array_elements_text(_acting_json(observations)).label("address"),
                 (observations.c.lane_verification == "verified").label("verified"),
             )
-            .where(_mine(observations, principal_id), observations.c.folder_role == "sent")
+            .select_from(
+                items.join(
+                    observations,
+                    matching_partition_criterion(observations, items)
+                    & (observations.c.item_id == items.c.item_id),
+                )
+            )
+            .where(
+                _mine(items, principal_id),
+                _mine(observations, principal_id),
+                observations.c.folder_role == "sent",
+            )
             .subquery("owner_acting")
         )
         lanes = (
@@ -1871,9 +1885,19 @@ def _acting_json(observations: Table) -> ColumnElement[Any]:
     `participants` is the observation's own evidence (`_participants_json`),
     written from the same normalized `ParticipantField.addresses` as the
     participant rows, so its strings equal `communication_participants.address`.
+    A `sender` that is not an array counts as absent, and a `from` that is not
+    an array yields no address (C3, R2-F2), so a malformed entry never raises.
     """
     stored = observations.c.participants
-    return case((stored["sender"] != _EMPTY_JSON_ARRAY, stored["sender"]), else_=stored["from"])
+    sender, sent_from = stored["sender"], stored["from"]
+    return case(
+        (
+            (func.jsonb_typeof(sender) == "array") & (sender != _EMPTY_JSON_ARRAY),
+            sender,
+        ),
+        (func.jsonb_typeof(sent_from) == "array", sent_from),
+        else_=_EMPTY_JSON_ARRAY,
+    )
 
 
 _STATUS_FACT_COLUMNS: Final = (

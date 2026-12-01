@@ -23,6 +23,8 @@ here, for a verified and for an unverified sent lane:
   or before the sent copy, with or without the sent copy's own `sender`: the
   bounce address never enters the self set, the post stays the owner's, and a
   colleague's post the list relays is not the owner's;
+* **retirement** (C3, R2-F1) -- a retired smoke fixture's sent observation
+  leaves the self set; a non-array `sender` or `from` never raises (R2-F2);
 * **the recompute** -- rows stored under the v2 self rule (planted: the v2
   status of the colleague's conversation, a v2 fingerprint) are due, `restatus`
   rewrites them to the v3 statuses and `--verify` answers 0 mismatches.
@@ -476,3 +478,101 @@ def test_an_on_behalf_post_stored_inbox_copy_first_never_makes_the_colleague_sel
         "conv-p": "waiting_on_others",
         "conv-q": "waiting_on_me",
     }
+
+
+# --- C3 (R2-F1): a retired smoke fixture's sent observation leaves the self set -------------
+
+FIXTURE_SENDER: Final = "smoke-fixture@example.org"
+
+
+@pytest.fixture
+def fixture_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    root = tmp_path / "workspace"
+    (root / FOLDER).mkdir(parents=True)
+    records = [
+        # 41: the owner's own sent mail; 42: a smoke fixture's sent mail from a fixture address.
+        _on_behalf(rec(41, folder="sent", sender=OWNER, to=(ALICE,), conv="conv-r"), OWNER),
+        _on_behalf(rec(42, folder="sent", sender=FIXTURE_SENDER, to=(ALICE,), conv="conv-s"), None),
+    ]
+    publication = s.publication(records, _window(17), rich=True, version="2.1.0")
+    (root / FOLDER / "20261117-comms.json").write_bytes(s.encode(publication))
+    _lock(root)
+    monkeypatch.setenv("MY_PA_FILES_WORKSPACES", f"mcp={root};mode=direct")
+    monkeypatch.delenv("MY_PA_FILES_WORKSPACE_ROOT", raising=False)
+    try:
+        yield root
+    finally:
+        _unlock(root)
+
+
+def test_a_retired_fixtures_sent_observation_leaves_the_self_set(
+    migrated_engine: Engine, fixture_workspace: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R2-F1: the self set honours the smoke-fixture retirement marker, as the base did.
+
+    Observations carry no fixture key, so the statement reaches the marker
+    through the message's mailbox item; the evidence itself is not removed.
+    """
+    from my_pa.infrastructure.persistence.tables import smoke_fixture_retirements
+
+    operator = Operator(migrated_engine, capsys)
+    principal = _ingested(operator)
+
+    def self_set() -> tuple[tuple[str, ...], int, bool]:
+        with ingest_unit_of_work(migrated_engine)() as unit:
+            found = unit.communications.context_self_addresses(principal, limit=20)
+        return found.addresses, found.total, found.verified
+
+    assert self_set() == ((OWNER, FIXTURE_SENDER), 2, True)
+    [(retired,)] = _rows(
+        migrated_engine,
+        "SELECT message_id FROM knowledge.communication_messages"
+        " WHERE identity_value = '<synthetic-0042@example.invalid>'",
+    )
+    with migrated_engine.begin() as connection:
+        connection.execute(
+            smoke_fixture_retirements.insert().values(
+                principal_id=principal, record_id=retired, plan_sha256="a" * 64
+            )
+        )
+    assert self_set() == ((OWNER,), 1, True)
+    # The retired fixture's sent observation is still stored.
+    assert _rows(
+        migrated_engine,
+        "SELECT count(*) FROM knowledge.communication_observations o"
+        " JOIN knowledge.communication_mailbox_items i USING (principal_id, item_id)"
+        " JOIN knowledge.communication_messages m USING (principal_id, message_id)"
+        " WHERE m.identity_value = '<synthetic-0042@example.invalid>'"
+        "  AND o.folder_role = 'sent'",
+    ) == [(1,)]
+
+
+def test_a_non_array_sender_or_from_never_raises(migrated_engine: Engine) -> None:
+    """R2-F2: a non-array `sender` counts as absent; a non-array `from` yields no address."""
+    from typing import cast
+
+    from sqlalchemy import Integer, Table, column, func, select, values
+    from sqlalchemy.dialects.postgresql import JSONB
+
+    from my_pa.infrastructure.persistence.communications import _acting_json
+
+    cases = [
+        (1, {"sender": "owner@example.com", "from": ["alias@example.com"]}),
+        (2, {"sender": None, "from": ["alias@example.com"]}),
+        (3, {"sender": [], "from": "alias@example.com"}),
+        (4, {"from": {"address": "alias@example.com"}}),
+        (5, {"sender": ["owner@example.com"], "from": ["alias@example.com"]}),
+    ]
+    observations = values(
+        column("n", Integer), column("participants", JSONB), name="observations"
+    ).data(cases)
+    acting = func.jsonb_array_elements_text(_acting_json(cast(Table, observations)))
+    with migrated_engine.connect() as connection:
+        found = connection.execute(
+            select(observations.c.n, acting.label("address")).order_by(observations.c.n)
+        ).all()
+    assert [tuple(row) for row in found] == [
+        (1, "alias@example.com"),
+        (2, "alias@example.com"),
+        (5, "owner@example.com"),
+    ]

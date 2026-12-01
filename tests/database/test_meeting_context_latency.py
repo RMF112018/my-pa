@@ -9,7 +9,9 @@ at the maximum (90 days, 50 per Meeting).
 
 Every Meeting asks with every criterion, in the dense shape: 8 attendees, three
 identifiers, a Project number that occurs in the corpus, and title terms that
-are common words (nearly every message matches them).
+are common words (nearly every message matches them). Since WP-RANK (title-terms
+rule v2) those words are ubiquitous, so they are classed (one statement) and
+never asked: the title branch no longer runs here.
 
 WP5-S4 adds the `pulse` shape: the synthetic project-report world
 (`build_world` and `extend_world`, through the real WP3P path) under the same

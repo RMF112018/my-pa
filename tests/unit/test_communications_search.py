@@ -24,6 +24,7 @@ from my_pa.application.communications_search import (
     MAX_ANSWER_TEXT_CHARACTERS,
     MAX_MESSAGE_TEXT_CHARACTERS,
     OUTLOOK_OPEN_URL_BASE,
+    OUTLOOK_OPEN_URL_SUFFIX,
     CommunicationsReads,
     CoverageRequest,
     ReadRequest,
@@ -463,21 +464,37 @@ def test_a_read_never_returns_text_for_a_withheld_or_truncated_body(state: str) 
 # ---- WP-OPENURL: the Outlook on the web link ----------------------------------------------
 
 
-def test_the_open_url_base_is_the_outlook_web_read_deeplink() -> None:
-    assert OUTLOOK_OPEN_URL_BASE == "https://outlook.office.com/mail/deeplink/read/"
+def test_the_open_url_is_the_owa_item_link() -> None:
+    """The form the operator click-tested on a production message (WP-OPENURL-OWA)."""
+    assert OUTLOOK_OPEN_URL_BASE == "https://outlook.office365.com/owa/?ItemID="
+    assert OUTLOOK_OPEN_URL_SUFFIX == "&exvsurl=1&viewmodel=ReadMessageItem"
 
 
 @pytest.mark.parametrize(
-    ("provider_id", "encoded"),
+    ("provider_id", "link"),
     [
-        ("AAMkAGI2-synthetic_00==", "AAMkAGI2-synthetic_00%3D%3D"),
-        ("AQMkADAw-x_y=", "AQMkADAw-x_y%3D"),
-        ("AAMkAbc123", "AAMkAbc123"),
+        (
+            "AAMkAGI2-synthetic_00==",
+            "https://outlook.office365.com/owa/?ItemID=AAMkAGI2%2Fsynthetic%2B00%3D%3D"
+            "&exvsurl=1&viewmodel=ReadMessageItem",
+        ),
+        (
+            "AQMkADAw-x_y=",
+            "https://outlook.office365.com/owa/?ItemID=AQMkADAw%2Fx%2By%3D"
+            "&exvsurl=1&viewmodel=ReadMessageItem",
+        ),
+        (
+            "AAMkAbc123",
+            "https://outlook.office365.com/owa/?ItemID=AAMkAbc123"
+            "&exvsurl=1&viewmodel=ReadMessageItem",
+        ),
     ],
 )
-def test_the_open_url_quotes_the_whole_rest_id(provider_id: str, encoded: str) -> None:
-    """`=` is percent-encoded; `-` and `_` are unreserved and kept as they are."""
-    assert outlook_open_url(provider_id) == OUTLOOK_OPEN_URL_BASE + encoded
+def test_the_open_url_is_the_ews_form_of_the_rest_id_quoted_whole(
+    provider_id: str, link: str
+) -> None:
+    """`-` becomes `/` (`%2F`), `_` becomes `+` (`%2B`) and `=` becomes `%3D`."""
+    assert outlook_open_url(provider_id) == link
 
 
 @pytest.mark.parametrize(
@@ -511,7 +528,11 @@ def test_a_read_answers_open_url_from_the_message_item() -> None:
     assert isinstance(messages, list)
     first, second = messages
     assert first["open_url"] == (
-        OUTLOOK_OPEN_URL_BASE + "AAMkFAST-" + ids[0].removeprefix("cmsg_") + "%3D%3D"
+        OUTLOOK_OPEN_URL_BASE
+        + "AAMkFAST%2F"
+        + ids[0].removeprefix("cmsg_").replace("_", "%2B")
+        + "%3D%3D"
+        + OUTLOOK_OPEN_URL_SUFFIX
     )
     assert second["open_url"] is None
     assert list(first)[-2:] == ["outlook", "open_url"]

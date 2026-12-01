@@ -149,6 +149,7 @@ __all__ = [
     "MAX_STATUS_FILTER",
     "MAX_TERMS",
     "OUTLOOK_OPEN_URL_BASE",
+    "OUTLOOK_OPEN_URL_SUFFIX",
     "PARTICIPANT_MODES",
     "SCOPE_CHANGED_RESTART_REQUIRED",
     "SNIPPET_CHARACTERS",
@@ -229,11 +230,19 @@ STATUS_NOT_COMPUTED: Final = "not_computed"
 STATUS_PARTIAL_STALE: Final = "partial_stale"
 STATUS_READY: Final = "ready"
 _ADDRESS: Final = re.compile(r"\A[^\s@]+@[^\s@]+\Z")
-#: WP-OPENURL: a read message's `open_url` is this Outlook on the web deep link
-#: plus its chosen item's provider id, percent-encoded whole (`quote(id, safe="")`).
-#: Neither desktop Outlook nor Outlook for iOS has a link that opens one message,
-#: so the operator chose the web client (it opens the message in a browser).
-OUTLOOK_OPEN_URL_BASE: Final = "https://outlook.office.com/mail/deeplink/read/"
+#: WP-OPENURL: a read message's `open_url` is the Outlook on the web item link
+#: `OUTLOOK_OPEN_URL_BASE` + the chosen item's id in EWS form, percent-encoded
+#: whole (`quote(id, safe="")`) + `OUTLOOK_OPEN_URL_SUFFIX`. This is the shape
+#: Microsoft Graph answers as a message's `webLink`. Neither desktop Outlook nor
+#: Outlook for iOS has a link that opens one message, so the operator chose the
+#: web client. WP-OPENURL-OWA: the first form (`/mail/deeplink/read/<REST id>`)
+#: opened the inbox, not the message; the operator click-tested this form on a
+#: production message and it opened that message (2026-12-01).
+OUTLOOK_OPEN_URL_BASE: Final = "https://outlook.office365.com/owa/?ItemID="
+OUTLOOK_OPEN_URL_SUFFIX: Final = "&exvsurl=1&viewmodel=ReadMessageItem"
+#: A REST item id is URL-safe base64; its EWS form is standard base64 (RFC 4648
+#: section 5 to section 4): `-` becomes `/` and `_` becomes `+`.
+_REST_TO_EWS: Final = str.maketrans("-_", "/+")
 #: An Exchange REST item id: the `AAMk` or `AQMk` prefix, then URL-safe base64
 #: (`-` and `_`, never `+` or `/`), with `=` padding at the end only. Any other id
 #: (a synthetic fixture's, another provider's) has no link.
@@ -1546,12 +1555,14 @@ def outlook_open_url(provider_id: str | None) -> str | None:
 
     None when there is no item or its id is not an Exchange REST id
     (`_EXCHANGE_REST_ID`), so a synthetic or other-provider id never yields a
-    broken link. The whole id is percent-encoded: `=` padding becomes `%3D`,
-    while `-` and `_` are unreserved and kept.
+    broken link. The REST id is turned into its EWS form (`-` to `/`, `_` to
+    `+`) and percent-encoded whole: `/` becomes `%2F`, `+` becomes `%2B` and
+    `=` padding becomes `%3D` (WP-OPENURL-OWA).
     """
     if provider_id is None or _EXCHANGE_REST_ID.fullmatch(provider_id) is None:
         return None
-    return OUTLOOK_OPEN_URL_BASE + quote(provider_id, safe="")
+    ews_id = provider_id.translate(_REST_TO_EWS)
+    return OUTLOOK_OPEN_URL_BASE + quote(ews_id, safe="") + OUTLOOK_OPEN_URL_SUFFIX
 
 
 def _range_coverage(view: RangeCoverageView) -> dict[str, object]:

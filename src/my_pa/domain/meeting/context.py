@@ -42,7 +42,15 @@ What a Meeting contributes to its communications context, decided without IO
   v1 was ruling D5's four tiers;
 * **the automated senders** (`parse_automated_senders`, WP5-2 V2-2): the
   setting's exact addresses, case-folded; a message from one is demoted
-  after every other, never hidden.
+  after every other, never hidden;
+* **the history** (WP-SERIESCTX, rule `HISTORY_RULE`; `select_history`): a
+  Meeting's earlier occurrences -- those of its series, and the past Meetings
+  whose normalized title (`normalized_meeting_title`) equals its own and that
+  share at least one of its non-self attendees (by Entity or by case-folded
+  email) -- not cancelled, starting in the `HISTORY_LOOKBACK_DAYS` days
+  before it and before the read instant; deduplicated, each under its
+  strongest basis (`series` before `title_and_attendees`), newest first, at
+  most `MAX_HISTORY_OCCURRENCES` kept with the total.
 
 Pure: no IO, no clock (`now` is a parameter), no persistence.
 """
@@ -62,6 +70,7 @@ from my_pa.domain.communications.identifiers import (
     TechnicalIdentifier,
     extract_identifiers,
 )
+from my_pa.domain.meeting.model import MeetingStatus
 
 __all__ = [
     "COMMON_TERM_MAX_PERCENT",
@@ -72,10 +81,15 @@ __all__ = [
     "ENGLISH_STOP_WORDS",
     "EXCLUDED_IDENTIFIER_KINDS",
     "GENERIC_MEETING_TERMS",
+    "HISTORY_EXCLUDED_STATUSES",
+    "HISTORY_LOOKBACK_DAYS",
+    "HISTORY_RULE",
+    "HISTORY_TITLE_PREFIXES",
     "IDENTIFIER_SCAN_CHARACTERS",
     "MAX_AUTOMATED_SENDERS",
     "MAX_CONTEXT_IDENTIFIERS",
     "MAX_CONTEXT_MEETINGS",
+    "MAX_HISTORY_OCCURRENCES",
     "MAX_LOOKBACK_DAYS",
     "MAX_PER_MEETING_LIMIT",
     "MAX_TITLE_TERMS",
@@ -86,12 +100,20 @@ __all__ = [
     "ContextText",
     "ContextTextSource",
     "ContextWindow",
+    "HistoryBasis",
+    "HistorySelection",
+    "HistoryTarget",
+    "HistoryWindow",
+    "PastOccurrence",
     "TitleMatch",
     "TitleTermClass",
     "classify_title_term",
+    "history_window",
     "lookback_window",
+    "normalized_meeting_title",
     "parse_automated_senders",
     "select_context_identifiers",
+    "select_history",
     "title_match_strength",
     "title_terms",
 ]
@@ -539,4 +561,153 @@ def select_context_identifiers(
             for identifier, sources in ranked[:MAX_CONTEXT_IDENTIFIERS]
         ),
         scan_truncated=truncated,
+    )
+
+
+# -------------------------------------------------------------------- history
+
+#: The versioned history rule an answer states (`versions.history_rule`, WP-SERIESCTX).
+HISTORY_RULE: Final = "meeting_history_v1"
+#: An occurrence starts at most this many days before the Meeting it is history of.
+HISTORY_LOOKBACK_DAYS: Final = 180
+#: Occurrences answered per Meeting, newest first (the rest only counted).
+MAX_HISTORY_OCCURRENCES: Final = 3
+#: An occurrence in one of these states is never history (a cancelled one has
+#: nothing to build on). Versioned with `HISTORY_RULE`.
+HISTORY_EXCLUDED_STATUSES: Final = frozenset({MeetingStatus.CANCELLED})
+#: The leading title markers a calendar adds, dropped (any number of them, in
+#: any case) before titles compare. Versioned with `HISTORY_RULE`.
+HISTORY_TITLE_PREFIXES: Final = ("canceled:", "cancelled:", "updated:")
+
+_TITLE_PREFIX: Final = re.compile(
+    "|".join(re.escape(prefix) for prefix in HISTORY_TITLE_PREFIXES), re.IGNORECASE | re.ASCII
+)
+
+
+def normalized_meeting_title(title: str) -> str:
+    """A title as history compares it: whitespace collapsed, leading markers dropped, case-folded.
+
+    Every run of whitespace becomes one space and the ends are trimmed; then
+    each leading `HISTORY_TITLE_PREFIXES` marker (ASCII, any case) is dropped
+    with the space after it, repeatedly; then the rest is `casefold`ed. An
+    empty result (a title of only markers) compares with nothing.
+    """
+    text = " ".join(title.split())
+    while (found := _TITLE_PREFIX.match(text)) is not None:
+        text = text[found.end() :].lstrip(" ")
+    return text.casefold()
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryWindow:
+    """The start instants a Meeting's history is drawn from: `[start, until)`."""
+
+    start: datetime
+    until: datetime
+
+
+def history_window(start_at: datetime, now: datetime) -> HistoryWindow:
+    """`[start_at - HISTORY_LOOKBACK_DAYS, min(start_at, now))`: earlier, and already begun.
+
+    An occurrence of an upcoming Meeting that is itself still to come is not
+    history; nor is the Meeting itself (it does not start before itself).
+    """
+    until = min(start_at, now)
+    return HistoryWindow(
+        start=min(start_at - timedelta(days=HISTORY_LOOKBACK_DAYS), until), until=until
+    )
+
+
+class HistoryBasis(StrEnum):
+    """Why an occurrence is history, strongest first; `none` for a Meeting without any."""
+
+    SERIES = "series"
+    TITLE_AND_ATTENDEES = "title_and_attendees"
+    NONE = "none"
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryTarget:
+    """What a Meeting asks its history with.
+
+    `entity_ids` and `emails` are its active attendees' that are not the
+    owner's own (an owner's address would match every same-titled Meeting);
+    `emails` case-folded.
+    """
+
+    meeting_id: str
+    meeting_series_id: str | None
+    title_key: str
+    window: HistoryWindow
+    entity_ids: frozenset[str]
+    emails: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class PastOccurrence:
+    """A candidate occurrence: a not-cancelled Meeting in the target's window.
+
+    `entity_ids` and `emails` are its active attendees' (all of them).
+    """
+
+    meeting_id: str
+    meeting_series_id: str | None
+    title: str
+    start_at: datetime
+    entity_ids: frozenset[str]
+    emails: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class HistorySelection:
+    basis: HistoryBasis
+    occurrences: tuple[tuple[PastOccurrence, HistoryBasis], ...]
+    total: int
+
+    @property
+    def truncated(self) -> bool:
+        return self.total > len(self.occurrences)
+
+
+def _occurrence_basis(target: HistoryTarget, candidate: PastOccurrence) -> HistoryBasis | None:
+    if (
+        target.meeting_series_id is not None
+        and candidate.meeting_series_id == target.meeting_series_id
+    ):
+        return HistoryBasis.SERIES
+    if (
+        target.title_key
+        and normalized_meeting_title(candidate.title) == target.title_key
+        and (
+            not target.entity_ids.isdisjoint(candidate.entity_ids)
+            or not target.emails.isdisjoint(email.casefold() for email in candidate.emails)
+        )
+    ):
+        return HistoryBasis.TITLE_AND_ATTENDEES
+    return None
+
+
+def select_history(
+    target: HistoryTarget, candidates: Collection[PastOccurrence]
+) -> HistorySelection:
+    """A Meeting's history among `candidates` (the not-cancelled Meetings of its window).
+
+    Each distinct candidate other than the Meeting itself, under its strongest
+    basis; newest first (`start_at` descending, then `meeting_id`), at most
+    `MAX_HISTORY_OCCURRENCES`; the answer's basis is the strongest of all
+    matched (not only of those kept).
+    """
+    found: dict[str, tuple[PastOccurrence, HistoryBasis]] = {}
+    for candidate in candidates:
+        if candidate.meeting_id == target.meeting_id or candidate.meeting_id in found:
+            continue
+        basis = _occurrence_basis(target, candidate)
+        if basis is not None:
+            found[candidate.meeting_id] = (candidate, basis)
+    ordered = sorted(found.values(), key=lambda item: item[0].meeting_id)
+    ordered.sort(key=lambda item: item[0].start_at, reverse=True)
+    bases = {basis for _, basis in ordered}
+    strongest = next((basis for basis in HistoryBasis if basis in bases), HistoryBasis.NONE)
+    return HistorySelection(
+        basis=strongest, occurrences=tuple(ordered[:MAX_HISTORY_OCCURRENCES]), total=len(ordered)
     )

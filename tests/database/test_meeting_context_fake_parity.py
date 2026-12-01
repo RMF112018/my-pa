@@ -446,3 +446,118 @@ def test_the_title_term_frequencies_answer_alike(migrated_engine: Engine, princi
         5,
         {"Girder": 2, "plinth": 2, "Louver": 1, "Corbel": 0},
     )
+
+
+def _history_requests(series_id: str | None) -> list[MeetingCreateRequest]:
+    """WP-SERIESCTX: a series, same-titled Meetings, a non-ASCII title, notes and prep."""
+    start = NOW - timedelta(days=1)
+
+    def at_day(days: int, title: str, **fields: object) -> MeetingCreateRequest:
+        return MeetingCreateRequest(
+            title=title,
+            start_at=start - timedelta(days=days),
+            timezone_name="UTC",
+            **fields,  # type: ignore[arg-type]
+        )
+
+    guest = (normalize_attendee(email="Guest.Parity@Example.TEST"),)
+    return [
+        at_day(3, "Canceled:  weekly OAC", attendees=guest, notes_markdown="Notes one"),
+        at_day(4, "Straße review", attendees=guest, prep_markdown="Prep one"),
+        at_day(5, "Weekly OAC 2", attendees=guest),
+        at_day(200, "Weekly OAC", attendees=guest),
+        at_day(2, "Other title", meeting_series_id=series_id, notes_markdown="Notes two"),
+    ]
+
+
+def test_the_history_reads_answer_alike(migrated_engine: Engine, principal: str) -> None:
+    """The fake's candidate prefilter and heads agree with the statements (WP-SERIESCTX)."""
+    from my_pa.domain.meeting.context import (
+        HistoryTarget,
+        history_window,
+        normalized_meeting_title,
+    )
+
+    seed = MeetingCreateRequest(
+        title="Weekly OAC",
+        start_at=NOW - timedelta(days=10),
+        timezone_name="UTC",
+        series_title="Synthetic history series",
+    )
+    fake_world = World()
+    fake_unit = FakeUnitOfWork(fake_world)
+    fake_seed = APP.create_meeting(fake_unit, principal, seed, "hist-seed", NOW).meeting
+    with _unit(migrated_engine) as unit:
+        sql_seed = APP.create_meeting(unit, principal, seed, "hist-seed", NOW).meeting
+    fake_ids = [fake_seed.meeting_id] + [
+        APP.create_meeting(fake_unit, principal, request, f"hist-{n}", NOW).meeting.meeting_id
+        for n, request in enumerate(_history_requests(fake_seed.meeting_series_id))
+    ]
+    sql_ids = [sql_seed.meeting_id]
+    for n, request in enumerate(_history_requests(sql_seed.meeting_series_id)):
+        with _unit(migrated_engine) as unit:
+            sql_ids.append(
+                APP.create_meeting(unit, principal, request, f"hist-{n}", NOW).meeting.meeting_id
+            )
+
+    def targets(series_id: str | None) -> list[HistoryTarget]:
+        return [
+            HistoryTarget(
+                meeting_id="mtg_" + "0" * 26,
+                meeting_series_id=series_id,
+                title_key=normalized_meeting_title(title),
+                window=history_window(NOW, NOW),
+                entity_ids=frozenset(),
+                emails=frozenset(),
+            )
+            for title in ("Weekly OAC", "STRASSE REVIEW", "Canceled:")
+        ]
+
+    def aligned(ids: list[str], rows: tuple[object, ...]) -> list[tuple[object, ...]]:
+        position = {meeting_id: n for n, meeting_id in enumerate(ids)}
+        return [
+            (
+                row.ordinal,  # type: ignore[attr-defined]
+                position[row.occurrence.meeting_id],  # type: ignore[attr-defined]
+                row.occurrence.meeting_series_id is not None,  # type: ignore[attr-defined]
+                row.occurrence.title,  # type: ignore[attr-defined]
+                row.occurrence.start_at,  # type: ignore[attr-defined]
+                sorted(row.occurrence.emails),  # type: ignore[attr-defined]
+            )
+            for row in rows
+        ]
+
+    fake_rows = fake_unit.meetings.context_history_candidates(
+        principal, targets(fake_seed.meeting_series_id)
+    )
+    with _unit(migrated_engine) as unit:
+        sql_rows = unit.meetings.context_history_candidates(
+            principal, targets(sql_seed.meeting_series_id)
+        )
+    assert aligned(sql_ids, sql_rows) == aligned(fake_ids, fake_rows)
+    # The series' seed and other occurrence; the same title; the non-ASCII title
+    # passed to both targets; never `Weekly OAC 2`, nor one 201 days back.
+    assert sorted({row[1] for row in aligned(sql_ids, sql_rows)}) == [0, 1, 2, 5]
+
+    def heads(ids: list[str], found: tuple[object, ...]) -> list[tuple[object, ...]]:
+        position = {meeting_id: n for n, meeting_id in enumerate(ids)}
+        return sorted(
+            (
+                position[head.meeting_id],  # type: ignore[attr-defined]
+                None if head.prep is None else head.prep.version_number,  # type: ignore[attr-defined]
+                None
+                if head.note is None  # type: ignore[attr-defined]
+                else (head.note.version_number, head.note.character_count, head.note.is_current),  # type: ignore[attr-defined]
+            )
+            for head in found
+        )
+
+    fake_heads = fake_unit.meetings.context_history_heads(principal, fake_ids)
+    with _unit(migrated_engine) as unit:
+        sql_heads = unit.meetings.context_history_heads(principal, sql_ids)
+    assert heads(sql_ids, sql_heads) == heads(fake_ids, fake_heads)
+    assert heads(sql_ids, sql_heads) == [
+        (1, None, (1, len("Notes one"), True)),
+        (2, 1, None),
+        (5, None, (1, len("Notes two"), True)),
+    ]

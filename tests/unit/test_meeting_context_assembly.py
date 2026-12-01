@@ -461,3 +461,90 @@ def test_title_terms_are_classed_once_per_batch_and_only_counted_ones_are_asked(
     for word in ("acme", "harbor", "pier", "zinc"):
         assert word not in rendered
     assert context_payload(answer)["versions"]["title_terms_rule"] == "meeting_title_terms_v2"  # type: ignore[index]
+
+
+# ---- history (WP-SERIESCTX) ----------------------------------------------------------------
+
+
+def _at(f: Fixture, title: str, days: int, **fields: object) -> str:
+    f._n += 1
+    request = MeetingCreateRequest(
+        title=title,
+        start_at=START - timedelta(days=days),
+        timezone_name="UTC",
+        **fields,  # type: ignore[arg-type]
+    )
+    return APP.create_meeting(f.unit, P, request, f"hist-{f._n}", NOW).meeting.meeting_id
+
+
+def test_the_history_answers_metadata_only_and_never_a_body() -> None:
+    f = Fixture()
+    body, prep_body = "SECRET-NOTE-BODY decisions", "SECRET-PREP-BODY agenda"
+    first = _at(
+        f,
+        "Weekly OAC",
+        14,
+        series_title="Synthetic OAC series",
+        notes_markdown=body,
+        prep_markdown=prep_body,
+    )
+    series_id = f.unit.meetings.read_meeting(P, first).meeting_series_id  # type: ignore[union-attr]
+    plain = _at(f, "Weekly OAC", 7, meeting_series_id=series_id)
+    titled = _at(f, "Updated: weekly oac", 3, attendees=(normalize_attendee(email=A.upper()),))
+    # Same title, but only the owner in common: never a match.
+    _at(f, "Weekly OAC", 2, attendees=(normalize_attendee(email=SELF),))
+    target = _at(
+        f,
+        "Weekly OAC",
+        0,
+        meeting_series_id=series_id,
+        attendees=(normalize_attendee(email=A), normalize_attendee(email=SELF)),
+    )
+    f.participant(1, SELF, sent=True)
+    answer = f.read([target])
+    (context,) = answer.meetings  # type: ignore[attr-defined]
+    history = context.history
+    assert [o.meeting_id for o in history.occurrences] == [titled, plain, first]
+    assert [o.basis.value for o in history.occurrences] == [
+        "title_and_attendees",
+        "series",
+        "series",
+    ]
+    assert (history.basis.value, history.occurrences_total, history.truncated) == (
+        "series",
+        3,
+        False,
+    )
+    payload = context_payload(answer)  # type: ignore[arg-type]
+    rendered = payload["meetings"][0]["history"]  # type: ignore[index]
+    oldest = rendered["occurrences"][2]  # type: ignore[index]
+    assert set(oldest) == {"meeting_id", "title", "start_at", "basis", "prep", "notes"}
+    assert set(oldest["prep"]) == {"prep_version_id", "version_number"}
+    assert set(oldest["notes"]) == {
+        "note_version_id",
+        "version_number",
+        "supersedes_note_version_id",
+        "character_count",
+        "recorded_at",
+        "is_current",
+    }
+    assert oldest["notes"]["character_count"] == len(body)
+    assert oldest["notes"]["is_current"] is True
+    assert rendered["occurrences"][0]["notes"] is None  # type: ignore[index]
+    assert rendered["occurrences"][0]["prep"] is None  # type: ignore[index]
+    text = repr(payload)
+    assert "SECRET-NOTE-BODY" not in text and "SECRET-PREP-BODY" not in text
+    assert "body_markdown" not in text
+    assert payload["versions"]["history_rule"] == "meeting_history_v1"  # type: ignore[index]
+
+
+def test_a_meeting_without_history_answers_basis_none() -> None:
+    f = Fixture()
+    lone = f.meeting(title="One-off walkthrough", emails=(A,))
+    payload = context_payload(f.read([lone]))  # type: ignore[arg-type]
+    assert payload["meetings"][0]["history"] == {  # type: ignore[index]
+        "basis": "none",
+        "occurrences": [],
+        "occurrences_total": 0,
+        "truncated": False,
+    }

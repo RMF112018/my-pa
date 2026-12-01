@@ -1059,8 +1059,9 @@ def test_one_meeting_costs_the_same_statements_as_ten(scene: Scene) -> None:
     # the mail status. Before any status pass: the state row's read and the
     # count of messages lacking a row (the join is skipped, nothing is computed);
     # with a state row but no full pass, + 1 (WP-MCS C1, F-2). WP-RANK: + 1, the
-    # title-term frequencies of the whole batch.
-    assert len(one) == len(ten) == 17 + _SOURCES
+    # title-term frequencies of the whole batch. WP-SERIESCTX: + 1, the history
+    # candidates (no Meeting here has an earlier occurrence, so no heads read).
+    assert len(one) == len(ten) == 18 + _SOURCES
     assert sum("term_messages" in s for s, _ in one) == sum("term_messages" in s for s, _ in ten)
     assert sum("term_messages" in s for s, _ in ten) == 1
     # WP-MCS C1 (F-2): a state row but no full pass yet (a run that left keys due):
@@ -1073,7 +1074,7 @@ def test_one_meeting_costs_the_same_statements_as_ten(scene: Scene) -> None:
         assert answer.meetings[0].communications.status_summary is None
     with _statements(scene.engine) as ten:
         assert len(scene.read(ids).meetings) == 10
-    assert len(one) == len(ten) == 16 + _SOURCES
+    assert len(one) == len(ten) == 17 + _SOURCES
     # Computed: the state row (with its stale count) and the status join.
     restatus.restatus(scene.principal_id)
     with _statements(scene.engine) as one:
@@ -1083,7 +1084,7 @@ def test_one_meeting_costs_the_same_statements_as_ten(scene: Scene) -> None:
     with _statements(scene.engine) as ten:
         answer = scene.read(ids)
         assert all(m.communications.status_summary for m in answer.meetings)
-    assert len(one) == len(ten) == 17 + _SOURCES
+    assert len(one) == len(ten) == 18 + _SOURCES
     assert sum("communication_status_messages" in s for s, _ in ten) == 2
 
 
@@ -1101,7 +1102,7 @@ def test_every_statement_reaches_the_partition_for_every_table_it_names(scene: S
     CommunicationsRestatus(unit_of_work=unit_of_work(scene.engine)).restatus(scene.principal_id)
     with _statements(scene.engine) as seen:
         scene.read(ids[:2])
-    assert len(seen) == 17 + _SOURCES
+    assert len(seen) == 18 + _SOURCES
     (candidate,) = [s for s, _ in seen if "number_hits" in s]
     aliases = [
         alias for table, alias in _TABLE.findall(candidate) if table == "communication_messages"

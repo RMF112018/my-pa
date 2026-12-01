@@ -125,6 +125,9 @@ from my_pa.contracts.ports import (
     MeetingContextInput,
     MeetingCursorAnchor,
     MeetingEntityState,
+    MeetingHistoryCandidate,
+    MeetingHistoryHead,
+    MeetingHistoryPrep,
     MeetingListPage,
     MeetingNoteRecord,
     MeetingPrepRecord,
@@ -243,6 +246,7 @@ from my_pa.contracts.v1.meetings import (
     MeetingAttendeeView,
     MeetingHistoryView,
     MeetingListEntry,
+    MeetingNoteVersionEntry,
     MeetingNoteView,
     MeetingSeriesHistoryView,
     MeetingSeriesView,
@@ -336,7 +340,14 @@ from my_pa.domain.identity.purpose import Purpose
 from my_pa.domain.identity.secret_digests import digests_match
 from my_pa.domain.identity.user_account import CallerSuppliedPrincipalError
 from my_pa.domain.lineage.vocabulary import SituationKind
-from my_pa.domain.meeting.context import IDENTIFIER_SCAN_CHARACTERS, ContextText
+from my_pa.domain.meeting.context import (
+    HISTORY_EXCLUDED_STATUSES,
+    IDENTIFIER_SCAN_CHARACTERS,
+    ContextText,
+    HistoryTarget,
+    PastOccurrence,
+    normalized_meeting_title,
+)
 from my_pa.domain.meeting.model import (
     MeetingAttachmentAvailability,
     MeetingCursorError,
@@ -9756,6 +9767,96 @@ class _Meetings:
                     review_marked=(principal_id, meeting_id)
                     in self._world.meeting_provider_review_marks,
                     project_number=number,
+                )
+            )
+        return tuple(answers)
+
+    def context_history_candidates(
+        self, principal_id: str, targets: Sequence[HistoryTarget]
+    ) -> tuple[MeetingHistoryCandidate, ...]:
+        """`SqlMeetingRepository.context_history_candidates` in shape, with its title prefilter."""
+        excluded = {status.value for status in HISTORY_EXCLUDED_STATUSES}
+        found: list[MeetingHistoryCandidate] = []
+        for ordinal, target in enumerate(targets):
+            rows = []
+            for (owner, _), record in self._world.meetings.items():
+                if owner != principal_id or record.status.value in excluded:
+                    continue
+                if not target.window.start <= record.start_at < target.window.until:
+                    continue
+                printable = all(" " <= character <= "~" for character in record.title)
+                series = (
+                    target.meeting_series_id is not None
+                    and record.meeting_series_id == target.meeting_series_id
+                )
+                titled = bool(target.title_key) and (
+                    not printable or normalized_meeting_title(record.title) == target.title_key
+                )
+                if not (series or titled):
+                    continue
+                attendees = self._active_attendees(principal_id, record.meeting_id)
+                rows.append(
+                    PastOccurrence(
+                        meeting_id=record.meeting_id,
+                        meeting_series_id=record.meeting_series_id,
+                        title=record.title,
+                        start_at=record.start_at,
+                        entity_ids=frozenset(
+                            row.attendee.entity_id for row in attendees if row.attendee.entity_id
+                        ),
+                        emails=frozenset(
+                            row.attendee.email_normalized
+                            for row in attendees
+                            if row.attendee.email_normalized
+                        ),
+                    )
+                )
+            rows.sort(key=lambda row: row.meeting_id)
+            rows.sort(key=lambda row: row.start_at, reverse=True)
+            found.extend(MeetingHistoryCandidate(ordinal=ordinal, occurrence=row) for row in rows)
+        return tuple(found)
+
+    def context_history_heads(
+        self, principal_id: str, meeting_ids: Sequence[str]
+    ) -> tuple[MeetingHistoryHead, ...]:
+        """`SqlMeetingRepository.context_history_heads` in shape: metadata of the heads only."""
+        answers = []
+        for meeting_id in sorted(set(meeting_ids)):
+            if (principal_id, meeting_id) not in self._world.meetings:
+                continue
+            notes = [
+                note
+                for (owner, _), note in self._world.meeting_note_versions.items()
+                if owner == principal_id and note.meeting_id == meeting_id
+            ]
+            superseded = {note.supersedes_note_version_id for note in notes}
+            note = next((n for n in notes if n.note_version_id not in superseded), None)
+            prep = self.read_prep_head(principal_id, meeting_id)
+            if note is None and prep is None:
+                continue
+            answers.append(
+                MeetingHistoryHead(
+                    meeting_id=meeting_id,
+                    prep=(
+                        None
+                        if prep is None
+                        else MeetingHistoryPrep(
+                            prep_version_id=prep.prep_version_id,
+                            version_number=prep.version_number,
+                        )
+                    ),
+                    note=(
+                        None
+                        if note is None
+                        else MeetingNoteVersionEntry(
+                            note_version_id=note.note_version_id,
+                            version_number=note.version_number,
+                            supersedes_note_version_id=note.supersedes_note_version_id,
+                            character_count=len(note.content_markdown),
+                            recorded_at=note.recorded_at,
+                            is_current=True,
+                        )
+                    ),
                 )
             )
         return tuple(answers)

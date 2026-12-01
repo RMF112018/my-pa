@@ -19,6 +19,9 @@ note heads, prep heads, bindings with their series, review marks, Projects),
 each `meeting_id IN (...)` under the partition guard. The description and the
 note and prep heads are read as `left(content, 20000)` with a longer-than flag:
 the identifier scan's inputs (ruling D14), never a body the answer returns.
+Its history (WP-SERIESCTX) costs one statement for the whole batch
+(`context_history_candidates`) and one more for the heads of the occurrences
+kept (`context_history_heads`, metadata only, never a body).
 
 **The partition is reached through the guard, never written by hand.** The
 `persistence/constraints.py` idiom, exactly: every SELECT is built through
@@ -72,6 +75,7 @@ from sqlalchemy import (
     Table,
     Text,
     and_,
+    column,
     delete,
     func,
     insert,
@@ -80,10 +84,11 @@ from sqlalchemy import (
     or_,
     select,
     tuple_,
+    union_all,
     update,
 )
 from sqlalchemy import cast as sql_cast
-from sqlalchemy.dialects.postgresql import REGCONFIG
+from sqlalchemy.dialects.postgresql import ARRAY, REGCONFIG
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection, Row, RowMapping
 
@@ -94,6 +99,9 @@ from my_pa.contracts.ports import (
     MeetingContextInput,
     MeetingCursorAnchor,
     MeetingEntityState,
+    MeetingHistoryCandidate,
+    MeetingHistoryHead,
+    MeetingHistoryPrep,
     MeetingListPage,
     MeetingNoteRecord,
     MeetingNoteVersionPage,
@@ -112,6 +120,7 @@ from my_pa.contracts.v1.meetings import (
     MeetingAttendeeView,
     MeetingHistoryView,
     MeetingListEntry,
+    MeetingNoteVersionEntry,
     MeetingNoteView,
     MeetingProviderBindingView,
     MeetingSeriesHistoryView,
@@ -119,7 +128,14 @@ from my_pa.contracts.v1.meetings import (
     MeetingView,
 )
 from my_pa.domain.documents.managed import DocumentState, LifecycleTransition
-from my_pa.domain.meeting.context import IDENTIFIER_SCAN_CHARACTERS, ContextText
+from my_pa.domain.meeting.context import (
+    HISTORY_EXCLUDED_STATUSES,
+    HISTORY_TITLE_PREFIXES,
+    IDENTIFIER_SCAN_CHARACTERS,
+    ContextText,
+    HistoryTarget,
+    PastOccurrence,
+)
 from my_pa.domain.meeting.model import (
     AttendeeResponseStatus,
     MeetingActor,
@@ -1429,6 +1445,169 @@ class SqlMeetingRepository(MeetingRepository):
             )
         return views
 
+    def context_history_candidates(
+        self, principal_id: str, targets: Sequence[HistoryTarget]
+    ) -> tuple[MeetingHistoryCandidate, ...]:
+        """One statement for every target (WP-SERIESCTX; `select_history` decides exactly).
+
+        The targets are arrays unnested into `history_targets`, joined to the
+        Principal's Meetings on the start index (`meetings_by_principal_start`)
+        by window, status and either the series or the title prefilter
+        (`_history_title_prefilter`). Each row carries its active attendees'
+        Entities and emails, each through its own aliased correlated subquery.
+        """
+        if not targets:
+            return ()
+        moment = DateTime(timezone=True)
+        asked = (
+            select(
+                func.unnest(
+                    _array(list(range(len(targets))), Integer),
+                    _array([t.meeting_series_id for t in targets], Text),
+                    _array([t.title_key for t in targets], Text),
+                    _array([t.window.start for t in targets], moment),
+                    _array([t.window.until for t in targets], moment),
+                )
+                .table_valued(
+                    column("ord", Integer),
+                    column("series_id", Text),
+                    column("title_key", Text),
+                    column("w_start", moment),
+                    column("w_until", moment),
+                )
+                .render_derived()
+            )
+        ).subquery("history_targets")
+        past = cast(Table, meetings.alias("history_meetings"))
+        entities = cast(Table, meeting_attendees.alias("history_entities"))
+        emails = cast(Table, meeting_attendees.alias("history_emails"))
+
+        def attendee_values(alias: Table, value: ColumnElement[Any]) -> ColumnElement[Any]:
+            return (
+                select(func.array_agg(value).filter(value.is_not(None)))
+                .where(
+                    matching_partition_criterion(alias, past),
+                    alias.c.meeting_id == past.c.meeting_id,
+                    alias.c.removed_at.is_(None),
+                )
+                .scalar_subquery()
+            )
+
+        rows = self._connection.execute(
+            select(
+                asked.c.ord,
+                past.c.meeting_id,
+                past.c.meeting_series_id,
+                past.c.title,
+                past.c.start_at,
+                attendee_values(entities, entities.c.entity_id).label("entity_ids"),
+                attendee_values(emails, emails.c.email_normalized).label("emails"),
+            )
+            .select_from(
+                asked.join(
+                    past,
+                    and_(
+                        _mine(past, principal_id),
+                        past.c.start_at >= asked.c.w_start,
+                        past.c.start_at < asked.c.w_until,
+                        past.c.status.not_in(sorted(s.value for s in HISTORY_EXCLUDED_STATUSES)),
+                        or_(
+                            past.c.meeting_series_id == asked.c.series_id,
+                            and_(
+                                asked.c.title_key != "",
+                                _history_title_prefilter(past.c.title, asked.c.title_key),
+                            ),
+                        ),
+                    ),
+                )
+            )
+            .order_by(asked.c.ord, past.c.start_at.desc(), past.c.meeting_id)
+        ).all()
+        return tuple(
+            MeetingHistoryCandidate(
+                ordinal=row.ord,
+                occurrence=PastOccurrence(
+                    meeting_id=row.meeting_id,
+                    meeting_series_id=row.meeting_series_id,
+                    title=row.title,
+                    start_at=row.start_at,
+                    entity_ids=frozenset(row.entity_ids or ()),
+                    emails=frozenset(row.emails or ()),
+                ),
+            )
+            for row in rows
+        )
+
+    def context_history_heads(
+        self, principal_id: str, meeting_ids: Sequence[str]
+    ) -> tuple[MeetingHistoryHead, ...]:
+        """The note and prep heads in one `UNION ALL`: ids, numbers, instants, lengths, no text."""
+        wanted = sorted(set(meeting_ids))
+        if not wanted:
+            return ()
+        context = capture_context(principal_id)
+        notes = principal_scoped(
+            select(
+                literal("note", Text).label("kind"),
+                meeting_note_versions.c.meeting_id,
+                meeting_note_versions.c.note_version_id.label("version_id"),
+                meeting_note_versions.c.version_number,
+                meeting_note_versions.c.supersedes_note_version_id.label("supersedes"),
+                meeting_note_versions.c.recorded_at,
+                func.char_length(meeting_note_versions.c.content_markdown).label("character_count"),
+            ),
+            meeting_note_versions,
+            context,
+        ).where(meeting_note_versions.c.meeting_id.in_(wanted), _has_no_successor())
+        preps = principal_scoped(
+            select(
+                literal("prep", Text).label("kind"),
+                meeting_prep_versions.c.meeting_id,
+                meeting_prep_versions.c.prep_version_id.label("version_id"),
+                meeting_prep_versions.c.version_number,
+                literal(None, Text).label("supersedes"),
+                meeting_prep_versions.c.recorded_at,
+                literal(None, Integer).label("character_count"),
+            ),
+            meeting_prep_versions,
+            context,
+        ).where(meeting_prep_versions.c.meeting_id.in_(wanted), _prep_has_no_successor())
+        found: dict[str, dict[str, Row[Any]]] = {}
+        for row in self._connection.execute(union_all(notes, preps)).all():
+            heads = found.setdefault(row.meeting_id, {})
+            if row.kind in heads:
+                # One head per Meeting is the chain's invariant.
+                raise RepositoryFailureError
+            heads[row.kind] = row
+        answers = []
+        for meeting_id in sorted(found):
+            note, prep = found[meeting_id].get("note"), found[meeting_id].get("prep")
+            answers.append(
+                MeetingHistoryHead(
+                    meeting_id=meeting_id,
+                    prep=(
+                        None
+                        if prep is None
+                        else MeetingHistoryPrep(
+                            prep_version_id=prep.version_id, version_number=prep.version_number
+                        )
+                    ),
+                    note=(
+                        None
+                        if note is None
+                        else MeetingNoteVersionEntry(
+                            note_version_id=note.version_id,
+                            version_number=note.version_number,
+                            supersedes_note_version_id=note.supersedes,
+                            character_count=note.character_count,
+                            recorded_at=note.recorded_at,
+                            is_current=True,
+                        )
+                    ),
+                )
+            )
+        return tuple(answers)
+
     def list_meetings(
         self, principal_id: str, request: MeetingListRequest, *, now: datetime
     ) -> MeetingListPage:
@@ -1939,6 +2118,35 @@ _BINDING_COLUMNS: Final = (
     meeting_provider_bindings.c.created_at,
     meeting_provider_bindings.c.updated_at,
 )
+
+
+def _array(values: Sequence[object], item: Any) -> ColumnElement[Any]:  # noqa: ANN401
+    return literal(list(values), ARRAY(item))
+
+
+#: `HISTORY_TITLE_PREFIXES` as the server's leading-marker pattern (any number, any case).
+_HISTORY_PREFIX_PATTERN: Final = (
+    "^((" + "|".join(prefix for prefix in HISTORY_TITLE_PREFIXES) + ") ?)+"
+)
+if not all(prefix[:-1].isalpha() and prefix.endswith(":") for prefix in HISTORY_TITLE_PREFIXES):
+    raise AssertionError("each history title prefix is letters and a colon")  # pragma: no cover
+
+
+def _history_title_prefilter(
+    title: ColumnElement[Any], key: ColumnElement[Any]
+) -> ColumnElement[bool]:
+    """A superset of `normalized_meeting_title(title) == key` (WP-SERIESCTX).
+
+    For a title of printable ASCII only (U+0020..U+007E: the space is its
+    only whitespace) the server computes exactly `normalized_meeting_title`:
+    runs of spaces collapsed, the ends trimmed, the leading markers dropped
+    with their space, then lowered (`lower` and `casefold` agree on ASCII).
+    Any other title passes, and Python decides it: `casefold` and Unicode
+    whitespace have no exact server form.
+    """
+    collapsed = func.btrim(func.regexp_replace(title, " +", " ", "g"))
+    server_key = func.lower(func.regexp_replace(collapsed, _HISTORY_PREFIX_PATTERN, "", "i"))
+    return or_(~title.regexp_match("^[ -~]*$"), server_key == key)
 
 
 def _scan_head(column: ColumnElement[Any]) -> tuple[ColumnElement[Any], ColumnElement[Any]]:

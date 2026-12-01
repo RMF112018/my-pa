@@ -764,13 +764,15 @@ def test_a_verb_104_takes_the_earliest_of_two_threaded_forwards() -> None:
 
 
 #: The digest of `_corpus()` under SELF (a golden: the stored `inputs_sha256`).
-#: WP-SELFADDR moved it: the `sender` key and the self rule `self_from_sent_lane_v3`.
-CORPUS_DIGEST: Final = "3b447c0a87454c18a780d44f99aa9d918bc66def04512d8cf5ef42299c790ef9"
+#: WP-SELFADDR moved it: the `sender` key and the self rule `self_from_sent_lane_v3`;
+#: C1 (R1 F1) again: the `acting` key (the sent-lane acting address is an input).
+CORPUS_DIGEST: Final = "ac0d7a1638dfaeab5c12129506deb9d5e3aed50bdcd9484be49ab771cb31c351"
 
 
 def test_the_digest_canonical_document_is_pinned() -> None:
     """`digest_no_signals`: every canonical key, and the corpus digest itself, are fixed."""
     assert set(_corpus()[0].canonical()) == {
+        "acting",
         "bcc",
         "cc",
         "conversation_id",
@@ -863,3 +865,70 @@ def test_the_self_fingerprint_names_rule_v3_so_every_v2_row_is_stale() -> None:
 
     v2, v3 = fingerprint("self_from_sent_lane_v2"), fingerprint("self_from_sent_lane_v3")
     assert SELF.fingerprint == v3 != v2
+
+
+# --- C1: the sent-lane acting address (R1 F1) and the authorship case-fold (R1 F3) -------
+
+BOUNCE: Final = "list-bounces@lists.example.net"
+
+
+def test_a_sent_lane_message_acts_only_through_what_a_sent_observation_contributed() -> None:
+    """R1 F1: the echo's bounce `sender` never authors the owner's own post."""
+    echo = replace(owned(), sender_addresses=(BOUNCE,), sent_lane=True)
+    # 1. the `sender` a sent observation contributed.
+    with_sender = replace(echo, sender_addresses=(BOUNCE, OWNER), sent_sender_addresses=(OWNER,))
+    assert with_sender.acting_addresses == (OWNER,)
+    # 2. else the `from` a sent observation contributed (the sent copy had no `sender`).
+    assert replace(echo, sent_from_addresses=(OWNER,)).acting_addresses == (OWNER,)
+    # 3. else (the sent copy added no row) the message's `from`, never its `sender`.
+    assert echo.acting_addresses == (OWNER,)
+    assert SELF.authored(echo)
+    # Off the sent lane, the `sender` acts (WP-SELFADDR): the list relays a colleague.
+    relayed = replace(inbound(sender=COLLEAGUE), sender_addresses=(BOUNCE,))
+    assert relayed.acting_addresses == (BOUNCE,)
+    assert not SELF.authored(relayed)
+    on_behalf = replace(
+        owned(),
+        from_addresses=(COLLEAGUE,),
+        sender_addresses=(OWNER,),
+        sent_lane=True,
+        sent_sender_addresses=(OWNER,),
+        sent_from_addresses=(COLLEAGUE,),
+    )
+    assert on_behalf.acting_addresses == (OWNER,)
+
+
+def test_the_owners_own_list_post_waits_on_others_despite_the_echo() -> None:
+    """The status of the echoed post is the owner's, not an unaddressed inbound one."""
+    echo = replace(
+        owned(),
+        sender_addresses=(BOUNCE,),
+        sent_lane=True,
+        sent_from_addresses=(OWNER,),
+        to_addresses=("team@lists.example.net",),
+    )
+    got = status_of(echo.message_id, echo)
+    assert got.status is MailStatus.WAITING_ON_OTHERS
+    assert StatusReason.OWNER_AUTHORED in got.reasons
+
+
+def test_the_acting_address_is_an_input_of_the_digest() -> None:
+    a = replace(owned(), sender_addresses=(BOUNCE,), sent_lane=True)
+    assert inputs_sha256([a], [], SELF) != inputs_sha256(
+        [replace(a, sent_sender_addresses=(BOUNCE,))], [], SELF
+    )
+
+
+def test_authorship_case_folds_the_acting_address() -> None:
+    """R1 F3: `SelfSet.authored` folds the message's addresses as the set folds its own.
+
+    The German sharp s is where case-folding and `.lower()` differ: `"ß".lower()`
+    stays `"ß"`, `"ß".casefold()` is `"ss"`. Dropping the fold (or using
+    `.lower()`) leaves `straße@...` outside a set that holds `strasse@...`.
+    """
+    owner = "straße@example.com"
+    assert owner.lower() != owner.casefold()
+    folded = SelfSet.of([owner], verified=True)
+    assert folded.addresses == frozenset({"strasse@example.com"})
+    assert folded.authored(replace(owned(), from_addresses=(owner,)))
+    assert folded.authored(replace(owned(), from_addresses=("  STRASSE@EXAMPLE.COM ",)))

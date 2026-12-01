@@ -15056,7 +15056,11 @@ class CommunicationStatusFactsRecord:
 
     `participants` maps each of `from`, `sender`, `to`, `cc` and `bcc` to its
     canonical addresses (`sender` makes the acting address when present,
-    WP-SELFADDR). Read only by the status recompute; never returned by a read.
+    WP-SELFADDR). `sent_lane` is whether the message has a `sent` observation;
+    `sent_participants` maps `from` and `sender` to the addresses a `sent`
+    observation first contributed (`first_observation_id`), which make a
+    sent-lane message's acting address (R1 F1). Read only by the status
+    recompute; never returned by a read.
     """
 
     message_id: str
@@ -15072,6 +15076,8 @@ class CommunicationStatusFactsRecord:
     text_snapshot_id: str
     text_record_ordinal: int
     participants: Mapping[str, tuple[str, ...]]
+    sent_lane: bool
+    sent_participants: Mapping[str, tuple[str, ...]]
 
 
 @dataclass(frozen=True, slots=True)

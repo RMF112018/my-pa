@@ -146,11 +146,16 @@ class World:
         conversation: str | None = None,
         participants: Sequence[tuple[str, str]] = (("from", "alpha@example.invalid"),),
         lanes: Sequence[tuple[str, str]] = (("inbox", "verified"),),
+        contributors: Sequence[int] = (),
         body_state: str = "present",
         identifiers_version: str | None = IDENTIFIER_VERSION,
         extra_identifiers: Sequence[tuple[str, str, str]] = (),
     ) -> str:
-        """One message with its item, observations, participants and current identifiers."""
+        """One message with its item, observations, participants and current identifiers.
+
+        `contributors` names, per participant, the index of the lane whose
+        observation first contributed it (default: the first lane).
+        """
         snapshot_id = self.snapshot(when.day)
         message_id = f"cmsg_srch{self.tag}{n:06d}"
         item_id = f"cmitm_srch{self.tag}{n:06d}"
@@ -199,10 +204,10 @@ class World:
                     first_snapshot_id=snapshot_id,
                 ),
             )
-            first = ""
+            lane_ids = []
             for index, (role, verification) in enumerate(lanes):
                 observation_id = f"cobs_srch{self.tag}{n:06d}x{index}"
-                first = first or observation_id
+                lane_ids.append(observation_id)
                 repository.insert_observation(
                     self.principal_id,
                     CommunicationObservationRecord(
@@ -232,9 +237,11 @@ class World:
                         message_id=message_id,
                         field=name,
                         address=address,
-                        first_observation_id=first,
+                        first_observation_id=lane_ids[
+                            contributors[index] if index < len(contributors) else 0
+                        ],
                     )
-                    for name, address in participants
+                    for index, (name, address) in enumerate(participants)
                 ],
             )
             found = extract_identifiers(f"{subject or ''}\n{text or ''}")

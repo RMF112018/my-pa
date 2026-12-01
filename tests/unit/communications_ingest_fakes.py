@@ -932,6 +932,7 @@ class FakeCommunications(CommunicationsRepository):
         conversation_ids: Sequence[str] = (),
         message_ids: Sequence[str] = (),
     ) -> tuple[CommunicationStatusFactsRecord, ...]:
+        items = {i.item_id: i for i in self.w.mine(principal_id, self.w.items)}
         rows = []
         for m in sorted(self.w.mine(principal_id, self.w.messages), key=lambda m: m.message_id):
             if not (
@@ -940,11 +941,19 @@ class FakeCommunications(CommunicationsRepository):
             ):
                 continue
             fields: dict[str, list[str]] = {}
+            by_sent: dict[str, list[str]] = {}
             for p in sorted(
                 self.w.mine(principal_id, self.w.participants), key=lambda p: (p.field, p.address)
             ):
                 if p.message_id == m.message_id and p.field in _STATUS_FIELDS:
                     fields.setdefault(p.field, []).append(p.address)
+                    contributing = self.w.observations[(principal_id, p.first_observation_id)]
+                    if contributing.folder_role == "sent" and p.field in ("from", "sender"):
+                        by_sent.setdefault(p.field, []).append(p.address)
+            sent_lane = any(
+                o.folder_role == "sent" and items[o.item_id].message_id == m.message_id
+                for o in self.w.mine(principal_id, self.w.observations)
+            )
             projection = m.projection
             rows.append(
                 CommunicationStatusFactsRecord(
@@ -961,6 +970,8 @@ class FakeCommunications(CommunicationsRepository):
                     text_snapshot_id=projection.text_snapshot_id,
                     text_record_ordinal=projection.text_record_ordinal,
                     participants={f: tuple(a) for f, a in sorted(fields.items())},
+                    sent_lane=sent_lane,
+                    sent_participants={f: tuple(a) for f, a in sorted(by_sent.items())},
                 )
             )
         return tuple(rows)
@@ -1484,14 +1495,33 @@ class FakeCommunications(CommunicationsRepository):
                     sent[item.message_id] = sent.get(item.message_id, False) or (
                         observation.lane_verification == "verified"
                     )
-        # The acting address: `sender` when the message has one, else `from`.
+        # The acting address (R1 F1): the `sender` rows a sent observation
+        # contributed, else such `from` rows (each with that observation's
+        # verification), else the message's `from` rows (v2).
         mine = self.w.mine(principal_id, self.w.participants)
-        with_sender = {p.message_id for p in mine if p.field == "sender"}
+        by_sent = {
+            p: self.w.observations[(principal_id, p.first_observation_id)]
+            for p in mine
+            if self.w.observations[(principal_id, p.first_observation_id)].folder_role == "sent"
+        }
+        fields = {(p.message_id, p.field) for p in by_sent}
         verified: dict[str, bool] = {}
         for p in mine:
-            acting = p.field == "sender" or (p.field == "from" and p.message_id not in with_sender)
-            if acting and p.message_id in sent:
-                verified[p.address] = verified.get(p.address, False) or sent[p.message_id]
+            if p.message_id not in sent:
+                continue
+            if p in by_sent and (
+                p.field == "sender"
+                or (p.field == "from" and (p.message_id, "sender") not in fields)
+            ):
+                tier = by_sent[p].lane_verification == "verified"
+            elif p.field == "from" and not fields & {
+                (p.message_id, "sender"),
+                (p.message_id, "from"),
+            }:
+                tier = sent[p.message_id]
+            else:
+                continue
+            verified[p.address] = verified.get(p.address, False) or tier
         any_verified = any(verified.values())
         owners = sorted(a for a, v in verified.items() if v == any_verified)
         return CommunicationSelfAddresses(

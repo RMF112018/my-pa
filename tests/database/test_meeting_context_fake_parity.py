@@ -241,6 +241,89 @@ def test_the_self_set_is_the_acting_address_of_the_sent_lane(
             )
 
 
+_OWNER: Final = "owner.self@example.test"
+_BOUNCE: Final = "list-bounces@lists.example.test"
+_SENT_V: Final = ("sent", "verified")
+_SENT_U: Final = ("sent", "unverified_lane_claim")
+_INBOX: Final = ("inbox", "verified")
+
+
+@pytest.mark.parametrize(
+    ("lanes", "participants", "contributors", "expected"),
+    [
+        pytest.param(  # 1: the sent copy's `sender`; the echo's bounce is not
+            (_SENT_V, _INBOX),
+            (("from", _OWNER), ("sender", _OWNER), ("sender", _BOUNCE)),
+            (0, 0, 1),
+            ((_OWNER,), 1, True),
+            id="echo_after_sent_with_sender",
+        ),
+        pytest.param(  # 1: the echo first; the sent copy added its own `sender`
+            (_INBOX, _SENT_V),
+            (("from", _OWNER), ("sender", _BOUNCE), ("sender", _OWNER)),
+            (0, 0, 1),
+            ((_OWNER,), 1, True),
+            id="echo_before_sent_with_sender",
+        ),
+        pytest.param(  # 2: the sent copy has no `sender`: its contributed `from`
+            (_SENT_V, _INBOX),
+            (("from", _OWNER), ("sender", _BOUNCE)),
+            (0, 1),
+            ((_OWNER,), 1, True),
+            id="echo_after_sent_without_sender",
+        ),
+        pytest.param(  # 3: the sent copy added no row: the message's `from` (v2)
+            (_INBOX, _SENT_U),
+            (("from", _OWNER), ("sender", _BOUNCE)),
+            (0, 0),
+            ((_OWNER,), 1, False),
+            id="echo_before_sent_without_sender",
+        ),
+        pytest.param(  # the tier is the contributing observation's, not any sent lane's
+            (_SENT_U, _SENT_V),
+            (("from", _OWNER), ("sender", _OWNER)),
+            (0, 0),
+            ((_OWNER,), 1, False),
+            id="tier_of_the_contributing_observation",
+        ),
+    ],
+)
+def test_the_self_set_reads_only_rows_a_sent_observation_contributed(
+    migrated_engine: Engine,
+    principal: str,
+    lanes: tuple[tuple[str, str], ...],
+    participants: tuple[tuple[str, str], ...],
+    contributors: tuple[int, ...],
+    expected: tuple[tuple[str, ...], int, bool],
+) -> None:
+    """R1 F1: a merged echo's `sender` is never the owner's; the fake answers alike."""
+    mail = MailWorld(migrated_engine, principal_id=principal, tag="e")
+    ids = [
+        mail.message(
+            1,
+            subject="Agenda",
+            text="x",
+            when=at(17, 10),
+            participants=participants,
+            lanes=lanes,
+            contributors=contributors,
+        )
+    ]
+    fake = FakeCommunications(_copy_into_fake(migrated_engine, principal, ids))
+    with _unit(migrated_engine) as unit:
+        sql = unit.communications
+        found = sql.context_self_addresses(principal, limit=20)
+        assert (found.addresses, found.total, found.verified) == expected
+        for limit in (1, 20):
+            assert fake.context_self_addresses(principal, limit=limit) == (
+                sql.context_self_addresses(principal, limit=limit)
+            )
+        facts = sql.list_status_facts(principal, message_ids=ids)
+        assert facts == fake.list_status_facts(principal, message_ids=ids)
+        assert facts[0].sent_lane
+        assert _BOUNCE not in facts[0].sent_participants.get("sender", ())
+
+
 def _requests(project_id: str | None) -> list[MeetingCreateRequest]:
     long_text = "RFI 1 " + "z" * IDENTIFIER_SCAN_CHARACTERS
     start = NOW - timedelta(hours=3)

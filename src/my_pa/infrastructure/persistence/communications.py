@@ -945,16 +945,42 @@ class SqlCommunicationsRepository(CommunicationsRepository):
             chosen.append(messages.c.conversation_id == _any_text(conversation_ids))
         if message_ids:
             chosen.append(messages.c.message_id == _any_text(message_ids))
+        items, observations = communication_mailbox_items, communication_observations
+        sent_lane = (
+            exists()
+            .where(
+                matching_partition_criterion(items, messages),
+                items.c.message_id == messages.c.message_id,
+                matching_partition_criterion(observations, items),
+                observations.c.item_id == items.c.item_id,
+                observations.c.folder_role == "sent",
+            )
+            .label("sent_lane")
+        )
         rows = self._connection.execute(
-            select(*_STATUS_FACT_COLUMNS)
+            select(*_STATUS_FACT_COLUMNS, sent_lane)
             .where(_mine(messages, principal_id), or_(*chosen))
             .order_by(messages.c.message_id.collate("C"))
         ).all()
         if not rows:
             return ()
         found: dict[str, dict[str, list[str]]] = {row.message_id: {} for row in rows}
+        by_sent: dict[str, dict[str, list[str]]] = {row.message_id: {} for row in rows}
+        contributing = cast(Table, observations.alias("contributing_observation"))
         for row in self._connection.execute(
-            select(participants.c.message_id, participants.c.field, participants.c.address)
+            select(
+                participants.c.message_id,
+                participants.c.field,
+                participants.c.address,
+                (contributing.c.folder_role == "sent").label("by_sent"),
+            )
+            .select_from(
+                participants.join(
+                    contributing,
+                    matching_partition_criterion(contributing, participants)
+                    & (contributing.c.observation_id == participants.c.first_observation_id),
+                )
+            )
             .where(
                 _mine(participants, principal_id),
                 participants.c.message_id == _any_text(found),
@@ -963,6 +989,8 @@ class SqlCommunicationsRepository(CommunicationsRepository):
             .order_by(participants.c.message_id, participants.c.field, participants.c.address)
         ):
             found[row.message_id].setdefault(row.field, []).append(row.address)
+            if row.by_sent and row.field in _ACTING_FIELDS:
+                by_sent[row.message_id].setdefault(row.field, []).append(row.address)
         return tuple(
             CommunicationStatusFactsRecord(
                 message_id=row.message_id,
@@ -980,6 +1008,11 @@ class SqlCommunicationsRepository(CommunicationsRepository):
                 participants={
                     field: tuple(addresses)
                     for field, addresses in sorted(found[row.message_id].items())
+                },
+                sent_lane=bool(row.sent_lane),
+                sent_participants={
+                    field: tuple(addresses)
+                    for field, addresses in sorted(by_sent[row.message_id].items())
                 },
             )
             for row in rows
@@ -1634,33 +1667,76 @@ class SqlCommunicationsRepository(CommunicationsRepository):
     def context_self_addresses(
         self, principal_id: str, *, limit: int
     ) -> CommunicationSelfAddresses:
-        """`self_from_sent_lane_v3` (ruling B-3, WP-SELFADDR): one statement, both tiers.
+        """`self_from_sent_lane_v3` (ruling B-3, WP-SELFADDR, R1 F1): one statement, both tiers.
 
-        Each acting address of a message with a `sent` observation -- its
-        `sender` participants when it has one, else its `from` ones (so a
-        message the owner sent on behalf of a colleague yields the owner,
-        never the colleague) -- with whether any such observation is
-        `verified`. The verified tier is used when it is not empty, else the
-        unverified one; the tier's total is counted before the cap.
+        Each acting address of a message with a `sent` observation, read only
+        from the participant rows a `sent` observation first contributed
+        (`first_observation_id`), because rows merge across observations and an
+        inbox echo of the owner's own list post adds the list's bounce address
+        as a `sender`:
+
+        1. its `sender` rows a sent observation contributed (a message the
+           owner sent on behalf of a colleague yields the owner, never the
+           colleague), with that observation's verification;
+        2. else its `from` rows a sent observation contributed, likewise;
+        3. else (a sent copy that added no `from` or `sender` row: an echo was
+           stored first) its `from` rows, verified when any of its `sent`
+           observations is (v2).
+
+        The verified tier is used when it is not empty, else the unverified
+        one; the tier's total is counted before the cap.
         """
-        participants = communication_participants
-        senders = cast(Table, communication_participants.alias("acting_sender"))
-        has_sender = exists().where(
-            matching_partition_criterion(senders, participants),
-            senders.c.message_id == participants.c.message_id,
-            senders.c.field == "sender",
-        )
         observations, items = communication_observations, communication_mailbox_items
-        lanes = (
+        # Every occurrence of a table is its own alias (each reaches the partition).
+        row = cast(Table, communication_participants.alias("acting_row"))
+        contributing = cast(Table, observations.alias("contributing_observation"))
+        fallback_row = cast(Table, communication_participants.alias("fallback_row"))
+
+        def sent_contributed(of: Table, tag: str, *fields: str) -> ColumnElement[bool]:
+            """Whether `of`'s message has a row of `fields` a sent observation contributed."""
+            other = cast(Table, communication_participants.alias(f"{tag}_contributed"))
+            by = cast(Table, observations.alias(f"{tag}_contributed_by"))
+            return exists().where(
+                matching_partition_criterion(other, of),
+                other.c.message_id == of.c.message_id,
+                other.c.field.in_(fields),
+                matching_partition_criterion(by, other),
+                by.c.observation_id == other.c.first_observation_id,
+                by.c.folder_role == "sent",
+            )
+
+        contributed = (
             select(
-                participants.c.address,
-                func.bool_or(observations.c.lane_verification == "verified").label("verified"),
+                row.c.address,
+                (contributing.c.lane_verification == "verified").label("verified"),
             )
             .select_from(
-                participants.join(
+                row.join(
+                    contributing,
+                    matching_partition_criterion(contributing, row)
+                    & (contributing.c.observation_id == row.c.first_observation_id),
+                )
+            )
+            .where(
+                _mine(row, principal_id),
+                _mine(contributing, principal_id),
+                contributing.c.folder_role == "sent",
+                or_(
+                    row.c.field == "sender",
+                    and_(row.c.field == "from", ~sent_contributed(row, "sender", "sender")),
+                ),
+            )
+        )
+        fallback = (
+            select(
+                fallback_row.c.address,
+                (observations.c.lane_verification == "verified").label("verified"),
+            )
+            .select_from(
+                fallback_row.join(
                     items,
-                    matching_partition_criterion(items, participants)
-                    & (items.c.message_id == participants.c.message_id),
+                    matching_partition_criterion(items, fallback_row)
+                    & (items.c.message_id == fallback_row.c.message_id),
                 ).join(
                     observations,
                     matching_partition_criterion(observations, items)
@@ -1668,15 +1744,17 @@ class SqlCommunicationsRepository(CommunicationsRepository):
                 )
             )
             .where(
-                _mine(participants, principal_id),
+                _mine(fallback_row, principal_id),
                 _mine(observations, principal_id),
-                or_(
-                    participants.c.field == "sender",
-                    and_(participants.c.field == "from", ~has_sender),
-                ),
+                fallback_row.c.field == "from",
                 observations.c.folder_role == "sent",
+                ~sent_contributed(fallback_row, "any", "sender", "from"),
             )
-            .group_by(participants.c.address)
+        )
+        acting = union_all(contributed, fallback).subquery("owner_acting")
+        lanes = (
+            select(acting.c.address, func.bool_or(acting.c.verified).label("verified"))
+            .group_by(acting.c.address)
             .subquery("owner_lanes")
         )
         tiers = select(
@@ -1834,6 +1912,8 @@ def _to_signals(row: Row[Any]) -> CommunicationObservationSignalsRecord:
 
 #: `sender` is the acting address when present (WP-SELFADDR, `MessageFacts.acting_addresses`).
 _STATUS_FIELDS: Final = ("from", "sender", "to", "cc", "bcc")
+#: The fields a sent-lane message's acting address reads from a sent observation (R1 F1).
+_ACTING_FIELDS: Final = ("from", "sender")
 _STATUS_FACT_COLUMNS: Final = (
     communication_messages.c.message_id,
     communication_messages.c.conversation_id,

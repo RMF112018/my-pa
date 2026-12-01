@@ -15,8 +15,11 @@ A message's **acting address** is its `sender` participant when it has one,
 else its `from` (`MessageFacts.acting_addresses`): mail the owner sends on
 behalf of a colleague (`from` the colleague, `sender` the owner) is the
 owner's; the colleague's own mail (`sender` = `from` = the colleague, or no
-`sender`) is not. Owner-authored means an acting address of the message is in
-the set (case-folded). An empty
+`sender`) is not. A message with a `sent` observation takes its acting
+address only from the participants a `sent` observation contributed (`sender`,
+else `from`, else its `from`; R1 F1), so a list echo's bounce `sender` merged
+into the owner's own post is never the author. Owner-authored means an acting
+address of the message is in the set (case-folded). An empty
 set is `unknown`: every status is `unknown/self_unknown`. An unverified set
 (`derived_unverified`) adds `self_unverified` to every status.
 
@@ -286,6 +289,14 @@ class MessageFacts:
     `sender_address` is the stored first `from` address (stage B's automated
     sender); `sender_addresses` are the `sender` participants, which make the
     acting address (`acting_addresses`) when present.
+
+    `sent_lane` is whether the message has a `sent` observation;
+    `sent_sender_addresses` and `sent_from_addresses` are its `sender` and
+    `from` participants a `sent` observation first contributed (R1 F1). A
+    sent-lane message's acting address comes from those first, because the
+    participants merge across observations: the inbox echo of the owner's own
+    list post adds the list's bounce address as a `sender`, which never wrote
+    the message.
     """
 
     message_id: str
@@ -301,10 +312,20 @@ class MessageFacts:
     note: str | None = None
     signals: tuple[SignalObservation, ...] = ()
     sender_addresses: tuple[str, ...] = ()
+    sent_lane: bool = False
+    sent_sender_addresses: tuple[str, ...] = ()
+    sent_from_addresses: tuple[str, ...] = ()
 
     @property
     def acting_addresses(self) -> tuple[str, ...]:
-        """Who wrote the message: its `sender` addresses when present, else its `from`."""
+        """Who wrote the message (`self_from_sent_lane_v3`'s rule, R1 F1).
+
+        A sent-lane message: the `sender` a sent observation contributed, else
+        the `from` one contributed, else its `from` (v2). Any other message: its
+        `sender` addresses when present, else its `from`.
+        """
+        if self.sent_lane:
+            return self.sent_sender_addresses or self.sent_from_addresses or self.from_addresses
         return self.sender_addresses or self.from_addresses
 
     def canonical(self) -> dict[str, object]:
@@ -320,6 +341,7 @@ class MessageFacts:
             "note_sha256": None
             if self.note is None
             else hashlib.sha256(self.note.encode()).hexdigest(),
+            "acting": sorted(_keys(self.acting_addresses)),
             "sender": sorted(_keys(self.sender_addresses)),
             "sender_address": self.sender_address,
             "signals": sorted(

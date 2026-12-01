@@ -13,6 +13,11 @@ here, for a verified and for an unverified sent lane:
   owner (it is not the owner's); an on-behalf reply is the owner replying, in
   the same conversation and linked from another one (Q11); the on-behalf
   message itself is owner-authored;
+* **a merged list echo** (C1, R1 F1) -- the inbox echo of the owner's own list
+  post (same Message-ID, the list's bounce address as `sender`), stored after
+  or before the sent copy, with or without the sent copy's own `sender`: the
+  bounce address never enters the self set, the post stays the owner's, and a
+  colleague's post the list relays is not the owner's;
 * **the recompute** -- rows stored under the v2 self rule (planted: the v2
   status of the colleague's conversation, a v2 fingerprint) are due, `restatus`
   rewrites them to the v3 statuses and `--verify` answers 0 mismatches.
@@ -249,3 +254,116 @@ def test_restatus_recomputes_rows_stored_under_the_v2_self_rule(
         7,
     )
     assert "example" not in raw
+
+
+# --- C1 (R1 F1): a merged list echo's `sender` never becomes the owner's -------------------
+
+#: A list's bounce address: the inbox echo of the owner's own post carries it as `sender`.
+BOUNCE: Final = "list-bounces@lists.example.net"
+LIST: Final = "team@lists.example.net"
+
+
+def _echo(when: str) -> dict[str, Any]:
+    """The inbox echo of message 21: same Message-ID and body, another item, the list's `sender`."""
+    record = _on_behalf(
+        rec(21, sender=OWNER, to=(LIST,), conv="conv-l", subject="Agenda", when=when), BOUNCE
+    )
+    record["id"] = record["message_id"] = "SYNTHETIC-PROVIDER-ID-ECHO-0021"
+    record["dedup_key"] = record["dedup_key"].rsplit("|", 1)[0] + "|" + record["id"]
+    return record
+
+
+def _sent(sent_sender: str | None, when: str) -> dict[str, Any]:
+    """The owner's sent copy of message 21 (`sender` the owner, or not returned)."""
+    record = rec(
+        21, folder="sent", sender=OWNER, to=(LIST,), conv="conv-l", subject="Agenda", when=when
+    )
+    return _on_behalf(record, sent_sender)
+
+
+def _relayed() -> dict[str, Any]:
+    """Message 22: a colleague's own post relayed by the list to the owner."""
+    return _on_behalf(
+        rec(
+            22,
+            sender=COLLEAGUE,
+            to=(OWNER,),
+            cc=(LIST,),
+            conv="conv-m",
+            subject="Minutes",
+            when="2026-11-18T10:00:00Z",
+        ),
+        BOUNCE,
+    )
+
+
+ECHO_EXPECTED: Final = {
+    21: ("waiting_on_others", "inferred"),  # the owner's own post (sent copy + echo)
+    22: ("waiting_on_me", "inferred"),  # the colleague's, to the owner: never owner-authored
+}
+
+
+@pytest.fixture(params=["sent_first", "echo_first"])
+def order(request: pytest.FixtureRequest) -> str:
+    return str(request.param)
+
+
+@pytest.fixture(params=[OWNER, None], ids=["sent_sender_owner", "sent_sender_absent"])
+def sent_sender(request: pytest.FixtureRequest) -> str | None:
+    return request.param  # type: ignore[no-any-return]
+
+
+@pytest.fixture
+def echo_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, order: str, sent_sender: str | None
+) -> Iterator[Path]:
+    root = tmp_path / "workspace"
+    (root / FOLDER).mkdir(parents=True)
+    sent, echo = _sent(sent_sender, "2026-11-17T12:00:00Z"), _echo("2026-11-18T09:00:00Z")
+    if order == "echo_first":
+        sent, echo = _sent(sent_sender, "2026-11-18T09:00:00Z"), _echo("2026-11-17T12:00:00Z")
+    first, second = (sent, echo) if order == "sent_first" else (echo, sent)
+    days = {17: [first], 18: [second, _relayed()]}
+    for day, records in days.items():
+        publication = s.publication(records, _window(day), rich=True, version="2.1.0")
+        (root / FOLDER / f"202611{day}-comms.json").write_bytes(s.encode(publication))
+    _lock(root)
+    monkeypatch.setenv("MY_PA_FILES_WORKSPACES", f"mcp={root};mode=direct")
+    monkeypatch.delenv("MY_PA_FILES_WORKSPACE_ROOT", raising=False)
+    try:
+        yield root
+    finally:
+        _unlock(root)
+
+
+def test_a_merged_list_echo_never_puts_its_sender_in_the_self_set(
+    migrated_engine: Engine,
+    echo_workspace: Path,
+    order: str,
+    sent_sender: str | None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """R1 F1: the self set reads only rows a sent observation contributed, in either order."""
+    operator = Operator(migrated_engine, capsys)
+    code, report, _ = operator("backfill", "--source", _admit(operator))
+    assert (code, report["counts"]["snapshots_ingested"]) == (cli.EXIT_OK, 2), report
+    principal = _principal(migrated_engine)
+    # One message, two items: the echo merged into the sent copy's message, and the
+    # bounce address is stored as its `sender` (the guard is the rule, not a missing row).
+    assert _rows(
+        migrated_engine,
+        "SELECT count(DISTINCT i.item_id), count(DISTINCT p.address) FILTER"
+        " (WHERE p.field = 'sender' AND p.address = 'list-bounces@lists.example.net')"
+        " FROM knowledge.communication_messages m"
+        " JOIN knowledge.communication_mailbox_items i USING (principal_id, message_id)"
+        " JOIN knowledge.communication_participants p USING (principal_id, message_id)"
+        " WHERE m.identity_value = '<synthetic-0021@example.invalid>'",
+    ) == [(2, 1)]
+    with ingest_unit_of_work(migrated_engine)() as unit:
+        owner = unit.communications.context_self_addresses(principal, limit=20)
+    assert (owner.addresses, owner.total, owner.verified) == ((OWNER,), 1, True)
+    assert _by_number(migrated_engine) == ECHO_EXPECTED
+    assert _conversations(migrated_engine) == {
+        "conv-l": "waiting_on_others",
+        "conv-m": "waiting_on_me",
+    }

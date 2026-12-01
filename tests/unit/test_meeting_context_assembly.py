@@ -159,7 +159,10 @@ class Fixture:
                 sent_state="present",
                 body_sha256="0" * 64,
                 unique_body_sha256=None,
-                participants={"from": (address,)},
+                participants={
+                    "from": (address,),
+                    "sender": () if sender is None else (sender,),
+                },
             ),
         )
         rows = [CommunicationParticipantRecord(message_id, "from", address, observation_id)]

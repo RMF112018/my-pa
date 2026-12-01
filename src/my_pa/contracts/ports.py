@@ -15057,10 +15057,10 @@ class CommunicationStatusFactsRecord:
     `participants` maps each of `from`, `sender`, `to`, `cc` and `bcc` to its
     canonical addresses (`sender` makes the acting address when present,
     WP-SELFADDR). `sent_lane` is whether the message has a `sent` observation;
-    `sent_participants` maps `from` and `sender` to the addresses a `sent`
-    observation first contributed (`first_observation_id`), which make a
-    sent-lane message's acting address (R1 F1). Read only by the status
-    recompute; never returned by a read.
+    `sent_acting` is the union, sorted, of its `sent` observations' own acting
+    addresses (each observation's `participants` evidence: `sender` when
+    non-empty, else `from`), which are a sent-lane message's acting addresses
+    (C2). Read only by the status recompute; never returned by a read.
     """
 
     message_id: str
@@ -15077,7 +15077,7 @@ class CommunicationStatusFactsRecord:
     text_record_ordinal: int
     participants: Mapping[str, tuple[str, ...]]
     sent_lane: bool
-    sent_participants: Mapping[str, tuple[str, ...]]
+    sent_acting: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -15297,13 +15297,14 @@ class CommunicationSearchRow:
 class CommunicationSelfAddresses:
     """The mailbox owner's addresses under `self_from_sent_lane_v3` (WP5 rulings D3, B-3).
 
-    A message's acting address is its `sender` participant when it has one,
-    else its `from` (WP-SELFADDR: mail sent on behalf of a colleague names the
-    owner, never the colleague). Two tiers, chosen in the one statement. When
-    any message's `sent` observation is `verified`, the tier is the distinct
-    acting addresses of messages with a verified `sent` observation, and
+    Each `sent` observation's acting addresses are read from its own
+    `participants` evidence: its `sender` when non-empty, else its `from`
+    (WP-SELFADDR, C2: mail sent on behalf of a colleague names the owner, never
+    the colleague, whichever copy was stored first). Two tiers, chosen in the
+    one statement. When any `sent` observation is `verified`, the tier is the
+    distinct acting addresses of the verified `sent` observations, and
     `verified` is true. Only when there is none, the tier falls back to the
-    acting addresses of messages with any (`unverified_lane_claim`) `sent` observation, and
+    acting addresses of the (`unverified_lane_claim`) `sent` observations, and
     `verified` is false. `addresses` are the first `limit` of the tier by
     address, in their stored form; `total` is the tier's size before the cap.
     No address at all is `addresses == ()`, `total == 0`, `verified` false.

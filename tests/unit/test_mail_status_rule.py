@@ -867,35 +867,37 @@ def test_the_self_fingerprint_names_rule_v3_so_every_v2_row_is_stale() -> None:
     assert SELF.fingerprint == v3 != v2
 
 
-# --- C1: the sent-lane acting address (R1 F1) and the authorship case-fold (R1 F3) -------
+# --- C1/C2: the sent-lane acting address and the authorship case-fold (R1 F3) ----------
 
 BOUNCE: Final = "list-bounces@lists.example.net"
 
 
-def test_a_sent_lane_message_acts_only_through_what_a_sent_observation_contributed() -> None:
-    """R1 F1: the echo's bounce `sender` never authors the owner's own post."""
-    echo = replace(owned(), sender_addresses=(BOUNCE,), sent_lane=True)
-    # 1. the `sender` a sent observation contributed.
-    with_sender = replace(echo, sender_addresses=(BOUNCE, OWNER), sent_sender_addresses=(OWNER,))
-    assert with_sender.acting_addresses == (OWNER,)
-    # 2. else the `from` a sent observation contributed (the sent copy had no `sender`).
-    assert replace(echo, sent_from_addresses=(OWNER,)).acting_addresses == (OWNER,)
-    # 3. else (the sent copy added no row) the message's `from`, never its `sender`.
+def test_a_sent_lane_message_acts_only_through_its_sent_observations() -> None:
+    """C2: a sent-lane message's acting addresses are its sent observations' own, only."""
+    # The echo's bounce `sender` (merged in) never authors the owner's own post.
+    echo = replace(
+        owned(), sender_addresses=(BOUNCE,), sent_lane=True, sent_acting_addresses=(OWNER,)
+    )
     assert echo.acting_addresses == (OWNER,)
     assert SELF.authored(echo)
-    # Off the sent lane, the `sender` acts (WP-SELFADDR): the list relays a colleague.
-    relayed = replace(inbound(sender=COLLEAGUE), sender_addresses=(BOUNCE,))
-    assert relayed.acting_addresses == (BOUNCE,)
-    assert not SELF.authored(relayed)
+    # The on-behalf post whose inbox copy came first: the merged rows say `from` the
+    # colleague and no `sender`, the sent observation says the owner.
     on_behalf = replace(
         owned(),
         from_addresses=(COLLEAGUE,),
-        sender_addresses=(OWNER,),
         sent_lane=True,
-        sent_sender_addresses=(OWNER,),
-        sent_from_addresses=(COLLEAGUE,),
+        sent_acting_addresses=(OWNER,),
     )
     assert on_behalf.acting_addresses == (OWNER,)
+    assert SELF.authored(on_behalf)
+    # No fallback to the merged rows: a sent observation with no address acts for nobody.
+    assert replace(echo, sent_acting_addresses=()).acting_addresses == ()
+    # Off the sent lane, the `sender` acts (WP-SELFADDR): the list relays a colleague.
+    relayed = replace(
+        inbound(sender=COLLEAGUE), sender_addresses=(BOUNCE,), sent_acting_addresses=(OWNER,)
+    )
+    assert relayed.acting_addresses == (BOUNCE,)
+    assert not SELF.authored(relayed)
 
 
 def test_the_owners_own_list_post_waits_on_others_despite_the_echo() -> None:
@@ -904,7 +906,7 @@ def test_the_owners_own_list_post_waits_on_others_despite_the_echo() -> None:
         owned(),
         sender_addresses=(BOUNCE,),
         sent_lane=True,
-        sent_from_addresses=(OWNER,),
+        sent_acting_addresses=(OWNER,),
         to_addresses=("team@lists.example.net",),
     )
     got = status_of(echo.message_id, echo)
@@ -913,9 +915,9 @@ def test_the_owners_own_list_post_waits_on_others_despite_the_echo() -> None:
 
 
 def test_the_acting_address_is_an_input_of_the_digest() -> None:
-    a = replace(owned(), sender_addresses=(BOUNCE,), sent_lane=True)
+    a = replace(owned(), sender_addresses=(BOUNCE,), sent_lane=True, sent_acting_addresses=(OWNER,))
     assert inputs_sha256([a], [], SELF) != inputs_sha256(
-        [replace(a, sent_sender_addresses=(BOUNCE,))], [], SELF
+        [replace(a, sent_acting_addresses=(BOUNCE,))], [], SELF
     )
 
 

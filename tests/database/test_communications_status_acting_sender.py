@@ -13,6 +13,11 @@ here, for a verified and for an unverified sent lane:
   owner (it is not the owner's); an on-behalf reply is the owner replying, in
   the same conversation and linked from another one (Q11); the on-behalf
   message itself is owner-authored;
+* **the per-observation rule** (C2) -- a sent observation's acting address is
+  its own `participants` evidence (`sender` when non-empty, else `from`), never
+  the merged rows: an on-behalf post whose inbox copy was stored first (it
+  contributed the colleague's `from` row) never makes the colleague self, and
+  the colleague's own mail is not the owner's;
 * **a merged list echo** (C1, R1 F1) -- the inbox echo of the owner's own list
   post (same Message-ID, the list's bounce address as `sender`), stored after
   or before the sent copy, with or without the sent copy's own `sender`: the
@@ -366,4 +371,108 @@ def test_a_merged_list_echo_never_puts_its_sender_in_the_self_set(
     assert _conversations(migrated_engine) == {
         "conv-l": "waiting_on_others",
         "conv-m": "waiting_on_me",
+    }
+
+
+# --- C2: the prod pattern -- an on-behalf post whose inbox copy was stored first -------------
+
+
+def _on_behalf_copy(folder: str, when: str) -> dict[str, Any]:
+    """Message 31, sent by the owner on behalf of the colleague: its sent or its inbox copy."""
+    record = _on_behalf(
+        rec(
+            31,
+            folder=folder,
+            sender=COLLEAGUE,
+            to=(ALICE,),
+            conv="conv-p",
+            subject="Plan",
+            when=when,
+        ),
+        OWNER,
+    )
+    if folder == "inbox":
+        record["id"] = record["message_id"] = "SYNTHETIC-PROVIDER-ID-INBOX-0031"
+        record["dedup_key"] = record["dedup_key"].rsplit("|", 1)[0] + "|" + record["id"]
+    return record
+
+
+def _colleagues_own() -> dict[str, Any]:
+    """Message 32: the colleague's own mail to the owner (`sender` = `from` = the colleague)."""
+    return _on_behalf(
+        rec(32, sender=COLLEAGUE, conv="conv-q", subject="Question", when="2026-11-18T10:00:00Z"),
+        COLLEAGUE,
+    )
+
+
+@pytest.fixture
+def on_behalf_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, order: str
+) -> Iterator[Path]:
+    root = tmp_path / "workspace"
+    (root / FOLDER).mkdir(parents=True)
+    first, second = ("sent", "inbox") if order == "sent_first" else ("inbox", "sent")
+    days = {
+        17: [_on_behalf_copy(first, "2026-11-17T12:00:00Z")],
+        18: [_on_behalf_copy(second, "2026-11-18T09:00:00Z"), _colleagues_own()],
+    }
+    for day, records in days.items():
+        publication = s.publication(records, _window(day), rich=True, version="2.1.0")
+        (root / FOLDER / f"202611{day}-comms.json").write_bytes(s.encode(publication))
+    _lock(root)
+    monkeypatch.setenv("MY_PA_FILES_WORKSPACES", f"mcp={root};mode=direct")
+    monkeypatch.delenv("MY_PA_FILES_WORKSPACE_ROOT", raising=False)
+    try:
+        yield root
+    finally:
+        _unlock(root)
+
+
+@pytest.mark.parametrize("order", ["sent_first", "inbox_first"])
+def test_an_on_behalf_post_stored_inbox_copy_first_never_makes_the_colleague_self(
+    migrated_engine: Engine,
+    on_behalf_workspace: Path,
+    order: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """C2 (the live prod case): each sent observation's own participants, never the rows.
+
+    The inbox copy stored first contributes the merged `from` (the colleague) and
+    `sender` (the owner) rows, so the sent copy contributes none; the verified
+    sent observation's own `sender` is still the owner, and only the owner.
+    """
+    operator = Operator(migrated_engine, capsys)
+    code, report, _ = operator("backfill", "--source", _admit(operator))
+    assert (code, report["counts"]["snapshots_ingested"]) == (cli.EXIT_OK, 2), report
+    principal = _principal(migrated_engine)
+    # One message, two items; the first-stored copy contributed every row of message 31
+    # (the colleague's `from` and the owner's `sender`).
+    assert _rows(
+        migrated_engine,
+        "SELECT count(DISTINCT i.item_id), array_agg(DISTINCT o.folder_role),"
+        " array_agg(DISTINCT p.field || ':' || p.address ORDER BY p.field || ':' || p.address)"
+        " FROM knowledge.communication_messages m"
+        " JOIN knowledge.communication_mailbox_items i USING (principal_id, message_id)"
+        " JOIN knowledge.communication_participants p USING (principal_id, message_id)"
+        " JOIN knowledge.communication_observations o"
+        "  ON o.principal_id = p.principal_id AND o.observation_id = p.first_observation_id"
+        " WHERE m.identity_value = '<synthetic-0031@example.invalid>'"
+        "  AND p.field IN ('from', 'sender')",
+    ) == [
+        (
+            2,
+            ["sent" if order == "sent_first" else "inbox"],
+            [f"from:{COLLEAGUE}", f"sender:{OWNER}"],
+        )
+    ]
+    with ingest_unit_of_work(migrated_engine)() as unit:
+        owner = unit.communications.context_self_addresses(principal, limit=20)
+    assert (owner.addresses, owner.total, owner.verified) == ((OWNER,), 1, True)
+    assert _by_number(migrated_engine) == {
+        31: ("waiting_on_others", "inferred"),  # the owner's, sent on behalf
+        32: ("waiting_on_me", "inferred"),  # the colleague's own: never owner-authored
+    }
+    assert _conversations(migrated_engine) == {
+        "conv-p": "waiting_on_others",
+        "conv-q": "waiting_on_me",
     }

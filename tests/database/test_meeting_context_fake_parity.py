@@ -242,6 +242,7 @@ def test_the_self_set_is_the_acting_address_of_the_sent_lane(
 
 
 _OWNER: Final = "owner.self@example.test"
+_COLLEAGUE: Final = "colleague@example.test"
 _BOUNCE: Final = "list-bounces@lists.example.test"
 _SENT_V: Final = ("sent", "verified")
 _SENT_U: Final = ("sent", "unverified_lane_claim")
@@ -249,54 +250,68 @@ _INBOX: Final = ("inbox", "verified")
 
 
 @pytest.mark.parametrize(
-    ("lanes", "participants", "contributors", "expected"),
+    ("lanes", "participants", "carriers", "expected"),
     [
-        pytest.param(  # 1: the sent copy's `sender`; the echo's bounce is not
+        pytest.param(  # the sent copy's `sender`; the echo's bounce is never read
             (_SENT_V, _INBOX),
             (("from", _OWNER), ("sender", _OWNER), ("sender", _BOUNCE)),
-            (0, 0, 1),
+            ((0, 1), (0,), (1,)),
             ((_OWNER,), 1, True),
             id="echo_after_sent_with_sender",
         ),
-        pytest.param(  # 1: the echo first; the sent copy added its own `sender`
+        pytest.param(  # the echo stored first; the sent copy carries its own `sender`
             (_INBOX, _SENT_V),
             (("from", _OWNER), ("sender", _BOUNCE), ("sender", _OWNER)),
-            (0, 0, 1),
+            ((0, 1), (0,), (1,)),
             ((_OWNER,), 1, True),
             id="echo_before_sent_with_sender",
         ),
-        pytest.param(  # 2: the sent copy has no `sender`: its contributed `from`
+        pytest.param(  # the sent copy has no `sender`: its own `from`
             (_SENT_V, _INBOX),
             (("from", _OWNER), ("sender", _BOUNCE)),
-            (0, 1),
+            ((0, 1), (1,)),
             ((_OWNER,), 1, True),
             id="echo_after_sent_without_sender",
         ),
-        pytest.param(  # 3: the sent copy added no row: the message's `from` (v2)
+        pytest.param(  # the echo first, the sent copy no `sender`: its own `from`
             (_INBOX, _SENT_U),
             (("from", _OWNER), ("sender", _BOUNCE)),
-            (0, 0),
+            ((0, 1), (0,)),
             ((_OWNER,), 1, False),
             id="echo_before_sent_without_sender",
         ),
-        pytest.param(  # the tier is the contributing observation's, not any sent lane's
+        pytest.param(  # the prod pattern: on behalf, the inbox copy stored first (all its rows)
+            (_INBOX, _SENT_V),
+            (("from", _COLLEAGUE), ("sender", _OWNER)),
+            ((0, 1), (0, 1)),
+            ((_OWNER,), 1, True),
+            id="on_behalf_inbox_copy_first",
+        ),
+        pytest.param(  # the tier is the sent observation's, not the row's contributor
             (_SENT_U, _SENT_V),
             (("from", _OWNER), ("sender", _OWNER)),
-            (0, 0),
-            ((_OWNER,), 1, False),
-            id="tier_of_the_contributing_observation",
+            ((0, 1), (0, 1)),
+            ((_OWNER,), 1, True),
+            id="verified_tier_though_an_unverified_copy_contributed",
+        ),
+        pytest.param(  # ... and an inbox copy contributed the row
+            (_INBOX, _SENT_V),
+            (("from", _OWNER),),
+            ((0, 1),),
+            ((_OWNER,), 1, True),
+            id="verified_tier_though_an_inbox_copy_contributed",
         ),
     ],
 )
-def test_the_self_set_reads_only_rows_a_sent_observation_contributed(
+def test_the_self_set_reads_each_sent_observation_s_own_participants(
     migrated_engine: Engine,
     principal: str,
     lanes: tuple[tuple[str, str], ...],
     participants: tuple[tuple[str, str], ...],
-    contributors: tuple[int, ...],
+    carriers: tuple[tuple[int, ...], ...],
     expected: tuple[tuple[str, ...], int, bool],
 ) -> None:
-    """R1 F1: a merged echo's `sender` is never the owner's; the fake answers alike."""
+    """C2: per sent observation, its own `sender` else `from`, in its own tier; fake alike."""
     mail = MailWorld(migrated_engine, principal_id=principal, tag="e")
     ids = [
         mail.message(
@@ -306,7 +321,7 @@ def test_the_self_set_reads_only_rows_a_sent_observation_contributed(
             when=at(17, 10),
             participants=participants,
             lanes=lanes,
-            contributors=contributors,
+            carriers=carriers,
         )
     ]
     fake = FakeCommunications(_copy_into_fake(migrated_engine, principal, ids))
@@ -320,8 +335,7 @@ def test_the_self_set_reads_only_rows_a_sent_observation_contributed(
             )
         facts = sql.list_status_facts(principal, message_ids=ids)
         assert facts == fake.list_status_facts(principal, message_ids=ids)
-        assert facts[0].sent_lane
-        assert _BOUNCE not in facts[0].sent_participants.get("sender", ())
+        assert (facts[0].sent_lane, facts[0].sent_acting) == (True, (_OWNER,))
 
 
 def _requests(project_id: str | None) -> list[MeetingCreateRequest]:

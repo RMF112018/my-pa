@@ -61,9 +61,9 @@ the Meetings.
 
 * participants: the active attendees' stored EMAIL keys, minus the mailbox
   owner's own (rulings D3 and B-3, `self_from_sent_lane_v3`: the distinct
-  acting addresses -- `sender` when present, else `from` (WP-SELFADDR) -- of
-  messages with a verified `sent` observation, or, only
-  when there is none, with an `unverified_lane_claim` one -- then
+  acting addresses -- each observation's own `sender` when non-empty, else its
+  `from` (WP-SELFADDR, C2) -- of the verified `sent` observations, or, only
+  when there is none, of the `unverified_lane_claim` ones -- then
   `self_addresses.state` is `derived_unverified` and every Meeting says
   `self_unverified`; at most `MAX_SELF_ADDRESSES`); each key matched under
   its own spelling and under every stored spelling whose casefold it is and

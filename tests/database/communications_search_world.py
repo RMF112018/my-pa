@@ -146,15 +146,17 @@ class World:
         conversation: str | None = None,
         participants: Sequence[tuple[str, str]] = (("from", "alpha@example.invalid"),),
         lanes: Sequence[tuple[str, str]] = (("inbox", "verified"),),
-        contributors: Sequence[int] = (),
+        carriers: Sequence[Sequence[int]] = (),
         body_state: str = "present",
         identifiers_version: str | None = IDENTIFIER_VERSION,
         extra_identifiers: Sequence[tuple[str, str, str]] = (),
     ) -> str:
         """One message with its item, observations, participants and current identifiers.
 
-        `contributors` names, per participant, the index of the lane whose
-        observation first contributed it (default: the first lane).
+        `carriers` names, per participant, the indexes of the lanes whose
+        observation's own `participants` evidence carries it (default: every
+        lane); the first one named first contributed its row
+        (`first_observation_id`).
         """
         snapshot_id = self.snapshot(when.day)
         message_id = f"cmsg_srch{self.tag}{n:06d}"
@@ -187,9 +189,10 @@ class World:
             latest_snapshot_id=snapshot_id,
             identifiers_version=identifiers_version,
         )
-        observations: dict[str, list[str]] = {}
-        for name, address in participants:
-            observations.setdefault(name, []).append(address)
+        carried = [
+            tuple(carriers[index]) if index < len(carriers) else tuple(range(len(lanes)))
+            for index in range(len(participants))
+        ]
         with unit_of_work(self.engine)() as unit:
             repository = unit.communications
             repository.insert_message(self.principal_id, record)
@@ -227,7 +230,7 @@ class World:
                         sent_state="present",
                         body_sha256=record.projection.body_sha256,
                         unique_body_sha256=None,
-                        participants={k: tuple(v) for k, v in observations.items()},
+                        participants=_lane_participants(participants, carried, index),
                     ),
                 )
             repository.insert_participants(
@@ -237,9 +240,7 @@ class World:
                         message_id=message_id,
                         field=name,
                         address=address,
-                        first_observation_id=lane_ids[
-                            contributors[index] if index < len(contributors) else 0
-                        ],
+                        first_observation_id=lane_ids[carried[index][0]],
                     )
                     for index, (name, address) in enumerate(participants)
                 ],
@@ -262,3 +263,14 @@ class World:
                 ],
             )
         return message_id
+
+
+def _lane_participants(
+    participants: Sequence[tuple[str, str]], carried: Sequence[tuple[int, ...]], lane: int
+) -> dict[str, tuple[str, ...]]:
+    """Lane `lane`'s own `participants` evidence: each field it carries, with its addresses."""
+    fields: dict[str, list[str]] = {}
+    for (name, address), lanes in zip(participants, carried, strict=True):
+        if lane in lanes:
+            fields.setdefault(name, []).append(address)
+    return {name: tuple(addresses) for name, addresses in fields.items()}

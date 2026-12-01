@@ -893,7 +893,7 @@ deletes nothing. The tables refuse DELETE and TRUNCATE.
 ### 16.6 After the self-rule change to `self_from_sent_lane_v3` (WP-SELFADDR; operator)
 
 The self set and authorship now use the acting address (`sender` when present, else `from`;
-for a message with a `sent` observation, only the rows a `sent` observation contributed;
+for a message with a `sent` observation, only its `sent` observations' own participants;
 contract section 5.6). The rule version stays `mail_status_v1`, but the self fingerprint hashes
 the self rule's name. The stored rows carry the v2 fingerprint, and so does the state row until
 something refreshes it:

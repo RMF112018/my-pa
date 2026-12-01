@@ -483,6 +483,7 @@ def _queries(scene: Scene, *keys: tuple[str, ...]) -> list[MeetingContextCandida
             identifiers=(("rfi", "3"),) if ordinal % 2 else (),
             title_terms=("slab", "pour"),
             project_number="SYN-4417" if ordinal == 0 else None,
+            distinctive_title_terms=("slab", "pour"),
         )
         for ordinal, addresses in enumerate(keys)
     )

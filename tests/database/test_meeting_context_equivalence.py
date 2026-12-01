@@ -137,6 +137,7 @@ def _meetings(rng: random.Random) -> tuple[MeetingContextCandidateInput, ...]:
                 identifiers=IDENTIFIERS[k % len(IDENTIFIERS)],
                 title_terms=TERMS[k % len(TERMS)],
                 project_number=NUMBERS[k % len(NUMBERS)],
+                distinctive_title_terms=TERMS[k % len(TERMS)],
             )
         )
     return tuple(meetings)
@@ -213,6 +214,7 @@ def test_the_v2_candidate_set_is_the_v1_one(
                     identifiers=(),
                     title_terms=TERMS[k % len(TERMS)],
                     project_number=number,
+                    distinctive_title_terms=TERMS[k % len(TERMS)],
                 ),
             ),
             identifier_version=IDENTIFIER_VERSION,

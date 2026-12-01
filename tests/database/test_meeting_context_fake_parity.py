@@ -419,3 +419,30 @@ def test_the_meeting_context_inputs_answer_alike(migrated_engine: Engine, princi
     assert _aligned(fake) == _aligned(sql)
     assert sql[1].prep is not None and sql[1].prep.truncated
     assert sql[0].review_marked
+
+
+def test_the_title_term_frequencies_answer_alike(migrated_engine: Engine, principal: str) -> None:
+    """WP-RANK: the fake's whole-word model agrees with the `english` count on unstemmed words."""
+    mail = MailWorld(migrated_engine, principal_id=principal, tag="f")
+    other = MailWorld(migrated_engine, tag="g")
+    shapes = [
+        ("Girder", "girder and plinth"),
+        ("Plinth", "PLINTH only"),
+        ("Plain", "louver"),
+        (None, "girder"),
+        ("Plain", None),
+    ]
+    ids = [
+        mail.message(n, subject=subject, text=text, when=at(17, 10 + n))
+        for n, (subject, text) in enumerate(shapes, start=1)
+    ]
+    other.message(1, subject="Girder", text="girder", when=at(17, 10))
+    fake = FakeCommunications(_copy_into_fake(migrated_engine, principal, ids))
+    terms = ["Girder", "plinth", "Louver", "Corbel"]
+    with _unit(migrated_engine) as unit:
+        sql = unit.communications.title_term_frequencies(principal, terms)
+    assert sql == fake.title_term_frequencies(principal, terms)
+    assert (sql.total, dict(sql.by_term)) == (
+        5,
+        {"Girder": 2, "plinth": 2, "Louver": 1, "Corbel": 0},
+    )

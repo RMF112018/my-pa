@@ -100,6 +100,7 @@ from my_pa.contracts.ports import (
     MeetingContextCandidateQuery,
     MeetingContextCandidateRow,
     RepositoryFailureError,
+    TitleTermFrequencies,
 )
 from my_pa.domain.communications.model import LAST_VERB_NAMES, SIGNALS_VERSION
 from my_pa.domain.meeting.context import TitleMatch
@@ -1795,6 +1796,47 @@ class SqlCommunicationsRepository(CommunicationsRepository):
         )
         return tuple(rows.scalars())
 
+    def title_term_frequencies(
+        self, principal_id: str, terms: Sequence[str]
+    ) -> TitleTermFrequencies:
+        # WP-RANK: one statement for every term of the batch, each counted on the
+        # stored document's GIN index under the match's own `english` query.
+        asked = sorted(set(terms))
+        messages = _messages_alias("frequency_messages")
+        total = select(func.count()).select_from(messages).where(_mine(messages, principal_id))
+        if not asked:
+            return TitleTermFrequencies(
+                total=self._connection.execute(total).scalar_one(), by_term={}
+            )
+        term_messages = _messages_alias("term_messages")
+        rows = select(
+            func.unnest(
+                _array(asked, Text), _array([_title_tsquery_text((t,)) for t in asked], Text)
+            )
+            .table_valued(column("term", Text), column("term_q", Text))
+            .render_derived()
+        ).subquery("asked_terms")
+        term_query = func.to_tsquery(_config("english"), rows.c.term_q, type_=TSQUERY)
+        frequency = (
+            select(func.count())
+            .select_from(term_messages)
+            .where(
+                _mine(term_messages, principal_id),
+                # A term the configuration drops is in no message (and asks nothing).
+                func.numnode(term_query) > 0,
+                term_messages.c.search_document.bool_op("@@")(term_query),
+            )
+            .scalar_subquery()
+        )
+        found = self._connection.execute(
+            select(
+                rows.c.term, frequency.label("frequency"), total.scalar_subquery().label("total")
+            )
+        ).all()
+        return TitleTermFrequencies(
+            total=int(found[0].total), by_term={row.term: int(row.frequency) for row in found}
+        )
+
     def context_candidates(
         self, principal_id: str, query: MeetingContextCandidateQuery
     ) -> tuple[MeetingContextCandidateRow, ...]:
@@ -2986,31 +3028,52 @@ def _context_parts(principal_id: str, query: MeetingContextCandidateQuery) -> Su
         .render_derived()
     ).subquery("wanted")
 
-    # V2-1: each title term on its own, as the server normalizes it (two
-    # spellings of one stem are one term; a term the configuration drops is
-    # none). A message matches strongly when it holds two distinct terms, or a
-    # Meeting's only one: per Meeting, one query that ORs every pair of its
-    # distinct terms, evaluated once on the document the title branch reads.
+    # V2-1 under title-terms rule v2 (WP-RANK): each counted title term on its
+    # own, as the server normalizes it (two spellings of one stem are one term;
+    # a term the configuration drops is none), with whether it is distinctive.
+    # A message matches strongly when it holds a distinctive term and another
+    # distinct counted one, or the Meeting's only counted term and it is
+    # distinctive: per Meeting, one query that ORs every such pair, evaluated
+    # once on the document the title branch reads (`title_match_strength`).
     term_rows = select(
         func.unnest(
             _array([m.ordinal for m in meetings for _ in m.title_terms], Integer),
             _array(
                 [_title_tsquery_text((term,)) for m in meetings for term in m.title_terms], Text
             ),
+            _array(
+                [term in m.distinctive_title_terms for m in meetings for term in m.title_terms],
+                Boolean,
+            ),
         )
-        .table_valued(column("ord", Integer), column("term_q", Text))
+        .table_valued(
+            column("ord", Integer), column("term_q", Text), column("distinctive", Boolean)
+        )
         .render_derived()
     ).subquery("term_rows")
     term_query = func.to_tsquery(_config("english"), term_rows.c.term_q, type_=TSQUERY)
-    title_terms = (
-        select(term_rows.c.ord, func.cast(term_query, Text).label("tq_text"))
+    term_texts = (
+        select(
+            term_rows.c.ord,
+            func.cast(term_query, Text).label("tq_text"),
+            term_rows.c.distinctive,
+        )
         .where(func.numnode(term_query) > 0)
-        .distinct()
+        .subquery("term_texts")
+    )
+    # Two spellings of one stem are one term, and share one class (one frequency).
+    title_terms = (
+        select(
+            term_texts.c.ord,
+            term_texts.c.tq_text,
+            func.bool_or(term_texts.c.distinctive).label("distinctive"),
+        )
+        .group_by(term_texts.c.ord, term_texts.c.tq_text)
         .cte("title_terms")
         .prefix_with("MATERIALIZED")
     )
     first_term, second_term = title_terms.alias("first_term"), title_terms.alias("second_term")
-    # `NULL` for a Meeting with one distinct term: any title match is strong.
+    # `NULL` for a Meeting with no such pair.
     title_pairs = (
         select(
             first_term.c.ord,
@@ -3027,12 +3090,25 @@ def _context_parts(principal_id: str, query: MeetingContextCandidateQuery) -> Su
                 second_term,
                 and_(
                     second_term.c.ord == first_term.c.ord,
-                    first_term.c.tq_text.collate("C") < second_term.c.tq_text.collate("C"),
+                    first_term.c.distinctive,
+                    first_term.c.tq_text.collate("C") != second_term.c.tq_text.collate("C"),
+                    # Two distinctive terms pair once.
+                    or_(
+                        not_(second_term.c.distinctive),
+                        first_term.c.tq_text.collate("C") < second_term.c.tq_text.collate("C"),
+                    ),
                 ),
             )
         )
         .group_by(first_term.c.ord)
         .subquery("title_pairs")
+    )
+    # Per Meeting: its one counted term is distinctive (any match of it is strong).
+    title_single = (
+        select(title_terms.c.ord)
+        .group_by(title_terms.c.ord)
+        .having(and_(func.count() == 1, func.bool_and(title_terms.c.distinctive)))
+        .subquery("title_single")
     )
 
     def windowed(messages: Table) -> ColumnElement[bool]:
@@ -3111,7 +3187,8 @@ def _context_parts(principal_id: str, query: MeetingContextCandidateQuery) -> Su
     # Title terms: `english`, the stored document (its GIN index), per Meeting window.
     title_query = func.to_tsquery(_config("english"), inputs.c.title_q, type_=TSQUERY)
     strong = case(
-        (title_pairs.c.pairs.is_(None), literal(True, Boolean)),
+        (title_single.c.ord.is_not(None), literal(True, Boolean)),
+        (title_pairs.c.pairs.is_(None), literal(False, Boolean)),
         else_=title_messages.c.search_document.bool_op("@@")(title_pairs.c.pairs),
     )
     by_title = (
@@ -3128,7 +3205,9 @@ def _context_parts(principal_id: str, query: MeetingContextCandidateQuery) -> Su
         .select_from(
             inputs.join(
                 title_messages, and_(_mine(title_messages, principal_id), windowed(title_messages))
-            ).outerjoin(title_pairs, title_pairs.c.ord == inputs.c.ord)
+            )
+            .outerjoin(title_pairs, title_pairs.c.ord == inputs.c.ord)
+            .outerjoin(title_single, title_single.c.ord == inputs.c.ord)
         )
         .where(
             inputs.c.title_q.is_not(None),

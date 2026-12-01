@@ -73,6 +73,8 @@ SELF: Final = "owner.ctx@example.test"
 NUMBER: Final = "SYN-4417"
 #: A Meeting three hours before the read instant: its window is days 7-21, 09:00.
 START: Final = NOW - timedelta(hours=3)
+#: WP-RANK: neutral messages outside every window that pad each scene's corpus.
+BACKGROUND: Final = 500
 
 
 @dataclass
@@ -132,8 +134,12 @@ def scene(disposable_database: str) -> Iterator[Scene]:
     yield from scene_for(disposable_database)
 
 
-def scene_for(disposable_database: str) -> Iterator[Scene]:
-    """The scene, for another module's fixture (WP5-2 `test_meeting_context_ranking_v2`)."""
+def scene_for(disposable_database: str, *, background: int = BACKGROUND) -> Iterator[Scene]:
+    """The scene, for another module's fixture (WP5-2 `test_meeting_context_ranking_v2`).
+
+    `background`: the neutral padding messages (WP-RANK); 0 for a test whose
+    measure counts every message of the partition and that asks no rarity.
+    """
     runtime = Runtime(disposable_database)
     try:
         with runtime.work_engine.begin() as connection:
@@ -154,6 +160,10 @@ def scene_for(disposable_database: str) -> Iterator[Scene]:
             participants=(("from", SELF), ("to", C)),
             lanes=(("sent", "verified"),),
         )
+        # WP-RANK: a corpus large enough that a word in a handful of the scene's
+        # messages is distinctive (at most 2%), as in a real mailbox.
+        if background:
+            mail.background(background)
         yield Scene(runtime=runtime, mine=mine, theirs=theirs, mail=mail)
     finally:
         runtime.close()
@@ -485,6 +495,8 @@ def _candidate_ids(scene: Scene, **criteria: Any) -> list[str]:  # noqa: ANN401
     values: dict[str, Any] = {"addresses": (), "identifiers": (), "title_terms": ()}
     values["project_number"] = None
     values.update(criteria)
+    # WP-RANK: every term asked as distinctive (the v1 strength; membership is unchanged).
+    values.setdefault("distinctive_title_terms", values["title_terms"])
     with scene.engine.connect() as connection:
         rows = SqlCommunicationsRepository(connection).context_candidates(
             scene.principal_id,
@@ -547,6 +559,7 @@ def test_english_stems_each_title_term(scene: Scene) -> None:
                         identifiers=(),
                         title_terms=("meetings",),
                         project_number=None,
+                        distinctive_title_terms=("meetings",),
                     ),
                 ),
                 identifier_version=IDENTIFIER_VERSION,
@@ -577,13 +590,23 @@ def _evaluations(plan: dict[str, Any], marker: re.Pattern[str]) -> int:
     return total
 
 
-def test_the_simple_text_is_built_once_per_message_not_per_meeting(scene: Scene) -> None:
+@pytest.fixture
+def bare_scene(disposable_database: str) -> Iterator[Scene]:
+    """The scene without the WP-RANK padding (the owner's note only)."""
+    yield from scene_for(disposable_database, background=0)
+
+
+def test_the_simple_text_is_built_once_per_message_not_per_meeting(bare_scene: Scene) -> None:
     """WP5-R1 F-1: the Project number's `simple` text never per (Meeting, message).
 
     Ten Meetings with the same number and title terms over one window: the
     on-the-fly `to_tsvector('simple', ...)` is evaluated at most once per
-    message of the partition, which a per-pair rebuild exceeds tenfold.
+    message of the partition, which a per-pair rebuild exceeds tenfold. The
+    statement is called directly with explicit title classes, so no rarity is
+    read and the scene is unpadded (WP-RANK C1 F1): the bound stays the 31
+    messages of the partition, far below the ~310 of a per-pair rebuild.
     """
+    scene = bare_scene
     for n in range(1, 31):
         scene.mail.message(
             n,
@@ -601,6 +624,7 @@ def test_the_simple_text_is_built_once_per_message_not_per_meeting(scene: Scene)
                 identifiers=(("rfi", str(k)),),
                 title_terms=("slab",),
                 project_number=NUMBER,
+                distinctive_title_terms=("slab",),
             )
             for k in range(10)
         ),
@@ -641,6 +665,7 @@ def _isolated_input(ordinal: int, k: int, *, days: tuple[int, int]) -> MeetingCo
         identifiers=(identifier,),
         title_terms=(term,),
         project_number=number,
+        distinctive_title_terms=(term,),
     )
 
 
@@ -913,6 +938,7 @@ def test_the_statement_refuses_a_withheld_bodys_text_even_without_the_check(
                         identifiers=(("rfi", "4"),),
                         title_terms=(),
                         project_number=None,
+                        distinctive_title_terms=(),
                     ),
                 ),
                 identifier_version=IDENTIFIER_VERSION,
@@ -1032,8 +1058,11 @@ def test_one_meeting_costs_the_same_statements_as_ten(scene: Scene) -> None:
     # (coverage) + self + bridge + the candidate statement + the lanes; WP-MCS: + 2,
     # the mail status. Before any status pass: the state row's read and the
     # count of messages lacking a row (the join is skipped, nothing is computed);
-    # with a state row but no full pass, + 1 (WP-MCS C1, F-2).
-    assert len(one) == len(ten) == 16 + _SOURCES
+    # with a state row but no full pass, + 1 (WP-MCS C1, F-2). WP-RANK: + 1, the
+    # title-term frequencies of the whole batch.
+    assert len(one) == len(ten) == 17 + _SOURCES
+    assert sum("term_messages" in s for s, _ in one) == sum("term_messages" in s for s, _ in ten)
+    assert sum("term_messages" in s for s, _ in ten) == 1
     # WP-MCS C1 (F-2): a state row but no full pass yet (a run that left keys due):
     # the state row's read alone -- its finals not evaluated, the join skipped.
     restatus = CommunicationsRestatus(unit_of_work=unit_of_work(scene.engine))
@@ -1044,7 +1073,7 @@ def test_one_meeting_costs_the_same_statements_as_ten(scene: Scene) -> None:
         assert answer.meetings[0].communications.status_summary is None
     with _statements(scene.engine) as ten:
         assert len(scene.read(ids).meetings) == 10
-    assert len(one) == len(ten) == 15 + _SOURCES
+    assert len(one) == len(ten) == 16 + _SOURCES
     # Computed: the state row (with its stale count) and the status join.
     restatus.restatus(scene.principal_id)
     with _statements(scene.engine) as one:
@@ -1054,7 +1083,7 @@ def test_one_meeting_costs_the_same_statements_as_ten(scene: Scene) -> None:
     with _statements(scene.engine) as ten:
         answer = scene.read(ids)
         assert all(m.communications.status_summary for m in answer.meetings)
-    assert len(one) == len(ten) == 16 + _SOURCES
+    assert len(one) == len(ten) == 17 + _SOURCES
     assert sum("communication_status_messages" in s for s, _ in ten) == 2
 
 
@@ -1072,7 +1101,7 @@ def test_every_statement_reaches_the_partition_for_every_table_it_names(scene: S
     CommunicationsRestatus(unit_of_work=unit_of_work(scene.engine)).restatus(scene.principal_id)
     with _statements(scene.engine) as seen:
         scene.read(ids[:2])
-    assert len(seen) == 16 + _SOURCES
+    assert len(seen) == 17 + _SOURCES
     (candidate,) = [s for s, _ in seen if "number_hits" in s]
     aliases = [
         alias for table, alias in _TABLE.findall(candidate) if table == "communication_messages"
@@ -1119,7 +1148,7 @@ def test_the_payload_states_rules_and_never_an_input_address(scene: Scene) -> No
     assert isinstance(versions, dict)
     assert (versions["address_rule"], versions["title_terms_rule"]) == (
         "casefold_bridge_v1",
-        "meeting_title_terms_v1",
+        "meeting_title_terms_v2",
     )
     assert payload["self_addresses"] == {
         "state": "derived",

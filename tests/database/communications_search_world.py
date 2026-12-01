@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Final
 
-from sqlalchemy import Engine
+from sqlalchemy import Engine, insert
 
 from my_pa.application.communications_search import CommunicationsReads
 from my_pa.contracts.ports import (
@@ -33,6 +33,7 @@ from my_pa.contracts.ports import (
 )
 from my_pa.domain.communications.identifiers import IDENTIFIER_VERSION, extract_identifiers
 from my_pa.infrastructure.persistence.audit import SqlAlchemyAuditSink
+from my_pa.infrastructure.persistence.tables import communication_messages
 from my_pa.infrastructure.persistence.unit_of_work import SqlAlchemyUnitOfWork
 
 P: Final = "prn_cmsearch0001aaaa"
@@ -70,6 +71,7 @@ class World:
     tag: str = "a"
     days: dict[int, str] = field(default_factory=dict)
     source_id: str = ""
+    background_written: int = 0
 
     def __post_init__(self) -> None:
         self.source_id = f"isrc_srch{self.tag}source"
@@ -135,6 +137,58 @@ class World:
                 )
         self.days[day] = snapshot_id
         return snapshot_id
+
+    def background(
+        self,
+        count: int,
+        *,
+        day: int = 1,
+        subject: str = "Background",
+        text: str = "Routine background correspondence.",
+    ) -> None:
+        """`count` messages alone (no item or participant), bulk-written on `day`.
+
+        WP-RANK: a title term's class is its share of every visible message, so
+        a scene that needs a term to be rare enough is padded with mail that
+        holds none of its words (by default) and falls outside every Meeting
+        window (day 1, before the context scenes' windows). Numbered from
+        500,000, apart from `message`'s.
+        """
+        snapshot_id = self.snapshot(day, covered=False)
+        start = 500_000 + self.background_written
+        self.background_written += count
+        rows = [
+            {
+                "message_id": f"cmsg_srch{self.tag}{n:06d}",
+                "principal_id": self.principal_id,
+                "mailbox_ref": "mbx-synthetic",
+                "identity_kind": "provider_returned",
+                "identity_value": f"<{self.tag}bg{n}@example.invalid>",
+                "conversation_id": None,
+                "subject": subject,
+                "sender_address": "background@example.invalid",
+                "message_time": at(day, 0) + timedelta(seconds=n - start),
+                "message_time_basis": "sent",
+                "has_attachments": False,
+                "body_state": "present",
+                "body_sha256": _sha(f"body-bg{n}"),
+                "body_utf8_bytes": len(text),
+                "content_type": "text",
+                "search_text": text,
+                "search_text_sha256": _sha(text),
+                "search_text_version": TEXT_VERSION,
+                "search_text_basis": "body_content",
+                "search_text_flags": [],
+                "text_snapshot_id": snapshot_id,
+                "text_record_ordinal": n,
+                "first_snapshot_id": snapshot_id,
+                "latest_snapshot_id": snapshot_id,
+                "identifiers_version": IDENTIFIER_VERSION,
+            }
+            for n in range(start, start + count)
+        ]
+        with self.engine.begin() as connection:
+            connection.execute(insert(communication_messages), rows)
 
     def message(
         self,

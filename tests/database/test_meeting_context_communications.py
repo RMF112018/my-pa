@@ -134,8 +134,12 @@ def scene(disposable_database: str) -> Iterator[Scene]:
     yield from scene_for(disposable_database)
 
 
-def scene_for(disposable_database: str) -> Iterator[Scene]:
-    """The scene, for another module's fixture (WP5-2 `test_meeting_context_ranking_v2`)."""
+def scene_for(disposable_database: str, *, background: int = BACKGROUND) -> Iterator[Scene]:
+    """The scene, for another module's fixture (WP5-2 `test_meeting_context_ranking_v2`).
+
+    `background`: the neutral padding messages (WP-RANK); 0 for a test whose
+    measure counts every message of the partition and that asks no rarity.
+    """
     runtime = Runtime(disposable_database)
     try:
         with runtime.work_engine.begin() as connection:
@@ -158,7 +162,8 @@ def scene_for(disposable_database: str) -> Iterator[Scene]:
         )
         # WP-RANK: a corpus large enough that a word in a handful of the scene's
         # messages is distinctive (at most 2%), as in a real mailbox.
-        mail.background(BACKGROUND)
+        if background:
+            mail.background(background)
         yield Scene(runtime=runtime, mine=mine, theirs=theirs, mail=mail)
     finally:
         runtime.close()
@@ -585,13 +590,23 @@ def _evaluations(plan: dict[str, Any], marker: re.Pattern[str]) -> int:
     return total
 
 
-def test_the_simple_text_is_built_once_per_message_not_per_meeting(scene: Scene) -> None:
+@pytest.fixture
+def bare_scene(disposable_database: str) -> Iterator[Scene]:
+    """The scene without the WP-RANK padding (the owner's note only)."""
+    yield from scene_for(disposable_database, background=0)
+
+
+def test_the_simple_text_is_built_once_per_message_not_per_meeting(bare_scene: Scene) -> None:
     """WP5-R1 F-1: the Project number's `simple` text never per (Meeting, message).
 
     Ten Meetings with the same number and title terms over one window: the
     on-the-fly `to_tsvector('simple', ...)` is evaluated at most once per
-    message of the partition, which a per-pair rebuild exceeds tenfold.
+    message of the partition, which a per-pair rebuild exceeds tenfold. The
+    statement is called directly with explicit title classes, so no rarity is
+    read and the scene is unpadded (WP-RANK C1 F1): the bound stays the 31
+    messages of the partition, far below the ~310 of a per-pair rebuild.
     """
+    scene = bare_scene
     for n in range(1, 31):
         scene.mail.message(
             n,
@@ -626,9 +641,8 @@ def test_the_simple_text_is_built_once_per_message_not_per_meeting(scene: Scene)
             "EXPLAIN (ANALYZE, FORMAT JSON) " + statement, parameters
         ).scalar_one()
     evaluated = _evaluations(plan["Plan"], _SIMPLE_TSVECTOR)
-    # The fixture's message, the background (WP-RANK) and these 30: every message
-    # of the partition.
-    assert 0 < evaluated <= 31 + BACKGROUND, evaluated
+    # The fixture's message and these 30: every message of the partition.
+    assert 0 < evaluated <= 31, evaluated
 
 
 # ---- batch isolation (WP5-R1 F-2) ------------------------------------------------------

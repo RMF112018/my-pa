@@ -17,6 +17,7 @@ neutral messages outside every window). Proved here:
 * an all-common title matches `weak` only, below a participant-only match;
   an all-ubiquitous title matches nothing by its title;
 * a one-term title: strong when the term is distinctive, weak when common;
+  a distinctive word beside an absent one is not the whole title (weak);
 * the rarity counts cost one statement per call, for 1 Meeting as for 10.
 
 Every word, subject, text, address and number here is synthetic.
@@ -246,6 +247,19 @@ def test_a_one_term_title_is_strong_when_distinctive_and_weak_when_common(
     assert [
         (m.message_id, m.title_match.value, m.tier) for m in common.communications.messages
     ] == [(rebar, "weak", 7)]
+
+
+def test_an_absent_word_keeps_a_distinctive_word_from_being_the_whole_title(
+    scene: Scene,
+) -> None:
+    """WP-RANK C1 F4: an absent term counts, so the distinctive word alone is weak."""
+    w = scene.mail
+    alone = w.message(1, subject="Formwork", text="Formwork check.", when=at(17, 10))
+    context = scene.one(scene.meeting("with-absent", title="Formwork Quoin"))
+    assert _classes(context) == (1, 0, 0, 1)  # Formwork distinctive, Quoin in no message
+    assert [
+        (m.message_id, m.title_match.value, m.tier) for m in context.communications.messages
+    ] == [(alone, "weak", 7)]
 
 
 # ---- statements -----------------------------------------------------------------------------

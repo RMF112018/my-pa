@@ -414,9 +414,13 @@ class TitleMatch(StrEnum):
 def title_match_strength(matched: Collection[TitleTermClass], counted_terms: int) -> TitleMatch:
     """A message's title match under rule v2 (the candidate statement's SQL, stated in Python).
 
-    `matched`: the classes of the distinct (normalized) Meeting terms the
-    message holds; `counted_terms`: how many distinct counted (every class but
-    ubiquitous) terms the Meeting asks. A ubiquitous term never counts.
+    `matched`: the classes of the distinct Meeting terms the message holds;
+    `counted_terms`: how many distinct counted (every class but ubiquitous)
+    terms the Meeting asks. Both count terms **after the server's `english`
+    normalization**, as the candidate statement does: two spellings of one
+    stem (`Mockup`, `mockups`) are one term, counted once, and a word the
+    configuration drops (normalizes to no lexeme) is no term at all, so it does
+    not count. A ubiquitous term never counts.
     `strong`: a distinctive term matched, with another distinct counted term
     or as the Meeting's only counted term. `weak`: counted terms matched
     otherwise (only common ones, or one distinctive of several). `none`:

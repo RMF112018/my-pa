@@ -8,10 +8,11 @@ statement, the Python assembly) at the defaults (14 days, 15 per Meeting) and
 at the maximum (90 days, 50 per Meeting).
 
 Every Meeting asks with every criterion, in the dense shape: 8 attendees, three
-identifiers, a Project number that occurs in the corpus, and title terms that
-are common words (nearly every message matches them). Since WP-RANK (title-terms
-rule v2) those words are ubiquitous, so they are classed (one statement) and
-never asked: the title branch no longer runs here.
+identifiers, a Project number that occurs in the corpus, and (WP-RANK C1 F2,
+title-terms rule v2) a title of one distinctive word (`bollard`, appended to
+every 70th message's text: 50 of 3,500, 1.4%), one common word (an attendee
+name of the seed, about 17%) and one ubiquitous word (`inspection`, never
+asked), so the title branch runs with strong and weak matches.
 
 WP5-S4 adds the `pulse` shape: the synthetic project-report world
 (`build_world` and `extend_world`, through the real WP3P path) under the same
@@ -55,7 +56,7 @@ from my_pa.application.meeting_context import (
 from my_pa.bootstrap.project_reports import project_reports_unit_of_work
 from my_pa.contracts.ports import MeetingContextCandidateQuery
 from my_pa.infrastructure.persistence.communications import SqlCommunicationsRepository
-from my_pa.infrastructure.persistence.tables import projects
+from my_pa.infrastructure.persistence.tables import communication_messages, projects
 from tests.contract.test_meeting_mcp import _insert_partition
 from tests.database.communications_search_world import NOW, unit_of_work
 from tests.database.test_communications_search_latency import _seed
@@ -78,6 +79,10 @@ CEILING_SECONDS: Final = 3.0
 NUMBER: Final = "174"
 #: The 3 project-report Projects' numbers: unique per Principal, each in the seed (a subject).
 PULSE_NUMBERS: Final = ("175", "176", "177")
+#: WP-RANK C1 F2: every this-many-th seed message holds the titles' distinctive word.
+DISTINCTIVE_EVERY: Final = 70
+#: The seed's attendee names (`_NAMES`) that are not stop words: each in about 17%.
+_COMMON_NAMES: Final = ("Ana", "Kim", "Lee", "Bob")
 
 
 def _timed(call: Callable[[], object]) -> tuple[float, float]:
@@ -107,6 +112,16 @@ def test_the_context_latency_on_the_wp4_seed(
             )
         principal_id = partition.principal.principal_id
         _seed(runtime.work_engine, principal_id)
+        # WP-RANK C1 F2: one distinctive word for the titles (1.4% of the seed).
+        with runtime.work_engine.begin() as connection:
+            connection.execute(
+                update(communication_messages)
+                .where(
+                    communication_messages.c.principal_id == principal_id,
+                    communication_messages.c.text_record_ordinal % DISTINCTIVE_EVERY == 0,
+                )
+                .values(search_text=communication_messages.c.search_text + " bollard")
+            )
         with runtime.work_engine.begin() as connection:
             for table in ("messages", "participants", "identifiers", "observations"):
                 connection.exec_driver_sql(f"ANALYZE knowledge.communication_{table}")
@@ -130,7 +145,7 @@ def test_the_context_latency_on_the_wp4_seed(
         def meeting(k: int, key: str, project_id: str) -> str:
             created = runtime.ok(
                 CreateMeeting(
-                    title=f"Concrete inspection crane {k}",
+                    title=f"Bollard {_COMMON_NAMES[k % len(_COMMON_NAMES)]} inspection {k}",
                     start_at=NOW - timedelta(hours=3),
                     timezone_name="UTC",
                     idempotency_key=f"{key}-{k}",
@@ -158,6 +173,14 @@ def test_the_context_latency_on_the_wp4_seed(
         sections = [context.communications for context in answer.meetings]
         assert all(section.matched_total > 15 for section in sections)
         assert all(section.inputs.project_number.value == "used" for section in sections)
+        # WP-RANK C1 F2: the title branch runs, distinctive + common, the ubiquitous word unasked.
+        classes = {
+            (c.distinctive, c.common, c.ubiquitous, c.absent)
+            for c in (section.inputs.title_term_classes for section in sections)
+        }
+        assert classes == {(1, 1, 1, 0)}, classes
+        matches = {m.title_match.value for section in sections for m in section.messages}
+        assert "strong" in matches, matches
         # The Project number occurs in the corpus: its branch returns rows, not only asks.
         assert any(
             "project_number" in [r.value for r in m.matched_by]

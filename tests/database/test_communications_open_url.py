@@ -22,7 +22,11 @@ from typing import Final
 import pytest
 from sqlalchemy import Connection, Engine, event
 
-from my_pa.application.communications_search import OUTLOOK_OPEN_URL_BASE, ReadRequest
+from my_pa.application.communications_search import (
+    OUTLOOK_OPEN_URL_BASE,
+    OUTLOOK_OPEN_URL_SUFFIX,
+    ReadRequest,
+)
 from my_pa.contracts.ports import (
     CommunicationMailboxItemRecord,
     CommunicationObservationRecord,
@@ -48,6 +52,11 @@ LATER: Final = NOW + timedelta(hours=1)
 EARLIER: Final = NOW - timedelta(hours=1)
 #: Each extra observation its own record ordinal (unique per snapshot).
 _ORDINALS: Final = itertools.count(500)
+
+
+def _link(encoded_ews_id: str) -> str:
+    """The expected link for an id written out by hand in its encoded EWS form."""
+    return OUTLOOK_OPEN_URL_BASE + encoded_ews_id + OUTLOOK_OPEN_URL_SUFFIX
 
 
 def _read(engine: Engine, *message_ids: str) -> dict[str, str | None]:
@@ -153,7 +162,7 @@ def test_one_item_answers_the_exact_quoted_link(migrated_engine: Engine) -> None
     world = World(migrated_engine, tag="o")
     message_id = _message(world, 1, provider_id="AAMkAGI2-synthetic_one==")
     assert _read(migrated_engine, message_id) == {
-        message_id: OUTLOOK_OPEN_URL_BASE + "AAMkAGI2-synthetic_one%3D%3D"
+        message_id: _link("AAMkAGI2%2Fsynthetic%2Bone%3D%3D")
     }
 
 
@@ -163,7 +172,7 @@ def test_the_item_with_the_newest_observation_wins(migrated_engine: Engine) -> N
     message_id = _message(world, 1, provider_id="AAMkOLD-inbox")
     later = _snapshot(world, "nlater", LATER)
     _item(world, message_id, "cmitm_srchn000001b", "AAMkNEW-moved", [later])
-    assert _read(migrated_engine, message_id)[message_id] == OUTLOOK_OPEN_URL_BASE + "AAMkNEW-moved"
+    assert _read(migrated_engine, message_id)[message_id] == _link("AAMkNEW%2Fmoved")
 
 
 def test_an_item_wins_by_its_latest_observation_not_its_first(migrated_engine: Engine) -> None:
@@ -172,7 +181,7 @@ def test_an_item_wins_by_its_latest_observation_not_its_first(migrated_engine: E
     earlier = _snapshot(world, "learlier", EARLIER)
     later = _snapshot(world, "llater", LATER)
     _item(world, message_id, "cmitm_srchl000001b", "AAMkSPANS", [earlier, later])
-    assert _read(migrated_engine, message_id)[message_id] == OUTLOOK_OPEN_URL_BASE + "AAMkSPANS"
+    assert _read(migrated_engine, message_id)[message_id] == _link("AAMkSPANS")
 
 
 def test_an_equal_time_falls_to_the_lowest_item_id(migrated_engine: Engine) -> None:
@@ -181,11 +190,11 @@ def test_an_equal_time_falls_to_the_lowest_item_id(migrated_engine: Engine) -> N
     same = _snapshot(world, "tsame", FIRST_SEEN)
     # `cmitm_srcht0000009` < `cmitm_srcht000001` in binary order (and in en_US).
     _item(world, message_id, "cmitm_srcht0000009", "AAMkLOWER", [same])
-    assert _read(migrated_engine, message_id)[message_id] == OUTLOOK_OPEN_URL_BASE + "AAMkLOWER"
+    assert _read(migrated_engine, message_id)[message_id] == _link("AAMkLOWER")
     # Added in either order, the answer is the same.
     other = _message(world, 2, provider_id="AAMkLOWERTWO")  # item `cmitm_srcht000002`
     _item(world, other, "cmitm_srcht000002z", "AAMkHIGHERTWO", [same])
-    assert _read(migrated_engine, other)[other] == OUTLOOK_OPEN_URL_BASE + "AAMkLOWERTWO"
+    assert _read(migrated_engine, other)[other] == _link("AAMkLOWERTWO")
 
 
 def test_an_item_seen_only_through_a_retired_fixture_source_is_excluded(
@@ -196,14 +205,14 @@ def test_an_item_seen_only_through_a_retired_fixture_source_is_excluded(
     fixture_source = _source(world, "r")
     later = _snapshot(world, "rfixture", LATER, fixture_source)
     _item(world, message_id, "cmitm_srchr000001b", "AAMkFIXTURE", [later])
-    assert _read(migrated_engine, message_id)[message_id] == OUTLOOK_OPEN_URL_BASE + "AAMkFIXTURE"
+    assert _read(migrated_engine, message_id)[message_id] == _link("AAMkFIXTURE")
     with migrated_engine.begin() as connection:
         connection.execute(
             smoke_fixture_retirements.insert().values(
                 principal_id=P, record_id=fixture_source, plan_sha256="a" * 64
             )
         )
-    assert _read(migrated_engine, message_id)[message_id] == OUTLOOK_OPEN_URL_BASE + "AAMkLIVE"
+    assert _read(migrated_engine, message_id)[message_id] == _link("AAMkLIVE")
 
 
 @pytest.mark.parametrize(
@@ -259,8 +268,8 @@ def test_the_choice_is_one_statement_per_read(
     statements.clear()
     many = _read(migrated_engine, *ids)
     assert len(choosing()) == 1
-    assert one[ids[0]] == many[ids[0]] == OUTLOOK_OPEN_URL_BASE + "AAMkBATCH1"
-    assert [many[i] for i in ids] == [OUTLOOK_OPEN_URL_BASE + f"AAMkBATCH{n}" for n in range(1, 8)]
+    assert one[ids[0]] == many[ids[0]] == _link("AAMkBATCH1")
+    assert [many[i] for i in ids] == [_link(f"AAMkBATCH{n}") for n in range(1, 8)]
     statements.clear()
     _read(migrated_engine, "cmsg_opennotthere1")
     assert choosing() == []  # nothing found: no statement

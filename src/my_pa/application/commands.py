@@ -14119,8 +14119,8 @@ class ReadCommunications:
     evidence ids) and its `outlook` facts (the mail client's last action and
     follow-up flag); `status_state` says whether every status is current.
     Each message carries `open_url`: an Outlook on the web link that opens it
-    (its most recently captured mailbox item), or null when no captured item
-    has an Exchange id. A moved item's link works again after the next capture.
+    (its most recently captured mailbox item), or null when that item has no
+    Exchange id. A moved item's link works again after the next capture.
     """
 
     capability: ClassVar[Capability] = Capability.COMMUNICATIONS_READ

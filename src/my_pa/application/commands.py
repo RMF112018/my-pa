@@ -14763,6 +14763,7 @@ _MEETING_CONTEXT_IDS_DESCRIPTION: Final = (
     "messages, identifier_version and identifier_version_pending, the messages not yet "
     "at it; address_rule; title_terms_rule; ranking_rule, the message order "
     "(meeting_context_rank_v2); status_rule, the mail status rule (mail_status_v1); "
+    "history_rule, the history rule (meeting_history_v1); "
     "automated_senders_count, how many automated sender "
     "addresses are configured, never which; recall_notes, what identifier matching "
     "cannot recall: rfi_prefixed_number_unrecognized, "
@@ -14778,7 +14779,22 @@ _MEETING_CONTEXT_IDS_DESCRIPTION: Final = (
     "start_at, end_at, timezone_name, meeting_series_id, series_title, project_id, "
     "version, and attendees: attendee_id, display_name, email, entity_id, is_organizer, "
     "response_status unknown, needs_action, accepted, declined or tentative, and "
-    "is_self, the address is one of yours), provider_binding, communications and pulse. "
+    "is_self, the address is one of yours), provider_binding, communications, pulse and "
+    "history. history: the Meeting's earlier occurrences, newest first, at most 3: "
+    "those of its series, and past Meetings with the same title (ignoring a leading "
+    "Canceled:, Cancelled: or Updated:, spacing and case) that share at least one "
+    "attendee other than you (by Entity or email); never a cancelled one, and only "
+    "those that started in the 180 days before it and before now. history.basis: "
+    "series (an occurrence is in its series), title_and_attendees (only title and "
+    "attendee matches) or none (no earlier occurrence); occurrences_total, all found; "
+    "truncated, more than 3 found. Each occurrence: meeting_id, title, start_at, basis, "
+    "prep (null, or its current prep's prep_version_id and version_number) and notes "
+    "(null when it has none, else its current note version's metadata: "
+    "note_version_id, version_number, supersedes_note_version_id, character_count, "
+    "recorded_at and is_current). No note, prep or description text is returned here: "
+    'read an occurrence\'s notes with meetings.read {"meeting_id"} (its current note '
+    "head), at most 3 per Meeting. Reports cannot be associated with a Meeting, so the "
+    "history lists none. "
     "provider_binding.state: bound (a calendar binding exists), no_provider_event "
     "(unbound, marked as having no provider event) or unbound; binding is null unless "
     "bound, else binding_id, meeting_id, calendar_ref, ical_uid, "
@@ -14920,8 +14936,9 @@ class ReadMeetingContext:
     For each Meeting: its core and attendees, its provider binding state, the
     messages its attendees, identifiers, Project number and title terms match
     in its lookback window (deduplicated, each explained by `matched_by`), the
-    coverage of that window, the closed `missing[]` codes, and the `pulse`
-    section. No raw body, note, prep or description is returned. The
+    coverage of that window, the closed `missing[]` codes, the `pulse`
+    section and (WP-SERIESCTX) its `history`, as metadata only. No raw body,
+    note, prep or description is returned. The
     published field descriptions carry every state and code (WP4P C-1).
     """
 

@@ -90,8 +90,9 @@ pytestmark = pytest.mark.database
 
 #: The communications part of a batch (WP5-C ruling C-1): 14 + 1 per source; WP-MCS: + 2,
 #: the mail status (the state row, then the count lacking one or the status join);
-#: WP-RANK: + 1, the title-term frequencies.
-COMMUNICATIONS_STATEMENTS: Final = 17 + _SOURCES
+#: WP-RANK: + 1, the title-term frequencies. WP-SERIESCTX: + 1, the history
+#: candidates (after the pulse reads; no earlier occurrence here, so no heads read).
+COMMUNICATIONS_STATEMENTS: Final = 18 + _SOURCES
 
 
 @pytest.fixture(autouse=True)

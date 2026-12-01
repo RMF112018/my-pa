@@ -57,6 +57,7 @@ from my_pa.contracts.v1.meetings import (
     MeetingAttendeeView,
     MeetingHistoryView,
     MeetingListEntry,
+    MeetingNoteVersionEntry,
     MeetingNoteView,
     MeetingProviderBindingView,
     MeetingSeriesHistoryView,
@@ -134,7 +135,7 @@ from my_pa.domain.lineage.vocabulary import (
     RelationType,
     SituationKind,
 )
-from my_pa.domain.meeting.context import ContextText
+from my_pa.domain.meeting.context import ContextText, HistoryTarget, PastOccurrence
 from my_pa.domain.meeting.model import (
     MeetingListRequest,
     MeetingSearchRequest,
@@ -608,6 +609,9 @@ __all__ = [
     "MeetingContextInput",
     "MeetingCursorAnchor",
     "MeetingEntityState",
+    "MeetingHistoryCandidate",
+    "MeetingHistoryHead",
+    "MeetingHistoryPrep",
     "MeetingListPage",
     "MeetingNoteRecord",
     "MeetingNoteVersionPage",
@@ -11600,6 +11604,35 @@ class MeetingContextInput:
     project_number: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class MeetingHistoryCandidate:
+    """One candidate occurrence of the batch's `ordinal`-th history target (WP-SERIESCTX)."""
+
+    ordinal: int
+    occurrence: PastOccurrence
+
+
+@dataclass(frozen=True, slots=True)
+class MeetingHistoryPrep:
+    """A past occurrence's current prep head, as metadata: never its text."""
+
+    prep_version_id: str
+    version_number: int
+
+
+@dataclass(frozen=True, slots=True)
+class MeetingHistoryHead:
+    """A past occurrence's current prep and note heads, metadata only (WP-SERIESCTX).
+
+    `note` is exactly the `meetings.notes.versions` entry of the current note
+    head (`is_current` true); never a body.
+    """
+
+    meeting_id: str
+    prep: MeetingHistoryPrep | None
+    note: MeetingNoteVersionEntry | None
+
+
 class MeetingRepository(ABC):
     """The Meeting records tables, on the general unit of work's connection.
 
@@ -11855,6 +11888,30 @@ class MeetingRepository(ABC):
         foreign id is simply missing from the answer. The statement count is
         fixed (seven: core, attendees, note heads, prep heads, bindings, review
         marks, Projects), whatever the number of Meetings.
+        """
+
+    @abstractmethod
+    def context_history_candidates(
+        self, principal_id: str, targets: Sequence[HistoryTarget]
+    ) -> tuple[MeetingHistoryCandidate, ...]:
+        """Every candidate occurrence of every target, in one statement (WP-SERIESCTX).
+
+        For the target at position `i` (`ordinal` `i`): this Principal's
+        Meetings not in `HISTORY_EXCLUDED_STATUSES` that start in its
+        `window` and either share its series or may share its normalized
+        title -- a superset of the title match, which `select_history`
+        decides exactly. Each with its active attendees' Entities and emails.
+        Ordered by ordinal, `start_at` descending, then `meeting_id`.
+        """
+
+    @abstractmethod
+    def context_history_heads(
+        self, principal_id: str, meeting_ids: Sequence[str]
+    ) -> tuple[MeetingHistoryHead, ...]:
+        """The current prep and note heads of the named Meetings, metadata only, in one statement.
+
+        One entry per named Meeting of this Principal that has either head, in
+        `meeting_id` order.
         """
 
     @abstractmethod

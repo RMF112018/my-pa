@@ -25,7 +25,10 @@ the state row alone, its finals not evaluated and no join (nothing is
 answered): 16 plus one per source. No state row: its read, then a count of
 the messages lacking a row, and no join: 17 plus one per source. A constant
 count is not a constant cost: the candidate statement's work grows with the
-Meetings and their windows (WP5-R1 F-1, F-9). With the project-report reads on and a
+Meetings and their windows (WP5-R1 F-1, F-9). WP-SERIESCTX: the history
+adds 1 statement for the batch (`context_history_candidates`) and 1 more for
+the heads of the occurrences kept (`context_history_heads`, skipped when no
+Meeting has any): 18 or 19 plus one per source computed. With the project-report reads on and a
 Meeting linked to a Project, the `pulse` section adds the `rfi` identifiers of
 the linked Meetings' returned messages (one statement, skipped when none
 returned any) and the facade's reads: 4 for the batch (bindings; versions,
@@ -111,6 +114,23 @@ states `status_state` (`ready`, `partial_stale`, `not_computed`, as a search
 does) and `versions.status_rule`. Ranking and selection are unchanged: the
 same messages, in the same order, only fields added.
 
+**History (WP-SERIESCTX, rule `meeting_history_v1`; Manager ruling of
+2026-12-01, option A).** Each Meeting's `history`: its earlier occurrences
+(`select_history`: the series' and, for every Meeting, the past Meetings with
+its normalized title sharing a non-self attendee; not cancelled; at most 180
+days before it and begun before the read instant), newest first, at most 3,
+with `occurrences_total`, `truncated` and the strongest `basis`. Each
+occurrence answers its id, title and start, its `basis`, and its current prep
+and note heads **as metadata only**: the prep's version id and number, and the
+note head exactly as `meetings.notes.versions` lists it (id, number, the
+version it supersedes, character count, recorded instant, `is_current`).
+**The D2 boundary, amended by that ruling:** this capability runs under
+`communications_read` only, so it answers Meeting metadata (titles, times,
+attendees, version identifiers and counts) and never note, prep or
+description text; a body is read with `meetings.read` (the current note head,
+under `meeting_read`). Reports cannot target a Meeting (the closed
+`AssociationTargetKind`), so the history carries none.
+
 **Errors.** A malformed request is `invalid_request` with one SafeDetail token
 naming the field and the rule (WP5-2 V2-3: `meeting_ids_count`,
 `meeting_ids_format`, `lookback_days_range`, `per_meeting_limit_range`; the MCP
@@ -163,10 +183,11 @@ from my_pa.contracts.ports import (
     MeetingContextCandidateQuery,
     MeetingContextCandidateRow,
     MeetingContextInput,
+    MeetingHistoryPrep,
     TitleTermFrequencies,
     UnitOfWork,
 )
-from my_pa.contracts.v1.meetings import MeetingProviderBindingView
+from my_pa.contracts.v1.meetings import MeetingNoteVersionEntry, MeetingProviderBindingView
 from my_pa.domain.common.identifiers import IdKind, InvalidIdentifierError, validate_identifier
 from my_pa.domain.common.time import format_rfc3339, utc_now
 from my_pa.domain.communications.addresses import (
@@ -186,6 +207,7 @@ from my_pa.domain.meeting.context import (
     COUNTED_TERM_CLASSES,
     DEFAULT_LOOKBACK_DAYS,
     DEFAULT_PER_MEETING_LIMIT,
+    HISTORY_RULE,
     MAX_CONTEXT_MEETINGS,
     MAX_LOOKBACK_DAYS,
     MAX_PER_MEETING_LIMIT,
@@ -194,11 +216,17 @@ from my_pa.domain.meeting.context import (
     ContextText,
     ContextTextSource,
     ContextWindow,
+    HistoryBasis,
+    HistoryTarget,
+    PastOccurrence,
     TitleMatch,
     TitleTermClass,
     classify_title_term,
+    history_window,
     lookback_window,
+    normalized_meeting_title,
     select_context_identifiers,
+    select_history,
     title_terms,
 )
 from my_pa.domain.project_reports.model import RecordFamily
@@ -210,6 +238,7 @@ __all__ = [
     "MAX_PULSE_RFI_NUMBERS",
     "MAX_SELF_ADDRESSES",
     "MEETINGS_CONTEXT_READ",
+    "NO_HISTORY",
     "PULSE_READS_DISABLED",
     "RECALL_NOTES",
     "SELF_ADDRESS_RULE",
@@ -220,11 +249,13 @@ __all__ = [
     "ContextState",
     "ContextStatusSummary",
     "ContextTitleTermClasses",
+    "HistoryOccurrence",
     "MatchReason",
     "MeetingContext",
     "MeetingContextAnswer",
     "MeetingContextReads",
     "MeetingContextRequest",
+    "MeetingHistory",
     "MissingInput",
     "ProjectNumberUse",
     "ProviderBindingState",
@@ -527,6 +558,32 @@ PULSE_READS_DISABLED: Final = PulseContext(PulseState.UNAVAILABLE, reason="reads
 
 
 @dataclass(frozen=True, slots=True)
+class HistoryOccurrence:
+    """One earlier occurrence: metadata only, never note, prep or description text."""
+
+    meeting_id: str
+    title: str
+    start_at: datetime
+    basis: HistoryBasis
+    prep: MeetingHistoryPrep | None
+    note: MeetingNoteVersionEntry | None
+
+
+@dataclass(frozen=True, slots=True)
+class MeetingHistory:
+    """A Meeting's `history` (WP-SERIESCTX; the module docstring's "History")."""
+
+    basis: HistoryBasis
+    occurrences: tuple[HistoryOccurrence, ...]
+    occurrences_total: int
+    truncated: bool
+
+
+#: A Meeting with no earlier occurrence.
+NO_HISTORY: Final = MeetingHistory(HistoryBasis.NONE, (), 0, False)
+
+
+@dataclass(frozen=True, slots=True)
 class MeetingContext:
     meeting: MeetingContextInput
     attendees: tuple[ContextAttendee, ...]
@@ -534,6 +591,7 @@ class MeetingContext:
     provider_binding: MeetingProviderBindingView | None
     communications: CommunicationsContext
     pulse: PulseContext = PULSE_READS_DISABLED
+    history: MeetingHistory = NO_HISTORY
 
 
 @dataclass(frozen=True, slots=True)
@@ -1071,6 +1129,8 @@ class MeetingContextReads:
         )
         # PULSE-AC-16: everything above is communications; the pulse reads follow.
         pulse = self._pulse(unit, principal_id, plans, pages)
+        # WP-SERIESCTX: the Meeting-plane history, after both (1 or 2 statements).
+        history = self._history(unit, principal_id, plans, now)
         contexts = []
         for ordinal, plan in enumerate(plans):
             mine = pages[ordinal]
@@ -1101,6 +1161,7 @@ class MeetingContextReads:
                         status_summary=_status_summary(mine, recorded.finals) if computed else None,
                     ),
                     pulse=pulse[ordinal],
+                    history=history[ordinal],
                 )
             )
         present = {meeting.meeting_id for meeting in found}
@@ -1117,6 +1178,66 @@ class MeetingContextReads:
             ),
             status_state=status_state,
         )
+
+    def _history(
+        self, unit: UnitOfWork, principal_id: str, plans: Sequence[_Plan], now: datetime
+    ) -> list[MeetingHistory]:
+        """Each Meeting's history: one candidate statement, then one for the kept heads."""
+        if not plans:
+            return []
+        targets = [
+            HistoryTarget(
+                meeting_id=plan.meeting.meeting_id,
+                meeting_series_id=plan.meeting.meeting_series_id,
+                title_key=normalized_meeting_title(plan.meeting.title),
+                window=history_window(plan.meeting.start_at, now),
+                # The owner attends every Meeting: only another attendee links two.
+                entity_ids=frozenset(
+                    a.entity_id for a in plan.attendees if a.entity_id and not a.is_self
+                ),
+                emails=frozenset(
+                    a.email.casefold() for a in plan.attendees if a.email and not a.is_self
+                ),
+            )
+            for plan in plans
+        ]
+        candidates: dict[int, list[PastOccurrence]] = {}
+        for row in unit.meetings.context_history_candidates(principal_id, targets):
+            candidates.setdefault(row.ordinal, []).append(row.occurrence)
+        selections = [
+            select_history(target, candidates.get(ordinal, ()))
+            for ordinal, target in enumerate(targets)
+        ]
+        kept = sorted({o.meeting_id for chosen in selections for o, _ in chosen.occurrences})
+        heads = (
+            {h.meeting_id: h for h in unit.meetings.context_history_heads(principal_id, kept)}
+            if kept
+            else {}
+        )
+        answers = []
+        for chosen in selections:
+            occurrences = []
+            for occurrence, basis in chosen.occurrences:
+                head = heads.get(occurrence.meeting_id)
+                occurrences.append(
+                    HistoryOccurrence(
+                        meeting_id=occurrence.meeting_id,
+                        title=occurrence.title,
+                        start_at=occurrence.start_at,
+                        basis=basis,
+                        prep=None if head is None else head.prep,
+                        note=None if head is None else head.note,
+                    )
+                )
+            answers.append(
+                MeetingHistory(
+                    basis=chosen.basis,
+                    occurrences=tuple(occurrences),
+                    occurrences_total=chosen.total,
+                    truncated=chosen.truncated,
+                )
+            )
+        return answers
 
     def _pulse(
         self,
@@ -1168,7 +1289,8 @@ class MeetingContextReads:
 #
 # Instants are RFC 3339 UTC. Subjects, snippets, titles and display names are
 # untrusted data, returned verbatim as JSON strings. No description, note, prep
-# or attachment text is rendered, and no address or term of the inputs. The
+# or attachment text is rendered, and no address or term of the inputs (WP5 D2;
+# the history renders version metadata only, by the WP-SERIESCTX ruling). The
 # `pulse` section is rendered by the project-report reads' own renderers.
 
 
@@ -1287,6 +1409,34 @@ def _pulse_payload(section: PulseContext) -> dict[str, object]:
     }
 
 
+def _history_payload(history: MeetingHistory) -> dict[str, object]:
+    return {
+        "basis": history.basis.value,
+        "occurrences": [
+            {
+                "meeting_id": occurrence.meeting_id,
+                "title": occurrence.title,
+                "start_at": format_rfc3339(occurrence.start_at),
+                "basis": occurrence.basis.value,
+                "prep": (
+                    None
+                    if occurrence.prep is None
+                    else {
+                        "prep_version_id": occurrence.prep.prep_version_id,
+                        "version_number": occurrence.prep.version_number,
+                    }
+                ),
+                "notes": (
+                    None if occurrence.note is None else occurrence.note.model_dump(mode="json")
+                ),
+            }
+            for occurrence in history.occurrences
+        ],
+        "occurrences_total": history.occurrences_total,
+        "truncated": history.truncated,
+    }
+
+
 def _meeting_payload(context: MeetingContext) -> dict[str, object]:
     meeting = context.meeting
     return {
@@ -1324,6 +1474,7 @@ def _meeting_payload(context: MeetingContext) -> dict[str, object]:
         },
         "communications": _communications_payload(context.communications),
         "pulse": _pulse_payload(context.pulse),
+        "history": _history_payload(context.history),
     }
 
 
@@ -1344,6 +1495,7 @@ def context_payload(answer: MeetingContextAnswer) -> dict[str, object]:
             "title_terms_rule": TITLE_TERMS_RULE,
             "ranking_rule": RANKING_RULE,
             "status_rule": RULE_VERSION,
+            "history_rule": HISTORY_RULE,
             "automated_senders_count": answer.versions.automated_senders_count,
             "recall_notes": list(RECALL_NOTES),
         },

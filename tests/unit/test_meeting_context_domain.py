@@ -2,7 +2,8 @@
 
 The lookback window and its clipping at the read instant, the title terms
 (`meeting_title_terms_v1`: the generic list, the stop words, no numbers, at
-most eight) and the identifier inputs (source order, the bare kinds excluded by
+most eight; v2, WP-RANK, adds each term's rarity class and the match strength
+those classes decide) and the identifier inputs (source order, the bare kinds excluded by
 ruling D4, at most twenty, the 20,000-character scan of ruling D14). Every
 title and text is synthetic.
 """
@@ -21,8 +22,11 @@ from my_pa.domain.communications.identifiers import (
     TechnicalIdentifier,
 )
 from my_pa.domain.meeting.context import (
+    COMMON_TERM_MAX_PERCENT,
+    COUNTED_TERM_CLASSES,
     DEFAULT_LOOKBACK_DAYS,
     DEFAULT_PER_MEETING_LIMIT,
+    DISTINCTIVE_TERM_MAX_PERCENT,
     ENGLISH_STOP_WORDS,
     EXCLUDED_IDENTIFIER_KINDS,
     GENERIC_MEETING_TERMS,
@@ -38,9 +42,12 @@ from my_pa.domain.meeting.context import (
     ContextText,
     ContextTextSource,
     TitleMatch,
+    TitleTermClass,
+    classify_title_term,
     lookback_window,
     parse_automated_senders,
     select_context_identifiers,
+    title_match_strength,
     title_terms,
 )
 
@@ -62,7 +69,7 @@ def test_the_bounds_are_the_design_values() -> None:
     assert IDENTIFIER_SCAN_CHARACTERS == 20_000
     assert MAX_CONTEXT_IDENTIFIERS == 20
     assert MAX_TITLE_TERMS == 8
-    assert TITLE_TERMS_RULE == "meeting_title_terms_v1"
+    assert TITLE_TERMS_RULE == "meeting_title_terms_v2"
 
 
 # ------------------------------------------------------------------ window
@@ -283,3 +290,86 @@ def test_automated_senders_parse_to_distinct_case_folded_addresses() -> None:
             parse_automated_senders(invalid)
     with pytest.raises(ValueError, match="at most 50"):
         parse_automated_senders(f"{many},extra@example.com")
+
+
+# ---- WP-RANK: title-terms rule v2, the rarity classes and the match strength ------------
+
+D, C, U, X = (
+    TitleTermClass.DISTINCTIVE,
+    TitleTermClass.COMMON,
+    TitleTermClass.UBIQUITOUS,
+    TitleTermClass.ABSENT,
+)
+
+
+def test_the_rarity_thresholds_are_the_ruled_values() -> None:
+    assert (DISTINCTIVE_TERM_MAX_PERCENT, COMMON_TERM_MAX_PERCENT) == (2, 20)
+    assert [kind.value for kind in TitleTermClass] == [
+        "distinctive",
+        "common",
+        "ubiquitous",
+        "absent",
+    ]
+    assert {D, C, X} == COUNTED_TERM_CLASSES
+
+
+@pytest.mark.parametrize(
+    ("frequency", "total", "expected"),
+    [
+        (0, 0, X),
+        (0, 1000, X),
+        (1, 1000, D),
+        (20, 1000, D),  # exactly 2%: distinctive
+        (21, 1000, C),  # just over
+        (200, 1000, C),  # exactly 20%: common
+        (201, 1000, U),  # just over
+        (1000, 1000, U),
+        (1, 1, U),  # a one-message corpus: every held term is in all of it
+        (1, 50, D),  # 2% of 50
+        (2, 50, C),
+        (10, 50, C),  # 20% of 50
+        (11, 50, U),
+        # The brief's shape, synthetic counts: a signature word, a project code, two topics.
+        (6189, 7712, U),
+        (899, 7712, C),
+        (51, 7712, D),
+        (1, 7712, D),
+    ],
+)
+def test_each_term_is_classed_by_its_document_frequency(
+    frequency: int, total: int, expected: TitleTermClass
+) -> None:
+    assert classify_title_term(frequency, total) is expected
+
+
+@pytest.mark.parametrize(("frequency", "total"), [(-1, 10), (11, 10)])
+def test_an_impossible_frequency_is_refused(frequency: int, total: int) -> None:
+    with pytest.raises(ValueError, match="document frequency"):
+        classify_title_term(frequency, total)
+
+
+@pytest.mark.parametrize(
+    ("matched", "counted_terms", "expected"),
+    [
+        # The brief's scenario: project code (common) + company (ubiquitous) is not strong.
+        ((C, U), 3, TitleMatch.WEAK),
+        ((U,), 3, TitleMatch.NONE),  # only the ubiquitous word: no title match
+        ((C,), 3, TitleMatch.WEAK),  # only common terms: weak
+        ((C, C), 3, TitleMatch.WEAK),  # two common terms: still weak
+        ((D, C), 3, TitleMatch.STRONG),  # a distinctive term and another counted one
+        ((D, D), 3, TitleMatch.STRONG),
+        ((D, U), 3, TitleMatch.WEAK),  # the ubiquitous one never counts
+        ((D,), 3, TitleMatch.WEAK),  # one distinctive of several counted terms
+        ((D,), 1, TitleMatch.STRONG),  # the Meeting's only counted term
+        ((D, U), 1, TitleMatch.STRONG),
+        ((C,), 1, TitleMatch.WEAK),  # a one-term title of a common word
+        ((), 0, TitleMatch.NONE),
+        ((D,), 2, TitleMatch.WEAK),  # the other counted term is absent: still one of two
+        ((X,), 2, TitleMatch.WEAK),  # (an absent term matches nothing when classed)
+        ((U, U), 0, TitleMatch.NONE),  # an all-ubiquitous title never matches
+    ],
+)
+def test_the_title_match_strength_of_rule_v2(
+    matched: tuple[TitleTermClass, ...], counted_terms: int, expected: TitleMatch
+) -> None:
+    assert title_match_strength(matched, counted_terms) is expected

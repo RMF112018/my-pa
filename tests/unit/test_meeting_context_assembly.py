@@ -14,7 +14,10 @@ communications plane `FakeCommunications`, whose candidate statement is canned
   identifiers in the Meeting's own order, the limit, `matched_total` and
   `truncated`, and **never a snippet of a withheld or truncated body** (the
   assembler's own guard, whatever the statement returns);
-* the provider binding states and `not_found`.
+* the provider binding states and `not_found`;
+* (WP-RANK) every title term of the batch classed in one frequency read, only
+  the distinctive and common terms asked, the distinctive ones named, and the
+  per-class counts (never the words) answered.
 
 Every value is synthetic.
 """
@@ -42,6 +45,7 @@ from my_pa.contracts.ports import (
     CommunicationProjection,
     MeetingContextCandidateRow,
     MeetingProviderReviewMarkRecord,
+    TitleTermFrequencies,
 )
 from my_pa.domain.meeting.model import MeetingCreateRequest, normalize_attendee
 from tests.conftest import World
@@ -253,7 +257,8 @@ def test_one_query_for_the_batch_with_self_excluded_and_the_bridge_added() -> No
     first = query.meetings[0]
     assert set(first.addresses) == {(A, A), (SHARP_KEY, SHARP_KEY), (SHARP_STORED, SHARP_KEY)}
     assert first.identifiers == (("rfi", "7"),)
-    assert first.title_terms == ("Coordination",)
+    # WP-RANK: "Coordination" is in no message of the fake: absent, asked, not distinctive.
+    assert (first.title_terms, first.distinctive_title_terms) == (("Coordination",), ())
     assert (query.limit, query.identifier_version) == (15, "comms_identifiers_v2")
     contexts = answer.meetings  # type: ignore[attr-defined]
     assert [c.meeting.meeting_id for c in contexts] == [asking, nothing, third]
@@ -300,6 +305,7 @@ def test_nothing_to_ask_issues_no_candidate_statement() -> None:
     f = Fixture()
     answer = f.read([f.meeting(title="Weekly sync")])
     assert f.mail.context_calls == []
+    assert f.mail.title_frequency_calls == []  # WP-RANK: no term, no frequency read
     assert answer.meetings[0].communications.messages == ()  # type: ignore[attr-defined]
 
 
@@ -408,3 +414,50 @@ def test_automated_senders_reach_the_query_and_only_their_count_the_answer() -> 
     assert versions["automated_senders_count"] == 2
     assert versions["ranking_rule"] == "meeting_context_rank_v2"
     assert "robot" not in repr(context_payload(answer)).lower()
+
+
+# ---- WP-RANK: the title-term classes ----------------------------------------------------
+
+
+def test_title_terms_are_classed_once_per_batch_and_only_counted_ones_are_asked() -> None:
+    f = Fixture()
+    # Of 1,000 visible messages: a distinctive, a ubiquitous, a common and an absent word.
+    f.mail.title_frequencies = TitleTermFrequencies(
+        total=1000, by_term={"Harbor": 5, "Acme": 900, "Pier": 100, "Zinc": 0}
+    )
+    rich = f.meeting(title="Acme Harbor Pier Zinc")
+    common = f.meeting(title="Acme Pier", emails=(A,))
+    ubiquitous = f.meeting(title="Acme weekly")
+    answer = f.read([rich, common, ubiquitous])
+    assert f.mail.title_frequency_calls == [("Acme", "Harbor", "Pier", "Zinc")]
+    (query,) = f.mail.context_calls
+    asked = {m.ordinal: (m.title_terms, m.distinctive_title_terms) for m in query.meetings}
+    assert asked == {
+        0: (("Harbor", "Pier", "Zinc"), ("Harbor",)),
+        1: (("Pier",), ()),
+        2: ((), ()),
+    }
+    contexts = answer.meetings  # type: ignore[attr-defined]
+    classes = [c.communications.inputs.title_term_classes for c in contexts]
+    assert [(k.distinctive, k.common, k.ubiquitous, k.absent) for k in classes] == [
+        (1, 1, 1, 1),
+        (0, 1, 1, 0),
+        (0, 0, 1, 0),
+    ]
+    # The raw count is unchanged; an all-ubiquitous title still asks (its state is `ok`).
+    assert [c.communications.inputs.title_terms for c in contexts] == [4, 2, 1]
+    assert contexts[2].communications.state.value == "ok"
+    payload = context_payload(answer)  # type: ignore[arg-type]
+    first = payload["meetings"][0]["communications"]["inputs"]  # type: ignore[index]
+    assert first["title_term_classes"] == {  # type: ignore[index]
+        "distinctive": 1,
+        "common": 1,
+        "ubiquitous": 1,
+        "absent": 1,
+    }
+    rendered = repr(
+        [m["communications"]["inputs"] for m in payload["meetings"]]  # type: ignore[index,union-attr]
+    ).lower()
+    for word in ("acme", "harbor", "pier", "zinc"):
+        assert word not in rendered
+    assert context_payload(answer)["versions"]["title_terms_rule"] == "meeting_title_terms_v2"  # type: ignore[index]

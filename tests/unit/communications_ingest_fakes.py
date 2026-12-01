@@ -70,6 +70,7 @@ from my_pa.contracts.ports import (
     MeetingContextCandidateQuery,
     MeetingContextCandidateRow,
     RepositoryFailureError,
+    TitleTermFrequencies,
     UnitOfWork,
 )
 from my_pa.domain.files.errors import FilesRefusal
@@ -267,6 +268,9 @@ class IngestWorld:
     search_calls: list[CommunicationSearchQuery] = field(default_factory=list)
     #: The WP5 context statement's answers, canned per Meeting ordinal, and its calls.
     context_rows: list[MeetingContextCandidateRow] = field(default_factory=list)
+    #: WP-RANK: canned title-term frequencies; `None` models them from `messages`.
+    title_frequencies: TitleTermFrequencies | None = None
+    title_frequency_calls: list[tuple[str, ...]] = field(default_factory=list)
     context_calls: list[MeetingContextCandidateQuery] = field(default_factory=list)
 
     def write(self, name: str) -> None:
@@ -1539,6 +1543,32 @@ class FakeCommunications(CommunicationsRepository):
             if re.search(pattern, p.address)
         }
         return tuple(sorted(found)[:limit])
+
+    def title_term_frequencies(
+        self, principal_id: str, terms: Sequence[str]
+    ) -> TitleTermFrequencies:
+        """Canned when `title_frequencies` is set; else each term as a whole word, any case.
+
+        The model has no stemmer: it agrees with PostgreSQL's `english` match
+        only for a word the stemmer leaves whole on both sides (the parity
+        test asks only such words).
+        """
+        self.w.title_frequency_calls.append(tuple(terms))
+        if self.w.title_frequencies is not None:
+            return self.w.title_frequencies
+        visible = self.w.mine(principal_id, self.w.messages)
+        words = [
+            set(
+                re.findall(
+                    r"[^\W_]+", f"{m.subject or ''} {m.projection.search_text or ''}".lower()
+                )
+            )
+            for m in visible
+        ]
+        return TitleTermFrequencies(
+            total=len(visible),
+            by_term={t: sum(1 for held in words if t.lower() in held) for t in sorted(set(terms))},
+        )
 
     def context_candidates(
         self, principal_id: str, query: MeetingContextCandidateQuery

@@ -73,6 +73,8 @@ SELF: Final = "owner.ctx@example.test"
 NUMBER: Final = "SYN-4417"
 #: A Meeting three hours before the read instant: its window is days 7-21, 09:00.
 START: Final = NOW - timedelta(hours=3)
+#: WP-RANK: neutral messages outside every window that pad each scene's corpus.
+BACKGROUND: Final = 500
 
 
 @dataclass
@@ -154,6 +156,9 @@ def scene_for(disposable_database: str) -> Iterator[Scene]:
             participants=(("from", SELF), ("to", C)),
             lanes=(("sent", "verified"),),
         )
+        # WP-RANK: a corpus large enough that a word in a handful of the scene's
+        # messages is distinctive (at most 2%), as in a real mailbox.
+        mail.background(BACKGROUND)
         yield Scene(runtime=runtime, mine=mine, theirs=theirs, mail=mail)
     finally:
         runtime.close()
@@ -485,6 +490,8 @@ def _candidate_ids(scene: Scene, **criteria: Any) -> list[str]:  # noqa: ANN401
     values: dict[str, Any] = {"addresses": (), "identifiers": (), "title_terms": ()}
     values["project_number"] = None
     values.update(criteria)
+    # WP-RANK: every term asked as distinctive (the v1 strength; membership is unchanged).
+    values.setdefault("distinctive_title_terms", values["title_terms"])
     with scene.engine.connect() as connection:
         rows = SqlCommunicationsRepository(connection).context_candidates(
             scene.principal_id,
@@ -547,6 +554,7 @@ def test_english_stems_each_title_term(scene: Scene) -> None:
                         identifiers=(),
                         title_terms=("meetings",),
                         project_number=None,
+                        distinctive_title_terms=("meetings",),
                     ),
                 ),
                 identifier_version=IDENTIFIER_VERSION,
@@ -601,6 +609,7 @@ def test_the_simple_text_is_built_once_per_message_not_per_meeting(scene: Scene)
                 identifiers=(("rfi", str(k)),),
                 title_terms=("slab",),
                 project_number=NUMBER,
+                distinctive_title_terms=("slab",),
             )
             for k in range(10)
         ),
@@ -617,8 +626,9 @@ def test_the_simple_text_is_built_once_per_message_not_per_meeting(scene: Scene)
             "EXPLAIN (ANALYZE, FORMAT JSON) " + statement, parameters
         ).scalar_one()
     evaluated = _evaluations(plan["Plan"], _SIMPLE_TSVECTOR)
-    # The fixture's message and these 30: every message of the partition.
-    assert 0 < evaluated <= 31, evaluated
+    # The fixture's message, the background (WP-RANK) and these 30: every message
+    # of the partition.
+    assert 0 < evaluated <= 31 + BACKGROUND, evaluated
 
 
 # ---- batch isolation (WP5-R1 F-2) ------------------------------------------------------
@@ -641,6 +651,7 @@ def _isolated_input(ordinal: int, k: int, *, days: tuple[int, int]) -> MeetingCo
         identifiers=(identifier,),
         title_terms=(term,),
         project_number=number,
+        distinctive_title_terms=(term,),
     )
 
 
@@ -913,6 +924,7 @@ def test_the_statement_refuses_a_withheld_bodys_text_even_without_the_check(
                         identifiers=(("rfi", "4"),),
                         title_terms=(),
                         project_number=None,
+                        distinctive_title_terms=(),
                     ),
                 ),
                 identifier_version=IDENTIFIER_VERSION,
@@ -1032,8 +1044,11 @@ def test_one_meeting_costs_the_same_statements_as_ten(scene: Scene) -> None:
     # (coverage) + self + bridge + the candidate statement + the lanes; WP-MCS: + 2,
     # the mail status. Before any status pass: the state row's read and the
     # count of messages lacking a row (the join is skipped, nothing is computed);
-    # with a state row but no full pass, + 1 (WP-MCS C1, F-2).
-    assert len(one) == len(ten) == 16 + _SOURCES
+    # with a state row but no full pass, + 1 (WP-MCS C1, F-2). WP-RANK: + 1, the
+    # title-term frequencies of the whole batch.
+    assert len(one) == len(ten) == 17 + _SOURCES
+    assert sum("term_messages" in s for s, _ in one) == sum("term_messages" in s for s, _ in ten)
+    assert sum("term_messages" in s for s, _ in ten) == 1
     # WP-MCS C1 (F-2): a state row but no full pass yet (a run that left keys due):
     # the state row's read alone -- its finals not evaluated, the join skipped.
     restatus = CommunicationsRestatus(unit_of_work=unit_of_work(scene.engine))
@@ -1044,7 +1059,7 @@ def test_one_meeting_costs_the_same_statements_as_ten(scene: Scene) -> None:
         assert answer.meetings[0].communications.status_summary is None
     with _statements(scene.engine) as ten:
         assert len(scene.read(ids).meetings) == 10
-    assert len(one) == len(ten) == 15 + _SOURCES
+    assert len(one) == len(ten) == 16 + _SOURCES
     # Computed: the state row (with its stale count) and the status join.
     restatus.restatus(scene.principal_id)
     with _statements(scene.engine) as one:
@@ -1054,7 +1069,7 @@ def test_one_meeting_costs_the_same_statements_as_ten(scene: Scene) -> None:
     with _statements(scene.engine) as ten:
         answer = scene.read(ids)
         assert all(m.communications.status_summary for m in answer.meetings)
-    assert len(one) == len(ten) == 16 + _SOURCES
+    assert len(one) == len(ten) == 17 + _SOURCES
     assert sum("communication_status_messages" in s for s, _ in ten) == 2
 
 
@@ -1072,7 +1087,7 @@ def test_every_statement_reaches_the_partition_for_every_table_it_names(scene: S
     CommunicationsRestatus(unit_of_work=unit_of_work(scene.engine)).restatus(scene.principal_id)
     with _statements(scene.engine) as seen:
         scene.read(ids[:2])
-    assert len(seen) == 16 + _SOURCES
+    assert len(seen) == 17 + _SOURCES
     (candidate,) = [s for s, _ in seen if "number_hits" in s]
     aliases = [
         alias for table, alias in _TABLE.findall(candidate) if table == "communication_messages"
@@ -1119,7 +1134,7 @@ def test_the_payload_states_rules_and_never_an_input_address(scene: Scene) -> No
     assert isinstance(versions, dict)
     assert (versions["address_rule"], versions["title_terms_rule"]) == (
         "casefold_bridge_v1",
-        "meeting_title_terms_v1",
+        "meeting_title_terms_v2",
     )
     assert payload["self_addresses"] == {
         "state": "derived",

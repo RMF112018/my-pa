@@ -10,13 +10,21 @@ What a Meeting contributes to its communications context, decided without IO
   min(floor_s(start_at), floor_s(now))]`, inclusive at both ends and in whole
   seconds. An upcoming Meeting's window is clipped at the read instant, so the
   future never reads as a coverage gap (`clipped_to_now`);
-* **the title terms** (`title_terms`, rule `meeting_title_terms_v1`): the
+* **the title terms** (`title_terms`, rule `meeting_title_terms_v2`): the
   title's words, case-folded, minus the closed `GENERIC_MEETING_TERMS`, minus
   the PostgreSQL `english` stop words (`ENGLISH_STOP_WORDS`, a byte copy of
   `tsearch_data/english.stop`, so a dropped word is exactly one the server would
   drop) and minus pure numbers; distinct, in first-occurrence order, at most
   `MAX_TITLE_TERMS`. Title terms are always a criterion, as the lowest tier
   (D13);
+* **the title-term rarity** (WP-RANK, rule v2; `classify_title_term`): each
+  term's document frequency over the Principal's visible messages, under the
+  same `english` normalization as the match, classes it `distinctive` (in at
+  most `DISTINCTIVE_TERM_MAX_PERCENT` percent of them, and in at least one),
+  `common` (at most `COMMON_TERM_MAX_PERCENT` percent), `ubiquitous` (more)
+  or `absent` (in none). Every class but `ubiquitous` is *counted*: a
+  ubiquitous term is never asked and never matches, while an absent one is
+  asked (it cannot match, but it keeps a title from being one-term);
 * **the identifier inputs** (`select_context_identifiers`): the technical
   identifiers in the title, the prep head, the note head and the description
   (contract section 15, and the description by ruling Q2), each field scanned
@@ -27,9 +35,11 @@ What a Meeting contributes to its communications context, decided without IO
   `MAX_CONTEXT_IDENTIFIERS` are kept;
 * **the ranking rule** (`RANKING_RULE`, WP5-2 V2-1): `meeting_context_rank_v2`,
   a seven-rung tier ladder over participants, identifiers or the Project
-  number, and the title match strength (`TitleMatch`: `strong` when at least
-  two distinct title terms match, or a Meeting's one term does; `weak` when
-  one of several does). v1 was ruling D5's four tiers;
+  number, and the title match strength (`TitleMatch`, `title_match_strength`;
+  under title-terms rule v2: `strong` when a distinctive term matches together
+  with another distinct counted term, or is the Meeting's only counted term;
+  `weak` when counted terms match otherwise; `none` without a counted term).
+  v1 was ruling D5's four tiers;
 * **the automated senders** (`parse_automated_senders`, WP5-2 V2-2): the
   setting's exact addresses, case-folded; a message from one is demoted
   after every other, never hidden.
@@ -40,7 +50,7 @@ Pure: no IO, no clock (`now` is a parameter), no persistence.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -54,8 +64,11 @@ from my_pa.domain.communications.identifiers import (
 )
 
 __all__ = [
+    "COMMON_TERM_MAX_PERCENT",
+    "COUNTED_TERM_CLASSES",
     "DEFAULT_LOOKBACK_DAYS",
     "DEFAULT_PER_MEETING_LIMIT",
+    "DISTINCTIVE_TERM_MAX_PERCENT",
     "ENGLISH_STOP_WORDS",
     "EXCLUDED_IDENTIFIER_KINDS",
     "GENERIC_MEETING_TERMS",
@@ -74,9 +87,12 @@ __all__ = [
     "ContextTextSource",
     "ContextWindow",
     "TitleMatch",
+    "TitleTermClass",
+    "classify_title_term",
     "lookback_window",
     "parse_automated_senders",
     "select_context_identifiers",
+    "title_match_strength",
     "title_terms",
 ]
 
@@ -133,7 +149,9 @@ def lookback_window(start_at: datetime, lookback_days: int, now: datetime) -> Co
 # ---------------------------------------------------------------- title terms
 
 #: The versioned title-terms rule an answer states (`versions.title_terms_rule`).
-TITLE_TERMS_RULE: Final = "meeting_title_terms_v1"
+#: v2 (WP-RANK): the same terms, each classed by its rarity (`classify_title_term`),
+#: and the title match strength decided by those classes (`title_match_strength`).
+TITLE_TERMS_RULE: Final = "meeting_title_terms_v2"
 
 #: Words that name the kind of meeting, not its subject (design section 3.10).
 #: Closed and versioned with `TITLE_TERMS_RULE`.
@@ -308,7 +326,7 @@ _WORD: Final = re.compile(r"[^\W_]+")
 
 
 def title_terms(title: str) -> tuple[str, ...]:
-    """The subject words of a Meeting title, at most `MAX_TITLE_TERMS` (rule v1).
+    """The subject words of a Meeting title, at most `MAX_TITLE_TERMS` (unchanged in rule v2).
 
     Each term is the word as the title writes it (its first occurrence), and
     the server normalizes it (WP5-R1 F-6): the `english` configuration of the
@@ -334,6 +352,51 @@ def title_terms(title: str) -> tuple[str, ...]:
     return tuple(terms)
 
 
+# ------------------------------------------------------------ title-term rarity
+
+#: WP-RANK: a term in at most this percent of the Principal's visible messages
+#: (and in at least one) is `distinctive`. Versioned with `TITLE_TERMS_RULE`.
+DISTINCTIVE_TERM_MAX_PERCENT: Final = 2
+#: WP-RANK: a term in more than `DISTINCTIVE_TERM_MAX_PERCENT` and at most this
+#: percent is `common`; in more, `ubiquitous` (a company name in every
+#: signature). Versioned with `TITLE_TERMS_RULE`.
+COMMON_TERM_MAX_PERCENT: Final = 20
+
+
+class TitleTermClass(StrEnum):
+    """How rare a title term is among the Principal's visible messages (rule v2)."""
+
+    DISTINCTIVE = "distinctive"
+    COMMON = "common"
+    UBIQUITOUS = "ubiquitous"
+    #: In no visible message: it cannot match now, but it still counts (rarer
+    #: than any distinctive term; a title's other term alone is not its whole).
+    ABSENT = "absent"
+
+
+#: The classes whose terms are asked and counted; a ubiquitous term never counts.
+COUNTED_TERM_CLASSES: Final = frozenset(
+    {TitleTermClass.DISTINCTIVE, TitleTermClass.COMMON, TitleTermClass.ABSENT}
+)
+
+
+def classify_title_term(frequency: int, total: int) -> TitleTermClass:
+    """A term in `frequency` of the Principal's `total` visible messages, classed.
+
+    The boundaries are inclusive and exact (integer arithmetic): a term in
+    exactly 2% is distinctive, in exactly 20% common.
+    """
+    if frequency < 0 or total < frequency:
+        raise ValueError("a document frequency is between 0 and the total")
+    if frequency == 0:
+        return TitleTermClass.ABSENT
+    if frequency * 100 <= DISTINCTIVE_TERM_MAX_PERCENT * total:
+        return TitleTermClass.DISTINCTIVE
+    if frequency * 100 <= COMMON_TERM_MAX_PERCENT * total:
+        return TitleTermClass.COMMON
+    return TitleTermClass.UBIQUITOUS
+
+
 # -------------------------------------------------------------------- ranking
 
 #: The versioned ranking rule an answer states (`versions.ranking_rule`, WP5-2 V2-1).
@@ -346,6 +409,26 @@ class TitleMatch(StrEnum):
     STRONG = "strong"
     WEAK = "weak"
     NONE = "none"
+
+
+def title_match_strength(matched: Collection[TitleTermClass], counted_terms: int) -> TitleMatch:
+    """A message's title match under rule v2 (the candidate statement's SQL, stated in Python).
+
+    `matched`: the classes of the distinct (normalized) Meeting terms the
+    message holds; `counted_terms`: how many distinct counted (every class but
+    ubiquitous) terms the Meeting asks. A ubiquitous term never counts.
+    `strong`: a distinctive term matched, with another distinct counted term
+    or as the Meeting's only counted term. `weak`: counted terms matched
+    otherwise (only common ones, or one distinctive of several). `none`:
+    no counted term matched. (An absent term matches nothing when classed; one
+    that a message gained since counts as a common one would.)
+    """
+    counted = [kind for kind in matched if kind in COUNTED_TERM_CLASSES]
+    if not counted:
+        return TitleMatch.NONE
+    if TitleTermClass.DISTINCTIVE in counted and (len(counted) >= 2 or counted_terms == 1):
+        return TitleMatch.STRONG
+    return TitleMatch.WEAK
 
 
 #: At most this many automated sender addresses (V2-2).

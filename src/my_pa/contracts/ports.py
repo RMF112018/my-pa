@@ -687,6 +687,7 @@ __all__ = [
     "TaskManagementUnitOfWork",
     "TimelineLinkRevision",
     "TimelineNativeEvent",
+    "TitleTermFrequencies",
     "TraceRepository",
     "TransactionConflictError",
     "TransferBegin",
@@ -15326,8 +15327,12 @@ class MeetingContextCandidateInput:
     spelling (ruling D11); the participant overlap counts distinct keys.
     `identifiers` are `(kind, value)` pairs under the query's
     `identifier_version`. `title_terms` are OR'ed, each under the `english`
-    configuration (Manager ruling A-3); `project_number` is one exact `simple`
-    term (ruling D6), `None` without one.
+    configuration (Manager ruling A-3): under title-terms rule v2 (WP-RANK)
+    only the Meeting's counted terms (every rarity class but ubiquitous).
+    `distinctive_title_terms` is the distinctive subset of `title_terms`: a
+    match is `strong` only when one of them matches (with another distinct
+    term of `title_terms`, or as the only one). `project_number` is one exact
+    `simple` term (ruling D6), `None` without one.
     """
 
     ordinal: int
@@ -15337,6 +15342,20 @@ class MeetingContextCandidateInput:
     identifiers: tuple[tuple[str, str], ...]
     title_terms: tuple[str, ...]
     project_number: str | None
+    distinctive_title_terms: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class TitleTermFrequencies:
+    """WP-RANK: how many of the Principal's visible messages hold each title term.
+
+    `total` counts the visible messages; `by_term` each asked term's document
+    frequency, under the `english` normalization the title match uses (0 for
+    a term the configuration drops).
+    """
+
+    total: int
+    by_term: Mapping[str, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -15904,6 +15923,18 @@ class CommunicationsRepository(ABC):
         so only an address that needs a bridge is read; sorted by code point.
         The caller passes it, so persistence never imports the communications
         slice (`test_communications_source_scope`).
+        """
+
+    @abstractmethod
+    def title_term_frequencies(
+        self, principal_id: str, terms: Sequence[str]
+    ) -> TitleTermFrequencies:
+        """WP-RANK: each term's document frequency and the visible total, in one statement.
+
+        Over the Principal's visible messages (the fixture-retirement
+        partition), each term matched exactly as the candidate statement
+        matches a title term: its stored `english` document against the
+        term's quoted `english` query.
         """
 
     @abstractmethod

@@ -9,19 +9,21 @@ Meeting core, the provider binding state, the communications section and the
 (`ProjectReportReads.context_summaries`, ruling D7), which reads every version
 through `project_report_current_derivations`.
 
-**Set-based.** A batch costs 14 statements plus one per communications source,
+**Set-based.** A batch costs 15 statements plus one per communications source,
 constant in the number of Meetings (1 to `MAX_CONTEXT_MEETINGS`): the seven of
 `read_context_inputs`, the two version reads, the coverage reads (one plus one
-per source), the self addresses, the C9 bridge, the one candidate statement
+per source), the self addresses, the C9 bridge, (WP-RANK) the one title-term
+frequency statement for every term of the batch (skipped when no Meeting has a
+title term; every count here includes it), the one candidate statement
 for every Meeting and the lanes of the returned messages (both skipped when
 nothing is asked or nothing is returned); and (WP-MCS) the mail status, 1 or
 2 more by its state (WP-MCS C1, F-2). Computed (a full pass recorded): the
 state row, which also answers the final conversation status of every matched
 conversation, and the status join of the returned messages (skipped when
-none is returned): 16 plus one per source. A state row but no full pass yet:
+none is returned): 17 plus one per source. A state row but no full pass yet:
 the state row alone, its finals not evaluated and no join (nothing is
-answered): 15 plus one per source. No state row: its read, then a count of
-the messages lacking a row, and no join: 16 plus one per source. A constant
+answered): 16 plus one per source. No state row: its read, then a count of
+the messages lacking a row, and no join: 17 plus one per source. A constant
 count is not a constant cost: the candidate statement's work grows with the
 Meetings and their windows (WP5-R1 F-1, F-9). With the project-report reads on and a
 Meeting linked to a Project, the `pulse` section adds the `rfi` identifiers of
@@ -74,7 +76,16 @@ the Meetings.
   characters, `gmp`/`fpl` excluded, at most 20 (rulings D4, D14);
 * the Project number as one exact `simple` term (ruling D6);
 * the title terms, each under `english` (D13, A-3); since WP5-2 a match is
-  `strong` (two distinct terms, or the only one) or `weak`, and ranks by it.
+  `strong` or `weak`, and ranks by it. Since WP-RANK (title-terms rule
+  `meeting_title_terms_v2`) each term is first classed by its document
+  frequency over the Principal's visible messages (one statement per batch,
+  `classify_title_term`): a ubiquitous term is never asked and never counts,
+  every other is asked, and a match is `strong` only when a distinctive term
+  matches with another distinct counted term, or as the only counted one
+  (`title_match_strength`). A title of only common terms matches `weak` at
+  best (tiers 4, 5 and 7: below a participant-only match); one of only
+  ubiquitous terms asks no title term at all.
+  `inputs.title_term_classes` counts the terms per class, never the words.
 
 **The answer of a Meeting.** Its window (`lookback_window`, clipped at the read
 instant), the counts of its inputs (never the addresses or the terms), the
@@ -113,7 +124,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from typing import Final
@@ -152,6 +163,7 @@ from my_pa.contracts.ports import (
     MeetingContextCandidateQuery,
     MeetingContextCandidateRow,
     MeetingContextInput,
+    TitleTermFrequencies,
     UnitOfWork,
 )
 from my_pa.contracts.v1.meetings import MeetingProviderBindingView
@@ -171,6 +183,7 @@ from my_pa.domain.communications.identifiers import (
 )
 from my_pa.domain.communications.mail_status import RULE_VERSION, MailStatus
 from my_pa.domain.meeting.context import (
+    COUNTED_TERM_CLASSES,
     DEFAULT_LOOKBACK_DAYS,
     DEFAULT_PER_MEETING_LIMIT,
     MAX_CONTEXT_MEETINGS,
@@ -182,6 +195,8 @@ from my_pa.domain.meeting.context import (
     ContextTextSource,
     ContextWindow,
     TitleMatch,
+    TitleTermClass,
+    classify_title_term,
     lookback_window,
     select_context_identifiers,
     title_terms,
@@ -204,6 +219,7 @@ __all__ = [
     "ContextMessage",
     "ContextState",
     "ContextStatusSummary",
+    "ContextTitleTermClasses",
     "MatchReason",
     "MeetingContext",
     "MeetingContextAnswer",
@@ -388,6 +404,20 @@ class ContextIdentifierInput:
 
 
 @dataclass(frozen=True, slots=True)
+class ContextTitleTermClasses:
+    """WP-RANK: how many of a Meeting's title terms are in each rarity class; never the words.
+
+    The four sum to `ContextInputs.title_terms`. Only `distinctive` and
+    `common` terms are asked; a `strong` title match needs a distinctive one.
+    """
+
+    distinctive: int = 0
+    common: int = 0
+    ubiquitous: int = 0
+    absent: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class ContextInputs:
     """Counts of what a Meeting asked with; never the addresses or the terms."""
 
@@ -400,6 +430,8 @@ class ContextInputs:
     bridge_truncated: bool
     title_terms: int
     project_number: ProjectNumberUse
+    #: WP-RANK (title-terms rule v2): the title terms counted by rarity class.
+    title_term_classes: ContextTitleTermClasses = ContextTitleTermClasses()
 
 
 @dataclass(frozen=True, slots=True)
@@ -549,6 +581,25 @@ class _Plan:
     missing: tuple[MissingInput, ...]
     terms: tuple[str, ...]
     project_number: str | None
+    #: WP-RANK: each of `terms` classed by its rarity (`_classed`); empty before.
+    classes: tuple[TitleTermClass, ...] = ()
+
+    @property
+    def counted_terms(self) -> tuple[str, ...]:
+        """The terms asked (every class but ubiquitous), in title order."""
+        return tuple(
+            term
+            for term, kind in zip(self.terms, self.classes, strict=True)
+            if kind in COUNTED_TERM_CLASSES
+        )
+
+    @property
+    def distinctive_terms(self) -> tuple[str, ...]:
+        return tuple(
+            term
+            for term, kind in zip(self.terms, self.classes, strict=True)
+            if kind is TitleTermClass.DISTINCTIVE
+        )
 
     @property
     def asks(self) -> bool:
@@ -637,6 +688,27 @@ def _plan(
         missing=tuple(missing),
         terms=terms,
         project_number=meeting.project_number,
+    )
+
+
+def _classed(plan: _Plan, frequencies: TitleTermFrequencies) -> _Plan:
+    """The plan with each title term classed by its rarity (WP-RANK, rule v2)."""
+    classes = tuple(
+        classify_title_term(frequencies.by_term[term], frequencies.total) for term in plan.terms
+    )
+    counted = Counter(classes)
+    return replace(
+        plan,
+        classes=classes,
+        inputs=replace(
+            plan.inputs,
+            title_term_classes=ContextTitleTermClasses(
+                distinctive=counted[TitleTermClass.DISTINCTIVE],
+                common=counted[TitleTermClass.COMMON],
+                ubiquitous=counted[TitleTermClass.UBIQUITOUS],
+                absent=counted[TitleTermClass.ABSENT],
+            ),
+        ),
     )
 
 
@@ -926,6 +998,12 @@ class MeetingContextReads:
             )
             for meeting in found
         ]
+        # WP-RANK: every title term of the batch classed by its rarity, in one
+        # statement (skipped when no Meeting has a term).
+        terms = sorted({term for plan in plans for term in plan.terms})
+        if terms:
+            frequencies = communications.title_term_frequencies(principal_id, terms)
+            plans = [_classed(plan, frequencies) for plan in plans]
         bridged = bridge_addresses(
             stored[:MAX_BRIDGE_ADDRESSES], {key for plan in plans for key in plan.keys}
         )
@@ -940,8 +1018,9 @@ class MeetingContextReads:
                     for spelling in (key, *bridged.get(key, ()))
                 ),
                 identifiers=tuple((i.kind.value, i.value) for i in plan.identifiers),
-                title_terms=plan.terms,
+                title_terms=plan.counted_terms,
                 project_number=plan.project_number,
+                distinctive_title_terms=plan.distinctive_terms,
             )
             for ordinal, plan in enumerate(plans)
             if plan.asks
@@ -1117,6 +1196,12 @@ def _communications_payload(section: CommunicationsContext) -> dict[str, object]
             "identifier_scan_truncated": inputs.identifier_scan_truncated,
             "bridge_truncated": inputs.bridge_truncated,
             "title_terms": inputs.title_terms,
+            "title_term_classes": {
+                "distinctive": inputs.title_term_classes.distinctive,
+                "common": inputs.title_term_classes.common,
+                "ubiquitous": inputs.title_term_classes.ubiquitous,
+                "absent": inputs.title_term_classes.absent,
+            },
             "project_number": inputs.project_number.value,
         },
         "missing": [code.value for code in section.missing],

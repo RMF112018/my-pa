@@ -62,6 +62,7 @@ from tests.database.communications_search_world import NOW, World, at, unit_of_w
 from tests.database.project_report_reads_backstop import Backstop, current_derivations_backstop
 from tests.database.test_meeting_context_communications import (
     _SOURCES,
+    BACKGROUND,
     NUMBER,
     SELF,
     A,
@@ -88,8 +89,9 @@ from tests.unit.project_reports_reads_service_cases import (
 pytestmark = pytest.mark.database
 
 #: The communications part of a batch (WP5-C ruling C-1): 14 + 1 per source; WP-MCS: + 2,
-#: the mail status (the state row, then the count lacking one or the status join).
-COMMUNICATIONS_STATEMENTS: Final = 16 + _SOURCES
+#: the mail status (the state row, then the count lacking one or the status join);
+#: WP-RANK: + 1, the title-term frequencies.
+COMMUNICATIONS_STATEMENTS: Final = 17 + _SOURCES
 
 
 @pytest.fixture(autouse=True)
@@ -167,6 +169,7 @@ def scene(disposable_database: str) -> Iterator[PulseScene]:
             participants=(("from", SELF), ("to", C)),
             lanes=(("sent", "verified"),),
         )
+        mail.background(BACKGROUND)  # WP-RANK: the title words rare, as in a real mailbox
         base = Scene(runtime=runtime, mine=mine, theirs=theirs, mail=mail)
         built = PulseScene(base=base, reports=None)  # type: ignore[arg-type]
         built.reports = ReadsScene(

@@ -65,6 +65,7 @@ _FEATURE_BY_FAMILY: Final[Mapping[str, str]] = {
     "goodnotes": "goodnotes",
     "constraints": "constraints",
     "constraint_categories": "constraints",
+    "constraint_external_refs": "constraints",
     "project_controls": "constraints",
     "meetings": "meetings",
     "record_events": "record_events",

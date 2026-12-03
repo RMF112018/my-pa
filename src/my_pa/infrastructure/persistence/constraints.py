@@ -106,6 +106,7 @@ from my_pa.domain.project_controls.constraint import (
     ConstraintRecordQuality,
     ProjectConstraint,
 )
+from my_pa.domain.project_controls.external_ref import ExternalRefOrigin
 from my_pa.domain.project_controls.history import (
     ConstraintCategoryHistoryEntry,
     ConstraintCategoryMutationOperation,
@@ -160,6 +161,7 @@ from my_pa.domain.project_controls.sync import (
     compare_three_way,
 )
 from my_pa.domain.source.registry import issue_identifier
+from my_pa.infrastructure.persistence import constraint_external_refs as external_refs_persistence
 from my_pa.infrastructure.persistence.principal_scope import (
     capture_context,
     matching_partition_criterion,
@@ -4061,6 +4063,73 @@ class SqlConstraintManagementRepository(ConstraintManagementRepository):
             "constraint_version": constraint_version,
             "replayed": False,
         }
+
+    # --- external references: the log-row to Constraint pairing (WP-CEREF) ----
+
+    def list_external_refs(
+        self,
+        principal_id: str,
+        project_id: str,
+        *,
+        external_scope: str | None,
+        constraint_id: str | None,
+        include_retired: bool,
+        limit: int,
+        cursor: str | None,
+    ) -> dict[str, object] | None:
+        return external_refs_persistence.list_external_refs(
+            self._connection,
+            principal_id,
+            project_id,
+            external_scope=external_scope,
+            constraint_id=constraint_id,
+            include_retired=include_retired,
+            limit=limit,
+            cursor=cursor,
+        )
+
+    def resolve_external_refs(
+        self,
+        principal_id: str,
+        project_id: str,
+        external_scope: str,
+        row_keys: Sequence[str],
+    ) -> list[dict[str, object]]:
+        return external_refs_persistence.resolve_external_refs(
+            self._connection, principal_id, project_id, external_scope, row_keys
+        )
+
+    def bind_external_refs(
+        self,
+        principal_id: str,
+        project_id: str,
+        external_scope: str,
+        bindings: Sequence[Mapping[str, object]],
+        *,
+        origin: ExternalRefOrigin,
+        at: datetime,
+    ) -> list[dict[str, object]]:
+        return external_refs_persistence.bind_external_refs(
+            self._connection,
+            principal_id,
+            project_id,
+            external_scope,
+            bindings,
+            origin=origin,
+            at=at,
+        )
+
+    def unbind_external_ref(
+        self,
+        principal_id: str,
+        external_ref_id: str,
+        expected_version: int,
+        *,
+        at: datetime,
+    ) -> dict[str, object] | None:
+        return external_refs_persistence.unbind_external_ref(
+            self._connection, principal_id, external_ref_id, expected_version, at=at
+        )
 
 
 def _archived_at(category: ConstraintCategory) -> object:

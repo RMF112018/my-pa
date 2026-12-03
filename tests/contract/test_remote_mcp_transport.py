@@ -550,6 +550,9 @@ def test_canonical_tool_annotations_match_read_and_write_behavior(scene: Scene) 
         tool.name: tool for tool in published_tools(build_service(scene.world, scene.providers))
     }
     writes = {
+        # WP-CEREF: a bind inserts a pairing (additive); unbind is destructive below.
+        Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
+        Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
         Capability.SOURCES_ENROLL,
         Capability.CAPTURE_CREATE,
         Capability.CAPTURE_REVISE,
@@ -789,6 +792,8 @@ def test_canonical_tool_annotations_match_read_and_write_behavior(scene: Scene) 
         Capability.MEETINGS_PROVIDER_BIND,
         # WP3b-S4: a reconcile bind versions an existing Meeting.
         Capability.MEETINGS_PROVIDER_RECONCILE,
+        # WP-CEREF: unbind retires a pairing, a destructive write; bind is additive.
+        Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
     }
     for capability in Capability:
         tool = tools.get(capability.value)

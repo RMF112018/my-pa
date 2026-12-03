@@ -673,6 +673,9 @@ class IdKind(StrEnum):
     #: `tests/unit/test_identifiers.py`): none collides, none is a prefix of a
     #: prior member and no prior member is a prefix of it.
     COMMUNICATION_STATUS_OVERRIDE_EVENT = "csov"
+    #: WP-CEREF: one pairing of an external log row with a Constraint
+    #: (`constraint_external_refs`). Appended last: `IdKind` is append-only.
+    CONSTRAINT_EXTERNAL_REF = "cxr"
 
 
 class InvalidIdentifierError(ValueError):

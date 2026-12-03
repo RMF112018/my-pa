@@ -319,6 +319,11 @@ _SCOPELESS: frozenset[Capability] = frozenset(
         Capability.CONSTRAINT_SYNC_APPLY,
         Capability.CONSTRAINT_SYNC_ACKNOWLEDGE,
         Capability.CONSTRAINT_SYNC_RESOLVE,
+        # WP-CEREF: a pairing names a Project and a Constraint, never a source.
+        Capability.CONSTRAINT_EXTERNAL_REFS_LIST,
+        Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE,
+        Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
+        Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
         # Run 01's six public Project-controls names are Principal/Project-owned,
         # not source- or enrollment-owned. They therefore accept no caller-stated
         # source scope; application handlers added by later work packages enforce

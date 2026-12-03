@@ -388,6 +388,13 @@ from my_pa.domain.project_controls.constraint import (
     ConstraintLifecycleState,
     ConstraintRecordQuality,
 )
+from my_pa.domain.project_controls.external_ref import (
+    MAX_EXTERNAL_REF_BATCH,
+    MAX_EXTERNAL_ROW_KEY,
+    MAX_EXTERNAL_ROW_LABEL,
+    MAX_EXTERNAL_SCOPE,
+    is_opaque_external_token,
+)
 from my_pa.domain.project_controls.party import PartyKind, PartyRef
 from my_pa.domain.project_controls.read_models import (
     MAX_CURSOR_CHARACTERS,
@@ -11958,6 +11965,176 @@ class ResolveConstraintSyncConflict:
             raise InvalidRequestError(SafeDetail.SELECTOR)
 
 
+# --- external references: the log-row to Constraint pairing (WP-CEREF) -----
+
+
+def _external_token(value: object, maximum: int, detail: SafeDetail) -> None:
+    if not is_opaque_external_token(value, maximum):
+        raise InvalidRequestError(detail)
+
+
+def _external_row_label(value: object) -> None:
+    if value is None:
+        return
+    if not isinstance(value, str) or not value.strip() or len(value) > MAX_EXTERNAL_ROW_LABEL:
+        raise InvalidRequestError(SafeDetail.SELECTOR)
+
+
+@dataclass(frozen=True, slots=True)
+class ListConstraintExternalRefs:
+    """`constraint_external_refs.list`: one Project's pairings, newest key order.
+
+    Reads the My PA-held map between an external log's row keys and the
+    Project's Constraints. `external_scope` narrows to one workbook and
+    `constraint_id` to one Constraint; retired pairings are listed only when
+    asked for.
+    """
+
+    capability: ClassVar[Capability] = Capability.CONSTRAINT_EXTERNAL_REFS_LIST
+
+    project_id: str
+    external_scope: str | None = None
+    constraint_id: str | None = None
+    include_retired: bool = False
+    limit: int = MAX_SYNC_PAGE
+    cursor: str | None = None
+
+    def __post_init__(self) -> None:
+        _sync_identifier(self.project_id, IdKind.PROJECT, SafeDetail.PROJECT_ID)
+        if self.external_scope is not None:
+            _external_token(self.external_scope, MAX_EXTERNAL_SCOPE, SafeDetail.SELECTOR)
+        if self.constraint_id is not None:
+            _sync_identifier(self.constraint_id, IdKind.PROJECT_CONSTRAINT, SafeDetail.SELECTOR)
+        if not isinstance(self.include_retired, bool):
+            raise InvalidRequestError(SafeDetail.SELECTOR)
+        if self.cursor is not None and not isinstance(self.cursor, str):
+            raise InvalidRequestError(SafeDetail.CURSOR)
+        _sync_page(self.limit, self.cursor)
+
+
+@dataclass(frozen=True, slots=True)
+class ResolveConstraintExternalRefs:
+    """`constraint_external_refs.resolve`: which Constraint each log row key is paired with.
+
+    One call answers up to 100 row keys of one workbook: the paired Constraint
+    (id, code, title, state, due date) or `unbound`. A client holding a log
+    reads this instead of opening a map file.
+    """
+
+    capability: ClassVar[Capability] = Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "row_keys": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": MAX_EXTERNAL_REF_BATCH,
+                "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_EXTERNAL_ROW_KEY,
+                    "pattern": r"^\S+$",
+                },
+            }
+        }
+    )
+
+    project_id: str
+    external_scope: str
+    row_keys: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        _sync_identifier(self.project_id, IdKind.PROJECT, SafeDetail.PROJECT_ID)
+        _external_token(self.external_scope, MAX_EXTERNAL_SCOPE, SafeDetail.SELECTOR)
+        keys: object = self.row_keys
+        if not isinstance(keys, tuple) or not (1 <= len(keys) <= MAX_EXTERNAL_REF_BATCH):
+            raise InvalidRequestError(SafeDetail.SELECTOR)
+        for key in keys:
+            _external_token(key, MAX_EXTERNAL_ROW_KEY, SafeDetail.SELECTOR)
+
+
+@dataclass(frozen=True, slots=True)
+class BindConstraintExternalRefs:
+    """`constraint_external_refs.bind`: pair log rows with Constraints, up to 100 at once.
+
+    Additive: a pairing is inserted and an identical one is `unchanged`; a row
+    key or a Constraint that is already paired elsewhere is refused for that
+    pairing alone, and never replaced. Retire one first with `unbind`.
+    """
+
+    capability: ClassVar[Capability] = Capability.CONSTRAINT_EXTERNAL_REFS_BIND
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "bindings": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": MAX_EXTERNAL_REF_BATCH,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "external_row_key": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": MAX_EXTERNAL_ROW_KEY,
+                            "pattern": r"^\S+$",
+                        },
+                        "constraint_id": {"type": "string"},
+                        "external_row_label": {
+                            "type": ["string", "null"],
+                            "maxLength": MAX_EXTERNAL_ROW_LABEL,
+                        },
+                    },
+                    "required": ["external_row_key", "constraint_id"],
+                    "additionalProperties": False,
+                },
+            }
+        }
+    )
+
+    project_id: str
+    external_scope: str
+    bindings: tuple[Mapping[str, object], ...]
+
+    def __post_init__(self) -> None:
+        _sync_identifier(self.project_id, IdKind.PROJECT, SafeDetail.PROJECT_ID)
+        _external_token(self.external_scope, MAX_EXTERNAL_SCOPE, SafeDetail.SELECTOR)
+        items: object = self.bindings
+        if not isinstance(items, tuple) or not (1 <= len(items) <= MAX_EXTERNAL_REF_BATCH):
+            raise InvalidRequestError(SafeDetail.SELECTOR)
+        for binding in items:
+            if not isinstance(binding, Mapping) or not set(binding) <= {
+                "external_row_key",
+                "constraint_id",
+                "external_row_label",
+            }:
+                raise InvalidRequestError(SafeDetail.SELECTOR)
+            _external_token(
+                binding.get("external_row_key"), MAX_EXTERNAL_ROW_KEY, SafeDetail.SELECTOR
+            )
+            _sync_identifier(
+                binding.get("constraint_id"), IdKind.PROJECT_CONSTRAINT, SafeDetail.SELECTOR
+            )
+            _external_row_label(binding.get("external_row_label"))
+
+
+@dataclass(frozen=True, slots=True)
+class UnbindConstraintExternalRef:
+    """`constraint_external_refs.unbind`: retire one pairing (never deleted).
+
+    Compare-and-swap on `expected_version`; retiring an already retired pairing
+    is `unchanged`. A retired pairing frees its row key and its Constraint to be
+    paired again.
+    """
+
+    capability: ClassVar[Capability] = Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND
+
+    external_ref_id: str
+    expected_version: int
+
+    def __post_init__(self) -> None:
+        _sync_identifier(self.external_ref_id, IdKind.CONSTRAINT_EXTERNAL_REF, SafeDetail.SELECTOR)
+        _constraint_expected_version(self.expected_version)
+
+
 # --- the Constraint Management authoring plane (PC-CM-IMP-WP07) --------------
 #
 # Twelve commands, one per canonical mutation `application.constraint_management`
@@ -21001,6 +21178,10 @@ type Command = (
     | ApplyConstraintSync
     | AcknowledgeConstraintSync
     | ResolveConstraintSyncConflict
+    | ListConstraintExternalRefs
+    | ResolveConstraintExternalRefs
+    | BindConstraintExternalRefs
+    | UnbindConstraintExternalRef
     | CreateConstraintDraft
     | CreatePublishedConstraint
     | PublishConstraint

@@ -115,6 +115,11 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # UI-IMP-WP17 product-owned overlay; every read uses partition_criterion,
         # insert uses principal_bound_values.
         "infrastructure/persistence/canvas_workspace.py",
+        # WP-CEREF's log-row to Constraint pairing: every read through
+        # `principal_scoped`, the join through `matching_partition_criterion`, the
+        # retire through `partition_criterion`, the insert through
+        # `principal_bound_values`.
+        "infrastructure/persistence/constraint_external_refs.py",
         "infrastructure/persistence/capture.py",
         # CRL-WP-03's Capture root lifecycle repository. Every statement it
         # builds reaches the partition: the root lock, the latest-event and
@@ -526,6 +531,13 @@ STATEMENT_LEVEL: Final = frozenset(
 #: modules is reached only through an application path that has already resolved
 #: the Principal, which is the same argument the `QUARANTINED` entries make.
 PER_MODULE_ONLY: Final = {
+    "infrastructure/persistence/constraint_external_refs.py": (
+        "WP-CEREF: every SELECT composes `principal_scoped` over the pairing table "
+        "(and over `project_constraints` for the existence read), the one join "
+        "uses `matching_partition_criterion`, the retire UPDATE `partition_criterion`, "
+        "and the INSERT `principal_bound_values`. The bind loop's repeated reads "
+        "each re-enter those same helpers."
+    ),
     "infrastructure/persistence/smoke_fixture_visibility.py": (
         "The predicate scopes each correlated retirement alias using the same Principal."
     ),

@@ -95,6 +95,19 @@ CAPABILITY_ADMISSIONS: Final[Mapping[str, tuple[str, frozenset[str]]]] = Mapping
                 {"communications.status.set_override", "communications.status.clear_override"}
             ),
         ),
+        # WP-CEREF: the constraint external reference revision. The domain declares
+        # those names in the same change.
+        "constraint_external_refs": (
+            "5c2d8e91a4b7",
+            frozenset(
+                {
+                    "constraint_external_refs.list",
+                    "constraint_external_refs.resolve",
+                    "constraint_external_refs.bind",
+                    "constraint_external_refs.unbind",
+                }
+            ),
+        ),
     }
 )
 

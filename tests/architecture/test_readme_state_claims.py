@@ -509,7 +509,7 @@ def test_current_state_docs_derive_the_default_capability_split() -> None:
     # WP-MS3's two mail status override writes join the tenth family too (no
     # switch of their own, ruling Q9): the default is unchanged and the withheld
     # figure grows by two.
-    assert default == 127 and withheld == 192
+    assert default == 131 and withheld == 192  # WP-CEREF: +4 default (no switch)
 
     # Exercise the same application and MCP publication composition that owns
     # the current 91-tool measurement. GoodNotes pull is part of that measured
@@ -536,7 +536,7 @@ def test_current_state_docs_derive_the_default_capability_split() -> None:
     assert authenticated_mcp_capabilities == {
         capability.value for capability in application_capabilities
     }
-    assert len(local_mcp_capabilities) == default - 3 == 124
+    assert len(local_mcp_capabilities) == default - 3 == 128
     assert authenticated_mcp_capabilities - local_mcp_capabilities == {
         "goodnotes.pull",
         "goodnotes.complete",

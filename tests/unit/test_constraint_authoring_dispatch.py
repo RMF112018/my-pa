@@ -68,7 +68,12 @@ def _uncomposed(scene: Scene) -> ApplicationService:
 
 
 def test_the_declared_authoring_set_is_the_fourteen() -> None:
-    assert _CONSTRAINT_AUTHORING_CAPABILITIES == AUTHORING
+    # WP-CEREF adds the two pairing writes to the same availability set; the
+    # fourteen authoring commands themselves are unchanged.
+    pairing_writes = frozenset(
+        {Capability.CONSTRAINT_EXTERNAL_REFS_BIND, Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND}
+    )
+    assert AUTHORING | pairing_writes == _CONSTRAINT_AUTHORING_CAPABILITIES
 
 
 def test_the_authoring_set_and_the_read_set_are_disjoint() -> None:

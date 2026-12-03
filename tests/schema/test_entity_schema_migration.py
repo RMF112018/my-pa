@@ -498,6 +498,8 @@ STACKED_ABOVE: Final[frozenset[str]] = frozenset(
         "communication_status_state",
         # Communications WP-MS3 stacks the mail status override events.
         "communication_status_override_events",
+        # WP-CEREF stacks the constraint external reference pairings.
+        "constraint_external_refs",
     }
 )
 

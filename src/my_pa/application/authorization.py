@@ -71,6 +71,7 @@ from my_pa.application.commands import (
     BeginFileUpload,
     BeginIntelligenceCycle,
     BeginReportTransfer,
+    BindConstraintExternalRefs,
     BindEntityIdentifier,
     BindMeetingProvider,
     BulkConfirmTasks,
@@ -170,6 +171,7 @@ from my_pa.application.commands import (
     ListCommitments,
     ListCommitmentsV2,
     ListConstraintCategories,
+    ListConstraintExternalRefs,
     ListConstraints,
     ListConstraintSyncConflicts,
     ListEntityAddresses,
@@ -295,6 +297,7 @@ from my_pa.application.commands import (
     ReopenIssue,
     ReorderConstraintCategories,
     ReportLineageBackfill,
+    ResolveConstraintExternalRefs,
     ResolveConstraintSyncConflict,
     ResolveEntity,
     ResolveIntelligenceSet,
@@ -354,6 +357,7 @@ from my_pa.application.commands import (
     TransitionConstraint,
     TransitionTask,
     TrashFile,
+    UnbindConstraintExternalRef,
     UpdateCommitment,
     UpdateConstraint,
     UpdateConstraintCategory,
@@ -626,6 +630,11 @@ def _requested_scope(
             | ApplyConstraintSync()
             | AcknowledgeConstraintSync()
             | ResolveConstraintSyncConflict()
+            # WP-CEREF: a pairing names a Project and a Constraint, never a source.
+            | ListConstraintExternalRefs()
+            | ResolveConstraintExternalRefs()
+            | BindConstraintExternalRefs()
+            | UnbindConstraintExternalRef()
             # `context.prepare` names a query, not a source. The requested scope
             # is empty as a measurement: the request does not name a grant, and
             # `_SCOPELESS` is where that empty set is read that way.

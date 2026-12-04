@@ -21,22 +21,22 @@ plans link here instead of restating them.
 
 | Figure | Current |
 |---|---|
-| Alembic head | `5c2d8e91a4b7` |
-| Alembic revisions | 145 |
+| Alembic head | `b17c9e04a2f6` |
+| Alembic revisions | 146 |
 
 ## Vocabulary
 
 | Figure | Current |
 |---|---|
-| Capabilities | 323 |
+| Capabilities | 325 |
 | Purposes | 75 |
-| IdKinds | 199 |
+| IdKinds | 200 |
 | SafeDetails | 486 |
-| ChatLLM data profile version | `chatllm-data-v23` |
-| ChatLLM policy entries | 323 |
+| ChatLLM data profile version | `chatllm-data-v24` |
+| ChatLLM policy entries | 325 |
 | ChatLLM `CHATLLM_COMPATIBILITY_ONLY` entries | 2 |
 | ChatLLM `CHATLLM_CONTROL_PLANE_EXCLUDED` entries | 33 |
-| ChatLLM `CHATLLM_DATA_CONDITIONAL` entries | 198 |
+| ChatLLM `CHATLLM_DATA_CONDITIONAL` entries | 200 |
 | ChatLLM `CHATLLM_DATA_REQUIRED` entries | 88 |
 | ChatLLM `CHATLLM_OPERATOR_DECISION_REQUIRED` entries | 2 |
 | ChatLLM `CHATLLM_RETIRED` entries | 0 |
@@ -45,9 +45,9 @@ plans link here instead of restating them.
 
 | Figure | Current |
 |---|---|
-| Published tools with an accepted payload digest | 323 |
+| Published tools with an accepted payload digest | 325 |
 | v1 view models with an accepted field digest | 40 |
-| Acceptance ledger entries | 32 |
+| Acceptance ledger entries | 33 |
 
 ## Test tiers and corpora
 

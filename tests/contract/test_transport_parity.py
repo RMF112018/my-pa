@@ -1500,6 +1500,17 @@ def payloads_for(scene: Scene, record: KnowledgeRecord) -> dict[Capability, dict
             ),
             "expected_version": 1,
         },
+        Capability.CONSTRAINT_SIGNALS_LIST: {"project_id": scene.constraint_project_id},
+        Capability.CONSTRAINT_SIGNALS_REVIEW: {
+            "project_id": scene.constraint_project_id,
+            "reviews": [
+                {
+                    "signal_id": make_identifier(IdKind.CONSTRAINT_SIGNAL, "signal0000000000001"),
+                    "decision": "dismiss",
+                    "expected_version": 1,
+                }
+            ],
+        },
         # PC-CM-IMP-WP07's twelve Constraint Management mutations, and the
         # atomic create-and-publish PC-CM-RUN01-WP07 added beside them. Each names a
         # seeded record in the state its operation requires -- Publish a Draft,

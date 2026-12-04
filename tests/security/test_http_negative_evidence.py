@@ -1007,6 +1007,17 @@ def payloads_for(marked: Scene, record: KnowledgeRecord) -> dict[Capability, dic
             ),
             "expected_version": 1,
         },
+        Capability.CONSTRAINT_SIGNALS_LIST: {"project_id": marked.constraint_project_id},
+        Capability.CONSTRAINT_SIGNALS_REVIEW: {
+            "project_id": marked.constraint_project_id,
+            "reviews": [
+                {
+                    "signal_id": make_identifier(IdKind.CONSTRAINT_SIGNAL, "signal0000000000001"),
+                    "decision": "dismiss",
+                    "expected_version": 1,
+                }
+            ],
+        },
         # PC-CM-IMP-WP07's twelve Constraint Management mutations. Each names a
         # seeded record in the state its operation requires -- Publish a Draft,
         # Reopen a closed record, a reorder every Category of the Project exactly
@@ -2467,6 +2478,8 @@ SCOPED_CAPABILITIES = [
         Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE,
         Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
+        Capability.CONSTRAINT_SIGNALS_LIST,
+        Capability.CONSTRAINT_SIGNALS_REVIEW,
         Capability.CONSTRAINT_SYNC_STATE,
         Capability.CONSTRAINT_SYNC_DELTA,
         Capability.CONSTRAINT_SYNC_CONFLICTS,

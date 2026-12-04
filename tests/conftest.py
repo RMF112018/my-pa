@@ -4362,6 +4362,28 @@ class _ConstraintReads:
         del principal_id, expected_version, values
         return {"disposition": "retired", "external_ref": {"external_ref_id": external_ref_id}}
 
+    # WP-CSIG: flagged mail and meeting notes. The fake holds none, so a list is
+    # empty and every review answers `not_found` -- the transports are tested for
+    # what they carry, not for what the database does.
+    def list_signals(
+        self, principal_id: str, project_id: str, **values: object
+    ) -> dict[str, object] | None:
+        del principal_id, project_id, values
+        return {"signals": [], "next_cursor": None}
+
+    def review_signals(
+        self,
+        principal_id: str,
+        project_id: str,
+        reviews: Sequence[Mapping[str, object]],
+        **values: object,
+    ) -> list[dict[str, object]]:
+        del principal_id, project_id, values
+        return [
+            {"signal_id": item["signal_id"], "decision": item["decision"], "outcome": "not_found"}
+            for item in reviews
+        ]
+
     def preview_sync(
         self, principal_id: str, project_id: str, **values: object
     ) -> dict[str, object]:

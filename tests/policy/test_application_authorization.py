@@ -184,6 +184,7 @@ from my_pa.application.commands import (
     ListConstraintCategories,
     ListConstraintExternalRefs,
     ListConstraints,
+    ListConstraintSignals,
     ListConstraintSyncConflicts,
     ListEntityAddresses,
     ListEntityAliases,
@@ -291,6 +292,7 @@ from my_pa.application.commands import (
     RetireEntityName,
     RevealKnowledgeAssertion,
     RevealSubject,
+    ReviewConstraintSignals,
     ReviewMeetingProviders,
     ReviseCapture,
     ReviseEntityAddress,
@@ -1011,6 +1013,19 @@ def commands_for(scene: Scene) -> dict[Capability, Command]:
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND: UnbindConstraintExternalRef(
             external_ref_id=issue_identifier(IdKind.CONSTRAINT_EXTERNAL_REF),
             expected_version=1,
+        ),
+        Capability.CONSTRAINT_SIGNALS_LIST: ListConstraintSignals(
+            project_id=issue_identifier(IdKind.PROJECT)
+        ),
+        Capability.CONSTRAINT_SIGNALS_REVIEW: ReviewConstraintSignals(
+            project_id=issue_identifier(IdKind.PROJECT),
+            reviews=(
+                {
+                    "signal_id": issue_identifier(IdKind.CONSTRAINT_SIGNAL),
+                    "decision": "dismiss",
+                    "expected_version": 1,
+                },
+            ),
         ),
         # PC-CM-IMP-WP07's handler-backed Constraint Management mutations, on the same
         # terms: minted identifiers and a version of 1, so a denial test fails on
@@ -2147,6 +2162,8 @@ SCOPED_CAPABILITIES = [
         Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE,
         Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
+        Capability.CONSTRAINT_SIGNALS_LIST,
+        Capability.CONSTRAINT_SIGNALS_REVIEW,
         Capability.CONSTRAINTS_CREATE_PUBLISHED,
         Capability.CONSTRAINTS_PORTFOLIO_LIST,
         Capability.CONSTRAINTS_PORTFOLIO_SEARCH,
@@ -2525,6 +2542,8 @@ def test_the_capabilities_outside_the_scope_matrix_are_the_domains_own() -> None
         Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE,
         Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
+        Capability.CONSTRAINT_SIGNALS_LIST,
+        Capability.CONSTRAINT_SIGNALS_REVIEW,
         # Run 01's six-entry future set names Project controls in the Principal's own
         # partition. Application handlers supplied later enforce Project
         # ownership; source scope is neither required nor accepted here.
@@ -2979,6 +2998,7 @@ CONSTRAINT_READS: Final[tuple[Capability, ...]] = (
     Capability.PROJECT_CONTROLS_STATUS,
     Capability.CONSTRAINT_EXTERNAL_REFS_LIST,
     Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE,
+    Capability.CONSTRAINT_SIGNALS_LIST,
 )
 
 CONSTRAINT_AUTHORING: Final[tuple[Capability, ...]] = (
@@ -2998,6 +3018,7 @@ CONSTRAINT_AUTHORING: Final[tuple[Capability, ...]] = (
     Capability.PROJECT_CONTROLS_CONFIGURE,
     Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
     Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
+    Capability.CONSTRAINT_SIGNALS_REVIEW,
 )
 
 

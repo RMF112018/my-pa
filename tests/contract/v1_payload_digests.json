@@ -295,9 +295,18 @@
         "constraint_external_refs.unbind"
       ],
       "section": "tools"
+    },
+    {
+      "date": "2026-12-04",
+      "kind": "added",
+      "names": [
+        "constraint_signals.list",
+        "constraint_signals.review"
+      ],
+      "section": "tools"
     }
   ],
-  "seal": "cbead860bd83d0eee860dca877d10c3d171d4290e3b3f0b80b3596a55c431945",
+  "seal": "044a4d97bb3759d100d66f8c86293de74230ad760e6d766635ffa7b7c3d979b9",
   "tools": {
     "canvas.workspace.get": "65876ad8f7197a4e8465b3a9019dd234b782f605dfda37d10c1026b660941fb3",
     "canvas.workspace.put": "985bbd6cd28bbaffe0520daa1883b0503a592f4369171a366ca14de8b43a5a8b",
@@ -335,6 +344,8 @@
     "constraint_external_refs.list": "99b3503d06dee94425a81ce9a525083a8a4c96ab91d0b68de79e6ddac880fb4d",
     "constraint_external_refs.resolve": "1b93451421f948c7c4733154ff72d09823fd106bedb701e58c04efdc0ba67741",
     "constraint_external_refs.unbind": "9abea2195f0a4fd4618cf2d853196edaa43abad64984db6fc2d3effbe380009b",
+    "constraint_signals.list": "6a1ea4dd96fa02d1dd31226d3773df0b77847ece8f886d368e332831d81c750b",
+    "constraint_signals.review": "b18d4fe8a2f4384b0b33eda4e446f78c856758db8658e3e4ea3327a8b55c752e",
     "constraint_sync.acknowledge": "14efdaba29be7010398ae0255ebb1bbd3d19725c2776376457d142942eaa5d16",
     "constraint_sync.apply": "2a1e1fffa6b821a6477bd28224d198e0d0b3f9877753a4d1f2cee543d15df4ca",
     "constraint_sync.conflicts": "5c3f7aba32ef74956920205a42b1907aa18bfe8159bde52b75fcfd8340434529",

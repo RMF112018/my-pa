@@ -182,7 +182,7 @@ class ConstraintSignalSweep:
             if project_id is None:
                 continue
             self._record(repository, principal_id, item, project_id, hit, None, at, counts)
-        if not carried and thread:
+        if not hits and thread:
             self._candidate_from_thread(repository, principal_id, row, item, thread, at, counts)
         repository.signal_record_scan(
             principal_id,

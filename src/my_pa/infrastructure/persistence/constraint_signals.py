@@ -196,11 +196,12 @@ def unscanned_notes(
     limit: int,
 ) -> list[Row[Any]]:
     """The current note version of each meeting the sweep has not read under this rule version."""
+    other = meeting_note_versions.alias("other_versions")
     latest = (
-        select(func.max(meeting_note_versions.c.version_number))
+        select(func.max(other.c.version_number))
         .where(
-            meeting_note_versions.c.principal_id == meetings_table.c.principal_id,
-            meeting_note_versions.c.meeting_id == meetings_table.c.meeting_id,
+            other.c.principal_id == meetings_table.c.principal_id,
+            other.c.meeting_id == meetings_table.c.meeting_id,
         )
         .scalar_subquery()
     )

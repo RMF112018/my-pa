@@ -3,8 +3,8 @@
 `authorize` commits an `audit_events` row before a handler runs, so a capability
 in the `Capability` enum and absent from the stored `capability_is_known` CHECK
 answers `internal_error` against a migrated database. This module drives the
-revision directly: upgrade to it, see the tables, the two evidence kinds and the
-two names; downgrade exactly one revision, see all three go and everything else
+revision directly: upgrade to it, see the tables, the evidence kinds and the
+names; downgrade exactly one revision, see all three go and everything else
 stand; and see the downgrade refuse, rather than lose data, once a signal, a
 scan, a linked evidence kind or an audit event exists.
 """

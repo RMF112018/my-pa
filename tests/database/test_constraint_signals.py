@@ -296,6 +296,75 @@ def test_mail_older_than_the_window_is_not_read(staged: Engine) -> None:
     assert _signals(staged) == []
 
 
+def test_a_digest_message_naming_many_constraints_is_flagged_for_none(staged: Engine) -> None:
+    with staged.begin() as connection:
+        repository = SqlConstraintManagementRepository(connection)
+        for index, title in enumerate(
+            ("Roof Drainage Review", "Elevator Pit Waterproofing", "Stair Pressurization Study")
+        ):
+            repository.insert_constraint(
+                PRINCIPAL_A,
+                _published(
+                    constraint_id=f"cst_signalaaaa001{index}aaaa",
+                    constraint_code=f"DSGN.2{index}",
+                    description=title,
+                    reference=None,
+                ),
+            )
+    world = World(staged, principal_id=PRINCIPAL_A, tag="sx")
+    _mail(
+        world,
+        1,
+        "Constraints Log Update",
+        "Open items: Construction Trailer Permit; Temp Fence Permit; Switchgear Submittal "
+        "Review; Roof Drainage Review; Elevator Pit Waterproofing; Stair Pressurization Study.",
+    )
+    report = _sweeper(staged).sweep(PRINCIPAL_A)
+    assert report.counts["digest_messages"] == 1
+    assert report.counts["digest_hits_dropped"] >= 5
+    assert _signals(staged) == []
+
+
+def test_a_rescan_retires_an_undecided_signal_the_text_no_longer_supports(staged: Engine) -> None:
+    world = World(staged, principal_id=PRINCIPAL_A, tag="sy")
+    ref = _mail(world, 1, "Update", "The Temp Fence Permit was issued today.")
+    _sweeper(staged).sweep(PRINCIPAL_A)
+    assert [s.constraint_id for s in _signals(staged)] == [FENCE]
+
+    with staged.begin() as connection:
+        connection.execute(
+            update(communication_messages)
+            .where(communication_messages.c.message_id == ref)
+            .values(search_text="Lunch is at noon.", search_text_sha256="c" * 64)
+        )
+    report = _sweeper(staged, clock=LATER).sweep(PRINCIPAL_A)
+    assert report.counts["signals_retired"] == 1
+    assert _signals(staged) == []
+
+
+def test_a_rescan_under_a_new_rule_version_retires_what_the_new_rule_drops_but_not_decisions(
+    staged: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = World(staged, principal_id=PRINCIPAL_A, tag="sz")
+    ref = _mail(world, 1, "Trailer", "BPC-2026-01107 approved. Also the Temp Fence Permit.")
+    _sweeper(staged).sweep(PRINCIPAL_A)
+    by_constraint = {s.constraint_id: s for s in _signals(staged)}
+    assert set(by_constraint) == {TRAILER, FENCE}
+    assert _decide(staged, by_constraint[TRAILER].signal_id, "confirm")[0]["outcome"] == "confirmed"
+
+    # The item's text no longer supports either pair, and the rule version moves.
+    with staged.begin() as connection:
+        connection.execute(
+            update(communication_messages)
+            .where(communication_messages.c.message_id == ref)
+            .values(search_text="Nothing relevant now.", search_text_sha256="d" * 64)
+        )
+    monkeypatch.setattr(sweep_module, "RULE_VERSION", "constraint_signal_v3")
+    _sweeper(staged, clock=LATER + timedelta(days=1)).sweep(PRINCIPAL_A)
+    remaining = {s.constraint_id: s.state for s in _signals(staged)}
+    assert remaining == {TRAILER: "confirmed"}  # the undecided one went; the decision stayed
+
+
 # --- the sweep: meeting notes ---------------------------------------------------------
 
 
@@ -375,7 +444,7 @@ def test_a_dismissed_pair_is_never_flagged_again_even_under_a_new_rule_version(
     signal = _signals(staged)[0]
     assert _decide(staged, signal.signal_id, "dismiss")[0]["outcome"] == "dismissed"
 
-    monkeypatch.setattr(sweep_module, "RULE_VERSION", "constraint_signal_v2")
+    monkeypatch.setattr(sweep_module, "RULE_VERSION", "constraint_signal_v3")
     report = _sweeper(staged, clock=LATER + timedelta(days=1)).sweep(PRINCIPAL_A)
     assert report.counts["messages_scanned"] == 1  # the new rule version rescans it
     after = _signals(staged)
@@ -394,10 +463,10 @@ def test_an_undecided_signal_is_refreshed_by_a_new_rule_version(
     world = World(staged, principal_id=PRINCIPAL_A, tag="sh")
     _mail(world, 1, "Trailer", "BPC-2026-01107 approved.")
     _sweeper(staged).sweep(PRINCIPAL_A)
-    monkeypatch.setattr(sweep_module, "RULE_VERSION", "constraint_signal_v2")
+    monkeypatch.setattr(sweep_module, "RULE_VERSION", "constraint_signal_v3")
     report = _sweeper(staged, clock=LATER + timedelta(days=1)).sweep(PRINCIPAL_A)
     assert report.counts["signals_refreshed"] == 1
-    assert _signals(staged)[0].rule_version == "constraint_signal_v2"
+    assert _signals(staged)[0].rule_version == "constraint_signal_v3"
 
 
 # --- review -----------------------------------------------------------------------------

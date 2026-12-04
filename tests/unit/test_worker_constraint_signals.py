@@ -15,6 +15,7 @@ import apps.worker as worker
 import pytest
 
 from my_pa.application.constraint_signals import SWEEP_LIMIT, SignalSweepReport
+from my_pa.domain.project_controls.signals import RULE_VERSION
 
 
 class _Sweep:
@@ -29,7 +30,7 @@ class _Sweep:
         item = self._reports.pop(0) if self._reports else {}
         if isinstance(item, Exception):
             raise item
-        return SignalSweepReport(rule_version="constraint_signal_v1", counts=item)
+        return SignalSweepReport(rule_version=RULE_VERSION, counts=item)
 
 
 def _lines(capsys: pytest.CaptureFixture[str]) -> list[dict[str, object]]:
@@ -88,10 +89,10 @@ def test_a_failure_after_a_full_pass_keeps_the_first_pass_logged(
 
 def test_the_log_line_names_the_rule_version_and_never_an_identifier() -> None:
     fields = worker.constraint_signals_sweep_log_fields(
-        SignalSweepReport(rule_version="constraint_signal_v1", counts={"signals_created": 2})
+        SignalSweepReport(rule_version=RULE_VERSION, counts={"signals_created": 2})
     )
     assert set(fields) == {"event", "rule_version", "counts"}
-    assert fields["rule_version"] == "constraint_signal_v1"
+    assert fields["rule_version"] == RULE_VERSION
 
 
 def test_the_switch_defaults_off() -> None:

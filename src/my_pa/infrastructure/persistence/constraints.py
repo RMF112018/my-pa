@@ -4185,6 +4185,24 @@ class SqlConstraintManagementRepository(ConstraintManagementRepository):
             at=at,
         )
 
+    def signal_retire_stale(
+        self,
+        principal_id: str,
+        *,
+        item_kind: ItemKind,
+        item_ref: str,
+        keep_constraint_ids: Sequence[str],
+        keep_candidate_projects: Sequence[str],
+    ) -> int:
+        return signals_persistence.retire_stale_signals(
+            self._connection,
+            principal_id,
+            item_kind=item_kind,
+            item_ref=item_ref,
+            keep_constraint_ids=keep_constraint_ids,
+            keep_candidate_projects=keep_candidate_projects,
+        )
+
     def signal_record_scan(
         self,
         principal_id: str,

@@ -676,6 +676,9 @@ class IdKind(StrEnum):
     #: WP-CEREF: one pairing of an external log row with a Constraint
     #: (`constraint_external_refs`). Appended last: `IdKind` is append-only.
     CONSTRAINT_EXTERNAL_REF = "cxr"
+    #: WP-CSIG: one constraint signal (`constraint_signals`). Appended last: `IdKind`
+    #: is append-only.
+    CONSTRAINT_SIGNAL = "csg"
 
 
 class InvalidIdentifierError(ValueError):

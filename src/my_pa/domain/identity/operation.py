@@ -967,6 +967,16 @@ class Capability(StrEnum):
     CONSTRAINT_EXTERNAL_REFS_RESOLVE = "constraint_external_refs.resolve"
     CONSTRAINT_EXTERNAL_REFS_BIND = "constraint_external_refs.bind"
     CONSTRAINT_EXTERNAL_REFS_UNBIND = "constraint_external_refs.unbind"
+    #: WP-CSIG. Mail and meeting notes the server has flagged as probably
+    #: concerning a Constraint (or reading like an unrecorded one), so a client
+    #: reviews the flagged items instead of every message since its last run.
+    #: **Its own family, `constraint_signals`,** on the `constraint_external_refs`
+    #: argument above: a signal is not a Constraint. `list` maps to
+    #: `constraint_read` and `review` to `constraint_authoring`, and to nothing
+    #: else. `review` changes a signal's state (and links evidence), so it is a
+    #: write and, not being a pure insert, not additive.
+    CONSTRAINT_SIGNALS_LIST = "constraint_signals.list"
+    CONSTRAINT_SIGNALS_REVIEW = "constraint_signals.review"
     #: Meeting records (WP-MTG-04). Six canonical names over the product-owned
     #: Meeting plane (ADR-003): three reads and three writes. The reads map to
     #: `Purpose.MEETING_READ` and to nothing else and the writes to
@@ -1868,6 +1878,8 @@ _PERMITTED_PURPOSES: Mapping[AuthorizedCapability, frozenset[Purpose]] = Mapping
         Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE: frozenset({Purpose.CONSTRAINT_READ}),
         Capability.CONSTRAINT_EXTERNAL_REFS_BIND: frozenset({Purpose.CONSTRAINT_AUTHORING}),
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND: frozenset({Purpose.CONSTRAINT_AUTHORING}),
+        Capability.CONSTRAINT_SIGNALS_LIST: frozenset({Purpose.CONSTRAINT_READ}),
+        Capability.CONSTRAINT_SIGNALS_REVIEW: frozenset({Purpose.CONSTRAINT_AUTHORING}),
         # Meeting records (WP-MTG-04): each name maps to exactly one purpose of
         # the plane's read/authoring pair and never to both, which is the
         # read/authoring separation `purpose.py` states for the pair.
@@ -2233,6 +2245,8 @@ _WRITE_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
         # WP-CEREF: both pairing writes change product-owned state.
         Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
+        # WP-CSIG: a review changes a signal's state and may link evidence.
+        Capability.CONSTRAINT_SIGNALS_REVIEW,
         # WP-MTG-04. The three Meeting writes change product-owned state; the
         # three Meeting reads are deliberately absent, which keeps their
         # generated MCP tools annotated `read_only_hint`.

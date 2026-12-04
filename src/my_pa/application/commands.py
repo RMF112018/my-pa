@@ -407,6 +407,12 @@ from my_pa.domain.project_controls.read_models import (
     ConstraintSyncStateView,
     SortDirection,
 )
+from my_pa.domain.project_controls.signals import (
+    MAX_SIGNAL_REVIEW_BATCH,
+    REVIEW_DECISIONS,
+    SignalKind,
+    SignalState,
+)
 from my_pa.domain.project_controls.sync import (
     MANUAL_PATCH_FIELDS,
     MAX_CANDIDATE_BYTES,
@@ -12135,6 +12141,99 @@ class UnbindConstraintExternalRef:
         _constraint_expected_version(self.expected_version)
 
 
+@dataclass(frozen=True, slots=True)
+class ListConstraintSignals:
+    """`constraint_signals.list`: the items the server flagged for one Project's Constraints.
+
+    By default the unreviewed (`new`) signals, so a client reads only what it has
+    not yet decided. `signal_kind` narrows to `match` (an item probably about a
+    Constraint) or `candidate` (an item that reads like an unrecorded one),
+    `constraint_id` to one Constraint. A signal names the item (a mail message or
+    a meeting-note version) by identifier, with its subject or title and time;
+    the client reads the item itself with `communications.read` or
+    `meetings.read`. `state` of `None` lists every state.
+    """
+
+    capability: ClassVar[Capability] = Capability.CONSTRAINT_SIGNALS_LIST
+
+    project_id: str
+    state: str | None = "new"
+    signal_kind: str | None = None
+    constraint_id: str | None = None
+    limit: int = MAX_SYNC_PAGE
+    cursor: str | None = None
+
+    def __post_init__(self) -> None:
+        _sync_identifier(self.project_id, IdKind.PROJECT, SafeDetail.PROJECT_ID)
+        if self.state is not None and self.state not in {s.value for s in SignalState}:
+            raise InvalidRequestError(SafeDetail.SELECTOR)
+        if self.signal_kind is not None and self.signal_kind not in {k.value for k in SignalKind}:
+            raise InvalidRequestError(SafeDetail.SELECTOR)
+        if self.constraint_id is not None:
+            _sync_identifier(self.constraint_id, IdKind.PROJECT_CONSTRAINT, SafeDetail.SELECTOR)
+        if self.cursor is not None and not isinstance(self.cursor, str):
+            raise InvalidRequestError(SafeDetail.CURSOR)
+        _sync_page(self.limit, self.cursor)
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewConstraintSignals:
+    """`constraint_signals.review`: confirm or dismiss up to 100 flagged items.
+
+    `confirm` says the item does concern the Constraint: a `match` links the item
+    to the Constraint as evidence (role `reference`); a `candidate` is only marked
+    confirmed (there is no Constraint yet to link). `dismiss` says it does not,
+    and the pair is never flagged again. Each decision is compare-and-swap on the
+    `expected_version` the client read; a stale or already decided signal is that
+    decision's own outcome and never fails the others.
+    """
+
+    capability: ClassVar[Capability] = Capability.CONSTRAINT_SIGNALS_REVIEW
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "reviews": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": MAX_SIGNAL_REVIEW_BATCH,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "signal_id": {"type": "string"},
+                        "decision": {"type": "string", "enum": list(REVIEW_DECISIONS)},
+                        "expected_version": {"type": "integer", "minimum": 1},
+                    },
+                    "required": ["signal_id", "decision", "expected_version"],
+                    "additionalProperties": False,
+                },
+            }
+        }
+    )
+
+    project_id: str
+    reviews: tuple[Mapping[str, object], ...]
+
+    def __post_init__(self) -> None:
+        _sync_identifier(self.project_id, IdKind.PROJECT, SafeDetail.PROJECT_ID)
+        items: object = self.reviews
+        if not isinstance(items, tuple) or not (1 <= len(items) <= MAX_SIGNAL_REVIEW_BATCH):
+            raise InvalidRequestError(SafeDetail.SELECTOR)
+        seen: set[object] = set()
+        for review in items:
+            if not isinstance(review, Mapping) or set(review) != {
+                "signal_id",
+                "decision",
+                "expected_version",
+            }:
+                raise InvalidRequestError(SafeDetail.SELECTOR)
+            _sync_identifier(review["signal_id"], IdKind.CONSTRAINT_SIGNAL, SafeDetail.SELECTOR)
+            if review["decision"] not in REVIEW_DECISIONS:
+                raise InvalidRequestError(SafeDetail.SELECTOR)
+            _constraint_expected_version(review["expected_version"])
+            if review["expected_version"] < 1 or review["signal_id"] in seen:
+                raise InvalidRequestError(SafeDetail.SELECTOR)
+            seen.add(review["signal_id"])
+
+
 # --- the Constraint Management authoring plane (PC-CM-IMP-WP07) --------------
 #
 # Twelve commands, one per canonical mutation `application.constraint_management`
@@ -21182,6 +21281,8 @@ type Command = (
     | ResolveConstraintExternalRefs
     | BindConstraintExternalRefs
     | UnbindConstraintExternalRef
+    | ListConstraintSignals
+    | ReviewConstraintSignals
     | CreateConstraintDraft
     | CreatePublishedConstraint
     | PublishConstraint

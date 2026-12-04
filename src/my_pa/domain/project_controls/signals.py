@@ -43,6 +43,8 @@ __all__ = [
     "CANDIDATE_SCORE",
     "MATCH_THRESHOLD",
     "MAX_SCAN_CHARACTERS",
+    "MAX_SIGNAL_REVIEW_BATCH",
+    "REVIEW_DECISIONS",
     "RULE_VERSION",
     "ConstraintFacts",
     "ConstraintProfile",
@@ -58,6 +60,12 @@ __all__ = [
 ]
 
 RULE_VERSION: Final = "constraint_signal_v1"
+
+#: The most signals one `constraint_signals.review` may decide.
+MAX_SIGNAL_REVIEW_BATCH: Final = 100
+#: What a reviewer may decide: `confirm` (the item does concern the Constraint)
+#: or `dismiss` (it does not, and never again).
+REVIEW_DECISIONS: Final = ("confirm", "dismiss")
 
 #: A hit scoring below this is not recorded as a `match`.
 MATCH_THRESHOLD: Final = 55

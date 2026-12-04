@@ -15,7 +15,7 @@ from typing import Final
 
 from my_pa.domain.identity.operation import Capability
 
-CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v23"
+CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v24"
 
 
 class ChatLLMCapabilityClass(StrEnum):
@@ -203,6 +203,10 @@ _DATA_CONDITIONAL: Final[frozenset[Capability]] = frozenset(
         # 2 writes) ride the Constraint plane's own composition, exactly as
         # `constraint_categories.*` do. Not operator-only; the writes are write
         # grants (`--write`) under `constraint_authoring`.
+        # WP-CSIG (chatllm-data-v24): the 2 signal names (a read, a write) ride the
+        # Constraint plane's own composition, as `constraint_external_refs.*` do.
+        Capability.CONSTRAINT_SIGNALS_LIST,
+        Capability.CONSTRAINT_SIGNALS_REVIEW,
         Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
         Capability.CONSTRAINT_EXTERNAL_REFS_LIST,
         Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE,

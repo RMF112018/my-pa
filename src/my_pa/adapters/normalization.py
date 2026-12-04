@@ -196,6 +196,7 @@ from my_pa.application.commands import (
     ListConstraintCategories,
     ListConstraintExternalRefs,
     ListConstraints,
+    ListConstraintSignals,
     ListConstraintSyncConflicts,
     ListEntityAddresses,
     ListEntityAliases,
@@ -340,6 +341,7 @@ from my_pa.application.commands import (
     RetireEntityName,
     RevealKnowledgeAssertion,
     RevealSubject,
+    ReviewConstraintSignals,
     ReviewMeetingProviders,
     ReviseCapture,
     ReviseEntityAddress,
@@ -2776,6 +2778,22 @@ def _unbind_constraint_external_ref(payload: Mapping[str, Any]) -> Command:
     return UnbindConstraintExternalRef(**payload)
 
 
+# --- constraint signals (WP-CSIG) -------------------------------------------------
+#
+# Shape conversion and nothing else: a JSON array is not a tuple.
+
+
+def _list_constraint_signals(payload: Mapping[str, Any]) -> Command:
+    return ListConstraintSignals(**payload)
+
+
+def _review_constraint_signals(payload: Mapping[str, Any]) -> Command:
+    converted = dict(payload)
+    if isinstance(converted.get("reviews"), list):
+        converted["reviews"] = tuple(converted["reviews"])
+    return ReviewConstraintSignals(**converted)
+
+
 # --- the Meeting records plane (WP-MTG-04) ------------------------------------
 #
 # Shape conversion and nothing else, exactly as the Constraint builders above:
@@ -3163,6 +3181,8 @@ _BUILDERS: Mapping[Capability, Callable[[Mapping[str, Any]], Command]] = Mapping
         Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE: _resolve_constraint_external_refs,
         Capability.CONSTRAINT_EXTERNAL_REFS_BIND: _bind_constraint_external_refs,
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND: _unbind_constraint_external_ref,
+        Capability.CONSTRAINT_SIGNALS_LIST: _list_constraint_signals,
+        Capability.CONSTRAINT_SIGNALS_REVIEW: _review_constraint_signals,
         Capability.CONSTRAINT_SYNC_STATE: _read_constraint_sync_state,
         Capability.CONSTRAINT_SYNC_DELTA: _read_constraint_sync_delta,
         Capability.CONSTRAINT_SYNC_CONFLICTS: _list_constraint_sync_conflicts,

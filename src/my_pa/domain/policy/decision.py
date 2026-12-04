@@ -324,6 +324,9 @@ _SCOPELESS: frozenset[Capability] = frozenset(
         Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE,
         Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
+        # WP-CSIG: a signal names a Project and a Constraint, never a source.
+        Capability.CONSTRAINT_SIGNALS_LIST,
+        Capability.CONSTRAINT_SIGNALS_REVIEW,
         # Run 01's six public Project-controls names are Principal/Project-owned,
         # not source- or enrollment-owned. They therefore accept no caller-stated
         # source scope; application handlers added by later work packages enforce

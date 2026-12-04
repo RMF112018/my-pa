@@ -310,8 +310,10 @@ def test_the_family_vocabulary_is_exactly_the_twenty_three_named_families() -> N
         "task_comment",
         # KLP-WP-03 declares the one family WP-02 admitted schema-ahead.
         "knowledge_assertion",
+        # PREPLOOP WP1: the Meeting record-ready event.
+        "meeting_record",
     }
-    assert len(RecordEventFamily) == 23
+    assert len(RecordEventFamily) == 24
 
 
 def test_the_kind_vocabulary_is_created_updated_state_changed() -> None:

@@ -330,6 +330,11 @@ from my_pa.domain.meeting.model import (
     MeetingOutcome,
     MeetingStatus,
 )
+from my_pa.domain.meeting.transcript import (
+    MAX_TRANSCRIPT_BYTES,
+    MAX_TRANSCRIPT_CHARACTERS,
+    TranscriptFormat,
+)
 from my_pa.domain.meeting_sync.model import (
     MAX_CALENDAR_REF_CHARACTERS,
     MAX_ICAL_UID_CHARACTERS,
@@ -15874,6 +15879,183 @@ meeting_prep_versions = Table(
         "meeting_prep_versions_text",
         text("to_tsvector('simple', content_markdown)"),
         postgresql_using="gin",
+    ),
+)
+
+#: PREPLOOP WP1 (revision `7e4b1c9d2a60`): one attached version of a Meeting's
+#: transcript. The text snapshot (`content_text`) is taken from the bytes the
+#: attach verified, so grading evidence survives a later replacement of the file.
+#: Versions are never deleted; the one current version of a Meeting is the row
+#: with `is_current` (a partial UNIQUE), and the only update the migration's
+#: guard admits is `is_current` going from true to false.
+meeting_transcripts = Table(
+    "meeting_transcripts",
+    METADATA,
+    Column("transcript_id", Text, primary_key=True),
+    Column("principal_id", Text, nullable=False),
+    Column("meeting_id", Text, nullable=False),
+    Column("version_number", Integer, nullable=False),
+    Column("is_current", Boolean, nullable=False),
+    Column("workspace_id", Text, nullable=False),
+    Column("path", Text, nullable=False),
+    Column("sha256", Text, nullable=False),
+    Column("size_bytes", BigInteger, nullable=False),
+    Column("format", Text, nullable=False),
+    Column("utterance_count", Integer, nullable=False),
+    Column("last_offset_seconds", Integer, nullable=False),
+    Column("character_count", Integer, nullable=False),
+    Column("content_text", Text, nullable=False),
+    Column("recording_source", Text),
+    Column("recording_source_recording_id", Text),
+    Column("recording_source_version", BigInteger),
+    Column("recording_started_at", DateTime(timezone=True)),
+    Column("recording_duration_ms", BigInteger),
+    Column("recording_language", Text),
+    Column("attached_by", Text, nullable=False),
+    Column("attached_at", DateTime(timezone=True), nullable=False),
+    _is_identifier("transcript_id", IdKind.MEETING_TRANSCRIPT),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("meeting_id", IdKind.MEETING),
+    CheckConstraint("version_number >= 1", name="a_meeting_transcript_version_is_positive"),
+    CheckConstraint(
+        "workspace_id ~ '^[a-z][a-z0-9_]{0,63}$'",
+        name="a_meeting_transcript_workspace_is_an_alias",
+    ),
+    CheckConstraint(
+        "length(path) BETWEEN 1 AND 4096",
+        name="a_meeting_transcript_path_is_bounded",
+    ),
+    CheckConstraint(
+        f"sha256 ~ '{_MEETING_DIGEST}'",
+        name="a_meeting_transcript_digest_is_sha256",
+    ),
+    CheckConstraint(
+        f"size_bytes BETWEEN 1 AND {MAX_TRANSCRIPT_BYTES}",
+        name="a_meeting_transcript_size_is_bounded",
+    ),
+    _one_of("format", TranscriptFormat, name="a_meeting_transcript_format_is_known"),
+    CheckConstraint(
+        "utterance_count >= 1 AND last_offset_seconds >= 0",
+        name="a_meeting_transcript_has_utterances",
+    ),
+    CheckConstraint(
+        f"character_count BETWEEN 1 AND {MAX_TRANSCRIPT_CHARACTERS} "
+        "AND character_count = length(content_text)",
+        name="a_meeting_transcript_text_is_bounded",
+    ),
+    CheckConstraint(
+        "recording_source IS NOT NULL OR (recording_source_recording_id IS NULL "
+        "AND recording_source_version IS NULL AND recording_started_at IS NULL "
+        "AND recording_duration_ms IS NULL AND recording_language IS NULL)",
+        name="a_meeting_transcript_recording_names_its_source",
+    ),
+    CheckConstraint(
+        "recording_source IS NULL OR recording_source ~ '^[a-z][a-z0-9_]{0,31}$'",
+        name="a_meeting_transcript_recording_source_is_a_token",
+    ),
+    CheckConstraint(
+        "recording_source_recording_id IS NULL "
+        "OR length(recording_source_recording_id) BETWEEN 1 AND 256",
+        name="a_meeting_transcript_recording_id_is_bounded",
+    ),
+    CheckConstraint(
+        "(recording_source_version IS NULL OR recording_source_version >= 0) "
+        "AND (recording_duration_ms IS NULL OR recording_duration_ms >= 0)",
+        name="a_meeting_transcript_recording_counts_are_non_negative",
+    ),
+    CheckConstraint(
+        "recording_language IS NULL OR length(recording_language) BETWEEN 2 AND 35",
+        name="a_meeting_transcript_recording_language_is_bounded",
+    ),
+    CheckConstraint(
+        "length(attached_by) BETWEEN 1 AND 300",
+        name="a_meeting_transcript_writer_is_bounded",
+    ),
+    UniqueConstraint(
+        "transcript_id",
+        "principal_id",
+        name="a_meeting_transcript_is_identified_within_its_principal",
+    ),
+    UniqueConstraint(
+        "transcript_id",
+        "meeting_id",
+        "principal_id",
+        name="a_meeting_transcript_is_identified_within_its_meeting",
+    ),
+    UniqueConstraint(
+        "principal_id",
+        "meeting_id",
+        "sha256",
+        name="one_meeting_transcript_per_content",
+    ),
+    UniqueConstraint(
+        "principal_id",
+        "meeting_id",
+        "version_number",
+        name="one_meeting_transcript_version_number_per_meeting",
+    ),
+    ForeignKeyConstraint(
+        ["meeting_id", "principal_id"],
+        [f"{SCHEMA}.meetings.meeting_id", f"{SCHEMA}.meetings.principal_id"],
+        ondelete="RESTRICT",
+        name="a_meeting_transcript_belongs_to_a_meeting_of_its_principal",
+    ),
+    Index(
+        "one_current_meeting_transcript_per_meeting",
+        "principal_id",
+        "meeting_id",
+        unique=True,
+        postgresql_where=text("is_current"),
+    ),
+)
+
+#: PREPLOOP WP1 (AC1.5): one row per (notes head, transcript version) pair a
+#: Meeting's record became ready on. The UNIQUE over the pair is what makes the
+#: record-ready event exactly-once: the event is staged only by the transaction
+#: whose insert this row is, and a replayed or concurrent attempt inserts nothing.
+meeting_record_ready_pairs = Table(
+    "meeting_record_ready_pairs",
+    METADATA,
+    Column("principal_id", Text, primary_key=True),
+    Column("meeting_id", Text, primary_key=True),
+    Column("ready_number", Integer, primary_key=True),
+    Column("note_version_id", Text, nullable=False),
+    Column("transcript_id", Text, nullable=False),
+    Column("event_id", Text, nullable=False),
+    Column("recorded_at", DateTime(timezone=True), nullable=False),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("meeting_id", IdKind.MEETING),
+    _is_identifier("note_version_id", IdKind.MEETING_NOTE_VERSION),
+    _is_identifier("transcript_id", IdKind.MEETING_TRANSCRIPT),
+    _is_identifier("event_id", IdKind.RECORD_EVENT),
+    CheckConstraint("ready_number >= 1", name="a_meeting_record_ready_number_is_positive"),
+    UniqueConstraint(
+        "principal_id",
+        "meeting_id",
+        "note_version_id",
+        "transcript_id",
+        name="one_meeting_record_ready_event_per_pair",
+    ),
+    UniqueConstraint("event_id", name="a_meeting_record_ready_event_is_recorded_once"),
+    ForeignKeyConstraint(
+        ["note_version_id", "meeting_id", "principal_id"],
+        [
+            f"{SCHEMA}.meeting_note_versions.note_version_id",
+            f"{SCHEMA}.meeting_note_versions.meeting_id",
+            f"{SCHEMA}.meeting_note_versions.principal_id",
+        ],
+        ondelete="RESTRICT",
+        name="a_meeting_record_ready_pair_names_a_note_of_its_meeting",
+    ),
+    ForeignKeyConstraint(
+        ["transcript_id", "meeting_id", "principal_id"],
+        [
+            f"{SCHEMA}.meeting_transcripts.transcript_id",
+            f"{SCHEMA}.meeting_transcripts.meeting_id",
+            f"{SCHEMA}.meeting_transcripts.principal_id",
+        ],
+        ondelete="RESTRICT",
+        name="a_meeting_record_ready_pair_names_a_transcript_of_its_meeting",
     ),
 )
 

@@ -745,9 +745,10 @@ class _Body:
 #: `text`, at any depth -- the MCP `TextContent.text` wrapping the envelope
 #: included -- is stored as `OMITTED`, before redaction and hashing, so neither
 #: the stored body nor its digest reflects the content; a body that is not JSON
-#: is not stored at all.
+#: is not stored at all. PREPLOOP WP1: `meetings.record.read` answers notes and
+#: transcript text under `text` keys, omitted the same way.
 _TEXT_OMITTED_REQUESTS: Final = frozenset({"files.write_text"})
-_TEXT_OMITTED_RESPONSES: Final = frozenset({"files.preview"})
+_TEXT_OMITTED_RESPONSES: Final = frozenset({"files.preview", "meetings.record.read"})
 #: What an omitted file text becomes.
 OMITTED: Final = "[OMITTED]"
 

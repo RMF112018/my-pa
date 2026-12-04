@@ -359,6 +359,13 @@ EXEMPT_PROPERTIES: Final[frozenset[tuple[str, str]]] = frozenset(
             )
         ),
         ("context.feedback", "target_id"),
+        # PREPLOOP WP1: the attach names a published transcript file by its path
+        # relative to the configured Meetings folder of a files workspace. It is
+        # validated by the files plane's own `parse_path` and resolved by the
+        # same contained store (`O_NOFOLLOW`, component by component); `..`, an
+        # absolute path or a symbolic link is `path_outside_root`. It never names
+        # a host path or the managed store.
+        ("meetings.transcript.attach", "workspace_path"),
         # Files workspace WP5 (ADR-019, files-workspace contract sections 2-3): the
         # one plane whose subject *is* a location. A `path`, `to_path` or `new_name`
         # is workspace-relative, validated per section 3 (no `..`, empty or `.`
@@ -847,7 +854,8 @@ def test_the_location_scan_would_catch_one() -> None:
     # (`source_file` and its `download_url`, `file_id`, `file_name`).
     # Plus communications WP4-S5's `folder_role` lane vocabulary. Plus P6 XER
     # import S7-4a's workspace `path` and its 2 reads' nested sort `direction`.
-    assert len(EXEMPT_PROPERTIES) == 98
+    # Plus PREPLOOP WP1's Meetings-folder-relative `workspace_path` on the attach.
+    assert len(EXEMPT_PROPERTIES) == 99
     for tool_name, property_name in EXEMPT_PROPERTIES:
         tool = next(entry for entry in TOOLS if entry.name == tool_name)
         assert property_name in set(_schema_property_names(tool.input_schema))

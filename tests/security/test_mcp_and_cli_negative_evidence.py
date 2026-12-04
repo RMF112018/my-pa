@@ -95,6 +95,7 @@ from tests.files_workspace_samples import FILES_WORKSPACE_CAPABILITIES
 from tests.meeting_context_samples import (
     MEETING_CONTEXT_CAPABILITIES,
 )
+from tests.meeting_record_samples import MEETING_RECORD_CAPABILITIES
 from tests.project_reports_reads_samples import (
     PROJECT_REPORTS_READ_CAPABILITIES,
 )
@@ -670,6 +671,8 @@ SCOPED_CAPABILITIES = [
         # Meeting context WP5-S5: the one read (scopeless, communications switch off).
         *MEETING_CONTEXT_CAPABILITIES,
         *STATUS_OVERRIDE_CAPABILITIES,
+        # PREPLOOP WP1: the Meeting record (scopeless; the caller's own Meetings).
+        *MEETING_RECORD_CAPABILITIES,
     }
 ]
 

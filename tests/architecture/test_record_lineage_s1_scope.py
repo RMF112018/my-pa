@@ -63,6 +63,9 @@ BASIS_RECORD_EVENT_FAMILIES: Final = frozenset(
         "knowledge_assertion",
     }
 )
+#: Families a revision after the lineage slices admits (PREPLOOP WP1's
+#: `meeting_record`). The slices' claim is that *they* add none.
+LATER_RECORD_EVENT_FAMILIES: Final = frozenset({"meeting_record"})
 
 #: The modules S1 added for its planes (section 9); none may reach the feed.
 S1_MODULES: Final = (
@@ -95,7 +98,9 @@ _TS_SUFFIXES: Final = frozenset({".ts", ".tsx"})
 
 
 def test_s1_adds_no_record_event_family() -> None:
-    assert {member.value for member in RecordEventFamily} == BASIS_RECORD_EVENT_FAMILIES
+    assert {member.value for member in RecordEventFamily} - LATER_RECORD_EVENT_FAMILIES == (
+        BASIS_RECORD_EVENT_FAMILIES
+    )
     revision = S1_REVISION.read_text(encoding="utf-8")
     assert _FEED_DDL.search(revision) is None, "the S1 revision reaches the Record Event feed"
     reaching = [

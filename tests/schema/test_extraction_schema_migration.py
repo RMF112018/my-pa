@@ -689,6 +689,8 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
     "5c2d8e91a4b7": frozenset({"constraint_external_refs"}),
     # WP-CSIG: the constraint signals and their scans.
     "b17c9e04a2f6": frozenset({"constraint_signals", "constraint_signal_scans"}),
+    # PREPLOOP WP1: the Meeting transcripts and record-ready pairs.
+    "7e4b1c9d2a60": frozenset({"meeting_transcripts", "meeting_record_ready_pairs"}),
 }
 
 #: The union of the two lists above. Stated as a name because two tests compare

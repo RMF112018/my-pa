@@ -170,6 +170,10 @@ def test_the_six_capabilities_are_declared_dispatched_built_and_published() -> N
         # WP5-S5: the context batch is its own capability
         # (`tests/contract/test_meeting_context_mcp.py`).
         and capability is not Capability.MEETINGS_CONTEXT_READ
+        # PREPLOOP WP1: the Meeting record pair is its own
+        # (`tests/database/test_meeting_record.py`).
+        and capability
+        not in {Capability.MEETINGS_TRANSCRIPT_ATTACH, Capability.MEETINGS_RECORD_READ}
     }
     assert declared == MEETING_CAPABILITIES
     assert set(_HANDLERS) >= MEETING_CAPABILITIES

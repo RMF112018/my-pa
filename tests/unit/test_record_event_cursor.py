@@ -178,6 +178,8 @@ def test_a_cursor_bound_to_the_twenty_family_set_conflicts() -> None:
         RecordEventFamily.TASK_COMMENT,
         # KLP-WP-03 added a third family after WP-RE-08.
         RecordEventFamily.KNOWLEDGE_ASSERTION,
+        # PREPLOOP WP1 added a fourth.
+        RecordEventFamily.MEETING_RECORD,
     }
     twenty = frozenset(RecordEventFamily) - new_families
     assert len(twenty) == 20

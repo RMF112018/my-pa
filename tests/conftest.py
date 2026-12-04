@@ -137,6 +137,8 @@ from my_pa.contracts.ports import (
     MeetingProviderReconciliationPassRecord,
     MeetingProviderReviewMarkRecord,
     MeetingRecord,
+    MeetingRecordHead,
+    MeetingRecordNoteHead,
     MeetingRepository,
     MeetingReviewScopeCounts,
     MeetingSeriesProviderBindingRecord,
@@ -9737,6 +9739,43 @@ class _Meetings:
             body_markdown=head.content_markdown,
             recorded_at=head.recorded_at,
         )
+
+    # --- the Meeting record (PREPLOOP WP1): no transcripts in the synthetic world ---
+
+    def read_current_transcript(self, principal_id: str, meeting_id: str) -> None:
+        return None
+
+    def read_record_heads(
+        self,
+        principal_id: str,
+        meeting_ids: Sequence[str],
+        *,
+        transcript_offset: int,
+        transcript_limit: int,
+    ) -> tuple[MeetingRecordHead, ...]:
+        heads: list[MeetingRecordHead] = []
+        for meeting_id in dict.fromkeys(meeting_ids):
+            if (principal_id, meeting_id) not in self._world.meetings:
+                continue
+            note = self.current_note(principal_id, meeting_id)
+            heads.append(
+                MeetingRecordHead(
+                    meeting_id=meeting_id,
+                    notes=None
+                    if note is None
+                    else MeetingRecordNoteHead(
+                        note_version_id=note.note_version_id,
+                        version_number=note.version_number,
+                        content_markdown=note.body_markdown,
+                        content_sha256=hashlib.sha256(
+                            note.body_markdown.encode("utf-8")
+                        ).hexdigest(),
+                        recorded_at=note.recorded_at,
+                    ),
+                    transcript=None,
+                )
+            )
+        return tuple(heads)
 
     def read_meeting(self, principal_id: str, meeting_id: str) -> MeetingView | None:
         record = self._world.meetings.get((principal_id, meeting_id))

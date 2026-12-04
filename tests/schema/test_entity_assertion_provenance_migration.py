@@ -397,6 +397,9 @@ def test_downgrading_one_step_removes_exactly_these_two_tables(migrated_engine: 
         # WP-CSIG stacks the constraint signals and their scans.
         "constraint_signals",
         "constraint_signal_scans",
+        # PREPLOOP WP1 stacks the Meeting transcripts and record-ready pairs.
+        "meeting_transcripts",
+        "meeting_record_ready_pairs",
     }
     assert {
         "entities",

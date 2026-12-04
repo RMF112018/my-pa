@@ -146,12 +146,13 @@
       "e8c38d87a8c4",
       "23f8c68fb349",
       "5c2d8e91a4b7",
-      "b17c9e04a2f6"
+      "b17c9e04a2f6",
+      "7e4b1c9d2a60"
     ],
     "heads": [
-      "b17c9e04a2f6"
+      "7e4b1c9d2a60"
     ],
-    "revision_files": 146
+    "revision_files": 147
   },
   "census": {
     "architecture": 10709,
@@ -168,20 +169,20 @@
       "CHATLLM_COMPATIBILITY_ONLY": 2,
       "CHATLLM_CONTROL_PLANE_EXCLUDED": 33,
       "CHATLLM_DATA_CONDITIONAL": 200,
-      "CHATLLM_DATA_REQUIRED": 88,
+      "CHATLLM_DATA_REQUIRED": 90,
       "CHATLLM_OPERATOR_DECISION_REQUIRED": 2,
       "CHATLLM_RETIRED": 0
     },
-    "policy_sha256": "3e8f4a2d55a917d72f5e60514c705cc268d239413b781e9eb7cbf8a1fbbfb2a3",
-    "version": "chatllm-data-v24"
+    "policy_sha256": "acae747fd44b08419b1bd7c9d8fe153696c5cc16bb150529bcf5c32c483d0a6b",
+    "version": "chatllm-data-v25"
   },
   "counts": {
-    "alembic_revisions": 146,
-    "capability": 325,
-    "chatllm_policy_entries": 325,
-    "id_kind": 200,
-    "purpose": 75,
-    "safe_detail": 486
+    "alembic_revisions": 147,
+    "capability": 327,
+    "chatllm_policy_entries": 327,
+    "id_kind": 201,
+    "purpose": 76,
+    "safe_detail": 494
   },
   "vocabulary": {
     "capability": [
@@ -392,8 +393,10 @@
       "meetings.provider.reconcile",
       "meetings.provider.review",
       "meetings.read",
+      "meetings.record.read",
       "meetings.search",
       "meetings.series.update",
+      "meetings.transcript.attach",
       "meetings.update",
       "programs.members.resolve",
       "programs.overview",
@@ -711,7 +714,8 @@
       "sp6e",
       "csov",
       "cxr",
-      "csg"
+      "csg",
+      "mtr"
     ],
     "purpose": [
       "bounded_enrollment",
@@ -762,6 +766,7 @@
       "meeting_authoring",
       "meeting_note_history_read",
       "meeting_read",
+      "meeting_record_read",
       "program_reporting_read",
       "project_reports_read",
       "record_event_provenance_read",
@@ -996,6 +1001,7 @@
       "governing",
       "group_keys",
       "handoff_id",
+      "hash_mismatch",
       "hierarchy_prefix",
       "historical_entity",
       "history_limit",
@@ -1114,6 +1120,7 @@
       "participation_id",
       "patch",
       "path",
+      "path_outside_root",
       "payload",
       "pending_change_id",
       "per_meeting_limit",
@@ -1158,6 +1165,7 @@
       "record_families",
       "record_family",
       "record_ids",
+      "recording",
       "region",
       "rejected_entity_id",
       "relation_type",
@@ -1209,6 +1217,7 @@
       "sha256",
       "situation_id",
       "size",
+      "size_bytes",
       "snippet_words",
       "source",
       "source_file",
@@ -1253,6 +1262,9 @@
       "to_version",
       "too_large",
       "topics",
+      "transcript_format",
+      "transcript_limit",
+      "transcript_offset",
       "transcription",
       "transfer",
       "transfer_chunk_conflict",
@@ -1276,6 +1288,7 @@
       "version_number",
       "virtual_meeting_url",
       "workspace_id",
+      "workspace_path",
       "workspace_read_only"
     ]
   }

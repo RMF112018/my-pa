@@ -103,6 +103,7 @@ from my_pa.contracts.ports import (
     MeetingHistoryHead,
     MeetingHistoryPrep,
     MeetingListPage,
+    MeetingMatchCandidate,
     MeetingNoteRecord,
     MeetingNoteVersionPage,
     MeetingNoteVersionRecord,
@@ -110,8 +111,11 @@ from my_pa.contracts.ports import (
     MeetingPrepVersionRecord,
     MeetingProviderBindingRecord,
     MeetingRecord,
+    MeetingRecordHead,
+    MeetingRecordNoteHead,
     MeetingRepository,
     MeetingSeriesProviderBindingRecord,
+    MeetingTranscriptRecord,
     MeetingWriteRequestRecord,
     RepositoryFailureError,
 )
@@ -170,9 +174,11 @@ from my_pa.infrastructure.persistence.tables import (
     meeting_prep_versions,
     meeting_provider_bindings,
     meeting_provider_review_marks,
+    meeting_record_ready_pairs,
     meeting_series,
     meeting_series_history,
     meeting_series_provider_bindings,
+    meeting_transcripts,
     meeting_write_requests,
     meetings,
     projects,
@@ -345,6 +351,24 @@ def _with_active_attendee(predicate: ColumnElement[bool]) -> ColumnElement[bool]
             predicate,
         )
         .exists()
+    )
+
+
+#: PREPLOOP WP1: the conflict target a replayed or concurrent record-ready pair
+#: absorbs. Named, so a conflict on the ready number (the primary key) still raises.
+_READY_PAIR_KEY: Final = "one_meeting_record_ready_event_per_pair"
+
+#: Every `meeting_transcripts` column but the text snapshot.
+_TRANSCRIPT_COLUMNS: Final = tuple(
+    column
+    for column in meeting_transcripts.c
+    if column.name not in {"principal_id", "content_text"}
+)
+
+
+def _transcript_record(mapping: RowMapping) -> MeetingTranscriptRecord:
+    return MeetingTranscriptRecord(
+        **{column.name: mapping[column.name] for column in _TRANSCRIPT_COLUMNS}
     )
 
 
@@ -1645,6 +1669,242 @@ class SqlMeetingRepository(MeetingRepository):
         )
 
     # --- internals ---------------------------------------------------------
+
+    # --- the Meeting record (PREPLOOP WP1) --------------------------------------
+
+    def list_match_candidates(self, principal_id: str) -> tuple[MeetingMatchCandidate, ...]:
+        """Every Meeting of the Principal, with its series title: the backfill's match set.
+
+        PREPLOOP WP1's operator transcript backfill (read-only; never served by
+        a capability). Two statements, each partitioned: the Meetings, then the
+        titles of the series they name. Ordered by start, then id.
+        """
+        rows = self._connection.execute(
+            select(
+                meetings.c.meeting_id,
+                meetings.c.title,
+                meetings.c.start_at,
+                meetings.c.status,
+                meetings.c.meeting_series_id,
+            )
+            .where(_mine(meetings, principal_id))
+            .order_by(meetings.c.start_at, meetings.c.meeting_id)
+        ).all()
+        series_ids = sorted({row.meeting_series_id for row in rows if row.meeting_series_id})
+        titles: dict[str, str] = {}
+        if series_ids:
+            titles = {
+                str(row.meeting_series_id): str(row.title)
+                for row in self._connection.execute(
+                    select(meeting_series.c.meeting_series_id, meeting_series.c.title).where(
+                        _mine(meeting_series, principal_id),
+                        meeting_series.c.meeting_series_id.in_(series_ids),
+                    )
+                )
+            }
+        return tuple(
+            MeetingMatchCandidate(
+                meeting_id=str(row.meeting_id),
+                title=str(row.title),
+                start_at=row.start_at,
+                status=str(row.status),
+                meeting_series_id=row.meeting_series_id,
+                series_title=(
+                    None if row.meeting_series_id is None else titles.get(row.meeting_series_id)
+                ),
+            )
+            for row in rows
+        )
+
+    def _transcripts(
+        self, principal_id: str, meeting_id: str, *criteria: ColumnElement[bool]
+    ) -> MeetingTranscriptRecord | None:
+        row = self._connection.execute(
+            principal_scoped(
+                select(*_TRANSCRIPT_COLUMNS), meeting_transcripts, capture_context(principal_id)
+            ).where(meeting_transcripts.c.meeting_id == meeting_id, *criteria)
+        ).one_or_none()
+        return None if row is None else _transcript_record(row._mapping)
+
+    def read_current_transcript(
+        self, principal_id: str, meeting_id: str
+    ) -> MeetingTranscriptRecord | None:
+        return self._transcripts(principal_id, meeting_id, meeting_transcripts.c.is_current)
+
+    def read_transcript_by_digest(
+        self, principal_id: str, meeting_id: str, sha256: str
+    ) -> MeetingTranscriptRecord | None:
+        return self._transcripts(principal_id, meeting_id, meeting_transcripts.c.sha256 == sha256)
+
+    def next_transcript_version_number(self, principal_id: str, meeting_id: str) -> int:
+        highest = self._connection.execute(
+            principal_scoped(
+                select(func.max(meeting_transcripts.c.version_number)),
+                meeting_transcripts,
+                capture_context(principal_id),
+            ).where(meeting_transcripts.c.meeting_id == meeting_id)
+        ).scalar_one()
+        return 1 if highest is None else int(highest) + 1
+
+    def retire_current_transcript(self, principal_id: str, meeting_id: str) -> int:
+        retired = self._connection.execute(
+            update(meeting_transcripts)
+            .where(
+                _mine(meeting_transcripts, principal_id),
+                meeting_transcripts.c.meeting_id == meeting_id,
+                meeting_transcripts.c.is_current,
+            )
+            .values(is_current=False)
+            .returning(meeting_transcripts.c.transcript_id)
+        ).all()
+        return len(retired)
+
+    def insert_transcript(
+        self, principal_id: str, transcript: MeetingTranscriptRecord, content_text: str
+    ) -> None:
+        values: dict[str, object] = {
+            "transcript_id": transcript.transcript_id,
+            "meeting_id": transcript.meeting_id,
+            "version_number": transcript.version_number,
+            "is_current": transcript.is_current,
+            "workspace_id": transcript.workspace_id,
+            "path": transcript.path,
+            "sha256": transcript.sha256,
+            "size_bytes": transcript.size_bytes,
+            "format": transcript.format,
+            "utterance_count": transcript.utterance_count,
+            "last_offset_seconds": transcript.last_offset_seconds,
+            "character_count": transcript.character_count,
+            "content_text": content_text,
+            "attached_by": transcript.attached_by,
+            "attached_at": transcript.attached_at,
+        }
+        # Omitted rather than bound as NULL: the SQLAlchemy dependency floor.
+        recording: dict[str, object | None] = {
+            "recording_source": transcript.recording_source,
+            "recording_source_recording_id": transcript.recording_source_recording_id,
+            "recording_source_version": transcript.recording_source_version,
+            "recording_started_at": transcript.recording_started_at,
+            "recording_duration_ms": transcript.recording_duration_ms,
+            "recording_language": transcript.recording_language,
+        }
+        values.update({name: value for name, value in recording.items() if value is not None})
+        self._connection.execute(
+            insert(meeting_transcripts).values(_bound(meeting_transcripts, principal_id, values))
+        )
+
+    def next_record_ready_number(self, principal_id: str, meeting_id: str) -> int:
+        highest = self._connection.execute(
+            principal_scoped(
+                select(func.max(meeting_record_ready_pairs.c.ready_number)),
+                meeting_record_ready_pairs,
+                capture_context(principal_id),
+            ).where(meeting_record_ready_pairs.c.meeting_id == meeting_id)
+        ).scalar_one()
+        return 1 if highest is None else int(highest) + 1
+
+    def insert_record_ready_pair(
+        self,
+        principal_id: str,
+        meeting_id: str,
+        *,
+        ready_number: int,
+        note_version_id: str,
+        transcript_id: str,
+        event_id: str,
+        recorded_at: datetime,
+    ) -> bool:
+        inserted = self._connection.execute(
+            pg_insert(meeting_record_ready_pairs)
+            .values(
+                _bound(
+                    meeting_record_ready_pairs,
+                    principal_id,
+                    {
+                        "meeting_id": meeting_id,
+                        "ready_number": ready_number,
+                        "note_version_id": note_version_id,
+                        "transcript_id": transcript_id,
+                        "event_id": event_id,
+                        "recorded_at": recorded_at,
+                    },
+                )
+            )
+            .on_conflict_do_nothing(constraint=_READY_PAIR_KEY)
+            .returning(meeting_record_ready_pairs.c.ready_number)
+        ).first()
+        return inserted is not None
+
+    def read_record_heads(
+        self,
+        principal_id: str,
+        meeting_ids: Sequence[str],
+        *,
+        transcript_offset: int,
+        transcript_limit: int,
+    ) -> tuple[MeetingRecordHead, ...]:
+        wanted = list(dict.fromkeys(meeting_ids))
+        if not wanted:
+            return ()
+        context = capture_context(principal_id)
+        owned = {
+            row.meeting_id
+            for row in self._connection.execute(
+                principal_scoped(select(meetings.c.meeting_id), meetings, context).where(
+                    meetings.c.meeting_id.in_(wanted)
+                )
+            )
+        }
+        notes: dict[str, MeetingRecordNoteHead] = {}
+        for row in self._connection.execute(
+            principal_scoped(
+                select(
+                    meeting_note_versions.c.meeting_id,
+                    meeting_note_versions.c.note_version_id,
+                    meeting_note_versions.c.version_number,
+                    meeting_note_versions.c.content_markdown,
+                    meeting_note_versions.c.content_sha256,
+                    meeting_note_versions.c.recorded_at,
+                ),
+                meeting_note_versions,
+                context,
+            ).where(meeting_note_versions.c.meeting_id.in_(wanted), _has_no_successor())
+        ):
+            notes[row.meeting_id] = MeetingRecordNoteHead(
+                note_version_id=row.note_version_id,
+                version_number=row.version_number,
+                content_markdown=row.content_markdown,
+                content_sha256=row.content_sha256,
+                recorded_at=row.recorded_at,
+            )
+        transcripts: dict[str, tuple[MeetingTranscriptRecord, str]] = {}
+        sliced = func.substr(
+            meeting_transcripts.c.content_text, transcript_offset + 1, transcript_limit
+        ).label("transcript_slice")
+        for row in self._connection.execute(
+            principal_scoped(
+                select(*_TRANSCRIPT_COLUMNS, sliced), meeting_transcripts, context
+            ).where(meeting_transcripts.c.meeting_id.in_(wanted), meeting_transcripts.c.is_current)
+        ):
+            mapping = row._mapping
+            transcripts[mapping["meeting_id"]] = (
+                _transcript_record(mapping),
+                mapping["transcript_slice"] or "",
+            )
+        heads: list[MeetingRecordHead] = []
+        for meeting_id in wanted:
+            if meeting_id not in owned:
+                continue
+            current = transcripts.get(meeting_id)
+            heads.append(
+                MeetingRecordHead(
+                    meeting_id=meeting_id,
+                    notes=notes.get(meeting_id),
+                    transcript=None if current is None else current[0],
+                    transcript_text="" if current is None else current[1],
+                )
+            )
+        return tuple(heads)
 
     # --- provider bindings (communications intelligence WP2) -----------------
 

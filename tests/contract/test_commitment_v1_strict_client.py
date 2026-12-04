@@ -176,7 +176,10 @@ def test_v1_tool_schemas_are_unchanged_by_s4() -> None:
     # WP5 its 2 after S6-3's, and communications intelligence WP4-S5
     # `communications_read` after those, and WP-MS3
     # `communications_status_authoring` after that.
-    assert len(published) == 75
+    # PREPLOOP WP1 appends `meeting_record_read` after all of them.
+    assert len(published) == 76
+    assert published[-1] == "meeting_record_read"
+    published = published[:-1]
     basis = published[:-16]
     assert hashlib.sha256(json.dumps(basis, separators=(",", ":")).encode("utf-8")).hexdigest() == (
         BASIS_PURPOSE_ENUM_SHA256

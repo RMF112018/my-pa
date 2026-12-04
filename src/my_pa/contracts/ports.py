@@ -613,6 +613,7 @@ __all__ = [
     "MeetingHistoryHead",
     "MeetingHistoryPrep",
     "MeetingListPage",
+    "MeetingMatchCandidate",
     "MeetingNoteRecord",
     "MeetingNoteVersionPage",
     "MeetingNoteVersionRecord",
@@ -623,6 +624,8 @@ __all__ = [
     "MeetingProviderReconciliationPassRecord",
     "MeetingProviderReviewMarkRecord",
     "MeetingRecord",
+    "MeetingRecordHead",
+    "MeetingRecordNoteHead",
     "MeetingRepository",
     "MeetingReviewScopeCounts",
     "MeetingSeriesProviderBindingRecord",
@@ -630,6 +633,7 @@ __all__ = [
     "MeetingSyncEventRecord",
     "MeetingSyncPublicationRecord",
     "MeetingSyncRepository",
+    "MeetingTranscriptRecord",
     "MeetingWriteRequestRecord",
     "MemoryFeedFacts",
     "Operation",
@@ -11400,6 +11404,81 @@ class MeetingAttachmentRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class MeetingTranscriptRecord:
+    """One attached transcript version, metadata only (PREPLOOP WP1).
+
+    The text snapshot is written beside it (`insert_transcript`) and read back
+    only as a bounded slice (`read_record_heads`), so this record never carries
+    up to two million characters through a code path that only needs a receipt.
+    `recording_*` are the publishing client's statements, stored as stated.
+    """
+
+    transcript_id: str
+    meeting_id: str
+    version_number: int
+    is_current: bool
+    workspace_id: str
+    path: str
+    sha256: str
+    size_bytes: int
+    format: str
+    utterance_count: int
+    last_offset_seconds: int
+    character_count: int
+    attached_by: str
+    attached_at: datetime
+    recording_source: str | None = None
+    recording_source_recording_id: str | None = None
+    recording_source_version: int | None = None
+    recording_started_at: datetime | None = None
+    recording_duration_ms: int | None = None
+    recording_language: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MeetingMatchCandidate:
+    """One of the Principal's Meetings as the transcript backfill matches it (PREPLOOP WP1).
+
+    Identity, title, start and series only: what the operator backfill needs to
+    match a `YYYYMMDD-<title>` folder to a Meeting, and nothing it would print
+    beyond the candidate list of its report.
+    """
+
+    meeting_id: str
+    title: str
+    start_at: datetime
+    status: str
+    meeting_series_id: str | None = None
+    series_title: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MeetingRecordNoteHead:
+    """A Meeting's current notes head as the record read returns it: text and metadata."""
+
+    note_version_id: str
+    version_number: int
+    content_markdown: str = field(repr=False)
+    content_sha256: str
+    recorded_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class MeetingRecordHead:
+    """One owned Meeting's record: its notes head, its current transcript and one text slice.
+
+    `transcript_text` is the stored snapshot's code points `[offset, offset +
+    limit)` (empty when there is no current transcript or the offset is past
+    its end); `transcript.character_count` is the whole snapshot's length.
+    """
+
+    meeting_id: str
+    notes: MeetingRecordNoteHead | None
+    transcript: MeetingTranscriptRecord | None
+    transcript_text: str = field(repr=False, default="")
+
+
+@dataclass(frozen=True, slots=True)
 class MeetingNoteRecord:
     """One immutable full-body note version to insert.
 
@@ -11970,6 +12049,74 @@ class MeetingRepository(ABC):
         self, principal_id: str, meeting_id: str, note_version_id: str
     ) -> MeetingNoteVersionRecord | None:
         """One note version under that Meeting of this Principal, or `None`."""
+
+    # --- the Meeting record: transcripts and record-ready pairs (PREPLOOP WP1) ----
+
+    @abstractmethod
+    def read_current_transcript(
+        self, principal_id: str, meeting_id: str
+    ) -> MeetingTranscriptRecord | None:
+        """The Meeting's current transcript version, or `None` (also when absent or foreign)."""
+
+    @abstractmethod
+    def read_transcript_by_digest(
+        self, principal_id: str, meeting_id: str, sha256: str
+    ) -> MeetingTranscriptRecord | None:
+        """The version of this Meeting whose bytes had `sha256`, current or not, or `None`."""
+
+    @abstractmethod
+    def next_transcript_version_number(self, principal_id: str, meeting_id: str) -> int:
+        """One more than the Meeting's highest transcript version number (1 for the first)."""
+
+    @abstractmethod
+    def retire_current_transcript(self, principal_id: str, meeting_id: str) -> int:
+        """Set `is_current` false on the Meeting's current version; how many rows changed."""
+
+    @abstractmethod
+    def insert_transcript(
+        self, principal_id: str, transcript: MeetingTranscriptRecord, content_text: str
+    ) -> None:
+        """Insert one transcript version with its text snapshot."""
+
+    @abstractmethod
+    def insert_record_ready_pair(
+        self,
+        principal_id: str,
+        meeting_id: str,
+        *,
+        ready_number: int,
+        note_version_id: str,
+        transcript_id: str,
+        event_id: str,
+        recorded_at: datetime,
+    ) -> bool:
+        """Record one (notes head, transcript) pair; `False` when the pair is already recorded.
+
+        The pair's UNIQUE is the conflict target: a pair recorded before (a
+        replay, or a concurrent writer that committed first) inserts nothing and
+        answers `False`, and the caller stages no event. Any other conflict raises.
+        """
+
+    @abstractmethod
+    def next_record_ready_number(self, principal_id: str, meeting_id: str) -> int:
+        """One more than the Meeting's highest recorded ready pair (1 for the first)."""
+
+    @abstractmethod
+    def read_record_heads(
+        self,
+        principal_id: str,
+        meeting_ids: Sequence[str],
+        *,
+        transcript_offset: int,
+        transcript_limit: int,
+    ) -> tuple[MeetingRecordHead, ...]:
+        """The record of every named Meeting of this Principal, in request order.
+
+        An absent or foreign id is missing from the answer. Each head carries
+        the current notes head (text and metadata), the current transcript's
+        metadata, and the transcript text slice `[offset, offset + limit)` cut
+        in the database, so the whole snapshot is never read.
+        """
 
     # --- provider bindings (communications intelligence WP2) -----------------
 

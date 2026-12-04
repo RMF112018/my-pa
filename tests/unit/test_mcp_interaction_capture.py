@@ -2165,6 +2165,30 @@ def test_the_preview_text_result_is_omitted_from_the_stored_response() -> None:
     assert _FILE_TEXT not in _serialized(row)
 
 
+def test_the_meeting_record_text_is_omitted_from_the_stored_response() -> None:
+    """PREPLOOP WP1: notes and transcript text answered by `meetings.record.read`."""
+    notes, transcript = "Synthetic notes body 4471.", "[00:00:01] A: synthetic line 9902"
+    request = _files_call("meetings.record.read", {"payload": {"meeting_ids": ["mtg_x"]}})
+    envelope = {
+        "result": {
+            "meetings": [
+                {
+                    "meeting_id": "mtg_x",
+                    "record_state": "ready",
+                    "notes": {"text": notes},
+                    "transcript": {"text": transcript, "next_offset": None},
+                }
+            ],
+            "not_found": [],
+        }
+    }
+    row = _row(_exchange(request, _files_result(envelope)))
+    assert row["capability"] == "meetings.record.read"
+    stored = _serialized(row)
+    assert notes not in stored
+    assert transcript not in stored
+
+
 def test_a_preview_response_that_is_not_json_is_not_stored() -> None:
     request = _files_call("files.preview", {"payload": {"workspace_id": "mcp", "path": "n.md"}})
     row = _row(_exchange(request, raw_response=_FILE_TEXT.encode()))

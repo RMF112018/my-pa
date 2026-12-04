@@ -319,6 +319,10 @@ _SCOPELESS: frozenset[Capability] = frozenset(
         Capability.CONSTRAINT_SYNC_APPLY,
         Capability.CONSTRAINT_SYNC_ACKNOWLEDGE,
         Capability.CONSTRAINT_SYNC_RESOLVE,
+        # PREPLOOP WP1: both name the caller's own Meetings; the attach reads a
+        # file of the configured files workspace, never a configured source.
+        Capability.MEETINGS_TRANSCRIPT_ATTACH,
+        Capability.MEETINGS_RECORD_READ,
         # WP-CEREF: a pairing names a Project and a Constraint, never a source.
         Capability.CONSTRAINT_EXTERNAL_REFS_LIST,
         Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE,

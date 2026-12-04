@@ -550,6 +550,8 @@ def test_canonical_tool_annotations_match_read_and_write_behavior(scene: Scene) 
         tool.name: tool for tool in published_tools(build_service(scene.world, scene.providers))
     }
     writes = {
+        # PREPLOOP WP1: an attach adds a version and retires the current one.
+        Capability.MEETINGS_TRANSCRIPT_ATTACH,
         # WP-CEREF: a bind inserts a pairing (additive); unbind is destructive below.
         Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
@@ -796,6 +798,8 @@ def test_canonical_tool_annotations_match_read_and_write_behavior(scene: Scene) 
         # WP-CEREF: unbind retires a pairing, a destructive write; bind is additive.
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
         Capability.CONSTRAINT_SIGNALS_REVIEW,
+        # PREPLOOP WP1: an attach moves which transcript version is current.
+        Capability.MEETINGS_TRANSCRIPT_ATTACH,
     }
     for capability in Capability:
         tool = tools.get(capability.value)

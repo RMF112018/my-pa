@@ -70,6 +70,8 @@ from my_pa.contracts.oauth import valid_operator_secret
 from my_pa.contracts.v1.base import StrictModel
 from my_pa.contracts.v1.capabilities import EffectiveLimits
 from my_pa.domain.extraction.text import MAX_EXTRACTED_CHARACTERS
+from my_pa.domain.files.errors import FilesDomainError
+from my_pa.domain.files.paths import parse_path
 from my_pa.domain.files.workspaces import (
     WorkspaceConfig,
     WorkspaceConfigError,
@@ -494,6 +496,20 @@ class Settings(StrictModel):
     #: env MY_PA_FILES_SDCR_POLICY_FILE. Unset preserves pre-cutover behavior.
     #: Invalid configured files fail startup, never silently disable checking.
     files_sdcr_policy_file: str = ""
+    #: PREPLOOP WP1: env `MY_PA_MEETING_TRANSCRIPTS_WORKSPACE_ID`, the files
+    #: workspace alias `meetings.transcript.attach` reads published transcripts
+    #: from. Empty (the default) is the attach off: it answers `unavailable`,
+    #: while `meetings.record.read` still serves notes and stored transcripts.
+    #: Set, it must name a configured files workspace or startup fails (fail
+    #: closed: a misspelt alias is never a silently disabled feature).
+    meeting_transcripts_workspace_id: str = Field(
+        default="", pattern=r"^(?:[a-z][a-z0-9_]{0,63})?$"
+    )
+    #: PREPLOOP WP1: env `MY_PA_MEETING_TRANSCRIPTS_PREFIX`, the folder inside
+    #: that workspace an attach's `workspace_path` is relative to. Validated by
+    #: the files plane's own path rules (`domain.files.paths.parse_path`):
+    #: relative, no `..`, no empty component, no control character, not the root.
+    meeting_transcripts_prefix: str = "My PA/Meetings"
     #: The Frontier MCP surface's kill switch (WP-28).
     #:
     #: **The switch is off by default and the surface serves**, which is the
@@ -1039,6 +1055,22 @@ class Settings(StrictModel):
     #: and must not become a second place a URL can enter from.
     _parsed_database_url: URL = PrivateAttr()
 
+    def _check_meeting_transcripts(self) -> None:
+        """PREPLOOP WP1: a well-formed prefix, and an attach source that names a workspace."""
+        try:
+            parse_path(self.meeting_transcripts_prefix, "meeting_transcripts_prefix")
+        except FilesDomainError:
+            raise SettingsError(
+                "MY_PA_MEETING_TRANSCRIPTS_PREFIX must be a relative files-workspace path"
+            ) from None
+        workspace_id = self.meeting_transcripts_workspace_id
+        if workspace_id and workspace_id not in {
+            config.workspace_id for config in self.files_workspace_configs()
+        }:
+            raise SettingsError(
+                "MY_PA_MEETING_TRANSCRIPTS_WORKSPACE_ID names no configured files workspace"
+            )
+
     def _check_files_workspaces(self) -> None:
         """Contract section 18.1: one source of truth, a well-formed list, known apply aliases."""
         if self.files_workspaces.strip() and self.files_workspace_root.strip():
@@ -1130,6 +1162,7 @@ class Settings(StrictModel):
         self._check_knowledge_bindings()
         self._check_auth_mode()
         self._check_files_workspaces()
+        self._check_meeting_transcripts()
         if self.remote_mcp_enabled and not all(
             (
                 self.oauth_audience.strip(),

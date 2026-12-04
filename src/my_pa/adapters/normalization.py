@@ -89,6 +89,7 @@ from my_pa.application.commands import (
     ArchiveManagedDocument,
     ArchiveRelationshipMemory,
     AssertRecordAssociation,
+    AttachMeetingTranscript,
     BeginFileDownload,
     BeginFileUpload,
     BeginIntelligenceCycle,
@@ -289,6 +290,7 @@ from my_pa.application.commands import (
     ReadMeeting,
     ReadMeetingContext,
     ReadMeetingNoteVersion,
+    ReadMeetingRecords,
     ReadPortfolioConstraintOverview,
     ReadProgramOverview,
     ReadProject,
@@ -3003,6 +3005,20 @@ def _communications_shapes(payload: Mapping[str, Any]) -> dict[str, Any]:
     return converted
 
 
+def _attach_meeting_transcript(payload: Mapping[str, Any]) -> Command:
+    """`meetings.transcript.attach` (PREPLOOP WP1): no conversion; the command checks all."""
+    return AttachMeetingTranscript(**payload)
+
+
+def _read_meeting_records(payload: Mapping[str, Any]) -> Command:
+    """`meetings.record.read` (PREPLOOP WP1): the id array becomes a tuple."""
+    converted = dict(payload)
+    supplied = converted.get("meeting_ids")
+    if isinstance(supplied, list):
+        converted["meeting_ids"] = tuple(supplied)
+    return ReadMeetingRecords(**converted)
+
+
 def _read_meeting_context(payload: Mapping[str, Any]) -> Command:
     """`meetings.context.read` (WP5-S5): the id array becomes a tuple.
 
@@ -3337,6 +3353,8 @@ _BUILDERS: Mapping[Capability, Callable[[Mapping[str, Any]], Command]] = Mapping
             **_project_reports_shapes(payload)
         ),
         Capability.MEETINGS_CONTEXT_READ: _read_meeting_context,
+        Capability.MEETINGS_TRANSCRIPT_ATTACH: _attach_meeting_transcript,
+        Capability.MEETINGS_RECORD_READ: _read_meeting_records,
         Capability.RECORD_EVENTS_LIST: _list_record_events,
         Capability.RECORD_EVENTS_PROVENANCE: lambda payload: GetRecordEventProvenance(**payload),
         Capability.KNOWLEDGE_ASSERTIONS_READ: lambda payload: ReadKnowledgeAssertion(**payload),

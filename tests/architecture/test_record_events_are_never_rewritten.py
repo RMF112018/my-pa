@@ -67,6 +67,9 @@ REVISION_DOCSTRING: Final = "Admit the Record Event feed"
 #: `knowledge_submission_trigger_events`, and reads it in its downgrade refusal.
 #: It is found by content for the same reason, and it may never rewrite the feed.
 KNOWLEDGE_REVISION_DOCSTRING: Final = "Admit the Knowledge Assertion layer"
+#: PREPLOOP WP1: the Meeting record revision restates the family CHECK (one new
+#: family) and reads the feed in its downgrade refusal; it rewrites nothing.
+MEETING_RECORD_REVISION_DOCSTRING: Final = "Meeting record: transcripts, record-ready pairs"
 RAW_REWRITE: Final = re.compile(
     r"\b(UPDATE|DELETE\s+FROM|TRUNCATE(\s+TABLE)?)\s+(ONLY\s+)?(\w+\.)?record_event(s|_sequences)\b",
     re.IGNORECASE,
@@ -221,8 +224,12 @@ def test_only_the_record_event_revisions_name_the_feed_and_keep_the_guards() -> 
     knowledge = next(
         path for path, text in revisions.items() if KNOWLEDGE_REVISION_DOCSTRING in text
     )
-    assert naming == {admission, refusal, knowledge}, sorted(naming)
+    meeting_record = next(
+        path for path, text in revisions.items() if MEETING_RECORD_REVISION_DOCSTRING in text
+    )
+    assert naming == {admission, refusal, knowledge, meeting_record}, sorted(naming)
     assert not RAW_REWRITE.search(revisions[knowledge]), knowledge
+    assert not RAW_REWRITE.search(revisions[meeting_record]), meeting_record
     for path, text in revisions.items():
         assert not DROP_TRIGGER.search(text), path
     tree = ast.parse(revisions[admission])

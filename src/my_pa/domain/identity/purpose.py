@@ -540,3 +540,11 @@ class Purpose(StrEnum):
     # by no other, for exactly `communications.status.set_override` and
     # `communications.status.clear_override`.
     COMMUNICATIONS_STATUS_AUTHORING = "communications_status_authoring"
+    # PREPLOOP WP1 (ruling Q-1, amending D2 for this capability only), on
+    # `D-91`: would reuse widen the grant? `meeting_read` would: it discloses the
+    # current note head of one Meeting at a time and never a transcript, and
+    # `communications_read` (the purpose of `meetings.context.read`) is
+    # metadata-only for notes by ruling D2. The record read returns note and
+    # transcript *text* for a batch of Meetings. A read purpose of its own,
+    # implied by no other, used by exactly `meetings.record.read`.
+    MEETING_RECORD_READ = "meeting_record_read"

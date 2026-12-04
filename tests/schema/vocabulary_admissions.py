@@ -108,7 +108,7 @@ CAPABILITY_ADMISSIONS: Final[Mapping[str, tuple[str, frozenset[str]]]] = Mapping
                 }
             ),
         ),
-        # WP-CSIG: the constraint signals revision. The domain declares the two names in
+        # WP-CSIG: the constraint signals revision. The domain declares these names in
         # the same change.
         "constraint_signals": (
             "b17c9e04a2f6",

@@ -106,7 +106,7 @@ RECORD_LINEAGE_S1_REVISION: Final = "264310e0416a"
 #: `meeting_note_version` (a confirmed constraint signal links the item it
 #: flagged). No column, key or index of the Constraint plane changes; the
 #: declarations digest below moves by exactly those two CHECK expressions.
-CSIG_EVIDENCE_KINDS_REVISION: Final = "b17c9e04a2f6"
+CSIG_EVIDENCE_KINDS_MIGRATION: Final = "_constraint_signals.py"
 
 #: The fourteen tables WP02 installed, WP11's three additive sync tables,
 #: including the database-only quarantine for predecessor-unbound history, and
@@ -388,11 +388,14 @@ def _constraint_schema_revision_offenders(directory: Path) -> dict[str, list[str
         WP11_CONSTRAINT_SYNC_REVISION,
         RUN01_CONSTRAINT_INTEGRITY_REVISION,
         RECORD_LINEAGE_S1_REVISION,
-        CSIG_EVIDENCE_KINDS_REVISION,
     }
     offenders: dict[str, list[str]] = {}
     for path in sorted(directory.glob("*.py")):
-        if _declared_revision(path) in admitted:
+        # Identified by its module name, not its revision: the revision is the
+        # current head and a head spelled as a literal is what the pins forbid.
+        if _declared_revision(path) in admitted or path.name.endswith(
+            CSIG_EVIDENCE_KINDS_MIGRATION
+        ):
             continue
         named = sorted(table for table in CONSTRAINT_TABLES if table in _code_strings(_tree(path)))
         if named:

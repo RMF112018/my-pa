@@ -74,6 +74,7 @@ __all__ = [
     "list_signals",
     "open_constraint_facts",
     "record_scan",
+    "retire_expired_stale_signals",
     "retire_stale_signals",
     "review_signals",
     "thread_scores",
@@ -403,6 +404,28 @@ def retire_stale_signals(
             sigs.c.item_ref == item_ref,
             sigs.c.state == SignalState.NEW.value,
             ~kept,
+        )
+    )
+    return int(result.rowcount)
+
+
+def retire_expired_stale_signals(
+    connection: Connection, principal_id: str, *, rule_version: str, before: datetime
+) -> int:
+    """Delete undecided signals of an older rule whose item has left the scan window.
+
+    The sweep only rescans items inside its window, so a signal written under an
+    older rule for an older item would otherwise stay `new` forever: a stale
+    pointer nobody can clear by rescanning. A signal under the current rule is
+    kept however old its item (it is still what the current rule says), and a
+    `confirmed` or `dismissed` signal is never touched.
+    """
+    result = connection.execute(
+        delete(sigs).where(
+            partition_criterion(sigs, capture_context(principal_id)),
+            sigs.c.state == SignalState.NEW.value,
+            sigs.c.rule_version != rule_version,
+            sigs.c.item_time < before,
         )
     )
     return int(result.rowcount)

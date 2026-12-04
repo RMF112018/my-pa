@@ -145,40 +145,41 @@
       "4c1d7e0b9a52",
       "e8c38d87a8c4",
       "23f8c68fb349",
-      "5c2d8e91a4b7"
+      "5c2d8e91a4b7",
+      "b17c9e04a2f6"
     ],
     "heads": [
-      "5c2d8e91a4b7"
+      "b17c9e04a2f6"
     ],
-    "revision_files": 145
+    "revision_files": 146
   },
   "census": {
-    "architecture": 10673,
-    "database": 7850,
+    "architecture": 10709,
+    "database": 7886,
     "evaluation": 2,
-    "fast_collected": 58959,
+    "fast_collected": 59231,
     "fast_skipped": 138,
-    "mypy_files": 833,
-    "src_modules": 622,
-    "test_modules": 1156
+    "mypy_files": 837,
+    "src_modules": 625,
+    "test_modules": 1162
   },
   "chatllm": {
     "classes": {
       "CHATLLM_COMPATIBILITY_ONLY": 2,
       "CHATLLM_CONTROL_PLANE_EXCLUDED": 33,
-      "CHATLLM_DATA_CONDITIONAL": 198,
+      "CHATLLM_DATA_CONDITIONAL": 200,
       "CHATLLM_DATA_REQUIRED": 88,
       "CHATLLM_OPERATOR_DECISION_REQUIRED": 2,
       "CHATLLM_RETIRED": 0
     },
-    "policy_sha256": "cd56323a92b782f141cb647d02bbc2152764df0f36fda8f8b3e996ca4f2b2b89",
-    "version": "chatllm-data-v23"
+    "policy_sha256": "3e8f4a2d55a917d72f5e60514c705cc268d239413b781e9eb7cbf8a1fbbfb2a3",
+    "version": "chatllm-data-v24"
   },
   "counts": {
-    "alembic_revisions": 145,
-    "capability": 323,
-    "chatllm_policy_entries": 323,
-    "id_kind": 199,
+    "alembic_revisions": 146,
+    "capability": 325,
+    "chatllm_policy_entries": 325,
+    "id_kind": 200,
     "purpose": 75,
     "safe_detail": 486
   },
@@ -220,6 +221,8 @@
       "constraint_external_refs.list",
       "constraint_external_refs.resolve",
       "constraint_external_refs.unbind",
+      "constraint_signals.list",
+      "constraint_signals.review",
       "constraint_sync.acknowledge",
       "constraint_sync.apply",
       "constraint_sync.conflicts",
@@ -707,7 +710,8 @@
       "sp6n",
       "sp6e",
       "csov",
-      "cxr"
+      "cxr",
+      "csg"
     ],
     "purpose": [
       "bounded_enrollment",

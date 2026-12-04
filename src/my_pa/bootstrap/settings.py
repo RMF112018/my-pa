@@ -722,6 +722,14 @@ class Settings(StrictModel):
     #: cycle; with this and `cycle_scheduler_enabled` both off the plane exits
     #: 2. It withholds no capability and changes no row by being set.
     communications_ingest_enabled: bool = False
+    #: The constraint signals sweep switch (WP-CSIG), env
+    #: `MY_PA_CONSTRAINT_SIGNALS_ENABLED`. Default off. On, the communications
+    #: poll step runs one bounded sweep after each poll that flags new mail and
+    #: meeting notes for open Constraints (`application.constraint_signals`). It
+    #: needs `communications_ingest_enabled`, withholds no capability, writes
+    #: only `constraint_signals` and `constraint_signal_scans`, and changes no
+    #: Constraint. Turning it off stops the flagging and nothing else.
+    constraint_signals_enabled: bool = False
     #: The poll step's interval in seconds, env
     #: `MY_PA_COMMUNICATIONS_INGEST_POLL_SECONDS` (contract section 19: 15
     #: minutes). A file is read once its size and version token held still

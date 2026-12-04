@@ -468,6 +468,9 @@ TABLES_ABOVE: Final[frozenset[str]] = frozenset(
         "communication_status_override_events",
         # WP-CEREF stacks the constraint external reference pairings.
         "constraint_external_refs",
+        # WP-CSIG stacks the constraint signals and their scans.
+        "constraint_signals",
+        "constraint_signal_scans",
     }
 )
 

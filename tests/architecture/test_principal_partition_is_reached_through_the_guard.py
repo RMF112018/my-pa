@@ -120,6 +120,10 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # retire through `partition_criterion`, the insert through
         # `principal_bound_values`.
         "infrastructure/persistence/constraint_external_refs.py",
+        # WP-CSIG: signals read through `principal_scoped`, join through
+        # `matching_partition_criterion`, retire through `partition_criterion` and insert
+        # through `principal_bound_values`.
+        "infrastructure/persistence/constraint_signals.py",
         "infrastructure/persistence/capture.py",
         # CRL-WP-03's Capture root lifecycle repository. Every statement it
         # builds reaches the partition: the root lock, the latest-event and
@@ -531,6 +535,13 @@ STATEMENT_LEVEL: Final = frozenset(
 #: modules is reached only through an application path that has already resolved
 #: the Principal, which is the same argument the `QUARANTINED` entries make.
 PER_MODULE_ONLY: Final = {
+    "infrastructure/persistence/constraint_signals.py": (
+        "WP-CSIG: every SELECT composes `principal_scoped` over the signal, scan, message, "
+        "note and Constraint tables it reads (the sweep's unscanned reads and the thread "
+        "read included), each join `matching_partition_criterion`, the review UPDATE "
+        "`partition_criterion`, every INSERT `principal_bound_values`. The evidence link and "
+        "its no-op receipt are inserted through the same bound values."
+    ),
     "infrastructure/persistence/constraint_external_refs.py": (
         "WP-CEREF: every SELECT composes `principal_scoped` over the pairing table "
         "(and over `project_constraints` for the existence read), the one join "

@@ -160,6 +160,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, time
 from types import FrameType, MappingProxyType
+from typing import Final
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
@@ -167,6 +168,11 @@ from sqlalchemy import select
 from my_pa.application.capture_lifecycle import always_eligible
 from my_pa.application.communications_status import CommunicationsRestatus
 from my_pa.application.communications_status import RestatusReport as StatusSweepReport
+from my_pa.application.constraint_signals import (
+    SWEEP_LIMIT,
+    ConstraintSignalSweep,
+    SignalSweepReport,
+)
 from my_pa.application.daily_cycle import DailyCycleRunner
 from my_pa.application.ingestion import IngestionLifecycle, IngestRunReport
 from my_pa.application.meeting_sync_apply import MeetingSyncApplier, MeetingSyncApplyReport
@@ -174,6 +180,7 @@ from my_pa.application.project_reports_rederive import ProjectReportsRederiver, 
 from my_pa.application.service import ApplicationService
 from my_pa.bootstrap.communications_ingest import (
     communications_restatus,
+    constraint_signal_sweep,
     ingestion_lifecycle,
     meeting_sync_applier,
 )
@@ -467,6 +474,45 @@ def comms_status_sweep_log_fields(report: StatusSweepReport) -> dict[str, object
     }
 
 
+#: The most passes one poll's signals sweep makes (3,000 messages and 3,000 notes).
+SIGNAL_SWEEP_PASSES: Final = 10
+
+
+def constraint_signals_sweep_log_fields(report: SignalSweepReport) -> dict[str, object]:
+    """The signals sweep's one log line after a poll: closed count names, never an id or text."""
+    return {
+        "event": "constraint_signals.sweep",
+        "rule_version": report.rule_version,
+        "counts": dict(sorted(report.counts.items())),
+    }
+
+
+def _sweep_signals(signals: ConstraintSignalSweep, principal_id: str) -> None:
+    """Run the WP-CSIG sweep without ever failing the poll step it rides on.
+
+    Each pass is bounded (`SWEEP_LIMIT` items per kind). The poll runs at fixed
+    slots, so a backlog would otherwise take days to read: the sweep repeats
+    while a pass filled its bound, at most `SIGNAL_SWEEP_PASSES` times, each pass
+    its own transaction and its own counts-only line.
+
+    A flagging bug must not stop mail ingestion or burn its slot retries, so a
+    failure is one closed line (`constraint_signals.sweep` with `run_failed`) and
+    the step's own outcome is untouched.
+    """
+    try:
+        for _ in range(SIGNAL_SWEEP_PASSES):
+            report = signals.sweep(principal_id)
+            _log_line(constraint_signals_sweep_log_fields(report))
+            full = (
+                report.counts.get("messages_scanned", 0) >= SWEEP_LIMIT
+                or report.counts.get("notes_scanned", 0) >= SWEEP_LIMIT
+            )
+            if not full:
+                return
+    except Exception:
+        _log_line({"event": "constraint_signals.sweep", "counts": {"run_failed": 1}})
+
+
 def _comms_ingest_step(
     lifecycle: IngestionLifecycle,
     applier: MeetingSyncApplier,
@@ -474,6 +520,7 @@ def _comms_ingest_step(
     seconds: int,
     slots: _Slots | None = None,
     restatus: CommunicationsRestatus | None = None,
+    signals: ConstraintSignalSweep | None = None,
 ) -> IntervalStep | SlotStep:
     """The ingestion poll step over one long-lived lifecycle (its stability memory).
 
@@ -493,6 +540,8 @@ def _comms_ingest_step(
         if restatus is not None:
             swept = restatus.sweep(principal_id)
             _log_line(comms_status_sweep_log_fields(swept))
+        if signals is not None:
+            _sweep_signals(signals, principal_id)
         completed = (
             all(report.outcome is not IngestRunOutcome.FAILED for report in reports)
             and not applied.counts.get("publications_failed")
@@ -654,6 +703,9 @@ def _run_cycles(args: argparse.Namespace) -> int:
                         seconds_field="communications_ingest_poll_seconds",
                     ),
                     communications_restatus(engine),
+                    constraint_signal_sweep(engine)
+                    if settings.constraint_signals_enabled
+                    else None,
                 )
             )
         if settings.project_reports_ingest_enabled:

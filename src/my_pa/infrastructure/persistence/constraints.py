@@ -147,6 +147,7 @@ from my_pa.domain.project_controls.read_models import (
 from my_pa.domain.project_controls.relationship import ConstraintRelationship
 from my_pa.domain.project_controls.revision import ConstraintRevision
 from my_pa.domain.project_controls.settings import ConstraintProjectSettings
+from my_pa.domain.project_controls.signals import ConstraintFacts, ItemKind, SignalHit
 from my_pa.domain.project_controls.sync import (
     MAX_SYNC_ROWS,
     ConstraintSyncAction,
@@ -162,6 +163,7 @@ from my_pa.domain.project_controls.sync import (
 )
 from my_pa.domain.source.registry import issue_identifier
 from my_pa.infrastructure.persistence import constraint_external_refs as external_refs_persistence
+from my_pa.infrastructure.persistence import constraint_signals as signals_persistence
 from my_pa.infrastructure.persistence.principal_scope import (
     capture_context,
     matching_partition_criterion,
@@ -4129,6 +4131,120 @@ class SqlConstraintManagementRepository(ConstraintManagementRepository):
     ) -> dict[str, object] | None:
         return external_refs_persistence.unbind_external_ref(
             self._connection, principal_id, external_ref_id, expected_version, at=at
+        )
+
+    # --- constraint signals: flagged mail and meeting notes (WP-CSIG) ---------
+
+    def signal_open_constraints(self, principal_id: str) -> dict[str, list[ConstraintFacts]]:
+        return signals_persistence.open_constraint_facts(self._connection, principal_id)
+
+    def signal_unscanned_messages(
+        self, principal_id: str, *, rule_version: str, since: datetime, limit: int
+    ) -> list[Row[Any]]:
+        return signals_persistence.unscanned_messages(
+            self._connection, principal_id, rule_version=rule_version, since=since, limit=limit
+        )
+
+    def signal_unscanned_notes(
+        self, principal_id: str, *, rule_version: str, since: datetime, limit: int
+    ) -> list[Row[Any]]:
+        return signals_persistence.unscanned_notes(
+            self._connection, principal_id, rule_version=rule_version, since=since, limit=limit
+        )
+
+    def signal_thread_scores(
+        self, principal_id: str, conversation_id: str, *, exclude_ref: str
+    ) -> dict[str, tuple[str, int]]:
+        return signals_persistence.thread_scores(
+            self._connection, principal_id, conversation_id, exclude_ref=exclude_ref
+        )
+
+    def signal_upsert(
+        self,
+        principal_id: str,
+        *,
+        project_id: str,
+        item_kind: ItemKind,
+        item_ref: str,
+        item_time: datetime,
+        hit: SignalHit | None,
+        candidate_score: int | None,
+        rule_version: str,
+        at: datetime,
+    ) -> str:
+        return signals_persistence.upsert_signal(
+            self._connection,
+            principal_id,
+            project_id=project_id,
+            item_kind=item_kind,
+            item_ref=item_ref,
+            item_time=item_time,
+            hit=hit,
+            candidate_score=candidate_score,
+            rule_version=rule_version,
+            at=at,
+        )
+
+    def signal_record_scan(
+        self,
+        principal_id: str,
+        *,
+        item_kind: ItemKind,
+        item_ref: str,
+        content_digest: str,
+        rule_version: str,
+        at: datetime,
+    ) -> None:
+        signals_persistence.record_scan(
+            self._connection,
+            principal_id,
+            item_kind=item_kind,
+            item_ref=item_ref,
+            content_digest=content_digest,
+            rule_version=rule_version,
+            at=at,
+        )
+
+    def list_signals(
+        self,
+        principal_id: str,
+        project_id: str,
+        *,
+        state: str | None,
+        signal_kind: str | None,
+        constraint_id: str | None,
+        limit: int,
+        cursor: str | None,
+    ) -> dict[str, object] | None:
+        return signals_persistence.list_signals(
+            self._connection,
+            principal_id,
+            project_id,
+            state=state,
+            signal_kind=signal_kind,
+            constraint_id=constraint_id,
+            limit=limit,
+            cursor=cursor,
+        )
+
+    def review_signals(
+        self,
+        principal_id: str,
+        project_id: str,
+        reviews: Sequence[Mapping[str, object]],
+        *,
+        origin: str,
+        actor: str,
+        at: datetime,
+    ) -> list[dict[str, object]]:
+        return signals_persistence.review_signals(
+            self._connection,
+            principal_id,
+            project_id,
+            reviews,
+            origin=origin,
+            actor=actor,
+            at=at,
         )
 
 

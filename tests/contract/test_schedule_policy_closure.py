@@ -533,16 +533,16 @@ def test_v11_targets() -> None:
     # 1 everywhere; chatllm-data-v16 (WP3b-S4) the review and the reconcile add 2
     # everywhere.
     full = _desired(_planes(**_FULL))
-    assert len(full) == 182
-    assert len(_desired(_planes(constraints=True))) == 116
+    assert len(full) == 184
+    assert len(_desired(_planes(constraints=True))) == 118
     with_schedule = _desired(_planes(**_FULL, schedule=True))
-    assert len(with_schedule) == 188
+    assert len(with_schedule) == 190
     assert with_schedule - full == READS
     assert len(_desired(_planes(**_FULL, lineage=True, program_reporting=True, schedule=True))) == (
-        222
+        224
     )
     default_all = _planes(constraints=True, lineage=True, program_reporting=True, schedule=True)
-    assert len(_desired(default_all)) == 154
+    assert len(_desired(default_all)) == 156
     # The `schedule_scenarios` flag doubles the compositions, 512 -> 1,024, and
     # the files workspace's `files_workspace` flag again, 1,024 -> 2,048, and
     # communications WP4-S5's `communications` flag again, 2,048 -> 4,096.

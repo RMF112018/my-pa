@@ -249,6 +249,7 @@ from my_pa.application.commands import (
     ListConstraintCategories,
     ListConstraintExternalRefs,
     ListConstraints,
+    ListConstraintSignals,
     ListConstraintSyncConflicts,
     ListEntityAddresses,
     ListEntityAliases,
@@ -389,6 +390,7 @@ from my_pa.application.commands import (
     RetireEntityName,
     RevealKnowledgeAssertion,
     RevealSubject,
+    ReviewConstraintSignals,
     ReviewMeetingProviders,
     ReviseCapture,
     ReviseEntityAddress,
@@ -13350,6 +13352,57 @@ class ApplicationService:
             raise NotFoundError()
         return self._constraint_sync_result(authorization, result)
 
+    # --- Constraint signals (WP-CSIG) ------------------------------------------
+    #
+    # The server's flags for mail and meeting notes that probably concern a
+    # Constraint, and the client's decision on each. Same shape as the pairing
+    # handlers: the Constraint unit of work, the Project checked as the caller's
+    # own, the *authenticated* Principal handed to one repository method.
+
+    def _constraint_signals_list(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        command: ListConstraintSignals,
+    ) -> _Result:
+        del unit_of_work
+        principal_id = authorization.principal.principal_id
+        with _translated(), self._constraint_work() as work:
+            self._require_constraint_project(work, principal_id, command.project_id)
+            page = cast(Any, work.constraints).list_signals(
+                principal_id,
+                command.project_id,
+                state=command.state,
+                signal_kind=command.signal_kind,
+                constraint_id=command.constraint_id,
+                limit=command.limit,
+                cursor=command.cursor,
+            )
+        if page is None:
+            raise InvalidRequestError(SafeDetail.CURSOR)
+        return self._constraint_sync_result(authorization, page)
+
+    def _constraint_signals_review(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        command: ReviewConstraintSignals,
+    ) -> _Result:
+        del unit_of_work
+        principal_id = authorization.principal.principal_id
+        by_client = authorization.authenticated_client_id is not None
+        with _translated(), self._constraint_work() as work:
+            self._require_constraint_project(work, principal_id, command.project_id)
+            answers = cast(Any, work.constraints).review_signals(
+                principal_id,
+                command.project_id,
+                command.reviews,
+                origin="client" if by_client else "operator",
+                actor="assistant" if by_client else "principal",
+                at=authorization.at,
+            )
+        return self._constraint_sync_result(authorization, {"reviews": answers})
+
     # --- Constraint Management authoring (PC-CM-IMP-WP07) ---------------------
     #
     # Twelve handlers, each exactly three statements' worth of work: resolve the
@@ -20346,6 +20399,8 @@ _HANDLERS: Final[Mapping[Capability, Callable[..., _Result]]] = MappingProxyType
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND: (
             ApplicationService._constraint_external_refs_unbind
         ),
+        Capability.CONSTRAINT_SIGNALS_LIST: ApplicationService._constraint_signals_list,
+        Capability.CONSTRAINT_SIGNALS_REVIEW: ApplicationService._constraint_signals_review,
         Capability.CONSTRAINT_SYNC_STATE: ApplicationService._constraint_sync_state,
         Capability.CONSTRAINT_SYNC_DELTA: ApplicationService._constraint_sync_delta,
         Capability.CONSTRAINT_SYNC_CONFLICTS: ApplicationService._constraint_sync_conflicts,
@@ -21423,6 +21478,8 @@ _CONSTRAINT_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
         # withheld on the same composition.
         Capability.CONSTRAINT_EXTERNAL_REFS_LIST,
         Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE,
+        # WP-CSIG. The flagged-item read answers from the same unit of work.
+        Capability.CONSTRAINT_SIGNALS_LIST,
         # PC-CM-RUN01-WP05. Whether a Project's calendar has been stated is a
         # Constraint read: it answers from the same settings row every Overdue
         # and Due Soon boundary is computed from, and it is withheld on exactly
@@ -21464,6 +21521,9 @@ _CONSTRAINT_AUTHORING_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
         # Constraint.
         Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
+        # WP-CSIG. Deciding a signal may link evidence to a Constraint, so it is an
+        # authoring grant on its own terms.
+        Capability.CONSTRAINT_SIGNALS_REVIEW,
     }
 )
 

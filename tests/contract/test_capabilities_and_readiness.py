@@ -257,6 +257,8 @@ def test_capability_names_match_the_published_contract() -> None:
         "constraint_external_refs.resolve",
         "constraint_external_refs.bind",
         "constraint_external_refs.unbind",
+        "constraint_signals.list",
+        "constraint_signals.review",
         "meetings.create",
         "meetings.read",
         "meetings.list",

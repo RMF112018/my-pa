@@ -62,6 +62,7 @@ from my_pa.application.communications_status import (
     MAX_RESTATUS_LIMIT,
     CommunicationsRestatus,
 )
+from my_pa.application.constraint_signals import ConstraintSignalSweep
 from my_pa.application.ingestion import IngestionLifecycle, StabilityMemory
 from my_pa.application.meeting_context_measure import DEFAULT_RUNS as DEFAULT_CONTEXT_RUNS
 from my_pa.application.meeting_context_measure import (
@@ -97,6 +98,7 @@ from my_pa.infrastructure.persistence.communications import (
     meeting_context_probe_facts,
     quarantined_reason_count,
 )
+from my_pa.infrastructure.persistence.constraints import SqlAlchemyConstraintManagementUnitOfWork
 from my_pa.infrastructure.persistence.unit_of_work import SqlAlchemyUnitOfWork
 
 __all__ = [
@@ -115,6 +117,7 @@ __all__ = [
     "communications_handler",
     "communications_rederiver",
     "communications_restatus",
+    "constraint_signal_sweep",
     "coverage_reader",
     "ingest_unit_of_work",
     "ingest_workspace_stores",
@@ -242,6 +245,13 @@ def communications_rederiver(settings: Settings, engine: Engine) -> Communicatio
         stores=ingest_workspace_stores(settings, engine),
         parse=parse_for_ingestion,
         max_bytes=MAX_PUBLICATION_BYTES,
+    )
+
+
+def constraint_signal_sweep(engine: Engine) -> ConstraintSignalSweep:
+    """The WP-CSIG sweep over the Constraint unit of work (no audit, like the poll)."""
+    return ConstraintSignalSweep(
+        unit_of_work=lambda: SqlAlchemyConstraintManagementUnitOfWork(engine)
     )
 
 

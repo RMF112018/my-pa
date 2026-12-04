@@ -173,6 +173,7 @@ from my_pa.application.commands import (
     ListConstraintCategories,
     ListConstraintExternalRefs,
     ListConstraints,
+    ListConstraintSignals,
     ListConstraintSyncConflicts,
     ListEntityAddresses,
     ListEntityAliases,
@@ -316,6 +317,7 @@ from my_pa.application.commands import (
     RetireEntityName,
     RevealKnowledgeAssertion,
     RevealSubject,
+    ReviewConstraintSignals,
     ReviewMeetingProviders,
     ReviseCapture,
     ReviseEntityAddress,
@@ -635,6 +637,9 @@ def _requested_scope(
             | ResolveConstraintExternalRefs()
             | BindConstraintExternalRefs()
             | UnbindConstraintExternalRef()
+            # WP-CSIG: a signal names a Project and a Constraint, never a source.
+            | ListConstraintSignals()
+            | ReviewConstraintSignals()
             # `context.prepare` names a query, not a source. The requested scope
             # is empty as a measurement: the request does not name a grant, and
             # `_SCOPELESS` is where that empty set is read that way.

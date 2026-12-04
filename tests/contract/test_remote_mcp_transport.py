@@ -553,6 +553,7 @@ def test_canonical_tool_annotations_match_read_and_write_behavior(scene: Scene) 
         # WP-CEREF: a bind inserts a pairing (additive); unbind is destructive below.
         Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
+        Capability.CONSTRAINT_SIGNALS_REVIEW,
         Capability.SOURCES_ENROLL,
         Capability.CAPTURE_CREATE,
         Capability.CAPTURE_REVISE,
@@ -794,6 +795,7 @@ def test_canonical_tool_annotations_match_read_and_write_behavior(scene: Scene) 
         Capability.MEETINGS_PROVIDER_RECONCILE,
         # WP-CEREF: unbind retires a pairing, a destructive write; bind is additive.
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
+        Capability.CONSTRAINT_SIGNALS_REVIEW,
     }
     for capability in Capability:
         tool = tools.get(capability.value)

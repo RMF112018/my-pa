@@ -222,6 +222,8 @@ def test_non_lineage_tool_annotations_are_unchanged() -> None:
         - {Capability.MEETINGS_CONTEXT_READ.value}
         # WP-CEREF: the four `constraint_external_refs.*` names are new.
         - {name for name in _tools() if name.startswith("constraint_external_refs.")}
+        # WP-CSIG: the two `constraint_signals.*` names are new.
+        - {name for name in _tools() if name.startswith("constraint_signals.")}
     )
     assert len(others) == 192
     for name in sorted(others):

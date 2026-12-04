@@ -71,7 +71,11 @@ def test_the_declared_authoring_set_is_the_fourteen() -> None:
     # WP-CEREF adds the two pairing writes to the same availability set; the
     # fourteen authoring commands themselves are unchanged.
     pairing_writes = frozenset(
-        {Capability.CONSTRAINT_EXTERNAL_REFS_BIND, Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND}
+        {
+            Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
+            Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
+            Capability.CONSTRAINT_SIGNALS_REVIEW,
+        }
     )
     assert AUTHORING | pairing_writes == _CONSTRAINT_AUTHORING_CAPABILITIES
 

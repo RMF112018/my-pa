@@ -14217,6 +14217,9 @@ project_constraint_evidence_links = Table(
                 "capture_assertion",
                 "managed_document",
                 "managed_document_version",
+                # WP-CSIG: a confirmed signal links the message or note it flagged.
+                "communication_message",
+                "meeting_note_version",
             }
         ),
         name="a_constraint_evidence_kind_is_known",
@@ -14235,7 +14238,11 @@ project_constraint_evidence_links = Table(
         "OR (evidence_kind = 'managed_document' "
         "AND evidence_ref ~ '^mdoc_[A-Za-z0-9]{8,64}$') "
         "OR (evidence_kind = 'managed_document_version' "
-        "AND evidence_ref ~ '^mdver_[A-Za-z0-9]{8,64}$')",
+        "AND evidence_ref ~ '^mdver_[A-Za-z0-9]{8,64}$') "
+        "OR (evidence_kind = 'communication_message' "
+        "AND evidence_ref ~ '^cmsg_[A-Za-z0-9]{8,64}$') "
+        "OR (evidence_kind = 'meeting_note_version' "
+        "AND evidence_ref ~ '^mnote_[A-Za-z0-9]{8,64}$')",
         name="a_constraint_evidence_ref_matches_its_kind",
     ),
     UniqueConstraint(
@@ -14765,6 +14772,156 @@ constraint_external_refs = Table(
         "principal_id",
         "project_id",
         "external_scope",
+    ),
+)
+
+#: WP-CSIG. One flagged item: a mail message or meeting-note version that
+#: probably concerns a Constraint (`match`), or reads like a Constraint nobody
+#: has recorded (`candidate`, `constraint_id` NULL). Holds identifiers, a score
+#: and closed reason codes, never message or note text. `new` until a person
+#: decides; a `dismissed` pair is final, which the two partial unique indexes
+#: below make structural: a sweep that finds the pair again finds the row and
+#: leaves it alone. A confirmed `match` carries the evidence link it created.
+constraint_signals = Table(
+    "constraint_signals",
+    METADATA,
+    Column("signal_id", Text, primary_key=True),
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, ForeignKey(f"{SCHEMA}.projects.project_id"), nullable=False),
+    Column("constraint_id", Text),
+    Column("signal_kind", Text, nullable=False),
+    Column("item_kind", Text, nullable=False),
+    Column("item_ref", Text, nullable=False),
+    Column("item_time", DateTime(timezone=True), nullable=False),
+    Column("state", Text, nullable=False, server_default=text("'new'")),
+    Column("score", SmallInteger, nullable=False),
+    Column("reasons", ARRAY(Text), nullable=False),
+    Column("rule_version", Text, nullable=False),
+    Column("version", Integer, nullable=False, server_default=text("1")),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    Column("reviewed_at", DateTime(timezone=True)),
+    Column("reviewed_origin", Text),
+    Column("evidence_link_id", Text),
+    _is_identifier("signal_id", IdKind.CONSTRAINT_SIGNAL),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("project_id", IdKind.PROJECT),
+    CheckConstraint(
+        "constraint_id IS NULL OR constraint_id ~ '^cst_[A-Za-z0-9]{8,64}$'",
+        name="a_constraint_signal_constraint_is_an_opaque_identifier",
+    ),
+    CheckConstraint(
+        "evidence_link_id IS NULL OR evidence_link_id ~ '^cevd_[A-Za-z0-9]{8,64}$'",
+        name="a_constraint_signal_evidence_link_is_an_opaque_identifier",
+    ),
+    CheckConstraint(
+        "signal_kind IN ('match', 'candidate')", name="a_constraint_signal_kind_is_known"
+    ),
+    CheckConstraint(
+        "(signal_kind = 'match') = (constraint_id IS NOT NULL)",
+        name="a_match_names_a_constraint_and_a_candidate_names_none",
+    ),
+    CheckConstraint(
+        "(item_kind = 'communication_message' AND item_ref ~ '^cmsg_[A-Za-z0-9]{8,64}$') "
+        "OR (item_kind = 'meeting_note_version' AND item_ref ~ '^mnote_[A-Za-z0-9]{8,64}$')",
+        name="a_constraint_signal_item_matches_its_kind",
+    ),
+    CheckConstraint(
+        "state IN ('new', 'confirmed', 'dismissed')", name="a_constraint_signal_state_is_known"
+    ),
+    CheckConstraint("score BETWEEN 0 AND 100", name="a_constraint_signal_score_is_a_percentage"),
+    CheckConstraint(
+        "cardinality(reasons) BETWEEN 1 AND 8 AND reasons <@ ARRAY['code_cited', 'reference', "
+        "'title_phrase', 'title_words', 'thread_carry', 'in_subject', "
+        "'candidate_language']::text[]",
+        name="a_constraint_signal_reasons_are_closed_codes",
+    ),
+    CheckConstraint(
+        "rule_version ~ '^[a-z0-9_]{1,64}$'", name="a_constraint_signal_rule_version_is_a_name"
+    ),
+    CheckConstraint("version >= 1", name="a_constraint_signal_version_is_positive"),
+    CheckConstraint(
+        "updated_at >= created_at", name="a_constraint_signal_updates_after_it_is_made"
+    ),
+    CheckConstraint(
+        "(state = 'new') = (reviewed_at IS NULL) AND (reviewed_at IS NULL) = "
+        "(reviewed_origin IS NULL)",
+        name="a_reviewed_constraint_signal_records_when_and_by_whom",
+    ),
+    CheckConstraint(
+        "reviewed_origin IS NULL OR reviewed_origin IN ('client', 'operator')",
+        name="a_constraint_signal_review_origin_is_known",
+    ),
+    CheckConstraint(
+        "evidence_link_id IS NULL OR (state = 'confirmed' AND signal_kind = 'match')",
+        name="only_a_confirmed_match_carries_an_evidence_link",
+    ),
+    UniqueConstraint(
+        "principal_id", "signal_id", name="constraint_signals_principal_signal_is_unique"
+    ),
+    ForeignKeyConstraint(
+        ["principal_id", "constraint_id"],
+        [
+            f"{SCHEMA}.project_constraints.principal_id",
+            f"{SCHEMA}.project_constraints.constraint_id",
+        ],
+        name="a_constraint_signal_names_a_constraint_of_its_principal",
+    ),
+    Index(
+        "one_constraint_signal_per_item_and_constraint",
+        "principal_id",
+        "item_kind",
+        "item_ref",
+        "constraint_id",
+        unique=True,
+        postgresql_where=text("constraint_id IS NOT NULL"),
+    ),
+    Index(
+        "one_constraint_candidate_per_item_and_project",
+        "principal_id",
+        "item_kind",
+        "item_ref",
+        "project_id",
+        unique=True,
+        postgresql_where=text("signal_kind = 'candidate'"),
+    ),
+    Index(
+        "constraint_signals_by_project_state",
+        "principal_id",
+        "project_id",
+        "state",
+        "item_time",
+        "signal_id",
+    ),
+)
+
+#: WP-CSIG. What the signals sweep has already read: one row per item with the
+#: digest of the text it read and the rule version it read it under, so the
+#: sweep touches only an item that is new, whose text changed, or that a newer
+#: rule version has not seen. No text is stored.
+constraint_signal_scans = Table(
+    "constraint_signal_scans",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("item_kind", Text, nullable=False),
+    Column("item_ref", Text, nullable=False),
+    Column("content_digest", Text, nullable=False),
+    Column("rule_version", Text, nullable=False),
+    Column("scanned_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id", "item_kind", "item_ref", name="constraint_signal_scans_pkey"
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    CheckConstraint(
+        "(item_kind = 'communication_message' AND item_ref ~ '^cmsg_[A-Za-z0-9]{8,64}$') "
+        "OR (item_kind = 'meeting_note_version' AND item_ref ~ '^mnote_[A-Za-z0-9]{8,64}$')",
+        name="a_constraint_signal_scan_item_matches_its_kind",
+    ),
+    CheckConstraint(
+        "content_digest ~ '^[0-9a-f]{64}$'", name="a_constraint_signal_scan_digest_is_sha256"
+    ),
+    CheckConstraint(
+        "rule_version ~ '^[a-z0-9_]{1,64}$'", name="a_constraint_signal_scan_rule_is_a_name"
     ),
 )
 

@@ -101,6 +101,12 @@ RUN01_CONSTRAINT_INTEGRITY_REVISION: Final = "e6a4c2f91b73"
 #: or index of the Constraint plane changes. Admitted for that one table only
 #: (`test_the_lineage_revision_names_only_project_constraints`).
 RECORD_LINEAGE_S1_REVISION: Final = "264310e0416a"
+#: WP-CSIG names exactly one Constraint table, `project_constraint_evidence_links`,
+#: and only to widen its two evidence-kind CHECKs by `communication_message` and
+#: `meeting_note_version` (a confirmed constraint signal links the item it
+#: flagged). No column, key or index of the Constraint plane changes; the
+#: declarations digest below moves by exactly those two CHECK expressions.
+CSIG_EVIDENCE_KINDS_MIGRATION: Final = "_constraint_signals.py"
 
 #: The fourteen tables WP02 installed, WP11's three additive sync tables,
 #: including the database-only quarantine for predecessor-unbound history, and
@@ -141,7 +147,7 @@ CONSTRAINT_TABLES: Final = frozenset(
 #: database CHECK so predecessor receipts remain truthful; it is not a public
 #: `ConstraintSyncResolution` member.
 BASE_CONSTRAINT_TABLES_SHA256: Final = (
-    "acb4bda2d167dac089b22ea0954078af272f6afd188725ecdc062ab01dbb05de"
+    "9c3f20e6ce74e1604114491c0bdf2a595ce176a1cbf8b531720f0e23ce34c8e7"
 )
 
 #: Package roots the application read service may never reach. `infrastructure`
@@ -385,7 +391,11 @@ def _constraint_schema_revision_offenders(directory: Path) -> dict[str, list[str
     }
     offenders: dict[str, list[str]] = {}
     for path in sorted(directory.glob("*.py")):
-        if _declared_revision(path) in admitted:
+        # Identified by its module name, not its revision: the revision is the
+        # current head and a head spelled as a literal is what the pins forbid.
+        if _declared_revision(path) in admitted or path.name.endswith(
+            CSIG_EVIDENCE_KINDS_MIGRATION
+        ):
             continue
         named = sorted(table for table in CONSTRAINT_TABLES if table in _code_strings(_tree(path)))
         if named:

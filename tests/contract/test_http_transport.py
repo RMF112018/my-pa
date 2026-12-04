@@ -232,6 +232,7 @@ from my_pa.application.commands import (
     ListConstraintCategories,
     ListConstraintExternalRefs,
     ListConstraints,
+    ListConstraintSignals,
     ListConstraintSyncConflicts,
     ListEntityAddresses,
     ListEntityAliases,
@@ -340,6 +341,7 @@ from my_pa.application.commands import (
     RetireEntityName,
     RevealKnowledgeAssertion,
     RevealSubject,
+    ReviewConstraintSignals,
     ReviewMeetingProviders,
     ReviseCapture,
     ReviseEntityAddress,
@@ -1251,6 +1253,17 @@ def payloads_for(scene: Scene, record: KnowledgeRecord) -> dict[Capability, dict
                 IdKind.CONSTRAINT_EXTERNAL_REF, "extref00000000000001"
             ),
             "expected_version": 1,
+        },
+        Capability.CONSTRAINT_SIGNALS_LIST: {"project_id": scene.constraint_project_id},
+        Capability.CONSTRAINT_SIGNALS_REVIEW: {
+            "project_id": scene.constraint_project_id,
+            "reviews": [
+                {
+                    "signal_id": make_identifier(IdKind.CONSTRAINT_SIGNAL, "signal0000000000001"),
+                    "decision": "dismiss",
+                    "expected_version": 1,
+                }
+            ],
         },
         # PC-CM-IMP-WP07's twelve Constraint Management mutations. Each names a
         # seeded record in the state its operation requires -- Publish a Draft,
@@ -2691,6 +2704,19 @@ def commands_for(
             external_ref_id=make_identifier(IdKind.CONSTRAINT_EXTERNAL_REF, "extref00000000000001"),
             expected_version=1,
         ),
+        Capability.CONSTRAINT_SIGNALS_LIST: ListConstraintSignals(
+            project_id=scene.constraint_project_id
+        ),
+        Capability.CONSTRAINT_SIGNALS_REVIEW: ReviewConstraintSignals(
+            project_id=scene.constraint_project_id,
+            reviews=(
+                {
+                    "signal_id": make_identifier(IdKind.CONSTRAINT_SIGNAL, "signal0000000000001"),
+                    "decision": "dismiss",
+                    "expected_version": 1,
+                },
+            ),
+        ),
         # PC-CM-IMP-WP07's twelve authoring commands and PC-CM-RUN01-WP07's
         # thirteenth, written as what the payload
         # table above must normalise to: the closed vocabularies as their enum
@@ -3654,7 +3680,7 @@ def test_handler_unwired_capabilities_return_the_canonical_http_problem(
     capability: Capability, scene: Scene, wire: Wire
 ) -> None:
     assert set(Capability) - set(_HANDLERS) == _UNIMPLEMENTED_CAPABILITIES
-    assert len(HANDLER_CAPABILITIES) == 196
+    assert len(HANDLER_CAPABILITIES) == 198
     reply = wire.send(capability.value, document_for(capability, scene, {}))
     problem = ProblemDetail.model_validate(reply.document())
     assert reply.status == 501

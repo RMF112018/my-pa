@@ -163,6 +163,7 @@ def test_the_authoring_purpose_reaches_the_fourteen_and_nothing_else() -> None:
     pairing_writes = {
         Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
+        Capability.CONSTRAINT_SIGNALS_REVIEW,
     }
     assert reached == {pair[0] for pair in AUTHORING} | pairing_writes
 

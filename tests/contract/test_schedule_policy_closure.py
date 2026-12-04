@@ -542,7 +542,7 @@ def test_v11_targets() -> None:
         224
     )
     default_all = _planes(constraints=True, lineage=True, program_reporting=True, schedule=True)
-    assert len(_desired(default_all)) == 154
+    assert len(_desired(default_all)) == 156
     # The `schedule_scenarios` flag doubles the compositions, 512 -> 1,024, and
     # the files workspace's `files_workspace` flag again, 1,024 -> 2,048, and
     # communications WP4-S5's `communications` flag again, 2,048 -> 4,096.

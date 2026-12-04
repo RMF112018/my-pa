@@ -18,9 +18,9 @@ import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import Any, Final
+from typing import Any, Final, cast
 
-from sqlalchemy import and_, func, insert, literal_column, or_, select, tuple_, update
+from sqlalchemy import Table, and_, func, insert, literal_column, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection, Row
 from sqlalchemy.exc import IntegrityError
@@ -200,7 +200,7 @@ def unscanned_notes(
     latest = (
         select(func.max(other.c.version_number))
         .where(
-            other.c.principal_id == meetings_table.c.principal_id,
+            matching_partition_criterion(cast(Table, other), meetings_table),
             other.c.meeting_id == meetings_table.c.meeting_id,
         )
         .scalar_subquery()

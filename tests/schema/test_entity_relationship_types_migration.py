@@ -462,6 +462,9 @@ def test_downgrading_one_step_removes_exactly_this_table_and_restores_the_origin
         "communication_status_override_events",
         # WP-CEREF stacks the constraint external reference pairings.
         "constraint_external_refs",
+        # WP-CSIG stacks the constraint signals and their scans.
+        "constraint_signals",
+        "constraint_signal_scans",
     }
     # The rest of the entity plane survives the downgrade of this revision alone.
     assert {

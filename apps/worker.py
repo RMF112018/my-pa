@@ -160,6 +160,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, time
 from types import FrameType, MappingProxyType
+from typing import Final
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
@@ -167,7 +168,11 @@ from sqlalchemy import select
 from my_pa.application.capture_lifecycle import always_eligible
 from my_pa.application.communications_status import CommunicationsRestatus
 from my_pa.application.communications_status import RestatusReport as StatusSweepReport
-from my_pa.application.constraint_signals import ConstraintSignalSweep, SignalSweepReport
+from my_pa.application.constraint_signals import (
+    SWEEP_LIMIT,
+    ConstraintSignalSweep,
+    SignalSweepReport,
+)
 from my_pa.application.daily_cycle import DailyCycleRunner
 from my_pa.application.ingestion import IngestionLifecycle, IngestRunReport
 from my_pa.application.meeting_sync_apply import MeetingSyncApplier, MeetingSyncApplyReport
@@ -469,6 +474,10 @@ def comms_status_sweep_log_fields(report: StatusSweepReport) -> dict[str, object
     }
 
 
+#: The most passes one poll's signals sweep makes (3,000 messages and 3,000 notes).
+SIGNAL_SWEEP_PASSES: Final = 10
+
+
 def constraint_signals_sweep_log_fields(report: SignalSweepReport) -> dict[str, object]:
     """The signals sweep's one log line after a poll: closed count names, never an id or text."""
     return {
@@ -481,12 +490,25 @@ def constraint_signals_sweep_log_fields(report: SignalSweepReport) -> dict[str, 
 def _sweep_signals(signals: ConstraintSignalSweep, principal_id: str) -> None:
     """Run the WP-CSIG sweep without ever failing the poll step it rides on.
 
+    Each pass is bounded (`SWEEP_LIMIT` items per kind). The poll runs at fixed
+    slots, so a backlog would otherwise take days to read: the sweep repeats
+    while a pass filled its bound, at most `SIGNAL_SWEEP_PASSES` times, each pass
+    its own transaction and its own counts-only line.
+
     A flagging bug must not stop mail ingestion or burn its slot retries, so a
     failure is one closed line (`constraint_signals.sweep` with `run_failed`) and
     the step's own outcome is untouched.
     """
     try:
-        _log_line(constraint_signals_sweep_log_fields(signals.sweep(principal_id)))
+        for _ in range(SIGNAL_SWEEP_PASSES):
+            report = signals.sweep(principal_id)
+            _log_line(constraint_signals_sweep_log_fields(report))
+            full = (
+                report.counts.get("messages_scanned", 0) >= SWEEP_LIMIT
+                or report.counts.get("notes_scanned", 0) >= SWEEP_LIMIT
+            )
+            if not full:
+                return
     except Exception:
         _log_line({"event": "constraint_signals.sweep", "counts": {"run_failed": 1}})
 

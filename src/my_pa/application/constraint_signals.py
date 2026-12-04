@@ -25,13 +25,11 @@ Counts are closed names and integers; nothing here logs.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Final, Protocol, cast
-
-from sqlalchemy.engine import Row
 
 from my_pa.domain.common.time import utc_now
 from my_pa.domain.project_controls.signals import (
@@ -55,6 +53,28 @@ SWEEP_LIMIT: Final = 300
 WINDOW_DAYS: Final = 45
 
 
+class _MessageRow(Protocol):
+    """A mail message the sweep has not read: what it needs of the stored row."""
+
+    message_id: str
+    conversation_id: str | None
+    subject: str | None
+    search_text: str | None
+    digest: str
+    message_time: datetime
+
+
+class _NoteRow(Protocol):
+    """A meeting-note version the sweep has not read."""
+
+    note_version_id: str
+    title: str
+    project_id: str | None
+    content_markdown: str
+    digest: str
+    recorded_at: datetime
+
+
 class _SignalRepository(Protocol):
     """The slice of `SqlConstraintManagementRepository` the sweep uses."""
 
@@ -62,11 +82,11 @@ class _SignalRepository(Protocol):
 
     def signal_unscanned_messages(
         self, principal_id: str, *, rule_version: str, since: datetime, limit: int
-    ) -> list[Row[Any]]: ...
+    ) -> Sequence[_MessageRow]: ...
 
     def signal_unscanned_notes(
         self, principal_id: str, *, rule_version: str, since: datetime, limit: int
-    ) -> list[Row[Any]]: ...
+    ) -> Sequence[_NoteRow]: ...
 
     def signal_thread_scores(
         self, principal_id: str, conversation_id: str, *, exclude_ref: str
@@ -144,21 +164,21 @@ class ConstraintSignalSweep:
             }
             if not profiles:
                 counts["projects_without_open_constraints"] += 1
-            for row in repository.signal_unscanned_messages(
+            for message in repository.signal_unscanned_messages(
                 principal_id, rule_version=RULE_VERSION, since=since, limit=limit
             ):
-                self._message(repository, principal_id, row, profiles, project_of, at, counts)
-            for row in repository.signal_unscanned_notes(
+                self._message(repository, principal_id, message, profiles, project_of, at, counts)
+            for note in repository.signal_unscanned_notes(
                 principal_id, rule_version=RULE_VERSION, since=since, limit=limit
             ):
-                self._note(repository, principal_id, row, profiles, at, counts)
+                self._note(repository, principal_id, note, profiles, at, counts)
         return SignalSweepReport(rule_version=RULE_VERSION, counts=dict(sorted(counts.items())))
 
     def _message(
         self,
         repository: _SignalRepository,
         principal_id: str,
-        row: Row[Any],
+        row: _MessageRow,
         profiles: Mapping[str, tuple[ConstraintProfile, ...]],
         project_of: Mapping[str, str],
         at: datetime,
@@ -197,7 +217,7 @@ class ConstraintSignalSweep:
         self,
         repository: _SignalRepository,
         principal_id: str,
-        row: Row[Any],
+        row: _MessageRow,
         item: _Item,
         thread: Mapping[str, tuple[str, int]],
         at: datetime,
@@ -218,18 +238,20 @@ class ConstraintSignalSweep:
         self,
         repository: _SignalRepository,
         principal_id: str,
-        row: Row[Any],
+        row: _NoteRow,
         profiles: Mapping[str, tuple[ConstraintProfile, ...]],
         at: datetime,
         counts: Counter[str],
     ) -> None:
         counts["notes_scanned"] += 1
         item = _Item(ItemKind.MEETING_NOTE_VERSION, row.note_version_id, row.recorded_at)
-        scoped = (
-            {row.project_id: profiles[row.project_id]}
-            if row.project_id in profiles
-            else ({} if row.project_id is not None else dict(profiles))
-        )
+        scoped: dict[str, tuple[ConstraintProfile, ...]]
+        if row.project_id is None:
+            scoped = dict(profiles)
+        else:
+            scoped = (
+                {row.project_id: profiles[row.project_id]} if row.project_id in profiles else {}
+            )
         hits: list[tuple[str, SignalHit]] = []
         for project_id, project_profiles in scoped.items():
             hits.extend(

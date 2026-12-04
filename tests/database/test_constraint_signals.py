@@ -373,6 +373,42 @@ def test_a_rescan_under_a_new_rule_version_retires_what_the_new_rule_drops_but_n
     assert remaining == {TRAILER: "confirmed"}  # the undecided one went; the decision stayed
 
 
+def test_an_undecided_old_rule_signal_whose_item_left_the_window_is_removed(
+    staged: Engine,
+) -> None:
+    """Only an undecided signal of an older rule for an item older than the window goes.
+
+    Such an item is never rescanned, so nothing else could ever clear it. A
+    current-rule signal stays however old its item, and a decided one is kept.
+    """
+    world = World(staged, principal_id=PRINCIPAL_A, tag="ex")
+    _mail(world, 1, "Trailer", "BPC-2026-01107 approved. Also the Temp Fence Permit.")
+    _mail(world, 2, "Fence", "The Temp Fence Permit is issued.", day=21)
+    _sweeper(staged).sweep(PRINCIPAL_A)
+    rows = _signals(staged)
+    assert len(rows) == 3
+    first, second, third = rows
+    assert _decide(staged, second.signal_id, "dismiss")[0]["outcome"] == "dismissed"
+    with staged.begin() as connection:
+        old = NOW - timedelta(days=200)
+        connection.execute(
+            update(constraint_signals)
+            .where(constraint_signals.c.signal_id.in_([first.signal_id, second.signal_id]))
+            .values(rule_version="constraint_signal_v0", item_time=old, created_at=old)
+        )
+        connection.execute(
+            update(constraint_signals)
+            .where(constraint_signals.c.signal_id == third.signal_id)
+            .values(item_time=old, created_at=old)
+        )
+    report = _sweeper(staged, clock=LATER).sweep(PRINCIPAL_A)
+    assert report.counts["signals_expired"] == 1
+    remaining = {s.signal_id: (s.state, s.rule_version) for s in _signals(staged)}
+    assert first.signal_id not in remaining  # undecided, older rule, outside the window
+    assert remaining[second.signal_id] == ("dismissed", "constraint_signal_v0")  # decided
+    assert remaining[third.signal_id] == ("new", RULE_VERSION)  # current rule, kept
+
+
 # --- the sweep: meeting notes ---------------------------------------------------------
 
 

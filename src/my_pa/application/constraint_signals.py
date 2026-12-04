@@ -9,6 +9,8 @@ and the next pass repeats it.
 
 **Reconciliation.** Rescanning an item (new text, or a new rule version) removes the
 item's undecided signals the scan no longer produces; a decided one is never touched.
+An undecided signal of an older rule whose item has left the window, and so will never
+be rescanned, is removed at the start of each run.
 A message that names many Constraints on title alone is a digest and is flagged for none
 (`signals.without_digest_noise`).
 
@@ -111,6 +113,10 @@ class _SignalRepository(Protocol):
         at: datetime,
     ) -> str: ...
 
+    def signal_retire_expired(
+        self, principal_id: str, *, rule_version: str, before: datetime
+    ) -> int: ...
+
     def signal_retire_stale(
         self,
         principal_id: str,
@@ -174,6 +180,11 @@ class ConstraintSignalSweep:
             }
             if not profiles:
                 counts["projects_without_open_constraints"] += 1
+            expired = repository.signal_retire_expired(
+                principal_id, rule_version=RULE_VERSION, before=since
+            )
+            if expired:
+                counts["signals_expired"] += expired
             for message in repository.signal_unscanned_messages(
                 principal_id, rule_version=RULE_VERSION, since=since, limit=limit
             ):

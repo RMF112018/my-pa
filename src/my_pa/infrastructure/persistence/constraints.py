@@ -4185,6 +4185,13 @@ class SqlConstraintManagementRepository(ConstraintManagementRepository):
             at=at,
         )
 
+    def signal_retire_expired(
+        self, principal_id: str, *, rule_version: str, before: datetime
+    ) -> int:
+        return signals_persistence.retire_expired_stale_signals(
+            self._connection, principal_id, rule_version=rule_version, before=before
+        )
+
     def signal_retire_stale(
         self,
         principal_id: str,

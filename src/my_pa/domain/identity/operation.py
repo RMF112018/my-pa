@@ -954,6 +954,19 @@ class Capability(StrEnum):
     CONSTRAINT_SYNC_APPLY = "constraint_sync.apply"
     CONSTRAINT_SYNC_ACKNOWLEDGE = "constraint_sync.acknowledge"
     CONSTRAINT_SYNC_RESOLVE = "constraint_sync.resolve"
+    #: WP-CEREF. The pairing of an external log row (for example a workbook's
+    #: item ID) with a Constraint, held in My PA so a connected client can
+    #: read and maintain it without opening another file. **Its own family,
+    #: `constraint_external_refs`, rather than `constraints.external_refs.*`,**
+    #: on the `constraint_categories.list` argument above: a pairing is not a
+    #: Constraint, and a grant issued over `constraints.` must not look like one
+    #: issued to read or change it. The two reads map to `constraint_read` and
+    #: the two writes to `constraint_authoring`, and to nothing else. `bind` only
+    #: adds a record (additive); `unbind` retires one that existed.
+    CONSTRAINT_EXTERNAL_REFS_LIST = "constraint_external_refs.list"
+    CONSTRAINT_EXTERNAL_REFS_RESOLVE = "constraint_external_refs.resolve"
+    CONSTRAINT_EXTERNAL_REFS_BIND = "constraint_external_refs.bind"
+    CONSTRAINT_EXTERNAL_REFS_UNBIND = "constraint_external_refs.unbind"
     #: Meeting records (WP-MTG-04). Six canonical names over the product-owned
     #: Meeting plane (ADR-003): three reads and three writes. The reads map to
     #: `Purpose.MEETING_READ` and to nothing else and the writes to
@@ -1851,6 +1864,10 @@ _PERMITTED_PURPOSES: Mapping[AuthorizedCapability, frozenset[Purpose]] = Mapping
         Capability.CONSTRAINT_SYNC_APPLY: frozenset({Purpose.CONSTRAINT_SYNC_AUTHORING}),
         Capability.CONSTRAINT_SYNC_ACKNOWLEDGE: frozenset({Purpose.CONSTRAINT_SYNC_AUTHORING}),
         Capability.CONSTRAINT_SYNC_RESOLVE: frozenset({Purpose.CONSTRAINT_SYNC_AUTHORING}),
+        Capability.CONSTRAINT_EXTERNAL_REFS_LIST: frozenset({Purpose.CONSTRAINT_READ}),
+        Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE: frozenset({Purpose.CONSTRAINT_READ}),
+        Capability.CONSTRAINT_EXTERNAL_REFS_BIND: frozenset({Purpose.CONSTRAINT_AUTHORING}),
+        Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND: frozenset({Purpose.CONSTRAINT_AUTHORING}),
         # Meeting records (WP-MTG-04): each name maps to exactly one purpose of
         # the plane's read/authoring pair and never to both, which is the
         # read/authoring separation `purpose.py` states for the pair.
@@ -2213,6 +2230,9 @@ _WRITE_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
         Capability.CONSTRAINT_SYNC_APPLY,
         Capability.CONSTRAINT_SYNC_ACKNOWLEDGE,
         Capability.CONSTRAINT_SYNC_RESOLVE,
+        # WP-CEREF: both pairing writes change product-owned state.
+        Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
+        Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
         # WP-MTG-04. The three Meeting writes change product-owned state; the
         # three Meeting reads are deliberately absent, which keeps their
         # generated MCP tools annotated `read_only_hint`.
@@ -2378,6 +2398,10 @@ _ADDITIVE_WRITE_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
         Capability.ENTITIES_ADDRESSES_ADD,
         Capability.ENTITIES_COMMUNICATION_ADD,
         Capability.ENTITIES_PARTICIPATIONS_CREATE,
+        # WP-CEREF: a bind inserts one pairing and refuses, rather than replaces, an
+        # occupied row key or Constraint. `unbind` retires one that existed, so it
+        # is destructive and stays out.
+        Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
         Capability.ENTITIES_AFFILIATIONS_CREATE,
         # `PC-CM-IMP-WP07`: `constraints.create` and `constraint_categories.create`,
         # and no other authoring capability. A Draft is minted and reaches

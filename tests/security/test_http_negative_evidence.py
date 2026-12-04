@@ -983,6 +983,30 @@ def payloads_for(marked: Scene, record: KnowledgeRecord) -> dict[Capability, dic
             "expected_version": 1,
             "idempotency_key": "negative-sync-resolve-0001",
         },
+        Capability.CONSTRAINT_EXTERNAL_REFS_LIST: {"project_id": marked.constraint_project_id},
+        Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE: {
+            "project_id": marked.constraint_project_id,
+            "external_scope": "sharepoint:site/drive/file",
+            "row_keys": ["xl:1.1"],
+        },
+        Capability.CONSTRAINT_EXTERNAL_REFS_BIND: {
+            "project_id": marked.constraint_project_id,
+            "external_scope": "sharepoint:site/drive/file",
+            "bindings": [
+                {
+                    "external_row_key": "xl:1.1",
+                    "constraint_id": make_identifier(
+                        IdKind.PROJECT_CONSTRAINT, "constraint0000000001"
+                    ),
+                }
+            ],
+        },
+        Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND: {
+            "external_ref_id": make_identifier(
+                IdKind.CONSTRAINT_EXTERNAL_REF, "extref00000000000001"
+            ),
+            "expected_version": 1,
+        },
         # PC-CM-IMP-WP07's twelve Constraint Management mutations. Each names a
         # seeded record in the state its operation requires -- Publish a Draft,
         # Reopen a closed record, a reorder every Category of the Project exactly
@@ -2439,6 +2463,10 @@ SCOPED_CAPABILITIES = [
         Capability.CONSTRAINTS_PORTFOLIO_LIST,
         Capability.CONSTRAINTS_PORTFOLIO_SEARCH,
         Capability.CONSTRAINTS_PORTFOLIO_OVERVIEW,
+        Capability.CONSTRAINT_EXTERNAL_REFS_LIST,
+        Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE,
+        Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
+        Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
         Capability.CONSTRAINT_SYNC_STATE,
         Capability.CONSTRAINT_SYNC_DELTA,
         Capability.CONSTRAINT_SYNC_CONFLICTS,

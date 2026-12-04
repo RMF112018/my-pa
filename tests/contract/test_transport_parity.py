@@ -1476,6 +1476,30 @@ def payloads_for(scene: Scene, record: KnowledgeRecord) -> dict[Capability, dict
             "expected_version": 1,
             "idempotency_key": "parity-sync-resolve-0001",
         },
+        Capability.CONSTRAINT_EXTERNAL_REFS_LIST: {"project_id": scene.constraint_project_id},
+        Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE: {
+            "project_id": scene.constraint_project_id,
+            "external_scope": "sharepoint:site/drive/file",
+            "row_keys": ["xl:1.1"],
+        },
+        Capability.CONSTRAINT_EXTERNAL_REFS_BIND: {
+            "project_id": scene.constraint_project_id,
+            "external_scope": "sharepoint:site/drive/file",
+            "bindings": [
+                {
+                    "external_row_key": "xl:1.1",
+                    "constraint_id": make_identifier(
+                        IdKind.PROJECT_CONSTRAINT, "constraint0000000001"
+                    ),
+                }
+            ],
+        },
+        Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND: {
+            "external_ref_id": make_identifier(
+                IdKind.CONSTRAINT_EXTERNAL_REF, "extref00000000000001"
+            ),
+            "expected_version": 1,
+        },
         # PC-CM-IMP-WP07's twelve Constraint Management mutations, and the
         # atomic create-and-publish PC-CM-RUN01-WP07 added beside them. Each names a
         # seeded record in the state its operation requires -- Publish a Draft,

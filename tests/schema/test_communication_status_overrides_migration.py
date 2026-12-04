@@ -181,7 +181,12 @@ def test_the_audit_sets_are_the_previous_sets_plus_exactly_the_new_names() -> No
     after = _literal_names("_CAPABILITIES_AT_THIS_REVISION")
     assert len(before) == 328 and len(after) == 330
     assert after - before == NEW_CAPABILITIES and before <= after
-    assert after == {c.value for c in Capability} | {c.value for c in NativeSourceCapability}
+    # Names a later revision admits (WP-CEREF's `constraint_external_refs.*`) are in the
+    # enum but, rightly, not in this revision's frozen set.
+    later = {c.value for c in Capability if c.value.startswith("constraint_external_refs.")}
+    assert after == ({c.value for c in Capability} - later) | {
+        c.value for c in NativeSourceCapability
+    }
     purposes_before = _literal_names("_PURPOSES_BEFORE_THIS_REVISION")
     purposes_after = _literal_names("_PURPOSES_AT_THIS_REVISION")
     assert len(purposes_before) == 74 and len(purposes_after) == 75

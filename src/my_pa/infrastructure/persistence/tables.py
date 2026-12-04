@@ -14673,6 +14673,101 @@ constraint_sync_baselines = Table(
     ),
 )
 
+#: WP-CEREF. One pairing of an external log row (a workbook's item ID) with a
+#: Constraint, so the map lives in My PA and a connected client reads and
+#: maintains it through `constraint_external_refs.*` without opening a file.
+#: Independent of the sync lifecycle: a pairing can exist before the first
+#: preview, which is why it is not a `constraint_sync_baselines` row. A pairing
+#: is retired, never deleted, and a retired one blocks nothing: the two partial
+#: unique indexes below are over live pairings only. `external_row_key` is a key
+#: the log's owner issues (an item ID), never a cell coordinate;
+#: `external_row_label` is the log row's title when it was paired, a human check
+#: and not an identity.
+constraint_external_refs = Table(
+    "constraint_external_refs",
+    METADATA,
+    Column("external_ref_id", Text, primary_key=True),
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, ForeignKey(f"{SCHEMA}.projects.project_id"), nullable=False),
+    Column("constraint_id", Text, nullable=False),
+    Column("external_kind", Text, nullable=False),
+    Column("external_scope", Text, nullable=False),
+    Column("external_row_key", Text, nullable=False),
+    Column("external_row_label", Text),
+    Column("origin", Text, nullable=False),
+    Column("version", Integer, nullable=False, server_default=text("1")),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    Column("retired_at", DateTime(timezone=True)),
+    _is_identifier("external_ref_id", IdKind.CONSTRAINT_EXTERNAL_REF),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("project_id", IdKind.PROJECT),
+    _is_identifier("constraint_id", IdKind.PROJECT_CONSTRAINT),
+    CheckConstraint(
+        "external_kind IN ('excel_workbook')",
+        name="a_constraint_external_ref_kind_is_known",
+    ),
+    CheckConstraint(
+        "length(trim(external_scope)) BETWEEN 1 AND 1024 AND external_scope !~ '\\s'",
+        name="a_constraint_external_ref_scope_is_opaque",
+    ),
+    CheckConstraint(
+        "length(trim(external_row_key)) BETWEEN 1 AND 256 AND external_row_key !~ '\\s'",
+        name="a_constraint_external_ref_row_key_is_opaque",
+    ),
+    CheckConstraint(
+        "external_row_label IS NULL OR length(trim(external_row_label)) BETWEEN 1 AND 256",
+        name="a_constraint_external_ref_label_is_bounded",
+    ),
+    CheckConstraint(
+        "origin IN ('client', 'operator')",
+        name="a_constraint_external_ref_origin_is_known",
+    ),
+    CheckConstraint("version >= 1", name="a_constraint_external_ref_version_is_positive"),
+    CheckConstraint(
+        "retired_at IS NULL OR retired_at >= created_at",
+        name="a_constraint_external_ref_retires_after_it_is_made",
+    ),
+    UniqueConstraint(
+        "principal_id",
+        "external_ref_id",
+        name="constraint_external_refs_principal_ref_is_unique",
+    ),
+    ForeignKeyConstraint(
+        ["principal_id", "constraint_id"],
+        [
+            f"{SCHEMA}.project_constraints.principal_id",
+            f"{SCHEMA}.project_constraints.constraint_id",
+        ],
+        name="a_constraint_external_ref_names_a_constraint_of_its_principal",
+    ),
+    Index(
+        "one_live_constraint_external_ref_per_row",
+        "principal_id",
+        "project_id",
+        "external_kind",
+        "external_scope",
+        "external_row_key",
+        unique=True,
+        postgresql_where=text("retired_at IS NULL"),
+    ),
+    Index(
+        "one_live_constraint_external_ref_per_constraint",
+        "principal_id",
+        "constraint_id",
+        "external_kind",
+        "external_scope",
+        unique=True,
+        postgresql_where=text("retired_at IS NULL"),
+    ),
+    Index(
+        "constraint_external_refs_by_project_scope",
+        "principal_id",
+        "project_id",
+        "external_scope",
+    ),
+)
+
 #: A disagreement the last run could not resolve on its own. `external_candidate`
 #: is the bounded subset of what the workbook said, so a Principal deciding the
 #: conflict can see both sides; it is capped at the same 8 KiB the baseline is,

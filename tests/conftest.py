@@ -4323,6 +4323,45 @@ class _ConstraintReads:
         del principal_id, project_id, target_id, limit, cursor
         return ()
 
+    # WP-CEREF: the pairing of a log row with a Constraint. The fake holds none,
+    # so every row key is unbound and an unbind answers retired -- the transports
+    # are tested for what they carry, not for what the database does.
+    def list_external_refs(
+        self, principal_id: str, project_id: str, **values: object
+    ) -> dict[str, object] | None:
+        del principal_id, project_id, values
+        return {"external_refs": [], "next_cursor": None}
+
+    def resolve_external_refs(
+        self, principal_id: str, project_id: str, external_scope: str, row_keys: Sequence[str]
+    ) -> list[dict[str, object]]:
+        del principal_id, project_id, external_scope
+        return [{"external_row_key": key, "bound": False} for key in row_keys]
+
+    def bind_external_refs(
+        self,
+        principal_id: str,
+        project_id: str,
+        external_scope: str,
+        bindings: Sequence[Mapping[str, object]],
+        **values: object,
+    ) -> list[dict[str, object]]:
+        del principal_id, project_id, external_scope, values
+        return [
+            {
+                "external_row_key": item["external_row_key"],
+                "constraint_id": item["constraint_id"],
+                "outcome": "constraint_not_found",
+            }
+            for item in bindings
+        ]
+
+    def unbind_external_ref(
+        self, principal_id: str, external_ref_id: str, expected_version: int, **values: object
+    ) -> dict[str, object] | None:
+        del principal_id, expected_version, values
+        return {"disposition": "retired", "external_ref": {"external_ref_id": external_ref_id}}
+
     def preview_sync(
         self, principal_id: str, project_id: str, **values: object
     ) -> dict[str, object]:

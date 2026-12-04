@@ -159,7 +159,12 @@ def test_the_authoring_purpose_reaches_the_fourteen_and_nothing_else() -> None:
         for capability in Capability
         if Purpose.CONSTRAINT_AUTHORING in permitted_purposes(capability)
     }
-    assert reached == {pair[0] for pair in AUTHORING}
+    # WP-CEREF: the two pairing writes share the purpose (no new purpose).
+    pairing_writes = {
+        Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
+        Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
+    }
+    assert reached == {pair[0] for pair in AUTHORING} | pairing_writes
 
 
 def test_no_capability_holds_both_constraint_purposes() -> None:

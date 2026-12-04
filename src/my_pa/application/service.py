@@ -149,6 +149,7 @@ from my_pa.application.commands import (
     AssertRecordAssociation,
     BeginIntelligenceCycle,
     BeginReportTransfer,
+    BindConstraintExternalRefs,
     BindEntityIdentifier,
     BindMeetingProvider,
     BulkConfirmTasks,
@@ -246,6 +247,7 @@ from my_pa.application.commands import (
     ListCommitments,
     ListCommitmentsV2,
     ListConstraintCategories,
+    ListConstraintExternalRefs,
     ListConstraints,
     ListConstraintSyncConflicts,
     ListEntityAddresses,
@@ -368,6 +370,7 @@ from my_pa.application.commands import (
     ReorderConstraintCategories,
     ReportLineageBackfill,
     Representation,
+    ResolveConstraintExternalRefs,
     ResolveConstraintSyncConflict,
     ResolveEntity,
     ResolveIntelligenceSet,
@@ -425,6 +428,7 @@ from my_pa.application.commands import (
     SupersedeEntityName,
     TransitionConstraint,
     TransitionTask,
+    UnbindConstraintExternalRef,
     UpdateCommitment,
     UpdateConstraint,
     UpdateConstraintCategory,
@@ -990,6 +994,7 @@ from my_pa.domain.project_controls.constraint import (
     ConstraintLifecycleState,
     ConstraintPublishError,
 )
+from my_pa.domain.project_controls.external_ref import ExternalRefOrigin
 from my_pa.domain.project_controls.history import ConstraintMutationActor
 from my_pa.domain.project_controls.party import PartyKind, PartyRef, PartyRefError
 from my_pa.domain.project_controls.read_models import (
@@ -13254,6 +13259,97 @@ class ApplicationService:
             raise NotFoundError()
         return self._constraint_sync_result(authorization, result)
 
+    # --- Constraint external references (WP-CEREF) ----------------------------
+    #
+    # The pairing of an external log row with a Constraint, held in My PA. Four
+    # handlers; each opens the Constraint unit of work, checks the Project is the
+    # caller's own, and calls one repository method with the *authenticated*
+    # Principal. No command carries a principal.
+
+    def _constraint_external_refs_list(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        command: ListConstraintExternalRefs,
+    ) -> _Result:
+        del unit_of_work
+        principal_id = authorization.principal.principal_id
+        with _translated(), self._constraint_work() as work:
+            self._require_constraint_project(work, principal_id, command.project_id)
+            page = cast(Any, work.constraints).list_external_refs(
+                principal_id,
+                command.project_id,
+                external_scope=command.external_scope,
+                constraint_id=command.constraint_id,
+                include_retired=command.include_retired,
+                limit=command.limit,
+                cursor=command.cursor,
+            )
+        if page is None:
+            raise InvalidRequestError(SafeDetail.CURSOR)
+        return self._constraint_sync_result(authorization, page)
+
+    def _constraint_external_refs_resolve(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        command: ResolveConstraintExternalRefs,
+    ) -> _Result:
+        del unit_of_work
+        principal_id = authorization.principal.principal_id
+        with _translated(), self._constraint_work() as work:
+            self._require_constraint_project(work, principal_id, command.project_id)
+            answers = cast(Any, work.constraints).resolve_external_refs(
+                principal_id, command.project_id, command.external_scope, command.row_keys
+            )
+        return self._constraint_sync_result(authorization, {"resolutions": answers})
+
+    def _constraint_external_refs_bind(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        command: BindConstraintExternalRefs,
+    ) -> _Result:
+        del unit_of_work
+        principal_id = authorization.principal.principal_id
+        origin = (
+            ExternalRefOrigin.CLIENT
+            if authorization.authenticated_client_id is not None
+            else ExternalRefOrigin.OPERATOR
+        )
+        with _translated(), self._constraint_work() as work:
+            self._require_constraint_project(work, principal_id, command.project_id)
+            answers = cast(Any, work.constraints).bind_external_refs(
+                principal_id,
+                command.project_id,
+                command.external_scope,
+                command.bindings,
+                origin=origin,
+                at=authorization.at,
+            )
+        return self._constraint_sync_result(authorization, {"bindings": answers})
+
+    def _constraint_external_refs_unbind(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        command: UnbindConstraintExternalRef,
+    ) -> _Result:
+        del unit_of_work
+        with self._constraint_work() as work:
+            try:
+                result = cast(Any, work.constraints).unbind_external_ref(
+                    authorization.principal.principal_id,
+                    command.external_ref_id,
+                    command.expected_version,
+                    at=authorization.at,
+                )
+            except ValueError as error:
+                raise ConflictError() from error
+        if result is None:
+            raise NotFoundError()
+        return self._constraint_sync_result(authorization, result)
+
     # --- Constraint Management authoring (PC-CM-IMP-WP07) ---------------------
     #
     # Twelve handlers, each exactly three statements' worth of work: resolve the
@@ -20242,6 +20338,14 @@ _HANDLERS: Final[Mapping[Capability, Callable[..., _Result]]] = MappingProxyType
         Capability.CONSTRAINT_CATEGORIES_REORDER: ApplicationService._constraint_categories_reorder,
         Capability.PROJECT_CONTROLS_CONFIGURE: ApplicationService._project_controls_configure,
         Capability.PROJECT_CONTROLS_STATUS: ApplicationService._project_controls_status,
+        Capability.CONSTRAINT_EXTERNAL_REFS_LIST: ApplicationService._constraint_external_refs_list,
+        Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE: (
+            ApplicationService._constraint_external_refs_resolve
+        ),
+        Capability.CONSTRAINT_EXTERNAL_REFS_BIND: ApplicationService._constraint_external_refs_bind,
+        Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND: (
+            ApplicationService._constraint_external_refs_unbind
+        ),
         Capability.CONSTRAINT_SYNC_STATE: ApplicationService._constraint_sync_state,
         Capability.CONSTRAINT_SYNC_DELTA: ApplicationService._constraint_sync_delta,
         Capability.CONSTRAINT_SYNC_CONFLICTS: ApplicationService._constraint_sync_conflicts,
@@ -21315,6 +21419,10 @@ _CONSTRAINT_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
         Capability.CONSTRAINTS_PORTFOLIO_SEARCH,
         Capability.CONSTRAINTS_PORTFOLIO_OVERVIEW,
         Capability.CONSTRAINT_CATEGORIES_LIST,
+        # WP-CEREF. The two pairing reads answer from the same unit of work and are
+        # withheld on the same composition.
+        Capability.CONSTRAINT_EXTERNAL_REFS_LIST,
+        Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE,
         # PC-CM-RUN01-WP05. Whether a Project's calendar has been stated is a
         # Constraint read: it answers from the same settings row every Overdue
         # and Due Soon boundary is computed from, and it is withheld on exactly
@@ -21351,6 +21459,11 @@ _CONSTRAINT_AUTHORING_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
         # receipt, and changes what every date-derived reading of that Project
         # means.
         Capability.PROJECT_CONTROLS_CONFIGURE,
+        # WP-CEREF. Pairing a log row with a Constraint is an authoring grant on its own
+        # terms: it changes which row a Constraint is matched with, never the
+        # Constraint.
+        Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
+        Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
     }
 )
 

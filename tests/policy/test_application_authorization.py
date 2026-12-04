@@ -93,6 +93,7 @@ from my_pa.application.commands import (
     AssertRecordAssociation,
     BeginIntelligenceCycle,
     BeginReportTransfer,
+    BindConstraintExternalRefs,
     BindEntityIdentifier,
     BindMeetingProvider,
     BulkConfirmTasks,
@@ -181,6 +182,7 @@ from my_pa.application.commands import (
     ListCommitments,
     ListCommitmentsV2,
     ListConstraintCategories,
+    ListConstraintExternalRefs,
     ListConstraints,
     ListConstraintSyncConflicts,
     ListEntityAddresses,
@@ -271,6 +273,7 @@ from my_pa.application.commands import (
     ReopenIssue,
     ReorderConstraintCategories,
     ReportLineageBackfill,
+    ResolveConstraintExternalRefs,
     ResolveConstraintSyncConflict,
     ResolveEntity,
     ResolveIntelligenceSet,
@@ -321,6 +324,7 @@ from my_pa.application.commands import (
     SupersedeEntityName,
     TransitionConstraint,
     TransitionTask,
+    UnbindConstraintExternalRef,
     UpdateCommitment,
     UpdateConstraint,
     UpdateConstraintCategory,
@@ -985,6 +989,28 @@ def commands_for(scene: Scene) -> dict[Capability, Command]:
             resolution=ConstraintSyncResolution.KEEP_CANONICAL,
             expected_version=1,
             idempotency_key="denial-sync-resolve-0001",
+        ),
+        Capability.CONSTRAINT_EXTERNAL_REFS_LIST: ListConstraintExternalRefs(
+            project_id=issue_identifier(IdKind.PROJECT)
+        ),
+        Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE: ResolveConstraintExternalRefs(
+            project_id=issue_identifier(IdKind.PROJECT),
+            external_scope="sharepoint:site/drive/file",
+            row_keys=("xl:1.1",),
+        ),
+        Capability.CONSTRAINT_EXTERNAL_REFS_BIND: BindConstraintExternalRefs(
+            project_id=issue_identifier(IdKind.PROJECT),
+            external_scope="sharepoint:site/drive/file",
+            bindings=(
+                {
+                    "external_row_key": "xl:1.1",
+                    "constraint_id": issue_identifier(IdKind.PROJECT_CONSTRAINT),
+                },
+            ),
+        ),
+        Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND: UnbindConstraintExternalRef(
+            external_ref_id=issue_identifier(IdKind.CONSTRAINT_EXTERNAL_REF),
+            expected_version=1,
         ),
         # PC-CM-IMP-WP07's handler-backed Constraint Management mutations, on the same
         # terms: minted identifiers and a version of 1, so a denial test fails on
@@ -2117,6 +2143,10 @@ SCOPED_CAPABILITIES = [
         Capability.CONSTRAINT_SYNC_APPLY,
         Capability.CONSTRAINT_SYNC_ACKNOWLEDGE,
         Capability.CONSTRAINT_SYNC_RESOLVE,
+        Capability.CONSTRAINT_EXTERNAL_REFS_LIST,
+        Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE,
+        Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
+        Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
         Capability.CONSTRAINTS_CREATE_PUBLISHED,
         Capability.CONSTRAINTS_PORTFOLIO_LIST,
         Capability.CONSTRAINTS_PORTFOLIO_SEARCH,
@@ -2491,6 +2521,10 @@ def test_the_capabilities_outside_the_scope_matrix_are_the_domains_own() -> None
         Capability.CONSTRAINT_SYNC_APPLY,
         Capability.CONSTRAINT_SYNC_ACKNOWLEDGE,
         Capability.CONSTRAINT_SYNC_RESOLVE,
+        Capability.CONSTRAINT_EXTERNAL_REFS_LIST,
+        Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE,
+        Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
+        Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
         # Run 01's six-entry future set names Project controls in the Principal's own
         # partition. Application handlers supplied later enforce Project
         # ownership; source scope is neither required nor accepted here.
@@ -2943,6 +2977,8 @@ CONSTRAINT_READS: Final[tuple[Capability, ...]] = (
     Capability.CONSTRAINTS_PORTFOLIO_SEARCH,
     Capability.CONSTRAINTS_PORTFOLIO_OVERVIEW,
     Capability.PROJECT_CONTROLS_STATUS,
+    Capability.CONSTRAINT_EXTERNAL_REFS_LIST,
+    Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE,
 )
 
 CONSTRAINT_AUTHORING: Final[tuple[Capability, ...]] = (
@@ -2960,6 +2996,8 @@ CONSTRAINT_AUTHORING: Final[tuple[Capability, ...]] = (
     Capability.CONSTRAINT_CATEGORIES_REORDER,
     Capability.CONSTRAINTS_CREATE_PUBLISHED,
     Capability.PROJECT_CONTROLS_CONFIGURE,
+    Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
+    Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
 )
 
 

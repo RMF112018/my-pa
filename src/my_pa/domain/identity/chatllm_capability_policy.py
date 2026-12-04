@@ -15,7 +15,7 @@ from typing import Final
 
 from my_pa.domain.identity.operation import Capability
 
-CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v22"
+CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v23"
 
 
 class ChatLLMCapabilityClass(StrEnum):
@@ -199,6 +199,14 @@ _DATA_REQUIRED: Final[frozenset[Capability]] = frozenset(
 
 _DATA_CONDITIONAL: Final[frozenset[Capability]] = frozenset(
     {
+        # WP-CEREF (chatllm-data-v23): the 4 external-reference names (2 reads,
+        # 2 writes) ride the Constraint plane's own composition, exactly as
+        # `constraint_categories.*` do. Not operator-only; the writes are write
+        # grants (`--write`) under `constraint_authoring`.
+        Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
+        Capability.CONSTRAINT_EXTERNAL_REFS_LIST,
+        Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE,
+        Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
         Capability.CONSTRAINT_CATEGORIES_CREATE,
         Capability.CONSTRAINT_CATEGORIES_DEACTIVATE,
         Capability.CONSTRAINT_CATEGORIES_LIST,

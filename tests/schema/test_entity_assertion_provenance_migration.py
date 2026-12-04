@@ -392,6 +392,8 @@ def test_downgrading_one_step_removes_exactly_these_two_tables(migrated_engine: 
         "communication_status_state",
         # Communications WP-MS3 stacks the mail status override events.
         "communication_status_override_events",
+        # WP-CEREF stacks the constraint external reference pairings.
+        "constraint_external_refs",
     }
     assert {
         "entities",

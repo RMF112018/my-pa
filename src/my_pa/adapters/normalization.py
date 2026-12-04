@@ -93,6 +93,7 @@ from my_pa.application.commands import (
     BeginFileUpload,
     BeginIntelligenceCycle,
     BeginReportTransfer,
+    BindConstraintExternalRefs,
     BindEntityIdentifier,
     BindMeetingProvider,
     BulkConfirmTasks,
@@ -193,6 +194,7 @@ from my_pa.application.commands import (
     ListCommitments,
     ListCommitmentsV2,
     ListConstraintCategories,
+    ListConstraintExternalRefs,
     ListConstraints,
     ListConstraintSyncConflicts,
     ListEntityAddresses,
@@ -319,6 +321,7 @@ from my_pa.application.commands import (
     ReorderConstraintCategories,
     ReportLineageBackfill,
     Representation,
+    ResolveConstraintExternalRefs,
     ResolveConstraintSyncConflict,
     ResolveEntity,
     ResolveIntelligenceSet,
@@ -378,6 +381,7 @@ from my_pa.application.commands import (
     TransitionConstraint,
     TransitionTask,
     TrashFile,
+    UnbindConstraintExternalRef,
     UpdateCommitment,
     UpdateConstraint,
     UpdateConstraintCategory,
@@ -2741,6 +2745,37 @@ def _resolve_constraint_sync_conflict(payload: Mapping[str, Any]) -> Command:
     return ResolveConstraintSyncConflict(**_constraint_sync(payload))
 
 
+# --- external references: the log-row to Constraint pairing (WP-CEREF) ---------
+#
+# Shape conversion and nothing else: a JSON array is not a tuple. Every bound
+# and every refusal is the command's own, under its own field token.
+
+
+def _constraint_external_refs(payload: Mapping[str, Any]) -> dict[str, Any]:
+    converted = dict(payload)
+    for name in ("row_keys", "bindings"):
+        value = converted.get(name)
+        if isinstance(value, list):
+            converted[name] = tuple(value)
+    return converted
+
+
+def _list_constraint_external_refs(payload: Mapping[str, Any]) -> Command:
+    return ListConstraintExternalRefs(**payload)
+
+
+def _resolve_constraint_external_refs(payload: Mapping[str, Any]) -> Command:
+    return ResolveConstraintExternalRefs(**_constraint_external_refs(payload))
+
+
+def _bind_constraint_external_refs(payload: Mapping[str, Any]) -> Command:
+    return BindConstraintExternalRefs(**_constraint_external_refs(payload))
+
+
+def _unbind_constraint_external_ref(payload: Mapping[str, Any]) -> Command:
+    return UnbindConstraintExternalRef(**payload)
+
+
 # --- the Meeting records plane (WP-MTG-04) ------------------------------------
 #
 # Shape conversion and nothing else, exactly as the Constraint builders above:
@@ -3124,6 +3159,10 @@ _BUILDERS: Mapping[Capability, Callable[[Mapping[str, Any]], Command]] = Mapping
         Capability.CONSTRAINT_CATEGORIES_REORDER: _reorder_constraint_categories,
         Capability.PROJECT_CONTROLS_CONFIGURE: _configure_project_controls,
         Capability.PROJECT_CONTROLS_STATUS: _read_project_controls_status,
+        Capability.CONSTRAINT_EXTERNAL_REFS_LIST: _list_constraint_external_refs,
+        Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE: _resolve_constraint_external_refs,
+        Capability.CONSTRAINT_EXTERNAL_REFS_BIND: _bind_constraint_external_refs,
+        Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND: _unbind_constraint_external_ref,
         Capability.CONSTRAINT_SYNC_STATE: _read_constraint_sync_state,
         Capability.CONSTRAINT_SYNC_DELTA: _read_constraint_sync_delta,
         Capability.CONSTRAINT_SYNC_CONFLICTS: _list_constraint_sync_conflicts,

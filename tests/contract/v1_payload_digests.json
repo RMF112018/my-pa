@@ -284,9 +284,20 @@
       "reason": "WP-SERIESCTX (communications contract section 15 'As built in WP-SERIESCTX'; Manager ruling 2026-12-01 option A; history rule meeting_history_v1): field description of the per-Meeting history (earlier occurrences, metadata only) and versions.history_rule; additive",
       "section": "tools",
       "to": "72b24ce54ba75cc5adb128c857e6baf987c692f0076d974380d0f0cea18c47e4"
+    },
+    {
+      "date": "2026-12-03",
+      "kind": "added",
+      "names": [
+        "constraint_external_refs.bind",
+        "constraint_external_refs.list",
+        "constraint_external_refs.resolve",
+        "constraint_external_refs.unbind"
+      ],
+      "section": "tools"
     }
   ],
-  "seal": "3328a3b4571d7bd0884ee82d6ebcac5fc2952e5660c6367fe9f22aed3da38b91",
+  "seal": "cbead860bd83d0eee860dca877d10c3d171d4290e3b3f0b80b3596a55c431945",
   "tools": {
     "canvas.workspace.get": "65876ad8f7197a4e8465b3a9019dd234b782f605dfda37d10c1026b660941fb3",
     "canvas.workspace.put": "985bbd6cd28bbaffe0520daa1883b0503a592f4369171a366ca14de8b43a5a8b",
@@ -320,6 +331,10 @@
     "constraint_categories.list": "3eae328f415522d78455ddecabfafcd5e1dde94f92b548897b29dfee7fb1967f",
     "constraint_categories.reorder": "bb5c05d7612549cc35d159aaea7a40fd8ef7410b53c8d3630fc27df4a19a841f",
     "constraint_categories.update": "a466c39b71c41e8113f89c0f98d1b1c9641b7033988d8336070aa7a4de20e4d3",
+    "constraint_external_refs.bind": "53acf7d46fab21f699a54ebd0de7028a2a2b13109b09a4a7e98d6d2691d745ba",
+    "constraint_external_refs.list": "99b3503d06dee94425a81ce9a525083a8a4c96ab91d0b68de79e6ddac880fb4d",
+    "constraint_external_refs.resolve": "1b93451421f948c7c4733154ff72d09823fd106bedb701e58c04efdc0ba67741",
+    "constraint_external_refs.unbind": "9abea2195f0a4fd4618cf2d853196edaa43abad64984db6fc2d3effbe380009b",
     "constraint_sync.acknowledge": "14efdaba29be7010398ae0255ebb1bbd3d19725c2776376457d142942eaa5d16",
     "constraint_sync.apply": "2a1e1fffa6b821a6477bd28224d198e0d0b3f9877753a4d1f2cee543d15df4ca",
     "constraint_sync.conflicts": "5c3f7aba32ef74956920205a42b1907aa18bfe8159bde52b75fcfd8340434529",

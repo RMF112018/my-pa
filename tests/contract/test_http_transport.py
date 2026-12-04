@@ -141,6 +141,7 @@ from my_pa.application.commands import (
     AssertRecordAssociation,
     BeginIntelligenceCycle,
     BeginReportTransfer,
+    BindConstraintExternalRefs,
     BindEntityIdentifier,
     BindMeetingProvider,
     BulkConfirmTasks,
@@ -229,6 +230,7 @@ from my_pa.application.commands import (
     ListCommitments,
     ListCommitmentsV2,
     ListConstraintCategories,
+    ListConstraintExternalRefs,
     ListConstraints,
     ListConstraintSyncConflicts,
     ListEntityAddresses,
@@ -320,6 +322,7 @@ from my_pa.application.commands import (
     ReorderConstraintCategories,
     ReportLineageBackfill,
     Representation,
+    ResolveConstraintExternalRefs,
     ResolveConstraintSyncConflict,
     ResolveEntity,
     ResolveIntelligenceSet,
@@ -370,6 +373,7 @@ from my_pa.application.commands import (
     SupersedeEntityName,
     TransitionConstraint,
     TransitionTask,
+    UnbindConstraintExternalRef,
     UpdateCommitment,
     UpdateConstraint,
     UpdateConstraintCategory,
@@ -1223,6 +1227,30 @@ def payloads_for(scene: Scene, record: KnowledgeRecord) -> dict[Capability, dict
             "resolution": "keep_canonical",
             "expected_version": 1,
             "idempotency_key": "http-sync-resolve-0001",
+        },
+        Capability.CONSTRAINT_EXTERNAL_REFS_LIST: {"project_id": scene.constraint_project_id},
+        Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE: {
+            "project_id": scene.constraint_project_id,
+            "external_scope": "sharepoint:site/drive/file",
+            "row_keys": ["xl:1.1"],
+        },
+        Capability.CONSTRAINT_EXTERNAL_REFS_BIND: {
+            "project_id": scene.constraint_project_id,
+            "external_scope": "sharepoint:site/drive/file",
+            "bindings": [
+                {
+                    "external_row_key": "xl:1.1",
+                    "constraint_id": make_identifier(
+                        IdKind.PROJECT_CONSTRAINT, "constraint0000000001"
+                    ),
+                }
+            ],
+        },
+        Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND: {
+            "external_ref_id": make_identifier(
+                IdKind.CONSTRAINT_EXTERNAL_REF, "extref00000000000001"
+            ),
+            "expected_version": 1,
         },
         # PC-CM-IMP-WP07's twelve Constraint Management mutations. Each names a
         # seeded record in the state its operation requires -- Publish a Draft,
@@ -2639,6 +2667,30 @@ def commands_for(
             expected_version=1,
             idempotency_key="http-sync-resolve-0001",
         ),
+        Capability.CONSTRAINT_EXTERNAL_REFS_LIST: ListConstraintExternalRefs(
+            project_id=scene.constraint_project_id
+        ),
+        Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE: ResolveConstraintExternalRefs(
+            project_id=scene.constraint_project_id,
+            external_scope="sharepoint:site/drive/file",
+            row_keys=("xl:1.1",),
+        ),
+        Capability.CONSTRAINT_EXTERNAL_REFS_BIND: BindConstraintExternalRefs(
+            project_id=scene.constraint_project_id,
+            external_scope="sharepoint:site/drive/file",
+            bindings=(
+                {
+                    "external_row_key": "xl:1.1",
+                    "constraint_id": make_identifier(
+                        IdKind.PROJECT_CONSTRAINT, "constraint0000000001"
+                    ),
+                },
+            ),
+        ),
+        Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND: UnbindConstraintExternalRef(
+            external_ref_id=make_identifier(IdKind.CONSTRAINT_EXTERNAL_REF, "extref00000000000001"),
+            expected_version=1,
+        ),
         # PC-CM-IMP-WP07's twelve authoring commands and PC-CM-RUN01-WP07's
         # thirteenth, written as what the payload
         # table above must normalise to: the closed vocabularies as their enum
@@ -3602,7 +3654,7 @@ def test_handler_unwired_capabilities_return_the_canonical_http_problem(
     capability: Capability, scene: Scene, wire: Wire
 ) -> None:
     assert set(Capability) - set(_HANDLERS) == _UNIMPLEMENTED_CAPABILITIES
-    assert len(HANDLER_CAPABILITIES) == 192
+    assert len(HANDLER_CAPABILITIES) == 196
     reply = wire.send(capability.value, document_for(capability, scene, {}))
     problem = ProblemDetail.model_validate(reply.document())
     assert reply.status == 501

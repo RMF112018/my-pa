@@ -19,20 +19,27 @@ changes it, and the sweep rescans every item under a new version.
   number written as an item (`item 3.14`, `#3.14`);
 * `reference`: an identifier-shaped token from the Constraint's own
   `reference` (a permit or RFI number) appears in the item;
-* `title_phrase`: the whole normalised title appears;
-* `title_words`: most of the title's *distinctive* words appear, and at least
-  three of them (two only when both are in the subject line). A word is
-  distinctive when at most two of the Project's Constraint titles use it, so
-  "permit" is never distinctive in a Project full of permits and no hand list
-  decides it;
-* `thread_carry`: another message of the same conversation matched strongly;
+* `title_phrase`: the whole normalised title appears (hyphenated and spaced
+  variants alike: `mock-up`, `mock up` and `mockup` are one word);
+* `title_words`: the title's *distinctive* words appear **together**: three of
+  them (or most of a longer title) within a short window, or both words of a
+  two-word title side by side. A word is distinctive when at most two of the
+  Project's Constraint titles use it, so "permit" is never distinctive in a
+  Project full of permits and no hand list decides it;
 * `in_subject`: a modifier, the title evidence is in the subject line.
 
-**Digests are not signals.** A message that matches `DIGEST_CONSTRAINT_LIMIT` or
-more Constraints on title evidence alone (a status report, a daily brief, an
-index) is about all of them and so about none: `without_digest_noise` drops
-those hits. A meeting note is exempt, because discussing many Constraints is
-what an OAC note is for.
+**Measured, not assumed.** Against human-style labels of a production sample,
+rule v2 was right on about a third of its flags and its `thread_carry` reason
+on almost none, so v3 drops carry (the code stays in the closed vocabulary for
+rows already written). What a title-only matcher cannot do is recognise mail
+about a Constraint that never says its title ("the mockup stone veneer"): that
+needs a meaning-aware reader, and this module deliberately is not one.
+
+**Digests and calendar mail are not signals.** `match_message` skips a calendar
+acceptance or forward, and drops every hit of a message that matches
+`DIGEST_CONSTRAINT_LIMIT` or more Constraints (a status report, a daily brief,
+an index): it is about all of them and so about none. `match_note` is exempt,
+because discussing many Constraints is what an OAC note is for.
 
 Nothing here decides a Constraint is resolved, late or closed: a signal is a
 pointer, and a person (or a client acting for one) confirms or dismisses it.
@@ -57,18 +64,19 @@ __all__ = [
     "ConstraintFacts",
     "ConstraintProfile",
     "ItemKind",
+    "ItemMatch",
     "SignalHit",
     "SignalKind",
     "SignalReason",
     "SignalState",
-    "apply_thread_carry",
     "build_profiles",
+    "match_message",
+    "match_note",
     "reads_like_a_constraint",
     "score_item",
-    "without_digest_noise",
 ]
 
-RULE_VERSION: Final = "constraint_signal_v2"
+RULE_VERSION: Final = "constraint_signal_v3"
 
 #: The most signals one `constraint_signals.review` may decide.
 MAX_SIGNAL_REVIEW_BATCH: Final = 100
@@ -92,8 +100,11 @@ _MIN_PHRASE_LENGTH: Final = 12
 DIGEST_CONSTRAINT_LIMIT: Final = 5
 _MIN_TITLE_WORDS: Final = 3
 _MIN_TITLE_WORDS_IN_SUBJECT: Final = 2
-_THREAD_CARRY_FROM: Final = 75
-_THREAD_CARRY_SCORE: Final = 55
+#: Distinctive title words only count together: three (or most of a longer title)
+#: within this many tokens, or both words of a two-word title within the near one.
+_WORD_WINDOW: Final = 20
+_PAIR_WINDOW: Final = 6
+_MIN_COMPACT_PHRASE: Final = 12
 
 
 class SignalKind(StrEnum):
@@ -207,8 +218,16 @@ _ID_TOKEN: Final = re.compile(r"[A-Za-z]{2,}[-_]?\d[\w-]*|\d{3,}[-_][\w-]+")
 _ALNUM_CHUNK: Final = re.compile(r"[A-Za-z]+|\d+")
 
 
+_HYPHENATED: Final = re.compile(r"(?<=[a-z0-9])[-\u2010-\u2015](?=[a-z0-9])")
+
+
 def _normalise(text: str) -> str:
-    return _NON_ALNUM.sub(" ", text.lower()).strip()
+    """Lowercase, join hyphenated compounds (`mock-up` is `mockup`), and space the rest."""
+    return _NON_ALNUM.sub(" ", _HYPHENATED.sub("", text.lower())).strip()
+
+
+def _compact(normalised: str) -> str:
+    return normalised.replace(" ", "")
 
 
 def _words(normalised: str) -> frozenset[str]:
@@ -237,6 +256,7 @@ class ConstraintProfile:
 
     constraint_id: str
     phrase: str
+    compact_phrase: str
     words: frozenset[str]
     code_pattern: re.Pattern[str] | None
     item_patterns: tuple[re.Pattern[str], ...]
@@ -292,6 +312,7 @@ def build_profiles(constraints: Sequence[ConstraintFacts]) -> tuple[ConstraintPr
             ConstraintProfile(
                 constraint_id=facts.constraint_id,
                 phrase=phrase,
+                compact_phrase=_compact(phrase),
                 words=words,
                 code_pattern=code,
                 item_patterns=items,
@@ -301,33 +322,80 @@ def build_profiles(constraints: Sequence[ConstraintFacts]) -> tuple[ConstraintPr
     return tuple(profiles)
 
 
+def _closest_words(positions: Mapping[str, Sequence[int]], window: int) -> int:
+    """The most distinct title words found within `window` consecutive tokens."""
+    marks = sorted((position, word) for word, found in positions.items() for position in found)
+    best = 0
+    counts: dict[str, int] = {}
+    left = 0
+    for position, word in marks:
+        counts[word] = counts.get(word, 0) + 1
+        while position - marks[left][0] >= window:
+            gone = marks[left][1]
+            counts[gone] -= 1
+            if not counts[gone]:
+                del counts[gone]
+            left += 1
+        best = max(best, len(counts))
+    return best
+
+
 def _title_evidence(
-    profile: ConstraintProfile, padded: str, tokens: frozenset[str], *, in_subject: bool = False
+    profile: ConstraintProfile,
+    padded: str,
+    compact: str,
+    token_positions: Mapping[str, Sequence[int]],
+    *,
+    in_subject: bool = False,
 ) -> tuple[int, SignalReason | None]:
+    """How strongly the text names this title: the whole phrase, or its words together."""
     if len(profile.phrase) >= _MIN_PHRASE_LENGTH and f" {profile.phrase} " in padded:
         return 75, SignalReason.TITLE_PHRASE
-    if profile.words:
-        matched = len(profile.words & tokens)
-        needed = _MIN_TITLE_WORDS_IN_SUBJECT if in_subject else _MIN_TITLE_WORDS
-        if matched >= needed and matched / len(profile.words) >= 0.6:
-            return min(70, 55 + 5 * (matched - needed)), SignalReason.TITLE_WORDS
+    if len(profile.compact_phrase) >= _MIN_COMPACT_PHRASE and profile.compact_phrase in compact:
+        return 75, SignalReason.TITLE_PHRASE
+    if not profile.words:
+        return 0, None
+    found = {word: token_positions[word] for word in profile.words if word in token_positions}
+    if in_subject:
+        needed = _MIN_TITLE_WORDS_IN_SUBJECT
+        together = len(found)
+    elif len(profile.words) == 2:
+        needed = 2
+        together = _closest_words(found, _PAIR_WINDOW) if len(found) == 2 else 0
+    else:
+        needed = _MIN_TITLE_WORDS
+        together = _closest_words(found, _WORD_WINDOW)
+    if together >= needed and together / len(profile.words) >= 0.6:
+        return min(70, 55 + 5 * (together - needed)), SignalReason.TITLE_WORDS
     return 0, None
+
+
+def _positions(normalised: str, wanted: frozenset[str]) -> dict[str, list[int]]:
+    found: dict[str, list[int]] = {}
+    for index, word in enumerate(normalised.split()):
+        if word in wanted:
+            found.setdefault(word, []).append(index)
+    return found
 
 
 def score_item(
     profiles: Iterable[ConstraintProfile], *, subject: str | None, body: str | None
 ) -> tuple[SignalHit, ...]:
     """Every Constraint this item matches at or above `MATCH_THRESHOLD`, strongest first."""
+    profile_list = tuple(profiles)
     subject_text = subject or ""
     full = subject_text + "\n" + (body or "")[:MAX_SCAN_CHARACTERS]
     body_norm = _normalise(full)
     padded = f" {body_norm} "
-    tokens = _words(body_norm)
+    compact = _compact(body_norm)
     subject_norm = _normalise(subject_text)
     subject_padded = f" {subject_norm} "
-    subject_tokens = _words(subject_norm)
+    subject_compact = _compact(subject_norm)
+    wanted = frozenset(word for profile in profile_list for word in profile.words)
+    body_positions = _positions(body_norm, wanted)
+    subject_positions = _positions(subject_norm, wanted)
     hits: list[SignalHit] = []
-    for profile in profiles:
+    for profile in profile_list:
         reasons: list[SignalReason] = []
         score = 0
         if (profile.code_pattern is not None and profile.code_pattern.search(full)) or any(
@@ -339,9 +407,9 @@ def score_item(
             score = max(score, 85)
             reasons.append(SignalReason.REFERENCE)
         in_subject_score, in_subject_reason = _title_evidence(
-            profile, subject_padded, subject_tokens, in_subject=True
+            profile, subject_padded, subject_compact, subject_positions, in_subject=True
         )
-        title_score, title_reason = _title_evidence(profile, padded, tokens)
+        title_score, title_reason = _title_evidence(profile, padded, compact, body_positions)
         if title_reason is None and in_subject_reason is not None:
             title_score, title_reason = in_subject_score, in_subject_reason
         if title_reason is not None:
@@ -355,54 +423,90 @@ def score_item(
     return tuple(sorted(hits, key=lambda hit: (-hit.score, hit.constraint_id)))
 
 
-def apply_thread_carry(
-    own: Sequence[SignalHit], thread_scores: Mapping[str, int]
-) -> tuple[SignalHit, ...]:
-    """Add the Constraints a conversation matched strongly that this item did not.
-
-    `thread_scores` maps a Constraint to the best score another message of the
-    same conversation earned. A strong match carries to a reply that names
-    nothing itself (a "thanks, will do"), at a fixed lower score, never above
-    what the item earned on its own.
-    """
-    have = {hit.constraint_id for hit in own}
-    carried = [
-        SignalHit(constraint_id, _THREAD_CARRY_SCORE, (SignalReason.THREAD_CARRY,))
-        for constraint_id, score in sorted(thread_scores.items())
-        if score >= _THREAD_CARRY_FROM and constraint_id not in have
-    ]
-    return (*own, *carried)
-
-
 def reads_like_a_constraint(subject: str | None, body: str | None) -> bool:
-    """Whether the item reads like an unrecorded Constraint.
+    """Whether the item reads like an unrecorded Constraint: two distinct blocker phrases.
 
-    Two distinct blocker phrases anywhere, or one in the subject. A pointer only:
-    the caller records a candidate when the item matched no Constraint and has a
-    Project (a meeting's own, or a conversation that already matched one).
+    A pointer only: the caller records a candidate when the item matched no
+    Constraint and has a Project (a meeting's own, or a conversation that already
+    matched one). One phrase is not enough: "delay" or "rfi" alone is everyday mail.
     """
-    subject_padded = f" {_normalise(subject or '')} "
     text = (subject or "") + "\n" + (body or "")[:MAX_SCAN_CHARACTERS]
     padded = f" {_normalise(text)} "
-    found = {phrase for phrase in _CANDIDATE_PHRASES if f" {phrase} " in padded}
-    in_subject = any(f" {phrase} " in subject_padded for phrase in _CANDIDATE_PHRASES)
-    return len(found) >= 2 or in_subject
+    return len({phrase for phrase in _CANDIDATE_PHRASES if f" {phrase} " in padded}) >= 2
 
 
-_TITLE_ONLY: Final = frozenset(
-    {SignalReason.TITLE_PHRASE, SignalReason.TITLE_WORDS, SignalReason.IN_SUBJECT}
+#: Subject prefixes of calendar protocol mail (an acceptance, a forward, a
+#: cancellation): it carries no information about any Constraint.
+_CALENDAR_SUBJECT: Final = re.compile(
+    r"^\s*(accepted|declined|tentative|canceled|cancelled|updated invitation|invitation|"
+    r"meeting forward notification)\s*:",
+    re.IGNORECASE,
 )
 
 
-def without_digest_noise(hits: Sequence[SignalHit]) -> tuple[tuple[SignalHit, ...], int]:
-    """Drop the title-only hits of a message that names `DIGEST_CONSTRAINT_LIMIT` or more.
+@dataclass(frozen=True, slots=True)
+class ItemMatch:
+    """What matching one item decided: the Constraints it concerns, or why none."""
 
-    Returns the hits to keep and how many were dropped. A hit carrying a cited
-    code or a reference number stays: that is evidence about one Constraint
-    however many others the message names.
+    hits: tuple[tuple[str, SignalHit], ...] = ()
+    #: Constraints dropped because the item is a digest of many (`DIGEST_CONSTRAINT_LIMIT`).
+    digest_dropped: int = 0
+    #: The item is calendar protocol mail and was not read for Constraints.
+    calendar: bool = False
+
+
+def match_message(
+    profiles_by_project: Mapping[str, Sequence[ConstraintProfile]],
+    *,
+    subject: str | None,
+    body: str | None,
+) -> ItemMatch:
+    """The Constraints one mail message concerns, across every Project.
+
+    A calendar acceptance or forward is skipped. A message that matches
+    `DIGEST_CONSTRAINT_LIMIT` or more Constraints is a digest (a status report, a
+    daily brief, an index): it is about all of them and so about none, and every
+    hit is dropped, a cited code included.
     """
-    title_only = [hit for hit in hits if set(hit.reasons) <= _TITLE_ONLY]
-    if len(title_only) < DIGEST_CONSTRAINT_LIMIT:
-        return tuple(hits), 0
-    dropped = {hit.constraint_id for hit in title_only}
-    return tuple(hit for hit in hits if hit.constraint_id not in dropped), len(dropped)
+    if _CALENDAR_SUBJECT.match(subject or ""):
+        return ItemMatch(calendar=True)
+    found = [
+        (project_id, hit)
+        for project_id, profiles in profiles_by_project.items()
+        for hit in score_item(profiles, subject=subject, body=body)
+    ]
+    if len({hit.constraint_id for _, hit in found}) >= DIGEST_CONSTRAINT_LIMIT:
+        return ItemMatch(digest_dropped=len({hit.constraint_id for _, hit in found}))
+    return ItemMatch(
+        hits=tuple(sorted(found, key=lambda pair: (-pair[1].score, pair[1].constraint_id)))
+    )
+
+
+def match_note(
+    profiles_by_project: Mapping[str, Sequence[ConstraintProfile]],
+    *,
+    project_id: str | None,
+    title: str | None,
+    body: str | None,
+) -> ItemMatch:
+    """The Constraints one meeting-note version concerns.
+
+    Scoped to the meeting's own Project when it has one. A note is exempt from the
+    digest rule: discussing many Constraints is what an OAC note is for.
+    """
+    if project_id is None:
+        scoped = dict(profiles_by_project)
+    else:
+        scoped = (
+            {project_id: profiles_by_project[project_id]}
+            if project_id in profiles_by_project
+            else {}
+        )
+    found = [
+        (project, hit)
+        for project, profiles in scoped.items()
+        for hit in score_item(profiles, subject=title, body=body)
+    ]
+    return ItemMatch(
+        hits=tuple(sorted(found, key=lambda pair: (-pair[1].score, pair[1].constraint_id)))
+    )

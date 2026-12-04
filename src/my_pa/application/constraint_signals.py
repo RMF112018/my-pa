@@ -44,11 +44,10 @@ from my_pa.domain.project_controls.signals import (
     ConstraintProfile,
     ItemKind,
     SignalHit,
-    apply_thread_carry,
     build_profiles,
+    match_message,
+    match_note,
     reads_like_a_constraint,
-    score_item,
-    without_digest_noise,
 )
 
 __all__ = ["SWEEP_LIMIT", "WINDOW_DAYS", "ConstraintSignalSweep", "SignalSweepReport"]
@@ -173,17 +172,12 @@ class ConstraintSignalSweep:
             profiles: dict[str, tuple[ConstraintProfile, ...]] = {
                 project_id: build_profiles(constraints) for project_id, constraints in facts.items()
             }
-            project_of = {
-                constraint.constraint_id: project_id
-                for project_id, constraints in facts.items()
-                for constraint in constraints
-            }
             if not profiles:
                 counts["projects_without_open_constraints"] += 1
             for message in repository.signal_unscanned_messages(
                 principal_id, rule_version=RULE_VERSION, since=since, limit=limit
             ):
-                self._message(repository, principal_id, message, profiles, project_of, at, counts)
+                self._message(repository, principal_id, message, profiles, at, counts)
             for note in repository.signal_unscanned_notes(
                 principal_id, rule_version=RULE_VERSION, since=since, limit=limit
             ):
@@ -196,39 +190,32 @@ class ConstraintSignalSweep:
         principal_id: str,
         row: _MessageRow,
         profiles: Mapping[str, tuple[ConstraintProfile, ...]],
-        project_of: Mapping[str, str],
         at: datetime,
         counts: Counter[str],
     ) -> None:
         counts["messages_scanned"] += 1
         item = _Item(ItemKind.COMMUNICATION_MESSAGE, row.message_id, row.message_time)
-        hits: list[SignalHit] = []
-        for project_profiles in profiles.values():
-            hits.extend(score_item(project_profiles, subject=row.subject, body=row.search_text))
-        own, dropped = without_digest_noise(hits)
-        if dropped:
-            counts["digest_hits_dropped"] += dropped
+        matched = match_message(profiles, subject=row.subject, body=row.search_text)
+        if matched.calendar:
+            counts["calendar_skipped"] += 1
+        if matched.digest_dropped:
             counts["digest_messages"] += 1
-        thread: dict[str, tuple[str, int]] = {}
-        if row.conversation_id is not None and not dropped:
-            thread = repository.signal_thread_scores(
-                principal_id, row.conversation_id, exclude_ref=row.message_id
-            )
-        carried = apply_thread_carry(
-            own, {constraint_id: score for constraint_id, (_, score) in thread.items()}
-        )
+            counts["digest_hits_dropped"] += matched.digest_dropped
         kept: set[str] = set()
-        for hit in sorted(carried, key=lambda h: (-h.score, h.constraint_id)):
-            project_id = project_of.get(hit.constraint_id)
-            if project_id is None:
-                continue
+        for project_id, hit in matched.hits:
             kept.add(hit.constraint_id)
             self._record(repository, principal_id, item, project_id, hit, None, at, counts)
         candidate_projects: set[str] = set()
-        if not own and thread:
-            candidate_projects = self._candidate_from_thread(
-                repository, principal_id, row, item, thread, at, counts
-            )
+        if not matched.hits and not matched.calendar and not matched.digest_dropped:
+            thread: dict[str, tuple[str, int]] = {}
+            if row.conversation_id is not None:
+                thread = repository.signal_thread_scores(
+                    principal_id, row.conversation_id, exclude_ref=row.message_id
+                )
+            if thread:
+                candidate_projects = self._candidate_from_thread(
+                    repository, principal_id, row, item, thread, at, counts
+                )
         self._retire(repository, principal_id, item, kept, candidate_projects, counts)
         repository.signal_record_scan(
             principal_id,
@@ -271,24 +258,11 @@ class ConstraintSignalSweep:
     ) -> None:
         counts["notes_scanned"] += 1
         item = _Item(ItemKind.MEETING_NOTE_VERSION, row.note_version_id, row.recorded_at)
-        scoped: dict[str, tuple[ConstraintProfile, ...]]
-        if row.project_id is None:
-            scoped = dict(profiles)
-        else:
-            scoped = (
-                {row.project_id: profiles[row.project_id]} if row.project_id in profiles else {}
-            )
-        hits: list[tuple[str, SignalHit]] = []
-        for project_id, project_profiles in scoped.items():
-            hits.extend(
-                (project_id, hit)
-                for hit in score_item(
-                    project_profiles, subject=row.title, body=row.content_markdown
-                )
-            )
-        for project_id, hit in sorted(
-            hits, key=lambda pair: (-pair[1].score, pair[1].constraint_id)
-        ):
+        matched = match_note(
+            profiles, project_id=row.project_id, title=row.title, body=row.content_markdown
+        )
+        hits = matched.hits
+        for project_id, hit in hits:
             self._record(repository, principal_id, item, project_id, hit, None, at, counts)
         candidate_projects: set[str] = set()
         if (

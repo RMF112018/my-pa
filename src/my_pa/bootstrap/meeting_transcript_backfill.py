@@ -307,7 +307,10 @@ def _is_transcripts_folder(settings: Settings, engine: Engine, meetings_dir: Pat
     resolved = Path(os.path.realpath(meetings_dir))
     if len(resolved.parts) <= len(prefix) or resolved.parts[-len(prefix) :] != prefix:
         return False
-    above = resolved.parents[len(prefix) - 1].stat()
+    try:
+        above = resolved.parents[len(prefix) - 1].stat()
+    except OSError:  # unreadable above the prefix: not the folder (fail closed, no traceback)
+        return False
     return (above.st_dev, above.st_ino) == store.root_identity
 
 

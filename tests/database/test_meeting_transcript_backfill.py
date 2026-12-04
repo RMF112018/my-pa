@@ -344,3 +344,42 @@ def test_refusals_write_nothing(
     if change == "report_dir_readonly":
         assert list((scene.reports / "readonly").iterdir()) == []
         (scene.reports / "readonly").chmod(0o700)
+
+
+def test_a_lookalike_meetings_dir_reaches_the_device_inode_check_and_refuses(
+    scene: Scene, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`<tmp>/elsewhere/My PA/Meetings` passes the suffix test, so only the
+    device/inode comparison with the store's root can tell it apart."""
+    lookalike = scene.root.parent / "elsewhere" / PREFIX
+    lookalike.mkdir(parents=True)
+    _folder(lookalike, "20261203-12-03 Weekly OAC", V1)
+    argv = _common(scene, "dry.json")
+    argv[1] = str(lookalike)
+    before = scene.counts()
+    code, out = scene.run(capsys, *argv)
+    assert code == backfill.EXIT_OK, out
+    # The dry run reports the comparison rather than refusing on it.
+    assert scene.report("dry.json")["target"]["meetings_dir_matches_workspace"] is False
+    argv = [*_common(scene, "refused.json"), "--apply"]
+    argv[1] = str(lookalike)
+    code, out = scene.run(capsys, *argv)
+    assert (code, out["refused"]) == (backfill.EXIT_REFUSED, "meetings_dir_mismatch")
+    assert scene.counts() == before
+    assert not (scene.reports / "refused.json").exists()
+    assert scene.transcripts() == []
+
+
+def test_a_store_that_cannot_be_composed_refuses_transcripts_unavailable(
+    scene: Scene, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A workspace root overlapping the managed document root cannot be composed:
+    even a dry run refuses `transcripts_unavailable` and writes nothing."""
+    monkeypatch.setenv("MY_PA_MANAGED_DOCUMENT_ROOT", str(scene.root / "My PA"))
+    before = scene.counts()
+    code, out = scene.run(capsys, *_common(scene, "refused.json"))
+    assert (code, out["refused"]) == (backfill.EXIT_REFUSED, "transcripts_unavailable")
+    # Only the code leaves: no host path in the message.
+    assert str(scene.root) not in json.dumps(out)
+    assert scene.counts() == before
+    assert not (scene.reports / "refused.json").exists()

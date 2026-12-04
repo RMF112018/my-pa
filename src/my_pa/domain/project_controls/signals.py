@@ -20,12 +20,19 @@ changes it, and the sweep rescans every item under a new version.
 * `reference`: an identifier-shaped token from the Constraint's own
   `reference` (a permit or RFI number) appears in the item;
 * `title_phrase`: the whole normalised title appears;
-* `title_words`: most of the title's *distinctive* words appear. A word is
+* `title_words`: most of the title's *distinctive* words appear, and at least
+  three of them (two only when both are in the subject line). A word is
   distinctive when at most two of the Project's Constraint titles use it, so
   "permit" is never distinctive in a Project full of permits and no hand list
   decides it;
 * `thread_carry`: another message of the same conversation matched strongly;
 * `in_subject`: a modifier, the title evidence is in the subject line.
+
+**Digests are not signals.** A message that matches `DIGEST_CONSTRAINT_LIMIT` or
+more Constraints on title evidence alone (a status report, a daily brief, an
+index) is about all of them and so about none: `without_digest_noise` drops
+those hits. A meeting note is exempt, because discussing many Constraints is
+what an OAC note is for.
 
 Nothing here decides a Constraint is resolved, late or closed: a signal is a
 pointer, and a person (or a client acting for one) confirms or dismisses it.
@@ -41,6 +48,7 @@ from typing import Final
 
 __all__ = [
     "CANDIDATE_SCORE",
+    "DIGEST_CONSTRAINT_LIMIT",
     "MATCH_THRESHOLD",
     "MAX_SCAN_CHARACTERS",
     "MAX_SIGNAL_REVIEW_BATCH",
@@ -57,9 +65,10 @@ __all__ = [
     "build_profiles",
     "reads_like_a_constraint",
     "score_item",
+    "without_digest_noise",
 ]
 
-RULE_VERSION: Final = "constraint_signal_v1"
+RULE_VERSION: Final = "constraint_signal_v2"
 
 #: The most signals one `constraint_signals.review` may decide.
 MAX_SIGNAL_REVIEW_BATCH: Final = 100
@@ -79,6 +88,10 @@ MAX_SCAN_CHARACTERS: Final = 200_000
 _DISTINCTIVE_DOCUMENT_FREQUENCY: Final = 2
 _MIN_WORD_LENGTH: Final = 3
 _MIN_PHRASE_LENGTH: Final = 12
+#: A message with title-only hits on at least this many Constraints is a digest.
+DIGEST_CONSTRAINT_LIMIT: Final = 5
+_MIN_TITLE_WORDS: Final = 3
+_MIN_TITLE_WORDS_IN_SUBJECT: Final = 2
 _THREAD_CARRY_FROM: Final = 75
 _THREAD_CARRY_SCORE: Final = 55
 
@@ -253,7 +266,7 @@ def _reference_patterns(reference: str | None) -> tuple[re.Pattern[str], ...]:
 
 def build_profiles(constraints: Sequence[ConstraintFacts]) -> tuple[ConstraintProfile, ...]:
     """Prepare one Project's Constraints; word distinctiveness is relative to that set."""
-    normalised = {c.constraint_id: _normalise(c.description) for c in constraints}
+    normalised = {c.constraint_id: _normalise(c.description.split("\n")[0]) for c in constraints}
     frequency: dict[str, int] = {}
     for text in normalised.values():
         for word in _words(text):
@@ -289,14 +302,15 @@ def build_profiles(constraints: Sequence[ConstraintFacts]) -> tuple[ConstraintPr
 
 
 def _title_evidence(
-    profile: ConstraintProfile, padded: str, tokens: frozenset[str]
+    profile: ConstraintProfile, padded: str, tokens: frozenset[str], *, in_subject: bool = False
 ) -> tuple[int, SignalReason | None]:
     if len(profile.phrase) >= _MIN_PHRASE_LENGTH and f" {profile.phrase} " in padded:
         return 75, SignalReason.TITLE_PHRASE
     if profile.words:
         matched = len(profile.words & tokens)
-        if matched >= 2 and matched / len(profile.words) >= 0.6:
-            return min(70, 55 + 5 * (matched - 2)), SignalReason.TITLE_WORDS
+        needed = _MIN_TITLE_WORDS_IN_SUBJECT if in_subject else _MIN_TITLE_WORDS
+        if matched >= needed and matched / len(profile.words) >= 0.6:
+            return min(70, 55 + 5 * (matched - needed)), SignalReason.TITLE_WORDS
     return 0, None
 
 
@@ -324,11 +338,15 @@ def score_item(
         if any(pattern.search(full) for pattern in profile.reference_patterns):
             score = max(score, 85)
             reasons.append(SignalReason.REFERENCE)
+        in_subject_score, in_subject_reason = _title_evidence(
+            profile, subject_padded, subject_tokens, in_subject=True
+        )
         title_score, title_reason = _title_evidence(profile, padded, tokens)
+        if title_reason is None and in_subject_reason is not None:
+            title_score, title_reason = in_subject_score, in_subject_reason
         if title_reason is not None:
             score = max(score, title_score)
             reasons.append(title_reason)
-            in_subject_score, _ = _title_evidence(profile, subject_padded, subject_tokens)
             if in_subject_score:
                 score = min(100, score + 10)
                 reasons.append(SignalReason.IN_SUBJECT)
@@ -369,3 +387,22 @@ def reads_like_a_constraint(subject: str | None, body: str | None) -> bool:
     found = {phrase for phrase in _CANDIDATE_PHRASES if f" {phrase} " in padded}
     in_subject = any(f" {phrase} " in subject_padded for phrase in _CANDIDATE_PHRASES)
     return len(found) >= 2 or in_subject
+
+
+_TITLE_ONLY: Final = frozenset(
+    {SignalReason.TITLE_PHRASE, SignalReason.TITLE_WORDS, SignalReason.IN_SUBJECT}
+)
+
+
+def without_digest_noise(hits: Sequence[SignalHit]) -> tuple[tuple[SignalHit, ...], int]:
+    """Drop the title-only hits of a message that names `DIGEST_CONSTRAINT_LIMIT` or more.
+
+    Returns the hits to keep and how many were dropped. A hit carrying a cited
+    code or a reference number stays: that is evidence about one Constraint
+    however many others the message names.
+    """
+    title_only = [hit for hit in hits if set(hit.reasons) <= _TITLE_ONLY]
+    if len(title_only) < DIGEST_CONSTRAINT_LIMIT:
+        return tuple(hits), 0
+    dropped = {hit.constraint_id for hit in title_only}
+    return tuple(hit for hit in hits if hit.constraint_id not in dropped), len(dropped)

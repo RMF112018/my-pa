@@ -12,6 +12,7 @@ import pytest
 
 from my_pa.domain.project_controls.signals import (
     CANDIDATE_SCORE,
+    DIGEST_CONSTRAINT_LIMIT,
     MATCH_THRESHOLD,
     RULE_VERSION,
     ConstraintFacts,
@@ -21,6 +22,7 @@ from my_pa.domain.project_controls.signals import (
     build_profiles,
     reads_like_a_constraint,
     score_item,
+    without_digest_noise,
 )
 
 TRAILER = ConstraintFacts(
@@ -46,7 +48,7 @@ def _hits(subject: str | None, body: str | None = None) -> dict[str, SignalHit]:
 
 
 def test_the_rule_version_names_these_rules() -> None:
-    assert RULE_VERSION == "constraint_signal_v1"
+    assert RULE_VERSION == "constraint_signal_v2"
 
 
 # --- each kind of evidence ----------------------------------------------------
@@ -184,3 +186,64 @@ def test_an_item_reads_like_a_constraint_on_two_blocker_phrases_or_one_in_the_su
 
 def test_a_candidate_scores_below_every_match() -> None:
     assert CANDIDATE_SCORE < MATCH_THRESHOLD
+
+
+# --- v2: precision ---------------------------------------------------------------------
+
+
+def test_two_distinctive_words_in_the_body_are_not_enough() -> None:
+    """Three words, or two both in the subject: a loose pair of common words is noise."""
+    facts = (
+        ConstraintFacts("cst_owner000000000000001", "SITE.01", "Owner Schedule Comments"),
+        ConstraintFacts("cst_other000000000000001", "SITE.02", "Fence Layout Drawing"),
+    )
+    profiles = build_profiles(facts)
+    body_only = score_item(profiles, subject="Weekly note", body="Owner sent schedule updates.")
+    assert body_only == ()
+    three = score_item(
+        profiles, subject="Weekly note", body="Owner schedule comments are attached."
+    )
+    assert [hit.constraint_id for hit in three] == ["cst_owner000000000000001"]
+    in_subject = score_item(profiles, subject="Owner schedule", body="see attached")
+    assert [hit.constraint_id for hit in in_subject] == ["cst_owner000000000000001"]
+
+
+def test_only_the_first_line_of_a_description_is_the_title() -> None:
+    """A second line (a permit number, a revision note) is not part of the title."""
+    facts = (
+        ConstraintFacts(
+            "cst_fence00000000000000001",
+            "PRMT.05",
+            "Temp Fence Permit\nBPC-2026-02032 REV 2 resubmitted",
+        ),
+    )
+    profile = build_profiles(facts)
+    assert score_item(profile, subject=None, body="the resubmitted rev 2 arrived") == ()
+    assert score_item(profile, subject=None, body="the Temp Fence Permit arrived")
+
+
+def _title_hit(constraint_id: str, score: int = 75) -> SignalHit:
+    return SignalHit(constraint_id, score, (SignalReason.TITLE_PHRASE,))
+
+
+def test_a_message_naming_many_constraints_on_title_alone_is_a_digest() -> None:
+    hits = tuple(_title_hit(f"cst_digest{n:018d}") for n in range(DIGEST_CONSTRAINT_LIMIT))
+    kept, dropped = without_digest_noise(hits)
+    assert kept == ()
+    assert dropped == DIGEST_CONSTRAINT_LIMIT
+
+
+def test_fewer_than_the_limit_is_not_a_digest() -> None:
+    hits = tuple(_title_hit(f"cst_digest{n:018d}") for n in range(DIGEST_CONSTRAINT_LIMIT - 1))
+    assert without_digest_noise(hits) == (hits, 0)
+
+
+def test_a_cited_code_or_reference_survives_a_digest() -> None:
+    cited = SignalHit("cst_cited0000000000000001", 90, (SignalReason.CODE_CITED,))
+    referenced = SignalHit(
+        "cst_ref00000000000000000001", 85, (SignalReason.REFERENCE, SignalReason.TITLE_PHRASE)
+    )
+    titles = tuple(_title_hit(f"cst_digest{n:018d}") for n in range(DIGEST_CONSTRAINT_LIMIT))
+    kept, dropped = without_digest_noise((cited, referenced, *titles))
+    assert set(kept) == {cited, referenced}
+    assert dropped == DIGEST_CONSTRAINT_LIMIT

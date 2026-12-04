@@ -20,7 +20,19 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any, Final, cast
 
-from sqlalchemy import Table, and_, func, insert, literal_column, or_, select, tuple_, update
+from sqlalchemy import (
+    Table,
+    and_,
+    delete,
+    false,
+    func,
+    insert,
+    literal_column,
+    or_,
+    select,
+    tuple_,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection, Row
 from sqlalchemy.exc import IntegrityError
@@ -62,6 +74,7 @@ __all__ = [
     "list_signals",
     "open_constraint_facts",
     "record_scan",
+    "retire_stale_signals",
     "review_signals",
     "thread_scores",
     "unscanned_messages",
@@ -357,6 +370,42 @@ def upsert_signal(
     if row is None:
         return "unchanged"
     return "created" if row.inserted else "refreshed"
+
+
+def retire_stale_signals(
+    connection: Connection,
+    principal_id: str,
+    *,
+    item_kind: ItemKind,
+    item_ref: str,
+    keep_constraint_ids: Sequence[str],
+    keep_candidate_projects: Sequence[str],
+) -> int:
+    """Delete the item's undecided signals that this scan did not produce.
+
+    A signal written under an older rule, or for text that has since changed, is
+    a stale pointer and nobody has decided it, so it goes. A `confirmed` or
+    `dismissed` signal is never touched: that is what keeps a dismissal final and
+    a linked item linked.
+    """
+    context = capture_context(principal_id)
+    kept = or_(
+        func.coalesce(sigs.c.constraint_id.in_(list(keep_constraint_ids)), false()),
+        and_(
+            sigs.c.signal_kind == SignalKind.CANDIDATE.value,
+            sigs.c.project_id.in_(list(keep_candidate_projects)),
+        ),
+    )
+    result = connection.execute(
+        delete(sigs).where(
+            partition_criterion(sigs, context),
+            sigs.c.item_kind == item_kind.value,
+            sigs.c.item_ref == item_ref,
+            sigs.c.state == SignalState.NEW.value,
+            ~kept,
+        )
+    )
+    return int(result.rowcount)
 
 
 def record_scan(

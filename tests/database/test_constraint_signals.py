@@ -237,7 +237,10 @@ def test_changed_text_is_read_again_and_the_signal_refreshed(staged: Engine) -> 
     assert [s.constraint_id for s in _signals(staged)] == [FENCE]
 
 
-def test_a_reply_in_a_matched_conversation_inherits_the_flag(staged: Engine) -> None:
+def test_a_reply_that_names_nothing_is_not_flagged_even_in_a_matched_conversation(
+    staged: Engine,
+) -> None:
+    """Thread carry was measured at 6% relevant and removed: a silent reply is not evidence."""
     world = World(staged, principal_id=PRINCIPAL_A, tag="sc")
     first = _mail(
         world,
@@ -246,12 +249,17 @@ def test_a_reply_in_a_matched_conversation_inherits_the_flag(staged: Engine) -> 
         "BPC-2026-01107 approved.",
         conversation="conv-trailer",
     )
-    reply = _mail(world, 2, "Re: thanks", "Thanks, will do.", day=21, conversation="conv-trailer")
+    _mail(world, 2, "Re: thanks", "Thanks, will do.", day=21, conversation="conv-trailer")
     _sweeper(staged).sweep(PRINCIPAL_A)
-    by_ref = {s.item_ref: s for s in _signals(staged)}
-    assert set(by_ref) == {first, reply}
-    assert by_ref[reply].reasons == ["thread_carry"]
-    assert by_ref[reply].constraint_id == TRAILER
+    assert [s.item_ref for s in _signals(staged)] == [first]
+
+
+def test_a_calendar_acceptance_is_skipped_and_counted(staged: Engine) -> None:
+    world = World(staged, principal_id=PRINCIPAL_A, tag="cal")
+    _mail(world, 1, "Accepted: Construction Trailer Permit review", "BPC-2026-01107")
+    report = _sweeper(staged).sweep(PRINCIPAL_A)
+    assert report.counts["calendar_skipped"] == 1
+    assert _signals(staged) == []
 
 
 def test_mail_with_no_project_signal_is_never_a_candidate(staged: Engine) -> None:
@@ -359,7 +367,7 @@ def test_a_rescan_under_a_new_rule_version_retires_what_the_new_rule_drops_but_n
             .where(communication_messages.c.message_id == ref)
             .values(search_text="Nothing relevant now.", search_text_sha256="d" * 64)
         )
-    monkeypatch.setattr(sweep_module, "RULE_VERSION", "constraint_signal_v3")
+    monkeypatch.setattr(sweep_module, "RULE_VERSION", "constraint_signal_v4")
     _sweeper(staged, clock=LATER + timedelta(days=1)).sweep(PRINCIPAL_A)
     remaining = {s.constraint_id: s.state for s in _signals(staged)}
     assert remaining == {TRAILER: "confirmed"}  # the undecided one went; the decision stayed
@@ -444,7 +452,7 @@ def test_a_dismissed_pair_is_never_flagged_again_even_under_a_new_rule_version(
     signal = _signals(staged)[0]
     assert _decide(staged, signal.signal_id, "dismiss")[0]["outcome"] == "dismissed"
 
-    monkeypatch.setattr(sweep_module, "RULE_VERSION", "constraint_signal_v3")
+    monkeypatch.setattr(sweep_module, "RULE_VERSION", "constraint_signal_v4")
     report = _sweeper(staged, clock=LATER + timedelta(days=1)).sweep(PRINCIPAL_A)
     assert report.counts["messages_scanned"] == 1  # the new rule version rescans it
     after = _signals(staged)
@@ -463,10 +471,10 @@ def test_an_undecided_signal_is_refreshed_by_a_new_rule_version(
     world = World(staged, principal_id=PRINCIPAL_A, tag="sh")
     _mail(world, 1, "Trailer", "BPC-2026-01107 approved.")
     _sweeper(staged).sweep(PRINCIPAL_A)
-    monkeypatch.setattr(sweep_module, "RULE_VERSION", "constraint_signal_v3")
+    monkeypatch.setattr(sweep_module, "RULE_VERSION", "constraint_signal_v4")
     report = _sweeper(staged, clock=LATER + timedelta(days=1)).sweep(PRINCIPAL_A)
     assert report.counts["signals_refreshed"] == 1
-    assert _signals(staged)[0].rule_version == "constraint_signal_v3"
+    assert _signals(staged)[0].rule_version == "constraint_signal_v4"
 
 
 # --- review -----------------------------------------------------------------------------

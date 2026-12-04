@@ -16,13 +16,14 @@ from my_pa.domain.project_controls.signals import (
     MATCH_THRESHOLD,
     RULE_VERSION,
     ConstraintFacts,
+    ConstraintProfile,
     SignalHit,
     SignalReason,
-    apply_thread_carry,
     build_profiles,
+    match_message,
+    match_note,
     reads_like_a_constraint,
     score_item,
-    without_digest_noise,
 )
 
 TRAILER = ConstraintFacts(
@@ -48,7 +49,7 @@ def _hits(subject: str | None, body: str | None = None) -> dict[str, SignalHit]:
 
 
 def test_the_rule_version_names_these_rules() -> None:
-    assert RULE_VERSION == "constraint_signal_v2"
+    assert RULE_VERSION == "constraint_signal_v3"
 
 
 # --- each kind of evidence ----------------------------------------------------
@@ -150,35 +151,21 @@ def test_only_the_scanned_prefix_of_a_huge_body_is_read() -> None:
     assert TRAILER.constraint_id not in _hits(None, padding + "PRMT.03")
 
 
-# --- thread carry -----------------------------------------------------------------
-
-
-def test_a_strong_match_carries_to_a_silent_reply() -> None:
-    carried = apply_thread_carry((), {TRAILER.constraint_id: 90, FENCE.constraint_id: 60})
-    assert [hit.constraint_id for hit in carried] == [TRAILER.constraint_id]
-    assert carried[0].reasons == (SignalReason.THREAD_CARRY,)
-    assert MATCH_THRESHOLD <= carried[0].score < 75
-
-
-def test_carry_never_replaces_what_the_item_earned_itself() -> None:
-    own = (SignalHit(TRAILER.constraint_id, 90, (SignalReason.CODE_CITED,)),)
-    assert apply_thread_carry(own, {TRAILER.constraint_id: 90}) == own
-
-
 # --- candidates -------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
     ("subject", "body", "expected"),
     [
-        ("RFI 22 - stair rail", None, True),
+        ("RFI 22 - stair rail", "This is on hold pending approval", True),
         ("Conduit routing", "This is delayed and still outstanding", True),
+        ("RFI 55", None, False),
         ("Conduit routing", "This is delayed", False),
         ("Lunch", "Pizza at noon", False),
         (None, None, False),
     ],
 )
-def test_an_item_reads_like_a_constraint_on_two_blocker_phrases_or_one_in_the_subject(
+def test_an_item_reads_like_a_constraint_only_on_two_distinct_blocker_phrases(
     subject: str | None, body: str | None, expected: bool
 ) -> None:
     assert reads_like_a_constraint(subject, body) is expected
@@ -222,28 +209,104 @@ def test_only_the_first_line_of_a_description_is_the_title() -> None:
     assert score_item(profile, subject=None, body="the Temp Fence Permit arrived")
 
 
-def _title_hit(constraint_id: str, score: int = 75) -> SignalHit:
-    return SignalHit(constraint_id, score, (SignalReason.TITLE_PHRASE,))
+def _by_project(*facts: ConstraintFacts) -> dict[str, tuple[ConstraintProfile, ...]]:
+    return {"prj_matcher00000000000001": build_profiles(facts)}
 
 
-def test_a_message_naming_many_constraints_on_title_alone_is_a_digest() -> None:
-    hits = tuple(_title_hit(f"cst_digest{n:018d}") for n in range(DIGEST_CONSTRAINT_LIMIT))
-    kept, dropped = without_digest_noise(hits)
-    assert kept == ()
-    assert dropped == DIGEST_CONSTRAINT_LIMIT
-
-
-def test_fewer_than_the_limit_is_not_a_digest() -> None:
-    hits = tuple(_title_hit(f"cst_digest{n:018d}") for n in range(DIGEST_CONSTRAINT_LIMIT - 1))
-    assert without_digest_noise(hits) == (hits, 0)
-
-
-def test_a_cited_code_or_reference_survives_a_digest() -> None:
-    cited = SignalHit("cst_cited0000000000000001", 90, (SignalReason.CODE_CITED,))
-    referenced = SignalHit(
-        "cst_ref00000000000000000001", 85, (SignalReason.REFERENCE, SignalReason.TITLE_PHRASE)
+def test_hyphenated_and_spaced_variants_of_a_title_match() -> None:
+    profiles = _by_project(
+        ConstraintFacts("cst_mock0000000000000001", "SITE.02", "Exterior Mockup")
     )
-    titles = tuple(_title_hit(f"cst_digest{n:018d}") for n in range(DIGEST_CONSTRAINT_LIMIT))
-    kept, dropped = without_digest_noise((cited, referenced, *titles))
-    assert set(kept) == {cited, referenced}
-    assert dropped == DIGEST_CONSTRAINT_LIMIT
+    for text in ("the exterior mock-up review", "the exterior mock up review", "exterior mockup"):
+        found = match_message(profiles, subject=None, body=text)
+        assert [hit.constraint_id for _, hit in found.hits] == ["cst_mock0000000000000001"], text
+
+
+def test_title_words_must_be_close_together() -> None:
+    profiles = _by_project(
+        ConstraintFacts("cst_far00000000000000001", "SITE.01", "Roof Drainage Review"),
+        ConstraintFacts("cst_other000000000000002", "SITE.02", "Elevator Shaft Waterproofing"),
+    )
+    near = "The roof drainage plan is back for review today."
+    far = (
+        "The roof was inspected. "
+        + "Lunch is at noon. " * 12
+        + "Drainage notes follow. Review them."
+    )
+    assert match_message(profiles, subject=None, body=near).hits
+    assert match_message(profiles, subject=None, body=far).hits == ()
+
+
+def test_a_two_word_title_needs_both_words_side_by_side() -> None:
+    profiles = _by_project(
+        ConstraintFacts("cst_pair0000000000000001", "SITE.05", "Elevator Pressurization"),
+        ConstraintFacts("cst_other000000000000003", "SITE.06", "Stair Pit Waterproofing"),
+    )
+    assert match_message(profiles, subject=None, body="the elevator pressurization study").hits
+    apart = "Elevator cabs arrive Monday. " + "Other topics. " * 8 + "Pressurization fans follow."
+    assert match_message(profiles, subject=None, body=apart).hits == ()
+
+
+@pytest.mark.parametrize(
+    "subject",
+    [
+        "Accepted: TBRR Exterior Mockup Review",
+        "Declined: Weekly OAC",
+        "Meeting Forward Notification: Mockup review",
+        "Canceled: Kitchen Mockup Layout",
+        "Updated invitation: Kitchen Mockup Layout",
+    ],
+)
+def test_calendar_protocol_mail_is_not_read_for_constraints(subject: str) -> None:
+    profiles = _by_project(
+        ConstraintFacts("cst_kitchen000000000001", "SITE.03", "Kitchen Mockup Layout"),
+        ConstraintFacts("cst_ext000000000000001x", "SITE.02", "Exterior Mockup Review"),
+    )
+    found = match_message(
+        profiles, subject=subject, body="Kitchen Mockup Layout. Exterior Mockup Review."
+    )
+    assert found.calendar and found.hits == ()
+    # The same words in a real subject are read.
+    assert match_message(profiles, subject="Kitchen Mockup Layout", body=None).hits
+
+
+def test_a_message_naming_many_constraints_is_a_digest_and_is_flagged_for_none() -> None:
+    facts = tuple(
+        ConstraintFacts(f"cst_digest{n:016d}", f"DSGN.{n:02d}", title)
+        for n, title in enumerate(
+            (
+                "Roof Drainage Review",
+                "Elevator Pit Waterproofing",
+                "Stair Pressurization Study",
+                "Generator Pad Layout",
+                "Chiller Plant Submittal",
+                "Fire Pump Relocation",
+            )
+        )
+    )
+    profiles = _by_project(*facts)
+    body = "; ".join(f.description for f in facts) + "; see DSGN.01 for details"
+    found = match_message(profiles, subject="Weekly update", body=body)
+    assert found.hits == ()
+    assert found.digest_dropped >= DIGEST_CONSTRAINT_LIMIT
+    # A meeting note is exempt: discussing many constraints is what an OAC note is for.
+    noted = match_note(profiles, project_id="prj_matcher00000000000001", title="OAC", body=body)
+    assert len(noted.hits) >= DIGEST_CONSTRAINT_LIMIT
+
+
+def test_a_note_is_scoped_to_its_meetings_project() -> None:
+    profiles = {
+        "prj_a": build_profiles(
+            (ConstraintFacts("cst_a0000000000000000001", "A.01", "Roof Drainage Review"),)
+        ),
+        "prj_b": build_profiles(
+            (ConstraintFacts("cst_b0000000000000000001", "B.01", "Roof Drainage Review"),)
+        ),
+    }
+    body = "the roof drainage review is done"
+    assert [
+        h.constraint_id
+        for _, h in match_note(profiles, project_id="prj_a", title=None, body=body).hits
+    ] == ["cst_a0000000000000000001"]
+    assert len(match_note(profiles, project_id=None, title=None, body=body).hits) == 2
+    assert match_note(profiles, project_id="prj_unknown", title=None, body=body).hits == ()

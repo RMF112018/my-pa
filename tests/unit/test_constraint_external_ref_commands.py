@@ -185,6 +185,9 @@ def test_unbind_takes_a_ref_and_the_version_it_read() -> None:
 @pytest.mark.parametrize(
     ("ref", "version"),
     [("cxr_short", 1), (CONSTRAINT, 1), (REF, -1), (REF, True)],
+    # Explicit ids: the identifiers are issued at import, so generated ids would
+    # differ between xdist workers and fail collection.
+    ids=["short-ref", "wrong-kind", "negative-version", "bool-version"],
 )
 def test_unbind_refuses_a_malformed_ref_or_version(ref: str, version: object) -> None:
     with pytest.raises(InvalidRequestError):

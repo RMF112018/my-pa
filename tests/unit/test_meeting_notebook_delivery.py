@@ -189,7 +189,8 @@ class FakeUploader:
             raise NotebookDeliveryError(self.error, "redacted detail")
         self.puts.append((folder, name, pdf))
         path = f"{folder}/{name}"
-        self.docs[path] = RemoteDocument(f"doc-{len(self.puts)}", 1, "2026-12-04T14:00:00Z")
+        # As on the real cloud: a new ID, Version 0, a client mtime.
+        self.docs[path] = RemoteDocument(f"doc-{len(self.puts)}", 0, "2026-12-04T14:00:00Z")
         return path
 
     def stat(self, path: str) -> RemoteDocument | None:
@@ -207,9 +208,15 @@ class FakeUploader:
         return path in self.inked
 
     def touch(self, path: str) -> None:
-        """Someone else changed the document: the cloud bumps its version."""
+        """Someone changed the document and the version moved (not seen on the real cloud)."""
         doc = self.docs[path]
-        self.docs[path] = RemoteDocument(doc.document_id, doc.version + 1, "2026-12-04T14:30:00Z")
+        self.docs[path] = RemoteDocument(doc.document_id, doc.version + 1, doc.modified_client)
+
+    def edit(self, path: str) -> None:
+        """Edited on the tablet and synced, as the real cloud shows it: same ID and
+        Version (0), a new `ModifiedClient`."""
+        doc = self.docs[path]
+        self.docs[path] = RemoteDocument(doc.document_id, doc.version, "2026-12-04T14:30:00Z")
 
 
 @dataclass
@@ -643,7 +650,7 @@ def test_after_a_put_the_cloud_identity_is_recorded(world: World) -> None:
     row = world.row(meeting)
     assert (row.remote_id, row.remote_version, row.remote_modified_client) == (
         "doc-1",
-        1,
+        0,
         "2026-12-04T14:00:00Z",
     )
 
@@ -818,3 +825,25 @@ def test_a_failed_outcome_carries_the_redacted_detail_for_the_cli_only(world: Wo
         "redacted detail",
     )
     assert "redacted detail" not in repr(world.logs)
+
+
+# ---- round 3, N1: the tablet changes ModifiedClient, not Version --------------------------
+
+
+def test_an_edit_that_only_moves_modified_client_is_never_replaced(world: World) -> None:
+    meeting, target = _delivered_then_changed(world)
+    world.uploader.edit(target)
+    assert world.run() == {"skipped_modified_remote": 1}
+    assert len(world.uploader.puts) == 1 and world.uploader.ink_checks == []
+    row = world.rows[(meeting.meeting_id, 2, NotebookDeliveryKind.REGULAR)]
+    assert row.reason_code == "modified_remote"
+
+
+def test_a_recorded_upload_without_modified_client_is_never_replaced(world: World) -> None:
+    meeting, target = _delivered_then_changed(world)
+    doc = world.uploader.docs[target]
+    world.uploader.docs[target] = RemoteDocument(doc.document_id, doc.version, None)
+    key = (meeting.meeting_id, 1, NotebookDeliveryKind.REGULAR)
+    world.rows[key] = replace(world.rows[key], remote_modified_client=None)
+    assert world.run() == {"skipped_modified_remote": 1}
+    assert len(world.uploader.puts) == 1

@@ -76,12 +76,14 @@ ever *replaced* when all of these hold, checked in this order:
    (15) of the start: `skipped:replace_cutoff`.
 3. **Ours, untouched.** After every upload the step `stat`s the document and
    records its cloud `ID`, `Version` and `ModifiedClient` in the ledger. A
-   replace needs the document's `ID` and `Version` to equal the ones recorded
-   after *our own last upload* of that Meeting to that path. Anything else, a
-   version bump from a sync, a document we never made, or no record at all, is
-   `skipped:modified_remote` with one `meeting_notebooks.modified_remote` line.
-   This also covers ink written offline that the cloud has not seen yet, once it
-   syncs.
+   replace needs the document's `ID`, `Version` **and** `ModifiedClient` to equal
+   the ones recorded after *our own last upload* of that Meeting to that path.
+   On the real cloud (rmapi v0.0.35, checked 2026-12-05) `Version` stays `0`
+   even on a document edited on the tablet and replaced several times; what a
+   synced tablet edit changes is `ModifiedClient`. Any difference, a
+   `ModifiedClient` missing from either side, a document we never made, or no
+   record at all is `skipped:modified_remote`, with one
+   `meeting_notebooks.modified_remote` line.
 4. **No ink.** `has_ink` downloads the document (an `.rmdoc` zip) into a private
    temporary directory and looks for any `*.rm` page file. Ink means
    `skipped:has_ink` with one `meeting_notebooks.has_ink` line. A failure to

@@ -68,7 +68,9 @@ class Uploader:
 
     def put(self, folder: str, name: str, pdf: bytes) -> str:
         self.puts.append((folder, name, pdf))
-        self.docs[f"{folder}/{name}"] = RemoteDocument(f"doc-{len(self.puts)}", 1)
+        self.docs[f"{folder}/{name}"] = RemoteDocument(
+            f"doc-{len(self.puts)}", 0, "2026-12-05T15:47:44Z"
+        )
         return f"{folder}/{name}"
 
     def stat(self, path: str) -> RemoteDocument | None:
@@ -305,7 +307,7 @@ def test_the_new_columns_round_trip_and_last_upload_finds_our_identity(world: Wo
         meeting,
         input_sha256="b" * 64,
         remote_id="doc-1",
-        remote_version=3,
+        remote_version=0,
         remote_modified_client="2026-12-04T14:00:00Z",
     )
     uploading = _record(

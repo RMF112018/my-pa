@@ -68,10 +68,35 @@ def test_missing_folders_are_made_component_by_component_and_only_when_missing(
 # ---- stat: "missing" only on rmapi's own answer (finding 1) -----------------------------------
 
 
-def test_stat_reads_the_documents_id_and_version(fake: FakeRmapi) -> None:
-    fake.document(DOC, id_="abc-123", version=7)
+def test_stat_reads_the_documents_id_version_and_modified_client(fake: FakeRmapi) -> None:
+    fake.document(DOC, id_="abc-123", version=0, modified="2026-12-05T15:47:44Z")
     assert fake.delivery().stat(DOC) == RemoteDocument(
-        document_id="abc-123", version=7, modified_client=None
+        document_id="abc-123", version=0, modified_client="2026-12-05T15:47:44Z"
+    )
+
+
+# The exact answers rmapi v0.0.35 gave against the real cloud on 2026-12-05.
+REAL_DOCUMENT = (
+    '{"ID":"0d9f2b8e-4c1a-4f7e-9b3d-2a6c8e1f5b70","Name":"20261205-1000-Synthetic",'
+    '"Version":0,"ModifiedClient":"2026-12-05T15:47:44Z","Type":"DocumentType",'
+    '"CurrentPage":3,"Starred":false,"Parent":"6b1e9c2d-8f3a-4d5e-a7b9-c0d1e2f3a4b5",'
+    '"Tags":[]}'
+)
+REAL_FOLDER = (
+    '{"ID":"6b1e9c2d-8f3a-4d5e-a7b9-c0d1e2f3a4b5","Name":"TBR Meetings","Version":0,'
+    '"ModifiedClient":"2026-11-30T09:12:01Z","Type":"CollectionType","CurrentPage":0,'
+    '"Starred":false,"Parent":"","Tags":["STAFF MEETING"]}'
+)
+
+
+def test_stat_reads_the_real_clouds_document_and_folder_answers(fake: FakeRmapi) -> None:
+    fake.answer("stat", code=0, stdout=REAL_DOCUMENT + "\n")
+    assert fake.delivery().stat(DOC) == RemoteDocument(
+        "0d9f2b8e-4c1a-4f7e-9b3d-2a6c8e1f5b70", 0, "2026-12-05T15:47:44Z"
+    )
+    fake.answer("stat", code=0, stdout=REAL_FOLDER + "\n")
+    assert fake.delivery().stat("/TBR/TBR Meetings") == RemoteDocument(
+        "6b1e9c2d-8f3a-4d5e-a7b9-c0d1e2f3a4b5", 0, "2026-11-30T09:12:01Z"
     )
 
 

@@ -35,8 +35,8 @@ each one decides, builds, checks, copies to the NAS and uploads:
   finding 4): `put --force` recreates the cloud document and deletes any
   handwriting on it. A first delivery (rmapi says no document there) goes up to
   the start. A replace needs all of: outside `replace_cutoff` (15 minutes)
-  before the start; the cloud document's `ID` and `Version` equal to those
-  recorded by `stat` right after our own last upload to that path for that
+  before the start; the cloud document's `ID`, `Version` and `ModifiedClient`
+  equal to those recorded by `stat` right after our own last upload to that path for that
   Meeting (anything else, including no record, is `skipped` with reason
   `modified_remote`); and `has_ink` false (else `has_ink`). A held notebook's
   new build goes to the NAS copy only, with one log line.
@@ -706,6 +706,10 @@ class MeetingNotebookDelivery:
                 ours is None
                 or ours.remote_id != current.document_id
                 or ours.remote_version != current.version
+                # The tablet's edits move ModifiedClient, not Version (which the real
+                # cloud keeps at 0): without a recorded one, nothing proves "untouched".
+                or ours.remote_modified_client is None
+                or ours.remote_modified_client != current.modified_client
             ):
                 return self._hold(
                     principal_id, meeting, built, digest, row, "modified_remote", nas, now

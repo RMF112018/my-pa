@@ -7,7 +7,8 @@ It answers as rmapi v0.0.35 was observed to answer (coordinator, 2026-12-05):
 * `stat` on a missing entry, or one in a missing folder, prints
   `Error:  file doesn't exist` (two spaces) on stderr and exits 1;
 * `get <path>` writes `<name>.rmdoc` (a zip) into the working directory;
-* `put` replaces (a new `Version`, a new `ID` on `--force`), `mkdir` makes a folder.
+* `put` replaces (a new `ID` on `--force`; `Version` stays 0, as on the real cloud),
+  `mkdir` makes a folder.
 
 Its state lives in `behaviour.json` beside it: the entries that exist (path ->
 id and version), the zip members `get` writes, and per-verb overrides (exit
@@ -55,21 +56,27 @@ if verb == "stat":
     if entry is None:
         sys.stderr.write("Error:  file doesn't exist\\n")
         sys.exit(1)
-    print(json.dumps({{"ID": entry["id"], "Name": args[1].rsplit("/", 1)[-1],
-                      "Version": entry["version"], "ModifiedClient": entry.get("modified"),
-                      "Type": entry.get("type", "DocumentType")}}))
+    # The exact shape rmapi v0.0.35 printed against the real cloud (2026-12-05).
+    answer = {{"ID": entry["id"], "Name": args[1].rsplit("/", 1)[-1],
+              "Version": entry["version"], "ModifiedClient": entry.get("modified"),
+              "Type": entry.get("type", "DocumentType"), "CurrentPage": 0,
+              "Starred": False, "Parent": "", "Tags": entry.get("tags", [])}}
+    if answer["ModifiedClient"] is None:
+        del answer["ModifiedClient"]
+    print(json.dumps(answer))
     sys.exit(0)
 if verb == "mkdir":
-    entries[args[1]] = {{"id": "folder-" + str(len(entries)), "version": 1,
-                        "type": "CollectionType"}}
+    entries[args[1]] = {{"id": "folder-" + str(len(entries)), "version": 0,
+                        "type": "CollectionType", "modified": "2026-12-05T15:00:00Z"}}
     save()
     sys.exit(0)
 if verb == "put":
     name = Path(args[-2]).stem
     path = args[-1].rstrip("/") + "/" + name
     behaviour["puts"] = behaviour.get("puts", 0) + 1
-    entries[path] = {{"id": "doc-" + str(behaviour["puts"]), "version": 1,
-                     "modified": "2026-12-05T10:00:00Z"}}
+    # The real cloud keeps Version 0 across tablet edits and replaces.
+    entries[path] = {{"id": "doc-" + str(behaviour["puts"]), "version": 0,
+                     "modified": "2026-12-05T15:47:44Z"}}
     save()
     sys.exit(0)
 if verb == "get":
@@ -96,7 +103,13 @@ class FakeRmapi:
         self.binary.chmod(0o755)
         self.state: dict[str, Any] = {
             "entries": {
-                folder: {"id": f"folder-{n}", "version": 1, "type": "CollectionType"}
+                folder: {
+                    "id": f"folder-{n}",
+                    "version": 0,
+                    "type": "CollectionType",
+                    "modified": "2026-12-05T15:00:00Z",
+                    "tags": ["STAFF MEETING"],
+                }
                 for n, folder in enumerate(folders)
             }
         }
@@ -109,9 +122,16 @@ class FakeRmapi:
         self.state = json.loads((self.root / "behaviour.json").read_text())
         return self.state
 
-    def document(self, path: str, *, id_: str = "doc-x", version: int = 1) -> None:
+    def document(
+        self,
+        path: str,
+        *,
+        id_: str = "doc-x",
+        version: int = 0,
+        modified: str | None = "2026-12-05T15:47:44Z",
+    ) -> None:
         self.load()
-        self.state["entries"][path] = {"id": id_, "version": version}
+        self.state["entries"][path] = {"id": id_, "version": version, "modified": modified}
         self.save()
 
     def answer(self, verb: str, **answer: Any) -> None:  # noqa: ANN401

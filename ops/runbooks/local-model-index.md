@@ -1,8 +1,9 @@
-# Local model runtime and the shared vector index (WP-LMR-1)
+# Local model runtime and the shared vector index (WP-LMR-1, WP-LMR-2)
 
 **UNEXECUTED / OPERATOR-GATED.** Nothing here is switched on by merging. The
-switch defaults off, and no capability, MCP tool or HTTP route reads the index
-yet.
+switch defaults off. One capability reads the index: `knowledge.semantic_search`
+(WP-LMR-2, section 7), which answers `unavailable` while the switch is off in the
+process that serves it.
 
 ## 1. What it does
 
@@ -120,3 +121,88 @@ loop.
   in-process cache.
 - The optional smoke test runs only when `MY_PA_LOCAL_MODEL_SMOKE_URL` is set:
   `tests/unit/test_local_model_smoke.py`.
+
+## 7. Semantic search (WP-LMR-2)
+
+`knowledge.semantic_search` (profile `chatllm-data-v26`, purpose
+`semantic_search_read`, read-only, no switch of its own) embeds the query and
+returns the best chunk of each source, ordered by cosine score:
+
+- **Input:** `query` (required, at most 2,000 characters), `source_kinds`
+  (optional; absent is every kind), `project_id`, `from_utc` / `to_utc`
+  (`item_time`, from inclusive, to exclusive), `include_derived` (default
+  `false`), `limit` (default 10, at most 25).
+- **Output:** `hits` of `{source_kind, source_id, chunk_no, score, snippet,
+  item_time, project_id, locator}`, plus `model`, `searched_kinds`,
+  `excluded_kinds` (`{source_kind, reason}`) and `stale_dropped`.
+
+### 7.1 Per-kind admission
+
+A grant on `knowledge.semantic_search` admits no source on its own. Each kind is
+searched only while this build serves the kind's own read capability and, for a
+caller with a grant set (every remote client), the caller holds that capability
+for one of its permitted purposes. A requested kind that fails either test is
+listed in `excluded_kinds` and is not an error. A remote transport with no grant
+set admits no kind.
+
+| source_kind | Read capability required |
+| --- | --- |
+| `communication_message` | `communications.read` |
+| `meeting` | `meetings.read` |
+| `meeting_note` | `meetings.read` (it discloses the current note head) |
+| `meeting_prep` | `meetings.read` (it discloses the current prep) |
+| `meeting_transcript` | `meetings.record.read` |
+| `constraint` | `constraints.read` |
+| `task` | `tasks.read` |
+| `capture` | `capture.read` |
+| `entity` | `entities.get` |
+| `knowledge_assertion` | `knowledge.assertions.read` (a remote caller never sees a `withheld_remote` assertion: it is dropped as stale) |
+| `intelligence_artifact` | `reports.read` |
+| `schedule_activity` | `schedule_p6_activities.list` |
+| `managed_document` | `documents.read` (not indexed yet: always `not_indexed`) |
+| `file` | `files.preview` (not indexed yet: always `not_indexed`) |
+
+Exclusion reasons: `not_indexed`, `not_served` (the build does not serve the
+read, for example communications off), `not_granted`.
+
+### 7.2 Query embedding and snippets
+
+The query is embedded exactly as a chunk is indexed: the raw text, no
+instruction prefix, by `MY_PA_LOCAL_MODEL_EMBED_MODEL`. Only rows of that model
+are compared. Kind, Project, time and derived are filtered in SQL before any
+vector is read.
+
+The index stores no text. Each hit's chunk is rebuilt from the source's current
+version with the index's chunker and checked against the stored `text_digest`.
+A hit whose source is gone, whose version has moved on, or whose chunk no
+longer matches is dropped and counted in `stale_dropped`. Snippets are at most
+400 characters.
+
+### 7.3 Unavailable
+
+With no local model composed (the switch off), a probe that says the Mac is
+down, or an embed call that fails or times out (bounded by
+`MY_PA_LOCAL_MODEL_TIMEOUT_S`), the answer is `unavailable` with safe details
+`local_model` and `use_keyword_search`. The client then uses the keyword
+searches: `communications.search`, `meetings.search`, `constraints.search`,
+`tasks.search` and `knowledge.assertions.search`.
+
+### 7.4 Serving it from the remote MCP container
+
+The search runs in the process that serves the request, not in the `cycles`
+worker. The remote MCP container (`my-pa-mcp-remote`) therefore needs the same
+settings as the worker:
+
+- `MY_PA_LOCAL_MODEL_ENABLED=true`
+- `MY_PA_LOCAL_MODEL_URL` (the Mac's tailnet address)
+- `MY_PA_LOCAL_MODEL_EMBED_MODEL` (the same model the worker indexes with)
+
+The container is already on the egress network that reaches the tailnet. Write
+these into its compose overlay and recreate it. The other `MY_PA_LOCAL_MODEL_*`
+index settings do nothing there. A restricted MCP database profile never
+composes the search.
+
+Then apply revision `21384d55cef8`, which admits the capability and its purpose
+to the audit vocabulary, and grant `knowledge.semantic_search` with purpose
+`semantic_search_read` to the four clients (standing grant-parity rule).
+

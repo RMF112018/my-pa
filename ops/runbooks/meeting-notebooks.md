@@ -47,8 +47,11 @@ cloud through the pinned `rmapi` binary. The author field is `my-pa for RMF`.
   instead. The last failure before the start logs one `meeting_notebooks.gave_up`
   line. An unexpected error is a recorded `internal_error` with the same backoff.
 * **Bounded.** One tick stops starting Meetings after
-  `MY_PA_MEETING_NOTEBOOKS_TICK_BUDGET_S` (90 s), and each rmapi call is killed
-  after `MY_PA_MEETING_NOTEBOOKS_RMAPI_TIMEOUT_S` (45 s). The first `timeout` or
+  `MY_PA_MEETING_NOTEBOOKS_TICK_BUDGET_S` (90 s). Each rmapi call is killed
+  after `MY_PA_MEETING_NOTEBOOKS_RMAPI_TIMEOUT_S` (45 s) **or** when the tick's
+  time runs out, whichever comes first. A Meeting cut short before its upload
+  is retried next tick. Only the identity read right after a put may run one call
+  past the budget. The first `timeout` or
   `unreachable` opens a circuit: nothing more that tick, and no rmapi call for 5
   minutes (`meeting_notebooks.circuit_open`). The circuit is in memory, so a
   restart closes it. The rest of the cycles plane is never held up for longer
@@ -90,7 +93,18 @@ ever *replaced* when all of these hold, checked in this order:
    tell is a retried failure, never "no ink".
 
 A held notebook (cases 2 to 4) is never replaced; the new build goes to the NAS
-copy only. `--content-only` is not used either: a rebuilt PDF would shift the
+copy only.
+
+**What this cannot see.**
+
+* **Ink not yet synced.** Ink written on the tablet while it is offline, or not
+  yet synced, is invisible to every check above: the cloud still shows our
+  upload unchanged and without `.rm` pages. Only the replace cutoff narrows that
+  window: inside it nothing is replaced. Outside it, a replace can recreate a
+  document whose new strokes are still on the tablet.
+* **Late Field Notes.** Field Notes that arrive inside the replace cutoff never
+  reach the tablet that day. The prep-only notebook already delivered stays,
+  and the combined notebook goes to the NAS copy only (`skipped:replace_cutoff`). `--content-only` is not used either: a rebuilt PDF would shift the
 page layout under the ink.
 
 **Crash safety.** The ledger row is written `uploading` before `put`. A tick

@@ -261,8 +261,11 @@ class NotebookPdf:
 
         A prep page 1 is recognised by its own header and column label
         ("Meeting Notes" with "Meeting Prep" on the same page), which a Field
-        Notes page does not carry. Raises on a PDF pdfium cannot open.
+        Notes page does not carry. Raises on an empty file, a PDF pdfium cannot
+        open, or one without a page; pages of other sizes are fine (finding 9).
         """
+        if not data:
+            raise ValueError("the Field Notes file is empty")
         with _document(data) as document:
             count = len(document)
             if count == 0:
@@ -308,7 +311,9 @@ class NotebookPdf:
         with _document(final) as document:
             if len(document) != expected_pages:
                 failures.append("page_count")
-            for index in range(len(document)):
+            # Only the prep pages are ours to size; the Field Notes pages after them
+            # are as published, whatever their size (review round 1, finding 9).
+            for index in range(min(len(layout.pages), len(document))):
                 width, height = document[index].get_size()
                 if abs(width - page_size[0]) > 0.01 or abs(height - page_size[1]) > 0.01:
                     failures.append("page_size")

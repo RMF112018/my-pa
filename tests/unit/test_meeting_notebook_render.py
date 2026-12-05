@@ -271,3 +271,32 @@ def test_the_standup_merge_is_deterministic_for_the_same_inputs() -> None:
     assert first == second
     other, _ = _standup(field_notes_pdf(2))
     assert other != first
+
+
+def test_field_notes_with_pages_of_another_size_pass_and_stay_as_published() -> None:
+    """Review round 1, finding 9: only the prep pages must match; originals are as published."""
+    pdf = notebook_pdf()
+    original = field_notes_pdf(3, odd_sizes={1: (792.0, 612.0), 2: (400.0, 500.0)})
+    combined, layout = _standup(original)
+    native = pdf.render(layout)
+    expected = len(layout.pages) + 3
+    assert (
+        pdf.check(
+            layout, native, combined, expected_pages=expected, page_size=(514, 685), regular=False
+        )
+        == ()
+    )
+    document = pdfium.PdfDocument(combined)
+    try:
+        sizes = [tuple(round(v) for v in document[i].get_size()) for i in range(len(document))]
+    finally:
+        document.close()
+    assert sizes == [(514, 685)] * len(layout.pages) + [(514, 685), (792, 612), (400, 500)]
+
+
+def test_an_empty_or_unreadable_field_notes_file_is_refused() -> None:
+    pdf = notebook_pdf()
+    with pytest.raises(ValueError):
+        pdf.field_notes_info(b"")
+    with pytest.raises(Exception):  # noqa: B017 - pdfium's own error type
+        pdf.field_notes_info(b"%PDF-1.4 not really")

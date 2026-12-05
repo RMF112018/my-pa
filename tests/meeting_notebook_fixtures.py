@@ -105,6 +105,7 @@ def field_notes_pdf(
     *,
     size: tuple[float, float] = (514.0, 685.0),
     first_page_text: str | None = None,
+    odd_sizes: dict[int, tuple[float, float]] | None = None,
 ) -> bytes:
     """A synthetic "TBR Standup Field Notes" PDF (Helvetica; it is not ours to render)."""
     from reportlab.pdfgen import canvas  # the test builds a foreign PDF with the same library
@@ -115,6 +116,8 @@ def field_notes_pdf(
     pdf.setAuthor("Synthetic Field Notes Bot")
     pdf.setSubject("Synthetic standup field notes")
     for index in range(pages):
+        page_size = (odd_sizes or {}).get(index, size)
+        pdf.setPageSize(page_size)
         pdf.setFont("Helvetica-Bold", 16)
         if index == 0 and first_page_text is not None:
             pdf.drawString(24, size[1] - 30, first_page_text)

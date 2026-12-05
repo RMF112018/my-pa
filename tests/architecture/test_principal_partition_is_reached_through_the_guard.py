@@ -124,6 +124,11 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # `matching_partition_criterion`, retire through `partition_criterion` and insert
         # through `principal_bound_values`.
         "infrastructure/persistence/constraint_signals.py",
+        # WP-LMR-1: the vector index and its source registry. Every read through
+        # `principal_scoped`, every join and correlated subquery through
+        # `matching_partition_criterion` or `partition_criterion`, every delete
+        # through `partition_criterion`, every insert through `principal_bound_values`.
+        "infrastructure/persistence/embedding_chunks.py",
         "infrastructure/persistence/capture.py",
         # CRL-WP-03's Capture root lifecycle repository. Every statement it
         # builds reaches the partition: the root lock, the latest-event and
@@ -535,6 +540,14 @@ STATEMENT_LEVEL: Final = frozenset(
 #: modules is reached only through an application path that has already resolved
 #: the Principal, which is the same argument the `QUARANTINED` entries make.
 PER_MODULE_ONLY: Final = {
+    "infrastructure/persistence/embedding_chunks.py": (
+        "WP-LMR-1: each source reader composes `principal_scoped` over the source table it "
+        "reads, its joins and correlated subqueries `matching_partition_criterion` (or "
+        "`partition_criterion` for a subquery over a second partitioned table); the index "
+        "reads compose `principal_scoped`, the deletes `partition_criterion` and the "
+        "inserts `principal_bound_values`. `capture_processing_text` has no partition "
+        "column and is reached only by join from the partitioned `capture_versions`."
+    ),
     "infrastructure/persistence/constraint_signals.py": (
         "WP-CSIG: every SELECT composes `principal_scoped` over the signal, scan, message, "
         "note and Constraint tables it reads (the sweep's unscanned reads and the thread "

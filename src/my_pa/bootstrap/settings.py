@@ -58,7 +58,7 @@ from typing import Final, Literal
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, PrivateAttr, ValidationError, model_validator
+from pydantic import Field, PrivateAttr, ValidationError, field_validator, model_validator
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 
@@ -285,6 +285,25 @@ def _is_https_origin(value: str) -> bool:
     return (
         parsed.scheme == "https"
         and bool(parsed.hostname)
+        and parsed.path in ("", "/")
+        and not parsed.query
+        and not parsed.fragment
+        and parsed.username is None
+        and parsed.password is None
+    )
+
+
+def _is_runtime_base_url(value: str) -> bool:
+    """True when `value` is an http(s) base URL: a host, no path, query or userinfo."""
+    try:
+        parsed = urlsplit(value)
+        port_ok = parsed.port is None or parsed.port > 0
+    except ValueError:
+        return False
+    return (
+        parsed.scheme in ("http", "https")
+        and bool(parsed.hostname)
+        and port_ok
         and parsed.path in ("", "/")
         and not parsed.query
         and not parsed.fragment
@@ -746,6 +765,57 @@ class Settings(StrictModel):
     #: only `constraint_signals` and `constraint_signal_scans`, and changes no
     #: Constraint. Turning it off stops the flagging and nothing else.
     constraint_signals_enabled: bool = False
+    #: The local-model switch (WP-LMR-1), env `MY_PA_LOCAL_MODEL_ENABLED`. Default
+    #: off. On, the `cycles` plane runs its own index step (`vector_index`, under
+    #: its own lock) every `MY_PA_LOCAL_MODEL_INDEX_INTERVAL_SECONDS`: one bounded
+    #: pass that keeps `embedding_chunks` current from the owner's local model at
+    #: `MY_PA_LOCAL_MODEL_URL` (normally the owner's Mac over the tailnet). A model
+    #: that is asleep or unreachable is a counted skip, never a failed step. It
+    #: withholds no capability, writes only `embedding_chunks`, and with it off
+    #: nothing calls the model. Any one of the cycles switches starts the plane.
+    local_model_enabled: bool = False
+    #: The local model runtime's base URL, env `MY_PA_LOCAL_MODEL_URL`, e.g.
+    #: `http://<mac-tailnet-address>:11434`. `http` or `https`, a host, no path,
+    #: query or credentials. Required when `local_model_enabled` is on.
+    local_model_url: str = Field(default="", repr=False)
+    #: The vector model's name in the runtime, env `MY_PA_LOCAL_MODEL_EMBED_MODEL`.
+    #: Stored on every indexed chunk; changing it indexes everything again under
+    #: the new name, and every pass deletes the rows of any other name (`nearest`
+    #: reads only the configured model's rows, so they would be dead weight).
+    local_model_embed_model: str = Field(
+        default="qwen3-embedding:0.6b", pattern=r"^[A-Za-z0-9._:/-]{1,128}$"
+    )
+    #: The judgement model's name in the runtime, env `MY_PA_LOCAL_MODEL_JUDGE_MODEL`,
+    #: default `gpt-oss:20b` (the comparison run's choice). No caller in WP-LMR-1; the
+    #: judgement half of the port is for its consumers.
+    local_model_judge_model: str = Field(
+        default="gpt-oss:20b", pattern=r"^[A-Za-z0-9._:/-]{1,128}$"
+    )
+    #: The judgement's reasoning level, env `MY_PA_LOCAL_MODEL_JUDGE_THINK`: `low`
+    #: (default), `medium` or `high` are sent as the runtime's `think` level (a
+    #: reasoning model such as gpt-oss takes a level); `off` sends `false`, for
+    #: models that accept only a boolean. Only the answer is read, never the reasoning.
+    local_model_judge_think: Literal["off", "low", "medium", "high"] = "low"
+    #: One model call's timeout in seconds, env `MY_PA_LOCAL_MODEL_TIMEOUT_S`,
+    #: 1..600, default 60. The availability probe never waits more than 3 s.
+    local_model_timeout_s: int = Field(default=60, ge=1, le=600)
+    #: The index step's interval in seconds, env
+    #: `MY_PA_LOCAL_MODEL_INDEX_INTERVAL_SECONDS`, 60..86,400, default 900.
+    local_model_index_interval_seconds: int = Field(default=900, ge=60, le=86_400)
+    #: The most sources one index pass indexes, env
+    #: `MY_PA_LOCAL_MODEL_INDEX_MAX_ITEMS`, 1..100,000, default 2,000.
+    local_model_index_max_items: int = Field(default=2000, ge=1, le=100_000)
+    #: The longest one index pass runs, in seconds, env
+    #: `MY_PA_LOCAL_MODEL_INDEX_MAX_SECONDS`, 10..3,600, default 120, so a backfill
+    #: never holds the cycles plane's other steps for long.
+    local_model_index_max_seconds: int = Field(default=120, ge=10, le=3600)
+    #: Index capture records and knowledge assertions, env
+    #: `MY_PA_LOCAL_MODEL_INDEX_CAPTURES`, default off. OWNER-GATED: capture versions
+    #: carry `processing_policy=local_only` ("no model call") under open decision
+    #: P00-OD-006; the owner ruled on 2026-12-05 that their Mac over the tailnet is
+    #: local, and production sets this true. Off, the sweep neither reads nor embeds
+    #: them and deletes any rows it holds for them.
+    local_model_index_captures: bool = False
     #: The poll step's interval in seconds, env
     #: `MY_PA_COMMUNICATIONS_INGEST_POLL_SECONDS` (contract section 19: 15
     #: minutes). A file is read once its size and version token held still
@@ -1095,9 +1165,23 @@ class Settings(StrictModel):
         if not set(apply_roots) <= approval:
             raise SettingsError("MY_PA_FILES_APPLY_ROOTS names only approval workspaces")
 
+    @field_validator("local_model_url", mode="before")
+    @classmethod
+    def _strip_local_model_url(cls, value: object) -> object:
+        """The one place the runtime URL is trimmed: validation and the adapter then
+        see the same value, so stray whitespace can never be a silent `unreachable`."""
+        return value.strip() if isinstance(value, str) else value
+
     @model_validator(mode="after")
     def _check(self) -> Settings:
         self._parsed_database_url = _parse_database_url(self.database_url)
+        if self.local_model_url and not _is_runtime_base_url(self.local_model_url):
+            raise SettingsError(
+                "MY_PA_LOCAL_MODEL_URL must be an http(s) base URL with a host and no "
+                "path, query or credentials"
+            )
+        if self.local_model_enabled and not self.local_model_url:
+            raise SettingsError("MY_PA_LOCAL_MODEL_ENABLED requires MY_PA_LOCAL_MODEL_URL")
         try:
             parse_automated_senders(self.communications_automated_senders)
         except ValueError as error:

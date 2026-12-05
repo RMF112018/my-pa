@@ -1,0 +1,927 @@
+"""Persistence for the shared vector index (WP-LMR-1): source registry, chunk rows, `nearest`.
+
+**The source registry.** `_READERS` holds one reader per indexed source kind: a
+statement that yields, for one Principal, each *current* source with its
+`source_id`, `source_version`, `item_time`, `project_id` and the raw columns its text
+is made from, and a function that turns one such row into a
+`domain.search.semantic_sources.SourceDocument`. The sweep first reads only the
+identifying columns of every current source (cheap), compares them with what is
+indexed, and then loads the text of just the sources it will index. Adding a kind is
+one reader here and one chunking policy in the domain module.
+
+**Current-version semantics, per kind** (the `source_version` that, when it moves,
+re-indexes the source):
+
+* `communication_message`: the stored searchable text's SHA-256 (the subject's when
+  there is no text);
+* `meeting`: `meetings.version`;
+* `meeting_note` / `meeting_prep`: the highest-numbered version's id and the
+  meeting's `version` (`<id>:m<version>`), keyed by the meeting;
+* `meeting_transcript`: the `is_current` transcript's `version_number` and the
+  meeting's `version` (`<n>:m<version>`), keyed by its `transcript_id` (a superseded
+  transcript stops being current and its rows go). The meeting's version is part of
+  each because the rows carry its title, Project and start time;
+* `constraint`, `task`, `knowledge_assertion`: the row's `version`;
+* `capture`: the current capture version's id and a prefix of its newest processing
+  text's digest (a re-normalisation of the same version re-indexes it);
+* `entity`: the row's `version` and an MD5 of the composed names and affiliations,
+  because a name or affiliation edit need not bump the entity's own version;
+* `intelligence_artifact`: the current artifact's content SHA-256;
+* `schedule_activity`: the publication id of its Series' latest complete P6
+  publication, keyed by the stable `schedule_activity_id` (else `series:activity_id`;
+  `activity_id` is unique within a parser run, `a_p6_activity_id_is_unique_within_its_run`,
+  and one run is accepted per publication).
+
+**Rows.** Every statement is partitioned through `principal_scope`: reads through
+`principal_scoped`, joins through `matching_partition_criterion`, deletes through
+`partition_criterion`, inserts through `principal_bound_values`.
+
+**Vectors** are stored as little-endian float32 `bytea` of `4 * dims` bytes,
+L2-normalised before they are packed (`pack_vector`, `unpack_vector`); a big-endian
+host byte-swaps on the way in and out.
+
+**`nearest`.** No vector extension exists, so the score is computed here: the
+prefiltered rows' vectors are read (over the binary protocol where the driver
+offers it), decoded with `array('f')`, and, being L2-normalised (as is the query),
+their dot product with the query is the cosine. The top `limit` are kept with a
+bounded heap.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import heapq
+import math
+import operator
+import sys
+from array import array
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Final, cast
+
+from sqlalchemy import (
+    DateTime,
+    Table,
+    Text,
+    and_,
+    delete,
+    false,
+    func,
+    insert,
+    literal,
+    literal_column,
+    null,
+    select,
+    tuple_,
+)
+from sqlalchemy import cast as sql_cast
+from sqlalchemy.dialects.postgresql import aggregate_order_by as _aggregate_order_by
+from sqlalchemy.engine import Connection, Row
+from sqlalchemy.sql import ColumnElement, Select
+
+from my_pa.domain.search.semantic_sources import (
+    Chunk,
+    SemanticSourceKind,
+    SourceDocument,
+    is_derived_mail,
+)
+from my_pa.infrastructure.persistence.principal_scope import (
+    PrincipalContext,
+    capture_context,
+    matching_partition_criterion,
+    partition_criterion,
+    principal_bound_values,
+    principal_scoped,
+)
+from my_pa.infrastructure.persistence.tables import (
+    capture_processing_text,
+    capture_versions,
+    communication_messages,
+    embedding_chunks,
+    entities,
+    entity_names,
+    entity_person_organization_affiliations,
+    intelligence_artifacts,
+    knowledge_assertions,
+    meeting_note_versions,
+    meeting_prep_versions,
+    meeting_transcripts,
+    meetings,
+    project_constraints,
+    schedule_p6_activities,
+    schedule_publications,
+    tasks,
+)
+
+__all__ = [
+    "INDEXED_BY_REGISTRY",
+    "NearestHit",
+    "SqlChunkRepository",
+    "pack_vector",
+    "unpack_vector",
+]
+
+chunks = embedding_chunks
+
+#: Capture and assertion classifications the index never reads.
+_EXCLUDED_CLASSIFICATIONS: Final = ("restricted_local", "synthetic_test")
+#: Assertion lifecycles that are still in force.
+_LIVE_ASSERTIONS: Final = ("active", "revalidation_required")
+#: The schedule publication status of a finished import.
+_COMPLETE: Final = "complete"
+#: The P6 source formats (every format but the PDF one).
+_PDF: Final = "pdf"
+#: Typed NULLs for a source with no Project or no item time.
+#: `aggregate_order_by`, typed. Its constructor is untyped at the declared
+#: SQLAlchemy floor (2.0.32), where calling it directly fails `no-untyped-call`
+#: under the CI `dependency-floor` mypy run; later releases type it.
+aggregate_order_by = cast("Callable[..., ColumnElement[Any]]", _aggregate_order_by)
+
+#: Whether this host must byte-swap to and from the stored little-endian floats.
+_SWAP: Final = sys.byteorder != "little"
+
+
+def pack_vector(vector: Sequence[float]) -> bytes:
+    """`vector` L2-normalised and packed as little-endian float32 (`4 * dims` bytes)."""
+    values = [float(value) for value in vector]
+    norm = math.sqrt(math.fsum(value * value for value in values))
+    if not values or not math.isfinite(norm) or norm == 0.0:
+        raise ValueError("a stored vector is non-empty, finite and non-zero")
+    packed = array("f", (value / norm for value in values))
+    if _SWAP:
+        packed.byteswap()
+    return packed.tobytes()
+
+
+def unpack_vector(data: bytes | memoryview, dims: int) -> array[float]:
+    """The float32 vector stored in `data`, which must be exactly `4 * dims` bytes."""
+    view = memoryview(data)
+    if view.nbytes != 4 * dims:
+        raise ValueError("a stored vector is 4 * dims bytes")
+    vector = array("f")
+    vector.frombytes(view)
+    if _SWAP:
+        vector.byteswap()
+    return vector
+
+
+_NO_PROJECT: Final = sql_cast(null(), Text)
+_NO_TIME: Final = sql_cast(null(), DateTime(timezone=True))
+#: Rows per `IN (...)` when deleting or loading by identifier.
+_ID_BATCH: Final = 500
+
+
+@dataclass(frozen=True, slots=True)
+class NearestHit:
+    """One scored chunk: where it came from, how close it is, and its filters."""
+
+    source_kind: str
+    source_id: str
+    source_version: str
+    chunk_no: int
+    score: float
+    item_time: datetime | None
+    project_id: str | None
+    locator: Mapping[str, object] | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Reader:
+    """One source kind: its current-sources statement and how a row becomes a document."""
+
+    statement: Callable[[PrincipalContext], Select[Any]]
+    document: Callable[[Row[Any]], SourceDocument]
+
+
+def _joined(*parts: str | None, separator: str = "\n\n") -> str:
+    return separator.join(part.strip() for part in parts if part and part.strip())
+
+
+# --- the readers -----------------------------------------------------------------------
+
+
+def _messages(context: PrincipalContext) -> Select[Any]:
+    m = communication_messages
+    version = func.coalesce(
+        m.c.search_text_sha256,
+        func.encode(func.sha256(func.convert_to(func.coalesce(m.c.subject, ""), "UTF8")), "hex"),
+    )
+    return principal_scoped(
+        select(
+            m.c.message_id.label("source_id"),
+            version.label("source_version"),
+            m.c.message_time.label("item_time"),
+            _NO_PROJECT.label("project_id"),
+            m.c.subject,
+            m.c.search_text,
+        ),
+        m,
+        context,
+    ).where(_has_text(m.c.subject, m.c.search_text))
+
+
+def _has_text(*columns: ColumnElement[Any]) -> ColumnElement[bool]:
+    """At least one of the columns holds non-blank text."""
+    return func.length(func.btrim(func.concat_ws("", *columns))) > 0
+
+
+def _message_document(row: Row[Any]) -> SourceDocument:
+    return SourceDocument(
+        kind=SemanticSourceKind.COMMUNICATION_MESSAGE,
+        source_id=row.source_id,
+        source_version=row.source_version,
+        title=row.subject,
+        body=row.search_text or "",
+        derived=is_derived_mail(row.subject),
+        item_time=row.item_time,
+    )
+
+
+def _meetings(context: PrincipalContext) -> Select[Any]:
+    return principal_scoped(
+        select(
+            meetings.c.meeting_id.label("source_id"),
+            sql_cast(meetings.c.version, Text).label("source_version"),
+            meetings.c.start_at.label("item_time"),
+            meetings.c.project_id,
+            meetings.c.title,
+            meetings.c.description,
+            meetings.c.location_text,
+        ),
+        meetings,
+        context,
+    )
+
+
+def _meeting_document(row: Row[Any]) -> SourceDocument:
+    return SourceDocument(
+        kind=SemanticSourceKind.MEETING,
+        source_id=row.source_id,
+        source_version=row.source_version,
+        title=row.title,
+        body=_joined(row.description, row.location_text),
+        derived=False,
+        project_id=row.project_id,
+        item_time=row.item_time,
+    )
+
+
+def _with_meeting_version(own: ColumnElement[Any]) -> ColumnElement[Any]:
+    """`<own version>:m<meeting version>`: a note, prep or transcript carries its
+    meeting's title, Project and start time, so a meeting edit must re-index it."""
+    return func.concat(own, literal_column("':m'"), sql_cast(meetings.c.version, Text))
+
+
+def _latest_meeting_version(versions: Table, id_column: str) -> Callable[[PrincipalContext], Any]:
+    """The current (highest-numbered) note or prep version of each meeting."""
+
+    def statement(context: PrincipalContext) -> Select[Any]:
+        other = cast(Table, versions.alias(f"newer_{versions.name}"))
+        newer = (
+            select(literal(1))
+            .where(
+                matching_partition_criterion(other, versions),
+                other.c.meeting_id == versions.c.meeting_id,
+                other.c.version_number > versions.c.version_number,
+            )
+            .exists()
+        )
+        joined = versions.join(
+            meetings,
+            and_(
+                matching_partition_criterion(meetings, versions),
+                meetings.c.meeting_id == versions.c.meeting_id,
+            ),
+        )
+        return principal_scoped(
+            select(
+                versions.c.meeting_id.label("source_id"),
+                _with_meeting_version(versions.c[id_column]).label("source_version"),
+                meetings.c.start_at.label("item_time"),
+                meetings.c.project_id,
+                meetings.c.title,
+                versions.c.content_markdown,
+            ).select_from(joined),
+            versions,
+            context,
+        ).where(~newer)
+
+    return statement
+
+
+def _meeting_text_document(kind: SemanticSourceKind, *, derived: bool) -> Callable[..., Any]:
+    def document(row: Row[Any]) -> SourceDocument:
+        return SourceDocument(
+            kind=kind,
+            source_id=row.source_id,
+            source_version=row.source_version,
+            title=row.title,
+            body=row.content_markdown,
+            derived=derived,
+            project_id=row.project_id,
+            item_time=row.item_time,
+        )
+
+    return document
+
+
+def _transcripts(context: PrincipalContext) -> Select[Any]:
+    t = meeting_transcripts
+    joined = t.join(
+        meetings,
+        and_(
+            matching_partition_criterion(meetings, t),
+            meetings.c.meeting_id == t.c.meeting_id,
+        ),
+    )
+    return principal_scoped(
+        select(
+            t.c.transcript_id.label("source_id"),
+            _with_meeting_version(sql_cast(t.c.version_number, Text)).label("source_version"),
+            meetings.c.start_at.label("item_time"),
+            meetings.c.project_id,
+            t.c.content_text,
+        ).select_from(joined),
+        t,
+        context,
+    ).where(t.c.is_current)
+
+
+def _transcript_document(row: Row[Any]) -> SourceDocument:
+    return SourceDocument(
+        kind=SemanticSourceKind.MEETING_TRANSCRIPT,
+        source_id=row.source_id,
+        source_version=row.source_version,
+        title=None,
+        body=row.content_text,
+        derived=False,
+        project_id=row.project_id,
+        item_time=row.item_time,
+    )
+
+
+def _versioned(table: Table, id_column: str, *text_columns: str) -> Callable[..., Any]:
+    """A table whose row carries its own `version`, `project_id` and `updated_at`."""
+
+    def statement(context: PrincipalContext) -> Select[Any]:
+        return principal_scoped(
+            select(
+                table.c[id_column].label("source_id"),
+                sql_cast(table.c.version, Text).label("source_version"),
+                table.c.updated_at.label("item_time"),
+                table.c.project_id,
+                *(table.c[name] for name in text_columns),
+            ),
+            table,
+            context,
+        )
+
+    return statement
+
+
+def _constraint_document(row: Row[Any]) -> SourceDocument:
+    return SourceDocument(
+        kind=SemanticSourceKind.CONSTRAINT,
+        source_id=row.source_id,
+        source_version=row.source_version,
+        title=_joined(row.constraint_code, row.description, separator=" "),
+        body=_joined(row.reference, row.current_update),
+        derived=False,
+        project_id=row.project_id,
+        item_time=row.item_time,
+    )
+
+
+def _task_document(row: Row[Any]) -> SourceDocument:
+    return SourceDocument(
+        kind=SemanticSourceKind.TASK,
+        source_id=row.source_id,
+        source_version=row.source_version,
+        title=row.title,
+        body=row.description or "",
+        derived=False,
+        project_id=row.project_id,
+        item_time=row.item_time,
+    )
+
+
+def _captures(context: PrincipalContext) -> Select[Any]:
+    versions, texts = capture_versions, capture_processing_text
+    newer_version = cast(Table, versions.alias("newer_capture_versions"))
+    newer_text = cast(Table, texts.alias("newer_processing_text"))
+    superseded = (
+        select(literal(1))
+        .where(
+            matching_partition_criterion(newer_version, versions),
+            newer_version.c.capture_id == versions.c.capture_id,
+            newer_version.c.version_number > versions.c.version_number,
+        )
+        .exists()
+    )
+    renormalised = (
+        select(literal(1))
+        .where(
+            newer_text.c.version_id == texts.c.version_id,
+            tuple_(newer_text.c.created_at, newer_text.c.processing_text_id)
+            > tuple_(texts.c.created_at, texts.c.processing_text_id),
+        )
+        .exists()
+    )
+    version = func.concat(versions.c.version_id, ":", func.left(texts.c.normalized_sha256, 16))
+    return principal_scoped(
+        select(
+            versions.c.capture_id.label("source_id"),
+            version.label("source_version"),
+            func.coalesce(versions.c.occurred_at, versions.c.recorded_at).label("item_time"),
+            _NO_PROJECT.label("project_id"),
+            texts.c.normalized_text,
+        ).select_from(versions.join(texts, texts.c.version_id == versions.c.version_id)),
+        versions,
+        context,
+    ).where(
+        ~superseded,
+        ~renormalised,
+        versions.c.classification.not_in(_EXCLUDED_CLASSIFICATIONS),
+    )
+
+
+def _capture_document(row: Row[Any]) -> SourceDocument:
+    return SourceDocument(
+        kind=SemanticSourceKind.CAPTURE,
+        source_id=row.source_id,
+        source_version=row.source_version,
+        title=None,
+        body=row.normalized_text,
+        derived=False,
+        item_time=row.item_time,
+    )
+
+
+def _entities(context: PrincipalContext) -> Select[Any]:
+    names, affiliations = entity_names, entity_person_organization_affiliations
+    organisation = cast(Table, entities.alias("affiliated_organisation"))
+    name_text = (
+        select(
+            func.string_agg(
+                names.c.display_value,
+                aggregate_order_by(literal_column("'; '"), names.c.display_value),
+            )
+        )
+        .where(
+            partition_criterion(names, context),
+            names.c.entity_id == entities.c.entity_id,
+            names.c.state == "active",
+        )
+        .scalar_subquery()
+    )
+    affiliation_text = (
+        select(
+            func.string_agg(
+                func.concat_ws(" at ", affiliations.c.job_title, organisation.c.display_name),
+                aggregate_order_by(literal_column("'; '"), affiliations.c.affiliation_id),
+            )
+        )
+        .select_from(
+            affiliations.outerjoin(
+                organisation,
+                and_(
+                    matching_partition_criterion(organisation, affiliations),
+                    organisation.c.entity_id == affiliations.c.organization_entity_id,
+                ),
+            )
+        )
+        .where(
+            partition_criterion(affiliations, context),
+            affiliations.c.person_entity_id == entities.c.entity_id,
+            affiliations.c.state == "active",
+        )
+        .scalar_subquery()
+    )
+    composed = func.concat_ws(
+        "\n", entities.c.canonical_name, entities.c.display_name, name_text, affiliation_text
+    )
+    version = func.concat("v", entities.c.version, ":", func.md5(composed))
+    return principal_scoped(
+        select(
+            entities.c.entity_id.label("source_id"),
+            version.label("source_version"),
+            entities.c.updated_at.label("item_time"),
+            _NO_PROJECT.label("project_id"),
+            entities.c.entity_type,
+            entities.c.display_name,
+            entities.c.canonical_name,
+            name_text.label("name_text"),
+            affiliation_text.label("affiliation_text"),
+        ),
+        entities,
+        context,
+    ).where(entities.c.status != "merged_redirect")
+
+
+def _entity_document(row: Row[Any]) -> SourceDocument:
+    names = row.canonical_name if row.canonical_name != row.display_name else None
+    return SourceDocument(
+        kind=SemanticSourceKind.ENTITY,
+        source_id=row.source_id,
+        source_version=row.source_version,
+        title=f"{row.display_name} ({row.entity_type})",
+        body=_joined(names, row.name_text, row.affiliation_text, separator="\n"),
+        derived=False,
+        item_time=row.item_time,
+    )
+
+
+def _assertions(context: PrincipalContext) -> Select[Any]:
+    a = knowledge_assertions
+    subject = cast(Table, entities.alias("assertion_subject"))
+    joined = a.outerjoin(
+        subject,
+        and_(
+            matching_partition_criterion(subject, a),
+            subject.c.entity_id == a.c.subject_id,
+        ),
+    )
+    return principal_scoped(
+        select(
+            a.c.assertion_id.label("source_id"),
+            sql_cast(a.c.version, Text).label("source_version"),
+            a.c.updated_at.label("item_time"),
+            _NO_PROJECT.label("project_id"),
+            a.c.predicate_code,
+            a.c.value_text,
+            a.c.value_datetime,
+            a.c.subject_kind,
+            func.coalesce(subject.c.display_name, a.c.subject_id).label("subject_name"),
+        ).select_from(joined),
+        a,
+        context,
+    ).where(
+        a.c.lifecycle.in_(_LIVE_ASSERTIONS),
+        a.c.classification.not_in(_EXCLUDED_CLASSIFICATIONS),
+    )
+
+
+def _assertion_document(row: Row[Any]) -> SourceDocument:
+    value = row.value_text or (row.value_datetime.isoformat() if row.value_datetime else "")
+    return SourceDocument(
+        kind=SemanticSourceKind.KNOWLEDGE_ASSERTION,
+        source_id=row.source_id,
+        source_version=row.source_version,
+        title=f"{row.subject_name} ({row.subject_kind}): {row.predicate_code.replace('_', ' ')}",
+        body=value,
+        derived=False,
+        item_time=row.item_time,
+    )
+
+
+def _artifacts(context: PrincipalContext) -> Select[Any]:
+    a = intelligence_artifacts
+    return principal_scoped(
+        select(
+            a.c.artifact_id.label("source_id"),
+            a.c.content_sha256.label("source_version"),
+            a.c.generated_at.label("item_time"),
+            _NO_PROJECT.label("project_id"),
+            a.c.title,
+            a.c.body_markdown,
+        ),
+        a,
+        context,
+    ).where(a.c.is_current)
+
+
+def _artifact_document(row: Row[Any]) -> SourceDocument:
+    return SourceDocument(
+        kind=SemanticSourceKind.INTELLIGENCE_ARTIFACT,
+        source_id=row.source_id,
+        source_version=row.source_version,
+        title=row.title,
+        body=row.body_markdown,
+        derived=True,
+        item_time=row.item_time,
+    )
+
+
+def _data_date(publications: Table) -> ColumnElement[Any]:
+    """A publication's data date, with "none" ordering before every date."""
+    return func.coalesce(publications.c.data_date, literal_column("'-infinity'::date"))
+
+
+def _activities(context: PrincipalContext) -> Select[Any]:
+    pubs, acts = schedule_publications, schedule_p6_activities
+    newer = cast(Table, pubs.alias("newer_publications"))
+    superseded = (
+        select(literal(1))
+        .where(
+            matching_partition_criterion(newer, pubs),
+            newer.c.series_id == pubs.c.series_id,
+            newer.c.status == _COMPLETE,
+            newer.c.source_format != _PDF,
+            tuple_(_data_date(newer), newer.c.admitted_at, newer.c.publication_id)
+            > tuple_(_data_date(pubs), pubs.c.admitted_at, pubs.c.publication_id),
+        )
+        .exists()
+    )
+    source_id = func.coalesce(
+        acts.c.schedule_activity_id, func.concat(acts.c.series_id, ":", acts.c.activity_id)
+    )
+    joined = acts.join(
+        pubs,
+        and_(
+            matching_partition_criterion(pubs, acts),
+            pubs.c.publication_id == acts.c.publication_id,
+            pubs.c.accepted_parser_run_id == acts.c.parser_run_id,
+        ),
+    )
+    return principal_scoped(
+        select(
+            source_id.label("source_id"),
+            pubs.c.publication_id.label("source_version"),
+            _NO_TIME.label("item_time"),
+            acts.c.project_id,
+            acts.c.activity_id,
+            acts.c.activity_name,
+            acts.c.wbs_path,
+        ).select_from(joined),
+        acts,
+        context,
+    ).where(pubs.c.status == _COMPLETE, pubs.c.source_format != _PDF, ~superseded)
+
+
+def _activity_document(row: Row[Any]) -> SourceDocument:
+    return SourceDocument(
+        kind=SemanticSourceKind.SCHEDULE_ACTIVITY,
+        source_id=row.source_id,
+        source_version=row.source_version,
+        title=_joined(row.activity_id, row.activity_name, separator=" "),
+        body=" / ".join(str(part) for part in row.wbs_path or ()),
+        derived=False,
+        project_id=row.project_id,
+    )
+
+
+#: The source registry: one reader per indexed kind (see the module docstring).
+_READERS: Final[Mapping[SemanticSourceKind, _Reader]] = {
+    SemanticSourceKind.COMMUNICATION_MESSAGE: _Reader(_messages, _message_document),
+    SemanticSourceKind.MEETING: _Reader(_meetings, _meeting_document),
+    SemanticSourceKind.MEETING_NOTE: _Reader(
+        _latest_meeting_version(meeting_note_versions, "note_version_id"),
+        _meeting_text_document(SemanticSourceKind.MEETING_NOTE, derived=False),
+    ),
+    SemanticSourceKind.MEETING_PREP: _Reader(
+        _latest_meeting_version(meeting_prep_versions, "prep_version_id"),
+        _meeting_text_document(SemanticSourceKind.MEETING_PREP, derived=True),
+    ),
+    SemanticSourceKind.MEETING_TRANSCRIPT: _Reader(_transcripts, _transcript_document),
+    SemanticSourceKind.CONSTRAINT: _Reader(
+        _versioned(
+            project_constraints,
+            "constraint_id",
+            "constraint_code",
+            "description",
+            "reference",
+            "current_update",
+        ),
+        _constraint_document,
+    ),
+    SemanticSourceKind.TASK: _Reader(
+        _versioned(tasks, "task_id", "title", "description"), _task_document
+    ),
+    SemanticSourceKind.CAPTURE: _Reader(_captures, _capture_document),
+    SemanticSourceKind.ENTITY: _Reader(_entities, _entity_document),
+    SemanticSourceKind.KNOWLEDGE_ASSERTION: _Reader(_assertions, _assertion_document),
+    SemanticSourceKind.INTELLIGENCE_ARTIFACT: _Reader(_artifacts, _artifact_document),
+    SemanticSourceKind.SCHEDULE_ACTIVITY: _Reader(_activities, _activity_document),
+}
+
+#: The kinds the registry can read, for the guard that it matches the domain's list.
+INDEXED_BY_REGISTRY: Final = frozenset(_READERS)
+
+
+def _batches(values: Sequence[str]) -> Iterable[Sequence[str]]:
+    for start in range(0, len(values), _ID_BATCH):
+        yield values[start : start + _ID_BATCH]
+
+
+def text_digest(text: str) -> str:
+    """The SHA-256 of the exact indexed text, lowercase hex."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+class SqlChunkRepository:
+    """The vector index over one `Connection` (one transaction), partitioned per call."""
+
+    def __init__(self, connection: Connection) -> None:
+        self._connection = connection
+
+    # --- the sources ---------------------------------------------------------------
+
+    def current_sources(self, principal_id: str, kind: SemanticSourceKind) -> list[tuple[str, str]]:
+        """Every current source of `kind` as `(source_id, source_version)`, newest first."""
+        inner = _READERS[kind].statement(capture_context(principal_id)).subquery()
+        rows = self._connection.execute(
+            select(inner.c.source_id, inner.c.source_version).order_by(
+                inner.c.item_time.desc().nulls_last(), inner.c.source_id
+            )
+        ).all()
+        return [(row.source_id, row.source_version) for row in rows]
+
+    def load_sources(
+        self, principal_id: str, kind: SemanticSourceKind, source_ids: Sequence[str]
+    ) -> list[SourceDocument]:
+        """The current documents of the named sources (absent ones are simply missing)."""
+        reader = _READERS[kind]
+        documents: list[SourceDocument] = []
+        for batch in _batches(source_ids):
+            inner = reader.statement(capture_context(principal_id)).subquery()
+            rows = self._connection.execute(
+                select(inner).where(inner.c.source_id.in_(list(batch)))
+            ).all()
+            documents.extend(reader.document(row) for row in rows)
+        return documents
+
+    # --- the index -----------------------------------------------------------------
+
+    def indexed_versions(
+        self, principal_id: str, kind: SemanticSourceKind, model: str
+    ) -> dict[str, set[tuple[str, str]]]:
+        """What is indexed for `kind` under `model`: source id -> {(version, chunking)}."""
+        rows = self._connection.execute(
+            principal_scoped(
+                select(chunks.c.source_id, chunks.c.source_version, chunks.c.chunking_version)
+                .distinct()
+                .where(chunks.c.source_kind == kind.value, chunks.c.model == model),
+                chunks,
+                capture_context(principal_id),
+            )
+        ).all()
+        found: dict[str, set[tuple[str, str]]] = {}
+        for row in rows:
+            found.setdefault(row.source_id, set()).add((row.source_version, row.chunking_version))
+        return found
+
+    def delete_sources(
+        self,
+        principal_id: str,
+        kind: SemanticSourceKind,
+        model: str | None,
+        source_ids: Sequence[str],
+    ) -> int:
+        """Remove every chunk of the named sources under `model` (`None`: every model)."""
+        removed = 0
+        context = capture_context(principal_id)
+        for batch in _batches(source_ids):
+            statement = delete(chunks).where(
+                partition_criterion(chunks, context),
+                chunks.c.source_kind == kind.value,
+                chunks.c.source_id.in_(list(batch)),
+            )
+            if model is not None:
+                statement = statement.where(chunks.c.model == model)
+            removed += self._connection.execute(statement).rowcount
+        return removed
+
+    def delete_other_models(self, principal_id: str, model: str) -> int:
+        """Remove every chunk under any model but `model`; returns the rows removed."""
+        result = self._connection.execute(
+            delete(chunks).where(
+                partition_criterion(chunks, capture_context(principal_id)),
+                chunks.c.model != model,
+            )
+        )
+        return result.rowcount
+
+    def delete_kind(self, principal_id: str, kind: SemanticSourceKind) -> int:
+        """Remove every chunk of `kind` under any model; returns the rows removed."""
+        result = self._connection.execute(
+            delete(chunks).where(
+                partition_criterion(chunks, capture_context(principal_id)),
+                chunks.c.source_kind == kind.value,
+            )
+        )
+        return result.rowcount
+
+    def replace_source(
+        self,
+        principal_id: str,
+        document: SourceDocument,
+        pieces: Sequence[Chunk],
+        vectors: Sequence[Sequence[float]],
+        *,
+        model: str,
+        chunking_version: str,
+        at: datetime,
+    ) -> int:
+        """Index one source version: drop its rows under `model`, insert one per chunk."""
+        if len(pieces) != len(vectors):
+            raise ValueError("one vector per chunk")
+        context = capture_context(principal_id)
+        self._connection.execute(
+            delete(chunks).where(
+                partition_criterion(chunks, context),
+                chunks.c.source_kind == document.kind.value,
+                chunks.c.source_id == document.source_id,
+                chunks.c.model == model,
+            )
+        )
+        if not pieces:
+            return 0
+        values = [
+            principal_bound_values(
+                {
+                    "source_kind": document.kind.value,
+                    "source_id": document.source_id,
+                    "source_version": document.source_version,
+                    "chunk_no": piece.chunk_no,
+                    "model": model,
+                    "dims": len(vector),
+                    "vector": pack_vector(vector),
+                    "text_digest": text_digest(piece.text),
+                    "derived": document.derived,
+                    "project_id": document.project_id,
+                    "item_time": document.item_time,
+                    "chunking_version": chunking_version,
+                    "created_at": at,
+                    # Omitted rather than bound to `None` when absent: a bound `None`
+                    # on bare `JSONB` stores a JSON null, not SQL NULL.
+                    **({"locator": dict(piece.locator)} if piece.locator is not None else {}),
+                },
+                chunks,
+                context,
+            )
+            for piece, vector in zip(pieces, vectors, strict=True)
+        ]
+        # One statement per key set, because an executemany binds one shape.
+        for with_locator in (True, False):
+            group = [row for row in values if ("locator" in row) is with_locator]
+            if group:
+                self._connection.execute(insert(chunks), group)
+        return len(pieces)
+
+    def nearest(
+        self,
+        principal_id: str,
+        query_vector: Sequence[float],
+        *,
+        model: str,
+        source_kinds: Sequence[SemanticSourceKind],
+        project_id: str | None = None,
+        from_utc: datetime | None = None,
+        to_utc: datetime | None = None,
+        include_derived: bool = False,
+        limit: int = 10,
+    ) -> list[NearestHit]:
+        """The `limit` chunks closest to `query_vector` (cosine; both sides normalised)."""
+        if limit < 1 or not source_kinds or not query_vector:
+            return []
+        statement = principal_scoped(
+            select(
+                chunks.c.source_kind,
+                chunks.c.source_id,
+                chunks.c.source_version,
+                chunks.c.chunk_no,
+                chunks.c.item_time,
+                chunks.c.project_id,
+                chunks.c.locator,
+                chunks.c.dims,
+                chunks.c.vector,
+            ),
+            chunks,
+            capture_context(principal_id),
+        ).where(
+            chunks.c.source_kind.in_([kind.value for kind in source_kinds]),
+            chunks.c.model == model,
+            chunks.c.dims == len(query_vector),
+        )
+        if project_id is not None:
+            statement = statement.where(chunks.c.project_id == project_id)
+        if from_utc is not None:
+            statement = statement.where(chunks.c.item_time >= from_utc)
+        if to_utc is not None:
+            statement = statement.where(chunks.c.item_time < to_utc)
+        if not include_derived:
+            statement = statement.where(chunks.c.derived == false())
+        query = unpack_vector(pack_vector(query_vector), len(query_vector))
+        mul = operator.mul
+        scored = (
+            (sum(map(mul, query, unpack_vector(row.vector, row.dims))), row)
+            for row in self._connection.execute(statement)
+        )
+        best = heapq.nlargest(limit, scored, key=lambda pair: pair[0])
+        best.sort(
+            key=lambda pair: (-pair[0], pair[1].source_kind, pair[1].source_id, pair[1].chunk_no)
+        )
+        return [
+            NearestHit(
+                source_kind=row.source_kind,
+                source_id=row.source_id,
+                source_version=row.source_version,
+                chunk_no=row.chunk_no,
+                score=score,
+                item_time=row.item_time,
+                project_id=row.project_id,
+                locator=row.locator,
+            )
+            for score, row in best
+        ]

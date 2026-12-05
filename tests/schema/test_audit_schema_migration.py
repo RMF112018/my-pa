@@ -492,6 +492,7 @@ TABLES_ABOVE: Final[frozenset[str]] = frozenset(
         "constraint_signal_scans",
         # PREPLOOP WP1 stacks the Meeting transcripts and record-ready pairs.
         "meeting_transcripts",
+        "embedding_chunks",
         "meeting_record_ready_pairs",
     }
 )

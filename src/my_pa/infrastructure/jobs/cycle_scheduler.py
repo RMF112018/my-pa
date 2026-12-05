@@ -68,6 +68,7 @@ __all__ = [
     "DEFAULT_COMMS_INGEST_POLL_SECONDS",
     "DEFAULT_CYCLE_POLL_SECONDS",
     "PROJECT_REPORTS_POLL_LOCK_KEY",
+    "VECTOR_INDEX_LOCK_KEY",
     "CycleSchedulerRun",
     "DailyStep",
     "IntervalStep",
@@ -106,6 +107,10 @@ COMMS_INGEST_LOCK_KEY: Final = advisory_lock_key(b"my-pa-ingest-poll")
 #: its poll step (S5) and every bindings apply contend for it, never for the
 #: communications key, so the two lifecycles never block each other.
 PROJECT_REPORTS_POLL_LOCK_KEY: Final = advisory_lock_key(b"my-pa-project-reports-poll")
+
+#: The session advisory-lock key of the vector index step (WP-LMR-1): its own, so
+#: an index pass never holds up an ingestion poll's lock, nor waits on one.
+VECTOR_INDEX_LOCK_KEY: Final = advisory_lock_key(b"my-pa-vector-index")
 
 type RunFor = Callable[[date], bool]
 type Log = Callable[[Mapping[str, object]], None]

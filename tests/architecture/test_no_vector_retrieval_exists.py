@@ -45,6 +45,19 @@ looking for and asserts the detector finds it.
 6. **The vocabularies this guard uses are pinned as exact equalities**, so
    emptying one reddens instead of quietly making every rule above pass.
 
+**The one sanctioned index (WP-LMR-1).** The owner approved a shared vector index
+on 2026-12-05 with a measured basis (the design's retrieval and judge comparison),
+behind the `LocalModelPort` contract and with no vector extension:
+`knowledge.embedding_chunks` stores L2-normalised vectors as plain little-endian
+float32 `bytea` and the application scores them. It is admitted here by name, not
+by loosening a rule:
+`SANCTIONED_VECTOR_NAMES` is the exact set of schema names (and the one model-name
+default) the sweeps strip before they look, and `SANCTIONED_VECTOR_MODULES` is the
+exact set of modules whose executable strings may name the runtime's wire fields.
+Everything else above still holds: no extension, no ANN index, no distance
+operator, no provider import or dependency, no provider name in the contract
+layers. A second table, index or module is a decision someone writes down here.
+
 **What this does not claim.** It does not claim the product could never do
 semantic retrieval; it claims that today no part of it can, that nothing is
 staged for it, and that turning it on would be a visible change rather than the
@@ -64,7 +77,7 @@ from pathlib import Path
 from typing import Final
 
 import pytest
-from sqlalchemy import Index, Table
+from sqlalchemy import Index, LargeBinary, Table
 from sqlalchemy.dialects.postgresql import TSVECTOR
 
 from my_pa.infrastructure.persistence import tables as declarations
@@ -243,6 +256,32 @@ PORTED_VECTOR_NAMES: Final = (
     "similarity_method",
     "similarity_score",
 )
+
+
+#: WP-LMR-1's sanctioned schema names, plus the default vector model's name (a
+#: settings default naming the model, not a schema object). Exact; see the docstring.
+SANCTIONED_VECTOR_NAMES: Final = (
+    "embedding_chunks",
+    "embedding_chunks_by_prefilter",
+    "embedding_chunks_pkey",
+    "qwen3-embedding:0.6b",
+)
+
+#: The modules whose executable strings may name vector machinery: the runtime
+#: adapter, which must read the runtime's `embeddings` answer field. Exact.
+SANCTIONED_VECTOR_MODULES: Final = ("src/my_pa/infrastructure/local_model/ollama.py",)
+
+_SANCTIONED_PATTERN: Final = re.compile(
+    "|".join(
+        rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])"
+        for name in sorted(SANCTIONED_VECTOR_NAMES, key=len, reverse=True)
+    )
+)
+
+
+def without_sanctioned(text: str) -> str:
+    """`text` with every sanctioned name removed, so the sweeps judge only the rest."""
+    return _SANCTIONED_PATTERN.sub("", text)
 
 
 def _modules() -> tuple[Path, ...]:
@@ -455,6 +494,8 @@ def test_the_vocabularies_are_closed_at_the_sizes_they_declare() -> None:
     assert len(INSTALLED_EXTENSIONS) == 2
     assert len(PROVIDER_NEUTRAL_LAYERS) == 3
     assert len(PORTED_VECTOR_NAMES) == 27
+    assert len(SANCTIONED_VECTOR_NAMES) == 4
+    assert len(SANCTIONED_VECTOR_MODULES) == 1
 
 
 def _is_vector_type(column_type: object) -> bool:
@@ -476,7 +517,7 @@ def test_no_table_column_or_index_in_the_live_schema_is_vector_machinery() -> No
     for table in _tables():
         offending.extend(
             f"table {table.name} ({', '.join(schema_words_in(table.name))})"
-            for _ in schema_words_in(table.name)[:1]
+            for _ in schema_words_in(without_sanctioned(table.name))[:1]
         )
         for column in table.columns:
             words = schema_words_in(column.name)
@@ -486,7 +527,7 @@ def test_no_table_column_or_index_in_the_live_schema_is_vector_machinery() -> No
                 rendered = type(column.type).__name__.lower()
                 offending.append(f"{table.name}.{column.name} has type {rendered}")
     for index in _indexes():
-        words = schema_words_in(index.name or "")
+        words = schema_words_in(without_sanctioned(index.name or ""))
         if words:
             offending.append(f"index {index.name} ({', '.join(words)})")
     assert offending == [], (
@@ -567,8 +608,10 @@ def test_no_executed_statement_names_vector_machinery() -> None:
     assert len(scanned) >= 130, f"only {len(scanned)} statement-bearing files were read"
     offending: list[str] = []
     for path in scanned:
+        if path.relative_to(ROOT).as_posix() in SANCTIONED_VECTOR_MODULES:
+            continue
         for lineno, statement in _statement_texts(path):
-            found = schema_words_in(statement)
+            found = schema_words_in(without_sanctioned(statement))
             if found:
                 offending.append(f"{path.relative_to(ROOT)}:{lineno} {list(found)}")
     assert offending == [], (
@@ -1019,3 +1062,32 @@ def test_the_provider_scan_reads_a_module_that_names_one(tmp_path: Path) -> None
     ordinary = tmp_path / "ordinary.py"
     ordinary.write_text("import sqlalchemy\nfrom pydantic import BaseModel\n", encoding="utf-8")
     assert {n.split(".")[0] for n in _imported_names(ordinary)} & PROVIDER_DISTRIBUTIONS == set()
+
+
+def test_the_sanctioned_index_is_exactly_what_is_registered() -> None:
+    """WP-LMR-1's admission is exact and live, and it is no vector type or extension.
+
+    Every sanctioned schema name exists in `METADATA` (so the registry cannot go
+    stale and keep an exemption for a name nobody uses), the sanctioned module
+    exists, the table's vector column is plain `bytea` (`LargeBinary`; no vector
+    type, no extension, and a CHECK that it is `4 * dims` bytes), and the stripping is
+    exact: a neighbouring name is not sanctioned by sharing a prefix.
+    """
+    table = declarations.METADATA.tables["knowledge.embedding_chunks"]
+    schema_names = {table.name, *(index.name for index in table.indexes)}
+    schema_names.add(str(table.primary_key.name))
+    assert set(SANCTIONED_VECTOR_NAMES) - {"qwen3-embedding:0.6b"} == schema_names
+    assert type(table.c.vector.type) is LargeBinary
+    [size_check] = [
+        check
+        for check in table.constraints
+        if getattr(check, "name", None) == "a_chunk_vector_has_its_dimensions"
+    ]
+    assert "octet_length(vector) = 4 * dims" in str(getattr(size_check, "sqltext", ""))
+    assert not any(_is_vector_type(column.type) for column in table.columns)
+    for module in SANCTIONED_VECTOR_MODULES:
+        assert (ROOT / module).is_file(), module
+    assert schema_words_in(without_sanctioned("embedding_chunks_by_prefilter")) == ()
+    assert schema_words_in(without_sanctioned("embedding_chunks_v2")) != ()
+    assert schema_words_in(without_sanctioned("note_embedding_chunks")) != ()
+    assert schema_words_in(without_sanctioned("CREATE TABLE knowledge.embedding_chunks")) == ()

@@ -1,0 +1,131 @@
+"""The local-model port: vectors and JSON judgements from the owner's own model (WP-LMR).
+
+The model runs on the owner's own machine and is reached over the owner's private
+network; this module names no runtime and no vendor, only what a caller may ask of
+one and what it answers. Two questions and a probe:
+
+* `embed` turns texts into L2-normalised vectors. The adapter truncates each text to
+  its configured bound and says which it truncated, so a caller can record it.
+* `judge` asks for one JSON object, optionally constrained by a JSON schema. An answer
+  that is not a JSON object after one retry is `LocalModelBadOutput`.
+* `available` is a cheap, cached probe, so a sweep that finds the machine asleep skips
+  without paying a timeout per item.
+
+`LocalModelUnavailable` (unreachable, asleep, timed out, refused) is the one error a
+caller is expected to treat as "skip and catch up later"; it is never a reason to
+fail a cycle. Every result carries the model that produced it and, for a judgement,
+the prompt version and the runtime version, so whatever is stored from it has
+provenance.
+
+No I/O here: the port, its request and result values and its errors.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Final, Protocol
+
+__all__ = [
+    "DEFAULT_NUM_CTX",
+    "EmbedRequest",
+    "EmbedResult",
+    "JudgeRequest",
+    "JudgeResult",
+    "LocalModelBadOutput",
+    "LocalModelError",
+    "LocalModelPort",
+    "LocalModelUnavailable",
+]
+
+#: The context window a judgement asks for unless the caller says otherwise.
+DEFAULT_NUM_CTX: Final = 8192
+
+
+class LocalModelError(Exception):
+    """A local-model call did not produce a usable answer. Names the reason, never the text."""
+
+
+class LocalModelUnavailable(LocalModelError):  # noqa: N818 - the agreed interface name
+    """The model could not be reached in time: the caller skips and catches up later."""
+
+
+class LocalModelBadOutput(LocalModelError):  # noqa: N818 - the agreed interface name
+    """The model answered, but not with what was asked for, even after one retry."""
+
+
+@dataclass(frozen=True, slots=True)
+class EmbedRequest:
+    """Texts to turn into vectors, and a closed word naming why (for counts, never logged text)."""
+
+    texts: tuple[str, ...] = field(repr=False)
+    purpose: str
+
+    def __post_init__(self) -> None:
+        if not self.texts:
+            raise ValueError("an embed request carries at least one text")
+        if not self.purpose:
+            raise ValueError("an embed request names its purpose")
+
+
+@dataclass(frozen=True, slots=True)
+class EmbedResult:
+    """One L2-normalised vector per text, in order, and which texts were truncated."""
+
+    vectors: tuple[tuple[float, ...], ...] = field(repr=False)
+    model: str
+    dims: int
+    truncated: tuple[bool, ...]
+    runtime_version: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class JudgeRequest:
+    """One JSON-constrained judgement: the task, its prompt version and the prompt itself."""
+
+    task: str
+    prompt_version: str
+    system: str = field(repr=False)
+    user: str = field(repr=False)
+    json_schema: Mapping[str, object] | None
+    max_input_chars: int
+    temperature: float = 0.0
+    num_ctx: int = DEFAULT_NUM_CTX
+
+    def __post_init__(self) -> None:
+        if not self.task or not self.prompt_version:
+            raise ValueError("a judgement names its task and prompt version")
+        if self.max_input_chars < 1:
+            raise ValueError("max_input_chars must be positive")
+
+
+@dataclass(frozen=True, slots=True)
+class JudgeResult:
+    """The JSON object the model answered, and the provenance of the answer."""
+
+    output: Mapping[str, object] = field(repr=False)
+    model: str
+    prompt_version: str
+    runtime_version: str
+    latency_ms: int
+    input_truncated: bool
+
+
+class LocalModelPort(Protocol):
+    """What the application may ask of the owner's local model."""
+
+    def available(self, *, fresh: bool = False) -> bool:
+        """A cheap reachability probe, cached for about a minute; `fresh` bypasses the cache.
+
+        A caller that saw `LocalModelUnavailable` mid-pass asks `fresh=True` to tell an
+        outage (the runtime is down) from one input the runtime could not answer.
+        """
+        ...
+
+    def embed(self, request: EmbedRequest) -> EmbedResult:
+        """Vectors for `request.texts`; raises `LocalModelUnavailable` or `LocalModelBadOutput`."""
+        ...
+
+    def judge(self, request: JudgeRequest) -> JudgeResult:
+        """One JSON object; raises `LocalModelUnavailable` or `LocalModelBadOutput`."""
+        ...

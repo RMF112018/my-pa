@@ -337,6 +337,9 @@ def _plane(
     monkeypatch.setattr(worker_app, "meeting_sync_applier", lambda *a, **k: applying)
     monkeypatch.setattr(worker_app, "communications_restatus", lambda *a, **k: _Restatus())
     monkeypatch.setattr(worker_app, "_install_stop_handlers", lambda stop: None)
+    # The vector index composes its own step (tests/unit/test_worker_vector_index.py); keep it
+    # out so these tests see only the switches they set.
+    monkeypatch.setattr(worker_app, "vector_index_steps", lambda *a, **k: [])
     if real_loop:
         monkeypatch.setattr(cycle_scheduler, "single_flight", _Locks())
     else:

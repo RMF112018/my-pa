@@ -204,6 +204,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "outcome": outcome.code,
                     "kind": None if outcome.kind is None else outcome.kind.value,
                     "reason": outcome.reason,
+                    "detail": outcome.detail,
                 }
             )
             return 0 if outcome.code in ("delivered", "unchanged") else 1

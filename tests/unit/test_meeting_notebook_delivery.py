@@ -784,3 +784,16 @@ def test_a_hung_rmapi_opens_the_circuit_and_later_meetings_are_not_attempted(
     fake.answer("stat", code=1, stderr="Error:  file doesn't exist")
     world.now = NOW + timedelta(minutes=2)
     assert "circuit_open" not in dict(service.run_due(PRINCIPAL).counts)
+
+
+def test_a_failed_outcome_carries_the_redacted_detail_for_the_cli_only(world: World) -> None:
+    """Nit 15: `notebooks deliver` prints rmapi's redacted detail; no log line carries it."""
+    meeting = world.add(_meeting())
+    world.uploader.error = "rmapi_error"
+    outcome = world.service().deliver_now(PRINCIPAL, meeting.meeting_id)
+    assert (outcome.code, outcome.reason, outcome.detail) == (
+        "failed",
+        "rmapi_error",
+        "redacted detail",
+    )
+    assert "redacted detail" not in repr(world.logs)

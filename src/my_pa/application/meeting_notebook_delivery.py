@@ -280,6 +280,9 @@ class NotebookOutcome:
     code: str
     kind: NotebookDeliveryKind | None = None
     reason: str | None = None
+    #: rmapi's bounded, redacted excerpt for a failed upload: the operator CLI prints
+    #: it; no log line carries it.
+    detail: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -606,18 +609,19 @@ class MeetingNotebookDelivery:
                 deadline=deadline,
             )
         except NotebookDeliveryError as error:
-            reason = error.code
+            reason, detail = error.code, error.detail or None
         except Exception:
             # Finding 6: anything else (a zip the reader cannot open, a ledger blip
             # after the put) is a recorded failure with a backoff, never a hot loop.
-            reason = "internal_error"
+            reason, detail = "internal_error", None
         with self._unit_of_work() as unit:
             current = unit.meeting_notebooks.read_delivery(
                 principal_id, meeting.meeting_id, meeting.prep_version_number, built.kind
             )
-        return self._failed(
+        outcome = self._failed(
             principal_id, meeting, built, digest, current or row, attempts, reason, now=now
         )
+        return replace(outcome, detail=detail)
 
     def _settled(
         self,

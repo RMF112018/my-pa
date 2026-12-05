@@ -246,6 +246,9 @@ VERIFIED_CALLER_STATEMENTS: Final = {
     # value is server-owned session state, not a request-body owner — the same
     # pattern as `webauthn_auth.py` `current.principal_id`.
     "bootstrap/gateway.py": (("session", "principal_id"),),
+    # WP-RMNB's operator CLI acts as the fixed local operator: it reads the id
+    # off `local_principal()`, the server-derived binding, never off input.
+    "bootstrap/meeting_notebooks.py": (("local_principal", "principal_id"),),
     # Auth-state classification reads the stored local account's principal_id
     # to judge the fixed binding. The snapshot is assembled from rows, not
     # from a request body.

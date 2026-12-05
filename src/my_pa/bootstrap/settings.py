@@ -816,6 +816,37 @@ class Settings(StrictModel):
     #: local, and production sets this true. Off, the sweep neither reads nor embeds
     #: them and deletes any rows it holds for them.
     local_model_index_captures: bool = False
+    #: WP-RMNB N6: the meeting notebook step, env `MY_PA_MEETING_NOTEBOOKS_ENABLED`.
+    #: Default off. On, the `cycles` plane runs the step every tick: it builds a
+    #: notebook for each Meeting starting within the lead time that has an
+    #: attendee other than the owner, copies it to the files workspace and
+    #: uploads it to the reMarkable cloud through rmapi. It withholds no
+    #: capability and writes only `meeting_notebook_deliveries` and the NAS copy.
+    meeting_notebooks_enabled: bool = False
+    #: `MY_PA_MEETING_NOTEBOOKS_LEAD_MINUTES`: how long before the start a
+    #: Meeting is due (spec section 1.1: about 60 minutes).
+    meeting_notebooks_lead_minutes: int = Field(default=60, ge=5, le=240)
+    #: `MY_PA_MEETING_NOTEBOOKS_REMOTE_FOLDER`: the cloud folder of the regular notebooks.
+    meeting_notebooks_remote_folder: str = "/TBR/TBR Meetings"
+    #: `MY_PA_MEETING_NOTEBOOKS_STANDUP_FOLDER`: the cloud folder of the standup notebook.
+    meeting_notebooks_standup_folder: str = "/TBR/TBR Standup"
+    #: `MY_PA_MEETING_NOTEBOOKS_STANDUP_SERIES_ID`: the MeetingSeries (`mser_...`)
+    #: built in standup mode. Empty: no standup mode (every Meeting is regular).
+    meeting_notebooks_standup_series_id: str = Field(
+        default="", pattern=r"^(?:mser_[A-Za-z0-9]{8,64})?$"
+    )
+    #: `MY_PA_MEETING_NOTEBOOKS_RMAPI_CONFIG`: the absolute path of the rmapi
+    #: credential file (a secret's location, not a secret; the file is 0600 and
+    #: rmapi rewrites it). Required when the step is on.
+    meeting_notebooks_rmapi_config: str = ""
+    #: `MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID`: the files workspace the NAS copy
+    #: is written to and the standup Field Notes are read from. Must name a
+    #: configured files workspace when the step is on.
+    meeting_notebooks_workspace_id: str = Field(default="mcp", pattern=r"^[a-z][a-z0-9_]{0,63}$")
+    #: `MY_PA_MEETING_NOTEBOOKS_FONT_DIR`: a directory holding `DejaVuSans.ttf` and
+    #: `DejaVuSans-Bold.ttf`. Empty: the image's `/usr/share/fonts/truetype/dejavu`
+    #: and the other standard places.
+    meeting_notebooks_font_dir: str = ""
     #: The poll step's interval in seconds, env
     #: `MY_PA_COMMUNICATIONS_INGEST_POLL_SECONDS` (contract section 19: 15
     #: minutes). A file is read once its size and version token held still
@@ -1125,6 +1156,34 @@ class Settings(StrictModel):
     #: and must not become a second place a URL can enter from.
     _parsed_database_url: URL = PrivateAttr()
 
+    def _check_meeting_notebooks(self) -> None:
+        """WP-RMNB N6: absolute, clean cloud folders always; the rest when the step is on."""
+        for env, folder in (
+            ("MY_PA_MEETING_NOTEBOOKS_REMOTE_FOLDER", self.meeting_notebooks_remote_folder),
+            ("MY_PA_MEETING_NOTEBOOKS_STANDUP_FOLDER", self.meeting_notebooks_standup_folder),
+        ):
+            parts = folder[1:].split("/") if folder.startswith("/") else []
+            if (
+                not parts
+                or any(part in ("", ".", "..") or part != part.strip() for part in parts)
+                or any(ord(char) < 32 or ord(char) == 127 for char in folder)
+                or len(folder) > 512
+            ):
+                raise SettingsError(f"{env} must be an absolute cloud folder such as /TBR/Meetings")
+        if not self.meeting_notebooks_enabled:
+            return
+        config = self.meeting_notebooks_rmapi_config
+        if not config or not config.startswith("/") or "\x00" in config:
+            raise SettingsError(
+                "MY_PA_MEETING_NOTEBOOKS_RMAPI_CONFIG must be an absolute path when enabled"
+            )
+        if self.meeting_notebooks_workspace_id not in {
+            workspace.workspace_id for workspace in self.files_workspace_configs()
+        }:
+            raise SettingsError(
+                "MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID names no configured files workspace"
+            )
+
     def _check_meeting_transcripts(self) -> None:
         """PREPLOOP WP1: a well-formed prefix, and an attach source that names a workspace."""
         try:
@@ -1247,6 +1306,7 @@ class Settings(StrictModel):
         self._check_auth_mode()
         self._check_files_workspaces()
         self._check_meeting_transcripts()
+        self._check_meeting_notebooks()
         if self.remote_mcp_enabled and not all(
             (
                 self.oauth_audience.strip(),

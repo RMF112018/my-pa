@@ -318,6 +318,7 @@ from my_pa.application.commands import (
     SearchPortfolioConstraints,
     SearchRelationshipMemories,
     SearchTasks,
+    SemanticSearch,
     SetReportRetention,
     SplitEntity,
     StartGsqsB0,
@@ -1040,6 +1041,8 @@ def commands_for(scene: Scene) -> dict[Capability, Command]:
         Capability.MEETINGS_RECORD_READ: ReadMeetingRecords(
             meeting_ids=(issue_identifier(IdKind.MEETING),)
         ),
+        # WP-LMR-2: semantic search (no identifier to mint).
+        Capability.KNOWLEDGE_SEMANTIC_SEARCH: SemanticSearch(query="synthetic rain delay"),
         # PC-CM-IMP-WP07's handler-backed Constraint Management mutations, on the same
         # terms: minted identifiers and a version of 1, so a denial test fails on
         # the authority and never on the shape.
@@ -2279,6 +2282,8 @@ SCOPED_CAPABILITIES = [
         # PREPLOOP WP1: the Meeting record (scopeless; the caller's own Meetings).
         Capability.MEETINGS_TRANSCRIPT_ATTACH,
         Capability.MEETINGS_RECORD_READ,
+        # WP-LMR-2: semantic search (scopeless; the caller's own index).
+        Capability.KNOWLEDGE_SEMANTIC_SEARCH,
     }
 ]
 
@@ -2664,6 +2669,8 @@ def test_the_capabilities_outside_the_scope_matrix_are_the_domains_own() -> None
         # PREPLOOP WP1: the Meeting record (scopeless; the caller's own Meetings).
         Capability.MEETINGS_TRANSCRIPT_ATTACH,
         Capability.MEETINGS_RECORD_READ,
+        # WP-LMR-2: semantic search (scopeless; the caller's own index).
+        Capability.KNOWLEDGE_SEMANTIC_SEARCH,
     }
     excluded = set(Capability) - set(SCOPED_CAPABILITIES)
     assert excluded == {Capability.SOURCES_ENROLL, *scopeless_capabilities}

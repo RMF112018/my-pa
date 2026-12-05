@@ -110,6 +110,10 @@ from tests.schedule_p6_samples import (
     schedule_p6_payloads,
 )
 from tests.schedule_scenario_samples import SCHEDULE_SCENARIO_CAPABILITIES, scenario_payloads
+from tests.semantic_search_samples import (
+    SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD,
+    semantic_search_payloads,
+)
 from tests.transports import CLI_OPTIONS, CLI_SCOPE_OPTIONS, TRANSPORTS, Answer
 
 import my_pa.adapters.cli.app as cli_module
@@ -2406,6 +2410,8 @@ def payloads_for(scene: Scene, record: KnowledgeRecord) -> dict[Capability, dict
             "meeting_ids": [scene.meeting_id],
             "transcript_limit": 1000,
         },
+        # WP-LMR-2: no local model is composed, so the search is `unavailable`.
+        **semantic_search_payloads("parity"),
     }
 
 
@@ -2990,6 +2996,7 @@ ATTESTED_LOCAL_HERE: frozenset[Capability] = frozenset(
         if c not in UNCOMPOSED_HERE
         and c not in ATTESTED_LOCAL_HERE
         and c not in MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD
+        and c not in SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD
     ],
     ids=lambda c: c.value,
 )
@@ -3068,7 +3075,9 @@ def test_uncomposed_capabilities_refuse_identically_over_all_three_transports(
 
 
 @pytest.mark.parametrize(
-    "capability", sorted(MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD), ids=lambda c: c.value
+    "capability",
+    sorted(MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD | SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD),
+    ids=lambda c: c.value,
 )
 def test_an_unconfigured_transcript_folder_refuses_identically_over_all_three_transports(
     capability: Capability, staged: tuple[Scene, KnowledgeRecord]

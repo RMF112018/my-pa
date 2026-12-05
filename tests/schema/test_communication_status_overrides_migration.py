@@ -191,6 +191,8 @@ def test_the_audit_sets_are_the_previous_sets_plus_exactly_the_new_names() -> No
     } | {
         "meetings.transcript.attach",
         "meetings.record.read",
+        # WP-LMR-2's semantic search, admitted by `21384d55cef8`.
+        "knowledge.semantic_search",
     }
     assert after == ({c.value for c in Capability} - later) | {
         c.value for c in NativeSourceCapability
@@ -200,7 +202,11 @@ def test_the_audit_sets_are_the_previous_sets_plus_exactly_the_new_names() -> No
     assert len(purposes_before) == 74 and len(purposes_after) == 75
     assert purposes_after - purposes_before == {NEW_PURPOSE}
     # PREPLOOP WP1's `meeting_record_read` is admitted by a later revision.
-    assert purposes_after == {p.value for p in Purpose} - {"meeting_record_read"}
+    # WP-LMR-2's `semantic_search_read` likewise.
+    assert purposes_after == {p.value for p in Purpose} - {
+        "meeting_record_read",
+        "semantic_search_read",
+    }
 
 
 def test_the_frozen_literals() -> None:

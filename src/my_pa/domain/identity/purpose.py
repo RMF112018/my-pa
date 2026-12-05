@@ -548,3 +548,10 @@ class Purpose(StrEnum):
     # transcript *text* for a batch of Meetings. A read purpose of its own,
     # implied by no other, used by exactly `meetings.record.read`.
     MEETING_RECORD_READ = "meeting_record_read"
+    # WP-LMR-2, on `D-91`: would reuse widen the grant? Every existing read
+    # purpose would: each is bound to one plane, and a semantic search reads the
+    # vector index across planes (`context_preparation`, the other cross-plane
+    # read, assembles a packet and is not a reuse either). What it returns is
+    # still bounded by the caller's per-kind read grants. A read purpose of its
+    # own, implied by no other, used by exactly `knowledge.semantic_search`.
+    SEMANTIC_SEARCH_READ = "semantic_search_read"

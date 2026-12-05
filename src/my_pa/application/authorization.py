@@ -346,6 +346,7 @@ from my_pa.application.commands import (
     SearchPortfolioConstraints,
     SearchRelationshipMemories,
     SearchTasks,
+    SemanticSearch,
     SetCommunicationStatusOverride,
     SetGoverningScheduleBaseline,
     SetReportRetention,
@@ -859,6 +860,9 @@ def _requested_scope(
             # the attach reads a files-workspace file, never a configured source.
             | AttachMeetingTranscript()
             | ReadMeetingRecords()
+            # WP-LMR-2: semantic search reads the caller's own vector index,
+            # never a configured source.
+            | SemanticSearch()
             # WP-MS3: the override writes name the caller's own message or
             # conversation, never a configured source.
             | SetCommunicationStatusOverride()

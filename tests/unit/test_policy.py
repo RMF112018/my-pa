@@ -423,6 +423,7 @@ PERMITTED_PAIRS: frozenset[tuple[Capability, Purpose]] = frozenset(
         (Capability.CONSTRAINT_SIGNALS_REVIEW, Purpose.CONSTRAINT_AUTHORING),
         (Capability.MEETINGS_TRANSCRIPT_ATTACH, Purpose.MEETING_AUTHORING),
         (Capability.MEETINGS_RECORD_READ, Purpose.MEETING_RECORD_READ),
+        (Capability.KNOWLEDGE_SEMANTIC_SEARCH, Purpose.SEMANTIC_SEARCH_READ),
         (Capability.CONSTRAINT_SYNC_STATE, Purpose.CONSTRAINT_SYNC_READ),
         (Capability.CONSTRAINT_SYNC_DELTA, Purpose.CONSTRAINT_SYNC_READ),
         (Capability.CONSTRAINT_SYNC_CONFLICTS, Purpose.CONSTRAINT_SYNC_READ),

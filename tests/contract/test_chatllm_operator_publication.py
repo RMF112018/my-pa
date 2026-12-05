@@ -166,7 +166,7 @@ async def test_full_inventory_catalog_without_execution(scene: Scene) -> None:
         # Nor WP5-S5's meeting context read (chatllm-data-v21).
         and c.value != "meetings.context.read"
     }
-    assert len(deployed) == 199  # PREPLOOP WP1: +2
+    assert len(deployed) == 200  # PREPLOOP WP1: +2, WP-LMR-2: +1
     assert deployed <= names
 
 

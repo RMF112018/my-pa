@@ -799,6 +799,11 @@ class Settings(StrictModel):
     #: One model call's timeout in seconds, env `MY_PA_LOCAL_MODEL_TIMEOUT_S`,
     #: 1..600, default 60. The availability probe never waits more than 3 s.
     local_model_timeout_s: int = Field(default=60, ge=1, le=600)
+    #: WP-LMR-2: the deadline for embedding one `knowledge.semantic_search` query,
+    #: env `MY_PA_LOCAL_MODEL_QUERY_TIMEOUT_S`, 1..20, default 10. Capped well
+    #: below the remote MCP call deadline (30 s), so a sleeping Mac or a cold
+    #: model load answers `unavailable` instead of running the call out.
+    local_model_query_timeout_s: int = Field(default=10, ge=1, le=20)
     #: The index step's interval in seconds, env
     #: `MY_PA_LOCAL_MODEL_INDEX_INTERVAL_SECONDS`, 60..86,400, default 900.
     local_model_index_interval_seconds: int = Field(default=900, ge=60, le=86_400)

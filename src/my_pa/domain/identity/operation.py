@@ -1326,6 +1326,15 @@ class Capability(StrEnum):
     #: WP-MS3: clear the active override of a message or conversation, with a
     #: reason (no event when none is set). Same purpose, scope and switch.
     COMMUNICATIONS_STATUS_CLEAR_OVERRIDE = "communications.status.clear_override"
+    #: WP-LMR-2: semantic (vector) search over the shared index of the
+    #: Principal's own sources, best chunk per source, with a bounded snippet
+    #: rebuilt from the current source version. A read under
+    #: `Purpose.SEMANTIC_SEARCH_READ` only; scopeless; not operator-only; no
+    #: switch (the local model absent or asleep is a runtime `unavailable`). A
+    #: grant admits nothing on its own: each source kind is searched only while
+    #: the caller also holds that kind's own read capability
+    #: (`application.semantic_search.SOURCE_KIND_READS`).
+    KNOWLEDGE_SEMANTIC_SEARCH = "knowledge.semantic_search"
 
 
 class NativeSourceCapability(StrEnum):
@@ -2102,6 +2111,8 @@ _PERMITTED_PURPOSES: Mapping[AuthorizedCapability, frozenset[Purpose]] = Mapping
         Capability.COMMUNICATIONS_STATUS_CLEAR_OVERRIDE: frozenset(
             {Purpose.COMMUNICATIONS_STATUS_AUTHORING}
         ),
+        # WP-LMR-2: a cross-plane read with the one purpose of its own.
+        Capability.KNOWLEDGE_SEMANTIC_SEARCH: frozenset({Purpose.SEMANTIC_SEARCH_READ}),
         NativeSourceCapability.DISCOVER: frozenset({Purpose.SOURCE_INSPECTION}),
         NativeSourceCapability.CONFIGURE: frozenset({Purpose.BOUNDED_ENROLLMENT}),
         NativeSourceCapability.PREFLIGHT: frozenset({Purpose.SECURITY_VALIDATION}),

@@ -15,7 +15,7 @@ from typing import Final
 
 from my_pa.domain.identity.operation import Capability
 
-CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v25"
+CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v26"
 
 
 class ChatLLMCapabilityClass(StrEnum):
@@ -144,6 +144,11 @@ _DATA_REQUIRED: Final[frozenset[Capability]] = frozenset(
         # needs no re-plan when the operator sets it.
         Capability.MEETINGS_TRANSCRIPT_ATTACH,
         Capability.MEETINGS_RECORD_READ,
+        # chatllm-data-v26 (WP-LMR-2): semantic search, classified as the
+        # Meeting record read is -- no switch. The local model is a runtime
+        # `unavailable`, not a composition prerequisite, and each source kind is
+        # filtered by the caller's own read grants at request time.
+        Capability.KNOWLEDGE_SEMANTIC_SEARCH,
         Capability.REPORTS_BEGIN_CYCLE,
         Capability.REPORTS_COMMIT,
         Capability.REPORTS_LATEST,

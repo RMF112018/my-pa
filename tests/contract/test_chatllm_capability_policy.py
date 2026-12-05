@@ -109,7 +109,8 @@ def test_classification_counts_match_the_approved_plan() -> None:
     # `.restore`) and the 5 `reports.transfer.*` names, 74 -> 85.
     # Communications intelligence WP2-W3 (chatllm-data-v15): `meetings.provider.bind`,
     # 85 -> 86. PREPLOOP WP1 (chatllm-data-v25): `meetings.transcript.attach` and
-    # `meetings.record.read`, 88 -> 90.
+    # `meetings.record.read`, 88 -> 90. WP-LMR-2 (chatllm-data-v26):
+    # `knowledge.semantic_search`, 90 -> 91.
     assert (
         counts[ChatLLMCapabilityClass.DATA_REQUIRED]
         == pins.CHATLLM_CLASS_COUNTS[ChatLLMCapabilityClass.DATA_REQUIRED.value]
@@ -369,4 +370,18 @@ def test_record_events_provenance_is_conditional_on_the_knowledge_plane() -> Non
     assert is_chatllm_data_management(capability)
     assert capability in _HANDLERS
     assert permitted_purposes(capability) == frozenset({Purpose.RECORD_EVENT_PROVENANCE_READ})
+    assert not is_write_capability(capability)
+
+
+def test_semantic_search_is_a_data_required_read_on_the_core_plane() -> None:
+    """WP-LMR-2 (chatllm-data-v26): always composed, a read under its own purpose.
+
+    Its per-kind filtering happens at request time against the caller's own read
+    grants, so it needs no composition prerequisite of its own.
+    """
+    capability = Capability.KNOWLEDGE_SEMANTIC_SEARCH
+    policy = CHATLLM_CAPABILITY_POLICY[capability]
+    assert policy.classification is ChatLLMCapabilityClass.DATA_REQUIRED
+    assert policy.composition_prerequisite is ChatLLMCompositionPrerequisite.ALWAYS
+    assert permitted_purposes(capability) == frozenset({Purpose.SEMANTIC_SEARCH_READ})
     assert not is_write_capability(capability)

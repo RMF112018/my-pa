@@ -271,6 +271,29 @@ SANCTIONED_VECTOR_NAMES: Final = (
 #: adapter, which must read the runtime's `embeddings` answer field. Exact.
 SANCTIONED_VECTOR_MODULES: Final = ("src/my_pa/infrastructure/local_model/ollama.py",)
 
+#: WP-LMR-2: the one sanctioned *retrieval* over the index, by module, with the
+#: reason it may score vectors. A module that calls `.nearest(...)` or imports the
+#: search use case is a reader; every reader is registered here, and every
+#: registered module really is one (so the registry cannot keep a stale admission).
+SANCTIONED_VECTOR_READERS: Final = {
+    "src/my_pa/application/semantic_search.py": (
+        "knowledge.semantic_search (WP-LMR-2, owner-approved 2026-12-05): the one "
+        "use case that scores the index, best chunk per source, each kind admitted "
+        "only under the caller's own read grant for it"
+    ),
+    "src/my_pa/application/service.py": (
+        "the knowledge.semantic_search handler: computes the per-kind admission "
+        "and calls the use case; it scores nothing itself"
+    ),
+    "src/my_pa/application/commands.py": (
+        "the knowledge.semantic_search command: validates the request through the "
+        "use case's request type; it reads nothing"
+    ),
+}
+#: The capability the sanctioned retrieval serves. Exact.
+SANCTIONED_VECTOR_CAPABILITIES: Final = ("knowledge.semantic_search",)
+_SEARCH_USE_CASE: Final = "my_pa.application.semantic_search"
+
 _SANCTIONED_PATTERN: Final = re.compile(
     "|".join(
         rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])"
@@ -496,6 +519,8 @@ def test_the_vocabularies_are_closed_at_the_sizes_they_declare() -> None:
     assert len(PORTED_VECTOR_NAMES) == 27
     assert len(SANCTIONED_VECTOR_NAMES) == 4
     assert len(SANCTIONED_VECTOR_MODULES) == 1
+    assert len(SANCTIONED_VECTOR_READERS) == 3
+    assert len(SANCTIONED_VECTOR_CAPABILITIES) == 1
 
 
 def _is_vector_type(column_type: object) -> bool:
@@ -1091,3 +1116,56 @@ def test_the_sanctioned_index_is_exactly_what_is_registered() -> None:
     assert schema_words_in(without_sanctioned("embedding_chunks_v2")) != ()
     assert schema_words_in(without_sanctioned("note_embedding_chunks")) != ()
     assert schema_words_in(without_sanctioned("CREATE TABLE knowledge.embedding_chunks")) == ()
+
+
+def _calls_nearest(path: Path) -> bool:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    return any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "nearest"
+        for node in ast.walk(tree)
+    )
+
+
+def _vector_readers() -> set[str]:
+    """Every module that scores the index (`.nearest(...)`) or reaches the search use case."""
+    readers: set[str] = set()
+    for path in _modules():
+        relative = path.relative_to(ROOT).as_posix()
+        if _calls_nearest(path) or _SEARCH_USE_CASE in _imported_names(path):
+            readers.add(relative)
+    return readers
+
+
+def test_vector_retrieval_is_exactly_the_registered_readers() -> None:
+    """WP-LMR-2: semantic retrieval exists only where it is registered, with a reason.
+
+    Every module that calls `.nearest(...)` or imports the search use case is in
+    `SANCTIONED_VECTOR_READERS`, and every registered module still is one; the one
+    capability it serves is a real capability whose handler is in the service.
+    """
+    from my_pa.application.service import _HANDLERS
+    from my_pa.domain.identity.operation import Capability
+
+    assert _vector_readers() == set(SANCTIONED_VECTOR_READERS), (
+        "a module scores the vector index or reaches the semantic search use case "
+        "without being registered in SANCTIONED_VECTOR_READERS (or a registered one "
+        "no longer does): a second retrieval path is a decision written down here"
+    )
+    assert all(reason.strip() for reason in SANCTIONED_VECTOR_READERS.values())
+    served = {Capability(name) for name in SANCTIONED_VECTOR_CAPABILITIES}
+    assert served <= set(_HANDLERS)
+
+
+def test_the_reader_scan_finds_a_planted_reader(tmp_path: Path) -> None:
+    """The control for the rule above: both reader shapes are detected."""
+    direct = tmp_path / "direct.py"
+    direct.write_text("def f(repo, v):\n    return repo.nearest('p', v, model='m')\n")
+    assert _calls_nearest(direct)
+    imported = tmp_path / "imported.py"
+    imported.write_text("from my_pa.application.semantic_search import semantic_search\n")
+    assert _SEARCH_USE_CASE in _imported_names(imported)
+    ordinary = tmp_path / "ordinary.py"
+    ordinary.write_text("import heapq\nheapq.nlargest(1, [])\n")
+    assert not _calls_nearest(ordinary)

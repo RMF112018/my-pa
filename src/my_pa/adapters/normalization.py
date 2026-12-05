@@ -370,6 +370,7 @@ from my_pa.application.commands import (
     SearchPortfolioConstraints,
     SearchRelationshipMemories,
     SearchTasks,
+    SemanticSearch,
     SetCommunicationStatusOverride,
     SetGoverningScheduleBaseline,
     SetReportRetention,
@@ -3019,6 +3020,18 @@ def _read_meeting_records(payload: Mapping[str, Any]) -> Command:
     return ReadMeetingRecords(**converted)
 
 
+def _semantic_search(payload: Mapping[str, Any]) -> Command:
+    """`knowledge.semantic_search` (WP-LMR-2): instants become `datetime`, the kinds a tuple."""
+    converted = dict(payload)
+    for name in ("from_utc", "to_utc"):
+        if name in converted:
+            converted[name] = _meeting_instant(converted[name])
+    supplied = converted.get("source_kinds")
+    if isinstance(supplied, list):
+        converted["source_kinds"] = tuple(supplied)
+    return SemanticSearch(**converted)
+
+
 def _read_meeting_context(payload: Mapping[str, Any]) -> Command:
     """`meetings.context.read` (WP5-S5): the id array becomes a tuple.
 
@@ -3355,6 +3368,7 @@ _BUILDERS: Mapping[Capability, Callable[[Mapping[str, Any]], Command]] = Mapping
         Capability.MEETINGS_CONTEXT_READ: _read_meeting_context,
         Capability.MEETINGS_TRANSCRIPT_ATTACH: _attach_meeting_transcript,
         Capability.MEETINGS_RECORD_READ: _read_meeting_records,
+        Capability.KNOWLEDGE_SEMANTIC_SEARCH: _semantic_search,
         Capability.RECORD_EVENTS_LIST: _list_record_events,
         Capability.RECORD_EVENTS_PROVENANCE: lambda payload: GetRecordEventProvenance(**payload),
         Capability.KNOWLEDGE_ASSERTIONS_READ: lambda payload: ReadKnowledgeAssertion(**payload),

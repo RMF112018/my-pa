@@ -150,12 +150,16 @@ def _run(
     return worker_app.main(["run", "--plane", "cycles", "--once"]), seen
 
 
+#: WP-LMR-1 (#421) composes its model-free purge step on every cycles plane run.
+_ALWAYS: tuple[str, ...] = ("vector_index_purge",)
+
+
 def test_the_switch_alone_composes_only_the_notebook_step(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     service = _Service()
     code, seen = _run(monkeypatch, _ON, service)
-    assert (code, seen) == (0, ["meeting_notebooks"])
+    assert (code, seen) == (0, [*_ALWAYS, "meeting_notebooks"])
     assert len(service.calls) == 1
     lines = [
         json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")
@@ -191,7 +195,7 @@ def test_a_composition_failure_disables_only_the_notebook_step(
 ) -> None:
     """Review round 1, finding 10: one closed line, and the plane keeps running."""
     code, seen = _run(monkeypatch, _ON, error)
-    assert (code, seen) == (0, [])
+    assert (code, seen) == (0, [*_ALWAYS])  # the plane runs on without the notebook step
     lines = [
         json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")
     ]

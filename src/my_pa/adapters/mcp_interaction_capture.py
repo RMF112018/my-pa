@@ -746,9 +746,16 @@ class _Body:
 #: included -- is stored as `OMITTED`, before redaction and hashing, so neither
 #: the stored body nor its digest reflects the content; a body that is not JSON
 #: is not stored at all. PREPLOOP WP1: `meetings.record.read` answers notes and
-#: transcript text under `text` keys, omitted the same way.
+#: transcript text under `text` keys, omitted the same way. WP-LMR-2:
+#: `knowledge.semantic_search` answers source text (mail, transcripts, captures)
+#: under `snippet` keys -- in `structuredContent` too, not only inside the
+#: `TextContent.text` wrapping -- so `snippet` is an omitted key as well.
 _TEXT_OMITTED_REQUESTS: Final = frozenset({"files.write_text"})
-_TEXT_OMITTED_RESPONSES: Final = frozenset({"files.preview", "meetings.record.read"})
+_TEXT_OMITTED_RESPONSES: Final = frozenset(
+    {"files.preview", "meetings.record.read", "knowledge.semantic_search"}
+)
+#: The keys whose values an omitting capability never stores.
+_OMITTED_KEYS: Final = frozenset({"text", "snippet"})
 #: What an omitted file text becomes.
 OMITTED: Final = "[OMITTED]"
 
@@ -792,10 +799,11 @@ def _may_carry_text(raw: bytes) -> bool:
 
 
 def _without_text(value: object) -> object:
-    """`value` with every value under a `text` key replaced by `OMITTED`."""
+    """`value` with every value under an `_OMITTED_KEYS` key replaced by `OMITTED`."""
     if isinstance(value, dict):
         return {
-            key: OMITTED if key == "text" else _without_text(item) for key, item in value.items()
+            key: OMITTED if key in _OMITTED_KEYS else _without_text(item)
+            for key, item in value.items()
         }
     if isinstance(value, list):
         return [_without_text(item) for item in value]

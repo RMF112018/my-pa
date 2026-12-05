@@ -2189,6 +2189,48 @@ def test_the_meeting_record_text_is_omitted_from_the_stored_response() -> None:
     assert transcript not in stored
 
 
+def test_the_semantic_search_snippets_are_omitted_from_the_stored_response() -> None:
+    """WP-LMR-2: `knowledge.semantic_search` answers source text (mail, transcript,
+    capture) under `snippet` keys -- in `structuredContent` as well as in the
+    `TextContent` wrapping -- omitted the same way as `text`."""
+    snippet = "Synthetic mail line about the crane 5531"
+    request = _files_call("knowledge.semantic_search", {"payload": {"query": "crane", "limit": 5}})
+    envelope = {
+        "result": {
+            "model": "synthetic-embed",
+            "searched_kinds": ["communication_message"],
+            "excluded_kinds": [],
+            "hits": [
+                {
+                    "source_kind": "communication_message",
+                    "source_id": "msg_x",
+                    "chunk_no": 0,
+                    "score": 0.91,
+                    "snippet": snippet,
+                    "derived": False,
+                }
+            ],
+            "stale_dropped": 0,
+        }
+    }
+    row = _row(_exchange(request, _files_result(envelope)))
+    assert row["capability"] == "knowledge.semantic_search"
+    assert row["outcome"] == "ok"
+    stored = _serialized(row)
+    assert snippet not in stored
+    assert OMITTED in stored
+
+
+def test_the_omitted_capabilities_are_exactly_the_content_bearing_ones() -> None:
+    """Pins the lists: a new content-bearing capability is added here on purpose."""
+    assert frozenset({"files.write_text"}) == capture._TEXT_OMITTED_REQUESTS
+    assert (
+        frozenset({"files.preview", "meetings.record.read", "knowledge.semantic_search"})
+        == capture._TEXT_OMITTED_RESPONSES
+    )
+    assert frozenset({"text", "snippet"}) == capture._OMITTED_KEYS
+
+
 def test_a_preview_response_that_is_not_json_is_not_stored() -> None:
     request = _files_call("files.preview", {"payload": {"workspace_id": "mcp", "path": "n.md"}})
     row = _row(_exchange(request, raw_response=_FILE_TEXT.encode()))

@@ -926,3 +926,17 @@ def test_a_slow_cloud_keeps_the_tick_within_budget_plus_one_call(
     assert "circuit_open" not in report.counts  # a capped call is not a cloud timeout
     assert report.counts.get("budget_exhausted", 0) >= 2
     assert service._circuit_open_until is None
+
+
+def test_field_notes_arriving_inside_the_cutoff_never_replace_the_prep_only_notebook(
+    world: World,
+) -> None:
+    """Round 3, N5 (runbook): the prep-only notebook stays; the combined one is NAS-only."""
+    meeting = _standup(world, start=NOW + timedelta(minutes=20))
+    assert world.run() == {"delivered": 1}  # prep only, inside the 30-minute grace
+    world.now = meeting.start_at - timedelta(minutes=10)
+    world.field_notes(meeting)
+    assert world.run() == {"skipped_replace_cutoff": 1}
+    assert len(world.uploader.puts) == 1
+    nas = world.root / "My PA/Notebooks/TBR Standup/20261204-tbr-standup.pdf"
+    assert nas.read_bytes().startswith(PREPPED_MAGIC)

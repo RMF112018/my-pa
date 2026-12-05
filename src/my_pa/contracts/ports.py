@@ -669,6 +669,7 @@ __all__ = [
     "RelationshipEventRepository",
     "RelationshipRepository",
     "RelationshipWriteRequest",
+    "RemoteDocument",
     "ReportAssociationTargetNotFoundError",
     "ReportIdempotencyConflictError",
     "ReportIntegrityError",
@@ -17280,6 +17281,15 @@ class NotebookDeliveryError(PortError):
         self.detail = detail
 
 
+@dataclass(frozen=True, slots=True)
+class RemoteDocument:
+    """One cloud entry as `stat` reports it: its id, its version, its client mtime."""
+
+    document_id: str
+    version: int
+    modified_client: str | None = None
+
+
 class NotebookDeliveryPort(ABC):
     """Where a finished notebook goes (WP-RMNB N3): the reMarkable cloud through rmapi.
 
@@ -17294,8 +17304,12 @@ class NotebookDeliveryPort(ABC):
         """Create the folder if missing, upload replacing any same-named document; its path."""
 
     @abstractmethod
-    def exists(self, path: str) -> bool:
-        """Whether the cloud holds an entry at `path`."""
+    def stat(self, path: str) -> RemoteDocument | None:
+        """The entry at `path`, or `None` only when the cloud says it does not exist.
+
+        Every other failure (an HTTP error, a timeout, output that cannot be
+        read) raises `NotebookDeliveryError`: "missing" is never inferred.
+        """
 
     @abstractmethod
     def has_ink(self, path: str) -> bool:

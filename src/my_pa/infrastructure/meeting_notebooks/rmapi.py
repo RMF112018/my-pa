@@ -14,9 +14,16 @@ nothing else:
   `RMAPI_DOC` and `RMAPI_TRACE` set on the process can never reach rmapi. Only
   `RMAPI_CONFIG` (the credential file from settings), a private `HOME`, a cache
   directory and a fixed `PATH` are given.
-* **Bounded.** Every call has a hard timeout (default 120 s); stdin is
-  `/dev/null`, so an expired pairing that makes rmapi ask for a one-time code
-  fails at once instead of waiting.
+* **Bounded.** Every call has a hard timeout (default 45 s,
+  `MY_PA_MEETING_NOTEBOOKS_RMAPI_TIMEOUT_S`); stdin is `/dev/null`, so an
+  expired pairing that makes rmapi ask for a one-time code fails at once
+  instead of waiting.
+* **"Missing" is a positive answer, never an inference.** `stat` returns
+  `None` only when rmapi exits 1 saying `file doesn't exist` (the v0.0.35
+  wording, verified against the real cloud). Every other failure, an empty
+  answer or a JSON entry without an id and version raises, so a transient
+  error can never read as "no document, so no ink" and lead to `put --force`
+  over handwriting (review round 1, finding 1). The same rule makes folders.
 * **Nothing leaks.** stdout and stderr are captured, never logged, and reduced
   to a closed code (`timeout`, `auth_refused`, `unreachable`, `rmapi_missing`,
   `rmapi_error`). The operator CLI may print `detail`, a bounded excerpt with
@@ -38,15 +45,17 @@ it.
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import tempfile
 import zipfile
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-from my_pa.contracts.ports import NotebookDeliveryError, NotebookDeliveryPort
+from my_pa.contracts.ports import NotebookDeliveryError, NotebookDeliveryPort, RemoteDocument
 
 __all__ = [
     "DEFAULT_TIMEOUT_SECONDS",
@@ -57,9 +66,12 @@ __all__ = [
 ]
 
 RMAPI_BINARY: Final = "/usr/local/bin/rmapi"
+#: rmapi v0.0.35's answer to `stat` on a missing entry (stderr `Error:  file doesn't
+#: exist`, exit 1; verified against the real cloud 2026-12-05). The only "missing".
+_NOT_FOUND: Final = "file doesn't exist"
 #: The largest downloaded document `has_ink` opens (an `.rmdoc` of a notebook).
 MAX_DOCUMENT_BYTES: Final = 200_000_000
-DEFAULT_TIMEOUT_SECONDS: Final = 120.0
+DEFAULT_TIMEOUT_SECONDS: Final = 45.0
 _PATH: Final = "/usr/local/bin:/usr/bin:/bin"
 
 type Runner = Callable[..., subprocess.CompletedProcess[bytes]]
@@ -87,6 +99,13 @@ _UNREACHABLE: Final = (
     "temporary failure in name resolution",
     "eof",
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _Completed:
+    returncode: int
+    stdout: str
+    output: str
 
 
 def classify(output: str) -> str:
@@ -167,21 +186,45 @@ class RmapiDelivery(NotebookDeliveryPort):
 
     # ---- the port ---------------------------------------------------------------------
 
-    def exists(self, path: str) -> bool:
-        code, _ = self._call(("stat", _checked_folder(path)), fail=False)
-        if code is None:
-            return True
-        if code in ("timeout", "auth_refused", "unreachable", "rmapi_missing"):
-            raise NotebookDeliveryError(code)
-        return False
+    def stat(self, path: str) -> RemoteDocument | None:
+        """The entry, or `None` only on rmapi's own "does not exist" answer (exit 1).
+
+        Anything else that is not a readable JSON entry raises: an HTTP error,
+        an empty answer, another exit code, output without an id or version.
+        """
+        completed = self._run(("stat", _checked_folder(path)))
+        if completed.returncode == 1 and _NOT_FOUND in completed.output:
+            return None
+        if completed.returncode != 0:
+            raise NotebookDeliveryError(classify(completed.output), redact(completed.output))
+        try:
+            entry = json.loads(completed.stdout)
+        except ValueError:
+            raise NotebookDeliveryError("stat_unreadable") from None
+        if not isinstance(entry, dict):
+            raise NotebookDeliveryError("stat_unreadable")
+        document_id, version = entry.get("ID"), entry.get("Version")
+        modified = entry.get("ModifiedClient")
+        if (
+            not isinstance(document_id, str)
+            or not document_id
+            or isinstance(version, bool)
+            or not isinstance(version, int)
+        ):
+            raise NotebookDeliveryError("stat_unreadable")
+        return RemoteDocument(
+            document_id=document_id[:128],
+            version=version,
+            modified_client=modified[:64] if isinstance(modified, str) and modified else None,
+        )
 
     def has_ink(self, path: str) -> bool:
         name = _checked_folder(path).rpartition("/")[2]
         _checked_name(name)
-        if not self.exists(path):
+        if self.stat(path) is None:
             return False
         with tempfile.TemporaryDirectory(prefix="my-pa-rmapi-get-") as work:
-            self._call(("get", path), fail=True, cwd=Path(work))
+            self._checked_call(("get", path), cwd=Path(work))
             archives = [
                 entry
                 for entry in Path(work).iterdir()
@@ -204,7 +247,7 @@ class RmapiDelivery(NotebookDeliveryPort):
             local = Path(work) / f"{name}.pdf"
             local.write_bytes(pdf)
             local.chmod(0o600)
-            self._call(("put", "--force", str(local), folder), fail=True)
+            self._checked_call(("put", "--force", str(local), folder))
         return f"{folder}/{name}"
 
     # ---- internals --------------------------------------------------------------------
@@ -213,13 +256,17 @@ class RmapiDelivery(NotebookDeliveryPort):
         parts = folder[1:].split("/")
         for depth in range(len(parts)):
             prefix = "/" + "/".join(parts[: depth + 1])
-            if not self.exists(prefix):
-                self._call(("mkdir", prefix), fail=True)
+            if self.stat(prefix) is None:
+                self._checked_call(("mkdir", prefix))
 
-    def _call(
-        self, arguments: Sequence[str], *, fail: bool, cwd: Path | None = None
-    ) -> tuple[str | None, str]:
-        """Run rmapi once: `(None, "")` on success, else `(code, redacted detail)` or raise."""
+    def _checked_call(self, arguments: Sequence[str], *, cwd: Path | None = None) -> None:
+        """Run rmapi once; any non-zero exit raises its closed code."""
+        completed = self._run(arguments, cwd=cwd)
+        if completed.returncode != 0:
+            raise NotebookDeliveryError(classify(completed.output), redact(completed.output))
+
+    def _run(self, arguments: Sequence[str], *, cwd: Path | None = None) -> _Completed:
+        """Run rmapi once (module docstring); a timeout or a missing binary raises."""
         self._cache.mkdir(mode=0o700, parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="my-pa-rmapi-home-") as home:
             environment = {
@@ -241,20 +288,9 @@ class RmapiDelivery(NotebookDeliveryPort):
                     check=False,
                 )
             except subprocess.TimeoutExpired:
-                return self._failed("timeout", "", fail=fail)
+                raise NotebookDeliveryError("timeout") from None
             except (FileNotFoundError, PermissionError):
-                return self._failed("rmapi_missing", "", fail=fail)
-        if completed.returncode == 0:
-            return None, ""
-        output = (
-            (completed.stdout or b"").decode("utf-8", "replace")
-            + " "
-            + (completed.stderr or b"").decode("utf-8", "replace")
-        )
-        return self._failed(classify(output), redact(output), fail=fail)
-
-    @staticmethod
-    def _failed(code: str, detail: str, *, fail: bool) -> tuple[str, str]:
-        if fail:
-            raise NotebookDeliveryError(code, detail)
-        return code, detail
+                raise NotebookDeliveryError("rmapi_missing") from None
+        stdout = (completed.stdout or b"").decode("utf-8", "replace")
+        stderr = (completed.stderr or b"").decode("utf-8", "replace")
+        return _Completed(completed.returncode, stdout, f"{stdout} {stderr}")

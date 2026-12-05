@@ -18,6 +18,37 @@ RUN test "${TARGETPLATFORM}" = "linux/amd64" \
  && test -n "${BUILD_TIMESTAMP}" \
  && test -n "${PYTHON_RUNTIME_LOCK_SHA256}"
 RUN python -m venv /opt/my-pa/venv
+# WP-RMNB: the pinned rmapi binary and the DejaVu fonts the meeting notebooks
+# render with. Both are fetched by URL and admitted only by their SHA-256
+# (`sha256sum --check --strict`); nothing else from either archive is kept.
+ARG RMAPI_URL=https://github.com/ddvk/rmapi/releases/download/v0.0.35/rmapi-linux-amd64.tar.gz
+ARG RMAPI_SHA256=117616151d11937446ead6972b0934f97155443087f8406141db38fd1ac8fb25
+ARG DEJAVU_URL=https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.tar.bz2
+ARG DEJAVU_SHA256=fa9ca4d13871dd122f61258a80d01751d603b4d3ee14095d65453b4e846e17d7
+RUN set -eu; work="$(mktemp -d)"; cd "$work"; \
+    python -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' \
+      "${RMAPI_URL}" rmapi.tar.gz; \
+    printf '%s  %s\n' "${RMAPI_SHA256}" rmapi.tar.gz | sha256sum --check --strict -; \
+    python -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' \
+      "${DEJAVU_URL}" dejavu.tar.bz2; \
+    printf '%s  %s\n' "${DEJAVU_SHA256}" dejavu.tar.bz2 | sha256sum --check --strict -; \
+    python - <<'PY' && cd / && rm -rf "$work"
+import tarfile
+from pathlib import Path
+
+with tarfile.open("rmapi.tar.gz") as archive:
+    member = archive.getmember("rmapi")
+    Path("/usr/local/bin/rmapi").write_bytes(archive.extractfile(member).read())
+fonts = Path("/usr/share/fonts/truetype/dejavu")
+fonts.mkdir(parents=True, exist_ok=True)
+with tarfile.open("dejavu.tar.bz2") as archive:
+    for name in ("DejaVuSans.ttf", "DejaVuSans-Bold.ttf"):
+        member = archive.getmember(f"dejavu-fonts-ttf-2.37/ttf/{name}")
+        (fonts / name).write_bytes(archive.extractfile(member).read())
+PY
+RUN chmod 0755 /usr/local/bin/rmapi \
+ && chmod 0644 /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf \
+      /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
 COPY pyproject.toml README.md ./
 COPY ops/docker/python-runtime.lock ./ops/docker/python-runtime.lock
 RUN printf '%s  %s\n' "${PYTHON_RUNTIME_LOCK_SHA256}" ops/docker/python-runtime.lock \

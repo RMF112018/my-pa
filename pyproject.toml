@@ -207,6 +207,25 @@ classifiers = [
 #                     5.x-later and deliberately unused). Security surface adds
 #                     hostile admitted PDFs bounded by section 7 of
 #                     `docs/architecture/cpm-workbench-p6-full-v1-parser-contract.md`.
+#                     WP-RMNB use: import, scale-free merge and checks of the
+#                     meeting notebooks (`infrastructure/meeting_notebooks`):
+#                     page import of the standup Field Notes, text extraction
+#                     with coordinates, and the embedded-font check.
+#   reportlab         WP-RMNB (operator-approved, BSD): writes the meeting
+#                     notebook PDFs -- vector text, lines and rectangles with
+#                     embedded DejaVu Sans subsets -- because pdfium cannot
+#                     author a PDF with embedded TrueType text and the standard
+#                     library cannot write one. Confined to
+#                     `infrastructure/meeting_notebooks` by the architecture
+#                     tests. The floor is 4.4: `canvas.Canvas(invariant=1)` and
+#                     `pdfmetrics.TTFont` subsetting behave identically from it
+#                     up, and the floor job runs the renderer tests against it.
+#                     It brings `pillow` and `charset-normalizer` transitively;
+#                     neither is imported here. Maintenance cost: one pure
+#                     Python wheel. Security surface: it writes PDFs from
+#                     my-pa's own text; it parses nothing untrusted and opens no
+#                     socket. Removal path: a hand-written PDF writer (fonts are
+#                     the hard part) or another authoring library.
 dependencies = [
   "pydantic>=2.12,<3",
   "PyJWT[crypto]>=2.10.1,<3",
@@ -222,6 +241,10 @@ dependencies = [
   "uvicorn>=0.31.1,<1",
   "mcp>=2.0,<3",
   "pypdfium2>=5.0,<6",
+  # WP-RMNB: draws the meeting notebooks (vector text, lines and rectangles
+  # with embedded DejaVu TrueType subsets) in
+  # `infrastructure/meeting_notebooks` only. See the reportlab note above.
+  "reportlab>=4.4,<6",
   "webauthn>=2.8,<3",
 ]
 

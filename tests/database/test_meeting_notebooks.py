@@ -76,6 +76,9 @@ class Uploader:
     def stat(self, path: str) -> RemoteDocument | None:
         return self.docs.get(path)
 
+    def with_time_left(self, seconds: float) -> Uploader:
+        return self
+
     def has_ink(self, path: str) -> bool:
         return False
 

@@ -192,6 +192,34 @@ def test_a_hung_stat_raises_timeout(fake: FakeRmapi) -> None:
     assert raised.value.code == "timeout"
 
 
+def test_a_call_cut_short_by_the_tick_budget_is_budget_exhausted_not_timeout(
+    fake: FakeRmapi,
+) -> None:
+    """Round 3, N3: the cap is min(timeout, time left), and its expiry opens no circuit."""
+    import time
+
+    fake.answer("stat", sleep=5, code=0)
+    started = time.monotonic()
+    with pytest.raises(NotebookDeliveryError) as raised:
+        fake.delivery(timeout=20).with_time_left(1).stat(DOC)
+    assert raised.value.code == "budget_exhausted"
+    assert time.monotonic() - started < 3
+
+
+def test_no_time_left_runs_nothing(fake: FakeRmapi) -> None:
+    with pytest.raises(NotebookDeliveryError) as raised:
+        fake.delivery().with_time_left(0).stat(DOC)
+    assert raised.value.code == "budget_exhausted"
+    assert fake.calls() == []
+
+
+def test_the_configured_timeout_still_applies_under_a_longer_budget(fake: FakeRmapi) -> None:
+    fake.answer("stat", sleep=5, code=0)
+    with pytest.raises(NotebookDeliveryError) as raised:
+        fake.delivery(timeout=1).with_time_left(60).stat(DOC)
+    assert raised.value.code == "timeout"
+
+
 @pytest.mark.parametrize(
     ("folder", "name"),
     [

@@ -45,10 +45,12 @@ it.
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import subprocess
 import tempfile
+import time
 import zipfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -183,6 +185,13 @@ class RmapiDelivery(NotebookDeliveryPort):
         self._timeout = timeout_seconds
         self._cache = cache_root or Path(tempfile.gettempdir()) / "my-pa-rmapi-cache"
         self._run_process = run
+        #: `time.monotonic()` after which no call runs (`with_time_left`); None: no cap.
+        self._deadline: float | None = None
+
+    def with_time_left(self, seconds: float) -> RmapiDelivery:
+        bounded = copy.copy(self)
+        bounded._deadline = time.monotonic() + seconds
+        return bounded
 
     # ---- the port ---------------------------------------------------------------------
 
@@ -266,7 +275,18 @@ class RmapiDelivery(NotebookDeliveryPort):
             raise NotebookDeliveryError(classify(completed.output), redact(completed.output))
 
     def _run(self, arguments: Sequence[str], *, cwd: Path | None = None) -> _Completed:
-        """Run rmapi once (module docstring); a timeout or a missing binary raises."""
+        """Run rmapi once (module docstring); a timeout or a missing binary raises.
+
+        Under `with_time_left` the timeout is min(the configured one, the time
+        left), and a call the cap ends is `budget_exhausted`, not `timeout`.
+        """
+        timeout, capped = self._timeout, False
+        if self._deadline is not None:
+            left = self._deadline - time.monotonic()
+            if left <= 0:
+                raise NotebookDeliveryError("budget_exhausted")
+            if left < timeout:
+                timeout, capped = left, True
         self._cache.mkdir(mode=0o700, parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="my-pa-rmapi-home-") as home:
             environment = {
@@ -285,13 +305,13 @@ class RmapiDelivery(NotebookDeliveryPort):
                     [self._binary, *arguments],
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
-                    timeout=self._timeout,
+                    timeout=timeout,
                     env=environment,
                     cwd=str(cwd) if cwd is not None else home,
                     check=False,
                 )
             except subprocess.TimeoutExpired:
-                raise NotebookDeliveryError("timeout") from None
+                raise NotebookDeliveryError("budget_exhausted" if capped else "timeout") from None
             except (FileNotFoundError, PermissionError):
                 raise NotebookDeliveryError("rmapi_missing") from None
         stdout = (completed.stdout or b"").decode("utf-8", "replace")

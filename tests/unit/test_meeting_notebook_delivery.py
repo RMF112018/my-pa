@@ -207,6 +207,9 @@ class FakeUploader:
             raise NotebookDeliveryError(self.ink_error)
         return path in self.inked
 
+    def with_time_left(self, seconds: float) -> FakeUploader:
+        return self
+
     def touch(self, path: str) -> None:
         """Someone changed the document and the version moved (not seen on the real cloud)."""
         doc = self.docs[path]
@@ -247,7 +250,11 @@ class World:
         yield FakeUnit(self)
 
     def service(
-        self, *, uploader: bool = True, delivery: NotebookDeliveryPort | None = None
+        self,
+        *,
+        uploader: bool = True,
+        delivery: NotebookDeliveryPort | None = None,
+        monotonic: Callable[[], float] | None = None,
     ) -> MeetingNotebookDelivery:
         store = FilesystemFileWorkspaceStore(self.root)
         return MeetingNotebookDelivery(
@@ -266,7 +273,7 @@ class World:
             ),
             clock=lambda: self.now,
             log=lambda fields: self.logs.append(dict(fields)),
-            monotonic=lambda: self.seconds,
+            monotonic=monotonic or (lambda: self.seconds),
         )
 
     def run(self) -> dict[str, int]:
@@ -891,3 +898,31 @@ def test_recheck_still_runs_every_guard(world: World) -> None:
         == "skipped_replace_cutoff"
     )
     assert len(world.uploader.puts) == 1
+
+
+# ---- round 3, N3: each rmapi call is capped at the time left in the tick ---------------------
+
+
+def test_a_slow_cloud_keeps_the_tick_within_budget_plus_one_call(
+    world: World, tmp_path: Path
+) -> None:
+    """Every call just under the 2 s timeout; a 5 s budget; the tick ends by about 5 s."""
+    import time
+
+    from tests.meeting_notebook_fake_rmapi import FakeRmapi
+
+    (tmp_path / "rmapi-home").mkdir()
+    fake = FakeRmapi(tmp_path / "rmapi-home")
+    for verb in ("stat", "mkdir", "put", "get"):
+        fake.answer(verb, sleep=1.8)
+    for n in range(3):
+        world.add(_meeting(f"mtg_Slow00000{n}", start=NOW + timedelta(minutes=20 + n)))
+    world.budget = timedelta(seconds=5)
+    service = world.service(delivery=fake.delivery(timeout=2), monotonic=time.monotonic)
+    started = time.monotonic()
+    report = service.run_due(PRINCIPAL)
+    elapsed = time.monotonic() - started
+    assert elapsed < 5 + 2, elapsed  # the budget plus at most one call
+    assert "circuit_open" not in report.counts  # a capped call is not a cloud timeout
+    assert report.counts.get("budget_exhausted", 0) >= 2
+    assert service._circuit_open_until is None

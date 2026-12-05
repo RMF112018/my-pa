@@ -17339,6 +17339,15 @@ class NotebookDeliveryPort(ABC):
         """
 
     @abstractmethod
+    def with_time_left(self, seconds: float) -> NotebookDeliveryPort:
+        """This uploader with every call capped at what is left of `seconds` from now.
+
+        Each call's timeout becomes min(its own, the time left); a call the cap
+        cuts short, or one started with no time left, raises
+        `NotebookDeliveryError("budget_exhausted")`, never `timeout` (round 3, N3).
+        """
+
+    @abstractmethod
     def has_ink(self, path: str) -> bool:
         """Whether the document at `path` carries handwriting; `False` when there is none.
 

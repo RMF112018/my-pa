@@ -45,7 +45,10 @@ each one decides, builds, checks, copies to the NAS and uploads:
   as unknown and goes through the replace guard above, so an upload that did
   land is never blindly re-put over.
 * **Bounded** (finding 3): a tick stops starting Meetings once its wall-clock
-  budget (90 s) is spent. The first `timeout` or `unreachable` opens the
+  budget (90 s) is spent, and every rmapi call runs with min(its timeout, the
+  time left) (round 3, N3); a Meeting the budget cuts short before its upload
+  is simply retried next tick. Only the identity read after a put may run one
+  call past the budget. The first `timeout` or `unreachable` opens the
   circuit: the rest of the tick and every tick for five minutes call nothing
   (in memory; a restart closes it).
 * **NAS copy** (N3): every built notebook is also written through the files
@@ -636,6 +639,13 @@ class MeetingNotebookDelivery:
             current = unit.meeting_notebooks.read_delivery(
                 principal_id, meeting.meeting_id, meeting.prep_version_number, built.kind
             )
+        if reason == "budget_exhausted" and (
+            current is None or current.status is not NotebookDeliveryStatus.UPLOADING
+        ):
+            # Round 3, N3: the tick ran out before anything was sent; this Meeting is
+            # simply tried again next tick (no failure, no backoff). Once `uploading`
+            # was written, the cut-short put is a recorded failure like any other.
+            return NotebookOutcome(meeting.meeting_id, "budget_exhausted", built.kind)
         outcome = self._failed(
             principal_id, meeting, built, digest, current or row, attempts, reason, now=now
         )
@@ -718,10 +728,21 @@ class MeetingNotebookDelivery:
         now: datetime,
         deadline: float | None,
     ) -> NotebookOutcome:
-        """Guard, mark `uploading`, put, record the cloud identity (module docstring)."""
-        delivery = self._delivery
-        if delivery is None:
+        """Guard, mark `uploading`, put, record the cloud identity (module docstring).
+
+        Every call before the identity read is capped at the time left in the
+        tick (round 3, N3). The identity read after a put is not: losing it
+        would hold that notebook for good, so it may cost one call past the
+        budget.
+        """
+        unbounded = self._delivery
+        if unbounded is None:
             raise NotebookDeliveryError("uploader_unconfigured")
+        delivery = (
+            unbounded
+            if deadline is None
+            else unbounded.with_time_left(deadline - self._monotonic())
+        )
         target = built.target
         current = delivery.stat(target)
         if current is not None:
@@ -764,7 +785,7 @@ class MeetingNotebookDelivery:
         )
         remote = delivery.put(built.folder, built.layout.name, built.pdf)
         try:
-            identity = delivery.stat(remote)
+            identity = unbounded.stat(remote)
         except NotebookDeliveryError:
             identity = None
         if identity is None:

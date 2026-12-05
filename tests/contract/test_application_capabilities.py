@@ -747,7 +747,7 @@ def test_readiness_stops_reporting_contracts_only_because_the_manifest_is_derive
     # Communications intelligence WP4-S5: its 3 reads are gated on the read switch.
     # P6 XER import S7-4a: its 7 names are gated on the P6 switch, so the count holds.
     # Project-report reads WP4P-S4: its 5 reads are gated on the read switch.
-    assert len(expected_available) == 202  # PREPLOOP WP1: +2 (no switch)
+    assert len(expected_available) == 203  # PREPLOOP WP1: +2, WP-LMR-2: +1 (no switch)
     assert readiness["implemented_capabilities"] == len(expected_available)
     assert readiness["limitations"]
     assert "Worker-plane health" in readiness["limitations"][-1]

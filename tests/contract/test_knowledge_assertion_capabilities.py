@@ -631,7 +631,9 @@ def test_an_explicit_name_set_maps_exactly_the_six_to_the_knowledge_prerequisite
     }
     # KLP-WP-04: the discovery pair shares the prefix and is CONTROL_PLANE_EXCLUDED
     # (prerequisite NONE); the service withholds it with the switch off instead.
-    assert prefixed - mapped == set(EXTRACTION) | DISCOVERY
+    # WP-LMR-2: `knowledge.semantic_search` shares the prefix and is not on the
+    # Knowledge Assertion plane (DATA_REQUIRED, no prerequisite).
+    assert prefixed - mapped == set(EXTRACTION) | DISCOVERY | {Capability.KNOWLEDGE_SEMANTIC_SEARCH}
 
 
 def test_composed_capabilities_raises_on_an_unknown_prerequisite(
@@ -1065,7 +1067,11 @@ def test_the_nine_new_capabilities_are_exactly_the_matrix_nine() -> None:
     assert nine == {capability.value for capability in KNOWLEDGE | DISCOVERY | {PROVENANCE}}
     assert nine <= {capability.value for capability in Capability}
     assert {capability.value for capability in Capability} >= _POST_KLP_CAPABILITIES
-    assert not any("knowledge" in name for name in _POST_KLP_CAPABILITIES)
+    # WP-LMR-2's `knowledge.semantic_search` is the one later `knowledge.` name:
+    # a vector index read, not a KLP Knowledge Assertion name.
+    assert {name for name in _POST_KLP_CAPABILITIES if "knowledge" in name} == {
+        "knowledge.semantic_search"
+    }
     assert len(Capability) == _PRE_KLP_CAPABILITIES + 9 + len(_POST_KLP_CAPABILITIES)
     assert "knowledge.assertions.propose" not in {capability.value for capability in Capability}
     assert not any(

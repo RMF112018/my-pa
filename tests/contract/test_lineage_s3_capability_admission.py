@@ -317,10 +317,11 @@ def test_existing_v1_shapes_are_unchanged_by_s3() -> None:
     # Program purpose after it (S4 contract sections 8 and 10, R4-F04, R4-F15).
     basis_tail = ["record_lineage_authoring", "meeting_note_history_read", "issue_work_authoring"]
     published = TOOLS[0].input_schema["$defs"]["Purpose"]["enum"]
-    # PREPLOOP WP1 appends `meeting_record_read` after all of them; the history
-    # below is checked on what precedes it.
-    assert published[-1] == "meeting_record_read"
-    published = published[:-1]
+    # PREPLOOP WP1 appends `meeting_record_read` after all of them, and WP-LMR-2
+    # `semantic_search_read` after that; the history below is checked on what
+    # precedes them.
+    assert list(published[-2:]) == ["meeting_record_read", "semantic_search_read"]
+    published = published[:-2]
     # CPM Workbench S5b-2 appends its 2 purposes after S4's (contract 3.12),
     # and Reports Modernization WP03 its `report_lifecycle` after those, and
     # WP05b `report_hold` and `report_retention` after that.

@@ -162,6 +162,10 @@ def test_the_family_this_guard_covers_is_the_domains_own() -> None:
         # KLP-WP-04: the discovery pair writes observations; it returns no record.
         and capability
         not in {Capability.KNOWLEDGE_ASSERTIONS_SUBMIT, Capability.KNOWLEDGE_DISCOVERY_CHECKPOINT}
+        # WP-LMR-2: semantic search reads the vector index, not the extraction
+        # plane; its envelope states `source_bound_derived` and each hit its own
+        # `derived` flag (tests/database/test_semantic_search.py).
+        and capability is not Capability.KNOWLEDGE_SEMANTIC_SEARCH
     }
     assert set(EXPECTED_TRUST) == family
     assert set(PURPOSES) == family

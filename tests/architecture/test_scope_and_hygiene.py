@@ -255,7 +255,15 @@ CONFINED_IMPORT_ROOTS: dict[str, str | tuple[str, ...]] = {
     # GoodNotes keeps its subtree; inside the CPM Full-Schedule plane exactly
     # one module may import the engine, so the pure parser algorithm in
     # `infrastructure/schedule/full_profile.py` stays PDFium-free.
-    "pypdfium2": ("infrastructure/goodnotes", "infrastructure/schedule/pdf.py"),
+    # WP-RMNB: the meeting notebook renderer reads back, merges and checks its
+    # own PDFs with pdfium, and draws them with reportlab; both stay in that
+    # one infrastructure subtree (the builder in `application` is pure).
+    "pypdfium2": (
+        "infrastructure/goodnotes",
+        "infrastructure/schedule/pdf.py",
+        "infrastructure/meeting_notebooks",
+    ),
+    "reportlab": "infrastructure/meeting_notebooks",
     "webauthn": "infrastructure/security",
 }
 
@@ -357,6 +365,7 @@ def test_the_derivation_prohibits_nothing_the_package_legitimately_uses() -> Non
         "psycopg",
         "pydantic",
         "pypdfium2",
+        "reportlab",
         "sqlalchemy",
         "starlette",
         "webauthn",
@@ -429,6 +438,7 @@ def test_declared_runtime_dependencies_are_the_agreed_set() -> None:
         "mcp",
         "pyjwt",
         "pypdfium2",
+        "reportlab",
         "webauthn",
     }
 

@@ -590,8 +590,22 @@ def test_runtime_metadata_matches_the_revision(disposable_database: str, engine:
         declared = _definitions(engine, parity)
         for table in PLANE_TABLES:
             for kind in _CATALOG:
+                if (table, kind) == ("file_workspace_versions", "constraints"):
+                    continue
                 assert migrated[table][kind] == declared[table][kind], (table, kind)
             assert migrated[table]["constraints"], table
+        # WP-RMNB (`c4a8e2f7d913`) widens the version cause CHECK by one cause; every
+        # other constraint of the table is this revision's exactly.
+        cause = "a_file_version_cause_is_known"
+        versions_head = dict(migrated["file_workspace_versions"]["constraints"])
+        versions_runtime = dict(declared["file_workspace_versions"]["constraints"])
+        assert {k: v for k, v in versions_head.items() if k != cause} == {
+            k: v for k, v in versions_runtime.items() if k != cause
+        }
+        assert versions_runtime[cause] == versions_head[cause].replace(
+            "'files.write_text'::text]",
+            "'files.write_text'::text, 'meeting_notebooks.nas_copy'::text]",
+        )
         head, runtime = _checks(engine), _checks(engine, parity)
         assert (
             set(_literals(head["capability_is_known"]))

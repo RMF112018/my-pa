@@ -219,6 +219,17 @@ REGISTERED_WRITERS: Final[dict[str, str]] = {
         "never transcript text; the command writes no workspace, managed or source "
         "bytes itself -- the attach is the capability's, through the contained store."
     ),
+    "src/my_pa/application/meeting_notebook_delivery.py": (
+        "WP-RMNB: writes the notebook's NAS copy only through the files workspace store "
+        "(mkdir, begin/append/publish upload) under its containment, and records the "
+        "preimage version; no direct filesystem write."
+    ),
+    "src/my_pa/infrastructure/meeting_notebooks/rmapi.py": (
+        "WP-RMNB rmapi adapter: writes the PDF to upload (0600) and lets rmapi download "
+        "a notebook to check it for ink, both inside a private TemporaryDirectory that "
+        "is removed after the call; plus its own cache directory. No workspace, managed "
+        "or source bytes."
+    ),
     "ops/nas/write-candidate-manifest.py": (
         "writes only a non-deployable image manifest into the operator-selected "
         "candidate artifact directory; it never reads or writes personal or managed bytes."

@@ -112,7 +112,18 @@ accept.
     The model asleep or unreachable is a counted skip; the step never fails.
     With the switch off and `MY_PA_LOCAL_MODEL_INDEX_CAPTURES` off, the same
     interval and lock run a model-free purge of the owner-gated kinds' rows
-    instead (`vector_index.purge`), whenever the plane runs for another switch.
+    instead (`vector_index.purge`), whenever the plane runs for another switch;
+  - the meeting notebook step (`MY_PA_MEETING_NOTEBOOKS_ENABLED`, WP-RMNB):
+    every tick (`DEFAULT_CYCLE_POLL_SECONDS`), under its own lock
+    (`MEETING_NOTEBOOKS_LOCK_KEY`, the one `notebooks deliver` takes), it
+    builds the notebook of each Meeting starting within
+    `MY_PA_MEETING_NOTEBOOKS_LEAD_MINUTES`, copies it to the files workspace
+    and uploads it through rmapi (`application.meeting_notebook_delivery`),
+    with one counts-only `meeting_notebooks.run` line when anything was due.
+    Its stores are composed eagerly; missing DejaVu fonts or a misconfigured
+    notebook workspace disable this step only, with one
+    `meeting_notebooks.disabled` line (reason `fonts_missing` or
+    `workspace_misconfigured`), and the rest of the plane runs.
 
   Either ingestion step polls at fixed daily slots instead of every interval
   when its `MY_PA_COMMUNICATIONS_INGEST_POLL_AT` or
@@ -185,6 +196,10 @@ from my_pa.application.constraint_signals import (
 from my_pa.application.daily_cycle import DailyCycleRunner
 from my_pa.application.embedding_sweep import IndexSweep, IndexSweepReport
 from my_pa.application.ingestion import IngestionLifecycle, IngestRunReport
+from my_pa.application.meeting_notebook_delivery import (
+    MeetingNotebookDelivery,
+    NotebookRunReport,
+)
 from my_pa.application.meeting_sync_apply import MeetingSyncApplier, MeetingSyncApplyReport
 from my_pa.application.project_reports_rederive import ProjectReportsRederiver, RederiveReport
 from my_pa.application.service import ApplicationService
@@ -196,6 +211,11 @@ from my_pa.bootstrap.communications_ingest import (
 )
 from my_pa.bootstrap.gateway import local_principal
 from my_pa.bootstrap.local_model import gated_purge, index_sweep
+from my_pa.bootstrap.meeting_notebooks import (
+    MEETING_NOTEBOOKS_LOCK_KEY,
+    NotebookCompositionError,
+    meeting_notebook_delivery,
+)
 from my_pa.bootstrap.project_reports import project_reports_lifecycle, rederiver
 from my_pa.bootstrap.settings import AuthMode, Settings, load_settings, parse_poll_at
 from my_pa.contracts.ports import FileWorkspaceRootError, IngestRunOutcome
@@ -689,6 +709,42 @@ def _project_reports_step(
     )
 
 
+def meeting_notebooks_log_fields(report: NotebookRunReport) -> dict[str, object]:
+    """The notebook step's one line per tick: due count and outcome counts, never an id."""
+    return {
+        "event": "meeting_notebooks.run",
+        "due": report.due,
+        "counts": dict(sorted(report.counts.items())),
+    }
+
+
+def _meeting_notebooks_step(service: MeetingNotebookDelivery, principal_id: str) -> IntervalStep:
+    """WP-RMNB: the notebook step, every tick, under its own lock; it never fails the plane.
+
+    A tick with nothing due logs nothing. An unexpected error is one closed line
+    (`meeting_notebooks.run` with `run_failed`) and the step reports failed;
+    the scheduler counts it and carries on with the other steps.
+    """
+
+    def run_once() -> bool:
+        try:
+            report = service.run_due(principal_id)
+        except Exception:
+            _log_line({"event": "meeting_notebooks.run", "counts": {"run_failed": 1}})
+            return False
+        if report.due:
+            _log_line(meeting_notebooks_log_fields(report))
+        return True
+
+    return IntervalStep(
+        name="meeting_notebooks",
+        event="meeting_notebooks",
+        lock_key=MEETING_NOTEBOOKS_LOCK_KEY,
+        interval_seconds=DEFAULT_CYCLE_POLL_SECONDS,
+        run_once=run_once,
+    )
+
+
 def _slots(settings: Settings, *, event: str, poll_at: str, seconds_field: str) -> _Slots | None:
     """The plane's slots, or `None` (interval mode); slot mode logs one start-up line.
 
@@ -721,9 +777,9 @@ def _run_cycles(args: argparse.Namespace) -> int:
     """Serve the cycles-plane steps (ADR-010 amendment; communications contract 19).
 
     Refused before an engine is built unless `MY_PA_CYCLE_SCHEDULER_ENABLED`,
-    `MY_PA_COMMUNICATIONS_INGEST_ENABLED`, `MY_PA_PROJECT_REPORTS_INGEST_ENABLED` or
-    `MY_PA_LOCAL_MODEL_ENABLED` is on. The Principal is the fixed
-    local operator (`local_principal`): every remote OAuth client row is
+    `MY_PA_COMMUNICATIONS_INGEST_ENABLED`, `MY_PA_PROJECT_REPORTS_INGEST_ENABLED`,
+    `MY_PA_LOCAL_MODEL_ENABLED` or `MY_PA_MEETING_NOTEBOOKS_ENABLED` is on. The
+    Principal is the fixed local operator (`local_principal`): every remote OAuth client row is
     constrained to it, so it owns ChatLLM's cycles and the ingested
     communications. The daily begin step goes through a minimal
     `ApplicationService` -- the default composition already serves
@@ -737,6 +793,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
         or settings.communications_ingest_enabled
         or settings.project_reports_ingest_enabled
         or settings.local_model_enabled
+        or settings.meeting_notebooks_enabled
     ):
         print("plane cycles disabled")
         return 2
@@ -816,6 +873,20 @@ def _run_cycles(args: argparse.Namespace) -> int:
                 )
             )
         steps.extend(vector_index_steps(settings, engine, local_principal().principal_id))
+        if settings.meeting_notebooks_enabled:
+            # Review round 1, finding 10: a notebook composition failure disables
+            # this step only (one closed line); the rest of the plane runs.
+            notebooks: MeetingNotebookDelivery | None = None
+            try:
+                notebooks = meeting_notebook_delivery(settings, engine, log=_log_line, eager=True)
+            except FileWorkspaceRootError:
+                _log_line(
+                    {"event": "meeting_notebooks.disabled", "reason": "workspace_misconfigured"}
+                )
+            except NotebookCompositionError as error:
+                _log_line({"event": "meeting_notebooks.disabled", "reason": error.code})
+            if notebooks is not None:
+                steps.append(_meeting_notebooks_step(notebooks, local_principal().principal_id))
         stop = threading.Event()
         _install_stop_handlers(stop)
         run = run_scheduler_steps(

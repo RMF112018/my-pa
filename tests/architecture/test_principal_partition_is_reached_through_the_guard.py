@@ -183,6 +183,10 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # `_bound`, and the publication-to-snapshot join
         # `matching_partition_criterion`.
         "infrastructure/persistence/meeting_sync.py",
+        # WP-RMNB's meeting notebook ledger and its Meeting reads, in the same
+        # shape: every SELECT composes `_mine`, the ledger upsert `_bound`, the
+        # ledger-to-Meeting join `matching_partition_criterion`.
+        "infrastructure/persistence/meeting_notebooks.py",
         # Project reports WP3P-S3's raw-export, derivation and binding rows, in
         # the same shape: every SELECT and UPDATE composes `_mine` (the
         # current-derivations view included), every INSERT (the get-or-create
@@ -676,6 +680,11 @@ PER_MODULE_ONLY: Final = {
         "`partition_criterion`, every INSERT (the ON CONFLICT review mark included) "
         "`_bound` over `principal_bound_values`, the publication-to-snapshot join "
         "`matching_partition_criterion`; not yet in a dedicated statement-level scanner."
+    ),
+    "infrastructure/persistence/meeting_notebooks.py": (
+        "WP-RMNB: every SELECT composes `_mine` over `partition_criterion`, the ledger "
+        "upsert (ON CONFLICT) `_bound` over `principal_bound_values`, the ledger-to-Meeting "
+        "join `matching_partition_criterion`; not yet in a dedicated statement-level scanner."
     ),
     "infrastructure/persistence/project_reports.py": (
         "project reports WP3P-S3: every SELECT/UPDATE composes `_mine` over "

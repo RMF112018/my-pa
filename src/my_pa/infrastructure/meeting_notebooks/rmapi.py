@@ -1,0 +1,319 @@
+"""`NotebookDeliveryPort` over the pinned ddvk/rmapi v0.0.35 binary (WP-RMNB N3).
+
+The image installs `rmapi-linux-amd64.tar.gz` v0.0.35 (SHA-256
+`117616151d11937446ead6972b0934f97155443087f8406141db38fd1ac8fb25`, checked at
+build time) as `/usr/local/bin/rmapi`. This adapter runs it as a subprocess and
+nothing else:
+
+* **Fixed program, fixed verbs.** The binary path is a constant of the
+  composition (tests pass a fake script); the only verbs are `stat`, `mkdir`
+  `get` and `put --force`. Their arguments are a cloud folder and a document name,
+  both validated here (absolute, no control character, no `..`, never starting
+  with `-`). No URL or host is passed or configurable: the subprocess
+  environment is built from scratch, so `RMAPI_HOST`, `RMAPI_AUTH`,
+  `RMAPI_DOC` and `RMAPI_TRACE` set on the process can never reach rmapi. Only
+  `RMAPI_CONFIG` (the credential file from settings), a private `HOME`, a cache
+  directory and a fixed `PATH` are given.
+* **Bounded.** Every call has a hard timeout (default 45 s,
+  `MY_PA_MEETING_NOTEBOOKS_RMAPI_TIMEOUT_S`); stdin is `/dev/null`, so an
+  expired pairing that makes rmapi ask for a one-time code fails at once
+  instead of waiting.
+* **"Missing" is a positive answer, never an inference.** `stat` returns
+  `None` only when rmapi exits 1 saying `file doesn't exist` (the v0.0.35
+  wording, verified against the real cloud). Every other failure, an empty
+  answer or a JSON entry without an id and version raises, so a transient
+  error can never read as "no document, so no ink" and lead to `put --force`
+  over handwriting (review round 1, finding 1). The same rule makes folders.
+* **Nothing leaks.** stdout and stderr are captured, never logged, and reduced
+  to a closed code (`timeout`, `auth_refused`, `unreachable`, `rmapi_missing`,
+  `rmapi_error`). The operator CLI may print `detail`, a bounded excerpt with
+  every token-like run, URL and e-mail address redacted.
+* **Replace in place, never over ink.** `put --force` replaces a document of
+  the same name by recreating it, which **deletes any handwriting on it**
+  (verified against the real cloud by the operator, 2026-12-05). So
+  `has_ink` comes first: it `stat`s the path and, when a document is there,
+  `get`s it (an `.rmdoc` zip) into a private directory and reports whether
+  the archive holds any `*.rm` page file (one per inked page). The service
+  never calls `put` over ink. `--content-only` is never used either: a
+  rebuilt PDF would shift the page layout under the ink. The folder is
+  created, component by component, only when `stat` says it is missing.
+
+The credential file is read and refreshed by rmapi itself (it rewrites the
+user token), which is why the NAS mount is read-write; this module never opens
+it.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import re
+import subprocess
+import tempfile
+import time
+import zipfile
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final
+
+from my_pa.contracts.ports import NotebookDeliveryError, NotebookDeliveryPort, RemoteDocument
+
+__all__ = [
+    "DEFAULT_TIMEOUT_SECONDS",
+    "RMAPI_BINARY",
+    "RmapiDelivery",
+    "classify",
+    "redact",
+]
+
+RMAPI_BINARY: Final = "/usr/local/bin/rmapi"
+#: rmapi v0.0.35's answer to `stat` on a missing entry (stderr `Error:  file doesn't
+#: exist`, exit 1; verified against the real cloud 2026-12-05). The only "missing".
+_NOT_FOUND: Final = "file doesn't exist"
+#: The largest downloaded document `has_ink` opens (an `.rmdoc` of a notebook).
+MAX_DOCUMENT_BYTES: Final = 200_000_000
+DEFAULT_TIMEOUT_SECONDS: Final = 45.0
+_PATH: Final = "/usr/local/bin:/usr/bin:/bin"
+
+type Runner = Callable[..., subprocess.CompletedProcess[bytes]]
+
+_AUTH: Final = (
+    "401",
+    "403",
+    "unauthorized",
+    "forbidden",
+    "one-time code",
+    "onetime code",
+    "enter one",
+    "failed to get user token",
+    "token",
+    "auth",
+)
+_UNREACHABLE: Final = (
+    "dial tcp",
+    "no such host",
+    "connection refused",
+    "network is unreachable",
+    "i/o timeout",
+    "tls handshake",
+    "connection reset",
+    "temporary failure in name resolution",
+    "eof",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _Completed:
+    returncode: int
+    stdout: str
+    output: str
+
+
+def classify(output: str) -> str:
+    """The closed code of a failed rmapi run, from its own words (never kept)."""
+    text = output.casefold()
+    if any(marker in text for marker in _UNREACHABLE):
+        return "unreachable"
+    if any(marker in text for marker in _AUTH):
+        return "auth_refused"
+    return "rmapi_error"
+
+
+_REDACTIONS: Final = (
+    (re.compile(r"https?://\S+"), "[url]"),
+    (re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), "[email]"),
+    (re.compile(r"[A-Za-z0-9_\-.=/+]{20,}"), "[redacted]"),
+)
+
+
+def redact(output: str, *, limit: int = 300) -> str:
+    """A bounded excerpt of rmapi's output with tokens, URLs and addresses removed."""
+    text = " ".join(output.split())
+    for pattern, replacement in _REDACTIONS:
+        text = pattern.sub(replacement, text)
+    return text[:limit]
+
+
+def _has_control(text: str) -> bool:
+    return any(ord(char) < 32 or ord(char) == 127 for char in text)
+
+
+def _checked_folder(folder: str) -> str:
+    if (
+        not folder.startswith("/")
+        or folder != folder.strip()
+        or _has_control(folder)
+        or any(part in ("", ".", "..") for part in folder[1:].split("/"))
+        or len(folder) > 512
+    ):
+        raise NotebookDeliveryError("invalid_target")
+    return folder
+
+
+def _checked_name(name: str) -> str:
+    if (
+        not name
+        or name != name.strip()
+        or name.startswith(("-", "."))
+        or "/" in name
+        or _has_control(name)
+        or len(name) > 255
+    ):
+        raise NotebookDeliveryError("invalid_target")
+    return name
+
+
+class RmapiDelivery(NotebookDeliveryPort):
+    """The reMarkable cloud through rmapi (module docstring)."""
+
+    def __init__(
+        self,
+        *,
+        config_path: Path,
+        binary: str = RMAPI_BINARY,
+        timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+        cache_root: Path | None = None,
+        run: Runner = subprocess.run,
+    ) -> None:
+        if not config_path.is_absolute():
+            raise ValueError("the rmapi config path must be absolute")
+        if timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be positive")
+        self._config = config_path
+        self._binary = binary
+        self._timeout = timeout_seconds
+        self._cache = cache_root or Path(tempfile.gettempdir()) / "my-pa-rmapi-cache"
+        self._run_process = run
+        #: `time.monotonic()` after which no call runs (`with_time_left`); None: no cap.
+        self._deadline: float | None = None
+
+    def with_time_left(self, seconds: float) -> RmapiDelivery:
+        bounded = copy.copy(self)
+        bounded._deadline = time.monotonic() + seconds
+        return bounded
+
+    # ---- the port ---------------------------------------------------------------------
+
+    def stat(self, path: str) -> RemoteDocument | None:
+        """The entry, or `None` only on rmapi's own "does not exist" answer (exit 1).
+
+        Anything else that is not a readable JSON entry raises: an HTTP error,
+        an empty answer, another exit code, output without an id or version.
+        """
+        completed = self._run(("stat", _checked_folder(path)))
+        if completed.returncode == 1 and _NOT_FOUND in completed.output:
+            return None
+        if completed.returncode != 0:
+            raise NotebookDeliveryError(classify(completed.output), redact(completed.output))
+        try:
+            entry = json.loads(completed.stdout)
+        except ValueError:
+            raise NotebookDeliveryError("stat_unreadable") from None
+        if not isinstance(entry, dict):
+            raise NotebookDeliveryError("stat_unreadable")
+        document_id, version = entry.get("ID"), entry.get("Version")
+        modified = entry.get("ModifiedClient")
+        if (
+            not isinstance(document_id, str)
+            or not document_id
+            or isinstance(version, bool)
+            or not isinstance(version, int)
+        ):
+            raise NotebookDeliveryError("stat_unreadable")
+        return RemoteDocument(
+            document_id=document_id[:128],
+            version=version,
+            modified_client=modified[:64] if isinstance(modified, str) and modified else None,
+        )
+
+    def has_ink(self, path: str) -> bool:
+        name = _checked_folder(path).rpartition("/")[2]
+        _checked_name(name)
+        if self.stat(path) is None:
+            return False
+        with tempfile.TemporaryDirectory(prefix="my-pa-rmapi-get-") as work:
+            self._checked_call(("get", path), cwd=Path(work))
+            archives = [
+                entry
+                for entry in Path(work).iterdir()
+                if entry.is_file() and entry.suffix in (".rmdoc", ".zip")
+            ]
+            if len(archives) != 1 or archives[0].stat().st_size > MAX_DOCUMENT_BYTES:
+                raise NotebookDeliveryError("ink_unknown")
+            try:
+                with zipfile.ZipFile(archives[0]) as archive:
+                    names = archive.namelist()
+            except (zipfile.BadZipFile, OSError):
+                raise NotebookDeliveryError("ink_unknown") from None
+        return any(member.endswith(".rm") for member in names)
+
+    def put(self, folder: str, name: str, pdf: bytes) -> str:
+        folder = _checked_folder(folder)
+        name = _checked_name(name)
+        self._ensure_folder(folder)
+        with tempfile.TemporaryDirectory(prefix="my-pa-notebook-") as work:
+            local = Path(work) / f"{name}.pdf"
+            local.write_bytes(pdf)
+            local.chmod(0o600)
+            self._checked_call(("put", "--force", str(local), folder))
+        return f"{folder}/{name}"
+
+    # ---- internals --------------------------------------------------------------------
+
+    def _ensure_folder(self, folder: str) -> None:
+        parts = folder[1:].split("/")
+        for depth in range(len(parts)):
+            prefix = "/" + "/".join(parts[: depth + 1])
+            if self.stat(prefix) is None:
+                self._checked_call(("mkdir", prefix))
+
+    def _checked_call(self, arguments: Sequence[str], *, cwd: Path | None = None) -> None:
+        """Run rmapi once; any non-zero exit raises its closed code."""
+        completed = self._run(arguments, cwd=cwd)
+        if completed.returncode != 0:
+            raise NotebookDeliveryError(classify(completed.output), redact(completed.output))
+
+    def _run(self, arguments: Sequence[str], *, cwd: Path | None = None) -> _Completed:
+        """Run rmapi once (module docstring); a timeout or a missing binary raises.
+
+        Under `with_time_left` the timeout is min(the configured one, the time
+        left), and a call the cap ends is `budget_exhausted`, not `timeout`.
+        """
+        timeout, capped = self._timeout, False
+        if self._deadline is not None:
+            left = self._deadline - time.monotonic()
+            if left <= 0:
+                raise NotebookDeliveryError("budget_exhausted")
+            if left < timeout:
+                timeout, capped = left, True
+        self._cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="my-pa-rmapi-home-") as home:
+            environment = {
+                "RMAPI_CONFIG": str(self._config),
+                "HOME": home,
+                "XDG_CONFIG_HOME": home,
+                "XDG_CACHE_HOME": str(self._cache),
+                "PATH": _PATH,
+                "LANG": "C.UTF-8",
+                # rmapi's own temporary files go where ours do (the overlay's
+                # dedicated tmpfs, not the small /tmp).
+                "TMPDIR": tempfile.gettempdir(),
+            }
+            try:
+                completed = self._run_process(
+                    [self._binary, *arguments],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=timeout,
+                    env=environment,
+                    cwd=str(cwd) if cwd is not None else home,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                raise NotebookDeliveryError("budget_exhausted" if capped else "timeout") from None
+            except (FileNotFoundError, PermissionError):
+                raise NotebookDeliveryError("rmapi_missing") from None
+        stdout = (completed.stdout or b"").decode("utf-8", "replace")
+        stderr = (completed.stderr or b"").decode("utf-8", "replace")
+        return _Completed(completed.returncode, stdout, f"{stdout} {stderr}")

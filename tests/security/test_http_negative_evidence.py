@@ -2628,6 +2628,8 @@ SCOPED_CAPABILITIES = [
         *STATUS_OVERRIDE_CAPABILITIES,
         # PREPLOOP WP1: the Meeting record (scopeless; the caller's own Meetings).
         *MEETING_RECORD_CAPABILITIES,
+        # WP-LMR-2: semantic search (scopeless; the caller's own index).
+        *SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD,
     }
 ]
 

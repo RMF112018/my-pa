@@ -17169,6 +17169,8 @@ class NotebookDeliveryStatus(StrEnum):
     DELIVERED = "delivered"
     FAILED = "failed"
     SKIPPED = "skipped"
+    #: Written before `put`, so a crash mid-upload is verified, never blindly redone.
+    UPLOADING = "uploading"
 
 
 @dataclass(frozen=True, slots=True)
@@ -17176,7 +17178,8 @@ class NotebookMeetingInput:
     """One Meeting as the notebook builder reads it (spec section 2.3).
 
     `attendee_emails` holds each active attendee's normalized email, or `None`
-    for an attendee known only by name or Entity. `prep_version_number` is the
+    for an attendee known only by name or Entity; an attendee who declined is
+    not listed. `prep_version_number` is the
     current prep head's number, 0 when the Meeting has no prep (the spec's
     fallback markdown is used and `prep_markdown` is `None`).
     """
@@ -17209,6 +17212,12 @@ class NotebookDeliveryRecord:
     delivered_at: datetime | None
     created_at: datetime
     updated_at: datetime
+    #: sha256 over the build's inputs (layout version, Meeting fields, prep, Field Notes).
+    input_sha256: str | None = None
+    #: The cloud document as `stat` saw it right after our upload.
+    remote_id: str | None = None
+    remote_version: int | None = None
+    remote_modified_client: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -17256,6 +17265,15 @@ class MeetingNotebookRepository(ABC):
         self, principal_id: str, meeting_id: str, kind: NotebookDeliveryKind
     ) -> NotebookDeliveryRecord | None:
         """The row of that Meeting and kind with the highest prep version, or `None`."""
+
+    @abstractmethod
+    def last_upload(
+        self, principal_id: str, meeting_id: str, remote_path: str
+    ) -> NotebookDeliveryRecord | None:
+        """The latest row of that Meeting recording our upload to `remote_path`, or `None`.
+
+        Any kind and prep version; only rows with a recorded cloud identity.
+        """
 
     @abstractmethod
     def save_delivery(self, principal_id: str, record: NotebookDeliveryRecord) -> None:

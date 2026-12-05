@@ -48,6 +48,7 @@ __all__ = [
     "FIELD_NOTES_MISSING_MARKER",
     "GRAY",
     "INK",
+    "LAYOUT_VERSION",
     "LIGHT",
     "NO_PREP_MARKDOWN",
     "PAGE_HEIGHT",
@@ -90,6 +91,10 @@ LIGHT: Final = 0.7020
 BAR: Final = 0.9529
 
 AUTHOR: Final = "my-pa for RMF"
+#: The builder-and-renderer version, part of every notebook's input digest (review
+#: round 1, finding 2): bump it whenever a change to this module or to the renderer
+#: changes the bytes built from the same inputs, so existing notebooks are rebuilt.
+LAYOUT_VERSION: Final = "rmnb-layout-1"
 
 #: Section 2.4: the exact markdown used when a Meeting has no current prep.
 NO_PREP_MARKDOWN: Final = (

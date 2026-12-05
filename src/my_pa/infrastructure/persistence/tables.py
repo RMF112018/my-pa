@@ -16069,7 +16069,7 @@ meeting_record_ready_pairs = Table(
 #: uploader failure or a skip reason), never tool output. Mutable: the cycle
 #: step rewrites a row as its attempts progress.
 NOTEBOOK_DELIVERY_KINDS: Final = frozenset({"regular", "standup_prep_only", "standup_combined"})
-NOTEBOOK_DELIVERY_STATUSES: Final = frozenset({"delivered", "failed", "skipped"})
+NOTEBOOK_DELIVERY_STATUSES: Final = frozenset({"delivered", "failed", "skipped", "uploading"})
 
 meeting_notebook_deliveries = Table(
     "meeting_notebook_deliveries",
@@ -16088,6 +16088,10 @@ meeting_notebook_deliveries = Table(
     Column("delivered_at", DateTime(timezone=True)),
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
+    Column("input_sha256", Text),
+    Column("remote_id", Text),
+    Column("remote_version", Integer),
+    Column("remote_modified_client", Text),
     PrimaryKeyConstraint(
         "principal_id",
         "meeting_id",
@@ -16129,6 +16133,26 @@ meeting_notebook_deliveries = Table(
         name="an_undelivered_meeting_notebook_says_why",
     ),
     CheckConstraint("updated_at >= created_at", name="a_meeting_notebook_updates_after_it_is_made"),
+    CheckConstraint(
+        f"input_sha256 IS NULL OR input_sha256 ~ '{_MEETING_DIGEST}'",
+        name="a_meeting_notebook_input_digest_is_sha256",
+    ),
+    CheckConstraint(
+        "remote_id IS NULL OR length(remote_id) BETWEEN 1 AND 128",
+        name="a_meeting_notebook_remote_id_is_bounded",
+    ),
+    CheckConstraint(
+        "remote_version IS NULL OR remote_version >= 0",
+        name="a_meeting_notebook_remote_version_is_not_negative",
+    ),
+    CheckConstraint(
+        "remote_modified_client IS NULL OR length(remote_modified_client) BETWEEN 1 AND 64",
+        name="a_meeting_notebook_remote_mtime_is_bounded",
+    ),
+    CheckConstraint(
+        "(remote_id IS NULL) = (remote_version IS NULL)",
+        name="a_meeting_notebook_remote_identity_is_whole",
+    ),
     ForeignKeyConstraint(
         ["meeting_id", "principal_id"],
         [f"{SCHEMA}.meetings.meeting_id", f"{SCHEMA}.meetings.principal_id"],

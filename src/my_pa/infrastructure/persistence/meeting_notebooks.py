@@ -80,6 +80,10 @@ def _record(row: RowMapping) -> NotebookDeliveryRecord:
         delivered_at=row["delivered_at"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+        input_sha256=row["input_sha256"],
+        remote_id=row["remote_id"],
+        remote_version=row["remote_version"],
+        remote_modified_client=row["remote_modified_client"],
     )
 
 
@@ -125,6 +129,8 @@ class SqlMeetingNotebookRepository(MeetingNotebookRepository):
             .where(
                 meeting_attendees.c.meeting_id.in_(ids),
                 meeting_attendees.c.removed_at.is_(None),
+                # A declined attendee is not someone the notebook is for (review nit).
+                meeting_attendees.c.response_status != "declined",
             )
             .order_by(meeting_attendees.c.meeting_id, meeting_attendees.c.attendee_id)
         ):
@@ -229,6 +235,26 @@ class SqlMeetingNotebookRepository(MeetingNotebookRepository):
         )
         return None if row is None else _record(row)
 
+    def last_upload(
+        self, principal_id: str, meeting_id: str, remote_path: str
+    ) -> NotebookDeliveryRecord | None:
+        row = (
+            self._connection.execute(
+                select(deliveries)
+                .where(
+                    _mine(deliveries, principal_id),
+                    deliveries.c.meeting_id == meeting_id,
+                    deliveries.c.remote_path == remote_path,
+                    deliveries.c.remote_id.is_not(None),
+                )
+                .order_by(deliveries.c.updated_at.desc(), deliveries.c.prep_version_number.desc())
+                .limit(1)
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return None if row is None else _record(row)
+
     def save_delivery(self, principal_id: str, record: NotebookDeliveryRecord) -> None:
         values: dict[str, object] = {
             "meeting_id": record.meeting_id,
@@ -244,6 +270,10 @@ class SqlMeetingNotebookRepository(MeetingNotebookRepository):
             "delivered_at": record.delivered_at,
             "created_at": record.created_at,
             "updated_at": record.updated_at,
+            "input_sha256": record.input_sha256,
+            "remote_id": record.remote_id,
+            "remote_version": record.remote_version,
+            "remote_modified_client": record.remote_modified_client,
         }
         statement = pg_insert(deliveries).values(**_bound(deliveries, principal_id, values))
         replaced = {
@@ -258,6 +288,10 @@ class SqlMeetingNotebookRepository(MeetingNotebookRepository):
                 "next_attempt_at",
                 "delivered_at",
                 "updated_at",
+                "input_sha256",
+                "remote_id",
+                "remote_version",
+                "remote_modified_client",
             )
         }
         self._connection.execute(

@@ -14,11 +14,14 @@ WP1). In order it:
 2. creates `meeting_notebook_deliveries` -- one row per (Meeting, prep version,
    notebook kind), partitioned by `principal_id` like its Meeting siblings:
    what was built (`pdf_sha256`, `page_count`), where it went (`remote_path`),
-   the outcome (`status` `delivered`, `failed` or `skipped`, with a closed
-   `reason_code`), the retry state (`attempts`, `next_attempt_at`) and the
-   timestamps. The primary key is the key, so a notebook is recorded once per
-   prep version and kind, and a delivered row with the same bytes is what stops
-   a second upload. Mutable by design: the cycle step rewrites a row as its
+   the outcome (`status` `delivered`, `failed`, `skipped` or `uploading`, with a
+   closed `reason_code`), the retry state (`attempts`, `next_attempt_at`), the
+   digest of the build's inputs (`input_sha256`), the cloud document as `stat`
+   saw it right after our upload (`remote_id`, `remote_version`,
+   `remote_modified_client`) and the timestamps. The primary key is the key, so
+   a notebook is recorded once per prep version and kind; a delivered row with
+   the same inputs is what stops a second upload, and the recorded cloud
+   version is what refuses to replace a notebook someone else has touched. Mutable by design: the cycle step rewrites a row as its
    attempts progress, so there is no append-only guard;
 3. restates `file_workspace_versions.a_file_version_cause_is_known` with
    `meeting_notebooks.nas_copy` added to the two causes `640aaacc78e8` admitted:
@@ -71,6 +74,10 @@ _DELIVERIES_DDL: Final = """
       delivered_at TIMESTAMP WITH TIME ZONE,
       created_at TIMESTAMP WITH TIME ZONE NOT NULL,
       updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
+      input_sha256 TEXT,
+      remote_id TEXT,
+      remote_version INTEGER,
+      remote_modified_client TEXT,
       CONSTRAINT meeting_notebook_deliveries_pkey PRIMARY KEY (principal_id, meeting_id,
         prep_version_number, kind),
       CONSTRAINT principal_id_is_an_opaque_identifier CHECK (principal_id ~
@@ -82,7 +89,7 @@ _DELIVERIES_DDL: Final = """
       CONSTRAINT a_meeting_notebook_kind_is_known CHECK (kind IN ('regular',
         'standup_combined', 'standup_prep_only')),
       CONSTRAINT a_meeting_notebook_status_is_known CHECK (status IN ('delivered', 'failed',
-        'skipped')),
+        'skipped', 'uploading')),
       CONSTRAINT a_meeting_notebook_reason_is_a_token CHECK (reason_code IS NULL OR
         reason_code ~ '^[a-z][a-z0-9_]{0,63}$'),
       CONSTRAINT a_meeting_notebook_digest_is_sha256 CHECK (pdf_sha256 IS NULL OR pdf_sha256 ~
@@ -98,6 +105,16 @@ _DELIVERIES_DDL: Final = """
       CONSTRAINT an_undelivered_meeting_notebook_says_why CHECK (status = 'delivered' OR
         reason_code IS NOT NULL),
       CONSTRAINT a_meeting_notebook_updates_after_it_is_made CHECK (updated_at >= created_at),
+      CONSTRAINT a_meeting_notebook_input_digest_is_sha256 CHECK (input_sha256 IS NULL OR
+        input_sha256 ~ '^[0-9a-f]{64}$'),
+      CONSTRAINT a_meeting_notebook_remote_id_is_bounded CHECK (remote_id IS NULL OR
+        length(remote_id) BETWEEN 1 AND 128),
+      CONSTRAINT a_meeting_notebook_remote_version_is_not_negative CHECK (remote_version IS
+        NULL OR remote_version >= 0),
+      CONSTRAINT a_meeting_notebook_remote_mtime_is_bounded CHECK (remote_modified_client IS
+        NULL OR length(remote_modified_client) BETWEEN 1 AND 64),
+      CONSTRAINT a_meeting_notebook_remote_identity_is_whole CHECK ((remote_id IS NULL) =
+        (remote_version IS NULL)),
       CONSTRAINT a_meeting_notebook_belongs_to_a_meeting_of_its_principal FOREIGN KEY
         (meeting_id, principal_id) REFERENCES knowledge.meetings (meeting_id, principal_id) ON
         DELETE RESTRICT

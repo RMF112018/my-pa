@@ -323,6 +323,8 @@ _SCOPELESS: frozenset[Capability] = frozenset(
         # file of the configured files workspace, never a configured source.
         Capability.MEETINGS_TRANSCRIPT_ATTACH,
         Capability.MEETINGS_RECORD_READ,
+        # WP-LMR-2: the index of the caller's own partition, never a source.
+        Capability.KNOWLEDGE_SEMANTIC_SEARCH,
         # WP-CEREF: a pairing names a Project and a Constraint, never a source.
         Capability.CONSTRAINT_EXTERNAL_REFS_LIST,
         Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE,

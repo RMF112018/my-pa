@@ -262,7 +262,7 @@ def test_full_plane_effective_target_is_one_hundred_forty_nine() -> None:
     """
     composed = composed_capabilities(IMPLEMENTED, _FULL_PLANES)
     desired = desired_effective_capabilities(composed)
-    assert len(desired) == 186  # PREPLOOP WP1: +2
+    assert len(desired) == 187  # PREPLOOP WP1: +2, WP-LMR-2: +1
     assert Capability.MEETINGS_PROVIDER_BIND in desired
     assert Capability.REPORTS_PUBLISH in desired
     assert desired >= _WP06_TRANSFER
@@ -285,7 +285,7 @@ def test_default_plane_effective_target_is_eighty_three() -> None:
     # and v12's eleven Reports Modernization names (`reports.publish`, the five
     # report management names and the five `reports.transfer.*` names), and
     # v15's `meetings.provider.bind`, and v16's review and reconcile.
-    assert len(desired) == 120  # PREPLOOP WP1: +2
+    assert len(desired) == 121  # PREPLOOP WP1: +2, WP-LMR-2: +1
     assert Capability.MEETINGS_PROVIDER_BIND in desired
     assert desired >= _WP06_TRANSFER
     assert Capability.REPORTS_PUBLISH in desired
@@ -1432,7 +1432,8 @@ def test_v25_adds_exactly_the_two_meeting_record_names_on_every_composition() ->
     ChatGPT and Grok (grant parity). The grants and the profile activation stay
     operator-gated; nothing here issues one.
     """
-    assert CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v25"
+    # WP-LMR-2 moved the current profile on to v26; v25's own additions hold.
+    assert CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v26"
     for capability, purpose, write in (
         (Capability.MEETINGS_TRANSCRIPT_ATTACH, Purpose.MEETING_AUTHORING, True),
         (Capability.MEETINGS_RECORD_READ, Purpose.MEETING_RECORD_READ, False),
@@ -1482,7 +1483,7 @@ def test_a_v24_converged_client_plans_exactly_the_two_meeting_record_adds() -> N
         scope=SCOPE,
     )
     assert not diff.is_healthy()
-    assert diff.profile_version == "chatllm-data-v25"
+    assert diff.profile_version == "chatllm-data-v26"  # WP-LMR-2: the current profile
     assert diff.add == _MEETING_RECORD
     assert diff.renew == frozenset()
     actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
@@ -1496,3 +1497,85 @@ def test_a_v24_converged_client_plans_exactly_the_two_meeting_record_adds() -> N
         True,
     )
     assert (read.kind, read.purpose, read.is_write) == ("add", Purpose.MEETING_RECORD_READ, False)
+
+
+# ---- WP-LMR-2 (chatllm-data-v26 = PREPLOOP WP1's v25 + semantic search) ----
+
+_SEMANTIC_SEARCH = frozenset({Capability.KNOWLEDGE_SEMANTIC_SEARCH})
+
+
+def test_v26_adds_exactly_semantic_search_on_every_composition() -> None:
+    """chatllm-data-v26 = v25 (PREPLOOP WP1) + `knowledge.semantic_search`.
+
+    `DATA_REQUIRED` on the core plane, no switch: a read under its own purpose
+    `semantic_search_read`. The local model absent is a runtime `unavailable`, and
+    each source kind is admitted at request time only under the caller's own read
+    grant for it, so no plane is a prerequisite. Across every composition (each
+    of the 14 plane switches on and off) removing it leaves exactly the v25
+    desired set, and v25's Meeting record names are desired exactly where v25
+    desires them. One profile serves ChatLLM, ChatGPT, Grok and Claude (grant
+    parity); the grants stay operator-gated and nothing here issues one.
+    """
+    assert CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v26"
+    capability = Capability.KNOWLEDGE_SEMANTIC_SEARCH
+    policy = CHATLLM_CAPABILITY_POLICY[capability]
+    assert policy.classification is ChatLLMCapabilityClass.DATA_REQUIRED
+    assert policy.composition_prerequisite is ChatLLMCompositionPrerequisite.ALWAYS
+    assert chatllm_grant_purpose(capability) is Purpose.SEMANTIC_SEARCH_READ
+    assert resolve_remote_purpose(capability, None) is Purpose.SEMANTIC_SEARCH_READ
+    assert not is_write_capability(capability)
+    names = (
+        "managed_documents",
+        "relationship_intelligence",
+        "relationship_intelligence_writes",
+        "relationship_memory",
+        "constraints",
+        "knowledge_assertions",
+        "lineage",
+        "program_reporting",
+        "schedule",
+        "schedule_scenarios",
+        "files_workspace",
+        "communications",
+        "schedule_p6",
+        "project_reports",
+    )
+    for bits in range(1 << len(names)):
+        planes = ChatLLMCompositionPlanes(
+            **{name: bool(bits & (1 << index)) for index, name in enumerate(names)}
+        )
+        v26 = desired_effective_capabilities(composed_capabilities(frozenset(Capability), planes))
+        v25 = desired_effective_capabilities(
+            composed_capabilities(frozenset(Capability) - _SEMANTIC_SEARCH, planes)
+        )
+        assert v26 - v25 == _SEMANTIC_SEARCH, planes
+        assert v26 & _MEETING_RECORD == v25 & _MEETING_RECORD, planes
+
+
+def test_a_v25_converged_client_plans_exactly_the_semantic_search_add() -> None:
+    """A client converged on v25 (PREPLOOP WP1) needs exactly the one new read grant."""
+    composed = composed_capabilities(IMPLEMENTED, _FULL_PLANES)
+    desired = desired_effective_capabilities(composed)
+    assert desired >= _SEMANTIC_SEARCH | _MEETING_RECORD
+    grants = tuple(_grant(capability) for capability in desired - _SEMANTIC_SEARCH)
+    diff = diff_chatllm_data_profile(
+        implemented=IMPLEMENTED,
+        composed=composed,
+        grants=grants,
+        now=NOW,
+        resource=RESOURCE,
+        scope=SCOPE,
+    )
+    assert not diff.is_healthy()
+    assert diff.profile_version == "chatllm-data-v26"
+    assert diff.add == _SEMANTIC_SEARCH
+    assert diff.renew == frozenset()
+    actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
+    added = {action.capability: action for action in actions if action.kind != "noop"}
+    assert set(added) == _SEMANTIC_SEARCH
+    action = added[Capability.KNOWLEDGE_SEMANTIC_SEARCH]
+    assert (action.kind, action.purpose, action.is_write) == (
+        "add",
+        Purpose.SEMANTIC_SEARCH_READ,
+        False,
+    )

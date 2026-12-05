@@ -965,6 +965,13 @@ class SafeDetail(StrEnum):
     TRANSCRIPT_LIMIT = "transcript_limit"
     HASH_MISMATCH = "hash_mismatch"
     PATH_OUTSIDE_ROOT = "path_outside_root"
+    #: WP-LMR-2: the request fields of `knowledge.semantic_search` and its
+    #: `unavailable` (the local model is off, asleep or failed: use the keyword
+    #: searches). `QUERY`, `PROJECT_ID`, `FROM_UTC`, `TO_UTC` and `LIMIT` are reused.
+    SOURCE_KINDS = "source_kinds"
+    INCLUDE_DERIVED = "include_derived"
+    LOCAL_MODEL = "local_model"
+    USE_KEYWORD_SEARCH = "use_keyword_search"
 
 
 #: The complete set of sentences a public error may carry. Flat on purpose: a

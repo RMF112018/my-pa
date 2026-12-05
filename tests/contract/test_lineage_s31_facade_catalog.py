@@ -226,6 +226,8 @@ def test_non_lineage_tool_annotations_are_unchanged() -> None:
         - {name for name in _tools() if name.startswith("constraint_signals.")}
         # PREPLOOP WP1: the two Meeting record names are new.
         - {Capability.MEETINGS_TRANSCRIPT_ATTACH.value, Capability.MEETINGS_RECORD_READ.value}
+        # WP-LMR-2: `knowledge.semantic_search` is new.
+        - {Capability.KNOWLEDGE_SEMANTIC_SEARCH.value}
     )
     assert len(others) == 192
     for name in sorted(others):

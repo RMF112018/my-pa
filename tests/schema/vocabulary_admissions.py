@@ -120,6 +120,9 @@ CAPABILITY_ADMISSIONS: Final[Mapping[str, tuple[str, frozenset[str]]]] = Mapping
             "7e4b1c9d2a60",
             frozenset({"meetings.transcript.attach", "meetings.record.read"}),
         ),
+        # WP-LMR-2: the semantic search revision. The domain declares the name in
+        # the same change.
+        "semantic_search": ("21384d55cef8", frozenset({"knowledge.semantic_search"})),
     }
 )
 
@@ -144,6 +147,8 @@ PURPOSE_ADMISSIONS: Final[Mapping[str, tuple[str, frozenset[str]]]] = MappingPro
         ),
         # PREPLOOP WP1: the Meeting record revision.
         "meeting_record_read": ("7e4b1c9d2a60", frozenset({"meeting_record_read"})),
+        # WP-LMR-2: the semantic search revision.
+        "semantic_search_read": ("21384d55cef8", frozenset({"semantic_search_read"})),
     }
 )
 

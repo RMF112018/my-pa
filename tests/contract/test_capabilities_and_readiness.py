@@ -261,6 +261,7 @@ def test_capability_names_match_the_published_contract() -> None:
         "constraint_signals.review",
         "meetings.transcript.attach",
         "meetings.record.read",
+        "knowledge.semantic_search",
         "meetings.create",
         "meetings.read",
         "meetings.list",

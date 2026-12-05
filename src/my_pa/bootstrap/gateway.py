@@ -212,6 +212,7 @@ from my_pa.application.session_service_auth import (
 from my_pa.application.webauthn_bff_attestation import verify_webauthn_attestation
 from my_pa.bootstrap.apple_machine_control import SqlAppleMachineControl
 from my_pa.bootstrap.goodnotes_rollout import allowed_activation_steps
+from my_pa.bootstrap.local_model import index_reader, local_model
 from my_pa.bootstrap.settings import AuthMode, Settings
 from my_pa.contracts.ports import (
     FileHandleFetcher,
@@ -1818,6 +1819,22 @@ def build_gateway_runtime(
             # (empty is the attach off) and the Meetings folder inside it.
             meeting_transcripts_workspace_id=settings.meeting_transcripts_workspace_id or None,
             meeting_transcripts_prefix=settings.meeting_transcripts_prefix,
+            # WP-LMR-2: the local model and the read-only vector index, only while
+            # `MY_PA_LOCAL_MODEL_ENABLED` is on and never in a restricted
+            # composition (an injected `data_engine` is a fixed MCP database role
+            # holding no privilege on the index or its sources). Absent, the
+            # search answers `unavailable`.
+            local_model=(
+                local_model(settings, for_queries=True)
+                if settings.local_model_enabled and data_engine is None
+                else None
+            ),
+            local_model_embed_model=settings.local_model_embed_model,
+            semantic_index=(
+                index_reader(work_engine)
+                if settings.local_model_enabled and data_engine is None
+                else None
+            ),
         ),
         principal=principal,
         authenticate=entra_authenticator(settings, control_engine) if entra else None,

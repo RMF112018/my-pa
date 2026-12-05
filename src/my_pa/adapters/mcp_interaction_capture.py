@@ -747,7 +747,7 @@ class _Body:
 #: the stored body nor its digest reflects the content; a body that is not JSON
 #: is not stored at all. PREPLOOP WP1: `meetings.record.read` answers notes and
 #: transcript text under `text` keys, omitted the same way. WP-LMR-2:
-#: `knowledge.semantic_search` answers source text (mail, transcripts, captures)
+#: `knowledge.semantic_search` answers source text (mail, transcripts, capture text)
 #: under `snippet` keys -- in `structuredContent` too, not only inside the
 #: `TextContent.text` wrapping -- so `snippet` is an omitted key as well.
 _TEXT_OMITTED_REQUESTS: Final = frozenset({"files.write_text"})

@@ -110,6 +110,9 @@ accept.
     `application.embedding_sweep.IndexSweep` against the owner's local model at
     `MY_PA_LOCAL_MODEL_URL`, with one counts-only line (`vector_index.sweep`).
     The model asleep or unreachable is a counted skip; the step never fails.
+    With the switch off and `MY_PA_LOCAL_MODEL_INDEX_CAPTURES` off, the same
+    interval and lock run a model-free purge of the owner-gated kinds' rows
+    instead (`vector_index.purge`), whenever the plane runs for another switch.
 
   Either ingestion step polls at fixed daily slots instead of every interval
   when its `MY_PA_COMMUNICATIONS_INGEST_POLL_AT` or
@@ -169,7 +172,7 @@ from types import FrameType, MappingProxyType
 from typing import Final
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import Engine, select
 
 from my_pa.application.capture_lifecycle import always_eligible
 from my_pa.application.communications_status import CommunicationsRestatus
@@ -192,7 +195,7 @@ from my_pa.bootstrap.communications_ingest import (
     meeting_sync_applier,
 )
 from my_pa.bootstrap.gateway import local_principal
-from my_pa.bootstrap.local_model import index_sweep
+from my_pa.bootstrap.local_model import gated_purge, index_sweep
 from my_pa.bootstrap.project_reports import project_reports_lifecycle, rederiver
 from my_pa.bootstrap.settings import AuthMode, Settings, load_settings, parse_poll_at
 from my_pa.contracts.ports import FileWorkspaceRootError, IngestRunOutcome
@@ -560,6 +563,42 @@ def _vector_index_step(sweep: IndexSweep, principal_id: str, seconds: int) -> In
     )
 
 
+def _purge_gated(purge: Callable[[str], IndexSweepReport], principal_id: str) -> bool:
+    """Run one model-free purge of the owner-gated kinds without ever failing the step."""
+    try:
+        report = purge(principal_id)
+        _log_line({"event": "vector_index.purge", "counts": dict(sorted(report.counts.items()))})
+    except Exception:
+        _log_line({"event": "vector_index.purge", "counts": {"run_failed": 1}})
+    return True
+
+
+def vector_index_steps(settings: Settings, engine: Engine, principal_id: str) -> list[IntervalStep]:
+    """The vector index's step on the cycles plane, if any.
+
+    `MY_PA_LOCAL_MODEL_ENABLED` on: the sweep (which purges the gated kinds itself
+    while `MY_PA_LOCAL_MODEL_INDEX_CAPTURES` is off). Off, with the capture gate off:
+    a model-free purge of the gated kinds' rows on the same interval and lock, so
+    switching the index off never leaves capture or assertion rows behind (it runs
+    whenever the plane does). Off, with the gate on: nothing.
+    """
+    seconds = settings.local_model_index_interval_seconds
+    if settings.local_model_enabled:
+        return [_vector_index_step(index_sweep(settings, engine), principal_id, seconds)]
+    if settings.local_model_index_captures:
+        return []
+    purge = gated_purge(engine)
+    return [
+        IntervalStep(
+            name="vector_index_purge",
+            event="vector_index",
+            lock_key=VECTOR_INDEX_LOCK_KEY,
+            interval_seconds=seconds,
+            run_once=lambda: _purge_gated(purge, principal_id),
+        )
+    ]
+
+
 def _comms_ingest_step(
     lifecycle: IngestionLifecycle,
     applier: MeetingSyncApplier,
@@ -776,14 +815,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
                     ),
                 )
             )
-        if settings.local_model_enabled:
-            steps.append(
-                _vector_index_step(
-                    index_sweep(settings, engine),
-                    local_principal().principal_id,
-                    settings.local_model_index_interval_seconds,
-                )
-            )
+        steps.extend(vector_index_steps(settings, engine, local_principal().principal_id))
         stop = threading.Event()
         _install_stop_handlers(stop)
         run = run_scheduler_steps(

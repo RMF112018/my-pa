@@ -23,6 +23,7 @@ from sqlalchemy import Engine, delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 from my_pa.application.embedding_sweep import IndexSweep
+from my_pa.bootstrap.local_model import gated_purge
 from my_pa.contracts.local_model import (
     EmbedRequest,
     EmbedResult,
@@ -42,7 +43,7 @@ from my_pa.infrastructure.persistence.embedding_chunks import (
     pack_vector,
     unpack_vector,
 )
-from my_pa.infrastructure.persistence.tables import embedding_chunks, tasks
+from my_pa.infrastructure.persistence.tables import embedding_chunks, meetings, tasks
 from tests.database.communications_search_world import World as MailWorld
 from tests.database.test_meeting_record import V1_ONE, V1_TWO
 from tests.database.test_meeting_record import World as MeetingWorld
@@ -72,7 +73,7 @@ class FakeModel:
         self.texts: list[str] = []
         self.up = True
 
-    def available(self) -> bool:
+    def available(self, *, fresh: bool = False) -> bool:
         return self.up
 
     def embed(self, request: EmbedRequest) -> EmbedResult:
@@ -373,7 +374,8 @@ def test_a_current_transcript_is_indexed_between_utterances_with_locators(
         ).all()
     [row] = stored
     text = first["content_text"]
-    assert row.source_id == first["transcript_id"] and row.source_version == "1"
+    assert row.source_id == first["transcript_id"]
+    assert row.source_version.startswith("1:m")  # its number, then its meeting's version
     assert row.item_time == datetime(2026, 12, 3, 15, 0, tzinfo=UTC)
     assert row.locator == {
         "start_char": text.index("[00:00:01]"),
@@ -399,7 +401,8 @@ def test_a_current_transcript_is_indexed_between_utterances_with_locators(
                 embedding_chunks.c.source_kind == "meeting_transcript"
             )
         ).all()
-    assert [tuple(row) for row in kept] == [(second["transcript_id"], "2")]
+    [(kept_id, kept_version)] = [tuple(row) for row in kept]
+    assert kept_id == second["transcript_id"] and kept_version.startswith("2:m")
     # Another Principal's sweep reads none of it and removes none of it.
     sweeper(world.engine, FakeModel()).sweep(world.theirs)
     theirs = rows(world.engine, world.theirs)
@@ -407,37 +410,103 @@ def test_a_current_transcript_is_indexed_between_utterances_with_locators(
     assert (
         "meeting_transcript",
         second["transcript_id"],
-        "2",
+        kept_version,
         0,
     ) in rows(world.engine, world.mine)
 
 
-def test_the_capture_gate_deletes_gated_rows_when_off_and_reads_them_when_on(
+def test_with_the_gate_on_gated_kinds_are_read_like_any_other(migrated_engine: Engine) -> None:
+    _place(migrated_engine, "cap_lmrgate0001", _unit(1, 0), kind=SemanticSourceKind.CAPTURE)
+    # No such capture exists, so its row goes as vanished, by the ordinary path.
+    on = sweeper(migrated_engine, FakeModel(), index_captures=True).sweep(PRINCIPAL_A)
+    assert "gated_chunks_removed" not in on.counts
+    assert on.counts["sources_removed"] == 1
+
+
+def test_with_the_gate_off_gated_rows_go_even_while_the_model_is_asleep(
     migrated_engine: Engine,
 ) -> None:
     """P00-OD-006: captures and assertions are indexed only when the owner opts in."""
     _place(migrated_engine, "cap_lmrgate0001", _unit(1, 0), kind=SemanticSourceKind.CAPTURE)
     _place(
-        migrated_engine,
-        "kas_lmrgate0001",
-        _unit(0, 1),
-        kind=SemanticSourceKind.KNOWLEDGE_ASSERTION,
-        model="other:model",
+        migrated_engine, "kas_lmrgate0001", _unit(0, 1), kind=SemanticSourceKind.KNOWLEDGE_ASSERTION
     )
-    # On: the gated kinds are read like any other. No such capture exists, so its
-    # row goes as vanished, by the ordinary path, not by the gate.
-    on = sweeper(migrated_engine, FakeModel(), index_captures=True).sweep(PRINCIPAL_A)
-    assert "gated_chunks_removed" not in on.counts
-    assert on.counts["sources_removed"] >= 1
-    remaining = {kind for kind, _, _, _ in rows(migrated_engine, PRINCIPAL_A)}
-    assert "knowledge_assertion" in remaining  # another model's row: not this sweep's
-    _place(migrated_engine, "kept_task", _unit(1, 1))
-    # Off (the default), even with the model asleep: every gated row goes, any model,
-    # and nothing else is touched.
     asleep = FakeModel()
     asleep.up = False
     off = sweeper(migrated_engine, asleep).sweep(PRINCIPAL_A)
-    assert off.counts == {"gated_chunks_removed": 1, "skipped_unavailable": 1}
-    remaining = {kind for kind, _, _, _ in rows(migrated_engine, PRINCIPAL_A)}
-    assert remaining.isdisjoint({"capture", "knowledge_assertion"})
-    assert "task" in remaining
+    assert off.counts == {"gated_chunks_removed": 2, "skipped_unavailable": 1}
+    assert rows(migrated_engine, PRINCIPAL_A) == []
+
+
+def test_switching_the_index_off_with_the_gate_off_purges_gated_rows(
+    migrated_engine: Engine,
+) -> None:
+    """The cycles plane's model-free purge (`MY_PA_LOCAL_MODEL_ENABLED` off)."""
+    task = seed_task(migrated_engine, PRINCIPAL_A, "A task that stays")
+    sweeper(migrated_engine, FakeModel()).sweep(PRINCIPAL_A)
+    _place(migrated_engine, "cap_lmrgate0001", _unit(1, 0), kind=SemanticSourceKind.CAPTURE)
+    _place(migrated_engine, "kas_other", _unit(1, 0), kind=SemanticSourceKind.KNOWLEDGE_ASSERTION)
+    report = gated_purge(migrated_engine)(PRINCIPAL_A)
+    assert report.counts == {"gated_chunks_removed": 2}
+    assert rows(migrated_engine, PRINCIPAL_A) == [("task", task, "1", 0)]
+    assert gated_purge(migrated_engine)(PRINCIPAL_A).counts == {}
+
+
+def test_rows_of_another_model_go_even_while_the_model_is_asleep(migrated_engine: Engine) -> None:
+    task = seed_task(migrated_engine, PRINCIPAL_A, "Pour the slab")
+    _place(migrated_engine, task, _unit(1, 0), model="older:model")
+    asleep = FakeModel()
+    asleep.up = False
+    report = sweeper(migrated_engine, asleep).sweep(PRINCIPAL_A)
+    assert report.counts["stale_model_chunks_removed"] == 1
+    assert rows(migrated_engine, PRINCIPAL_A) == []
+
+
+def test_a_vanished_source_loses_its_rows_under_every_model(migrated_engine: Engine) -> None:
+    _place(migrated_engine, "tsk_gone", _unit(1, 0))
+    _place(migrated_engine, "tsk_gone", _unit(1, 0), model="older:model")
+    with migrated_engine.begin() as connection:
+        removed = SqlChunkRepository(connection).delete_sources(
+            PRINCIPAL_A, SemanticSourceKind.TASK, None, ["tsk_gone"]
+        )
+    assert removed == 2
+    _place(migrated_engine, "tsk_gone", _unit(1, 0))
+    asleep = FakeModel()
+    asleep.up = False
+    report = sweeper(migrated_engine, asleep).sweep(PRINCIPAL_A)
+    assert report.counts["sources_removed"] == 1
+    assert rows(migrated_engine, PRINCIPAL_A) == []
+
+
+def test_a_meeting_edit_re_indexes_its_notes_and_transcript_with_its_new_details(
+    world: MeetingWorld,
+) -> None:
+    """Notes, prep and transcripts carry the meeting's title, Project and start."""
+    meeting = world.meeting(notes="# Agenda\nThe crane plan")
+    world.attach(meeting, world.put("lmr/edit.md", V1_ONE), V1_ONE)
+    sweep = sweeper(world.engine, FakeModel())
+    sweep.sweep(world.mine)
+    moved = datetime(2026, 12, 4, 9, 0, tzinfo=UTC)
+    with world.engine.begin() as connection:
+        connection.execute(
+            update(meetings)
+            .where(meetings.c.meeting_id == meeting)
+            .values(start_at=moved, version=meetings.c.version + 1)
+        )
+        version = connection.execute(
+            select(meetings.c.version).where(meetings.c.meeting_id == meeting)
+        ).scalar_one()
+    report = sweep.sweep(world.mine)
+    assert report.counts["sources_indexed"] >= 3  # the meeting, its notes, its transcript
+    with world.engine.begin() as connection:
+        stored = connection.execute(
+            select(
+                embedding_chunks.c.source_kind,
+                embedding_chunks.c.source_version,
+                embedding_chunks.c.item_time,
+            ).where(embedding_chunks.c.source_kind.in_(["meeting_note", "meeting_transcript"]))
+        ).all()
+    assert {row.source_kind for row in stored} == {"meeting_note", "meeting_transcript"}
+    for row in stored:
+        assert row.source_version.endswith(f":m{version}")
+        assert row.item_time == moved

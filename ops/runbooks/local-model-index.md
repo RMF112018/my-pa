@@ -23,10 +23,21 @@ WP-LMR-1 adds the following pieces:
   vectors.
 - **The sweep.** `application/embedding_sweep.py` runs as the `vector_index` step
   of the `cycles` worker plane, on its own advisory lock. Each pass:
-  - deletes the rows of sources that have vanished;
-  - re-embeds new and changed source versions, within an item budget and a time
-    budget shared fairly between kinds;
-  - logs one `vector_index.sweep` line with counts only.
+  - First, without needing the model, deletes three sets of rows: those of the
+    owner-gated kinds while their gate is off, those under any model other than
+    the configured one, and those of sources that have vanished (under every
+    model).
+  - Then, if the model answers, re-embeds new and changed source versions, within
+    an item budget and a time budget shared fairly between kinds. When a model
+    call fails while a fresh probe says the model is up, the batch is halved
+    until the failing source stands alone. Only that source is skipped and
+    counted as `sources_failed`, with `failed.<reason>`.
+  - Logs one `vector_index.sweep` line with counts only.
+- **The purge.** With `MY_PA_LOCAL_MODEL_ENABLED` off and
+  `MY_PA_LOCAL_MODEL_INDEX_CAPTURES` off, the same interval and lock run a
+  model-free purge of the gated kinds' rows instead (`vector_index.purge`). It
+  runs whenever the `cycles` plane runs for another switch, so turning the
+  index off never leaves capture or assertion rows behind.
 
 The indexed sources are mail, meetings, meeting notes and prep, current meeting
 transcripts, constraints, tasks, captures, entities, knowledge assertions,
@@ -40,7 +51,7 @@ files are not indexed yet. The per-kind rules live in
 | --- | --- | --- |
 | `MY_PA_LOCAL_MODEL_ENABLED` | `false` | Adds the `vector_index` step to the `cycles` plane. When it is on, `MY_PA_LOCAL_MODEL_URL` is required. |
 | `MY_PA_LOCAL_MODEL_URL` | empty | The runtime's base URL: `http(s)://host:port`, with no path, query or credentials. |
-| `MY_PA_LOCAL_MODEL_EMBED_MODEL` | `qwen3-embedding:0.6b` | The vector model. Rows are keyed by model name, so changing it re-embeds everything under the new name. Rows under the old name are left in place; delete them by model if they are not wanted. |
+| `MY_PA_LOCAL_MODEL_EMBED_MODEL` | `qwen3-embedding:0.6b` | The vector model. Rows are keyed by model name, so changing it re-embeds everything under the new name. Every pass deletes the rows of any other model name. This happens even while the Mac is asleep, so searches see an emptier index until re-embedding catches up. |
 | `MY_PA_LOCAL_MODEL_JUDGE_MODEL` | `gpt-oss:20b` | The judgement model. Nothing in WP-LMR-1 calls it. |
 | `MY_PA_LOCAL_MODEL_JUDGE_THINK` | `low` | The reasoning level sent to the judgement model: `low`, `medium` or `high`. `off` sends `false`, for models that accept only a boolean. |
 | `MY_PA_LOCAL_MODEL_TIMEOUT_S` | `60` | The timeout for one model call. |

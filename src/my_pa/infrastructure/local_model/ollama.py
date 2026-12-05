@@ -116,10 +116,10 @@ class OllamaLocalModel:
 
     # --- the port ----------------------------------------------------------------------
 
-    def available(self) -> bool:
+    def available(self, *, fresh: bool = False) -> bool:
         with self._lock:
             now = self._clock()
-            if self._probe is not None and now - self._probe[0] < self._probe_ttl:
+            if not fresh and self._probe is not None and now - self._probe[0] < self._probe_ttl:
                 return self._probe[1]
         try:
             answer = self._call("GET", "/api/version", None, timeout=_PROBE_TIMEOUT_S)

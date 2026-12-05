@@ -12,7 +12,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 
-from my_pa.application.embedding_sweep import IndexBudget, IndexSweep
+from my_pa.application.embedding_sweep import TEXT_BATCH, IndexBudget, IndexSweep
 from my_pa.contracts.local_model import (
     EmbedRequest,
     EmbedResult,
@@ -77,13 +77,20 @@ class _Repository:
         }
 
     def delete_sources(
-        self, principal_id: str, kind: SemanticSourceKind, model: str, source_ids: Sequence[str]
+        self,
+        principal_id: str,
+        kind: SemanticSourceKind,
+        model: str | None,
+        source_ids: Sequence[str],
     ) -> int:
         removed = 0
         for sid in source_ids:
             entry = self.index.pop((kind, sid), None)
             removed += entry[2] if entry else 0
         return removed
+
+    def delete_other_models(self, principal_id: str, model: str) -> int:
+        return 0  # this fake holds one model's rows; the database test covers others
 
     def delete_kind(self, principal_id: str, kind: SemanticSourceKind) -> int:
         gone = [key for key in self.index if key[0] is kind]
@@ -117,16 +124,23 @@ class _Model:
         self.calls = 0
         self.fail_after = fail_after
         self.bad_texts: set[str] = set()
+        #: Texts the runtime answers with an HTTP error while it stays up.
+        self.erroring_texts: set[str] = set()
+        self.fresh_probes = 0
 
-    def available(self) -> bool:
+    def available(self, *, fresh: bool = False) -> bool:
+        self.fresh_probes += fresh
         return self.up
 
     def embed(self, request: EmbedRequest) -> EmbedResult:
         self.calls += 1
         if self.fail_after is not None and self.calls > self.fail_after:
+            self.up = False  # the runtime went away: a fresh probe says so
             raise LocalModelUnavailable("unreachable")
+        if self.erroring_texts & set(request.texts):
+            raise LocalModelUnavailable("http_status_500")
         if self.bad_texts & set(request.texts):
-            raise LocalModelBadOutput("embed_vector_malformed")
+            raise LocalModelBadOutput("vector_malformed")
         return EmbedResult(
             vectors=tuple((1.0, 0.0) for _ in request.texts),
             model=MODEL,
@@ -159,11 +173,22 @@ def _tasks(count: int, prefix: str = "t") -> dict[str, tuple[str, str]]:
     return {f"{prefix}{n:04d}": ("1", f"Task text {n}") for n in range(count)}
 
 
-def test_an_asleep_model_is_a_counted_skip_that_reads_nothing() -> None:
+def test_an_asleep_model_is_a_counted_skip_that_embeds_nothing() -> None:
     repository = _Repository({SemanticSourceKind.TASK: _tasks(3)})
-    report = _sweep(repository, _Model(up=False)).sweep(PRINCIPAL)
-    assert report.counts == {"skipped_unavailable": 1}
+    model = _Model(up=False)
+    report = _sweep(repository, model).sweep(PRINCIPAL)
+    assert report.counts == {"skipped_unavailable": 1, "sources_pending": 3}
     assert repository.index == {}
+    assert model.calls == 0
+
+
+def test_cleanup_runs_while_the_model_is_asleep() -> None:
+    repository = _Repository({SemanticSourceKind.TASK: _tasks(2)})
+    _sweep(repository, _Model()).sweep(PRINCIPAL)
+    repository.sources[SemanticSourceKind.TASK] = {"t0000": ("1", "Task text 0")}
+    report = _sweep(repository, _Model(up=False)).sweep(PRINCIPAL)
+    assert report.counts == {"chunks_removed": 1, "skipped_unavailable": 1, "sources_removed": 1}
+    assert set(repository.index) == {(SemanticSourceKind.TASK, "t0000")}
 
 
 def test_a_pass_indexes_what_is_pending_and_a_second_pass_finds_nothing() -> None:
@@ -228,16 +253,26 @@ def test_a_new_version_replaces_and_a_vanished_source_is_removed() -> None:
     assert repository.index == {(SemanticSourceKind.TASK, "t0000"): ("2", CHUNKING_VERSION, 1)}
 
 
-def test_a_bad_answer_and_an_empty_text_are_not_retried_by_the_same_process() -> None:
+def test_a_bad_answer_skips_only_its_own_source_and_neither_is_retried() -> None:
     repository = _Repository(
-        {SemanticSourceKind.TASK: {"bad": ("1", "poison"), "empty": ("1", "   ")}}
+        {
+            SemanticSourceKind.TASK: {
+                "bad": ("1", "poison"),
+                "empty": ("1", "   "),
+                "good": ("1", "Fine words"),
+            }
+        }
     )
     model = _Model()
     model.bad_texts.add("poison")
     sweep = _sweep(repository, model)
     first = sweep.sweep(PRINCIPAL)
-    assert first.counts["batches_bad_output"] == 1
-    # The batch held both, so the empty one is skipped with it; neither returns.
+    assert first.counts["sources_failed"] == 1
+    assert first.counts["failed.vector_malformed"] == 1
+    assert first.counts["sources_empty"] == 1
+    assert first.counts["sources_indexed"] == 1
+    assert set(repository.index) == {(SemanticSourceKind.TASK, "good")}
+    assert model.fresh_probes == 0  # a bad answer is never an outage
     assert sweep.sweep(PRINCIPAL).counts == {}
 
 
@@ -295,3 +330,48 @@ def test_with_the_gate_on_captures_and_assertions_are_indexed() -> None:
         (SemanticSourceKind.CAPTURE, "c1"),
         (SemanticSourceKind.KNOWLEDGE_ASSERTION, "k1"),
     }
+
+
+def test_an_input_the_runtime_errors_on_is_bisected_out_and_later_kinds_proceed() -> None:
+    """A 5xx on one input is not an outage: the fresh probe says the model is up."""
+    tasks = _tasks(16)
+    tasks["t0007"] = ("1", "the text the runtime chokes on")
+    repository = _Repository(
+        {
+            SemanticSourceKind.COMMUNICATION_MESSAGE: _tasks(3, "m"),
+            SemanticSourceKind.TASK: tasks,
+        }
+    )
+    model = _Model()
+    model.erroring_texts.add("the text the runtime chokes on")
+    sweep = _sweep(repository, model)
+    report = sweep.sweep(PRINCIPAL)
+    assert report.counts["sources_failed"] == 1
+    assert report.counts["failed.http_status_500"] == 1
+    assert "model_unavailable" not in report.counts
+    assert model.fresh_probes >= 1
+    indexed = set(repository.index)
+    assert (SemanticSourceKind.TASK, "t0007") not in indexed
+    assert len(indexed) == 3 + 15  # every other source, in both kinds
+    again = sweep.sweep(PRINCIPAL)  # the failed source is not retried in a loop
+    assert again.counts == {}
+
+
+def test_the_deadline_is_checked_between_model_calls() -> None:
+    # One document whose chunks need several model calls (TEXT_BATCH texts each).
+    paragraphs = "\n\n".join(f"Paragraph {n} " + "word " * 390 for n in range(TEXT_BATCH * 3))
+    repository = _Repository({SemanticSourceKind.TASK: {"long": ("1", paragraphs)}})
+    ticks = iter([0.0, 0.0])  # the deadline, the batch check; then 100 s later
+    model = _Model()
+    sweep = IndexSweep(
+        session=lambda: _session(repository),
+        model=model,
+        model_name=MODEL,
+        budget=IndexBudget(max_items=10, max_seconds=50),
+        clock=lambda: NOW,
+        monotonic=lambda: next(ticks, 100.0),
+    )
+    report = sweep.sweep(PRINCIPAL)
+    assert report.counts["budget_exhausted"] == 1
+    assert model.calls == 1
+    assert repository.index == {}

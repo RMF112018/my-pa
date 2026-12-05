@@ -265,3 +265,14 @@ def test_the_think_setting_is_sent_as_a_level_or_false(
 def test_an_unknown_think_level_is_refused() -> None:
     with pytest.raises(ValueError, match="judge_think"):
         _model("http://127.0.0.1:9", judge_think="maximum")
+
+
+def test_a_fresh_probe_bypasses_the_cached_answer(runtime: tuple[_Runtime, str]) -> None:
+    state, base = runtime
+    now = [100.0]
+    model = _model(base, clock=lambda: now[0])
+    assert model.available() is False  # nothing answers /api/version yet; cached down
+    state.routes["/api/version"] = _version
+    assert model.available() is False  # still the cached answer
+    assert model.available(fresh=True) is True
+    assert model.available() is True  # and the fresh answer is what is cached now

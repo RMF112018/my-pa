@@ -8,17 +8,22 @@ writes no audit row (it is a derived index, like the ingestion poll's own writes
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 
 from sqlalchemy import Engine
 
-from my_pa.application.embedding_sweep import IndexBudget, IndexSweep
+from my_pa.application.embedding_sweep import (
+    IndexBudget,
+    IndexSweep,
+    IndexSweepReport,
+    purge_gated_kinds,
+)
 from my_pa.bootstrap.settings import Settings
 from my_pa.infrastructure.local_model.ollama import OllamaLocalModel
 from my_pa.infrastructure.persistence.embedding_chunks import SqlChunkRepository
 
-__all__ = ["index_sweep", "local_model"]
+__all__ = ["gated_purge", "index_sweep", "local_model"]
 
 
 def local_model(settings: Settings) -> OllamaLocalModel:
@@ -32,14 +37,24 @@ def local_model(settings: Settings) -> OllamaLocalModel:
     )
 
 
-def index_sweep(settings: Settings, engine: Engine) -> IndexSweep:
-    """The index sweep over `engine`, bounded by the configured budget."""
-
+def _sessions(engine: Engine) -> Callable[[], AbstractContextManager[SqlChunkRepository]]:
     @contextmanager
     def session() -> Iterator[SqlChunkRepository]:
         with engine.begin() as connection:
             yield SqlChunkRepository(connection)
 
+    return session
+
+
+def gated_purge(engine: Engine) -> Callable[[str], IndexSweepReport]:
+    """The model-free deletion of the owner-gated kinds' rows, for a switched-off index."""
+    session = _sessions(engine)
+    return lambda principal_id: purge_gated_kinds(session, principal_id)
+
+
+def index_sweep(settings: Settings, engine: Engine) -> IndexSweep:
+    """The index sweep over `engine`, bounded by the configured budget."""
+    session = _sessions(engine)
     return IndexSweep(
         session=session,
         model=local_model(settings),

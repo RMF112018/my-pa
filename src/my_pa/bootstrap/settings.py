@@ -58,7 +58,7 @@ from typing import Final, Literal
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, PrivateAttr, ValidationError, model_validator
+from pydantic import Field, PrivateAttr, ValidationError, field_validator, model_validator
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 
@@ -296,7 +296,7 @@ def _is_https_origin(value: str) -> bool:
 def _is_runtime_base_url(value: str) -> bool:
     """True when `value` is an http(s) base URL: a host, no path, query or userinfo."""
     try:
-        parsed = urlsplit(value.strip())
+        parsed = urlsplit(value)
         port_ok = parsed.port is None or parsed.port > 0
     except ValueError:
         return False
@@ -780,7 +780,8 @@ class Settings(StrictModel):
     local_model_url: str = Field(default="", repr=False)
     #: The vector model's name in the runtime, env `MY_PA_LOCAL_MODEL_EMBED_MODEL`.
     #: Stored on every indexed chunk; changing it indexes everything again under
-    #: the new name (rows of the old name stay until removed).
+    #: the new name, and every pass deletes the rows of any other name (`nearest`
+    #: reads only the configured model's rows, so they would be dead weight).
     local_model_embed_model: str = Field(
         default="qwen3-embedding:0.6b", pattern=r"^[A-Za-z0-9._:/-]{1,128}$"
     )
@@ -1164,15 +1165,22 @@ class Settings(StrictModel):
         if not set(apply_roots) <= approval:
             raise SettingsError("MY_PA_FILES_APPLY_ROOTS names only approval workspaces")
 
+    @field_validator("local_model_url", mode="before")
+    @classmethod
+    def _strip_local_model_url(cls, value: object) -> object:
+        """The one place the runtime URL is trimmed: validation and the adapter then
+        see the same value, so stray whitespace can never be a silent `unreachable`."""
+        return value.strip() if isinstance(value, str) else value
+
     @model_validator(mode="after")
     def _check(self) -> Settings:
         self._parsed_database_url = _parse_database_url(self.database_url)
-        if self.local_model_url.strip() and not _is_runtime_base_url(self.local_model_url):
+        if self.local_model_url and not _is_runtime_base_url(self.local_model_url):
             raise SettingsError(
                 "MY_PA_LOCAL_MODEL_URL must be an http(s) base URL with a host and no "
                 "path, query or credentials"
             )
-        if self.local_model_enabled and not self.local_model_url.strip():
+        if self.local_model_enabled and not self.local_model_url:
             raise SettingsError("MY_PA_LOCAL_MODEL_ENABLED requires MY_PA_LOCAL_MODEL_URL")
         try:
             parse_automated_senders(self.communications_automated_senders)

@@ -15,10 +15,12 @@ re-indexes the source):
 * `communication_message`: the stored searchable text's SHA-256 (the subject's when
   there is no text);
 * `meeting`: `meetings.version`;
-* `meeting_note` / `meeting_prep`: the highest-numbered version's id, keyed by the
-  meeting;
-* `meeting_transcript`: the `is_current` transcript's `version_number`, keyed by its
-  `transcript_id` (a superseded transcript stops being current and its rows go);
+* `meeting_note` / `meeting_prep`: the highest-numbered version's id and the
+  meeting's `version` (`<id>:m<version>`), keyed by the meeting;
+* `meeting_transcript`: the `is_current` transcript's `version_number` and the
+  meeting's `version` (`<n>:m<version>`), keyed by its `transcript_id` (a superseded
+  transcript stops being current and its rows go). The meeting's version is part of
+  each because the rows carry its title, Project and start time;
 * `constraint`, `task`, `knowledge_assertion`: the row's `version`;
 * `capture`: the current capture version's id and a prefix of its newest processing
   text's digest (a re-normalisation of the same version re-indexes it);
@@ -26,7 +28,9 @@ re-indexes the source):
   because a name or affiliation edit need not bump the entity's own version;
 * `intelligence_artifact`: the current artifact's content SHA-256;
 * `schedule_activity`: the publication id of its Series' latest complete P6
-  publication.
+  publication, keyed by the stable `schedule_activity_id` (else `series:activity_id`;
+  `activity_id` is unique within a parser run, `a_p6_activity_id_is_unique_within_its_run`,
+  and one run is accepted per publication).
 
 **Rows.** Every statement is partitioned through `principal_scope`: reads through
 `principal_scoped`, joins through `matching_partition_criterion`, deletes through
@@ -263,6 +267,12 @@ def _meeting_document(row: Row[Any]) -> SourceDocument:
     )
 
 
+def _with_meeting_version(own: ColumnElement[Any]) -> ColumnElement[Any]:
+    """`<own version>:m<meeting version>`: a note, prep or transcript carries its
+    meeting's title, Project and start time, so a meeting edit must re-index it."""
+    return func.concat(own, literal_column("':m'"), sql_cast(meetings.c.version, Text))
+
+
 def _latest_meeting_version(versions: Table, id_column: str) -> Callable[[PrincipalContext], Any]:
     """The current (highest-numbered) note or prep version of each meeting."""
 
@@ -287,7 +297,7 @@ def _latest_meeting_version(versions: Table, id_column: str) -> Callable[[Princi
         return principal_scoped(
             select(
                 versions.c.meeting_id.label("source_id"),
-                versions.c[id_column].label("source_version"),
+                _with_meeting_version(versions.c[id_column]).label("source_version"),
                 meetings.c.start_at.label("item_time"),
                 meetings.c.project_id,
                 meetings.c.title,
@@ -328,7 +338,7 @@ def _transcripts(context: PrincipalContext) -> Select[Any]:
     return principal_scoped(
         select(
             t.c.transcript_id.label("source_id"),
-            sql_cast(t.c.version_number, Text).label("source_version"),
+            _with_meeting_version(sql_cast(t.c.version_number, Text)).label("source_version"),
             meetings.c.start_at.label("item_time"),
             meetings.c.project_id,
             t.c.content_text,
@@ -752,22 +762,35 @@ class SqlChunkRepository:
         return found
 
     def delete_sources(
-        self, principal_id: str, kind: SemanticSourceKind, model: str, source_ids: Sequence[str]
+        self,
+        principal_id: str,
+        kind: SemanticSourceKind,
+        model: str | None,
+        source_ids: Sequence[str],
     ) -> int:
-        """Remove every chunk of the named sources under `model`; returns the rows removed."""
+        """Remove every chunk of the named sources under `model` (`None`: every model)."""
         removed = 0
         context = capture_context(principal_id)
         for batch in _batches(source_ids):
-            result = self._connection.execute(
-                delete(chunks).where(
-                    partition_criterion(chunks, context),
-                    chunks.c.source_kind == kind.value,
-                    chunks.c.model == model,
-                    chunks.c.source_id.in_(list(batch)),
-                )
+            statement = delete(chunks).where(
+                partition_criterion(chunks, context),
+                chunks.c.source_kind == kind.value,
+                chunks.c.source_id.in_(list(batch)),
             )
-            removed += result.rowcount
+            if model is not None:
+                statement = statement.where(chunks.c.model == model)
+            removed += self._connection.execute(statement).rowcount
         return removed
+
+    def delete_other_models(self, principal_id: str, model: str) -> int:
+        """Remove every chunk under any model but `model`; returns the rows removed."""
+        result = self._connection.execute(
+            delete(chunks).where(
+                partition_criterion(chunks, capture_context(principal_id)),
+                chunks.c.model != model,
+            )
+        )
+        return result.rowcount
 
     def delete_kind(self, principal_id: str, kind: SemanticSourceKind) -> int:
         """Remove every chunk of `kind` under any model; returns the rows removed."""

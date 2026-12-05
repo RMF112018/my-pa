@@ -124,3 +124,44 @@ def test_the_switch_needs_a_runtime_url() -> None:
 def test_a_runtime_url_is_an_http_base_url(url: str) -> None:
     with pytest.raises((SettingsError, ValidationError), match="MY_PA_LOCAL_MODEL_URL"):
         Settings(database_url=DATABASE, local_model_url=url)
+
+
+def test_the_cycles_plane_purges_gated_rows_while_the_index_is_switched_off() -> None:
+    from apps.worker import vector_index_steps
+    from sqlalchemy import create_engine
+
+    engine = create_engine("sqlite://")
+    principal = "prn_workerpurge0001"
+
+    def names(**overrides: object) -> list[str]:
+        settings = Settings(database_url=DATABASE, **overrides)  # type: ignore[arg-type]
+        return [step.name for step in vector_index_steps(settings, engine, principal)]
+
+    url = "http://100.64.0.9:11434"
+    assert names(local_model_enabled=True, local_model_url=url) == ["vector_index"]
+    assert names() == ["vector_index_purge"]  # off, captures gate off: purge
+    assert names(local_model_index_captures=True) == []  # off, gate on: nothing to purge
+    [step] = vector_index_steps(Settings(database_url=DATABASE), engine, principal)
+    assert step.lock_key == VECTOR_INDEX_LOCK_KEY
+
+
+def test_a_failing_purge_never_fails_the_step(capsys: pytest.CaptureFixture[str]) -> None:
+    from apps.worker import _purge_gated
+
+    def broken(principal_id: str) -> object:
+        raise RuntimeError("database gone")
+
+    assert _purge_gated(broken, "prn_workerpurge0001") is True  # type: ignore[arg-type]
+    assert '"run_failed": 1' in capsys.readouterr().out
+
+
+def test_the_runtime_url_is_trimmed_once_for_validation_and_the_adapter() -> None:
+    from my_pa.bootstrap.local_model import local_model
+
+    settings = Settings(
+        database_url=DATABASE,
+        local_model_enabled=True,
+        local_model_url="  http://100.64.0.9:11434 \n",
+    )
+    assert settings.local_model_url == "http://100.64.0.9:11434"
+    assert local_model(settings)._base == "http://100.64.0.9:11434"

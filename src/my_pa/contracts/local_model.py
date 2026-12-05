@@ -114,8 +114,12 @@ class JudgeResult:
 class LocalModelPort(Protocol):
     """What the application may ask of the owner's local model."""
 
-    def available(self) -> bool:
-        """A cheap reachability probe, cached for about a minute."""
+    def available(self, *, fresh: bool = False) -> bool:
+        """A cheap reachability probe, cached for about a minute; `fresh` bypasses the cache.
+
+        A caller that saw `LocalModelUnavailable` mid-pass asks `fresh=True` to tell an
+        outage (the runtime is down) from one input the runtime could not answer.
+        """
         ...
 
     def embed(self, request: EmbedRequest) -> EmbedResult:

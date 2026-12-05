@@ -265,3 +265,41 @@ def test_a_vector_that_cannot_be_normalised_is_refused(vector: list[float]) -> N
 def test_stored_bytes_must_be_four_per_dimension() -> None:
     with pytest.raises(ValueError, match="4 \\* dims"):
         unpack_vector(b"\x00" * 7, 2)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Unicode whitespace `str.strip` removes (em space, no-break space) before a stamp.
+        "[00:00:01] A: one\n\u2003[00:00:02] B: two\n\u00a0[00:00:03] C: three\n",
+        # A BOM is dropped only at the very start; mid-text it keeps the line a
+        # continuation, exactly as the parser reads it.
+        "﻿[00:00:01] A: one\n﻿[00:00:02] B: still one\n[00:00:03] C: two\n",
+    ],
+)
+def test_stamp_lines_are_found_exactly_as_the_parser_finds_them(text: str) -> None:
+    from my_pa.domain.meeting.transcript import parse_transcript
+
+    parsed = parse_transcript(text)
+    pieces = chunk_transcript(text, limit=1)
+    assert [locator["start_seconds"] for _, locator in pieces] == [
+        utterance.offset_seconds for utterance in parsed.utterances
+    ]
+
+
+def test_a_schedule_activity_source_id_is_unique_within_a_publication() -> None:
+    """`source_id` is the stable activity id, else `series:activity_id`: one per row.
+
+    Both hold because `activity_id` is unique within a parser run and one run is
+    accepted per publication; this pins the constraint the reader relies on.
+    """
+    from sqlalchemy import UniqueConstraint
+
+    from my_pa.infrastructure.persistence.tables import schedule_p6_activities
+
+    unique = {
+        tuple(column.name for column in constraint.columns)
+        for constraint in schedule_p6_activities.constraints
+        if isinstance(constraint, UniqueConstraint)
+    }
+    assert ("parser_run_id", "activity_id") in unique

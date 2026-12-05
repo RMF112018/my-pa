@@ -106,6 +106,9 @@ _STAMP: Final = re.compile(
     r"\A\[(?:(?P<h>\d{1,4}):(?P<hm>[0-5]\d)|(?P<m>\d{1,5})):(?P<s>[0-5]\d)\]"
 )
 
+#: The byte-order mark the transcript parser drops from the start of a text.
+_BOM: Final = "\ufeff"
+
 #: One line of a transcript, without its terminator (LF, CRLF or a lone CR).
 _LINE: Final = re.compile(r"[^\r\n]+")
 
@@ -251,7 +254,10 @@ def _utterance_spans(text: str) -> list[_Utterance]:
     """
     starts: list[tuple[int, int]] = []
     for line in _LINE.finditer(text):
-        content = line.group(0).lstrip("\ufeff \t\f\v")
+        raw = line.group(0)
+        if line.start() == 0 and raw.startswith(_BOM):
+            raw = raw[1:]  # the parser drops a leading BOM of the whole text only
+        content = raw.lstrip()  # `str.strip` semantics, as the parser's `raw.strip()`
         match = _STAMP.match(content)
         if match is not None:
             starts.append((line.end() - len(content), _stamp_seconds(match)))

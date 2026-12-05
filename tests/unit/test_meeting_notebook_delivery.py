@@ -847,3 +847,47 @@ def test_a_recorded_upload_without_modified_client_is_never_replaced(world: Worl
     world.rows[key] = replace(world.rows[key], remote_modified_client=None)
     assert world.run() == {"skipped_modified_remote": 1}
     assert len(world.uploader.puts) == 1
+
+
+# ---- round 3, N2: `notebooks deliver --recheck` ------------------------------------------------
+
+
+def test_recheck_redelivers_a_notebook_deleted_on_the_tablet(world: World) -> None:
+    meeting = world.add(_meeting())
+    world.run()
+    target = _target(world, meeting)
+    del world.uploader.docs[target]  # RMF deleted it on the tablet
+    service = world.service()
+    assert service.deliver_now(PRINCIPAL, meeting.meeting_id).code == "unchanged"
+    assert len(world.uploader.puts) == 1
+    assert service.deliver_now(PRINCIPAL, meeting.meeting_id, recheck=True).code == "delivered"
+    assert len(world.uploader.puts) == 2
+    assert world.uploader.ink_checks == []  # a first delivery: nothing there to check
+    assert world.row(meeting).remote_id == "doc-2"
+
+
+def test_recheck_replaces_an_untouched_notebook_outside_the_cutoff(world: World) -> None:
+    meeting = world.add(_meeting())
+    world.run()
+    target = _target(world, meeting)
+    outcome = world.service().deliver_now(PRINCIPAL, meeting.meeting_id, recheck=True)
+    assert outcome.code == "delivered"
+    assert len(world.uploader.puts) == 2 and world.uploader.ink_checks == [target]
+
+
+def test_recheck_still_runs_every_guard(world: World) -> None:
+    meeting = world.add(_meeting())
+    world.run()
+    target = _target(world, meeting)
+    world.uploader.edit(target)
+    service = world.service()
+    assert (
+        service.deliver_now(PRINCIPAL, meeting.meeting_id, recheck=True).code
+        == "skipped_modified_remote"
+    )
+    world.now = meeting.start_at - timedelta(minutes=10)
+    assert (
+        service.deliver_now(PRINCIPAL, meeting.meeting_id, recheck=True).code
+        == "skipped_replace_cutoff"
+    )
+    assert len(world.uploader.puts) == 1

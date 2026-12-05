@@ -99,9 +99,14 @@ treated as unknown and goes through the checks above, so an upload that did land
 (a new cloud `ID`) is held as `modified_remote`, never blindly re-put.
 
 This covers the prep-changed rebuild, the standup swap from prep-only to
-combined, and `deliver` re-delivery. The operator CLI has no override. To force a
-replace, delete the document on the tablet first; the next delivery is then a
-first delivery.
+combined, and `deliver` re-delivery. The operator CLI has no override.
+
+**To force a fresh copy:** delete the notebook on the tablet and let it sync,
+then run `deliver MEETING_ID --recheck` (section 8). Without `--recheck`,
+unchanged inputs mean nothing is done, and the step never notices the deletion.
+`--recheck` skips only that same-inputs shortcut. If the document is gone, it is
+a first delivery; if it is still there, the cutoff, identity and ink checks
+decide.
 
 Not built here: `put --content-only` with extra pages *appended* keeps the ink.
 A later WP may use that for transcriptions.
@@ -249,7 +254,7 @@ the database settings exist. From the Mac, `deliver` only returns
 
 ```text
 docker exec -it <cycle-scheduler-container> python -m my_pa.bootstrap.meeting_notebooks preview MEETING_ID --out /run/my-pa-notebooks/n.pdf
-docker exec -it <cycle-scheduler-container> python -m my_pa.bootstrap.meeting_notebooks deliver MEETING_ID --expected-database NAME
+docker exec -it <cycle-scheduler-container> python -m my_pa.bootstrap.meeting_notebooks deliver MEETING_ID --expected-database NAME [--recheck]
 docker exec -it <cycle-scheduler-container> python -m my_pa.bootstrap.meeting_notebooks status [--date YYYY-MM-DD]
 ```
 
@@ -261,7 +266,9 @@ Copy a preview out with `docker cp`.
   no NAS copy, no upload.
 * `deliver` uploads now, ignoring the window, the backoff and the circuit. The
   skip rules, the same-inputs rule and every replace check in section 2 still
-  apply. It prints the outcome, and on a failure rmapi's redacted `detail`. It refuses
+  apply. `--recheck` bypasses only the same-inputs rule: the cloud is asked again,
+  so a notebook deleted on the tablet is re-sent, and one untouched since our
+  upload is replaced outside the cutoff. It prints the outcome, and on a failure rmapi's redacted `detail`. It refuses
   `target_mismatch`, `uploader_unconfigured` and `lock_held` (the step holds
   the same advisory lock).
 * `status` lists one local day's ledger rows, without titles.

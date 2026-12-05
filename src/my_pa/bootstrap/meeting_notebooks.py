@@ -149,6 +149,11 @@ def _parser() -> argparse.ArgumentParser:
     deliver = commands.add_parser("deliver", help="build, copy to the NAS and upload now")
     deliver.add_argument("meeting_id")
     deliver.add_argument("--expected-database", required=True)
+    deliver.add_argument(
+        "--recheck",
+        action="store_true",
+        help="ask the cloud again even when the inputs are unchanged (every guard still runs)",
+    )
     status = commands.add_parser("status", help="the ledger rows of one local date")
     status.add_argument("--date", type=date.fromisoformat, default=None)
     return parser
@@ -197,7 +202,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             with single_flight(engine, key=MEETING_NOTEBOOKS_LOCK_KEY) as held:
                 if not held:
                     return _refuse("lock_held")
-                outcome = service.deliver_now(principal, args.meeting_id)
+                outcome = service.deliver_now(principal, args.meeting_id, recheck=args.recheck)
             _print(
                 {
                     "meeting_id": outcome.meeting_id,

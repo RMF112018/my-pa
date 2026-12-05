@@ -204,3 +204,13 @@ def test_off_by_default_refuses_the_plane(
     code, seen = _run(monkeypatch, _DB, _Service())
     assert (code, seen) == (2, [])
     assert capsys.readouterr().out == "plane cycles disabled\n"
+
+
+def test_deliver_takes_recheck_and_defaults_to_off() -> None:
+    """Round 3, N2: `notebooks deliver MEETING --recheck`."""
+    parser = composition._parser()
+    plain = parser.parse_args(["deliver", "mtg_Synthetic0001", "--expected-database", "x"])
+    again = parser.parse_args(
+        ["deliver", "mtg_Synthetic0001", "--expected-database", "x", "--recheck"]
+    )
+    assert (plain.recheck, again.recheck) == (False, True)

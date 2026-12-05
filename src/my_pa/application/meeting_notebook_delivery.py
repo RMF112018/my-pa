@@ -382,17 +382,25 @@ class MeetingNotebookDelivery:
 
     # ---- the operator CLI -----------------------------------------------------------
 
-    def deliver_now(self, principal_id: str, meeting_id: str) -> NotebookOutcome:
+    def deliver_now(
+        self, principal_id: str, meeting_id: str, *, recheck: bool = False
+    ) -> NotebookOutcome:
         """`notebooks deliver`: build and upload now, ignoring the window and the backoff.
 
-        The skip rules and the same-bytes rule still hold.
+        The skip rules and the same-inputs rule still hold. `recheck` (round 3,
+        N2) bypasses only the same-inputs shortcut, so the cloud is asked again:
+        a notebook deleted on the tablet is a first delivery, and an untouched
+        one is replaced outside the cutoff. The cutoff, the identity check and
+        `has_ink` all still run.
         """
         with self._unit_of_work() as unit:
             meeting = unit.meeting_notebooks.meeting_input(principal_id, meeting_id)
             own = unit.meeting_notebooks.self_addresses(principal_id)
         if meeting is None:
             return NotebookOutcome(meeting_id=meeting_id, code="not_found")
-        return self._process(principal_id, meeting, own, now=self._clock(), operator=True)
+        return self._process(
+            principal_id, meeting, own, now=self._clock(), operator=True, recheck=recheck
+        )
 
     def preview(self, principal_id: str, meeting_id: str) -> BuiltNotebook | None:
         """`notebooks preview`: the notebook as it would be built now; nothing written."""
@@ -492,6 +500,7 @@ class MeetingNotebookDelivery:
         now: datetime,
         operator: bool,
         deadline: float | None = None,
+        recheck: bool = False,
     ) -> NotebookOutcome:
         standup = self._is_standup(meeting)
         regular_kind = (
@@ -537,14 +546,23 @@ class MeetingNotebookDelivery:
             )
             latest = ledger.latest_delivery(principal_id, meeting.meeting_id, kind)
         settled = self._settled(
-            principal_id, meeting, kind, digest, row, latest, now=now, operator=operator
+            principal_id,
+            meeting,
+            kind,
+            digest,
+            row,
+            latest,
+            now=now,
+            operator=operator,
+            recheck=recheck,
         )
         if settled is not None:
             return settled
         built = self.build(meeting, notes, standup=standup)
         attempts = 0 if row is None or row.input_sha256 != digest else row.attempts
         if (
-            row is None
+            not recheck
+            and row is None
             and latest is not None
             and latest.status is NotebookDeliveryStatus.DELIVERED
             and latest.pdf_sha256 == built.sha256
@@ -634,8 +652,20 @@ class MeetingNotebookDelivery:
         *,
         now: datetime,
         operator: bool,
+        recheck: bool = False,
     ) -> NotebookOutcome | None:
-        """The outcome when these inputs need nothing done: no build, NAS write or rmapi call."""
+        """The outcome when these inputs need nothing done: no build, NAS write or rmapi call.
+
+        With `recheck` only a fresh `uploading` row (an upload in flight) settles.
+        """
+        if recheck:
+            if (
+                row is not None
+                and row.status is NotebookDeliveryStatus.UPLOADING
+                and now - row.updated_at < UPLOAD_STALE
+            ):
+                return NotebookOutcome(meeting.meeting_id, "uploading", kind)
+            return None
         if row is not None and row.input_sha256 == digest:
             status, reason = row.status, row.reason_code
             if status is NotebookDeliveryStatus.DELIVERED:

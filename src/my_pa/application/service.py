@@ -419,6 +419,7 @@ from my_pa.application.commands import (
     SearchPortfolioConstraints,
     SearchRelationshipMemories,
     SearchTasks,
+    SemanticSearch,
     SetCommunicationStatusOverride,
     SetGoverningScheduleBaseline,
     SetReportRetention,
@@ -757,11 +758,18 @@ from my_pa.application.schedules import (
     ScheduleApplication,
     schedule_disclosure,
 )
+from my_pa.application.semantic_search import (
+    SEMANTIC_SEARCH_TRUST_BASIS,
+    SemanticIndex,
+    admit_kinds,
+    semantic_search,
+)
 from my_pa.application.tasks import (
     TaskManagementService,
     TaskMutationReceipt,
     task_record_event,
 )
+from my_pa.contracts.local_model import LocalModelPort
 from my_pa.contracts.ports import (
     Acceptance,
     AuthoringConflictError,
@@ -873,7 +881,7 @@ from my_pa.contracts.v1.commitments_v2 import (
     CommitmentV2View,
     WaitingOnV2Entry,
 )
-from my_pa.contracts.v1.disclosure import Disclosure, SourceReference, Truncation
+from my_pa.contracts.v1.disclosure import Disclosure, SourceReference, Truncation, Trust
 from my_pa.contracts.v1.documents import (
     ManagedDocumentListEntry,
     ManagedDocumentReceiptView,
@@ -5145,8 +5153,19 @@ class ApplicationService:
         project_reports_enabled: bool = False,
         meeting_transcripts_workspace_id: str | None = None,
         meeting_transcripts_prefix: str = DEFAULT_MEETING_TRANSCRIPTS_PREFIX,
+        local_model: LocalModelPort | None = None,
+        local_model_embed_model: str = "",
+        semantic_index: Callable[[], AbstractContextManager[SemanticIndex]] | None = None,
     ) -> None:
         self._unit_of_work = unit_of_work
+        #: WP-LMR-2: the owner's local model (`None` -- the default, and always
+        #: while `MY_PA_LOCAL_MODEL_ENABLED` is off -- makes
+        #: `knowledge.semantic_search` answer `unavailable`), the embed model whose
+        #: rows it compares, and the read-only vector index factory (`None` in a
+        #: restricted composition).
+        self._local_model = local_model
+        self._local_model_embed_model = local_model_embed_model
+        self._semantic_index = semantic_index
         #: PREPLOOP WP1: `MY_PA_MEETING_TRANSCRIPTS_WORKSPACE_ID` and
         #: `MY_PA_MEETING_TRANSCRIPTS_PREFIX`. `None` -- the default -- is the
         #: attach off: `meetings.transcript.attach` answers `unavailable`, and so
@@ -18550,6 +18569,52 @@ class ApplicationService:
             disclosure=unenrolled_disclosure(authorization.at, trust_basis=_MEETING_TRUST_BASIS),
         )
 
+    # ---- semantic search (WP-LMR-2) ------------------------------------------------
+
+    def _knowledge_semantic_search(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        command: SemanticSearch,
+    ) -> _Result:
+        """`knowledge.semantic_search`: the vector index under the caller's per-kind reads.
+
+        The grant re-check first (a remote caller without the grant is
+        `unsupported`), then the per-kind admission against what this build
+        serves and what the caller holds, then the search, in its own read-only
+        transaction on the index.
+        """
+        del unit_of_work
+        grants = authorization.capability_grants
+        require_read_grant(grants, command.capability)
+        request = command.search_request()
+        remote = knowledge_is_remote(authorization)
+        admission = admit_kinds(
+            request.source_kinds,
+            served=self.available_capabilities,
+            grants=grants,
+            remote=remote,
+        )
+        payload = semantic_search(
+            request,
+            principal_id=authorization.principal.principal_id,
+            admission=admission,
+            model=self._local_model,
+            embed_model=self._local_model_embed_model,
+            index=self._semantic_index,
+            remote=remote,
+        )
+        # The ranking is computed by the local model and the snippets are bound to
+        # the digest of the source text they were scored on: derived, not source.
+        disclosure = unenrolled_disclosure(authorization.at).model_copy(
+            update={
+                "trust": Trust(
+                    level=TrustLevel.SOURCE_BOUND_DERIVED, basis=SEMANTIC_SEARCH_TRUST_BASIS
+                )
+            }
+        )
+        return _Result(payload=payload, disclosure=disclosure)
+
     def _files(
         self, unit_of_work: UnitOfWork, authorization: Authorization, command: Command
     ) -> _Result:
@@ -20649,6 +20714,8 @@ _HANDLERS: Final[Mapping[Capability, Callable[..., _Result]]] = MappingProxyType
         # `unavailable` while no transcript folder is configured.
         Capability.MEETINGS_TRANSCRIPT_ATTACH: ApplicationService._meetings_transcript_attach,
         Capability.MEETINGS_RECORD_READ: ApplicationService._meetings_record_read,
+        # WP-LMR-2: no switch; the local model absent or asleep is `unavailable`.
+        Capability.KNOWLEDGE_SEMANTIC_SEARCH: ApplicationService._knowledge_semantic_search,
         Capability.ISSUES_CREATE: ApplicationService._issues_create,
         Capability.ISSUES_READ: ApplicationService._issues_read,
         Capability.ISSUES_LIST: ApplicationService._issues_list,

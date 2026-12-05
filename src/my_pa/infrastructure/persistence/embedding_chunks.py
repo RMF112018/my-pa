@@ -86,6 +86,7 @@ from my_pa.domain.search.semantic_sources import (
     SourceDocument,
     is_derived_mail,
 )
+from my_pa.infrastructure.persistence.knowledge_assertions import assertion_withheld_remote
 from my_pa.infrastructure.persistence.principal_scope import (
     PrincipalContext,
     capture_context,
@@ -184,6 +185,11 @@ class NearestHit:
     item_time: datetime | None
     project_id: str | None
     locator: Mapping[str, object] | None
+    #: The SHA-256 of the text the chunk was embedded from (WP-LMR-2 checks a
+    #: rebuilt snippet against it).
+    text_digest: str = ""
+    #: Whether the source is text this system generated itself.
+    derived: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -728,13 +734,27 @@ class SqlChunkRepository:
         return [(row.source_id, row.source_version) for row in rows]
 
     def load_sources(
-        self, principal_id: str, kind: SemanticSourceKind, source_ids: Sequence[str]
+        self,
+        principal_id: str,
+        kind: SemanticSourceKind,
+        source_ids: Sequence[str],
+        *,
+        remote: bool = False,
     ) -> list[SourceDocument]:
-        """The current documents of the named sources (absent ones are simply missing)."""
+        """The current documents of the named sources (absent ones are simply missing).
+
+        `remote` (WP-LMR-2, a search snippet for a remote caller) applies R6
+        section 5.2's withholding to knowledge assertions: a withheld one is absent.
+        """
         reader = _READERS[kind]
         documents: list[SourceDocument] = []
         for batch in _batches(source_ids):
-            inner = reader.statement(capture_context(principal_id)).subquery()
+            statement = reader.statement(capture_context(principal_id))
+            if remote and kind is SemanticSourceKind.KNOWLEDGE_ASSERTION:
+                statement = statement.where(
+                    ~assertion_withheld_remote(knowledge_assertions, principal_id)
+                )
+            inner = statement.subquery()
             rows = self._connection.execute(
                 select(inner).where(inner.c.source_id.in_(list(batch)))
             ).all()
@@ -871,8 +891,14 @@ class SqlChunkRepository:
         to_utc: datetime | None = None,
         include_derived: bool = False,
         limit: int = 10,
+        best_per_source: bool = False,
     ) -> list[NearestHit]:
-        """The `limit` chunks closest to `query_vector` (cosine; both sides normalised)."""
+        """The `limit` chunks closest to `query_vector` (cosine; both sides normalised).
+
+        Kind, model, Project, time and derived are prefiltered in SQL. With
+        `best_per_source` (WP-LMR-2) only each source's best chunk competes, so the
+        answer is the `limit` closest *sources*.
+        """
         if limit < 1 or not source_kinds or not query_vector:
             return []
         statement = principal_scoped(
@@ -884,6 +910,8 @@ class SqlChunkRepository:
                 chunks.c.item_time,
                 chunks.c.project_id,
                 chunks.c.locator,
+                chunks.c.text_digest,
+                chunks.c.derived,
                 chunks.c.dims,
                 chunks.c.vector,
             ),
@@ -904,10 +932,12 @@ class SqlChunkRepository:
             statement = statement.where(chunks.c.derived == false())
         query = unpack_vector(pack_vector(query_vector), len(query_vector))
         mul = operator.mul
-        scored = (
+        scored: Iterable[tuple[float, Row[Any]]] = (
             (sum(map(mul, query, unpack_vector(row.vector, row.dims))), row)
             for row in self._connection.execute(statement)
         )
+        if best_per_source:
+            scored = _best_per_source(scored)
         best = heapq.nlargest(limit, scored, key=lambda pair: pair[0])
         best.sort(
             key=lambda pair: (-pair[0], pair[1].source_kind, pair[1].source_id, pair[1].chunk_no)
@@ -922,6 +952,21 @@ class SqlChunkRepository:
                 item_time=row.item_time,
                 project_id=row.project_id,
                 locator=row.locator,
+                text_digest=row.text_digest,
+                derived=row.derived,
             )
             for score, row in best
         ]
+
+
+def _best_per_source(
+    scored: Iterable[tuple[float, Row[Any]]],
+) -> list[tuple[float, Row[Any]]]:
+    """Each source's best-scoring chunk (ties: the lowest chunk number)."""
+    best: dict[tuple[str, str], tuple[float, Row[Any]]] = {}
+    for score, row in scored:
+        key = (row.source_kind, row.source_id)
+        held = best.get(key)
+        if held is None or (score, -row.chunk_no) > (held[0], -held[1].chunk_no):
+            best[key] = (score, row)
+    return list(best.values())

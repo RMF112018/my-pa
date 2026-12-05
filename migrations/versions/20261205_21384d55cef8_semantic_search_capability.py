@@ -1,15 +1,16 @@
 """Admit `knowledge.semantic_search` and its purpose to the audit vocabulary (WP-LMR-2).
 
 Revision ID: 21384d55cef8
-Revises: d6e0505b3e2e
+Revises: c4a8e2f7d913
 Create Date: 2026-12-05
 
-The one additive revision of WP-LMR-2, on the sole head `d6e0505b3e2e` (WP-LMR-1).
+The one additive revision of WP-LMR-2, on the sole head `c4a8e2f7d913` (WP-RMNB,
+itself on WP-LMR-1 `d6e0505b3e2e`).
 In order it:
 
 1. sets `lock_timeout` to 10 s for this revision's transaction only (`SET
    LOCAL`), so a lock that cannot be taken aborts the whole revision with
-   `55P03` and leaves the database at `d6e0505b3e2e`; then takes `ACCESS
+   `55P03` and leaves the database at `c4a8e2f7d913`; then takes `ACCESS
    EXCLUSIVE` on `audit_events`, the one table it alters;
 2. restates `audit_events.capability_is_known` with the frozen sorted set of
    339 names (the 338 `7e4b1c9d2a60` left plus `knowledge.semantic_search`)
@@ -36,7 +37,7 @@ from typing import Final
 from alembic import op
 
 revision: str = "21384d55cef8"
-down_revision: str | None = "d6e0505b3e2e"
+down_revision: str | None = "c4a8e2f7d913"
 branch_labels: str | None = None
 depends_on: str | None = None
 
@@ -356,7 +357,7 @@ _PURPOSES_AT_THIS_REVISION: Final = (
 
 # ---- downgrade -------------------------------------------------------------------
 
-#: `downgrade` refuses while any audit event names what `d6e0505b3e2e` cannot,
+#: `downgrade` refuses while any audit event names what `c4a8e2f7d913` cannot,
 #: rather than deleting audit history to make the downgrade pass.
 _REFUSE_DOWNGRADE: Final = """
     DO $$

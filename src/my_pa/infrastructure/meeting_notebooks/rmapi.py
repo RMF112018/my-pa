@@ -276,6 +276,9 @@ class RmapiDelivery(NotebookDeliveryPort):
                 "XDG_CACHE_HOME": str(self._cache),
                 "PATH": _PATH,
                 "LANG": "C.UTF-8",
+                # rmapi's own temporary files go where ours do (the overlay's
+                # dedicated tmpfs, not the small /tmp).
+                "TMPDIR": tempfile.gettempdir(),
             }
             try:
                 completed = self._run_process(

@@ -15,8 +15,13 @@
 #   copy under My PA/Notebooks/. This REPLACES the read-only mount and mode the comms-ingest
 #   overlay gives the same target (compose merges volumes by target). Operator trade-off: the
 #   cycles plane can then write anywhere in that workspace, through the store's containment.
-# * /tmp grows to 256m (rendering, the uploaded PDF, an inked notebook downloaded to check it)
-#   and the memory limit to 512m.
+# * a SEPARATE 256m tmpfs at /run/my-pa-notebooks with TMPDIR pointed at it (rendering, the
+#   uploaded PDF, a notebook downloaded to check it for ink, rmapi's own temporary files).
+#   The base file's /tmp (16m) is left as it is: compose APPENDS tmpfs entries, so a second
+#   /tmp here would be a duplicate mount point and the container would not be created.
+#   The memory limit grows to 512m.
+# * The egress overlay is NOT in this repository yet: it lands with LMR PR #421. This step
+#   depends on #421 being merged AND deployed; until then rmapi cannot reach the cloud.
 # The step stays OFF until the operator uncomments the switch below (default false).
 services:
   my-pa-cycle-scheduler:
@@ -30,10 +35,14 @@ services:
       MY_PA_MEETING_NOTEBOOKS_LEAD_MINUTES: "60"
       MY_PA_MEETING_NOTEBOOKS_REMOTE_FOLDER: /TBR/TBR Meetings
       MY_PA_MEETING_NOTEBOOKS_STANDUP_FOLDER: /TBR/TBR Standup
+      MY_PA_MEETING_NOTEBOOKS_TICK_BUDGET_S: "90"
+      MY_PA_MEETING_NOTEBOOKS_RMAPI_TIMEOUT_S: "45"
+      MY_PA_MEETING_NOTEBOOKS_REPLACE_CUTOFF_MINUTES: "15"
+      TMPDIR: /run/my-pa-notebooks
 #      MY_PA_MEETING_NOTEBOOKS_STANDUP_SERIES_ID: "mser_<the TBR standup series id>"
 #      MY_PA_MEETING_NOTEBOOKS_ENABLED: "true"
     tmpfs:
-      - /tmp:size=256m,mode=1777
+      - /run/my-pa-notebooks:size=256m,mode=1777
     mem_limit: 512m
     volumes:
       - type: bind

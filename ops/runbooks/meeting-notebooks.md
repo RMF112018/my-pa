@@ -5,6 +5,13 @@ database, the NAS or the reMarkable cloud. Applying migration `c4a8e2f7d913`,
 building the image, mounting the rmapi credential, applying the overlays and
 turning the step on are operator steps; this document authorizes none of them.
 
+**Depends on LMR PR #421.** rmapi needs outbound internet from the cycle
+scheduler, which comes from the shared egress overlay
+`config/compose.cycle-scheduler-egress.remote.overlay.yml`. That file is **not in
+this repository**: it lands with LMR PR #421. Do not activate this step until #421
+is merged **and deployed** (section 5). Without it every upload fails
+`unreachable` or `timeout`, and the circuit breaker keeps the step idle.
+
 ## 1. What it is
 
 Every scheduler tick, the cycles plane looks at the Meetings that start within
@@ -25,13 +32,27 @@ cloud through the pinned `rmapi` binary. The author field is `my-pa for RMF`.
   Missing Field Notes: nothing until 30 minutes before the start, then the prep
   pages alone with the marker "Field notes not yet published". Never prepended
   twice.
-* **Once per bytes.** The ledger `knowledge.meeting_notebook_deliveries` holds
-  one row per (Meeting, prep version, kind). The same bytes are never uploaded
-  twice.
+* **Once per inputs.** The ledger `knowledge.meeting_notebook_deliveries` holds
+  one row per (Meeting, prep version, kind) with `input_sha256`, a digest of
+  everything the notebook is built from (layout version, Meeting fields, prep
+  text, Field Notes digest). When the inputs equal the last delivered ones the
+  tick does nothing at all: no build, no NAS write, no rmapi call. The merged
+  standup PDF is byte-deterministic too (its trailer `/ID` is derived from the
+  inputs).
 * **Prep changes.** A newer prep version rebuilds and replaces the cloud
-  notebook in place (same name), **unless it has handwriting** (section 2).
-* **Failures.** Uploads retry with backoff (1, 2, 4, 8, then every 15 minutes)
-  until the start. The last failure logs one `meeting_notebooks.gave_up` line.
+  notebook in place (same name), **only if nobody else has touched it**
+  (section 2).
+* **Failures.** Uploads retry with backoff (1, 2, 4, 8, then every 15 minutes).
+  A backoff that would pass the start retries at max(now + 1 min, start - 2 min)
+  instead. The last failure before the start logs one `meeting_notebooks.gave_up`
+  line. An unexpected error is a recorded `internal_error` with the same backoff.
+* **Bounded.** One tick stops starting Meetings after
+  `MY_PA_MEETING_NOTEBOOKS_TICK_BUDGET_S` (90 s), and each rmapi call is killed
+  after `MY_PA_MEETING_NOTEBOOKS_RMAPI_TIMEOUT_S` (45 s). The first `timeout` or
+  `unreachable` opens a circuit: nothing more that tick, and no rmapi call for 5
+  minutes (`meeting_notebooks.circuit_open`). The circuit is in memory, so a
+  restart closes it. The rest of the cycles plane is never held up for longer
+  than that.
 * **After the start.** Nothing changes once the Meeting has started.
 * **Checks block the upload.** A failed check (page count, page size, fonts,
   text outside the text box, header overlap, pointer, rail overrun, prep text
@@ -43,23 +64,42 @@ prep text or rmapi output.
 ## 2. Ink: `put --force` on an annotated notebook is destructive
 
 Tested against the real cloud on 2026-12-05: `rmapi put --force` recreates the
-document and **deletes every handwritten stroke on it**. So, before *every*
-upload:
+document and **deletes every handwritten stroke on it**. So a notebook is only
+ever *replaced* when all of these hold, checked in this order:
 
-1. `has_ink`: `rmapi stat` the target. If a document is there, `rmapi get` it
-   (an `.rmdoc` zip) into a private temporary directory and look for any
-   `*.rm` page file.
-2. **No ink:** `put --force` replaces it, as described above.
-3. **Ink:** the notebook is never replaced. The row is `skipped:has_ink` and
-   keeps the existing remote path. The new build goes to the NAS copy only.
-   One `meeting_notebooks.has_ink` line is the operator's notice.
-   `--content-only` is not used either: a rebuilt PDF would shift the page
-   layout under the ink.
-4. A failure to tell (`get` fails, no archive, not a zip) is an upload failure
-   and is retried. It never counts as "no ink".
+1. **"Missing" is a positive answer.** `rmapi stat` the target. Only exit 1 with
+   `file doesn't exist` (rmapi v0.0.35's wording) means there is no document;
+   then it is a **first delivery**, allowed up to the start. Every other answer
+   (an HTTP error, an empty answer, a timeout, output that is not an entry with
+   an `ID` and `Version`) is a retried failure, never "no document, so no ink".
+2. **Cutoff.** No replace within `MY_PA_MEETING_NOTEBOOKS_REPLACE_CUTOFF_MINUTES`
+   (15) of the start: `skipped:replace_cutoff`.
+3. **Ours, untouched.** After every upload the step `stat`s the document and
+   records its cloud `ID`, `Version` and `ModifiedClient` in the ledger. A
+   replace needs the document's `ID` and `Version` to equal the ones recorded
+   after *our own last upload* of that Meeting to that path. Anything else, a
+   version bump from a sync, a document we never made, or no record at all, is
+   `skipped:modified_remote` with one `meeting_notebooks.modified_remote` line.
+   This also covers ink written offline that the cloud has not seen yet, once it
+   syncs.
+4. **No ink.** `has_ink` downloads the document (an `.rmdoc` zip) into a private
+   temporary directory and looks for any `*.rm` page file. Ink means
+   `skipped:has_ink` with one `meeting_notebooks.has_ink` line. A failure to
+   tell is a retried failure, never "no ink".
+
+A held notebook (cases 2 to 4) is never replaced; the new build goes to the NAS
+copy only. `--content-only` is not used either: a rebuilt PDF would shift the
+page layout under the ink.
+
+**Crash safety.** The ledger row is written `uploading` before `put`. A tick
+that finds a fresh `uploading` row waits. Once it is older than 10 minutes it is
+treated as unknown and goes through the checks above, so an upload that did land
+(a new cloud `ID`) is held as `modified_remote`, never blindly re-put.
 
 This covers the prep-changed rebuild, the standup swap from prep-only to
-combined, and `deliver` re-delivery. The operator CLI has no override.
+combined, and `deliver` re-delivery. The operator CLI has no override. To force a
+replace, delete the document on the tablet first; the next delivery is then a
+first delivery.
 
 Not built here: `put --content-only` with extra pages *appended* keeps the ink.
 A later WP may use that for transcriptions.
@@ -76,9 +116,14 @@ A later WP may use that for transcriptions.
 | `MY_PA_MEETING_NOTEBOOKS_RMAPI_CONFIG` | empty | Absolute path of `rmapi.conf`. Required when enabled. |
 | `MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID` | `mcp` | The files workspace for the Field Notes and the NAS copy. It must be configured. |
 | `MY_PA_MEETING_NOTEBOOKS_FONT_DIR` | empty | A directory holding `DejaVuSans.ttf` and `DejaVuSans-Bold.ttf`. Empty: the image's `/usr/share/fonts/truetype/dejavu`. |
+| `MY_PA_MEETING_NOTEBOOKS_TICK_BUDGET_S` | `90` | One tick's wall-clock budget in seconds, 10 to 600. |
+| `MY_PA_MEETING_NOTEBOOKS_RMAPI_TIMEOUT_S` | `45` | The hard timeout of one rmapi call in seconds, 5 to 300. |
+| `MY_PA_MEETING_NOTEBOOKS_REPLACE_CUTOFF_MINUTES` | `15` | No replace this close to the start, 0 to 120. First deliveries still go. |
 
-All of them are validated at startup. A bad value refuses the process, and
-missing fonts refuse the plane (`plane cycles notebooks_fonts_missing`, exit 2).
+All of them are validated at startup; a bad value refuses the process. Missing
+fonts or a misconfigured notebook workspace disable **only this step**, with one
+`meeting_notebooks.disabled` line (reason `fonts_missing` or
+`workspace_misconfigured`). The rest of the cycles plane keeps running.
 
 ## 4. The image
 
@@ -100,7 +145,9 @@ argument `PYTHON_RUNTIME_LOCK_SHA256` must be recomputed.
 ## 5. Network: the shared egress overlay allows general outbound traffic
 
 The cycle scheduler normally has `data-plane` only. rmapi needs the internet, so
-the step depends on the **one shared** egress overlay:
+the step depends on the **one shared** egress overlay. That overlay is **not in
+this repository**: it is added by LMR PR #421. This step must not be turned on
+until #421 is merged **and deployed**. This WP does not duplicate the file:
 
 ```text
 config/compose.cycle-scheduler-egress.remote.overlay.yml
@@ -149,10 +196,31 @@ the comms-ingest overlay and together with the shared egress overlay. It:
   target. **Trade-off:** the cycles plane can then write anywhere in that
   workspace (through the store's containment), where before it could only
   read.
-* Raises `/tmp` to 256m and memory to 512m.
+* Adds a **separate** 256m tmpfs at `/run/my-pa-notebooks` and sets
+  `TMPDIR` to it. Rendering, the uploaded PDF, the ink-check download and
+  rmapi's own temporary files go there; the adapter passes `TMPDIR` on to rmapi.
+  The base file's `/tmp` (16m) is not touched. Some Compose versions append
+  `tmpfs` entries, so a second `/tmp` would give a duplicate mount point.
+* Raises the memory limit to 512m.
+* Sets the three bounds (tick budget, rmapi timeout, replace cutoff) to their
+  defaults, explicitly.
 
-Check the merged result before `up`, especially that `/tmp` appears once and
-the workspace mount is the read-write one:
+**The merge, as checked** (2026-12-05, Docker Compose v5.3.0, with
+`compose.yml`, the cycle-scheduler and comms-ingest example overlays and this
+one, env files stubbed). `config my-pa-cycle-scheduler` gives:
+
+```text
+tmpfs:
+  - /tmp:size=16m,mode=1777
+  - /run/my-pa-notebooks:size=256m,mode=1777
+environment: TMPDIR=/run/my-pa-notebooks
+mem_limit: 512m (536870912)
+volumes: /srv/my-pa/workspaces/mcp (read-write), /run/my-pa/rmapi (read-write)
+```
+
+That Compose version merges `tmpfs` by target. The previous overlay's `/tmp`
+would have replaced the 16m one there, not duplicated it. The distinct target is
+correct either way. Check the merged result on the NAS before `up`:
 
 ```text
 docker compose -p my-pa-remote-mcp -f ... config my-pa-cycle-scheduler
@@ -162,7 +230,9 @@ docker compose -p my-pa-remote-mcp -f ... config my-pa-cycle-scheduler
 
 `c4a8e2f7d913` (down `7e4b1c9d2a60`):
 
-* creates `knowledge.meeting_notebook_deliveries`;
+* creates `knowledge.meeting_notebook_deliveries`, including `input_sha256`,
+  the recorded cloud identity (`remote_id`, `remote_version`,
+  `remote_modified_client`) and the `uploading` status;
 * admits the file version cause `meeting_notebooks.nas_copy`, so a replaced NAS
   copy keeps its preimage.
 
@@ -170,16 +240,26 @@ Its downgrade refuses while any ledger row or `nas_copy` version exists.
 
 ## 8. Operator CLI
 
+Run these **inside the cycle-scheduler container**. That is where
+`/usr/local/bin/rmapi`, the credential mount, the fonts, the files workspace and
+the database settings exist. From the Mac, `deliver` only returns
+`rmapi_missing`.
+
 ```text
-PYTHONPATH=src python -m my_pa.bootstrap.meeting_notebooks preview MEETING_ID --out /tmp/n.pdf
-PYTHONPATH=src python -m my_pa.bootstrap.meeting_notebooks deliver MEETING_ID --expected-database NAME
-PYTHONPATH=src python -m my_pa.bootstrap.meeting_notebooks status [--date YYYY-MM-DD]
+docker exec -it <cycle-scheduler-container> python -m my_pa.bootstrap.meeting_notebooks preview MEETING_ID --out /run/my-pa-notebooks/n.pdf
+docker exec -it <cycle-scheduler-container> python -m my_pa.bootstrap.meeting_notebooks deliver MEETING_ID --expected-database NAME
+docker exec -it <cycle-scheduler-container> python -m my_pa.bootstrap.meeting_notebooks status [--date YYYY-MM-DD]
 ```
+
+`<cycle-scheduler-container>` is the `my-pa-cycle-scheduler` service of project
+`my-pa-remote-mcp`; read the name from `docker compose -p my-pa-remote-mcp ps`.
+Copy a preview out with `docker cp`.
 
 * `preview` writes the PDF to a new local file and nothing else: no ledger row,
   no NAS copy, no upload.
-* `deliver` uploads now, ignoring the window and the backoff. The skip rules,
-  the same-bytes rule and the ink rule still apply. It refuses
+* `deliver` uploads now, ignoring the window, the backoff and the circuit. The
+  skip rules, the same-inputs rule and every replace check in section 2 still
+  apply. It prints the outcome, and on a failure rmapi's redacted `detail`. It refuses
   `target_mismatch`, `uploader_unconfigured` and `lock_held` (the step holds
   the same advisory lock).
 * `status` lists one local day's ledger rows, without titles.
@@ -188,6 +268,8 @@ Exit codes: `0` done, `1` refused or failed, `2` usage.
 
 ## 9. Activation order
 
+0. Confirm LMR PR #421 is merged and deployed: the shared egress overlay exists
+   on the NAS and the cycle scheduler is on `cloudflare-egress`.
 1. Build the image from the merged commit and verify the lock SHA.
 2. Apply `c4a8e2f7d913`.
 3. Create the rmapi credential directory and copy the paired `rmapi.conf`.
@@ -198,5 +280,6 @@ Exit codes: `0` done, `1` refused or failed, `2` usage.
 6. Run `deliver` on one Meeting and check the tablet.
 7. Uncomment `MY_PA_MEETING_NOTEBOOKS_ENABLED` (and the standup series id), then
    recreate the service.
-8. Watch for the `meeting_notebooks.run`, `.gave_up`, `.has_ink` and
+8. Watch for the `meeting_notebooks.run`, `.gave_up`, `.has_ink`,
+   `.modified_remote`, `.replace_cutoff`, `.circuit_open`, `.disabled` and
    `.check_failed` lines, and use `status`.

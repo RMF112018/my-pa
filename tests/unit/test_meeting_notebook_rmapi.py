@@ -10,6 +10,7 @@ no ink" (review round 1, finding 1).
 from __future__ import annotations
 
 import os
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -46,6 +47,7 @@ def test_put_uses_fixed_arguments_and_a_scrubbed_environment(
             env
         )
         assert os.path.realpath(env["HOME"]) == os.path.realpath(call["cwd"])
+        assert env["TMPDIR"] == tempfile.gettempdir()  # rmapi's temp files: our tmpfs
     assert not Path(put["args"][2]).exists()
 
 

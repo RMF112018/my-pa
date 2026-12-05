@@ -21,8 +21,9 @@ WP1). In order it:
    `remote_modified_client`) and the timestamps. The primary key is the key, so
    a notebook is recorded once per prep version and kind; a delivered row with
    the same inputs is what stops a second upload, and the recorded cloud
-   version is what refuses to replace a notebook someone else has touched. Mutable by design: the cycle step rewrites a row as its
-   attempts progress, so there is no append-only guard;
+   version is what refuses to replace a notebook someone else has touched.
+   Mutable by design: the cycle step rewrites a row as its attempts progress,
+   so there is no append-only guard;
 3. restates `file_workspace_versions.a_file_version_cause_is_known` with
    `meeting_notebooks.nas_copy` added to the two causes `640aaacc78e8` admitted:
    the step's NAS copy of a rebuilt notebook preserves the copy it replaces.

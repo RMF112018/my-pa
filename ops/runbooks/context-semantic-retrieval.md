@@ -10,6 +10,13 @@ The three-part `SemanticRetrievalGate` stays all-false. Internal generative
 `ModelRoutePolicy` remains `DISABLED`. WP-KC-08 (production semantic
 implementation) runs only after a later evaluation records `SEMANTIC_GATE_PASS`.
 
+WP-LMR-1 (2026-12-05) was approved by the owner as its own design and is
+outside this gate. It adds one derived vector index, `knowledge.embedding_chunks`,
+filled by a local model behind `LocalModelPort`
+([`local-model-index.md`](local-model-index.md)). It does not change
+`context.prepare`, `SemanticRetrievalGate` or `ModelRoutePolicy`. No retrieval
+capability reads the index yet.
+
 ## What the gate measured
 
 A frozen synthetic corpus (invented names such as "Project Northwind quarterly

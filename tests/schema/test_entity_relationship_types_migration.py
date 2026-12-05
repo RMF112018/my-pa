@@ -467,6 +467,7 @@ def test_downgrading_one_step_removes_exactly_this_table_and_restores_the_origin
         "constraint_signal_scans",
         # PREPLOOP WP1 stacks the Meeting transcripts and record-ready pairs.
         "meeting_transcripts",
+        "embedding_chunks",
         "meeting_record_ready_pairs",
     }
     # The rest of the entity plane survives the downgrade of this revision alone.

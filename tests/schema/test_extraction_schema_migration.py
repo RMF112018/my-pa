@@ -691,6 +691,7 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
     "b17c9e04a2f6": frozenset({"constraint_signals", "constraint_signal_scans"}),
     # PREPLOOP WP1: the Meeting transcripts and record-ready pairs.
     "7e4b1c9d2a60": frozenset({"meeting_transcripts", "meeting_record_ready_pairs"}),
+    "d6e0505b3e2e": frozenset({"embedding_chunks"}),
 }
 
 #: The union of the two lists above. Stated as a name because two tests compare

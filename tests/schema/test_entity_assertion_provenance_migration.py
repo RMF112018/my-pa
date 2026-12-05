@@ -399,6 +399,7 @@ def test_downgrading_one_step_removes_exactly_these_two_tables(migrated_engine: 
         "constraint_signal_scans",
         # PREPLOOP WP1 stacks the Meeting transcripts and record-ready pairs.
         "meeting_transcripts",
+        "embedding_chunks",
         "meeting_record_ready_pairs",
     }
     assert {

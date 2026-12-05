@@ -133,6 +133,9 @@ IMPORTERS = {
     # WP-MS3: the override writes check the settable statuses and the reason
     # bound of `mail_status_v1` (D0 section 6); the commands read them from here.
     "application/communications_status_overrides.py",
+    # WP-LMR-1: the vector index cleans mail with the same quoted-chain cut the
+    # search text uses (`strip_quoted_chain`), so the two never disagree.
+    "domain/search/semantic_sources.py",
 }
 
 

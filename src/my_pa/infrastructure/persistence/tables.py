@@ -562,6 +562,7 @@ from my_pa.domain.schedule.scenario.cpm import CpmStatus
 from my_pa.domain.schedule.scenario.model import VersionLabel
 from my_pa.domain.schedule.scenario.outputs import OutputKind
 from my_pa.domain.schedule.series_match import MatchOutcome, MatchReason
+from my_pa.domain.search.semantic_sources import SemanticSourceKind
 from my_pa.domain.situation.continuity import (
     ClosureEvidenceKind,
     CommitmentDirection,
@@ -25795,4 +25796,77 @@ smoke_fixture_retirements = Table(
     _is_identifier("principal_id", IdKind.PRINCIPAL),
     CheckConstraint("record_id ~ '^(cmsg|isrc|spub|sscn|sscv|sser)_[A-Za-z0-9]{8,64}$'"),
     CheckConstraint("plan_sha256 ~ '^[a-f0-9]{64}$'"),
+)
+
+
+#: WP-LMR-1: the shared vector index. One row per chunk of one source version under
+#: one model: the L2-normalised vector (little-endian float32 `bytea`, `4 * dims`
+#: bytes; there is no vector extension, so
+#: similarity is computed by the application over a prefiltered set), the SHA-256 of
+#: the exact text that was indexed (never the text itself), and the filters a search
+#: narrows by before it scores. Rebuildable: every row is derived from a source the
+#: database already holds, and the sweep deletes a source's rows when the source
+#: moves to a new version or vanishes. The `source_kind` vocabulary is the design's
+#: whole set, wider than what the sweep indexes today, so wiring a kind up needs no
+#: CHECK change.
+embedding_chunks = Table(
+    "embedding_chunks",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("source_kind", Text, nullable=False),
+    Column("source_id", Text, nullable=False),
+    Column("source_version", Text, nullable=False),
+    Column("chunk_no", Integer, nullable=False),
+    Column("model", Text, nullable=False),
+    Column("dims", Integer, nullable=False),
+    # Little-endian float32, L2-normalised: `4 * dims` bytes (WP-LMR-1).
+    Column("vector", LargeBinary, nullable=False),
+    Column("text_digest", Text, nullable=False),
+    Column("derived", Boolean, nullable=False),
+    Column("project_id", Text),
+    Column("item_time", DateTime(timezone=True)),
+    Column("locator", JSONB),
+    Column("chunking_version", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id",
+        "source_kind",
+        "source_id",
+        "source_version",
+        "chunk_no",
+        "model",
+        name="embedding_chunks_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _one_of("source_kind", SemanticSourceKind, name="a_chunk_source_kind_is_known"),
+    CheckConstraint(
+        "char_length(source_id) BETWEEN 1 AND 256 AND char_length(source_version) "
+        "BETWEEN 1 AND 256",
+        name="a_chunk_source_reference_is_bounded",
+    ),
+    CheckConstraint("chunk_no BETWEEN 0 AND 100000", name="a_chunk_number_is_bounded"),
+    CheckConstraint("model ~ '^[A-Za-z0-9._:/-]{1,128}$'", name="a_chunk_model_is_a_name"),
+    CheckConstraint(
+        "dims BETWEEN 1 AND 8192 AND octet_length(vector) = 4 * dims",
+        name="a_chunk_vector_has_its_dimensions",
+    ),
+    CheckConstraint("text_digest ~ '^[0-9a-f]{64}$'", name="a_chunk_text_digest_is_sha256"),
+    CheckConstraint(
+        "project_id IS NULL OR project_id ~ '^prj_[A-Za-z0-9]{8,64}$'",
+        name="a_chunk_project_is_an_opaque_identifier",
+    ),
+    CheckConstraint(
+        "locator IS NULL OR jsonb_typeof(locator) = 'object'",
+        name="a_chunk_locator_is_an_object",
+    ),
+    CheckConstraint(
+        "chunking_version ~ '^[a-z0-9_]{1,64}$'", name="a_chunk_chunking_version_is_a_name"
+    ),
+    Index(
+        "embedding_chunks_by_prefilter",
+        "principal_id",
+        "source_kind",
+        "project_id",
+        "item_time",
+    ),
 )

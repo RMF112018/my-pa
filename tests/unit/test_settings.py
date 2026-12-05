@@ -351,6 +351,10 @@ def test_only_explicitly_admitted_settings_may_be_credential_bearing() -> None:
         "session_service_secret",
         "goodnotes_pull_cursor_signing_key",
         "knowledge_checkpoint_signing_key",
+        # WP-LMR-1: the local model runtime's base URL (env name fixed by the
+        # design). It is not credential-bearing: the settings validator refuses
+        # any userinfo, path or query, and the field is hidden from repr anyway.
+        "local_model_url",
     }
     for name in Settings.model_fields:
         if name in admitted:
@@ -365,6 +369,7 @@ def test_only_explicitly_admitted_settings_may_be_credential_bearing() -> None:
     assert Settings.model_fields["session_service_secret"].repr is False
     assert Settings.model_fields["goodnotes_pull_cursor_signing_key"].repr is False
     assert Settings.model_fields["knowledge_checkpoint_signing_key"].repr is False
+    assert Settings.model_fields["local_model_url"].repr is False
 
 
 @pytest.mark.parametrize("size", [32, 128])

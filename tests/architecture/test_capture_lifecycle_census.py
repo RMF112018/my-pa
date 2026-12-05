@@ -64,7 +64,10 @@ def test_the_capture_census_at_this_head_is_the_three_lifecycle_modules() -> Non
     `infrastructure/persistence/lineage_backfill.py` reads a cited
     `capture_versions` row's root, number and content digest and the
     ownership of an object-ref'd version; neither calls a publication fence
-    (the dry run writes no link and publishes nothing).
+    (the dry run writes no link and publishes nothing). WP-LMR-1 makes it 71:
+    `infrastructure/persistence/embedding_chunks.py` reads the current
+    `capture_versions` row and its processing text into the derived vector
+    index; it calls no publication fence and publishes nothing.
     """
     import re
 
@@ -77,7 +80,7 @@ def test_the_capture_census_at_this_head_is_the_three_lifecycle_modules() -> Non
         for path in (ROOT / "src").rglob("*.py")
         if pattern.search(path.read_text(encoding="utf-8"))
     )
-    assert len(hits) == 70
+    assert len(hits) == 71
     assert "src/my_pa/domain/intelligence/catalog.py" in hits
     assert set(DELTA) <= set(hits)
     assert "src/my_pa/adapters/remote_request.py" in hits

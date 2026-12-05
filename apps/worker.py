@@ -73,7 +73,7 @@ accept.
   ADR-010 amendment of 2026-11-20; communications contract section 19). It
   claims no job: it polls the clock and runs each step that is due, each under
   its own session advisory lock, so two `cycles` processes never run the same
-  step together and a busy step never holds up the other. Two steps, each with
+  step together and a busy step never holds up the other. Its steps, each with
   its own switch:
 
   - the daily Morning Intelligence cycle (`MY_PA_CYCLE_SCHEDULER_ENABLED`):
@@ -103,7 +103,13 @@ accept.
     project-reports lifecycle (`bootstrap.project_reports`), then the bounded
     re-derivation sweep (ruling D9), with two counts-only lines
     (`project_reports_ingest.run`, `project_reports.rederive`). Its workspace
-    stores are composed eagerly, as for the communications poll.
+    stores are composed eagerly, as for the communications poll;
+  - the vector index step (`MY_PA_LOCAL_MODEL_ENABLED`, WP-LMR-1): every
+    `MY_PA_LOCAL_MODEL_INDEX_INTERVAL_SECONDS` (default 900, and at once on
+    start), under its own lock (`VECTOR_INDEX_LOCK_KEY`), one bounded pass of
+    `application.embedding_sweep.IndexSweep` against the owner's local model at
+    `MY_PA_LOCAL_MODEL_URL`, with one counts-only line (`vector_index.sweep`).
+    The model asleep or unreachable is a counted skip; the step never fails.
 
   Either ingestion step polls at fixed daily slots instead of every interval
   when its `MY_PA_COMMUNICATIONS_INGEST_POLL_AT` or
@@ -174,6 +180,7 @@ from my_pa.application.constraint_signals import (
     SignalSweepReport,
 )
 from my_pa.application.daily_cycle import DailyCycleRunner
+from my_pa.application.embedding_sweep import IndexSweep, IndexSweepReport
 from my_pa.application.ingestion import IngestionLifecycle, IngestRunReport
 from my_pa.application.meeting_sync_apply import MeetingSyncApplier, MeetingSyncApplyReport
 from my_pa.application.project_reports_rederive import ProjectReportsRederiver, RederiveReport
@@ -185,6 +192,7 @@ from my_pa.bootstrap.communications_ingest import (
     meeting_sync_applier,
 )
 from my_pa.bootstrap.gateway import local_principal
+from my_pa.bootstrap.local_model import index_sweep
 from my_pa.bootstrap.project_reports import project_reports_lifecycle, rederiver
 from my_pa.bootstrap.settings import AuthMode, Settings, load_settings, parse_poll_at
 from my_pa.contracts.ports import FileWorkspaceRootError, IngestRunOutcome
@@ -198,6 +206,7 @@ from my_pa.infrastructure.jobs.cycle_scheduler import (
     COMMS_INGEST_LOCK_KEY,
     DEFAULT_CYCLE_POLL_SECONDS,
     PROJECT_REPORTS_POLL_LOCK_KEY,
+    VECTOR_INDEX_LOCK_KEY,
     CycleSchedulerRun,
     DailyStep,
     IntervalStep,
@@ -513,6 +522,44 @@ def _sweep_signals(signals: ConstraintSignalSweep, principal_id: str) -> None:
         _log_line({"event": "constraint_signals.sweep", "counts": {"run_failed": 1}})
 
 
+def vector_index_log_fields(report: IndexSweepReport) -> dict[str, object]:
+    """The index pass's one line: the model, the chunking version and closed counts."""
+    return {
+        "event": "vector_index.sweep",
+        "model": report.model,
+        "chunking_version": report.chunking_version,
+        "counts": dict(sorted(report.counts.items())),
+    }
+
+
+def _sweep_index(sweep: IndexSweep, principal_id: str) -> bool:
+    """Run one WP-LMR-1 index pass without ever failing the step.
+
+    The pass is bounded by its own budget (`MY_PA_LOCAL_MODEL_INDEX_MAX_ITEMS` and
+    `_MAX_SECONDS`) and the step repeats on its interval, so a backlog is read a
+    pass at a time without holding up the plane's other steps. The model asleep or
+    unreachable is a counted skip inside the report. Anything else is one closed
+    line (`vector_index.sweep` with `run_failed`); the step still completes,
+    because a derived index is never a reason to retry or alarm.
+    """
+    try:
+        _log_line(vector_index_log_fields(sweep.sweep(principal_id)))
+    except Exception:
+        _log_line({"event": "vector_index.sweep", "counts": {"run_failed": 1}})
+    return True
+
+
+def _vector_index_step(sweep: IndexSweep, principal_id: str, seconds: int) -> IntervalStep:
+    """The index step: its own lock, its own interval, one bounded pass per run."""
+    return IntervalStep(
+        name="vector_index",
+        event="vector_index",
+        lock_key=VECTOR_INDEX_LOCK_KEY,
+        interval_seconds=seconds,
+        run_once=lambda: _sweep_index(sweep, principal_id),
+    )
+
+
 def _comms_ingest_step(
     lifecycle: IngestionLifecycle,
     applier: MeetingSyncApplier,
@@ -635,8 +682,8 @@ def _run_cycles(args: argparse.Namespace) -> int:
     """Serve the cycles-plane steps (ADR-010 amendment; communications contract 19).
 
     Refused before an engine is built unless `MY_PA_CYCLE_SCHEDULER_ENABLED`,
-    `MY_PA_COMMUNICATIONS_INGEST_ENABLED` or `MY_PA_PROJECT_REPORTS_INGEST_ENABLED`
-    is on. The Principal is the fixed
+    `MY_PA_COMMUNICATIONS_INGEST_ENABLED`, `MY_PA_PROJECT_REPORTS_INGEST_ENABLED` or
+    `MY_PA_LOCAL_MODEL_ENABLED` is on. The Principal is the fixed
     local operator (`local_principal`): every remote OAuth client row is
     constrained to it, so it owns ChatLLM's cycles and the ingested
     communications. The daily begin step goes through a minimal
@@ -650,6 +697,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
         settings.cycle_scheduler_enabled
         or settings.communications_ingest_enabled
         or settings.project_reports_ingest_enabled
+        or settings.local_model_enabled
     ):
         print("plane cycles disabled")
         return 2
@@ -726,6 +774,14 @@ def _run_cycles(args: argparse.Namespace) -> int:
                         poll_at=settings.project_reports_ingest_poll_at,
                         seconds_field="project_reports_ingest_poll_seconds",
                     ),
+                )
+            )
+        if settings.local_model_enabled:
+            steps.append(
+                _vector_index_step(
+                    index_sweep(settings, engine),
+                    local_principal().principal_id,
+                    settings.local_model_index_interval_seconds,
                 )
             )
         stop = threading.Event()

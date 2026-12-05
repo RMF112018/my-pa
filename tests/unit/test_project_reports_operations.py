@@ -108,6 +108,9 @@ def _plane(
     seen: list[str] = []
     monkeypatch.setattr(worker_app, "create_database_engine", lambda *a, **k: _Engine())
     monkeypatch.setattr(worker_app, "_install_stop_handlers", lambda stop: None)
+    # The vector index composes its own step (tests/unit/test_worker_vector_index.py); keep it
+    # out so these tests see only the switches they set.
+    monkeypatch.setattr(worker_app, "vector_index_steps", lambda *a, **k: [])
     monkeypatch.setattr(worker_app, "ingestion_lifecycle", lambda *a, **k: object())
     monkeypatch.setattr(worker_app, "meeting_sync_applier", lambda *a, **k: object())
     if scene is not None:

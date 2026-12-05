@@ -11,7 +11,7 @@ them.
 A Meeting's **record** is its current notes head (the summary of record, written
 by the Plaud client through `meetings.update`) plus its current **transcript**,
 a versioned text snapshot of the published transcript file. Migration
-`7e4b1c9d2a60` (down `5c2d8e91a4b7`) adds `knowledge.meeting_transcripts` and
+`7e4b1c9d2a60` (down `b17c9e04a2f6`) adds `knowledge.meeting_transcripts` and
 `knowledge.meeting_record_ready_pairs` and the Record Event family
 `meeting_record`. The capabilities `meetings.transcript.attach` and
 `meetings.record.read`, both in `chatllm-data-v25` as `DATA_REQUIRED` with no

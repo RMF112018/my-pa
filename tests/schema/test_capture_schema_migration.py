@@ -372,6 +372,13 @@ LINEAGE_TRIGGERS: Final[frozenset[str]] = frozenset(
         ),
         "a_file_workspace_transfer_moves_forward",
         "a_file_workspace_trash_item_is_restored_once",
+        # PREPLOOP WP1: the Meeting record -- transcripts retire only their
+        # current version, record-ready pairs are append-only, and both refuse
+        # TRUNCATE.
+        "meeting_transcripts_only_retire_the_current_version",
+        "meeting_record_ready_pairs_are_append_only",
+        "meeting_transcripts_refuse_truncate",
+        "meeting_record_ready_pairs_refuse_truncate",
     }
 )
 

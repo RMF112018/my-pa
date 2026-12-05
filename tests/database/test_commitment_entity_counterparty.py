@@ -14,6 +14,7 @@ Every identity here is synthetic.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -84,8 +85,8 @@ def seed_counterparty_entity(
 
 
 @pytest.fixture
-def runtime(disposable_database: str) -> Iterator[Runtime]:
-    composed = Runtime(disposable_database)
+def runtime(disposable_database: str, tmp_path: Path) -> Iterator[Runtime]:
+    composed = Runtime(disposable_database, tmp_path)
     try:
         yield composed
     finally:

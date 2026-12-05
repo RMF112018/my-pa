@@ -120,8 +120,10 @@ accept.
     `MY_PA_MEETING_NOTEBOOKS_LEAD_MINUTES`, copies it to the files workspace
     and uploads it through rmapi (`application.meeting_notebook_delivery`),
     with one counts-only `meeting_notebooks.run` line when anything was due.
-    Its stores are composed eagerly; missing DejaVu fonts refuse the plane
-    (exit 2, `plane cycles notebooks_fonts_missing`).
+    Its stores are composed eagerly; missing DejaVu fonts or a misconfigured
+    notebook workspace disable this step only, with one
+    `meeting_notebooks.disabled` line (reason `fonts_missing` or
+    `workspace_misconfigured`), and the rest of the plane runs.
 
   Either ingestion step polls at fixed daily slots instead of every interval
   when its `MY_PA_COMMUNICATIONS_INGEST_POLL_AT` or
@@ -872,15 +874,19 @@ def _run_cycles(args: argparse.Namespace) -> int:
             )
         steps.extend(vector_index_steps(settings, engine, local_principal().principal_id))
         if settings.meeting_notebooks_enabled:
+            # Review round 1, finding 10: a notebook composition failure disables
+            # this step only (one closed line); the rest of the plane runs.
+            notebooks: MeetingNotebookDelivery | None = None
             try:
                 notebooks = meeting_notebook_delivery(settings, engine, log=_log_line, eager=True)
             except FileWorkspaceRootError:
-                print("plane cycles workspace_misconfigured")
-                return 2
+                _log_line(
+                    {"event": "meeting_notebooks.disabled", "reason": "workspace_misconfigured"}
+                )
             except NotebookCompositionError as error:
-                print(f"plane cycles notebooks_{error.code}")
-                return 2
-            steps.append(_meeting_notebooks_step(notebooks, local_principal().principal_id))
+                _log_line({"event": "meeting_notebooks.disabled", "reason": error.code})
+            if notebooks is not None:
+                steps.append(_meeting_notebooks_step(notebooks, local_principal().principal_id))
         stop = threading.Event()
         _install_stop_handlers(stop)
         run = run_scheduler_steps(

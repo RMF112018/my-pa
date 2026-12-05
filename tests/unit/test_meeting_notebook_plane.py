@@ -18,6 +18,7 @@ import pytest
 from my_pa.application.meeting_notebook_delivery import NotebookRunReport
 from my_pa.bootstrap import meeting_notebooks as composition
 from my_pa.bootstrap.settings import SettingsError, load_settings
+from my_pa.contracts.ports import FileWorkspaceRootError
 from my_pa.infrastructure.jobs import cycle_scheduler
 from my_pa.infrastructure.jobs.cycle_scheduler import (
     COMMS_INGEST_LOCK_KEY,
@@ -172,12 +173,26 @@ def test_a_raising_run_is_one_closed_line_and_the_plane_carries_on(
     assert '"run_failed": 1' in out and "synthetic" not in out
 
 
-def test_missing_fonts_refuse_the_plane(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (composition.NotebookCompositionError("fonts_missing"), "fonts_missing"),
+        (FileWorkspaceRootError("synthetic"), "workspace_misconfigured"),
+    ],
+)
+def test_a_composition_failure_disables_only_the_notebook_step(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error: Exception,
+    reason: str,
 ) -> None:
-    code, seen = _run(monkeypatch, _ON, composition.NotebookCompositionError("fonts_missing"))
-    assert (code, seen) == (2, [])
-    assert "plane cycles notebooks_fonts_missing" in capsys.readouterr().out
+    """Review round 1, finding 10: one closed line, and the plane keeps running."""
+    code, seen = _run(monkeypatch, _ON, error)
+    assert (code, seen) == (0, [])
+    lines = [
+        json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")
+    ]
+    assert lines.count({"event": "meeting_notebooks.disabled", "reason": reason}) == 1
 
 
 def test_off_by_default_refuses_the_plane(

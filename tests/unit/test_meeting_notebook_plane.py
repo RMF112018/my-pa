@@ -43,6 +43,9 @@ def test_defaults_are_off_and_the_spec_folders() -> None:
     assert settings.meeting_notebooks_standup_folder == "/TBR/TBR Standup"
     assert settings.meeting_notebooks_workspace_id == "mcp"
     assert settings.meeting_notebooks_standup_series_id == ""
+    assert settings.meeting_notebooks_tick_budget_s == 90
+    assert settings.meeting_notebooks_rmapi_timeout_s == 45
+    assert settings.meeting_notebooks_replace_cutoff_minutes == 15
 
 
 def test_enabled_settings_compose() -> None:

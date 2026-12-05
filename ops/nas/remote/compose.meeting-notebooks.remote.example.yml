@@ -1,0 +1,46 @@
+# Meeting notebooks to the reMarkable cloud (WP-RMNB) on the cycles plane. Used WITH
+# ops/nas/remote/compose.yml, the live overlays in the app container's
+# com.docker.compose.project.config_files label, ops/nas/remote/compose.cycle-scheduler.remote.example.yml,
+# ops/nas/remote/compose.comms-ingest.remote.example.yml (when present: this file comes AFTER it),
+# and the ONE shared egress overlay config/compose.cycle-scheduler-egress.remote.overlay.yml
+# (`networks: [data-plane, cloudflare-egress]`; this file defines no network of its own).
+# Project my-pa-remote-mcp. Runbook: ops/runbooks/meeting-notebooks.md. Not a secret.
+# UNEXECUTED / OPERATOR-GATED: nothing here has been run.
+#
+# What it changes on the existing my-pa-cycle-scheduler service:
+# * the rmapi credential: the operator-owned directory holding rmapi.conf, bind-mounted
+#   READ-WRITE (rmapi refreshes its user token in that file). Directory 0700, file 0600, both
+#   owned by MY_PA_REMOTE_UID. The adapter passes only RMAPI_CONFIG; it never reads the file.
+# * the mcp files workspace becomes READ-WRITE (mode direct): the notebook step writes the NAS
+#   copy under My PA/Notebooks/. This REPLACES the read-only mount and mode the comms-ingest
+#   overlay gives the same target (compose merges volumes by target). Operator trade-off: the
+#   cycles plane can then write anywhere in that workspace, through the store's containment.
+# * /tmp grows to 256m (rendering, the uploaded PDF, an inked notebook downloaded to check it)
+#   and the memory limit to 512m.
+# The step stays OFF until the operator uncomments the switch below (default false).
+services:
+  my-pa-cycle-scheduler:
+    environment:
+      MY_PA_FILES_WORKSPACES: "mcp=/srv/my-pa/workspaces/mcp"
+      MY_PA_FILES_WORKSPACE_ROOT: ""
+      MY_PA_FILES_SDCR_POLICY_FILE: ""
+      MY_PA_FILES_APPLY_ROOTS: ""
+      MY_PA_MEETING_NOTEBOOKS_RMAPI_CONFIG: /run/my-pa/rmapi/rmapi.conf
+      MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID: mcp
+      MY_PA_MEETING_NOTEBOOKS_LEAD_MINUTES: "60"
+      MY_PA_MEETING_NOTEBOOKS_REMOTE_FOLDER: /TBR/TBR Meetings
+      MY_PA_MEETING_NOTEBOOKS_STANDUP_FOLDER: /TBR/TBR Standup
+#      MY_PA_MEETING_NOTEBOOKS_STANDUP_SERIES_ID: "mser_<the TBR standup series id>"
+#      MY_PA_MEETING_NOTEBOOKS_ENABLED: "true"
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    mem_limit: 512m
+    volumes:
+      - type: bind
+        source: /volume1/homes/bfetting/MCP
+        target: /srv/my-pa/workspaces/mcp
+        read_only: false
+      - type: bind
+        source: /volume1/docker/my-pa/secrets/rmapi
+        target: /run/my-pa/rmapi
+        read_only: false

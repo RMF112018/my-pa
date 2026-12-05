@@ -17298,6 +17298,15 @@ class NotebookDeliveryError(PortError):
         self.code = code
         self.detail = detail
 
+    @property
+    def redacted_excerpt(self) -> str | None:
+        """`detail`, or `None` when empty: what `notebooks deliver` prints.
+
+        A distinct name, because `detail` is also a memory-reaching port method
+        that the capability walk would otherwise see here.
+        """
+        return self.detail or None
+
 
 @dataclass(frozen=True, slots=True)
 class RemoteDocument:

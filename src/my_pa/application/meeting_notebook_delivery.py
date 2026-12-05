@@ -609,7 +609,7 @@ class MeetingNotebookDelivery:
                 deadline=deadline,
             )
         except NotebookDeliveryError as error:
-            reason, detail = error.code, error.detail or None
+            reason, detail = error.code, error.redacted_excerpt
         except Exception:
             # Finding 6: anything else (a zip the reader cannot open, a ledger blip
             # after the put) is a recorded failure with a backoff, never a hot loop.

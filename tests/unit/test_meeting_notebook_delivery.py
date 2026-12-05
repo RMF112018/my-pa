@@ -178,6 +178,7 @@ class FakeUploader:
     ink_checks: list[str] = field(default_factory=list)
     ink_error: str | None = None
     during_put: Callable[[], None] | None = None
+    during_stat: Callable[[], None] | None = None
 
     def put(self, folder: str, name: str, pdf: bytes) -> str:
         if self.during_put is not None:
@@ -193,6 +194,8 @@ class FakeUploader:
 
     def stat(self, path: str) -> RemoteDocument | None:
         self.stats.append(path)
+        if self.during_stat is not None:
+            self.during_stat()
         if self.stat_error is not None:
             raise NotebookDeliveryError(self.stat_error)
         return self.docs.get(path)
@@ -756,6 +759,24 @@ def test_the_tick_stops_when_its_budget_is_spent(world: World) -> None:
     report = world.service().run_due(PRINCIPAL)
     assert dict(report.counts) == {"budget_exhausted": 2, "delivered": 2}
     assert len(world.uploader.puts) == 2
+    # The two left over are not touched at all: no build, no stat.
+    assert [path.rsplit("/", 1)[1][:13] for path in world.uploader.stats[::2]] == [
+        "20261204-0910",
+        "20261204-0911",
+    ]
+
+
+def test_a_put_never_starts_once_the_budget_is_spent(world: World) -> None:
+    """The budget is checked again right before `put`: slow checks cannot overrun it."""
+    world.add(_meeting(start=NOW + timedelta(minutes=10)))
+
+    def slow() -> None:
+        world.seconds += 100
+
+    world.uploader.during_stat = slow
+    report = world.service().run_due(PRINCIPAL)
+    assert dict(report.counts) == {"budget_exhausted": 1}
+    assert world.uploader.puts == [] and world.rows == {}
 
 
 def test_a_hung_rmapi_opens_the_circuit_and_later_meetings_are_not_attempted(

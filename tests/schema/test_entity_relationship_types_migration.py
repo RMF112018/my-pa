@@ -469,6 +469,8 @@ def test_downgrading_one_step_removes_exactly_this_table_and_restores_the_origin
         "meeting_transcripts",
         "embedding_chunks",
         "meeting_record_ready_pairs",
+        # WP-RMNB stacks the meeting notebook delivery ledger.
+        "meeting_notebook_deliveries",
     }
     # The rest of the entity plane survives the downgrade of this revision alone.
     assert {

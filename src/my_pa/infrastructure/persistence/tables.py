@@ -16060,6 +16060,83 @@ meeting_record_ready_pairs = Table(
     ),
 )
 
+#: WP-RMNB (revision `c4a8e2f7d913`): the meeting notebook ledger. One row per
+#: (Meeting, prep version, notebook kind) -- prep version 0 is "no prep", the
+#: spec's fallback page -- saying what was built (`pdf_sha256`, `page_count`)
+#: and where it went (`remote_path`), so the same bytes are never uploaded twice
+#: and a failed upload is retried with backoff (`attempts`, `next_attempt_at`)
+#: until the Meeting starts. `reason_code` is a closed token (a check, an
+#: uploader failure or a skip reason), never tool output. Mutable: the cycle
+#: step rewrites a row as its attempts progress.
+NOTEBOOK_DELIVERY_KINDS: Final = frozenset({"regular", "standup_prep_only", "standup_combined"})
+NOTEBOOK_DELIVERY_STATUSES: Final = frozenset({"delivered", "failed", "skipped"})
+
+meeting_notebook_deliveries = Table(
+    "meeting_notebook_deliveries",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("meeting_id", Text, nullable=False),
+    Column("prep_version_number", Integer, nullable=False),
+    Column("kind", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("reason_code", Text),
+    Column("pdf_sha256", Text),
+    Column("page_count", Integer),
+    Column("remote_path", Text),
+    Column("attempts", Integer, nullable=False),
+    Column("next_attempt_at", DateTime(timezone=True)),
+    Column("delivered_at", DateTime(timezone=True)),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id",
+        "meeting_id",
+        "prep_version_number",
+        "kind",
+        name="meeting_notebook_deliveries_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("meeting_id", IdKind.MEETING),
+    CheckConstraint(
+        "prep_version_number >= 0", name="a_meeting_notebook_prep_version_is_not_negative"
+    ),
+    _one_of("kind", NOTEBOOK_DELIVERY_KINDS, name="a_meeting_notebook_kind_is_known"),
+    _one_of("status", NOTEBOOK_DELIVERY_STATUSES, name="a_meeting_notebook_status_is_known"),
+    CheckConstraint(
+        "reason_code IS NULL OR reason_code ~ '^[a-z][a-z0-9_]{0,63}$'",
+        name="a_meeting_notebook_reason_is_a_token",
+    ),
+    CheckConstraint(
+        f"pdf_sha256 IS NULL OR pdf_sha256 ~ '{_MEETING_DIGEST}'",
+        name="a_meeting_notebook_digest_is_sha256",
+    ),
+    CheckConstraint(
+        "page_count IS NULL OR page_count BETWEEN 1 AND 500",
+        name="a_meeting_notebook_page_count_is_bounded",
+    ),
+    CheckConstraint(
+        "remote_path IS NULL OR length(remote_path) BETWEEN 1 AND 1024",
+        name="a_meeting_notebook_remote_path_is_bounded",
+    ),
+    CheckConstraint("attempts >= 0", name="a_meeting_notebook_attempts_are_not_negative"),
+    CheckConstraint(
+        "status <> 'delivered' OR (pdf_sha256 IS NOT NULL AND page_count IS NOT NULL "
+        "AND remote_path IS NOT NULL AND delivered_at IS NOT NULL)",
+        name="a_delivered_meeting_notebook_records_what_and_where",
+    ),
+    CheckConstraint(
+        "status = 'delivered' OR reason_code IS NOT NULL",
+        name="an_undelivered_meeting_notebook_says_why",
+    ),
+    CheckConstraint("updated_at >= created_at", name="a_meeting_notebook_updates_after_it_is_made"),
+    ForeignKeyConstraint(
+        ["meeting_id", "principal_id"],
+        [f"{SCHEMA}.meetings.meeting_id", f"{SCHEMA}.meetings.principal_id"],
+        ondelete="RESTRICT",
+        name="a_meeting_notebook_belongs_to_a_meeting_of_its_principal",
+    ),
+)
+
 meeting_series_history = Table(
     "meeting_series_history",
     METADATA,
@@ -25515,7 +25592,11 @@ FILE_RECEIPT_CAPABILITIES: Final = frozenset(
     }
 )
 #: The capabilities that replace a file's content, and so preserve a preimage.
-FILE_VERSION_CAUSES: Final = frozenset({"files.upload.finalize", "files.write_text"})
+#: WP-RMNB adds `meeting_notebooks.nas_copy`: the cycle step's NAS copy of a
+#: rebuilt notebook preserves the copy it replaces, like a client replace does.
+FILE_VERSION_CAUSES: Final = frozenset(
+    {"files.upload.finalize", "files.write_text", "meeting_notebooks.nas_copy"}
+)
 FILE_TRANSFER_KINDS: Final = frozenset({"download", "upload"})
 FILE_TRANSFER_STATES: Final = frozenset({"aborted", "expired", "finalized", "open"})
 #: Contract section 4: an `other` entry is never trashed.

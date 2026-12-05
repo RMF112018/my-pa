@@ -231,6 +231,7 @@ from my_pa.infrastructure.persistence.knowledge_assertions import (
 )
 from my_pa.infrastructure.persistence.lineage_backfill import SqlLineageBackfillRepository
 from my_pa.infrastructure.persistence.managed_documents import SqlManagedDocumentRepository
+from my_pa.infrastructure.persistence.meeting_notebooks import SqlMeetingNotebookRepository
 from my_pa.infrastructure.persistence.meeting_sync import SqlMeetingSyncRepository
 from my_pa.infrastructure.persistence.meetings import SqlMeetingRepository
 from my_pa.infrastructure.persistence.principal_scope import capture_context
@@ -1482,6 +1483,11 @@ class SqlAlchemyUnitOfWork(UnitOfWork):
     def file_workspace(self) -> SqlFileWorkspaceRepository:
         """The files workspace rows, on this transaction's connection (files WP5)."""
         return SqlFileWorkspaceRepository(self._open)
+
+    @property
+    def meeting_notebooks(self) -> SqlMeetingNotebookRepository:
+        """The meeting notebook reads and ledger, on this transaction's connection (WP-RMNB)."""
+        return SqlMeetingNotebookRepository(self._open)
 
     @property
     def tasks(self) -> TaskManagementRepository:

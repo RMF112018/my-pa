@@ -617,6 +617,7 @@ __all__ = [
     "MeetingNoteRecord",
     "MeetingNoteVersionPage",
     "MeetingNoteVersionRecord",
+    "MeetingNotebookRepository",
     "MeetingPrepRecord",
     "MeetingPrepVersionRecord",
     "MeetingProviderBindingRecord",
@@ -636,6 +637,13 @@ __all__ = [
     "MeetingTranscriptRecord",
     "MeetingWriteRequestRecord",
     "MemoryFeedFacts",
+    "NotebookDeliveryEntry",
+    "NotebookDeliveryError",
+    "NotebookDeliveryKind",
+    "NotebookDeliveryPort",
+    "NotebookDeliveryRecord",
+    "NotebookDeliveryStatus",
+    "NotebookMeetingInput",
     "Operation",
     "OperationQueue",
     "PortError",
@@ -6479,6 +6487,15 @@ class UnitOfWork(ABC):
         """The files workspace rows, inside this transaction (files-workspace WP5).
 
         Not abstract, for the reason `report_transfers` is not: the SQL unit of
+        work serves it, and every other implementation refuses.
+        """
+        raise NotImplementedError
+
+    @property
+    def meeting_notebooks(self) -> MeetingNotebookRepository:
+        """The meeting notebook reads and ledger, inside this transaction (WP-RMNB).
+
+        Not abstract, for the reason `file_workspace` is not: the SQL unit of
         work serves it, and every other implementation refuses.
         """
         raise NotImplementedError
@@ -17131,4 +17148,160 @@ class ProjectReportReadsRepository(ABC):
         """The record identities of one key in one Project and family (WP4P-S3).
 
         One per identity version, ordered by identity version, then `record_id`.
+        """
+
+
+# --- meeting notebooks (WP-RMNB) -------------------------------------------------------
+
+
+class NotebookDeliveryKind(StrEnum):
+    """Which notebook a ledger row is: a regular one, or one of the two standup forms."""
+
+    REGULAR = "regular"
+    STANDUP_PREP_ONLY = "standup_prep_only"
+    STANDUP_COMBINED = "standup_combined"
+
+
+class NotebookDeliveryStatus(StrEnum):
+    """A ledger row's outcome; `reason_code` says why for `failed` and `skipped`."""
+
+    DELIVERED = "delivered"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+
+
+@dataclass(frozen=True, slots=True)
+class NotebookMeetingInput:
+    """One Meeting as the notebook builder reads it (spec section 2.3).
+
+    `attendee_emails` holds each active attendee's normalized email, or `None`
+    for an attendee known only by name or Entity. `prep_version_number` is the
+    current prep head's number, 0 when the Meeting has no prep (the spec's
+    fallback markdown is used and `prep_markdown` is `None`).
+    """
+
+    meeting_id: str
+    meeting_series_id: str | None
+    title: str
+    start_at: datetime
+    end_at: datetime | None
+    timezone_name: str
+    attendee_emails: tuple[str | None, ...]
+    prep_version_number: int
+    prep_markdown: str | None = field(repr=False, default=None)
+
+
+@dataclass(frozen=True, slots=True)
+class NotebookDeliveryRecord:
+    """One `meeting_notebook_deliveries` row: key `(meeting_id, prep_version_number, kind)`."""
+
+    meeting_id: str
+    prep_version_number: int
+    kind: NotebookDeliveryKind
+    status: NotebookDeliveryStatus
+    reason_code: str | None
+    pdf_sha256: str | None
+    page_count: int | None
+    remote_path: str | None
+    attempts: int
+    next_attempt_at: datetime | None
+    delivered_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class NotebookDeliveryEntry:
+    """A ledger row with its Meeting's start, for `notebooks status` (no title, no prep)."""
+
+    record: NotebookDeliveryRecord
+    start_at: datetime
+
+
+class MeetingNotebookRepository(ABC):
+    """The notebook step's reads and its ledger, inside the caller's transaction (WP-RMNB).
+
+    Every method is scoped by `principal_id`; a foreign or absent Meeting is
+    absent. Nothing here writes a Meeting: the only table written is
+    `meeting_notebook_deliveries`.
+    """
+
+    @abstractmethod
+    def due_meetings(
+        self, principal_id: str, *, after: datetime, until: datetime, limit: int
+    ) -> tuple[NotebookMeetingInput, ...]:
+        """Meetings not cancelled with `after < start_at <= until`, by start, at most `limit`."""
+
+    @abstractmethod
+    def meeting_input(self, principal_id: str, meeting_id: str) -> NotebookMeetingInput | None:
+        """One Meeting in any status (the operator CLI), or `None`."""
+
+    @abstractmethod
+    def self_addresses(self, principal_id: str) -> tuple[str, ...]:
+        """The mailbox owner's addresses (`self_from_sent_lane_v3`, WP-SELFADDR), bounded."""
+
+    @abstractmethod
+    def read_delivery(
+        self,
+        principal_id: str,
+        meeting_id: str,
+        prep_version_number: int,
+        kind: NotebookDeliveryKind,
+    ) -> NotebookDeliveryRecord | None:
+        """The ledger row of that key, or `None`."""
+
+    @abstractmethod
+    def latest_delivery(
+        self, principal_id: str, meeting_id: str, kind: NotebookDeliveryKind
+    ) -> NotebookDeliveryRecord | None:
+        """The row of that Meeting and kind with the highest prep version, or `None`."""
+
+    @abstractmethod
+    def save_delivery(self, principal_id: str, record: NotebookDeliveryRecord) -> None:
+        """Insert the row, or replace every non-key column of the existing one."""
+
+    @abstractmethod
+    def list_deliveries(
+        self, principal_id: str, *, since: datetime, until: datetime, limit: int
+    ) -> tuple[NotebookDeliveryEntry, ...]:
+        """Rows whose Meeting starts in `[since, until)`, by start, at most `limit`."""
+
+
+class NotebookDeliveryError(PortError):
+    """An upload that did not complete: `code` is a closed token, never tool output.
+
+    `detail` is a bounded, redacted excerpt for the operator CLI only; the
+    cycle step never logs it.
+    """
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(code)
+        self.code = code
+        self.detail = detail
+
+
+class NotebookDeliveryPort(ABC):
+    """Where a finished notebook goes (WP-RMNB N3): the reMarkable cloud through rmapi.
+
+    `folder` is an absolute cloud folder (`/TBR/TBR Meetings`) and `name` the
+    document name without `.pdf`; a document of that name is replaced in place
+    (recreated: **any handwriting on it is deleted**, so callers check
+    `has_ink` first). Every failure is `NotebookDeliveryError` with a closed code.
+    """
+
+    @abstractmethod
+    def put(self, folder: str, name: str, pdf: bytes) -> str:
+        """Create the folder if missing, upload replacing any same-named document; its path."""
+
+    @abstractmethod
+    def exists(self, path: str) -> bool:
+        """Whether the cloud holds an entry at `path`."""
+
+    @abstractmethod
+    def has_ink(self, path: str) -> bool:
+        """Whether the document at `path` carries handwriting; `False` when there is none.
+
+        `put` replaces a document by recreating it, which deletes its ink, so
+        the caller asks this before every upload and never replaces an inked
+        notebook. A failure to tell raises `NotebookDeliveryError`.
         """

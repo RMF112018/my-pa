@@ -494,6 +494,8 @@ TABLES_ABOVE: Final[frozenset[str]] = frozenset(
         "meeting_transcripts",
         "embedding_chunks",
         "meeting_record_ready_pairs",
+        # WP-RMNB stacks the meeting notebook delivery ledger.
+        "meeting_notebook_deliveries",
     }
 )
 

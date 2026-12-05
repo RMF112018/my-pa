@@ -1,0 +1,305 @@
+"""The meeting notebook reads and ledger, behind `MeetingNotebookRepository` (WP-RMNB).
+
+Reads `meetings`, `meeting_attendees` (active rows) and `meeting_prep_versions`
+(the head: the highest version number), and reads and writes
+`meeting_notebook_deliveries`, the one table this plane owns. The owner's
+addresses come from `SqlCommunicationsRepository.context_self_addresses`
+(`self_from_sent_lane_v3`, WP-SELFADDR) on the same connection, so "self" is the
+one definition the Meeting context already uses.
+
+**The partition is reached through the guard**, in the `meetings.py` shape:
+every SELECT and UPDATE composes `_mine` over `partition_criterion`, every
+INSERT composes `_bound` over `principal_bound_values`, and the correlated join
+between a ledger row and its Meeting composes `matching_partition_criterion`. No
+hand-written partition comparison.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Sequence
+from datetime import datetime
+from typing import Final
+
+from sqlalchemy import ColumnElement, Table, and_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.engine import Connection, RowMapping
+
+from my_pa.contracts.ports import (
+    MeetingNotebookRepository,
+    NotebookDeliveryEntry,
+    NotebookDeliveryKind,
+    NotebookDeliveryRecord,
+    NotebookDeliveryStatus,
+    NotebookMeetingInput,
+)
+from my_pa.domain.meeting.model import MeetingStatus
+from my_pa.infrastructure.persistence.communications import SqlCommunicationsRepository
+from my_pa.infrastructure.persistence.principal_scope import (
+    capture_context,
+    matching_partition_criterion,
+    partition_criterion,
+    principal_bound_values,
+    principal_scoped,
+)
+from my_pa.infrastructure.persistence.tables import (
+    meeting_attendees,
+    meeting_notebook_deliveries,
+    meeting_prep_versions,
+    meetings,
+)
+
+__all__ = ["MAX_SELF_ADDRESSES", "SqlMeetingNotebookRepository"]
+
+#: The owner-address cap, the Meeting context's own (`MAX_SELF_ADDRESSES`, 50).
+MAX_SELF_ADDRESSES: Final = 50
+
+deliveries = meeting_notebook_deliveries
+
+
+def _mine(table: Table, principal_id: str) -> ColumnElement[bool]:
+    return partition_criterion(table, capture_context(principal_id))
+
+
+def _bound(table: Table, principal_id: str, values: dict[str, object]) -> dict[str, object]:
+    return principal_bound_values(values, table, capture_context(principal_id))
+
+
+def _record(row: RowMapping) -> NotebookDeliveryRecord:
+    return NotebookDeliveryRecord(
+        meeting_id=row["meeting_id"],
+        prep_version_number=row["prep_version_number"],
+        kind=NotebookDeliveryKind(row["kind"]),
+        status=NotebookDeliveryStatus(row["status"]),
+        reason_code=row["reason_code"],
+        pdf_sha256=row["pdf_sha256"],
+        page_count=row["page_count"],
+        remote_path=row["remote_path"],
+        attempts=row["attempts"],
+        next_attempt_at=row["next_attempt_at"],
+        delivered_at=row["delivered_at"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+class SqlMeetingNotebookRepository(MeetingNotebookRepository):
+    """`MeetingNotebookRepository` over the unit of work's connection; it never commits."""
+
+    def __init__(self, connection: Connection) -> None:
+        self._connection = connection
+
+    # --- the Meeting inputs -----------------------------------------------------------
+
+    def _inputs(
+        self, principal_id: str, where: Sequence[ColumnElement[bool]], limit: int
+    ) -> tuple[NotebookMeetingInput, ...]:
+        context = capture_context(principal_id)
+        core = self._connection.execute(
+            principal_scoped(
+                select(
+                    meetings.c.meeting_id,
+                    meetings.c.meeting_series_id,
+                    meetings.c.title,
+                    meetings.c.start_at,
+                    meetings.c.end_at,
+                    meetings.c.timezone_name,
+                ),
+                meetings,
+                context,
+            )
+            .where(*where)
+            .order_by(meetings.c.start_at, meetings.c.meeting_id)
+            .limit(limit)
+        ).all()
+        if not core:
+            return ()
+        ids = [row.meeting_id for row in core]
+        emails: dict[str, list[str | None]] = defaultdict(list)
+        for row in self._connection.execute(
+            principal_scoped(
+                select(meeting_attendees.c.meeting_id, meeting_attendees.c.email_normalized),
+                meeting_attendees,
+                context,
+            )
+            .where(
+                meeting_attendees.c.meeting_id.in_(ids),
+                meeting_attendees.c.removed_at.is_(None),
+            )
+            .order_by(meeting_attendees.c.meeting_id, meeting_attendees.c.attendee_id)
+        ):
+            emails[row.meeting_id].append(row.email_normalized)
+        heads = (
+            principal_scoped(
+                select(
+                    meeting_prep_versions.c.meeting_id,
+                    meeting_prep_versions.c.version_number,
+                    meeting_prep_versions.c.content_markdown,
+                )
+                .distinct(meeting_prep_versions.c.meeting_id)
+                .order_by(
+                    meeting_prep_versions.c.meeting_id,
+                    meeting_prep_versions.c.version_number.desc(),
+                ),
+                meeting_prep_versions,
+                context,
+            )
+        ).where(meeting_prep_versions.c.meeting_id.in_(ids))
+        preps = {
+            row.meeting_id: (row.version_number, row.content_markdown)
+            for row in self._connection.execute(heads)
+        }
+        return tuple(
+            NotebookMeetingInput(
+                meeting_id=row.meeting_id,
+                meeting_series_id=row.meeting_series_id,
+                title=row.title,
+                start_at=row.start_at,
+                end_at=row.end_at,
+                timezone_name=row.timezone_name,
+                attendee_emails=tuple(emails.get(row.meeting_id, ())),
+                prep_version_number=preps.get(row.meeting_id, (0, None))[0],
+                prep_markdown=preps.get(row.meeting_id, (0, None))[1],
+            )
+            for row in core
+        )
+
+    def due_meetings(
+        self, principal_id: str, *, after: datetime, until: datetime, limit: int
+    ) -> tuple[NotebookMeetingInput, ...]:
+        return self._inputs(
+            principal_id,
+            (
+                meetings.c.status != MeetingStatus.CANCELLED.value,
+                meetings.c.start_at > after,
+                meetings.c.start_at <= until,
+            ),
+            limit,
+        )
+
+    def meeting_input(self, principal_id: str, meeting_id: str) -> NotebookMeetingInput | None:
+        found = self._inputs(principal_id, (meetings.c.meeting_id == meeting_id,), 1)
+        return found[0] if found else None
+
+    def self_addresses(self, principal_id: str) -> tuple[str, ...]:
+        owner = SqlCommunicationsRepository(self._connection).context_self_addresses(
+            principal_id, limit=MAX_SELF_ADDRESSES
+        )
+        return owner.addresses
+
+    # --- the ledger ---------------------------------------------------------------
+
+    def read_delivery(
+        self,
+        principal_id: str,
+        meeting_id: str,
+        prep_version_number: int,
+        kind: NotebookDeliveryKind,
+    ) -> NotebookDeliveryRecord | None:
+        row = (
+            self._connection.execute(
+                select(deliveries).where(
+                    _mine(deliveries, principal_id),
+                    deliveries.c.meeting_id == meeting_id,
+                    deliveries.c.prep_version_number == prep_version_number,
+                    deliveries.c.kind == kind.value,
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return None if row is None else _record(row)
+
+    def latest_delivery(
+        self, principal_id: str, meeting_id: str, kind: NotebookDeliveryKind
+    ) -> NotebookDeliveryRecord | None:
+        row = (
+            self._connection.execute(
+                select(deliveries)
+                .where(
+                    _mine(deliveries, principal_id),
+                    deliveries.c.meeting_id == meeting_id,
+                    deliveries.c.kind == kind.value,
+                )
+                .order_by(deliveries.c.prep_version_number.desc())
+                .limit(1)
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return None if row is None else _record(row)
+
+    def save_delivery(self, principal_id: str, record: NotebookDeliveryRecord) -> None:
+        values: dict[str, object] = {
+            "meeting_id": record.meeting_id,
+            "prep_version_number": record.prep_version_number,
+            "kind": record.kind.value,
+            "status": record.status.value,
+            "reason_code": record.reason_code,
+            "pdf_sha256": record.pdf_sha256,
+            "page_count": record.page_count,
+            "remote_path": record.remote_path,
+            "attempts": record.attempts,
+            "next_attempt_at": record.next_attempt_at,
+            "delivered_at": record.delivered_at,
+            "created_at": record.created_at,
+            "updated_at": record.updated_at,
+        }
+        statement = pg_insert(deliveries).values(**_bound(deliveries, principal_id, values))
+        replaced = {
+            name: statement.excluded[name]
+            for name in (
+                "status",
+                "reason_code",
+                "pdf_sha256",
+                "page_count",
+                "remote_path",
+                "attempts",
+                "next_attempt_at",
+                "delivered_at",
+                "updated_at",
+            )
+        }
+        self._connection.execute(
+            statement.on_conflict_do_update(
+                constraint="meeting_notebook_deliveries_pkey",
+                set_=replaced,
+                where=_mine(deliveries, principal_id),
+            )
+        )
+
+    def list_deliveries(
+        self, principal_id: str, *, since: datetime, until: datetime, limit: int
+    ) -> tuple[NotebookDeliveryEntry, ...]:
+        rows = (
+            self._connection.execute(
+                select(deliveries, meetings.c.start_at.label("meeting_start_at"))
+                .select_from(
+                    deliveries.join(
+                        meetings,
+                        and_(
+                            matching_partition_criterion(meetings, deliveries),
+                            meetings.c.meeting_id == deliveries.c.meeting_id,
+                        ),
+                    )
+                )
+                .where(
+                    _mine(deliveries, principal_id),
+                    meetings.c.start_at >= since,
+                    meetings.c.start_at < until,
+                )
+                .order_by(
+                    meetings.c.start_at,
+                    deliveries.c.meeting_id,
+                    deliveries.c.kind,
+                    deliveries.c.prep_version_number,
+                )
+                .limit(limit)
+            )
+            .mappings()
+            .all()
+        )
+        return tuple(
+            NotebookDeliveryEntry(record=_record(row), start_at=row["meeting_start_at"])
+            for row in rows
+        )

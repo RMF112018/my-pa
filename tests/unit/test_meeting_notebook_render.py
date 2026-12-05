@@ -258,3 +258,16 @@ def test_checks_refuse_a_foreign_font_and_a_wrong_page_size() -> None:
     assert "fonts" in pdf.check(
         layout, native, foreign, expected_pages=4, page_size=(514, 685), regular=False
     )
+
+
+def test_the_standup_merge_is_deterministic_for_the_same_inputs() -> None:
+    """Review round 1, finding 2: pdfium writes a random trailer /ID on every save."""
+    import time
+
+    original = field_notes_pdf(3)
+    first, _ = _standup(original)
+    time.sleep(1.1)
+    second, _ = _standup(original)
+    assert first == second
+    other, _ = _standup(field_notes_pdf(2))
+    assert other != first

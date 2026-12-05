@@ -26,8 +26,10 @@ centred on a page of that size (spec section 9.4).
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import io
 import os
+import re
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -281,7 +283,8 @@ class NotebookPdf:
             original.import_pages(prep, index=0)
             buffer = io.BytesIO()
             original.save(buffer)
-            return buffer.getvalue()
+            merged = buffer.getvalue()
+        return _fixed_trailer_id(merged, hashlib.sha256(prep_pdf + b"|" + field_notes).digest())
 
     # ---- checks (WP-RMNB N5) --------------------------------------------------------
 
@@ -373,3 +376,26 @@ def _layout_failures(
             if len(header) != 3:
                 failures.append("page_two_content")
     return failures
+
+
+_TRAILER_ID: Final = re.compile(rb"/ID\s*\[\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*\]")
+
+
+def _fixed_trailer_id(pdf: bytes, seed: bytes) -> bytes:
+    """Replace pdfium's random trailer `/ID` with one derived from the inputs.
+
+    pdfium writes a fresh random `/ID` on every save, so the same prep and Field
+    Notes merged twice gave different bytes, and the same-bytes rule re-uploaded
+    the standup every tick (review round 1, finding 2). The replacement keeps
+    each hex string's length, so no cross-reference offset moves.
+    """
+    matches = list(_TRAILER_ID.finditer(pdf))
+    if not matches:
+        return pdf
+    hexes = (hashlib.sha256(seed).hexdigest() * 4).upper().encode()
+    out = bytearray(pdf)
+    for match in matches:
+        for group in (1, 2):
+            start, end = match.span(group)
+            out[start:end] = hexes[: end - start]
+    return bytes(out)

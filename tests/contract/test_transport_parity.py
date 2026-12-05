@@ -100,6 +100,7 @@ from tests.meeting_context_samples import (
     MEETING_CONTEXT_CAPABILITIES,
     meeting_context_payloads,
 )
+from tests.meeting_record_samples import MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD
 from tests.project_reports_reads_samples import (
     PROJECT_REPORTS_READ_CAPABILITIES,
     project_reports_payloads,
@@ -2391,6 +2392,20 @@ def payloads_for(scene: Scene, record: KnowledgeRecord) -> dict[Capability, dict
         **project_reports_payloads("parity"),
         **meeting_context_payloads("parity"),
         **status_override_payloads("parity"),
+        # PREPLOOP WP1: the Meeting record. The synthetic world composes no
+        # transcript folder, so the attach answers `unavailable` on every transport.
+        Capability.MEETINGS_TRANSCRIPT_ATTACH: {
+            "meeting_id": scene.meeting_id,
+            "workspace_path": "20261203-Synthetic/transcript.md",
+            "sha256": "0" * 64,
+            "size_bytes": 10,
+            "format": "timestamped_md_v1",
+            "recording": {"source": "plaud"},
+        },
+        Capability.MEETINGS_RECORD_READ: {
+            "meeting_ids": [scene.meeting_id],
+            "transcript_limit": 1000,
+        },
     }
 
 
@@ -2972,7 +2987,9 @@ ATTESTED_LOCAL_HERE: frozenset[Capability] = frozenset(
     [
         c
         for c in IMPLEMENTED_CAPABILITIES
-        if c not in UNCOMPOSED_HERE and c not in ATTESTED_LOCAL_HERE
+        if c not in UNCOMPOSED_HERE
+        and c not in ATTESTED_LOCAL_HERE
+        and c not in MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD
     ],
     ids=lambda c: c.value,
 )
@@ -3046,6 +3063,25 @@ def test_uncomposed_capabilities_refuse_identically_over_all_three_transports(
     for name, answer in answers.items():
         assert answer.document["error"] is not None, f"{name} answered {capability.value}"
         assert answer.document["error"]["code"] == "unsupported", name
+        assert answer.document["request_id"] == request["request_id"]
+    assert_same_answer(answers, request, capability.value)
+
+
+@pytest.mark.parametrize(
+    "capability", sorted(MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD), ids=lambda c: c.value
+)
+def test_an_unconfigured_transcript_folder_refuses_identically_over_all_three_transports(
+    capability: Capability, staged: tuple[Scene, KnowledgeRecord]
+) -> None:
+    """PREPLOOP WP1: no transcript folder composed, so the attach is `unavailable` everywhere."""
+    scene, record = staged
+    request = document(
+        capability, scene.principal.principal_id, payloads_for(scene, record)[capability]
+    )
+    answers = answers_for(scene, capability.value, request)
+    for name, answer in answers.items():
+        assert answer.document["error"] is not None, f"{name} answered {capability.value}"
+        assert answer.document["error"]["code"] == "unavailable", name
         assert answer.document["request_id"] == request["request_id"]
     assert_same_answer(answers, request, capability.value)
 

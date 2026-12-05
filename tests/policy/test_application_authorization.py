@@ -91,6 +91,7 @@ from my_pa.application.commands import (
     ArchiveManagedDocument,
     ArchiveRelationshipMemory,
     AssertRecordAssociation,
+    AttachMeetingTranscript,
     BeginIntelligenceCycle,
     BeginReportTransfer,
     BindConstraintExternalRefs,
@@ -251,6 +252,7 @@ from my_pa.application.commands import (
     ReadManagedDocument,
     ReadMeeting,
     ReadMeetingNoteVersion,
+    ReadMeetingRecords,
     ReadPortfolioConstraintOverview,
     ReadProgramOverview,
     ReadProject,
@@ -1026,6 +1028,17 @@ def commands_for(scene: Scene) -> dict[Capability, Command]:
                     "expected_version": 1,
                 },
             ),
+        ),
+        # PREPLOOP WP1: the Meeting record, with a minted Meeting id.
+        Capability.MEETINGS_TRANSCRIPT_ATTACH: AttachMeetingTranscript(
+            meeting_id=issue_identifier(IdKind.MEETING),
+            workspace_path="20261203-Synthetic/transcript.md",
+            sha256="0" * 64,
+            size_bytes=10,
+            format="timestamped_md_v1",
+        ),
+        Capability.MEETINGS_RECORD_READ: ReadMeetingRecords(
+            meeting_ids=(issue_identifier(IdKind.MEETING),)
         ),
         # PC-CM-IMP-WP07's handler-backed Constraint Management mutations, on the same
         # terms: minted identifiers and a version of 1, so a denial test fails on
@@ -2263,6 +2276,9 @@ SCOPED_CAPABILITIES = [
         # Meeting context WP5-S5: the one read (scopeless, communications switch off).
         *MEETING_CONTEXT_CAPABILITIES,
         *STATUS_OVERRIDE_CAPABILITIES,
+        # PREPLOOP WP1: the Meeting record (scopeless; the caller's own Meetings).
+        Capability.MEETINGS_TRANSCRIPT_ATTACH,
+        Capability.MEETINGS_RECORD_READ,
     }
 ]
 
@@ -2645,6 +2661,9 @@ def test_the_capabilities_outside_the_scope_matrix_are_the_domains_own() -> None
         # Meeting context WP5-S5: the one read (scopeless, communications switch off).
         *MEETING_CONTEXT_CAPABILITIES,
         *STATUS_OVERRIDE_CAPABILITIES,
+        # PREPLOOP WP1: the Meeting record (scopeless; the caller's own Meetings).
+        Capability.MEETINGS_TRANSCRIPT_ATTACH,
+        Capability.MEETINGS_RECORD_READ,
     }
     excluded = set(Capability) - set(SCOPED_CAPABILITIES)
     assert excluded == {Capability.SOURCES_ENROLL, *scopeless_capabilities}

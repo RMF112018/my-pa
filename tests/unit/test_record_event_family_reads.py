@@ -80,6 +80,8 @@ EXPECTED: Final[dict[RecordEventFamily, tuple[frozenset[Capability], Purpose]]] 
     ),
     F.MEETING: (frozenset({C.MEETINGS_READ, C.MEETINGS_LIST}), Purpose.MEETING_READ),
     F.MEETING_SERIES: (frozenset({C.MEETINGS_READ, C.MEETINGS_LIST}), Purpose.MEETING_READ),
+    # PREPLOOP WP1: the record-ready event is read where the record is.
+    F.MEETING_RECORD: (frozenset({C.MEETINGS_RECORD_READ}), Purpose.MEETING_RECORD_READ),
     # WP-RE-08 (Amendment 01; OD-W8-1 (i) no floor, OD-W8-11 both capture reads).
     F.CAPTURE: (frozenset({C.CAPTURE_READ, C.CAPTURE_LIST}), Purpose.CAPTURE_REVIEW),
     F.TASK_COMMENT: (frozenset({C.TASKS_COMMENTS_LIST}), Purpose.TASK_READ),
@@ -92,9 +94,12 @@ EXPECTED: Final[dict[RecordEventFamily, tuple[frozenset[Capability], Purpose]]] 
 
 
 def test_the_table_covers_exactly_the_twenty_two_families() -> None:
-    """Twenty-two at WP-RE-08; KLP-WP-03's `knowledge_assertion` makes twenty-three."""
+    """Twenty-two at WP-RE-08; KLP-WP-03's `knowledge_assertion` makes twenty-three.
+
+    PREPLOOP WP1's `meeting_record` makes twenty-four.
+    """
     assert set(RECORD_EVENT_FAMILY_READS) == set(RecordEventFamily)
-    assert len(RECORD_EVENT_FAMILY_READS) == 23
+    assert len(RECORD_EVENT_FAMILY_READS) == 24
     assert all(RECORD_EVENT_FAMILY_READS.values())
 
 

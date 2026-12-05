@@ -38,9 +38,11 @@ Every identity, name and text here is synthetic.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Final
 
 import pytest
@@ -51,6 +53,7 @@ from my_pa.application.commands import (
     AddEntityAlias,
     AddEntityCommunicationMethod,
     AddEntityName,
+    AttachMeetingTranscript,
     BindEntityIdentifier,
     ConfigureProjectControls,
     CreateCapture,
@@ -90,11 +93,13 @@ from my_pa.application.commands import (
     ReadConstraint,
     ReadKnowledgeAssertion,
     ReadMeeting,
+    ReadMeetingRecords,
     ReadProject,
     ReadProjectControlsStatus,
     ReadTask,
 )
 from my_pa.application.commitments import CommitmentManagementService
+from my_pa.application.file_workspace import FileWorkspaceApplication
 from my_pa.application.record_events import list_record_events
 from my_pa.application.service import ApplicationService
 from my_pa.contracts.ports import UnitOfWork
@@ -134,6 +139,7 @@ from my_pa.domain.source.registry import issue_identifier
 from my_pa.domain.task.history import TaskMutationActor
 from my_pa.domain.task.lifecycle import TaskOriginKind
 from my_pa.infrastructure.database.engine import create_database_engine
+from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceStore
 from my_pa.infrastructure.persistence.audit import SqlAlchemyAuditSink
 from my_pa.infrastructure.persistence.commitment_management import (
     SqlAlchemyCommitmentManagementUnitOfWork,
@@ -147,6 +153,7 @@ pytestmark = pytest.mark.database
 
 PRINCIPAL: Final = "prn_recrrouting00001"
 WHEN: Final = datetime(2026, 9, 29, 12, tzinfo=UTC)
+TRANSCRIPT_WORKSPACE: Final = "mcp"
 ALL: Final = frozenset(Capability)
 F = RecordEventFamily
 
@@ -154,7 +161,8 @@ F = RecordEventFamily
 class Runtime:
     """`ApplicationService` with every plane this test writes or reads composed."""
 
-    def __init__(self, url: str) -> None:
+    def __init__(self, url: str, root: Path) -> None:
+        self.root = root
         self.engine = create_database_engine(url)
         self.audit_engine = create_database_engine(url)
         audit = SqlAlchemyAuditSink(self.audit_engine)
@@ -178,6 +186,12 @@ class Runtime:
             relationship_identity_correction_enabled=True,
             # KLP-WP-03: the Knowledge Assertion family is composed here too.
             knowledge_assertions_enabled=True,
+            # PREPLOOP WP1: a files workspace over a temporary folder, so the
+            # `meeting_record` family's record-ready event can be written.
+            file_workspace=FileWorkspaceApplication(
+                store=FilesystemFileWorkspaceStore(root), workspace_id=TRANSCRIPT_WORKSPACE
+            ),
+            meeting_transcripts_workspace_id=TRANSCRIPT_WORKSPACE,
         )
 
     def close(self) -> None:
@@ -220,8 +234,8 @@ class Runtime:
 
 
 @pytest.fixture
-def runtime(disposable_database: str) -> Iterator[Runtime]:
-    composed = Runtime(disposable_database)
+def runtime(disposable_database: str, tmp_path: Path) -> Iterator[Runtime]:
+    composed = Runtime(disposable_database, tmp_path)
     try:
         yield composed
     finally:
@@ -296,9 +310,25 @@ def build_world(rt: Runtime) -> World:
             timezone_name="UTC",
             idempotency_key="recr-meeting-0001",
             series_title="Synthetic series",
+            notes_markdown="Synthetic notes.",
         )
     )["meeting"]
     ids[F.MEETING] = meeting["meeting_id"]
+    # PREPLOOP WP1: notes plus a transcript is the record-ready pair.
+    transcript = b"[00:00:01] Speaker A: synthetic line\n"
+    published = rt.root / "My PA" / "Meetings" / "synthetic" / "transcript.md"
+    published.parent.mkdir(parents=True)
+    published.write_bytes(transcript)
+    rt.ok(
+        AttachMeetingTranscript(
+            meeting_id=meeting["meeting_id"],
+            workspace_path="synthetic/transcript.md",
+            sha256=hashlib.sha256(transcript).hexdigest(),
+            size_bytes=len(transcript),
+            format="legacy_bare",
+        )
+    )
+    ids[F.MEETING_RECORD] = meeting["meeting_id"]
     ids[F.MEETING_SERIES] = meeting["meeting_series_id"]
 
     person_created = rt.ok(
@@ -529,6 +559,7 @@ REREADS: Final[dict[RecordEventFamily, tuple[Callable[[str], Any], str]]] = {
     ),
     F.MEETING: (lambda key: ReadMeeting(meeting_id=key), "meeting_id"),
     F.MEETING_SERIES: (lambda key: ListMeetings(meeting_series_id=key), "meeting_series_id"),
+    F.MEETING_RECORD: (lambda key: ReadMeetingRecords(meeting_ids=(key,)), "meeting_id"),
     F.CAPTURE: (lambda key: ReadCapture(capture_id=key), "capture_id"),
     F.TASK_COMMENT: (lambda key: ListTaskComments(task_id=key), "comment_id"),
     F.KNOWLEDGE_ASSERTION: (

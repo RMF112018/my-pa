@@ -102,6 +102,11 @@ from tests.meeting_context_samples import (
     meeting_context_commands,
     meeting_context_payloads,
 )
+from tests.meeting_record_samples import (
+    MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD,
+    meeting_record_commands,
+    meeting_record_payloads,
+)
 from tests.project_reports_reads_samples import (
     PROJECT_REPORTS_READ_CAPABILITIES,
     project_reports_commands,
@@ -2122,6 +2127,7 @@ def payloads_for(scene: Scene, record: KnowledgeRecord) -> dict[Capability, dict
         **project_reports_payloads("http"),
         **meeting_context_payloads("http"),
         **status_override_payloads("http"),
+        **meeting_record_payloads("http"),
     }
 
 
@@ -3544,6 +3550,7 @@ def commands_for(
         **project_reports_commands("http"),
         **meeting_context_commands("http"),
         **status_override_commands("http"),
+        **meeting_record_commands("http"),
     }
 
 
@@ -3660,6 +3667,11 @@ def test_every_capability_is_reachable_over_http(
         assert reply.status == 404, reply.body
         assert envelope["error"]["code"] == "not_found"
         return
+    if capability in MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD:
+        # PREPLOOP WP1: no transcript folder is composed here.
+        assert reply.status == 503, reply.body
+        assert envelope["error"]["code"] == "unavailable"
+        return
     if capability in _UNSUPPORTED_CAPABILITIES:
         assert reply.status == 501, reply.body
         assert envelope["error"]["code"] == "unsupported"
@@ -3680,7 +3692,7 @@ def test_handler_unwired_capabilities_return_the_canonical_http_problem(
     capability: Capability, scene: Scene, wire: Wire
 ) -> None:
     assert set(Capability) - set(_HANDLERS) == _UNIMPLEMENTED_CAPABILITIES
-    assert len(HANDLER_CAPABILITIES) == 198
+    assert len(HANDLER_CAPABILITIES) == 200  # PREPLOOP WP1: +2
     reply = wire.send(capability.value, document_for(capability, scene, {}))
     problem = ProblemDetail.model_validate(reply.document())
     assert reply.status == 501
@@ -4585,6 +4597,8 @@ def test_the_body_is_the_envelope_the_application_produced(
         expected_status = 404
     elif capability in _UNSUPPORTED_CAPABILITIES:
         expected_status = 501
+    elif capability in MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD:
+        expected_status = 503
     else:
         expected_status = 200
     assert reply.status == expected_status

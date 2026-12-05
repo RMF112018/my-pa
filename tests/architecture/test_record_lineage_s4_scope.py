@@ -30,7 +30,10 @@ import re
 from pathlib import Path
 from typing import Final
 
-from tests.architecture.test_record_lineage_s1_scope import BASIS_RECORD_EVENT_FAMILIES
+from tests.architecture.test_record_lineage_s1_scope import (
+    BASIS_RECORD_EVENT_FAMILIES,
+    LATER_RECORD_EVENT_FAMILIES,
+)
 from tests.architecture.test_record_lineage_s2_scope import _python_functions
 
 from my_pa.application.service import ApplicationService
@@ -153,7 +156,9 @@ def test_every_s4_crosswalk_test_exists() -> None:
 
 
 def test_s4_adds_no_record_event_family() -> None:
-    assert {member.value for member in RecordEventFamily} == BASIS_RECORD_EVENT_FAMILIES
+    assert {member.value for member in RecordEventFamily} - LATER_RECORD_EVENT_FAMILIES == (
+        BASIS_RECORD_EVENT_FAMILIES
+    )
     revision = S4_REVISION.read_text(encoding="utf-8")
     assert _FEED_DDL.search(revision) is None, "the S4 revision reaches the Record Event feed"
 

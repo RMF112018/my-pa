@@ -201,6 +201,9 @@ _MEETING_PURPOSES = {
     # Communications intelligence WP3b-S4 (chatllm-data-v16).
     Capability.MEETINGS_PROVIDER_REVIEW: Purpose.MEETING_READ,
     Capability.MEETINGS_PROVIDER_RECONCILE: Purpose.MEETING_AUTHORING,
+    # PREPLOOP WP1 (chatllm-data-v25): the Meeting record, no switch.
+    Capability.MEETINGS_TRANSCRIPT_ATTACH: Purpose.MEETING_AUTHORING,
+    Capability.MEETINGS_RECORD_READ: Purpose.MEETING_RECORD_READ,
 }
 _MEETING_WRITES = frozenset(
     {
@@ -209,6 +212,7 @@ _MEETING_WRITES = frozenset(
         Capability.MEETINGS_SERIES_UPDATE,
         Capability.MEETINGS_PROVIDER_BIND,
         Capability.MEETINGS_PROVIDER_RECONCILE,
+        Capability.MEETINGS_TRANSCRIPT_ATTACH,
     }
 )
 #: A synthetic, fully composed deployment. Stands in for `Settings` so the
@@ -963,7 +967,7 @@ def test_v17_profile_plan_adds_the_3_communications_grants_only_with_the_switch(
         assert code == 0 and off["healthy"] is True
         # v17 introduced the 3 reads; P6 XER import S7-4a moved the profile to v19,
         # project-report reads WP4P-S4 to v20 and meeting context WP5-S5 to v21.
-        assert off["profile_version"] == CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v24"
+        assert off["profile_version"] == CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v25"
         code, plan = _run(repository, "profile-plan", switched, capsys)
         assert code == 1
         actions = plan["actions"]
@@ -1008,7 +1012,7 @@ def test_v19_profile_plan_adds_the_7_p6_grants_only_with_both_switches(
         assert code == 0 and off["healthy"] is True
         # v19 introduced the 7; project-report reads WP4P-S4 moved the profile to v20
         # and meeting context WP5-S5 to v21.
-        assert off["profile_version"] == CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v24"
+        assert off["profile_version"] == CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v25"
         code, alone = _run(repository, "profile-diff", p6_alone, capsys)
         assert alone["healthy"] is True
         code, plan = _run(repository, "profile-plan", both, capsys)
@@ -1051,7 +1055,7 @@ def test_v20_profile_plan_adds_the_5_project_report_grants_only_with_the_switch(
         code, off = _run(repository, "profile-diff", _FULL_PLANE_SETTINGS, capsys)
         assert code == 0 and off["healthy"] is True
         # v20 introduced the 5; meeting context WP5-S5 moved the profile to v21.
-        assert off["profile_version"] == CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v24"
+        assert off["profile_version"] == CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v25"
         code, plan = _run(repository, "profile-plan", switched, capsys)
         assert code == 1
         actions = plan["actions"]
@@ -1116,7 +1120,7 @@ def test_v21_profile_with_the_communications_switch_off_desires_exactly_v20(
         assert code == 0
         code, off_diff = _run(repository, "profile-diff", _FULL_PLANE_SETTINGS, capsys)
         assert code == 0 and off_diff["healthy"] is True
-        assert off_diff["profile_version"] == CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v24"
+        assert off_diff["profile_version"] == CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v25"
         code, reports = _run(repository, "profile-plan", reports_only, capsys)
         assert code == 1
         assert "meetings.context.read" not in {
@@ -1196,7 +1200,7 @@ def test_v22_profile_with_the_communications_switch_off_desires_exactly_v21(
         assert code == 0
         code, off_diff = _run(repository, "profile-diff", _FULL_PLANE_SETTINGS, capsys)
         assert code == 0 and off_diff["healthy"] is True
-        assert off_diff["profile_version"] == CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v24"
+        assert off_diff["profile_version"] == CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v25"
         code, plan = _run(repository, "profile-plan", switched, capsys)
         assert code == 1
         added = {

@@ -67,6 +67,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Final
 
+from my_pa.application.meeting_record import stage_record_ready
 from my_pa.contracts.ports import (
     MeetingAttachmentRecord,
     MeetingAttendeeRecord,
@@ -1037,12 +1038,14 @@ class MeetingApplication:
             idempotency_key=key,
             request_digest=digest,
         )
+        new_note_version_id: str | None = None
         if note_body is not None:
             head = current.notes
+            new_note_version_id = issue_identifier(IdKind.MEETING_NOTE_VERSION)
             meetings.insert_note_version(
                 principal_id,
                 MeetingNoteRecord(
-                    note_version_id=issue_identifier(IdKind.MEETING_NOTE_VERSION),
+                    note_version_id=new_note_version_id,
                     meeting_id=current.meeting_id,
                     version_number=1 if head is None else head.version_number + 1,
                     supersedes_note_version_id=None if head is None else head.note_version_id,
@@ -1090,7 +1093,7 @@ class MeetingApplication:
                 "notes": note_body is not None,
                 "prep": prep_body is not None,
             }
-            _stage_meeting_event(
+            updated = _stage_meeting_event(
                 uow.record_events,
                 principal_id=principal_id,
                 record_family=RecordEventFamily.MEETING,
@@ -1106,6 +1109,28 @@ class MeetingApplication:
                 occurred_at=at,
                 actor=actor,
             )
+            # PREPLOOP WP1 (AC1.5): a new notes head of a Meeting with a current
+            # transcript is a new (notes head, transcript) pair: its
+            # `meeting_record` event, caused by this `updated` event. Read under
+            # the Meeting row lock the attach takes too.
+            if new_note_version_id is not None:
+                transcript = meetings.read_current_transcript(principal_id, current.meeting_id)
+                if transcript is not None:
+                    stage_record_ready(
+                        meetings,
+                        uow.record_events,
+                        principal_id=principal_id,
+                        meeting_id=current.meeting_id,
+                        note_version_id=new_note_version_id,
+                        transcript_id=transcript.transcript_id,
+                        advanced="notes",
+                        source_capability=source_capability,
+                        source_receipt_id=receipt.history_id,
+                        correlation_id=correlation_id,
+                        at=at,
+                        actor=actor,
+                        causation_event_id=updated.event_id,
+                    )
         return MeetingWriteResult(meeting=view, receipt=receipt, replayed=False)
 
     # --- meetings.series.update ---------------------------------------------

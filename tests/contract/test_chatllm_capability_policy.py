@@ -67,6 +67,11 @@ _MEETING_READS = frozenset(
         Capability.MEETINGS_PROVIDER_REVIEW,
     }
 )
+#: PREPLOOP WP1 (chatllm-data-v25): the Meeting record, classified as the Meeting
+#: reads and writes are, with their own purposes.
+_MEETING_RECORD = frozenset(
+    {Capability.MEETINGS_TRANSCRIPT_ATTACH, Capability.MEETINGS_RECORD_READ}
+)
 _MEETING_WRITES = frozenset(
     {
         Capability.MEETINGS_CREATE,
@@ -78,7 +83,7 @@ _MEETING_WRITES = frozenset(
         Capability.MEETINGS_PROVIDER_RECONCILE,
     }
 )
-_MEETINGS = _MEETING_READS | _MEETING_WRITES
+_MEETINGS = _MEETING_READS | _MEETING_WRITES | _MEETING_RECORD
 
 
 def test_policy_covers_every_public_capability_exactly_once() -> None:
@@ -103,7 +108,8 @@ def test_classification_counts_match_the_approved_plan() -> None:
     # management names (`reports.update`, `.history`, `.archive`, `.delete`,
     # `.restore`) and the 5 `reports.transfer.*` names, 74 -> 85.
     # Communications intelligence WP2-W3 (chatllm-data-v15): `meetings.provider.bind`,
-    # 85 -> 86.
+    # 85 -> 86. PREPLOOP WP1 (chatllm-data-v25): `meetings.transcript.attach` and
+    # `meetings.record.read`, 88 -> 90.
     assert (
         counts[ChatLLMCapabilityClass.DATA_REQUIRED]
         == pins.CHATLLM_CLASS_COUNTS[ChatLLMCapabilityClass.DATA_REQUIRED.value]
@@ -216,7 +222,8 @@ def test_report_authoring_writes_are_data_required() -> None:
 
 
 def test_the_nine_meeting_capabilities_are_data_required_on_the_core_plane() -> None:
-    assert len(_MEETINGS) == 9
+    # PREPLOOP WP1: eleven, with the two Meeting record names.
+    assert len(_MEETINGS) == 11
     # Record lineage S1's `meetings.notes.*` reads share the family but are an
     # operator decision (ADR-015, OD-07), not core-plane data. Meeting context
     # WP5-S5's `meetings.context.read` shares it too, but is DATA_CONDITIONAL on
@@ -244,6 +251,14 @@ def test_the_nine_meeting_capabilities_are_data_required_on_the_core_plane() -> 
     for capability in _MEETING_WRITES:
         assert permitted_purposes(capability) == frozenset({Purpose.MEETING_AUTHORING})
         assert is_write_capability(capability)
+    assert permitted_purposes(Capability.MEETINGS_TRANSCRIPT_ATTACH) == frozenset(
+        {Purpose.MEETING_AUTHORING}
+    )
+    assert is_write_capability(Capability.MEETINGS_TRANSCRIPT_ATTACH)
+    assert permitted_purposes(Capability.MEETINGS_RECORD_READ) == frozenset(
+        {Purpose.MEETING_RECORD_READ}
+    )
+    assert not is_write_capability(Capability.MEETINGS_RECORD_READ)
 
 
 def test_record_events_list_is_data_required_on_the_core_plane() -> None:

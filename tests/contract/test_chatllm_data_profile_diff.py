@@ -262,7 +262,7 @@ def test_full_plane_effective_target_is_one_hundred_forty_nine() -> None:
     """
     composed = composed_capabilities(IMPLEMENTED, _FULL_PLANES)
     desired = desired_effective_capabilities(composed)
-    assert len(desired) == 184
+    assert len(desired) == 186  # PREPLOOP WP1: +2
     assert Capability.MEETINGS_PROVIDER_BIND in desired
     assert Capability.REPORTS_PUBLISH in desired
     assert desired >= _WP06_TRANSFER
@@ -285,7 +285,7 @@ def test_default_plane_effective_target_is_eighty_three() -> None:
     # and v12's eleven Reports Modernization names (`reports.publish`, the five
     # report management names and the five `reports.transfer.*` names), and
     # v15's `meetings.provider.bind`, and v16's review and reconcile.
-    assert len(desired) == 118
+    assert len(desired) == 120  # PREPLOOP WP1: +2
     assert Capability.MEETINGS_PROVIDER_BIND in desired
     assert desired >= _WP06_TRANSFER
     assert Capability.REPORTS_PUBLISH in desired
@@ -1407,3 +1407,92 @@ def test_v16_adds_exactly_the_two_meeting_provider_pass_names_on_every_compositi
             composed_capabilities(frozenset(Capability) - added, planes)
         )
         assert with_pass - without == added, planes
+
+
+# ---- PREPLOOP WP1 (chatllm-data-v25 = WP-CSIG's v24 + the Meeting record) ----
+
+_MEETING_RECORD = frozenset(
+    {Capability.MEETINGS_TRANSCRIPT_ATTACH, Capability.MEETINGS_RECORD_READ}
+)
+#: WP-CSIG's chatllm-data-v24 names: v25 keeps them exactly as v24 classified them.
+_CONSTRAINT_SIGNALS = frozenset(
+    {Capability.CONSTRAINT_SIGNALS_LIST, Capability.CONSTRAINT_SIGNALS_REVIEW}
+)
+
+
+def test_v25_adds_exactly_the_two_meeting_record_names_on_every_composition() -> None:
+    """chatllm-data-v25 = v24 (WP-CSIG) + `meetings.transcript.attach` and `meetings.record.read`.
+
+    Both `DATA_REQUIRED` on the core plane, no switch: the attach a write under
+    `meeting_authoring`, the record read a read under `meeting_record_read`.
+    Across every composition (each switch on and off, the Constraint plane
+    included) removing the two leaves exactly the v24 desired set, and v24's own
+    `constraint_signals.*` names keep their `DATA_CONDITIONAL` classification and
+    are desired exactly where v24 desires them. One profile serves ChatLLM,
+    ChatGPT and Grok (grant parity). The grants and the profile activation stay
+    operator-gated; nothing here issues one.
+    """
+    assert CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v25"
+    for capability, purpose, write in (
+        (Capability.MEETINGS_TRANSCRIPT_ATTACH, Purpose.MEETING_AUTHORING, True),
+        (Capability.MEETINGS_RECORD_READ, Purpose.MEETING_RECORD_READ, False),
+    ):
+        policy = CHATLLM_CAPABILITY_POLICY[capability]
+        assert policy.classification is ChatLLMCapabilityClass.DATA_REQUIRED
+        assert policy.composition_prerequisite is ChatLLMCompositionPrerequisite.ALWAYS
+        assert chatllm_grant_purpose(capability) is purpose
+        assert resolve_remote_purpose(capability, None) is purpose
+        assert is_write_capability(capability) is write
+    for capability in _CONSTRAINT_SIGNALS:
+        policy = CHATLLM_CAPABILITY_POLICY[capability]
+        assert policy.classification is ChatLLMCapabilityClass.DATA_CONDITIONAL
+    for bits in range(1024):
+        planes = ChatLLMCompositionPlanes(
+            managed_documents=bool(bits & 1),
+            relationship_intelligence=bool(bits & 2),
+            relationship_intelligence_writes=bool(bits & 4),
+            relationship_memory=bool(bits & 8),
+            constraints=bool(bits & 16),
+            knowledge_assertions=bool(bits & 32),
+            lineage=bool(bits & 64),
+            program_reporting=bool(bits & 128),
+            schedule=bool(bits & 256),
+            communications=bool(bits & 512),
+        )
+        v25 = desired_effective_capabilities(composed_capabilities(frozenset(Capability), planes))
+        v24 = desired_effective_capabilities(
+            composed_capabilities(frozenset(Capability) - _MEETING_RECORD, planes)
+        )
+        assert v25 - v24 == _MEETING_RECORD, planes
+        assert v25 & _CONSTRAINT_SIGNALS == v24 & _CONSTRAINT_SIGNALS, planes
+
+
+def test_a_v24_converged_client_plans_exactly_the_two_meeting_record_adds() -> None:
+    """A client converged on v24 (WP-CSIG) needs exactly the two Meeting record grants."""
+    composed = composed_capabilities(IMPLEMENTED, _FULL_PLANES)
+    desired = desired_effective_capabilities(composed)
+    assert desired >= _MEETING_RECORD | _CONSTRAINT_SIGNALS
+    grants = tuple(_grant(capability) for capability in desired - _MEETING_RECORD)
+    diff = diff_chatllm_data_profile(
+        implemented=IMPLEMENTED,
+        composed=composed,
+        grants=grants,
+        now=NOW,
+        resource=RESOURCE,
+        scope=SCOPE,
+    )
+    assert not diff.is_healthy()
+    assert diff.profile_version == "chatllm-data-v25"
+    assert diff.add == _MEETING_RECORD
+    assert diff.renew == frozenset()
+    actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
+    added = {action.capability: action for action in actions if action.kind != "noop"}
+    assert set(added) == _MEETING_RECORD
+    attach = added[Capability.MEETINGS_TRANSCRIPT_ATTACH]
+    read = added[Capability.MEETINGS_RECORD_READ]
+    assert (attach.kind, attach.purpose, attach.is_write) == (
+        "add",
+        Purpose.MEETING_AUTHORING,
+        True,
+    )
+    assert (read.kind, read.purpose, read.is_write) == ("add", Purpose.MEETING_RECORD_READ, False)

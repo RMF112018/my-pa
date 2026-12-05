@@ -147,6 +147,7 @@ from my_pa.application.commands import (
     ArchiveManagedDocumentCommand,
     ArchiveRelationshipMemory,
     AssertRecordAssociation,
+    AttachMeetingTranscript,
     BeginIntelligenceCycle,
     BeginReportTransfer,
     BindConstraintExternalRefs,
@@ -339,6 +340,7 @@ from my_pa.application.commands import (
     ReadMeeting,
     ReadMeetingContext,
     ReadMeetingNoteVersion,
+    ReadMeetingRecords,
     ReadPortfolioConstraintOverview,
     ReadProgramOverview,
     ReadProject,
@@ -690,6 +692,12 @@ from my_pa.application.meeting_provider_reconcile import (
     ReconciliationPass,
     ReviewPage,
 )
+from my_pa.application.meeting_record import (
+    DEFAULT_MEETING_TRANSCRIPTS_PREFIX,
+    MeetingRecordApplication,
+    MeetingTranscriptSource,
+    meeting_record_translated,
+)
 from my_pa.application.meetings import (
     MeetingApplication,
     MeetingProviderBindResult,
@@ -937,6 +945,7 @@ from my_pa.domain.documents.managed import (
 )
 from my_pa.domain.extraction.coverage import CoverageCounts
 from my_pa.domain.extraction.text import ExtractionStatus, extract_text
+from my_pa.domain.files.paths import parse_path
 from my_pa.domain.goodnotes.models import GoodNotesReviewCase, GoodNotesSemanticReviewCase
 from my_pa.domain.identity.operation import Capability, granted_purposes
 from my_pa.domain.identity.operator_surface import OperatorSurface
@@ -5134,8 +5143,20 @@ class ApplicationService:
         schedule_p6_unit_of_work: Callable[[], ScheduleP6UnitOfWork] | None = None,
         schedule_p6_limits: P6AdmissionLimits | None = None,
         project_reports_enabled: bool = False,
+        meeting_transcripts_workspace_id: str | None = None,
+        meeting_transcripts_prefix: str = DEFAULT_MEETING_TRANSCRIPTS_PREFIX,
     ) -> None:
         self._unit_of_work = unit_of_work
+        #: PREPLOOP WP1: `MY_PA_MEETING_TRANSCRIPTS_WORKSPACE_ID` and
+        #: `MY_PA_MEETING_TRANSCRIPTS_PREFIX`. `None` -- the default -- is the
+        #: attach off: `meetings.transcript.attach` answers `unavailable`, and so
+        #: does an id that names no composed workspace (fail closed). The record
+        #: read serves notes and every stored transcript either way.
+        self._meeting_transcripts_workspace_id = meeting_transcripts_workspace_id
+        self._meeting_transcripts_prefix = parse_path(
+            meeting_transcripts_prefix, "meeting_transcripts_prefix"
+        )
+        self._meeting_records = MeetingRecordApplication()
         #: P6 XER import S7-4a (schedule XER import contract section 10.2):
         #: `MY_PA_SCHEDULE_P6_ENABLED` (never on in a restricted composition), the
         #: P6 unit of work (composed with the Schedule plane, `None` otherwise)
@@ -18458,6 +18479,77 @@ class ApplicationService:
                 "a terminal transfer session's staging was not discarded; left to the transfer GC"
             )
 
+    # ---- the Meeting record (PREPLOOP WP1) ---------------------------------------
+
+    def _meeting_transcript_source(
+        self, authorization: Authorization
+    ) -> MeetingTranscriptSource | None:
+        """The composed workspace the attach reads from, or `None` (the attach is off)."""
+        workspace_id = self._meeting_transcripts_workspace_id
+        files = self._file_workspace
+        if workspace_id is None or files is None:
+            return None
+        for space in files.workspaces:
+            if space.workspace_id == workspace_id:
+                return MeetingTranscriptSource(
+                    workspace_id=workspace_id,
+                    prefix=self._meeting_transcripts_prefix,
+                    store=space.store,
+                    admitted=space.admits(authorization),
+                )
+        return None
+
+    def _meetings_transcript_attach(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        command: AttachMeetingTranscript,
+    ) -> _Result:
+        """`meetings.transcript.attach`: one verified transcript version (`meeting_record`).
+
+        The writer (`attached_by`) is the server-derived client binding -- the
+        authenticated OAuth client of a remote caller, the Principal of a local
+        one -- never an argument.
+        """
+        require_write_grant(authorization.capability_grants, command.capability)
+        request = command.attach_request()
+        with _translated(), meeting_record_translated():
+            payload = self._meeting_records.attach_transcript(
+                unit_of_work,
+                authorization.principal.principal_id,
+                request,
+                source=self._meeting_transcript_source(authorization),
+                attached_by=client_ref_of(_report_creator(authorization)),
+                now=authorization.at,
+                source_capability=authorization.capability.value,
+                correlation_id=authorization.correlation_id,
+            )
+        return _Result(
+            payload=payload,
+            disclosure=unenrolled_disclosure(authorization.at, trust_basis=_MEETING_TRUST_BASIS),
+        )
+
+    def _meetings_record_read(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        command: ReadMeetingRecords,
+    ) -> _Result:
+        """`meetings.record.read`: notes and transcript text of up to 10 own Meetings."""
+        require_read_grant(authorization.capability_grants, command.capability)
+        request = command.record_request()
+        with _translated(), meeting_record_translated():
+            payload = self._meeting_records.read_records(
+                unit_of_work,
+                authorization.principal.principal_id,
+                request,
+                prefix=self._meeting_transcripts_prefix,
+            )
+        return _Result(
+            payload=payload,
+            disclosure=unenrolled_disclosure(authorization.at, trust_basis=_MEETING_TRUST_BASIS),
+        )
+
     def _files(
         self, unit_of_work: UnitOfWork, authorization: Authorization, command: Command
     ) -> _Result:
@@ -20553,6 +20645,10 @@ _HANDLERS: Final[Mapping[Capability, Callable[..., _Result]]] = MappingProxyType
         Capability.PROJECT_REPORTS_COVERAGE: ApplicationService._project_reports,
         # Meeting context WP5-S5: served under the communications switch.
         Capability.MEETINGS_CONTEXT_READ: ApplicationService._meetings_context,
+        # PREPLOOP WP1: the Meeting record. No switch: the attach answers
+        # `unavailable` while no transcript folder is configured.
+        Capability.MEETINGS_TRANSCRIPT_ATTACH: ApplicationService._meetings_transcript_attach,
+        Capability.MEETINGS_RECORD_READ: ApplicationService._meetings_record_read,
         Capability.ISSUES_CREATE: ApplicationService._issues_create,
         Capability.ISSUES_READ: ApplicationService._issues_read,
         Capability.ISSUES_LIST: ApplicationService._issues_list,

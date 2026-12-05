@@ -182,11 +182,15 @@ def test_the_audit_sets_are_the_previous_sets_plus_exactly_the_new_names() -> No
     assert len(before) == 328 and len(after) == 330
     assert after - before == NEW_CAPABILITIES and before <= after
     # Names a later revision admits (WP-CEREF's `constraint_external_refs.*`, WP-CSIG's
-    # `constraint_signals.*`) are in the enum but, rightly, not in this revision's frozen set.
+    # `constraint_signals.*`, PREPLOOP WP1's two Meeting record names) are in the enum
+    # but, rightly, not in this revision's frozen set.
     later = {
         c.value
         for c in Capability
         if c.value.startswith(("constraint_external_refs.", "constraint_signals."))
+    } | {
+        "meetings.transcript.attach",
+        "meetings.record.read",
     }
     assert after == ({c.value for c in Capability} - later) | {
         c.value for c in NativeSourceCapability
@@ -195,7 +199,8 @@ def test_the_audit_sets_are_the_previous_sets_plus_exactly_the_new_names() -> No
     purposes_after = _literal_names("_PURPOSES_AT_THIS_REVISION")
     assert len(purposes_before) == 74 and len(purposes_after) == 75
     assert purposes_after - purposes_before == {NEW_PURPOSE}
-    assert purposes_after == {p.value for p in Purpose}
+    # PREPLOOP WP1's `meeting_record_read` is admitted by a later revision.
+    assert purposes_after == {p.value for p in Purpose} - {"meeting_record_read"}
 
 
 def test_the_frozen_literals() -> None:

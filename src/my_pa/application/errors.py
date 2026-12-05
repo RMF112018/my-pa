@@ -951,6 +951,20 @@ class SafeDetail(StrEnum):
     MEETING_IDS_FORMAT = "meeting_ids_format"
     LOOKBACK_DAYS_RANGE = "lookback_days_range"
     PER_MEETING_LIMIT_RANGE = "per_meeting_limit_range"
+    #: PREPLOOP WP1: the request fields of `meetings.transcript.attach` and
+    #: `meetings.record.read`, and the attach's refusals: the bytes read are not
+    #: the stated size or digest (`conflict`), the path would leave the Meetings
+    #: prefix (`invalid_request`), the text is not a known or the declared
+    #: transcript format (`invalid_request`). `MEETING_ID`, `MEETING_IDS*`,
+    #: `SHA256`, `ENCODING` and `TOO_LARGE` are reused.
+    WORKSPACE_PATH = "workspace_path"
+    SIZE_BYTES = "size_bytes"
+    RECORDING = "recording"
+    TRANSCRIPT_FORMAT = "transcript_format"
+    TRANSCRIPT_OFFSET = "transcript_offset"
+    TRANSCRIPT_LIMIT = "transcript_limit"
+    HASH_MISMATCH = "hash_mismatch"
+    PATH_OUTSIDE_ROOT = "path_outside_root"
 
 
 #: The complete set of sentences a public error may carry. Flat on purpose: a

@@ -67,6 +67,7 @@ from my_pa.application.commands import (
     ArchiveManagedDocument,
     ArchiveRelationshipMemory,
     AssertRecordAssociation,
+    AttachMeetingTranscript,
     BeginFileDownload,
     BeginFileUpload,
     BeginIntelligenceCycle,
@@ -266,6 +267,7 @@ from my_pa.application.commands import (
     ReadMeeting,
     ReadMeetingContext,
     ReadMeetingNoteVersion,
+    ReadMeetingRecords,
     ReadPortfolioConstraintOverview,
     ReadProgramOverview,
     ReadProject,
@@ -853,6 +855,10 @@ def _requested_scope(
             # WP5-S5: the Meeting context batch names the caller's own Meetings
             # and reads the caller's own rows, never a configured source.
             | ReadMeetingContext()
+            # PREPLOOP WP1: the Meeting record names the caller's own Meetings;
+            # the attach reads a files-workspace file, never a configured source.
+            | AttachMeetingTranscript()
+            | ReadMeetingRecords()
             # WP-MS3: the override writes name the caller's own message or
             # conversation, never a configured source.
             | SetCommunicationStatusOverride()

@@ -15,7 +15,7 @@ from typing import Final
 
 from my_pa.domain.identity.operation import Capability
 
-CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v24"
+CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v25"
 
 
 class ChatLLMCapabilityClass(StrEnum):
@@ -133,6 +133,17 @@ _DATA_REQUIRED: Final[frozenset[Capability]] = frozenset(
         # consolidated deploy instead of v15; the grants stay operator-gated.
         Capability.MEETINGS_PROVIDER_REVIEW,
         Capability.MEETINGS_PROVIDER_RECONCILE,
+        # chatllm-data-v25 (PREPLOOP WP1): the Meeting record, classified as the
+        # Meeting reads and writes are -- no switch. Both reach only the Meeting
+        # plane, which every composition has; neither reads communications (so
+        # the v21 switch of `meetings.context.read` does not apply). The attach's
+        # one dependency, a configured transcript folder, is a runtime
+        # `unavailable` rather than a composition prerequisite, because
+        # `meetings.record.read` must serve notes and stored transcripts while
+        # the attach is off, and a grant that exists before the folder does
+        # needs no re-plan when the operator sets it.
+        Capability.MEETINGS_TRANSCRIPT_ATTACH,
+        Capability.MEETINGS_RECORD_READ,
         Capability.REPORTS_BEGIN_CYCLE,
         Capability.REPORTS_COMMIT,
         Capability.REPORTS_LATEST,

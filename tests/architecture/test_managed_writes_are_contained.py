@@ -211,6 +211,14 @@ REGISTERED_WRITERS: Final[dict[str, str]] = {
         "report holds counts, identifiers, codes and issue codes only, never "
         "workbook content, and it reads no managed root."
     ),
+    "src/my_pa/bootstrap/meeting_transcript_backfill.py": (
+        "PREPLOOP WP1 operator transcript backfill: writes only its JSON report to the "
+        "explicit --report path, opened exclusive-create (mode `x`, never an overwrite) "
+        "in a directory checked to exist and be writable before anything is read. The "
+        "report holds folder names, statuses, Meeting identifiers, digests and codes, "
+        "never transcript text; the command writes no workspace, managed or source "
+        "bytes itself -- the attach is the capability's, through the contained store."
+    ),
     "ops/nas/write-candidate-manifest.py": (
         "writes only a non-deployable image manifest into the operator-selected "
         "candidate artifact directory; it never reads or writes personal or managed bytes."

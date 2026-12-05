@@ -215,7 +215,8 @@ def _limitations(
 #: `meetings.provider.review` pages its staged events with `events_after`,
 #: independently of its Meetings' `after`.
 CONTINUATION_FIELD_NAMES: Final[frozenset[str]] = frozenset(
-    {"after", "cursor", "events_after", "offset"}
+    # PREPLOOP WP1: `meetings.record.read` pages a transcript by `transcript_offset`.
+    {"after", "cursor", "events_after", "offset", "transcript_offset"}
 )
 
 

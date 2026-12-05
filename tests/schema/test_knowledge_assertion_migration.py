@@ -2145,6 +2145,10 @@ _PURPOSES_ADMITTED_AFTER_THIS_REVISION: Final = (
     | frozenset({"report_lifecycle", "report_hold", "report_retention"})
 )
 
+#: Record Event families admitted by revisions above this one, in the order the
+#: chain admitted them. PREPLOOP WP1 (`7e4b1c9d2a60`): the Meeting record.
+_RECORD_FAMILIES_ADMITTED_AFTER_THIS_REVISION: Final = frozenset({"meeting_record"})
+
 
 def _assert_alters(connection: Connection) -> None:
     """Called at the chain head, which stands above this revision."""
@@ -2161,8 +2165,13 @@ def _assert_alters(connection: Connection) -> None:
     assert (
         set(purposes) - set(alters["A2"]["after_literal"]) == _PURPOSES_ADMITTED_AFTER_THIS_REVISION
     )
-    assert _admitted(connection, "record_events", "a_record_event_family_is_known") == tuple(
-        alters["A3"]["after_literal"]
+    families = _admitted(connection, "record_events", "a_record_event_family_is_known")
+    assert tuple(
+        name for name in families if name not in _RECORD_FAMILIES_ADMITTED_AFTER_THIS_REVISION
+    ) == tuple(alters["A3"]["after_literal"])
+    assert (
+        set(families) - set(alters["A3"]["after_literal"])
+        == _RECORD_FAMILIES_ADMITTED_AFTER_THIS_REVISION
     )
     items = _constraints(connection, "context_run_items")
     # W3-001: the declared names are present and the generated ones are gone.

@@ -114,6 +114,12 @@ CAPABILITY_ADMISSIONS: Final[Mapping[str, tuple[str, frozenset[str]]]] = Mapping
             "b17c9e04a2f6",
             frozenset({"constraint_signals.list", "constraint_signals.review"}),
         ),
+        # PREPLOOP WP1: the Meeting record revision. The domain declares those
+        # names in the same change.
+        "meeting_record": (
+            "7e4b1c9d2a60",
+            frozenset({"meetings.transcript.attach", "meetings.record.read"}),
+        ),
     }
 )
 
@@ -136,6 +142,8 @@ PURPOSE_ADMISSIONS: Final[Mapping[str, tuple[str, frozenset[str]]]] = MappingPro
             "e8c38d87a8c4",
             frozenset({"communications_status_authoring"}),
         ),
+        # PREPLOOP WP1: the Meeting record revision.
+        "meeting_record_read": ("7e4b1c9d2a60", frozenset({"meeting_record_read"})),
     }
 )
 

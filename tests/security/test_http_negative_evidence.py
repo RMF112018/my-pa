@@ -92,6 +92,11 @@ from tests.meeting_context_samples import (
     MEETING_CONTEXT_CAPABILITIES,
     meeting_context_payloads,
 )
+from tests.meeting_record_samples import (
+    MEETING_RECORD_CAPABILITIES,
+    MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD,
+    meeting_record_payloads,
+)
 from tests.project_reports_reads_samples import (
     PROJECT_REPORTS_READ_CAPABILITIES,
     project_reports_payloads,
@@ -1834,6 +1839,7 @@ def payloads_for(marked: Scene, record: KnowledgeRecord) -> dict[Capability, dic
         **schedule_p6_payloads("wire"),
         **project_reports_payloads("wire"),
         **meeting_context_payloads("wire"),
+        **meeting_record_payloads("wire"),
         **status_override_payloads("wire"),
     }
 
@@ -2610,6 +2616,8 @@ SCOPED_CAPABILITIES = [
         # Meeting context WP5-S5: the one read (scopeless, communications switch off).
         *MEETING_CONTEXT_CAPABILITIES,
         *STATUS_OVERRIDE_CAPABILITIES,
+        # PREPLOOP WP1: the Meeting record (scopeless; the caller's own Meetings).
+        *MEETING_RECORD_CAPABILITIES,
     }
 ]
 
@@ -3091,7 +3099,11 @@ def test_no_capability_over_the_wire_calls_anything_but_a_read(
         )
         for capability, payload in payloads.items()
     ]
-    expected = [200 for _capability in payloads]
+    # PREPLOOP WP1: no transcript folder is composed here, so the attach is `503`.
+    expected = [
+        503 if capability in MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD else 200
+        for capability in payloads
+    ]
     assert [reply.status for reply in replies] == expected
     # And the two this harness does not compose still answer, and still answer
     # cleanly: a refusal is a rendered envelope and this file's claim is about
@@ -3270,6 +3282,9 @@ def test_no_header_of_any_answer_names_anything(
             # `501` is asserted rather than assumed. Scanning them here would
             # break the non-vacuity control this test's docstring rests on.
             continue
+        if capability in MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD:
+            # PREPLOOP WP1: a `503` here, scanned with the sweeps above.
+            continue
         reply = wire.send(capability.value, document(capability, marked.principal, payload))
         assert reply.status == 200, f"{capability.value} answered {reply.status}"
         rendered = " ".join(f"{name}: {value}" for name, value in reply.headers.items())
@@ -3308,6 +3323,8 @@ def test_a_running_gateway_writes_nothing_sensitive_to_a_log(
             # in a `reason` field. What the control has to exclude is a request
             # that never ran, and a `501` from the composition floor ran.
             expected = 501 if capability in UNCOMPOSED_HERE else 200
+            if capability in MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD:
+                expected = 503  # PREPLOOP WP1: no transcript folder composed
             assert answer.status == expected, f"{capability.value} answered {answer.status}"
         client.send(
             Capability.KNOWLEDGE_SEARCH.value,

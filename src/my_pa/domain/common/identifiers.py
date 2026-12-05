@@ -679,6 +679,12 @@ class IdKind(StrEnum):
     #: WP-CSIG: one constraint signal (`constraint_signals`). Appended last: `IdKind`
     #: is append-only.
     CONSTRAINT_SIGNAL = "csg"
+    #: PREPLOOP WP1: one attached version of a Meeting's transcript
+    #: (`meeting_transcripts`). Checked against every prior member (the
+    #: prefix-freeness assertion in `tests/unit/test_identifiers.py`): none
+    #: collides, none is a prefix of `mtr` and `mtr` is a prefix of none.
+    #: Appended last: `IdKind` is append-only.
+    MEETING_TRANSCRIPT = "mtr"
 
 
 class InvalidIdentifierError(ValueError):

@@ -1298,6 +1298,22 @@ class Capability(StrEnum):
     #: purpose of its own, ruling D2); scopeless; not operator-only; withheld
     #: unless `MY_PA_COMMUNICATIONS_ENABLED` (no switch of its own).
     MEETINGS_CONTEXT_READ = "meetings.context.read"
+    #: PREPLOOP WP1: attach one transcript version to one of the Principal's own
+    #: Meetings. The server reads the named file through the configured files
+    #: workspace under the Meetings prefix, verifies its SHA-256 and size,
+    #: parses it, and stores a versioned text snapshot; the same bytes again are
+    #: `no_op`. A write under `Purpose.MEETING_AUTHORING` only (attaching the
+    #: evidence of a Meeting is authoring its record); scopeless; not
+    #: operator-only; idempotent by content, so its command has no
+    #: `idempotency_key` and a caller-supplied one is refused. Not additive: a
+    #: new version becomes the current transcript in place of the previous one.
+    MEETINGS_TRANSCRIPT_ATTACH = "meetings.transcript.attach"
+    #: PREPLOOP WP1 (ruling Q-1): the record of up to 10 of the Principal's own
+    #: Meetings -- the current notes head text and the current transcript text
+    #: (paged by code point), with versions, hashes and `record_state`. A read
+    #: under `Purpose.MEETING_RECORD_READ` only; scopeless; not operator-only;
+    #: no switch. `meetings.context.read` is unchanged (metadata only, D2).
+    MEETINGS_RECORD_READ = "meetings.record.read"
     #: WP-MS3 (ADR-022 amendment, Manager rulings Q1, Q9, Q15; D0 section 6): set
     #: the owner's status override on one of the Principal's own messages or
     #: conversations, with a reason. Appends one event to the target's
@@ -2074,6 +2090,10 @@ _PERMITTED_PURPOSES: Mapping[AuthorizedCapability, frozenset[Purpose]] = Mapping
         # Meeting context WP5-S5 (ruling D2): the communications read purpose,
         # reused; never a purpose of its own.
         Capability.MEETINGS_CONTEXT_READ: frozenset({Purpose.COMMUNICATIONS_READ}),
+        # PREPLOOP WP1: the attach is a Meeting write; the record read has the
+        # one purpose of its own (ruling Q-1).
+        Capability.MEETINGS_TRANSCRIPT_ATTACH: frozenset({Purpose.MEETING_AUTHORING}),
+        Capability.MEETINGS_RECORD_READ: frozenset({Purpose.MEETING_RECORD_READ}),
         # WP-MS3 (ruling Q9): the two override writes, each to exactly the one
         # write purpose of their own.
         Capability.COMMUNICATIONS_STATUS_SET_OVERRIDE: frozenset(
@@ -2242,6 +2262,9 @@ _WRITE_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
         Capability.CONSTRAINT_SYNC_APPLY,
         Capability.CONSTRAINT_SYNC_ACKNOWLEDGE,
         Capability.CONSTRAINT_SYNC_RESOLVE,
+        # PREPLOOP WP1: the attach changes product-owned state (and moves the
+        # current transcript, so it is not additive). The record read is absent.
+        Capability.MEETINGS_TRANSCRIPT_ATTACH,
         # WP-CEREF: both pairing writes change product-owned state.
         Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,

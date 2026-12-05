@@ -1814,6 +1814,10 @@ def build_gateway_runtime(
             # fixed MCP database role holding no privilege on the project-report
             # tables (the WP3P revision grants it nothing).
             project_reports_enabled=settings.project_reports_enabled and data_engine is None,
+            # PREPLOOP WP1: the transcript source of `meetings.transcript.attach`
+            # (empty is the attach off) and the Meetings folder inside it.
+            meeting_transcripts_workspace_id=settings.meeting_transcripts_workspace_id or None,
+            meeting_transcripts_prefix=settings.meeting_transcripts_prefix,
         ),
         principal=principal,
         authenticate=entra_authenticator(settings, control_engine) if entra else None,

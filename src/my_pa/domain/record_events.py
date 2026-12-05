@@ -15,9 +15,9 @@ either has a sequence number (hardened package section 3.6).
 
 The closed vocabularies are:
 
-* `RecordEventFamily` -- the twenty-three canonical record families the feed
+* `RecordEventFamily` -- the twenty-four canonical record families the feed
   covers (WP-RE-08 added the Capture and Task-comment planes, KLP-WP-03 the
-  Knowledge Assertion plane); a later family is
+  Knowledge Assertion plane, PREPLOOP WP1 the Meeting record); a later family is
   an explicit enum, schema and migration change;
 * `RecordEventKind` -- `created`, `updated`, `state_changed`; the exact operation
   is `source_capability`, so no duplicate verb vocabulary exists here;
@@ -128,7 +128,7 @@ NON_MEMORY_CLASSIFICATION: Final = Classification.PRIVATE_LOCAL
 
 
 class RecordEventFamily(StrEnum):
-    """The twenty-three canonical record families the feed names (section 3.2).
+    """The twenty-four canonical record families the feed names (section 3.2).
 
     Closed: a free-form family name is refused, and a later family is an
     explicit enum, schema and migration change.
@@ -160,6 +160,17 @@ class RecordEventFamily(StrEnum):
     #: `source_receipt_id` the `kamut_` mutation, and the classification the
     #: assertion's stored class at the mutation.
     KNOWLEDGE_ASSERTION = "knowledge_assertion"
+    #: PREPLOOP WP1: a Meeting's record became ready -- it has a notes head and
+    #: a current transcript -- for a new (notes head, transcript version) pair.
+    #: `record_id` is the `mtg_` Meeting (the key `meetings.record.read` takes),
+    #: `record_version` the pair's ordinal for that Meeting (1 for the first
+    #: ready pair, `created`; later pairs `updated`), `source_receipt_id` the
+    #: `mtr_` transcript (attach) or the `mhst_` receipt (a notes write), and
+    #: `changed_fields` what advanced (`notes`, `transcript`). A family of its
+    #: own rather than a second `meeting` event: an attach does not move the
+    #: Meeting's version, so a `meeting` event would repeat a `record_version`
+    #: a consumer has already seen, and storage enforces one event per pair.
+    MEETING_RECORD = "meeting_record"
 
 
 class RecordEventKind(StrEnum):
@@ -958,6 +969,8 @@ RECORD_EVENT_FAMILY_READS: Final[Mapping[RecordEventFamily, frozenset[Capability
         RecordEventFamily.KNOWLEDGE_ASSERTION: frozenset(
             {Capability.KNOWLEDGE_ASSERTIONS_READ, Capability.KNOWLEDGE_ASSERTIONS_LIST}
         ),
+        # PREPLOOP WP1: the one read that discloses a Meeting's record.
+        RecordEventFamily.MEETING_RECORD: frozenset({Capability.MEETINGS_RECORD_READ}),
     }
 )
 

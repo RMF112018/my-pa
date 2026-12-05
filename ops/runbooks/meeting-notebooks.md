@@ -5,11 +5,13 @@ database, the NAS or the reMarkable cloud. Applying migration `c4a8e2f7d913`,
 building the image, mounting the rmapi credential, applying the overlays and
 turning the step on are operator steps; this document authorizes none of them.
 
-**Depends on LMR PR #421.** rmapi needs outbound internet from the cycle
-scheduler, which comes from the shared egress overlay
-`config/compose.cycle-scheduler-egress.remote.overlay.yml`. That file is **not in
-this repository**: it lands with LMR PR #421. Do not activate this step until #421
-is merged **and deployed** (section 5). Without it every upload fails
+**Depends on WP-LMR-1 (PR #421, merged as `3dffcf5aa`).** rmapi needs outbound
+internet from the cycle scheduler, which comes from the shared egress overlay
+`/volume1/my-pa/config/compose.cycle-scheduler-egress.remote.overlay.yml` on the
+NAS. That file is NAS configuration, **not part of this repository**: it ships in
+the LMR release kit (`release-3dffcf5a`) and its deploy applies it. Do not
+activate this step until that release is deployed and the overlay is in the
+scheduler's compose files (section 5). Without it every upload fails
 `unreachable` or `timeout`, and the circuit breaker keeps the step idle.
 
 ## 1. What it is
@@ -166,16 +168,27 @@ argument `PYTHON_RUNTIME_LOCK_SHA256` must be recomputed.
 ## 5. Network: the shared egress overlay allows general outbound traffic
 
 The cycle scheduler normally has `data-plane` only. rmapi needs the internet, so
-the step depends on the **one shared** egress overlay. That overlay is **not in
-this repository**: it is added by LMR PR #421. This step must not be turned on
-until #421 is merged **and deployed**. This WP does not duplicate the file:
+the step depends on the **one shared** egress overlay, owned jointly by WP-LMR
+(local-model calls to the owner's Mac over Tailscale) and WP-RMNB (rmapi). It is
+NAS configuration, not in this repository: it is shipped by the LMR release kit
+`release-3dffcf5a` (PR #421, merged as `3dffcf5aa`), whose `deploy.sh` passes it
+to `docker compose` after `compose.meeting-record.remote.overlay.yml` and before
+`compose.local-model.remote.overlay.yml`. This WP does not duplicate it. Its path
+and full content:
 
 ```text
-config/compose.cycle-scheduler-egress.remote.overlay.yml
+/volume1/my-pa/config/compose.cycle-scheduler-egress.remote.overlay.yml
+
 services:
   my-pa-cycle-scheduler:
     networks: [data-plane, cloudflare-egress]
 ```
+
+The scheduler joins the existing `cloudflare-egress` network: it is not
+internal, and the DSM firewall already admits it for the cloudflared edge. No
+new network, subnet, published port or firewall rule is involved. Removing the
+overlay, then recreating the scheduler, cuts the route; both features then skip
+and catch up later. Here that means `unreachable`, then the circuit opens.
 
 This WP defines no second egress overlay. `cloudflare-egress` permits
 **general outbound traffic**: every process in the container can reach any
@@ -249,7 +262,7 @@ docker compose -p my-pa-remote-mcp -f ... config my-pa-cycle-scheduler
 
 ## 7. Migration
 
-`c4a8e2f7d913` (down `7e4b1c9d2a60`):
+`c4a8e2f7d913` (down `d6e0505b3e2e`, WP-LMR-1):
 
 * creates `knowledge.meeting_notebook_deliveries`, including `input_sha256`,
   the recorded cloud identity (`remote_id`, `remote_version`,
@@ -291,8 +304,11 @@ Exit codes: `0` done, `1` refused or failed, `2` usage.
 
 ## 9. Activation order
 
-0. Confirm LMR PR #421 is merged and deployed: the shared egress overlay exists
-   on the NAS and the cycle scheduler is on `cloudflare-egress`.
+0. Confirm the LMR release (`3dffcf5a`, PR #421) is deployed:
+   `/volume1/my-pa/config/compose.cycle-scheduler-egress.remote.overlay.yml`
+   exists and is among the scheduler's compose files, and
+   `docker inspect` shows the cycle scheduler on `cloudflare-egress`. Add this
+   WP's notebooks overlay **after** it in the same `-f` list.
 1. Build the image from the merged commit and verify the lock SHA.
 2. Apply `c4a8e2f7d913`.
 3. Create the rmapi credential directory and copy the paired `rmapi.conf`.

@@ -2,7 +2,7 @@
 # ops/nas/remote/compose.yml, the live overlays in the app container's
 # com.docker.compose.project.config_files label, ops/nas/remote/compose.cycle-scheduler.remote.example.yml,
 # ops/nas/remote/compose.comms-ingest.remote.example.yml (when present: this file comes AFTER it),
-# and the ONE shared egress overlay config/compose.cycle-scheduler-egress.remote.overlay.yml
+# and the ONE shared egress overlay /volume1/my-pa/config/compose.cycle-scheduler-egress.remote.overlay.yml
 # (`networks: [data-plane, cloudflare-egress]`; this file defines no network of its own).
 # Project my-pa-remote-mcp. Runbook: ops/runbooks/meeting-notebooks.md. Not a secret.
 # UNEXECUTED / OPERATOR-GATED: nothing here has been run.
@@ -20,8 +20,9 @@
 #   The base file's /tmp (16m) is left as it is: compose APPENDS tmpfs entries, so a second
 #   /tmp here would be a duplicate mount point and the container would not be created.
 #   The memory limit grows to 512m.
-# * The egress overlay is NOT in this repository yet: it lands with LMR PR #421. This step
-#   depends on #421 being merged AND deployed; until then rmapi cannot reach the cloud.
+# * The egress overlay is NAS config, NOT in this repository: it ships in the WP-LMR-1 release
+#   kit (release-3dffcf5a, PR #421, merged as 3dffcf5aa). This step depends on that release
+#   being DEPLOYED; until then rmapi cannot reach the cloud. Put this file after it in -f.
 # The step stays OFF until the operator uncomments the switch below (default false).
 services:
   my-pa-cycle-scheduler:

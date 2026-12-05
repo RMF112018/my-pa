@@ -778,8 +778,8 @@ def _run_cycles(args: argparse.Namespace) -> int:
 
     Refused before an engine is built unless `MY_PA_CYCLE_SCHEDULER_ENABLED`,
     `MY_PA_COMMUNICATIONS_INGEST_ENABLED`, `MY_PA_PROJECT_REPORTS_INGEST_ENABLED`,
-    `MY_PA_LOCAL_MODEL_ENABLED` or `MY_PA_MEETING_NOTEBOOKS_ENABLED` is on. The Principal is the fixed
-    local operator (`local_principal`): every remote OAuth client row is
+    `MY_PA_LOCAL_MODEL_ENABLED` or `MY_PA_MEETING_NOTEBOOKS_ENABLED` is on. The
+    Principal is the fixed local operator (`local_principal`): every remote OAuth client row is
     constrained to it, so it owns ChatLLM's cycles and the ingested
     communications. The daily begin step goes through a minimal
     `ApplicationService` -- the default composition already serves

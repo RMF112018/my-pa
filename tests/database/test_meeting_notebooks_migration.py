@@ -43,8 +43,9 @@ def _parent() -> str:
     return revision.down_revision
 
 
-def test_the_revision_stacks_on_the_meeting_record() -> None:
-    assert _parent() == "7e4b1c9d2a60"
+def test_the_revision_stacks_on_the_vector_index() -> None:
+    """Rebased onto WP-LMR-1 (`d6e0505b3e2e`, PR #421), itself on `7e4b1c9d2a60`."""
+    assert _parent() == "d6e0505b3e2e"
 
 
 @pytest.fixture

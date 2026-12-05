@@ -1,15 +1,15 @@
 """Meeting notebooks: the delivery ledger and the NAS-copy version cause (WP-RMNB).
 
 Revision ID: c4a8e2f7d913
-Revises: 7e4b1c9d2a60
+Revises: d6e0505b3e2e
 Create Date: 2026-12-05
 
-The one additive revision of WP-RMNB, on the sole head `7e4b1c9d2a60` (PREPLOOP
-WP1). In order it:
+The one additive revision of WP-RMNB, on the sole head `d6e0505b3e2e` (WP-LMR-1,
+the shared vector index, itself on PREPLOOP WP1's `7e4b1c9d2a60`). In order it:
 
 1. sets `lock_timeout` to 10 s for this revision's transaction only (`SET
    LOCAL`), so a lock that cannot be taken aborts the whole revision with
-   `55P03` and leaves the database at `7e4b1c9d2a60`; then takes `ACCESS
+   `55P03` and leaves the database at `d6e0505b3e2e`; then takes `ACCESS
    EXCLUSIVE` on `file_workspace_versions`, the one table it alters;
 2. creates `meeting_notebook_deliveries` -- one row per (Meeting, prep version,
    notebook kind), partitioned by `principal_id` like its Meeting siblings:
@@ -50,7 +50,7 @@ from typing import Final
 from alembic import op
 
 revision: str = "c4a8e2f7d913"
-down_revision: str | None = "7e4b1c9d2a60"
+down_revision: str | None = "d6e0505b3e2e"
 branch_labels: str | None = None
 depends_on: str | None = None
 

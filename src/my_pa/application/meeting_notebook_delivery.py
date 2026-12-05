@@ -18,23 +18,36 @@ each one decides, builds, checks, copies to the NAS and uploads:
   with the "Field notes not yet published" marker (`standup_prep_only`); when
   the Field Notes arrive before the start, the combined notebook replaces it.
 * **Ledger** (`meeting_notebook_deliveries`): one row per (Meeting, prep
-  version, kind). A delivered row whose bytes equal the build is the end of it:
-  **the same bytes are never uploaded twice**. A newer prep version is a new row
-  and replaces the notebook in place (same name). A failed upload is retried
-  with backoff (1, 2, 4, 8, then every 15 minutes) until the Meeting starts;
-  the last failure before the start writes one `meeting_notebooks.gave_up`
-  line (the operator's notice; there is no other notification path). After the
-  start a Meeting is no longer due, so nothing changes.
+  version, kind). Every row carries `input_sha256`, a digest of everything the
+  notebook is built from (`input_digest`). When it equals the row's (or, for a
+  new prep version, the last delivered one's), the tick does nothing at all:
+  no build, no NAS write, no rmapi call (review round 1, finding 2). A build
+  whose bytes equal the delivered ones is recorded, not uploaded. A failed
+  upload is retried with backoff (1, 2, 4, 8, then every 15 minutes); a backoff
+  that would pass the start retries at max(now + 1 min, start - 2 min) instead
+  (finding 5), and the last failure before the start writes one
+  `meeting_notebooks.gave_up` line. Anything unexpected is a recorded
+  `internal_error` failure with the same backoff (finding 6). After the start a
+  Meeting is no longer due, so nothing changes.
 * **Checks before upload** (N5): a failed check blocks the upload and the row
-  is `failed` with reason `check`; the same bytes are not rebuilt into a
-  second attempt.
-* **Never over ink** (operator correction, 2026-12-05): `put --force`
-  recreates the cloud document and deletes any handwriting on it. Before every
-  upload the uploader is asked `has_ink`; when the notebook there has ink it
-  is kept, the row is `skipped` with reason `has_ink`, the new build goes to
-  the NAS copy only, and one `meeting_notebooks.has_ink` line is the
-  operator's notice. A failure to tell is an upload failure (retried), never
-  a replace.
+  is `failed` with reason `check`; the same inputs are not rebuilt.
+* **Never replace what we did not leave** (operator correction 2026-12-05;
+  finding 4): `put --force` recreates the cloud document and deletes any
+  handwriting on it. A first delivery (rmapi says no document there) goes up to
+  the start. A replace needs all of: outside `replace_cutoff` (15 minutes)
+  before the start; the cloud document's `ID` and `Version` equal to those
+  recorded by `stat` right after our own last upload to that path for that
+  Meeting (anything else, including no record, is `skipped` with reason
+  `modified_remote`); and `has_ink` false (else `has_ink`). A held notebook's
+  new build goes to the NAS copy only, with one log line.
+* **Crash-safe upload** (finding 6): the row is written `uploading` before
+  `put`. A tick that finds it waits; once it is ten minutes old it is treated
+  as unknown and goes through the replace guard above, so an upload that did
+  land is never blindly re-put over.
+* **Bounded** (finding 3): a tick stops starting Meetings once its wall-clock
+  budget (90 s) is spent. The first `timeout` or `unreachable` opens the
+  circuit: the rest of the tick and every tick for five minutes call nothing
+  (in memory; a restart closes it).
 * **NAS copy** (N3): every built notebook is also written through the files
   workspace store to `My PA/Notebooks/{TBR Meetings|TBR Standup}/<name>.pdf`,
   before the upload, so a cloud failure never loses a notebook. A NAS failure
@@ -47,6 +60,7 @@ attendee, prep text or tool output.
 from __future__ import annotations
 
 import hashlib
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -61,6 +75,7 @@ from my_pa.contracts.ports import (
     NotebookDeliveryRecord,
     NotebookDeliveryStatus,
     NotebookMeetingInput,
+    RemoteDocument,
     UnitOfWork,
 )
 from my_pa.domain.common.identifiers import IdKind
@@ -68,6 +83,7 @@ from my_pa.domain.communications.addresses import address_match_key
 from my_pa.domain.files.errors import FilesRefusal
 from my_pa.domain.files.vocabulary import FilesReason
 from my_pa.domain.meeting.notebook import (
+    LAYOUT_VERSION,
     PAGE_HEIGHT,
     PAGE_WIDTH,
     FieldNotesInfo,
@@ -97,6 +113,7 @@ __all__ = [
     "backoff",
     "field_notes_path",
     "has_other_attendee",
+    "input_digest",
 ]
 
 NAS_MEETINGS_FOLDER: Final = "My PA/Notebooks/TBR Meetings"
@@ -110,11 +127,60 @@ MAX_MEETINGS_PER_RUN: Final = 20
 #: The largest Field Notes PDF read (the bot's PDFs are a few hundred kilobytes).
 MAX_FIELD_NOTES_BYTES: Final = 50_000_000
 _BACKOFF_CAP: Final = timedelta(minutes=15)
+#: Finding 5: a backoff past the start retries at max(now + 1 min, start - 2 min).
+RETRY_FLOOR: Final = timedelta(minutes=1)
+RETRY_BEFORE_START: Final = timedelta(minutes=2)
+#: Finding 6: an `uploading` row older than this is a crashed upload, verified by stat.
+UPLOAD_STALE: Final = timedelta(minutes=10)
+#: Finding 3: a timeout or an unreachable cloud opens the circuit for five minutes.
+CIRCUIT_OPEN: Final = timedelta(minutes=5)
+CIRCUIT_REASONS: Final = frozenset({"timeout", "unreachable"})
+
+
+class _Keep:
+    """`_save`'s default: keep the row's recorded cloud identity."""
+
+
+_KEEP: Final = _Keep()
 
 
 def backoff(attempts: int) -> timedelta:
     """The wait after the `attempts`-th failure: 1, 2, 4, 8, then 15 minutes."""
     return min(timedelta(minutes=2 ** max(attempts - 1, 0)), _BACKOFF_CAP)
+
+
+def input_digest(
+    meeting: NotebookMeetingInput,
+    kind: NotebookDeliveryKind,
+    folder: str,
+    field_notes: bytes | None,
+) -> str:
+    """sha256 over everything a notebook is built from (review round 1, finding 2).
+
+    The builder version, the kind and target folder, the Meeting fields the
+    builder reads, the prep body and the Field Notes' digest. Equal digests mean
+    an equal notebook, so a tick whose inputs match the last delivery does
+    nothing at all; the prep version number is not an input (a new version with
+    the same text is the same notebook).
+    """
+    digest = hashlib.sha256()
+    parts = (
+        LAYOUT_VERSION,
+        kind.value,
+        folder,
+        meeting.meeting_id,
+        meeting.title,
+        meeting.start_at.isoformat(),
+        "" if meeting.end_at is None else meeting.end_at.isoformat(),
+        meeting.timezone_name,
+        "\x00none" if meeting.prep_markdown is None else meeting.prep_markdown,
+        "" if field_notes is None else hashlib.sha256(field_notes).hexdigest(),
+    )
+    for part in parts:
+        data = part.encode("utf-8", "surrogatepass")
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+    return digest.hexdigest()
 
 
 def field_notes_path(meeting: NotebookMeetingInput) -> str:
@@ -181,6 +247,10 @@ class NotebookSettings:
     standup_folder: str
     standup_series_id: str | None
     workspace_id: str
+    #: Finding 3: one tick's wall-clock budget; the rest wait for the next tick.
+    tick_budget: timedelta = timedelta(seconds=90)
+    #: Finding 4: no replace of a delivered notebook this close to the start.
+    replace_cutoff: timedelta = timedelta(minutes=15)
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +265,11 @@ class BuiltNotebook:
     failures: tuple[str, ...]
     folder: str
     nas_path: str
+
+    @property
+    def target(self) -> str:
+        """The cloud path: the folder and the document name."""
+        return f"{self.folder}/{self.layout.name}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -231,6 +306,7 @@ class MeetingNotebookDelivery:
         settings: NotebookSettings,
         clock: Callable[[], datetime],
         log: Log,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._unit_of_work = unit_of_work
         self._stores = stores
@@ -239,11 +315,24 @@ class MeetingNotebookDelivery:
         self._settings = settings
         self._clock = clock
         self._log = log
+        self._monotonic = monotonic
+        #: The circuit breaker (finding 3): in memory, so a restart closes it.
+        self._circuit_open_until: float | None = None
 
     # ---- the step -------------------------------------------------------------------
 
     def run_due(self, principal_id: str) -> NotebookRunReport:
-        """One tick over the due Meetings; one Meeting's failure never stops the others."""
+        """One tick over the due Meetings, inside the tick budget (module docstring).
+
+        One Meeting's failure never stops the others, except that a `timeout` or
+        `unreachable` opens the circuit: the rest of this tick and every tick for
+        the next five minutes call nothing.
+        """
+        started = self._monotonic()
+        if self._circuit_open_until is not None and started < self._circuit_open_until:
+            return NotebookRunReport(due=0, counts={"circuit_open": 1})
+        self._circuit_open_until = None
+        deadline = started + self._settings.tick_budget.total_seconds()
         now = self._clock()
         with self._unit_of_work() as unit:
             due = unit.meeting_notebooks.due_meetings(
@@ -254,11 +343,17 @@ class MeetingNotebookDelivery:
             )
             own = unit.meeting_notebooks.self_addresses(principal_id) if due else ()
         counts: dict[str, int] = {}
-        for meeting in due:
+        for index, meeting in enumerate(due):
+            if self._monotonic() >= deadline:
+                counts["budget_exhausted"] = len(due) - index
+                self._log({"event": "meeting_notebooks.budget_exhausted", "left": len(due) - index})
+                break
             try:
-                code = self._process(principal_id, meeting, own, now=now, operator=False).code
+                outcome = self._process(
+                    principal_id, meeting, own, now=self._clock(), operator=False, deadline=deadline
+                )
             except Exception:
-                code = "internal_error"
+                outcome = NotebookOutcome(meeting.meeting_id, "internal_error")
                 self._log(
                     {
                         "event": "meeting_notebooks.meeting_failed",
@@ -266,7 +361,20 @@ class MeetingNotebookDelivery:
                         "reason": "internal_error",
                     }
                 )
-            counts[code] = counts.get(code, 0) + 1
+            counts[outcome.code] = counts.get(outcome.code, 0) + 1
+            if outcome.reason in CIRCUIT_REASONS:
+                self._circuit_open_until = self._monotonic() + CIRCUIT_OPEN.total_seconds()
+                left = len(due) - index - 1
+                if left:
+                    counts["circuit_open"] = left
+                self._log(
+                    {
+                        "event": "meeting_notebooks.circuit_open",
+                        "reason": outcome.reason,
+                        "left": left,
+                    }
+                )
+                break
         return NotebookRunReport(due=len(due), counts=dict(sorted(counts.items())))
 
     # ---- the operator CLI -----------------------------------------------------------
@@ -380,6 +488,7 @@ class MeetingNotebookDelivery:
         *,
         now: datetime,
         operator: bool,
+        deadline: float | None = None,
     ) -> NotebookOutcome:
         standup = self._is_standup(meeting)
         regular_kind = (
@@ -400,32 +509,40 @@ class MeetingNotebookDelivery:
                 )
             if notes is None:
                 with self._unit_of_work() as unit:
-                    combined = unit.meeting_notebooks.read_delivery(
-                        principal_id,
-                        meeting.meeting_id,
-                        meeting.prep_version_number,
-                        NotebookDeliveryKind.STANDUP_COMBINED,
+                    combined = unit.meeting_notebooks.latest_delivery(
+                        principal_id, meeting.meeting_id, NotebookDeliveryKind.STANDUP_COMBINED
                     )
                 if combined is not None and combined.status is NotebookDeliveryStatus.DELIVERED:
-                    # The combined notebook is out; Field Notes vanishing later never
-                    # replaces it with the prep pages alone.
+                    # The combined notebook is out (any prep version); Field Notes
+                    # vanishing later never replaces it with the prep pages alone.
                     return NotebookOutcome(
                         meeting.meeting_id, "unchanged", NotebookDeliveryKind.STANDUP_COMBINED
                     )
                 if not operator and now < meeting.start_at - STANDUP_FIELD_NOTES_GRACE:
                     return NotebookOutcome(meeting.meeting_id, "waiting_field_notes")
-        built = self.build(meeting, notes, standup=standup)
+        if not standup:
+            kind, folder = NotebookDeliveryKind.REGULAR, self._settings.remote_folder
+        elif notes is None:
+            kind, folder = NotebookDeliveryKind.STANDUP_PREP_ONLY, self._settings.standup_folder
+        else:
+            kind, folder = NotebookDeliveryKind.STANDUP_COMBINED, self._settings.standup_folder
+        digest = input_digest(meeting, kind, folder, None if notes is None else notes.data)
         with self._unit_of_work() as unit:
-            row = unit.meeting_notebooks.read_delivery(
-                principal_id, meeting.meeting_id, meeting.prep_version_number, built.kind
+            ledger = unit.meeting_notebooks
+            row = ledger.read_delivery(
+                principal_id, meeting.meeting_id, meeting.prep_version_number, kind
             )
-            latest = (
-                unit.meeting_notebooks.latest_delivery(principal_id, meeting.meeting_id, built.kind)
-                if row is None
-                else None
-            )
+            latest = ledger.latest_delivery(principal_id, meeting.meeting_id, kind)
+        settled = self._settled(
+            principal_id, meeting, kind, digest, row, latest, now=now, operator=operator
+        )
+        if settled is not None:
+            return settled
+        built = self.build(meeting, notes, standup=standup)
+        attempts = 0 if row is None or row.input_sha256 != digest else row.attempts
         if (
-            latest is not None
+            row is None
+            and latest is not None
             and latest.status is NotebookDeliveryStatus.DELIVERED
             and latest.pdf_sha256 == built.sha256
         ):
@@ -435,36 +552,24 @@ class MeetingNotebookDelivery:
                 principal_id,
                 meeting,
                 built,
-                None,
+                latest,
+                digest,
                 now=now,
                 status=NotebookDeliveryStatus.DELIVERED,
                 reason=None,
                 attempts=0,
                 next_attempt_at=None,
-                remote_path=latest.remote_path,
                 delivered_at=latest.delivered_at,
+                created_at=now,
             )
             return NotebookOutcome(meeting.meeting_id, "unchanged", built.kind)
-        if row is not None and row.pdf_sha256 == built.sha256:
-            if row.status is NotebookDeliveryStatus.DELIVERED:
-                return NotebookOutcome(meeting.meeting_id, "unchanged", built.kind)
-            if row.status is NotebookDeliveryStatus.SKIPPED and row.reason_code == "has_ink":
-                return NotebookOutcome(meeting.meeting_id, "skipped_has_ink", built.kind, "has_ink")
-            if row.status is NotebookDeliveryStatus.FAILED and row.reason_code == "check":
-                return NotebookOutcome(meeting.meeting_id, "failed_check", built.kind, "check")
-            if (
-                not operator
-                and row.status is NotebookDeliveryStatus.FAILED
-                and (row.next_attempt_at is None or now < row.next_attempt_at)
-            ):
-                return NotebookOutcome(meeting.meeting_id, "backoff", built.kind)
-        attempts = 0 if row is None or row.pdf_sha256 != built.sha256 else row.attempts
         if built.failures:
             self._save(
                 principal_id,
                 meeting,
                 built,
                 row,
+                digest,
                 now=now,
                 status=NotebookDeliveryStatus.FAILED,
                 reason="check",
@@ -488,55 +593,201 @@ class MeetingNotebookDelivery:
                     "outcome": nas,
                 }
             )
-        if self._delivery is None:
-            reason = "uploader_unconfigured"
-            remote: str | None = None
-        else:
-            target = f"{built.folder}/{built.layout.name}"
-            try:
-                # `put --force` recreates the document and deletes its handwriting:
-                # never replace a notebook that has ink on it.
-                if self._delivery.has_ink(target):
-                    return self._keep_inked(principal_id, meeting, built, row, target, nas, now)
-                remote = self._delivery.put(built.folder, built.layout.name, built.pdf)
-                reason = ""
-            except NotebookDeliveryError as error:
-                remote, reason = None, error.code
-        if remote is not None:
-            self._save(
+        try:
+            return self._upload(
                 principal_id,
                 meeting,
                 built,
+                digest,
                 row,
+                nas,
+                attempts,
                 now=now,
-                status=NotebookDeliveryStatus.DELIVERED,
-                reason=None,
-                attempts=attempts + 1,
-                next_attempt_at=None,
-                remote_path=remote,
-                delivered_at=self._clock(),
+                deadline=deadline,
             )
-            self._log(
-                {
-                    "event": "meeting_notebooks.delivered",
-                    "meeting_id": meeting.meeting_id,
-                    "kind": built.kind.value,
-                    "pages": built.page_count,
-                    "bytes": len(built.pdf),
-                    "sha256": built.sha256,
-                    "nas": nas,
-                }
+        except NotebookDeliveryError as error:
+            reason = error.code
+        except Exception:
+            # Finding 6: anything else (a zip the reader cannot open, a ledger blip
+            # after the put) is a recorded failure with a backoff, never a hot loop.
+            reason = "internal_error"
+        with self._unit_of_work() as unit:
+            current = unit.meeting_notebooks.read_delivery(
+                principal_id, meeting.meeting_id, meeting.prep_version_number, built.kind
             )
-            return NotebookOutcome(meeting.meeting_id, "delivered", built.kind)
-        attempts += 1
-        retry_at: datetime | None = now + backoff(attempts)
-        if retry_at is not None and retry_at >= meeting.start_at:
-            retry_at = None
+        return self._failed(
+            principal_id, meeting, built, digest, current or row, attempts, reason, now=now
+        )
+
+    def _settled(
+        self,
+        principal_id: str,
+        meeting: NotebookMeetingInput,
+        kind: NotebookDeliveryKind,
+        digest: str,
+        row: NotebookDeliveryRecord | None,
+        latest: NotebookDeliveryRecord | None,
+        *,
+        now: datetime,
+        operator: bool,
+    ) -> NotebookOutcome | None:
+        """The outcome when these inputs need nothing done: no build, NAS write or rmapi call."""
+        if row is not None and row.input_sha256 == digest:
+            status, reason = row.status, row.reason_code
+            if status is NotebookDeliveryStatus.DELIVERED:
+                return NotebookOutcome(meeting.meeting_id, "unchanged", kind)
+            if status is NotebookDeliveryStatus.SKIPPED and reason is not None:
+                return NotebookOutcome(meeting.meeting_id, f"skipped_{reason}", kind, reason)
+            if status is NotebookDeliveryStatus.FAILED and reason == "check":
+                return NotebookOutcome(meeting.meeting_id, "failed_check", kind, "check")
+            if (
+                not operator
+                and status is NotebookDeliveryStatus.FAILED
+                and (row.next_attempt_at is None or now < row.next_attempt_at)
+            ):
+                return NotebookOutcome(meeting.meeting_id, "backoff", kind)
+            if status is NotebookDeliveryStatus.UPLOADING and now - row.updated_at < UPLOAD_STALE:
+                # Another run is (or was, moments ago) uploading: wait for it. A stale
+                # row falls through to the replace guard, which stats the document
+                # and never blindly re-puts over an upload that landed.
+                return NotebookOutcome(meeting.meeting_id, "uploading", kind)
+        if (
+            row is None
+            and latest is not None
+            and latest.status is NotebookDeliveryStatus.DELIVERED
+            and latest.input_sha256 == digest
+        ):
+            with self._unit_of_work() as unit:
+                unit.meeting_notebooks.save_delivery(
+                    principal_id,
+                    replace(
+                        latest,
+                        prep_version_number=meeting.prep_version_number,
+                        attempts=0,
+                        created_at=now,
+                        updated_at=now,
+                    ),
+                )
+            return NotebookOutcome(meeting.meeting_id, "unchanged", kind)
+        return None
+
+    def _upload(
+        self,
+        principal_id: str,
+        meeting: NotebookMeetingInput,
+        built: BuiltNotebook,
+        digest: str,
+        row: NotebookDeliveryRecord | None,
+        nas: str,
+        attempts: int,
+        *,
+        now: datetime,
+        deadline: float | None,
+    ) -> NotebookOutcome:
+        """Guard, mark `uploading`, put, record the cloud identity (module docstring)."""
+        delivery = self._delivery
+        if delivery is None:
+            raise NotebookDeliveryError("uploader_unconfigured")
+        target = built.target
+        current = delivery.stat(target)
+        if current is not None:
+            # A replace. `put --force` recreates the document, deleting any ink.
+            if now >= meeting.start_at - self._settings.replace_cutoff:
+                return self._hold(
+                    principal_id, meeting, built, digest, row, "replace_cutoff", nas, now
+                )
+            with self._unit_of_work() as unit:
+                ours = unit.meeting_notebooks.last_upload(principal_id, meeting.meeting_id, target)
+            if (
+                ours is None
+                or ours.remote_id != current.document_id
+                or ours.remote_version != current.version
+            ):
+                return self._hold(
+                    principal_id, meeting, built, digest, row, "modified_remote", nas, now
+                )
+            if delivery.has_ink(target):
+                return self._hold(principal_id, meeting, built, digest, row, "has_ink", nas, now)
+        if deadline is not None and self._monotonic() >= deadline:
+            return NotebookOutcome(meeting.meeting_id, "budget_exhausted", built.kind)
         self._save(
             principal_id,
             meeting,
             built,
             row,
+            digest,
+            now=now,
+            status=NotebookDeliveryStatus.UPLOADING,
+            reason="uploading",
+            attempts=attempts,
+            next_attempt_at=None,
+            remote_path=target,
+            remote=current,
+        )
+        remote = delivery.put(built.folder, built.layout.name, built.pdf)
+        try:
+            identity = delivery.stat(remote)
+        except NotebookDeliveryError:
+            identity = None
+        if identity is None:
+            # Delivered, but its identity is unknown: a later replace is refused
+            # (no record to match), which is the safe side.
+            self._log(
+                {"event": "meeting_notebooks.identity_unknown", "meeting_id": meeting.meeting_id}
+            )
+        delivered_at = self._clock()
+        self._save(
+            principal_id,
+            meeting,
+            built,
+            row,
+            digest,
+            now=now,
+            status=NotebookDeliveryStatus.DELIVERED,
+            reason=None,
+            attempts=attempts + 1,
+            next_attempt_at=None,
+            remote_path=remote,
+            remote=identity,
+            delivered_at=delivered_at,
+        )
+        self._log(
+            {
+                "event": "meeting_notebooks.delivered",
+                "meeting_id": meeting.meeting_id,
+                "kind": built.kind.value,
+                "pages": built.page_count,
+                "bytes": len(built.pdf),
+                "sha256": built.sha256,
+                "nas": nas,
+            }
+        )
+        return NotebookOutcome(meeting.meeting_id, "delivered", built.kind)
+
+    def _failed(
+        self,
+        principal_id: str,
+        meeting: NotebookMeetingInput,
+        built: BuiltNotebook,
+        digest: str,
+        row: NotebookDeliveryRecord | None,
+        attempts: int,
+        reason: str,
+        *,
+        now: datetime,
+    ) -> NotebookOutcome:
+        """A failed attempt: retried with backoff, and up to the start (finding 5)."""
+        attempts += 1
+        retry_at = now + backoff(attempts)
+        if retry_at >= meeting.start_at:
+            retry_at = max(now + RETRY_FLOOR, meeting.start_at - RETRY_BEFORE_START)
+        gave_up = retry_at >= meeting.start_at
+        self._save(
+            principal_id,
+            meeting,
+            built,
+            row,
+            digest,
             now=now,
             status=NotebookDeliveryStatus.FAILED,
             reason=reason,
@@ -546,7 +797,7 @@ class MeetingNotebookDelivery:
         self._log(
             {
                 "event": "meeting_notebooks.gave_up"
-                if retry_at is None
+                if gave_up
                 else "meeting_notebooks.upload_failed",
                 "meeting_id": meeting.meeting_id,
                 "kind": built.kind.value,
@@ -558,38 +809,45 @@ class MeetingNotebookDelivery:
 
     # ---- ledger writes ----------------------------------------------------------------
 
-    def _keep_inked(
+    def _hold(
         self,
         principal_id: str,
         meeting: NotebookMeetingInput,
         built: BuiltNotebook,
+        digest: str,
         row: NotebookDeliveryRecord | None,
-        target: str,
+        reason: str,
         nas: str,
         now: datetime,
     ) -> NotebookOutcome:
-        """The cloud notebook has handwriting: keep it, the NAS copy has the new build."""
+        """Keep the cloud notebook as it is; the NAS copy has the new build.
+
+        `has_ink`: it carries handwriting. `modified_remote`: it is not the
+        document of our last upload (someone touched it, or we never made it).
+        `replace_cutoff`: the Meeting is too close. One log line each.
+        """
         self._save(
             principal_id,
             meeting,
             built,
             row,
+            digest,
             now=now,
             status=NotebookDeliveryStatus.SKIPPED,
-            reason="has_ink",
+            reason=reason,
             attempts=0 if row is None else row.attempts,
             next_attempt_at=None,
-            remote_path=target,
+            remote_path=built.target,
         )
         self._log(
             {
-                "event": "meeting_notebooks.has_ink",
+                "event": f"meeting_notebooks.{reason}",
                 "meeting_id": meeting.meeting_id,
                 "kind": built.kind.value,
                 "nas": nas,
             }
         )
-        return NotebookOutcome(meeting.meeting_id, "skipped_has_ink", built.kind, "has_ink")
+        return NotebookOutcome(meeting.meeting_id, f"skipped_{reason}", built.kind, reason)
 
     def _skip(
         self,
@@ -634,6 +892,7 @@ class MeetingNotebookDelivery:
         meeting: NotebookMeetingInput,
         built: BuiltNotebook,
         row: NotebookDeliveryRecord | None,
+        digest: str,
         *,
         now: datetime,
         status: NotebookDeliveryStatus,
@@ -641,9 +900,22 @@ class MeetingNotebookDelivery:
         attempts: int,
         next_attempt_at: datetime | None,
         remote_path: str | None = None,
+        remote: RemoteDocument | _Keep | None = _KEEP,
         delivered_at: datetime | None = None,
+        created_at: datetime | None = None,
     ) -> None:
-        created = now if row is None else row.created_at
+        """Write the row; the cloud identity of `row` is kept unless `remote` is given."""
+        if isinstance(remote, _Keep):
+            remote_id = None if row is None else row.remote_id
+            remote_version = None if row is None else row.remote_version
+            remote_modified = None if row is None else row.remote_modified_client
+            if remote_path is None and row is not None and remote_id is not None:
+                remote_path = row.remote_path
+        else:
+            remote_id = None if remote is None else remote.document_id
+            remote_version = None if remote is None else remote.version
+            remote_modified = None if remote is None else remote.modified_client
+        created = created_at or (now if row is None else row.created_at)
         record = NotebookDeliveryRecord(
             meeting_id=meeting.meeting_id,
             prep_version_number=meeting.prep_version_number,
@@ -658,6 +930,10 @@ class MeetingNotebookDelivery:
             delivered_at=delivered_at,
             created_at=created,
             updated_at=max(now, created),
+            input_sha256=digest,
+            remote_id=remote_id,
+            remote_version=remote_version,
+            remote_modified_client=remote_modified,
         )
         if status is NotebookDeliveryStatus.DELIVERED and delivered_at is not None:
             record = replace(record, updated_at=max(delivered_at, created))

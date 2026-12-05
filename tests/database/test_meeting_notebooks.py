@@ -29,6 +29,7 @@ from my_pa.contracts.ports import (
     NotebookDeliveryKind,
     NotebookDeliveryRecord,
     NotebookDeliveryStatus,
+    RemoteDocument,
 )
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.meeting.model import (
@@ -48,26 +49,30 @@ pytestmark = pytest.mark.database
 START: Final = NOW + timedelta(minutes=40)
 
 
-def _attendee(email: str) -> NormalizedAttendee:
+def _attendee(
+    email: str, response: AttendeeResponseStatus = AttendeeResponseStatus.UNKNOWN
+) -> NormalizedAttendee:
     return NormalizedAttendee(
         display_name=None,
         email_normalized=email,
         entity_id=None,
         is_organizer=False,
-        response_status=AttendeeResponseStatus.UNKNOWN,
+        response_status=response,
     )
 
 
 @dataclass
 class Uploader:
     puts: list[tuple[str, str, bytes]] = field(default_factory=list)
+    docs: dict[str, RemoteDocument] = field(default_factory=dict)
 
     def put(self, folder: str, name: str, pdf: bytes) -> str:
         self.puts.append((folder, name, pdf))
+        self.docs[f"{folder}/{name}"] = RemoteDocument(f"doc-{len(self.puts)}", 1)
         return f"{folder}/{name}"
 
-    def exists(self, path: str) -> bool:
-        return False
+    def stat(self, path: str) -> RemoteDocument | None:
+        return self.docs.get(path)
 
     def has_ink(self, path: str) -> bool:
         return False
@@ -90,13 +95,15 @@ class World:
         start: datetime = START,
         prep: str | None = SHORT_PREP,
         emails: tuple[str, ...] = ("someone@example.com",),
+        declined: tuple[str, ...] = (),
     ) -> str:
         request = MeetingCreateRequest(
             title="Synthetic notebook sync",
             start_at=start,
             end_at=start + timedelta(minutes=30),
             timezone_name=ZONE,
-            attendees=tuple(_attendee(email) for email in emails),
+            attendees=tuple(_attendee(email) for email in emails)
+            + tuple(_attendee(email, AttendeeResponseStatus.DECLINED) for email in declined),
             prep_markdown=prep,
         )
         written = self.harness.create(
@@ -283,3 +290,59 @@ def test_the_step_delivers_once_and_replaces_on_a_prep_change_with_a_nas_version
         (1, NotebookDeliveryStatus.DELIVERED),
         (2, NotebookDeliveryStatus.DELIVERED),
     ]
+
+
+def test_declined_attendees_are_not_listed(world: World) -> None:
+    meeting = world.meeting(emails=("rmf@example.com",), declined=("declined@example.com",))
+    with world.ledger()() as unit:
+        row = unit.meeting_notebooks.meeting_input(world.mine, meeting)
+    assert row is not None and row.attendee_emails == ("rmf@example.com",)
+
+
+def test_the_new_columns_round_trip_and_last_upload_finds_our_identity(world: World) -> None:
+    meeting = world.meeting()
+    first = _record(
+        meeting,
+        input_sha256="b" * 64,
+        remote_id="doc-1",
+        remote_version=3,
+        remote_modified_client="2026-12-04T14:00:00Z",
+    )
+    uploading = _record(
+        meeting,
+        prep_version_number=2,
+        status=NotebookDeliveryStatus.UPLOADING,
+        reason_code="uploading",
+        delivered_at=None,
+        updated_at=NOW + timedelta(minutes=1),
+    )
+    with world.ledger()() as unit:
+        unit.meeting_notebooks.save_delivery(world.mine, first)
+        unit.meeting_notebooks.save_delivery(world.mine, uploading)
+    with world.ledger()() as unit:
+        ledger = unit.meeting_notebooks
+        row = ledger.read_delivery(world.mine, meeting, 1, NotebookDeliveryKind.REGULAR)
+        ours = ledger.last_upload(world.mine, meeting, "/TBR/TBR Meetings/n")
+        elsewhere = ledger.last_upload(world.mine, meeting, "/TBR/TBR Meetings/other")
+        theirs = ledger.last_upload(world.theirs, meeting, "/TBR/TBR Meetings/n")
+    assert row == first
+    assert ours == first  # the uploading row has no identity, so it is not "ours"
+    assert elsewhere is None and theirs is None
+
+
+@pytest.mark.parametrize(
+    ("overrides", "constraint"),
+    [
+        ({"input_sha256": "x"}, "a_meeting_notebook_input_digest_is_sha256"),
+        ({"remote_id": "doc"}, "a_meeting_notebook_remote_identity_is_whole"),
+        ({"remote_id": "d", "remote_version": -1}, "a_meeting_notebook_remote_version_is"),
+        ({"remote_modified_client": ""}, "a_meeting_notebook_remote_mtime_is_bounded"),
+    ],
+)
+def test_the_new_columns_are_checked(
+    world: World, overrides: dict[str, Any], constraint: str
+) -> None:
+    meeting = world.meeting()
+    with pytest.raises(IntegrityError) as refusal, world.ledger()() as unit:
+        unit.meeting_notebooks.save_delivery(world.mine, _record(meeting, **overrides))
+    assert constraint in str(refusal.value)

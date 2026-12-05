@@ -10,7 +10,7 @@ rmapi, no reMarkable cloud, no real meeting content.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -30,9 +30,11 @@ from my_pa.application.meeting_notebook_delivery import (
 from my_pa.contracts.ports import (
     NotebookDeliveryError,
     NotebookDeliveryKind,
+    NotebookDeliveryPort,
     NotebookDeliveryRecord,
     NotebookDeliveryStatus,
     NotebookMeetingInput,
+    RemoteDocument,
 )
 from my_pa.domain.meeting.notebook import FieldNotesInfo, Font, NotebookLayout
 from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceStore
@@ -98,6 +100,16 @@ class FakeLedger:
         rows = [r for (m, _, k), r in self.world.rows.items() if m == meeting_id and k == kind]
         return max(rows, key=lambda r: r.prep_version_number) if rows else None
 
+    def last_upload(
+        self, principal_id: str, meeting_id: str, remote_path: str
+    ) -> NotebookDeliveryRecord | None:
+        rows = [
+            r
+            for (m, _, _), r in self.world.rows.items()
+            if m == meeting_id and r.remote_path == remote_path and r.remote_id is not None
+        ]
+        return max(rows, key=lambda r: (r.updated_at, r.prep_version_number)) if rows else None
+
     def save_delivery(self, principal_id: str, record: NotebookDeliveryRecord) -> None:
         key = (record.meeting_id, record.prep_version_number, record.kind)
         self.world.rows[key] = record
@@ -154,26 +166,47 @@ class FakePdf:
 
 @dataclass
 class FakeUploader:
+    """The cloud: documents by path with an id and a version, as `stat` reports them."""
+
     error: str | None = None
+    crash: Exception | None = None
     puts: list[tuple[str, str, bytes]] = field(default_factory=list)
+    docs: dict[str, RemoteDocument] = field(default_factory=dict)
+    stats: list[str] = field(default_factory=list)
+    stat_error: str | None = None
     inked: set[str] = field(default_factory=set)
     ink_checks: list[str] = field(default_factory=list)
     ink_error: str | None = None
+    during_put: Callable[[], None] | None = None
 
     def put(self, folder: str, name: str, pdf: bytes) -> str:
+        if self.during_put is not None:
+            self.during_put()
+        if self.crash is not None:
+            raise self.crash
         if self.error is not None:
             raise NotebookDeliveryError(self.error, "redacted detail")
         self.puts.append((folder, name, pdf))
-        return f"{folder}/{name}"
+        path = f"{folder}/{name}"
+        self.docs[path] = RemoteDocument(f"doc-{len(self.puts)}", 1, "2026-12-04T14:00:00Z")
+        return path
 
-    def exists(self, path: str) -> bool:
-        return False
+    def stat(self, path: str) -> RemoteDocument | None:
+        self.stats.append(path)
+        if self.stat_error is not None:
+            raise NotebookDeliveryError(self.stat_error)
+        return self.docs.get(path)
 
     def has_ink(self, path: str) -> bool:
         self.ink_checks.append(path)
         if self.ink_error is not None:
             raise NotebookDeliveryError(self.ink_error)
         return path in self.inked
+
+    def touch(self, path: str) -> None:
+        """Someone else changed the document: the cloud bumps its version."""
+        doc = self.docs[path]
+        self.docs[path] = RemoteDocument(doc.document_id, doc.version + 1, "2026-12-04T14:30:00Z")
 
 
 @dataclass
@@ -191,6 +224,9 @@ class World:
     logs: list[dict[str, object]] = field(default_factory=list)
     pdf: FakePdf = field(default_factory=FakePdf)
     uploader: FakeUploader = field(default_factory=FakeUploader)
+    #: The monotonic clock the tick budget reads, in seconds.
+    seconds: float = 0.0
+    budget: timedelta = timedelta(seconds=90)
 
     def add(self, meeting: NotebookMeetingInput) -> NotebookMeetingInput:
         self.meetings[meeting.meeting_id] = meeting
@@ -200,22 +236,27 @@ class World:
     def unit(self) -> Iterator[FakeUnit]:
         yield FakeUnit(self)
 
-    def service(self, *, uploader: bool = True) -> MeetingNotebookDelivery:
+    def service(
+        self, *, uploader: bool = True, delivery: NotebookDeliveryPort | None = None
+    ) -> MeetingNotebookDelivery:
         store = FilesystemFileWorkspaceStore(self.root)
         return MeetingNotebookDelivery(
             unit_of_work=self.unit,  # type: ignore[arg-type]
             stores=lambda _workspace: store,
             pdf=self.pdf,
-            delivery=self.uploader if uploader else None,
+            delivery=(delivery or self.uploader) if uploader else None,  # type: ignore[arg-type]
             settings=NotebookSettings(
                 lead=timedelta(minutes=60),
                 remote_folder="/TBR/TBR Meetings",
                 standup_folder="/TBR/TBR Standup",
                 standup_series_id=SERIES,
                 workspace_id="mcp",
+                tick_budget=self.budget,
+                replace_cutoff=timedelta(minutes=15),
             ),
             clock=lambda: self.now,
             log=lambda fields: self.logs.append(dict(fields)),
+            monotonic=lambda: self.seconds,
         )
 
     def run(self) -> dict[str, int]:
@@ -350,28 +391,30 @@ def test_no_prep_uses_the_fallback_and_still_delivers(world: World) -> None:
     assert world.run() == {"delivered": 1}
 
 
-def test_failed_upload_backs_off_retries_and_gives_up_at_the_start(world: World) -> None:
+def test_failed_upload_backs_off_and_keeps_retrying_up_to_the_start(world: World) -> None:
+    """Finding 5: a backoff past the start retries at max(now + 1 min, start - 2 min)."""
     meeting = world.add(_meeting(start=NOW + timedelta(minutes=10)))
-    world.uploader.error = "unreachable"
+    world.uploader.error = "rmapi_error"
     assert world.run() == {"failed": 1}
     row = world.row(meeting)
     assert (row.status, row.reason_code, row.attempts) == (
         NotebookDeliveryStatus.FAILED,
-        "unreachable",
+        "rmapi_error",
         1,
     )
     assert row.next_attempt_at == NOW + timedelta(minutes=1)
     assert world.run() == {"backoff": 1}
-    for minutes, attempts in ((1, 2), (3, 3), (7, 4)):
+    for minutes, attempts, retry in ((1, 2, 3), (3, 3, 7), (7, 4, 8), (8, 5, 9)):
         world.now = NOW + timedelta(minutes=minutes)
         assert world.run() == {"failed": 1}
-        assert world.row(meeting).attempts == attempts
-    # The fourth failure's retry (8 minutes) would land after the start: given up.
-    assert world.row(meeting).next_attempt_at is None
+        row = world.row(meeting)
+        assert row.attempts == attempts
+        assert row.next_attempt_at == NOW + timedelta(minutes=retry)
+    assert all(line["event"] != "meeting_notebooks.gave_up" for line in world.logs)
+    world.now = NOW + timedelta(minutes=9)
+    assert world.run() == {"failed": 1}
     assert world.logs[-1]["event"] == "meeting_notebooks.gave_up"
     assert "redacted detail" not in repr(world.logs)
-    world.now = NOW + timedelta(minutes=9)
-    assert world.run() == {"backoff": 1}
     world.uploader.error = None
     world.now = NOW + timedelta(minutes=9, seconds=30)
     assert world.service().deliver_now(PRINCIPAL, meeting.meeting_id).code == "delivered"
@@ -515,12 +558,229 @@ def test_the_standup_swap_never_replaces_an_inked_prep_only_notebook(world: Worl
     assert nas.read_bytes().startswith(PREPPED_MAGIC)
 
 
-def test_every_upload_asks_first_and_a_failed_ink_check_is_a_retried_failure(world: World) -> None:
+def test_every_replace_asks_first_and_a_failed_ink_check_is_a_retried_failure(
+    world: World,
+) -> None:
     meeting = world.add(_meeting())
-    world.uploader.ink_error = "unreachable"
+    world.run()
+    world.add(replace(meeting, prep_version_number=2, prep_markdown="## Gaps\n- changed\n"))
+    world.uploader.ink_error = "rmapi_error"
     assert world.run() == {"failed": 1}
-    assert world.uploader.puts == [] and world.row(meeting).reason_code == "unreachable"
+    assert len(world.uploader.puts) == 1
+    assert world.rows[(meeting.meeting_id, 2, NotebookDeliveryKind.REGULAR)].reason_code == (
+        "rmapi_error"
+    )
     world.uploader.ink_error = None
     world.now = NOW + timedelta(minutes=1)
     assert world.run() == {"delivered": 1}
     assert len(world.uploader.ink_checks) == 2
+
+
+# ---- review round 1, finding 2: the input digest ------------------------------------------------
+
+
+class NoisyPdf(FakePdf):
+    """A renderer whose merge differs on every call, as pdfium's random /ID did."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.merges = 0
+
+    def merge(self, prep_pdf: bytes, field_notes: bytes) -> bytes:
+        self.merges += 1
+        return super().merge(prep_pdf, field_notes) + f"/ID {self.merges}".encode()
+
+
+def test_two_ticks_with_the_same_inputs_upload_once_whatever_the_bytes(world: World) -> None:
+    world.pdf = NoisyPdf()
+    meeting = _standup(world)
+    world.field_notes(meeting)
+    assert world.run() == {"delivered": 1}
+    calls = (len(world.uploader.stats), world.pdf.merges, world.locks)
+    assert world.run() == {"unchanged": 1}
+    assert world.run() == {"unchanged": 1}
+    assert len(world.uploader.puts) == 1
+    # Nothing at all on an unchanged tick: no build, no NAS write, no stat.
+    assert (len(world.uploader.stats), world.pdf.merges, world.locks) == calls
+    row = world.row(meeting, NotebookDeliveryKind.STANDUP_COMBINED)
+    assert row.input_sha256 is not None and len(row.input_sha256) == 64
+
+
+def test_new_field_notes_are_new_inputs(world: World) -> None:
+    meeting = _standup(world)
+    world.field_notes(meeting, pages=2)
+    world.run()
+    first = world.row(meeting, NotebookDeliveryKind.STANDUP_COMBINED).input_sha256
+    world.field_notes(meeting, pages=3)
+    assert world.run() == {"delivered": 1}
+    assert world.row(meeting, NotebookDeliveryKind.STANDUP_COMBINED).input_sha256 != first
+    assert len(world.uploader.puts) == 2
+
+
+# ---- finding 4: never replace a notebook someone else touched -------------------------------
+
+
+def _target(world: World, meeting: NotebookMeetingInput) -> str:
+    built = world.service().preview(PRINCIPAL, meeting.meeting_id)
+    assert built is not None
+    return built.target
+
+
+def _delivered_then_changed(world: World) -> tuple[NotebookMeetingInput, str]:
+    meeting = world.add(_meeting())
+    world.run()
+    target = f"/TBR/TBR Meetings/{world.uploader.puts[0][1]}"
+    world.add(replace(meeting, prep_version_number=2, prep_markdown="## Gaps\n- changed\n"))
+    return meeting, target
+
+
+def test_after_a_put_the_cloud_identity_is_recorded(world: World) -> None:
+    meeting = world.add(_meeting())
+    world.run()
+    row = world.row(meeting)
+    assert (row.remote_id, row.remote_version, row.remote_modified_client) == (
+        "doc-1",
+        1,
+        "2026-12-04T14:00:00Z",
+    )
+
+
+def test_a_changed_cloud_version_is_never_replaced(world: World) -> None:
+    meeting, target = _delivered_then_changed(world)
+    world.uploader.touch(target)
+    assert world.run() == {"skipped_modified_remote": 1}
+    assert world.run() == {"skipped_modified_remote": 1}
+    assert len(world.uploader.puts) == 1 and world.uploader.ink_checks == []
+    row = world.rows[(meeting.meeting_id, 2, NotebookDeliveryKind.REGULAR)]
+    assert (row.status, row.reason_code) == (NotebookDeliveryStatus.SKIPPED, "modified_remote")
+    notices = [line for line in world.logs if line["event"] == "meeting_notebooks.modified_remote"]
+    assert len(notices) == 1
+    nas = world.root / "My PA/Notebooks/TBR Meetings" / f"{target.rsplit('/', 1)[1]}.pdf"
+    assert hashlib.sha256(nas.read_bytes()).hexdigest() == row.pdf_sha256
+
+
+def test_a_notebook_we_never_uploaded_is_never_replaced(world: World) -> None:
+    meeting = world.add(_meeting())
+    world.uploader.docs[_target(world, meeting)] = RemoteDocument("someone-else", 4)
+    assert world.run() == {"skipped_modified_remote": 1}
+    assert world.uploader.puts == []
+    assert world.row(meeting).reason_code == "modified_remote"
+
+
+def test_no_replace_inside_the_cutoff_but_a_first_delivery_still_goes(world: World) -> None:
+    meeting, _ = _delivered_then_changed(world)
+    world.now = meeting.start_at - timedelta(minutes=14)
+    assert world.run() == {"skipped_replace_cutoff": 1}
+    assert len(world.uploader.puts) == 1
+    late = world.add(_meeting("mtg_Late000001", start=world.now + timedelta(minutes=5)))
+    assert world.service().deliver_now(PRINCIPAL, late.meeting_id).code == "delivered"
+
+
+# ---- finding 6: the uploading row and unexpected exceptions --------------------------------
+
+
+def test_the_row_says_uploading_before_the_put(world: World) -> None:
+    meeting = world.add(_meeting())
+    seen: list[NotebookDeliveryStatus] = []
+    world.uploader.during_put = lambda: seen.append(world.row(meeting).status)
+    world.run()
+    assert seen == [NotebookDeliveryStatus.UPLOADING]
+    assert world.row(meeting).status is NotebookDeliveryStatus.DELIVERED
+
+
+def test_an_unexpected_exception_records_a_failure_with_backoff(world: World) -> None:
+    meeting = world.add(_meeting())
+    world.uploader.crash = NotImplementedError("unsupported compression")
+    assert world.run() == {"failed": 1}
+    row = world.row(meeting)
+    assert (row.status, row.reason_code, row.attempts) == (
+        NotebookDeliveryStatus.FAILED,
+        "internal_error",
+        1,
+    )
+    assert row.next_attempt_at == NOW + timedelta(minutes=1)
+    assert world.run() == {"backoff": 1}
+    assert "unsupported compression" not in repr(world.logs)
+
+
+def _crashed_mid_upload(world: World, *, landed: bool) -> NotebookMeetingInput:
+    meeting = world.add(_meeting())
+
+    def die() -> None:
+        if landed:
+            world.uploader.docs[target] = RemoteDocument("doc-landed", 1)
+        raise SystemExit("process killed")
+
+    target = _target(world, meeting)
+    world.uploader.during_put = die
+    with pytest.raises(SystemExit):
+        world.run()
+    world.uploader.during_put = None
+    assert world.row(meeting).status is NotebookDeliveryStatus.UPLOADING
+    return meeting
+
+
+def test_a_fresh_uploading_row_waits(world: World) -> None:
+    _crashed_mid_upload(world, landed=True)
+    world.now = NOW + timedelta(minutes=9)
+    assert world.run() == {"uploading": 1}
+    assert world.uploader.puts == []
+
+
+def test_a_stale_uploading_row_is_verified_not_blindly_reput(world: World) -> None:
+    meeting = _crashed_mid_upload(world, landed=True)
+    world.now = NOW + timedelta(minutes=11)
+    assert world.run() == {"skipped_modified_remote": 1}
+    assert world.uploader.puts == []
+    assert world.row(meeting).reason_code == "modified_remote"
+
+
+def test_a_stale_uploading_row_whose_put_never_landed_uploads(world: World) -> None:
+    _crashed_mid_upload(world, landed=False)
+    world.now = NOW + timedelta(minutes=11)
+    assert world.run() == {"delivered": 1}
+    assert len(world.uploader.puts) == 1
+
+
+# ---- finding 3: the tick budget and the circuit breaker -------------------------------------
+
+
+def test_the_tick_stops_when_its_budget_is_spent(world: World) -> None:
+    for n in range(4):
+        world.add(_meeting(f"mtg_Budget0000{n}", start=NOW + timedelta(minutes=10 + n)))
+
+    def slow() -> None:
+        world.seconds += 50
+
+    world.uploader.during_put = slow
+    report = world.service().run_due(PRINCIPAL)
+    assert dict(report.counts) == {"budget_exhausted": 2, "delivered": 2}
+    assert len(world.uploader.puts) == 2
+
+
+def test_a_hung_rmapi_opens_the_circuit_and_later_meetings_are_not_attempted(
+    world: World, tmp_path: Path
+) -> None:
+    import time
+
+    from tests.meeting_notebook_fake_rmapi import FakeRmapi
+
+    (tmp_path / "rmapi-home").mkdir()
+    fake = FakeRmapi(tmp_path / "rmapi-home")
+    fake.answer("stat", sleep=5, code=0)
+    for n in range(3):
+        world.add(_meeting(f"mtg_Hung00000{n}", start=NOW + timedelta(minutes=10 + n)))
+    service = world.service(delivery=fake.delivery(timeout=1))
+    world.seconds = time.monotonic()
+    started = time.monotonic()
+    report = service.run_due(PRINCIPAL)
+    assert time.monotonic() - started < 4  # one 1-second timeout, not three
+    assert dict(report.counts) == {"circuit_open": 2, "failed": 1}
+    assert fake.verbs() == ["stat"]
+    # Open for five minutes: the next tick calls nothing at all.
+    assert dict(service.run_due(PRINCIPAL).counts) == {"circuit_open": 1}
+    assert fake.verbs() == ["stat"]
+    world.seconds += 301
+    fake.answer("stat", code=1, stderr="Error:  file doesn't exist")
+    world.now = NOW + timedelta(minutes=2)
+    assert "circuit_open" not in dict(service.run_due(PRINCIPAL).counts)

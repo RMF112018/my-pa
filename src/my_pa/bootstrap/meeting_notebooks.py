@@ -95,6 +95,8 @@ def notebook_settings(settings: Settings) -> NotebookSettings:
         standup_folder=settings.meeting_notebooks_standup_folder,
         standup_series_id=settings.meeting_notebooks_standup_series_id or None,
         workspace_id=settings.meeting_notebooks_workspace_id,
+        tick_budget=timedelta(seconds=settings.meeting_notebooks_tick_budget_s),
+        replace_cutoff=timedelta(minutes=settings.meeting_notebooks_replace_cutoff_minutes),
     )
 
 
@@ -112,7 +114,14 @@ def meeting_notebook_delivery(
         unit_of_work=ingest_unit_of_work(engine),
         stores=ingest_workspace_stores(settings, engine, eager=eager),
         pdf=notebook_pdf(settings),
-        delivery=RmapiDelivery(config_path=Path(config)) if config else None,
+        delivery=(
+            RmapiDelivery(
+                config_path=Path(config),
+                timeout_seconds=float(settings.meeting_notebooks_rmapi_timeout_s),
+            )
+            if config
+            else None
+        ),
         settings=notebook_settings(settings),
         clock=clock,
         log=log,

@@ -847,6 +847,14 @@ class Settings(StrictModel):
     #: `DejaVuSans-Bold.ttf`. Empty: the image's `/usr/share/fonts/truetype/dejavu`
     #: and the other standard places.
     meeting_notebooks_font_dir: str = ""
+    #: WP-RMNB review round 1 (finding 3): the wall-clock budget of one notebook tick, in
+    #: seconds; once spent, the remaining due Meetings wait for the next tick.
+    meeting_notebooks_tick_budget_s: int = Field(default=90, ge=10, le=600)
+    #: The hard timeout of one rmapi call, in seconds.
+    meeting_notebooks_rmapi_timeout_s: int = Field(default=45, ge=5, le=300)
+    #: Finding 4: no replace of a delivered notebook this close to the start, in minutes
+    #: (a first delivery is still made up to the start).
+    meeting_notebooks_replace_cutoff_minutes: int = Field(default=15, ge=0, le=120)
     #: The poll step's interval in seconds, env
     #: `MY_PA_COMMUNICATIONS_INGEST_POLL_SECONDS` (contract section 19: 15
     #: minutes). A file is read once its size and version token held still

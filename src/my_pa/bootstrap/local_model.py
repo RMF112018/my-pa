@@ -28,14 +28,21 @@ from my_pa.infrastructure.persistence.embedding_chunks import SqlChunkRepository
 __all__ = ["gated_purge", "index_reader", "index_sweep", "local_model"]
 
 
-def local_model(settings: Settings) -> OllamaLocalModel:
-    """The owner's local model runtime, from validated settings."""
+def local_model(settings: Settings, *, for_queries: bool = False) -> OllamaLocalModel:
+    """The owner's local model runtime, from validated settings.
+
+    `for_queries` (WP-LMR-2, `knowledge.semantic_search`) bounds each call by the
+    short query deadline instead of the sweep's.
+    """
+    timeout = (
+        settings.local_model_query_timeout_s if for_queries else settings.local_model_timeout_s
+    )
     return OllamaLocalModel(
         base_url=settings.local_model_url,
         embed_model=settings.local_model_embed_model,
         judge_model=settings.local_model_judge_model,
         judge_think=settings.local_model_judge_think,
-        timeout_s=float(settings.local_model_timeout_s),
+        timeout_s=float(timeout),
     )
 
 

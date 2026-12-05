@@ -23,11 +23,14 @@ embedded chunk). A hit's text is rebuilt from the source's *current* version wit
 the index's own chunker; a hit whose source is gone, whose version moved on, or
 whose rebuilt chunk does not match the digest is dropped and counted
 (`stale_dropped`), never shown with text it was not scored on. A snippet is at most
-`SNIPPET_CHARS` characters. A knowledge assertion read by a remote caller is
-rebuilt under R6 section 5.2's withholding, so a withheld assertion is a stale drop.
+`SNIPPET_CHARS` characters. For a remote caller the index read itself filters
+knowledge assertions under R6 section 5.2's withholding, so a withheld assertion
+neither takes a candidate place nor counts as a stale drop; the snippet rebuild
+applies the same predicate again, should an assertion become withheld between the
+two reads.
 
 **Unavailable.** No local model composed, a probe that says it is down, or an embed
-call that fails or times out (bounded by `MY_PA_LOCAL_MODEL_TIMEOUT_S`) is
+call that fails or times out (bounded by `MY_PA_LOCAL_MODEL_QUERY_TIMEOUT_S`) is
 `unavailable` with `local_model` and `use_keyword_search`: the client falls back to
 the keyword searches (`communications.search`, `meetings.search`,
 `constraints.search`, `tasks.search`, ...).
@@ -68,10 +71,12 @@ __all__ = [
     "SOURCE_KIND_READS",
     "ExclusionReason",
     "KindAdmission",
+    "PreparedQuery",
     "SemanticIndex",
     "SemanticSearchRequest",
     "admit_kinds",
     "bound_snippet",
+    "prepare_query",
     "semantic_search",
 ]
 
@@ -274,6 +279,7 @@ class SemanticIndex(Protocol):
         include_derived: bool = False,
         limit: int = 10,
         best_per_source: bool = False,
+        remote: bool = False,
     ) -> Sequence[_Hit]: ...
 
     def load_sources(
@@ -310,7 +316,9 @@ def _unavailable() -> UnavailableError:
 
 
 def _embed_query(model: LocalModelPort, query: str) -> tuple[float, ...]:
-    if not model.available():
+    # A fresh probe (at most 3 s): a runtime that went to sleep since the last
+    # cached answer fails here, fast, rather than after the embed's own deadline.
+    if not model.available(fresh=True):
         raise _unavailable()
     try:
         result = model.embed(EmbedRequest(texts=(query,), purpose=_PURPOSE))
@@ -319,6 +327,29 @@ def _embed_query(model: LocalModelPort, query: str) -> tuple[float, ...]:
     if len(result.vectors) != 1 or not result.vectors[0]:
         raise _unavailable()
     return result.vectors[0]
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedQuery:
+    """A query embedded ahead of the transaction: its vector, or `None` if unavailable.
+
+    The service embeds before it opens its unit of work, so no database
+    connection is held while the model answers; `for_query` ties the vector to
+    the text it was embedded from.
+    """
+
+    for_query: str
+    vector: tuple[float, ...] | None
+
+
+def prepare_query(model: LocalModelPort | None, query: str) -> PreparedQuery:
+    """Embed `query` now; a missing, asleep, failing or slow model gives no vector."""
+    if model is None:
+        return PreparedQuery(query, None)
+    try:
+        return PreparedQuery(query, _embed_query(model, query))
+    except UnavailableError:
+        return PreparedQuery(query, None)
 
 
 def _candidates(limit: int) -> int:
@@ -387,6 +418,7 @@ def semantic_search(
     embed_model: str,
     index: Callable[[], AbstractContextManager[SemanticIndex]] | None,
     remote: bool,
+    prepared: PreparedQuery | None = None,
 ) -> dict[str, object]:
     """The answer: best chunk per source, ordered by score, and what was searched.
 
@@ -406,7 +438,12 @@ def semantic_search(
         return payload
     if model is None or index is None:
         raise _unavailable()
-    vector = _embed_query(model, request.query)
+    if prepared is not None and prepared.for_query == request.query:
+        if prepared.vector is None:
+            raise _unavailable()
+        vector = prepared.vector
+    else:
+        vector = _embed_query(model, request.query)
     with index() as reader:
         hits = reader.nearest(
             principal_id,
@@ -419,6 +456,7 @@ def semantic_search(
             include_derived=request.include_derived,
             limit=_candidates(request.limit),
             best_per_source=True,
+            remote=remote,
         )
         snippets = _fresh_snippets(reader, principal_id, hits, remote=remote)
     fresh = [hit for hit in hits if _key(hit) in snippets]

@@ -58,7 +58,7 @@ from array import array
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Final, cast
+from typing import Any, Final, NamedTuple, cast
 
 from sqlalchemy import (
     DateTime,
@@ -72,6 +72,7 @@ from sqlalchemy import (
     literal,
     literal_column,
     null,
+    or_,
     select,
     tuple_,
 )
@@ -892,12 +893,16 @@ class SqlChunkRepository:
         include_derived: bool = False,
         limit: int = 10,
         best_per_source: bool = False,
+        remote: bool = False,
     ) -> list[NearestHit]:
         """The `limit` chunks closest to `query_vector` (cosine; both sides normalised).
 
         Kind, model, Project, time and derived are prefiltered in SQL. With
         `best_per_source` (WP-LMR-2) only each source's best chunk competes, so the
-        answer is the `limit` closest *sources*.
+        answer is the `limit` closest *sources*. With `remote`, a Knowledge
+        Assertion that is `withheld_remote` (R6 section 5.2) is filtered here too,
+        so it neither takes a candidate place nor counts as a stale drop. Equal
+        scores are ordered by (kind, source, chunk), at the cutoff as well.
         """
         if limit < 1 or not source_kinds or not query_vector:
             return []
@@ -905,13 +910,7 @@ class SqlChunkRepository:
             select(
                 chunks.c.source_kind,
                 chunks.c.source_id,
-                chunks.c.source_version,
                 chunks.c.chunk_no,
-                chunks.c.item_time,
-                chunks.c.project_id,
-                chunks.c.locator,
-                chunks.c.text_digest,
-                chunks.c.derived,
                 chunks.c.dims,
                 chunks.c.vector,
             ),
@@ -930,43 +929,106 @@ class SqlChunkRepository:
             statement = statement.where(chunks.c.item_time < to_utc)
         if not include_derived:
             statement = statement.where(chunks.c.derived == false())
+        if remote and SemanticSourceKind.KNOWLEDGE_ASSERTION in source_kinds:
+            statement = statement.where(_not_withheld_remote(principal_id))
         query = unpack_vector(pack_vector(query_vector), len(query_vector))
         mul = operator.mul
-        scored: Iterable[tuple[float, Row[Any]]] = (
-            (sum(map(mul, query, unpack_vector(row.vector, row.dims))), row)
+        # Only the score and the chunk's coordinates are kept, never the row with
+        # its vector, so best-per-source holds one small tuple per source.
+        scored: Iterable[_Scored] = (
+            _Scored(
+                -sum(map(mul, query, unpack_vector(row.vector, row.dims))),
+                row.source_kind,
+                row.source_id,
+                row.chunk_no,
+            )
             for row in self._connection.execute(statement)
         )
         if best_per_source:
             scored = _best_per_source(scored)
-        best = heapq.nlargest(limit, scored, key=lambda pair: pair[0])
-        best.sort(
-            key=lambda pair: (-pair[0], pair[1].source_kind, pair[1].source_id, pair[1].chunk_no)
-        )
+        # A total order (score, then kind, source, chunk), so ties at the cutoff
+        # are decided the same way every time.
+        best = heapq.nsmallest(limit, scored)
+        if not best:
+            return []
+        details = self._chunk_details(principal_id, model, best)
         return [
             NearestHit(
-                source_kind=row.source_kind,
-                source_id=row.source_id,
+                source_kind=pick.source_kind,
+                source_id=pick.source_id,
                 source_version=row.source_version,
-                chunk_no=row.chunk_no,
-                score=score,
+                chunk_no=pick.chunk_no,
+                score=-pick.negative_score,
                 item_time=row.item_time,
                 project_id=row.project_id,
                 locator=row.locator,
                 text_digest=row.text_digest,
                 derived=row.derived,
             )
-            for score, row in best
+            for pick in best
+            if (row := details.get((pick.source_kind, pick.source_id, pick.chunk_no))) is not None
         ]
 
+    def _chunk_details(
+        self, principal_id: str, model: str, picks: Sequence[_Scored]
+    ) -> dict[tuple[str, str, int], Row[Any]]:
+        """The non-vector columns of the chosen chunks, read back by key."""
+        keys = [(pick.source_kind, pick.source_id, pick.chunk_no) for pick in picks]
+        statement = principal_scoped(
+            select(
+                chunks.c.source_kind,
+                chunks.c.source_id,
+                chunks.c.chunk_no,
+                chunks.c.source_version,
+                chunks.c.item_time,
+                chunks.c.project_id,
+                chunks.c.locator,
+                chunks.c.text_digest,
+                chunks.c.derived,
+            ),
+            chunks,
+            capture_context(principal_id),
+        ).where(
+            chunks.c.model == model,
+            tuple_(chunks.c.source_kind, chunks.c.source_id, chunks.c.chunk_no).in_(keys),
+        )
+        return {
+            (row.source_kind, row.source_id, row.chunk_no): row
+            for row in self._connection.execute(statement)
+        }
 
-def _best_per_source(
-    scored: Iterable[tuple[float, Row[Any]]],
-) -> list[tuple[float, Row[Any]]]:
+
+class _Scored(NamedTuple):
+    """A chunk's negated score and coordinates: tuple order is the ranking order."""
+
+    negative_score: float
+    source_kind: str
+    source_id: str
+    chunk_no: int
+
+
+def _not_withheld_remote(principal_id: str) -> ColumnElement[bool]:
+    """A chunk that is not a Knowledge Assertion withheld from remote callers."""
+    assertion = cast(Table, knowledge_assertions.alias("withheld_assertion"))
+    withheld = (
+        select(literal(1))
+        .select_from(assertion)
+        .where(
+            matching_partition_criterion(assertion, chunks),
+            assertion.c.assertion_id == chunks.c.source_id,
+            assertion_withheld_remote(assertion, principal_id),
+        )
+        .exists()
+    )
+    return or_(chunks.c.source_kind != SemanticSourceKind.KNOWLEDGE_ASSERTION.value, ~withheld)
+
+
+def _best_per_source(scored: Iterable[_Scored]) -> list[_Scored]:
     """Each source's best-scoring chunk (ties: the lowest chunk number)."""
-    best: dict[tuple[str, str], tuple[float, Row[Any]]] = {}
-    for score, row in scored:
-        key = (row.source_kind, row.source_id)
+    best: dict[tuple[str, str], _Scored] = {}
+    for item in scored:
+        key = (item.source_kind, item.source_id)
         held = best.get(key)
-        if held is None or (score, -row.chunk_no) > (held[0], -held[1].chunk_no):
-            best[key] = (score, row)
+        if held is None or item < held:
+            best[key] = item
     return list(best.values())

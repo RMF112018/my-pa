@@ -46,6 +46,8 @@ from tests.database.test_embedding_chunks import (
     seed_task,
     sweeper,
 )
+from tests.database.test_knowledge_assertion_repository import KnowledgeRuntime, new_principal
+from tests.security.test_knowledge_assertion_disclosure import link, seed_external, seed_profile
 
 pytestmark = pytest.mark.database
 
@@ -301,3 +303,142 @@ def test_nearest_over_25000_chunks_of_1024_dimensions_stays_under_two_seconds(
     assert len(hits) == 50
     assert len({(hit.source_kind, hit.source_id) for hit in hits}) == 50
     assert elapsed < 2.0, f"nearest over 25,000 chunks took {elapsed:.2f} s"
+
+
+# ---- remote withholding (R6 section 5.2) ------------------------------------------
+
+
+def _assertion_service(
+    engine: Engine, audit_engine: Engine, model: FakeModel
+) -> ApplicationService:
+    audit = SqlAlchemyAuditSink(audit_engine)
+    return ApplicationService(
+        unit_of_work=lambda: SqlAlchemyUnitOfWork(
+            engine,
+            audit=audit,
+            relationship_memory_enabled=True,
+            relationship_intelligence_enabled=True,
+        ),
+        limits=DEFAULT_LIMITS,
+        clock=lambda: NOW,
+        relationship_intelligence_enabled=True,
+        relationship_memory_enabled=True,
+        knowledge_assertions_enabled=True,
+        local_model=model,
+        local_model_embed_model=MODEL,
+        semantic_index=index_reader(engine),
+    )
+
+
+def test_a_withheld_assertion_is_searched_locally_and_never_remotely(
+    disposable_database: str,
+) -> None:
+    """A `withheld_remote` assertion (restricted evidence linked after it was made) is
+    indexed: a local search finds it, a remote one never does -- not as a hit, not as
+    a stale drop (the index read filters it), and not by taking a candidate place."""
+    runtime = KnowledgeRuntime(disposable_database)
+    model = FakeModel()
+    try:
+        principal = new_principal()
+        engine = runtime.engine
+        visible = runtime.create(principal, "lmr2-visible", value="Synthetic crane lift north")
+        withheld = runtime.create(principal, "lmr2-withheld", value="Synthetic crane lift south")
+        profile = seed_profile(engine, principal, origin_system="outlook_mail", key="lmr2")
+        evidence = seed_external(
+            engine, principal, profile, object_id="lmr2-object", classification="restricted_local"
+        )
+        link(engine, principal, withheld, evidence)
+        sweeper(engine, model, index_captures=True).sweep(principal)
+        with engine.begin() as connection:
+            indexed = {
+                row.source_id
+                for row in connection.execute(
+                    select(embedding_chunks.c.source_id).where(
+                        embedding_chunks.c.principal_id == principal,
+                        embedding_chunks.c.source_kind == "knowledge_assertion",
+                    )
+                )
+            }
+        assert indexed == {visible["assertion_id"], withheld["assertion_id"]}
+
+        service = _assertion_service(engine, runtime.audit_engine, model)
+        principal_ref = Principal(principal, PrincipalKind.OPERATOR, authenticated=True)
+
+        def search(**remote: Any) -> dict[str, Any]:  # noqa: ANN401
+            payload = {
+                "query": "Synthetic crane lift plan",
+                "source_kinds": ["knowledge_assertion"],
+            }
+            metadata, command = normalize(SEARCH, document(Capability(SEARCH), principal, payload))
+            envelope = service.invoke(metadata, command, principal=principal_ref, **remote)
+            assert envelope.error is None, envelope.error
+            result = envelope.to_canonical_dict()["result"]
+            assert isinstance(result, dict)
+            return result
+
+        local = search()
+        assert {hit["source_id"] for hit in local["hits"]} == indexed
+        assert local["stale_dropped"] == 0
+
+        remote = search(
+            transport=CaptureTransport.REMOTE_CLIENT,
+            capability_grants=frozenset(
+                {
+                    (Capability.KNOWLEDGE_SEMANTIC_SEARCH, Purpose.SEMANTIC_SEARCH_READ),
+                    (Capability.KNOWLEDGE_ASSERTIONS_READ, Purpose.KNOWLEDGE_ASSERTION_READ),
+                }
+            ),
+            authenticated_client_id=CLIENT,
+        )
+        assert remote["searched_kinds"] == ["knowledge_assertion"]
+        assert [hit["source_id"] for hit in remote["hits"]] == [visible["assertion_id"]]
+        assert remote["stale_dropped"] == 0
+    finally:
+        runtime.close()
+
+
+def test_equal_scores_at_the_cutoff_are_decided_by_kind_source_and_chunk(
+    migrated_engine: Engine,
+) -> None:
+    principal = "prn_lmrtieaaaa0001"
+    vector = _unit(1, 0, 0)
+    with migrated_engine.begin() as connection:
+        # Inserted in the reverse of the expected order, so insertion order cannot win.
+        for kind, source_id in (("task", "tie-b"), ("task", "tie-a"), ("constraint", "tie-z")):
+            connection.execute(
+                insert(embedding_chunks).values(
+                    principal_id=principal,
+                    source_kind=kind,
+                    source_id=source_id,
+                    source_version="1",
+                    chunk_no=0,
+                    model=MODEL,
+                    dims=3,
+                    vector=pack_vector(vector),
+                    text_digest="0" * 64,
+                    derived=False,
+                    chunking_version=CHUNKING_VERSION,
+                    created_at=NOW,
+                )
+            )
+        repository = SqlChunkRepository(connection)
+        kinds = [SemanticSourceKind.TASK, SemanticSourceKind.CONSTRAINT]
+        picks = [
+            [
+                (hit.source_kind, hit.source_id)
+                for hit in repository.nearest(
+                    principal,
+                    vector,
+                    model=MODEL,
+                    source_kinds=kinds,
+                    limit=limit,
+                    best_per_source=True,
+                )
+            ]
+            for limit in (1, 2, 3)
+        ]
+    assert picks == [
+        [("constraint", "tie-z")],
+        [("constraint", "tie-z"), ("task", "tie-a")],
+        [("constraint", "tie-z"), ("task", "tie-a"), ("task", "tie-b")],
+    ]

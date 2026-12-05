@@ -56,6 +56,7 @@ files are not indexed yet. The per-kind rules live in
 | `MY_PA_LOCAL_MODEL_JUDGE_MODEL` | `gpt-oss:20b` | The judgement model. Nothing in WP-LMR-1 calls it. |
 | `MY_PA_LOCAL_MODEL_JUDGE_THINK` | `low` | The reasoning level sent to the judgement model: `low`, `medium` or `high`. `off` sends `false`, for models that accept only a boolean. |
 | `MY_PA_LOCAL_MODEL_TIMEOUT_S` | `60` | The timeout for one model call. |
+| `MY_PA_LOCAL_MODEL_QUERY_TIMEOUT_S` | `10` | The deadline for embedding one `knowledge.semantic_search` query (1 to 20). |
 | `MY_PA_LOCAL_MODEL_INDEX_INTERVAL_SECONDS` | `900` | How often the sweep runs. |
 | `MY_PA_LOCAL_MODEL_INDEX_MAX_ITEMS` | `2000` | The most sources one pass embeds. |
 | `MY_PA_LOCAL_MODEL_INDEX_MAX_SECONDS` | `120` | The time budget for one pass. |
@@ -156,7 +157,7 @@ set admits no kind.
 | `task` | `tasks.read` |
 | `capture` | `capture.read` |
 | `entity` | `entities.get` |
-| `knowledge_assertion` | `knowledge.assertions.read` (a remote caller never sees a `withheld_remote` assertion: it is dropped as stale) |
+| `knowledge_assertion` | `knowledge.assertions.read` (a remote caller never sees a `withheld_remote` assertion: the index read filters it out, so it neither takes a candidate place nor counts in `stale_dropped`) |
 | `intelligence_artifact` | `reports.read` |
 | `schedule_activity` | `schedule_p6_activities.list` |
 | `managed_document` | `documents.read` (not indexed yet: always `not_indexed`) |
@@ -181,9 +182,18 @@ longer matches is dropped and counted in `stale_dropped`. Snippets are at most
 ### 7.3 Unavailable
 
 With no local model composed (the switch off), a probe that says the Mac is
-down, or an embed call that fails or times out (bounded by
-`MY_PA_LOCAL_MODEL_TIMEOUT_S`), the answer is `unavailable` with safe details
-`local_model` and `use_keyword_search`. The client then uses the keyword
+down, or an embed call that fails or times out, the answer is `unavailable`
+with safe details `local_model` and `use_keyword_search`.
+
+The query embed has its own deadline, `MY_PA_LOCAL_MODEL_QUERY_TIMEOUT_S`
+(default 10 s, at most 20 s). It is kept well below the remote MCP call
+deadline of 30 s, so a sleeping Mac or a cold model load answers `unavailable`
+rather than running the call out as `internal_error`. The sweep's
+`MY_PA_LOCAL_MODEL_TIMEOUT_S` does not apply to it. Each search first takes a
+fresh availability probe (at most 3 s), so a Mac that has gone to sleep since
+the last probe fails fast. The query is embedded before the request opens its
+database transaction, so no pooled connection waits on the model. A caller
+without the search grant never wakes the model. The client then uses the keyword
 searches: `communications.search`, `meetings.search`, `constraints.search`,
 `tasks.search` and `knowledge.assertions.search`.
 

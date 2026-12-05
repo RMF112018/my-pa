@@ -27,9 +27,11 @@ from my_pa.application.semantic_search import (
     SOURCE_KIND_READS,
     ExclusionReason,
     KindAdmission,
+    PreparedQuery,
     SemanticSearchRequest,
     admit_kinds,
     bound_snippet,
+    prepare_query,
     semantic_search,
 )
 from my_pa.contracts.local_model import (
@@ -218,8 +220,10 @@ class _Model:
         self.fail = fail
         self.vector = tuple(vector)
         self.requests: list[EmbedRequest] = []
+        self.probes: list[bool] = []
 
     def available(self, *, fresh: bool = False) -> bool:
+        self.probes.append(fresh)
         return self.up
 
     def embed(self, request: EmbedRequest) -> EmbedResult:
@@ -314,6 +318,7 @@ def _search(
     *,
     admission: KindAdmission | None = None,
     remote: bool = False,
+    prepared: PreparedQuery | None = None,
     **overrides: object,
 ) -> dict[str, object]:
     return semantic_search(
@@ -324,6 +329,7 @@ def _search(
         embed_model=MODEL,
         index=_session(index) if index is not None else None,
         remote=remote,
+        prepared=prepared,
     )
 
 
@@ -448,6 +454,66 @@ def test_a_remote_caller_rebuilds_snippets_under_remote_withholding() -> None:
     index = _Index(hits=[_hit_for(_task("tsk_d0000001", "1", "x"), 0.5)], documents={})
     _search(index, _Model(), remote=True)
     assert index.load_calls == [(K.TASK, ("tsk_d0000001",), True)]
+    # The index read filters withheld assertions itself (review nit 3).
+    [call] = index.nearest_calls
+    assert call["remote"] is True
+
+
+def test_a_local_caller_reads_the_index_unfiltered() -> None:
+    index = _Index(hits=[], documents={})
+    _search(index, _Model())
+    [call] = index.nearest_calls
+    assert call["remote"] is False
+
+
+def test_each_search_takes_a_fresh_probe_before_it_embeds() -> None:
+    model = _Model()
+    _search(_Index(hits=[], documents={}), model)
+    assert model.probes == [True]
+
+
+def test_a_prepared_query_is_used_without_asking_the_model_again() -> None:
+    model = _Model(vector=(0.6, 0.8))
+    prepared = prepare_query(model, "slab pour delayed by rain")
+    assert prepared.vector == (0.6, 0.8)
+    model.requests.clear()
+    index = _Index(hits=[], documents={})
+    _search(index, model, prepared=prepared)
+    assert model.requests == []
+    [call] = index.nearest_calls
+    assert call["vector"] == (0.6, 0.8)
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        None,
+        _Model(up=False),
+        _Model(fail=LocalModelUnavailable("timeout")),
+        _Model(fail=LocalModelBadOutput("shape")),
+    ],
+    ids=["not_composed", "asleep", "past_the_query_deadline", "bad_output"],
+)
+def test_a_query_that_could_not_be_prepared_is_unavailable(model: _Model | None) -> None:
+    prepared = prepare_query(model, "slab pour delayed by rain")
+    assert prepared.vector is None
+    live = _Model()
+    index = _Index(hits=[], documents={})
+    with pytest.raises(UnavailableError) as raised:
+        _search(index, live, prepared=prepared)
+    assert raised.value.safe_details == (SafeDetail.LOCAL_MODEL, SafeDetail.USE_KEYWORD_SEARCH)
+    assert live.requests == []  # not retried inside the transaction
+    assert index.nearest_calls == []
+
+
+def test_a_prepared_vector_for_another_query_is_not_used() -> None:
+    model = _Model(vector=(1.0, 0.0))
+    stale = PreparedQuery(for_query="some other text", vector=(0.0, 1.0))
+    index = _Index(hits=[], documents={})
+    _search(index, model, prepared=stale)
+    assert [request.texts for request in model.requests] == [("slab pour delayed by rain",)]
+    [call] = index.nearest_calls
+    assert call["vector"] == (1.0, 0.0)
 
 
 def test_no_admitted_kind_answers_empty_without_asking_the_model() -> None:

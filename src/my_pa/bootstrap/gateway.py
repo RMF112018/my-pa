@@ -1825,7 +1825,7 @@ def build_gateway_runtime(
             # holding no privilege on the index or its sources). Absent, the
             # search answers `unavailable`.
             local_model=(
-                local_model(settings)
+                local_model(settings, for_queries=True)
                 if settings.local_model_enabled and data_engine is None
                 else None
             ),

@@ -1,15 +1,15 @@
 """Prep runs, prep items, prep plans and the extraction ledger (PREPLOOP WP2/WP3).
 
 Revision ID: 9f3c7d2e5a18
-Revises: 21384d55cef8
+Revises: 52622d5f6336
 Create Date: 2026-12-06
 
 The one additive revision of PREPLOOP PR-A (WP2 prep runs, WP3 planner), on the
-sole head `21384d55cef8` (WP-LMR-2). In order it:
+sole head `52622d5f6336` (WP-LMR-3). In order it:
 
 1. sets `lock_timeout` to 10 s for this revision's transaction only (`SET
    LOCAL`), so a lock that cannot be taken aborts the whole revision with
-   `55P03` and leaves the database at `21384d55cef8`; then takes `ACCESS
+   `55P03` and leaves the database at `52622d5f6336`; then takes `ACCESS
    EXCLUSIVE` on `audit_events`, the one existing table it alters;
 2. creates `prep_plans` (one row per version of a Meeting's research plan,
    every version under one `plan_id`), `prep_runs` (one submitted run: its
@@ -23,8 +23,9 @@ sole head `21384d55cef8` (WP-LMR-2). In order it:
    DELETE and TRUNCATE (the `52a829ef718a` precedent: a run is graded evidence
    and a plan version is cited by runs);
 4. restates `audit_events.capability_is_known` with the frozen sorted set of
-   343 names (the 339 `21384d55cef8` left plus `prep.plan.read`,
-   `prep.plan.refine`, `prep.run.read` and `prep.run.submit`) and
+   343 names (the 339 `21384d55cef8` admitted, which `52622d5f6336` left
+   unchanged, plus `prep.plan.read`, `prep.plan.refine`, `prep.run.read` and
+   `prep.run.submit`) and
    `audit_events.purpose_is_known` with 78 (the 77 it left plus
    `meeting_prep_planning`).
 
@@ -49,7 +50,7 @@ from typing import Final
 from alembic import op
 
 revision: str = "9f3c7d2e5a18"
-down_revision: str | None = "21384d55cef8"
+down_revision: str | None = "52622d5f6336"
 branch_labels: str | None = None
 depends_on: str | None = None
 
@@ -569,7 +570,7 @@ _NEW_PURPOSES: Final = ("meeting_prep_planning",)
 
 # ---- downgrade -------------------------------------------------------------------
 
-#: `downgrade` refuses while anything holds what `21384d55cef8` cannot, rather
+#: `downgrade` refuses while anything holds what `52622d5f6336` cannot, rather
 #: than deleting plans, runs, extractions or audit history to make it pass.
 _REFUSE_DOWNGRADE: Final = """
     DO $$

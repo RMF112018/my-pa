@@ -184,20 +184,29 @@ def test_the_audit_sets_are_the_previous_sets_plus_exactly_the_new_names() -> No
     # Names a later revision admits (WP-CEREF's `constraint_external_refs.*`, WP-CSIG's
     # `constraint_signals.*`, PREPLOOP WP1's two Meeting record names) are in the enum
     # but, rightly, not in this revision's frozen set.
-    later = {
-        c.value
-        for c in Capability
-        if c.value.startswith(("constraint_external_refs.", "constraint_signals."))
-    } | {
-        "meetings.transcript.attach",
-        "meetings.record.read",
-        # WP-LMR-2's semantic search, admitted by `21384d55cef8`.
-        "knowledge.semantic_search",
-        # WP-SUS-2's standup signals, admitted by `cbec1fa7014e`.
-        "standup_signals.pack",
-        "standup_signals.list",
-        "standup_signals.review",
-    }
+    later = (
+        {
+            c.value
+            for c in Capability
+            if c.value.startswith(("constraint_external_refs.", "constraint_signals."))
+        }
+        | {
+            "meetings.transcript.attach",
+            "meetings.record.read",
+            # WP-LMR-2's semantic search, admitted by `21384d55cef8`.
+            "knowledge.semantic_search",
+            # WP-SUS-2's standup signals, admitted by `cbec1fa7014e`.
+            "standup_signals.pack",
+            "standup_signals.list",
+            "standup_signals.review",
+        }
+        | {
+            # PREPLOOP WP2/WP3's four prep names, admitted by `9f3c7d2e5a18`.
+            c.value
+            for c in Capability
+            if c.value.startswith("prep.")
+        }
+    )
     assert after == ({c.value for c in Capability} - later) | {
         c.value for c in NativeSourceCapability
     }
@@ -213,6 +222,8 @@ def test_the_audit_sets_are_the_previous_sets_plus_exactly_the_new_names() -> No
         # WP-SUS-2's two standup signal purposes likewise.
         "standup_signals_read",
         "standup_signals_authoring",
+        # PREPLOOP WP2/WP3's `meeting_prep_planning` likewise.
+        "meeting_prep_planning",
     }
 
 

@@ -8,7 +8,7 @@ none of them.
 
 ## 1. What it is
 
-Migration `9f3c7d2e5a18` (down `21384d55cef8`) adds four tables in `knowledge`:
+Migration `9f3c7d2e5a18` (down `52622d5f6336`, WP-LMR-3) adds four tables in `knowledge`:
 
 | Table | Holds | Guards |
 | --- | --- | --- |
@@ -165,5 +165,5 @@ budget.
 
 Roll back: turn the step off (the ledger stays; nothing reads it but the
 planner), revoke v27, and only if no plan, run, item, extraction or audit event
-of the new names exists, `alembic downgrade 21384d55cef8` (it refuses otherwise
+of the new names exists, `alembic downgrade 52622d5f6336` (it refuses otherwise
 and deletes nothing).

@@ -139,6 +139,11 @@ IMPORTERS = {
     # WP-LMR-1: the vector index cleans mail with the same quoted-chain cut the
     # search text uses (`strip_quoted_chain`), so the two never disagree.
     "domain/search/semantic_sources.py",
+    # PREPLOOP WP3: the prep planner reads a Meeting's prior occurrences with
+    # the versioned identifier extractor (as the Meeting context does) and keys
+    # the owner's addresses through `address_match_key` (as the notebook does).
+    "domain/meeting/prep_plan.py",
+    "application/meeting_prep.py",
 }
 
 

@@ -22,7 +22,10 @@ either is a new `CHUNKING_VERSION`, which re-indexes every source.
 disclaimers cut (`domain.communications.search_text`); this removes URL-defense
 banners (`ZjQcmQRYFpfptBannerStart` ... `ZjQcmQRYFpfptBannerEnd`) and cuts a quoted
 tail again, which is idempotent on already-cut text. Mail whose subject is one of
-the owner's self-generated digests is derived.
+the owner's self-generated digests is derived. Calendar protocol mail (an acceptance,
+a decline, an invitation, a cancellation, a meeting forward) is not indexed at all: it
+restates the meeting record (indexed as `meeting`) and, ranked on its subject alone,
+crowds substantive mail out of a search.
 """
 
 from __future__ import annotations
@@ -38,6 +41,7 @@ from typing import Final
 from my_pa.domain.communications.search_text import strip_quoted_chain
 
 __all__ = [
+    "CALENDAR_MAIL_SUBJECT_PATTERN",
     "CHUNKING_VERSION",
     "DERIVED_MAIL_SUBJECTS",
     "INDEXED_KINDS",
@@ -51,6 +55,7 @@ __all__ = [
     "chunk_transcript",
     "clean_mail_text",
     "document_chunks",
+    "is_calendar_mail",
     "is_derived_mail",
     "strip_url_defense_banners",
 ]
@@ -89,6 +94,15 @@ DERIVED_MAIL_SUBJECTS: Final = (
     "update proposals",
     "daily executive briefing",
 )
+
+#: Subject prefixes of calendar protocol mail, never indexed (the same prefixes the
+#: constraint-signal rule skips). One pattern, read by Python and by PostgreSQL `~*`:
+#: it uses only syntax both share.
+CALENDAR_MAIL_SUBJECT_PATTERN: Final = (
+    r"^\s*(accepted|declined|tentative|canceled|cancelled|updated invitation|invitation|"
+    r"meeting forward notification)\s*:"
+)
+_CALENDAR_MAIL: Final = re.compile(CALENDAR_MAIL_SUBJECT_PATTERN, re.IGNORECASE)
 
 _REPLY_MARKS: Final = re.compile(r"^(?:\s*(?:re|fw|fwd)\s*:\s*)+", re.IGNORECASE)
 _BANNER: Final = re.compile(
@@ -150,6 +164,11 @@ def clean_mail_text(text: str) -> str:
     cleaned = strip_url_defense_banners(text)
     cleaned, _flag = strip_quoted_chain(cleaned)
     return _BLANK_RUN.sub("\n\n", cleaned).strip()
+
+
+def is_calendar_mail(subject: str | None) -> bool:
+    """True when a subject is calendar protocol mail, which the index never holds."""
+    return bool(subject) and _CALENDAR_MAIL.match(subject or "") is not None
 
 
 def is_derived_mail(subject: str | None) -> bool:

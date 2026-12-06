@@ -83,6 +83,9 @@ __all__ = [
     "SemanticSearchRequest",
     "admit_kinds",
     "bound_snippet",
+    "fresh_snippets",
+    "hit_key",
+    "hit_payload",
     "prepare_query",
     "semantic_search",
 ]
@@ -295,6 +298,22 @@ class SemanticIndex(Protocol):
         remote: bool = False,
     ) -> Sequence[_Hit]: ...
 
+    def nearest_many(
+        self,
+        principal_id: str,
+        query_vectors: Sequence[Sequence[float]],
+        *,
+        model: str,
+        source_kinds: Sequence[SemanticSourceKind],
+        project_id: str | None = None,
+        from_utc: datetime | None = None,
+        to_utc: datetime | None = None,
+        include_derived: bool = False,
+        limit: int = 10,
+        best_per_source: bool = False,
+        remote: bool = False,
+    ) -> Sequence[Sequence[_Hit]]: ...
+
     def load_sources(
         self,
         principal_id: str,
@@ -406,6 +425,23 @@ def _fresh_snippets(
                 continue
             snippets[_key(hit)] = bound_snippet(text)
     return snippets
+
+
+def fresh_snippets(
+    index: SemanticIndex, principal_id: str, hits: Sequence[_Hit], *, remote: bool
+) -> dict[tuple[str, str, str, int], str]:
+    """PREPLOOP WP3: `_fresh_snippets` for the planner, keyed by `hit_key`."""
+    return _fresh_snippets(index, principal_id, hits, remote=remote)
+
+
+def hit_key(hit: _Hit) -> tuple[str, str, str, int]:
+    """A hit's (kind, source, version, chunk): the key `fresh_snippets` answers by."""
+    return _key(hit)
+
+
+def hit_payload(hit: _Hit, snippet: str) -> dict[str, object]:
+    """One hit as `knowledge.semantic_search` answers it (PREPLOOP WP3 reuses it)."""
+    return _hit_payload(hit, snippet)
 
 
 def _hit_payload(hit: _Hit, snippet: str) -> dict[str, object]:

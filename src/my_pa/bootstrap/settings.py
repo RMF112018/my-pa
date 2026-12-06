@@ -86,6 +86,8 @@ from my_pa.domain.identity.webauthn_relying_party import (
     parse_allowed_origins,
 )
 from my_pa.domain.meeting.context import parse_automated_senders
+from my_pa.domain.meeting.prep import parse_client_platforms
+from my_pa.domain.meeting.prep_plan import parse_daily_window
 from my_pa.domain.meeting.standup_notebook import parse_project_map
 from my_pa.domain.source.enrollment import MAX_ENROLLMENT_DEPTH
 
@@ -852,6 +854,44 @@ class Settings(StrictModel):
     #: kept scored at least 0.435, so 0.30 skips nothing and 0.40 is the measured
     #: ceiling that loses no judged-relevant pair (ops runbook local-model-index §8).
     constraint_semantic_signals_min_score: float = Field(default=0.30, ge=0.0, le=1.0)
+    #: PREPLOOP WP2: which prep platform each remote OAuth client is, env
+    #: `MY_PA_PREP_CLIENT_PLATFORMS`: comma-separated `platform=oauth_client_id`
+    #: (`chatllm`, `chatgpt`, `grok`, `claude`). `prep.run.submit` derives a run's
+    #: platform from the authenticated client through this, never from the
+    #: payload; an unlisted remote client is `other`, a local caller `local`.
+    prep_client_platforms: str = ""
+    #: PREPLOOP WP3: the prep extraction step, env `MY_PA_PREP_EXTRACTION_ENABLED`.
+    #: Default off. On (with `local_model_enabled`), the `cycles` plane runs
+    #: `prep_extraction` every `MY_PA_PREP_EXTRACTION_INTERVAL_SECONDS`: one
+    #: bounded pass that asks the local judge (`MY_PA_LOCAL_MODEL_JUDGE_MODEL`,
+    #: task `prep_series_extract`) for the open action items, unresolved topics
+    #: and pending decisions of the prior occurrences of upcoming Meetings, and
+    #: caches each answer in `prep_extractions`. It withholds no capability and
+    #: writes only that ledger; `prep.plan.read` never waits for it.
+    prep_extraction_enabled: bool = False
+    #: The extraction step's interval, env `MY_PA_PREP_EXTRACTION_INTERVAL_SECONDS`,
+    #: 60..86,400, default 900.
+    prep_extraction_interval_seconds: int = Field(default=900, ge=60, le=86_400)
+    #: How far ahead the step looks for upcoming Meetings, in days, env
+    #: `MY_PA_PREP_EXTRACTION_HORIZON_DAYS`, 1..30, default 7.
+    prep_extraction_horizon_days: int = Field(default=7, ge=1, le=30)
+    #: The most judge calls one pass makes inside the off-hours window, env
+    #: `MY_PA_PREP_EXTRACTION_MAX_CALLS`, 1..2,000, default 120 (480/h at the
+    #: default interval, beside the index step's ~240/h: under the ~800/h budget).
+    prep_extraction_max_calls: int = Field(default=120, ge=1, le=2000)
+    #: The most judge calls one pass makes outside the window, only for Meetings
+    #: starting within 24 hours, env `MY_PA_PREP_EXTRACTION_DAYTIME_MAX_CALLS`,
+    #: 0..500, default 20 (0: none by day).
+    prep_extraction_daytime_max_calls: int = Field(default=20, ge=0, le=500)
+    #: The longest one pass runs, in seconds, env
+    #: `MY_PA_PREP_EXTRACTION_MAX_SECONDS`, 10..3,600, default 600.
+    prep_extraction_max_seconds: int = Field(default=600, ge=10, le=3600)
+    #: The off-hours window, env `MY_PA_PREP_EXTRACTION_WINDOW`, `HH:MM-HH:MM`
+    #: (may wrap midnight), default `20:00-06:00`.
+    prep_extraction_window: str = "20:00-06:00"
+    #: The window's zone, env `MY_PA_PREP_EXTRACTION_TIMEZONE`, an IANA zone,
+    #: default `America/New_York`.
+    prep_extraction_timezone: str = "America/New_York"
     #: WP-RMNB N6: the meeting notebook step, env `MY_PA_MEETING_NOTEBOOKS_ENABLED`.
     #: Default off. On, the `cycles` plane runs the step every tick: it builds a
     #: notebook for each Meeting starting within the lead time that has an
@@ -1398,6 +1438,18 @@ class Settings(StrictModel):
                 parse_poll_at(raw)
             except ValueError as error:
                 raise SettingsError(f"{env}: {error}") from None
+        try:
+            parse_client_platforms(self.prep_client_platforms)
+        except ValueError as error:
+            raise SettingsError(f"MY_PA_PREP_CLIENT_PLATFORMS: {error}") from None
+        try:
+            parse_daily_window(self.prep_extraction_window)
+        except ValueError as error:
+            raise SettingsError(f"MY_PA_PREP_EXTRACTION_WINDOW: {error}") from None
+        try:
+            ZoneInfo(self.prep_extraction_timezone)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise SettingsError("MY_PA_PREP_EXTRACTION_TIMEZONE must be an IANA zone") from None
         try:
             ZoneInfo(self.cycle_scheduler_timezone)
         except (ZoneInfoNotFoundError, ValueError):

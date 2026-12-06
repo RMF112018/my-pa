@@ -619,6 +619,7 @@ __all__ = [
     "MeetingNoteVersionRecord",
     "MeetingNotebookRepository",
     "MeetingPrepRecord",
+    "MeetingPrepRepository",
     "MeetingPrepVersionRecord",
     "MeetingProviderBindingRecord",
     "MeetingProviderKeyTombstoneRecord",
@@ -647,6 +648,10 @@ __all__ = [
     "Operation",
     "OperationQueue",
     "PortError",
+    "PrepExtractionRecord",
+    "PrepItemRecord",
+    "PrepPlanRecord",
+    "PrepRunRecord",
     "ProgramMemberEdges",
     "ProgramMembershipRepository",
     "ProgramMetricsRepository",
@@ -6252,6 +6257,147 @@ class RecordEventReader(ABC):
         raise NotImplementedError
 
 
+@dataclass(frozen=True, slots=True)
+class PrepPlanRecord:
+    """One version of a Meeting's research plan (PREPLOOP WP3)."""
+
+    plan_id: str
+    meeting_id: str
+    version_number: int
+    plan_rule: str
+    content_sha256: str
+    plan_document: Mapping[str, Any] = field(repr=False)
+    refine_terms: tuple[str, ...]
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class PrepRunRecord:
+    """One stored prep run (PREPLOOP WP2); the platform and writer are server-derived."""
+
+    run_id: str
+    meeting_id: str
+    prep_platform: str
+    writer_ref: str
+    plan_id: str | None
+    plan_version: int | None
+    item_rule: str
+    render_rule: str
+    content_sha256: str
+    prep_version_id: str
+    item_count: int
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class PrepItemRecord:
+    """One item of a stored prep run, with its evidence refs as canonical objects."""
+
+    item_id: str
+    run_id: str
+    ordinal: int
+    kind: str
+    title: str
+    rationale: str
+    expected_discussion: bool
+    evidence: tuple[Mapping[str, Any], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PrepExtractionRecord:
+    """One cached local-judge extraction of one record version (the extraction ledger)."""
+
+    extraction_id: str
+    meeting_id: str
+    source: str
+    source_version_id: str
+    source_sha256: str
+    model: str
+    prompt_version: str
+    runtime_version: str
+    extractor_version: str
+    items: tuple[Mapping[str, Any], ...] = field(repr=False)
+    chunk_count: int
+    bad_output_chunks: int
+    unlocated_items: int
+    truncated: bool
+    created_at: datetime
+
+
+class MeetingPrepRepository(ABC):
+    """The prep plans, runs, items and extraction ledger rows (PREPLOOP WP2/WP3).
+
+    Every statement is constrained to the named Principal's partition.
+    """
+
+    @abstractmethod
+    def latest_plan(self, principal_id: str, meeting_id: str) -> PrepPlanRecord | None:
+        """The newest plan version of the Meeting, or `None`."""
+
+    @abstractmethod
+    def read_plan(
+        self, principal_id: str, plan_id: str, version_number: int | None = None
+    ) -> PrepPlanRecord | None:
+        """One plan version (the newest when `version_number` is `None`), or `None`."""
+
+    @abstractmethod
+    def insert_plan(self, principal_id: str, record: PrepPlanRecord) -> None:
+        """Insert one plan version."""
+
+    @abstractmethod
+    def run_by_content(
+        self, principal_id: str, meeting_id: str, content_sha256: str
+    ) -> PrepRunRecord | None:
+        """The run of the Meeting with this content digest, or `None`."""
+
+    @abstractmethod
+    def insert_run(
+        self, principal_id: str, run: PrepRunRecord, items: Sequence[PrepItemRecord]
+    ) -> None:
+        """Insert one run and its items."""
+
+    @abstractmethod
+    def list_runs(
+        self, principal_id: str, meeting_id: str, *, limit: int
+    ) -> tuple[PrepRunRecord, ...]:
+        """The Meeting's runs, newest first, at most `limit`."""
+
+    @abstractmethod
+    def list_items(self, principal_id: str, run_ids: Sequence[str]) -> tuple[PrepItemRecord, ...]:
+        """The items of the named runs, by run then ordinal."""
+
+    @abstractmethod
+    def existing_records(
+        self, principal_id: str, kind: str, record_ids: Sequence[str]
+    ) -> frozenset[str]:
+        """Which of `record_ids` name a record of evidence kind `kind` in this partition."""
+
+    @abstractmethod
+    def extractions(
+        self,
+        principal_id: str,
+        versions: Sequence[tuple[str, str]],
+        *,
+        model: str,
+        prompt_version: str,
+    ) -> dict[tuple[str, str], PrepExtractionRecord]:
+        """The cached extractions of `(source, source_version_id)` pairs under the key."""
+
+    @abstractmethod
+    def insert_extraction(self, principal_id: str, record: PrepExtractionRecord) -> bool:
+        """Insert one extraction unless its key is held; `True` when this insert landed."""
+
+    @abstractmethod
+    def meeting_exists(self, principal_id: str, meeting_id: str) -> bool:
+        """Whether the Meeting exists in this partition (one statement)."""
+
+    @abstractmethod
+    def meetings_starting(
+        self, principal_id: str, *, start: datetime, until: datetime, limit: int
+    ) -> tuple[str, ...]:
+        """Meetings not cancelled that start in `[start, until)`, soonest first."""
+
+
 class UnitOfWork(ABC):
     """One transaction, and the repositories that run inside it.
 
@@ -6286,6 +6432,16 @@ class UnitOfWork(ABC):
         a buffer raises inside the transaction, so the canonical change rolls
         back with it rather than committing with no event. Every SQL unit of
         work overrides this, and nothing may catch the refusal to skip staging.
+        """
+        raise NotImplementedError
+
+    @property
+    def meeting_prep(self) -> MeetingPrepRepository:
+        """The prep plans, runs, items and extraction ledger (PREPLOOP WP2/WP3).
+
+        A refusing default rather than an abstract member, on the
+        `record_events` precedent: a double that never serves prep need not
+        carry it. Every SQL unit of work overrides this.
         """
         raise NotImplementedError
 

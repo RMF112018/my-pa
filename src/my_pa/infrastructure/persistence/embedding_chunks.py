@@ -1051,8 +1051,79 @@ class SqlChunkRepository:
         so it neither takes a candidate place nor counts as a stale drop. Equal
         scores are ordered by (kind, source, chunk), at the cutoff as well.
         """
-        if limit < 1 or not source_kinds or not query_vector:
+        if not query_vector:
             return []
+        return self._ranked(
+            principal_id,
+            (query_vector,),
+            model=model,
+            source_kinds=source_kinds,
+            project_id=project_id,
+            from_utc=from_utc,
+            to_utc=to_utc,
+            include_derived=include_derived,
+            limit=limit,
+            best_per_source=best_per_source,
+            remote=remote,
+        )[0]
+
+    def nearest_many(
+        self,
+        principal_id: str,
+        query_vectors: Sequence[Sequence[float]],
+        *,
+        model: str,
+        source_kinds: Sequence[SemanticSourceKind],
+        project_id: str | None = None,
+        from_utc: datetime | None = None,
+        to_utc: datetime | None = None,
+        include_derived: bool = False,
+        limit: int = 10,
+        best_per_source: bool = False,
+        remote: bool = False,
+    ) -> list[list[NearestHit]]:
+        """`nearest` for several query vectors of one dimension, in one pass over the index.
+
+        PREPLOOP WP3: the planner ranks every topic of a plan at once, so the
+        prefiltered rows are read and decoded once rather than once per topic.
+        Each query's answer is exactly what `nearest` answers for it alone.
+        """
+        return self._ranked(
+            principal_id,
+            query_vectors,
+            model=model,
+            source_kinds=source_kinds,
+            project_id=project_id,
+            from_utc=from_utc,
+            to_utc=to_utc,
+            include_derived=include_derived,
+            limit=limit,
+            best_per_source=best_per_source,
+            remote=remote,
+        )
+
+    def _ranked(
+        self,
+        principal_id: str,
+        query_vectors: Sequence[Sequence[float]],
+        *,
+        model: str,
+        source_kinds: Sequence[SemanticSourceKind],
+        project_id: str | None,
+        from_utc: datetime | None,
+        to_utc: datetime | None,
+        include_derived: bool,
+        limit: int,
+        best_per_source: bool,
+        remote: bool,
+    ) -> list[list[NearestHit]]:
+        """The one scorer behind `nearest` and `nearest_many`."""
+        answers: list[list[NearestHit]] = [[] for _ in query_vectors]
+        if limit < 1 or not source_kinds or not query_vectors:
+            return answers
+        dims = len(query_vectors[0])
+        if dims == 0 or any(len(vector) != dims for vector in query_vectors):
+            return answers
         statement = principal_scoped(
             select(
                 chunks.c.source_kind,
@@ -1066,7 +1137,7 @@ class SqlChunkRepository:
         ).where(
             chunks.c.source_kind.in_([kind.value for kind in source_kinds]),
             chunks.c.model == model,
-            chunks.c.dims == len(query_vector),
+            chunks.c.dims == dims,
         )
         if project_id is not None:
             statement = statement.where(chunks.c.project_id == project_id)
@@ -1078,43 +1149,57 @@ class SqlChunkRepository:
             statement = statement.where(chunks.c.derived == false())
         if remote and SemanticSourceKind.KNOWLEDGE_ASSERTION in source_kinds:
             statement = statement.where(_not_withheld_remote(principal_id))
-        query = unpack_vector(pack_vector(query_vector), len(query_vector))
+        queries = [unpack_vector(pack_vector(vector), dims) for vector in query_vectors]
         mul = operator.mul
         # Only the score and the chunk's coordinates are kept, never the row with
         # its vector, so best-per-source holds one small tuple per source.
-        scored: Iterable[_Scored] = (
-            _Scored(
-                -sum(map(mul, query, unpack_vector(row.vector, row.dims))),
-                row.source_kind,
-                row.source_id,
-                row.chunk_no,
-            )
-            for row in self._connection.execute(statement)
-        )
-        if best_per_source:
-            scored = _best_per_source(scored)
+        # With best-per-source each query holds one tuple per source as it streams.
+        scored: list[list[_Scored]] = [[] for _ in queries]
+        best: list[dict[tuple[str, str], _Scored]] = [{} for _ in queries]
+        for row in self._connection.execute(statement):
+            vector = unpack_vector(row.vector, row.dims)
+            for index, query in enumerate(queries):
+                item = _Scored(
+                    -sum(map(mul, query, vector)), row.source_kind, row.source_id, row.chunk_no
+                )
+                if not best_per_source:
+                    scored[index].append(item)
+                    continue
+                key = (item.source_kind, item.source_id)
+                held = best[index].get(key)
+                if held is None or item < held:
+                    best[index][key] = item
         # A total order (score, then kind, source, chunk), so ties at the cutoff
         # are decided the same way every time.
-        best = heapq.nsmallest(limit, scored)
-        if not best:
-            return []
-        details = self._chunk_details(principal_id, model, best)
-        return [
-            NearestHit(
-                source_kind=pick.source_kind,
-                source_id=pick.source_id,
-                source_version=row.source_version,
-                chunk_no=pick.chunk_no,
-                score=-pick.negative_score,
-                item_time=row.item_time,
-                project_id=row.project_id,
-                locator=row.locator,
-                text_digest=row.text_digest,
-                derived=row.derived,
-            )
-            for pick in best
-            if (row := details.get((pick.source_kind, pick.source_id, pick.chunk_no))) is not None
+        picks = [
+            heapq.nsmallest(limit, best[index].values() if best_per_source else scored[index])
+            for index in range(len(queries))
         ]
+        chosen = {
+            (pick.source_kind, pick.source_id, pick.chunk_no): pick for own in picks for pick in own
+        }
+        if not chosen:
+            return answers
+        details = self._chunk_details(principal_id, model, list(chosen.values()))
+        for index, own in enumerate(picks):
+            answers[index] = [
+                NearestHit(
+                    source_kind=pick.source_kind,
+                    source_id=pick.source_id,
+                    source_version=detail.source_version,
+                    chunk_no=pick.chunk_no,
+                    score=-pick.negative_score,
+                    item_time=detail.item_time,
+                    project_id=detail.project_id,
+                    locator=detail.locator,
+                    text_digest=detail.text_digest,
+                    derived=detail.derived,
+                )
+                for pick in own
+                if (detail := details.get((pick.source_kind, pick.source_id, pick.chunk_no)))
+                is not None
+            ]
+        return answers
 
     def nearest_sources(
         self,

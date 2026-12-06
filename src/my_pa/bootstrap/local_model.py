@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import Engine
 from sqlalchemy.engine import Connection
@@ -26,12 +27,25 @@ from my_pa.application.embedding_sweep import (
     IndexSweepReport,
     purge_gated_kinds,
 )
+from my_pa.application.prep_extraction import PrepExtractionBudget, PrepExtractionSweep
 from my_pa.bootstrap.settings import Settings
+from my_pa.contracts.ports import AuditSink, UnitOfWork
+from my_pa.domain.audit.events import AuditEvent
+from my_pa.domain.common.time import utc_now
+from my_pa.domain.meeting.prep_plan import parse_daily_window
 from my_pa.infrastructure.local_model.ollama import OllamaLocalModel
 from my_pa.infrastructure.persistence.constraint_signals import SqlSemanticSignalStore
 from my_pa.infrastructure.persistence.embedding_chunks import SqlChunkRepository
+from my_pa.infrastructure.persistence.unit_of_work import SqlAlchemyUnitOfWork
 
-__all__ = ["gated_purge", "index_reader", "index_sweep", "local_model", "semantic_signal_sweep"]
+__all__ = [
+    "gated_purge",
+    "index_reader",
+    "index_sweep",
+    "local_model",
+    "prep_extraction_sweep",
+    "semantic_signal_sweep",
+]
 
 
 def local_model(settings: Settings, *, for_queries: bool = False) -> OllamaLocalModel:
@@ -125,4 +139,39 @@ def semantic_signal_sweep(settings: Settings, engine: Engine) -> SemanticSignalS
         ),
         max_projects=settings.constraint_semantic_signals_max_projects,
         min_score=settings.constraint_semantic_signals_min_score,
+    )
+
+
+class _ExtractionWritesNoAudit(AuditSink):
+    """The audit sink of an extraction transaction: it refuses (a derived cache)."""
+
+    def record(self, event: AuditEvent) -> None:
+        raise RuntimeError("a prep extraction transaction writes no audit event")
+
+
+def _extraction_unit_of_work(engine: Engine) -> Callable[[], UnitOfWork]:
+    audit = _ExtractionWritesNoAudit()
+    return lambda: SqlAlchemyUnitOfWork(engine, audit=audit)
+
+
+def prep_extraction_sweep(settings: Settings, engine: Engine) -> PrepExtractionSweep:
+    """PREPLOOP WP3: the `prep_extraction` pass over `engine`, under the configured budget.
+
+    The judge runs under the sweep's own timeout (`MY_PA_LOCAL_MODEL_TIMEOUT_S`),
+    never the query deadline; each read and the ledger insert is one plain
+    transaction that writes no audit row (a derived cache, like the index).
+    """
+    return PrepExtractionSweep(
+        unit_of_work=_extraction_unit_of_work(engine),
+        model=local_model(settings),
+        judge_model=settings.local_model_judge_model,
+        budget=PrepExtractionBudget(
+            max_calls=settings.prep_extraction_max_calls,
+            daytime_max_calls=settings.prep_extraction_daytime_max_calls,
+            max_seconds=float(settings.prep_extraction_max_seconds),
+            horizon_days=settings.prep_extraction_horizon_days,
+            window=parse_daily_window(settings.prep_extraction_window),
+            zone=ZoneInfo(settings.prep_extraction_timezone),
+        ),
+        clock=utc_now,
     )

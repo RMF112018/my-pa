@@ -294,6 +294,8 @@ from my_pa.application.commands import (
     ReadMeetingNoteVersion,
     ReadMeetingRecords,
     ReadPortfolioConstraintOverview,
+    ReadPrepPlan,
+    ReadPrepRuns,
     ReadProgramOverview,
     ReadProject,
     ReadProjectControlsStatus,
@@ -317,6 +319,7 @@ from my_pa.application.commands import (
     RecordIssueHandoff,
     RecordScheduleScenarioOutput,
     RecordTask,
+    RefinePrepPlan,
     ReinstateRecordAssociation,
     RejectScheduleBaseline,
     ReleaseReportHold,
@@ -383,6 +386,7 @@ from my_pa.application.commands import (
     StatFile,
     SubmitGoodNotesProposal,
     SubmitKnowledgeAssertion,
+    SubmitPrepRun,
     SupersedeEntityAlias,
     SupersedeEntityIdentifier,
     SupersedeEntityName,
@@ -3043,6 +3047,47 @@ def _review_standup_signals(payload: Mapping[str, Any]) -> Command:
     return ReviewStandupSignals(**converted)
 
 
+#: The writer fields `prep.run.submit` derives; a payload's are ignored.
+_SERVER_DERIVED_PREP_FIELDS: Final = frozenset({"prep_platform", "writer_ref"})
+
+
+def _read_prep_plan(payload: Mapping[str, Any]) -> Command:
+    """`prep.plan.read` (PREPLOOP WP3): no conversion; the command checks all."""
+    return ReadPrepPlan(**payload)
+
+
+def _refine_prep_plan(payload: Mapping[str, Any]) -> Command:
+    """`prep.plan.refine` (PREPLOOP WP3): the term array becomes a tuple."""
+    converted = dict(payload)
+    supplied = converted.get("terms")
+    if isinstance(supplied, list):
+        converted["terms"] = tuple(supplied)
+    return RefinePrepPlan(**converted)
+
+
+def _submit_prep_run(payload: Mapping[str, Any]) -> Command:
+    """`prep.run.submit` (PREPLOOP WP2): the item array becomes a tuple.
+
+    A `prep_platform` or `writer_ref` in the payload is dropped here, unread:
+    the run's platform and writer are derived from the authenticated client
+    (`ApplicationService._prep_run_submit`), so a client cannot claim another
+    platform's run, and an older client prompt that still sends one keeps
+    working.
+    """
+    converted = {
+        name: value for name, value in payload.items() if name not in _SERVER_DERIVED_PREP_FIELDS
+    }
+    supplied = converted.get("items")
+    if isinstance(supplied, list):
+        converted["items"] = tuple(supplied)
+    return SubmitPrepRun(**converted)
+
+
+def _read_prep_runs(payload: Mapping[str, Any]) -> Command:
+    """`prep.run.read` (PREPLOOP WP2): no conversion; the command checks all."""
+    return ReadPrepRuns(**payload)
+
+
 def _read_meeting_context(payload: Mapping[str, Any]) -> Command:
     """`meetings.context.read` (WP5-S5): the id array becomes a tuple.
 
@@ -3383,6 +3428,10 @@ _BUILDERS: Mapping[Capability, Callable[[Mapping[str, Any]], Command]] = Mapping
         Capability.STANDUP_SIGNALS_PACK: lambda payload: PackStandupSignals(**payload),
         Capability.STANDUP_SIGNALS_LIST: lambda payload: ListStandupSignals(**payload),
         Capability.STANDUP_SIGNALS_REVIEW: _review_standup_signals,
+        Capability.PREP_PLAN_READ: _read_prep_plan,
+        Capability.PREP_PLAN_REFINE: _refine_prep_plan,
+        Capability.PREP_RUN_SUBMIT: _submit_prep_run,
+        Capability.PREP_RUN_READ: _read_prep_runs,
         Capability.RECORD_EVENTS_LIST: _list_record_events,
         Capability.RECORD_EVENTS_PROVENANCE: lambda payload: GetRecordEventProvenance(**payload),
         Capability.KNOWLEDGE_ASSERTIONS_READ: lambda payload: ReadKnowledgeAssertion(**payload),

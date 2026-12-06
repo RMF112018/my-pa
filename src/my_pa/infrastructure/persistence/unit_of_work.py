@@ -86,6 +86,7 @@ from my_pa.contracts.ports import (
     KnowledgeRepository,
     LineageBackfillRepository,
     ManagedDocumentRepository,
+    MeetingPrepRepository,
     MeetingRepository,
     MeetingSyncRepository,
     Operation,
@@ -232,6 +233,7 @@ from my_pa.infrastructure.persistence.knowledge_assertions import (
 from my_pa.infrastructure.persistence.lineage_backfill import SqlLineageBackfillRepository
 from my_pa.infrastructure.persistence.managed_documents import SqlManagedDocumentRepository
 from my_pa.infrastructure.persistence.meeting_notebooks import SqlMeetingNotebookRepository
+from my_pa.infrastructure.persistence.meeting_prep import SqlMeetingPrepRepository
 from my_pa.infrastructure.persistence.meeting_sync import SqlMeetingSyncRepository
 from my_pa.infrastructure.persistence.meetings import SqlMeetingRepository
 from my_pa.infrastructure.persistence.principal_scope import capture_context
@@ -1542,6 +1544,11 @@ class SqlAlchemyUnitOfWork(UnitOfWork):
     def meetings(self) -> MeetingRepository:
         """The Meeting records rows, on this transaction's connection (WP-MTG-02)."""
         return SqlMeetingRepository(self._open)
+
+    @property
+    def meeting_prep(self) -> MeetingPrepRepository:
+        """The prep plans, runs, items and extraction ledger (PREPLOOP WP2/WP3)."""
+        return SqlMeetingPrepRepository(self._open)
 
     @property
     def ingestion(self) -> IngestionRepository:

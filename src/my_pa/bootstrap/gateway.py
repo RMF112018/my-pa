@@ -246,6 +246,7 @@ from my_pa.domain.identity.webauthn_relying_party import (
     WebAuthnCeremonyError,
     WebAuthnRelyingParty,
 )
+from my_pa.domain.meeting.prep import parse_client_platforms
 from my_pa.domain.policy.decision import POLICY_VERSION
 from my_pa.domain.schedule.p6_import import P6AdmissionLimits
 from my_pa.domain.schedule.p6_reads import MAX_P6_IMPORTS_PER_DAY, MAX_P6_IMPORTS_PER_HOUR
@@ -1854,6 +1855,14 @@ def build_gateway_runtime(
             # (an injected `data_engine` holds no privilege on them). Absent, the
             # three `standup_signals.*` names answer `unavailable`.
             standup_signals=standup_signal_sessions(work_engine) if data_engine is None else None,
+            # PREPLOOP WP2/WP3: the client -> prep platform map, and the judge
+            # model whose extraction ledger rows the planner reads (it never
+            # calls the judge; the cycles plane's `prep_extraction` step does).
+            local_model_judge_model=settings.local_model_judge_model,
+            prep_client_platforms=parse_client_platforms(settings.prep_client_platforms),
+            prep_extraction_enabled=(
+                settings.prep_extraction_enabled and settings.local_model_enabled
+            ),
         ),
         principal=principal,
         authenticate=entra_authenticator(settings, control_engine) if entra else None,

@@ -750,12 +750,25 @@ class _Body:
 #: `knowledge.semantic_search` answers source text (mail, transcripts, capture text)
 #: under `snippet` keys -- in `structuredContent` too, not only inside the
 #: `TextContent.text` wrapping -- so `snippet` is an omitted key as well.
+#: PREPLOOP WP2/WP3: `prep.plan.read` and `prep.plan.refine` answer note and
+#: transcript excerpts and topic texts (`text`), search snippets (`snippet`),
+#: mail subjects (`subject`) and extracted item and occurrence titles (`title`);
+#: `prep.run.read` answers the items' `title` and `rationale`. None of those
+#: three responses' text is stored (none of the earlier three answers a
+#: `subject`, `title` or `rationale` key, so their stored bodies are unchanged).
 _TEXT_OMITTED_REQUESTS: Final = frozenset({"files.write_text"})
 _TEXT_OMITTED_RESPONSES: Final = frozenset(
-    {"files.preview", "meetings.record.read", "knowledge.semantic_search"}
+    {
+        "files.preview",
+        "meetings.record.read",
+        "knowledge.semantic_search",
+        "prep.plan.read",
+        "prep.plan.refine",
+        "prep.run.read",
+    }
 )
 #: The keys whose values an omitting capability never stores.
-_OMITTED_KEYS: Final = frozenset({"text", "snippet"})
+_OMITTED_KEYS: Final = frozenset({"text", "snippet", "subject", "title", "rationale"})
 #: What an omitted file text becomes.
 OMITTED: Final = "[OMITTED]"
 

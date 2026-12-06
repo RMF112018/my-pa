@@ -514,6 +514,9 @@ STACKED_ABOVE: Final[frozenset[str]] = frozenset(
         # WP-SUS-1 stacks the standup list snapshots and their items.
         "standup_list_snapshots",
         "standup_items",
+        # WP-SUS-2 stacks the standup signal runs and signals.
+        "standup_signal_runs",
+        "standup_signals",
     }
 )
 

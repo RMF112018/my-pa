@@ -82,6 +82,7 @@ from sqlalchemy.engine import Connection, Row
 from sqlalchemy.sql import ColumnElement, Select
 
 from my_pa.domain.search.semantic_sources import (
+    CALENDAR_MAIL_SUBJECT_PATTERN,
     Chunk,
     SemanticSourceKind,
     SourceDocument,
@@ -225,7 +226,12 @@ def _messages(context: PrincipalContext) -> Select[Any]:
         ),
         m,
         context,
-    ).where(_has_text(m.c.subject, m.c.search_text))
+    ).where(
+        _has_text(m.c.subject, m.c.search_text),
+        # Calendar protocol mail is not indexed (`is_calendar_mail`); a row indexed
+        # before this rule vanishes from the current set and the sweep removes it.
+        ~func.coalesce(m.c.subject, "").op("~*", is_comparison=True)(CALENDAR_MAIL_SUBJECT_PATTERN),
+    )
 
 
 def _has_text(*columns: ColumnElement[Any]) -> ColumnElement[bool]:

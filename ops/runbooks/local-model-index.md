@@ -43,7 +43,11 @@ WP-LMR-1 adds the following pieces:
 The indexed sources are mail, meetings, meeting notes and prep, current meeting
 transcripts, constraints, tasks, captures, entities, knowledge assertions,
 intelligence artifacts and schedule activities. Managed documents and workspace
-files are not indexed yet. The per-kind rules live in
+files are not indexed yet. Calendar protocol mail (subjects starting `Accepted:`,
+`Declined:`, `Tentative:`, `Canceled:`, `Invitation:`, `Updated invitation:` or
+`Meeting Forward Notification:`) is never indexed: the meeting itself is, and those
+messages outranked substantive mail in searches. Rows indexed before that rule are
+removed by the next sweep (`sources_removed`). The per-kind rules live in
 `infrastructure/persistence/embedding_chunks.py`.
 
 ## 2. Configuration

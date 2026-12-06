@@ -223,6 +223,33 @@ def test_derived_mail_is_marked_and_excluded_unless_asked_for(migrated_engine: E
     assert {hit.source_id for hit in widened} == {real, digest}
 
 
+def test_calendar_protocol_mail_is_never_indexed_and_earlier_rows_are_removed(
+    migrated_engine: Engine,
+) -> None:
+    mail = MailWorld(migrated_engine, principal_id=PRINCIPAL_A, tag="lmc")
+    accepted = mail.message(1, subject="Accepted: TBRR Exterior Mockup Review", text="", when=WHEN)
+    real = mail.message(2, subject="Mock-up Mark up", text="Stone veneer coursing.", when=WHEN)
+    model = FakeModel()
+    sweep = sweeper(migrated_engine, model)
+    sweep.sweep(PRINCIPAL_A)
+    assert [source for _kind, source, _v, _c in rows(migrated_engine, PRINCIPAL_A)] == [real]
+
+    # A row indexed before the rule (planted here) vanishes from the current set.
+    with migrated_engine.begin() as connection:
+        stored = (
+            connection.execute(select(embedding_chunks).where(embedding_chunks.c.source_id == real))
+            .one()
+            ._asdict()
+        )
+        stored.pop("id", None)
+        if stored.get("locator") is None:
+            stored.pop("locator", None)
+        connection.execute(insert(embedding_chunks).values(**{**stored, "source_id": accepted}))
+    report = sweep.sweep(PRINCIPAL_A)
+    assert report.counts["sources_removed"] == 1
+    assert [source for _kind, source, _v, _c in rows(migrated_engine, PRINCIPAL_A)] == [real]
+
+
 def test_one_principal_never_sees_anothers_rows(migrated_engine: Engine) -> None:
     seed_task(migrated_engine, PRINCIPAL_A, "Shared words")
     model = FakeModel()

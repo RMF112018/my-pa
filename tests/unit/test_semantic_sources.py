@@ -25,6 +25,7 @@ from my_pa.domain.search.semantic_sources import (
     chunk_transcript,
     clean_mail_text,
     document_chunks,
+    is_calendar_mail,
     is_derived_mail,
     strip_url_defense_banners,
 )
@@ -98,6 +99,38 @@ def test_cleaning_keeps_a_bare_forward_rather_than_emptying_it() -> None:
 )
 def test_self_generated_subjects_are_derived(subject: str | None, derived: bool) -> None:
     assert is_derived_mail(subject) is derived
+
+
+@pytest.mark.parametrize(
+    ("subject", "calendar"),
+    [
+        ("Accepted: TBRR Exterior Mockup Review", True),
+        ("Tentative: Weekly OAC", True),
+        ("declined: Weekly OAC", True),
+        ("Canceled: Mock-up Pre-Stone Venner Walk", True),
+        ("Cancelled: Site walk", True),
+        ("Invitation: Mock-up Pre-Stucco Walk TBR", True),
+        ("Updated invitation: Design Coordination", True),
+        ("Meeting Forward Notification: Weekly OAC", True),
+        ("  Accepted : spaced", True),
+        ("RE: Accepted: a reply about it", False),
+        ("TBR Residences - Mock-up Mark up", False),
+        ("Accepted proposal for the stone veneer", False),
+        (None, False),
+        ("", False),
+    ],
+)
+def test_calendar_protocol_mail_is_recognised_by_its_subject(
+    subject: str | None, calendar: bool
+) -> None:
+    assert is_calendar_mail(subject) is calendar
+
+
+def test_the_index_skips_the_same_calendar_mail_the_signal_rule_skips() -> None:
+    from my_pa.domain.project_controls.signals import _CALENDAR_SUBJECT
+    from my_pa.domain.search.semantic_sources import CALENDAR_MAIL_SUBJECT_PATTERN
+
+    assert _CALENDAR_SUBJECT.pattern == CALENDAR_MAIL_SUBJECT_PATTERN
 
 
 def test_paragraphs_pack_up_to_the_bound_and_never_exceed_it() -> None:

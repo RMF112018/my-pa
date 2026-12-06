@@ -890,6 +890,28 @@ class Settings(StrictModel):
     #: Finding 4: no replace of a delivered notebook this close to the start, in minutes
     #: (a first delivery is still made up to the start).
     meeting_notebooks_replace_cutoff_minutes: int = Field(default=15, ge=0, le=120)
+    #: WP-SUS-1: the standup snapshot step, env `MY_PA_STANDUP_SNAPSHOTS_ENABLED`.
+    #: Default off. On, the `cycles` plane looks in the files workspace's meeting
+    #: folders for standup tracking list exports (`*standup*tracking*.csv`) and
+    #: ingests each new one (by SHA-256) as an immutable snapshot. It withholds no
+    #: capability and writes only `standup_list_snapshots` and `standup_items`.
+    standup_snapshots_enabled: bool = False
+    #: `MY_PA_STANDUP_SNAPSHOTS_WORKSPACE_ID`: the files workspace the meeting
+    #: folders are in. Must name a configured files workspace when the step is on.
+    standup_snapshots_workspace_id: str = Field(default="mcp", pattern=r"^[a-z][a-z0-9_]{0,63}$")
+    #: `MY_PA_STANDUP_SNAPSHOTS_PREFIX`: the folder of the dated meeting folders,
+    #: relative to that workspace (the files plane's path rules).
+    standup_snapshots_prefix: str = "My PA/Meetings"
+    #: `MY_PA_STANDUP_SNAPSHOTS_INTERVAL_SECONDS`: how often the step runs.
+    standup_snapshots_interval_seconds: int = Field(default=900, ge=60, le=86_400)
+    #: `MY_PA_STANDUP_SNAPSHOTS_LOOKBACK_DAYS`: only meeting folders dated within
+    #: this many days are read; `0` reads every dated folder (a backfill).
+    standup_snapshots_lookback_days: int = Field(default=45, ge=0, le=3650)
+    #: `MY_PA_STANDUP_SNAPSHOTS_MAX_NEW`: the most snapshots one pass writes.
+    standup_snapshots_max_new: int = Field(default=20, ge=1, le=500)
+    #: `MY_PA_STANDUP_SNAPSHOTS_SETTLE_SECONDS`: a file modified more recently than
+    #: this may still be being written; it is read on a later pass.
+    standup_snapshots_settle_seconds: int = Field(default=120, ge=0, le=86_400)
     #: The poll step's interval in seconds, env
     #: `MY_PA_COMMUNICATIONS_INGEST_POLL_SECONDS` (contract section 19: 15
     #: minutes). A file is read once its size and version token held still
@@ -1227,6 +1249,21 @@ class Settings(StrictModel):
                 "MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID names no configured files workspace"
             )
 
+    def _check_standup_snapshots(self) -> None:
+        """WP-SUS-1: a well-formed prefix always; a configured workspace when the step is on."""
+        try:
+            parse_path(self.standup_snapshots_prefix, "standup_snapshots_prefix")
+        except FilesDomainError:
+            raise SettingsError(
+                "MY_PA_STANDUP_SNAPSHOTS_PREFIX must be a relative files-workspace path"
+            ) from None
+        if self.standup_snapshots_enabled and self.standup_snapshots_workspace_id not in {
+            config.workspace_id for config in self.files_workspace_configs()
+        }:
+            raise SettingsError(
+                "MY_PA_STANDUP_SNAPSHOTS_WORKSPACE_ID names no configured files workspace"
+            )
+
     def _check_meeting_transcripts(self) -> None:
         """PREPLOOP WP1: a well-formed prefix, and an attach source that names a workspace."""
         try:
@@ -1354,6 +1391,7 @@ class Settings(StrictModel):
         self._check_files_workspaces()
         self._check_meeting_transcripts()
         self._check_meeting_notebooks()
+        self._check_standup_snapshots()
         if self.remote_mcp_enabled and not all(
             (
                 self.oauth_audience.strip(),

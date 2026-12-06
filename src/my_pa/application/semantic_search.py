@@ -13,6 +13,12 @@ test is *excluded* with its reason, never an error, so a client learns what it d
 not search. A remote transport without a grant set admits no kind (fails closed, as
 `context.prepare`'s Knowledge Assertion plane does).
 
+**Indexed but not yet searchable.** `standup_item` (WP-SUS-1) is indexed so its
+vectors are ready, but no read capability governs a standup item's text yet (WP-SUS-2
+grants one). It has no `SOURCE_KIND_READS` entry, so it is outside
+`SEARCHABLE_KINDS`: the request schema does not offer it, a request naming it is
+`invalid_request`, and an unfiltered search never reaches it.
+
 **The query** is embedded through `LocalModelPort` exactly as the index sweep embeds
 a document chunk: the raw text, no instruction prefix, by the configured embed model
 (the WP-LMR evaluation embedded both sides of `qwen3-embedding` the same way), and
@@ -66,6 +72,7 @@ __all__ = [
     "DEFAULT_LIMIT",
     "MAX_LIMIT",
     "MAX_QUERY_CHARS",
+    "SEARCHABLE_KINDS",
     "SEMANTIC_SEARCH_TRUST_BASIS",
     "SNIPPET_CHARS",
     "SOURCE_KIND_READS",
@@ -96,7 +103,8 @@ _PURPOSE: Final = "search"
 #: index never discloses more of a source than this capability would: mail is the
 #: derived search text `communications.read` returns (never a raw body); a Meeting,
 #: its current note head and its current prep are what `meetings.read` returns; a
-#: transcript's text is `meetings.record.read`'s alone.
+#: transcript's text is `meetings.record.read`'s alone. A kind with no entry here is
+#: indexed but not searchable (`standup_item`, until WP-SUS-2 grants its read).
 SOURCE_KIND_READS: Final[Mapping[SemanticSourceKind, Capability]] = MappingProxyType(
     {
         SemanticSourceKind.COMMUNICATION_MESSAGE: Capability.COMMUNICATIONS_READ,
@@ -115,6 +123,9 @@ SOURCE_KIND_READS: Final[Mapping[SemanticSourceKind, Capability]] = MappingProxy
         SemanticSourceKind.SCHEDULE_ACTIVITY: Capability.SCHEDULE_P6_ACTIVITIES_LIST,
     }
 )
+
+#: The kinds a request may name and an unfiltered search considers, in enum order.
+SEARCHABLE_KINDS: Final = tuple(kind for kind in SemanticSourceKind if kind in SOURCE_KIND_READS)
 
 type Grants = frozenset[tuple[Capability, Purpose | None]]
 
@@ -150,14 +161,15 @@ def admit_kinds(
     `grants` is the caller's grant set (`None`: local, every served read); `remote`
     with no grant set admits nothing.
     """
-    kinds = tuple(SemanticSourceKind) if requested is None else tuple(dict.fromkeys(requested))
+    kinds = SEARCHABLE_KINDS if requested is None else tuple(dict.fromkeys(requested))
     searched: list[SemanticSourceKind] = []
     excluded: list[tuple[SemanticSourceKind, str]] = []
     for kind in kinds:
-        read = SOURCE_KIND_READS[kind]
+        read = SOURCE_KIND_READS.get(kind)
         if kind not in INDEXED_KINDS:
             excluded.append((kind, ExclusionReason.NOT_INDEXED))
-        elif read not in served:
+        elif read is None or read not in served:
+            # `None`: no read capability governs the kind yet, so nothing serves it.
             excluded.append((kind, ExclusionReason.NOT_SERVED))
         elif (grants is None and remote) or (
             grants is not None and not granted_purposes(read, grants)
@@ -201,15 +213,13 @@ class SemanticSearchRequest:
                 raise InvalidRequestError(SafeDetail.SOURCE_KINDS)
             if any(not isinstance(kind, str) for kind in source_kinds):
                 raise InvalidRequestError(SafeDetail.SOURCE_KINDS)
-            try:
-                kinds = tuple(SemanticSourceKind(str(kind)) for kind in source_kinds)
-            except ValueError:
+            allowed = {kind.value: kind for kind in SEARCHABLE_KINDS}
+            if any(str(kind) not in allowed for kind in source_kinds):
                 raise InvalidRequestError(
                     SafeDetail.SOURCE_KINDS,
-                    allowed_values={
-                        SafeDetail.SOURCE_KINDS: tuple(kind.value for kind in SemanticSourceKind)
-                    },
-                ) from None
+                    allowed_values={SafeDetail.SOURCE_KINDS: tuple(allowed)},
+                )
+            kinds = tuple(allowed[str(kind)] for kind in source_kinds)
         # Transports hand over untyped JSON, so the checks run on `object`.
         raw_project: object = project_id
         if raw_project is not None and (not isinstance(raw_project, str) or not raw_project):

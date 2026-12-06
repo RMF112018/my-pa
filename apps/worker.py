@@ -127,7 +127,15 @@ accept.
     Its stores are composed eagerly; missing DejaVu fonts or a misconfigured
     notebook workspace disable this step only, with one
     `meeting_notebooks.disabled` line (reason `fonts_missing` or
-    `workspace_misconfigured`), and the rest of the plane runs.
+    `workspace_misconfigured`), and the rest of the plane runs;
+  - the standup snapshot step (`MY_PA_STANDUP_SNAPSHOTS_ENABLED`, WP-SUS-1):
+    every `MY_PA_STANDUP_SNAPSHOTS_INTERVAL_SECONDS` (default 900, and at once
+    on start), under its own lock (`STANDUP_SNAPSHOTS_LOCK_KEY`, the one
+    `standup_snapshots run` takes), one bounded pass that ingests each new
+    standup tracking list export found in the files workspace's meeting folders
+    as an immutable snapshot (`application.standup_snapshots`), with one
+    counts-only `standup_snapshots.run` line. A misconfigured workspace disables
+    this step only (`standup_snapshots.disabled`, `workspace_misconfigured`).
 
   Either ingestion step polls at fixed daily slots instead of every interval
   when its `MY_PA_COMMUNICATIONS_INGEST_POLL_AT` or
@@ -211,6 +219,7 @@ from my_pa.application.meeting_notebook_delivery import (
 from my_pa.application.meeting_sync_apply import MeetingSyncApplier, MeetingSyncApplyReport
 from my_pa.application.project_reports_rederive import ProjectReportsRederiver, RederiveReport
 from my_pa.application.service import ApplicationService
+from my_pa.application.standup_snapshots import StandupSnapshotIngest
 from my_pa.bootstrap.communications_ingest import (
     communications_restatus,
     constraint_signal_sweep,
@@ -226,6 +235,7 @@ from my_pa.bootstrap.meeting_notebooks import (
 )
 from my_pa.bootstrap.project_reports import project_reports_lifecycle, rederiver
 from my_pa.bootstrap.settings import AuthMode, Settings, load_settings, parse_poll_at
+from my_pa.bootstrap.standup_snapshots import STANDUP_SNAPSHOTS_LOCK_KEY, standup_snapshot_ingest
 from my_pa.contracts.ports import FileWorkspaceRootError, IngestRunOutcome
 from my_pa.domain.common.time import utc_now
 from my_pa.infrastructure.database.engine import create_database_engine
@@ -799,6 +809,33 @@ def _meeting_notebooks_step(service: MeetingNotebookDelivery, principal_id: str)
     )
 
 
+def standup_snapshots_step(
+    service: StandupSnapshotIngest, principal_id: str, seconds: int
+) -> IntervalStep:
+    """WP-SUS-1: one bounded ingest pass per interval, under its own lock.
+
+    Never fails the plane: an unexpected error is one closed line
+    (`standup_snapshots.run` with `run_failed`) and the step reports failed.
+    """
+
+    def run_once() -> bool:
+        try:
+            report = service.run(principal_id)
+        except Exception:
+            _log_line({"event": "standup_snapshots.run", "counts": {"run_failed": 1}})
+            return False
+        _log_line({"event": "standup_snapshots.run", "counts": dict(sorted(report.counts.items()))})
+        return True
+
+    return IntervalStep(
+        name="standup_snapshots",
+        event="standup_snapshots",
+        lock_key=STANDUP_SNAPSHOTS_LOCK_KEY,
+        interval_seconds=seconds,
+        run_once=run_once,
+    )
+
+
 def _slots(settings: Settings, *, event: str, poll_at: str, seconds_field: str) -> _Slots | None:
     """The plane's slots, or `None` (interval mode); slot mode logs one start-up line.
 
@@ -832,7 +869,8 @@ def _run_cycles(args: argparse.Namespace) -> int:
 
     Refused before an engine is built unless `MY_PA_CYCLE_SCHEDULER_ENABLED`,
     `MY_PA_COMMUNICATIONS_INGEST_ENABLED`, `MY_PA_PROJECT_REPORTS_INGEST_ENABLED`,
-    `MY_PA_LOCAL_MODEL_ENABLED` or `MY_PA_MEETING_NOTEBOOKS_ENABLED` is on. The
+    `MY_PA_LOCAL_MODEL_ENABLED`, `MY_PA_MEETING_NOTEBOOKS_ENABLED` or
+    `MY_PA_STANDUP_SNAPSHOTS_ENABLED` is on. The
     Principal is the fixed local operator (`local_principal`): every remote OAuth client row is
     constrained to it, so it owns ChatLLM's cycles and the ingested
     communications. The daily begin step goes through a minimal
@@ -848,6 +886,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
         or settings.project_reports_ingest_enabled
         or settings.local_model_enabled
         or settings.meeting_notebooks_enabled
+        or settings.standup_snapshots_enabled
     ):
         print("plane cycles disabled")
         return 2
@@ -941,6 +980,21 @@ def _run_cycles(args: argparse.Namespace) -> int:
                 _log_line({"event": "meeting_notebooks.disabled", "reason": error.code})
             if notebooks is not None:
                 steps.append(_meeting_notebooks_step(notebooks, local_principal().principal_id))
+        if settings.standup_snapshots_enabled:
+            try:
+                standup = standup_snapshot_ingest(settings, engine, eager=True)
+            except FileWorkspaceRootError:
+                _log_line(
+                    {"event": "standup_snapshots.disabled", "reason": "workspace_misconfigured"}
+                )
+            else:
+                steps.append(
+                    standup_snapshots_step(
+                        standup,
+                        local_principal().principal_id,
+                        settings.standup_snapshots_interval_seconds,
+                    )
+                )
         stop = threading.Event()
         _install_stop_handlers(stop)
         run = run_scheduler_steps(

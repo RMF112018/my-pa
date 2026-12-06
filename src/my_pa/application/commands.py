@@ -227,7 +227,7 @@ from my_pa.application.record_lineage import (
 from my_pa.application.semantic_search import DEFAULT_LIMIT as SEMANTIC_DEFAULT_LIMIT
 from my_pa.application.semantic_search import MAX_LIMIT as SEMANTIC_MAX_LIMIT
 from my_pa.application.semantic_search import MAX_QUERY_CHARS as SEMANTIC_MAX_QUERY_CHARS
-from my_pa.application.semantic_search import SemanticSearchRequest
+from my_pa.application.semantic_search import SEARCHABLE_KINDS, SemanticSearchRequest
 from my_pa.domain.capture.display_label import normalize_display_label
 from my_pa.domain.capture.errors import CaptureBoundsError, CaptureError
 from my_pa.domain.capture.lifecycle import (
@@ -633,7 +633,6 @@ from my_pa.domain.schedule.plane import is_intake_name_key
 from my_pa.domain.schedule.scenario.model import MAX_CHANGE_SET_OPS, VersionLabel
 from my_pa.domain.schedule.scenario.snapshot import MAX_MINUTES_PER_SOURCE_UNIT
 from my_pa.domain.search.query import MAX_QUERY_CHARACTERS, SearchQuery, SearchQueryError
-from my_pa.domain.search.semantic_sources import SemanticSourceKind
 from my_pa.domain.situation.continuity import (
     ClosureEvidenceKind,
     CommitmentDirection,
@@ -15484,7 +15483,7 @@ class SemanticSearch:
                 "type": "array",
                 "minItems": 1,
                 "uniqueItems": True,
-                "items": {"type": "string", "enum": [kind.value for kind in SemanticSourceKind]},
+                "items": {"type": "string", "enum": [kind.value for kind in SEARCHABLE_KINDS]},
                 "description": "Only these source kinds; absent is every kind you may read.",
             },
             "project_id": _meeting_id_schema(

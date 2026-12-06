@@ -249,6 +249,8 @@ VERIFIED_CALLER_STATEMENTS: Final = {
     # WP-RMNB's operator CLI acts as the fixed local operator: it reads the id
     # off `local_principal()`, the server-derived binding, never off input.
     "bootstrap/meeting_notebooks.py": (("local_principal", "principal_id"),),
+    # WP-SUS-1's operator CLI, in the same shape: the fixed local operator.
+    "bootstrap/standup_snapshots.py": (("local_principal", "principal_id"),),
     # Auth-state classification reads the stored local account's principal_id
     # to judge the fixed binding. The snapshot is assembled from rows, not
     # from a request body.

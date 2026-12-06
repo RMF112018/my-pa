@@ -685,6 +685,12 @@ class IdKind(StrEnum):
     #: collides, none is a prefix of `mtr` and `mtr` is a prefix of none.
     #: Appended last: `IdKind` is append-only.
     MEETING_TRANSCRIPT = "mtr"
+    #: WP-SUS-1: one ingested export of a standup tracking list
+    #: (`standup_list_snapshots`). Checked against every prior member (the
+    #: prefix-freeness assertion in `tests/unit/test_identifiers.py`): none
+    #: collides, none is a prefix of `stls` and `stls` is a prefix of none.
+    #: Appended last: `IdKind` is append-only.
+    STANDUP_LIST_SNAPSHOT = "stls"
 
 
 class InvalidIdentifierError(ValueError):

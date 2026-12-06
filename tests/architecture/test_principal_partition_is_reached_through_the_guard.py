@@ -187,6 +187,10 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # shape: every SELECT composes `_mine`, the ledger upsert `_bound`, the
         # ledger-to-Meeting join `matching_partition_criterion`.
         "infrastructure/persistence/meeting_notebooks.py",
+        # WP-SUS-1's standup list snapshots and items: every SELECT composes
+        # `principal_scoped`, every INSERT (the ON CONFLICT snapshot included)
+        # `principal_bound_values`. No join, no UPDATE, no DELETE.
+        "infrastructure/persistence/standup_snapshots.py",
         # Project reports WP3P-S3's raw-export, derivation and binding rows, in
         # the same shape: every SELECT and UPDATE composes `_mine` (the
         # current-derivations view included), every INSERT (the get-or-create
@@ -558,6 +562,12 @@ PER_MODULE_ONLY: Final = {
         "read included), each join `matching_partition_criterion`, the review UPDATE "
         "`partition_criterion`, every INSERT `principal_bound_values`. The evidence link and "
         "its no-op receipt are inserted through the same bound values."
+    ),
+    "infrastructure/persistence/standup_snapshots.py": (
+        "WP-SUS-1: every SELECT composes `principal_scoped` over the snapshot, item and "
+        "transcript tables it reads (the Meeting candidates come from the Meeting "
+        "repository's own partitioned read), every INSERT `principal_bound_values`; it "
+        "never updates or deletes."
     ),
     "infrastructure/persistence/constraint_external_refs.py": (
         "WP-CEREF: every SELECT composes `principal_scoped` over the pairing table "

@@ -30,7 +30,12 @@ re-indexes the source):
 * `schedule_activity`: the publication id of its Series' latest complete P6
   publication, keyed by the stable `schedule_activity_id` (else `series:activity_id`;
   `activity_id` is unique within a parser run, `a_p6_activity_id_is_unique_within_its_run`,
-  and one run is accepted per publication).
+  and one run is accepted per publication);
+* `standup_item` (WP-SUS-1): an item of its list's *current* snapshot (the newest
+  by as-of date, export instant and id), keyed `<list_name>:<item_key>`, versioned
+  by an MD5 of the indexed text and the item's `Modified`, so an unchanged item
+  keeps its vectors across exports, a changed one is re-indexed, and an item no
+  longer in the current export vanishes from the current set and its rows go.
 
 **Rows.** Every statement is partitioned through `principal_scope`: reads through
 `principal_scoped`, joins through `matching_partition_criterion`, deletes through
@@ -114,6 +119,8 @@ from my_pa.infrastructure.persistence.tables import (
     project_constraints,
     schedule_p6_activities,
     schedule_publications,
+    standup_items,
+    standup_list_snapshots,
     tasks,
 )
 
@@ -684,6 +691,68 @@ def _activity_document(row: Row[Any]) -> SourceDocument:
     )
 
 
+def _standup_items(context: PrincipalContext) -> Select[Any]:
+    snaps, rows = standup_list_snapshots, standup_items
+    newer = cast(Table, snaps.alias("newer_standup_snapshots"))
+    superseded = (
+        select(literal(1))
+        .where(
+            matching_partition_criterion(newer, snaps),
+            newer.c.list_name == snaps.c.list_name,
+            tuple_(newer.c.as_of_date, newer.c.exported_at, newer.c.snapshot_id)
+            > tuple_(snaps.c.as_of_date, snaps.c.exported_at, snaps.c.snapshot_id),
+        )
+        .exists()
+    )
+    joined = rows.join(
+        snaps,
+        and_(
+            matching_partition_criterion(snaps, rows),
+            snaps.c.snapshot_id == rows.c.snapshot_id,
+        ),
+    )
+    version = func.md5(
+        func.concat(
+            func.coalesce(rows.c.title, ""),
+            literal("\x1f"),
+            func.coalesce(rows.c.latest_update, ""),
+            literal("\x1f"),
+            func.coalesce(rows.c.blocker, ""),
+            literal("\x1f"),
+            func.coalesce(sql_cast(rows.c.modified_at, Text), ""),
+        )
+    )
+    return principal_scoped(
+        select(
+            func.concat(snaps.c.list_name, ":", rows.c.item_key).label("source_id"),
+            version.label("source_version"),
+            func.coalesce(rows.c.modified_at, snaps.c.exported_at).label("item_time"),
+            _NO_PROJECT.label("project_id"),
+            rows.c.title,
+            rows.c.latest_update,
+            rows.c.blocker,
+        ).select_from(joined),
+        rows,
+        context,
+    ).where(
+        ~superseded,
+        _has_text(rows.c.title, rows.c.latest_update, rows.c.blocker),
+    )
+
+
+def _standup_item_document(row: Row[Any]) -> SourceDocument:
+    blocker = f"Blocker / help needed: {row.blocker.strip()}" if row.blocker else None
+    return SourceDocument(
+        kind=SemanticSourceKind.STANDUP_ITEM,
+        source_id=row.source_id,
+        source_version=row.source_version,
+        title=row.title,
+        body=_joined(row.latest_update, blocker),
+        derived=False,
+        item_time=row.item_time,
+    )
+
+
 #: The source registry: one reader per indexed kind (see the module docstring).
 _READERS: Final[Mapping[SemanticSourceKind, _Reader]] = {
     SemanticSourceKind.COMMUNICATION_MESSAGE: _Reader(_messages, _message_document),
@@ -716,6 +785,7 @@ _READERS: Final[Mapping[SemanticSourceKind, _Reader]] = {
     SemanticSourceKind.KNOWLEDGE_ASSERTION: _Reader(_assertions, _assertion_document),
     SemanticSourceKind.INTELLIGENCE_ARTIFACT: _Reader(_artifacts, _artifact_document),
     SemanticSourceKind.SCHEDULE_ACTIVITY: _Reader(_activities, _activity_document),
+    SemanticSourceKind.STANDUP_ITEM: _Reader(_standup_items, _standup_item_document),
 }
 
 #: The kinds the registry can read, for the guard that it matches the domain's list.

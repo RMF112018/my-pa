@@ -330,6 +330,8 @@ from my_pa.domain.meeting.model import (
     MeetingOutcome,
     MeetingStatus,
 )
+from my_pa.domain.meeting.standup_list import StandupStatus
+from my_pa.domain.meeting.standup_list import WarningCode as StandupWarningCode
 from my_pa.domain.meeting.transcript import (
     MAX_TRANSCRIPT_BYTES,
     MAX_TRANSCRIPT_CHARACTERS,
@@ -16225,6 +16227,149 @@ meeting_notebook_deliveries = Table(
         [f"{SCHEMA}.meetings.meeting_id", f"{SCHEMA}.meetings.principal_id"],
         ondelete="RESTRICT",
         name="a_meeting_notebook_belongs_to_a_meeting_of_its_principal",
+    ),
+)
+
+#: WP-SUS-1: how an ingested standup export found its Meeting.
+STANDUP_MEETING_LINKS: Final = frozenset({"transcript_folder", "folder_match"})
+
+#: WP-SUS-1: one ingested export of a standup tracking list, immutable once written.
+#: Keyed per Principal by the SHA-256 of the exported bytes, so the same export is
+#: ingested once wherever it is found. `list_name` names the list (from the file
+#: name); the list's current snapshot is its newest by (`as_of_date`,
+#: `exported_at`, `snapshot_id`). Holds the file's locator, digest and counts; the
+#: rows are in `standup_items`.
+standup_list_snapshots = Table(
+    "standup_list_snapshots",
+    METADATA,
+    Column("snapshot_id", Text, primary_key=True),
+    Column("principal_id", Text, nullable=False),
+    Column("list_name", Text, nullable=False),
+    Column("sha256", Text, nullable=False),
+    Column("size_bytes", BigInteger, nullable=False),
+    Column("workspace_id", Text, nullable=False),
+    Column("path", Text, nullable=False),
+    Column("meeting_id", Text),
+    Column("meeting_link", Text),
+    Column("as_of_date", Date, nullable=False),
+    Column("exported_at", DateTime(timezone=True), nullable=False),
+    Column("ingested_at", DateTime(timezone=True), nullable=False),
+    Column("parser_version", Text, nullable=False),
+    Column("row_count", Integer, nullable=False),
+    Column("rows_rejected", Integer, nullable=False),
+    Column("parse_warnings", Integer, nullable=False),
+    Column("warning_codes", ARRAY(Text), nullable=False),
+    _is_identifier("snapshot_id", IdKind.STANDUP_LIST_SNAPSHOT),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    CheckConstraint(
+        "meeting_id IS NULL OR meeting_id ~ '^mtg_[A-Za-z0-9]{8,64}$'",
+        name="a_standup_snapshot_meeting_is_an_opaque_identifier",
+    ),
+    CheckConstraint(
+        "list_name ~ '^[a-z0-9][a-z0-9._-]{0,63}$'", name="a_standup_snapshot_list_is_a_name"
+    ),
+    CheckConstraint(f"sha256 ~ '{_MEETING_DIGEST}'", name="a_standup_snapshot_digest_is_sha256"),
+    CheckConstraint("size_bytes BETWEEN 0 AND 4194304", name="a_standup_snapshot_size_is_bounded"),
+    CheckConstraint(
+        "workspace_id ~ '^[a-z][a-z0-9_]{0,63}$'",
+        name="a_standup_snapshot_workspace_is_an_alias",
+    ),
+    CheckConstraint("length(path) BETWEEN 1 AND 4096", name="a_standup_snapshot_path_is_bounded"),
+    _one_of("meeting_link", STANDUP_MEETING_LINKS, name="a_standup_snapshot_link_is_known"),
+    CheckConstraint(
+        "(meeting_id IS NULL) = (meeting_link IS NULL)",
+        name="a_standup_snapshot_link_names_its_meeting",
+    ),
+    CheckConstraint(
+        "parser_version ~ '^[a-z0-9_]{1,64}$'", name="a_standup_snapshot_parser_is_a_name"
+    ),
+    CheckConstraint(
+        "row_count BETWEEN 0 AND 100000 AND rows_rejected BETWEEN 0 AND 100000 "
+        "AND parse_warnings BETWEEN 0 AND 1000000",
+        name="a_standup_snapshot_counts_are_bounded",
+    ),
+    _each_one_of(
+        "warning_codes", StandupWarningCode, name="a_standup_snapshot_warnings_are_closed_codes"
+    ),
+    UniqueConstraint(
+        "principal_id", "snapshot_id", name="standup_list_snapshots_principal_snapshot_is_unique"
+    ),
+    UniqueConstraint(
+        "principal_id", "sha256", name="one_standup_snapshot_per_digest_and_principal"
+    ),
+    ForeignKeyConstraint(
+        ["meeting_id", "principal_id"],
+        [f"{SCHEMA}.meetings.meeting_id", f"{SCHEMA}.meetings.principal_id"],
+        ondelete="RESTRICT",
+        name="a_standup_snapshot_names_a_meeting_of_its_principal",
+    ),
+    Index(
+        "standup_list_snapshots_by_list",
+        "principal_id",
+        "list_name",
+        "as_of_date",
+        "exported_at",
+        "snapshot_id",
+    ),
+)
+
+#: WP-SUS-1: one item row of one standup export, as the list held it. Immutable,
+#: like its snapshot; one row per (snapshot, `item_key`). Text fields are bounded
+#: as the parser bounds them (`domain.meeting.standup_list.FIELD_LIMITS`).
+standup_items = Table(
+    "standup_items",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("snapshot_id", Text, nullable=False),
+    Column("item_key", Text, nullable=False),
+    Column("row_no", Integer, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("status_label", Text),
+    Column("title", Text),
+    Column("team_member", Text),
+    Column("project_label", Text),
+    Column("due_date", Date),
+    Column("latest_update", Text),
+    Column("blocker", Text),
+    Column("raised_date", Date),
+    Column("closed_date", Date),
+    Column("completion_requested_by", Text),
+    Column("completion_requested_on", Date),
+    Column("completion_approved_by", Text),
+    Column("source", Text),
+    Column("modified_at", DateTime(timezone=True)),
+    PrimaryKeyConstraint("principal_id", "snapshot_id", "item_key", name="standup_items_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("snapshot_id", IdKind.STANDUP_LIST_SNAPSHOT),
+    CheckConstraint(
+        "char_length(item_key) BETWEEN 1 AND 64 AND item_key = btrim(item_key) "
+        "AND item_key !~ '[[:cntrl:]]'",
+        name="a_standup_item_key_is_a_bounded_line",
+    ),
+    CheckConstraint("row_no BETWEEN 1 AND 100000", name="a_standup_item_row_is_bounded"),
+    _one_of("status", StandupStatus, name="a_standup_item_status_is_known"),
+    CheckConstraint(
+        "(status_label IS NULL OR char_length(status_label) BETWEEN 1 AND 100) "
+        "AND (title IS NULL OR char_length(title) BETWEEN 1 AND 500) "
+        "AND (team_member IS NULL OR char_length(team_member) BETWEEN 1 AND 200) "
+        "AND (project_label IS NULL OR char_length(project_label) BETWEEN 1 AND 200) "
+        "AND (latest_update IS NULL OR char_length(latest_update) BETWEEN 1 AND 8000) "
+        "AND (blocker IS NULL OR char_length(blocker) BETWEEN 1 AND 4000) "
+        "AND (completion_requested_by IS NULL OR char_length(completion_requested_by) "
+        "BETWEEN 1 AND 200) "
+        "AND (completion_approved_by IS NULL OR char_length(completion_approved_by) "
+        "BETWEEN 1 AND 200) "
+        "AND (source IS NULL OR char_length(source) BETWEEN 1 AND 2000)",
+        name="a_standup_item_text_is_bounded",
+    ),
+    ForeignKeyConstraint(
+        ["principal_id", "snapshot_id"],
+        [
+            f"{SCHEMA}.standup_list_snapshots.principal_id",
+            f"{SCHEMA}.standup_list_snapshots.snapshot_id",
+        ],
+        ondelete="RESTRICT",
+        name="a_standup_item_belongs_to_a_snapshot_of_its_principal",
     ),
 )
 

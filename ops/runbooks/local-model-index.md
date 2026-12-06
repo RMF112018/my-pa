@@ -167,6 +167,12 @@ set admits no kind.
 | `managed_document` | `documents.read` (not indexed yet: always `not_indexed`) |
 | `file` | `files.preview` (not indexed yet: always `not_indexed`) |
 
+`standup_item` (WP-SUS-1, [`standup-signals.md`](standup-signals.md)) is indexed --
+the title, latest update and blocker of each item of a standup list's current
+export -- but **not searchable** yet: no read capability governs it until WP-SUS-2
+grants one, so it is absent from the request schema's `source_kinds` enum, a
+request naming it is `invalid_request`, and an unfiltered search never reaches it.
+
 Exclusion reasons: `not_indexed`, `not_served` (the build does not serve the
 read, for example communications off), `not_granted`.
 

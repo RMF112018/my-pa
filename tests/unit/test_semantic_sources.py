@@ -54,7 +54,8 @@ def _doc(kind: SemanticSourceKind, body: str, title: str | None = None) -> Sourc
 
 
 def test_the_vocabulary_is_the_design_set_and_the_registry_reads_what_the_domain_indexes() -> None:
-    assert len(SemanticSourceKind) == 14
+    # The design's fourteen and WP-SUS-1's `standup_item`.
+    assert len(SemanticSourceKind) == 15
     assert set(INDEXED_KINDS) == INDEXED_BY_REGISTRY
     # Waiting for a content reader (their bytes live outside the database).
     assert set(SemanticSourceKind) - set(INDEXED_KINDS) == {

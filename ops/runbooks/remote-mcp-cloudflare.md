@@ -751,9 +751,9 @@ Run these only after the recon passes:
 python apps/cli/remote_mcp.py control --remote-enabled --writes-enabled
 python apps/cli/remote_mcp.py set-client-writes --oauth-client-id "$CHATLLM_OAUTH_CLIENT_ID" --writes-enabled
 python apps/cli/remote_mcp.py set-client-writes --oauth-client-id "$CHATGPT_OAUTH_CLIENT_ID" --writes-enabled
-python apps/cli/remote_mcp.py profile-diff --oauth-client-id "$CLIENT" --scope my-pa.read --resource "$OAUTH_AUDIENCE" --profile-version chatllm-data-v27
-python apps/cli/remote_mcp.py profile-plan --oauth-client-id "$CLIENT" --scope my-pa.read --resource "$OAUTH_AUDIENCE" --profile-version chatllm-data-v27
-python apps/cli/remote_mcp.py profile-apply --oauth-client-id "$CLIENT" --scope my-pa.read --resource "$OAUTH_AUDIENCE" --profile-version chatllm-data-v27 --apply
+python apps/cli/remote_mcp.py profile-diff --oauth-client-id "$CLIENT" --scope my-pa.read --resource "$OAUTH_AUDIENCE" --profile-version chatllm-data-v28
+python apps/cli/remote_mcp.py profile-plan --oauth-client-id "$CLIENT" --scope my-pa.read --resource "$OAUTH_AUDIENCE" --profile-version chatllm-data-v28
+python apps/cli/remote_mcp.py profile-apply --oauth-client-id "$CLIENT" --scope my-pa.read --resource "$OAUTH_AUDIENCE" --profile-version chatllm-data-v28 --apply
 ```
 
 **Health.** P2 requires `profile-diff` to report `healthy: true` for each client before and

@@ -349,9 +349,20 @@
       "reason": "WP-SUS-2: the source_kinds enum gains standup_item, now governed by standup_signals.pack (additive; a request naming it was invalid_request before)",
       "section": "tools",
       "to": "6db604ff9f4bf626d72fb802a169f177a3bda8c5fae96608c1bdfb920a3a953e"
+    },
+    {
+      "date": "2026-12-06",
+      "kind": "added",
+      "names": [
+        "prep.plan.read",
+        "prep.plan.refine",
+        "prep.run.read",
+        "prep.run.submit"
+      ],
+      "section": "tools"
     }
   ],
-  "seal": "0ddb02e6bcd538097e2a6376e7035212a7ecd6bf5d55f7df3b73268a93e209df",
+  "seal": "9d5ae0d31ee58b95fb5cbad591190fcf4971ad9e4399fc80bb97118113182b98",
   "tools": {
     "canvas.workspace.get": "65876ad8f7197a4e8465b3a9019dd234b782f605dfda37d10c1026b660941fb3",
     "canvas.workspace.put": "985bbd6cd28bbaffe0520daa1883b0503a592f4369171a366ca14de8b43a5a8b",
@@ -566,6 +577,10 @@
     "meetings.series.update": "b91375d183fbb97d4fd8c5869b44c8fd3f0ae92d5de8d532e6ed8f381a342e4d",
     "meetings.transcript.attach": "a4fa7d277f7c8bfd0132e9adddcf13db511632dc63b5d9a25639fa2639fef666",
     "meetings.update": "aff9e97c5c3cd80a512e53bb91ec30b9dba8582099489df1b231c3db3af462b2",
+    "prep.plan.read": "e556a49d51bfeb5905e230b05bb7b6394e679d06cdc3f3be56931019fcd4e5be",
+    "prep.plan.refine": "dcdc1d21fc7e147d763c79ba8e94a711cf654229fff4df7af7d3f505a761d6d7",
+    "prep.run.read": "e556a49d51bfeb5905e230b05bb7b6394e679d06cdc3f3be56931019fcd4e5be",
+    "prep.run.submit": "e5b245b996557dad21c20ff0b083b3e61ecb6c3ab3a9ba8e285ec501e3a894c8",
     "programs.members.resolve": "14b318360e1457e33dd462ea255a6b0cc0ba0884bb96681725d8794099b0ac15",
     "programs.overview": "28a20ac098b923d152829f14e24f75d94014fe225cd04f84e9df80500b09f850",
     "project_controls.configure": "3a3c2ca1101aec02551e33f9a77685599984d32b134b0fa417d9fd157d590751",

@@ -2,13 +2,13 @@
 
 **UNEXECUTED / OPERATOR-GATED.** Nothing here has been run against the canonical
 database or the NAS. Applying migration `9f3c7d2e5a18`, setting the settings
-below on the serving processes, applying `chatllm-data-v27` to the four clients
+below on the serving processes, applying `chatllm-data-v28` to the four clients
 and turning on the extraction step are operator steps; this document authorizes
 none of them.
 
 ## 1. What it is
 
-Migration `9f3c7d2e5a18` (down `361d8c179150`, WP-SUS-1) adds four tables in `knowledge`:
+Migration `9f3c7d2e5a18` (down `cbec1fa7014e`, WP-SUS-2) adds four tables in `knowledge`:
 
 | Table | Holds | Guards |
 | --- | --- | --- |
@@ -27,7 +27,7 @@ capabilities, 78 purposes):
 | `prep.run.submit` | write | `meeting_authoring` |
 | `prep.run.read` | read | `meeting_read` |
 
-All four are `DATA_REQUIRED` in `chatllm-data-v27`, which is **defined, not
+All four are `DATA_REQUIRED` in `chatllm-data-v28`, which is **defined, not
 applied**. Apply it to ChatLLM, ChatGPT, Grok and Claude together (the grant
 parity rule) when the operator decides.
 
@@ -171,7 +171,7 @@ budget.
    migration authority; confirm a single head.
 2. Set `MY_PA_PREP_CLIENT_PLATFORMS` on the gateway and remote MCP from the four
    live client ids (the grant parity record), then restart them.
-3. Apply `chatllm-data-v27` to the four clients.
+3. Apply `chatllm-data-v28` to the four clients.
 4. Verify: `prep.plan.read` on an upcoming series Meeting answers `version 1`;
    `prep.run.submit` with one item answers `created` and `prep.run.read` shows
    `gradable`.
@@ -179,6 +179,6 @@ budget.
    local model on), restart the cycles plane, and watch `prep_extraction.sweep`.
 
 Roll back: turn the step off (the ledger stays; nothing reads it but the
-planner), revoke v27, and only if no plan, run, item, extraction or audit event
-of the new names exists, `alembic downgrade 361d8c179150` (it refuses otherwise
+planner), revoke v28, and only if no plan, run, item, extraction or audit event
+of the new names exists, `alembic downgrade cbec1fa7014e` (it refuses otherwise
 and deletes nothing).

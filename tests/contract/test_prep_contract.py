@@ -3,7 +3,7 @@
 No database: what a client is told (the MCP payload schemas), what the
 normalizer drops (a payload's `prep_platform` and `writer_ref`), what a refused
 command names (one `safe_details` token, each a `SafeDetail` member), and how
-the four are classified (purposes, writes, scopeless, v27 `DATA_REQUIRED`).
+the four are classified (purposes, writes, scopeless, v28 `DATA_REQUIRED`).
 """
 
 from __future__ import annotations
@@ -52,7 +52,7 @@ def test_the_four_are_classified_as_designed() -> None:
         assert is_write_capability(additive) and not is_destructive_capability(additive)
     assert is_destructive_capability(Capability.PREP_RUN_SUBMIT)
     assert not is_write_capability(Capability.PREP_RUN_READ)
-    assert CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v27"
+    assert CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v28"
 
 
 def test_every_domain_refusal_token_is_a_public_safe_detail() -> None:

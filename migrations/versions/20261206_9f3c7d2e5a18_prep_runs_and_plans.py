@@ -1,15 +1,15 @@
 """Prep runs, prep items, prep plans and the extraction ledger (PREPLOOP WP2/WP3).
 
 Revision ID: 9f3c7d2e5a18
-Revises: 361d8c179150
+Revises: cbec1fa7014e
 Create Date: 2026-12-06
 
 The one additive revision of PREPLOOP PR-A (WP2 prep runs, WP3 planner), on the
-sole head `361d8c179150` (WP-SUS-1). In order it:
+sole head `cbec1fa7014e` (WP-SUS-2). In order it:
 
 1. sets `lock_timeout` to 10 s for this revision's transaction only (`SET
    LOCAL`), so a lock that cannot be taken aborts the whole revision with
-   `55P03` and leaves the database at `361d8c179150`; then takes `ACCESS
+   `55P03` and leaves the database at `cbec1fa7014e`; then takes `ACCESS
    EXCLUSIVE` on `audit_events`, the one existing table it alters;
 2. creates `prep_plans` (one row per version of a Meeting's research plan,
    every version under one `plan_id`), `prep_runs` (one submitted run: its
@@ -23,10 +23,9 @@ sole head `361d8c179150` (WP-SUS-1). In order it:
    DELETE and TRUNCATE (the `52a829ef718a` precedent: a run is graded evidence
    and a plan version is cited by runs);
 4. restates `audit_events.capability_is_known` with the frozen sorted set of
-   343 names (the 339 `21384d55cef8` admitted, which `52622d5f6336` and
-   `361d8c179150` left unchanged, plus `prep.plan.read`, `prep.plan.refine`, `prep.run.read` and
-   `prep.run.submit`) and
-   `audit_events.purpose_is_known` with 78 (the 77 it left plus
+   346 names (the 342 `cbec1fa7014e` admitted plus `prep.plan.read`,
+   `prep.plan.refine`, `prep.run.read` and `prep.run.submit`) and
+   `audit_events.purpose_is_known` with 80 (the 79 it admitted plus
    `meeting_prep_planning`).
 
 Every foreign key is composite with `principal_id` and `ON DELETE RESTRICT`.
@@ -50,7 +49,7 @@ from typing import Final
 from alembic import op
 
 revision: str = "9f3c7d2e5a18"
-down_revision: str | None = "361d8c179150"
+down_revision: str | None = "cbec1fa7014e"
 branch_labels: str | None = None
 depends_on: str | None = None
 
@@ -372,54 +371,57 @@ _CAPABILITIES_BEFORE_THIS_REVISION: Final = (
     "'schedule_scenarios.list', 'schedule_scenarios.read', 'schedule_series.current', "
     "'schedule_series.list', 'schedule_series.match_decisions', 'sources.enroll', "
     "'sources.fetch', 'sources.list', 'sources.metadata', 'sources.status', "
+    "'standup_signals.list', 'standup_signals.pack', 'standup_signals.review', "
     "'tasks.bulk_confirm', 'tasks.bulk_preview', 'tasks.comments.create', "
     "'tasks.comments.list', 'tasks.create', 'tasks.history', 'tasks.list', 'tasks.read', "
     "'tasks.search', 'tasks.transition', 'tasks.update')"
 )
 
 _CAPABILITIES_AT_THIS_REVISION: Final = (
-    "capability IN ('canvas.workspace.get', 'canvas.workspace.put', 'capabilities.get', "
-    "'capture.archive', 'capture.create', 'capture.list', 'capture.read', "
-    "'capture.restore', 'capture.revise', 'capture.search', 'commitments.close', "
-    "'commitments.create', 'commitments.history', 'commitments.list', 'commitments.read', "
-    "'commitments.search', 'commitments.update', 'commitments.v2.list', "
-    "'commitments.v2.read', 'commitments.v2.search', 'commitments.v2.waiting_on', "
-    "'commitments.waiting_on', 'communications.coverage', 'communications.read', "
-    "'communications.search', 'communications.status.clear_override', "
-    "'communications.status.set_override', 'constraint_categories.create', "
-    "'constraint_categories.deactivate', 'constraint_categories.list', "
-    "'constraint_categories.reorder', 'constraint_categories.update', "
-    "'constraint_external_refs.bind', 'constraint_external_refs.list', "
-    "'constraint_external_refs.resolve', 'constraint_external_refs.unbind', "
-    "'constraint_signals.list', 'constraint_signals.review', "
-    "'constraint_sync.acknowledge', 'constraint_sync.apply', 'constraint_sync.conflicts', "
-    "'constraint_sync.delta', 'constraint_sync.preview', 'constraint_sync.resolve', "
-    "'constraint_sync.state', 'constraints.close', 'constraints.close_follow_up', "
-    "'constraints.create', 'constraints.create_published', 'constraints.history', "
-    "'constraints.list', 'constraints.overview', 'constraints.portfolio_list', "
+    "capability IN ('canvas.workspace.get', 'canvas.workspace.put', "
+    "'capabilities.get', 'capture.archive', 'capture.create', 'capture.list', "
+    "'capture.read', 'capture.restore', 'capture.revise', 'capture.search', "
+    "'commitments.close', 'commitments.create', 'commitments.history', "
+    "'commitments.list', 'commitments.read', 'commitments.search', "
+    "'commitments.update', 'commitments.v2.list', 'commitments.v2.read', "
+    "'commitments.v2.search', 'commitments.v2.waiting_on', 'commitments.waiting_on', "
+    "'communications.coverage', 'communications.read', 'communications.search', "
+    "'communications.status.clear_override', 'communications.status.set_override', "
+    "'constraint_categories.create', 'constraint_categories.deactivate', "
+    "'constraint_categories.list', 'constraint_categories.reorder', "
+    "'constraint_categories.update', 'constraint_external_refs.bind', "
+    "'constraint_external_refs.list', 'constraint_external_refs.resolve', "
+    "'constraint_external_refs.unbind', 'constraint_signals.list', "
+    "'constraint_signals.review', 'constraint_sync.acknowledge', "
+    "'constraint_sync.apply', 'constraint_sync.conflicts', 'constraint_sync.delta', "
+    "'constraint_sync.preview', 'constraint_sync.resolve', 'constraint_sync.state', "
+    "'constraints.close', 'constraints.close_follow_up', 'constraints.create', "
+    "'constraints.create_published', 'constraints.history', 'constraints.list', "
+    "'constraints.overview', 'constraints.portfolio_list', "
     "'constraints.portfolio_overview', 'constraints.portfolio_search', "
     "'constraints.publish', 'constraints.read', 'constraints.reopen', "
     "'constraints.search', 'constraints.transition', 'constraints.update', "
     "'constraints.void', 'context.feedback', 'context.prepare', 'continuity.projects', "
     "'continuity.projects.close', 'continuity.projects.create', "
     "'continuity.projects.read', 'continuity.projects.update', 'continuity.pulse', "
-    "'continuity.situations', 'continuity.situations.create', 'continuity.tasks.create', "
-    "'documents.archive', 'documents.create', 'documents.list', 'documents.read', "
-    "'documents.restore', 'documents.revise', 'entities.addresses.add', "
-    "'entities.addresses.list', 'entities.addresses.retire', 'entities.addresses.revise', "
-    "'entities.affiliations.create', 'entities.affiliations.end', "
-    "'entities.affiliations.revise', 'entities.aliases.add', 'entities.aliases.list', "
-    "'entities.aliases.retire', 'entities.aliases.supersede', 'entities.archive', "
-    "'entities.assignments.create', 'entities.assignments.end', "
-    "'entities.assignments.list', 'entities.assignments.revise', "
-    "'entities.communication.add', 'entities.communication.list', "
-    "'entities.communication.retire', 'entities.communication.revise', "
-    "'entities.context', 'entities.create', 'entities.get', 'entities.graph', "
-    "'entities.identifiers.bind', 'entities.identifiers.list', "
-    "'entities.identifiers.retire', 'entities.identifiers.supersede', "
-    "'entities.identity_history', 'entities.merge', 'entities.merge.preview', "
-    "'entities.names.add', 'entities.names.list', 'entities.names.retire', "
-    "'entities.names.supersede', 'entities.observations.list', 'entities.observe', "
+    "'continuity.situations', 'continuity.situations.create', "
+    "'continuity.tasks.create', 'documents.archive', 'documents.create', "
+    "'documents.list', 'documents.read', 'documents.restore', 'documents.revise', "
+    "'entities.addresses.add', 'entities.addresses.list', 'entities.addresses.retire', "
+    "'entities.addresses.revise', 'entities.affiliations.create', "
+    "'entities.affiliations.end', 'entities.affiliations.revise', "
+    "'entities.aliases.add', 'entities.aliases.list', 'entities.aliases.retire', "
+    "'entities.aliases.supersede', 'entities.archive', 'entities.assignments.create', "
+    "'entities.assignments.end', 'entities.assignments.list', "
+    "'entities.assignments.revise', 'entities.communication.add', "
+    "'entities.communication.list', 'entities.communication.retire', "
+    "'entities.communication.revise', 'entities.context', 'entities.create', "
+    "'entities.get', 'entities.graph', 'entities.identifiers.bind', "
+    "'entities.identifiers.list', 'entities.identifiers.retire', "
+    "'entities.identifiers.supersede', 'entities.identity_history', 'entities.merge', "
+    "'entities.merge.preview', 'entities.names.add', 'entities.names.list', "
+    "'entities.names.retire', 'entities.names.supersede', "
+    "'entities.observations.list', 'entities.observe', "
     "'entities.participations.create', 'entities.participations.end', "
     "'entities.participations.list', 'entities.participations.revise', "
     "'entities.profile', 'entities.proposals.create', 'entities.relationships', "
@@ -429,19 +431,20 @@ _CAPABILITIES_AT_THIS_REVISION: Final = (
     "'entities.unresolved_mentions', 'entities.unresolved_mentions.resolve', "
     "'entities.update', 'files.copy', 'files.download.begin', 'files.history', "
     "'files.list', 'files.mkdir', 'files.move', 'files.preview', 'files.rename', "
-    "'files.restore', 'files.search', 'files.stat', 'files.trash', 'files.upload.abort', "
-    "'files.upload.begin', 'files.upload.finalize', 'files.workspaces.list', "
-    "'files.write_text', 'goodnotes.complete', 'goodnotes.content', 'goodnotes.correct', "
-    "'goodnotes.notebooks.list', 'goodnotes.pages.list', 'goodnotes.propose', "
-    "'goodnotes.pull', 'goodnotes.read', 'goodnotes.runs.list', 'goodnotes.search', "
-    "'goodnotes.status', 'goodnotes.work', 'gsqs.start', 'gsqs.status', 'issues.close', "
-    "'issues.closure_readiness', 'issues.create', 'issues.handoffs.correct', "
-    "'issues.handoffs.list', 'issues.handoffs.record', 'issues.history', 'issues.list', "
+    "'files.restore', 'files.search', 'files.stat', 'files.trash', "
+    "'files.upload.abort', 'files.upload.begin', 'files.upload.finalize', "
+    "'files.workspaces.list', 'files.write_text', 'goodnotes.complete', "
+    "'goodnotes.content', 'goodnotes.correct', 'goodnotes.notebooks.list', "
+    "'goodnotes.pages.list', 'goodnotes.propose', 'goodnotes.pull', 'goodnotes.read', "
+    "'goodnotes.runs.list', 'goodnotes.search', 'goodnotes.status', 'goodnotes.work', "
+    "'gsqs.start', 'gsqs.status', 'issues.close', 'issues.closure_readiness', "
+    "'issues.create', 'issues.handoffs.correct', 'issues.handoffs.list', "
+    "'issues.handoffs.record', 'issues.history', 'issues.list', "
     "'issues.memberships.add', 'issues.memberships.confirm', "
-    "'issues.memberships.correct', 'issues.memberships.end', 'issues.project_links.add', "
-    "'issues.project_links.confirm', 'issues.project_links.end', 'issues.read', "
-    "'issues.reopen', 'issues.timeline', 'issues.update', "
-    "'issues.work.create_commitment', 'issues.work.create_task', "
+    "'issues.memberships.correct', 'issues.memberships.end', "
+    "'issues.project_links.add', 'issues.project_links.confirm', "
+    "'issues.project_links.end', 'issues.read', 'issues.reopen', 'issues.timeline', "
+    "'issues.update', 'issues.work.create_commitment', 'issues.work.create_task', "
     "'knowledge.assertions.create', 'knowledge.assertions.history', "
     "'knowledge.assertions.list', 'knowledge.assertions.read', "
     "'knowledge.assertions.reveal', 'knowledge.assertions.search', "
@@ -449,58 +452,61 @@ _CAPABILITIES_AT_THIS_REVISION: Final = (
     "'knowledge.discovery.checkpoint', 'knowledge.read', 'knowledge.reveal', "
     "'knowledge.search', 'knowledge.semantic_search', 'meetings.context.read', "
     "'meetings.create', 'meetings.list', 'meetings.notes.read_version', "
-    "'meetings.notes.versions', 'meetings.provider.bind', 'meetings.provider.reconcile', "
-    "'meetings.provider.review', 'meetings.read', 'meetings.record.read', "
-    "'meetings.search', 'meetings.series.update', 'meetings.transcript.attach', "
-    "'meetings.update', 'native_sources.backfill', 'native_sources.configure', "
-    "'native_sources.disable', 'native_sources.discover', 'native_sources.pause', "
-    "'native_sources.preflight', 'native_sources.reconcile', 'native_sources.resume', "
-    "'native_sources.retry', 'native_sources.status', 'native_sources.sync', "
-    "'prep.plan.read', 'prep.plan.refine', 'prep.run.read', 'prep.run.submit', "
-    "'programs.members.resolve', 'programs.overview', 'project_controls.configure', "
-    "'project_controls.status', 'project_reports.catalog', 'project_reports.compare', "
-    "'project_reports.coverage', 'project_reports.query', "
-    "'project_reports.record_history', 'record_events.list', 'record_events.provenance', "
-    "'records.associations.assert', 'records.associations.confirm', "
-    "'records.associations.contest', 'records.associations.correct', "
-    "'records.associations.end', 'records.associations.history', "
-    "'records.associations.reinstate', 'records.backfill.plan', "
-    "'records.backfill.report', 'records.lineage', 'records.lineage.related', "
-    "'relationship_memory.archive', 'relationship_memory.create', "
-    "'relationship_memory.get', 'relationship_memory.history', "
-    "'relationship_memory.list', 'relationship_memory.propose', "
-    "'relationship_memory.restore', 'relationship_memory.revise', "
-    "'relationship_memory.search', 'reports.archive', 'reports.begin_cycle', "
-    "'reports.commit', 'reports.delete', 'reports.history', 'reports.hold.place', "
-    "'reports.hold.release', 'reports.latest', 'reports.list', 'reports.manifest', "
-    "'reports.publish', 'reports.read', 'reports.record_run_state', "
-    "'reports.resolve_set', 'reports.restore', 'reports.retention.get', "
-    "'reports.retention.set', 'reports.search', 'reports.transfer.abort', "
-    "'reports.transfer.append', 'reports.transfer.begin', 'reports.transfer.finalize', "
-    "'reports.transfer.read_chunk', 'reports.types.create', 'reports.types.list', "
-    "'reports.update', 'review.decide', 'review.list', 'schedule_activities.history', "
-    "'schedule_activities.list', 'schedule_baselines.approve', "
-    "'schedule_baselines.compare', 'schedule_baselines.governing', "
-    "'schedule_baselines.list', 'schedule_baselines.propose', 'schedule_baselines.read', "
+    "'meetings.notes.versions', 'meetings.provider.bind', "
+    "'meetings.provider.reconcile', 'meetings.provider.review', 'meetings.read', "
+    "'meetings.record.read', 'meetings.search', 'meetings.series.update', "
+    "'meetings.transcript.attach', 'meetings.update', 'native_sources.backfill', "
+    "'native_sources.configure', 'native_sources.disable', 'native_sources.discover', "
+    "'native_sources.pause', 'native_sources.preflight', 'native_sources.reconcile', "
+    "'native_sources.resume', 'native_sources.retry', 'native_sources.status', "
+    "'native_sources.sync', 'prep.plan.read', 'prep.plan.refine', 'prep.run.read', "
+    "'prep.run.submit', 'programs.members.resolve', 'programs.overview', "
+    "'project_controls.configure', 'project_controls.status', "
+    "'project_reports.catalog', 'project_reports.compare', 'project_reports.coverage', "
+    "'project_reports.query', 'project_reports.record_history', 'record_events.list', "
+    "'record_events.provenance', 'records.associations.assert', "
+    "'records.associations.confirm', 'records.associations.contest', "
+    "'records.associations.correct', 'records.associations.end', "
+    "'records.associations.history', 'records.associations.reinstate', "
+    "'records.backfill.plan', 'records.backfill.report', 'records.lineage', "
+    "'records.lineage.related', 'relationship_memory.archive', "
+    "'relationship_memory.create', 'relationship_memory.get', "
+    "'relationship_memory.history', 'relationship_memory.list', "
+    "'relationship_memory.propose', 'relationship_memory.restore', "
+    "'relationship_memory.revise', 'relationship_memory.search', 'reports.archive', "
+    "'reports.begin_cycle', 'reports.commit', 'reports.delete', 'reports.history', "
+    "'reports.hold.place', 'reports.hold.release', 'reports.latest', 'reports.list', "
+    "'reports.manifest', 'reports.publish', 'reports.read', "
+    "'reports.record_run_state', 'reports.resolve_set', 'reports.restore', "
+    "'reports.retention.get', 'reports.retention.set', 'reports.search', "
+    "'reports.transfer.abort', 'reports.transfer.append', 'reports.transfer.begin', "
+    "'reports.transfer.finalize', 'reports.transfer.read_chunk', "
+    "'reports.types.create', 'reports.types.list', 'reports.update', 'review.decide', "
+    "'review.list', 'schedule_activities.history', 'schedule_activities.list', "
+    "'schedule_baselines.approve', 'schedule_baselines.compare', "
+    "'schedule_baselines.governing', 'schedule_baselines.list', "
+    "'schedule_baselines.propose', 'schedule_baselines.read', "
     "'schedule_baselines.reject', 'schedule_baselines.revoke', "
     "'schedule_baselines.set_governing', 'schedule_baselines.withdraw', "
-    "'schedule_changes.list', 'schedule_cpm_runs.activities', 'schedule_cpm_runs.create', "
-    "'schedule_cpm_runs.read', 'schedule_p6_activities.list', "
-    "'schedule_p6_calendars.list', 'schedule_p6_field_values.list', "
-    "'schedule_p6_fields.available', 'schedule_p6_fields.set_captured', "
-    "'schedule_p6_relationships.list', 'schedule_publications.import', "
-    "'schedule_publications.import_p6', 'schedule_publications.list', "
-    "'schedule_publications.read', 'schedule_scenario_outputs.list', "
-    "'schedule_scenario_outputs.read', 'schedule_scenario_outputs.record', "
-    "'schedule_scenario_versions.activities', 'schedule_scenario_versions.changes', "
-    "'schedule_scenario_versions.create', 'schedule_scenario_versions.read', "
-    "'schedule_scenario_versions.relationships', 'schedule_scenarios.create', "
-    "'schedule_scenarios.list', 'schedule_scenarios.read', 'schedule_series.current', "
-    "'schedule_series.list', 'schedule_series.match_decisions', 'sources.enroll', "
-    "'sources.fetch', 'sources.list', 'sources.metadata', 'sources.status', "
-    "'tasks.bulk_confirm', 'tasks.bulk_preview', 'tasks.comments.create', "
-    "'tasks.comments.list', 'tasks.create', 'tasks.history', 'tasks.list', 'tasks.read', "
-    "'tasks.search', 'tasks.transition', 'tasks.update')"
+    "'schedule_changes.list', 'schedule_cpm_runs.activities', "
+    "'schedule_cpm_runs.create', 'schedule_cpm_runs.read', "
+    "'schedule_p6_activities.list', 'schedule_p6_calendars.list', "
+    "'schedule_p6_field_values.list', 'schedule_p6_fields.available', "
+    "'schedule_p6_fields.set_captured', 'schedule_p6_relationships.list', "
+    "'schedule_publications.import', 'schedule_publications.import_p6', "
+    "'schedule_publications.list', 'schedule_publications.read', "
+    "'schedule_scenario_outputs.list', 'schedule_scenario_outputs.read', "
+    "'schedule_scenario_outputs.record', 'schedule_scenario_versions.activities', "
+    "'schedule_scenario_versions.changes', 'schedule_scenario_versions.create', "
+    "'schedule_scenario_versions.read', 'schedule_scenario_versions.relationships', "
+    "'schedule_scenarios.create', 'schedule_scenarios.list', "
+    "'schedule_scenarios.read', 'schedule_series.current', 'schedule_series.list', "
+    "'schedule_series.match_decisions', 'sources.enroll', 'sources.fetch', "
+    "'sources.list', 'sources.metadata', 'sources.status', 'standup_signals.list', "
+    "'standup_signals.pack', 'standup_signals.review', 'tasks.bulk_confirm', "
+    "'tasks.bulk_preview', 'tasks.comments.create', 'tasks.comments.list', "
+    "'tasks.create', 'tasks.history', 'tasks.list', 'tasks.read', 'tasks.search', "
+    "'tasks.transition', 'tasks.update')"
 )
 
 _PURPOSES_BEFORE_THIS_REVISION: Final = (
@@ -528,8 +534,8 @@ _PURPOSES_BEFORE_THIS_REVISION: Final = (
     "'review_disposition', 'schedule_analysis_authoring', 'schedule_analysis_read', "
     "'schedule_baseline_approval', 'schedule_import', 'schedule_p6_configuration', "
     "'schedule_p6_import', 'schedule_read', 'security_validation', "
-    "'semantic_search_read', 'source_inspection', 'status_observation', 'task_authoring', "
-    "'task_read')"
+    "'semantic_search_read', 'source_inspection', 'standup_signals_authoring', "
+    "'standup_signals_read', 'status_observation', 'task_authoring', 'task_read')"
 )
 
 _PURPOSES_AT_THIS_REVISION: Final = (
@@ -553,13 +559,13 @@ _PURPOSES_AT_THIS_REVISION: Final = (
     "'program_reporting_read', 'project_reports_read', 'record_event_provenance_read', "
     "'record_event_read', 'record_lineage_authoring', 'record_lineage_read', "
     "'relationship_memory_authoring', 'relationship_memory_proposal', "
-    "'relationship_memory_read', 'report_authoring', 'report_hold', 'report_lifecycle', "
-    "'report_read', 'report_retention', 'review_disposition', "
+    "'relationship_memory_read', 'report_authoring', 'report_hold', "
+    "'report_lifecycle', 'report_read', 'report_retention', 'review_disposition', "
     "'schedule_analysis_authoring', 'schedule_analysis_read', "
     "'schedule_baseline_approval', 'schedule_import', 'schedule_p6_configuration', "
     "'schedule_p6_import', 'schedule_read', 'security_validation', "
-    "'semantic_search_read', 'source_inspection', 'status_observation', 'task_authoring', "
-    "'task_read')"
+    "'semantic_search_read', 'source_inspection', 'standup_signals_authoring', "
+    "'standup_signals_read', 'status_observation', 'task_authoring', 'task_read')"
 )
 
 #: The names this revision admits.
@@ -573,7 +579,7 @@ _NEW_PURPOSES: Final = ("meeting_prep_planning",)
 
 # ---- downgrade -------------------------------------------------------------------
 
-#: `downgrade` refuses while anything holds what `361d8c179150` cannot, rather
+#: `downgrade` refuses while anything holds what `cbec1fa7014e` cannot, rather
 #: than deleting plans, runs, extractions or audit history to make it pass.
 _REFUSE_DOWNGRADE: Final = """
     DO $$

@@ -30,7 +30,7 @@ __all__ = [
     "stage_prep_plan",
 ]
 
-#: The four, always composed (chatllm-data-v27: no switch).
+#: The four, always composed (chatllm-data-v28: no switch).
 PREP_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
     {
         Capability.PREP_PLAN_READ,

@@ -289,6 +289,12 @@ SANCTIONED_VECTOR_READERS: Final = {
         "the knowledge.semantic_search command: validates the request through the "
         "use case's request type; it reads nothing"
     ),
+    "src/my_pa/application/constraint_semantic_signals.py": (
+        "WP-LMR-3 semantic constraint signals (owner-approved design 2026-12-05): ranks "
+        "one Project's open Constraints against a message's stored vectors to choose "
+        "the five the local judge is shown; it serves no capability and returns no "
+        "hit to a caller, only signals a person reviews through constraint_signals.*"
+    ),
 }
 #: The capability the sanctioned retrieval serves. Exact.
 SANCTIONED_VECTOR_CAPABILITIES: Final = ("knowledge.semantic_search",)
@@ -519,7 +525,7 @@ def test_the_vocabularies_are_closed_at_the_sizes_they_declare() -> None:
     assert len(PORTED_VECTOR_NAMES) == 27
     assert len(SANCTIONED_VECTOR_NAMES) == 4
     assert len(SANCTIONED_VECTOR_MODULES) == 1
-    assert len(SANCTIONED_VECTOR_READERS) == 3
+    assert len(SANCTIONED_VECTOR_READERS) == 4
     assert len(SANCTIONED_VECTOR_CAPABILITIES) == 1
 
 

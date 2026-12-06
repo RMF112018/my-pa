@@ -1,0 +1,519 @@
+"""The semantic constraint signals pass: mail the title rules cannot read (WP-LMR-3).
+
+One bounded, resumable pass the cycles plane runs after each index pass of the
+shared vector index. For each recent message that is indexed and linked to a
+Project with open Constraints, it takes the message's *stored* vectors (it never
+asks the model to vectorise a message again), ranks the Project's open Constraints
+by cosine through the index's `nearest`, shows the `TOP_K` nearest to the judge
+model with the prompt `PROMPT_VERSION`, and records a `semantic` signal for each
+Constraint the judge names that was among those shown. A person reviews these in
+the same list, with the same confirm and dismiss, as the title rules' signals.
+
+**Project linkage, not a subject pattern.** A message is read only when it, or a
+message of its conversation, already carries an undismissed `match` signal of a
+Project that still has an open Constraint: the conversation linkage the title
+rules establish (`persistence.constraint_signals.thread_scores`). Unlinked mail is
+not read and not marked, so it is picked up as soon as a link appears. Calendar
+protocol mail and the owner's own digests are never judged (`skip_reason`).
+
+**One pair, one row.** A semantic signal shares the item-and-Constraint row with
+the title rules: a pair they already flagged, or one already confirmed or
+dismissed, is left untouched (a dismissal stays permanent), and title evidence for
+a pair takes over an undecided semantic row.
+
+**Budget and the sleeping Mac.** A pass judges at most `max_messages` messages and
+runs at most `max_seconds`. An unreachable model ends the pass quietly
+(`skipped_unavailable` before it starts, `model_unavailable` mid-pass) and the
+message being judged is not marked, so the next pass judges it. An unreadable
+answer is counted (`judge_bad_output`) and recorded, and the message is judged
+again on a later pass up to `MAX_BAD_OUTPUT_ATTEMPTS` times. A message is marked
+only after a usable answer or a deterministic skip, and its writes are one
+transaction, so a pass can stop anywhere and the next one resumes.
+
+Counts are closed names and integers; nothing here logs, and no text is stored.
+"""
+
+from __future__ import annotations
+
+import time
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Final, Protocol
+
+from my_pa.application.constraint_signals import WINDOW_DAYS
+from my_pa.contracts.local_model import (
+    JudgeRequest,
+    LocalModelBadOutput,
+    LocalModelPort,
+    LocalModelUnavailable,
+)
+from my_pa.domain.common.time import utc_now
+from my_pa.domain.project_controls.semantic_signals import (
+    JUDGE_TASK,
+    MAX_BAD_OUTPUT_ATTEMPTS,
+    MAX_PROMPT_CHARS,
+    PROMPT_VERSION,
+    SEMANTIC_RULE_VERSION,
+    SEMANTIC_SCORE,
+    TOP_K,
+    JudgeCandidate,
+    ProjectLabel,
+    ScanOutcome,
+    SkipReason,
+    first_line,
+    judge_system_prompt,
+    judge_user_prompt,
+    relevant_labels,
+    skip_reason,
+)
+from my_pa.domain.search.semantic_sources import SemanticSourceKind
+
+__all__ = [
+    "SemanticSignalBudget",
+    "SemanticSignalReport",
+    "SemanticSignalSweep",
+]
+
+#: How many indexed Constraints `nearest` may return before the open ones are picked:
+#: more than any Project's log, so a closed Constraint never hides an open one.
+_NEAREST_LIMIT: Final = 5000
+
+
+class _Candidate(Protocol):
+    """A message the pass may judge: what it needs of the candidate row."""
+
+    @property
+    def message_id(self) -> str: ...
+
+    @property
+    def subject(self) -> str | None: ...
+
+    @property
+    def digest(self) -> str: ...
+
+    @property
+    def message_time(self) -> datetime: ...
+
+
+class _Hit(Protocol):
+    """One scored index hit: the Constraint and its cosine."""
+
+    @property
+    def source_id(self) -> str: ...
+
+    @property
+    def score(self) -> float: ...
+
+
+class _SignalStore(Protocol):
+    """The slice of `persistence.constraint_signals.SqlSemanticSignalStore` used."""
+
+    def candidates(
+        self,
+        principal_id: str,
+        *,
+        since: datetime,
+        model: str,
+        rule_version: str,
+        prompt_version: str,
+        judge_model: str,
+        max_bad_outputs: int,
+        limit: int,
+    ) -> Sequence[_Candidate]: ...
+
+    def linked_projects(self, principal_id: str, message_id: str) -> list[str]: ...
+
+    def message_text(
+        self, principal_id: str, message_id: str
+    ) -> tuple[str | None, str | None] | None: ...
+
+    def open_constraints(self, principal_id: str) -> dict[str, list[dict[str, str | None]]]: ...
+
+    def project_labels(self, principal_id: str) -> dict[str, tuple[str, str | None]]: ...
+
+    def upsert(
+        self,
+        principal_id: str,
+        *,
+        project_id: str,
+        constraint_id: str,
+        item_ref: str,
+        item_time: datetime,
+        score: int,
+        rule_version: str,
+        prompt_version: str,
+        judge_model: str,
+        at: datetime,
+    ) -> str: ...
+
+    def retire_stale(
+        self, principal_id: str, *, item_ref: str, keep_constraint_ids: Sequence[str]
+    ) -> int: ...
+
+    def retire_expired(
+        self,
+        principal_id: str,
+        *,
+        rule_version: str,
+        prompt_version: str,
+        judge_model: str,
+        before: datetime,
+    ) -> int: ...
+
+    def record_scan(
+        self,
+        principal_id: str,
+        *,
+        message_id: str,
+        content_digest: str,
+        rule_version: str,
+        prompt_version: str,
+        judge_model: str,
+        outcome: str,
+        at: datetime,
+    ) -> None: ...
+
+
+class _Index(Protocol):
+    """The slice of `persistence.embedding_chunks.SqlChunkRepository` used."""
+
+    def source_vectors(
+        self,
+        principal_id: str,
+        kind: SemanticSourceKind,
+        source_id: str,
+        source_version: str,
+        *,
+        model: str,
+    ) -> list[tuple[float, ...]]: ...
+
+    def nearest(
+        self,
+        principal_id: str,
+        query_vector: Sequence[float],
+        *,
+        model: str,
+        source_kinds: Sequence[SemanticSourceKind],
+        project_id: str | None = None,
+        limit: int = 10,
+        best_per_source: bool = False,
+    ) -> Sequence[_Hit]: ...
+
+
+class SemanticSession(Protocol):
+    """One transaction: the signal store and the index over the same connection."""
+
+    @property
+    def signals(self) -> _SignalStore: ...
+
+    @property
+    def index(self) -> _Index: ...
+
+
+@dataclass(frozen=True, slots=True)
+class SemanticSignalBudget:
+    """How much one pass may do: messages judged and wall-clock seconds."""
+
+    max_messages: int = 60
+    max_seconds: float = 240.0
+
+    def __post_init__(self) -> None:
+        if self.max_messages < 1 or self.max_seconds <= 0:
+            raise ValueError("a semantic signal budget is positive")
+
+
+@dataclass(frozen=True, slots=True)
+class SemanticSignalReport:
+    """What one pass did, as closed count names (never an identifier or any text)."""
+
+    rule_version: str
+    prompt_version: str
+    model: str
+    counts: Mapping[str, int]
+
+
+class _PassEnded(Exception):  # noqa: N818 - control flow, never raised out of the pass
+    """The model went away mid-pass: stop, mark nothing more."""
+
+
+@dataclass(slots=True)
+class _Judged:
+    """What judging one message across its Projects produced."""
+
+    keep: dict[str, str]
+    bad_output: bool = False
+
+
+class SemanticSignalSweep:
+    """Judges linked, indexed mail against its Projects' nearest open Constraints."""
+
+    def __init__(
+        self,
+        *,
+        session: Callable[[], AbstractContextManager[SemanticSession]],
+        model: LocalModelPort,
+        embed_model: str,
+        judge_model: str,
+        budget: SemanticSignalBudget | None = None,
+        clock: Callable[[], datetime] = utc_now,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._session = session
+        self._model = model
+        self._embed_model = embed_model
+        self._judge_model = judge_model
+        self._budget = budget or SemanticSignalBudget()
+        self._clock = clock
+        self._monotonic = monotonic
+
+    def sweep(self, principal_id: str) -> SemanticSignalReport:
+        counts: Counter[str] = Counter()
+        at = self._clock()
+        since = at - timedelta(days=WINDOW_DAYS)
+        with self._session() as session:
+            counts["signals_expired"] += session.signals.retire_expired(
+                principal_id,
+                before=since,
+                rule_version=SEMANTIC_RULE_VERSION,
+                prompt_version=PROMPT_VERSION,
+                judge_model=self._judge_model,
+            )
+            constraints = session.signals.open_constraints(principal_id)
+            labels = session.signals.project_labels(principal_id)
+            todo = list(
+                session.signals.candidates(
+                    principal_id,
+                    since=since,
+                    model=self._embed_model,
+                    max_bad_outputs=MAX_BAD_OUTPUT_ATTEMPTS,
+                    limit=self._budget.max_messages * 2,
+                    rule_version=SEMANTIC_RULE_VERSION,
+                    prompt_version=PROMPT_VERSION,
+                    judge_model=self._judge_model,
+                )
+            )
+        if not constraints:
+            counts["projects_without_open_constraints"] += 1
+            return self._report(counts)
+        if not todo:
+            return self._report(counts)
+        if not self._model.available():
+            counts["skipped_unavailable"] += 1
+            return self._report(counts)
+        deadline = self._monotonic() + self._budget.max_seconds
+        judged = 0
+        try:
+            for row in todo:
+                if judged >= self._budget.max_messages or self._monotonic() >= deadline:
+                    counts["budget_exhausted"] += 1
+                    break
+                if self._message(principal_id, row, constraints, labels, at, counts):
+                    judged += 1
+        except _PassEnded:
+            counts["model_unavailable"] += 1
+        return self._report(counts)
+
+    def _report(self, counts: Counter[str]) -> SemanticSignalReport:
+        return SemanticSignalReport(
+            rule_version=SEMANTIC_RULE_VERSION,
+            prompt_version=PROMPT_VERSION,
+            model=self._judge_model,
+            counts={name: count for name, count in sorted(counts.items()) if count},
+        )
+
+    def _skip(
+        self,
+        principal_id: str,
+        row: _Candidate,
+        reason: SkipReason,
+        at: datetime,
+        counts: Counter[str],
+    ) -> None:
+        """Mark a message that is deterministically never judged, and clear its pointers."""
+        with self._session() as session:
+            counts["signals_retired"] += session.signals.retire_stale(
+                principal_id, item_ref=row.message_id, keep_constraint_ids=()
+            )
+            session.signals.record_scan(
+                principal_id,
+                message_id=row.message_id,
+                content_digest=row.digest,
+                outcome=ScanOutcome.SKIPPED.value,
+                at=at,
+                rule_version=SEMANTIC_RULE_VERSION,
+                prompt_version=PROMPT_VERSION,
+                judge_model=self._judge_model,
+            )
+        counts[f"skipped_{reason.value}"] += 1
+
+    def _message(
+        self,
+        principal_id: str,
+        row: _Candidate,
+        constraints: Mapping[str, list[dict[str, str | None]]],
+        labels: Mapping[str, tuple[str, str | None]],
+        at: datetime,
+        counts: Counter[str],
+    ) -> bool:
+        """Judge one message; `True` when it spent a judgement of the budget."""
+        reason = skip_reason(row.subject)
+        if reason is not None:
+            self._skip(principal_id, row, reason, at, counts)
+            return False
+        with self._session() as session:
+            projects = [
+                project
+                for project in session.signals.linked_projects(principal_id, row.message_id)
+                if constraints.get(project)
+            ]
+            text = session.signals.message_text(principal_id, row.message_id)
+            vectors = session.index.source_vectors(
+                principal_id,
+                SemanticSourceKind.COMMUNICATION_MESSAGE,
+                row.message_id,
+                row.digest,
+                model=self._embed_model,
+            )
+            shown = {
+                project: self._nearest(session.index, principal_id, project, vectors, constraints)
+                for project in projects
+            }
+        if not projects or text is None:
+            counts["skipped_unlinked"] += 1
+            return False
+        if not vectors:
+            counts["skipped_not_indexed"] += 1
+            return False
+        if not any(shown.values()):
+            self._skip(principal_id, row, SkipReason.NO_CANDIDATES, at, counts)
+            return False
+        subject, body = text
+        outcome = _Judged(keep={})
+        for project, candidates in shown.items():
+            if candidates:
+                self._judge(project, candidates, subject, body, labels, outcome, counts)
+        counts["messages_judged"] += 1
+        self._write(principal_id, row, outcome, at, counts)
+        return True
+
+    def _nearest(
+        self,
+        index: _Index,
+        principal_id: str,
+        project: str,
+        vectors: Sequence[Sequence[float]],
+        constraints: Mapping[str, list[dict[str, str | None]]],
+    ) -> list[JudgeCandidate]:
+        """The project's `TOP_K` open Constraints nearest to any chunk of the message."""
+        open_here = {str(c["constraint_id"]): c for c in constraints.get(project, [])}
+        best: dict[str, float] = {}
+        for vector in vectors:
+            for hit in index.nearest(
+                principal_id,
+                vector,
+                model=self._embed_model,
+                source_kinds=(SemanticSourceKind.CONSTRAINT,),
+                project_id=project,
+                limit=_NEAREST_LIMIT,
+                best_per_source=True,
+            ):
+                if hit.source_id in open_here and hit.score > best.get(hit.source_id, -2.0):
+                    best[hit.source_id] = hit.score
+        ranked = sorted(best, key=lambda constraint_id: (-best[constraint_id], constraint_id))
+        return [
+            JudgeCandidate(
+                constraint_id=constraint_id,
+                label=str(open_here[constraint_id]["code"] or constraint_id),
+                title=first_line(open_here[constraint_id]["description"]),
+                status=open_here[constraint_id]["status"],
+            )
+            for constraint_id in ranked[:TOP_K]
+        ]
+
+    def _judge(
+        self,
+        project: str,
+        candidates: Sequence[JudgeCandidate],
+        subject: str | None,
+        body: str | None,
+        labels: Mapping[str, tuple[str, str | None]],
+        outcome: _Judged,
+        counts: Counter[str],
+    ) -> None:
+        own = labels.get(project)
+        others = [ProjectLabel(*label) for other, label in labels.items() if other != project]
+        request = JudgeRequest(
+            task=JUDGE_TASK,
+            prompt_version=PROMPT_VERSION,
+            system=judge_system_prompt(
+                ProjectLabel(*own) if own else ProjectLabel(project), others
+            ),
+            user=judge_user_prompt(candidates, subject=subject, body=body),
+            json_schema=None,
+            max_input_chars=MAX_PROMPT_CHARS,
+        )
+        try:
+            result = self._model.judge(request)
+        except LocalModelUnavailable:
+            raise _PassEnded from None
+        except LocalModelBadOutput:
+            counts["judge_bad_output"] += 1
+            outcome.bad_output = True
+            return
+        counts["judgements"] += 1
+        answered = relevant_labels(result.output)
+        if answered is None:
+            counts["judge_bad_output"] += 1
+            outcome.bad_output = True
+            return
+        by_label = {candidate.label: candidate for candidate in candidates}
+        for label in answered:
+            candidate = by_label.get(label)
+            if candidate is None:
+                counts["unknown_codes_dropped"] += 1
+                continue
+            outcome.keep[candidate.constraint_id] = project
+
+    def _write(
+        self,
+        principal_id: str,
+        row: _Candidate,
+        outcome: _Judged,
+        at: datetime,
+        counts: Counter[str],
+    ) -> None:
+        """One transaction: the signals, the retirement of stale ones, and the scan."""
+        with self._session() as session:
+            for constraint_id, project in sorted(outcome.keep.items()):
+                result = session.signals.upsert(
+                    principal_id,
+                    project_id=project,
+                    constraint_id=constraint_id,
+                    item_ref=row.message_id,
+                    item_time=row.message_time,
+                    score=SEMANTIC_SCORE,
+                    at=at,
+                    rule_version=SEMANTIC_RULE_VERSION,
+                    prompt_version=PROMPT_VERSION,
+                    judge_model=self._judge_model,
+                )
+                counts[f"signals_{result}"] += 1
+            if not outcome.bad_output:
+                counts["signals_retired"] += session.signals.retire_stale(
+                    principal_id, item_ref=row.message_id, keep_constraint_ids=sorted(outcome.keep)
+                )
+            session.signals.record_scan(
+                principal_id,
+                message_id=row.message_id,
+                content_digest=row.digest,
+                outcome=(
+                    ScanOutcome.BAD_OUTPUT if outcome.bad_output else ScanOutcome.JUDGED
+                ).value,
+                at=at,
+                rule_version=SEMANTIC_RULE_VERSION,
+                prompt_version=PROMPT_VERSION,
+                judge_model=self._judge_model,
+            )

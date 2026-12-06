@@ -110,6 +110,10 @@ accept.
     `application.embedding_sweep.IndexSweep` against the owner's local model at
     `MY_PA_LOCAL_MODEL_URL`, with one counts-only line (`vector_index.sweep`).
     The model asleep or unreachable is a counted skip; the step never fails.
+    With `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_ENABLED` (WP-LMR-3) each index pass
+    is followed by one bounded semantic constraint signals pass
+    (`application.constraint_semantic_signals`, one `constraint_signals.semantic`
+    line), which never fails the step either.
     With the switch off and `MY_PA_LOCAL_MODEL_INDEX_CAPTURES` off, the same
     interval and lock run a model-free purge of the owner-gated kinds' rows
     instead (`vector_index.purge`), whenever the plane runs for another switch;
@@ -188,6 +192,10 @@ from sqlalchemy import Engine, select
 from my_pa.application.capture_lifecycle import always_eligible
 from my_pa.application.communications_status import CommunicationsRestatus
 from my_pa.application.communications_status import RestatusReport as StatusSweepReport
+from my_pa.application.constraint_semantic_signals import (
+    SemanticSignalReport,
+    SemanticSignalSweep,
+)
 from my_pa.application.constraint_signals import (
     SWEEP_LIMIT,
     ConstraintSignalSweep,
@@ -210,7 +218,7 @@ from my_pa.bootstrap.communications_ingest import (
     meeting_sync_applier,
 )
 from my_pa.bootstrap.gateway import local_principal
-from my_pa.bootstrap.local_model import gated_purge, index_sweep
+from my_pa.bootstrap.local_model import gated_purge, index_sweep, semantic_signal_sweep
 from my_pa.bootstrap.meeting_notebooks import (
     MEETING_NOTEBOOKS_LOCK_KEY,
     NotebookCompositionError,
@@ -572,14 +580,55 @@ def _sweep_index(sweep: IndexSweep, principal_id: str) -> bool:
     return True
 
 
-def _vector_index_step(sweep: IndexSweep, principal_id: str, seconds: int) -> IntervalStep:
-    """The index step: its own lock, its own interval, one bounded pass per run."""
+def semantic_signals_log_fields(report: SemanticSignalReport) -> dict[str, object]:
+    """The semantic pass's one line: its versions, the judge model and closed counts."""
+    return {
+        "event": "constraint_signals.semantic",
+        "rule_version": report.rule_version,
+        "prompt_version": report.prompt_version,
+        "model": report.model,
+        "counts": dict(sorted(report.counts.items())),
+    }
+
+
+def _sweep_semantic(sweep: SemanticSignalSweep, principal_id: str) -> None:
+    """Run one WP-LMR-3 semantic signals pass without ever failing the step.
+
+    Bounded by `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MAX_MESSAGES` and `_MAX_SECONDS`;
+    the model asleep is a counted skip inside the report, and anything else is one
+    closed line (`constraint_signals.semantic` with `run_failed`).
+    """
+    try:
+        _log_line(semantic_signals_log_fields(sweep.sweep(principal_id)))
+    except Exception:
+        _log_line({"event": "constraint_signals.semantic", "counts": {"run_failed": 1}})
+
+
+def _vector_index_step(
+    sweep: IndexSweep,
+    principal_id: str,
+    seconds: int,
+    semantic: SemanticSignalSweep | None = None,
+) -> IntervalStep:
+    """The index step: its own lock, its own interval, one bounded pass per run.
+
+    With `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_ENABLED` (WP-LMR-3) the index pass is
+    followed, under the same lock, by one bounded semantic signals pass, so the
+    message vectors it reads are as fresh as the index can make them.
+    """
+
+    def run_once() -> bool:
+        _sweep_index(sweep, principal_id)
+        if semantic is not None:
+            _sweep_semantic(semantic, principal_id)
+        return True
+
     return IntervalStep(
         name="vector_index",
         event="vector_index",
         lock_key=VECTOR_INDEX_LOCK_KEY,
         interval_seconds=seconds,
-        run_once=lambda: _sweep_index(sweep, principal_id),
+        run_once=run_once,
     )
 
 
@@ -604,7 +653,12 @@ def vector_index_steps(settings: Settings, engine: Engine, principal_id: str) ->
     """
     seconds = settings.local_model_index_interval_seconds
     if settings.local_model_enabled:
-        return [_vector_index_step(index_sweep(settings, engine), principal_id, seconds)]
+        semantic = (
+            semantic_signal_sweep(settings, engine)
+            if settings.constraint_semantic_signals_enabled
+            else None
+        )
+        return [_vector_index_step(index_sweep(settings, engine), principal_id, seconds, semantic)]
     if settings.local_model_index_captures:
         return []
     purge = gated_purge(engine)

@@ -138,6 +138,9 @@ def test_the_downgrade_refuses_while_an_audit_event_names_a_signal_capability(
 
 
 def test_the_downgrade_refuses_while_a_scan_or_a_signal_exists(engine_at_revision: Engine) -> None:
+    # The live sweep writes the head schema (WP-LMR-3 added signal columns), so the
+    # rows are written at head and the chain is walked back to this revision first.
+    command.upgrade(_config(), "head")
     with engine_at_revision.begin() as connection:
         _seed(connection)
     World(engine_at_revision, principal_id=PRINCIPAL_A, tag="mg").message(
@@ -148,6 +151,7 @@ def test_the_downgrade_refuses_while_a_scan_or_a_signal_exists(engine_at_revisio
     )
     report = _sweeper(engine_at_revision, clock=NOW).sweep(PRINCIPAL_A)
     assert report.counts["signals_created"] == 1
+    command.downgrade(_config(), REVISION)
     with pytest.raises(DBAPIError, match="refusing to downgrade"):
         command.downgrade(_config(), _parent())
     assert _has_table(engine_at_revision, "constraint_signals")

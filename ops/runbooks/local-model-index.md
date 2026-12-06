@@ -1,4 +1,4 @@
-# Local model runtime and the shared vector index (WP-LMR-1, WP-LMR-2)
+# Local model runtime and the shared vector index (WP-LMR-1, WP-LMR-2, WP-LMR-3)
 
 **UNEXECUTED / OPERATOR-GATED.** Nothing here is switched on by merging. The
 switch defaults off. One capability reads the index: `knowledge.semantic_search`
@@ -57,7 +57,7 @@ removed by the next sweep (`sources_removed`). The per-kind rules live in
 | `MY_PA_LOCAL_MODEL_ENABLED` | `false` | Adds the `vector_index` step to the `cycles` plane. When it is on, `MY_PA_LOCAL_MODEL_URL` is required. |
 | `MY_PA_LOCAL_MODEL_URL` | empty | The runtime's base URL: `http(s)://host:port`, with no path, query or credentials. |
 | `MY_PA_LOCAL_MODEL_EMBED_MODEL` | `qwen3-embedding:0.6b` | The vector model. Rows are keyed by model name, so changing it re-embeds everything under the new name. Every pass deletes the rows of any other model name. This happens even while the Mac is asleep, so searches see an emptier index until re-embedding catches up. |
-| `MY_PA_LOCAL_MODEL_JUDGE_MODEL` | `gpt-oss:20b` | The judgement model. Nothing in WP-LMR-1 calls it. |
+| `MY_PA_LOCAL_MODEL_JUDGE_MODEL` | `gpt-oss:20b` | The judgement model, used by the semantic constraint signals pass (section 8) and stored on every signal it writes. |
 | `MY_PA_LOCAL_MODEL_JUDGE_THINK` | `low` | The reasoning level sent to the judgement model: `low`, `medium` or `high`. `off` sends `false`, for models that accept only a boolean. |
 | `MY_PA_LOCAL_MODEL_TIMEOUT_S` | `60` | The timeout for one model call. |
 | `MY_PA_LOCAL_MODEL_QUERY_TIMEOUT_S` | `10` | The deadline for embedding one `knowledge.semantic_search` query (1 to 20). |
@@ -220,3 +220,161 @@ Then apply revision `21384d55cef8`, which admits the capability and its purpose
 to the audit vocabulary, and grant `knowledge.semantic_search` with purpose
 `semantic_search_read` to the four clients (standing grant-parity rule).
 
+
+## 8. Semantic constraint signals (WP-LMR-3)
+
+**UNEXECUTED / OPERATOR-GATED.** The switch defaults off and needs revision
+`52622d5f6336`.
+
+The title rules of the constraint signals sweep (`constraint_signal_v3`, about 56%
+precision and 23% recall when measured) cannot flag mail that concerns an open
+Constraint without naming its title. The semantic pass adds a second reader for
+recall. It writes `semantic` signals into the same `constraint_signals` table, and
+they are reviewed through the same `constraint_signals.list` and
+`constraint_signals.review` as the title rules' signals.
+
+### 8.1 What one pass does
+
+The pass runs on the `cycles` plane, inside the `vector_index` step, straight after
+each index pass and under the same lock and interval (default every 900 s). It never
+runs inside the communications poll, so it cannot delay a mail slot. One pass:
+
+1. Removes undecided semantic signals of an older rule version, prompt version or
+   judge model whose message has left the 45-day window. This step needs no model.
+2. Reads candidate messages, newest first. A message is a candidate only when all
+   of these hold:
+   - it falls inside the window;
+   - its current text version is in the index under `MY_PA_LOCAL_MODEL_EMBED_MODEL`;
+   - it has not been judged under the current versions and text.
+
+   It must also be **linked to a Project that still has an open Constraint**. A
+   message is linked when it, or another message in its conversation, already
+   carries an undismissed `match` signal of that Project. This is the conversation
+   link the title rules already establish; no subject pattern is involved. The old
+   Fitness Center / `N302602` subject filter from the comparison run is gone.
+   Unlinked mail is neither judged nor marked, so it is picked up once a link
+   appears. The pass does not use sender, recipient or entity linkage, because the
+   title rules have none to reuse.
+3. Skips, and marks as `skipped`, calendar protocol mail and the owner's own
+   digests (`Constraints Log Update`, `Daily Brief` and the others). These are the
+   same two rules the index uses.
+4. For each linked Project:
+   - reads the message's stored vectors (the message is never sent to the model
+     to be vectorised again) and ranks the Project's open Constraints by cosine;
+   - asks the judge about the five nearest. The judge uses prompt `csig-judge-v2`
+     (the comparison run's prompt v2), `MY_PA_LOCAL_MODEL_JUDGE_MODEL` with
+     `MY_PA_LOCAL_MODEL_JUDGE_THINK`, temperature 0, `num_ctx` 8192 and JSON
+     output. It is shown each Constraint's code, the first line of its
+     description and at most 300 characters of its latest status, then the
+     subject and the cleaned body, cut to 3,500 characters. The prompt names the
+     Project and up to five of the Principal's other Projects, so it can tell the
+     judge that mail about another project does not count.
+5. Records a signal (score 60, reason `semantic_judge`, `signal_source=semantic`,
+   with `judge_model` and `prompt_version`) for each code the judge returns that was
+   among the five it was shown. Any other code is dropped and counted as
+   `unknown_codes_dropped`.
+
+Each message is written in one transaction: its signals, the retirement of its own
+undecided semantic signals that the judge no longer names, and its scan row in
+`constraint_semantic_scans`.
+
+**One pair, one row.** An item and a Constraint share a single signal row,
+whichever reader flagged them first:
+
+- a pair the title rules already hold, or one a person has confirmed or dismissed,
+  is left untouched (`signals_unchanged`), so a dismissal stays permanent;
+- title-rule evidence for a pair takes over an undecided semantic row, turning it
+  into `signal_source=rule`;
+- a title-rule rescan never deletes a semantic signal, and a semantic rescan never
+  deletes a title-rule signal.
+
+**Rescans.** A new `semantic_v1` rule version, prompt version or judge model, or
+changed message text, makes the pass judge the message again. An undecided
+semantic signal is then refreshed or retired, and a decided one is never changed.
+
+### 8.2 Configuration
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_ENABLED` | `false` | The kill switch. It requires `MY_PA_LOCAL_MODEL_ENABLED`; without it, settings refuse to load. |
+| `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MAX_MESSAGES` | `60` | The most messages one pass judges (1 to 1,000). |
+| `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MAX_SECONDS` | `240` | The time budget for one pass (10 to 3,600). The pass stops at the first message boundary after it. |
+
+Links come from the title rules, so the pass finds nothing unless
+`MY_PA_CONSTRAINT_SIGNALS_ENABLED` is also on, in the communications poll.
+
+### 8.3 Throughput and backfill
+
+The comparison run judged 238 messages in 9.5 minutes with `gpt-oss:20b` and
+think `low` on the owner's M4 Pro, about 2.4 s per message, and about 3 s with
+cold loads. Budget about 3 s per judged message. The defaults therefore judge 60
+messages in about 180 s, well inside the 240 s cap. At one pass per 900 s
+interval, that is up to about 240 messages an hour while the Mac is awake. Only
+linked mail is judged, so backfilling the window takes a few passes, not days. A
+`budget_exhausted` count means the backlog is still draining.
+
+### 8.4 What the log says
+
+Each pass logs one line:
+
+`{"event": "constraint_signals.semantic", "rule_version": "semantic_v1", "prompt_version": "csig-judge-v2", "model": ..., "counts": {...}}`
+
+The counts are:
+
+| Count | Meaning |
+| --- | --- |
+| `messages_judged` | Messages judged in this pass. |
+| `judgements` | Judge calls that returned an answer. |
+| `signals_created` / `_refreshed` / `_unchanged` | What happened to each signal the judge named. `_unchanged` covers pairs the title rules hold and decided pairs. |
+| `signals_retired` | Undecided semantic signals the judge no longer names. |
+| `signals_expired` | Undecided semantic signals of an older version whose message left the window. |
+| `unknown_codes_dropped` | Codes the judge returned that were not among the five shown. |
+| `skipped_calendar` / `_derived` / `_no_candidates` | Messages marked as deterministic skips. |
+| `skipped_unlinked` / `_not_indexed` | Messages left unmarked; they are read again later. |
+| `judge_bad_output` | Unreadable answers. The message is marked `bad_output` and judged again on later passes, at most 3 times under one version. |
+| `budget_exhausted` | The pass stopped at its message or time budget. |
+| `skipped_unavailable` / `model_unavailable` | See section 8.5. |
+| `run_failed` | Anything else went wrong. The step still completes. |
+
+### 8.5 What "unavailable" looks like
+
+When the Mac is asleep, off the tailnet or has Ollama stopped, the pass logs
+`{"skipped_unavailable": 1}` before it judges anything. It reads candidates, but it
+writes nothing except the expiry. If the Mac goes away mid-pass, the line counts
+`model_unavailable: 1`. Messages already written stay written, the message being
+judged is not marked, and the next interval judges it again. Neither case fails
+the step or touches the communications poll.
+
+### 8.6 Enable
+
+1. Apply revision `52622d5f6336`. It is additive: three columns on
+   `constraint_signals`, one more reason code, and the `constraint_semantic_scans`
+   table.
+2. Pull the judge model on the Mac: `ollama pull gpt-oss:20b`.
+3. On the `my-pa-cycle-scheduler` service, which already has the local-model
+   settings and the egress overlay, set
+   `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_ENABLED=true` (see
+   `ops/nas/remote/compose.constraint-semantic-signals.remote.example.yml`).
+   Then recreate the scheduler.
+4. Watch the `constraint_signals.semantic` lines. To list only semantic signals,
+   read `constraint_signals.list` and keep entries with
+   `signal_source == "semantic"`. Each carries
+   `judge: {model, prompt_version}`.
+
+### 8.7 Rollback
+
+- **Stop flagging:** set `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_ENABLED=false` and
+  recreate the scheduler. Existing signals stay, and the title rules are
+  unaffected.
+- **Remove the rule's rows:** delete the undecided semantic signals and the
+  ledger. Decided rows are a person's decisions and stay:
+
+  ```sql
+  DELETE FROM knowledge.constraint_signals
+   WHERE signal_source = 'semantic' AND state = 'new';
+  DELETE FROM knowledge.constraint_semantic_scans;
+  ```
+
+- **Remove the schema:** downgrade one revision. The downgrade deletes undecided
+  semantic signals itself. It refuses with `restrict_violation`, deleting
+  nothing, while any semantic signal is confirmed or dismissed.

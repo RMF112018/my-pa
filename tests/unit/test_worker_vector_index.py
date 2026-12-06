@@ -165,3 +165,95 @@ def test_the_runtime_url_is_trimmed_once_for_validation_and_the_adapter() -> Non
     )
     assert settings.local_model_url == "http://100.64.0.9:11434"
     assert local_model(settings)._base == "http://100.64.0.9:11434"
+
+
+# --- WP-LMR-3: the semantic constraint signals pass rides the index step --------------
+
+
+class _Semantic:
+    def __init__(self, outcome: object) -> None:
+        self.outcome = outcome
+        self.calls: list[str] = []
+
+    def sweep(self, principal_id: str) -> object:
+        self.calls.append(principal_id)
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
+
+
+def test_the_semantic_pass_follows_the_index_pass_under_the_same_lock(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from my_pa.application.constraint_semantic_signals import SemanticSignalReport
+
+    index = _Sweep(IndexSweepReport(model="m:1", chunking_version="chunks_v1", counts={}))
+    semantic = _Semantic(
+        SemanticSignalReport(
+            rule_version="semantic_v1",
+            prompt_version="csig-judge-v2",
+            model="judge:1",
+            counts={"messages_judged": 3},
+        )
+    )
+    step = worker._vector_index_step(index, PRINCIPAL, 900, semantic)  # type: ignore[arg-type]
+    assert step.lock_key == VECTOR_INDEX_LOCK_KEY
+    assert step.run_once() is True
+    assert index.calls == 1 and semantic.calls == [PRINCIPAL]
+    lines = _lines(capsys)
+    assert [line["event"] for line in lines] == [
+        "vector_index.sweep",
+        "constraint_signals.semantic",
+    ]
+    assert lines[1] == {
+        "event": "constraint_signals.semantic",
+        "rule_version": "semantic_v1",
+        "prompt_version": "csig-judge-v2",
+        "model": "judge:1",
+        "counts": {"messages_judged": 3},
+    }
+
+
+def test_a_failing_semantic_pass_is_one_line_and_never_fails_the_step(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    index = _Sweep(RuntimeError("index down"))
+    semantic = _Semantic(RuntimeError("database says private things"))
+    step = worker._vector_index_step(index, PRINCIPAL, 900, semantic)  # type: ignore[arg-type]
+    assert step.run_once() is True
+    assert _lines(capsys)[-1] == {
+        "event": "constraint_signals.semantic",
+        "counts": {"run_failed": 1},
+    }
+
+
+def test_the_semantic_switch_defaults_off_and_needs_the_local_model() -> None:
+    fields = Settings.model_fields
+    assert fields["constraint_semantic_signals_enabled"].default is False
+    assert fields["constraint_semantic_signals_max_messages"].default == 60
+    assert fields["constraint_semantic_signals_max_seconds"].default == 240
+    with pytest.raises((SettingsError, ValidationError), match="MY_PA_LOCAL_MODEL_ENABLED"):
+        Settings(database_url=DATABASE, constraint_semantic_signals_enabled=True)
+
+
+def test_the_semantic_switch_composes_the_pass_into_the_index_step() -> None:
+    from sqlalchemy import create_engine
+
+    engine = create_engine("sqlite://")
+    base = {
+        "database_url": DATABASE,
+        "local_model_enabled": True,
+        "local_model_url": "http://100.64.0.9:11434",
+    }
+    for enabled in (False, True):
+        settings = Settings(**base, constraint_semantic_signals_enabled=enabled)  # type: ignore[arg-type]
+        [step] = worker.vector_index_steps(settings, engine, PRINCIPAL)
+        assert step.name == "vector_index"
+        cells = [cell.cell_contents for cell in step.run_once.__closure__ or ()]  # type: ignore[attr-defined]
+        from my_pa.application.constraint_semantic_signals import SemanticSignalSweep
+
+        found = [cell for cell in cells if isinstance(cell, SemanticSignalSweep)]
+        assert bool(found) is enabled
+        if found:
+            assert found[0]._judge_model == "gpt-oss:20b"
+            assert found[0]._budget.max_messages == 60

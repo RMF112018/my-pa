@@ -886,6 +886,36 @@ class SqlChunkRepository:
                 self._connection.execute(insert(chunks), group)
         return len(pieces)
 
+    def source_vectors(
+        self,
+        principal_id: str,
+        kind: SemanticSourceKind,
+        source_id: str,
+        source_version: str,
+        *,
+        model: str,
+    ) -> list[tuple[float, ...]]:
+        """The stored vectors of one source version under `model`, in chunk order.
+
+        WP-LMR-3 reads a message's own vectors back instead of asking the model for
+        them again; an empty list means the version is not indexed (yet).
+        """
+        rows = self._connection.execute(
+            principal_scoped(
+                select(chunks.c.dims, chunks.c.vector),
+                chunks,
+                capture_context(principal_id),
+            )
+            .where(
+                chunks.c.source_kind == kind.value,
+                chunks.c.source_id == source_id,
+                chunks.c.source_version == source_version,
+                chunks.c.model == model,
+            )
+            .order_by(chunks.c.chunk_no)
+        ).all()
+        return [tuple(unpack_vector(row.vector, row.dims)) for row in rows]
+
     def nearest(
         self,
         principal_id: str,

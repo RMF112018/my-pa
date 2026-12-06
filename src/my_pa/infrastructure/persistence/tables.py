@@ -16672,6 +16672,8 @@ prep_runs = Table(
     Column("prep_version_id", Text, nullable=False),
     Column("item_count", Integer, nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False),
+    # `prep_render_v2`: the SHA-256 of the brief the run sent, or NULL.
+    Column("brief_sha256", Text),
     PrimaryKeyConstraint("run_id", name="prep_runs_pkey"),
     _is_identifier("run_id", IdKind.PREP_RUN),
     _is_identifier("principal_id", IdKind.PRINCIPAL),
@@ -16692,6 +16694,10 @@ prep_runs = Table(
         name="a_prep_run_rules_are_tokens",
     ),
     CheckConstraint(f"content_sha256 ~ '{_MEETING_DIGEST}'", name="a_prep_run_digest_is_sha256"),
+    CheckConstraint(
+        f"brief_sha256 IS NULL OR brief_sha256 ~ '{_MEETING_DIGEST}'",
+        name="a_prep_run_brief_digest_is_sha256",
+    ),
     CheckConstraint("item_count BETWEEN 1 AND 40", name="a_prep_run_item_count_is_bounded"),
     UniqueConstraint(
         "run_id", "principal_id", name="a_prep_run_is_identified_within_its_principal"

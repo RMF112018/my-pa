@@ -107,6 +107,7 @@ _PREP_RUNS_DDL: Final = """
       prep_version_id TEXT NOT NULL,
       item_count INTEGER NOT NULL,
       created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+      brief_sha256 TEXT,
       CONSTRAINT prep_runs_pkey PRIMARY KEY (run_id),
       CONSTRAINT run_id_is_an_opaque_identifier CHECK (run_id ~ '^prun_[A-Za-z0-9]{8,64}$'),
       CONSTRAINT principal_id_is_an_opaque_identifier CHECK (principal_id ~
@@ -125,6 +126,8 @@ _PREP_RUNS_DDL: Final = """
       CONSTRAINT a_prep_run_rules_are_tokens CHECK (item_rule ~ '^[a-z][a-z0-9_]{0,63}$' AND
         render_rule ~ '^[a-z][a-z0-9_]{0,63}$'),
       CONSTRAINT a_prep_run_digest_is_sha256 CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
+      CONSTRAINT a_prep_run_brief_digest_is_sha256 CHECK (brief_sha256 IS NULL OR brief_sha256
+        ~ '^[0-9a-f]{64}$'),
       CONSTRAINT a_prep_run_item_count_is_bounded CHECK (item_count BETWEEN 1 AND 40),
       CONSTRAINT a_prep_run_is_identified_within_its_principal UNIQUE (run_id, principal_id),
       CONSTRAINT one_prep_run_per_content UNIQUE (principal_id, meeting_id, content_sha256),

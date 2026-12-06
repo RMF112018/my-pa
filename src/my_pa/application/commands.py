@@ -383,6 +383,7 @@ from my_pa.domain.meeting.model import (
     normalize_attendee,
 )
 from my_pa.domain.meeting.prep import (
+    MAX_BRIEF_CHARACTERS,
     MAX_PREP_ITEMS,
     EvidenceKind,
     PrepField,
@@ -15866,9 +15867,12 @@ class SubmitPrepRun:
     `expected_discussion` and up to 10 `evidence` refs: a my-pa record you
     read (`{kind, record_id}`, checked to exist in your data) or a SharePoint
     document you found (`{kind: "sharepoint", url, ...}`, stored as you report
-    it). Cite the plan you used with `plan_id` and `plan_version`. my-pa renders
-    the items to Markdown and stores it as the Meeting's new prep version. The
-    same items submitted again answer the stored run (`replayed`); there is no
+    it). Cite the plan you used with `plan_id` and `plan_version`. Send your
+    full formatted brief as `brief_markdown`: it is stored verbatim as the
+    Meeting's new prep version, with one footer line naming the run, and the
+    items are the machine-readable list of what it expects to come up. Without
+    a brief my-pa renders the items to Markdown as the prep. The same items and
+    brief submitted again answer the stored run (`replayed`); there is no
     idempotency key. Your platform is taken from your sign-in, never the payload.
     """
 
@@ -15899,6 +15903,12 @@ class SubmitPrepRun:
                 },
                 "description": "The prep, item by item, in the order to discuss them.",
             },
+            "brief_markdown": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": MAX_BRIEF_CHARACTERS,
+                "description": "Your full formatted brief, stored verbatim as the prep.",
+            },
         }
     )
 
@@ -15906,6 +15916,7 @@ class SubmitPrepRun:
     items: tuple[dict[str, object], ...] = field(repr=False)
     plan_id: str | None = None
     plan_version: int | None = None
+    brief_markdown: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         self.run_request()
@@ -15918,6 +15929,7 @@ class SubmitPrepRun:
                 plan_id=self.plan_id,
                 plan_version=self.plan_version,
                 items=self.items,
+                brief_markdown=self.brief_markdown,
             )
         )
 

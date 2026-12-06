@@ -97,6 +97,7 @@ def _run(row: Row[Any]) -> PrepRunRecord:
         prep_version_id=row.prep_version_id,
         item_count=row.item_count,
         created_at=row.created_at,
+        brief_sha256=row.brief_sha256,
     )
 
 
@@ -217,6 +218,7 @@ class SqlMeetingPrepRepository(MeetingPrepRepository):
                         "prep_version_id": run.prep_version_id,
                         "item_count": run.item_count,
                         "created_at": run.created_at,
+                        "brief_sha256": run.brief_sha256,
                     },
                 )
             )

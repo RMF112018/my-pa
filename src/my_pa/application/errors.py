@@ -989,6 +989,8 @@ class SafeDetail(StrEnum):
     SHAREPOINT_LAST_MODIFIED = "sharepoint_last_modified"
     SHAREPOINT_QUERY_ID = "sharepoint_query_id"
     TERMS = "terms"
+    #: `prep.run.submit`'s optional brief (`prep_render_v2`).
+    BRIEF_MARKDOWN = "brief_markdown"
 
 
 #: The complete set of sentences a public error may carry. Flat on purpose: a

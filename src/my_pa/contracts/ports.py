@@ -6287,6 +6287,9 @@ class PrepRunRecord:
     prep_version_id: str
     item_count: int
     created_at: datetime
+    #: The SHA-256 of the brief the run sent (`prep_render_v2`), or `None`; the
+    #: brief itself is the text of `prep_version_id`, not stored twice.
+    brief_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

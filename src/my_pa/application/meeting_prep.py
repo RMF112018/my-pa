@@ -7,14 +7,15 @@ absent and a foreign id are the same `not_found` on `evidence_id`); a
 SharePoint ref is stored exactly as reported and never fetched (D-4). The run's
 platform and writer are derived by the server from the authenticated OAuth
 client (`prep_platform` through `MY_PA_PREP_CLIENT_PLATFORMS`, the writer as a
-creator pseudonym), never from the payload. The items are rendered
-deterministically (`prep_render_v1`) to Markdown and written as a new prep
-version through `meetings.update`'s own path, under the server key
-`prep.run.submit:<run_id>`; the run, its items and the prep version commit
-together. A submit is idempotent by content: the same manifest for the same
-Meeting answers the stored run (`replayed`), with no idempotency key. A prep
-written by `meetings.update` directly still works and has no run: the run read
-names it `ungradable` (AC2.3).
+creator pseudonym), never from the payload. The prep is rendered
+deterministically (`prep_render_v2`: the client's `brief_markdown` verbatim
+with one footer line naming the run, or without a brief the items as a
+Markdown list) and written as a new prep version through `meetings.update`'s
+own path, under the server key `prep.run.submit:<run_id>`; the run, its items
+and the prep version commit together. A submit is idempotent by content: the
+same items and brief for the same Meeting answer the stored run (`replayed`),
+with no idempotency key. A prep written by `meetings.update` directly still
+works and has no run: the run read names it `ungradable` (AC2.3).
 
 **The planner (WP3).** `prep.plan.read(meeting_id)` assembles a research plan,
 versioned and persisted per Meeting (`prep_plans`): a new version only when the
@@ -264,6 +265,7 @@ def _run_payload(run: PrepRunRecord, items: Sequence[PrepItemRecord]) -> dict[st
         "plan_version": run.plan_version,
         "rules": {"item_rule": run.item_rule, "render_rule": run.render_rule},
         "content_sha256": run.content_sha256,
+        "brief_sha256": run.brief_sha256,
         "prep_version_id": run.prep_version_id,
         "item_count": run.item_count,
         "created_at": format_rfc3339(run.created_at),
@@ -313,10 +315,13 @@ class PrepRuns:
             found = repository.existing_records(principal_id, kind.value, record_ids)
             if set(record_ids) - found:
                 raise NotFoundError(SafeDetail.EVIDENCE_ID)
-        markdown = render_prep_markdown(request)
-        if len(markdown) > MAX_MEETING_PREP_CHARACTERS:
-            raise InvalidRequestError(SafeDetail.ITEMS)
         run_id = issue_identifier(IdKind.PREP_RUN)
+        markdown = render_prep_markdown(request, run_id=run_id)
+        if len(markdown) > MAX_MEETING_PREP_CHARACTERS:
+            # The brief plus its footer, or the item list, over the prep limit.
+            raise InvalidRequestError(
+                SafeDetail.ITEMS if request.brief_markdown is None else SafeDetail.BRIEF_MARKDOWN
+            )
         self._meetings.update_meeting(
             uow,
             principal_id,
@@ -343,6 +348,7 @@ class PrepRuns:
             prep_version_id=head.prep_version_id,
             item_count=len(request.items),
             created_at=now,
+            brief_sha256=request.brief_sha256,
         )
         items = tuple(
             PrepItemRecord(

@@ -8,9 +8,10 @@ prompt version. Every text here is synthetic.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, time
-from typing import Any
+from typing import Any, Final
 
 import pytest
 
@@ -22,7 +23,9 @@ from my_pa.contracts.ports import (
     MeetingRecordNoteHead,
     PrepExtractionRecord,
 )
+from my_pa.domain.meeting.model import MAX_MEETING_PREP_CHARACTERS
 from my_pa.domain.meeting.prep import (
+    MAX_BRIEF_CHARACTERS,
     PrepField,
     PrepInvalidError,
     PrepPlatform,
@@ -55,6 +58,7 @@ from my_pa.domain.meeting.prep_plan import (
 
 MEETING = "mtg_unitprep00000001"
 PRIOR = "mtg_unitprep00000002"
+RUN = "prun_unitprep00000001"
 
 
 def _items() -> list[dict[str, Any]]:
@@ -93,8 +97,8 @@ def _request(**overrides: Any) -> PrepRunRequest:  # noqa: ANN401
 
 
 def test_the_renderer_is_deterministic_and_reads_only_the_manifest() -> None:
-    first = render_prep_markdown(_request())
-    assert first == render_prep_markdown(_request())
+    first = render_prep_markdown(_request(), run_id=RUN)
+    assert first == render_prep_markdown(_request(), run_id="prun_unitother0001")
     assert first.startswith("# Meeting prep\n\nNo plan cited.\n2 items, 1 expected")
     assert "## 1. RFI 174 answer" in first
     assert "- Why: Open at last occurrence" in first
@@ -104,9 +108,49 @@ def test_the_renderer_is_deterministic_and_reads_only_the_manifest() -> None:
         "2026-11-30T12:00:00.000Z, query `spq_0123456789ab`"
     ) in first
     assert "- Expected to be discussed: no" in first
-    assert first.endswith("_Rendered by prep_render_v1._\n")
-    cited = render_prep_markdown(_request(plan_id="pplan_unitprep0001", plan_version=3))
+    assert first.endswith("_Rendered by prep_render_v2._\n")
+    assert RUN not in first
+    cited = render_prep_markdown(_request(plan_id="pplan_unitprep0001", plan_version=3), run_id=RUN)
     assert "Plan `pplan_unitprep0001` version 3." in cited
+
+
+BRIEF: Final = "# Purpose\n\nAgree the crane pad.\n\n## Sources\n\n- [1] RFI 174\n"
+
+
+def test_a_brief_is_stored_verbatim_with_one_deterministic_footer() -> None:
+    """`prep_render_v2`: the brief byte for byte, the footer, and no item list."""
+    request = _request(brief_markdown=BRIEF)
+    rendered = render_prep_markdown(request, run_id=RUN)
+    assert rendered == render_prep_markdown(_request(brief_markdown=BRIEF), run_id=RUN)
+    assert rendered == (
+        f"{BRIEF}\n\n_Prep run {RUN}: 2 items, 1 expected to be discussed (prep_render_v2)._"
+    )
+    assert "RFI 174 answer" not in rendered
+
+
+def test_the_content_digest_includes_the_brief() -> None:
+    """Same items, another brief: another run; the same pair: the same digest."""
+    plain = _request()
+    briefed = _request(brief_markdown=BRIEF)
+    assert plain.brief_sha256 is None
+    assert briefed.brief_sha256 == hashlib.sha256(BRIEF.encode()).hexdigest()
+    assert briefed.content_sha256 != plain.content_sha256
+    assert briefed.content_sha256 == _request(brief_markdown=BRIEF).content_sha256
+    assert briefed.content_sha256 != _request(brief_markdown=BRIEF + "x").content_sha256
+
+
+@pytest.mark.parametrize("brief", ["", "  \n\t ", "y" * (MAX_BRIEF_CHARACTERS + 1), 7])
+def test_a_blank_overlong_or_non_text_brief_is_refused(brief: object) -> None:
+    with pytest.raises(PrepInvalidError) as refused:
+        _request(brief_markdown=brief)
+    assert refused.value.field is PrepField.BRIEF_MARKDOWN
+
+
+def test_a_brief_at_the_ceiling_fits_the_prep_limit_with_its_footer() -> None:
+    rendered = render_prep_markdown(
+        _request(brief_markdown="y" * MAX_BRIEF_CHARACTERS), run_id="prun_" + "a" * 64
+    )
+    assert len(rendered) <= MAX_MEETING_PREP_CHARACTERS
 
 
 def test_the_content_digest_is_the_manifest_and_order_matters() -> None:

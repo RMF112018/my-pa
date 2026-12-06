@@ -15,9 +15,17 @@ caller's own partition before anything is stored (AC2.1). A SharePoint ref is
 stored exactly as reported (an `https` URL, the drive item id, title, last
 modified instant and the plan query that found it) and never fetched (D-4).
 
+**The brief (`prep_render_v2`).** A client may also send `brief_markdown`, the
+formatted, cited brief it wrote (1..300,000 code points, nonblank). With one,
+the Meeting's prep is that brief verbatim plus one deterministic footer line
+naming the run (`render_prep_markdown`); the items stay on the run, the
+machine-readable manifest of what the brief expects to come up, readable
+through `prep.run.read`. Without one, the prep is the item list, as before.
+
 **Idempotent by content.** `PrepRunRequest.content_sha256` is the SHA-256 of
-the canonical manifest document (sorted keys, items in order), so the same
-manifest for the same Meeting is the same run whoever sends it.
+the canonical manifest document (sorted keys, items in order, and the brief's
+SHA-256 or null), so the same items and brief for the same Meeting are the
+same run whoever sends it, and the same items with another brief a new run.
 
 **Platforms.** `prep_platform` is derived from the authenticated OAuth client
 (`parse_client_platforms`: the operator's `platform=client_id` list), never
@@ -41,6 +49,7 @@ from my_pa.domain.common.identifiers import IdKind, InvalidIdentifierError, vali
 from my_pa.domain.common.time import ensure_utc, format_rfc3339
 
 __all__ = [
+    "MAX_BRIEF_CHARACTERS",
     "MAX_EVIDENCE_PER_ITEM",
     "MAX_ITEM_RATIONALE_CHARACTERS",
     "MAX_ITEM_TITLE_CHARACTERS",
@@ -65,8 +74,11 @@ __all__ = [
     "render_prep_markdown",
 ]
 
-#: The rule the rendering follows; stored on every run.
-PREP_RENDER_RULE: Final = "prep_render_v1"
+#: The rule the rendering follows; stored on every run. `prep_render_v2`: a
+#: brief, when sent, verbatim with a footer line; otherwise the item list.
+PREP_RENDER_RULE: Final = "prep_render_v2"
+#: The longest `brief_markdown`, in code points.
+MAX_BRIEF_CHARACTERS: Final = 300_000
 #: The item and evidence validation rule; stored on every run.
 PREP_ITEM_RULE: Final = "prep_items_v1"
 
@@ -206,6 +218,7 @@ class PrepField(StrEnum):
     SHAREPOINT_LAST_MODIFIED = "sharepoint_last_modified"
     SHAREPOINT_QUERY_ID = "sharepoint_query_id"
     TERMS = "terms"
+    BRIEF_MARKDOWN = "brief_markdown"
 
 
 class PrepInvalidError(ValueError):
@@ -384,6 +397,7 @@ class PrepRunRequest:
     plan_id: str | None
     plan_version: int | None
     items: tuple[PrepItemInput, ...]
+    brief_markdown: str | None = None
 
     @classmethod
     def build(
@@ -393,6 +407,7 @@ class PrepRunRequest:
         plan_id: object,
         plan_version: object,
         items: object,
+        brief_markdown: object = None,
     ) -> PrepRunRequest:
         """The request, or `PrepInvalidError` naming the first bad field."""
         meeting = _opaque(meeting_id, IdKind.MEETING, PrepField.MEETING_ID)
@@ -410,7 +425,16 @@ class PrepRunRequest:
         if not 1 <= len(items) <= MAX_PREP_ITEMS:
             raise PrepInvalidError(PrepField.ITEMS)
         built = tuple(PrepItemInput.build(item) for item in items)
-        return cls(meeting_id=meeting, plan_id=plan, plan_version=version, items=built)
+        brief: str | None = None
+        if brief_markdown is not None:
+            brief = _brief(brief_markdown)
+        return cls(
+            meeting_id=meeting,
+            plan_id=plan,
+            plan_version=version,
+            items=built,
+            brief_markdown=brief,
+        )
 
     def manifest_document(self) -> dict[str, object]:
         """The canonical manifest: what the content digest and the rendering read."""
@@ -419,7 +443,20 @@ class PrepRunRequest:
             "plan_id": self.plan_id,
             "plan_version": self.plan_version,
             "items": [item.document() for item in self.items],
+            "brief_sha256": self.brief_sha256,
         }
+
+    @property
+    def brief_sha256(self) -> str | None:
+        """The SHA-256 of `brief_markdown`'s UTF-8 bytes, or `None` without one."""
+        if self.brief_markdown is None:
+            return None
+        return hashlib.sha256(self.brief_markdown.encode("utf-8")).hexdigest()
+
+    @property
+    def expected_count(self) -> int:
+        """How many items the client expects to be discussed."""
+        return sum(1 for item in self.items if item.expected_discussion)
 
     @property
     def content_sha256(self) -> str:
@@ -439,6 +476,19 @@ class PrepRunRequest:
         return {kind: tuple(sorted(ids)) for kind, ids in sorted(found.items())}
 
 
+def _brief(value: object) -> str:
+    """`brief_markdown`: 1..300,000 code points, nonblank, stored exactly.
+
+    The `validate_meeting_prep_markdown` rule at the brief's own ceiling: the
+    footer `render_prep_markdown` adds must still fit the 400,000 prep limit.
+    """
+    if not isinstance(value, str) or not 1 <= len(value) <= MAX_BRIEF_CHARACTERS:
+        raise PrepInvalidError(PrepField.BRIEF_MARKDOWN)
+    if all(character.isspace() for character in value):
+        raise PrepInvalidError(PrepField.BRIEF_MARKDOWN)
+    return value
+
+
 def _flat(text: str) -> str:
     return _WHITESPACE.sub(" ", text).strip()
 
@@ -455,20 +505,29 @@ def _evidence_line(ref: EvidenceRef) -> str:
     return ", ".join(parts)
 
 
-def render_prep_markdown(request: PrepRunRequest) -> str:
-    """The prep text of a manifest (`prep_render_v1`): the same manifest, the same bytes.
+def render_prep_markdown(request: PrepRunRequest, *, run_id: str) -> str:
+    """The prep text of a run (`prep_render_v2`): the same input, the same bytes.
 
-    Items keep their submitted order. Whitespace inside a rationale or a title
-    is collapsed to single spaces; nothing else is rewritten. The result is a
-    valid `meetings.update` prep body (1..400,000 code points, nonblank).
+    With `brief_markdown`, the brief byte for byte, then one footer line:
+    `\n\n_Prep run <run_id>: <n> items, <k> expected to be discussed
+    (prep_render_v2)._` -- the items are not appended. Without one, the item
+    list: items in submitted order, whitespace inside a rationale or a title
+    collapsed to single spaces, nothing else rewritten, and `run_id` unused, so
+    the bytes name nothing minted at submit time. The caller checks the result
+    against the 400,000 code point prep limit.
     """
+    if request.brief_markdown is not None:
+        footer = (
+            f"_Prep run {run_id}: {len(request.items)} items, {request.expected_count} "
+            f"expected to be discussed ({PREP_RENDER_RULE})._"
+        )
+        return f"{request.brief_markdown}\n\n{footer}"
     lines = ["# Meeting prep", ""]
     if request.plan_id is not None:
         lines.append(f"Plan `{request.plan_id}` version {request.plan_version}.")
     else:
         lines.append("No plan cited.")
-    expected = sum(1 for item in request.items if item.expected_discussion)
-    lines.append(f"{len(request.items)} items, {expected} expected to be discussed.")
+    lines.append(f"{len(request.items)} items, {request.expected_count} expected to be discussed.")
     for ordinal, item in enumerate(request.items, start=1):
         lines.extend(("", f"## {ordinal}. {_flat(item.title)}", ""))
         lines.append(f"- Kind: {item.kind.value}")

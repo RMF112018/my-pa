@@ -13,7 +13,7 @@ Migration `9f3c7d2e5a18` (down `52622d5f6336`, WP-LMR-3) adds four tables in `kn
 | Table | Holds | Guards |
 | --- | --- | --- |
 | `prep_plans` | one row per version of a Meeting's research plan (`plan_id`, `version_number`, the plan document, its digest, the refine terms) | append-only (UPDATE, DELETE, TRUNCATE refused) |
-| `prep_runs` | one submitted prep run: server-derived `prep_platform` and `writer_ref`, the cited plan version, `prep_items_v1` / `prep_render_v1`, the manifest digest (UNIQUE per Meeting: idempotent by content), the prep version it wrote | append-only |
+| `prep_runs` | one submitted prep run: server-derived `prep_platform` and `writer_ref`, the cited plan version, `prep_items_v1` / `prep_render_v2`, the manifest digest over the items and the brief's digest (UNIQUE per Meeting: idempotent by content), the brief's SHA-256 (`brief_sha256`, NULL without a brief), the prep version it wrote | append-only |
 | `prep_items` | the run's items in order, with their evidence refs | append-only |
 | `prep_extractions` | the local-judge extraction ledger, UNIQUE over (record version, model, prompt version) | inserted only |
 
@@ -83,7 +83,7 @@ serialized plan stays under 256 KiB.
 
 ## 3. `prep.run.submit` and `prep.run.read`
 
-`prep.run.submit {meeting_id, items, plan_id?, plan_version?}`: 1 to 40 items,
+`prep.run.submit {meeting_id, items, plan_id?, plan_version?, brief_markdown?}`: 1 to 40 items,
 each `{kind, title, rationale?, expected_discussion?, evidence?}` with kind one
 of `topic`, `open_item`, `rfi`, `submittal`, `constraint`, `decision_pending`,
 `risk`, `follow_up`, and up to 10 evidence refs:
@@ -98,10 +98,25 @@ of `topic`, `open_item`, `rfi`, `submittal`, `constraint`, `decision_pending`,
 The run's `prep_platform` comes from `MY_PA_PREP_CLIENT_PLATFORMS` by the
 authenticated OAuth client (`local` for a local caller, `other` for an unmapped
 client) and `writer_ref` is the client's creator pseudonym; a `prep_platform` or
-`writer_ref` in the payload is ignored. The items are rendered (`prep_render_v1`)
+`writer_ref` in the payload is ignored. The prep is rendered by `prep_render_v2`
 and written as the Meeting's new prep version through `meetings.update`'s path
-(server key `prep.run.submit:<run_id>`), in the same transaction as the run. The
-same manifest again answers `outcome: replayed` with the stored run; there is no
+(server key `prep.run.submit:<run_id>`), in the same transaction as the run:
+
+- with `brief_markdown` (the client's full formatted, cited brief, 1..300,000
+  code points, nonblank), the stored prep is the brief verbatim plus one footer
+  line, `\n\n_Prep run <run_id>: <n> items, <k> expected to be discussed
+  (prep_render_v2)._`; the items are not appended and stay on the run (the
+  machine-readable manifest of what the brief expects to come up, readable
+  through `prep.run.read`). The run stores the brief's SHA-256, not the brief:
+  the prep version it wrote holds the text;
+- without one, the prep is the item list (title, kind, expected discussion,
+  rationale and evidence per item), as `prep_render_v1` rendered it except for
+  its rule line.
+
+The brief plus its footer is checked against the 400,000 code point prep limit
+(`invalid_request` `brief_markdown`). A run-written prep is `gradable` with or
+without a brief. The same items and brief again answer `outcome: replayed` with
+the stored run; the same items with another brief are a new run. There is no
 idempotency key.
 
 `prep.run.read {meeting_id}`: the newest 20 runs with their items, and
@@ -113,7 +128,7 @@ naming one of `items`, `item_kind`, `item_title`, `item_rationale`,
 `expected_discussion`, `evidence`, `evidence_kind`, `evidence_id`,
 `sharepoint_url`, `sharepoint_title`, `sharepoint_drive_item_id`,
 `sharepoint_last_modified`, `sharepoint_query_id`, `plan_id`, `plan_version`,
-`terms`.
+`terms`, `brief_markdown`.
 
 ## 4. The `prep_extraction` step
 

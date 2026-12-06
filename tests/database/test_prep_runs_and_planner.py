@@ -33,6 +33,7 @@ from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import DBAPIError
 
 from my_pa.adapters.normalization import normalize
+from my_pa.application import meeting_prep as meeting_prep_module
 from my_pa.application.errors import ApplicationError
 from my_pa.application.file_workspace import FileWorkspaceApplication
 from my_pa.application.meeting_prep import MAX_PLAN_DOCUMENT_BYTES
@@ -50,7 +51,12 @@ from my_pa.domain.capture.submission import CaptureTransport
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.identity.operation import Capability, permitted_purposes
 from my_pa.domain.identity.principal import Principal, PrincipalKind
-from my_pa.domain.meeting.prep import PrepPlatform, PrepRunRequest, render_prep_markdown
+from my_pa.domain.meeting.prep import (
+    MAX_BRIEF_CHARACTERS,
+    PrepPlatform,
+    PrepRunRequest,
+    render_prep_markdown,
+)
 from my_pa.domain.reports.creator import CreatorKind, derive_creator
 from my_pa.domain.reports.transfer import client_ref_of
 from my_pa.domain.source.registry import issue_identifier
@@ -642,7 +648,8 @@ def test_a_submitted_run_is_stored_rendered_and_becomes_the_prep(world: World) -
         derive_creator(CreatorKind.REMOTE_CLIENT, CLAUDE_CLIENT)
     )
     assert (run["plan_id"], run["plan_version"]) == (plan["plan_id"], 1)
-    assert run["rules"] == {"item_rule": "prep_items_v1", "render_rule": "prep_render_v1"}
+    assert run["rules"] == {"item_rule": "prep_items_v1", "render_rule": "prep_render_v2"}
+    assert run["brief_sha256"] is None
     assert [item["kind"] for item in run["items"]] == ["rfi", "decision_pending"]
     sharepoint = run["items"][0]["evidence"][1]
     assert sharepoint["url"].endswith("RFI-174.pdf") and sharepoint["query_id"].startswith("spq_")
@@ -652,7 +659,8 @@ def test_a_submitted_run_is_stored_rendered_and_becomes_the_prep(world: World) -
             plan_id=plan["plan_id"],
             plan_version=1,
             items=payload["items"],
-        )
+        ),
+        run_id=run["run_id"],
     )
     assert world.prep_digest(upcoming) == hashlib.sha256(expected.encode()).hexdigest()
     read = world.ok("prep.run.read", {"meeting_id": upcoming})
@@ -696,6 +704,75 @@ def test_the_same_manifest_again_is_replayed_with_no_second_prep(world: World) -
     assert again["run"] == first["run"]
     assert world.count(prep_runs) == 1 and world.count(prep_items) == 2
     assert world.count(meeting_prep_versions) == versions
+
+
+BRIEF = (
+    "# Purpose\n\nAgree the crane pad.\n\n## Waiting on others\n\n- RFI 174 [1]\n\n"
+    "## Sources\n\n[1] RFI 174\n"
+)
+
+
+def test_a_brief_is_the_prep_verbatim_with_its_footer_and_the_items_stay_on_the_run(
+    world: World,
+) -> None:
+    """`prep_render_v2`: the stored prep is the brief and one footer line; still gradable."""
+    upcoming, prior = world.series()
+    answer = world.ok("prep.run.submit", _submission(upcoming, prior, brief_markdown=BRIEF))
+
+    run = answer["run"]
+    assert answer["outcome"] == "created"
+    assert run["brief_sha256"] == hashlib.sha256(BRIEF.encode()).hexdigest()
+    assert [item["title"] for item in run["items"]] == ["RFI 174 answer due Friday", "Crane pad"]
+    stored = (
+        f"{BRIEF}\n\n_Prep run {run['run_id']}: 2 items, 1 expected to be discussed "
+        "(prep_render_v2)._"
+    )
+    assert world.prep_digest(upcoming) == hashlib.sha256(stored.encode()).hexdigest()
+    with world.engine.connect() as connection:
+        held = connection.execute(select(prep_runs.c.brief_sha256)).scalar_one()
+    assert held == run["brief_sha256"]
+    read = world.ok("prep.run.read", {"meeting_id": upcoming})
+    assert read["current_prep"]["gradability"] == "gradable"
+    assert read["runs"][0]["items"] == run["items"]
+
+
+def test_the_same_items_with_another_brief_are_a_new_run_and_the_same_pair_replays(
+    world: World,
+) -> None:
+    upcoming, prior = world.series()
+    first = world.ok("prep.run.submit", _submission(upcoming, prior, brief_markdown=BRIEF))
+    replay = world.ok("prep.run.submit", _submission(upcoming, prior, brief_markdown=BRIEF))
+    other = world.ok(
+        "prep.run.submit", _submission(upcoming, prior, brief_markdown=BRIEF + "\nMore.")
+    )
+    plain = world.ok("prep.run.submit", _submission(upcoming, prior))
+
+    assert replay["outcome"] == "replayed" and replay["run"] == first["run"]
+    assert other["outcome"] == "created" and plain["outcome"] == "created"
+    assert len({first["run"]["run_id"], other["run"]["run_id"], plain["run"]["run_id"]}) == 3
+    assert world.count(prep_runs) == 3
+
+
+def test_an_overlong_or_blank_brief_is_refused_and_nothing_is_stored(world: World) -> None:
+    upcoming, prior = world.series()
+    for brief in ("y" * (MAX_BRIEF_CHARACTERS + 1), " \n "):
+        assert world.refused(
+            "prep.run.submit", _submission(upcoming, prior, brief_markdown=brief)
+        ) == ("invalid_request", ["brief_markdown"])
+    assert world.count(prep_runs) == 0
+
+
+def test_a_brief_and_its_footer_over_the_prep_limit_are_refused(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The combined check, reached by lowering the prep limit the submit path reads."""
+    upcoming, prior = world.series()
+    monkeypatch.setattr(meeting_prep_module, "MAX_MEETING_PREP_CHARACTERS", len(BRIEF) + 10)
+    assert world.refused("prep.run.submit", _submission(upcoming, prior, brief_markdown=BRIEF)) == (
+        "invalid_request",
+        ["brief_markdown"],
+    )
+    assert world.count(prep_runs) == 0
 
 
 @pytest.mark.parametrize("foreign", [True, False])

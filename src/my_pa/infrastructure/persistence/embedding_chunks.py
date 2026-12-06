@@ -127,6 +127,7 @@ from my_pa.infrastructure.persistence.tables import (
 
 __all__ = [
     "INDEXED_BY_REGISTRY",
+    "ChunkScore",
     "NearestHit",
     "SourceScore",
     "SqlChunkRepository",
@@ -210,6 +211,16 @@ class SourceScore:
     source_kind: str
     source_id: str
     score: float
+
+
+@dataclass(frozen=True, slots=True)
+class ChunkScore:
+    """One chunk of a source and its best score against several query vectors (WP-SUS-2)."""
+
+    chunk_no: int
+    score: float
+    locator: Mapping[str, object] | None
+    text_digest: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -971,6 +982,21 @@ class SqlChunkRepository:
                 self._connection.execute(insert(chunks), group)
         return len(pieces)
 
+    def current_versions(
+        self, principal_id: str, kind: SemanticSourceKind, source_ids: Sequence[str]
+    ) -> dict[str, str]:
+        """The current version of each named source of `kind` (absent ones are missing)."""
+        found: dict[str, str] = {}
+        for batch in _batches(list(source_ids)):
+            inner = _READERS[kind].statement(capture_context(principal_id)).subquery()
+            rows = self._connection.execute(
+                select(inner.c.source_id, inner.c.source_version).where(
+                    inner.c.source_id.in_(list(batch))
+                )
+            ).all()
+            found.update({row.source_id: row.source_version for row in rows})
+        return found
+
     def source_vectors(
         self,
         principal_id: str,
@@ -1142,6 +1168,109 @@ class SqlChunkRepository:
             for (kind, source_id), score in sorted(
                 best.items(), key=lambda item: (-item[1], item[0])
             )
+        ]
+
+    def nearest_chunks(
+        self,
+        principal_id: str,
+        query_vectors: Sequence[Sequence[float]],
+        *,
+        model: str,
+        kind: SemanticSourceKind,
+        source_id: str,
+    ) -> list[ChunkScore]:
+        """Every chunk of one source, scored by its best cosine to any query vector (WP-SUS-2).
+
+        The standup signal pass's transcript read: the chunks of one transcript
+        under `model`, each with its locator and text digest, best first (ties by
+        chunk number). The caller narrows them (a speaker's span) and shows the
+        nearest to the judge.
+        """
+        queries = [
+            unpack_vector(pack_vector(vector), len(vector)) for vector in query_vectors if vector
+        ]
+        if not queries:
+            return []
+        statement = principal_scoped(
+            select(
+                chunks.c.chunk_no,
+                chunks.c.dims,
+                chunks.c.vector,
+                chunks.c.locator,
+                chunks.c.text_digest,
+            ),
+            chunks,
+            capture_context(principal_id),
+        ).where(
+            chunks.c.source_kind == kind.value,
+            chunks.c.source_id == source_id,
+            chunks.c.model == model,
+        )
+        mul = operator.mul
+        scored: list[ChunkScore] = []
+        for row in self._connection.execute(statement):
+            stored = unpack_vector(row.vector, row.dims)
+            best = max(
+                (sum(map(mul, query, stored)) for query in queries if len(query) == row.dims),
+                default=None,
+            )
+            if best is not None:
+                scored.append(
+                    ChunkScore(
+                        chunk_no=row.chunk_no,
+                        score=best,
+                        locator=row.locator,
+                        text_digest=row.text_digest,
+                    )
+                )
+        return sorted(scored, key=lambda chunk: (-chunk.score, chunk.chunk_no))
+
+    def nearest_among(
+        self,
+        principal_id: str,
+        query_vectors: Sequence[Sequence[float]],
+        *,
+        model: str,
+        kind: SemanticSourceKind,
+        source_ids: Sequence[str],
+        include_derived: bool = False,
+    ) -> list[SourceScore]:
+        """Each named source's best score against any query vector, best first (WP-SUS-2).
+
+        `nearest_sources` for sources the caller has already chosen by identifier
+        (the mail linked to an item's Projects), not by Project: the same scoring,
+        the same dims and derived prefilters. Ties by source id.
+        """
+        queries = [
+            unpack_vector(pack_vector(vector), len(vector)) for vector in query_vectors if vector
+        ]
+        if not queries or not source_ids:
+            return []
+        mul = operator.mul
+        best: dict[str, float] = {}
+        for batch in _batches(list(dict.fromkeys(source_ids))):
+            statement = principal_scoped(
+                select(chunks.c.source_id, chunks.c.dims, chunks.c.vector),
+                chunks,
+                capture_context(principal_id),
+            ).where(
+                chunks.c.source_kind == kind.value,
+                chunks.c.model == model,
+                chunks.c.source_id.in_(list(batch)),
+            )
+            if not include_derived:
+                statement = statement.where(chunks.c.derived == false())
+            for row in self._connection.execute(statement):
+                stored = unpack_vector(row.vector, row.dims)
+                for query in queries:
+                    if len(query) != row.dims:
+                        continue
+                    score = sum(map(mul, query, stored))
+                    if score > best.get(row.source_id, -math.inf):
+                        best[row.source_id] = score
+        return [
+            SourceScore(source_kind=kind.value, source_id=source_id, score=score)
+            for source_id, score in sorted(best.items(), key=lambda item: (-item[1], item[0]))
         ]
 
     def _chunk_details(

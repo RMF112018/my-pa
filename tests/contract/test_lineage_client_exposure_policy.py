@@ -283,15 +283,17 @@ def test_v10_full_plane_targets_with_lineage_and_program_reporting() -> None:
     # management names and the 5 `reports.transfer.*` names (`DATA_REQUIRED`,
     # every plane) add 11; chatllm-data-v15 (WP2-W3) `meetings.provider.bind` adds 1;
     # chatllm-data-v16 (WP3b-S4) the review and the reconcile add 2.
-    assert len(_desired(_planes(**_FULL))) == 187  # PREPLOOP WP1: +2, WP-LMR-2: +1
-    assert len(_desired(_planes(**_FULL, lineage=True))) == 214  # PREPLOOP WP1: +2, LMR-2: +1
+    assert len(_desired(_planes(**_FULL))) == 190  # PREPLOOP WP1: +2, WP-LMR-2: +1, WP-SUS-2: +3
+    assert (
+        len(_desired(_planes(**_FULL, lineage=True))) == 217
+    )  # PREPLOOP WP1: +2, LMR-2: +1, SUS-2: +3
     both = _desired(_planes(**_FULL, lineage=True, program_reporting=True))
-    assert len(both) == 221
+    assert len(both) == 224
     assert both - _desired(_planes(**_FULL)) == EXPOSED
     # Relationship intelligence off (the default planes): the 2 Program reads
     # need the entity plane.
     default = _desired(_planes(constraints=True, lineage=True, program_reporting=True))
-    assert len(default) == 153
+    assert len(default) == 156
     assert default & EXPOSED == EXPOSED - PROGRAM_READS
 
 

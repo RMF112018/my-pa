@@ -556,6 +556,8 @@ def test_canonical_tool_annotations_match_read_and_write_behavior(scene: Scene) 
         Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
         Capability.CONSTRAINT_SIGNALS_REVIEW,
+        # WP-SUS-2: a review decides a standup signal for good.
+        Capability.STANDUP_SIGNALS_REVIEW,
         Capability.SOURCES_ENROLL,
         Capability.CAPTURE_CREATE,
         Capability.CAPTURE_REVISE,
@@ -798,6 +800,8 @@ def test_canonical_tool_annotations_match_read_and_write_behavior(scene: Scene) 
         # WP-CEREF: unbind retires a pairing, a destructive write; bind is additive.
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
         Capability.CONSTRAINT_SIGNALS_REVIEW,
+        # WP-SUS-2: a review decides a standup signal for good (never drafted again).
+        Capability.STANDUP_SIGNALS_REVIEW,
         # PREPLOOP WP1: an attach moves which transcript version is current.
         Capability.MEETINGS_TRANSCRIPT_ATTACH,
     }

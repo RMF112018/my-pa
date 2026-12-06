@@ -152,41 +152,42 @@
       "c4a8e2f7d913",
       "21384d55cef8",
       "52622d5f6336",
-      "361d8c179150"
+      "361d8c179150",
+      "cbec1fa7014e"
     ],
     "heads": [
-      "361d8c179150"
+      "cbec1fa7014e"
     ],
-    "revision_files": 152
+    "revision_files": 153
   },
   "census": {
-    "architecture": 10994,
-    "database": 8037,
+    "architecture": 11050,
+    "database": 8055,
     "evaluation": 2,
-    "fast_collected": 60992,
+    "fast_collected": 62014,
     "fast_skipped": 138,
-    "mypy_files": 869,
-    "src_modules": 651,
-    "test_modules": 1191
+    "mypy_files": 875,
+    "src_modules": 656,
+    "test_modules": 1196
   },
   "chatllm": {
     "classes": {
       "CHATLLM_COMPATIBILITY_ONLY": 2,
       "CHATLLM_CONTROL_PLANE_EXCLUDED": 33,
       "CHATLLM_DATA_CONDITIONAL": 200,
-      "CHATLLM_DATA_REQUIRED": 91,
+      "CHATLLM_DATA_REQUIRED": 94,
       "CHATLLM_OPERATOR_DECISION_REQUIRED": 2,
       "CHATLLM_RETIRED": 0
     },
-    "policy_sha256": "f9ec4f3d07ff9e06a17bab99d9aff50a62f90567341de3a3ac640deb6b9fcb85",
-    "version": "chatllm-data-v26"
+    "policy_sha256": "fbfafb1e99932bf34471b45b1ddc77dbbff08a59cc62864eb2f24b6dbba89360",
+    "version": "chatllm-data-v27"
   },
   "counts": {
-    "alembic_revisions": 152,
-    "capability": 328,
-    "chatllm_policy_entries": 328,
-    "id_kind": 202,
-    "purpose": 77,
+    "alembic_revisions": 153,
+    "capability": 331,
+    "chatllm_policy_entries": 331,
+    "id_kind": 204,
+    "purpose": 79,
     "safe_detail": 498
   },
   "vocabulary": {
@@ -508,6 +509,9 @@
       "sources.list",
       "sources.metadata",
       "sources.status",
+      "standup_signals.list",
+      "standup_signals.pack",
+      "standup_signals.review",
       "tasks.bulk_confirm",
       "tasks.bulk_preview",
       "tasks.comments.create",
@@ -722,7 +726,9 @@
       "cxr",
       "csg",
       "mtr",
-      "stls"
+      "stls",
+      "stsg",
+      "stsr"
     ],
     "purpose": [
       "bounded_enrollment",
@@ -799,6 +805,8 @@
       "security_validation",
       "semantic_search_read",
       "source_inspection",
+      "standup_signals_authoring",
+      "standup_signals_read",
       "status_observation",
       "task_authoring",
       "task_read"

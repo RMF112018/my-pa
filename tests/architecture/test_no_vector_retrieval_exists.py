@@ -296,6 +296,13 @@ SANCTIONED_VECTOR_READERS: Final = {
         "choose the five the local judge is shown; it serves no capability and "
         "returns no hit to a caller, only signals a person reviews through constraint_signals.*"
     ),
+    "src/my_pa/application/standup_signals.py": (
+        "WP-SUS-2 standup update signals (owner-approved plan 2026-12-06): ranks a "
+        "standup's transcript chunks (nearest_chunks), the mail linked to an item's "
+        "Projects (nearest_among) and earlier notes (nearest) against the item's stored "
+        "vectors to choose what the local judge is shown; it returns no hit to a caller, "
+        "only drafts a person reviews through standup_signals.*"
+    ),
 }
 #: The capability the sanctioned retrieval serves. Exact.
 SANCTIONED_VECTOR_CAPABILITIES: Final = ("knowledge.semantic_search",)
@@ -526,7 +533,7 @@ def test_the_vocabularies_are_closed_at_the_sizes_they_declare() -> None:
     assert len(PORTED_VECTOR_NAMES) == 27
     assert len(SANCTIONED_VECTOR_NAMES) == 4
     assert len(SANCTIONED_VECTOR_MODULES) == 1
-    assert len(SANCTIONED_VECTOR_READERS) == 4
+    assert len(SANCTIONED_VECTOR_READERS) == 5
     assert len(SANCTIONED_VECTOR_CAPABILITIES) == 1
 
 

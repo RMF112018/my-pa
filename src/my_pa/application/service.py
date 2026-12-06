@@ -297,11 +297,13 @@ from my_pa.application.commands import (
     ListScheduleSeriesMatchDecisions,
     ListSituations,
     ListSources,
+    ListStandupSignals,
     ListTaskComments,
     ListTasks,
     ListUnresolvedMentions,
     MergeEntities,
     ObserveEntityMention,
+    PackStandupSignals,
     PlaceReportHold,
     PlanLineageBackfill,
     PrepareContext,
@@ -395,6 +397,7 @@ from my_pa.application.commands import (
     RevealSubject,
     ReviewConstraintSignals,
     ReviewMeetingProviders,
+    ReviewStandupSignals,
     ReviseCapture,
     ReviseEntityAddress,
     ReviseEntityAffiliation,
@@ -767,6 +770,10 @@ from my_pa.application.semantic_search import (
     prepare_query,
     semantic_search,
 )
+from my_pa.application.standup_signals import SignalStore as StandupSignalStore
+from my_pa.application.standup_signals import list_payload as standup_list_payload
+from my_pa.application.standup_signals import pack_payload as standup_pack_payload
+from my_pa.application.standup_signals import review_payload as standup_review_payload
 from my_pa.application.tasks import (
     TaskManagementService,
     TaskMutationReceipt,
@@ -3614,6 +3621,20 @@ _COMMUNICATIONS_TRUST_BASIS: Final = ("principal_partition",)
 #: Project-report reads WP4P-S4: the reads answer derived rows of the acting
 #: Principal's own partition.
 _PROJECT_REPORTS_TRUST_BASIS: Final = ("principal_partition",)
+#: WP-SUS-2: standup signals are drafts the local model and the notebook rules
+#: derived from the Principal's own records.
+_STANDUP_SIGNALS_TRUST_BASIS: Final = ("local_model_draft", "principal_partition")
+
+
+def _standup_disclosure(at: datetime) -> Disclosure:
+    """A standup signal read: derived drafts, bound to the records they cite."""
+    return unenrolled_disclosure(at).model_copy(
+        update={
+            "trust": Trust(
+                level=TrustLevel.SOURCE_BOUND_DERIVED, basis=_STANDUP_SIGNALS_TRUST_BASIS
+            )
+        }
+    )
 
 
 @contextmanager
@@ -5197,6 +5218,7 @@ class ApplicationService:
         local_model: LocalModelPort | None = None,
         local_model_embed_model: str = "",
         semantic_index: Callable[[], AbstractContextManager[SemanticIndex]] | None = None,
+        standup_signals: Callable[[], AbstractContextManager[StandupSignalStore]] | None = None,
     ) -> None:
         self._unit_of_work = unit_of_work
         #: WP-LMR-2: the owner's local model (`None` -- the default, and always
@@ -5207,6 +5229,10 @@ class ApplicationService:
         self._local_model = local_model
         self._local_model_embed_model = local_model_embed_model
         self._semantic_index = semantic_index
+        #: WP-SUS-2: the standup signal store factory (`None` -- the default, and
+        #: always in a restricted composition -- makes the three
+        #: `standup_signals.*` names answer `unavailable`).
+        self._standup_signals = standup_signals
         #: PREPLOOP WP1: `MY_PA_MEETING_TRANSCRIPTS_WORKSPACE_ID` and
         #: `MY_PA_MEETING_TRANSCRIPTS_PREFIX`. `None` -- the default -- is the
         #: attach off: `meetings.transcript.attach` answers `unavailable`, and so
@@ -18661,6 +18687,72 @@ class ApplicationService:
         )
         return _Result(payload=payload, disclosure=disclosure)
 
+    # ---- standup update signals (WP-SUS-2) -----------------------------------------
+
+    def _standup_store(self) -> Callable[[], AbstractContextManager[StandupSignalStore]]:
+        if self._standup_signals is None:
+            raise UnavailableError(SafeDetail.MEETING_ID)
+        return self._standup_signals
+
+    def _standup_signals_pack(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        command: PackStandupSignals,
+    ) -> _Result:
+        """`standup_signals.pack`: one page of a standup's update pack."""
+        del unit_of_work
+        require_read_grant(authorization.capability_grants, command.capability)
+        payload = standup_pack_payload(
+            self._standup_store(),
+            authorization.principal.principal_id,
+            meeting_id=command.meeting_id,
+            team_member=command.team_member,
+            project=command.project,
+            cursor=command.cursor,
+            limit=command.limit,
+        )
+        return _Result(payload=payload, disclosure=_standup_disclosure(authorization.at))
+
+    def _standup_signals_list(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        command: ListStandupSignals,
+    ) -> _Result:
+        """`standup_signals.list`: one page of a standup's stored signals."""
+        del unit_of_work
+        require_read_grant(authorization.capability_grants, command.capability)
+        payload = standup_list_payload(
+            self._standup_store(),
+            authorization.principal.principal_id,
+            meeting_id=command.meeting_id,
+            state=command.state,
+            signal_kind=command.signal_kind,
+            limit=command.limit,
+            cursor=command.cursor,
+        )
+        return _Result(payload=payload, disclosure=_standup_disclosure(authorization.at))
+
+    def _standup_signals_review(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        command: ReviewStandupSignals,
+    ) -> _Result:
+        """`standup_signals.review`: apply or dismiss signals, one outcome each."""
+        del unit_of_work
+        require_write_grant(authorization.capability_grants, command.capability)
+        by_client = authorization.authenticated_client_id is not None
+        payload = standup_review_payload(
+            self._standup_store(),
+            authorization.principal.principal_id,
+            command.reviews,
+            origin="client" if by_client else "operator",
+            at=authorization.at,
+        )
+        return _Result(payload=payload, disclosure=unenrolled_disclosure(authorization.at))
+
     def _files(
         self, unit_of_work: UnitOfWork, authorization: Authorization, command: Command
     ) -> _Result:
@@ -20762,6 +20854,9 @@ _HANDLERS: Final[Mapping[Capability, Callable[..., _Result]]] = MappingProxyType
         Capability.MEETINGS_RECORD_READ: ApplicationService._meetings_record_read,
         # WP-LMR-2: no switch; the local model absent or asleep is `unavailable`.
         Capability.KNOWLEDGE_SEMANTIC_SEARCH: ApplicationService._knowledge_semantic_search,
+        Capability.STANDUP_SIGNALS_PACK: ApplicationService._standup_signals_pack,
+        Capability.STANDUP_SIGNALS_LIST: ApplicationService._standup_signals_list,
+        Capability.STANDUP_SIGNALS_REVIEW: ApplicationService._standup_signals_review,
         Capability.ISSUES_CREATE: ApplicationService._issues_create,
         Capability.ISSUES_READ: ApplicationService._issues_read,
         Capability.ISSUES_LIST: ApplicationService._issues_list,

@@ -1335,6 +1335,20 @@ class Capability(StrEnum):
     #: the caller also holds that kind's own read capability
     #: (`application.semantic_search.SOURCE_KIND_READS`).
     KNOWLEDGE_SEMANTIC_SEARCH = "knowledge.semantic_search"
+    #: WP-SUS-2: standup update signals. The server reads each standup's notebook
+    #: transcription, transcript and related mail against the live items of the
+    #: standup tracking list and drafts what changed; the client reviews the
+    #: drafts and writes the list itself (the server never does). **Its own
+    #: family, `standup_signals`:** a signal is neither a Meeting nor a message.
+    #: `pack` (one compact, paged update pack per standup) and `list` (the stored
+    #: signals) map to `Purpose.STANDUP_SIGNALS_READ`; `review` (apply or
+    #: dismiss, compare-and-swap on the version read) maps to
+    #: `Purpose.STANDUP_SIGNALS_AUTHORING`, and each to nothing else. `pack` is
+    #: also the read that admits `standup_item` to `knowledge.semantic_search`.
+    #: Scopeless; not operator-only; no switch.
+    STANDUP_SIGNALS_PACK = "standup_signals.pack"
+    STANDUP_SIGNALS_LIST = "standup_signals.list"
+    STANDUP_SIGNALS_REVIEW = "standup_signals.review"
 
 
 class NativeSourceCapability(StrEnum):
@@ -2113,6 +2127,10 @@ _PERMITTED_PURPOSES: Mapping[AuthorizedCapability, frozenset[Purpose]] = Mapping
         ),
         # WP-LMR-2: a cross-plane read with the one purpose of its own.
         Capability.KNOWLEDGE_SEMANTIC_SEARCH: frozenset({Purpose.SEMANTIC_SEARCH_READ}),
+        # WP-SUS-2: the two reads and the review, each with its one purpose.
+        Capability.STANDUP_SIGNALS_PACK: frozenset({Purpose.STANDUP_SIGNALS_READ}),
+        Capability.STANDUP_SIGNALS_LIST: frozenset({Purpose.STANDUP_SIGNALS_READ}),
+        Capability.STANDUP_SIGNALS_REVIEW: frozenset({Purpose.STANDUP_SIGNALS_AUTHORING}),
         NativeSourceCapability.DISCOVER: frozenset({Purpose.SOURCE_INSPECTION}),
         NativeSourceCapability.CONFIGURE: frozenset({Purpose.BOUNDED_ENROLLMENT}),
         NativeSourceCapability.PREFLIGHT: frozenset({Purpose.SECURITY_VALIDATION}),
@@ -2281,6 +2299,8 @@ _WRITE_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
         # WP-CSIG: a review changes a signal's state and may link evidence.
         Capability.CONSTRAINT_SIGNALS_REVIEW,
+        # WP-SUS-2: a review changes a standup signal's state.
+        Capability.STANDUP_SIGNALS_REVIEW,
         # WP-MTG-04. The three Meeting writes change product-owned state; the
         # three Meeting reads are deliberately absent, which keeps their
         # generated MCP tools annotated `read_only_hint`.

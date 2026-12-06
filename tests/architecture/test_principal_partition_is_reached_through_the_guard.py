@@ -191,6 +191,11 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # `principal_scoped`, every INSERT (the ON CONFLICT snapshot included)
         # `principal_bound_values`. No join, no UPDATE, no DELETE.
         "infrastructure/persistence/standup_snapshots.py",
+        # WP-SUS-2's standup signal runs and signals: every SELECT composes
+        # `principal_scoped`, each join `matching_partition_criterion`, the UPDATEs
+        # and the superseded-signal DELETE `partition_criterion`, every INSERT
+        # `principal_bound_values`.
+        "infrastructure/persistence/standup_signals.py",
         # Project reports WP3P-S3's raw-export, derivation and binding rows, in
         # the same shape: every SELECT and UPDATE composes `_mine` (the
         # current-derivations view included), every INSERT (the get-or-create
@@ -568,6 +573,14 @@ PER_MODULE_ONLY: Final = {
         "transcript tables it reads (the Meeting candidates come from the Meeting "
         "repository's own partitioned read), every INSERT `principal_bound_values`; it "
         "never updates or deletes."
+    ),
+    "infrastructure/persistence/standup_signals.py": (
+        "WP-SUS-2: every SELECT composes `principal_scoped` over the run, signal, Meeting, "
+        "transcript and snapshot tables it reads (the Meeting-to-snapshot and "
+        "Meeting-to-transcript subqueries `matching_partition_criterion`), the run and "
+        "review UPDATEs and the superseded-signal DELETE `partition_criterion`, every "
+        "INSERT `principal_bound_values`; the linked-message read is the Constraint "
+        "signal module's own partitioned read."
     ),
     "infrastructure/persistence/constraint_external_refs.py": (
         "WP-CEREF: every SELECT composes `principal_scoped` over the pairing table "

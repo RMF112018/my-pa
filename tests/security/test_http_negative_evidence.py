@@ -110,6 +110,10 @@ from tests.semantic_search_samples import (
     SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD,
     semantic_search_payloads,
 )
+from tests.standup_signals_samples import (
+    STANDUP_SIGNALS_UNAVAILABLE_ON_EMPTY_WORLD,
+    standup_signals_payloads,
+)
 from tests.wire import Reply, Wire, serve
 
 from my_pa.adapters.http import (
@@ -188,7 +192,7 @@ INJECTED_DOCUMENT = (
 
 #: PREPLOOP WP1 (no transcript folder) and WP-LMR-2 (no local model): `503` here.
 _UNAVAILABLE_HERE = MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD | (
-    SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD
+    SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD | STANDUP_SIGNALS_UNAVAILABLE_ON_EMPTY_WORLD
 )
 
 
@@ -1850,6 +1854,7 @@ def payloads_for(marked: Scene, record: KnowledgeRecord) -> dict[Capability, dic
         **meeting_context_payloads("wire"),
         **meeting_record_payloads("wire"),
         **semantic_search_payloads("wire"),
+        **standup_signals_payloads("wire"),
         **status_override_payloads("wire"),
     }
 
@@ -2630,6 +2635,8 @@ SCOPED_CAPABILITIES = [
         *MEETING_RECORD_CAPABILITIES,
         # WP-LMR-2: semantic search (scopeless; the caller's own index).
         *SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD,
+        # WP-SUS-2: standup signals (scopeless; the caller's own standups).
+        *STANDUP_SIGNALS_UNAVAILABLE_ON_EMPTY_WORLD,
     }
 ]
 

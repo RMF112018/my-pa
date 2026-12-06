@@ -217,11 +217,13 @@ from my_pa.application.commands import (
     ListScheduleSeries,
     ListSituations,
     ListSources,
+    ListStandupSignals,
     ListTaskComments,
     ListTasks,
     ListUnresolvedMentions,
     MergeEntities,
     ObserveEntityMention,
+    PackStandupSignals,
     PlaceReportHold,
     PlanLineageBackfill,
     PrepareContext,
@@ -296,6 +298,7 @@ from my_pa.application.commands import (
     RevealSubject,
     ReviewConstraintSignals,
     ReviewMeetingProviders,
+    ReviewStandupSignals,
     ReviseCapture,
     ReviseEntityAddress,
     ReviseEntityAffiliation,
@@ -1043,6 +1046,18 @@ def commands_for(scene: Scene) -> dict[Capability, Command]:
         ),
         # WP-LMR-2: semantic search (no identifier to mint).
         Capability.KNOWLEDGE_SEMANTIC_SEARCH: SemanticSearch(query="synthetic rain delay"),
+        # WP-SUS-2: standup signals (no identifier to mint; a minted signal id).
+        Capability.STANDUP_SIGNALS_PACK: PackStandupSignals(),
+        Capability.STANDUP_SIGNALS_LIST: ListStandupSignals(),
+        Capability.STANDUP_SIGNALS_REVIEW: ReviewStandupSignals(
+            reviews=(
+                {
+                    "signal_id": issue_identifier(IdKind.STANDUP_SIGNAL),
+                    "decision": "dismiss",
+                    "expected_version": 1,
+                },
+            )
+        ),
         # PC-CM-IMP-WP07's handler-backed Constraint Management mutations, on the same
         # terms: minted identifiers and a version of 1, so a denial test fails on
         # the authority and never on the shape.
@@ -2284,6 +2299,10 @@ SCOPED_CAPABILITIES = [
         Capability.MEETINGS_RECORD_READ,
         # WP-LMR-2: semantic search (scopeless; the caller's own index).
         Capability.KNOWLEDGE_SEMANTIC_SEARCH,
+        # WP-SUS-2: standup signals (scopeless; the caller's own standups).
+        Capability.STANDUP_SIGNALS_PACK,
+        Capability.STANDUP_SIGNALS_LIST,
+        Capability.STANDUP_SIGNALS_REVIEW,
     }
 ]
 
@@ -2671,6 +2690,10 @@ def test_the_capabilities_outside_the_scope_matrix_are_the_domains_own() -> None
         Capability.MEETINGS_RECORD_READ,
         # WP-LMR-2: semantic search (scopeless; the caller's own index).
         Capability.KNOWLEDGE_SEMANTIC_SEARCH,
+        # WP-SUS-2: standup signals (scopeless; the caller's own standups).
+        Capability.STANDUP_SIGNALS_PACK,
+        Capability.STANDUP_SIGNALS_LIST,
+        Capability.STANDUP_SIGNALS_REVIEW,
     }
     excluded = set(Capability) - set(SCOPED_CAPABILITIES)
     assert excluded == {Capability.SOURCES_ENROLL, *scopeless_capabilities}

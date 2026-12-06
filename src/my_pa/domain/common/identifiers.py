@@ -691,6 +691,13 @@ class IdKind(StrEnum):
     #: collides, none is a prefix of `stls` and `stls` is a prefix of none.
     #: Appended last: `IdKind` is append-only.
     STANDUP_LIST_SNAPSHOT = "stls"
+    #: WP-SUS-2: one standup update signal (`standup_signals`) and one signal run
+    #: (`standup_signal_runs`). Checked against every prior member (the
+    #: prefix-freeness assertion in `tests/unit/test_identifiers.py`): neither
+    #: collides, neither is a prefix of another member and none is a prefix of
+    #: them. Appended last: `IdKind` is append-only.
+    STANDUP_SIGNAL = "stsg"
+    STANDUP_SIGNAL_RUN = "stsr"
 
 
 class InvalidIdentifierError(ValueError):

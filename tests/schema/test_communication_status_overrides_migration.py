@@ -193,6 +193,10 @@ def test_the_audit_sets_are_the_previous_sets_plus_exactly_the_new_names() -> No
         "meetings.record.read",
         # WP-LMR-2's semantic search, admitted by `21384d55cef8`.
         "knowledge.semantic_search",
+        # WP-SUS-2's standup signals, admitted by `cbec1fa7014e`.
+        "standup_signals.pack",
+        "standup_signals.list",
+        "standup_signals.review",
     }
     assert after == ({c.value for c in Capability} - later) | {
         c.value for c in NativeSourceCapability
@@ -206,6 +210,9 @@ def test_the_audit_sets_are_the_previous_sets_plus_exactly_the_new_names() -> No
     assert purposes_after == {p.value for p in Purpose} - {
         "meeting_record_read",
         "semantic_search_read",
+        # WP-SUS-2's two standup signal purposes likewise.
+        "standup_signals_read",
+        "standup_signals_authoring",
     }
 
 

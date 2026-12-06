@@ -173,7 +173,8 @@ from __future__ import annotations
 import functools
 import logging
 import os
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -290,6 +291,7 @@ from my_pa.infrastructure.persistence.schedule_scenarios import (
     new_scenario_output,
     new_scenario_version,
 )
+from my_pa.infrastructure.persistence.standup_signals import SqlStandupSignalStore
 from my_pa.infrastructure.persistence.tables import (
     entity_reenrichment_subjects,
     entity_reenrichment_version_watermarks,
@@ -1501,6 +1503,19 @@ def _program_read_factory(engine: Engine) -> Callable[[], ProgramReadUnitOfWork]
     return program_read_unit_of_work
 
 
+def standup_signal_sessions(
+    engine: Engine,
+) -> Callable[[], AbstractContextManager[SqlStandupSignalStore]]:
+    """WP-SUS-2: one transaction per call over the standup signal tables."""
+
+    @contextmanager
+    def session() -> Iterator[SqlStandupSignalStore]:
+        with engine.begin() as connection:
+            yield SqlStandupSignalStore(connection)
+
+    return session
+
+
 def build_gateway_runtime(
     settings: Settings,
     *,
@@ -1835,6 +1850,10 @@ def build_gateway_runtime(
                 if settings.local_model_enabled and data_engine is None
                 else None
             ),
+            # WP-SUS-2: the standup signal tables, never in a restricted composition
+            # (an injected `data_engine` holds no privilege on them). Absent, the
+            # three `standup_signals.*` names answer `unavailable`.
+            standup_signals=standup_signal_sessions(work_engine) if data_engine is None else None,
         ),
         principal=principal,
         authenticate=entra_authenticator(settings, control_engine) if entra else None,

@@ -76,8 +76,8 @@ def _request(**overrides: object) -> SemanticSearchRequest:
 
 
 def test_every_source_kind_names_the_read_capability_that_governs_it() -> None:
-    # WP-SUS-1: `standup_item` is indexed but governed by no read yet (WP-SUS-2).
-    assert set(SOURCE_KIND_READS) == set(SemanticSourceKind) - {K.STANDUP_ITEM}
+    # WP-SUS-2: `standup_item` (indexed since WP-SUS-1) is governed by the pack read.
+    assert set(SOURCE_KIND_READS) == set(SemanticSourceKind)
     assert SOURCE_KIND_READS == {
         K.COMMUNICATION_MESSAGE: Capability.COMMUNICATIONS_READ,
         K.MEETING: Capability.MEETINGS_READ,
@@ -93,6 +93,7 @@ def test_every_source_kind_names_the_read_capability_that_governs_it() -> None:
         K.FILE: Capability.FILES_PREVIEW,
         K.INTELLIGENCE_ARTIFACT: Capability.REPORTS_READ,
         K.SCHEDULE_ACTIVITY: Capability.SCHEDULE_P6_ACTIVITIES_LIST,
+        K.STANDUP_ITEM: Capability.STANDUP_SIGNALS_PACK,
     }
     # The search's own grant never stands in for a kind's read.
     assert Capability.KNOWLEDGE_SEMANTIC_SEARCH not in SOURCE_KIND_READS.values()
@@ -100,31 +101,37 @@ def test_every_source_kind_names_the_read_capability_that_governs_it() -> None:
 
 def test_a_local_caller_searches_every_indexed_kind_the_build_serves() -> None:
     admission = admit_kinds(None, served=ALL_SERVED, grants=None, remote=False)
-    assert admission.searched == tuple(k for k in INDEXED_KINDS if k is not K.STANDUP_ITEM)
+    assert admission.searched == INDEXED_KINDS
     assert set(admission.excluded) == {
         (K.MANAGED_DOCUMENT, ExclusionReason.NOT_INDEXED),
         (K.FILE, ExclusionReason.NOT_INDEXED),
     }
 
 
-def test_an_indexed_kind_without_a_read_capability_is_never_searchable() -> None:
-    """WP-SUS-1: `standup_item` is indexed, but no request may name it until WP-SUS-2."""
-    assert K.STANDUP_ITEM in INDEXED_KINDS
-    assert K.STANDUP_ITEM not in SEARCHABLE_KINDS
-    admission = admit_kinds(None, served=ALL_SERVED, grants=None, remote=False)
-    assert K.STANDUP_ITEM not in admission.searched
-    assert K.STANDUP_ITEM not in dict(admission.excluded)
-    named = admit_kinds([K.STANDUP_ITEM], served=ALL_SERVED, grants=None, remote=False)
-    assert named.searched == ()
-    assert named.excluded == ((K.STANDUP_ITEM, ExclusionReason.NOT_SERVED),)
-    with pytest.raises(InvalidRequestError) as raised:
-        _request(source_kinds=["standup_item"])
-    assert raised.value.allowed_values == {
-        SafeDetail.SOURCE_KINDS: tuple(kind.value for kind in SEARCHABLE_KINDS)
-    }
+def test_a_standup_item_is_searchable_only_with_the_pack_read() -> None:
+    """WP-SUS-2: `standup_item` is governed by `standup_signals.pack`, never by search alone."""
+    assert K.STANDUP_ITEM in SEARCHABLE_KINDS
     enum = SemanticSearch.mcp_payload_properties["source_kinds"]["items"]["enum"]  # type: ignore[index]
-    assert "standup_item" not in enum
+    assert "standup_item" in enum
     assert enum == [kind.value for kind in SEARCHABLE_KINDS]
+    search = (Capability.KNOWLEDGE_SEMANTIC_SEARCH, Purpose.SEMANTIC_SEARCH_READ)
+    bare = admit_kinds([K.STANDUP_ITEM], served=ALL_SERVED, grants=frozenset({search}), remote=True)
+    assert bare.searched == ()
+    assert bare.excluded == ((K.STANDUP_ITEM, ExclusionReason.NOT_GRANTED),)
+    granted = admit_kinds(
+        [K.STANDUP_ITEM],
+        served=ALL_SERVED,
+        grants=frozenset({search, (Capability.STANDUP_SIGNALS_PACK, Purpose.STANDUP_SIGNALS_READ)}),
+        remote=True,
+    )
+    assert granted.searched == (K.STANDUP_ITEM,)
+    unserved = admit_kinds(
+        [K.STANDUP_ITEM],
+        served=ALL_SERVED - {Capability.STANDUP_SIGNALS_PACK},
+        grants=None,
+        remote=False,
+    )
+    assert unserved.excluded == ((K.STANDUP_ITEM, ExclusionReason.NOT_SERVED),)
 
 
 def test_a_kind_whose_read_is_not_served_is_excluded() -> None:
@@ -213,9 +220,8 @@ def test_a_bad_field_is_invalid_request_naming_it(
 def test_an_unknown_kind_lists_the_vocabulary() -> None:
     with pytest.raises(InvalidRequestError) as raised:
         _request(source_kinds=("mail",))
-    # Every kind but the indexed-not-searchable `standup_item` (WP-SUS-1).
     assert raised.value.allowed_values[SafeDetail.SOURCE_KINDS] == tuple(
-        kind.value for kind in SemanticSourceKind if kind is not K.STANDUP_ITEM
+        kind.value for kind in SemanticSourceKind
     )
 
 

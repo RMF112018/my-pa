@@ -85,6 +85,7 @@ from my_pa.infrastructure.persistence.tables import (
 
 __all__ = [
     "SqlSemanticSignalStore",
+    "linked_messages",
     "list_signals",
     "open_constraint_facts",
     "record_scan",
@@ -1103,6 +1104,67 @@ def semantic_participant_projects(
         )
     ).all()
     return sorted(row.project_id for row in rows)
+
+
+def linked_messages(
+    connection: Connection,
+    principal_id: str,
+    project_ids: Sequence[str],
+    *,
+    since: datetime,
+    until: datetime,
+    as_of: datetime,
+    exclude_addresses: Sequence[str] = (),
+    limit: int = 500,
+) -> list[tuple[str, str]]:
+    """Mail in `[since, until)` linked to any of `project_ids`, as `(message_id, project_id)`.
+
+    WP-SUS-2 reuses the semantic sweep's two links unchanged: the conversation link
+    (an undismissed title-rule `match` signal of the Project on the message or its
+    conversation) and the participant link (a sender or recipient other than the
+    owner with a current participation in the Project). A message linked to several
+    of the Projects appears once per Project. Newest first, at most `limit` rows.
+    """
+    if not project_ids:
+        return []
+    context = capture_context(principal_id)
+    joined, signal, linking = _linking_signals(messages)
+    by_conversation = principal_scoped(
+        select(
+            messages.c.message_id,
+            signal.c.project_id.label("project_id"),
+            messages.c.message_time,
+        ).select_from(messages.join(joined, linking)),
+        messages,
+        context,
+    ).where(
+        signal.c.project_id.in_(list(project_ids)),
+        messages.c.message_time >= since,
+        messages.c.message_time < until,
+    )
+    party_joined, party_project, party_linking = _participant_projects(
+        messages, exclude_addresses, as_of
+    )
+    by_participant = principal_scoped(
+        select(
+            messages.c.message_id,
+            party_project.label("project_id"),
+            messages.c.message_time,
+        ).select_from(messages.join(party_joined, party_linking)),
+        messages,
+        context,
+    ).where(
+        party_project.in_(list(project_ids)),
+        messages.c.message_time >= since,
+        messages.c.message_time < until,
+    )
+    union = by_conversation.union(by_participant).subquery()
+    rows = connection.execute(
+        select(union.c.message_id, union.c.project_id)
+        .order_by(union.c.message_time.desc(), union.c.message_id, union.c.project_id)
+        .limit(limit)
+    ).all()
+    return [(row.message_id, row.project_id) for row in rows]
 
 
 def semantic_self_addresses(connection: Connection, principal_id: str) -> tuple[str, ...]:

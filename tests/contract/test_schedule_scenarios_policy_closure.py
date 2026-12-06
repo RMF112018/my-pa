@@ -325,20 +325,20 @@ def test_v13_targets() -> None:
     chatllm-data-v16 (WP3b-S4) adds its 2 `DATA_REQUIRED` names everywhere.
     """
     full = _desired(_planes(**_FULL))
-    assert len(full) == 187  # PREPLOOP WP1: +2 everywhere, WP-LMR-2: +1 everywhere
-    assert len(_desired(_planes(constraints=True))) == 121
+    assert len(full) == 190  # PREPLOOP WP1: +2 everywhere, WP-LMR-2: +1 everywhere, WP-SUS-2: +3
+    assert len(_desired(_planes(constraints=True))) == 124
     # The scenario switch alone (without the Schedule switch) composes nothing.
     assert _desired(_planes(**_FULL, schedule_scenarios=True)) == full
     with_schedule = _desired(_planes(**_FULL, schedule=True))
-    assert len(with_schedule) == 193
+    assert len(with_schedule) == 196
     with_scenarios = _desired(_planes(**_FULL, schedule=True, schedule_scenarios=True))
-    assert len(with_scenarios) == 215
+    assert len(with_scenarios) == 218
     assert with_scenarios - with_schedule == _CLIENT_USABLE
     everything = {"lineage": True, "program_reporting": True, "schedule": True}
-    assert len(_desired(_planes(**_FULL, **everything))) == 227
-    assert len(_desired(_planes(**_FULL, **everything, schedule_scenarios=True))) == 249
-    assert len(_desired(_planes(constraints=True, **everything))) == 159
-    assert len(_desired(_planes(constraints=True, **everything, schedule_scenarios=True))) == 181
+    assert len(_desired(_planes(**_FULL, **everything))) == 230
+    assert len(_desired(_planes(**_FULL, **everything, schedule_scenarios=True))) == 252
+    assert len(_desired(_planes(constraints=True, **everything))) == 162
+    assert len(_desired(_planes(constraints=True, **everything, schedule_scenarios=True))) == 184
     # Files workspace WP5 (chatllm-data-v14): its own flag, 1,024 -> 2,048.
     # Communications WP4-S5 (chatllm-data-v17): its own flag, 2,048 -> 4,096.
     # P6 XER import S7-4a: the 13th plane flag (`schedule_p6`), 4,096 -> 8,192.

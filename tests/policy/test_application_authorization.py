@@ -256,6 +256,8 @@ from my_pa.application.commands import (
     ReadMeetingNoteVersion,
     ReadMeetingRecords,
     ReadPortfolioConstraintOverview,
+    ReadPrepPlan,
+    ReadPrepRuns,
     ReadProgramOverview,
     ReadProject,
     ReadProjectControlsStatus,
@@ -272,6 +274,7 @@ from my_pa.application.commands import (
     RecordIntelligenceRunState,
     RecordIssueHandoff,
     RecordTask,
+    RefinePrepPlan,
     ReinstateRecordAssociation,
     ReleaseReportHold,
     ReopenConstraint,
@@ -327,6 +330,7 @@ from my_pa.application.commands import (
     StartGsqsB0,
     SubmitGoodNotesProposal,
     SubmitKnowledgeAssertion,
+    SubmitPrepRun,
     SupersedeEntityAlias,
     SupersedeEntityIdentifier,
     SupersedeEntityName,
@@ -1058,6 +1062,16 @@ def commands_for(scene: Scene) -> dict[Capability, Command]:
                 },
             )
         ),
+        # PREPLOOP WP2/WP3: prep runs and the planner, on minted identifiers.
+        Capability.PREP_PLAN_READ: ReadPrepPlan(meeting_id=issue_identifier(IdKind.MEETING)),
+        Capability.PREP_PLAN_REFINE: RefinePrepPlan(
+            plan_id=issue_identifier(IdKind.PREP_PLAN), terms=("synthetic crane",)
+        ),
+        Capability.PREP_RUN_SUBMIT: SubmitPrepRun(
+            meeting_id=issue_identifier(IdKind.MEETING),
+            items=({"kind": "topic", "title": "Synthetic topic"},),
+        ),
+        Capability.PREP_RUN_READ: ReadPrepRuns(meeting_id=issue_identifier(IdKind.MEETING)),
         # PC-CM-IMP-WP07's handler-backed Constraint Management mutations, on the same
         # terms: minted identifiers and a version of 1, so a denial test fails on
         # the authority and never on the shape.
@@ -2303,6 +2317,11 @@ SCOPED_CAPABILITIES = [
         Capability.STANDUP_SIGNALS_PACK,
         Capability.STANDUP_SIGNALS_LIST,
         Capability.STANDUP_SIGNALS_REVIEW,
+        # PREPLOOP WP2/WP3: prep runs and the planner (scopeless; the caller's own Meetings).
+        Capability.PREP_PLAN_READ,
+        Capability.PREP_PLAN_REFINE,
+        Capability.PREP_RUN_SUBMIT,
+        Capability.PREP_RUN_READ,
     }
 ]
 
@@ -2694,6 +2713,11 @@ def test_the_capabilities_outside_the_scope_matrix_are_the_domains_own() -> None
         Capability.STANDUP_SIGNALS_PACK,
         Capability.STANDUP_SIGNALS_LIST,
         Capability.STANDUP_SIGNALS_REVIEW,
+        # PREPLOOP WP2/WP3: prep runs and the planner (scopeless; the caller's own Meetings).
+        Capability.PREP_PLAN_READ,
+        Capability.PREP_PLAN_REFINE,
+        Capability.PREP_RUN_SUBMIT,
+        Capability.PREP_RUN_READ,
     }
     excluded = set(Capability) - set(SCOPED_CAPABILITIES)
     assert excluded == {Capability.SOURCES_ENROLL, *scopeless_capabilities}

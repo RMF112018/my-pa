@@ -129,6 +129,10 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # `matching_partition_criterion` or `partition_criterion`, every delete
         # through `partition_criterion`, every insert through `principal_bound_values`.
         "infrastructure/persistence/embedding_chunks.py",
+        # PREPLOOP WP2/WP3: prep plans, runs, items, the extraction ledger and the
+        # evidence existence check. Every read through `principal_scoped`, every
+        # insert through `principal_bound_values`; nothing updates or deletes.
+        "infrastructure/persistence/meeting_prep.py",
         "infrastructure/persistence/capture.py",
         # CRL-WP-03's Capture root lifecycle repository. Every statement it
         # builds reaches the partition: the root lock, the latest-event and
@@ -582,6 +586,14 @@ PER_MODULE_ONLY: Final = {
         "completing run's superseded-signal DELETEs `partition_criterion`, every "
         "INSERT `principal_bound_values`; the linked-message read is the Constraint "
         "signal module's own partitioned read."
+    ),
+    "infrastructure/persistence/meeting_prep.py": (
+        "PREPLOOP WP2/WP3: every SELECT composes `principal_scoped` over the prep table it "
+        "reads (and over the evidence kind's own table for the existence check, and over "
+        "`meetings` for the existence and upcoming reads) through the module's `_scoped` "
+        "helper; every INSERT is stamped through `principal_bound_values` by `_bound`. "
+        "Nothing updates or deletes. Per module because the statements are built through "
+        "those two local helpers rather than by calling the guard inline."
     ),
     "infrastructure/persistence/constraint_external_refs.py": (
         "WP-CEREF: every SELECT composes `principal_scoped` over the pairing table "

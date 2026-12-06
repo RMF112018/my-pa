@@ -699,14 +699,16 @@ def test_existing_non_lineage_v1_shapes_are_unchanged_by_s31() -> None:
     assert len(published) == len(Purpose)
     # PREPLOOP WP1 appends `meeting_record_read` after all of them, and WP-LMR-2
     # `semantic_search_read` after that, and WP-SUS-2 its two standup signal
-    # purposes after that; the history below is checked on what precedes them.
-    assert list(published[-4:]) == [
+    # purposes after that, and PREPLOOP WP3
+    # `meeting_prep_planning` after those; the history below is checked on what precedes them.
+    assert list(published[-5:]) == [
         "meeting_record_read",
         "semantic_search_read",
         "standup_signals_read",
         "standup_signals_authoring",
+        "meeting_prep_planning",
     ]
-    published = published[:-4]
+    published = published[:-5]
     # Communications intelligence WP4-S5 appends `communications_read` after them.
     # P6 XER import S7-4a appends `schedule_p6_import` and
     # `schedule_p6_configuration` after them, and project-report reads WP4P-S4

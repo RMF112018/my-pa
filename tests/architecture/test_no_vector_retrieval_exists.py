@@ -304,9 +304,19 @@ SANCTIONED_VECTOR_READERS: Final = {
         "shown; it returns no hit to a caller, "
         "only drafts a person reviews through standup_signals.*"
     ),
+    "src/my_pa/application/meeting_prep.py": (
+        "prep.plan.read and prep.plan.refine (PREPLOOP WP3, owner-approved plan "
+        "2026-12-05): ranks a Meeting's plan topics in one nearest_many pass, each "
+        "kind admitted by the same per-kind read grant, derived text excluded, "
+        "snippets rebuilt by the search use case's fresh-snippet check"
+    ),
 }
-#: The capability the sanctioned retrieval serves. Exact.
-SANCTIONED_VECTOR_CAPABILITIES: Final = ("knowledge.semantic_search",)
+#: The capabilities the sanctioned retrieval serves. Exact.
+SANCTIONED_VECTOR_CAPABILITIES: Final = (
+    "knowledge.semantic_search",
+    "prep.plan.read",
+    "prep.plan.refine",
+)
 _SEARCH_USE_CASE: Final = "my_pa.application.semantic_search"
 
 _SANCTIONED_PATTERN: Final = re.compile(
@@ -534,8 +544,8 @@ def test_the_vocabularies_are_closed_at_the_sizes_they_declare() -> None:
     assert len(PORTED_VECTOR_NAMES) == 27
     assert len(SANCTIONED_VECTOR_NAMES) == 4
     assert len(SANCTIONED_VECTOR_MODULES) == 1
-    assert len(SANCTIONED_VECTOR_READERS) == 5
-    assert len(SANCTIONED_VECTOR_CAPABILITIES) == 1
+    assert len(SANCTIONED_VECTOR_READERS) == 6
+    assert len(SANCTIONED_VECTOR_CAPABILITIES) == 3
 
 
 def _is_vector_type(column_type: object) -> bool:
@@ -1183,6 +1193,9 @@ def test_the_reader_scan_finds_a_planted_reader(tmp_path: Path) -> None:
     sibling = tmp_path / "sibling.py"
     sibling.write_text("def f(repo, v):\n    return repo.nearest_sources('p', [v], model='m')\n")
     assert _calls_nearest(sibling)
+    batched = tmp_path / "batched.py"
+    batched.write_text("def f(repo, v):\n    return repo.nearest_many('p', [v], model='m')\n")
+    assert _calls_nearest(batched)
     imported = tmp_path / "imported.py"
     imported.write_text("from my_pa.application.semantic_search import semantic_search\n")
     assert _SEARCH_USE_CASE in _imported_names(imported)

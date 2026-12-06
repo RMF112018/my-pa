@@ -109,7 +109,7 @@ def test_the_two_are_declared_dispatched_built_and_published_as_writes() -> None
 
 
 def test_chatllm_classifies_the_two_conditional_on_communications() -> None:
-    assert CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v27"  # TODO(WP-SUS-2): next free
+    assert CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v28"
     for capability in WRITES:
         policy = CHATLLM_CAPABILITY_POLICY[capability]
         assert policy.classification is ChatLLMCapabilityClass.DATA_CONDITIONAL

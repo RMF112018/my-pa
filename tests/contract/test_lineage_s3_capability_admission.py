@@ -319,14 +319,16 @@ def test_existing_v1_shapes_are_unchanged_by_s3() -> None:
     published = TOOLS[0].input_schema["$defs"]["Purpose"]["enum"]
     # PREPLOOP WP1 appends `meeting_record_read` after all of them, and WP-LMR-2
     # `semantic_search_read` after that, and WP-SUS-2 its two standup signal
-    # purposes after that; the history below is checked on what precedes them.
-    assert list(published[-4:]) == [
+    # purposes after that, and PREPLOOP WP3
+    # `meeting_prep_planning` after those; the history below is checked on what precedes them.
+    assert list(published[-5:]) == [
         "meeting_record_read",
         "semantic_search_read",
         "standup_signals_read",
         "standup_signals_authoring",
+        "meeting_prep_planning",
     ]
-    published = published[:-4]
+    published = published[:-5]
     # CPM Workbench S5b-2 appends its 2 purposes after S4's (contract 3.12),
     # and Reports Modernization WP03 its `report_lifecycle` after those, and
     # WP05b `report_hold` and `report_retention` after that.

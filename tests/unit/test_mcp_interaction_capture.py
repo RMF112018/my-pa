@@ -2221,14 +2221,49 @@ def test_the_semantic_search_snippets_are_omitted_from_the_stored_response() -> 
     assert OMITTED in stored
 
 
+@pytest.mark.parametrize("capability", ["prep.plan.read", "prep.plan.refine", "prep.run.read"])
+def test_the_prep_texts_are_omitted_from_the_stored_response(capability: str) -> None:
+    """PREPLOOP WP2/WP3: plan excerpts, snippets, mail subjects, item titles and rationales."""
+    excerpt, subject = "Synthetic excerpt about RFI 7781", "Synthetic subject 6620"
+    title, rationale = "Synthetic item title 4410", "Synthetic rationale 3309"
+    request = _files_call(capability, {"payload": {"meeting_id": "mtg_x"}})
+    envelope = {
+        "result": {
+            "history_basis": {"occurrences": [{"notes": {"text": excerpt}}]},
+            "myp_searches": {
+                "semantic": {"results": [{"hits": [{"snippet": excerpt}]}]},
+                "keyword": {"results": [{"messages": [{"subject": subject}]}]},
+            },
+            "runs": [{"items": [{"title": title, "rationale": rationale}]}],
+        }
+    }
+    row = _row(_exchange(request, _files_result(envelope)))
+    assert row["capability"] == capability
+    stored = _serialized(row)
+    for text in (excerpt, subject, title, rationale):
+        assert text not in stored
+    assert OMITTED in stored
+
+
 def test_the_omitted_capabilities_are_exactly_the_content_bearing_ones() -> None:
     """Pins the lists: a new content-bearing capability is added here on purpose."""
     assert frozenset({"files.write_text"}) == capture._TEXT_OMITTED_REQUESTS
     assert (
-        frozenset({"files.preview", "meetings.record.read", "knowledge.semantic_search"})
+        frozenset(
+            {
+                "files.preview",
+                "meetings.record.read",
+                "knowledge.semantic_search",
+                # PREPLOOP WP2/WP3: plans carry excerpts, snippets and subjects;
+                # run reads carry the items' titles and rationales.
+                "prep.plan.read",
+                "prep.plan.refine",
+                "prep.run.read",
+            }
+        )
         == capture._TEXT_OMITTED_RESPONSES
     )
-    assert frozenset({"text", "snippet"}) == capture._OMITTED_KEYS
+    assert frozenset({"text", "snippet", "subject", "title", "rationale"}) == capture._OMITTED_KEYS
 
 
 def test_a_preview_response_that_is_not_json_is_not_stored() -> None:

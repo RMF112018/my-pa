@@ -699,6 +699,8 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
     "361d8c179150": frozenset({"standup_list_snapshots", "standup_items"}),
     # WP-SUS-2: the standup signal runs and their signals.
     "cbec1fa7014e": frozenset({"standup_signal_runs", "standup_signals"}),
+    # PREPLOOP WP2/WP3: prep plans, runs, items and the extraction ledger.
+    "9f3c7d2e5a18": frozenset({"prep_plans", "prep_runs", "prep_items", "prep_extractions"}),
 }
 
 #: The union of the two lists above. Stated as a name because two tests compare

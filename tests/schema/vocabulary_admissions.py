@@ -129,6 +129,11 @@ CAPABILITY_ADMISSIONS: Final[Mapping[str, tuple[str, frozenset[str]]]] = Mapping
             "cbec1fa7014e",
             frozenset({"standup_signals.pack", "standup_signals.list", "standup_signals.review"}),
         ),
+        # PREPLOOP WP2/WP3: the prep runs and planner revision.
+        "prep_runs_and_plans": (
+            "9f3c7d2e5a18",
+            frozenset({"prep.plan.read", "prep.plan.refine", "prep.run.submit", "prep.run.read"}),
+        ),
     }
 )
 
@@ -160,6 +165,8 @@ PURPOSE_ADMISSIONS: Final[Mapping[str, tuple[str, frozenset[str]]]] = MappingPro
             "cbec1fa7014e",
             frozenset({"standup_signals_read", "standup_signals_authoring"}),
         ),
+        # PREPLOOP WP3: the prep runs and planner revision.
+        "meeting_prep_planning": ("9f3c7d2e5a18", frozenset({"meeting_prep_planning"})),
     }
 )
 

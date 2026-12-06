@@ -97,6 +97,12 @@ from tests.meeting_record_samples import (
     MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD,
     meeting_record_payloads,
 )
+from tests.prep_samples import (
+    PREP_CAPABILITIES,
+    prep_payloads,
+    prep_plan_id,
+    stage_prep_plan,
+)
 from tests.project_reports_reads_samples import (
     PROJECT_REPORTS_READ_CAPABILITIES,
     project_reports_payloads,
@@ -1855,6 +1861,13 @@ def payloads_for(marked: Scene, record: KnowledgeRecord) -> dict[Capability, dic
         **meeting_record_payloads("wire"),
         **semantic_search_payloads("wire"),
         **standup_signals_payloads("wire"),
+        # PREPLOOP WP2/WP3: the staged Meeting, and a staged plan to refine.
+        **prep_payloads(
+            marked.meeting_id,
+            stage_prep_plan(
+                marked.world, marked.principal.principal_id, marked.meeting_id, prep_plan_id("wire")
+            ),
+        ),
         **status_override_payloads("wire"),
     }
 
@@ -2637,6 +2650,8 @@ SCOPED_CAPABILITIES = [
         *SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD,
         # WP-SUS-2: standup signals (scopeless; the caller's own standups).
         *STANDUP_SIGNALS_UNAVAILABLE_ON_EMPTY_WORLD,
+        # PREPLOOP WP2/WP3: prep runs and the planner (scopeless; the caller's own Meetings).
+        *PREP_CAPABILITIES,
     }
 ]
 

@@ -127,6 +127,11 @@ from tests.semantic_search_samples import (
     semantic_search_commands,
     semantic_search_payloads,
 )
+from tests.standup_signals_samples import (
+    STANDUP_SIGNALS_UNAVAILABLE_ON_EMPTY_WORLD,
+    standup_signals_commands,
+    standup_signals_payloads,
+)
 from tests.wire import Wire, serve
 
 from my_pa.adapters.http import create_http_app
@@ -2134,6 +2139,7 @@ def payloads_for(scene: Scene, record: KnowledgeRecord) -> dict[Capability, dict
         **status_override_payloads("http"),
         **meeting_record_payloads("http"),
         **semantic_search_payloads("http"),
+        **standup_signals_payloads("http"),
     }
 
 
@@ -3558,6 +3564,7 @@ def commands_for(
         **status_override_commands("http"),
         **meeting_record_commands("http"),
         **semantic_search_commands("http"),
+        **standup_signals_commands("http"),
     }
 
 
@@ -3675,7 +3682,7 @@ def test_every_capability_is_reachable_over_http(
         assert envelope["error"]["code"] == "not_found"
         return
     if capability in MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD | (
-        SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD
+        SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD | STANDUP_SIGNALS_UNAVAILABLE_ON_EMPTY_WORLD
     ):
         # PREPLOOP WP1: no transcript folder is composed here; WP-LMR-2: no local
         # model either.
@@ -4608,7 +4615,7 @@ def test_the_body_is_the_envelope_the_application_produced(
     elif capability in _UNSUPPORTED_CAPABILITIES:
         expected_status = 501
     elif capability in MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD | (
-        SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD
+        SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD | STANDUP_SIGNALS_UNAVAILABLE_ON_EMPTY_WORLD
     ):
         expected_status = 503
     else:

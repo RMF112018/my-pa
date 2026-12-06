@@ -262,7 +262,7 @@ def test_full_plane_effective_target_is_one_hundred_forty_nine() -> None:
     """
     composed = composed_capabilities(IMPLEMENTED, _FULL_PLANES)
     desired = desired_effective_capabilities(composed)
-    assert len(desired) == 187  # PREPLOOP WP1: +2, WP-LMR-2: +1
+    assert len(desired) == 190  # PREPLOOP WP1: +2, WP-LMR-2: +1, WP-SUS-2: +3
     assert Capability.MEETINGS_PROVIDER_BIND in desired
     assert Capability.REPORTS_PUBLISH in desired
     assert desired >= _WP06_TRANSFER
@@ -285,7 +285,7 @@ def test_default_plane_effective_target_is_eighty_three() -> None:
     # and v12's eleven Reports Modernization names (`reports.publish`, the five
     # report management names and the five `reports.transfer.*` names), and
     # v15's `meetings.provider.bind`, and v16's review and reconcile.
-    assert len(desired) == 121  # PREPLOOP WP1: +2, WP-LMR-2: +1
+    assert len(desired) == 124  # PREPLOOP WP1: +2, WP-LMR-2: +1, WP-SUS-2: +3
     assert Capability.MEETINGS_PROVIDER_BIND in desired
     assert desired >= _WP06_TRANSFER
     assert Capability.REPORTS_PUBLISH in desired
@@ -1433,7 +1433,7 @@ def test_v25_adds_exactly_the_two_meeting_record_names_on_every_composition() ->
     operator-gated; nothing here issues one.
     """
     # WP-LMR-2 moved the current profile on to v26; v25's own additions hold.
-    assert CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v26"
+    assert CHATLLM_DATA_PROFILE_VERSION == STANDUP_SIGNALS_PROFILE
     for capability, purpose, write in (
         (Capability.MEETINGS_TRANSCRIPT_ATTACH, Purpose.MEETING_AUTHORING, True),
         (Capability.MEETINGS_RECORD_READ, Purpose.MEETING_RECORD_READ, False),
@@ -1483,7 +1483,7 @@ def test_a_v24_converged_client_plans_exactly_the_two_meeting_record_adds() -> N
         scope=SCOPE,
     )
     assert not diff.is_healthy()
-    assert diff.profile_version == "chatllm-data-v26"  # WP-LMR-2: the current profile
+    assert diff.profile_version == STANDUP_SIGNALS_PROFILE  # WP-LMR-2: the current profile
     assert diff.add == _MEETING_RECORD
     assert diff.renew == frozenset()
     actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
@@ -1516,7 +1516,7 @@ def test_v26_adds_exactly_semantic_search_on_every_composition() -> None:
     desires them. One profile serves ChatLLM, ChatGPT, Grok and Claude (grant
     parity); the grants stay operator-gated and nothing here issues one.
     """
-    assert CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v26"
+    assert CHATLLM_DATA_PROFILE_VERSION == STANDUP_SIGNALS_PROFILE
     capability = Capability.KNOWLEDGE_SEMANTIC_SEARCH
     policy = CHATLLM_CAPABILITY_POLICY[capability]
     assert policy.classification is ChatLLMCapabilityClass.DATA_REQUIRED
@@ -1567,7 +1567,7 @@ def test_a_v25_converged_client_plans_exactly_the_semantic_search_add() -> None:
         scope=SCOPE,
     )
     assert not diff.is_healthy()
-    assert diff.profile_version == "chatllm-data-v26"
+    assert diff.profile_version == STANDUP_SIGNALS_PROFILE
     assert diff.add == _SEMANTIC_SEARCH
     assert diff.renew == frozenset()
     actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
@@ -1579,3 +1579,96 @@ def test_a_v25_converged_client_plans_exactly_the_semantic_search_add() -> None:
         Purpose.SEMANTIC_SEARCH_READ,
         False,
     )
+
+
+# ---- WP-SUS-2 (STANDUP_SIGNALS_PROFILE = v26 + the three standup signal names) ----
+#: TODO(WP-SUS-2): the profile number is the next free one at merge time
+#: (`CHATLLM_DATA_PROFILE_VERSION` in `domain/identity/chatllm_capability_policy.py`
+#: is the single constant); these tests read it rather than restate it.
+STANDUP_SIGNALS_PROFILE = CHATLLM_DATA_PROFILE_VERSION
+
+_STANDUP_SIGNALS = frozenset(
+    {
+        Capability.STANDUP_SIGNALS_PACK,
+        Capability.STANDUP_SIGNALS_LIST,
+        Capability.STANDUP_SIGNALS_REVIEW,
+    }
+)
+
+
+def test_the_standup_signals_profile_adds_exactly_the_three_names() -> None:
+    """WP-SUS-2 = v26 + `standup_signals.pack`, `.list` (reads) and `.review` (a write).
+
+    `DATA_REQUIRED` on the core plane, no switch of its own: the pass being off or
+    the local model asleep leaves the reads empty, never unsupported. Across every
+    composition removing the three leaves exactly the v26 desired set, and v26's
+    semantic search is desired exactly where v26 desires it.
+    """
+    assert STANDUP_SIGNALS_PROFILE != "chatllm-data-v26"
+    for capability in _STANDUP_SIGNALS:
+        policy = CHATLLM_CAPABILITY_POLICY[capability]
+        assert policy.classification is ChatLLMCapabilityClass.DATA_REQUIRED
+        assert policy.composition_prerequisite is ChatLLMCompositionPrerequisite.ALWAYS
+        assert capability in _HANDLERS
+    for read in (Capability.STANDUP_SIGNALS_PACK, Capability.STANDUP_SIGNALS_LIST):
+        assert chatllm_grant_purpose(read) is Purpose.STANDUP_SIGNALS_READ
+        assert resolve_remote_purpose(read, None) is Purpose.STANDUP_SIGNALS_READ
+        assert not is_write_capability(read)
+    review = Capability.STANDUP_SIGNALS_REVIEW
+    assert chatllm_grant_purpose(review) is Purpose.STANDUP_SIGNALS_AUTHORING
+    assert is_write_capability(review)
+    names = (
+        "managed_documents",
+        "relationship_intelligence",
+        "relationship_intelligence_writes",
+        "relationship_memory",
+        "constraints",
+        "knowledge_assertions",
+        "lineage",
+        "program_reporting",
+        "schedule",
+        "schedule_scenarios",
+        "files_workspace",
+        "communications",
+        "schedule_p6",
+        "project_reports",
+    )
+    for bits in range(1 << len(names)):
+        planes = ChatLLMCompositionPlanes(
+            **{name: bool(bits & (1 << index)) for index, name in enumerate(names)}
+        )
+        new = desired_effective_capabilities(composed_capabilities(frozenset(Capability), planes))
+        v26 = desired_effective_capabilities(
+            composed_capabilities(frozenset(Capability) - _STANDUP_SIGNALS, planes)
+        )
+        assert new - v26 == _STANDUP_SIGNALS, planes
+        assert new & _SEMANTIC_SEARCH == v26 & _SEMANTIC_SEARCH, planes
+
+
+def test_a_v26_converged_client_plans_exactly_the_three_standup_signal_adds() -> None:
+    composed = composed_capabilities(IMPLEMENTED, _FULL_PLANES)
+    desired = desired_effective_capabilities(composed)
+    assert desired >= _STANDUP_SIGNALS | _SEMANTIC_SEARCH
+    grants = tuple(_grant(capability) for capability in desired - _STANDUP_SIGNALS)
+    diff = diff_chatllm_data_profile(
+        implemented=IMPLEMENTED,
+        composed=composed,
+        grants=grants,
+        now=NOW,
+        resource=RESOURCE,
+        scope=SCOPE,
+    )
+    assert not diff.is_healthy()
+    assert diff.profile_version == STANDUP_SIGNALS_PROFILE
+    assert diff.add == _STANDUP_SIGNALS
+    actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
+    added = {
+        action.capability: (action.kind, action.purpose, action.is_write)
+        for action in actions
+        if action.kind != "noop"
+    }
+    assert added == {
+        Capability.STANDUP_SIGNALS_PACK: ("add", Purpose.STANDUP_SIGNALS_READ, False),
+        Capability.STANDUP_SIGNALS_LIST: ("add", Purpose.STANDUP_SIGNALS_READ, False),
+        Capability.STANDUP_SIGNALS_REVIEW: ("add", Purpose.STANDUP_SIGNALS_AUTHORING, True),
+    }

@@ -11,8 +11,8 @@ every kind the design admits, so the stored CHECK need not change when one of th
 is wired up (a kind added later, as WP-SUS-1's `standup_item`, restates it);
 `INDEXED_KINDS` is what the sweep reads today. `managed_document` and `file` wait
 for a content reader (their bytes live outside the database); each is one policy
-entry here plus one reader there. `standup_item` is indexed but not yet searchable
-(`application.semantic_search.SEARCHABLE_KINDS`).
+entry here plus one reader there. Which kinds a search may reach is
+`application.semantic_search.SEARCHABLE_KINDS` (`standup_item` since WP-SUS-2).
 
 **Chunking** (`CHUNKING_VERSION`). Paragraph chunking packs blank-line-separated
 paragraphs into chunks of at most `MAX_CHUNK_CHARS` characters, splitting only a

@@ -244,6 +244,7 @@ from my_pa.application.commands import (
     ListScheduleSeriesMatchDecisions,
     ListSituations,
     ListSources,
+    ListStandupSignals,
     ListTaskComments,
     ListTasks,
     ListUnresolvedMentions,
@@ -251,6 +252,7 @@ from my_pa.application.commands import (
     MergeEntities,
     MoveFile,
     ObserveEntityMention,
+    PackStandupSignals,
     PlaceReportHold,
     PlanLineageBackfill,
     PrepareContext,
@@ -345,6 +347,7 @@ from my_pa.application.commands import (
     RevealSubject,
     ReviewConstraintSignals,
     ReviewMeetingProviders,
+    ReviewStandupSignals,
     ReviseCapture,
     ReviseEntityAddress,
     ReviseEntityAffiliation,
@@ -3032,6 +3035,14 @@ def _semantic_search(payload: Mapping[str, Any]) -> Command:
     return SemanticSearch(**converted)
 
 
+def _review_standup_signals(payload: Mapping[str, Any]) -> Command:
+    """`standup_signals.review` (WP-SUS-2): the JSON array becomes a tuple."""
+    converted = dict(payload)
+    if isinstance(converted.get("reviews"), list):
+        converted["reviews"] = tuple(converted["reviews"])
+    return ReviewStandupSignals(**converted)
+
+
 def _read_meeting_context(payload: Mapping[str, Any]) -> Command:
     """`meetings.context.read` (WP5-S5): the id array becomes a tuple.
 
@@ -3369,6 +3380,9 @@ _BUILDERS: Mapping[Capability, Callable[[Mapping[str, Any]], Command]] = Mapping
         Capability.MEETINGS_TRANSCRIPT_ATTACH: _attach_meeting_transcript,
         Capability.MEETINGS_RECORD_READ: _read_meeting_records,
         Capability.KNOWLEDGE_SEMANTIC_SEARCH: _semantic_search,
+        Capability.STANDUP_SIGNALS_PACK: lambda payload: PackStandupSignals(**payload),
+        Capability.STANDUP_SIGNALS_LIST: lambda payload: ListStandupSignals(**payload),
+        Capability.STANDUP_SIGNALS_REVIEW: _review_standup_signals,
         Capability.RECORD_EVENTS_LIST: _list_record_events,
         Capability.RECORD_EVENTS_PROVENANCE: lambda payload: GetRecordEventProvenance(**payload),
         Capability.KNOWLEDGE_ASSERTIONS_READ: lambda payload: ReadKnowledgeAssertion(**payload),

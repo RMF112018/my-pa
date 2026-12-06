@@ -15,7 +15,9 @@ from typing import Final
 
 from my_pa.domain.identity.operation import Capability
 
-CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v26"
+#: TODO(WP-SUS-2): take the NEXT FREE profile number at merge time (PREPLOOP plans
+#: v27-v29 on its own branches); this constant is the one place it is named.
+CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v27"
 
 
 class ChatLLMCapabilityClass(StrEnum):
@@ -149,6 +151,12 @@ _DATA_REQUIRED: Final[frozenset[Capability]] = frozenset(
         # `unavailable`, not a composition prerequisite, and each source kind is
         # filtered by the caller's own read grants at request time.
         Capability.KNOWLEDGE_SEMANTIC_SEARCH,
+        # chatllm-data-v27 (WP-SUS-2): the standup update pack, the signal list and
+        # their review -- no switch; the reader absent (a restricted composition)
+        # is a runtime `unavailable`. The review is a write grant (`--write`).
+        Capability.STANDUP_SIGNALS_PACK,
+        Capability.STANDUP_SIGNALS_LIST,
+        Capability.STANDUP_SIGNALS_REVIEW,
         Capability.REPORTS_BEGIN_CYCLE,
         Capability.REPORTS_COMMIT,
         Capability.REPORTS_LATEST,

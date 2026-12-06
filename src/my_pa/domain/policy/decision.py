@@ -325,6 +325,10 @@ _SCOPELESS: frozenset[Capability] = frozenset(
         Capability.MEETINGS_RECORD_READ,
         # WP-LMR-2: the index of the caller's own partition, never a source.
         Capability.KNOWLEDGE_SEMANTIC_SEARCH,
+        # WP-SUS-2: a standup signal names a Meeting and a list item, never a source.
+        Capability.STANDUP_SIGNALS_PACK,
+        Capability.STANDUP_SIGNALS_LIST,
+        Capability.STANDUP_SIGNALS_REVIEW,
         # WP-CEREF: a pairing names a Project and a Constraint, never a source.
         Capability.CONSTRAINT_EXTERNAL_REFS_LIST,
         Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE,

@@ -16373,6 +16373,221 @@ standup_items = Table(
     ),
 )
 
+#: WP-SUS-2: one standup update-pack run: a Meeting, the list snapshot it read, the
+#: transcript and notebook versions it saw and the rule, prompt and model versions
+#: it judged under (together the `idempotency_key`, UNIQUE per Principal). The
+#: pass is resumable per unit (an item, a member span, the notebook's new rows):
+#: a finished unit's key is in `done_units`, and `bad_outputs` counts the
+#: unreadable judge answers per unit. Counts only; no text.
+standup_signal_runs = Table(
+    "standup_signal_runs",
+    METADATA,
+    Column("run_id", Text, primary_key=True),
+    Column("principal_id", Text, nullable=False),
+    Column("meeting_id", Text, nullable=False),
+    Column("snapshot_id", Text, nullable=False),
+    Column("idempotency_key", Text, nullable=False),
+    Column("transcript_id", Text),
+    Column("notebook_sha256", Text),
+    Column("rule_version", Text, nullable=False),
+    Column("item_prompt_version", Text, nullable=False),
+    Column("mail_prompt_version", Text, nullable=False),
+    Column("new_items_prompt_version", Text, nullable=False),
+    Column("judge_model", Text, nullable=False),
+    Column("state", Text, nullable=False),
+    Column("done_units", ARRAY(Text), nullable=False, server_default=text("'{}'")),
+    Column("bad_outputs", JSONB, nullable=False, server_default=text("'{}'::jsonb")),
+    Column("items_total", Integer, nullable=False),
+    Column("items_done", Integer, nullable=False, server_default=text("0")),
+    Column("signals_written", Integer, nullable=False, server_default=text("0")),
+    Column("judge_calls", Integer, nullable=False, server_default=text("0")),
+    Column("judge_bad_outputs", Integer, nullable=False, server_default=text("0")),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    Column("completed_at", DateTime(timezone=True)),
+    _is_identifier("run_id", IdKind.STANDUP_SIGNAL_RUN),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("meeting_id", IdKind.MEETING),
+    _is_identifier("snapshot_id", IdKind.STANDUP_LIST_SNAPSHOT),
+    _is_identifier("transcript_id", IdKind.MEETING_TRANSCRIPT),
+    CheckConstraint(
+        f"idempotency_key ~ '{_MEETING_DIGEST}'", name="a_standup_signal_run_key_is_sha256"
+    ),
+    CheckConstraint(
+        f"notebook_sha256 IS NULL OR notebook_sha256 ~ '{_MEETING_DIGEST}'",
+        name="a_standup_signal_run_notebook_digest_is_sha256",
+    ),
+    CheckConstraint(
+        "transcript_id IS NOT NULL OR notebook_sha256 IS NOT NULL",
+        name="a_standup_signal_run_reads_a_transcript_or_a_notebook",
+    ),
+    CheckConstraint(
+        "rule_version ~ '^[a-z0-9_]{1,64}$' AND item_prompt_version ~ '^[a-z0-9._:-]{1,64}$' "
+        "AND mail_prompt_version ~ '^[a-z0-9._:-]{1,64}$' "
+        "AND new_items_prompt_version ~ '^[a-z0-9._:-]{1,64}$' "
+        "AND judge_model ~ '^[A-Za-z0-9._:/-]{1,128}$'",
+        name="a_standup_signal_run_names_its_versions",
+    ),
+    CheckConstraint("state IN ('running', 'complete')", name="a_standup_signal_run_state_is_known"),
+    CheckConstraint(
+        "(state = 'complete') = (completed_at IS NOT NULL)",
+        name="a_complete_standup_signal_run_records_when",
+    ),
+    CheckConstraint(
+        "cardinality(done_units) <= 6000 AND jsonb_typeof(bad_outputs) = 'object'",
+        name="a_standup_signal_run_progress_is_bounded",
+    ),
+    CheckConstraint(
+        "items_total BETWEEN 0 AND 100000 AND items_done BETWEEN 0 AND 100000 "
+        "AND signals_written BETWEEN 0 AND 1000000 AND judge_calls BETWEEN 0 AND 1000000 "
+        "AND judge_bad_outputs BETWEEN 0 AND 1000000",
+        name="a_standup_signal_run_counts_are_bounded",
+    ),
+    CheckConstraint(
+        "updated_at >= created_at", name="a_standup_signal_run_updates_after_it_is_made"
+    ),
+    UniqueConstraint("principal_id", "run_id", name="standup_signal_runs_principal_run_is_unique"),
+    UniqueConstraint(
+        "principal_id", "idempotency_key", name="one_standup_signal_run_per_key_and_principal"
+    ),
+    ForeignKeyConstraint(
+        ["meeting_id", "principal_id"],
+        [f"{SCHEMA}.meetings.meeting_id", f"{SCHEMA}.meetings.principal_id"],
+        ondelete="RESTRICT",
+        name="a_standup_signal_run_names_a_meeting_of_its_principal",
+    ),
+    ForeignKeyConstraint(
+        ["principal_id", "snapshot_id"],
+        [
+            f"{SCHEMA}.standup_list_snapshots.principal_id",
+            f"{SCHEMA}.standup_list_snapshots.snapshot_id",
+        ],
+        ondelete="RESTRICT",
+        name="a_standup_signal_run_names_a_snapshot_of_its_principal",
+    ),
+    Index("standup_signal_runs_by_meeting", "principal_id", "meeting_id", "created_at", "run_id"),
+)
+
+#: WP-SUS-2: one drafted change to the standup list for a person to apply (by
+#: writing the list) or dismiss: an item's update, a new item drafted as a whole
+#: row (`item_key` NULL, `draft_row`), a Project for a `TBD` item, or a live item
+#: nothing addressed. `subject_key` is the item key, or `new:<digest>` of a new
+#: item's normalised title. Text is bounded (an update 300, a blocker 200, each
+#: evidence excerpt 300). `applied` and `dismissed` are final, and the partial
+#: unique index makes a decision permanent per Meeting, subject and kind.
+standup_signals = Table(
+    "standup_signals",
+    METADATA,
+    Column("signal_id", Text, primary_key=True),
+    Column("principal_id", Text, nullable=False),
+    Column("run_id", Text, nullable=False),
+    Column("meeting_id", Text, nullable=False),
+    Column("snapshot_id", Text, nullable=False),
+    Column("subject_key", Text, nullable=False),
+    Column("item_key", Text),
+    Column("signal_kind", Text, nullable=False),
+    Column("suggested_status", Text),
+    Column("draft_update", Text),
+    Column("blocker", Text),
+    Column("project_suggestion", Text),
+    Column("draft_row", JSONB),
+    Column("confidence", Text, nullable=False),
+    Column("evidence", JSONB, nullable=False),
+    Column("state", Text, nullable=False, server_default=text("'new'")),
+    Column("version", Integer, nullable=False, server_default=text("1")),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    Column("reviewed_at", DateTime(timezone=True)),
+    Column("reviewed_origin", Text),
+    _is_identifier("signal_id", IdKind.STANDUP_SIGNAL),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("run_id", IdKind.STANDUP_SIGNAL_RUN),
+    _is_identifier("meeting_id", IdKind.MEETING),
+    _is_identifier("snapshot_id", IdKind.STANDUP_LIST_SNAPSHOT),
+    CheckConstraint(
+        "char_length(subject_key) BETWEEN 1 AND 68 AND subject_key !~ '[[:cntrl:]]'",
+        name="a_standup_signal_subject_is_bounded",
+    ),
+    CheckConstraint(
+        "item_key IS NULL OR (char_length(item_key) BETWEEN 1 AND 64 AND item_key = subject_key)",
+        name="a_standup_signal_item_is_its_subject",
+    ),
+    CheckConstraint(
+        "signal_kind IN ('item_update', 'new_item', 'project_suggestion', 'unaddressed')",
+        name="a_standup_signal_kind_is_known",
+    ),
+    CheckConstraint(
+        "(signal_kind = 'new_item') = (item_key IS NULL) "
+        "AND (signal_kind = 'new_item') = (draft_row IS NOT NULL) "
+        "AND (signal_kind = 'project_suggestion') = (project_suggestion IS NOT NULL)",
+        name="a_standup_signal_carries_what_its_kind_needs",
+    ),
+    CheckConstraint(
+        "suggested_status IS NULL OR suggested_status IN ('open', 'blocked', 'closed', "
+        "'pending_completion_review')",
+        name="a_standup_signal_status_is_known",
+    ),
+    CheckConstraint(
+        "(draft_update IS NULL OR char_length(draft_update) BETWEEN 1 AND 300) "
+        "AND (blocker IS NULL OR char_length(blocker) BETWEEN 1 AND 200) "
+        "AND (project_suggestion IS NULL OR char_length(project_suggestion) BETWEEN 1 AND 200)",
+        name="a_standup_signal_text_is_bounded",
+    ),
+    CheckConstraint(
+        "draft_row IS NULL OR (jsonb_typeof(draft_row) = 'object' "
+        "AND octet_length(draft_row::text) <= 4096)",
+        name="a_standup_signal_draft_row_is_a_bounded_object",
+    ),
+    CheckConstraint(
+        "confidence IN ('notebook_confirmed', 'judge_high', 'notebook_title_match', "
+        "'judge_medium', 'judge_low')",
+        name="a_standup_signal_confidence_is_known",
+    ),
+    CheckConstraint(
+        "jsonb_typeof(evidence) = 'array' AND jsonb_array_length(evidence) <= 6 "
+        "AND octet_length(evidence::text) <= 8192",
+        name="a_standup_signal_evidence_is_a_bounded_list",
+    ),
+    CheckConstraint(
+        "state IN ('new', 'applied', 'dismissed')", name="a_standup_signal_state_is_known"
+    ),
+    CheckConstraint("version >= 1", name="a_standup_signal_version_is_positive"),
+    CheckConstraint("updated_at >= created_at", name="a_standup_signal_updates_after_it_is_made"),
+    CheckConstraint(
+        "(state = 'new') = (reviewed_at IS NULL) AND (reviewed_at IS NULL) = "
+        "(reviewed_origin IS NULL) AND (reviewed_origin IS NULL OR reviewed_origin IN "
+        "('client', 'operator'))",
+        name="a_reviewed_standup_signal_records_when_and_by_whom",
+    ),
+    UniqueConstraint(
+        "principal_id", "signal_id", name="standup_signals_principal_signal_is_unique"
+    ),
+    ForeignKeyConstraint(
+        ["principal_id", "run_id"],
+        [f"{SCHEMA}.standup_signal_runs.principal_id", f"{SCHEMA}.standup_signal_runs.run_id"],
+        ondelete="RESTRICT",
+        name="a_standup_signal_belongs_to_a_run_of_its_principal",
+    ),
+    Index(
+        "one_standup_signal_per_run_subject_and_kind",
+        "principal_id",
+        "run_id",
+        "subject_key",
+        "signal_kind",
+        unique=True,
+    ),
+    Index(
+        "one_standup_decision_per_meeting_subject_and_kind",
+        "principal_id",
+        "meeting_id",
+        "subject_key",
+        "signal_kind",
+        unique=True,
+        postgresql_where=text("state <> 'new'"),
+    ),
+    Index("standup_signals_by_meeting_state", "principal_id", "meeting_id", "state", "signal_id"),
+)
+
 meeting_series_history = Table(
     "meeting_series_history",
     METADATA,

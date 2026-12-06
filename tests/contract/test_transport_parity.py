@@ -114,6 +114,10 @@ from tests.semantic_search_samples import (
     SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD,
     semantic_search_payloads,
 )
+from tests.standup_signals_samples import (
+    STANDUP_SIGNALS_UNAVAILABLE_ON_EMPTY_WORLD,
+    standup_signals_payloads,
+)
 from tests.transports import CLI_OPTIONS, CLI_SCOPE_OPTIONS, TRANSPORTS, Answer
 
 import my_pa.adapters.cli.app as cli_module
@@ -2412,6 +2416,8 @@ def payloads_for(scene: Scene, record: KnowledgeRecord) -> dict[Capability, dict
         },
         # WP-LMR-2: no local model is composed, so the search is `unavailable`.
         **semantic_search_payloads("parity"),
+        # WP-SUS-2: no standup signal store is composed, so the three are `unavailable`.
+        **standup_signals_payloads("parity"),
     }
 
 
@@ -2997,6 +3003,7 @@ ATTESTED_LOCAL_HERE: frozenset[Capability] = frozenset(
         and c not in ATTESTED_LOCAL_HERE
         and c not in MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD
         and c not in SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD
+        and c not in STANDUP_SIGNALS_UNAVAILABLE_ON_EMPTY_WORLD
     ],
     ids=lambda c: c.value,
 )
@@ -3076,7 +3083,11 @@ def test_uncomposed_capabilities_refuse_identically_over_all_three_transports(
 
 @pytest.mark.parametrize(
     "capability",
-    sorted(MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD | SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD),
+    sorted(
+        MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD
+        | SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD
+        | STANDUP_SIGNALS_UNAVAILABLE_ON_EMPTY_WORLD
+    ),
     ids=lambda c: c.value,
 )
 def test_an_unconfigured_transcript_folder_refuses_identically_over_all_three_transports(

@@ -86,6 +86,7 @@ from my_pa.domain.identity.webauthn_relying_party import (
     parse_allowed_origins,
 )
 from my_pa.domain.meeting.context import parse_automated_senders
+from my_pa.domain.meeting.standup_notebook import parse_project_map
 from my_pa.domain.source.enrollment import MAX_ENROLLMENT_DEPTH
 
 __all__ = [
@@ -912,6 +913,43 @@ class Settings(StrictModel):
     #: `MY_PA_STANDUP_SNAPSHOTS_SETTLE_SECONDS`: a file modified more recently than
     #: this may still be being written; it is read on a later pass.
     standup_snapshots_settle_seconds: int = Field(default=120, ge=0, le=86_400)
+    #: WP-SUS-2: the standup signal pass, env `MY_PA_STANDUP_SIGNALS_ENABLED`.
+    #: Default off; requires `MY_PA_LOCAL_MODEL_ENABLED`. On, the `cycles` plane
+    #: follows each vector index pass with one bounded pass that drafts an update
+    #: pack for each standup with a current transcript or notebook transcription
+    #: and a list snapshot. It writes only `standup_signal_runs` and `standup_signals`.
+    standup_signals_enabled: bool = False
+    #: `MY_PA_STANDUP_SIGNALS_MAX_ITEMS`: the most list items one pass reads.
+    standup_signals_max_items: int = Field(default=40, ge=1, le=1000)
+    #: `MY_PA_STANDUP_SIGNALS_MAX_SECONDS`: the longest one pass runs.
+    standup_signals_max_seconds: int = Field(default=240, ge=10, le=3600)
+    #: `MY_PA_STANDUP_SIGNALS_LOOKBACK_DAYS`: standups started within this many days.
+    standup_signals_lookback_days: int = Field(default=14, ge=1, le=365)
+    #: `MY_PA_STANDUP_SIGNALS_SERIES_ID`: the standup MeetingSeries (`mser_...`); empty
+    #: falls back to `MY_PA_MEETING_NOTEBOOKS_STANDUP_SERIES_ID`. A Meeting a list
+    #: snapshot was linked to is a standup either way.
+    standup_signals_series_id: str = Field(default="", pattern=r"^(?:mser_[A-Za-z0-9]{8,64})?$")
+    #: `MY_PA_STANDUP_SIGNALS_WORKSPACE_ID`: the files workspace of the notebook
+    #: transcriptions. Must name a configured files workspace when the pass is on.
+    standup_signals_workspace_id: str = Field(default="mcp", pattern=r"^[a-z][a-z0-9_]{0,63}$")
+    #: `MY_PA_STANDUP_SIGNALS_NOTEBOOK_PREFIX`: the folder of the dated
+    #: (`YYYYMMDD` or `YYYY-MM-DD`) annotated-notebook folders in that workspace.
+    standup_signals_notebook_prefix: str = "My PA/Notebooks/Annotated"
+    #: `MY_PA_STANDUP_SIGNALS_MATCH_THRESHOLD`: the least title similarity (0..1)
+    #: that matches a handwritten notebook row or a new action item to a live item.
+    standup_signals_match_threshold: float = Field(default=0.6, gt=0.0, le=1.0)
+    #: `MY_PA_STANDUP_SIGNALS_MAIL_MIN_SCORE`: the least cosine a linked message
+    #: needs to be shown to the mail judge.
+    standup_signals_mail_min_score: float = Field(default=0.40, ge=0.0, le=1.0)
+    #: `MY_PA_STANDUP_SIGNALS_MAX_MAIL_PER_ITEM`: messages judged per item (0: no mail layer).
+    standup_signals_max_mail_per_item: int = Field(default=1, ge=0, le=5)
+    #: `MY_PA_STANDUP_SIGNALS_PROJECT_MAP`: the list's Project labels and the codes
+    #: or words naming each, `Label=term|term;Label=term` (a term names its label as
+    #: a `TERM:` title prefix or as whole words). A label's Projects are those
+    #: whose name holds its words (the mail link of a `TBD` item spans them all).
+    standup_signals_project_map: str = (
+        "Residences=TBRR|residences;Fitness=TBRF|fitness;Golf Maintenance=TBRG|golf"
+    )
     #: The poll step's interval in seconds, env
     #: `MY_PA_COMMUNICATIONS_INGEST_POLL_SECONDS` (contract section 19: 15
     #: minutes). A file is read once its size and version token held still
@@ -1264,6 +1302,27 @@ class Settings(StrictModel):
                 "MY_PA_STANDUP_SNAPSHOTS_WORKSPACE_ID names no configured files workspace"
             )
 
+    def _check_standup_signals(self) -> None:
+        """WP-SUS-2: a well-formed prefix and project map; a workspace when the pass is on."""
+        try:
+            parse_path(self.standup_signals_notebook_prefix, "standup_signals_notebook_prefix")
+        except FilesDomainError:
+            raise SettingsError(
+                "MY_PA_STANDUP_SIGNALS_NOTEBOOK_PREFIX must be a relative files-workspace path"
+            ) from None
+        try:
+            parse_project_map(self.standup_signals_project_map)
+        except ValueError:
+            raise SettingsError(
+                "MY_PA_STANDUP_SIGNALS_PROJECT_MAP must be Label=term|term;Label=term"
+            ) from None
+        if self.standup_signals_enabled and self.standup_signals_workspace_id not in {
+            config.workspace_id for config in self.files_workspace_configs()
+        }:
+            raise SettingsError(
+                "MY_PA_STANDUP_SIGNALS_WORKSPACE_ID names no configured files workspace"
+            )
+
     def _check_meeting_transcripts(self) -> None:
         """PREPLOOP WP1: a well-formed prefix, and an attach source that names a workspace."""
         try:
@@ -1321,6 +1380,8 @@ class Settings(StrictModel):
             )
         if self.local_model_enabled and not self.local_model_url:
             raise SettingsError("MY_PA_LOCAL_MODEL_ENABLED requires MY_PA_LOCAL_MODEL_URL")
+        if self.standup_signals_enabled and not self.local_model_enabled:
+            raise SettingsError("MY_PA_STANDUP_SIGNALS_ENABLED requires MY_PA_LOCAL_MODEL_ENABLED")
         if self.constraint_semantic_signals_enabled and not self.local_model_enabled:
             raise SettingsError(
                 "MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_ENABLED requires MY_PA_LOCAL_MODEL_ENABLED"
@@ -1392,6 +1453,7 @@ class Settings(StrictModel):
         self._check_meeting_transcripts()
         self._check_meeting_notebooks()
         self._check_standup_snapshots()
+        self._check_standup_signals()
         if self.remote_mcp_enabled and not all(
             (
                 self.oauth_audience.strip(),

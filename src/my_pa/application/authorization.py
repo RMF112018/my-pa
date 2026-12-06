@@ -221,6 +221,7 @@ from my_pa.application.commands import (
     ListScheduleSeriesMatchDecisions,
     ListSituations,
     ListSources,
+    ListStandupSignals,
     ListTaskComments,
     ListTasks,
     ListUnresolvedMentions,
@@ -228,6 +229,7 @@ from my_pa.application.commands import (
     MergeEntities,
     MoveFile,
     ObserveEntityMention,
+    PackStandupSignals,
     PlaceReportHold,
     PlanLineageBackfill,
     PrepareContext,
@@ -321,6 +323,7 @@ from my_pa.application.commands import (
     RevealSubject,
     ReviewConstraintSignals,
     ReviewMeetingProviders,
+    ReviewStandupSignals,
     ReviseCapture,
     ReviseEntityAddress,
     ReviseEntityAffiliation,
@@ -863,6 +866,11 @@ def _requested_scope(
             # WP-LMR-2: semantic search reads the caller's own vector index,
             # never a configured source.
             | SemanticSearch()
+            # WP-SUS-2: a standup signal names a Meeting and a list item, never a
+            # configured source.
+            | PackStandupSignals()
+            | ListStandupSignals()
+            | ReviewStandupSignals()
             # WP-MS3: the override writes name the caller's own message or
             # conversation, never a configured source.
             | SetCommunicationStatusOverride()

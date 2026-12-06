@@ -148,6 +148,10 @@ _WRITE_PURPOSES: Final = frozenset(
         # writes are disabled and routed to `my_pa.read`. `communications_read`
         # stays out.
         Purpose.COMMUNICATIONS_STATUS_AUTHORING,
+        # WP-SUS-2: `standup_signals.review`'s purpose. Without it the review would
+        # be classified a remote read -- published while writes are disabled and
+        # routed to `my_pa.read`. `standup_signals_read` stays out.
+        Purpose.STANDUP_SIGNALS_AUTHORING,
         Purpose.RELATIONSHIP_MEMORY_AUTHORING,
         Purpose.ENTITY_OBSERVATION_INGEST,
         Purpose.ENTITY_AUTHORING,

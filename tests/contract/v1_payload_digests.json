@@ -330,9 +330,28 @@
         "knowledge.semantic_search"
       ],
       "section": "tools"
+    },
+    {
+      "date": "2026-12-06",
+      "kind": "added",
+      "names": [
+        "standup_signals.list",
+        "standup_signals.pack",
+        "standup_signals.review"
+      ],
+      "section": "tools"
+    },
+    {
+      "date": "2026-12-06",
+      "from": "fbaa76006e65f4ffcee6fd65942cafaa187102c9aad15e72ac825453a53db85e",
+      "kind": "changed",
+      "name": "knowledge.semantic_search",
+      "reason": "WP-SUS-2: the source_kinds enum gains standup_item, now governed by standup_signals.pack (additive; a request naming it was invalid_request before)",
+      "section": "tools",
+      "to": "6db604ff9f4bf626d72fb802a169f177a3bda8c5fae96608c1bdfb920a3a953e"
     }
   ],
-  "seal": "616b41a2380bc50dce9aadd4b7c93221d602629bda4d536f12f3292049ec66f8",
+  "seal": "0ddb02e6bcd538097e2a6376e7035212a7ecd6bf5d55f7df3b73268a93e209df",
   "tools": {
     "canvas.workspace.get": "65876ad8f7197a4e8465b3a9019dd234b782f605dfda37d10c1026b660941fb3",
     "canvas.workspace.put": "985bbd6cd28bbaffe0520daa1883b0503a592f4369171a366ca14de8b43a5a8b",
@@ -532,7 +551,7 @@
     "knowledge.read": "3fd14338a32589a1bac799a547ebc1b76245035791ec25f08545b001e6236d85",
     "knowledge.reveal": "3b6382065901930ab2bd17a4c5e2f0c03e9a562e73917a77373e9d6cbf9ef580",
     "knowledge.search": "91bfa2a647992147e862a63622fdddada3a845228e80812ab1509836de0a6960",
-    "knowledge.semantic_search": "fbaa76006e65f4ffcee6fd65942cafaa187102c9aad15e72ac825453a53db85e",
+    "knowledge.semantic_search": "6db604ff9f4bf626d72fb802a169f177a3bda8c5fae96608c1bdfb920a3a953e",
     "meetings.context.read": "72b24ce54ba75cc5adb128c857e6baf987c692f0076d974380d0f0cea18c47e4",
     "meetings.create": "91e75e369dd1b3890f5963a5f8193e94c121292aa1a2365c3d223ca1a93ef4d7",
     "meetings.list": "fd6b857004d8905d125a22fc4afba8ee5121cac22c7d87a34bd9c47ddba18cb2",
@@ -651,6 +670,9 @@
     "sources.list": "3f5500516bbd482f3f18353dd858e687675c3da4f5f69d22d2674126db4f61a3",
     "sources.metadata": "419bdaa405a2de3e01ff8404e13a248340dc523511a2ed53f0afdb4cbabb16b1",
     "sources.status": "667c558b00b60af3ed54beb5c4898b6095827de072dcb437a2b67908ff71f963",
+    "standup_signals.list": "6474785adb135bab9898d303473e8238ce46295154693db1c83a9bbe34c0dc96",
+    "standup_signals.pack": "7988050ca1be97cbbe862d69580879e5ea7d6600d51d468371286b56a778fa4c",
+    "standup_signals.review": "9fc86342d163a2b41adff791f57924c88031495cb8e16233075420b32d12d442",
     "tasks.bulk_confirm": "36398e2145b63d794ebd658961fd67c7f00a5d0c633e82e38cd89c5f97a0664a",
     "tasks.bulk_preview": "55e1f5afa2d6efa02daf8fe4223609c51ff230d5f891e9f553115020f1da7227",
     "tasks.comments.create": "337cf7c1cb360631093f19b54a751ff6b8f741958d53fdf2cfbdd2342c9e2050",

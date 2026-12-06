@@ -555,3 +555,11 @@ class Purpose(StrEnum):
     # still bounded by the caller's per-kind read grants. A read purpose of its
     # own, implied by no other, used by exactly `knowledge.semantic_search`.
     SEMANTIC_SEARCH_READ = "semantic_search_read"
+    # WP-SUS-2, on `D-91`: would reuse widen the grant? `meeting_read` would (a
+    # pack carries gists of mail, which that purpose never discloses) and
+    # `communications_read` would (it carries notebook rows and transcript
+    # excerpts). A read purpose of its own, implied by no other, used by exactly
+    # `standup_signals.pack` and `standup_signals.list`; and an authoring purpose
+    # of its own for `standup_signals.review`, which changes only a signal's state.
+    STANDUP_SIGNALS_READ = "standup_signals_read"
+    STANDUP_SIGNALS_AUTHORING = "standup_signals_authoring"

@@ -13,11 +13,11 @@ test is *excluded* with its reason, never an error, so a client learns what it d
 not search. A remote transport without a grant set admits no kind (fails closed, as
 `context.prepare`'s Knowledge Assertion plane does).
 
-**Indexed but not yet searchable.** `standup_item` (WP-SUS-1) is indexed so its
-vectors are ready, but no read capability governs a standup item's text yet (WP-SUS-2
-grants one). It has no `SOURCE_KIND_READS` entry, so it is outside
-`SEARCHABLE_KINDS`: the request schema does not offer it, a request naming it is
-`invalid_request`, and an unfiltered search never reaches it.
+**Searchable kinds.** A kind is searchable only while it has a `SOURCE_KIND_READS`
+entry (`SEARCHABLE_KINDS`); one without is outside the request schema, a request
+naming it is `invalid_request`, and an unfiltered search never reaches it.
+`standup_item` (indexed since WP-SUS-1) became searchable with WP-SUS-2, governed by
+`standup_signals.pack`.
 
 **The query** is embedded through `LocalModelPort` exactly as the index sweep embeds
 a document chunk: the raw text, no instruction prefix, by the configured embed model
@@ -103,8 +103,8 @@ _PURPOSE: Final = "search"
 #: index never discloses more of a source than this capability would: mail is the
 #: derived search text `communications.read` returns (never a raw body); a Meeting,
 #: its current note head and its current prep are what `meetings.read` returns; a
-#: transcript's text is `meetings.record.read`'s alone. A kind with no entry here is
-#: indexed but not searchable (`standup_item`, until WP-SUS-2 grants its read).
+#: transcript's text is `meetings.record.read`'s alone; a standup item's is
+#: `standup_signals.pack`'s (WP-SUS-2). A kind with no entry here is not searchable.
 SOURCE_KIND_READS: Final[Mapping[SemanticSourceKind, Capability]] = MappingProxyType(
     {
         SemanticSourceKind.COMMUNICATION_MESSAGE: Capability.COMMUNICATIONS_READ,
@@ -121,6 +121,9 @@ SOURCE_KIND_READS: Final[Mapping[SemanticSourceKind, Capability]] = MappingProxy
         SemanticSourceKind.FILE: Capability.FILES_PREVIEW,
         SemanticSourceKind.INTELLIGENCE_ARTIFACT: Capability.REPORTS_READ,
         SemanticSourceKind.SCHEDULE_ACTIVITY: Capability.SCHEDULE_P6_ACTIVITIES_LIST,
+        # WP-SUS-2: an item's title, latest update and blocker are what the update
+        # pack shows of its current row.
+        SemanticSourceKind.STANDUP_ITEM: Capability.STANDUP_SIGNALS_PACK,
     }
 )
 

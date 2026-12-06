@@ -123,6 +123,12 @@ CAPABILITY_ADMISSIONS: Final[Mapping[str, tuple[str, frozenset[str]]]] = Mapping
         # WP-LMR-2: the semantic search revision. The domain declares the name in
         # the same change.
         "semantic_search": ("21384d55cef8", frozenset({"knowledge.semantic_search"})),
+        # WP-SUS-2: the standup signals revision. The domain declares the names in
+        # the same change.
+        "standup_signals": (
+            "cbec1fa7014e",
+            frozenset({"standup_signals.pack", "standup_signals.list", "standup_signals.review"}),
+        ),
     }
 )
 
@@ -149,6 +155,11 @@ PURPOSE_ADMISSIONS: Final[Mapping[str, tuple[str, frozenset[str]]]] = MappingPro
         "meeting_record_read": ("7e4b1c9d2a60", frozenset({"meeting_record_read"})),
         # WP-LMR-2: the semantic search revision.
         "semantic_search_read": ("21384d55cef8", frozenset({"semantic_search_read"})),
+        # WP-SUS-2: the standup signals revision.
+        "standup_signals": (
+            "cbec1fa7014e",
+            frozenset({"standup_signals_read", "standup_signals_authoring"}),
+        ),
     }
 )
 

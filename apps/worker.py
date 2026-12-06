@@ -113,7 +113,9 @@ accept.
     With `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_ENABLED` (WP-LMR-3) each index pass
     is followed by one bounded semantic constraint signals pass
     (`application.constraint_semantic_signals`, one `constraint_signals.semantic`
-    line), which never fails the step either.
+    line), which never fails the step either. With `MY_PA_STANDUP_SIGNALS_ENABLED`
+    (WP-SUS-2) one bounded standup signal pass follows
+    (`application.standup_signals`, one `standup_signals.run` line), likewise.
     With the switch off and `MY_PA_LOCAL_MODEL_INDEX_CAPTURES` off, the same
     interval and lock run a model-free purge of the owner-gated kinds' rows
     instead (`vector_index.purge`), whenever the plane runs for another switch;
@@ -219,6 +221,7 @@ from my_pa.application.meeting_notebook_delivery import (
 from my_pa.application.meeting_sync_apply import MeetingSyncApplier, MeetingSyncApplyReport
 from my_pa.application.project_reports_rederive import ProjectReportsRederiver, RederiveReport
 from my_pa.application.service import ApplicationService
+from my_pa.application.standup_signals import StandupSignalPass, StandupSignalReport
 from my_pa.application.standup_snapshots import StandupSnapshotIngest
 from my_pa.bootstrap.communications_ingest import (
     communications_restatus,
@@ -235,6 +238,7 @@ from my_pa.bootstrap.meeting_notebooks import (
 )
 from my_pa.bootstrap.project_reports import project_reports_lifecycle, rederiver
 from my_pa.bootstrap.settings import AuthMode, Settings, load_settings, parse_poll_at
+from my_pa.bootstrap.standup_signals import standup_signal_pass
 from my_pa.bootstrap.standup_snapshots import STANDUP_SNAPSHOTS_LOCK_KEY, standup_snapshot_ingest
 from my_pa.contracts.ports import FileWorkspaceRootError, IngestRunOutcome
 from my_pa.domain.common.time import utc_now
@@ -614,23 +618,52 @@ def _sweep_semantic(sweep: SemanticSignalSweep, principal_id: str) -> None:
         _log_line({"event": "constraint_signals.semantic", "counts": {"run_failed": 1}})
 
 
+def standup_signals_log_fields(report: StandupSignalReport) -> dict[str, object]:
+    """The standup signal pass's one line: its versions, the judge model and closed counts."""
+    return {
+        "event": "standup_signals.run",
+        "rule_version": report.rule_version,
+        "prompt_version": report.prompt_version,
+        "model": report.model,
+        "counts": dict(sorted(report.counts.items())),
+    }
+
+
+def _sweep_standups(standups: StandupSignalPass, principal_id: str) -> None:
+    """Run one WP-SUS-2 standup signal pass without ever failing the step.
+
+    Bounded by `MY_PA_STANDUP_SIGNALS_MAX_ITEMS` and `_MAX_SECONDS`; the model
+    asleep is a counted skip inside the report, and anything else is one closed
+    line (`standup_signals.run` with `run_failed`).
+    """
+    try:
+        _log_line(standup_signals_log_fields(standups.sweep(principal_id)))
+    except Exception:
+        _log_line({"event": "standup_signals.run", "counts": {"run_failed": 1}})
+
+
 def _vector_index_step(
     sweep: IndexSweep,
     principal_id: str,
     seconds: int,
     semantic: SemanticSignalSweep | None = None,
+    standups: StandupSignalPass | None = None,
 ) -> IntervalStep:
     """The index step: its own lock, its own interval, one bounded pass per run.
 
     With `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_ENABLED` (WP-LMR-3) the index pass is
     followed, under the same lock, by one bounded semantic signals pass, so the
-    message vectors it reads are as fresh as the index can make them.
+    message vectors it reads are as fresh as the index can make them. With
+    `MY_PA_STANDUP_SIGNALS_ENABLED` (WP-SUS-2) one bounded standup signal pass
+    follows, for the same reason (it reads the items' and transcripts' vectors).
     """
 
     def run_once() -> bool:
         _sweep_index(sweep, principal_id)
         if semantic is not None:
             _sweep_semantic(semantic, principal_id)
+        if standups is not None:
+            _sweep_standups(standups, principal_id)
         return True
 
     return IntervalStep(
@@ -668,7 +701,14 @@ def vector_index_steps(settings: Settings, engine: Engine, principal_id: str) ->
             if settings.constraint_semantic_signals_enabled
             else None
         )
-        return [_vector_index_step(index_sweep(settings, engine), principal_id, seconds, semantic)]
+        standups = (
+            standup_signal_pass(settings, engine) if settings.standup_signals_enabled else None
+        )
+        return [
+            _vector_index_step(
+                index_sweep(settings, engine), principal_id, seconds, semantic, standups
+            )
+        ]
     if settings.local_model_index_captures:
         return []
     purge = gated_purge(engine)

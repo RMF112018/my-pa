@@ -14,7 +14,12 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 
 from sqlalchemy import Engine
+from sqlalchemy.engine import Connection
 
+from my_pa.application.constraint_semantic_signals import (
+    SemanticSignalBudget,
+    SemanticSignalSweep,
+)
 from my_pa.application.embedding_sweep import (
     IndexBudget,
     IndexSweep,
@@ -23,9 +28,10 @@ from my_pa.application.embedding_sweep import (
 )
 from my_pa.bootstrap.settings import Settings
 from my_pa.infrastructure.local_model.ollama import OllamaLocalModel
+from my_pa.infrastructure.persistence.constraint_signals import SqlSemanticSignalStore
 from my_pa.infrastructure.persistence.embedding_chunks import SqlChunkRepository
 
-__all__ = ["gated_purge", "index_reader", "index_sweep", "local_model"]
+__all__ = ["gated_purge", "index_reader", "index_sweep", "local_model", "semantic_signal_sweep"]
 
 
 def local_model(settings: Settings, *, for_queries: bool = False) -> OllamaLocalModel:
@@ -85,4 +91,38 @@ def index_sweep(settings: Settings, engine: Engine) -> IndexSweep:
             max_seconds=float(settings.local_model_index_max_seconds),
         ),
         index_captures=settings.local_model_index_captures,
+    )
+
+
+class _SemanticSession:
+    """WP-LMR-3: the signal store and the index over one transaction."""
+
+    def __init__(self, connection: Connection) -> None:
+        self.signals = SqlSemanticSignalStore(connection)
+        self.index = SqlChunkRepository(connection)
+
+
+def semantic_signal_sweep(settings: Settings, engine: Engine) -> SemanticSignalSweep:
+    """WP-LMR-3: the semantic constraint signals pass, bounded by its own budget.
+
+    Like the index sweep, it writes no audit row: its signals are pointers a person
+    reviews through `constraint_signals.review`, which is audited.
+    """
+
+    @contextmanager
+    def session() -> Iterator[_SemanticSession]:
+        with engine.begin() as connection:
+            yield _SemanticSession(connection)
+
+    return SemanticSignalSweep(
+        session=session,
+        model=local_model(settings),
+        embed_model=settings.local_model_embed_model,
+        judge_model=settings.local_model_judge_model,
+        budget=SemanticSignalBudget(
+            max_messages=settings.constraint_semantic_signals_max_messages,
+            max_seconds=float(settings.constraint_semantic_signals_max_seconds),
+        ),
+        max_projects=settings.constraint_semantic_signals_max_projects,
+        min_score=settings.constraint_semantic_signals_min_score,
     )

@@ -693,6 +693,8 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
     "7e4b1c9d2a60": frozenset({"meeting_transcripts", "meeting_record_ready_pairs"}),
     "d6e0505b3e2e": frozenset({"embedding_chunks"}),
     "c4a8e2f7d913": frozenset({"meeting_notebook_deliveries"}),
+    # WP-LMR-3: the semantic constraint signal scans.
+    "52622d5f6336": frozenset({"constraint_semantic_scans"}),
 }
 
 #: The union of the two lists above. Stated as a name because two tests compare

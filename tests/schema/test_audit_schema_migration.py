@@ -496,6 +496,8 @@ TABLES_ABOVE: Final[frozenset[str]] = frozenset(
         "meeting_record_ready_pairs",
         # WP-RMNB stacks the meeting notebook delivery ledger.
         "meeting_notebook_deliveries",
+        # WP-LMR-3 stacks the semantic constraint signal scans.
+        "constraint_semantic_scans",
     }
 )
 

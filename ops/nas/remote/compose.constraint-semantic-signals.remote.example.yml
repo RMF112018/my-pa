@@ -1,0 +1,17 @@
+# WP-LMR-3 semantic constraint signals on the cycles plane (runbook ops/runbooks/local-model-index.md
+# section 8). Not a secret. Used WITH ops/nas/remote/compose.yml, the live overlays (including the
+# local-model overlay that sets MY_PA_LOCAL_MODEL_ENABLED and MY_PA_LOCAL_MODEL_URL on this service, and
+# the cycle-scheduler egress route to the Mac), project my-pa-remote-mcp.
+# The pass rides the scheduler's vector_index step, after each index pass; it needs revision
+# 52622d5f6336 and MY_PA_CONSTRAINT_SIGNALS_ENABLED (the title rules provide the conversation link;
+# the participant link reads entity project participations).
+# It stays OFF until the operator uncomments the switch. Set it back to "false" (or comment it) and
+# recreate the scheduler to stop; the title-rule signals are unaffected.
+services:
+  my-pa-cycle-scheduler:
+    environment:
+      MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MAX_MESSAGES: "60"
+      MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MAX_SECONDS: "240"
+      MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MAX_PROJECTS: "8"
+      MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MIN_SCORE: "0.30"
+#      MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_ENABLED: "true"

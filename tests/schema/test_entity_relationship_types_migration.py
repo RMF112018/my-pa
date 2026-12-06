@@ -471,6 +471,8 @@ def test_downgrading_one_step_removes_exactly_this_table_and_restores_the_origin
         "meeting_record_ready_pairs",
         # WP-RMNB stacks the meeting notebook delivery ledger.
         "meeting_notebook_deliveries",
+        # WP-LMR-3 stacks the semantic constraint signal scans.
+        "constraint_semantic_scans",
     }
     # The rest of the entity plane survives the downgrade of this revision alone.
     assert {

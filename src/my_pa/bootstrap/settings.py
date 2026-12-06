@@ -786,8 +786,8 @@ class Settings(StrictModel):
         default="qwen3-embedding:0.6b", pattern=r"^[A-Za-z0-9._:/-]{1,128}$"
     )
     #: The judgement model's name in the runtime, env `MY_PA_LOCAL_MODEL_JUDGE_MODEL`,
-    #: default `gpt-oss:20b` (the comparison run's choice). No caller in WP-LMR-1; the
-    #: judgement half of the port is for its consumers.
+    #: default `gpt-oss:20b` (the comparison run's choice). Called by the semantic
+    #: constraint signals pass (WP-LMR-3), which stores it on every signal it writes.
     local_model_judge_model: str = Field(
         default="gpt-oss:20b", pattern=r"^[A-Za-z0-9._:/-]{1,128}$"
     )
@@ -821,6 +821,36 @@ class Settings(StrictModel):
     #: local, and production sets this true. Off, the sweep neither reads nor embeds
     #: them and deletes any rows it holds for them.
     local_model_index_captures: bool = False
+    #: WP-LMR-3: the semantic constraint signals switch, env
+    #: `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_ENABLED`. Default off; requires
+    #: `local_model_enabled`. On, the `vector_index` step follows each index pass
+    #: with one bounded semantic pass (`application.constraint_semantic_signals`):
+    #: mail linked to Projects with open Constraints (by its conversation or its
+    #: participants) is shown, with the five nearest open Constraints across those
+    #: Projects, to the judge model, and what it names is flagged
+    #: as a `semantic` signal for the same review as the title rules' signals. It
+    #: writes only `constraint_signals` and `constraint_semantic_scans`, withholds
+    #: no capability and changes no Constraint.
+    constraint_semantic_signals_enabled: bool = False
+    #: The most messages one semantic pass judges, env
+    #: `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MAX_MESSAGES`, 1..1,000, default 60.
+    constraint_semantic_signals_max_messages: int = Field(default=60, ge=1, le=1000)
+    #: The longest one semantic pass runs, in seconds, env
+    #: `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MAX_SECONDS`, 10..3,600, default 240.
+    constraint_semantic_signals_max_seconds: int = Field(default=240, ge=10, le=3600)
+    #: The most candidate Projects a message linked only by its participants may
+    #: have and still be judged, env `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MAX_PROJECTS`,
+    #: 1..100, default 8. Participants are often on many Projects; above the cap the
+    #: message is skipped (`too_many_projects`). A conversation link lifts the cap.
+    constraint_semantic_signals_max_projects: int = Field(default=8, ge=1, le=100)
+    #: The least cosine the nearest shown Constraint of a message linked only by its
+    #: participants needs before the judge is asked, env
+    #: `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MIN_SCORE`, 0..1, default 0.30. Below it the
+    #: message is skipped (`no_close_constraint`), saving the Mac a judgement; a
+    #: conversation link lifts it. On the 2026-12-05 eval set every pair the judge
+    #: kept scored at least 0.435, so 0.30 skips nothing and 0.40 is the measured
+    #: ceiling that loses no judged-relevant pair (ops runbook local-model-index §8).
+    constraint_semantic_signals_min_score: float = Field(default=0.30, ge=0.0, le=1.0)
     #: WP-RMNB N6: the meeting notebook step, env `MY_PA_MEETING_NOTEBOOKS_ENABLED`.
     #: Default off. On, the `cycles` plane runs the step every tick: it builds a
     #: notebook for each Meeting starting within the lead time that has an
@@ -1254,6 +1284,10 @@ class Settings(StrictModel):
             )
         if self.local_model_enabled and not self.local_model_url:
             raise SettingsError("MY_PA_LOCAL_MODEL_ENABLED requires MY_PA_LOCAL_MODEL_URL")
+        if self.constraint_semantic_signals_enabled and not self.local_model_enabled:
+            raise SettingsError(
+                "MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_ENABLED requires MY_PA_LOCAL_MODEL_ENABLED"
+            )
         try:
             parse_automated_senders(self.communications_automated_senders)
         except ValueError as error:

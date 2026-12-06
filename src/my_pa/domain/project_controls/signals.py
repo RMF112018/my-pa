@@ -68,6 +68,7 @@ __all__ = [
     "SignalHit",
     "SignalKind",
     "SignalReason",
+    "SignalSource",
     "SignalState",
     "build_profiles",
     "match_message",
@@ -120,6 +121,17 @@ class SignalState(StrEnum):
     DISMISSED = "dismissed"
 
 
+class SignalSource(StrEnum):
+    """Which reader wrote a signal: these title rules, or the local-model judge (WP-LMR-3).
+
+    One vocabulary for both, because a person reviews them in one list: an item and a
+    Constraint are one pair whichever reader flagged it first.
+    """
+
+    RULE = "rule"
+    SEMANTIC = "semantic"
+
+
 class ItemKind(StrEnum):
     COMMUNICATION_MESSAGE = "communication_message"
     MEETING_NOTE_VERSION = "meeting_note_version"
@@ -133,6 +145,8 @@ class SignalReason(StrEnum):
     THREAD_CARRY = "thread_carry"
     IN_SUBJECT = "in_subject"
     CANDIDATE_LANGUAGE = "candidate_language"
+    #: WP-LMR-3: the local-model judge said the item materially concerns the Constraint.
+    SEMANTIC_JUDGE = "semantic_judge"
 
 
 _STOPWORDS: Final = frozenset(

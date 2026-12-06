@@ -14809,6 +14809,11 @@ constraint_signals = Table(
     Column("reviewed_at", DateTime(timezone=True)),
     Column("reviewed_origin", Text),
     Column("evidence_link_id", Text),
+    # WP-LMR-3: which reader wrote the signal, and for a semantic one the judge
+    # model and prompt version that produced it.
+    Column("signal_source", Text, nullable=False, server_default=text("'rule'")),
+    Column("judge_model", Text),
+    Column("prompt_version", Text),
     _is_identifier("signal_id", IdKind.CONSTRAINT_SIGNAL),
     _is_identifier("principal_id", IdKind.PRINCIPAL),
     _is_identifier("project_id", IdKind.PROJECT),
@@ -14839,8 +14844,24 @@ constraint_signals = Table(
     CheckConstraint(
         "cardinality(reasons) BETWEEN 1 AND 8 AND reasons <@ ARRAY['code_cited', 'reference', "
         "'title_phrase', 'title_words', 'thread_carry', 'in_subject', "
-        "'candidate_language']::text[]",
+        "'candidate_language', 'semantic_judge']::text[]",
         name="a_constraint_signal_reasons_are_closed_codes",
+    ),
+    CheckConstraint(
+        "signal_source IN ('rule', 'semantic')", name="a_constraint_signal_source_is_known"
+    ),
+    CheckConstraint(
+        "(signal_source = 'semantic') = (judge_model IS NOT NULL) AND (judge_model IS NULL) = "
+        "(prompt_version IS NULL) AND (signal_source = 'rule' OR signal_kind = 'match')",
+        name="a_semantic_constraint_signal_names_its_judge",
+    ),
+    CheckConstraint(
+        "judge_model IS NULL OR judge_model ~ '^[A-Za-z0-9._:/-]{1,128}$'",
+        name="a_constraint_signal_judge_model_is_a_name",
+    ),
+    CheckConstraint(
+        "prompt_version IS NULL OR prompt_version ~ '^[a-z0-9._:-]{1,64}$'",
+        name="a_constraint_signal_prompt_version_is_a_name",
     ),
     CheckConstraint(
         "rule_version ~ '^[a-z0-9_]{1,64}$'", name="a_constraint_signal_rule_version_is_a_name"
@@ -14928,6 +14949,52 @@ constraint_signal_scans = Table(
     ),
     CheckConstraint(
         "rule_version ~ '^[a-z0-9_]{1,64}$'", name="a_constraint_signal_scan_rule_is_a_name"
+    ),
+)
+
+#: WP-LMR-3. What the semantic signals sweep has judged: one row per message with the
+#: digest of the text it read and the rule version, prompt version and judge model
+#: it judged it under, so it judges again only a message that is new, whose text
+#: changed, or that a newer version has not seen. A `bad_output` row (the judge's
+#: answer was unreadable) is retried until `bad_output_count` reaches the sweep's
+#: bound. Kept apart from `constraint_signal_scans`, whose one row per item is the
+#: title rules'. No text is stored.
+constraint_semantic_scans = Table(
+    "constraint_semantic_scans",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("message_id", Text, nullable=False),
+    Column("content_digest", Text, nullable=False),
+    Column("rule_version", Text, nullable=False),
+    Column("prompt_version", Text, nullable=False),
+    Column("judge_model", Text, nullable=False),
+    Column("outcome", Text, nullable=False),
+    Column("bad_output_count", SmallInteger, nullable=False, server_default=text("0")),
+    Column("scanned_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint("principal_id", "message_id", name="constraint_semantic_scans_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("message_id", IdKind.COMMUNICATION_MESSAGE),
+    CheckConstraint(
+        "content_digest ~ '^[0-9a-f]{64}$'", name="a_constraint_semantic_scan_digest_is_sha256"
+    ),
+    CheckConstraint(
+        "rule_version ~ '^[a-z0-9_]{1,64}$'", name="a_constraint_semantic_scan_rule_is_a_name"
+    ),
+    CheckConstraint(
+        "prompt_version ~ '^[a-z0-9._:-]{1,64}$'",
+        name="a_constraint_semantic_scan_prompt_is_a_name",
+    ),
+    CheckConstraint(
+        "judge_model ~ '^[A-Za-z0-9._:/-]{1,128}$'",
+        name="a_constraint_semantic_scan_model_is_a_name",
+    ),
+    CheckConstraint(
+        "outcome IN ('judged', 'skipped', 'bad_output')",
+        name="a_constraint_semantic_scan_outcome_is_known",
+    ),
+    CheckConstraint(
+        "(outcome = 'bad_output') = (bad_output_count > 0) AND bad_output_count >= 0",
+        name="a_constraint_semantic_scan_counts_only_bad_output",
     ),
 )
 

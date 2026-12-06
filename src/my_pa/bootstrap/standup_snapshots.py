@@ -18,7 +18,8 @@ plane composes the same `StandupSnapshotIngest` (`apps/worker.py`).
   two): counts and item-keyed changes, never cell text.
 
 The Principal is the local operator (`local_principal`). Exit `0` done, `1`
-refused, `2` usage.
+refused, `2` usage. Any failure prints `{"refused": "run_failed"}` only: no
+traceback and no database error text (a CHECK's DETAIL can quote a cell).
 """
 
 from __future__ import annotations
@@ -31,10 +32,12 @@ from datetime import datetime
 from typing import Final
 
 from sqlalchemy import Engine
+from sqlalchemy.exc import SQLAlchemyError
 
 from my_pa.application.standup_snapshots import (
     StandupIngestSettings,
     StandupSnapshotIngest,
+    StandupStoreError,
     diff_payload,
     snapshot_diff,
 )
@@ -64,8 +67,12 @@ def standup_sessions(
 
     @contextmanager
     def session() -> Iterator[SqlStandupSnapshotStore]:
-        with engine.begin() as connection:
-            yield SqlStandupSnapshotStore(connection)
+        try:
+            with engine.begin() as connection:
+                yield SqlStandupSnapshotStore(connection)
+        except SQLAlchemyError:
+            # The driver's message can quote a cell (a CHECK's DETAIL): only a code leaves.
+            raise StandupStoreError("write_failed") from None
 
     return session
 
@@ -86,6 +93,7 @@ def standup_snapshot_ingest(
             prefix=settings.standup_snapshots_prefix,
             lookback_days=settings.standup_snapshots_lookback_days,
             max_new=settings.standup_snapshots_max_new,
+            settle_seconds=settings.standup_snapshots_settle_seconds,
         ),
         clock=clock,
     )
@@ -113,42 +121,50 @@ def main(argv: Sequence[str] | None = None) -> int:
     principal = local_principal().principal_id
     engine = create_database_engine(settings.parsed_database_url(), statement_timeout_ms=30_000)
     try:
-        sessions = standup_sessions(engine)
-        if args.command == "run":
-            with single_flight(engine, key=STANDUP_SNAPSHOTS_LOCK_KEY) as held:
-                if not held:
-                    _print({"refused": "lock_held"})
-                    return 1
-                report = standup_snapshot_ingest(settings, engine).run(principal)
-            _print({"counts": dict(sorted(report.counts.items()))})
-            return 0
-        if args.command == "lists":
-            with sessions() as store:
-                for name in store.list_names(principal):
-                    for summary in store.snapshots(principal, name):
-                        _print(
-                            {
-                                "list_name": name,
-                                "snapshot_id": summary.snapshot_id,
-                                "as_of_date": summary.as_of_date.isoformat(),
-                                "rows": summary.row_count,
-                                "rows_rejected": summary.rows_rejected,
-                                "parse_warnings": summary.parse_warnings,
-                                "meeting_linked": summary.meeting_id is not None,
-                            }
-                        )
-            return 0
-        answer = snapshot_diff(
-            sessions,
-            principal,
-            args.list_name,
-            earlier_id=args.earlier,
-            later_id=args.later,
-        )
-        _print(diff_payload(answer))
-        return 0 if answer.diff is not None else 1
+        return _command(args, settings, engine, principal)
+    except Exception:
+        # Never a traceback: a driver error can quote a cell. One closed code instead.
+        _print({"refused": "run_failed"})
+        return 1
     finally:
         engine.dispose()
+
+
+def _command(args: argparse.Namespace, settings: Settings, engine: Engine, principal: str) -> int:
+    sessions = standup_sessions(engine)
+    if args.command == "run":
+        with single_flight(engine, key=STANDUP_SNAPSHOTS_LOCK_KEY) as held:
+            if not held:
+                _print({"refused": "lock_held"})
+                return 1
+            report = standup_snapshot_ingest(settings, engine).run(principal)
+        _print({"counts": dict(sorted(report.counts.items()))})
+        return 0
+    if args.command == "lists":
+        with sessions() as store:
+            for name in store.list_names(principal):
+                for summary in store.snapshots(principal, name):
+                    _print(
+                        {
+                            "list_name": name,
+                            "snapshot_id": summary.snapshot_id,
+                            "as_of_date": summary.as_of_date.isoformat(),
+                            "rows": summary.row_count,
+                            "rows_rejected": summary.rows_rejected,
+                            "parse_warnings": summary.parse_warnings,
+                            "meeting_linked": summary.meeting_id is not None,
+                        }
+                    )
+        return 0
+    answer = snapshot_diff(
+        sessions,
+        principal,
+        args.list_name,
+        earlier_id=args.earlier,
+        later_id=args.later,
+    )
+    _print(diff_payload(answer))
+    return 0 if answer.diff is not None else 1
 
 
 if __name__ == "__main__":  # pragma: no cover - the command line

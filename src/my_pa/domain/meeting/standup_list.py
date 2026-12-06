@@ -14,8 +14,17 @@ a stored text never holds one. A column the parser does not know is warned
 (`unknown_column`) and ignored; a known column that is absent is warned
 (`missing_column`) and every item lacks that field. Without an `ItemKey` column
 no row can be keyed, so every row is rejected. A row that cannot be kept (no
-key, a key that is not a bounded single line) is counted in `rows_rejected`
-with its warning, and the parser goes on.
+key, or a key `is_valid_item_key` refuses) is counted in `rows_rejected` with
+its warning, and the parser goes on. An Excel delimiter hint line (`sep=,`)
+before the header is read as the delimiter and skipped. Reading stops at the
+row after `MAX_ROWS` (`too_many_rows`), so every count stays within the
+storage bounds.
+
+**Unusable exports.** A strict pre-pass flags an export that ends inside an
+open quoted cell (a cut-off file) as `malformed_csv`; a cell past the `csv`
+module's field limit stops the read with the same warning. An export that is
+empty, malformed, has no `ItemKey` column or yields no item is not `usable`:
+the ingest records no snapshot of it.
 
 **Values.** The status vocabulary is the list's own: `Open`, `Blocked`,
 `Closed`, `Pending completion review` (case and spacing ignored); any other
@@ -37,6 +46,7 @@ from __future__ import annotations
 import csv
 import io
 import re
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -50,6 +60,7 @@ __all__ = [
     "MAX_ITEM_KEY_CHARS",
     "MAX_ROWS",
     "PARSER_VERSION",
+    "UNUSABLE_WARNINGS",
     "NewSnapshot",
     "ParseWarning",
     "ParsedStandupList",
@@ -59,6 +70,7 @@ __all__ = [
     "StandupStatus",
     "WarningCode",
     "is_standup_export_name",
+    "is_valid_item_key",
     "list_name_of",
     "parse_standup_csv",
 ]
@@ -189,11 +201,17 @@ _NOT_ALNUM: Final = re.compile(r"[^0-9a-z]+")
 _SPACES: Final = re.compile(r"\s+")
 _ISO_DATE: Final = re.compile(r"\A(\d{4})-(\d{2})-(\d{2})(?:[T ].*)?\Z")
 _US_DATE: Final = re.compile(r"\A(\d{1,2})/(\d{1,2})/(\d{2}|\d{4})\Z")
-_CONTROL: Final = re.compile(r"[\x00-\x1f\x7f]")
-#: An export file name: `<list>-<YYYYMMDD>.csv` (the date is optional), with
-#: `standup` before `tracking` somewhere in it (`*standup*tracking*.csv`).
-_EXPORT_NAME: Final = re.compile(r"\A[^/]*standup[^/]*tracking[^/]*\.csv\Z", re.IGNORECASE)
-_DATED_STEM: Final = re.compile(r"\A(?P<list>.+?)[-_ ]?(?P<date>\d{8})\Z")
+#: An export file name (the naming contract, ops/runbooks/standup-signals.md):
+#: `<list>[-<YYYYMMDD>|-<YYYY-MM-DD>][ (n)].csv` whose name holds `standup` (or
+#: `stand-up`, `stand_up`, `stand up`) before `tracking`, case ignored.
+_EXPORT_NAME: Final = re.compile(r"\A[^/]*stand[-_ ]?up[^/]*tracking[^/]*\.csv\Z", re.IGNORECASE)
+#: A trailing copy marker a download or a second export adds: ` (1)`, `(2)`.
+_COPY_SUFFIX: Final = re.compile(r"\s*\(\d{1,3}\)\Z")
+_DATED_STEM: Final = re.compile(r"\A(?P<list>.+?)[-_ ]?(?P<date>\d{8}|\d{4}-\d{2}-\d{2})\Z")
+#: An Excel-style delimiter hint line (`sep=,`) before the header.
+_SEP_HINT: Final = re.compile(r"\A[ \t]*sep=(?P<sep>[^\r\n])[ \t]*(?:\r\n|\r|\n|\Z)", re.IGNORECASE)
+#: The warnings that make an export unusable as a snapshot (`ParsedStandupList.usable`).
+UNUSABLE_WARNINGS: Final = frozenset({"empty_file", "malformed_csv"})
 _LIST_NAME_CHARS: Final = re.compile(r"[^a-z0-9._-]+")
 
 
@@ -238,6 +256,13 @@ class ParsedStandupList:
     rows_read: int
     rows_rejected: int
     columns: tuple[StandupField, ...]
+
+    @property
+    def usable(self) -> bool:
+        """Whether the export can be a snapshot: at least one item (so an `ItemKey`
+        column, without which no row is kept), and neither an empty nor a malformed
+        file (an export cut off inside a quoted cell is malformed)."""
+        return bool(self.items) and not UNUSABLE_WARNINGS.intersection(self.warning_codes)
 
     @property
     def warning_codes(self) -> tuple[str, ...]:
@@ -286,15 +311,18 @@ def is_standup_export_name(name: str) -> bool:
 def list_name_of(name: str) -> tuple[str, date | None]:
     """The list an export belongs to and the date in its name, if any.
 
-    `tbr-standup-tracking-20261204.csv` -> (`tbr-standup-tracking`, 2026-12-04).
-    The list name is lower case, at most 64 characters of `[a-z0-9._-]`.
+    `tbr-standup-tracking-20261204.csv` and `tbr-standup-tracking-2026-12-04 (1).csv`
+    -> (`tbr-standup-tracking`, 2026-12-04): a copy marker is dropped, so a copy is
+    the same list (and the same bytes the same snapshot). The list name is lower
+    case, at most 64 characters of `[a-z0-9._-]`.
     """
     stem = name[:-4] if name.lower().endswith(".csv") else name
+    stem = _COPY_SUFFIX.sub("", stem)
     on: date | None = None
     match = _DATED_STEM.match(stem)
     if match is not None:
         try:
-            on = datetime.strptime(match.group("date"), "%Y%m%d").date()
+            on = datetime.strptime(match.group("date").replace("-", ""), "%Y%m%d").date()
         except ValueError:
             on = None
         else:
@@ -383,12 +411,27 @@ def _status(
     return known, label
 
 
+def is_valid_item_key(key: str) -> bool:
+    """The storage rule for a key (`a_standup_item_key_is_a_bounded_line`), and stricter:
+    1-64 characters, no surrounding whitespace, and no character of Unicode category
+    C* (control, format, surrogate, private use, unassigned) or Zl/Zp (line and
+    paragraph separators), a superset of the server's `[[:cntrl:]]` under UTF-8."""
+    return (
+        1 <= len(key) <= MAX_ITEM_KEY_CHARS
+        and key == key.strip()
+        and not any(
+            unicodedata.category(char)[0] == "C" or unicodedata.category(char) in ("Zl", "Zp")
+            for char in key
+        )
+    )
+
+
 def _item_key(value: str, row_no: int, warnings: list[ParseWarning]) -> str | None:
     key = value.strip()
     if not key:
         warnings.append(ParseWarning(WarningCode.MISSING_ITEM_KEY, row_no, "item_key"))
         return None
-    if len(key) > MAX_ITEM_KEY_CHARS or _CONTROL.search(key) is not None:
+    if not is_valid_item_key(key):
         warnings.append(ParseWarning(WarningCode.BAD_ITEM_KEY, row_no, "item_key"))
         return None
     return key
@@ -459,11 +502,28 @@ def _row_item(
     )
 
 
+def _ends_inside_a_quote(text: str, delimiter: str) -> bool:
+    """A strict pre-pass: whether the text ends inside an open quoted cell (a cut-off
+    export). Any other strict-mode complaint is left to the tolerant read."""
+    try:
+        for _cells in csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True):
+            pass
+    except csv.Error as error:
+        return "unexpected end of data" in str(error)
+    return False
+
+
 def parse_standup_csv(data: bytes) -> ParsedStandupList:
     """The items of one export; never raises on content (module docstring)."""
     warnings: list[ParseWarning] = []
     text = _decode(data, warnings)
-    reader = csv.reader(io.StringIO(text, newline=""))
+    delimiter = ","
+    hint = _SEP_HINT.match(text)
+    if hint is not None:
+        delimiter, text = hint.group("sep"), text[hint.end() :]
+    if _ends_inside_a_quote(text, delimiter):
+        warnings.append(ParseWarning(WarningCode.MALFORMED_CSV))
+    reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
     header: list[str] | None = None
     positions: dict[StandupField, int] = {}
     columns: tuple[StandupField, ...] = ()
@@ -483,10 +543,10 @@ def parse_standup_csv(data: bytes) -> ParsedStandupList:
             rows_read += 1
             row_no = rows_read
             if rows_read > MAX_ROWS:
-                if rows_read == MAX_ROWS + 1:
-                    warnings.append(ParseWarning(WarningCode.TOO_MANY_ROWS, row_no))
+                # Reading stops here: the rows after it are not counted.
+                warnings.append(ParseWarning(WarningCode.TOO_MANY_ROWS, row_no))
                 rejected += 1
-                continue
+                break
             if len(cells) != len(header):
                 warnings.append(ParseWarning(WarningCode.RAGGED_ROW, row_no))
             item = (

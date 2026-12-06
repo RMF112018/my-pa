@@ -1,14 +1,17 @@
 """WP-SUS-1: what changed in the standup tracking list between two exports.
 
 Pure: two item collections in, one item-keyed answer out. Items are matched by
-`item_key` only. Text is compared after collapsing whitespace, so a re-export
-that only re-wraps a cell is no change.
+`item_key` only. Text is compared after collapsing whitespace runs, so a
+re-export that only re-wraps a cell is no change; case is kept, so a change of
+case alone is a change (the simplest rule, and a person did edit the cell).
 
 Per item the change kinds are:
 
 * `added` (only in the later export) and `removed` (only in the earlier one);
 * `closed` (the status became `closed`), `reopened` (it was `closed` and is not
-  any more), else `status_changed` for any other status move;
+  any more -- including `closed` -> `pending_completion_review`, which the list
+  uses when a closure is sent back for review), else `status_changed` for any
+  other status move;
 * `update_changed`, `blocker_changed`, `project_changed`, `title_changed`,
   `member_changed` and `due_changed` for the field of that name.
 
@@ -87,7 +90,7 @@ _SPACES: Final = re.compile(r"\s+")
 
 
 def _norm(value: str | None) -> str:
-    return _SPACES.sub(" ", value or "").strip().casefold()
+    return _SPACES.sub(" ", value or "").strip()
 
 
 def _field_kinds(before: StandupItem, after: StandupItem) -> set[ChangeKind]:

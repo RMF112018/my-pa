@@ -8,12 +8,22 @@ the attach and the notebook step read), never a host path.
 
 **One pass** (`StandupSnapshotIngest.run`): list the prefix's dated folders
 (within `lookback_days` of today, all of them when `0`), list each one's export
-files, and for each file take its SHA-256 from the store. A digest the Principal
-already holds is skipped (`known`): ingest is idempotent by digest, wherever the
-bytes are found. A new one is read (bounded by `MAX_EXPORT_BYTES`, bound to the
-listed version), checked against the digest, parsed (`domain.meeting.standup_list`,
-which never raises on content) and written as one snapshot with its items in one
-transaction. A pass writes at most `max_new` snapshots.
+files (the naming contract is `domain.meeting.standup_list.is_standup_export_name`),
+and for each file: its size first (over `MAX_EXPORT_BYTES` is `too_large`, never
+hashed); a file modified within `settle_seconds` waits for a later pass
+(`not_settled`); then its SHA-256 from the store. A digest the Principal already
+holds is skipped (`known`): ingest is idempotent by digest, wherever the bytes are
+found. A new one is read (bound to the listed version), checked against the
+digest and parsed (`domain.meeting.standup_list`, which never raises on content).
+An unusable export (empty, malformed or cut off, no `ItemKey` column, no item) is
+not recorded (`skipped_unusable`); a usable one is written as one snapshot with
+its items in one transaction. A pass writes at most `max_new` snapshots; folders
+are visited in name order, so a backfill ingests the oldest first.
+
+**One bad file never blocks the rest.** A workspace refusal or outage on a file
+is `read_failed`; a store failure is `lookup_failed` or `write_failed`
+(`StandupStoreError`, which carries no server detail); either way the pass goes
+on to the next file.
 
 **The Meeting.** First the folder's current transcript: a Meeting whose current
 transcript was attached from this workspace folder (`transcript_folder`). Else the
@@ -35,7 +45,7 @@ from __future__ import annotations
 import hashlib
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Final, Protocol
@@ -51,6 +61,7 @@ from my_pa.contracts.ports import (
     FileWorkspaceEntry,
     FileWorkspaceReader,
     FileWorkspaceStore,
+    FileWorkspaceUnavailableError,
     MeetingMatchCandidate,
 )
 from my_pa.domain.files.errors import FilesRefusal
@@ -71,10 +82,12 @@ from my_pa.domain.meeting.standup_list import (
 __all__ = [
     "DEFAULT_LOOKBACK_DAYS",
     "DEFAULT_MAX_NEW",
+    "DEFAULT_SETTLE_SECONDS",
     "IngestReport",
     "StandupIngestSettings",
     "StandupSnapshotIngest",
     "StandupSnapshotStore",
+    "StandupStoreError",
     "diff_payload",
     "snapshot_diff",
 ]
@@ -83,12 +96,36 @@ __all__ = [
 DEFAULT_LOOKBACK_DAYS: Final = 45
 #: The most snapshots one pass writes.
 DEFAULT_MAX_NEW: Final = 20
+#: A file modified more recently than this many seconds ago may still be being
+#: written: it waits for a later pass (`not_settled`).
+DEFAULT_SETTLE_SECONDS: Final = 120
 #: Entries per directory page.
 _PAGE: Final = 200
 _ZONE: Final = ZoneInfo(FOLDER_TIMEZONE)
 
 TRANSCRIPT_FOLDER: Final = "transcript_folder"
 FOLDER_MATCH: Final = "folder_match"
+
+
+class StandupStoreError(Exception):
+    """The snapshot store failed; `code` is closed (`lookup_failed`, `write_failed`).
+
+    The composition raises it in place of the driver's error, without that error
+    attached, so no server detail (which can quote a cell) reaches a count or a log.
+    """
+
+    def __init__(self, code: str = "write_failed") -> None:
+        super().__init__(code)
+        self.code = code
+
+
+@contextmanager
+def _failing_as(code: str) -> Iterator[None]:
+    """Re-raise a store failure under `code` (the original is not chained)."""
+    try:
+        yield
+    except StandupStoreError:
+        raise StandupStoreError(code) from None
 
 
 class StandupSnapshotStore(Protocol):
@@ -120,6 +157,7 @@ class StandupIngestSettings:
     prefix: str
     lookback_days: int = DEFAULT_LOOKBACK_DAYS
     max_new: int = DEFAULT_MAX_NEW
+    settle_seconds: int = DEFAULT_SETTLE_SECONDS
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +203,9 @@ class StandupSnapshotIngest:
                 "prefix_missing" if refusal.reason is FilesReason.NOT_FOUND else "list_failed"
             ] += 1
             return IngestReport(counts)
+        except FileWorkspaceUnavailableError:
+            counts["list_failed"] += 1
+            return IngestReport(counts)
         for folder, on, title in folders:
             counts["folders_scanned"] += 1
             try:
@@ -173,7 +214,7 @@ class StandupSnapshotIngest:
                     for entry in self._entries(store, folder.path)
                     if entry.kind is EntryKind.FILE and is_standup_export_name(entry.name)
                 ]
-            except FilesRefusal:
+            except (FilesRefusal, FileWorkspaceUnavailableError):
                 counts["list_failed"] += 1
                 continue
             for entry in files:
@@ -224,32 +265,58 @@ class StandupSnapshotIngest:
         counts: Counter[str],
         candidates: list[Sequence[MeetingMatchCandidate]],
     ) -> None:
+        """One file; whatever goes wrong with it is a count, and the pass goes on."""
         try:
-            observed = store.stat(entry.path, include_sha256=True)
-        except FilesRefusal:
+            self._ingest_file(
+                principal_id, store, entry, folder_date, folder_title, counts, candidates
+            )
+        except (FilesRefusal, FileWorkspaceUnavailableError):
+            counts["read_failed"] += 1
+        except StandupStoreError as error:
+            counts[error.code] += 1
+
+    def _ingest_file(
+        self,
+        principal_id: str,
+        store: FileWorkspaceStore,
+        entry: FileWorkspaceEntry,
+        folder_date: date,
+        folder_title: str,
+        counts: Counter[str],
+        candidates: list[Sequence[MeetingMatchCandidate]],
+    ) -> None:
+        listed = store.stat(entry.path)
+        if listed.size is None:
             counts["read_failed"] += 1
             return
+        if listed.size > MAX_EXPORT_BYTES:
+            counts["too_large"] += 1
+            return
+        exported_at = datetime.fromtimestamp(listed.mtime_ns / 1e9, tz=UTC)
+        if exported_at > self._clock() - timedelta(seconds=self._settings.settle_seconds):
+            counts["not_settled"] += 1
+            return
+        observed = store.stat(entry.path, include_sha256=True)
         digest = observed.sha256
-        if digest is None or observed.size is None:
+        if digest is None or observed.size is None or observed.size > MAX_EXPORT_BYTES:
             counts["read_failed"] += 1
             return
-        with self._sessions() as session:
+        with _failing_as("lookup_failed"), self._sessions() as session:
             known = session.has_digest(principal_id, digest)
         if known:
             counts["known"] += 1
-            return
-        if observed.size > MAX_EXPORT_BYTES:
-            counts["too_large"] += 1
             return
         data = self._read(store, observed)
         if data is None or hashlib.sha256(data).hexdigest() != digest:
             counts["read_failed"] += 1
             return
         parsed = parse_standup_csv(data)
+        if not parsed.usable:
+            counts["skipped_unusable"] += 1
+            return
         list_name, named_on = list_name_of(entry.name)
-        exported_at = datetime.fromtimestamp(observed.mtime_ns / 1e9, tz=UTC)
         folder = entry.path.rsplit("/", 1)[0]
-        with self._sessions() as session:
+        with _failing_as("write_failed"), self._sessions() as session:
             meeting_id, link = self._meeting(
                 session, principal_id, folder, folder_date, folder_title, candidates
             )
@@ -264,7 +331,7 @@ class StandupSnapshotIngest:
                     meeting_id=meeting_id,
                     meeting_link=link,
                     as_of_date=named_on or folder_date,
-                    exported_at=exported_at,
+                    exported_at=datetime.fromtimestamp(observed.mtime_ns / 1e9, tz=UTC),
                     ingested_at=self._clock(),
                     parsed=parsed,
                 ),
@@ -335,13 +402,15 @@ def snapshot_diff(
     earlier_id: str | None = None,
     later_id: str | None = None,
 ) -> DiffAnswer:
-    """The diff between two snapshots of `list_name` (default: its newest two).
+    """The diff between two snapshots of `list_name` (default: its newest two with items).
 
     A named snapshot that is not one of the list's answers no diff.
     """
     with sessions() as session:
-        stored = session.snapshots(principal_id, list_name)
-        by_id = {summary.snapshot_id: summary for summary in stored}
+        named = session.snapshots(principal_id, list_name)
+        by_id = {summary.snapshot_id: summary for summary in named}
+        # A snapshot with no item is never a default side (nor the index's current).
+        stored = [summary for summary in named if summary.row_count > 0]
         later = by_id.get(later_id) if later_id is not None else (stored[0] if stored else None)
         if earlier_id is not None:
             earlier = by_id.get(earlier_id)

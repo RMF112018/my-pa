@@ -16236,8 +16236,8 @@ STANDUP_MEETING_LINKS: Final = frozenset({"transcript_folder", "folder_match"})
 #: WP-SUS-1: one ingested export of a standup tracking list, immutable once written.
 #: Keyed per Principal by the SHA-256 of the exported bytes, so the same export is
 #: ingested once wherever it is found. `list_name` names the list (from the file
-#: name); the list's current snapshot is its newest by (`as_of_date`,
-#: `exported_at`, `snapshot_id`). Holds the file's locator, digest and counts; the
+#: name); the list's current snapshot is its newest with at least one item by
+#: (`as_of_date`, `exported_at`, `snapshot_id`). Holds the file's locator, digest and counts; the
 #: rows are in `standup_items`.
 standup_list_snapshots = Table(
     "standup_list_snapshots",
@@ -26124,8 +26124,9 @@ smoke_fixture_retirements = Table(
 #: narrows by before it scores. Rebuildable: every row is derived from a source the
 #: database already holds, and the sweep deletes a source's rows when the source
 #: moves to a new version or vanishes. The `source_kind` vocabulary is the design's
-#: whole set, wider than what the sweep indexes today, so wiring a kind up needs no
-#: CHECK change.
+#: whole set, wider than what the sweep indexes today, so wiring one of those kinds
+#: up needs no CHECK change; a kind outside it does (WP-SUS-1's `standup_item`,
+#: revision `361d8c179150`).
 embedding_chunks = Table(
     "embedding_chunks",
     METADATA,

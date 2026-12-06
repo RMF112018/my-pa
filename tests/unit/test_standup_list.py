@@ -20,6 +20,7 @@ import pytest
 from my_pa.domain.meeting.standup_diff import ChangeKind, diff_items
 from my_pa.domain.meeting.standup_list import (
     FIELD_LIMITS,
+    MAX_EXPORT_BYTES,
     MAX_ROWS,
     PARSER_VERSION,
     StandupField,
@@ -27,6 +28,7 @@ from my_pa.domain.meeting.standup_list import (
     StandupStatus,
     WarningCode,
     is_standup_export_name,
+    is_valid_item_key,
     list_name_of,
     parse_standup_csv,
 )
@@ -244,6 +246,18 @@ def test_a_row_without_a_usable_key_is_rejected_and_counted(key: str, code: Warn
     assert [(w.code, w.row_no) for w in parsed.warnings] == [(code, 1)]
 
 
+@pytest.mark.parametrize(
+    "key",
+    ["K\x851", "K\u200b1", "K\u20281", "K\u20291", "K\ue0001", "K\x7f1", "K\t1"],
+)
+def test_a_key_with_any_control_format_or_separator_character_is_rejected(key: str) -> None:
+    """Review M1: C1 controls (U+0085), format, private use, Zl/Zp: never stored."""
+    assert not is_valid_item_key(key)
+    parsed = parse_standup_csv(_csv(_row(key), _row("K-2")))
+    assert [item.item_key for item in parsed.items] == ["K-2"]
+    assert parsed.warnings[0].code is WarningCode.BAD_ITEM_KEY
+
+
 def test_a_key_with_a_line_break_is_rejected() -> None:
     parsed = parse_standup_csv(_csv(_row("K\n1"), _row("K-2")))
     assert [item.item_key for item in parsed.items] == ["K-2"]
@@ -294,8 +308,21 @@ def test_rows_past_the_bound_are_rejected_with_one_warning() -> None:
     rows = [f"K-{n},Item,Open" for n in range(MAX_ROWS + 3)]
     parsed = parse_standup_csv(_csv(*rows, header="ItemKey,Title,Status"))
     assert len(parsed.items) == MAX_ROWS
-    assert parsed.rows_rejected == 3
+    # Reading stops at the first row past the bound; the rest are not counted.
+    assert (parsed.rows_read, parsed.rows_rejected) == (MAX_ROWS + 1, 1)
     assert [w.code for w in parsed.warnings].count(WarningCode.TOO_MANY_ROWS) == 1
+    assert parsed.usable
+
+
+def test_four_mebibytes_of_short_rows_stay_within_the_storage_bounds() -> None:
+    """Review M1: every count fits the snapshot CHECKs whatever the file holds."""
+    data = _csv("K-1,Item,Open", header="ItemKey,Title,Status") + b",x\r\n" * (
+        MAX_EXPORT_BYTES // 4
+    )
+    parsed = parse_standup_csv(data)
+    assert parsed.rows_read <= MAX_ROWS + 1
+    assert parsed.rows_rejected <= MAX_ROWS + 1 <= 100_000
+    assert len(parsed.warnings) <= 1_000_000
 
 
 def test_a_cell_past_the_csv_field_limit_stops_the_read_without_raising() -> None:
@@ -303,6 +330,39 @@ def test_a_cell_past_the_csv_field_limit_stops_the_read_without_raising() -> Non
     parsed = parse_standup_csv(_csv(_row("K-1"), f"K-2,{huge},Open"))
     assert [item.item_key for item in parsed.items] == ["K-1"]
     assert WarningCode.MALFORMED_CSV in [w.code for w in parsed.warnings]
+
+
+def test_a_delimiter_hint_line_is_read_and_skipped() -> None:
+    parsed = parse_standup_csv(b"\xef\xbb\xbfsep=,\r\n" + _csv(_row("K-1"), bom=False))
+    assert [item.item_key for item in parsed.items] == ["K-1"]
+    assert parsed.warnings == () and parsed.usable
+    semi = parse_standup_csv(b"sep=;\nItemKey;Title;Status\nK-1;A, with comma;Open\n")
+    assert semi.items[0].title == "A, with comma"
+
+
+def test_an_export_cut_off_inside_a_quoted_cell_is_malformed_and_unusable() -> None:
+    data = _csv(_row("K-1"))[:-2] + b',"an update that never ends'
+    parsed = parse_standup_csv(data)
+    assert WarningCode.MALFORMED_CSV in [w.code for w in parsed.warnings]
+    assert not parsed.usable
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"",
+        b"Title,Status\r\nSynthetic,Open\r\n",
+        b"ItemKey,Title,Status\r\n,No key,Open\r\n",
+        b"ItemKey,Title\r\nK-1," + b'"' + b"x" * 140_000 + b'"\r\n',
+    ],
+    ids=["empty", "no_item_key_column", "no_item", "cell_past_the_csv_limit"],
+)
+def test_an_unusable_export_says_so(data: bytes) -> None:
+    assert not parse_standup_csv(data).usable
+
+
+def test_the_real_shape_is_usable() -> None:
+    assert parse_standup_csv(REAL_SHAPE).usable
 
 
 def test_warnings_carry_no_cell_text() -> None:
@@ -324,6 +384,8 @@ def test_warnings_carry_no_cell_text() -> None:
         ("tbr-standup-tracking-20261204.xlsx", False),
         ("tracking-standup.csv", False),
         ("standup.csv", False),
+        ("TBR Stand-Up Tracking 2026-12-04 (1).csv", True),
+        ("stand_up tracking.csv", True),
         ("transcript.md", False),
     ],
 )
@@ -338,6 +400,15 @@ def test_the_list_name_and_date_come_from_the_file_name() -> None:
     )
     assert list_name_of("TBR Standup Tracking.csv") == ("tbr-standup-tracking", None)
     assert list_name_of("standup-tracking-20261399.csv") == ("standup-tracking-20261399", None)
+    # A copy marker is dropped and an ISO date is read: copies are the same list.
+    assert list_name_of("tbr-standup-tracking-20261204 (1).csv") == (
+        "tbr-standup-tracking",
+        date(2026, 12, 4),
+    )
+    assert list_name_of("tbr-standup-tracking-2026-12-04(2).csv") == (
+        "tbr-standup-tracking",
+        date(2026, 12, 4),
+    )
 
 
 # --- the diff -------------------------------------------------------------------------------
@@ -450,3 +521,19 @@ def test_the_harness_prints_counts_and_keys_only_on_request(
     document = harness.report(EARLIER, LATER)
     assert document["later"]["statuses"] == {"closed": 1, "open": 6}
     assert harness.main([str(tmp_path / "missing.csv"), str(later)]) == 2
+
+
+def test_a_change_of_case_alone_is_a_change_of_text() -> None:
+    """Review N3: case is kept (only whitespace runs collapse)."""
+    before = StandupItem(item_key="K", row_no=1, status=StandupStatus.OPEN, latest_update="asked")
+    after = StandupItem(item_key="K", row_no=1, status=StandupStatus.OPEN, latest_update="ASKED")
+    (change,) = diff_items([before], [after]).changes
+    assert change.kinds == {ChangeKind.UPDATE_CHANGED}
+
+
+def test_closed_back_to_pending_completion_review_is_reopened() -> None:
+    """Review N4: a closure sent back for review leaves `closed`."""
+    before = StandupItem(item_key="K", row_no=1, status=StandupStatus.CLOSED)
+    after = StandupItem(item_key="K", row_no=1, status=StandupStatus.PENDING_COMPLETION_REVIEW)
+    (change,) = diff_items([before], [after]).changes
+    assert change.kinds == {ChangeKind.REOPENED}

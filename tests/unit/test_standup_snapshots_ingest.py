@@ -12,7 +12,7 @@ import os
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Final
 
@@ -26,13 +26,15 @@ from my_pa.application.standup_snapshots import (
     IngestReport,
     StandupIngestSettings,
     StandupSnapshotIngest,
+    StandupStoreError,
     diff_payload,
     snapshot_diff,
 )
 from my_pa.bootstrap.settings import Settings, SettingsError
 from my_pa.bootstrap.standup_snapshots import STANDUP_SNAPSHOTS_LOCK_KEY
-from my_pa.contracts.ports import MeetingMatchCandidate
+from my_pa.contracts.ports import FileWorkspaceUnavailableError, MeetingMatchCandidate
 from my_pa.domain.meeting.standup_list import (
+    MAX_EXPORT_BYTES,
     NewSnapshot,
     SnapshotSummary,
     StandupItem,
@@ -43,6 +45,8 @@ from my_pa.infrastructure.jobs.cycle_scheduler import VECTOR_INDEX_LOCK_KEY
 PRINCIPAL: Final = "prn_standupunit0001"
 DATABASE: Final = "postgresql+psycopg://user@db.invalid/my_pa"
 NOW: Final = datetime(2026, 12, 6, 15, 0, tzinfo=UTC)
+#: The default modification instant of a put file: settled (older than 120 s).
+SETTLED: Final = NOW - timedelta(minutes=10)
 PREFIX: Final = "My PA/Meetings"
 HEADER: Final = "ItemKey,Title,Status,Latest Update\r\n"
 
@@ -118,7 +122,7 @@ class _World:
         self.store = _Store()
         self.files = FilesystemFileWorkspaceStore(root, disk_reserve_bytes=0)
 
-    def put(self, folder: str, name: str, data: bytes, *, mtime: datetime = NOW) -> str:
+    def put(self, folder: str, name: str, data: bytes, *, mtime: datetime = SETTLED) -> str:
         directory = self.root / PREFIX / folder
         directory.mkdir(exist_ok=True)
         path = directory / name
@@ -166,7 +170,7 @@ def test_a_new_export_becomes_one_snapshot_and_a_second_pass_is_idempotent(
     assert snapshot.list_name == "tbr-standup-tracking"
     assert snapshot.as_of_date == date(2026, 12, 4)
     assert snapshot.path == f"{folder}/tbr-standup-tracking-20261204.csv"
-    assert snapshot.exported_at == NOW and snapshot.ingested_at == NOW
+    assert snapshot.exported_at == SETTLED and snapshot.ingested_at == NOW
     assert snapshot.workspace_id == "mcp"
     again = world.ingest().run(PRINCIPAL)
     assert again.counts["known"] == 1 and again.counts["ingested"] == 0
@@ -255,12 +259,104 @@ def test_a_pass_writes_at_most_its_budget(world: _World) -> None:
     assert second.counts["ingested"] == 1 and second.counts["known"] == 3
 
 
-def test_a_bad_file_is_a_snapshot_with_warnings_not_a_failure(world: _World) -> None:
-    world.put("20261204-TBR Standup", "standup-tracking.csv", b"\xff\xfe garbage,\x00\n,,\n")
+def test_a_damaged_but_keyed_file_is_a_snapshot_with_warnings_not_a_failure(
+    world: _World,
+) -> None:
+    world.put(
+        "20261204-TBR Standup",
+        "standup-tracking.csv",
+        HEADER.encode() + b"K-1,\xff\xfe garbage\x00,Open,\r\n,,,\r\nK-2,B,Nope,\r\n",
+    )
     report = world.ingest().run(PRINCIPAL)
-    assert report.counts["ingested"] == 1 and report.counts["parse_warnings"] >= 1
+    assert report.counts["ingested"] == 1 and report.counts["parse_warnings"] >= 3
     (snapshot,) = world.store.written
-    assert snapshot.parsed.items == ()
+    assert [item.item_key for item in snapshot.parsed.items] == ["K-1", "K-2"]
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"",
+        b"\xff\xfe garbage,\x00\n,,\n",
+        b"Title,Status\r\nSynthetic,Open\r\n",
+        HEADER.encode() + b'K-1,A,Open,"cut off',
+        HEADER.encode() + b"K-1,A,Open," + b"x" * 140_000 + b"\r\n",
+    ],
+    ids=["empty", "no_item", "no_item_key_column", "cut_off_in_a_quote", "cell_past_limit"],
+)
+def test_an_unusable_export_is_not_recorded(world: _World, data: bytes) -> None:
+    """Review S1: an export no snapshot can come from never becomes current."""
+    world.put("20261204-TBR Standup", "standup-tracking.csv", data)
+    report = world.ingest().run(PRINCIPAL)
+    assert report.counts["skipped_unusable"] == 1 and not world.store.written
+
+
+def test_a_file_still_being_written_waits_for_a_later_pass(world: _World) -> None:
+    """Review S3: modified within the settle window is `not_settled`, then ingested."""
+    world.put("20261204-TBR Standup", "standup-tracking.csv", _export("K-1,A,Open,"), mtime=NOW)
+    first = world.ingest().run(PRINCIPAL)
+    assert first.counts["not_settled"] == 1 and not world.store.written
+    later = world.ingest(settle_seconds=0).run(PRINCIPAL)
+    assert later.counts["ingested"] == 1
+
+
+def test_an_over_large_file_is_never_hashed(world: _World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review S4: the size is checked on a plain stat before any digest is taken."""
+    import my_pa.application.standup_snapshots as module
+
+    monkeypatch.setattr(module, "MAX_EXPORT_BYTES", 10)
+    world.put("20261204-TBR Standup", "standup-tracking.csv", _export("K-1,A,Open,"))
+    stat = world.files.stat
+    hashed: list[str] = []
+
+    def counting_stat(path: str, *, include_sha256: bool = False) -> object:
+        if include_sha256:
+            hashed.append(path)
+        return stat(path, include_sha256=include_sha256)
+
+    monkeypatch.setattr(world.files, "stat", counting_stat)
+    report = world.ingest().run(PRINCIPAL)
+    assert report.counts["too_large"] == 1 and hashed == []
+
+
+def test_one_failing_file_never_blocks_the_next(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review M1: a store failure and a workspace outage are counts; the pass goes on."""
+    world.put("20261203-TBR Standup", "standup-tracking.csv", _export("K-1,A,Open,"))
+    world.put("20261204-TBR Standup", "standup-tracking.csv", _export("K-2,B,Open,"))
+    world.put("20261205-TBR Standup", "standup-tracking.csv", _export("K-3,C,Open,"))
+    record = world.store.record
+    stat = world.files.stat
+
+    def failing_record(principal_id: str, snapshot: NewSnapshot) -> str | None:
+        if snapshot.as_of_date == date(2026, 12, 3):
+            raise StandupStoreError("write_failed")
+        return record(principal_id, snapshot)
+
+    def failing_stat(path: str, *, include_sha256: bool = False) -> object:
+        if path.startswith(f"{PREFIX}/20261204"):
+            raise FileWorkspaceUnavailableError("synthetic outage")
+        return stat(path, include_sha256=include_sha256)
+
+    monkeypatch.setattr(world.store, "record", failing_record)
+    monkeypatch.setattr(world.files, "stat", failing_stat)
+    report = world.ingest().run(PRINCIPAL)
+    assert report.counts["write_failed"] == 1
+    assert report.counts["read_failed"] == 1
+    assert report.counts["ingested"] == 1
+    assert [snap.as_of_date for snap in world.store.written] == [date(2026, 12, 5)]
+
+
+def test_a_lookup_failure_is_its_own_count(world: _World, monkeypatch: pytest.MonkeyPatch) -> None:
+    world.put("20261204-TBR Standup", "standup-tracking.csv", _export("K-1,A,Open,"))
+
+    def failing(principal_id: str, digest: str) -> bool:
+        raise StandupStoreError("write_failed")
+
+    monkeypatch.setattr(world.store, "has_digest", failing)
+    report = world.ingest().run(PRINCIPAL)
+    assert report.counts["lookup_failed"] == 1 and not world.store.written
 
 
 def test_an_over_large_export_is_skipped(world: _World, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -404,6 +500,20 @@ def test_the_switch_defaults_off_and_needs_a_configured_workspace(tmp_path: Path
     assert settings.standup_snapshots_enabled
 
 
+def test_the_settle_window_is_a_setting_the_composition_passes_on() -> None:
+    from sqlalchemy import create_engine
+
+    from my_pa.bootstrap.standup_snapshots import standup_snapshot_ingest
+
+    assert Settings.model_fields["standup_snapshots_settle_seconds"].default == 120
+    settings = Settings(database_url=DATABASE, standup_snapshots_settle_seconds=7)
+    engine = create_engine("postgresql+psycopg://synthetic@127.0.0.1:1/none")
+    service = standup_snapshot_ingest(settings, engine)
+    assert service._settings.settle_seconds == 7
+    with pytest.raises((SettingsError, ValidationError)):
+        Settings(database_url=DATABASE, standup_snapshots_settle_seconds=-1)
+
+
 @pytest.mark.parametrize("prefix", ["/abs/path", "../up", ""])
 def test_the_prefix_is_a_relative_workspace_path(prefix: str) -> None:
     with pytest.raises((SettingsError, ValidationError), match="STANDUP_SNAPSHOTS_PREFIX"):
@@ -429,5 +539,63 @@ def test_bytes_that_do_not_match_the_listed_digest_are_not_ingested(
         return replaced(stat(path, include_sha256=include_sha256), sha256="0" * 64)
 
     monkeypatch.setattr(world.files, "stat", stale_stat)
+    report = world.ingest().run(PRINCIPAL)
+    assert report.counts["read_failed"] == 1 and not world.store.written
+
+
+def test_the_command_line_prints_a_code_never_an_error_text(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Review M1: a driver error (whose DETAIL can quote a cell) never reaches the output."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.exc import IntegrityError
+
+    import my_pa.bootstrap.standup_snapshots as cli
+
+    class _Principal:
+        principal_id = PRINCIPAL
+
+    def failing(*_args: object) -> int:
+        raise IntegrityError("INSERT", {}, Exception("DETAIL: Key (title)=(Synthetic cell)"))
+
+    monkeypatch.setattr(cli, "load_settings", lambda: Settings(database_url=DATABASE))
+    monkeypatch.setattr(cli, "local_principal", _Principal)
+    monkeypatch.setattr(
+        cli,
+        "create_database_engine",
+        lambda *_a, **_k: create_engine("postgresql+psycopg://synthetic@127.0.0.1:1/none"),
+    )
+    monkeypatch.setattr(cli, "_command", failing)
+    assert cli.main(["lists"]) == 1
+    printed = capsys.readouterr()
+    assert json.loads(printed.out) == {"refused": "run_failed"}
+    assert "Synthetic cell" not in printed.out + printed.err
+
+
+def test_a_workspace_outage_while_listing_is_a_count(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.put("20261204-TBR Standup", "standup-tracking.csv", _export("K-1,A,Open,"))
+
+    def outage(*_args: object, **_kwargs: object) -> object:
+        raise FileWorkspaceUnavailableError("synthetic outage")
+
+    monkeypatch.setattr(world.files, "list_directory", outage)
+    assert world.ingest().run(PRINCIPAL).counts["list_failed"] == 1
+
+
+def test_a_file_that_grows_between_the_two_stats_is_not_read(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace as replaced
+
+    world.put("20261204-TBR Standup", "standup-tracking.csv", _export("K-1,A,Open,"))
+    stat = world.files.stat
+
+    def growing(path: str, *, include_sha256: bool = False) -> object:
+        seen = stat(path, include_sha256=include_sha256)
+        return replaced(seen, size=MAX_EXPORT_BYTES + 1) if include_sha256 else seen
+
+    monkeypatch.setattr(world.files, "stat", growing)
     report = world.ingest().run(PRINCIPAL)
     assert report.counts["read_failed"] == 1 and not world.store.written

@@ -32,8 +32,9 @@ re-indexes the source):
   `activity_id` is unique within a parser run, `a_p6_activity_id_is_unique_within_its_run`,
   and one run is accepted per publication);
 * `standup_item` (WP-SUS-1): an item of its list's *current* snapshot (the newest
-  by as-of date, export instant and id), keyed `<list_name>:<item_key>`, versioned
-  by an MD5 of the indexed text and the item's `Modified`, so an unchanged item
+  with at least one item, by as-of date, export instant and id), keyed
+  `<list_name>:<item_key>`, versioned by an MD5 of the indexed text and the item's
+  `Modified` (as epoch seconds, whatever the session's time zone), so an unchanged item
   keeps its vectors across exports, a changed one is re-indexed, and an item no
   longer in the current export vanishes from the current set and its rows go.
 
@@ -699,6 +700,8 @@ def _standup_items(context: PrincipalContext) -> Select[Any]:
         .where(
             matching_partition_criterion(newer, snaps),
             newer.c.list_name == snaps.c.list_name,
+            # A snapshot with no item never supersedes one (it is never current).
+            newer.c.row_count > 0,
             tuple_(newer.c.as_of_date, newer.c.exported_at, newer.c.snapshot_id)
             > tuple_(snaps.c.as_of_date, snaps.c.exported_at, snaps.c.snapshot_id),
         )
@@ -719,7 +722,9 @@ def _standup_items(context: PrincipalContext) -> Select[Any]:
             literal("\x1f"),
             func.coalesce(rows.c.blocker, ""),
             literal("\x1f"),
-            func.coalesce(sql_cast(rows.c.modified_at, Text), ""),
+            # Epoch seconds, not the timestamp's text: independent of the session's
+            # TimeZone setting.
+            func.coalesce(sql_cast(func.extract("epoch", rows.c.modified_at), Text), ""),
         )
     )
     return principal_scoped(

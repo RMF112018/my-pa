@@ -29,11 +29,13 @@ from sqlalchemy.exc import IntegrityError
 from my_pa.application.standup_snapshots import (
     StandupIngestSettings,
     StandupSnapshotIngest,
+    StandupStoreError,
     snapshot_diff,
 )
+from my_pa.bootstrap.standup_snapshots import standup_sessions
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.meeting.standup_diff import ChangeKind
-from my_pa.domain.meeting.standup_list import NewSnapshot, parse_standup_csv
+from my_pa.domain.meeting.standup_list import MAX_EXPORT_BYTES, NewSnapshot, parse_standup_csv
 from my_pa.domain.search.semantic_sources import SemanticSourceKind
 from my_pa.domain.source.registry import issue_identifier
 from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceStore
@@ -324,3 +326,66 @@ def test_the_pass_ingests_a_workspace_export_once_and_links_its_meeting(
     assert summary.meeting_id == meeting_id
     assert summary.as_of_date == date(2026, 12, 4)
     assert summary.exported_at == NOW - timedelta(days=1)
+
+
+def test_a_snapshot_with_no_item_is_never_current_nor_a_default_diff_side(
+    migrated_engine: Engine,
+) -> None:
+    """Review S1: an empty snapshot (a legacy or hand-made row) supersedes nothing."""
+    session = _sessions(migrated_engine)
+    empty = HEADER.encode()
+    with session() as store:
+        store.record(PRINCIPAL_A, _snapshot(EARLIER, on=date(2026, 11, 16)))
+        store.record(PRINCIPAL_A, _snapshot(LATER, on=date(2026, 12, 4)))
+        store.record(PRINCIPAL_A, _snapshot(empty, on=date(2026, 12, 5)))
+    assert set(_current(migrated_engine, PRINCIPAL_A)) == {
+        f"{LIST}:K-1",
+        f"{LIST}:K-2",
+        f"{LIST}:K-4",
+    }
+    answer = snapshot_diff(session, PRINCIPAL_A, LIST)
+    assert answer.later is not None and answer.later.as_of_date == date(2026, 12, 4)
+    assert answer.earlier is not None and answer.earlier.as_of_date == date(2026, 11, 16)
+
+
+def test_the_index_version_does_not_depend_on_the_session_time_zone(
+    migrated_engine: Engine,
+) -> None:
+    """Review N2: the version key reads the instant, not its session-local text."""
+    session = _sessions(migrated_engine)
+    with session() as store:
+        store.record(PRINCIPAL_A, _snapshot(EARLIER, on=date(2026, 11, 16)))
+    versions = []
+    for zone in ("UTC", "America/New_York"):
+        with migrated_engine.begin() as connection:
+            connection.execute(text(f"SET LOCAL TIME ZONE '{zone}'"))
+            versions.append(
+                dict(
+                    SqlChunkRepository(connection).current_sources(
+                        PRINCIPAL_A, SemanticSourceKind.STANDUP_ITEM
+                    )
+                )
+            )
+    assert versions[0] == versions[1] and versions[0]
+
+
+def test_four_mebibytes_of_short_rows_are_written_within_the_storage_bounds(
+    migrated_engine: Engine,
+) -> None:
+    """Review M1: the parser stops at its bound, so the counts CHECK never refuses."""
+    head = HEADER.encode() + b"K-1,Item,,,Open,,,,,,,,,,\r\n"
+    data = head + b",x\r\n" * ((MAX_EXPORT_BYTES - len(head)) // 4)
+    assert len(data) <= MAX_EXPORT_BYTES
+    with _sessions(migrated_engine)() as store:
+        assert store.record(PRINCIPAL_A, _snapshot(data, on=date(2026, 11, 20))) is not None
+
+
+def test_a_store_failure_leaves_as_a_code_without_server_detail(migrated_engine: Engine) -> None:
+    """Review M1: the composed session raises `StandupStoreError`, never the driver's text."""
+    other_meeting = _meeting(migrated_engine, PRINCIPAL_B)
+    with pytest.raises(StandupStoreError) as raised, standup_sessions(migrated_engine)() as store:
+        store.record(
+            PRINCIPAL_A, _snapshot(EARLIER, on=date(2026, 11, 16), meeting_id=other_meeting)
+        )
+    assert raised.value.code == "write_failed" and str(raised.value) == "write_failed"
+    assert raised.value.__cause__ is None and raised.value.__suppress_context__

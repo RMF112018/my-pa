@@ -909,6 +909,9 @@ class Settings(StrictModel):
     standup_snapshots_lookback_days: int = Field(default=45, ge=0, le=3650)
     #: `MY_PA_STANDUP_SNAPSHOTS_MAX_NEW`: the most snapshots one pass writes.
     standup_snapshots_max_new: int = Field(default=20, ge=1, le=500)
+    #: `MY_PA_STANDUP_SNAPSHOTS_SETTLE_SECONDS`: a file modified more recently than
+    #: this may still be being written; it is read on a later pass.
+    standup_snapshots_settle_seconds: int = Field(default=120, ge=0, le=86_400)
     #: The poll step's interval in seconds, env
     #: `MY_PA_COMMUNICATIONS_INGEST_POLL_SECONDS` (contract section 19: 15
     #: minutes). A file is read once its size and version token held still

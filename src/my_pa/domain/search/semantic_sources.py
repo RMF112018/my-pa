@@ -7,10 +7,12 @@ whether the source is *derived* (text this system generated itself, which a sear
 excludes unless asked).
 
 **The vocabulary is closed and wider than the registry.** `SemanticSourceKind` names
-every kind the design admits, so the stored CHECK never has to change when a kind is
-wired up; `INDEXED_KINDS` is what the sweep reads today. `meeting_transcript` waits
-for its table, and `managed_document` and `file` wait for a content reader (their
-bytes live outside the database); each is one policy entry here plus one reader there.
+every kind the design admits, so the stored CHECK need not change when one of them
+is wired up (a kind added later, as WP-SUS-1's `standup_item`, restates it);
+`INDEXED_KINDS` is what the sweep reads today. `managed_document` and `file` wait
+for a content reader (their bytes live outside the database); each is one policy
+entry here plus one reader there. `standup_item` is indexed but not yet searchable
+(`application.semantic_search.SEARCHABLE_KINDS`).
 
 **Chunking** (`CHUNKING_VERSION`). Paragraph chunking packs blank-line-separated
 paragraphs into chunks of at most `MAX_CHUNK_CHARS` characters, splitting only a

@@ -23,12 +23,19 @@ plan's content changed, under one `plan_id`. It holds
 
 * `history_basis`: the last at most 3 prior occurrences (series first, else
   title and attendees: `meetings.context.read`'s rule), each with a bounded
-  note excerpt and transcript excerpt;
+  note excerpt and transcript excerpt -- record text, so only under the
+  caller's own `meetings.record.read` grant (`excerpts: withheld_no_grant`
+  otherwise, the excerpts `null`);
 * `carry_forward`: the identifiers named at those occurrences with their spans
   (`prep_identifiers_v1`), and the local judge's open action items, unresolved
   topics and pending decisions from the extraction ledger -- a record version
-  not yet extracted under the configured judge model and `prep-extract-v1` is
-  listed in `extraction_pending`; **the plan read never calls the judge**;
+  with no `complete` row under the configured judge model, `prep-extract-v1`
+  and `prep_extractor_v1` is listed in `extraction_pending` with its state,
+  attempts and last reason; **the plan read never calls the judge**. Every
+  capped list says its total and whether it was cut (`identifiers_total` /
+  `identifiers_truncated`, `extracted_total` / `extracted_truncated`, and in
+  the searches `topics_total` / `topics_truncated`, `identifiers_total` /
+  `identifiers_truncated`, `messages_truncated`);
 * `topics` and, per topic, `myp_searches`: semantic `nearest` over the
   admitted kinds (each only under the caller's own read grant), derived text
   excluded, and the communications identifier search, each result tagged with
@@ -42,15 +49,23 @@ plan's content changed, under one `plan_id`. It holds
 `prep.plan.refine(plan_id, terms)` adds the client's terms (each a topic, so
 each is searched), records them on the plan and writes the next version.
 
+**Lock (Q4).** The searches run first, with no row lock held; then the
+Meeting row is locked `FOR UPDATE`, the latest plan and every plan input are
+read again under it, and the version is decided and persisted from that
+re-read. The searches are reused when the re-read topics equal the searched
+ones and run again under the lock only when a concurrent write moved them.
+
 **Bounds (AC3.4).** A plan read issues a fixed number of statements whatever
-the history: 1 Meeting row lock (plus the Meeting view the lock reads), 7 for
-the Meeting's context inputs, 1 for the owner's addresses, 1 for the history
-candidates, the record heads of at most 3 occurrences (one batch), 1 for the
-extraction ledger, 1 for the latest plan and at most 1 insert; the semantic
+the history: the plan inputs twice (before the lock and under it: 7 for the
+Meeting's context inputs, 1 for the owner's addresses, 1 for the history
+candidates, the record heads of at most 3 occurrences in one batch and 1 for
+the extraction ledger, each time), 1 Meeting row lock (plus the Meeting view
+the lock reads), 2 latest-plan reads and at most 1 insert; the semantic
 search is 1 scan of the index for every topic at once plus at most 1 source
 load per admitted kind and 1 chunk-detail read, in its own read-only
-transaction; the identifier search is at most `MAX_KEYWORD_TOPICS` searches. A
-refine adds 1 plan read. The plan document is bounded by construction: at most
+transaction; the identifier search is at most `MAX_KEYWORD_TOPICS` searches;
+both run at most twice (the second time only when the topics moved). A refine
+adds 1 plan read. The plan document is bounded by construction: at most
 3 occurrences x (`MAX_NOTE_EXCERPT_CHARACTERS` + `MAX_TRANSCRIPT_EXCERPT_CHARACTERS`)
 excerpt characters, `MAX_IDENTIFIERS` identifiers x `MAX_OCCURRENCES_PER_IDENTIFIER`
 spans, `MAX_CARRIED_ITEMS` items, `MAX_TOPICS` topics and queries,
@@ -96,7 +111,7 @@ from my_pa.contracts.ports import (
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.common.time import format_rfc3339
 from my_pa.domain.communications.addresses import address_match_key
-from my_pa.domain.identity.operation import Capability
+from my_pa.domain.identity.operation import Capability, granted_purposes
 from my_pa.domain.meeting.context import (
     HistoryTarget,
     PastOccurrence,
@@ -121,6 +136,7 @@ from my_pa.domain.meeting.prep_plan import (
     PREP_IDENTIFIER_RULE,
     PREP_PLAN_RULE,
     ExtractedItem,
+    ExtractionState,
     RecordSource,
     Topic,
     TopicKind,
@@ -413,12 +429,43 @@ class _Carried:
 
 
 @dataclass(frozen=True, slots=True)
+class _Pending:
+    """A prior-occurrence record version with no complete extraction under the key."""
+
+    meeting_id: str
+    source: RecordSource
+    source_version_id: str
+    #: `not_extracted` (no ledger row), `failed` (retried) or `gave_up`.
+    state: str
+    attempts: int
+    reason: str | None
+
+    def document(self) -> dict[str, object]:
+        return {
+            "meeting_id": self.meeting_id,
+            "source": self.source.value,
+            "source_version_id": self.source_version_id,
+            "state": self.state,
+            "attempts": self.attempts,
+            "reason": self.reason,
+        }
+
+
+#: The plan's `history_basis.excerpts` values (Q1): note and transcript excerpts
+#: are record text, shown only under the caller's own `meetings.record.read` grant.
+EXCERPTS_INCLUDED: Final = "included"
+EXCERPTS_WITHHELD: Final = "withheld_no_grant"
+
+
+@dataclass(frozen=True, slots=True)
 class _PlanInputs:
     meeting: MeetingContextInput
     history: dict[str, object]
     identifiers: list[dict[str, object]]
+    identifiers_total: int
     carried: tuple[_Carried, ...]
-    pending: tuple[tuple[str, RecordSource, str], ...]
+    extracted_total: int
+    pending: tuple[_Pending, ...]
     scan_truncated: bool
     titles: Mapping[str, str]
     topics: tuple[Topic, ...]
@@ -472,6 +519,8 @@ class PrepPlanner:
         meeting_id: str,
         refine_terms: Sequence[str],
         now: datetime,
+        *,
+        excerpts: bool = True,
     ) -> _PlanInputs:
         found = uow.meetings.read_context_inputs(principal_id, [meeting_id])
         if not found:
@@ -510,6 +559,8 @@ class PrepPlanner:
         }
         occurrences: list[dict[str, object]] = []
         identifiers: dict[str, _Identifier] = {}
+        #: Distinct identifiers found past `MAX_IDENTIFIERS` (counted, not listed).
+        overflow: set[str] = set()
         versions: list[tuple[str, RecordSource, str]] = []
         scan_truncated = False
         for occurrence, basis in chosen.occurrences:
@@ -520,7 +571,11 @@ class PrepPlanner:
                 notes = {
                     "note_version_id": head.notes.note_version_id,
                     "version_number": head.notes.version_number,
-                    "excerpt": _excerpt(head.notes.content_markdown, MAX_NOTE_EXCERPT_CHARACTERS),
+                    "excerpt": (
+                        _excerpt(head.notes.content_markdown, MAX_NOTE_EXCERPT_CHARACTERS)
+                        if excerpts
+                        else None
+                    ),
                 }
             if head is not None and head.transcript is not None:
                 record = head.transcript
@@ -529,11 +584,17 @@ class PrepPlanner:
                 transcript = {
                     "transcript_id": record.transcript_id,
                     "version_number": record.version_number,
-                    "excerpt": {
-                        "text": head.transcript_text[:MAX_TRANSCRIPT_EXCERPT_CHARACTERS],
-                        "truncated": record.character_count > MAX_TRANSCRIPT_EXCERPT_CHARACTERS,
-                        "character_count": record.character_count,
-                    },
+                    "excerpt": (
+                        {
+                            "text": head.transcript_text[:MAX_TRANSCRIPT_EXCERPT_CHARACTERS],
+                            "truncated": (
+                                record.character_count > MAX_TRANSCRIPT_EXCERPT_CHARACTERS
+                            ),
+                            "character_count": record.character_count,
+                        }
+                        if excerpts
+                        else None
+                    ),
                 }
             occurrences.append(
                 {
@@ -551,6 +612,7 @@ class PrepPlanner:
                     entry = identifiers.get(found_at.identifier)
                     if entry is None:
                         if len(identifiers) >= MAX_IDENTIFIERS:
+                            overflow.add(found_at.identifier)
                             continue
                         entry = _Identifier(found_at.identifier, found_at.kind)
                         identifiers[found_at.identifier] = entry
@@ -571,14 +633,27 @@ class PrepPlanner:
             [(source.value, version_id) for _, source, version_id in versions],
             model=self._judge_model,
             prompt_version=EXTRACTION_PROMPT_VERSION,
+            extractor_version=EXTRACTOR_VERSION,
         )
         carried: list[_Carried] = []
         seen: set[tuple[str, str]] = set()
-        pending: list[tuple[str, RecordSource, str]] = []
+        pending: list[_Pending] = []
         for meeting_of, source, version_id in versions:
             extraction = ledger.get((source.value, version_id))
             if extraction is None:
-                pending.append((meeting_of, source, version_id))
+                pending.append(_Pending(meeting_of, source, version_id, "not_extracted", 0, None))
+                continue
+            if extraction.state != ExtractionState.COMPLETE:
+                pending.append(
+                    _Pending(
+                        meeting_of,
+                        source,
+                        version_id,
+                        extraction.state,
+                        extraction.attempts,
+                        extraction.failure_reason,
+                    )
+                )
                 continue
             for raw in extraction.items:
                 try:
@@ -586,10 +661,11 @@ class PrepPlanner:
                 except ValueError:
                     continue
                 key = (item.kind.value, " ".join(item.title.split()).casefold())
-                if key in seen or len(carried) >= MAX_CARRIED_ITEMS:
+                if key in seen:
                     continue
-                seen.add(key)
-                carried.append(_Carried(item, meeting_of, source, version_id))
+                seen.add(key)  # counted in `extracted_total` even past the cap
+                if len(carried) < MAX_CARRIED_ITEMS:
+                    carried.append(_Carried(item, meeting_of, source, version_id))
         topics, topics_truncated = plan_topics(
             meeting_title=meeting.title,
             refine_terms=refine_terms,
@@ -601,12 +677,15 @@ class PrepPlanner:
             "occurrences": occurrences,
             "occurrences_total": chosen.total,
             "truncated": chosen.truncated,
+            "excerpts": EXCERPTS_INCLUDED if excerpts else EXCERPTS_WITHHELD,
         }
         return _PlanInputs(
             meeting=meeting,
             history=history,
             identifiers=[entry.document() for entry in identifiers.values()],
+            identifiers_total=len(identifiers) + len(overflow),
             carried=tuple(carried),
+            extracted_total=len(seen),
             pending=tuple(pending),
             scan_truncated=scan_truncated,
             titles={
@@ -648,16 +727,24 @@ class PrepPlanner:
 
     def pending_extractions(
         self, uow: UnitOfWork, principal_id: str, meeting_id: str, now: datetime
-    ) -> tuple[tuple[str, str, RecordSource, str], ...]:
-        """The prior-occurrence record versions the plan would list as `extraction_pending`.
+    ) -> tuple[tuple[str, str, RecordSource, str, int], ...]:
+        """The record versions the extraction step may still try, for one upcoming Meeting.
 
-        Each `(occurrence meeting id, its title, source, record version id)`; for
-        the extraction step, which reads exactly what a plan read would.
+        Each `(occurrence meeting id, its title, source, record version id,
+        attempts so far)`: the plan's `extraction_pending` less the `gave_up`
+        ones; the step reads exactly what a plan read would.
         """
         inputs = self._inputs(uow, principal_id, meeting_id, (), now)
         return tuple(
-            (meeting_of, inputs.titles.get(meeting_of, ""), source, version_id)
-            for meeting_of, source, version_id in inputs.pending
+            (
+                entry.meeting_id,
+                inputs.titles.get(entry.meeting_id, ""),
+                entry.source,
+                entry.source_version_id,
+                entry.attempts,
+            )
+            for entry in inputs.pending
+            if entry.state != ExtractionState.GAVE_UP
         )
 
     # ----------------------------------------------------------- the searches
@@ -684,6 +771,8 @@ class PrepPlanner:
                 {"source_kind": kind.value, "reason": reason} for kind, reason in admission.excluded
             ],
             "include_derived": False,
+            "topics_total": len(topics),
+            "topics_truncated": len(topics) > MAX_SEMANTIC_TOPICS,
             "results": [],
         }
         searched = list(topics[:MAX_SEMANTIC_TOPICS])
@@ -729,21 +818,24 @@ class PrepPlanner:
     def _keyword(topics: Sequence[Topic], search: KeywordSearch | None) -> dict[str, object]:
         if search is None:
             return {"state": "not_available", "results": []}
-        searched = [
+        eligible = [
             topic
             for topic in topics
             if topic.kind is TopicKind.IDENTIFIER
             and topic.identifier is not None
             and topic.identifier.partition(":")[0] not in _PREP_ONLY_IDENTIFIER_KINDS
-        ][:MAX_KEYWORD_TOPICS]
+        ]
+        searched = eligible[:MAX_KEYWORD_TOPICS]
         results = []
         for topic in searched:
             identifier = topic.identifier or ""
-            messages = search(identifier)[:MAX_KEYWORD_HITS]
+            found = search(identifier)
+            messages = found[:MAX_KEYWORD_HITS]
             results.append(
                 {
                     "topic_id": topic.topic_id,
                     "identifier": identifier,
+                    "messages_truncated": len(found) > MAX_KEYWORD_HITS,
                     "messages": [
                         {
                             "topic_id": topic.topic_id,
@@ -759,7 +851,13 @@ class PrepPlanner:
                     ],
                 }
             )
-        return {"state": "searched", "search": "communications.search", "results": results}
+        return {
+            "state": "searched",
+            "search": "communications.search",
+            "identifiers_total": len(eligible),
+            "identifiers_truncated": len(eligible) > MAX_KEYWORD_TOPICS,
+            "results": results,
+        }
 
     # ----------------------------------------------------------- the plan
 
@@ -771,10 +869,13 @@ class PrepPlanner:
         keyword: Mapping[str, object],
     ) -> dict[str, object]:
         meeting = inputs.meeting
-        pending = [
-            {"meeting_id": meeting_of, "source": source.value, "source_version_id": version_id}
-            for meeting_of, source, version_id in inputs.pending
-        ]
+        pending = [entry.document() for entry in inputs.pending]
+        if not pending:
+            extraction_state = "complete"
+        elif all(entry.state == ExtractionState.GAVE_UP for entry in inputs.pending):
+            extraction_state = "gave_up"  # nothing left the step will try
+        else:
+            extraction_state = "pending"
         extracted = [
             {
                 **entry.item.document(),
@@ -796,9 +897,13 @@ class PrepPlanner:
             "history_basis": inputs.history,
             "carry_forward": {
                 "identifiers": inputs.identifiers,
+                "identifiers_total": inputs.identifiers_total,
+                "identifiers_truncated": inputs.identifiers_total > len(inputs.identifiers),
                 "scan_truncated": inputs.scan_truncated,
                 "extracted": extracted,
-                "extraction_state": "pending" if pending else "complete",
+                "extracted_total": inputs.extracted_total,
+                "extracted_truncated": inputs.extracted_total > len(extracted),
+                "extraction_state": extraction_state,
                 "extraction_enabled": self._extraction_enabled,
                 "extraction_pending": pending,
             },
@@ -860,33 +965,53 @@ class PrepPlanner:
         false`), else the next version under the same `plan_id`.
         """
         repository = uow.meeting_prep
-        refine: list[str]
+        cited_terms: Sequence[str] | None = None
         if plan_id is not None:
             cited = repository.read_plan(principal_id, plan_id)
             if cited is None:
                 raise NotFoundError(SafeDetail.PLAN_ID)
             meeting_id = cited.meeting_id
-            refine = _merged_terms(cited.refine_terms, terms)
+            cited_terms = cited.refine_terms
         if meeting_id is None:  # pragma: no cover - the commands name one or the other
             raise NotFoundError(SafeDetail.MEETING_ID)
+        excerpts = _record_text_admitted(served=served, grants=grants, remote=remote)
+
+        def refine_of(latest: PrepPlanRecord | None) -> list[str]:
+            if cited_terms is not None:
+                return _merged_terms(cited_terms, terms)
+            return [] if latest is None else list(latest.refine_terms)
+
+        def searches(inputs: _PlanInputs) -> tuple[dict[str, object], dict[str, object]]:
+            semantic = self._semantic(
+                inputs.topics,
+                principal_id=principal_id,
+                vectors=vectors,
+                index=index,
+                embed_model=embed_model,
+                served=served,
+                grants=grants,
+                remote=remote,
+                now=now,
+            )
+            return semantic, self._keyword(inputs.topics, keyword_search)
+
+        # Q4: the searches (the in-Python cosine scan above all) run first, with
+        # no row lock held; a missing Meeting refuses here as under the lock.
+        refine = refine_of(repository.latest_plan(principal_id, meeting_id))
+        inputs = self._inputs(uow, principal_id, meeting_id, refine, now, excerpts=excerpts)
+        semantic, keyword = searches(inputs)
+        # Then the Meeting row lock, and every input the version depends on read
+        # again under it: the latest plan, its terms and the plan inputs. The
+        # searches are reused only when the topics they ran on are unchanged; if a
+        # concurrent write moved them, they run again, under the lock.
         if uow.meetings.lock_meeting_for_update(principal_id, meeting_id) is None:
             raise NotFoundError(SafeDetail.MEETING_ID)
         latest = repository.latest_plan(principal_id, meeting_id)
-        if plan_id is None:
-            refine = [] if latest is None else list(latest.refine_terms)
-        inputs = self._inputs(uow, principal_id, meeting_id, refine, now)
-        semantic = self._semantic(
-            inputs.topics,
-            principal_id=principal_id,
-            vectors=vectors,
-            index=index,
-            embed_model=embed_model,
-            served=served,
-            grants=grants,
-            remote=remote,
-            now=now,
-        )
-        keyword = self._keyword(inputs.topics, keyword_search)
+        locked_refine = refine_of(latest)
+        locked = self._inputs(uow, principal_id, meeting_id, locked_refine, now, excerpts=excerpts)
+        if locked.topics != inputs.topics:
+            semantic, keyword = searches(locked)
+        refine, inputs = locked_refine, locked
         document = self._document(inputs, refine, semantic, keyword)
         digest = _sha256(_canonical(document))
         record = latest
@@ -911,6 +1036,22 @@ class PrepPlanner:
             "created_at": format_rfc3339(record.created_at),
             **dict(record.plan_document),
         }
+
+
+def _record_text_admitted(
+    *, served: frozenset[Capability], grants: Grants | None, remote: bool
+) -> bool:
+    """Whether the caller may see note and transcript text (Q1).
+
+    `admit_kinds`'s rule for one read: `meetings.record.read` served, and granted
+    to a remote caller (a local caller, with no grant set, holds every served read).
+    """
+    read = Capability.MEETINGS_RECORD_READ
+    if read not in served:
+        return False
+    if grants is None:
+        return not remote
+    return bool(granted_purposes(read, grants))
 
 
 def _merged_terms(held: Sequence[str], added: Sequence[str]) -> list[str]:

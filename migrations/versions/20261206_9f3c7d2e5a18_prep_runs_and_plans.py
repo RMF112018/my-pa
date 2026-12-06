@@ -18,7 +18,8 @@ sole head `cbec1fa7014e` (WP-SUS-2). In order it:
    content -- and the prep version its rendering became), `prep_items` (the
    items of a run, in order, with their evidence refs) and `prep_extractions`
    (the local-judge extraction ledger, UNIQUE over (record version, model,
-   prompt version));
+   prompt version, extractor version), one row per key in state `complete`,
+   `failed` or `gave_up` with its attempt count);
 3. creates the guards: `prep_plans`, `prep_runs` and `prep_items` refuse UPDATE,
    DELETE and TRUNCATE (the `52a829ef718a` precedent: a run is graded evidence
    and a plan version is cited by runs);
@@ -188,6 +189,10 @@ _PREP_EXTRACTIONS_DDL: Final = """
       unlocated_items INTEGER NOT NULL,
       truncated BOOLEAN NOT NULL,
       created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+      state TEXT NOT NULL,
+      attempts INTEGER NOT NULL,
+      failure_reason TEXT,
+      updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
       CONSTRAINT prep_extractions_pkey PRIMARY KEY (extraction_id),
       CONSTRAINT extraction_id_is_an_opaque_identifier CHECK (extraction_id ~
         '^pxtr_[A-Za-z0-9]{8,64}$'),
@@ -206,8 +211,18 @@ _PREP_EXTRACTIONS_DDL: Final = """
         AND jsonb_array_length(items) <= 25),
       CONSTRAINT a_prep_extraction_counts_are_consistent CHECK (chunk_count >= 0 AND
         bad_output_chunks BETWEEN 0 AND chunk_count AND unlocated_items >= 0),
-      CONSTRAINT one_prep_extraction_per_record_version_model_and_prompt UNIQUE (principal_id,
-        source, source_version_id, model, prompt_version),
+      CONSTRAINT a_prep_extraction_state_is_known CHECK (state IN ('complete', 'failed',
+        'gave_up')),
+      CONSTRAINT a_prep_extraction_failure_reason_is_known CHECK (failure_reason IN
+        ('all_chunks_bad', 'deadline', 'model_call_failed')),
+      CONSTRAINT only_an_incomplete_prep_extraction_has_a_failure_reason CHECK ((state =
+        'complete') = (failure_reason IS NULL)),
+      CONSTRAINT an_incomplete_prep_extraction_holds_no_items CHECK (state = 'complete' OR
+        jsonb_array_length(items) = 0),
+      CONSTRAINT a_prep_extraction_counts_its_attempts CHECK (attempts >= 1 AND updated_at >=
+        created_at),
+      CONSTRAINT one_prep_extraction_per_record_version_and_extractor_key UNIQUE
+        (principal_id, source, source_version_id, model, prompt_version, extractor_version),
       CONSTRAINT a_prep_extraction_belongs_to_a_meeting_of_its_principal FOREIGN KEY(meeting_id,
         principal_id) REFERENCES knowledge.meetings (meeting_id, principal_id) ON DELETE RESTRICT
     )

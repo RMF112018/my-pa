@@ -3,8 +3,11 @@
 The prep plans, runs, items and the extraction ledger, plus the evidence
 existence check a submit makes. Every SELECT composes `principal_scoped` over
 the table it reads, every INSERT `principal_bound_values`; nothing here
-updates or deletes (the three evidence tables refuse both, and the ledger is
-only ever inserted into). Nothing here commits: the caller owns the transaction.
+deletes, and the three evidence tables refuse UPDATE. The ledger's one row per
+key changes only through its own INSERT's `ON CONFLICT DO UPDATE` (the conflict
+target includes `principal_id`, so an attempt can only reach its own
+partition's row): a failure counts an attempt, a success replaces an incomplete
+row. Nothing here commits: the caller owns the transaction.
 """
 
 from __future__ import annotations
@@ -14,7 +17,7 @@ from datetime import datetime
 from types import MappingProxyType
 from typing import Any, Final
 
-from sqlalchemy import Column, Connection, Row, Table, insert, select, tuple_
+from sqlalchemy import Column, Connection, Row, Table, case, insert, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from my_pa.contracts.ports import (
@@ -57,8 +60,8 @@ _EVIDENCE_COLUMNS: Final[Mapping[str, tuple[Table, str]]] = MappingProxyType(
     }
 )
 
-#: The ledger's cache key, the one conflict an extraction insert absorbs.
-_EXTRACTION_KEY: Final = "one_prep_extraction_per_record_version_model_and_prompt"
+#: The ledger's key: one row per (record version, model, prompt, extractor).
+_EXTRACTION_KEY: Final = "one_prep_extraction_per_record_version_and_extractor_key"
 
 
 def _scoped(columns: Sequence[Column[Any]], table: Table, principal_id: str) -> Any:  # noqa: ANN401
@@ -131,7 +134,50 @@ def _extraction(row: Row[Any]) -> PrepExtractionRecord:
         unlocated_items=row.unlocated_items,
         truncated=row.truncated,
         created_at=row.created_at,
+        state=row.state,
+        attempts=row.attempts,
+        failure_reason=row.failure_reason,
+        updated_at=row.updated_at,
     )
+
+
+def _extraction_values(record: PrepExtractionRecord) -> dict[str, object]:
+    return {
+        "extraction_id": record.extraction_id,
+        "meeting_id": record.meeting_id,
+        "source": record.source,
+        "source_version_id": record.source_version_id,
+        "source_sha256": record.source_sha256,
+        "model": record.model,
+        "prompt_version": record.prompt_version,
+        "runtime_version": record.runtime_version,
+        "extractor_version": record.extractor_version,
+        "items": [dict(entry) for entry in record.items],
+        "chunk_count": record.chunk_count,
+        "bad_output_chunks": record.bad_output_chunks,
+        "unlocated_items": record.unlocated_items,
+        "truncated": record.truncated,
+        "created_at": record.created_at,
+        "state": record.state,
+        "attempts": record.attempts,
+        "failure_reason": record.failure_reason,
+        "updated_at": record.updated_at or record.created_at,
+    }
+
+
+#: The columns an attempt rewrites on its key's row (never the id, key or `created_at`).
+_ATTEMPT_COLUMNS: Final = (
+    "meeting_id",
+    "source_sha256",
+    "runtime_version",
+    "items",
+    "chunk_count",
+    "bad_output_chunks",
+    "unlocated_items",
+    "truncated",
+    "failure_reason",
+    "updated_at",
+)
 
 
 class SqlMeetingPrepRepository(MeetingPrepRepository):
@@ -289,6 +335,7 @@ class SqlMeetingPrepRepository(MeetingPrepRepository):
         *,
         model: str,
         prompt_version: str,
+        extractor_version: str,
     ) -> dict[tuple[str, str], PrepExtractionRecord]:
         if not versions:
             return {}
@@ -299,40 +346,56 @@ class SqlMeetingPrepRepository(MeetingPrepRepository):
                 ),
                 prep_extractions.c.model == model,
                 prep_extractions.c.prompt_version == prompt_version,
+                prep_extractions.c.extractor_version == extractor_version,
             )
         ).all()
         return {(row.source, row.source_version_id): _extraction(row) for row in rows}
 
     def insert_extraction(self, principal_id: str, record: PrepExtractionRecord) -> bool:
-        inserted = self._connection.execute(
-            pg_insert(prep_extractions)
-            .values(
-                _bound(
-                    prep_extractions,
-                    principal_id,
-                    {
-                        "extraction_id": record.extraction_id,
-                        "meeting_id": record.meeting_id,
-                        "source": record.source,
-                        "source_version_id": record.source_version_id,
-                        "source_sha256": record.source_sha256,
-                        "model": record.model,
-                        "prompt_version": record.prompt_version,
-                        "runtime_version": record.runtime_version,
-                        "extractor_version": record.extractor_version,
-                        "items": [dict(entry) for entry in record.items],
-                        "chunk_count": record.chunk_count,
-                        "bad_output_chunks": record.bad_output_chunks,
-                        "unlocated_items": record.unlocated_items,
-                        "truncated": record.truncated,
-                        "created_at": record.created_at,
-                    },
-                )
-            )
-            .on_conflict_do_nothing(constraint=_EXTRACTION_KEY)
-            .returning(prep_extractions.c.extraction_id)
+        statement = pg_insert(prep_extractions).values(
+            _bound(prep_extractions, principal_id, _extraction_values(record))
+        )
+        excluded = statement.excluded
+        stored = self._connection.execute(
+            statement.on_conflict_do_update(
+                constraint=_EXTRACTION_KEY,
+                set_={
+                    **{name: excluded[name] for name in _ATTEMPT_COLUMNS},
+                    "state": excluded.state,
+                    "attempts": prep_extractions.c.attempts + 1,
+                },
+                # A complete row is the cache; only an incomplete one is replaced.
+                where=prep_extractions.c.state != "complete",
+            ).returning(prep_extractions.c.extraction_id)
         ).first()
-        return inserted is not None
+        return stored is not None
+
+    def record_extraction_failure(
+        self, principal_id: str, record: PrepExtractionRecord, *, max_attempts: int
+    ) -> str | None:
+        first = "gave_up" if max_attempts <= 1 else "failed"
+        statement = pg_insert(prep_extractions).values(
+            _bound(
+                prep_extractions,
+                principal_id,
+                {**_extraction_values(record), "state": first, "attempts": 1, "items": []},
+            )
+        )
+        excluded = statement.excluded
+        attempts = prep_extractions.c.attempts + 1
+        row = self._connection.execute(
+            statement.on_conflict_do_update(
+                constraint=_EXTRACTION_KEY,
+                set_={
+                    **{name: excluded[name] for name in _ATTEMPT_COLUMNS},
+                    "attempts": attempts,
+                    "state": case((attempts >= max_attempts, "gave_up"), else_="failed"),
+                },
+                # Only a retried row counts on; complete and given-up rows stay.
+                where=prep_extractions.c.state == "failed",
+            ).returning(prep_extractions.c.state)
+        ).first()
+        return None if row is None else str(row[0])
 
     def meeting_exists(self, principal_id: str, meeting_id: str) -> bool:
         row = self._connection.execute(

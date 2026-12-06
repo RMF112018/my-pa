@@ -886,6 +886,11 @@ class Settings(StrictModel):
     #: The longest one pass runs, in seconds, env
     #: `MY_PA_PREP_EXTRACTION_MAX_SECONDS`, 10..3,600, default 600.
     prep_extraction_max_seconds: int = Field(default=600, ge=10, le=3600)
+    #: Counted failures before the step gives up on a record under its ledger key
+    #: (a per-call failure while the model is available, the record alone
+    #: outlasting the pass, or every chunk unusable; a sleeping model is never
+    #: counted), env `MY_PA_PREP_EXTRACTION_MAX_ATTEMPTS`, 1..20, default 3.
+    prep_extraction_max_attempts: int = Field(default=3, ge=1, le=20)
     #: The off-hours window, env `MY_PA_PREP_EXTRACTION_WINDOW`, `HH:MM-HH:MM`
     #: (may wrap midnight), default `20:00-06:00`.
     prep_extraction_window: str = "20:00-06:00"

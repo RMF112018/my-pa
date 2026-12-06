@@ -6308,7 +6308,12 @@ class PrepItemRecord:
 
 @dataclass(frozen=True, slots=True)
 class PrepExtractionRecord:
-    """One cached local-judge extraction of one record version (the extraction ledger)."""
+    """One ledger row: a record version's extraction under (model, prompt, extractor).
+
+    `state` is `complete` (the items), `failed` (a counted attempt, retried) or
+    `gave_up` (no further attempt under this key); `failure_reason` names the last
+    failure and is `None` exactly when complete. `attempts` counts every attempt.
+    """
 
     extraction_id: str
     meeting_id: str
@@ -6325,6 +6330,11 @@ class PrepExtractionRecord:
     unlocated_items: int
     truncated: bool
     created_at: datetime
+    state: str = "complete"
+    attempts: int = 1
+    failure_reason: str | None = None
+    #: When the row last changed; `None` means `created_at`.
+    updated_at: datetime | None = None
 
 
 class MeetingPrepRepository(ABC):
@@ -6383,12 +6393,27 @@ class MeetingPrepRepository(ABC):
         *,
         model: str,
         prompt_version: str,
+        extractor_version: str,
     ) -> dict[tuple[str, str], PrepExtractionRecord]:
-        """The cached extractions of `(source, source_version_id)` pairs under the key."""
+        """The ledger rows (any state) of `(source, source_version_id)` pairs under the key."""
 
     @abstractmethod
     def insert_extraction(self, principal_id: str, record: PrepExtractionRecord) -> bool:
-        """Insert one extraction unless its key is held; `True` when this insert landed."""
+        """Store a `complete` extraction, replacing a `failed` or `gave_up` row of its key.
+
+        A `complete` row already held is kept; `True` when this call stored it.
+        """
+
+    @abstractmethod
+    def record_extraction_failure(
+        self, principal_id: str, record: PrepExtractionRecord, *, max_attempts: int
+    ) -> str | None:
+        """Count one failed attempt at `record`'s key; the row's resulting state.
+
+        A new key starts at one attempt; a `failed` row gains one, becoming
+        `gave_up` at `max_attempts`. A `complete` or `gave_up` row is left as it is
+        (`None` is returned).
+        """
 
     @abstractmethod
     def meeting_exists(self, principal_id: str, meeting_id: str) -> bool:

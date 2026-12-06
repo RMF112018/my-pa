@@ -15,10 +15,10 @@ Migration `9f3c7d2e5a18` (down `cbec1fa7014e`, WP-SUS-2) adds four tables in `kn
 | `prep_plans` | one row per version of a Meeting's research plan (`plan_id`, `version_number`, the plan document, its digest, the refine terms) | append-only (UPDATE, DELETE, TRUNCATE refused) |
 | `prep_runs` | one submitted prep run: server-derived `prep_platform` and `writer_ref`, the cited plan version, `prep_items_v1` / `prep_render_v2`, the manifest digest over the items and the brief's digest (UNIQUE per Meeting: idempotent by content), the brief's SHA-256 (`brief_sha256`, NULL without a brief), the prep version it wrote | append-only |
 | `prep_items` | the run's items in order, with their evidence refs | append-only |
-| `prep_extractions` | the local-judge extraction ledger, UNIQUE over (record version, model, prompt version) | inserted only |
+| `prep_extractions` | the local-judge extraction ledger: one row per (record version, model, prompt version, extractor version), in state `complete` (the items), `failed` (a counted attempt, retried) or `gave_up`, with `attempts` and the last `failure_reason` | no DELETE; the row of a key changes only by the step's own upsert |
 
-and admits the four `prep.` names and one purpose to the audit vocabulary (343
-capabilities, 78 purposes):
+and admits the four `prep.` names and one purpose to the audit vocabulary (346
+capabilities, 80 purposes):
 
 | Capability | Kind | Purpose |
 | --- | --- | --- |
@@ -37,18 +37,29 @@ parity rule) when the operator decides.
 writes the next one when the content changed (`version_created`). The plan:
 
 - `history_basis`: the last up to 3 prior occurrences (series first, else title
-  and attendees: `meetings.context.read`'s rule), each with a notes excerpt and a
-  transcript excerpt of at most 2,000 characters;
+  and attendees: `meetings.context.read`'s rule; `occurrences_total` and
+  `truncated` say how many there were), each with a notes excerpt and a
+  transcript excerpt of at most 2,000 characters. The excerpts are record text:
+  they are included only for a caller holding its own `meetings.record.read`
+  grant (a local caller holds every served read). Without it they are `null` and
+  `history_basis.excerpts` is `withheld_no_grant` (else `included`); the
+  occurrences and their record ids are still listed;
 - `carry_forward.identifiers`: RFI, submittal, spec section, change documents,
   `Constraint <code>` and `TBR-ST <n>` named at those occurrences, each with up to
   5 spans (`meeting_id`, `source`, `source_version_id`, `start_char`, `end_char`,
-  `offset_seconds` for a transcript); at most 30 identifiers; a transcript is
-  scanned up to 200,000 characters (`scan_truncated`);
+  `offset_seconds` for a transcript; `occurrences_total` counts them all); at
+  most 30 identifiers, with `identifiers_total` (every distinct identifier found)
+  and `identifiers_truncated`; a transcript is scanned up to 200,000 characters
+  (`scan_truncated`);
 - `carry_forward.extracted`: the local judge's open action items, unresolved
-  topics and pending decisions, each with its verified spans; a record version not
-  yet extracted under the configured judge model and `prep-extract-v1` is listed
-  in `extraction_pending` and `extraction_state` is `pending`. **A plan read never
-  calls the judge.**
+  topics and pending decisions, each with its verified spans; at most 30, with
+  `extracted_total` and `extracted_truncated`. A record version with no
+  `complete` extraction under the configured judge model, `prep-extract-v1` and
+  `prep_extractor_v1` is listed in `extraction_pending` with its `state`
+  (`not_extracted`, `failed` or `gave_up`), `attempts` and last `reason`;
+  `extraction_state` is `complete`, `pending` (something the step will still
+  try) or `gave_up` (only given-up records remain). **A plan read never calls
+  the judge.**
 - `topics` (at most 24) and `myp_searches`: per topic, semantic `nearest` over
   mail, Meetings, notes, transcripts, Constraints, Tasks, captures, entities,
   knowledge assertions and project reports (each kind only under the caller's own
@@ -57,7 +68,11 @@ writes the next one when the content changed (`version_created`). The plan:
   only while communications is served and, remotely, under the caller's
   `communications.search` grant). Every hit carries its `topic_id`.
   `semantic.state` is `searched`, `unavailable` (the model is off, asleep or slow:
-  the plan does not wait), `not_composed` or `nothing_to_search`.
+  the plan does not wait), `not_composed` or `nothing_to_search`; `semantic`
+  carries `topics_total` / `topics_truncated` (only the first 8 topics are
+  searched), `keyword` carries `identifiers_total` / `identifiers_truncated` (only
+  the first 6) and each keyword result `messages_truncated`. The 5 hits per topic
+  are a ranking's top 5, not a cut of a complete list.
 - `sharepoint_queries`: one per topic, with `query_id`, `text`, `topic_id`,
   `expected_doc_types` and `why`, for the client to run (my-pa never reads
   SharePoint);
@@ -73,13 +88,34 @@ transaction waits on the model.
 
 `prep.plan.refine {plan_id, terms}` adds 1 to 12 terms (at most 12 per plan, 200
 characters each); each becomes a topic, is searched, and the plan's next version
-records the terms. Later plan reads keep them.
+records the terms. Later plan reads keep them. **Known limit:** terms are never
+removed, so once a plan holds 12, `prep.plan.refine` refuses (`invalid_request`
+`terms`) for that Meeting; a plan read still works and keeps the 12.
 
-Bounds (AC3.4): a plan read is a fixed number of statements (1 lock, 7 context
-inputs, 1 owner addresses, 1 history candidates, 1 record-head batch, 1 ledger
-read, 1 latest plan, at most 1 insert), one index scan for all topics plus at
-most one source load per admitted kind, and at most 6 identifier searches. The
-serialized plan stays under 256 KiB.
+**Lock (Q4).** The plan's searches (the in-process cosine scan over the
+Meeting's 365-day window, about 10 µs per chunk and topic) run **before** the
+Meeting row is locked. Then the plan takes the Meeting row `FOR UPDATE`, reads
+the latest plan, its terms and every plan input again, and persists. The
+searches are reused only when the re-read topics equal those searched; if a
+concurrent write moved them, they run again under the lock (the rare case, and
+the only one in which `meetings.update` or calendar sync on that Meeting waits
+on a scan). Versioning is unchanged: the version number and the digest
+comparison are decided under the lock, from the locked re-read.
+
+**Version churn.** The plan digest covers the whole plan, `semantic.state` and
+the semantic hits included. Every sleep/wake change of the Mac (`searched` vs
+`unavailable`) and every new indexed source entering a topic's top 5 makes the
+next read a new version (up to 256 KiB, append-only, never deleted). Expect
+several versions per Meeting per day while the Mac sleeps and wakes; this is a
+storage cost, not a correctness issue.
+
+Bounds (AC3.4): a plan read is a fixed number of statements: the plan inputs
+read twice (once before the lock, once under it: 7 context inputs, 1 owner
+addresses, 1 history candidates, 1 record-head batch and 1 ledger read each),
+1 lock, 2 latest-plan reads and at most 1 insert; one index scan for all topics
+plus at most one source load per admitted kind, and at most 6 identifier
+searches, each at most twice (only when the topics moved). The serialized plan
+stays under 256 KiB.
 
 ## 3. `prep.run.submit` and `prep.run.read`
 
@@ -119,6 +155,12 @@ without a brief. The same items and brief again answer `outcome: replayed` with
 the stored run; the same items with another brief are a new run. There is no
 idempotency key.
 
+**Replay after an overwrite (Q2).** Replay is by content, whatever happened to
+the prep since: if a `meetings.update` replaced the run's prep, resubmitting the
+identical manifest answers `replayed` and does **not** restore the prep
+(`current_prep` stays `ungradable`). To restore it, submit again with any change
+(an edited item or brief): that is a new run and writes a new prep version.
+
 `prep.run.read {meeting_id}`: the newest 20 runs with their items, and
 `current_prep.gradability`: `gradable` when a run wrote the current prep,
 `ungradable` when `meetings.update` wrote it directly (still supported, AC2.3).
@@ -141,11 +183,50 @@ task `prep_series_extract`, prompt `prep-extract-v1`) chunk by chunk (at most
 can verify in the text is dropped (`unlocated_items`). One counts-only log line,
 `prep_extraction.sweep`.
 
-- `LocalModelUnavailable`: the pass ends; the record in hand is not stored and is
-  retried next pass.
-- `LocalModelBadOutput`: the chunk is counted (`bad_output_chunks`) and skipped;
-  the record is stored.
-- A new judge model or prompt version misses the ledger and extracts again.
+Which Meetings (Q5): the step walks only Meetings **starting within the
+horizon** (7 days off-hours, 24 hours by day) and extracts their prior
+occurrences' records. A just-recorded Meeting's notes and transcript become
+eligible when the **next** occurrence of its series (or title and attendees
+match) enters the horizon, not when the recording lands.
+
+Order and failures (S-1): records nobody has failed on are tried first, then
+records with counted failures, fewest first, so one bad record never blocks the
+queue.
+
+- **The model is down** (`LocalModelUnavailable` and `available()` agrees: the
+  Mac asleep or unreachable): the pass ends, nothing is stored, **no attempt is
+  counted** (`model_unavailable`).
+- **A judge call fails while the model is up** (a per-call timeout, 60 s by
+  default): a counted attempt (`failed`, reason `model_call_failed`); the pass
+  moves on to the next record.
+- **The deadline** (`MY_PA_PREP_EXTRACTION_MAX_SECONDS`): counted only against
+  the first record of the pass (it alone outlasted the pass: reason
+  `deadline`); a later record the deadline cuts is retried uncounted.
+- **Every chunk answers unusable output**: a counted attempt (reason
+  `all_chunks_bad`), never cached as complete. Some bad chunks: counted
+  (`bad_output_chunks`) and the record stored `complete`.
+- After `MY_PA_PREP_EXTRACTION_MAX_ATTEMPTS` (default 3) counted failures the
+  record is `gave_up` under its key: not tried again, and the plan lists it in
+  `extraction_pending` with `state: gave_up` and the reason. A new judge model,
+  prompt version or extractor version is a new key and tries it again; so does
+  a new version of the record.
+
+Budget (S-2): a record is all its chunks in one pass or nothing, and a pass
+never makes more judge calls than its allowance, its first record included. A
+record with more chunks than the pass's whole allowance is skipped
+(`record_exceeds_allowance`): a daytime pass (20) leaves it to an off-hours one
+(120, above the 80 chunks any record can have). Keep `MY_PA_PREP_EXTRACTION_MAX_CALLS`
+at 80 or more, or the longest records are never extracted (they stay
+`not_extracted`). A record that fits the allowance but not what is left of it
+ends the pass (`budget_exhausted`).
+
+- A new judge model, prompt version or extractor version misses the ledger and
+  extracts again.
+- **Known limit (utterance cap):** a single transcript utterance longer than
+  6,000 characters is cut at the chunk bound; the rest of that utterance is not
+  judged and the record's `truncated` flag does not say so. Real utterances are
+  far shorter; the identifier scan still reads the whole transcript up to
+  200,000 characters.
 
 Defaults and load:
 
@@ -159,11 +240,23 @@ Defaults and load:
 | `MY_PA_PREP_EXTRACTION_DAYTIME_MAX_CALLS` | `20` | judge calls per pass by day, only for Meetings within 24 h |
 | `MY_PA_PREP_EXTRACTION_HORIZON_DAYS` | `7` | how far ahead off-hours passes look |
 | `MY_PA_PREP_EXTRACTION_MAX_SECONDS` | `600` | one pass's deadline |
+| `MY_PA_PREP_EXTRACTION_MAX_ATTEMPTS` | `3` | counted failures before a record is `gave_up` (1..20) |
 | `MY_PA_PREP_CLIENT_PLATFORMS` | empty | `platform=oauth_client_id,...` for `chatllm`, `chatgpt`, `grok`, `claude` |
 
 At the defaults the step makes at most 480 judge calls an hour off-hours and 80
-by day; with the index step's ~240 an hour the total stays under the ~800/h
-budget.
+by day (the allowance is a hard cap, the first record of a pass included); with
+the index step's ~240 an hour the total stays under the ~800/h budget.
+
+## 4a. Known follow-ups
+
+- **Retained record text (Q3).** `prep_plans` is append-only and stores the plan
+  document, which quotes note and transcript excerpts and semantic snippets
+  (captures and knowledge assertions included when the capture gate admits
+  them). A capture-gate purge (`gated_purge`) clears the vector index but **not**
+  these copies, and nothing deletes plan versions. Until a purge path for
+  `prep_plans` exists, turning the capture gate off does not remove capture
+  text already quoted in stored plans. Follow-up: a plan purge (or redaction of
+  gated snippets) tied to the gate.
 
 ## 5. Enable, verify, roll back
 

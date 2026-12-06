@@ -72,8 +72,8 @@ def _tables(engine: Engine) -> set[str]:
     return {name for name in TABLES if inspector.has_table(name, schema=SCHEMA)}
 
 
-def _extraction(engine: Engine) -> None:
-    """One ledger row, under a Meeting of a fresh partition (no audit row needed)."""
+def _extraction(engine: Engine) -> str:
+    """One ledger row, under a Meeting of a fresh partition (no audit row needed); its principal."""
     with engine.begin() as connection:
         principal = _insert_partition(connection).principal.principal_id
         connection.execute(
@@ -90,13 +90,16 @@ def _extraction(engine: Engine) -> None:
                 f"INSERT INTO {SCHEMA}.prep_extractions "  # noqa: S608
                 "(extraction_id, principal_id, meeting_id, source, source_version_id, "
                 " source_sha256, model, prompt_version, runtime_version, extractor_version, "
-                " items, chunk_count, bad_output_chunks, unlocated_items, truncated, created_at) "
+                " items, chunk_count, bad_output_chunks, unlocated_items, truncated, created_at, "
+                " state, attempts, failure_reason, updated_at) "
                 "VALUES ('pxtr_prepmigration01', :principal, 'mtg_prepmigration01', "
                 " 'notes', 'mnote_prepmigration01', :sha, 'judge:test', 'prep-extract-v1', '', "
-                " 'prep_extractor_v1', '[]'::jsonb, 1, 0, 0, false, :at)"
+                " 'prep_extractor_v1', '[]'::jsonb, 1, 0, 0, false, :at, "
+                " 'complete', 1, NULL, :at)"
             ),
             {"at": WHEN, "sha": "0" * 64, "principal": principal},
         )
+    return principal
 
 
 def test_this_revision_creates_the_tables_and_admits_the_names(
@@ -112,7 +115,55 @@ def test_this_revision_creates_the_tables_and_admits_the_names(
             "prep_extractions", schema=SCHEMA
         )
     }
-    assert "one_prep_extraction_per_record_version_model_and_prompt" in uniques
+    assert "one_prep_extraction_per_record_version_and_extractor_key" in uniques
+    key = next(
+        constraint["column_names"]
+        for constraint in inspect(engine_at_revision).get_unique_constraints(
+            "prep_extractions", schema=SCHEMA
+        )
+        if constraint["name"] == "one_prep_extraction_per_record_version_and_extractor_key"
+    )
+    assert "extractor_version" in key
+
+
+@pytest.mark.parametrize(
+    ("state", "reason", "items", "constraint"),
+    [
+        ("complete", "deadline", "[]", "only_an_incomplete_prep_extraction_has_a_failure_reason"),
+        ("failed", None, "[]", "only_an_incomplete_prep_extraction_has_a_failure_reason"),
+        ("failed", "deadline", '[{"kind": "x"}]', "an_incomplete_prep_extraction_holds_no_items"),
+        ("stalled", "deadline", "[]", "a_prep_extraction_state_is_known"),
+        ("failed", "tired", "[]", "a_prep_extraction_failure_reason_is_known"),
+    ],
+)
+def test_the_ledger_states_are_closed_and_consistent(
+    engine_at_revision: Engine, state: str, reason: str | None, items: str, constraint: str
+) -> None:
+    """S-1: a ledger row's state, reason and items agree, or the row is refused."""
+    principal = _extraction(engine_at_revision)
+    with pytest.raises(IntegrityError) as refusal, engine_at_revision.begin() as connection:
+        connection.execute(
+            text(
+                f"INSERT INTO {SCHEMA}.prep_extractions "  # noqa: S608
+                "(extraction_id, principal_id, meeting_id, source, source_version_id, "
+                " source_sha256, model, prompt_version, runtime_version, extractor_version, "
+                " items, chunk_count, bad_output_chunks, unlocated_items, truncated, created_at, "
+                " state, attempts, failure_reason, updated_at) "
+                "VALUES ('pxtr_prepmigration02', :principal, 'mtg_prepmigration01', "
+                " 'notes', 'mnote_prepmigration02', :sha, 'judge:test', 'prep-extract-v1', '', "
+                " 'prep_extractor_v1', CAST(:items AS jsonb), 1, 0, 0, false, :at, "
+                " :state, 1, :reason, :at)"
+            ),
+            {
+                "at": WHEN,
+                "sha": "0" * 64,
+                "principal": principal,
+                "items": items,
+                "state": state,
+                "reason": reason,
+            },
+        )
+    assert constraint in str(refusal.value)
 
 
 def test_this_revision_is_what_admits_them(engine_at_revision: Engine) -> None:

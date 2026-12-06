@@ -120,14 +120,21 @@ class PrepModel(FakeModel):
         super().__init__()
         self.judgements: list[JudgeRequest] = []
         self.judge_mode = "answer"
+        #: Excerpt substrings whose chunks time out while the model stays up (S-1).
+        self.poison: tuple[str, ...] = ()
+        #: Excerpt substrings whose chunks answer unusable output.
+        self.garbled: tuple[str, ...] = ()
 
     def judge(self, request: JudgeRequest) -> JudgeResult:
         self.judgements.append(request)
-        if self.judge_mode == "unavailable":
-            raise LocalModelUnavailable("asleep")
-        if self.judge_mode == "bad":
-            raise LocalModelBadOutput("not json")
         excerpt = request.user.split("<excerpt>\n", 1)[1].rsplit("\n</excerpt>", 1)[0]
+        if self.judge_mode == "asleep":
+            self.up = False  # the Mac went to sleep: `available()` now says so too
+            raise LocalModelUnavailable("asleep")
+        if self.judge_mode == "unavailable" or any(p in excerpt for p in self.poison):
+            raise LocalModelUnavailable("timed out")  # the model itself is still up
+        if self.judge_mode == "bad" or any(p in excerpt for p in self.garbled):
+            raise LocalModelBadOutput("not json")
         items: list[dict[str, object]] = []
         for line in excerpt.splitlines():
             if "Action:" in line:
@@ -185,6 +192,7 @@ class World:
         principal_id: str | None = None,
         client: str | None = None,
         composed: bool = True,
+        withhold: tuple[str, ...] = (),
     ) -> ResponseEnvelope:
         principal_id = principal_id or self.mine
         principal = Principal(principal_id, PrincipalKind.OPERATOR, authenticated=True)
@@ -205,6 +213,7 @@ class World:
                 "communications.read",
                 "communications.search",
             )
+            if granted not in withhold
         )
         return service.invoke(
             metadata,
@@ -295,7 +304,7 @@ class World:
         upcoming = str(self.meeting(UPCOMING_START, series_id=series_id)["meeting_id"])
         return upcoming, prior
 
-    def sweep(self, **budget: Any) -> dict[str, int]:  # noqa: ANN401
+    def sweep(self, *, monotonic: Any = None, **budget: Any) -> dict[str, int]:  # noqa: ANN401
         audit = SqlAlchemyAuditSink(self.audit_engine)
         values: dict[str, Any] = {
             "max_calls": 120,
@@ -312,8 +321,22 @@ class World:
             judge_model=self.judge_model,
             budget=PrepExtractionBudget(**values),
             clock=lambda: NOW,
+            **({} if monotonic is None else {"monotonic": monotonic}),
         )
         return sweep.sweep(self.mine).counts
+
+    def ledger(self) -> list[tuple[str, str, int, str | None]]:
+        """Every ledger row as (record version, state, attempts, reason), oldest first."""
+        with self.engine.connect() as connection:
+            rows = connection.execute(
+                select(
+                    prep_extractions.c.source_version_id,
+                    prep_extractions.c.state,
+                    prep_extractions.c.attempts,
+                    prep_extractions.c.failure_reason,
+                ).order_by(prep_extractions.c.created_at, prep_extractions.c.extraction_id)
+            ).all()
+        return [(row[0], row[1], row[2], row[3]) for row in rows]
 
     def count(self, table: Any) -> int:  # noqa: ANN401
         with self.engine.connect() as connection:
@@ -537,20 +560,180 @@ def test_a_new_judge_model_or_prompt_version_extracts_again(
     assert world.count(prep_extractions) == 18
 
 
-def test_an_unavailable_judge_stores_nothing_and_bad_output_is_counted(world: World) -> None:
+def test_a_sleeping_model_ends_the_pass_and_counts_no_attempt(world: World) -> None:
+    """S-1: a true `LocalModelUnavailable` (the model down by `available()` too) is uncounted."""
     world.series()
-    world.model.judge_mode = "unavailable"
+    world.model.judge_mode = "asleep"
     counts = world.sweep()
-    assert counts["model_unavailable"] == 1
-    assert counts.get("records_extracted", 0) == 0
+    assert counts["model_unavailable"] == 1 and counts["judge_calls"] == 1
+    assert counts.get("records_failed", 0) == 0
     assert world.count(prep_extractions) == 0
+    # Awake again, the same first record is extracted with no attempt against it.
+    world.model.judge_mode, world.model.up = "answer", True
+    assert world.sweep()["records_extracted"] == 6
+    assert {state for _, state, _, _ in world.ledger()} == {"complete"}
 
+
+def test_a_record_whose_every_chunk_is_bad_is_a_counted_attempt_not_complete(
+    world: World,
+) -> None:
+    """Nit: all-bad output is never cached as complete; after 3 attempts it is given up."""
+    upcoming, _ = world.series()
     world.model.judge_mode = "bad"
     counts = world.sweep()
-    assert counts["bad_output_chunks"] == 6 and counts["records_extracted"] == 6
+    assert counts["bad_output_chunks"] == 6 and counts.get("records_extracted", 0) == 0
+    assert counts["records_failed"] == 6 and counts["failed_all_chunks_bad"] == 6
+    assert {(state, attempts, reason) for _, state, attempts, reason in world.ledger()} == {
+        ("failed", 1, "all_chunks_bad")
+    }
+    world.sweep()
+    assert world.sweep()["records_gave_up"] == 6
+    assert {(state, attempts) for _, state, attempts, _ in world.ledger()} == {("gave_up", 3)}
+    assert world.sweep().get("judge_calls", 0) == 0  # nothing left to try
+    carry = world.ok("prep.plan.read", {"meeting_id": upcoming})["carry_forward"]
+    assert carry["extraction_state"] == "gave_up"
+    assert {(e["state"], e["reason"]) for e in carry["extraction_pending"]} == {
+        ("gave_up", "all_chunks_bad")
+    }
+
+
+def _replace_notes(world: World, meeting_id: str, notes: str) -> None:
+    version = world.ok("meetings.read", {"meeting_id": meeting_id})["meeting"]["version"]
+    world.ok(
+        "meetings.update",
+        {
+            "meeting_id": meeting_id,
+            "expected_version": version,
+            "idempotency_key": issue_identifier(IdKind.CORRELATION),
+            "notes_mode": "replace",
+            "notes_markdown": notes,
+        },
+    )
+
+
+def _long_notes(paragraphs: int, marker: str = "") -> str:
+    """Notes of `paragraphs` chunks (each paragraph alone fills most of one chunk)."""
+    return "\n\n".join(
+        f"Paragraph {n}{marker if n == paragraphs - 1 else ''}. " + "x" * 5000
+        for n in range(paragraphs)
+    )
+
+
+def test_a_record_with_some_bad_chunks_is_stored_complete_and_counted(world: World) -> None:
+    _, prior = world.series()
+    _replace_notes(world, prior[3], _long_notes(2, marker=" GARBLED"))
+    world.model.garbled = ("GARBLED",)
+    counts = world.sweep()
+    assert counts["records_extracted"] == 6 and counts["bad_output_chunks"] == 1
     with world.engine.connect() as connection:
         bad = connection.execute(select(prep_extractions.c.bad_output_chunks)).scalars().all()
-    assert bad == [1] * 6
+    assert sorted(bad) == [0, 0, 0, 0, 0, 1]
+    assert sorted(state for _, state, _, _ in world.ledger()) == ["complete"] * 6
+
+
+def test_a_record_that_keeps_timing_out_no_longer_blocks_the_queue(world: World) -> None:
+    """S-1, the reviewer's scenario: the poisoned first record, three passes in a row.
+
+    Before the fix each pass ended on the first record (`model_unavailable`,
+    one judge call, nothing stored) and the healthy records after it were never
+    reached. Now the per-call failure (the model still up) is a counted attempt,
+    the pass moves on, and the third failure gives the record up.
+    """
+    upcoming, prior = world.series()
+    world.model.poison = ("Week 4 notes",)  # the newest occurrence's notes: first in order
+
+    first = world.sweep()
+    assert first["model_call_failed"] == 1 and first["records_failed"] == 1
+    assert first["records_extracted"] == 5  # the healthy records behind it are reached
+    assert first.get("model_unavailable", 0) == 0
+    poisoned = next(v for v, state, _, _ in world.ledger() if state == "failed")
+    # The next passes try only the failed record, after any untried ones.
+    second = world.sweep()
+    assert (second["judge_calls"], second.get("records_gave_up", 0)) == (1, 0)
+    third = world.sweep()
+    assert third["records_gave_up"] == 1
+    assert (poisoned, "gave_up", 3, "model_call_failed") in world.ledger()
+    assert world.sweep().get("judge_calls", 0) == 0
+
+    carry = world.ok("prep.plan.read", {"meeting_id": upcoming})["carry_forward"]
+    assert carry["extraction_state"] == "gave_up"
+    assert carry["extraction_pending"] == [
+        {
+            "meeting_id": prior[3],
+            "source": "notes",
+            "source_version_id": poisoned,
+            "state": "gave_up",
+            "attempts": 3,
+            "reason": "model_call_failed",
+        }
+    ]
+    assert len(carry["extracted"]) >= 1
+
+
+def test_a_failed_record_is_tried_after_the_untried_ones(world: World) -> None:
+    """S-1 ordering: a counted failure moves the record behind every untried record."""
+    world.series()
+    world.model.poison = ("Week 4 notes",)
+    world.sweep(max_calls=1)  # one call: the poisoned record, now failed once
+    assert [(state, attempts) for _, state, attempts, _ in world.ledger()] == [("failed", 1)]
+    world.model.poison = ()
+    world.model.judgements.clear()
+    world.sweep(max_calls=5)
+    excerpts = [request.user for request in world.model.judgements]
+    assert len(excerpts) == 5
+    assert all("Week 4 notes" not in user for user in excerpts)  # untried ones first
+
+
+def test_the_deadline_counts_only_against_the_record_that_outlasted_the_pass(
+    world: World,
+) -> None:
+    """S-1: the first record alone running the pass out of seconds is a counted attempt."""
+    world.series()
+    ticks = iter([0.0, 1000.0])  # the start, then past the deadline at the first chunk
+    counts = world.sweep(monotonic=lambda: next(ticks, 1000.0))
+    assert counts["deadline_reached"] == 1 and counts["failed_deadline"] == 1
+    assert [(state, reason) for _, state, _, reason in world.ledger()] == [("failed", "deadline")]
+    # A later record the deadline cuts is not counted: the time went to the first.
+    times = iter([0.0, 0.0, 1000.0])  # the start, one record, then the deadline
+    counts = world.sweep(monotonic=lambda: next(times, 1000.0))
+    assert counts["records_extracted"] == 1 and counts["deadline_reached"] == 1
+    assert counts.get("records_failed", 0) == 0
+
+
+def test_a_record_larger_than_the_allowance_is_skipped_and_never_overruns_it(
+    world: World,
+) -> None:
+    """S-2: the first record of a pass is held to the allowance too."""
+    upcoming, prior = world.series()
+    _replace_notes(world, prior[3], _long_notes(4))  # four chunks, first in order
+    counts = world.sweep(max_calls=3)
+    assert counts["judge_calls"] <= 3, counts  # never above the allowance
+    assert counts["judge_calls"] == 3 and counts["record_exceeds_allowance"] == 1
+    assert counts["records_extracted"] == 3
+    # An allowance that fits it extracts it, all four chunks in one pass.
+    counts = world.sweep(max_calls=10)
+    assert counts.get("record_exceeds_allowance", 0) == 0
+    assert counts["records_extracted"] == 3 and counts["judge_calls"] == 4 + 2
+    carry = world.ok("prep.plan.read", {"meeting_id": upcoming})["carry_forward"]
+    assert carry["extraction_state"] == "complete"
+
+
+def test_a_new_extractor_version_extracts_again(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N-5: the extractor version is part of the ledger key."""
+    upcoming, _ = world.series()
+    world.sweep()
+    import my_pa.application.meeting_prep as planner
+    import my_pa.application.prep_extraction as step
+
+    monkeypatch.setattr(planner, "EXTRACTOR_VERSION", "prep_extractor_v2")
+    monkeypatch.setattr(step, "EXTRACTOR_VERSION", "prep_extractor_v2")
+    assert world.ok("prep.plan.read", {"meeting_id": upcoming})["carry_forward"][
+        "extraction_state"
+    ] == ("pending")
+    assert world.sweep()["records_extracted"] == 6
+    assert world.count(prep_extractions) == 12
 
 
 def test_the_budget_and_the_daytime_rule_bound_a_pass(world: World) -> None:
@@ -600,6 +783,109 @@ def test_another_principal_reaches_no_plan_and_no_run(world: World) -> None:
     plan_of_theirs = world.ok("prep.plan.read", {"meeting_id": their_meeting}, principal_id=theirs)
     assert plan_of_theirs["history_basis"]["occurrences"] == []
     assert plan_of_theirs["plan_id"] != plan["plan_id"]
+
+
+def test_excerpts_are_withheld_without_the_record_read_grant(world: World) -> None:
+    """Q1: note and transcript text only under the caller's own `meetings.record.read`."""
+    upcoming, _ = world.series()
+
+    granted = world.ok("prep.plan.read", {"meeting_id": upcoming}, client=CLAUDE_CLIENT)
+    history = granted["history_basis"]
+    assert history["excerpts"] == "included"
+    assert history["occurrences"][0]["notes"]["excerpt"]["text"] == _notes(4)
+
+    withheld = world.ok(
+        "prep.plan.read",
+        {"meeting_id": upcoming},
+        client=CLAUDE_CLIENT,
+        withhold=("meetings.record.read",),
+    )
+    history = withheld["history_basis"]
+    assert history["excerpts"] == "withheld_no_grant"
+    for occurrence in history["occurrences"]:
+        assert occurrence["notes"]["excerpt"] is None
+        assert occurrence["transcript"]["excerpt"] is None
+        assert occurrence["notes"]["note_version_id"]  # which records exist is still said
+    assert _notes(4) not in _canonical(withheld)
+    # A local caller (no grant set) holds every served read.
+    assert world.ok("prep.plan.read", {"meeting_id": upcoming})["history_basis"]["excerpts"] == (
+        "included"
+    )
+
+
+def test_the_semantic_scan_runs_without_the_meeting_row_lock(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Q4: another transaction can lock the Meeting while the plan's search runs."""
+    from my_pa.application.meeting_prep import PrepPlanner
+
+    upcoming, _ = world.series()
+    seed_task(world.engine, world.mine, "Synthetic crane pad", "pending decision")
+    sweeper(world.engine, world.model).sweep(world.mine)
+    original = PrepPlanner._semantic
+    probes: list[bool] = []
+
+    def probing(self: PrepPlanner, *args: Any, **kwargs: Any) -> dict[str, object]:  # noqa: ANN401
+        with world.audit_engine.connect() as other:
+            other.execute(text("SET LOCAL lock_timeout = '1s'"))
+            try:
+                other.execute(
+                    text(
+                        "SELECT 1 FROM knowledge.meetings WHERE meeting_id = :m FOR UPDATE NOWAIT"
+                    ),
+                    {"m": upcoming},
+                )
+                probes.append(True)
+            except DBAPIError:
+                probes.append(False)
+            other.rollback()
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(PrepPlanner, "_semantic", probing)
+    plan = world.ok("prep.plan.read", {"meeting_id": upcoming})
+    assert plan["myp_searches"]["semantic"]["state"] == "searched"
+    assert probes == [True]  # one search, and the row was free during it
+
+
+def test_a_change_between_the_search_and_the_lock_is_in_the_stored_version(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Q4: inputs are read again under the lock; changed topics are searched again."""
+    from my_pa.application.meeting_prep import PrepPlanner
+
+    upcoming, prior = world.series()
+    original = PrepPlanner._semantic
+    calls: list[int] = []
+
+    def racing(self: PrepPlanner, topics: Any, **kwargs: Any) -> dict[str, object]:  # noqa: ANN401
+        calls.append(len(topics))
+        if len(calls) == 1:  # a concurrent `meetings.update` lands mid-search
+            _replace_notes(world, prior[3], _notes(4) + "\n\nRFI 777 raised today.")
+        return original(self, topics, **kwargs)
+
+    monkeypatch.setattr(PrepPlanner, "_semantic", racing)
+    plan = world.ok("prep.plan.read", {"meeting_id": upcoming})
+    identifiers = {entry["identifier"] for entry in plan["carry_forward"]["identifiers"]}
+    assert "rfi:777" in identifiers  # the stored version reflects the locked re-read
+    assert len(calls) == 2  # the moved topics were searched again
+
+
+def test_the_plan_reports_the_totals_of_its_capped_lists(world: World) -> None:
+    """S-3 on a real plan: every capped list carries its total and whether it was cut."""
+    upcoming, prior = world.series()
+    many = " ".join(f"RFI {n}" for n in range(500, 545))
+    _replace_notes(world, prior[3], _notes(4) + "\n\n" + many)
+    plan = world.ok("prep.plan.read", {"meeting_id": upcoming})
+    carry = plan["carry_forward"]
+    assert len(carry["identifiers"]) == 30 and carry["identifiers_truncated"] is True
+    assert carry["identifiers_total"] > 45
+    assert (carry["extracted_total"], carry["extracted_truncated"]) == (0, False)
+    semantic = plan["myp_searches"]["semantic"]
+    assert semantic["topics_total"] == len(plan["topics"])
+    assert semantic["topics_truncated"] is (len(plan["topics"]) > 8)
+    keyword = plan["myp_searches"]["keyword"]
+    assert keyword["identifiers_truncated"] is (keyword["identifiers_total"] > 6)
+    assert all("messages_truncated" in result for result in keyword["results"])
 
 
 # ============================================================== WP2: prep runs

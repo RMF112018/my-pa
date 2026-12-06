@@ -15,7 +15,12 @@ from typing import Any, Final
 
 import pytest
 
-from my_pa.application.meeting_prep import PrepPlanner, normalized_refine_terms
+from my_pa.application.meeting_prep import (
+    MAX_CARRIED_ITEMS,
+    MAX_IDENTIFIERS,
+    PrepPlanner,
+    normalized_refine_terms,
+)
 from my_pa.contracts.ports import (
     MeetingContextInput,
     MeetingHistoryCandidate,
@@ -36,6 +41,7 @@ from my_pa.domain.meeting.prep import (
 )
 from my_pa.domain.meeting.prep_plan import (
     EXTRACTION_PROMPT_VERSION,
+    EXTRACTOR_VERSION,
     MAX_ITEMS_PER_RECORD,
     MAX_JUDGE_CHUNK_CHARACTERS,
     MAX_JUDGE_CHUNKS,
@@ -349,8 +355,9 @@ def test_the_daily_window_wraps_midnight() -> None:
 class _Ledger:
     """The planner's view of the ledger: records which key it was asked under."""
 
-    def __init__(self) -> None:
-        self.asked: list[tuple[str, str]] = []
+    def __init__(self, held: dict[tuple[str, str], PrepExtractionRecord] | None = None) -> None:
+        self.asked: list[tuple[str, str, str]] = []
+        self.held = held or {}
 
     def extractions(
         self,
@@ -359,18 +366,14 @@ class _Ledger:
         *,
         model: str,
         prompt_version: str,
+        extractor_version: str,
     ) -> dict[tuple[str, str], PrepExtractionRecord]:
-        self.asked.append((model, prompt_version))
-        return {}
+        self.asked.append((model, prompt_version, extractor_version))
+        return dict(self.held)
 
 
-def test_the_ledger_is_read_under_the_judge_model_and_the_prompt_version(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The plan reads the ledger under (model, prompt_version): a change of either misses."""
-    import my_pa.application.meeting_prep as planner
-
-    ledger = _Ledger()
+def _unit(ledger: _Ledger, notes: str = "RFI 1") -> Any:  # noqa: ANN401
+    """A unit of work holding one prior occurrence with `notes` and the given ledger."""
     meeting = _meeting_input()
 
     class _Communications:
@@ -392,9 +395,9 @@ def test_the_ledger_is_read_under_the_judge_model_and_the_prompt_version(
                 MeetingRecordHead(
                     meeting_id=PRIOR,
                     notes=MeetingRecordNoteHead(
-                        note_version_id="mnote_unitprep0001",
+                        note_version_id=NOTE_VERSION,
                         version_number=1,
-                        content_markdown="RFI 1",
+                        content_markdown=notes,
                         content_sha256="0" * 64,
                         recorded_at=datetime(2026, 12, 3, tzinfo=UTC),
                     ),
@@ -407,18 +410,134 @@ def test_the_ledger_is_read_under_the_judge_model_and_the_prompt_version(
         communications = _Communications()
         meeting_prep = ledger
 
+    return _Unit()
+
+
+NOTE_VERSION: Final = "mnote_unitprep0001"
+WHEN: Final = datetime(2026, 12, 6, tzinfo=UTC)
+
+
+def _ledger_row(
+    items: Sequence[Mapping[str, Any]] = (),
+    *,
+    state: str = "complete",
+    attempts: int = 1,
+    reason: str | None = None,
+) -> PrepExtractionRecord:
+    return PrepExtractionRecord(
+        extraction_id="pxtr_unitprep0001",
+        meeting_id=PRIOR,
+        source="notes",
+        source_version_id=NOTE_VERSION,
+        source_sha256="0" * 64,
+        model="judge:a",
+        prompt_version=EXTRACTION_PROMPT_VERSION,
+        runtime_version="",
+        extractor_version=EXTRACTOR_VERSION,
+        items=tuple(items),
+        chunk_count=1,
+        bad_output_chunks=0,
+        unlocated_items=0,
+        truncated=False,
+        created_at=WHEN,
+        state=state,
+        attempts=attempts,
+        failure_reason=reason,
+    )
+
+
+def test_the_ledger_is_read_under_the_judge_model_prompt_and_extractor_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """N-5: the plan reads the ledger under (model, prompt, extractor): a change of any misses."""
+    import my_pa.application.meeting_prep as planner
+
+    ledger = _Ledger()
     plan = PrepPlanner(judge_model="judge:a", extraction_enabled=True)
-    pending = plan.pending_extractions(
-        _Unit(), "prn_unitprep0001", MEETING, datetime(2026, 12, 6, tzinfo=UTC)
-    )  # type: ignore[arg-type]
-    assert ledger.asked == [("judge:a", EXTRACTION_PROMPT_VERSION)]
-    assert [entry[2:] for entry in pending] == [(RecordSource.NOTES, "mnote_unitprep0001")]
+    pending = plan.pending_extractions(_unit(ledger), "prn_unitprep0001", MEETING, WHEN)
+    assert ledger.asked == [("judge:a", EXTRACTION_PROMPT_VERSION, EXTRACTOR_VERSION)]
+    assert [entry[2:] for entry in pending] == [(RecordSource.NOTES, NOTE_VERSION, 0)]
 
     monkeypatch.setattr(planner, "EXTRACTION_PROMPT_VERSION", "prep-extract-v9")
-    plan.pending_extractions(
-        _Unit(), "prn_unitprep0001", MEETING, datetime(2026, 12, 6, tzinfo=UTC)
-    )  # type: ignore[arg-type]
-    assert ledger.asked[-1] == ("judge:a", "prep-extract-v9")
+    plan.pending_extractions(_unit(ledger), "prn_unitprep0001", MEETING, WHEN)
+    assert ledger.asked[-1] == ("judge:a", "prep-extract-v9", EXTRACTOR_VERSION)
+    monkeypatch.setattr(planner, "EXTRACTOR_VERSION", "prep_extractor_v9")
+    plan.pending_extractions(_unit(ledger), "prn_unitprep0001", MEETING, WHEN)
+    assert ledger.asked[-1] == ("judge:a", "prep-extract-v9", "prep_extractor_v9")
+
+
+def _carry(ledger: _Ledger, notes: str = "RFI 1") -> dict[str, Any]:
+    planner = PrepPlanner(judge_model="judge:a", extraction_enabled=True)
+    inputs = planner._inputs(_unit(ledger, notes), "prn_unitprep0001", MEETING, (), WHEN)
+    document = planner._document(inputs, (), {}, {})
+    carry = document["carry_forward"]
+    assert isinstance(carry, dict)
+    return carry
+
+
+def test_identifiers_past_the_cap_are_counted_and_the_list_says_it_is_truncated() -> None:
+    """S-3: `identifiers_total` / `identifiers_truncated` beside the capped list."""
+    many = " ".join(f"RFI {number}" for number in range(1, MAX_IDENTIFIERS + 11))
+    carry = _carry(_Ledger(), many)
+    assert len(carry["identifiers"]) == MAX_IDENTIFIERS
+    assert carry["identifiers_total"] == MAX_IDENTIFIERS + 10
+    assert carry["identifiers_truncated"] is True
+
+    few = _carry(_Ledger(), "RFI 1 and RFI 2")
+    assert (few["identifiers_total"], few["identifiers_truncated"]) == (2, False)
+
+
+def test_extracted_items_past_the_cap_are_counted_and_the_list_says_it_is_truncated() -> None:
+    """S-3: `extracted_total` / `extracted_truncated` beside the capped list."""
+    items = [
+        {
+            "kind": "open_action_item",
+            "title": f"Synthetic action {n}",
+            "spans": [{"start_char": 0, "end_char": 1, "offset_seconds": None}],
+        }
+        for n in range(MAX_CARRIED_ITEMS + 5)
+    ]
+    row = _ledger_row(items)
+    assert all(ExtractedItem.from_document(item) for item in row.items)
+    carry = _carry(_Ledger({("notes", NOTE_VERSION): row}))
+    assert len(carry["extracted"]) == MAX_CARRIED_ITEMS
+    assert carry["extracted_total"] == MAX_CARRIED_ITEMS + 5
+    assert carry["extracted_truncated"] is True
+    assert carry["extraction_state"] == "complete"
+
+
+def test_a_failed_or_given_up_record_is_pending_with_its_state_and_reason() -> None:
+    """S-1: the plan lists incomplete ledger rows with their attempts and last reason."""
+    failed = _carry(
+        _Ledger({("notes", NOTE_VERSION): _ledger_row(state="failed", reason="deadline")})
+    )
+    assert failed["extraction_state"] == "pending"
+    assert failed["extraction_pending"] == [
+        {
+            "meeting_id": PRIOR,
+            "source": "notes",
+            "source_version_id": NOTE_VERSION,
+            "state": "failed",
+            "attempts": 1,
+            "reason": "deadline",
+        }
+    ]
+    gave_up = _carry(
+        _Ledger(
+            {
+                ("notes", NOTE_VERSION): _ledger_row(
+                    state="gave_up", attempts=3, reason="model_call_failed"
+                )
+            }
+        )
+    )
+    assert gave_up["extraction_state"] == "gave_up"
+    assert gave_up["extraction_pending"][0]["state"] == "gave_up"
+    # The step never tries a given-up record again.
+    planner = PrepPlanner(judge_model="judge:a", extraction_enabled=True)
+    row = _ledger_row(state="gave_up", attempts=3, reason="model_call_failed")
+    unit = _unit(_Ledger({("notes", NOTE_VERSION): row}))
+    assert planner.pending_extractions(unit, "prn_unitprep0001", MEETING, WHEN) == ()
 
 
 def _meeting_input() -> MeetingContextInput:

@@ -53,6 +53,7 @@ from my_pa.domain.communications.identifiers import (
 from my_pa.domain.search.semantic_sources import chunk_transcript
 
 __all__ = [
+    "DEFAULT_MAX_EXTRACTION_ATTEMPTS",
     "EXTRACTION_PROMPT_VERSION",
     "EXTRACTION_SCHEMA",
     "EXTRACTION_TASK",
@@ -67,6 +68,8 @@ __all__ = [
     "PREP_PLAN_RULE",
     "ExtractedItem",
     "ExtractedItemKind",
+    "ExtractionFailure",
+    "ExtractionState",
     "IdentifierOccurrenceRef",
     "JudgeChunk",
     "RecordSource",
@@ -95,8 +98,40 @@ PREP_IDENTIFIER_RULE: Final = "prep_identifiers_v1"
 #: The judge's task label and prompt version (WP-LMR: the caller owns both).
 EXTRACTION_TASK: Final = "prep_series_extract"
 EXTRACTION_PROMPT_VERSION: Final = "prep-extract-v1"
-#: The chunking and reduce rule around the judge.
+#: The chunking and reduce rule around the judge; part of the ledger key, so a
+#: new rule extracts everything again (as a new model or prompt version does).
 EXTRACTOR_VERSION: Final = "prep_extractor_v1"
+#: How many counted failures a record gets under one ledger key before the step
+#: gives up on it (`MY_PA_PREP_EXTRACTION_MAX_ATTEMPTS`'s default).
+DEFAULT_MAX_EXTRACTION_ATTEMPTS: Final = 3
+
+
+class ExtractionState(StrEnum):
+    """A ledger row's state under its key (record version, model, prompt, extractor).
+
+    `complete` carries the reduced items; `failed` is a counted attempt the step
+    retries after the records nobody has failed on yet; `gave_up` is a record
+    that failed `max_attempts` times and is not tried again under that key.
+    """
+
+    COMPLETE = "complete"
+    FAILED = "failed"
+    GAVE_UP = "gave_up"
+
+
+class ExtractionFailure(StrEnum):
+    """Why one attempt at a record counted as a failure.
+
+    `model_call_failed`: a judge call failed while the model was available (a
+    per-call timeout, not a sleeping Mac, which ends the pass uncounted);
+    `deadline`: the record alone ran the pass out of seconds; `all_chunks_bad`:
+    every chunk's answer was unusable.
+    """
+
+    MODEL_CALL_FAILED = "model_call_failed"
+    DEADLINE = "deadline"
+    ALL_CHUNKS_BAD = "all_chunks_bad"
+
 
 #: A judge chunk, in code points: about 1,500 tokens of text inside an 8k context.
 MAX_JUDGE_CHUNK_CHARACTERS: Final = 6000

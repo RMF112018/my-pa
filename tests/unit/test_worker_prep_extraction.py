@@ -16,6 +16,7 @@ from pydantic import ValidationError
 
 from my_pa.application.prep_extraction import PrepExtractionReport
 from my_pa.bootstrap.settings import Settings, SettingsError
+from my_pa.domain.meeting.prep_plan import DEFAULT_MAX_EXTRACTION_ATTEMPTS, MAX_JUDGE_CHUNKS
 from my_pa.infrastructure.jobs.cycle_scheduler import (
     COMMS_INGEST_LOCK_KEY,
     PREP_EXTRACTION_LOCK_KEY,
@@ -95,6 +96,7 @@ def test_the_settings_default_off_with_the_documented_budget() -> None:
     assert fields["prep_extraction_max_calls"].default == 120
     assert fields["prep_extraction_daytime_max_calls"].default == 20
     assert fields["prep_extraction_max_seconds"].default == 600
+    assert fields["prep_extraction_max_attempts"].default == DEFAULT_MAX_EXTRACTION_ATTEMPTS == 3
     assert fields["prep_extraction_horizon_days"].default == 7
     assert fields["prep_extraction_window"].default == "20:00-06:00"
     assert fields["prep_extraction_timezone"].default == "America/New_York"
@@ -103,6 +105,10 @@ def test_the_settings_default_off_with_the_documented_budget() -> None:
     # index step's ~240/h keeps the total under the ~800/h budget.
     per_hour = 3600 // 900 * fields["prep_extraction_max_calls"].default
     assert per_hour + 240 < 800
+    # S-2: a pass never exceeds its allowance, so the daytime load is at most
+    # 20 calls per pass (80/h), and the off-hours allowance fits any one record.
+    assert 3600 // 900 * fields["prep_extraction_daytime_max_calls"].default == 80
+    assert fields["prep_extraction_max_calls"].default >= MAX_JUDGE_CHUNKS
 
 
 @pytest.mark.parametrize(
@@ -113,6 +119,8 @@ def test_the_settings_default_off_with_the_documented_budget() -> None:
         {"prep_client_platforms": "claude"},
         {"prep_client_platforms": "local=client"},
         {"prep_extraction_max_calls": 0},
+        {"prep_extraction_max_attempts": 0},
+        {"prep_extraction_max_attempts": 21},
     ],
 )
 def test_bad_settings_are_refused(values: dict[str, object]) -> None:

@@ -11654,6 +11654,7 @@ class _MeetingPrep(MeetingPrepRepository):
         *,
         model: str,
         prompt_version: str,
+        extractor_version: str,
     ) -> dict[tuple[str, str], PrepExtractionRecord]:
         wanted = set(versions)
         return {
@@ -11661,21 +11662,69 @@ class _MeetingPrep(MeetingPrepRepository):
             for owner, r in self._world.prep_extractions
             if owner == principal_id
             and (r.source, r.source_version_id) in wanted
-            and (r.model, r.prompt_version) == (model, prompt_version)
+            and (r.model, r.prompt_version, r.extractor_version)
+            == (model, prompt_version, extractor_version)
         }
 
-    def insert_extraction(self, principal_id: str, record: PrepExtractionRecord) -> bool:
-        key = (record.source, record.source_version_id, record.model, record.prompt_version)
-        for owner, r in self._world.prep_extractions:
+    def _held_extraction(self, principal_id: str, record: PrepExtractionRecord) -> int | None:
+        key = (
+            record.source,
+            record.source_version_id,
+            record.model,
+            record.prompt_version,
+            record.extractor_version,
+        )
+        for index, (owner, r) in enumerate(self._world.prep_extractions):
             if owner == principal_id and key == (
                 r.source,
                 r.source_version_id,
                 r.model,
                 r.prompt_version,
+                r.extractor_version,
             ):
-                return False
-        self._world.prep_extractions.append((principal_id, record))
+                return index
+        return None
+
+    def insert_extraction(self, principal_id: str, record: PrepExtractionRecord) -> bool:
+        index = self._held_extraction(principal_id, record)
+        if index is None:
+            self._world.prep_extractions.append((principal_id, record))
+            return True
+        held = self._world.prep_extractions[index][1]
+        if held.state == "complete":
+            return False
+        self._world.prep_extractions[index] = (
+            principal_id,
+            replace(record, extraction_id=held.extraction_id, attempts=held.attempts + 1),
+        )
         return True
+
+    def record_extraction_failure(
+        self, principal_id: str, record: PrepExtractionRecord, *, max_attempts: int
+    ) -> str | None:
+        index = self._held_extraction(principal_id, record)
+        if index is None:
+            state = "gave_up" if max_attempts <= 1 else "failed"
+            self._world.prep_extractions.append(
+                (principal_id, replace(record, state=state, attempts=1, items=()))
+            )
+            return state
+        held = self._world.prep_extractions[index][1]
+        if held.state != "failed":
+            return None
+        attempts = held.attempts + 1
+        state = "gave_up" if attempts >= max_attempts else "failed"
+        self._world.prep_extractions[index] = (
+            principal_id,
+            replace(
+                held,
+                state=state,
+                attempts=attempts,
+                failure_reason=record.failure_reason,
+                updated_at=record.updated_at,
+            ),
+        )
+        return state
 
     def meeting_exists(self, principal_id: str, meeting_id: str) -> bool:
         return (principal_id, meeting_id) in self._world.meetings

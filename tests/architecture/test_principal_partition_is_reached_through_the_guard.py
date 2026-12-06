@@ -592,8 +592,10 @@ PER_MODULE_ONLY: Final = {
         "reads (and over the evidence kind's own table for the existence check, and over "
         "`meetings` for the existence and upcoming reads) through the module's `_scoped` "
         "helper; every INSERT is stamped through `principal_bound_values` by `_bound`. "
-        "Nothing updates or deletes. Per module because the statements are built through "
-        "those two local helpers rather than by calling the guard inline."
+        "Nothing deletes; the only UPDATE is the extraction ledger INSERT's own "
+        "`ON CONFLICT DO UPDATE` on its key, which includes `principal_id`, so it can "
+        "reach only the inserting partition's row. Per module because the statements are "
+        "built through those two local helpers rather than by calling the guard inline."
     ),
     "infrastructure/persistence/constraint_external_refs.py": (
         "WP-CEREF: every SELECT composes `principal_scoped` over the pairing table "

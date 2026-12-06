@@ -16607,6 +16607,8 @@ PREP_ITEM_KINDS: Final = frozenset(
     }
 )
 PREP_RECORD_SOURCES: Final = frozenset({"notes", "transcript"})
+PREP_EXTRACTION_STATES: Final = frozenset({"complete", "failed", "gave_up"})
+PREP_EXTRACTION_FAILURES: Final = frozenset({"model_call_failed", "deadline", "all_chunks_bad"})
 
 prep_plans = Table(
     "prep_plans",
@@ -16794,6 +16796,10 @@ prep_extractions = Table(
     Column("unlocated_items", Integer, nullable=False),
     Column("truncated", Boolean, nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("state", Text, nullable=False),
+    Column("attempts", Integer, nullable=False),
+    Column("failure_reason", Text),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
     PrimaryKeyConstraint("extraction_id", name="prep_extractions_pkey"),
     _is_identifier("extraction_id", IdKind.PREP_EXTRACTION),
     _is_identifier("principal_id", IdKind.PRINCIPAL),
@@ -16819,13 +16825,32 @@ prep_extractions = Table(
         "chunk_count >= 0 AND bad_output_chunks BETWEEN 0 AND chunk_count AND unlocated_items >= 0",
         name="a_prep_extraction_counts_are_consistent",
     ),
+    _one_of("state", PREP_EXTRACTION_STATES, name="a_prep_extraction_state_is_known"),
+    _one_of(
+        "failure_reason",
+        PREP_EXTRACTION_FAILURES,
+        name="a_prep_extraction_failure_reason_is_known",
+    ),
+    CheckConstraint(
+        "(state = 'complete') = (failure_reason IS NULL)",
+        name="only_an_incomplete_prep_extraction_has_a_failure_reason",
+    ),
+    CheckConstraint(
+        "state = 'complete' OR jsonb_array_length(items) = 0",
+        name="an_incomplete_prep_extraction_holds_no_items",
+    ),
+    CheckConstraint(
+        "attempts >= 1 AND updated_at >= created_at",
+        name="a_prep_extraction_counts_its_attempts",
+    ),
     UniqueConstraint(
         "principal_id",
         "source",
         "source_version_id",
         "model",
         "prompt_version",
-        name="one_prep_extraction_per_record_version_model_and_prompt",
+        "extractor_version",
+        name="one_prep_extraction_per_record_version_and_extractor_key",
     ),
     ForeignKeyConstraint(
         ["meeting_id", "principal_id"],

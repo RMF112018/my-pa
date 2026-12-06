@@ -33,6 +33,7 @@ from my_pa.domain.project_controls.semantic_signals import (
     SEMANTIC_RULE_VERSION,
     JudgeCandidate,
     ProjectLabel,
+    distinct_labels,
     judge_system_prompt,
     judge_user_prompt,
     relevant_labels,
@@ -76,6 +77,9 @@ class _Hit:
 class _Store:
     rows: list[_Row]
     linked: dict[str, list[str]] = field(default_factory=dict)
+    participants: dict[str, list[str]] = field(default_factory=dict)
+    own: tuple[str, ...] = ()
+    excluded: list[tuple[str, ...]] = field(default_factory=list)
     texts: dict[str, tuple[str | None, str | None]] = field(default_factory=dict)
     constraints: dict[str, list[dict[str, str | None]]] = field(default_factory=dict)
     labels: dict[str, tuple[str, str | None]] = field(default_factory=dict)
@@ -84,10 +88,20 @@ class _Store:
     scans: list[dict[str, object]] = field(default_factory=list)
 
     def candidates(self, principal_id: str, **bounds: object) -> list[_Row]:
+        self.excluded.append(tuple(bounds["exclude_addresses"]))  # type: ignore[call-overload]
         return self.rows[: int(str(bounds["limit"]))]
 
     def linked_projects(self, principal_id: str, message_id: str) -> list[str]:
         return self.linked.get(message_id, [PROJECT])
+
+    def participant_projects(
+        self, principal_id: str, message_id: str, *, exclude_addresses: Sequence[str]
+    ) -> list[str]:
+        self.excluded.append(tuple(exclude_addresses))
+        return self.participants.get(message_id, [])
+
+    def self_addresses(self, principal_id: str) -> tuple[str, ...]:
+        return self.own
 
     def message_text(self, principal_id: str, message_id: str) -> tuple[str | None, str | None]:
         return self.texts.get(message_id, ("Subject", "Body text."))
@@ -119,6 +133,7 @@ class _Store:
 class _Index:
     vectors: dict[str, list[tuple[float, ...]]] = field(default_factory=dict)
     hits: list[_Hit] = field(default_factory=list)
+    by_project: dict[str, list[_Hit]] = field(default_factory=dict)
     nearest_calls: int = 0
 
     def source_vectors(
@@ -126,8 +141,17 @@ class _Index:
     ) -> list[tuple[float, ...]]:
         return self.vectors.get(source_id, [(1.0, 0.0)])
 
-    def nearest(self, principal_id: str, query_vector: Sequence[float], **_: object) -> list[_Hit]:
+    def nearest(
+        self,
+        principal_id: str,
+        query_vector: Sequence[float],
+        *,
+        project_id: str | None = None,
+        **_: object,
+    ) -> list[_Hit]:
         self.nearest_calls += 1
+        if self.by_project:
+            return list(self.by_project.get(str(project_id), []))
         return list(self.hits)
 
 
@@ -178,6 +202,8 @@ def _sweeper(
     *,
     budget: SemanticSignalBudget | None = None,
     monotonic: Callable[[], float] | None = None,
+    max_projects: int = 8,
+    min_score: float = 0.30,
 ) -> tuple[SemanticSignalSweep, _Index]:
     index = index or _Index(hits=_hits())
 
@@ -195,6 +221,8 @@ def _sweeper(
             embed_model="vec:1",
             judge_model="judge:1",
             budget=budget,
+            max_projects=max_projects,
+            min_score=min_score,
             clock=lambda: NOW,
             **kwargs,
         ),
@@ -247,8 +275,11 @@ def test_the_judge_is_shown_the_five_nearest_open_constraints_and_the_project() 
     assert request.temperature == 0 and request.num_ctx == 8192
     assert "Residences (project P250357)" in request.system
     assert "Fitness Center (project N302602)" in request.system
-    shown = [line.split(":")[0][2:] for line in request.user.splitlines() if line.startswith("- ")]
+    lines = [line for line in request.user.splitlines() if line.startswith("- ")]
+    shown = [line.split(" ")[1] for line in lines]
     assert shown == ["PRMT.01", "PRMT.02", "PRMT.03", "PRMT.04", "PRMT.05"]
+    assert all("[Residences (project P250357)]: Thing" in line for line in lines)
+    assert "a different project than the constraint's" not in request.system
     assert "ZjQcmQRYFpfptBanner" not in request.user
     assert request.user.count("x") <= MAX_BODY_CHARS
 
@@ -401,10 +432,197 @@ def test_skip_reason_names_calendar_and_digest_mail_only() -> None:
 
 
 def test_the_prompt_names_no_other_project_when_there_is_none() -> None:
-    system = judge_system_prompt(ProjectLabel("Residences"))
+    system = judge_system_prompt([ProjectLabel("Residences")])
     assert "Residences against" in system
     assert "mail about other projects;" in system
     user = judge_user_prompt(
         [JudgeCandidate("cst_x", "PRMT.01", "Permit", "s" * 400)], subject=None, body=None
     )
     assert user.count("s") >= 300 and "s" * 301 not in user
+
+
+def test_the_prompt_version_is_v2_point_1() -> None:
+    assert PROMPT_VERSION == "csig-judge-v2.1"
+
+
+def test_a_prompt_needs_a_project() -> None:
+    with pytest.raises(ValueError):
+        judge_system_prompt([])
+
+
+def test_repeated_codes_get_distinct_labels() -> None:
+    assert distinct_labels(["A.1", "B.1", "A.1", "A.1"]) == ["A.1", "B.1", "A.1#2", "A.1#3"]
+
+
+# --- the participant link (owner ruling 2026-12-06) ------------------------------------
+
+#: The other Project's open Constraints, ranked between the first Project's.
+OTHER_OPEN = {
+    f"cst_unitother{n:04d}": {"code": f"SITE.0{n}", "description": f"Site {n}", "status": None}
+    for n in range(1, 4)
+}
+
+
+def _two_projects(*rows: _Row) -> tuple[_Store, _Index]:
+    store = _store(*rows)
+    store.constraints[OTHER] = [
+        {"constraint_id": cid, **facts} for cid, facts in OTHER_OPEN.items()
+    ]
+    index = _Index(
+        by_project={
+            PROJECT: [_Hit(cid, 0.80 - n / 10) for n, cid in enumerate(OPEN)],
+            OTHER: [_Hit(cid, 0.85 - n / 10) for n, cid in enumerate(OTHER_OPEN)],
+        }
+    )
+    return store, index
+
+
+def test_a_participant_linked_message_ranks_all_candidate_projects_in_one_judgement() -> None:
+    store, index = _two_projects(_Row("cmsg_unit00000001", "Slab pour"))
+    store.linked["cmsg_unit00000001"] = []
+    store.participants["cmsg_unit00000001"] = [OTHER, PROJECT]
+    model = _Model(answers=[{"relevant": ["SITE.01", "PRMT.02"]}])
+    sweep, _ = _sweeper(store, model, index)
+    report = sweep.sweep(PRINCIPAL)
+    [request] = model.requests
+    lines = [line for line in request.user.splitlines() if line.startswith("- ")]
+    # Top five overall by cosine: 0.85 0.80 0.75 0.70 0.65, whichever Project.
+    assert [line.split(" ")[1] for line in lines] == [
+        "SITE.01",
+        "PRMT.01",
+        "SITE.02",
+        "PRMT.02",
+        "SITE.03",
+    ]
+    assert "[Fitness Center (project N302602)]" in lines[0]
+    assert "[Residences (project P250357)]" in lines[1]
+    assert "Residences (project P250357)" in request.system
+    assert "Fitness Center (project N302602)" in request.system
+    assert "mail about a different project than the constraint's is not relevant" in (
+        request.system
+    )
+    kept = {(u["constraint_id"], u["project_id"]) for u in store.upserts}
+    assert kept == {("cst_unitother0001", OTHER), ("cst_unit0002aaaa", PROJECT)}
+    assert report.counts["participant_linked"] == 1
+    assert report.counts["multi_project"] == 1
+
+
+def test_the_conversation_and_participant_links_are_a_union() -> None:
+    store, index = _two_projects(_Row("cmsg_unit00000001", "Slab pour"))
+    store.participants["cmsg_unit00000001"] = [OTHER]
+    model = _Model()
+    sweep, _ = _sweeper(store, model, index)
+    sweep.sweep(PRINCIPAL)
+    [request] = model.requests
+    assert "for these projects: Residences (project P250357); Fitness Center" in request.system
+    shown = [line.split(" ")[1] for line in request.user.splitlines() if line.startswith("- ")]
+    assert "SITE.01" in shown and "PRMT.01" in shown
+
+
+def test_the_owner_addresses_are_excluded_from_every_participant_read() -> None:
+    store, index = _two_projects(_Row("cmsg_unit00000001", "Slab pour"))
+    store.own = ("me@example.test",)
+    sweep, _ = _sweeper(store, _Model(), index)
+    sweep.sweep(PRINCIPAL)
+    assert store.excluded and set(store.excluded) == {("me@example.test",)}
+
+
+def _many(n: int, *, conversation: bool, score: float = 0.8) -> tuple[_Store, _Index]:
+    projects = [f"prj_semanticmany{k:04d}" for k in range(n)]
+    store = _store(_Row("cmsg_unit00000001", "Slab pour"))
+    store.constraints = {
+        project: [
+            {
+                "constraint_id": f"cst_many{k:04d}",
+                "code": f"M.{k}",
+                "description": "M",
+                "status": None,
+            }
+        ]
+        for k, project in enumerate(projects)
+    }
+    store.linked["cmsg_unit00000001"] = projects[:1] if conversation else []
+    store.participants["cmsg_unit00000001"] = projects
+    index = _Index(
+        by_project={p: [_Hit(f"cst_many{k:04d}", score)] for k, p in enumerate(projects)}
+    )
+    return store, index
+
+
+def test_a_participant_only_message_over_the_project_cap_is_skipped_unread() -> None:
+    store, index = _many(9, conversation=False)
+    model = _Model()
+    sweep, _ = _sweeper(store, model, index, max_projects=8)
+    report = sweep.sweep(PRINCIPAL)
+    assert model.requests == [] and index.nearest_calls == 0
+    assert report.counts["skipped_too_many_projects"] == 1
+    assert [scan["outcome"] for scan in store.scans] == ["skipped"]
+
+
+def test_a_participant_only_message_at_the_project_cap_is_judged() -> None:
+    store, index = _many(8, conversation=False)
+    model = _Model()
+    sweep, _ = _sweeper(store, model, index, max_projects=8)
+    report = sweep.sweep(PRINCIPAL)
+    assert len(model.requests) == 1 and "skipped_too_many_projects" not in report.counts
+
+
+def test_a_conversation_link_lifts_the_project_cap() -> None:
+    store, index = _many(9, conversation=True)
+    model = _Model()
+    sweep, _ = _sweeper(store, model, index, max_projects=8)
+    report = sweep.sweep(PRINCIPAL)
+    assert len(model.requests) == 1 and "skipped_too_many_projects" not in report.counts
+
+
+def test_a_participant_only_message_with_no_close_constraint_skips_the_judge() -> None:
+    store, index = _many(2, conversation=False, score=0.29)
+    model = _Model()
+    sweep, _ = _sweeper(store, model, index, min_score=0.30)
+    report = sweep.sweep(PRINCIPAL)
+    assert model.requests == []
+    assert report.counts["skipped_no_close_constraint"] == 1
+    assert [scan["outcome"] for scan in store.scans] == ["skipped"]
+
+
+def test_a_participant_only_message_at_the_minimum_score_is_judged() -> None:
+    store, index = _many(2, conversation=False, score=0.30)
+    model = _Model()
+    sweep, _ = _sweeper(store, model, index, min_score=0.30)
+    sweep.sweep(PRINCIPAL)
+    assert len(model.requests) == 1
+
+
+def test_a_conversation_link_lifts_the_minimum_score() -> None:
+    store, index = _many(2, conversation=True, score=0.10)
+    model = _Model()
+    sweep, _ = _sweeper(store, model, index, min_score=0.30)
+    sweep.sweep(PRINCIPAL)
+    assert len(model.requests) == 1
+
+
+def test_a_repeated_code_across_projects_is_answered_by_its_own_label() -> None:
+    store, index = _two_projects(_Row("cmsg_unit00000001", "Slab pour"))
+    store.constraints[OTHER] = [
+        {
+            "constraint_id": "cst_unitother0001",
+            "code": "PRMT.01",
+            "description": "Other permit",
+            "status": None,
+        }
+    ]
+    index.by_project[OTHER] = [_Hit("cst_unitother0001", 0.5)]
+    store.participants["cmsg_unit00000001"] = [OTHER]
+    model = _Model(answers=[{"relevant": ["PRMT.01#2"]}])
+    sweep, _ = _sweeper(store, model, index)
+    sweep.sweep(PRINCIPAL)
+    assert [(u["constraint_id"], u["project_id"]) for u in store.upserts] == [
+        ("cst_unitother0001", OTHER)
+    ]
+
+
+def test_the_cap_and_the_minimum_score_are_checked() -> None:
+    store = _store()
+    for bad in ({"max_projects": 0}, {"min_score": 1.5}, {"min_score": -0.1}):
+        with pytest.raises(ValueError):
+            _sweeper(store, _Model(), **bad)  # type: ignore[arg-type]

@@ -6,8 +6,10 @@ else; that a judged pair becomes a `semantic` signal listed with its judge; that
 pair the title rules hold, or one a person dismissed, is never duplicated or
 resurrected; that the title rules' rescans leave semantic signals alone while their
 own evidence takes over an undecided one; that a version change rescans; that an
-unreachable model or an unreadable answer leaves the message to be judged again; and
-that a confirmation links the message as evidence.
+unreachable model or an unreadable answer leaves the message to be judged again;
+that a confirmation links the message as evidence; and that the participant link
+reads mail its title rules never matched, never through the owner's own address,
+and reads a skipped message again once a conversation link appears.
 
 Every identifier, subject and body here is synthetic.
 """
@@ -17,11 +19,12 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
 import pytest
-from sqlalchemy import Engine, func, select, update
+from sqlalchemy import Engine, func, insert, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection
 
 from my_pa.application import constraint_semantic_signals as semantic_module
@@ -35,17 +38,31 @@ from my_pa.contracts.local_model import (
     LocalModelBadOutput,
 )
 from my_pa.domain.project_controls.semantic_signals import PROMPT_VERSION
+from my_pa.domain.relationship.entity import Entity, EntityStatus, EntityType
+from my_pa.domain.relationship.normalization import normalize_name
 from my_pa.domain.search.semantic_sources import Chunk, SemanticSourceKind, SourceDocument
 from my_pa.infrastructure.persistence.constraint_signals import SqlSemanticSignalStore
 from my_pa.infrastructure.persistence.embedding_chunks import SqlChunkRepository
+from my_pa.infrastructure.persistence.entity import SqlEntityRepository
 from my_pa.infrastructure.persistence.tables import (
     communication_messages,
     constraint_semantic_scans,
     constraint_signals,
+    entity_communication_methods,
+    entity_project_participations,
     project_constraint_evidence_links,
+    project_entity_links,
 )
 from tests.database.communications_search_world import World
-from tests.database.test_constraint_persistence_adapter import PRINCIPAL_A, PRINCIPAL_B, PROJECT_A
+from tests.database.test_constraint_persistence_adapter import (
+    PRINCIPAL_A,
+    PRINCIPAL_B,
+    PROJECT_A,
+    _category,
+    _published,
+    _repository,
+    _seed_project,
+)
 from tests.database.test_constraint_signals import (
     FENCE,
     LATER,
@@ -246,7 +263,7 @@ def test_a_silent_reply_in_a_linked_conversation_is_flagged_and_listed_as_semant
     )
     assert list(semantic.reasons) == ["semantic_judge"]
     # The judge saw the Fence first: the reply's vector is nearest its axis.
-    assert judge.requests[0].user.splitlines()[1].startswith("- PRMT.05:")
+    assert judge.requests[0].user.splitlines()[1].startswith("- PRMT.05 [Sample Project]:")
 
     page = _list(staged)
     listed = {entry["item"]["item_ref"]: entry for entry in page["signals"]}  # type: ignore[index,union-attr]
@@ -443,3 +460,264 @@ def test_the_title_rules_expiry_never_removes_a_current_semantic_signal(staged: 
     _sweeper(staged, clock=NOW + timedelta(days=60)).sweep(PRINCIPAL_A)
     [kept] = _signals(staged, item_ref=reply)
     assert kept.signal_source == "semantic"
+
+
+# --- the participant link (owner ruling 2026-12-06) --------------------------------------
+
+PROJECT_C: Final = "prj_adaptercccc0003cccc"
+CATEGORY_C: Final = "ccat_adaptercccc0003ccc"
+SITE: Final = "cst_signalcccc0005cccc"
+PARTNER: Final = "ent_semparty0001aaaa"
+OWNER: Final = "ent_semowner0001aaaa"
+PROJECT_ENTITIES: Final = {PROJECT_A: "ent_semproj0001aaaa", PROJECT_C: "ent_semproj0003cccc"}
+PARTNER_MAIL: Final = "partner@example.invalid"
+OWNER_MAIL: Final = "owner@example.invalid"
+
+
+def _entity(entity_id: str, name: str, kind: EntityType) -> Entity:
+    return Entity(
+        entity_id=entity_id,
+        principal_id=PRINCIPAL_A,
+        entity_type=kind,
+        canonical_name=normalize_name(name),
+        display_name=name,
+        status=EntityStatus.ACTIVE,
+        created_at=NOW,
+        updated_at=NOW,
+        version=1,
+    )
+
+
+def _participates(
+    connection: Connection, n: int, person: str, address: str, *, state: str = "active"
+) -> None:
+    connection.execute(
+        insert(entity_communication_methods).values(
+            communication_method_id=f"ecmm_semparty{n:04d}aaaa",
+            entity_id=person,
+            principal_id=PRINCIPAL_A,
+            method_type_code="email",
+            usage_context_code="generic",
+            normalized_value=address.casefold(),
+            display_value=address,
+            state="active",
+            version=1,
+        )
+    )
+    for k, project_entity in enumerate(PROJECT_ENTITIES.values()):
+        connection.execute(
+            insert(entity_project_participations).values(
+                participation_id=f"eppt_semparty{n:04d}{k:04d}",
+                principal_id=PRINCIPAL_A,
+                project_entity_id=project_entity,
+                participant_entity_id=person,
+                project_display_name="Synthetic Participant",
+                role_basis_code="contractual",
+                stakeholder_side_code="consultant",
+                stakeholder_class_code="core",
+                relationship_status_code="active",
+                state=state,
+                version=1,
+            )
+        )
+
+
+@pytest.fixture
+def parties(staged: Engine) -> Engine:
+    """A second Project with one open Constraint; a partner and the owner on both."""
+    with staged.begin() as connection:
+        _seed_project(connection, PRINCIPAL_A, PROJECT_C)
+        repository = _repository(connection)
+        repository.insert_category(
+            PRINCIPAL_A, _category(category_id=CATEGORY_C, project_id=PROJECT_C, prefix="SITE")
+        )
+        repository.insert_constraint(
+            PRINCIPAL_A,
+            _published(
+                constraint_id=SITE,
+                project_id=PROJECT_C,
+                category_id=CATEGORY_C,
+                constraint_code="SITE.01",
+                description="Fitness Center slab pour",
+                reference=None,
+            ),
+        )
+        entities = SqlEntityRepository(connection)
+        entities.create(PRINCIPAL_A, _entity(PARTNER, "Pat Partner", EntityType.PERSON))
+        entities.create(PRINCIPAL_A, _entity(OWNER, "Owen Owner", EntityType.PERSON))
+        for project, entity_id in PROJECT_ENTITIES.items():
+            entities.create(
+                PRINCIPAL_A, _entity(entity_id, f"Project {project}", EntityType.PROJECT)
+            )
+            connection.execute(
+                pg_insert(project_entity_links)
+                .values(
+                    principal_id=PRINCIPAL_A,
+                    project_id=project,
+                    project_entity_id=entity_id,
+                    linkage_state="bound",
+                    created_at=NOW,
+                    updated_at=NOW,
+                )
+                .on_conflict_do_update(
+                    index_elements=["principal_id", "project_id"],
+                    set_={"project_entity_id": entity_id, "linkage_state": "bound"},
+                )
+            )
+        _participates(connection, 1, PARTNER, PARTNER_MAIL)
+        _participates(connection, 2, OWNER, OWNER_MAIL)
+    _index(staged, SemanticSourceKind.CONSTRAINT, SITE, "1", (0.0, 0.6, 0.8), project_id=PROJECT_C)
+    return staged
+
+
+def _world(engine: Engine, tag: str) -> World:
+    """One mail world per test, with the owner's sent copy that makes OWNER_MAIL theirs."""
+    world = World(engine, principal_id=PRINCIPAL_A, tag=tag)
+    _mail_from(world, 90, "Sent note", "Owner wrote this.", [("from", OWNER_MAIL)])
+    return world
+
+
+def _mail_from(
+    world: World,
+    n: int,
+    subject: str,
+    text: str,
+    participants: list[tuple[str, str]],
+    *,
+    conversation: str | None = None,
+) -> str:
+    lanes = (
+        (("sent", "verified"),) if participants[0][1] == OWNER_MAIL else (("inbox", "verified"),)
+    )
+    return world.message(
+        n,
+        subject=subject,
+        text=text,
+        when=datetime(2026, 11, 20, 9, n % 50, tzinfo=UTC),
+        conversation=conversation,
+        participants=participants,
+        lanes=lanes,
+    )
+
+
+def _candidates(engine: Engine, exclude: tuple[str, ...]) -> list[str]:
+    with engine.begin() as connection:
+        found = SqlSemanticSignalStore(connection).candidates(
+            PRINCIPAL_A,
+            since=NOW - timedelta(days=45),
+            model=MODEL,
+            rule_version="semantic_v1",
+            prompt_version=PROMPT_VERSION,
+            judge_model=JUDGE,
+            max_bad_outputs=3,
+            limit=50,
+            exclude_addresses=exclude,
+        )
+    return [row.message_id for row in found]
+
+
+def test_a_participant_link_reads_mail_no_title_rule_matched_across_its_projects(
+    parties: Engine,
+) -> None:
+    world = _world(parties, "pa")
+    quiet = _mail_from(
+        world,
+        1,
+        "Gate posts",
+        "Gate posts go in Monday; the inspector is booked.",
+        [("from", PARTNER_MAIL), ("to", OWNER_MAIL)],
+    )
+    _index_message(parties, quiet, (0.1, 1.0, 0.0))
+    assert _signals(parties) == []  # no conversation link at all
+    with parties.begin() as connection:
+        store = SqlSemanticSignalStore(connection)
+        assert store.self_addresses(PRINCIPAL_A) == (OWNER_MAIL,)
+        assert store.linked_projects(PRINCIPAL_A, quiet) == []
+        assert store.participant_projects(
+            PRINCIPAL_A, quiet, exclude_addresses=(OWNER_MAIL,)
+        ) == sorted([PROJECT_A, PROJECT_C])
+    assert _candidates(parties, (OWNER_MAIL,)) == [quiet]
+
+    judge = _Judge(codes=("PRMT.05",))
+    report = _semantic(parties, judge).sweep(PRINCIPAL_A)
+    assert report.counts["messages_judged"] == 1
+    assert report.counts["participant_linked"] == 1 and report.counts["multi_project"] == 1
+    [request] = judge.requests
+    assert "mail about a different project than the constraint's is not relevant" in (
+        request.system
+    )
+    lines = [line for line in request.user.splitlines() if line.startswith("- ")]
+    # One ranking across both Projects: the Fence, then the other Project's slab.
+    assert [line.split(" ")[1] for line in lines[:2]] == ["PRMT.05", "SITE.01"]
+    [signal] = _signals(parties)
+    assert (signal.item_ref, signal.constraint_id, signal.project_id) == (quiet, FENCE, PROJECT_A)
+    assert signal.signal_source == "semantic"
+
+
+def test_the_owner_own_address_never_links_a_message(parties: Engine) -> None:
+    world = _world(parties, "pb")
+    mine = _mail_from(world, 1, "Gate posts", "Note to self.", [("from", OWNER_MAIL)])
+    _index_message(parties, mine, (0.1, 1.0, 0.0))
+    assert _candidates(parties, ()) == [mine]  # the owner takes part in both Projects
+    assert _candidates(parties, (OWNER_MAIL,)) == []
+    judge = _Judge()
+    _semantic(parties, judge).sweep(PRINCIPAL_A)
+    assert judge.requests == [] and mine not in _scans(parties)
+
+
+@pytest.mark.parametrize("retired", ["participation", "method"])
+def test_a_retired_participation_or_email_method_does_not_link(
+    parties: Engine, retired: str
+) -> None:
+    table = (
+        entity_project_participations
+        if retired == "participation"
+        else entity_communication_methods
+    )
+    column = table.c.participant_entity_id if retired == "participation" else table.c.entity_id
+    with parties.begin() as connection:
+        connection.execute(
+            update(table).where(column == PARTNER).values(state="retired", retired_at=NOW)
+        )
+    world = _world(parties, "pc")
+    quiet = _mail_from(world, 1, "Gate posts", "Gate posts Monday.", [("from", PARTNER_MAIL)])
+    _index_message(parties, quiet, (0.1, 1.0, 0.0))
+    assert _candidates(parties, (OWNER_MAIL,)) == []
+
+
+def test_a_far_participant_only_message_is_skipped_until_a_conversation_link_appears(
+    parties: Engine,
+) -> None:
+    world = _world(parties, "pd")
+    far = _mail_from(
+        world, 1, "Holiday party", "Bring a dish.", [("from", PARTNER_MAIL)], conversation="cq"
+    )
+    _index_message(parties, far, (-1.0, -1.0, -1.0))
+    judge = _Judge()
+    report = _semantic(parties, judge).sweep(PRINCIPAL_A)
+    assert judge.requests == []
+    assert report.counts["skipped_no_close_constraint"] == 1
+    assert _scans(parties)[far].outcome == "skipped"
+    assert _candidates(parties, (OWNER_MAIL,)) == []  # the skip holds
+
+    # A title-matched message joins the conversation an hour later: read it again.
+    named = _mail(
+        world, 2, "Temp Fence Permit", "The Temp Fence Permit was filed.", conversation="cq"
+    )
+    _index_message(parties, named, (0.0, 1.0, 0.0))
+    _sweeper(parties, clock=LATER).sweep(PRINCIPAL_A)
+    assert far in _candidates(parties, (OWNER_MAIL,))
+    again = _semantic(parties, judge, clock=LATER).sweep(PRINCIPAL_A)
+    assert "skipped_no_close_constraint" not in again.counts
+    assert {request.prompt_version for request in judge.requests} == {PROMPT_VERSION}
+    assert _scans(parties)[far].outcome == "judged"
+
+
+def test_a_skipped_message_in_a_linked_conversation_is_not_read_again(staged: Engine) -> None:
+    world = World(staged, principal_id=PRINCIPAL_A, tag="pe")
+    _thread(staged, "pe", world)
+    invite = _mail(world, 3, "Accepted: Fence walk", "Accepted.", day=21, conversation="cf")
+    _index_message(staged, invite, (0.0, 1.0, 0.0))
+    report = _semantic(staged, _Judge()).sweep(PRINCIPAL_A)
+    assert report.counts["skipped_calendar"] == 1
+    assert invite not in _candidates(staged, ())  # its link is older than its skip

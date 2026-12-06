@@ -232,6 +232,8 @@ def test_the_semantic_switch_defaults_off_and_needs_the_local_model() -> None:
     assert fields["constraint_semantic_signals_enabled"].default is False
     assert fields["constraint_semantic_signals_max_messages"].default == 60
     assert fields["constraint_semantic_signals_max_seconds"].default == 240
+    assert fields["constraint_semantic_signals_max_projects"].default == 8
+    assert fields["constraint_semantic_min_score"].default == 0.30
     with pytest.raises((SettingsError, ValidationError), match="MY_PA_LOCAL_MODEL_ENABLED"):
         Settings(database_url=DATABASE, constraint_semantic_signals_enabled=True)
 
@@ -257,3 +259,37 @@ def test_the_semantic_switch_composes_the_pass_into_the_index_step() -> None:
         if found:
             assert found[0]._judge_model == "gpt-oss:20b"
             assert found[0]._budget.max_messages == 60
+            assert found[0]._max_projects == 8
+            assert found[0]._min_score == 0.30
+    tuned = Settings(
+        **base,  # type: ignore[arg-type]
+        constraint_semantic_signals_enabled=True,
+        constraint_semantic_signals_max_projects=3,
+        constraint_semantic_min_score=0.42,
+    )
+    [step] = worker.vector_index_steps(tuned, engine, PRINCIPAL)
+    [sweep] = [
+        cell.cell_contents
+        for cell in step.run_once.__closure__ or ()  # type: ignore[attr-defined]
+        if isinstance(cell.cell_contents, SemanticSignalSweep)
+    ]
+    assert (sweep._max_projects, sweep._min_score) == (3, 0.42)
+
+
+def test_the_min_score_and_project_cap_read_their_environment_names() -> None:
+    from my_pa.bootstrap.settings import load_settings
+
+    environ = {
+        "MY_PA_DATABASE_URL": DATABASE,
+        "MY_PA_CONSTRAINT_SEMANTIC_MIN_SCORE": "0.4",
+        "MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MAX_PROJECTS": "5",
+    }
+    settings = load_settings(environ)
+    assert settings.constraint_semantic_min_score == 0.4
+    assert settings.constraint_semantic_signals_max_projects == 5
+    for name, bad in (
+        ("MY_PA_CONSTRAINT_SEMANTIC_MIN_SCORE", "1.5"),
+        ("MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MAX_PROJECTS", "0"),
+    ):
+        with pytest.raises(SettingsError, match=name):
+            load_settings({**environ, name: bad})

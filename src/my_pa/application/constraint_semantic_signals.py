@@ -1,20 +1,35 @@
 """The semantic constraint signals pass: mail the title rules cannot read (WP-LMR-3).
 
 One bounded, resumable pass the cycles plane runs after each index pass of the
-shared vector index. For each recent message that is indexed and linked to a
-Project with open Constraints, it takes the message's *stored* vectors (it never
-asks the model to vectorise a message again), ranks the Project's open Constraints
-by cosine through the index's `nearest`, shows the `TOP_K` nearest to the judge
-model with the prompt `PROMPT_VERSION`, and records a `semantic` signal for each
-Constraint the judge names that was among those shown. A person reviews these in
-the same list, with the same confirm and dismiss, as the title rules' signals.
+shared vector index. For each recent message that is indexed and linked to at
+least one Project with open Constraints, it takes the message's *stored* vectors
+(it never asks the model to vectorise a message again), ranks the open Constraints
+of *all* its linked Projects together by cosine through the index's `nearest`,
+shows the `TOP_K` nearest to the judge model in one request with the prompt
+`PROMPT_VERSION`, and records a `semantic` signal for each Constraint the judge
+names that was among those shown. A person reviews these in the same list, with
+the same confirm and dismiss, as the title rules' signals.
 
-**Project linkage, not a subject pattern.** A message is read only when it, or a
-message of its conversation, already carries an undismissed `match` signal of a
-Project that still has an open Constraint: the conversation linkage the title
-rules establish (`persistence.constraint_signals.thread_scores`). Unlinked mail is
-not read and not marked, so it is picked up as soon as a link appears. Calendar
-protocol mail and the owner's own digests are never judged (`skip_reason`).
+**Project linkage, not a subject pattern.** A message is linked to a Project in
+two ways, and its candidate Projects are the union of both, kept to Projects that
+still have an open Constraint:
+
+- *conversation*: it, or a message of its conversation, carries an undismissed
+  `match` signal of the Project (the linkage the title rules establish,
+  `persistence.constraint_signals.thread_scores`);
+- *participant*: a sender or recipient other than the owner is an Entity with an
+  active participation in the Project (`entity_project_participations`).
+
+Participants are often on many Projects at once, so the participant list never
+picks the Project: the nearest Constraints across every candidate do, and the
+prompt names each Constraint's Project and says mail about a different Project is
+not relevant. Two guards keep participant-only mail from spending the judge:
+more candidate Projects than `max_projects` is skipped (`too_many_projects`), and
+no shown Constraint at or above `min_score` is skipped (`no_close_constraint`).
+Neither applies once a conversation link exists, and a skipped message is read
+again when one appears. Unlinked mail is not read and not marked, so it is
+picked up as soon as a link appears. Calendar protocol mail and the owner's own
+digests are never judged (`skip_reason`).
 
 **One pair, one row.** A semantic signal shares the item-and-Constraint row with
 the title rules: a pair they already flagged, or one already confirmed or
@@ -63,6 +78,7 @@ from my_pa.domain.project_controls.semantic_signals import (
     ProjectLabel,
     ScanOutcome,
     SkipReason,
+    distinct_labels,
     first_line,
     judge_system_prompt,
     judge_user_prompt,
@@ -72,6 +88,8 @@ from my_pa.domain.project_controls.semantic_signals import (
 from my_pa.domain.search.semantic_sources import SemanticSourceKind
 
 __all__ = [
+    "DEFAULT_MAX_PROJECTS",
+    "DEFAULT_MIN_SCORE",
     "SemanticSignalBudget",
     "SemanticSignalReport",
     "SemanticSignalSweep",
@@ -80,6 +98,10 @@ __all__ = [
 #: How many indexed Constraints `nearest` may return before the open ones are picked:
 #: more than any Project's log, so a closed Constraint never hides an open one.
 _NEAREST_LIMIT: Final = 5000
+#: The default cap on a participant-only message's candidate Projects.
+DEFAULT_MAX_PROJECTS: Final = 8
+#: The default least cosine a participant-only message's nearest Constraint needs.
+DEFAULT_MIN_SCORE: Final = 0.30
 
 
 class _Candidate(Protocol):
@@ -122,9 +144,16 @@ class _SignalStore(Protocol):
         judge_model: str,
         max_bad_outputs: int,
         limit: int,
+        exclude_addresses: Sequence[str],
     ) -> Sequence[_Candidate]: ...
 
     def linked_projects(self, principal_id: str, message_id: str) -> list[str]: ...
+
+    def participant_projects(
+        self, principal_id: str, message_id: str, *, exclude_addresses: Sequence[str]
+    ) -> list[str]: ...
+
+    def self_addresses(self, principal_id: str) -> tuple[str, ...]: ...
 
     def message_text(
         self, principal_id: str, message_id: str
@@ -241,10 +270,29 @@ class _PassEnded(Exception):  # noqa: N818 - control flow, never raised out of t
 
 @dataclass(slots=True)
 class _Judged:
-    """What judging one message across its Projects produced."""
+    """What judging one message produced: kept Constraints and their Projects."""
 
     keep: dict[str, str]
     bad_output: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _Shown:
+    """One Constraint shown to the judge: its Project and its best cosine."""
+
+    candidate: JudgeCandidate
+    project: str
+    score: float
+
+
+@dataclass(frozen=True, slots=True)
+class _Pass:
+    """What every message of one pass shares."""
+
+    constraints: Mapping[str, list[dict[str, str | None]]]
+    labels: Mapping[str, tuple[str, str | None]]
+    self_addresses: tuple[str, ...]
+    at: datetime
 
 
 class SemanticSignalSweep:
@@ -258,9 +306,15 @@ class SemanticSignalSweep:
         embed_model: str,
         judge_model: str,
         budget: SemanticSignalBudget | None = None,
+        max_projects: int = DEFAULT_MAX_PROJECTS,
+        min_score: float = DEFAULT_MIN_SCORE,
         clock: Callable[[], datetime] = utc_now,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
+        if max_projects < 1 or not 0.0 <= min_score <= 1.0:
+            raise ValueError("a project cap is positive and a minimum score is in 0..1")
+        self._max_projects = max_projects
+        self._min_score = min_score
         self._session = session
         self._model = model
         self._embed_model = embed_model
@@ -283,6 +337,7 @@ class SemanticSignalSweep:
             )
             constraints = session.signals.open_constraints(principal_id)
             labels = session.signals.project_labels(principal_id)
+            own = session.signals.self_addresses(principal_id)
             todo = list(
                 session.signals.candidates(
                     principal_id,
@@ -290,6 +345,7 @@ class SemanticSignalSweep:
                     model=self._embed_model,
                     max_bad_outputs=MAX_BAD_OUTPUT_ATTEMPTS,
                     limit=self._budget.max_messages * 2,
+                    exclude_addresses=own,
                     rule_version=SEMANTIC_RULE_VERSION,
                     prompt_version=PROMPT_VERSION,
                     judge_model=self._judge_model,
@@ -303,6 +359,7 @@ class SemanticSignalSweep:
         if not self._model.available():
             counts["skipped_unavailable"] += 1
             return self._report(counts)
+        shared = _Pass(constraints=constraints, labels=labels, self_addresses=own, at=at)
         deadline = self._monotonic() + self._budget.max_seconds
         judged = 0
         try:
@@ -310,7 +367,7 @@ class SemanticSignalSweep:
                 if judged >= self._budget.max_messages or self._monotonic() >= deadline:
                     counts["budget_exhausted"] += 1
                     break
-                if self._message(principal_id, row, constraints, labels, at, counts):
+                if self._message(principal_id, row, shared, counts):
                     judged += 1
         except _PassEnded:
             counts["model_unavailable"] += 1
@@ -353,22 +410,30 @@ class SemanticSignalSweep:
         self,
         principal_id: str,
         row: _Candidate,
-        constraints: Mapping[str, list[dict[str, str | None]]],
-        labels: Mapping[str, tuple[str, str | None]],
-        at: datetime,
+        shared: _Pass,
         counts: Counter[str],
     ) -> bool:
         """Judge one message; `True` when it spent a judgement of the budget."""
+        at = shared.at
         reason = skip_reason(row.subject)
         if reason is not None:
             self._skip(principal_id, row, reason, at, counts)
             return False
         with self._session() as session:
-            projects = [
+            conversation = sorted(
                 project
                 for project in session.signals.linked_projects(principal_id, row.message_id)
-                if constraints.get(project)
-            ]
+                if shared.constraints.get(project)
+            )
+            participants = sorted(
+                project
+                for project in session.signals.participant_projects(
+                    principal_id, row.message_id, exclude_addresses=shared.self_addresses
+                )
+                if shared.constraints.get(project) and project not in conversation
+            )
+            projects = [*conversation, *participants]
+            too_many = not conversation and len(projects) > self._max_projects
             text = session.signals.message_text(principal_id, row.message_id)
             vectors = session.index.source_vectors(
                 principal_id,
@@ -377,24 +442,33 @@ class SemanticSignalSweep:
                 row.digest,
                 model=self._embed_model,
             )
-            shown = {
-                project: self._nearest(session.index, principal_id, project, vectors, constraints)
-                for project in projects
-            }
+            shown = (
+                []
+                if too_many or not projects
+                else self._nearest(session.index, principal_id, projects, vectors, shared)
+            )
         if not projects or text is None:
             counts["skipped_unlinked"] += 1
+            return False
+        if too_many:
+            self._skip(principal_id, row, SkipReason.TOO_MANY_PROJECTS, at, counts)
             return False
         if not vectors:
             counts["skipped_not_indexed"] += 1
             return False
-        if not any(shown.values()):
+        if not shown:
             self._skip(principal_id, row, SkipReason.NO_CANDIDATES, at, counts)
             return False
+        if not conversation and shown[0].score < self._min_score:
+            self._skip(principal_id, row, SkipReason.NO_CLOSE_CONSTRAINT, at, counts)
+            return False
+        if participants:
+            counts["participant_linked"] += 1
+        if len(projects) > 1:
+            counts["multi_project"] += 1
         subject, body = text
         outcome = _Judged(keep={})
-        for project, candidates in shown.items():
-            if candidates:
-                self._judge(project, candidates, subject, body, labels, outcome, counts)
+        self._judge(projects, shown, subject, body, shared.labels, outcome, counts)
         counts["messages_judged"] += 1
         self._write(principal_id, row, outcome, at, counts)
         return True
@@ -403,55 +477,73 @@ class SemanticSignalSweep:
         self,
         index: _Index,
         principal_id: str,
-        project: str,
+        projects: Sequence[str],
         vectors: Sequence[Sequence[float]],
-        constraints: Mapping[str, list[dict[str, str | None]]],
-    ) -> list[JudgeCandidate]:
-        """The project's `TOP_K` open Constraints nearest to any chunk of the message."""
-        open_here = {str(c["constraint_id"]): c for c in constraints.get(project, [])}
+        shared: _Pass,
+    ) -> list[_Shown]:
+        """The `TOP_K` open Constraints, across all `projects`, nearest to any chunk."""
+        open_here = {
+            str(constraint["constraint_id"]): (project, constraint)
+            for project in projects
+            for constraint in shared.constraints.get(project, [])
+        }
         best: dict[str, float] = {}
-        for vector in vectors:
-            for hit in index.nearest(
-                principal_id,
-                vector,
-                model=self._embed_model,
-                source_kinds=(SemanticSourceKind.CONSTRAINT,),
-                project_id=project,
-                limit=_NEAREST_LIMIT,
-                best_per_source=True,
-            ):
-                if hit.source_id in open_here and hit.score > best.get(hit.source_id, -2.0):
-                    best[hit.source_id] = hit.score
-        ranked = sorted(best, key=lambda constraint_id: (-best[constraint_id], constraint_id))
-        return [
-            JudgeCandidate(
-                constraint_id=constraint_id,
-                label=str(open_here[constraint_id]["code"] or constraint_id),
-                title=first_line(open_here[constraint_id]["description"]),
-                status=open_here[constraint_id]["status"],
-            )
-            for constraint_id in ranked[:TOP_K]
+        for project in projects:
+            for vector in vectors:
+                for hit in index.nearest(
+                    principal_id,
+                    vector,
+                    model=self._embed_model,
+                    source_kinds=(SemanticSourceKind.CONSTRAINT,),
+                    project_id=project,
+                    limit=_NEAREST_LIMIT,
+                    best_per_source=True,
+                ):
+                    if hit.source_id in open_here and hit.score > best.get(hit.source_id, -2.0):
+                        best[hit.source_id] = hit.score
+        ranked = sorted(best, key=lambda constraint_id: (-best[constraint_id], constraint_id))[
+            :TOP_K
         ]
+        codes = [
+            str(open_here[constraint_id][1]["code"] or constraint_id) for constraint_id in ranked
+        ]
+        shown: list[_Shown] = []
+        for constraint_id, label in zip(ranked, distinct_labels(codes), strict=True):
+            project, constraint = open_here[constraint_id]
+            shown.append(
+                _Shown(
+                    candidate=JudgeCandidate(
+                        constraint_id=constraint_id,
+                        label=label,
+                        title=first_line(constraint["description"]),
+                        status=constraint["status"],
+                        project=_label(project, shared.labels),
+                    ),
+                    project=project,
+                    score=best[constraint_id],
+                )
+            )
+        return shown
 
     def _judge(
         self,
-        project: str,
-        candidates: Sequence[JudgeCandidate],
+        projects: Sequence[str],
+        shown: Sequence[_Shown],
         subject: str | None,
         body: str | None,
         labels: Mapping[str, tuple[str, str | None]],
         outcome: _Judged,
         counts: Counter[str],
     ) -> None:
-        own = labels.get(project)
-        others = [ProjectLabel(*label) for other, label in labels.items() if other != project]
+        """One judgement over the shown Constraints of every candidate Project."""
+        others = [ProjectLabel(*label) for other, label in labels.items() if other not in projects]
         request = JudgeRequest(
             task=JUDGE_TASK,
             prompt_version=PROMPT_VERSION,
-            system=judge_system_prompt(
-                ProjectLabel(*own) if own else ProjectLabel(project), others
+            system=judge_system_prompt([_label(project, labels) for project in projects], others),
+            user=judge_user_prompt(
+                [entry.candidate for entry in shown], subject=subject, body=body
             ),
-            user=judge_user_prompt(candidates, subject=subject, body=body),
             json_schema=None,
             max_input_chars=MAX_PROMPT_CHARS,
         )
@@ -469,13 +561,13 @@ class SemanticSignalSweep:
             counts["judge_bad_output"] += 1
             outcome.bad_output = True
             return
-        by_label = {candidate.label: candidate for candidate in candidates}
+        by_label = {entry.candidate.label: entry for entry in shown}
         for label in answered:
-            candidate = by_label.get(label)
-            if candidate is None:
+            entry = by_label.get(label)
+            if entry is None:
                 counts["unknown_codes_dropped"] += 1
                 continue
-            outcome.keep[candidate.constraint_id] = project
+            outcome.keep[entry.candidate.constraint_id] = entry.project
 
     def _write(
         self,
@@ -517,3 +609,9 @@ class SemanticSignalSweep:
                 prompt_version=PROMPT_VERSION,
                 judge_model=self._judge_model,
             )
+
+
+def _label(project: str, labels: Mapping[str, tuple[str, str | None]]) -> ProjectLabel:
+    """How the prompt names a Project: its name and number, else its identifier."""
+    known = labels.get(project)
+    return ProjectLabel(*known) if known else ProjectLabel(project)

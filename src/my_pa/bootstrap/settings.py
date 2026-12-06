@@ -825,8 +825,9 @@ class Settings(StrictModel):
     #: `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_ENABLED`. Default off; requires
     #: `local_model_enabled`. On, the `vector_index` step follows each index pass
     #: with one bounded semantic pass (`application.constraint_semantic_signals`):
-    #: mail linked to a Project with open Constraints is shown, with its five
-    #: nearest open Constraints, to the judge model, and what it names is flagged
+    #: mail linked to Projects with open Constraints (by its conversation or its
+    #: participants) is shown, with the five nearest open Constraints across those
+    #: Projects, to the judge model, and what it names is flagged
     #: as a `semantic` signal for the same review as the title rules' signals. It
     #: writes only `constraint_signals` and `constraint_semantic_scans`, withholds
     #: no capability and changes no Constraint.
@@ -837,6 +838,19 @@ class Settings(StrictModel):
     #: The longest one semantic pass runs, in seconds, env
     #: `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MAX_SECONDS`, 10..3,600, default 240.
     constraint_semantic_signals_max_seconds: int = Field(default=240, ge=10, le=3600)
+    #: The most candidate Projects a message linked only by its participants may
+    #: have and still be judged, env `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MAX_PROJECTS`,
+    #: 1..100, default 8. Participants are often on many Projects; above the cap the
+    #: message is skipped (`too_many_projects`). A conversation link lifts the cap.
+    constraint_semantic_signals_max_projects: int = Field(default=8, ge=1, le=100)
+    #: The least cosine the nearest shown Constraint of a message linked only by its
+    #: participants needs before the judge is asked, env
+    #: `MY_PA_CONSTRAINT_SEMANTIC_MIN_SCORE`, 0..1, default 0.30. Below it the
+    #: message is skipped (`no_close_constraint`), saving the Mac a judgement; a
+    #: conversation link lifts it. On the 2026-12-05 eval set every pair the judge
+    #: kept scored at least 0.435, so 0.30 skips nothing and 0.40 is the measured
+    #: ceiling that loses no judged-relevant pair (ops runbook local-model-index §8).
+    constraint_semantic_min_score: float = Field(default=0.30, ge=0.0, le=1.0)
     #: WP-RMNB N6: the meeting notebook step, env `MY_PA_MEETING_NOTEBOOKS_ENABLED`.
     #: Default off. On, the `cycles` plane runs the step every tick: it builds a
     #: notebook for each Meeting starting within the lead time that has an

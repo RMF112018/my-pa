@@ -290,10 +290,11 @@ SANCTIONED_VECTOR_READERS: Final = {
         "use case's request type; it reads nothing"
     ),
     "src/my_pa/application/constraint_semantic_signals.py": (
-        "WP-LMR-3 semantic constraint signals (owner-approved design 2026-12-05): ranks "
-        "one Project's open Constraints against a message's stored vectors to choose "
-        "the five the local judge is shown; it serves no capability and returns no "
-        "hit to a caller, only signals a person reviews through constraint_signals.*"
+        "WP-LMR-3 semantic constraint signals (owner-approved design 2026-12-05, "
+        "participant link 2026-12-06): ranks the open Constraints of a message's linked "
+        "Projects against its stored vectors to choose the five the local judge is "
+        "shown; it serves no capability and returns no hit to a caller, only signals "
+        "a person reviews through constraint_signals.*"
     ),
 }
 #: The capability the sanctioned retrieval serves. Exact.

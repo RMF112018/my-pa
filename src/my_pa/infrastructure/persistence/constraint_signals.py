@@ -32,6 +32,7 @@ from sqlalchemy import (
     literal_column,
     or_,
     select,
+    true,
     tuple_,
     update,
 )
@@ -51,6 +52,7 @@ from my_pa.domain.project_controls.signals import (
     SignalState,
 )
 from my_pa.domain.source.registry import issue_identifier
+from my_pa.infrastructure.persistence.communications import SqlCommunicationsRepository
 from my_pa.infrastructure.persistence.principal_scope import (
     capture_context,
     matching_partition_criterion,
@@ -62,15 +64,19 @@ from my_pa.infrastructure.persistence.tables import (
     communication_messages as messages,
 )
 from my_pa.infrastructure.persistence.tables import (
+    communication_participants,
     constraint_external_refs,
     constraint_semantic_scans,
     constraint_signal_scans,
     constraint_signals,
     embedding_chunks,
+    entity_communication_methods,
+    entity_project_participations,
     meeting_note_versions,
     project_constraint_evidence_links,
     project_constraint_history,
     project_constraints,
+    project_entity_links,
     projects,
 )
 from my_pa.infrastructure.persistence.tables import (
@@ -98,6 +104,8 @@ scans = constraint_signal_scans
 _OPEN_STATES: Final = ("identified", "in_progress", "on_hold")
 _ITEM_NUMBER: Final = re.compile(r"^xl:(\d+\.\d+)$")
 _REVIEW_CONTEXT: Final = "constraint_signal_confirmed"
+#: The most of the owner's own addresses the participant link excludes (far above any mailbox).
+_SELF_ADDRESS_LIMIT: Final = 200
 
 
 # --- the sweep's reads ---------------------------------------------------------------
@@ -848,6 +856,56 @@ def _linking_signals(message: Table) -> tuple[Any, Table, ColumnElement[bool]]:
     return joined, signal, predicate
 
 
+def _participant_projects(
+    message: Table, exclude_addresses: Sequence[str]
+) -> tuple[Any, ColumnElement[str], ColumnElement[bool]]:
+    """Projects a sender or recipient of `message` takes part in (the participant link).
+
+    A participant address of the message (any field, the sender included) that is an
+    active email method of an Entity with an active participation in a project Entity
+    bound to a Project. The owner's own addresses (`exclude_addresses`, normalized)
+    never link: the owner is on every Project.
+    """
+    party = cast(Table, communication_participants.alias("linking_party"))
+    method = cast(Table, entity_communication_methods.alias("linking_method"))
+    role = cast(Table, entity_project_participations.alias("linking_participation"))
+    bound = cast(Table, project_entity_links.alias("linking_project_entity"))
+    address = party.c.address  # stored lower case, a CHECK of the table
+    joined = (
+        party.join(
+            method,
+            and_(
+                matching_partition_criterion(method, party),
+                method.c.normalized_value == address,
+                method.c.method_type_code == "email",
+                method.c.state == "active",
+            ),
+        )
+        .join(
+            role,
+            and_(
+                matching_partition_criterion(role, method),
+                role.c.participant_entity_id == method.c.entity_id,
+                role.c.state == "active",
+            ),
+        )
+        .join(
+            bound,
+            and_(
+                matching_partition_criterion(bound, role),
+                bound.c.project_entity_id == role.c.project_entity_id,
+                bound.c.linkage_state == "bound",
+            ),
+        )
+    )
+    predicate = and_(
+        matching_partition_criterion(party, message),
+        party.c.message_id == message.c.message_id,
+        address.not_in(list(exclude_addresses)) if exclude_addresses else true(),
+    )
+    return joined, bound.c.project_id, predicate
+
+
 def semantic_candidates(
     connection: Connection,
     principal_id: str,
@@ -859,14 +917,17 @@ def semantic_candidates(
     judge_model: str,
     max_bad_outputs: int,
     limit: int,
+    exclude_addresses: Sequence[str] = (),
 ) -> list[Row[Any]]:
     """Linked, indexed mail the semantic sweep has not judged under these versions.
 
     Newest first, so new mail is judged before a backlog. A message qualifies when it
     is in the window, its current text version is indexed under `model`, it is linked
-    to a Project that still has an open Constraint, and it has no scan under exactly
-    these versions and this text (or its last answer was unreadable fewer than
-    `max_bad_outputs` times).
+    to a Project that still has an open Constraint (by its conversation or by a
+    participant other than the owner, `exclude_addresses`), and it has no scan under
+    exactly these versions and this text (or its last answer was unreadable fewer
+    than `max_bad_outputs` times, or it was skipped before a conversation link to it
+    appeared: a skip for too many or too distant Projects holds only without one).
     """
     context = capture_context(principal_id)
     digest = _message_digest(messages)
@@ -883,13 +944,31 @@ def semantic_candidates(
         .exists()
     )
     joined, signal, linking = _linking_signals(messages)
-    linked = (
+    conversation_linked = (
         select(literal(1))
         .select_from(joined)
         .where(linking, _open_constraint_in(signal.c.project_id, messages))
         .exists()
     )
+    party_joined, party_project, party_linking = _participant_projects(messages, exclude_addresses)
+    participant_linked = (
+        select(literal(1))
+        .select_from(party_joined)
+        .where(party_linking, _open_constraint_in(party_project, messages))
+        .exists()
+    )
     sem = constraint_semantic_scans
+    later_joined, later_signal, later_linking = _linking_signals(messages)
+    linked_since_skip = (
+        select(literal(1))
+        .select_from(later_joined)
+        .where(
+            later_linking,
+            later_signal.c.created_at > sem.c.scanned_at,
+            _open_constraint_in(later_signal.c.project_id, messages),
+        )
+        .exists()
+    )
     source = messages.outerjoin(
         sem,
         and_(
@@ -909,7 +988,7 @@ def semantic_candidates(
     ).where(
         messages.c.message_time >= since,
         indexed,
-        linked,
+        or_(conversation_linked, participant_linked),
         or_(
             sem.c.message_id.is_(None),
             sem.c.rule_version != rule_version,
@@ -920,6 +999,7 @@ def semantic_candidates(
                 sem.c.outcome == "bad_output",
                 sem.c.bad_output_count < max_bad_outputs,
             ),
+            and_(sem.c.outcome == "skipped", linked_since_skip),
         ),
     )
     return list(
@@ -947,6 +1027,38 @@ def semantic_linked_projects(
         )
     ).all()
     return sorted(row.project_id for row in rows)
+
+
+def semantic_participant_projects(
+    connection: Connection,
+    principal_id: str,
+    message_id: str,
+    *,
+    exclude_addresses: Sequence[str] = (),
+) -> list[str]:
+    """The Projects with an open Constraint one message's participants link it to (sorted)."""
+    context = capture_context(principal_id)
+    joined, project, linking = _participant_projects(messages, exclude_addresses)
+    rows = connection.execute(
+        principal_scoped(
+            select(project.label("project_id")).select_from(joined).distinct(),
+            messages,
+            context,
+        ).where(
+            messages.c.message_id == message_id,
+            linking,
+            _open_constraint_in(project, messages),
+        )
+    ).all()
+    return sorted(row.project_id for row in rows)
+
+
+def semantic_self_addresses(connection: Connection, principal_id: str) -> tuple[str, ...]:
+    """The owner's own mail addresses, lower case (`context_self_addresses`, WP-SELFADDR)."""
+    found = SqlCommunicationsRepository(connection).context_self_addresses(
+        principal_id, limit=_SELF_ADDRESS_LIMIT
+    )
+    return tuple(sorted({address.lower() for address in found.addresses}))
 
 
 def semantic_message_text(
@@ -1211,6 +1323,7 @@ class SqlSemanticSignalStore:
         judge_model: str,
         max_bad_outputs: int,
         limit: int,
+        exclude_addresses: Sequence[str] = (),
     ) -> list[Row[Any]]:
         return semantic_candidates(
             self._connection,
@@ -1222,10 +1335,21 @@ class SqlSemanticSignalStore:
             judge_model=judge_model,
             max_bad_outputs=max_bad_outputs,
             limit=limit,
+            exclude_addresses=exclude_addresses,
         )
 
     def linked_projects(self, principal_id: str, message_id: str) -> list[str]:
         return semantic_linked_projects(self._connection, principal_id, message_id)
+
+    def participant_projects(
+        self, principal_id: str, message_id: str, *, exclude_addresses: Sequence[str]
+    ) -> list[str]:
+        return semantic_participant_projects(
+            self._connection, principal_id, message_id, exclude_addresses=exclude_addresses
+        )
+
+    def self_addresses(self, principal_id: str) -> tuple[str, ...]:
+        return semantic_self_addresses(self._connection, principal_id)
 
     def message_text(
         self, principal_id: str, message_id: str

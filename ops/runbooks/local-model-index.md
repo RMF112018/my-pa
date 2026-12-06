@@ -247,32 +247,61 @@ runs inside the communications poll, so it cannot delay a mail slot. One pass:
    - its current text version is in the index under `MY_PA_LOCAL_MODEL_EMBED_MODEL`;
    - it has not been judged under the current versions and text.
 
-   It must also be **linked to a Project that still has an open Constraint**. A
-   message is linked when it, or another message in its conversation, already
-   carries an undismissed `match` signal of that Project. This is the conversation
-   link the title rules already establish; no subject pattern is involved. The old
-   Fitness Center / `N302602` subject filter from the comparison run is gone.
+   It must also be **linked to at least one Project that still has an open
+   Constraint**. There are two links, and the message's *candidate Projects* are
+   the union of both:
+   - **conversation link**: the message, or another message in its conversation,
+     already carries an undismissed `match` signal of the Project. This is the
+     link the title rules establish; no subject pattern is involved. The old
+     Fitness Center / `N302602` subject filter from the comparison run is gone.
+   - **participant link** (owner ruling 2026-12-06): a sender or recipient of the
+     message is an active email method of an Entity with an active participation
+     (`entity_project_participations`) in a project Entity bound to the Project
+     (`project_entity_links`). The owner's own addresses, read the same way as
+     WP-SELFADDR's `context_self_addresses`, never link, because the owner is on
+     every Project.
+
    Unlinked mail is neither judged nor marked, so it is picked up once a link
-   appears. The pass does not use sender, recipient or entity linkage, because the
-   title rules have none to reuse.
+   appears.
 3. Skips, and marks as `skipped`, calendar protocol mail and the owner's own
    digests (`Constraints Log Update`, `Daily Brief` and the others). These are the
    same two rules the index uses.
-4. For each linked Project:
-   - reads the message's stored vectors (the message is never sent to the model
-     to be vectorised again) and ranks the Project's open Constraints by cosine;
-   - asks the judge about the five nearest. The judge uses prompt `csig-judge-v2`
-     (the comparison run's prompt v2), `MY_PA_LOCAL_MODEL_JUDGE_MODEL` with
-     `MY_PA_LOCAL_MODEL_JUDGE_THINK`, temperature 0, `num_ctx` 8192 and JSON
-     output. It is shown each Constraint's code, the first line of its
-     description and at most 300 characters of its latest status, then the
-     subject and the cleaned body, cut to 3,500 characters. The prompt names the
-     Project and up to five of the Principal's other Projects, so it can tell the
-     judge that mail about another project does not count.
-5. Records a signal (score 60, reason `semantic_judge`, `signal_source=semantic`,
-   with `judge_model` and `prompt_version`) for each code the judge returns that was
-   among the five it was shown. Any other code is dropped and counted as
-   `unknown_codes_dropped`.
+4. When the message has **no conversation link**, two more guards keep the
+   participant list from spending the Mac's time. Each is marked `skipped`:
+   - more candidate Projects than `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MAX_PROJECTS`
+     (default 8) is `too_many_projects`. TBR staff are often on most Projects.
+   - no shown Constraint at or above `MY_PA_CONSTRAINT_SEMANTIC_MIN_SCORE`
+     (cosine, default 0.30) is `no_close_constraint`, and the judge is not called.
+
+   A conversation link lifts both guards. A message skipped for any reason is
+   read again once a conversation link newer than its skip appears.
+5. Reads the message's stored vectors (the message is never sent to the model to
+   be vectorised again) and ranks the open Constraints of **all** candidate
+   Projects together by cosine. It takes the **five nearest overall**, so the
+   embedding picks the Project, not the participant list.
+6. Asks the judge once about those five. The judge uses prompt `csig-judge-v2.1`,
+   `MY_PA_LOCAL_MODEL_JUDGE_MODEL` with `MY_PA_LOCAL_MODEL_JUDGE_THINK`,
+   temperature 0, `num_ctx` 8192 and JSON output. v2.1 is the comparison run's
+   prompt v2, with each Constraint naming its Project.
+
+   The judge is shown, for each Constraint:
+   - its label: the constraint code, with `#2`, `#3` added when two Projects
+     share a code;
+   - its Project's name and project number, in brackets (Projects carry no
+     separate code);
+   - the first line of its description;
+   - at most 300 characters of its latest status.
+
+   It is then shown the subject and the cleaned body, cut to 3,500 characters.
+
+   With one candidate Project the instruction names it. With more, it lists them
+   all and says that mail about a different project than the constraint's is not
+   relevant. It also names up to five of the Principal's other Projects.
+7. Records a signal (score 60, reason `semantic_judge`, `signal_source=semantic`,
+   with `judge_model` and `prompt_version`), on the Constraint's own Project, for
+   each label the judge returns that was among the five it was shown. Any other
+   label is dropped and counted as `unknown_codes_dropped`. Signals still key on
+   item and Constraint, and de-duplication is unchanged.
 
 Each message is written in one transaction: its signals, the retirement of its own
 undecided semantic signals that the judge no longer names, and its scan row in
@@ -299,37 +328,105 @@ semantic signal is then refreshed or retired, and a decided one is never changed
 | `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_ENABLED` | `false` | The kill switch. It requires `MY_PA_LOCAL_MODEL_ENABLED`; without it, settings refuse to load. |
 | `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MAX_MESSAGES` | `60` | The most messages one pass judges (1 to 1,000). |
 | `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MAX_SECONDS` | `240` | The time budget for one pass (10 to 3,600). The pass stops at the first message boundary after it. |
+| `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MAX_PROJECTS` | `8` | The most candidate Projects a message with only a participant link may have and still be judged (1 to 100). |
+| `MY_PA_CONSTRAINT_SEMANTIC_MIN_SCORE` | `0.30` | The least cosine the nearest shown Constraint of a message with only a participant link needs before the judge is asked (0 to 1). |
 
-Links come from the title rules, so the pass finds nothing unless
+Conversation links come from the title rules, so they appear only when
 `MY_PA_CONSTRAINT_SIGNALS_ENABLED` is also on, in the communications poll.
+Participant links need the Entity participations and bound project Entities
+(WP-RI, the bridge reconciliation).
 
-### 8.3 Throughput and backfill
+**Choosing the minimum score.** These figures come from the 2026-12-05 eval set:
+`qwen3-embedding:0.6b`, the files in `~/my-pa-wt/lmr-manager/eval`, and cosine
+over all open Constraints.
 
-The comparison run judged 238 messages in 9.5 minutes with `gpt-oss:20b` and
-think `low` on the owner's M4 Pro, about 2.4 s per message, and about 3 s with
-cold loads. Budget about 3 s per judged message. The defaults therefore judge 60
-messages in about 180 s, well inside the 240 s cap. At one pass per 900 s
-interval, that is up to about 240 messages an hour while the Mac is awake. Only
-linked mail is judged, so backfilling the window takes a few passes, not days. A
-`budget_exhausted` count means the backlog is still draining.
+| Measure | Lowest | Typical |
+| --- | --- | --- |
+| Pair the judge (`gpt-oss:20b`, v2) called relevant, 66 pairs | 0.435 | median 0.58 |
+| Pair hand-labelled relevant, 14 pairs | 0.458 | — |
+| Top score of a message, 238 messages | 0.33 | median 0.50 |
+| Top score of a random message, 150 messages | 0.33 | median 0.49 |
+
+Each threshold trades judgements saved against relevant pairs lost:
+
+| Threshold | Random messages skipped | Judged-relevant pairs lost |
+| --- | --- | --- |
+| 0.30 (the ruled default) | none | none |
+| 0.40 | 7 of 150 (5%) | none |
+| 0.45 | 36 of 150 (24%) | 2 of 66 |
+| 0.50 | 92 of 150 (61%) | 13 of 66 |
+
+0.40 is the measured ceiling that loses nothing. Raise the default only after
+watching `skipped_no_close_constraint` against confirmed signals in production.
+Participant-only mail ranks against fewer Constraints than this set did, so its
+top scores may run a little lower.
+
+### 8.3 Throughput, budget and recall
+
+**Speed.** The comparison run judged 238 messages in 9.5 minutes with
+`gpt-oss:20b` and think `low` on the owner's M4 Pro. That is about 2.4 s per
+message, or about 3 s with cold loads, so budget about 3 s per judged message.
+The defaults judge 60 messages in about 180 s, well inside the 240 s cap. At one
+pass per 900 s interval, that is up to about 240 messages an hour while the Mac is
+awake. A `budget_exhausted` count means the backlog is still draining.
+
+**Load.** The participant link makes most project mail a candidate, not only mail
+in title-matched conversations. Expect the pool to grow several times over, and
+the first backfill of the 45-day window to take days of awake passes rather than a
+few passes. Mail is judged newest first, so new mail is never starved.
+
+Two factors keep the cost down:
+- A message is judged **once**, whatever its number of candidate Projects. The
+  ranking across Projects costs index reads, not judge time.
+- `too_many_projects` drops mail from people on most Projects.
+
+On the eval set, the 0.30 floor skips almost nothing. The real saving comes from
+the project cap, or from raising the floor toward 0.40.
+
+To drain faster:
+- raise `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MAX_MESSAGES` and `_MAX_SECONDS`
+  together, at about 3 s per message;
+- or raise the minimum score toward 0.40.
+
+**Recall caveats.** These were accepted with the ruling:
+- **Five Constraints in all, not per Project.** A message with several candidate
+  Projects is shown only the five nearest overall. A relevant Constraint ranked
+  sixth, perhaps behind a busier Project's log, is never shown.
+- **Project cap.** Mail from someone on more than 8 Projects (TBR-wide staff) is
+  read only through a conversation link. A first message about a Constraint from
+  such a sender is missed until the title rules link its conversation.
+- **Minimum score.** Mail that never names its subject and embeds far from every
+  Constraint is skipped without a judgement. On the eval set no judged-relevant
+  pair scored below 0.435, but this has not been measured on participant-only
+  mail.
+- **Skips are sticky.** A skipped message is read again only after one of these:
+  - a newer conversation link;
+  - changed text;
+  - a new rule version, prompt version or judge model.
+
+  A new participation or a raised project cap does not re-read it. Raising the cap
+  or lowering the score floor applies to new mail only, unless the scan rows are
+  cleared (section 8.7).
 
 ### 8.4 What the log says
 
 Each pass logs one line:
 
-`{"event": "constraint_signals.semantic", "rule_version": "semantic_v1", "prompt_version": "csig-judge-v2", "model": ..., "counts": {...}}`
+`{"event": "constraint_signals.semantic", "rule_version": "semantic_v1", "prompt_version": "csig-judge-v2.1", "model": ..., "counts": {...}}`
 
 The counts are:
 
 | Count | Meaning |
 | --- | --- |
 | `messages_judged` | Messages judged in this pass. |
+| `participant_linked` / `multi_project` | Of those, how many had a participant link, and how many had more than one candidate Project. |
 | `judgements` | Judge calls that returned an answer. |
 | `signals_created` / `_refreshed` / `_unchanged` | What happened to each signal the judge named. `_unchanged` covers pairs the title rules hold and decided pairs. |
 | `signals_retired` | Undecided semantic signals the judge no longer names. |
 | `signals_expired` | Undecided semantic signals of an older version whose message left the window. |
 | `unknown_codes_dropped` | Codes the judge returned that were not among the five shown. |
 | `skipped_calendar` / `_derived` / `_no_candidates` | Messages marked as deterministic skips. |
+| `skipped_too_many_projects` / `_no_close_constraint` | Participant-only messages marked as skipped by the project cap or the minimum score (section 8.1, step 4). |
 | `skipped_unlinked` / `_not_indexed` | Messages left unmarked; they are read again later. |
 | `judge_bad_output` | Unreadable answers. The message is marked `bad_output` and judged again on later passes, at most 3 times under one version. |
 | `budget_exhausted` | The pass stopped at its message or time budget. |

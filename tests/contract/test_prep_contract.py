@@ -17,6 +17,11 @@ from my_pa.adapters.mcp.tools import payload_schema_for
 from my_pa.adapters.normalization import normalize
 from my_pa.application.commands import ReadPrepPlan, ReadPrepRuns, RefinePrepPlan, SubmitPrepRun
 from my_pa.application.errors import InvalidRequestError, SafeDetail
+from my_pa.contracts.mcp_database_profiles import (
+    MCP_PROFILE_OPT_IN_CAPABILITY_NAMES,
+    McpDatabaseProfile,
+    profile_capabilities,
+)
 from my_pa.domain.identity.chatllm_capability_policy import CHATLLM_DATA_PROFILE_VERSION
 from my_pa.domain.identity.operation import (
     Capability,
@@ -139,3 +144,23 @@ def test_the_four_are_dispatched() -> None:
     from my_pa.application.service import _HANDLERS
 
     assert set(PREP) <= set(_HANDLERS)
+
+
+@pytest.mark.parametrize("profile", list(McpDatabaseProfile))
+def test_no_restricted_mcp_database_profile_can_serve_a_prep_capability(
+    profile: McpDatabaseProfile,
+) -> None:
+    """Why the prep tables need no grant to a restricted (`data_engine`) role.
+
+    A restricted MCP database composition serves only its profile ceiling, and
+    no `prep.` name is in it, even with every admissible opt-in; so no prep
+    statement ever runs as the restricted role. The gateway and remote MCP
+    serve prep through the main work engine, and the `prep_extraction` step runs
+    on the worker's main engine (as the index sweep does), both the role that
+    owns the `knowledge` tables, so the migration grants nothing, as no
+    `knowledge` revision before it does.
+    """
+    ceiling = profile_capabilities(profile, MCP_PROFILE_OPT_IN_CAPABILITY_NAMES)
+    assert ceiling, "the ceiling is a real, non-empty set"
+    assert {name for name in ceiling if name.startswith("prep.")} == set()
+    assert not {name for name in MCP_PROFILE_OPT_IN_CAPABILITY_NAMES if name.startswith("prep.")}

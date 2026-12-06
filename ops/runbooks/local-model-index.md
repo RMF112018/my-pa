@@ -251,15 +251,26 @@ runs inside the communications poll, so it cannot delay a mail slot. One pass:
    Constraint**. There are two links, and the message's *candidate Projects* are
    the union of both:
    - **conversation link**: the message, or another message in its conversation,
-     already carries an undismissed `match` signal of the Project. This is the
-     link the title rules establish; no subject pattern is involved. The old
+     already carries an undismissed title-rule `match` signal of the Project. This
+     is the link the title rules establish; no subject pattern is involved. A
+     `semantic` signal never links, and never carries a score along a
+     conversation into the title rules (`thread_scores`), so the judge cannot
+     widen its own reach. The old
      Fitness Center / `N302602` subject filter from the comparison run is gone.
    - **participant link** (owner ruling 2026-12-06): a sender or recipient of the
-     message is an active email method of an Entity with an active participation
+     message is an active email method of an Entity with a current participation
      (`entity_project_participations`) in a project Entity bound to the Project
-     (`project_entity_links`). The owner's own addresses, read the same way as
-     WP-SELFADDR's `context_self_addresses`, never link, because the owner is on
-     every Project.
+     (`project_entity_links`). Current means all three of these:
+     - the row is `active`;
+     - the participation's `relationship_status_code` is `active`, so not
+       completed, terminated, on hold or unresolved;
+     - its `effective_to` is empty or later than the pass.
+
+     The owner's own addresses, read the same way as WP-SELFADDR's
+     `context_self_addresses`, never link, because the owner is on every Project.
+     Each pass logs how many there are (`self_addresses_excluded`). If none is
+     known, the pass refuses to run (`skipped_no_self_addresses`) rather than let
+     the owner's own mail link everywhere.
 
    Unlinked mail is neither judged nor marked, so it is picked up once a link
    appears.
@@ -270,7 +281,7 @@ runs inside the communications poll, so it cannot delay a mail slot. One pass:
    participant list from spending the Mac's time. Each is marked `skipped`:
    - more candidate Projects than `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MAX_PROJECTS`
      (default 8) is `too_many_projects`. TBR staff are often on most Projects.
-   - no shown Constraint at or above `MY_PA_CONSTRAINT_SEMANTIC_MIN_SCORE`
+   - no shown Constraint at or above `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MIN_SCORE`
      (cosine, default 0.30) is `no_close_constraint`, and the judge is not called.
 
    A conversation link lifts both guards. A message skipped for any reason is
@@ -279,20 +290,30 @@ runs inside the communications poll, so it cannot delay a mail slot. One pass:
    be vectorised again) and ranks the open Constraints of **all** candidate
    Projects together by cosine. It takes the **five nearest overall**, so the
    embedding picks the Project, not the participant list.
+
+   The ranking is one index read per message (`nearest_sources`): the candidate
+   Projects' Constraint chunks are read once, and every chunk of the message is
+   scored against them in memory. If none of those Projects' open Constraints is
+   indexed yet, the message is counted `skipped_no_candidates` and left unmarked.
+   This is not a permanent skip: the next index pass usually catches up.
 6. Asks the judge once about those five. The judge uses prompt `csig-judge-v2.1`,
    `MY_PA_LOCAL_MODEL_JUDGE_MODEL` with `MY_PA_LOCAL_MODEL_JUDGE_THINK`,
    temperature 0, `num_ctx` 8192 and JSON output. v2.1 is the comparison run's
    prompt v2, with each Constraint naming its Project.
 
    The judge is shown, for each Constraint:
-   - its label: the constraint code, with `#2`, `#3` added when two Projects
-     share a code;
+   - its label: the constraint code, stripped and cut to 40 characters, with
+     `#2`, `#3` added when two Projects share a code. A suffix a real code
+     already holds is skipped, so no two labels are ever alike;
    - its Project's name and project number, in brackets (Projects carry no
      separate code);
-   - the first line of its description;
+   - the first line of its description, cut to 200 characters;
    - at most 300 characters of its latest status.
 
-   It is then shown the subject and the cleaned body, cut to 3,500 characters.
+   It is then shown the subject, cut to 300 characters, and the cleaned body,
+   cut to 3,500 characters. The Project label is cut to 120 characters. Every
+   part before the body is bounded, so the runtime's 8,000-character cut of the
+   prompt never reaches the email text.
 
    With one candidate Project the instruction names it. With more, it lists them
    all and says that mail about a different project than the constraint's is not
@@ -313,7 +334,11 @@ whichever reader flagged them first:
 - a pair the title rules already hold, or one a person has confirmed or dismissed,
   is left untouched (`signals_unchanged`), so a dismissal stays permanent;
 - title-rule evidence for a pair takes over an undecided semantic row, turning it
-  into `signal_source=rule`;
+  into `signal_source=rule`. The takeover also deletes the message's semantic
+  scan row, so the next semantic pass judges the message again. While the title
+  rules hold the pair, that judgement changes nothing (`signals_unchanged`). If a
+  later title-rule rescan retires the pair, the judge writes its signal back, so
+  the judge's verdict is never lost with the rule's row;
 - a title-rule rescan never deletes a semantic signal, and a semantic rescan never
   deletes a title-rule signal.
 
@@ -329,7 +354,7 @@ semantic signal is then refreshed or retired, and a decided one is never changed
 | `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MAX_MESSAGES` | `60` | The most messages one pass judges (1 to 1,000). |
 | `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MAX_SECONDS` | `240` | The time budget for one pass (10 to 3,600). The pass stops at the first message boundary after it. |
 | `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MAX_PROJECTS` | `8` | The most candidate Projects a message with only a participant link may have and still be judged (1 to 100). |
-| `MY_PA_CONSTRAINT_SEMANTIC_MIN_SCORE` | `0.30` | The least cosine the nearest shown Constraint of a message with only a participant link needs before the judge is asked (0 to 1). |
+| `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MIN_SCORE` | `0.30` | The least cosine the nearest shown Constraint of a message with only a participant link needs before the judge is asked (0 to 1). |
 
 Conversation links come from the title rules, so they appear only when
 `MY_PA_CONSTRAINT_SIGNALS_ENABLED` is also on, in the communications poll.
@@ -425,10 +450,13 @@ The counts are:
 | `signals_retired` | Undecided semantic signals the judge no longer names. |
 | `signals_expired` | Undecided semantic signals of an older version whose message left the window. |
 | `unknown_codes_dropped` | Codes the judge returned that were not among the five shown. |
-| `skipped_calendar` / `_derived` / `_no_candidates` | Messages marked as deterministic skips. |
+| `skipped_calendar` / `_derived` | Messages marked as deterministic skips. |
 | `skipped_too_many_projects` / `_no_close_constraint` | Participant-only messages marked as skipped by the project cap or the minimum score (section 8.1, step 4). |
-| `skipped_unlinked` / `_not_indexed` | Messages left unmarked; they are read again later. |
+| `skipped_unlinked` / `_not_indexed` / `_no_candidates` | Messages left unmarked; they are read again later. `_no_candidates` means none of the linked Projects' open Constraints is indexed yet. |
 | `judge_bad_output` | Unreadable answers. The message is marked `bad_output` and judged again on later passes, at most 3 times under one version. |
+| `judge_call_failed` | A judge call failed (an HTTP error or a timeout) while a fresh probe still found the runtime up. It is handled like an unreadable answer: marked `bad_output`, at most 3 tries, and the pass goes on. |
+| `self_addresses_excluded` | How many of the owner's own addresses the participant link ignores. |
+| `skipped_no_self_addresses` | No owner address is known yet, so the pass did not run. |
 | `budget_exhausted` | The pass stopped at its message or time budget. |
 | `skipped_unavailable` / `model_unavailable` | See section 8.5. |
 | `run_failed` | Anything else went wrong. The step still completes. |
@@ -438,8 +466,11 @@ The counts are:
 When the Mac is asleep, off the tailnet or has Ollama stopped, the pass logs
 `{"skipped_unavailable": 1}` before it judges anything. It reads candidates, but it
 writes nothing except the expiry. If the Mac goes away mid-pass, the line counts
-`model_unavailable: 1`. Messages already written stay written, the message being
-judged is not marked, and the next interval judges it again. Neither case fails
+`model_unavailable: 1`. Mid-pass means a judge call failed **and** a fresh probe
+then found the runtime down. Messages already written stay written, the message
+being judged is not marked, and the next interval judges it again. A single
+failed call while the probe still answers is `judge_call_failed` instead (section
+8.4). Neither case fails
 the step or touches the communications poll.
 
 ### 8.6 Enable

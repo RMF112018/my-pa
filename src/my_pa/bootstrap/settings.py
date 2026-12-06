@@ -845,12 +845,12 @@ class Settings(StrictModel):
     constraint_semantic_signals_max_projects: int = Field(default=8, ge=1, le=100)
     #: The least cosine the nearest shown Constraint of a message linked only by its
     #: participants needs before the judge is asked, env
-    #: `MY_PA_CONSTRAINT_SEMANTIC_MIN_SCORE`, 0..1, default 0.30. Below it the
+    #: `MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MIN_SCORE`, 0..1, default 0.30. Below it the
     #: message is skipped (`no_close_constraint`), saving the Mac a judgement; a
     #: conversation link lifts it. On the 2026-12-05 eval set every pair the judge
     #: kept scored at least 0.435, so 0.30 skips nothing and 0.40 is the measured
     #: ceiling that loses no judged-relevant pair (ops runbook local-model-index §8).
-    constraint_semantic_min_score: float = Field(default=0.30, ge=0.0, le=1.0)
+    constraint_semantic_signals_min_score: float = Field(default=0.30, ge=0.0, le=1.0)
     #: WP-RMNB N6: the meeting notebook step, env `MY_PA_MEETING_NOTEBOOKS_ENABLED`.
     #: Default off. On, the `cycles` plane runs the step every tick: it builds a
     #: notebook for each Meeting starting within the lead time that has an

@@ -29,8 +29,11 @@ from my_pa.contracts.local_model import (
 )
 from my_pa.domain.project_controls.semantic_signals import (
     MAX_BODY_CHARS,
+    MAX_LABEL_CHARS,
+    MAX_PROMPT_CHARS,
     PROMPT_VERSION,
     SEMANTIC_RULE_VERSION,
+    TOP_K,
     JudgeCandidate,
     ProjectLabel,
     distinct_labels,
@@ -78,8 +81,10 @@ class _Store:
     rows: list[_Row]
     linked: dict[str, list[str]] = field(default_factory=dict)
     participants: dict[str, list[str]] = field(default_factory=dict)
-    own: tuple[str, ...] = ()
+    own: tuple[str, ...] = ("owner@example.test",)
     excluded: list[tuple[str, ...]] = field(default_factory=list)
+    as_of: list[object] = field(default_factory=list)
+    candidate_reads: int = 0
     texts: dict[str, tuple[str | None, str | None]] = field(default_factory=dict)
     constraints: dict[str, list[dict[str, str | None]]] = field(default_factory=dict)
     labels: dict[str, tuple[str, str | None]] = field(default_factory=dict)
@@ -88,16 +93,24 @@ class _Store:
     scans: list[dict[str, object]] = field(default_factory=list)
 
     def candidates(self, principal_id: str, **bounds: object) -> list[_Row]:
+        self.candidate_reads += 1
         self.excluded.append(tuple(bounds["exclude_addresses"]))  # type: ignore[call-overload]
+        self.as_of.append(bounds["as_of"])
         return self.rows[: int(str(bounds["limit"]))]
 
     def linked_projects(self, principal_id: str, message_id: str) -> list[str]:
         return self.linked.get(message_id, [PROJECT])
 
     def participant_projects(
-        self, principal_id: str, message_id: str, *, exclude_addresses: Sequence[str]
+        self,
+        principal_id: str,
+        message_id: str,
+        *,
+        as_of: datetime,
+        exclude_addresses: Sequence[str],
     ) -> list[str]:
         self.excluded.append(tuple(exclude_addresses))
+        self.as_of.append(as_of)
         return self.participants.get(message_id, [])
 
     def self_addresses(self, principal_id: str) -> tuple[str, ...]:
@@ -135,24 +148,30 @@ class _Index:
     hits: list[_Hit] = field(default_factory=list)
     by_project: dict[str, list[_Hit]] = field(default_factory=dict)
     nearest_calls: int = 0
+    queried: list[tuple[int, tuple[str, ...]]] = field(default_factory=list)
 
     def source_vectors(
         self, principal_id: str, kind: object, source_id: str, *_: object, **__: object
     ) -> list[tuple[float, ...]]:
         return self.vectors.get(source_id, [(1.0, 0.0)])
 
-    def nearest(
+    def nearest_sources(
         self,
         principal_id: str,
-        query_vector: Sequence[float],
+        query_vectors: Sequence[Sequence[float]],
         *,
-        project_id: str | None = None,
+        project_ids: Sequence[str],
         **_: object,
     ) -> list[_Hit]:
         self.nearest_calls += 1
-        if self.by_project:
-            return list(self.by_project.get(str(project_id), []))
-        return list(self.hits)
+        self.queried.append((len(query_vectors), tuple(project_ids)))
+        if not self.by_project:
+            return list(self.hits)
+        best: dict[str, float] = {}
+        for project in project_ids:
+            for hit in self.by_project.get(project, []):
+                best[hit.source_id] = max(hit.score, best.get(hit.source_id, -2.0))
+        return [_Hit(source_id, score) for source_id, score in best.items()]
 
 
 class _Session:
@@ -165,9 +184,14 @@ class _Session:
 class _Model:
     answers: list[Mapping[str, object] | Exception] = field(default_factory=list)
     up: bool = True
+    #: Whether a failed call also takes the runtime down (a sleeping Mac), or
+    #: leaves the probe answering (a 500 or a timeout of one call).
+    down_on_failure: bool = True
     requests: list[JudgeRequest] = field(default_factory=list)
+    fresh_probes: int = 0
 
     def available(self, *, fresh: bool = False) -> bool:
+        self.fresh_probes += int(fresh)
         return self.up
 
     def embed(self, request: EmbedRequest) -> EmbedResult:  # pragma: no cover - never called
@@ -177,6 +201,8 @@ class _Model:
         self.requests.append(request)
         answer = self.answers.pop(0) if self.answers else {"relevant": []}
         if isinstance(answer, Exception):
+            if isinstance(answer, LocalModelUnavailable) and self.down_on_failure:
+                self.up = False
             raise answer
         return JudgeResult(
             output=answer,
@@ -289,7 +315,7 @@ def test_the_model_asleep_before_the_pass_skips_quietly_and_marks_nothing() -> N
     model = _Model(up=False)
     sweep, _ = _sweeper(store, model)
     report = sweep.sweep(PRINCIPAL)
-    assert report.counts == {"skipped_unavailable": 1}
+    assert report.counts == {"skipped_unavailable": 1, "self_addresses_excluded": 1}
     assert store.scans == [] and store.upserts == [] and model.requests == []
 
 
@@ -387,14 +413,15 @@ def test_a_message_whose_vectors_are_not_stored_is_not_judged_or_marked() -> Non
     assert report.counts["skipped_not_indexed"] == 1
 
 
-def test_no_indexed_open_constraint_is_a_deterministic_skip() -> None:
+def test_no_indexed_open_constraint_leaves_the_message_unmarked() -> None:
     store = _store(_Row("cmsg_unit00000001", "Mockup"))
     model = _Model()
     sweep, _ = _sweeper(store, model, _Index(hits=[_Hit(CLOSED, 0.9)]))
     report = sweep.sweep(PRINCIPAL)
     assert model.requests == []
     assert report.counts["skipped_no_candidates"] == 1
-    assert [scan["outcome"] for scan in store.scans] == ["skipped"]
+    # Not a permanent skip: the index may not have caught up with a new Constraint.
+    assert store.scans == [] and store.retired == []
 
 
 def test_no_open_constraint_anywhere_reads_nothing_and_never_wakes_the_model() -> None:
@@ -626,3 +653,85 @@ def test_the_cap_and_the_minimum_score_are_checked() -> None:
     for bad in ({"max_projects": 0}, {"min_score": 1.5}, {"min_score": -0.1}):
         with pytest.raises(ValueError):
             _sweeper(store, _Model(), **bad)  # type: ignore[arg-type]
+
+
+# --- review fixes (2026-12-06) ---------------------------------------------------------
+
+
+def test_one_failed_call_while_the_runtime_answers_is_bad_output_and_the_pass_goes_on() -> None:
+    rows = [_Row(f"cmsg_unit0000000{n}", f"Message {n}") for n in range(1, 4)]
+    store = _store(*rows)
+    model = _Model(
+        answers=[LocalModelUnavailable("http_status_500"), {"relevant": ["PRMT.01"]}],
+        down_on_failure=False,
+    )
+    sweep, _ = _sweeper(store, model)
+    report = sweep.sweep(PRINCIPAL)
+    assert "model_unavailable" not in report.counts
+    assert report.counts["judge_call_failed"] == 1
+    assert model.fresh_probes == 1
+    assert [scan["outcome"] for scan in store.scans] == ["bad_output", "judged", "judged"]
+    assert [u["item_ref"] for u in store.upserts] == ["cmsg_unit00000002"]
+
+
+def test_a_failed_call_with_a_failed_fresh_probe_ends_the_pass() -> None:
+    store = _store(_Row("cmsg_unit00000001", "One"), _Row("cmsg_unit00000002", "Two"))
+    model = _Model(answers=[LocalModelUnavailable("unreachable")])
+    sweep, _ = _sweeper(store, model)
+    report = sweep.sweep(PRINCIPAL)
+    assert report.counts["model_unavailable"] == 1 and model.fresh_probes == 1
+    assert store.scans == [] and len(model.requests) == 1
+
+
+def test_the_index_is_read_once_per_message_whatever_its_projects_and_chunks() -> None:
+    store, index = _two_projects(_Row("cmsg_unit00000001", "Slab pour"))
+    store.participants["cmsg_unit00000001"] = [OTHER]
+    index.vectors["cmsg_unit00000001"] = [(1.0, 0.0), (0.0, 1.0), (0.6, 0.8)]
+    sweep, _ = _sweeper(store, _Model(), index)
+    sweep.sweep(PRINCIPAL)
+    assert index.nearest_calls == 1
+    assert index.queried == [(3, (PROJECT, OTHER))]
+
+
+def test_no_owner_address_refuses_the_pass_rather_than_link_everything() -> None:
+    store = _store(_Row("cmsg_unit00000001", "Slab pour"))
+    store.own = ()
+    model = _Model()
+    sweep, _ = _sweeper(store, model)
+    report = sweep.sweep(PRINCIPAL)
+    assert report.counts == {"skipped_no_self_addresses": 1}
+    assert store.candidate_reads == 0 and model.requests == [] and store.scans == []
+
+
+def test_the_owner_address_count_is_reported_and_the_pass_time_is_the_as_of() -> None:
+    store = _store(_Row("cmsg_unit00000001", "Slab pour"))
+    store.own = ("a@example.test", "b@example.test")
+    sweep, _ = _sweeper(store, _Model())
+    report = sweep.sweep(PRINCIPAL)
+    assert report.counts["self_addresses_excluded"] == 2
+    assert set(store.as_of) == {NOW}
+
+
+def test_labels_are_stripped_and_never_collide() -> None:
+    assert distinct_labels([" A.1 ", "A.1", "A.1#2", ""]) == ["A.1", "A.1#2", "A.1#2#2", "C"]
+    many = distinct_labels(["X"] * 12 + ["X#3"])
+    assert len(set(many)) == len(many) == 13
+    assert all(len(label) <= MAX_LABEL_CHARS for label in distinct_labels(["Z" * 90] * 3))
+
+
+def test_the_worst_case_prompt_never_cuts_the_email_body() -> None:
+    body = "b" * 10_000
+    worst = [
+        JudgeCandidate(
+            f"cst_{n}",
+            "L" * 90,
+            "t" * 5_000,
+            "s" * 5_000,
+            ProjectLabel("p" * 500, "9" * 50),
+        )
+        for n in range(TOP_K + 3)
+    ]
+    user = judge_user_prompt(worst, subject="S" * 5_000, body=body)
+    assert len(user) <= MAX_PROMPT_CHARS
+    assert user.endswith("b" * MAX_BODY_CHARS)
+    assert user.count("- ") == TOP_K

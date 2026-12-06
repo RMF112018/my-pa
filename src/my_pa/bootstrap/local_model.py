@@ -124,5 +124,5 @@ def semantic_signal_sweep(settings: Settings, engine: Engine) -> SemanticSignalS
             max_seconds=float(settings.constraint_semantic_signals_max_seconds),
         ),
         max_projects=settings.constraint_semantic_signals_max_projects,
-        min_score=settings.constraint_semantic_min_score,
+        min_score=settings.constraint_semantic_signals_min_score,
     )

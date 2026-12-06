@@ -291,10 +291,10 @@ SANCTIONED_VECTOR_READERS: Final = {
     ),
     "src/my_pa/application/constraint_semantic_signals.py": (
         "WP-LMR-3 semantic constraint signals (owner-approved design 2026-12-05, "
-        "participant link 2026-12-06): ranks the open Constraints of a message's linked "
-        "Projects against its stored vectors to choose the five the local judge is "
-        "shown; it serves no capability and returns no hit to a caller, only signals "
-        "a person reviews through constraint_signals.*"
+        "participant link 2026-12-06): ranks, through nearest_sources, the open "
+        "Constraints of a message's linked Projects against its stored vectors to "
+        "choose the five the local judge is shown; it serves no capability and "
+        "returns no hit to a caller, only signals a person reviews through constraint_signals.*"
     ),
 }
 #: The capability the sanctioned retrieval serves. Exact.
@@ -1130,7 +1130,9 @@ def _calls_nearest(path: Path) -> bool:
     return any(
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "nearest"
+        # `nearest` and every sibling read (`nearest_sources`, WP-LMR-3): a scoring
+        # method spelled differently is still a reader.
+        and node.func.attr.startswith("nearest")
         for node in ast.walk(tree)
     )
 
@@ -1170,6 +1172,9 @@ def test_the_reader_scan_finds_a_planted_reader(tmp_path: Path) -> None:
     direct = tmp_path / "direct.py"
     direct.write_text("def f(repo, v):\n    return repo.nearest('p', v, model='m')\n")
     assert _calls_nearest(direct)
+    sibling = tmp_path / "sibling.py"
+    sibling.write_text("def f(repo, v):\n    return repo.nearest_sources('p', [v], model='m')\n")
+    assert _calls_nearest(sibling)
     imported = tmp_path / "imported.py"
     imported.write_text("from my_pa.application.semantic_search import semantic_search\n")
     assert _SEARCH_USE_CASE in _imported_names(imported)

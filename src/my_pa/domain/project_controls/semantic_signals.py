@@ -46,9 +46,13 @@ __all__ = [
     "JUDGE_TASK",
     "MAX_BAD_OUTPUT_ATTEMPTS",
     "MAX_BODY_CHARS",
+    "MAX_LABEL_CHARS",
     "MAX_OTHER_PROJECTS",
+    "MAX_PROJECT_CHARS",
     "MAX_PROMPT_CHARS",
     "MAX_STATUS_CHARS",
+    "MAX_SUBJECT_CHARS",
+    "MAX_TITLE_CHARS",
     "PROMPT_VERSION",
     "SEMANTIC_RULE_VERSION",
     "SEMANTIC_SCORE",
@@ -78,7 +82,17 @@ TOP_K: Final = 5
 MAX_BODY_CHARS: Final = 3500
 #: The most of a Constraint's latest status the judge reads.
 MAX_STATUS_CHARS: Final = 300
-#: The bound on the whole user prompt (five candidates and a full body fit well inside).
+#: The most of a Constraint's title (first description line) the judge reads.
+MAX_TITLE_CHARS: Final = 200
+#: The most of a label or a Project's rendered name a constraint line carries.
+MAX_LABEL_CHARS: Final = 40
+MAX_PROJECT_CHARS: Final = 120
+#: The most of the subject the judge reads.
+MAX_SUBJECT_CHARS: Final = 300
+#: The bound on the whole user prompt. Every part before the body is bounded above
+#: (five lines of at most label, project, title and status, plus the subject), so
+#: the worst case still leaves the whole cut body inside it: the runtime's cut at
+#: this bound never reaches the email text.
 MAX_PROMPT_CHARS: Final = 8000
 #: The most other Projects the prompt names as "other projects".
 MAX_OTHER_PROJECTS: Final = 5
@@ -135,22 +149,33 @@ class JudgeCandidate:
 
     def line(self) -> str:
         status = (self.status or "")[:MAX_STATUS_CHARS]
-        where = f" [{self.project.render()}]" if self.project is not None else ""
-        return f"- {self.label}{where}: {self.title} | latest status: {status}"
+        title = self.title[:MAX_TITLE_CHARS]
+        where = (
+            f" [{self.project.render()[:MAX_PROJECT_CHARS]}]" if self.project is not None else ""
+        )
+        return f"- {self.label[:MAX_LABEL_CHARS]}{where}: {title} | latest status: {status}"
 
 
 def distinct_labels(codes: Sequence[str]) -> list[str]:
-    """One answerable label per shown Constraint, in order.
+    """One answerable label per shown Constraint, in order, never two alike.
 
-    Codes repeat across Projects (two Projects may each have a `PRMT.08`), so a
-    repeated code is shown again as `<code>#2`, `<code>#3`: the judge answers with
-    the label, and a label names exactly one Constraint.
+    A code is stripped and cut to `MAX_LABEL_CHARS` (the judge's answer is stripped
+    the same way, `relevant_labels`); a blank one becomes `C`. Codes repeat across
+    Projects (two Projects may each have a `PRMT.08`), so a label already taken is
+    shown as `<code>#2`, `<code>#3` and so on, skipping any suffix a real code
+    already holds: the judge answers with the label, and a label names exactly one
+    Constraint.
     """
-    seen: dict[str, int] = {}
+    taken: set[str] = set()
     labels: list[str] = []
     for code in codes:
-        seen[code] = seen.get(code, 0) + 1
-        labels.append(code if seen[code] == 1 else f"{code}#{seen[code]}")
+        base = " ".join(code.split())[: MAX_LABEL_CHARS - 4] or "C"
+        label, n = base, 1
+        while label in taken:
+            n += 1
+            label = f"{base}#{n}"
+        taken.add(label)
+        labels.append(label)
     return labels
 
 
@@ -218,9 +243,10 @@ def judge_user_prompt(
     candidates: Sequence[JudgeCandidate], *, subject: str | None, body: str | None
 ) -> str:
     """The constraints shown and the message itself, its body cleaned and cut."""
-    listing = "\n".join(candidate.line() for candidate in candidates)
+    listing = "\n".join(candidate.line() for candidate in candidates[:TOP_K])
     text = clean_mail_text(body or "")[:MAX_BODY_CHARS]
-    return f"Constraints:\n{listing}\n\nEmail subject: {subject or ''}\nEmail text:\n{text}"
+    heading = " ".join((subject or "").split())[:MAX_SUBJECT_CHARS]
+    return f"Constraints:\n{listing}\n\nEmail subject: {heading}\nEmail text:\n{text}"
 
 
 def relevant_labels(output: Mapping[str, object]) -> tuple[str, ...] | None:

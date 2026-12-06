@@ -38,10 +38,16 @@ from my_pa.contracts.local_model import (
     LocalModelBadOutput,
 )
 from my_pa.domain.project_controls.semantic_signals import PROMPT_VERSION
+from my_pa.domain.project_controls.signals import ItemKind, SignalHit, SignalReason
 from my_pa.domain.relationship.entity import Entity, EntityStatus, EntityType
 from my_pa.domain.relationship.normalization import normalize_name
 from my_pa.domain.search.semantic_sources import Chunk, SemanticSourceKind, SourceDocument
-from my_pa.infrastructure.persistence.constraint_signals import SqlSemanticSignalStore
+from my_pa.infrastructure.persistence.constraint_signals import (
+    SqlSemanticSignalStore,
+    retire_stale_signals,
+    thread_scores,
+    upsert_signal,
+)
 from my_pa.infrastructure.persistence.embedding_chunks import SqlChunkRepository
 from my_pa.infrastructure.persistence.entity import SqlEntityRepository
 from my_pa.infrastructure.persistence.tables import (
@@ -162,6 +168,7 @@ def _index(
     vector: tuple[float, ...],
     *,
     project_id: str | None = None,
+    derived: bool = False,
 ) -> None:
     with engine.begin() as connection:
         SqlChunkRepository(connection).replace_source(
@@ -172,7 +179,7 @@ def _index(
                 source_version=version,
                 title="t",
                 body="b",
-                derived=False,
+                derived=derived,
                 project_id=project_id,
             ),
             [Chunk(chunk_no=0, text="t")],
@@ -217,7 +224,7 @@ def staged(migrated_engine: Engine) -> Engine:
 
 def _thread(engine: Engine, tag: str, world: World | None = None) -> tuple[str, str]:
     """A title-matched message and a silent reply in its conversation, both indexed."""
-    world = world or World(engine, principal_id=PRINCIPAL_A, tag=tag)
+    world = world or _world(engine, tag)
     named = _mail(
         world, 1, "Temp Fence Permit", "The Temp Fence Permit was filed.", conversation="cf"
     )
@@ -278,7 +285,7 @@ def test_a_silent_reply_in_a_linked_conversation_is_flagged_and_listed_as_semant
 
 
 def test_unlinked_or_unindexed_mail_is_never_read_nor_marked(staged: Engine) -> None:
-    world = World(staged, principal_id=PRINCIPAL_A, tag="mb")
+    world = _world(staged, "mb")
     lone = _mail(world, 5, "Lunch", "Pizza at noon.", conversation="other")
     _index_message(staged, lone, (0.0, 1.0, 0.0))
     named, reply = _thread(staged, "mb", world)
@@ -296,6 +303,7 @@ def test_unlinked_or_unindexed_mail_is_never_read_nor_marked(staged: Engine) -> 
             judge_model=JUDGE,
             max_bad_outputs=3,
             limit=50,
+            as_of=NOW,
         )
     assert [row.message_id for row in found] == [named]
     judge = _Judge()
@@ -385,7 +393,7 @@ def test_the_title_rules_rescan_leaves_semantic_signals_alone_and_their_evidence
 def test_the_model_asleep_marks_nothing_and_the_next_pass_judges(staged: Engine) -> None:
     _thread(staged, "mi")
     report = _semantic(staged, _Judge(up=False)).sweep(PRINCIPAL_A)
-    assert report.counts == {"skipped_unavailable": 1}
+    assert report.counts == {"skipped_unavailable": 1, "self_addresses_excluded": 1}
     assert _scans(staged) == {}
     assert _semantic(staged, _Judge()).sweep(PRINCIPAL_A).counts["messages_judged"] == 2
 
@@ -611,6 +619,7 @@ def _candidates(engine: Engine, exclude: tuple[str, ...]) -> list[str]:
             judge_model=JUDGE,
             max_bad_outputs=3,
             limit=50,
+            as_of=NOW,
             exclude_addresses=exclude,
         )
     return [row.message_id for row in found]
@@ -634,7 +643,7 @@ def test_a_participant_link_reads_mail_no_title_rule_matched_across_its_projects
         assert store.self_addresses(PRINCIPAL_A) == (OWNER_MAIL,)
         assert store.linked_projects(PRINCIPAL_A, quiet) == []
         assert store.participant_projects(
-            PRINCIPAL_A, quiet, exclude_addresses=(OWNER_MAIL,)
+            PRINCIPAL_A, quiet, as_of=NOW, exclude_addresses=(OWNER_MAIL,)
         ) == sorted([PROJECT_A, PROJECT_C])
     assert _candidates(parties, (OWNER_MAIL,)) == [quiet]
 
@@ -665,24 +674,40 @@ def test_the_owner_own_address_never_links_a_message(parties: Engine) -> None:
     assert judge.requests == [] and mine not in _scans(parties)
 
 
-@pytest.mark.parametrize("retired", ["participation", "method"])
-def test_a_retired_participation_or_email_method_does_not_link(
-    parties: Engine, retired: str
-) -> None:
-    table = (
-        entity_project_participations
-        if retired == "participation"
-        else entity_communication_methods
+#: How the partner's link is ended, and whether the partner still links afterwards.
+ENDINGS: Final = {
+    "retired_participation": (entity_project_participations, {"state": "retired"}, False),
+    "retired_method": (entity_communication_methods, {"state": "retired"}, False),
+    "completed": (entity_project_participations, {"relationship_status_code": "completed"}, False),
+    "terminated": (
+        entity_project_participations,
+        {"relationship_status_code": "terminated"},
+        False,
+    ),
+    "ended": (entity_project_participations, {"effective_to": NOW - timedelta(days=1)}, False),
+    "ends_later": (entity_project_participations, {"effective_to": NOW + timedelta(days=30)}, True),
+}
+
+
+@pytest.mark.parametrize("ending", sorted(ENDINGS))
+def test_only_a_current_participation_and_email_method_link(parties: Engine, ending: str) -> None:
+    table, values, links = ENDINGS[ending]
+    column = (
+        table.c.entity_id
+        if table is entity_communication_methods
+        else table.c.participant_entity_id
     )
-    column = table.c.participant_entity_id if retired == "participation" else table.c.entity_id
     with parties.begin() as connection:
-        connection.execute(
-            update(table).where(column == PARTNER).values(state="retired", retired_at=NOW)
-        )
+        connection.execute(update(table).where(column == PARTNER).values(**values))
     world = _world(parties, "pc")
     quiet = _mail_from(world, 1, "Gate posts", "Gate posts Monday.", [("from", PARTNER_MAIL)])
     _index_message(parties, quiet, (0.1, 1.0, 0.0))
-    assert _candidates(parties, (OWNER_MAIL,)) == []
+    assert _candidates(parties, (OWNER_MAIL,)) == ([quiet] if links else [])
+    with parties.begin() as connection:
+        found = SqlSemanticSignalStore(connection).participant_projects(
+            PRINCIPAL_A, quiet, as_of=NOW, exclude_addresses=(OWNER_MAIL,)
+        )
+    assert bool(found) is links
 
 
 def test_a_far_participant_only_message_is_skipped_until_a_conversation_link_appears(
@@ -714,10 +739,137 @@ def test_a_far_participant_only_message_is_skipped_until_a_conversation_link_app
 
 
 def test_a_skipped_message_in_a_linked_conversation_is_not_read_again(staged: Engine) -> None:
-    world = World(staged, principal_id=PRINCIPAL_A, tag="pe")
+    world = _world(staged, "pe")
     _thread(staged, "pe", world)
     invite = _mail(world, 3, "Accepted: Fence walk", "Accepted.", day=21, conversation="cf")
     _index_message(staged, invite, (0.0, 1.0, 0.0))
     report = _semantic(staged, _Judge()).sweep(PRINCIPAL_A)
     assert report.counts["skipped_calendar"] == 1
     assert invite not in _candidates(staged, ())  # its link is older than its skip
+
+
+# --- review fixes (2026-12-06) -------------------------------------------------------------
+
+
+def _semantic_pair(engine: Engine, message_id: str, constraint_id: str) -> None:
+    with engine.begin() as connection:
+        SqlSemanticSignalStore(connection).upsert(
+            PRINCIPAL_A,
+            project_id=PROJECT_A,
+            constraint_id=constraint_id,
+            item_ref=message_id,
+            item_time=NOW - timedelta(days=2),
+            score=60,
+            rule_version="semantic_v1",
+            prompt_version=PROMPT_VERSION,
+            judge_model=JUDGE,
+            at=NOW,
+        )
+
+
+def test_a_semantic_signal_neither_links_a_conversation_nor_carries_along_it(
+    staged: Engine,
+) -> None:
+    world = _world(staged, "ra")
+    first = _mail(world, 1, "Gate posts", "Posts Monday.", conversation="cs")
+    second = _mail(world, 2, "Re: gate posts", "And the gate.", day=21, conversation="cs")
+    _index_message(staged, first, (0.1, 1.0, 0.0))
+    _index_message(staged, second, (0.2, 1.0, 0.1))
+    _semantic_pair(staged, first, FENCE)
+    # The judge's own pointer on the first message links neither message.
+    assert _candidates(staged, ()) == []
+    with staged.begin() as connection:
+        assert thread_scores(connection, PRINCIPAL_A, "cs", exclude_ref=second) == {}
+        store = SqlSemanticSignalStore(connection)
+        assert store.linked_projects(PRINCIPAL_A, second) == []
+
+
+def test_the_rule_taking_over_a_semantic_pair_lets_the_judge_restore_it(staged: Engine) -> None:
+    _, reply = _thread(staged, "rb")
+    judge = _Judge()
+    _semantic(staged, judge).sweep(PRINCIPAL_A)
+    assert {s.signal_source for s in _signals(staged, item_ref=reply)} == {"semantic"}
+    assert reply in _scans(staged)
+    hit = SignalHit(constraint_id=FENCE, score=70, reasons=(SignalReason.TITLE_PHRASE,))
+    with staged.begin() as connection:  # the title rules take the pair over ...
+        upsert_signal(
+            connection,
+            PRINCIPAL_A,
+            project_id=PROJECT_A,
+            item_kind=ItemKind.COMMUNICATION_MESSAGE,
+            item_ref=reply,
+            item_time=NOW - timedelta(days=1),
+            hit=hit,
+            candidate_score=None,
+            rule_version="constraint_signal_v3",
+            at=LATER,
+        )
+    assert {s.signal_source for s in _signals(staged, item_ref=reply)} == {"rule"}
+    assert reply not in _scans(staged)  # ... and the judge's scan is forgotten
+    with staged.begin() as connection:  # ... then let it go on a later rescan
+        retire_stale_signals(
+            connection,
+            PRINCIPAL_A,
+            item_kind=ItemKind.COMMUNICATION_MESSAGE,
+            item_ref=reply,
+            keep_constraint_ids=(),
+            keep_candidate_projects=(),
+        )
+    assert _signals(staged, item_ref=reply) == []
+    report = _semantic(staged, judge, clock=LATER).sweep(PRINCIPAL_A)
+    assert report.counts["signals_created"] == 1
+    [restored] = _signals(staged, item_ref=reply)
+    assert (restored.constraint_id, restored.signal_source) == (FENCE, "semantic")
+
+
+DERIVED_SOURCE: Final = "cst_signalderived0001"
+
+
+def test_the_one_read_scores_exactly_as_nearest_per_project_and_chunk(parties: Engine) -> None:
+    vectors = [(0.1, 1.0, 0.0), (0.7, 0.2, 0.7), (-0.3, 0.4, 0.9)]
+    queries = [tuple(v / sum(x * x for x in vec) ** 0.5 for v in vec) for vec in vectors]
+    projects = [PROJECT_A, PROJECT_C]
+    # Derived text is never scored, by either read, however close it is.
+    _index(
+        parties,
+        SemanticSourceKind.CONSTRAINT,
+        DERIVED_SOURCE,
+        "1",
+        queries[0],
+        project_id=PROJECT_A,
+        derived=True,
+    )
+    with parties.begin() as connection:
+        index = SqlChunkRepository(connection)
+        one_read = {
+            hit.source_id: hit.score
+            for hit in index.nearest_sources(
+                PRINCIPAL_A,
+                queries,
+                model=MODEL,
+                source_kinds=(SemanticSourceKind.CONSTRAINT,),
+                project_ids=projects,
+            )
+        }
+        expected: dict[str, float] = {}
+        for project in projects:
+            for query in queries:
+                for hit in index.nearest(
+                    PRINCIPAL_A,
+                    query,
+                    model=MODEL,
+                    source_kinds=(SemanticSourceKind.CONSTRAINT,),
+                    project_id=project,
+                    limit=5000,
+                    best_per_source=True,
+                ):
+                    expected[hit.source_id] = max(hit.score, expected.get(hit.source_id, -2.0))
+        only_a = index.nearest_sources(
+            PRINCIPAL_A,
+            queries,
+            model=MODEL,
+            source_kinds=(SemanticSourceKind.CONSTRAINT,),
+            project_ids=[PROJECT_A],
+        )
+    assert one_read == expected and set(one_read) == {TRAILER, FENCE, SWITCHGEAR, SITE}
+    assert SITE not in {hit.source_id for hit in only_a}

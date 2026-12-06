@@ -4,21 +4,26 @@ One bounded, resumable pass the cycles plane runs after each index pass of the
 shared vector index. For each recent message that is indexed and linked to at
 least one Project with open Constraints, it takes the message's *stored* vectors
 (it never asks the model to vectorise a message again), ranks the open Constraints
-of *all* its linked Projects together by cosine through the index's `nearest`,
-shows the `TOP_K` nearest to the judge model in one request with the prompt
-`PROMPT_VERSION`, and records a `semantic` signal for each Constraint the judge
-names that was among those shown. A person reviews these in the same list, with
-the same confirm and dismiss, as the title rules' signals.
+of *all* its linked Projects together by cosine through the index's
+`nearest_sources` (one read of those Projects' Constraint chunks per message,
+every chunk of the message scored in memory), shows the `TOP_K` nearest to the
+judge model in one request with the prompt `PROMPT_VERSION`, and records a
+`semantic` signal for each Constraint the judge names that was among those shown.
+A person reviews these in the same list, with the same confirm and dismiss, as the
+title rules' signals.
 
 **Project linkage, not a subject pattern.** A message is linked to a Project in
 two ways, and its candidate Projects are the union of both, kept to Projects that
 still have an open Constraint:
 
 - *conversation*: it, or a message of its conversation, carries an undismissed
-  `match` signal of the Project (the linkage the title rules establish,
-  `persistence.constraint_signals.thread_scores`);
-- *participant*: a sender or recipient other than the owner is an Entity with an
-  active participation in the Project (`entity_project_participations`).
+  title-rule `match` signal of the Project (the linkage the title rules establish,
+  `persistence.constraint_signals.thread_scores`); the judge's own `semantic`
+  signals never link;
+- *participant*: a sender or recipient other than the owner is an Entity with a
+  current participation in the Project (`entity_project_participations`: active
+  row, active relationship, not ended). Without any known owner address the pass
+  refuses to run (`skipped_no_self_addresses`) rather than link everything.
 
 Participants are often on many Projects at once, so the participant list never
 picks the Project: the nearest Constraints across every candidate do, and the
@@ -27,19 +32,25 @@ not relevant. Two guards keep participant-only mail from spending the judge:
 more candidate Projects than `max_projects` is skipped (`too_many_projects`), and
 no shown Constraint at or above `min_score` is skipped (`no_close_constraint`).
 Neither applies once a conversation link exists, and a skipped message is read
-again when one appears. Unlinked mail is not read and not marked, so it is
-picked up as soon as a link appears. Calendar protocol mail and the owner's own
-digests are never judged (`skip_reason`).
+again when one appears. Unlinked mail, and linked mail none of whose Projects'
+open Constraints is indexed yet (`no_candidates`), is not read and not marked, so
+it is picked up as soon as a link or the index catches up. Calendar protocol mail
+and the owner's own digests are never judged (`skip_reason`).
 
 **One pair, one row.** A semantic signal shares the item-and-Constraint row with
 the title rules: a pair they already flagged, or one already confirmed or
 dismissed, is left untouched (a dismissal stays permanent), and title evidence for
-a pair takes over an undecided semantic row.
+a pair takes over an undecided semantic row (and forgets the message's semantic
+scan, so the judge reads it again and restores its signal if the title rules
+later let the pair go).
 
 **Budget and the sleeping Mac.** A pass judges at most `max_messages` messages and
 runs at most `max_seconds`. An unreachable model ends the pass quietly
-(`skipped_unavailable` before it starts, `model_unavailable` mid-pass) and the
-message being judged is not marked, so the next pass judges it. An unreadable
+(`skipped_unavailable` before it starts, `model_unavailable` mid-pass, when a
+failed call is followed by a failed fresh probe) and the message being judged is
+not marked, so the next pass judges it. A failed call while the probe still
+answers (a 500, a timeout) is counted (`judge_call_failed`) and treated as an
+unreadable answer. An unreadable
 answer is counted (`judge_bad_output`) and recorded, and the message is judged
 again on a later pass up to `MAX_BAD_OUTPUT_ATTEMPTS` times. A message is marked
 only after a usable answer or a deterministic skip, and its writes are one
@@ -95,9 +106,6 @@ __all__ = [
     "SemanticSignalSweep",
 ]
 
-#: How many indexed Constraints `nearest` may return before the open ones are picked:
-#: more than any Project's log, so a closed Constraint never hides an open one.
-_NEAREST_LIMIT: Final = 5000
 #: The default cap on a participant-only message's candidate Projects.
 DEFAULT_MAX_PROJECTS: Final = 8
 #: The default least cosine a participant-only message's nearest Constraint needs.
@@ -121,7 +129,7 @@ class _Candidate(Protocol):
 
 
 class _Hit(Protocol):
-    """One scored index hit: the Constraint and its cosine."""
+    """One scored source: the Constraint and its best cosine over the message's chunks."""
 
     @property
     def source_id(self) -> str: ...
@@ -144,13 +152,19 @@ class _SignalStore(Protocol):
         judge_model: str,
         max_bad_outputs: int,
         limit: int,
+        as_of: datetime,
         exclude_addresses: Sequence[str],
     ) -> Sequence[_Candidate]: ...
 
     def linked_projects(self, principal_id: str, message_id: str) -> list[str]: ...
 
     def participant_projects(
-        self, principal_id: str, message_id: str, *, exclude_addresses: Sequence[str]
+        self,
+        principal_id: str,
+        message_id: str,
+        *,
+        as_of: datetime,
+        exclude_addresses: Sequence[str],
     ) -> list[str]: ...
 
     def self_addresses(self, principal_id: str) -> tuple[str, ...]: ...
@@ -219,16 +233,14 @@ class _Index(Protocol):
         model: str,
     ) -> list[tuple[float, ...]]: ...
 
-    def nearest(
+    def nearest_sources(
         self,
         principal_id: str,
-        query_vector: Sequence[float],
+        query_vectors: Sequence[Sequence[float]],
         *,
         model: str,
         source_kinds: Sequence[SemanticSourceKind],
-        project_id: str | None = None,
-        limit: int = 10,
-        best_per_source: bool = False,
+        project_ids: Sequence[str],
     ) -> Sequence[_Hit]: ...
 
 
@@ -338,21 +350,32 @@ class SemanticSignalSweep:
             constraints = session.signals.open_constraints(principal_id)
             labels = session.signals.project_labels(principal_id)
             own = session.signals.self_addresses(principal_id)
-            todo = list(
-                session.signals.candidates(
-                    principal_id,
-                    since=since,
-                    model=self._embed_model,
-                    max_bad_outputs=MAX_BAD_OUTPUT_ATTEMPTS,
-                    limit=self._budget.max_messages * 2,
-                    exclude_addresses=own,
-                    rule_version=SEMANTIC_RULE_VERSION,
-                    prompt_version=PROMPT_VERSION,
-                    judge_model=self._judge_model,
+            todo = (
+                list(
+                    session.signals.candidates(
+                        principal_id,
+                        since=since,
+                        model=self._embed_model,
+                        max_bad_outputs=MAX_BAD_OUTPUT_ATTEMPTS,
+                        limit=self._budget.max_messages * 2,
+                        as_of=at,
+                        exclude_addresses=own,
+                        rule_version=SEMANTIC_RULE_VERSION,
+                        prompt_version=PROMPT_VERSION,
+                        judge_model=self._judge_model,
+                    )
                 )
+                if constraints and own
+                else []
             )
         if not constraints:
             counts["projects_without_open_constraints"] += 1
+            return self._report(counts)
+        counts["self_addresses_excluded"] += len(own)
+        if not own:
+            # Without the owner's addresses every message the owner sent would link
+            # to every Project the owner takes part in: refuse rather than link all.
+            counts["skipped_no_self_addresses"] += 1
             return self._report(counts)
         if not todo:
             return self._report(counts)
@@ -428,7 +451,10 @@ class SemanticSignalSweep:
             participants = sorted(
                 project
                 for project in session.signals.participant_projects(
-                    principal_id, row.message_id, exclude_addresses=shared.self_addresses
+                    principal_id,
+                    row.message_id,
+                    as_of=at,
+                    exclude_addresses=shared.self_addresses,
                 )
                 if shared.constraints.get(project) and project not in conversation
             )
@@ -457,7 +483,9 @@ class SemanticSignalSweep:
             counts["skipped_not_indexed"] += 1
             return False
         if not shown:
-            self._skip(principal_id, row, SkipReason.NO_CANDIDATES, at, counts)
+            # No open Constraint of its Projects is indexed yet (the index lags a new
+            # Constraint by one pass): left unmarked, like an unindexed message.
+            counts[f"skipped_{SkipReason.NO_CANDIDATES.value}"] += 1
             return False
         if not conversation and shown[0].score < self._min_score:
             self._skip(principal_id, row, SkipReason.NO_CLOSE_CONSTRAINT, at, counts)
@@ -487,20 +515,17 @@ class SemanticSignalSweep:
             for project in projects
             for constraint in shared.constraints.get(project, [])
         }
-        best: dict[str, float] = {}
-        for project in projects:
-            for vector in vectors:
-                for hit in index.nearest(
-                    principal_id,
-                    vector,
-                    model=self._embed_model,
-                    source_kinds=(SemanticSourceKind.CONSTRAINT,),
-                    project_id=project,
-                    limit=_NEAREST_LIMIT,
-                    best_per_source=True,
-                ):
-                    if hit.source_id in open_here and hit.score > best.get(hit.source_id, -2.0):
-                        best[hit.source_id] = hit.score
+        best = {
+            hit.source_id: hit.score
+            for hit in index.nearest_sources(
+                principal_id,
+                vectors,
+                model=self._embed_model,
+                source_kinds=(SemanticSourceKind.CONSTRAINT,),
+                project_ids=projects,
+            )
+            if hit.source_id in open_here
+        }
         ranked = sorted(best, key=lambda constraint_id: (-best[constraint_id], constraint_id))[
             :TOP_K
         ]
@@ -550,7 +575,14 @@ class SemanticSignalSweep:
         try:
             result = self._model.judge(request)
         except LocalModelUnavailable:
-            raise _PassEnded from None
+            # One failed call (a 500, a timeout) is not a sleeping Mac: only a fresh
+            # probe that also fails ends the pass. Otherwise the answer is treated as
+            # unreadable, under the same bounded retry.
+            if not self._model.available(fresh=True):
+                raise _PassEnded from None
+            counts["judge_call_failed"] += 1
+            outcome.bad_output = True
+            return
         except LocalModelBadOutput:
             counts["judge_bad_output"] += 1
             outcome.bad_output = True

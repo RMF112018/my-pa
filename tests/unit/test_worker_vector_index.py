@@ -233,7 +233,7 @@ def test_the_semantic_switch_defaults_off_and_needs_the_local_model() -> None:
     assert fields["constraint_semantic_signals_max_messages"].default == 60
     assert fields["constraint_semantic_signals_max_seconds"].default == 240
     assert fields["constraint_semantic_signals_max_projects"].default == 8
-    assert fields["constraint_semantic_min_score"].default == 0.30
+    assert fields["constraint_semantic_signals_min_score"].default == 0.30
     with pytest.raises((SettingsError, ValidationError), match="MY_PA_LOCAL_MODEL_ENABLED"):
         Settings(database_url=DATABASE, constraint_semantic_signals_enabled=True)
 
@@ -265,7 +265,7 @@ def test_the_semantic_switch_composes_the_pass_into_the_index_step() -> None:
         **base,  # type: ignore[arg-type]
         constraint_semantic_signals_enabled=True,
         constraint_semantic_signals_max_projects=3,
-        constraint_semantic_min_score=0.42,
+        constraint_semantic_signals_min_score=0.42,
     )
     [step] = worker.vector_index_steps(tuned, engine, PRINCIPAL)
     [sweep] = [
@@ -281,14 +281,14 @@ def test_the_min_score_and_project_cap_read_their_environment_names() -> None:
 
     environ = {
         "MY_PA_DATABASE_URL": DATABASE,
-        "MY_PA_CONSTRAINT_SEMANTIC_MIN_SCORE": "0.4",
+        "MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MIN_SCORE": "0.4",
         "MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MAX_PROJECTS": "5",
     }
     settings = load_settings(environ)
-    assert settings.constraint_semantic_min_score == 0.4
+    assert settings.constraint_semantic_signals_min_score == 0.4
     assert settings.constraint_semantic_signals_max_projects == 5
     for name, bad in (
-        ("MY_PA_CONSTRAINT_SEMANTIC_MIN_SCORE", "1.5"),
+        ("MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MIN_SCORE", "1.5"),
         ("MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_MAX_PROJECTS", "0"),
     ):
         with pytest.raises(SettingsError, match=name):

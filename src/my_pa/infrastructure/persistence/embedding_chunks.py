@@ -120,6 +120,7 @@ from my_pa.infrastructure.persistence.tables import (
 __all__ = [
     "INDEXED_BY_REGISTRY",
     "NearestHit",
+    "SourceScore",
     "SqlChunkRepository",
     "pack_vector",
     "unpack_vector",
@@ -192,6 +193,15 @@ class NearestHit:
     text_digest: str = ""
     #: Whether the source is text this system generated itself.
     derived: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class SourceScore:
+    """One source's best score against any of several query vectors (WP-LMR-3)."""
+
+    source_kind: str
+    source_id: str
+    score: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -1003,6 +1013,60 @@ class SqlChunkRepository:
             )
             for pick in best
             if (row := details.get((pick.source_kind, pick.source_id, pick.chunk_no))) is not None
+        ]
+
+    def nearest_sources(
+        self,
+        principal_id: str,
+        query_vectors: Sequence[Sequence[float]],
+        *,
+        model: str,
+        source_kinds: Sequence[SemanticSourceKind],
+        project_ids: Sequence[str],
+    ) -> list[SourceScore]:
+        """Each source's best score against any query vector, in one read (WP-LMR-3).
+
+        The semantic signal sweep's read: the chunks of `source_kinds` in
+        `project_ids`, under `model`, read once and scored against every query
+        vector in memory, keeping each source's best chunk score. The same answer as
+        `nearest(..., best_per_source=True)` per project and per query vector,
+        maximised by source, without reading a chunk more than once. Same prefilters
+        as `nearest`: matching dims, derived text excluded. Best first, ties by
+        (kind, source).
+        """
+        queries = [
+            unpack_vector(pack_vector(vector), len(vector)) for vector in query_vectors if vector
+        ]
+        if not queries or not source_kinds or not project_ids:
+            return []
+        dims = {len(query) for query in queries}
+        statement = principal_scoped(
+            select(chunks.c.source_kind, chunks.c.source_id, chunks.c.dims, chunks.c.vector),
+            chunks,
+            capture_context(principal_id),
+        ).where(
+            chunks.c.source_kind.in_([kind.value for kind in source_kinds]),
+            chunks.c.model == model,
+            chunks.c.dims.in_(sorted(dims)),
+            chunks.c.project_id.in_(list(project_ids)),
+            chunks.c.derived == false(),
+        )
+        mul = operator.mul
+        best: dict[tuple[str, str], float] = {}
+        for row in self._connection.execute(statement):
+            stored = unpack_vector(row.vector, row.dims)
+            for query in queries:
+                if len(query) != row.dims:
+                    continue
+                score = sum(map(mul, query, stored))
+                key = (row.source_kind, row.source_id)
+                if score > best.get(key, -math.inf):
+                    best[key] = score
+        return [
+            SourceScore(source_kind=kind, source_id=source_id, score=score)
+            for (kind, source_id), score in sorted(
+                best.items(), key=lambda item: (-item[1], item[0])
+            )
         ]
 
     def _chunk_details(

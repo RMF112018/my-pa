@@ -280,7 +280,8 @@ def thread_scores(
 ) -> dict[str, tuple[str, int]]:
     """Best live match score per Constraint among the other messages of one conversation.
 
-    A dismissed signal is not carried: a person already said that pair is wrong.
+    A dismissed signal is not carried: a person already said that pair is wrong,
+    and a `semantic` signal is not carried either: only title evidence spreads.
     """
     rows = connection.execute(
         principal_scoped(
@@ -303,6 +304,9 @@ def thread_scores(
             sigs.c.item_ref != exclude_ref,
             sigs.c.signal_kind == SignalKind.MATCH.value,
             sigs.c.state != SignalState.DISMISSED.value,
+            # WP-LMR-3: only title evidence carries along a conversation; a judge's
+            # pointer never seeds a title-rule signal on another message.
+            sigs.c.signal_source == SignalSource.RULE.value,
         )
     ).all()
     return {row.constraint_id: (row.project_id, int(row.best)) for row in rows}
@@ -351,6 +355,10 @@ def upsert_signal(
         sigs,
         capture_context(principal_id),
     )
+    if hit is not None and item_kind is ItemKind.COMMUNICATION_MESSAGE:
+        _forget_semantic_scan_on_takeover(
+            connection, principal_id, item_ref=item_ref, constraint_id=hit.constraint_id
+        )
     insertion = pg_insert(sigs).values(values)
     excluded = insertion.excluded
     if candidate:
@@ -393,6 +401,39 @@ def upsert_signal(
     if row is None:
         return "unchanged"
     return "created" if row.inserted else "refreshed"
+
+
+def _forget_semantic_scan_on_takeover(
+    connection: Connection, principal_id: str, *, item_ref: str, constraint_id: str
+) -> None:
+    """Before title evidence takes over an undecided semantic pair, forget the judge's scan.
+
+    The takeover relabels the row `rule`, so a later title-rule rescan that no
+    longer finds the pair deletes it, and with it the judge's verdict. Deleting the
+    message's semantic scan makes the next semantic pass judge the message again:
+    while the title rules hold the pair that is a no-op (`signals_unchanged`), and
+    once they let it go the judge's signal is written back.
+    """
+    context = capture_context(principal_id)
+    sem = constraint_semantic_scans
+    taken_over = (
+        select(literal(1))
+        .select_from(sigs)
+        .where(
+            matching_partition_criterion(sigs, sem),
+            sigs.c.item_kind == ItemKind.COMMUNICATION_MESSAGE.value,
+            sigs.c.item_ref == item_ref,
+            sigs.c.constraint_id == constraint_id,
+            sigs.c.state == SignalState.NEW.value,
+            sigs.c.signal_source == SignalSource.SEMANTIC.value,
+        )
+        .exists()
+    )
+    connection.execute(
+        delete(sem).where(
+            partition_criterion(sem, context), sem.c.message_id == item_ref, taken_over
+        )
+    )
 
 
 def retire_stale_signals(
@@ -829,7 +870,8 @@ def _linking_signals(message: Table) -> tuple[Any, Table, ColumnElement[bool]]:
 
     The project linkage the title rules already establish (the conversation read of
     `thread_scores`): a Project is linked to a message when the message, or a message
-    of the same conversation, carries an undismissed `match` signal of that Project.
+    of the same conversation, carries an undismissed title-rule `match` signal of that
+    Project (a `semantic` signal never links).
     """
     linked = cast(Table, messages.alias("linking_message"))
     signal = cast(Table, sigs.alias("linking_signal"))
@@ -845,6 +887,8 @@ def _linking_signals(message: Table) -> tuple[Any, Table, ColumnElement[bool]]:
         matching_partition_criterion(signal, message),
         signal.c.signal_kind == SignalKind.MATCH.value,
         signal.c.state != SignalState.DISMISSED.value,
+        # Only title evidence links: the judge's own signals never widen what it reads.
+        signal.c.signal_source == SignalSource.RULE.value,
         or_(
             linked.c.message_id == message.c.message_id,
             and_(
@@ -857,13 +901,15 @@ def _linking_signals(message: Table) -> tuple[Any, Table, ColumnElement[bool]]:
 
 
 def _participant_projects(
-    message: Table, exclude_addresses: Sequence[str]
+    message: Table, exclude_addresses: Sequence[str], as_of: datetime
 ) -> tuple[Any, ColumnElement[str], ColumnElement[bool]]:
     """Projects a sender or recipient of `message` takes part in (the participant link).
 
     A participant address of the message (any field, the sender included) that is an
-    active email method of an Entity with an active participation in a project Entity
-    bound to a Project. The owner's own addresses (`exclude_addresses`, normalized)
+    active email method of an Entity with a current participation in a project Entity
+    bound to a Project. Current means the row is `active`, the participation itself
+    is `active` (not completed, terminated, on hold or unresolved), and it has not
+    ended by `as_of`. The owner's own addresses (`exclude_addresses`, normalized)
     never link: the owner is on every Project.
     """
     party = cast(Table, communication_participants.alias("linking_party"))
@@ -887,6 +933,8 @@ def _participant_projects(
                 matching_partition_criterion(role, method),
                 role.c.participant_entity_id == method.c.entity_id,
                 role.c.state == "active",
+                role.c.relationship_status_code == "active",
+                or_(role.c.effective_to.is_(None), role.c.effective_to > as_of),
             ),
         )
         .join(
@@ -917,6 +965,7 @@ def semantic_candidates(
     judge_model: str,
     max_bad_outputs: int,
     limit: int,
+    as_of: datetime,
     exclude_addresses: Sequence[str] = (),
 ) -> list[Row[Any]]:
     """Linked, indexed mail the semantic sweep has not judged under these versions.
@@ -950,7 +999,9 @@ def semantic_candidates(
         .where(linking, _open_constraint_in(signal.c.project_id, messages))
         .exists()
     )
-    party_joined, party_project, party_linking = _participant_projects(messages, exclude_addresses)
+    party_joined, party_project, party_linking = _participant_projects(
+        messages, exclude_addresses, as_of
+    )
     participant_linked = (
         select(literal(1))
         .select_from(party_joined)
@@ -1034,11 +1085,12 @@ def semantic_participant_projects(
     principal_id: str,
     message_id: str,
     *,
+    as_of: datetime,
     exclude_addresses: Sequence[str] = (),
 ) -> list[str]:
     """The Projects with an open Constraint one message's participants link it to (sorted)."""
     context = capture_context(principal_id)
-    joined, project, linking = _participant_projects(messages, exclude_addresses)
+    joined, project, linking = _participant_projects(messages, exclude_addresses, as_of)
     rows = connection.execute(
         principal_scoped(
             select(project.label("project_id")).select_from(joined).distinct(),
@@ -1323,6 +1375,7 @@ class SqlSemanticSignalStore:
         judge_model: str,
         max_bad_outputs: int,
         limit: int,
+        as_of: datetime,
         exclude_addresses: Sequence[str] = (),
     ) -> list[Row[Any]]:
         return semantic_candidates(
@@ -1335,6 +1388,7 @@ class SqlSemanticSignalStore:
             judge_model=judge_model,
             max_bad_outputs=max_bad_outputs,
             limit=limit,
+            as_of=as_of,
             exclude_addresses=exclude_addresses,
         )
 
@@ -1342,10 +1396,19 @@ class SqlSemanticSignalStore:
         return semantic_linked_projects(self._connection, principal_id, message_id)
 
     def participant_projects(
-        self, principal_id: str, message_id: str, *, exclude_addresses: Sequence[str]
+        self,
+        principal_id: str,
+        message_id: str,
+        *,
+        as_of: datetime,
+        exclude_addresses: Sequence[str],
     ) -> list[str]:
         return semantic_participant_projects(
-            self._connection, principal_id, message_id, exclude_addresses=exclude_addresses
+            self._connection,
+            principal_id,
+            message_id,
+            as_of=as_of,
+            exclude_addresses=exclude_addresses,
         )
 
     def self_addresses(self, principal_id: str) -> tuple[str, ...]:

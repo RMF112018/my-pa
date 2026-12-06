@@ -15,9 +15,8 @@ from typing import Final
 
 from my_pa.domain.identity.operation import Capability
 
-#: TODO(WP-SUS-2): take the NEXT FREE profile number at merge time (PREPLOOP plans
-#: v27-v29 on its own branches); this constant is the one place it is named.
-CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v27"
+#: v27 is WP-SUS-2's standup signals; v28 is PREPLOOP WP2/WP3's four prep names.
+CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v28"
 
 
 class ChatLLMCapabilityClass(StrEnum):
@@ -157,6 +156,15 @@ _DATA_REQUIRED: Final[frozenset[Capability]] = frozenset(
         Capability.STANDUP_SIGNALS_PACK,
         Capability.STANDUP_SIGNALS_LIST,
         Capability.STANDUP_SIGNALS_REVIEW,
+        # chatllm-data-v28 (PREPLOOP WP2/WP3): the prep plan and prep runs,
+        # classified as the Meeting record read is -- no switch. The plan's
+        # searches need the local model only at request time (a runtime
+        # `semantic_state`, never a composition prerequisite), and each searched
+        # kind is filtered by the caller's own read grants.
+        Capability.PREP_PLAN_READ,
+        Capability.PREP_PLAN_REFINE,
+        Capability.PREP_RUN_SUBMIT,
+        Capability.PREP_RUN_READ,
         Capability.REPORTS_BEGIN_CYCLE,
         Capability.REPORTS_COMMIT,
         Capability.REPORTS_LATEST,

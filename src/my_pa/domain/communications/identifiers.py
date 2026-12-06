@@ -80,9 +80,11 @@ __all__ = [
     "IDENTIFIER_VERSION_V2",
     "FormClass",
     "IdentifierKind",
+    "IdentifierOccurrence",
     "TechnicalIdentifier",
     "extract_identifiers",
     "identifier_forms",
+    "identifier_occurrences",
     "normalize_identifier_query",
     "surface_form",
 ]
@@ -308,18 +310,22 @@ _ACRONYM_V2: Final = re.compile(
 )
 
 
-def _spoken(text: str) -> list[tuple[TechnicalIdentifier, FormClass]]:
-    """Every v2 identifier occurrence in `text` with its form class, in no order."""
-    found: list[tuple[TechnicalIdentifier, FormClass]] = []
+def _spoken_spans(text: str) -> list[tuple[TechnicalIdentifier, FormClass, int, int]]:
+    """Every v2 identifier occurrence in `text` with its form class and span, in no order."""
+    found: list[tuple[TechnicalIdentifier, FormClass, int, int]] = []
     for pattern, kind, plain, colon in _ACRONYMS_V2:
         for m in pattern.finditer(text):
             form = colon if ":" in m.group("sep") else plain
-            found.append((TechnicalIdentifier(kind, str(int(m.group("number")))), form))
+            found.append(
+                (TechnicalIdentifier(kind, str(int(m.group("number")))), form, m.start(), m.end())
+            )
     for m in _RFI_WORDS.finditer(text):
         found.append(
             (
                 TechnicalIdentifier(IdentifierKind.RFI, str(int(m.group("number")))),
                 FormClass.RFI_WORDS,
+                m.start(),
+                m.end(),
             )
         )
     for m in _CB_WORDS.finditer(text):
@@ -327,6 +333,8 @@ def _spoken(text: str) -> list[tuple[TechnicalIdentifier, FormClass]]:
             (
                 TechnicalIdentifier(IdentifierKind.CHANGE_BULLETIN, str(int(m.group("number")))),
                 FormClass.CB_WORDS,
+                m.start(),
+                m.end(),
             )
         )
     for m in _CHANGE_ORDER_WORDS.finditer(text):
@@ -336,7 +344,9 @@ def _spoken(text: str) -> list[tuple[TechnicalIdentifier, FormClass]]:
             kind, form = IdentifierKind.POTENTIAL_CHANGE_ORDER, FormClass.PCO_WORDS
         else:
             kind, form = IdentifierKind.CHANGE_ORDER, FormClass.CO_WORDS
-        found.append((TechnicalIdentifier(kind, str(int(m.group("number")))), form))
+        found.append(
+            (TechnicalIdentifier(kind, str(int(m.group("number")))), form, m.start(), m.end())
+        )
     for m in _SUBMITTAL_V2.finditer(text):
         if m.group("a") is not None:
             value = f"{m.group('a')}{m.group('b')}{m.group('c')}{m.group('tail')}"
@@ -349,11 +359,20 @@ def _spoken(text: str) -> list[tuple[TechnicalIdentifier, FormClass]]:
                 form = FormClass.SUBMITTAL_COLON
             else:
                 form = FormClass.SUBMITTAL_NUMBER
-        found.append((TechnicalIdentifier(IdentifierKind.SUBMITTAL, value), form))
+        found.append(
+            (TechnicalIdentifier(IdentifierKind.SUBMITTAL, value), form, m.start(), m.end())
+        )
     for m in _ACRONYM_V2.finditer(text):
         name = m.group("name") or m.group("dotted")
         if name == "GMP":
-            found.append((TechnicalIdentifier(IdentifierKind.GMP, "gmp"), FormClass.GMP_ACRONYM))
+            found.append(
+                (
+                    TechnicalIdentifier(IdentifierKind.GMP, "gmp"),
+                    FormClass.GMP_ACRONYM,
+                    m.start(),
+                    m.end(),
+                )
+            )
             continue
         form = (
             FormClass.FPL_ACRONYM
@@ -362,15 +381,50 @@ def _spoken(text: str) -> list[tuple[TechnicalIdentifier, FormClass]]:
             if "&" in name
             else FormClass.FPL_DOTTED
         )
-        found.append((TechnicalIdentifier(IdentifierKind.FPL, "fpl"), form))
+        found.append((TechnicalIdentifier(IdentifierKind.FPL, "fpl"), form, m.start(), m.end()))
     for m in _SPEC_CUED.finditer(text):
         groups = m.groups()
         spaced, contiguous = groups[:4], groups[4:]
         section = _spec_section(spaced if spaced[0] is not None else contiguous)
         found.append(
-            (TechnicalIdentifier(IdentifierKind.SPEC_SECTION, section), FormClass.SPEC_CUED)
+            (
+                TechnicalIdentifier(IdentifierKind.SPEC_SECTION, section),
+                FormClass.SPEC_CUED,
+                m.start(),
+                m.end(),
+            )
         )
     return found
+
+
+def _spoken(text: str) -> list[tuple[TechnicalIdentifier, FormClass]]:
+    """Every v2 identifier occurrence in `text` with its form class, in no order."""
+    return [(identifier, form) for identifier, form, _start, _end in _spoken_spans(text)]
+
+
+@dataclass(frozen=True, slots=True, order=True)
+class IdentifierOccurrence:
+    """One `comms_identifiers_v2` occurrence: the identifier and its code-point span."""
+
+    start: int
+    end: int
+    identifier: TechnicalIdentifier
+
+
+def identifier_occurrences(text: str) -> tuple[IdentifierOccurrence, ...]:
+    """Every cue-required `comms_identifiers_v2` occurrence in `text`, by position.
+
+    PREPLOOP WP3: the same patterns as `extract_identifiers` (uncued spec sections
+    never admitted), each with the span `[start, end)` of its match, so a reader
+    can cite where it was said. The distinct identifiers are exactly
+    `extract_identifiers(text)`.
+    """
+    return tuple(
+        sorted(
+            IdentifierOccurrence(start, end, identifier)
+            for identifier, _form, start, end in _spoken_spans(text)
+        )
+    )
 
 
 def identifier_forms(

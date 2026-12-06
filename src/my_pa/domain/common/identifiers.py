@@ -698,6 +698,15 @@ class IdKind(StrEnum):
     #: them. Appended last: `IdKind` is append-only.
     STANDUP_SIGNAL = "stsg"
     STANDUP_SIGNAL_RUN = "stsr"
+    #: PREPLOOP WP2/WP3: one prep run (`prep_runs`), one item of a run
+    #: (`prep_items`), one research plan of a Meeting (`prep_plans`) and one
+    #: cached local-judge extraction of a record (`prep_extractions`). Checked
+    #: against every prior member: none collides, none is a prefix of another.
+    #: Appended last: `IdKind` is append-only.
+    PREP_RUN = "prun"
+    PREP_ITEM = "pitm"
+    PREP_PLAN = "pplan"
+    PREP_EXTRACTION = "pxtr"
 
 
 class InvalidIdentifierError(ValueError):

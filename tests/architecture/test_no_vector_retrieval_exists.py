@@ -299,8 +299,9 @@ SANCTIONED_VECTOR_READERS: Final = {
     "src/my_pa/application/standup_signals.py": (
         "WP-SUS-2 standup update signals (owner-approved plan 2026-12-06): ranks a "
         "standup's transcript chunks (nearest_chunks), the mail linked to an item's "
-        "Projects (nearest_among) and earlier notes (nearest) against the item's stored "
-        "vectors to choose what the local judge is shown; it returns no hit to a caller, "
+        "Projects (nearest_among) and earlier notes (nearest_each) against the items' "
+        "stored vectors, one batched read per standup, to choose what the local judge is "
+        "shown; it returns no hit to a caller, "
         "only drafts a person reviews through standup_signals.*"
     ),
 }

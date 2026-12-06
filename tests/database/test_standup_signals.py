@@ -18,8 +18,8 @@ import re
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
 
@@ -27,15 +27,17 @@ import pytest
 from sqlalchemy import Engine, insert, text
 from sqlalchemy.exc import IntegrityError
 
-from my_pa.application.errors import NotFoundError
+from my_pa.application.errors import ConflictError, InvalidRequestError, NotFoundError
 from my_pa.application.standup_signals import (
     StandupSignalPass,
     StandupSignalSettings,
+    _BadAnswer,
     list_payload,
     pack_payload,
     review_payload,
 )
 from my_pa.bootstrap.gateway import standup_signal_sessions
+from my_pa.bootstrap.standup_signals import export_document
 from my_pa.contracts.local_model import (
     JudgeRequest,
     JudgeResult,
@@ -103,7 +105,8 @@ NOTEBOOK: Final = (
     "- Row 02 · ALPHA: Fence permit to city | BLOCKED: no | DONE: no | CANCEL: no "
     "| Confidence: high\n"
     "- Row 03 · Call the glazier about the mockup | BLOCKED: no | DONE: no | CANCEL: no "
-    "| Confidence: high\n"
+    "| Confidence: high\n\n### Notes\n\n"
+    "- Row 01 · Owner liked the mockup | BLOCKED: no | DONE: no | CANCEL: no\n"
 )
 _SECONDS: Final = re.compile(r"= seconds (\d+)-(\d+)")
 
@@ -147,27 +150,53 @@ class FakeJudge(FakeEmbedder):
         return JudgeResult(output, "judge:test", request.prompt_version, "t", 1, False)
 
 
+class _CountingIndex:
+    """The index, counting each method called on it (the batched-read guard)."""
+
+    def __init__(self, inner: SqlChunkRepository, calls: Counter[str]) -> None:
+        self._inner, self._calls = inner, calls
+
+    def __getattr__(self, name: str) -> Any:  # noqa: ANN401
+        found = getattr(self._inner, name)
+
+        def counted(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            self._calls[name] += 1
+            return found(*args, **kwargs)
+
+        return counted
+
+
 @dataclass
 class World:
     engine: Engine
     root: Path
     model: FakeJudge
     meeting_id: str
+    index_calls: Counter[str] = field(default_factory=Counter)
+    ticks: int = 0
 
     def sessions(self) -> Callable[[], AbstractContextManager[Any]]:
+        calls = self.index_calls
+
         @contextmanager
         def session() -> Iterator[Any]:
             with self.engine.begin() as connection:
 
                 class _Session:
                     store = SqlStandupSignalStore(connection)
-                    index = SqlChunkRepository(connection)
+                    index = _CountingIndex(SqlChunkRepository(connection), calls)
 
                 yield _Session()
 
         return session
 
-    def standup_pass(self, *, judge_model: str = "judge:test", max_items: int = 40) -> Any:  # noqa: ANN401
+    def standup_pass(
+        self,
+        *,
+        judge_model: str = "judge:test",
+        max_items: int = 40,
+        match_threshold: float = 0.6,
+    ) -> Any:  # noqa: ANN401
         files = FilesystemFileWorkspaceStore(self.root, disk_reserve_bytes=0)
 
         def stores(workspace: str) -> FilesystemFileWorkspaceStore:
@@ -187,15 +216,21 @@ class World:
                 vocabulary=parse_project_map("North=ALPHA|north wing;South=BETA|south"),
                 series_ids=(),
                 max_items=max_items,
+                match_threshold=match_threshold,
             ),
-            clock=lambda: NOW,
+            clock=self.tick,
         )
+
+    def tick(self) -> datetime:
+        """`NOW`, a microsecond later at every call: runs are ordered by when they completed."""
+        self.ticks += 1
+        return NOW + timedelta(microseconds=self.ticks)
 
     def reads(self) -> Callable[[], AbstractContextManager[SqlStandupSignalStore]]:
         return standup_signal_sessions(self.engine)
 
 
-def _meeting(engine: Engine, principal: str) -> str:
+def _meeting(engine: Engine, principal: str, starts: datetime = STARTS) -> str:
     meeting_id = issue_identifier(IdKind.MEETING)
     with engine.begin() as connection:
         connection.execute(
@@ -203,7 +238,7 @@ def _meeting(engine: Engine, principal: str) -> str:
                 meeting_id=meeting_id,
                 principal_id=principal,
                 title="Synthetic Standup",
-                start_at=STARTS,
+                start_at=starts,
                 timezone_name="UTC",
                 status="scheduled",
                 version=1,
@@ -293,8 +328,15 @@ def test_one_pass_drafts_the_pack_from_notebook_transcript_and_prior(world: Worl
     assert "transcript_span" in kinds and "prior_update" in kinds
     k3 = signals[("K-3", "item_update")]
     assert (k3["suggested_status"], k3["confidence"]) == ("closed", "notebook_confirmed")
-    assert signals[("K-2", "item_update")]["confidence"] == "notebook_confirmed"
-    assert signals[("K-2", "project_suggestion")]["project_suggestion"] == "North"
+    # A handwritten title matched to the item is a judgement, not a confirmation.
+    assert signals[("K-2", "item_update")]["confidence"] == "notebook_title_match"
+    suggestion = signals[("K-2", "project_suggestion")]
+    assert (suggestion["project_suggestion"], suggestion["confidence"]) == (
+        "North",
+        "notebook_title_match",
+    )
+    # A Notes row that is not an action item is a note, never a draft.
+    assert report.counts["notes_rows_skipped"] == 1
     assert ("K-5", "unaddressed") in signals
     assert not any(key == "K-4" for key, _ in signals)  # a closed item is never read
     (new,) = [s for (key, kind), s in signals.items() if kind == "new_item"]
@@ -310,12 +352,16 @@ def test_one_pass_drafts_the_pack_from_notebook_transcript_and_prior(world: Worl
     assert [entry["item_key"] for entry in pack["unaddressed"]] == ["K-5"]  # type: ignore[union-attr]
     assert len(pack["new_items"]) == 1  # type: ignore[arg-type]
     first = pack_payload(world.reads(), PRINCIPAL_A, limit=2)
-    assert len(first["items"]) == 2 and first["next_cursor"] == "o2"  # type: ignore[arg-type]
-    rest = pack_payload(world.reads(), PRINCIPAL_A, limit=10, cursor="o2")
+    assert len(first["items"]) == 2 and first["next_cursor"] is not None  # type: ignore[arg-type]
+    rest = pack_payload(world.reads(), PRINCIPAL_A, limit=10, cursor=first["next_cursor"])  # type: ignore[arg-type]
     assert rest["next_cursor"] is None
     assert len(rest["items"]) + len(rest["new_items"]) + len(rest["unaddressed"]) == 3  # type: ignore[arg-type]
     only_jo = pack_payload(world.reads(), PRINCIPAL_A, team_member="jo sample")
     assert [entry["item_key"] for entry in only_jo["items"]] == ["K-1"]  # type: ignore[union-attr]
+    # A first name alone is the same person; a different given name is not.
+    only_avery = pack_payload(world.reads(), PRINCIPAL_A, team_member="Avery")
+    assert [entry["item_key"] for entry in only_avery["items"]] == ["K-2", "K-3"]  # type: ignore[union-attr]
+    assert pack_payload(world.reads(), PRINCIPAL_A, team_member="Ave")["items"] == []
 
 
 def test_a_second_pass_over_the_same_inputs_does_nothing(world: World) -> None:
@@ -358,10 +404,10 @@ def test_a_unit_the_judge_keeps_garbling_finishes_after_three_attempts(world: Wo
     for _ in range(3):
         counts.update(world.standup_pass().sweep(PRINCIPAL_A).counts)
     assert counts["items_retry"] == 2 and counts["runs_left_open"] == 2
-    assert counts["items_finished_after_bad_output"] == 1
+    assert counts["judge_gave_up"] == 1
     assert counts["runs_completed"] == 1
-    # Finished on what it had: the prior update alone does not address it.
-    assert ("K-1", "unaddressed") in _by(_signals(world))
+    # A judge that gave up is no evidence the item went unaddressed: no signal at all.
+    assert not any(key == "K-1" for key, _ in _by(_signals(world)))
 
 
 def test_the_budget_stops_a_pass_and_the_next_one_continues(world: World) -> None:
@@ -560,3 +606,212 @@ def test_a_second_decision_for_the_same_meeting_item_and_kind_is_refused(world: 
             ),
             {"id": current["signal_id"]},
         )
+
+
+def test_a_mail_judge_that_gives_up_keeps_the_transcript_judgement(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = StandupSignalPass._mail
+
+    def failing(self: StandupSignalPass, standup: Any, item: Any, *rest: Any) -> Any:  # noqa: ANN401
+        if item.item_key == "K-1":
+            raise _BadAnswer
+        return original(self, standup, item, *rest)
+
+    monkeypatch.setattr(StandupSignalPass, "_mail", failing)
+    counts: Counter[str] = Counter()
+    for _ in range(3):
+        counts.update(world.standup_pass().sweep(PRINCIPAL_A).counts)
+    assert counts["judge_gave_up"] == 1 and counts["runs_completed"] == 1
+    k1 = _by(_signals(world))[("K-1", "item_update")]
+    assert k1["draft_update"] == "12/04: ATP sent to the owner"
+
+
+def _runs(world: World) -> int:
+    with world.engine.begin() as connection:
+        return int(
+            connection.execute(
+                text("SELECT count(*) FROM knowledge.standup_signal_runs WHERE principal_id = :p"),
+                {"p": PRINCIPAL_A},
+            ).scalar_one()
+        )
+
+
+def _drop_chunks(world: World, kind: str, source_id: str | None = None) -> None:
+    with world.engine.begin() as connection:
+        connection.execute(
+            text(
+                "DELETE FROM knowledge.embedding_chunks WHERE principal_id = :p "
+                "AND source_kind = :kind AND (CAST(:id AS text) IS NULL OR source_id = :id)"
+            ),
+            {"p": PRINCIPAL_A, "kind": kind, "id": source_id},
+        )
+
+
+def test_no_run_opens_until_the_index_has_embedded_the_standup(world: World) -> None:
+    """A half-built index never yields a run, so never a permanent false `unaddressed`."""
+    _drop_chunks(world, "standup_item", f"{LIST}:K-5")
+    report = world.standup_pass().sweep(PRINCIPAL_A)
+    assert report.counts["skipped_not_indexed"] == 1 and "runs_opened" not in report.counts
+    assert _runs(world) == 0
+    sweeper(world.engine, world.model).sweep(PRINCIPAL_A)
+    _drop_chunks(world, "meeting_transcript")
+    report = world.standup_pass().sweep(PRINCIPAL_A)
+    assert report.counts["skipped_not_indexed"] == 1 and _runs(world) == 0
+    sweeper(world.engine, world.model).sweep(PRINCIPAL_A)
+    report = world.standup_pass().sweep(PRINCIPAL_A)
+    assert report.counts["runs_completed"] == 1
+    assert ("K-1", "item_update") in _by(_signals(world))
+
+
+def test_a_notebook_that_cannot_be_read_skips_the_standup(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(self: FilesystemFileWorkspaceStore, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        raise OSError("synthetic read failure")
+
+    monkeypatch.setattr(FilesystemFileWorkspaceStore, "list_directory", broken)
+    report = world.standup_pass().sweep(PRINCIPAL_A)
+    assert report.counts["notebook_read_failed"] == 1
+    assert "runs_opened" not in report.counts and _runs(world) == 0
+
+
+def test_an_absent_notebook_is_no_notebook(world: World) -> None:
+    (world.root / NOTEBOOK_PATH).unlink()
+    report = world.standup_pass().sweep(PRINCIPAL_A)
+    assert "notebooks_read" not in report.counts and "notebook_read_failed" not in report.counts
+    assert report.counts["runs_completed"] == 1
+    assert ("K-1", "item_update") in _by(_signals(world))
+
+
+def test_the_pack_keeps_serving_the_last_complete_run_while_a_new_one_runs(world: World) -> None:
+    world.standup_pass().sweep(PRINCIPAL_A)
+    before = pack_payload(world.reads(), PRINCIPAL_A)
+    first_run = before["run"]["run_id"]  # type: ignore[index]
+    k1 = _by(_signals(world))[("K-1", "item_update")]
+    report = world.standup_pass(judge_model="judge:other", max_items=1).sweep(PRINCIPAL_A)
+    assert report.counts["runs_opened"] == 1 and "runs_completed" not in report.counts
+    during = pack_payload(world.reads(), PRINCIPAL_A)
+    assert during == before
+    # Decided while the new run is in flight (after it already drafted K-1 again).
+    review_payload(
+        world.reads(),
+        PRINCIPAL_A,
+        [{"signal_id": k1["signal_id"], "decision": "dismiss", "expected_version": 1}],
+        origin="client",
+        at=NOW,
+    )
+    world.standup_pass(judge_model="judge:other").sweep(PRINCIPAL_A)
+    after = pack_payload(world.reads(), PRINCIPAL_A)
+    assert after["run"]["run_id"] != first_run and after["run"]["complete"]  # type: ignore[index]
+    undecided = _signals(world)
+    assert {signal["run_id"] for signal in undecided} == {after["run"]["run_id"]}  # type: ignore[index]
+    assert ("K-1", "item_update") not in _by(undecided)
+    assert "K-1" not in [entry["item_key"] for entry in after["items"]]  # type: ignore[union-attr]
+    assert [entry["item_key"] for entry in after["unaddressed"]] == ["K-5"]  # type: ignore[union-attr]
+
+
+def _shown(page: dict[str, Any]) -> list[str]:
+    return [
+        str(entry.get("item_key") or entry["signal_id"])
+        for section in ("items", "new_items", "unaddressed")
+        for entry in page[section]
+    ]
+
+
+def test_paging_survives_reviews_and_refuses_a_superseded_run(world: World) -> None:
+    world.standup_pass().sweep(PRINCIPAL_A)
+    everything = _shown(pack_payload(world.reads(), PRINCIPAL_A, limit=100))
+    first = pack_payload(world.reads(), PRINCIPAL_A, limit=2)
+    review_payload(
+        world.reads(),
+        PRINCIPAL_A,
+        [
+            {"signal_id": entry["signal_id"], "decision": "apply", "expected_version": 1}
+            for entry in first["items"]  # type: ignore[attr-defined]
+        ],
+        origin="client",
+        at=NOW,
+    )
+    rest = pack_payload(world.reads(), PRINCIPAL_A, limit=100, cursor=first["next_cursor"])  # type: ignore[arg-type]
+    assert _shown(first) + _shown(rest) == everything
+    world.standup_pass(judge_model="judge:other").sweep(PRINCIPAL_A)
+    with pytest.raises(ConflictError):
+        pack_payload(world.reads(), PRINCIPAL_A, cursor=first["next_cursor"])  # type: ignore[arg-type]
+    with pytest.raises(InvalidRequestError):
+        pack_payload(world.reads(), PRINCIPAL_A, cursor="o2")
+
+
+def test_the_index_is_read_a_bounded_number_of_times_per_standup(world: World) -> None:
+    """One batched read per kind per standup, whatever the number of items."""
+    world.index_calls.clear()
+    world.standup_pass().sweep(PRINCIPAL_A)
+    four = dict(world.index_calls)
+    more = (
+        HEADER
+        + ROWS
+        + "".join(
+            f"K-{n},Extra item {n},Jo Sample,North,Open,,,,2026-11-20,,,,,Synthetic,"
+            "2026-12-04T10:00:00Z\r\n"
+            for n in range(10, 30)
+        )
+    )
+    _snapshot(world.engine, PRINCIPAL_A, more.encode(), date(2026, 12, 5), world.meeting_id)
+    sweeper(world.engine, world.model).sweep(PRINCIPAL_A)
+    world.index_calls.clear()
+    report = world.standup_pass().sweep(PRINCIPAL_A)
+    assert report.counts["items_read"] == 24 and report.counts["runs_completed"] == 1
+    assert dict(world.index_calls) == four
+    assert sum(four.values()) <= 5
+
+
+def test_one_failing_standup_never_starves_the_others(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    earlier = _meeting(world.engine, PRINCIPAL_A, datetime(2026, 12, 3, 13, 0, tzinfo=UTC))
+    other = LATER.replace(b"2026-12-04T10:00:00Z", b"2026-12-03T10:00:00Z")
+    _snapshot(world.engine, PRINCIPAL_A, other, date(2026, 12, 3), earlier)
+    sweeper(world.engine, world.model).sweep(PRINCIPAL_A)
+    original = StandupSignalPass._standup
+    seen: list[str] = []
+
+    def first_fails(self: StandupSignalPass, principal: str, meeting: Any, *rest: Any) -> None:  # noqa: ANN401
+        seen.append(meeting.meeting_id)
+        if len(seen) == 1:
+            raise RuntimeError("synthetic")
+        original(self, principal, meeting, *rest)
+
+    monkeypatch.setattr(StandupSignalPass, "_standup", first_fails)
+    report = world.standup_pass().sweep(PRINCIPAL_A)
+    assert seen == [world.meeting_id, earlier]
+    assert report.counts["standup_failed"] == 1 and report.counts["runs_completed"] == 1
+
+
+def test_the_export_carries_every_state_of_the_run(world: World) -> None:
+    world.standup_pass().sweep(PRINCIPAL_A)
+    k5 = _by(_signals(world))[("K-5", "unaddressed")]
+    review_payload(
+        world.reads(),
+        PRINCIPAL_A,
+        [{"signal_id": k5["signal_id"], "decision": "dismiss", "expected_version": 1}],
+        origin="client",
+        at=NOW,
+    )
+    with world.reads()() as store:
+        document = export_document(store, PRINCIPAL_A, None)
+    assert document is not None
+    states = {(s["item_key"], s["signal_kind"]): s["state"] for s in document["signals"]}  # type: ignore[attr-defined]
+    assert states[("K-5", "unaddressed")] == "dismissed"
+    assert states[("K-1", "item_update")] == "new"
+
+
+def test_a_standup_without_a_run_answers_only_its_id(world: World) -> None:
+    pack = pack_payload(world.reads(), PRINCIPAL_A, meeting_id=world.meeting_id)
+    assert pack["meeting"] == {"meeting_id": world.meeting_id}
+    assert pack["run"] is None and pack["items"] == []
+
+
+def test_new_settings_are_a_new_run(world: World) -> None:
+    world.standup_pass().sweep(PRINCIPAL_A)
+    report = world.standup_pass(match_threshold=0.7).sweep(PRINCIPAL_A)
+    assert report.counts["runs_opened"] == 1 and report.counts["runs_completed"] == 1

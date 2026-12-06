@@ -15,10 +15,13 @@ import pytest
 
 from my_pa.domain.meeting.standup_notebook import (
     NotebookSection,
+    best_title_match,
     is_notebook_transcription_name,
+    looks_like_action,
     normalise_title,
     parse_notebook,
     parse_project_map,
+    read_notebook,
     same_person,
     split_project_prefix,
     title_match_score,
@@ -114,6 +117,57 @@ def test_the_parser_never_raises_and_bounds_rows() -> None:
     assert len(parse_notebook(many)) == 2000
 
 
+def test_unreadable_row_like_lines_are_counted_never_guessed() -> None:
+    parsed = read_notebook(NOTEBOOK)
+    assert len(parsed.rows) == 7
+    assert parsed.unparsed == 1  # the row after `## Unreadable`, outside any page
+    broken = "## Page 1 — A B\n- Row 01 · no flags here\n- Row 02 · t | BLOCKED: no | DONE: no | CANCEL: no\n"
+    assert read_notebook(broken).unparsed == 1 and len(read_notebook(broken).rows) == 1
+
+
+@pytest.mark.parametrize(
+    ("heading", "page", "member"),
+    [
+        ("## Page 3 — Jo Sample", 3, "Jo Sample"),
+        ("## Page 3: Jo Sample", 3, "Jo Sample"),
+        ("## Page 3 of 5 — Jo Sample", 3, "Jo Sample"),
+        ("## Page 3 (Jo Sample)", 3, "Jo Sample"),
+        ("# Page 3 — Jo Sample", 3, "Jo Sample"),
+        ("## page 3 - Jo Sample (continued)", 3, "Jo Sample"),
+        ("## Page 3", 3, None),
+    ],
+)
+def test_page_headings_in_every_spelling(heading: str, page: int, member: str | None) -> None:
+    text = f"{heading}\n### Daily objectives\n- Row 01 · t | BLOCKED: no | DONE: no | CANCEL: no\n"
+    (row,) = parse_notebook(text)
+    assert (row.page, row.member) == (page, member)
+
+
+def test_a_continued_page_keeps_the_previous_member() -> None:
+    text = (
+        "## Page 3 — Jo Sample\n- Row 01 · a | BLOCKED: no | DONE: no | CANCEL: no\n"
+        "## Page 4 (continued)\n- Row 02 · b | BLOCKED: no | DONE: no | CANCEL: no\n"
+    )
+    assert [row.member for row in parse_notebook(text)] == ["Jo Sample", "Jo Sample"]
+
+
+def test_flag_and_confidence_tails_and_wrapped_rows_are_read() -> None:
+    text = (
+        "## Page 2 — Jo Sample\n### Daily objectives\n"
+        "- Row 01 · `SYN-0001`: (checkbox only) | BLOCKED: no | DONE: yes (faint tick) "
+        "| CANCEL: no | Confidence: medium — smudged\n"
+        "- Row 02 · `SYN-0002`: one long line that the\n"
+        "  transcription wrapped | BLOCKED: no | DONE: no | CANCEL: no\n"
+        "  | Confidence: high\n"
+        "- Row 03 · Order fence panels | Blocked: Yes | Done: no | Cancelled: no\n"
+    )
+    first, second, third = parse_notebook(text)
+    assert first.done and first.confidence == "medium"
+    assert second.text == "one long line that the transcription wrapped"
+    assert second.confidence == "high"
+    assert third.blocked and not third.cancel
+
+
 def test_transcription_file_names() -> None:
     assert is_notebook_transcription_name("20261204-tbr-standup.transcription.md")
     assert is_notebook_transcription_name("X Stand-Up.TRANSCRIPTION.md")
@@ -130,11 +184,74 @@ def test_title_match_score_ignores_prefix_case_and_punctuation() -> None:
     assert title_match_score(None, "x") == 0.0
 
 
-def test_same_person_tolerates_a_shortened_given_name() -> None:
-    assert same_person("Isabella Sample", "Bella Sample")
+def test_same_person_is_token_wise_and_exact() -> None:
     assert same_person("jo  sample", "Jo Sample")
+    assert same_person("Bobby", "Bobby Fetting")
+    assert same_person("Bobby Fetting", "bobby")
     assert not same_person("Jo Sample", "Jo Example")
     assert not same_person(None, "Jo Sample")
+    # Never a prefix, a suffix or a substring.
+    assert not same_person("Ann Sample", "Joann Sample")
+    assert not same_person("Dan", "Jordan")
+    assert not same_person("Jo", "John")
+    assert not same_person("Jo Sample", "John Sample")
+    assert not same_person("Isabella Sample", "Bella Sample")
+
+
+def test_speaker_labels_match_whole_name_tokens_only() -> None:
+    assert speaker_matches("Jo", "Jo Sample")
+    assert speaker_matches("Sample", "Jo Sample")
+    assert not speaker_matches("Jo", "John Sample")
+    assert not speaker_matches("Ann", "Joann Sample")
+    assert not speaker_matches("Speaker 2", "Jo Sample")
+
+
+def test_names_and_titles_fold_accents_and_keep_any_script() -> None:
+    assert same_person("José Núñez", "Jose Nunez")
+    assert normalise_title("Café — Fußweg") == "cafe fussweg"
+    assert normalise_title("Проверка насоса") == "проверка насоса"
+    assert title_match_score("Проверка насоса", "проверка  насоса!") == 1.0
+
+
+@pytest.mark.parametrize(
+    ("handwritten", "printed"),
+    [
+        ("Unit 401 punch list", "Unit 402 punch list"),
+        ("Fire alarm", "Fire sprinkler"),
+        ("Pool permit", "Pool heater permit"),
+        ("Call glazier", "Call plumber"),
+        ("Pump room ATP", "Submittal"),
+    ],
+)
+def test_titles_that_name_different_work_never_match(handwritten: str, printed: str) -> None:
+    assert title_match_score(handwritten, printed) == 0.0
+    assert best_title_match(handwritten, [("K-1", printed)], threshold=0.6) == (None, False)
+
+
+def test_a_shortened_or_misspelt_title_still_matches() -> None:
+    assert title_match_score("ALPHA: Fence permit to city", "Fence permit") >= 0.6
+    assert title_match_score("Pump rom ATP", "Pump room ATP") >= 0.9
+    assert title_match_score("Call the glazier", "call glazier") == 1.0
+
+
+def test_the_best_title_match_must_clear_the_runner_up() -> None:
+    candidates = [("K-1", "Fence permit"), ("K-2", "Crane date")]
+    assert best_title_match("Fence permit to city", candidates, threshold=0.6) == ("K-1", False)
+    twins = [("K-1", "Fence permit north"), ("K-2", "Fence permit south")]
+    assert best_title_match("Fence permit", twins, threshold=0.6) == (None, True)
+    assert best_title_match("Crane", [("K-2", "Tower crane date")], threshold=0.6) == (
+        None,
+        False,
+    )
+
+
+def test_a_notes_row_is_an_action_only_when_it_reads_as_one() -> None:
+    assert looks_like_action("Call the glazier")
+    assert looks_like_action("ALPHA: Send the RFI log")
+    assert looks_like_action("TODO pricing for gate")
+    assert not looks_like_action("Glazier was on site today")
+    assert not looks_like_action("Owner happy with mockup")
+    assert not looks_like_action(None)
 
 
 def test_project_vocabulary_prefers_a_code_and_needs_one_answer() -> None:
@@ -313,35 +430,52 @@ def test_excerpt_is_one_bounded_line() -> None:
 # --- paging -------------------------------------------------------------------------------
 
 
-def _units(count: int, size: int) -> list[tuple[str, dict[str, object]]]:
+def _units(count: int, size: int) -> list[tuple[tuple[int, int, str], str, dict[str, object]]]:
     return [
-        ("items", {"item_key": f"K{index}", "draft_update": "u" * size}) for index in range(count)
+        (
+            (0, index, f"{index:012x}"),
+            "items",
+            {"item_key": f"K{index}", "draft_update": "u" * size},
+        )
+        for index in range(count)
     ]
 
 
 def test_a_page_stays_inside_the_byte_budget_and_pages_cover_everything() -> None:
     units = _units(150, 1500)
     seen: list[object] = []
-    offset: int | None = 0
+    after: tuple[int, int, str] | None = None
     pages = 0
-    while offset is not None:
-        sections, offset = page_units(units, offset=offset, limit=200, reserved=600)
+    while True:
+        sections, after = page_units(units, after=after, limit=200, reserved=600)
         size = len(json.dumps(sections, separators=(",", ":")).encode()) + 600
         assert size <= MAX_PACK_PAGE_BYTES
         seen.extend(entry["item_key"] for entry in sections["items"])
         pages += 1
+        if after is None:
+            break
     assert seen == [f"K{index}" for index in range(150)]
     assert pages > 1
 
 
 def test_a_page_honours_the_unit_limit_and_always_moves() -> None:
-    sections, after = page_units(_units(10, 10), offset=0, limit=3)
-    assert len(sections["items"]) == 3 and after == 3
+    sections, after = page_units(_units(10, 10), after=None, limit=3)
+    assert len(sections["items"]) == 3 and after == (0, 2, f"{2:012x}")
     huge = _units(2, MAX_PACK_PAGE_BYTES * 2)
-    sections, after = page_units(huge, offset=0, limit=10)
-    assert len(sections["items"]) == 1 and after == 1
-    sections, after = page_units(_units(2, 1), offset=1, limit=10)
+    sections, after = page_units(huge, after=None, limit=10)
+    assert len(sections["items"]) == 1 and after == (0, 0, f"{0:012x}")
+    sections, after = page_units(_units(2, 1), after=(0, 0, f"{0:012x}"), limit=10)
     assert len(sections["items"]) == 1 and after is None
+
+
+def test_a_unit_gone_between_pages_shifts_nothing() -> None:
+    """Keyset paging: dropping a unit already shown (a decided signal) skips nothing."""
+    units = _units(6, 10)
+    first, after = page_units(units, after=None, limit=2)
+    assert [e["item_key"] for e in first["items"]] == ["K0", "K1"]
+    remaining = units[2:]  # K0 and K1 were decided and leave the pack
+    second, _ = page_units(remaining, after=after, limit=2)
+    assert [e["item_key"] for e in second["items"]] == ["K2", "K3"]
 
 
 # --- the replay harness -------------------------------------------------------------------

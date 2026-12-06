@@ -1170,27 +1170,64 @@ class SqlChunkRepository:
             )
         ]
 
+    def current_vectors(
+        self,
+        principal_id: str,
+        kind: SemanticSourceKind,
+        source_ids: Sequence[str],
+        *,
+        model: str,
+    ) -> dict[str, list[tuple[float, ...]]]:
+        """The stored vectors of each named source's current version under `model` (WP-SUS-2).
+
+        `source_vectors` for many sources in one batched read per 500 identifiers: a
+        source absent from the answer is not current, or its current version is not
+        indexed (yet) under `model`. Vectors in chunk order.
+        """
+        versions = self.current_versions(principal_id, kind, source_ids)
+        found: dict[str, list[tuple[float, ...]]] = {}
+        for batch in _batches(sorted(versions)):
+            rows = self._connection.execute(
+                principal_scoped(
+                    select(chunks.c.source_id, chunks.c.dims, chunks.c.vector),
+                    chunks,
+                    capture_context(principal_id),
+                )
+                .where(
+                    chunks.c.source_kind == kind.value,
+                    chunks.c.model == model,
+                    tuple_(chunks.c.source_id, chunks.c.source_version).in_(
+                        [(source_id, versions[source_id]) for source_id in batch]
+                    ),
+                )
+                .order_by(chunks.c.source_id, chunks.c.chunk_no)
+            ).all()
+            for row in rows:
+                found.setdefault(row.source_id, []).append(
+                    tuple(unpack_vector(row.vector, row.dims))
+                )
+        return found
+
     def nearest_chunks(
         self,
         principal_id: str,
-        query_vectors: Sequence[Sequence[float]],
+        queries: Mapping[str, Sequence[Sequence[float]]],
         *,
         model: str,
         kind: SemanticSourceKind,
         source_id: str,
-    ) -> list[ChunkScore]:
-        """Every chunk of one source, scored by its best cosine to any query vector (WP-SUS-2).
+    ) -> dict[str, list[ChunkScore]]:
+        """Every chunk of one source, scored per query set, in one read (WP-SUS-2).
 
-        The standup signal pass's transcript read: the chunks of one transcript
-        under `model`, each with its locator and text digest, best first (ties by
-        chunk number). The caller narrows them (a speaker's span) and shows the
-        nearest to the judge.
+        The standup signal pass's transcript read: the chunks of one transcript under
+        `model` are read once and, for each named set of query vectors (an item's own
+        vectors), each chunk scores its best cosine to any of them. Each set's answer
+        is best first (ties by chunk number), with locator and text digest; the
+        caller narrows it (a speaker's span) and shows the nearest to the judge.
         """
-        queries = [
-            unpack_vector(pack_vector(vector), len(vector)) for vector in query_vectors if vector
-        ]
-        if not queries:
-            return []
+        prepared = _queries(queries)
+        if not prepared:
+            return {}
         statement = principal_scoped(
             select(
                 chunks.c.chunk_no,
@@ -1207,47 +1244,51 @@ class SqlChunkRepository:
             chunks.c.model == model,
         )
         mul = operator.mul
-        scored: list[ChunkScore] = []
+        scored: dict[str, list[ChunkScore]] = {key: [] for key in prepared}
         for row in self._connection.execute(statement):
             stored = unpack_vector(row.vector, row.dims)
-            best = max(
-                (sum(map(mul, query, stored)) for query in queries if len(query) == row.dims),
-                default=None,
-            )
-            if best is not None:
-                scored.append(
-                    ChunkScore(
-                        chunk_no=row.chunk_no,
-                        score=best,
-                        locator=row.locator,
-                        text_digest=row.text_digest,
-                    )
+            for key, vectors in prepared.items():
+                best = max(
+                    (sum(map(mul, query, stored)) for query in vectors if len(query) == row.dims),
+                    default=None,
                 )
-        return sorted(scored, key=lambda chunk: (-chunk.score, chunk.chunk_no))
+                if best is not None:
+                    scored[key].append(
+                        ChunkScore(
+                            chunk_no=row.chunk_no,
+                            score=best,
+                            locator=row.locator,
+                            text_digest=row.text_digest,
+                        )
+                    )
+        return {
+            key: sorted(found, key=lambda chunk: (-chunk.score, chunk.chunk_no))
+            for key, found in scored.items()
+        }
 
     def nearest_among(
         self,
         principal_id: str,
-        query_vectors: Sequence[Sequence[float]],
+        queries: Mapping[str, Sequence[Sequence[float]]],
         *,
         model: str,
         kind: SemanticSourceKind,
         source_ids: Sequence[str],
         include_derived: bool = False,
-    ) -> list[SourceScore]:
-        """Each named source's best score against any query vector, best first (WP-SUS-2).
+    ) -> dict[str, list[SourceScore]]:
+        """Each named source's best score per query set, in one read (WP-SUS-2).
 
         `nearest_sources` for sources the caller has already chosen by identifier
-        (the mail linked to an item's Projects), not by Project: the same scoring,
-        the same dims and derived prefilters. Ties by source id.
+        (the mail linked to a standup's Projects), not by Project: the chunks are
+        read once (per 500 sources) and scored against every named set of query
+        vectors. The same dims and derived prefilters. Each set's answer is best
+        first, ties by source id.
         """
-        queries = [
-            unpack_vector(pack_vector(vector), len(vector)) for vector in query_vectors if vector
-        ]
-        if not queries or not source_ids:
-            return []
+        prepared = _queries(queries)
+        if not prepared or not source_ids:
+            return {}
         mul = operator.mul
-        best: dict[str, float] = {}
+        best: dict[str, dict[str, float]] = {key: {} for key in prepared}
         for batch in _batches(list(dict.fromkeys(source_ids))):
             statement = principal_scoped(
                 select(chunks.c.source_id, chunks.c.dims, chunks.c.vector),
@@ -1262,16 +1303,95 @@ class SqlChunkRepository:
                 statement = statement.where(chunks.c.derived == false())
             for row in self._connection.execute(statement):
                 stored = unpack_vector(row.vector, row.dims)
-                for query in queries:
-                    if len(query) != row.dims:
-                        continue
-                    score = sum(map(mul, query, stored))
-                    if score > best.get(row.source_id, -math.inf):
-                        best[row.source_id] = score
-        return [
-            SourceScore(source_kind=kind.value, source_id=source_id, score=score)
-            for source_id, score in sorted(best.items(), key=lambda item: (-item[1], item[0]))
-        ]
+                for key, vectors in prepared.items():
+                    for query in vectors:
+                        if len(query) != row.dims:
+                            continue
+                        score = sum(map(mul, query, stored))
+                        if score > best[key].get(row.source_id, -math.inf):
+                            best[key][row.source_id] = score
+        return {
+            key: [
+                SourceScore(source_kind=kind.value, source_id=source_id, score=score)
+                for source_id, score in sorted(found.items(), key=lambda item: (-item[1], item[0]))
+            ]
+            for key, found in best.items()
+        }
+
+    def nearest_each(
+        self,
+        principal_id: str,
+        queries: Mapping[str, Sequence[Sequence[float]]],
+        *,
+        model: str,
+        source_kinds: Sequence[SemanticSourceKind],
+        from_utc: datetime,
+        to_utc: datetime,
+    ) -> dict[str, NearestHit]:
+        """The one chunk nearest each named query set, in `[from_utc, to_utc)` (WP-SUS-2).
+
+        `nearest(..., limit=1)` for many query sets over one bounded read: the chunks
+        of `source_kinds` under `model` whose item time is in the window are read once
+        and scored against every set; each set keeps its best chunk (ties by kind,
+        source and chunk). Derived text is excluded. A set with no chunk is absent.
+        """
+        prepared = _queries(queries)
+        if not prepared or not source_kinds:
+            return {}
+        statement = principal_scoped(
+            select(
+                chunks.c.source_kind,
+                chunks.c.source_id,
+                chunks.c.chunk_no,
+                chunks.c.dims,
+                chunks.c.vector,
+            ),
+            chunks,
+            capture_context(principal_id),
+        ).where(
+            chunks.c.source_kind.in_([kind.value for kind in source_kinds]),
+            chunks.c.model == model,
+            chunks.c.derived == false(),
+            chunks.c.item_time >= from_utc,
+            chunks.c.item_time < to_utc,
+        )
+        mul = operator.mul
+        best: dict[str, _Scored] = {}
+        for row in self._connection.execute(statement):
+            stored = unpack_vector(row.vector, row.dims)
+            for key, vectors in prepared.items():
+                score = max(
+                    (sum(map(mul, query, stored)) for query in vectors if len(query) == row.dims),
+                    default=None,
+                )
+                if score is None:
+                    continue
+                candidate = _Scored(-score, row.source_kind, row.source_id, row.chunk_no)
+                held = best.get(key)
+                if held is None or candidate < held:
+                    best[key] = candidate
+        if not best:
+            return {}
+        details = self._chunk_details(principal_id, model, list(dict.fromkeys(best.values())))
+        answer: dict[str, NearestHit] = {}
+        for key, pick in best.items():
+            detail = details.get((pick.source_kind, pick.source_id, pick.chunk_no))
+            if detail is None:
+                continue
+            row = detail
+            answer[key] = NearestHit(
+                source_kind=pick.source_kind,
+                source_id=pick.source_id,
+                source_version=row.source_version,
+                chunk_no=pick.chunk_no,
+                score=-pick.negative_score,
+                item_time=row.item_time,
+                project_id=row.project_id,
+                locator=row.locator,
+                text_digest=row.text_digest,
+                derived=row.derived,
+            )
+        return answer
 
     def _chunk_details(
         self, principal_id: str, model: str, picks: Sequence[_Scored]
@@ -1336,3 +1456,14 @@ def _best_per_source(scored: Iterable[_Scored]) -> list[_Scored]:
         if held is None or item < held:
             best[key] = item
     return list(best.values())
+
+
+def _queries(
+    queries: Mapping[str, Sequence[Sequence[float]]],
+) -> dict[str, list[array[float]]]:
+    """Each named query set as float32 arrays (empty vectors and empty sets dropped)."""
+    prepared = {
+        key: [unpack_vector(pack_vector(vector), len(vector)) for vector in vectors if vector]
+        for key, vectors in queries.items()
+    }
+    return {key: vectors for key, vectors in prepared.items() if vectors}

@@ -6,9 +6,12 @@ through `principal_scope`: reads through `principal_scoped`, joins through
 inserts through `principal_bound_values`.
 
 **Runs.** One row per idempotency key (the Meeting, snapshot, transcript and
-notebook versions and every rule, prompt and model version): the pass resumes a
-`running` one unit at a time. Opening a run for a Meeting deletes the undecided
-signals of that Meeting's earlier runs (derived; the new run replaces them).
+notebook versions, every rule, prompt and model version and the pass's settings):
+the pass resumes a `running` one unit at a time. Opening a run deletes nothing:
+until it completes, the reads keep serving the Meeting's last complete run.
+Completing a run supersedes: it deletes the undecided signals of the Meeting's
+other runs, and its own undecided signals whose subject and kind were decided
+meanwhile (derived; the completed run replaces them).
 
 **Decisions are permanent.** A signal is written only when no `applied` or
 `dismissed` signal of the same Meeting, subject and kind exists (`written`), else
@@ -20,9 +23,9 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Any, Final
+from typing import Any, Final, cast
 
-from sqlalchemy import and_, delete, func, literal, or_, select, tuple_, update
+from sqlalchemy import Table, and_, delete, func, literal, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection, Row
 from sqlalchemy.exc import IntegrityError
@@ -381,7 +384,7 @@ class SqlStandupSignalStore:
         items_total: int,
         at: datetime,
     ) -> RunRow:
-        """The run for this key, opened when absent (older undecided signals go)."""
+        """The run for this key, opened when absent (nothing is superseded until it completes)."""
         context = capture_context(principal_id)
         values = principal_bound_values(
             {
@@ -404,21 +407,11 @@ class SqlStandupSignalStore:
             runs,
             context,
         )
-        written = self._connection.execute(
+        self._connection.execute(
             pg_insert(runs)
             .values(values)
             .on_conflict_do_nothing(constraint="one_standup_signal_run_per_key_and_principal")
-            .returning(runs.c.run_id)
-        ).first()
-        if written is not None:
-            self._connection.execute(
-                delete(sigs).where(
-                    partition_criterion(sigs, context),
-                    sigs.c.meeting_id == meeting_id,
-                    sigs.c.run_id != written.run_id,
-                    sigs.c.state == SignalState.NEW.value,
-                )
-            )
+        )
         found = self.run_by_key(principal_id, idempotency_key)
         if found is None:  # pragma: no cover - the insert or the conflict guarantees a row
             raise LookupError("run")
@@ -517,8 +510,9 @@ class SqlStandupSignalStore:
         return counts
 
     def complete_run(self, principal_id: str, run_id: str, at: datetime) -> None:
+        """Mark the run complete and supersede (module docstring), in one transaction."""
         context = capture_context(principal_id)
-        self._connection.execute(
+        meeting_id = self._connection.execute(
             update(runs)
             .where(partition_criterion(runs, context), runs.c.run_id == run_id)
             .values(
@@ -526,17 +520,48 @@ class SqlStandupSignalStore:
                 completed_at=func.greatest(runs.c.created_at, at),
                 updated_at=func.greatest(runs.c.created_at, at),
             )
+            .returning(runs.c.meeting_id)
+        ).scalar_one_or_none()
+        if meeting_id is None:
+            return
+        self._connection.execute(
+            delete(sigs).where(
+                partition_criterion(sigs, context),
+                sigs.c.meeting_id == meeting_id,
+                sigs.c.run_id != run_id,
+                sigs.c.state == SignalState.NEW.value,
+            )
+        )
+        decided = cast(Table, sigs.alias("decided_standup_signals"))
+        self._connection.execute(
+            delete(sigs).where(
+                partition_criterion(sigs, context),
+                sigs.c.run_id == run_id,
+                sigs.c.state == SignalState.NEW.value,
+                select(literal(1))
+                .select_from(decided)
+                .where(
+                    matching_partition_criterion(decided, sigs),
+                    decided.c.meeting_id == sigs.c.meeting_id,
+                    decided.c.subject_key == sigs.c.subject_key,
+                    decided.c.signal_kind == sigs.c.signal_kind,
+                    decided.c.state != SignalState.NEW.value,
+                )
+                .exists(),
+            )
         )
 
     # --- the reads --------------------------------------------------------------------
 
     def latest_run(self, principal_id: str, meeting_id: str | None) -> RunRow | None:
-        """The newest run of the Meeting (complete first), or of any Meeting when `None`."""
+        """The run the reads serve: the newest complete run of the Meeting (of the
+        latest standup with one when `None`), else the newest running one."""
         statement = principal_scoped(select(runs), runs, capture_context(principal_id))
         if meeting_id is not None:
             statement = statement.where(runs.c.meeting_id == meeting_id)
             order: tuple[Any, ...] = (
                 (runs.c.state == "complete").desc(),
+                runs.c.completed_at.desc().nulls_last(),
                 runs.c.created_at.desc(),
                 runs.c.run_id.desc(),
             )
@@ -547,20 +572,26 @@ class SqlStandupSignalStore:
                 and_(matching_partition_criterion(m, runs), m.c.meeting_id == runs.c.meeting_id),
             )
             order = (
-                m.c.start_at.desc(),
                 (runs.c.state == "complete").desc(),
+                m.c.start_at.desc(),
+                runs.c.completed_at.desc().nulls_last(),
                 runs.c.created_at.desc(),
                 runs.c.run_id.desc(),
             )
         row = self._connection.execute(statement.order_by(*order).limit(1)).first()
         return None if row is None else _run(row)
 
-    def run_signals(self, principal_id: str, run_id: str) -> list[dict[str, object]]:
-        """The undecided signals of one run, by subject and kind."""
+    def run_signals(
+        self, principal_id: str, run_id: str, *, decided: bool = False
+    ) -> list[dict[str, object]]:
+        """The undecided signals of one run (every state with `decided`), by subject and kind."""
+        statement = principal_scoped(select(sigs), sigs, capture_context(principal_id)).where(
+            sigs.c.run_id == run_id
+        )
+        if not decided:
+            statement = statement.where(sigs.c.state == SignalState.NEW.value)
         rows = self._connection.execute(
-            principal_scoped(select(sigs), sigs, capture_context(principal_id))
-            .where(sigs.c.run_id == run_id, sigs.c.state == SignalState.NEW.value)
-            .order_by(sigs.c.subject_key, sigs.c.signal_kind)
+            statement.order_by(sigs.c.subject_key, sigs.c.signal_kind)
         ).all()
         return [signal_payload(row) for row in rows]
 

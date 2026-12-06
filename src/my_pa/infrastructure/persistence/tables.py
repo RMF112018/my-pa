@@ -16539,7 +16539,8 @@ standup_signals = Table(
         name="a_standup_signal_draft_row_is_a_bounded_object",
     ),
     CheckConstraint(
-        "confidence IN ('notebook_confirmed', 'judge_high', 'judge_medium', 'judge_low')",
+        "confidence IN ('notebook_confirmed', 'judge_high', 'notebook_title_match', "
+        "'judge_medium', 'judge_low')",
         name="a_standup_signal_confidence_is_known",
     ),
     CheckConstraint(

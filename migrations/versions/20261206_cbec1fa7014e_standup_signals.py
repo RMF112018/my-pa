@@ -182,7 +182,8 @@ _SIGNALS_DDL: Final = """
       CONSTRAINT a_standup_signal_draft_row_is_a_bounded_object CHECK (draft_row IS NULL OR
         (jsonb_typeof(draft_row) = 'object' AND octet_length(draft_row::text) <= 4096)),
       CONSTRAINT a_standup_signal_confidence_is_known CHECK (confidence IN
-        ('notebook_confirmed', 'judge_high', 'judge_medium', 'judge_low')),
+        ('notebook_confirmed', 'judge_high', 'notebook_title_match', 'judge_medium',
+        'judge_low')),
       CONSTRAINT a_standup_signal_evidence_is_a_bounded_list CHECK (jsonb_typeof(evidence) =
         'array' AND jsonb_array_length(evidence) <= 6 AND octet_length(evidence::text) <= 8192),
       CONSTRAINT a_standup_signal_state_is_known CHECK (state IN ('new', 'applied',

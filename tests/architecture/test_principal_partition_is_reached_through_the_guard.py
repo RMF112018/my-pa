@@ -577,8 +577,9 @@ PER_MODULE_ONLY: Final = {
     "infrastructure/persistence/standup_signals.py": (
         "WP-SUS-2: every SELECT composes `principal_scoped` over the run, signal, Meeting, "
         "transcript and snapshot tables it reads (the Meeting-to-snapshot and "
-        "Meeting-to-transcript subqueries `matching_partition_criterion`), the run and "
-        "review UPDATEs and the superseded-signal DELETE `partition_criterion`, every "
+        "Meeting-to-transcript subqueries and the decided-signal subquery "
+        "`matching_partition_criterion`), the run and review UPDATEs and the "
+        "completing run's superseded-signal DELETEs `partition_criterion`, every "
         "INSERT `principal_bound_values`; the linked-message read is the Constraint "
         "signal module's own partitioned read."
     ),

@@ -3,7 +3,9 @@
 Pure and standard-library only: no file is read and nothing persists here. The
 input is the text of one notebook transcription (`<date>-tbr-standup.transcription.md`
 in the files workspace's annotated-notebook folder): a Markdown document with one
-`## Page N — <Member>` heading per handwritten page, `### <Section>` headings
+`## Page N — <Member>` heading per handwritten page (also `## Page N: <Member>`,
+`## Page N of M — <Member>`, `## Page N (<Member>)` and `# Page N — <Member>`; a
+`(continued)` page keeps the member of the page before), `### <Section>` headings
 inside it (`Weekly objectives`, `Daily objectives`, `Notes`, `Open action items`)
 and one bullet per transcribed row:
 
@@ -21,16 +23,30 @@ item by its title. The three flags and the confidence are read from the row's en
 so a `|` inside the text is kept.
 
 **Tolerant by rule.** The parser never raises on content: a line that is not a row
-is ignored, a row before any page heading has no member, an unknown flag spelling
-reads as `no`, a key `is_valid_item_key` refuses is no key, and reading stops after
-`MAX_ROWS` rows. Every text is stripped and cut to `MAX_ROW_TEXT_CHARS`.
+is ignored, a row wrapped over up to `MAX_CONTINUATION_LINES` following lines (that
+are not themselves a bullet or a heading) is read whole, a flag or confidence value
+is read by its first word (`yes (faint)` is yes), an unknown flag spelling reads as
+`no`, a key `is_valid_item_key` refuses is no key, and reading stops after
+`MAX_ROWS` rows. Every text is
+stripped and cut to `MAX_ROW_TEXT_CHARS`. A row-like line that still cannot be
+read (no flags, or before any page) is counted (`NotebookParse.unparsed`), never
+guessed.
 
-**Matching** (`title_match_score`, `same_person`). Titles are compared after
-normalisation (a leading project prefix removed, case folded, every run of
-characters outside letters and digits one space): the larger of the character
-sequence ratio and the token Dice coefficient. A person is the same when the
-family names agree and the given names agree or one is a shortening of the other
-(`Bella` / `Isabella`).
+**Matching** (`title_match_score`, `best_title_match`, `same_person`). Titles are
+compared after normalisation (a leading project prefix removed, Unicode
+compatibility-decomposed with its accents dropped, case folded, every run of
+non-word characters one space, in any script). Two titles whose number tokens
+differ never match (`Unit 401` / `Unit 402`); otherwise the shorter title's
+content words (stop words aside) must appear as one contiguous run in the
+longer's, a word matching when it is equal or a near spelling of three letters or
+more (`Fence permit` / `Fence permit to city`, not `Pool permit` / `Pool heater
+permit`), unless the two whole titles are near spellings of each other. The score
+is then the larger of the character sequence ratio and the word Dice coefficient.
+`best_title_match` takes the best candidate only when it clears the threshold
+and leads the runner-up by `MATCH_MARGIN`. A person is the same when every name
+token agrees exactly: first and family name, or a lone given name against a
+full name's first (`Bobby` / `Bobby Fetting`); never a prefix or a suffix (`Jo` is
+not `John`, `Ann` is not `Joann`).
 """
 
 from __future__ import annotations
@@ -46,17 +62,24 @@ from typing import Final
 from my_pa.domain.meeting.standup_list import is_valid_item_key
 
 __all__ = [
+    "MATCH_MARGIN",
+    "MAX_CONTINUATION_LINES",
     "MAX_NOTEBOOK_CHARS",
     "MAX_ROWS",
     "MAX_ROW_TEXT_CHARS",
     "NOTEBOOK_PARSER_VERSION",
+    "NotebookParse",
     "NotebookRow",
     "NotebookSection",
     "ProjectVocabulary",
+    "best_title_match",
     "is_notebook_transcription_name",
+    "looks_like_action",
+    "name_tokens",
     "normalise_title",
     "parse_notebook",
     "parse_project_map",
+    "read_notebook",
     "same_person",
     "split_project_prefix",
     "title_match_score",
@@ -70,16 +93,28 @@ MAX_NOTEBOOK_CHARS: Final = 512 * 1024
 MAX_ROWS: Final = 2000
 #: The longest row text kept.
 MAX_ROW_TEXT_CHARS: Final = 500
+#: The most lines a wrapped row may continue over.
+MAX_CONTINUATION_LINES: Final = 3
+#: How far the best title match must lead the runner-up to be taken.
+MATCH_MARGIN: Final = 0.1
+#: Two whole titles this alike are near spellings of each other.
+_NEAR_SPELLING: Final = 0.85
+#: Two words this alike (three letters or more, no digit) are the same word.
+_NEAR_WORD: Final = 0.8
 
 _PAGE: Final = re.compile(
-    r"\A##\s+Page\s+(?P<page>\d{1,4})\s*(?:[\u2014\u2013-]+\s*(?P<member>.+?))?\s*\Z"
+    r"\A#{1,2}\s+Page\s+(?P<page>\d{1,4})(?:\s+of\s+\d{1,4})?\s*"
+    r"(?:[:\u2014\u2013-]+\s*(?P<member>.+?)|\((?P<paren>[^)]{1,120})\)\s*)?\s*\Z",
+    re.IGNORECASE,
 )
+_CONTINUED: Final = re.compile(r"\s*\(?\s*cont(?:inued|'d|d)?\.?\s*\)?\s*\Z", re.IGNORECASE)
 _OTHER_H2: Final = re.compile(r"\A##\s")
 _SECTION: Final = re.compile(r"\A###\s+(?P<name>.+?)\s*\Z")
 _ROW: Final = re.compile(r"\A[-*]\s+Row\s+(?P<label>\+?\d{1,3})\s*(?P<rest>.*)\Z")
 _FLAGS: Final = re.compile(
-    r"\A(?P<body>.*?)\s*\|\s*BLOCKED:\s*(?P<blocked>\w+)\s*\|\s*DONE:\s*(?P<done>\w+)"
-    r"\s*\|\s*CANCEL:\s*(?P<cancel>\w+)\s*(?:\|\s*Confidence:\s*(?P<confidence>\w+)\s*)?\Z",
+    r"\A(?P<body>.*?)\s*\|\s*BLOCKED\s*:\s*(?P<blocked>[^|]*?)\s*\|\s*DONE\s*:\s*(?P<done>[^|]*?)"
+    r"\s*\|\s*CANCEL(?:LED)?\s*:\s*(?P<cancel>[^|]*?)\s*"
+    r"(?:\|\s*Confidence\s*:\s*(?P<confidence>[^|]*?)\s*)?(?:\|[^|]*)?\Z",
     re.IGNORECASE,
 )
 _KEYED: Final = re.compile(r"\A`(?P<key>[^`]{1,80})`\s*:?\s*(?P<text>.*)\Z")
@@ -88,7 +123,54 @@ _PRINTED: Final = re.compile(
 )
 _CHECKBOX_ONLY: Final = "(checkbox only)"
 _PREFIX: Final = re.compile(r"\A(?P<code>[A-Za-z]{2,6})\s*:\s*(?P<rest>.+)\Z")
-_NOT_ALNUM: Final = re.compile(r"[^0-9a-z]+")
+_NON_WORD: Final = re.compile(r"[\W_]+")
+_STOP_WORDS: Final = frozenset(
+    {"a", "an", "and", "at", "for", "in", "of", "on", "per", "re", "the", "to", "with"}
+)
+#: A Notes row is an action item when its first word (after a project code) is one
+#: of these imperatives or markers; any other Notes row is a note, not a new item.
+_ACTION_WORDS: Final = frozenset(
+    {
+        "action",
+        "ai",
+        "approve",
+        "ask",
+        "book",
+        "call",
+        "chase",
+        "check",
+        "confirm",
+        "contact",
+        "coordinate",
+        "draft",
+        "email",
+        "finalize",
+        "finalise",
+        "fix",
+        "follow",
+        "get",
+        "inspect",
+        "install",
+        "issue",
+        "meet",
+        "order",
+        "pay",
+        "prepare",
+        "reach",
+        "request",
+        "review",
+        "schedule",
+        "send",
+        "set",
+        "sign",
+        "submit",
+        "text",
+        "todo",
+        "track",
+        "update",
+        "verify",
+    }
+)
 _TRANSCRIPTION_NAME: Final = re.compile(r"\A[^/]*stand[-_ ]?up[^/]*\.transcription\.md\Z", re.I)
 _CONFIDENCES: Final = frozenset({"high", "medium", "low"})
 
@@ -109,6 +191,14 @@ _SECTIONS: Final[Mapping[str, NotebookSection]] = {
     "notes": NotebookSection.NOTES,
     "openactionitems": NotebookSection.OPEN_ACTIONS,
 }
+
+
+@dataclass(frozen=True, slots=True)
+class NotebookParse:
+    """The rows of one transcription and how many row-like lines could not be read."""
+
+    rows: tuple[NotebookRow, ...]
+    unparsed: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,8 +237,13 @@ def _clean(text: str) -> str | None:
     return value[:MAX_ROW_TEXT_CHARS]
 
 
+def _first_word(value: str | None) -> str:
+    words = _fold(value or "").replace("[", " ").replace("]", " ").split()
+    return words[0].strip(".,;:!") if words else ""
+
+
 def _flag(value: str | None) -> bool:
-    return (value or "").strip().lower() in {"yes", "y", "true", "x"}
+    return _first_word(value) in {"yes", "y", "true", "x", "\u2713", "\u2714", "\u2611"}
 
 
 def _row(
@@ -175,7 +270,7 @@ def _row(
     if tail is not None:
         printed = _clean(tail.group("ref"))
         body = body[: tail.start()]
-    confidence = (flags.group("confidence") or "").lower() or None
+    confidence = _first_word(flags.group("confidence")) or None
     return NotebookRow(
         row_no=row_no,
         page=page,
@@ -192,40 +287,85 @@ def _row(
     )
 
 
+def _page_member(heading: re.Match[str], previous: str | None) -> str | None:
+    """The page's member; a `(continued)` page keeps the previous page's."""
+    raw = heading.group("member") or heading.group("paren") or ""
+    stripped = _CONTINUED.sub("", raw) if _CONTINUED.search(raw) else raw
+    if raw and not stripped.strip():
+        return previous
+    return _clean(stripped)
+
+
 def parse_notebook(text: str) -> tuple[NotebookRow, ...]:
     """Every row of one transcription, in document order (see the module docstring)."""
+    return read_notebook(text).rows
+
+
+def read_notebook(text: str) -> NotebookParse:
+    """Every row of one transcription and the count of row-like lines it could not read."""
     rows: list[NotebookRow] = []
+    unparsed = 0
     page: int | None = None
     member: str | None = None
     section = NotebookSection.OTHER
+    pending: list[str] = []
+
+    def flush() -> None:
+        nonlocal unparsed
+        if not pending:
+            return
+        joined = " ".join(pending)
+        pending.clear()
+        matched = _ROW.match(joined)
+        row = (
+            _row(matched, len(rows) + 1, page, member, section)
+            if matched is not None and page is not None
+            else None
+        )
+        if row is None:
+            unparsed += 1
+        else:
+            rows.append(row)
+
     for raw in text[:MAX_NOTEBOOK_CHARS].splitlines():
+        if len(rows) >= MAX_ROWS:
+            break
         line = raw.strip()
         if not line:
+            flush()
             continue
         heading = _PAGE.match(line)
         if heading is not None:
+            flush()
             page = int(heading.group("page"))
-            member = _clean(heading.group("member") or "")
+            member = _page_member(heading, member)
             section = NotebookSection.OTHER
             continue
         if _OTHER_H2.match(line):
+            flush()
             page, member, section = None, None, NotebookSection.OTHER
             continue
         named = _SECTION.match(line)
         if named is not None:
+            flush()
             section = _SECTIONS.get(
-                _NOT_ALNUM.sub("", named.group("name").lower()), NotebookSection.OTHER
+                _NON_WORD.sub("", _fold(named.group("name"))), NotebookSection.OTHER
             )
             continue
-        matched = _ROW.match(line)
-        if matched is None or page is None:
+        if _ROW.match(line) is not None:
+            flush()
+            pending.append(line)
             continue
-        row = _row(matched, len(rows) + 1, page, member, section)
-        if row is not None:
-            rows.append(row)
-            if len(rows) >= MAX_ROWS:
-                break
-    return tuple(rows)
+        if (
+            pending
+            and len(pending) <= MAX_CONTINUATION_LINES
+            and not line.startswith(("#", "- ", "* "))
+        ):
+            pending.append(line)
+            continue
+        flush()
+    flush()
+    return NotebookParse(rows=tuple(rows[:MAX_ROWS]), unparsed=unparsed)
 
 
 # --- titles and people -------------------------------------------------------------
@@ -239,47 +379,110 @@ def split_project_prefix(title: str) -> tuple[str | None, str]:
     return match.group("code").upper(), match.group("rest").strip()
 
 
+def _fold(text: str) -> str:
+    """Compatibility-decomposed, accents (combining marks) dropped, case folded."""
+    decomposed = unicodedata.normalize("NFKD", text).casefold()
+    return "".join(char for char in decomposed if not unicodedata.combining(char))
+
+
 def normalise_title(title: str | None) -> str:
-    """Case folded, project prefix removed, every non-alphanumeric run one space."""
+    """Folded (`_fold`), project prefix removed, every non-word run one space (any script)."""
     if not title:
         return ""
     _, rest = split_project_prefix(unicodedata.normalize("NFKC", title))
-    return " ".join(_NOT_ALNUM.sub(" ", rest.casefold()).split())
+    return " ".join(_NON_WORD.sub(" ", _fold(rest)).split())
+
+
+def _has_digit(token: str) -> bool:
+    return any(char.isdigit() for char in token)
+
+
+def _same_word(left: str, right: str) -> bool:
+    if left == right:
+        return True
+    if _has_digit(left) or _has_digit(right) or min(len(left), len(right)) < 3:
+        return False
+    return difflib.SequenceMatcher(None, left, right, autojunk=False).ratio() >= _NEAR_WORD
+
+
+def _contiguous(short: Sequence[str], long: Sequence[str]) -> bool:
+    """Whether `short`'s words appear, in order and adjacent, somewhere in `long`."""
+    width = len(short)
+    return any(
+        all(_same_word(a, b) for a, b in zip(short, long[start : start + width], strict=True))
+        for start in range(len(long) - width + 1)
+    )
 
 
 def title_match_score(left: str | None, right: str | None) -> float:
-    """0..1: the larger of the sequence ratio and the token Dice coefficient."""
+    """0..1; `0` when the number tokens differ or the words do not line up (module docstring)."""
     a, b = normalise_title(left), normalise_title(right)
     if not a or not b:
         return 0.0
     if a == b:
         return 1.0
+    words_a, words_b = a.split(), b.split()
+    if {w for w in words_a if _has_digit(w)} != {w for w in words_b if _has_digit(w)}:
+        return 0.0
     ratio = difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
-    ta, tb = set(a.split()), set(b.split())
-    dice = 2 * len(ta & tb) / (len(ta) + len(tb))
+    content_a = [w for w in words_a if w not in _STOP_WORDS] or words_a
+    content_b = [w for w in words_b if w not in _STOP_WORDS] or words_b
+    short, long = sorted((content_a, content_b), key=len)
+    if not _contiguous(short, long) and ratio < _NEAR_SPELLING:
+        return 0.0
+    set_a, set_b = set(content_a), set(content_b)
+    dice = 2 * len(set_a & set_b) / (len(set_a) + len(set_b))
     return max(ratio, dice)
 
 
-def _name_tokens(name: str | None) -> list[str]:
+def best_title_match(
+    title: str | None,
+    candidates: Sequence[tuple[str, str | None]],
+    *,
+    threshold: float,
+    margin: float = MATCH_MARGIN,
+) -> tuple[str | None, bool]:
+    """The key of the one candidate `title` names, and whether the choice was ambiguous.
+
+    `(key, False)` when the best candidate scores at least `threshold` and leads
+    the runner-up by at least `margin`; `(None, True)` when it clears the threshold
+    but not the margin; `(None, False)` when nothing clears the threshold.
+    """
+    scored = sorted(
+        ((title_match_score(title, other), key) for key, other in candidates),
+        key=lambda pair: (-pair[0], pair[1]),
+    )
+    if not scored or scored[0][0] < threshold:
+        return None, False
+    if len(scored) > 1 and scored[0][0] - scored[1][0] < margin:
+        return None, True
+    return scored[0][1], False
+
+
+def name_tokens(name: str | None) -> list[str]:
+    """A person's name as folded word tokens (any script)."""
     return normalise_title(name).split() if name else []
 
 
 def same_person(left: str | None, right: str | None) -> bool:
-    """Same family name, and the same given name or one a shortening of the other."""
-    a, b = _name_tokens(left), _name_tokens(right)
+    """Every name token agrees exactly (module docstring): never a prefix or a suffix."""
+    a, b = name_tokens(left), name_tokens(right)
     if not a or not b:
         return False
     if a == b:
         return True
-    if len(a) < 2 or len(b) < 2 or a[-1] != b[-1]:
+    if len(a) == 1 or len(b) == 1:
+        return a[0] == b[0]
+    return a[0] == b[0] and a[-1] == b[-1]
+
+
+def looks_like_action(text: str | None) -> bool:
+    """Whether a Notes row reads as an action item: its first word an imperative or marker."""
+    if not text:
         return False
-    first_a, first_b = a[0], b[0]
-    return (
-        first_a.startswith(first_b)
-        or first_b.startswith(first_a)
-        or first_a.endswith(first_b)
-        or first_b.endswith(first_a)
-    )
+    _, rest = split_project_prefix(text)
+    words = normalise_raw(rest).split()
+    return bool(words) and words[0] in _ACTION_WORDS
 
 
 # --- project vocabulary -------------------------------------------------------------
@@ -316,8 +519,8 @@ class ProjectVocabulary:
 
 
 def normalise_raw(text: str) -> str:
-    """Case folded, every non-alphanumeric run one space (no prefix removed)."""
-    return " ".join(_NOT_ALNUM.sub(" ", unicodedata.normalize("NFKC", text).casefold()).split())
+    """Folded (`_fold`), every non-word run one space (no prefix removed)."""
+    return " ".join(_NON_WORD.sub(" ", _fold(text)).split())
 
 
 def _codes(terms: Sequence[str]) -> set[str]:

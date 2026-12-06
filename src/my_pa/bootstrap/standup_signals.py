@@ -6,8 +6,9 @@ PYTHONPATH=src python -m my_pa.bootstrap.standup_signals export MEETING_ID|lates
 ```
 
 An operator command, not a capability. `run` is one signal pass now (it needs
-`MY_PA_LOCAL_MODEL_ENABLED`); it prints the pass's counts only. `export` prints the
-latest run's signals of a standup as one JSON document, the input the replay
+`MY_PA_LOCAL_MODEL_ENABLED`); it prints the pass's counts only. `export` prints
+every signal of the run the pack serves for a standup, in every review state
+(`new`, `applied`, `dismissed`), as one JSON document, the input the replay
 harness (`scripts/standup_signal_replay.py`) reads; it carries drafted text, so
 write it outside the repository. Any failure prints `{"refused": "run_failed"}`
 only: no traceback and no database error text.
@@ -17,15 +18,15 @@ from __future__ import annotations
 
 import argparse
 import json
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 
 from sqlalchemy import Engine
 from sqlalchemy.engine import Connection
 
 from my_pa.application.standup_signals import StandupSignalPass, StandupSignalSettings
 from my_pa.bootstrap.communications_ingest import ingest_workspace_stores
-from my_pa.bootstrap.gateway import local_principal
+from my_pa.bootstrap.gateway import local_principal, standup_signal_sessions
 from my_pa.bootstrap.local_model import local_model
 from my_pa.bootstrap.settings import Settings, load_settings
 from my_pa.domain.meeting.standup_notebook import parse_project_map
@@ -33,20 +34,22 @@ from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.persistence.embedding_chunks import SqlChunkRepository
 from my_pa.infrastructure.persistence.standup_signals import SqlStandupSignalStore
 
-__all__ = ["main", "standup_signal_pass", "standup_signal_store"]
+__all__ = ["export_document", "main", "standup_signal_pass"]
 
 
-def standup_signal_store(
-    engine: Engine,
-) -> Callable[[], AbstractContextManager[SqlStandupSignalStore]]:
-    """One transaction per session over the signal tables (`standup_signals.*`)."""
-
-    @contextmanager
-    def session() -> Iterator[SqlStandupSignalStore]:
-        with engine.begin() as connection:
-            yield SqlStandupSignalStore(connection)
-
-    return session
+def export_document(
+    store: SqlStandupSignalStore, principal_id: str, meeting_id: str | None
+) -> dict[str, object] | None:
+    """The served run of a standup (the latest when `None`) and all its signals, any state."""
+    run = store.latest_run(principal_id, meeting_id)
+    if run is None:
+        return None
+    return {
+        "meeting_id": run.meeting_id,
+        "run_id": run.run_id,
+        "snapshot_id": run.snapshot_id,
+        "signals": store.run_signals(principal_id, run.run_id, decided=True),
+    }
 
 
 class _StandupSession:
@@ -117,20 +120,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             report = standup_signal_pass(settings, engine).sweep(principal)
             _print({"counts": dict(report.counts)})
             return 0
-        with standup_signal_store(engine)() as store:
+        with standup_signal_sessions(engine)() as store:
             meeting = None if args.meeting_id == "latest" else args.meeting_id
-            run = store.latest_run(principal, meeting)
-            if run is None:
-                _print({"refused": "no_run"})
-                return 1
-            _print(
-                {
-                    "meeting_id": run.meeting_id,
-                    "run_id": run.run_id,
-                    "snapshot_id": run.snapshot_id,
-                    "signals": store.run_signals(principal, run.run_id),
-                }
-            )
+            document = export_document(store, principal, meeting)
+        if document is None:
+            _print({"refused": "no_run"})
+            return 1
+        _print(document)
         return 0
     except Exception:
         _print({"refused": "run_failed"})

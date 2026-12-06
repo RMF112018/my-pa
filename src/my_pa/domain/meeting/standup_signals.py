@@ -19,7 +19,7 @@ the item's own prior updates), and this module fixes:
 * the draft shapes: the `MM/DD: ` update line, the whole-row draft of a new item
   (raised the meeting date, due `NEW_ITEM_DUE_DAYS` calendar days later), the
   evidence entry and its 300-character excerpt;
-* the paging of an update pack under a byte budget (`page_units`).
+* the keyset paging of an update pack under a byte budget (`page_units`).
 
 Changing a prompt's text, its version or a cut length is a new prompt version;
 a signal run is keyed by them, so the pass reads every standup again.
@@ -34,6 +34,8 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from enum import StrEnum
 from typing import Final
+
+from my_pa.domain.meeting.standup_notebook import name_tokens, same_person
 
 __all__ = [
     "EXCERPT_CHARS",
@@ -160,10 +162,16 @@ MAX_REVIEW_BATCH: Final = 100
 
 
 class Confidence(StrEnum):
-    """How strong a signal's evidence is, strongest first."""
+    """How strong a signal's evidence is, strongest first.
+
+    `notebook_confirmed` is a notebook row that names the item by its key;
+    `notebook_title_match` a handwritten row matched to the item by its title
+    (a judgement, ranked with `judge_medium`).
+    """
 
     NOTEBOOK_CONFIRMED = "notebook_confirmed"
     JUDGE_HIGH = "judge_high"
+    NOTEBOOK_TITLE_MATCH = "notebook_title_match"
     JUDGE_MEDIUM = "judge_medium"
     JUDGE_LOW = "judge_low"
 
@@ -520,30 +528,39 @@ def _size(value: object) -> int:
     return len(json.dumps(value, separators=(",", ":"), default=str, ensure_ascii=False).encode())
 
 
-def page_units(
-    units: Sequence[tuple[str, Mapping[str, object]]],
+def page_units[K: tuple[object, ...]](
+    units: Sequence[tuple[K, str, Mapping[str, object]]],
     *,
-    offset: int,
+    after: K | None,
     limit: int,
     budget: int = MAX_PACK_PAGE_BYTES,
     reserved: int = 0,
-) -> tuple[dict[str, list[Mapping[str, object]]], int | None]:
-    """One page of `(section, entry)` units from `offset`: at most `limit` units and at
-    most `budget` bytes of compact JSON (with `reserved` bytes already spent on the
-    page's header), always at least one unit. Answers the sections and the next offset
-    (`None` at the end)."""
+) -> tuple[dict[str, list[Mapping[str, object]]], K | None]:
+    """One keyset page of `(key, section, entry)` units, sorted by key.
+
+    The page starts at the first unit whose key is greater than `after` (the start
+    when `None`), so a unit that drops out between two pages (a signal decided in
+    between) shifts nothing. At most `limit` units and at most `budget` bytes of
+    compact JSON (with `reserved` bytes already spent on the page's header), always
+    at least one unit. Answers the sections and the last key shown when more
+    follow (`None` at the end).
+    """
+    ordered = sorted(units, key=lambda unit: unit[0])
+    start = 0
+    if after is not None:
+        start = next((i for i, unit in enumerate(ordered) if unit[0] > after), len(ordered))
     sections: dict[str, list[Mapping[str, object]]] = {}
     spent = reserved
-    index = offset
-    while index < len(units) and index - offset < limit:
-        name, entry = units[index]
+    index = start
+    while index < len(ordered) and index - start < limit:
+        _, name, entry = ordered[index]
         cost = _size(entry) + 1 + (len(name) + 6 if name not in sections else 0)
-        if index > offset and spent + cost > budget:
+        if index > start and spent + cost > budget:
             break
         sections.setdefault(name, []).append(entry)
         spent += cost
         index += 1
-    return sections, (index if index < len(units) else None)
+    return sections, (ordered[index - 1][0] if index < len(ordered) else None)
 
 
 # --- speaker spans -----------------------------------------------------------------------
@@ -552,33 +569,23 @@ _UTTERANCE: Final = re.compile(
     r"\A\s*\[(?:\d{1,4}:)?\d{1,5}:[0-5]\d\]\s*(?:(?P<speaker>[^:\n]{1,80}):)?"
 )
 _HEADING: Final = re.compile(r"\A\s*#{1,6}\s+(?P<title>.+?)\s*\Z")
-_NAME_SPLIT: Final = re.compile(r"[^0-9a-z]+")
-
-
-def _tokens(name: str) -> list[str]:
-    return [token for token in _NAME_SPLIT.split(name.casefold()) if token]
 
 
 def speaker_matches(speaker: str | None, member: str | None) -> bool:
     """Whether a transcript speaker label or section heading names the member.
 
-    The whole name, or one of its tokens alone (`Bobby`, `Fetting`), or a given name
-    that is a shortening of the member's (`Bella` for `Isabella`). `Speaker 2` and
-    the like name nobody.
+    Token-wise and exact: the same person (`same_person`), or one of the member's
+    name tokens alone (`Bobby`, `Fetting`). Never a prefix, a suffix or a
+    substring (`Jo` is not `John`). `Speaker 2` and the like name nobody.
     """
     if not speaker or not member:
         return False
-    said, named = _tokens(speaker), _tokens(member)
+    said, named = name_tokens(speaker), name_tokens(member)
     if not said or not named or said[0] == "speaker":
         return False
-    if said == named:
-        return True
     if len(said) == 1:
-        token = said[0]
-        return len(token) >= 2 and any(
-            token == part or (len(token) >= 4 and part.endswith(token)) for part in named
-        )
-    return said[-1] == named[-1] and (said[0] in named[0] or named[0] in said[0])
+        return said[0] in named
+    return same_person(speaker, member)
 
 
 def member_spans(text: str, member: str | None) -> list[tuple[int, int]]:

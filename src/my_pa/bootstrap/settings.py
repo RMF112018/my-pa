@@ -891,6 +891,10 @@ class Settings(StrictModel):
     #: outlasting the pass, or every chunk unusable; a sleeping model is never
     #: counted), env `MY_PA_PREP_EXTRACTION_MAX_ATTEMPTS`, 1..20, default 3.
     prep_extraction_max_attempts: int = Field(default=3, ge=1, le=20)
+    #: Hours a `gave_up` extraction stands before the step clears it and tries the
+    #: record afresh, attempts reset (a fixed judge model recovers on its own), env
+    #: `MY_PA_PREP_EXTRACTION_GAVE_UP_RETRY_HOURS`, 1..720, default 24.
+    prep_extraction_gave_up_retry_hours: int = Field(default=24, ge=1, le=720)
     #: The off-hours window, env `MY_PA_PREP_EXTRACTION_WINDOW`, `HH:MM-HH:MM`
     #: (may wrap midnight), default `20:00-06:00`.
     prep_extraction_window: str = "20:00-06:00"

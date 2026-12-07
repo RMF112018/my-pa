@@ -46,6 +46,24 @@ After `MY_PA_PREP_EXTRACTION_MAX_ATTEMPTS` (default 3) counted failures the
 row is `gave_up`: not tried again under that key, and the plan shows it in
 `extraction_pending` with its state and last reason. Only counts are reported.
 
+**Systemic faults (D-1).** A per-call failure (`model_call_failed`) is counted
+at once only when a judge call of the same pass has already answered (usable
+or not). Before that it is held: the first answer of the pass counts every
+held failure; a pass that ends having started exactly one record counts that
+record's held failure (it failed alone, so a lone poisoned record still reaches
+`gave_up`); otherwise held failures end uncounted (`failures_uncounted`). When
+`SYSTEMIC_FAILURE_RECORDS` (2) records have failed per call with no answer yet,
+the step asks the judge one synthetic probe (a counted `judge_calls`,
+`probe_calls`): an answered probe proves the judge works, the held failures are
+counted and the pass goes on; a failing probe ends the pass with nothing
+counted, `systemic_failure` set (reason `model_call_failed`) — a judge model not
+pulled, misspelled or unable to load, while `/api/version` still answers.
+`deadline` and `all_chunks_bad` failures are counted as before.
+
+**Cool-down (D-1).** Each pass first deletes this partition's `gave_up` rows
+last changed more than `MY_PA_PREP_EXTRACTION_GAVE_UP_RETRY_HOURS` (default 24)
+ago (`gave_up_cleared`), so the records are tried afresh with attempts reset.
+
 **Bounds.** At most `MAX_MEETINGS_PER_PASS` upcoming Meetings and
 `MAX_RECORDS_PER_PASS` records per pass; a record is read up to
 `MAX_JUDGE_CHUNKS` x `MAX_JUDGE_CHUNK_CHARACTERS` characters. Reads run in short
@@ -95,8 +113,10 @@ from my_pa.domain.meeting.prep_plan import (
 from my_pa.domain.source.registry import issue_identifier
 
 __all__ = [
+    "DEFAULT_GAVE_UP_RETRY_HOURS",
     "MAX_MEETINGS_PER_PASS",
     "MAX_RECORDS_PER_PASS",
+    "SYSTEMIC_FAILURE_RECORDS",
     "PrepExtractionBudget",
     "PrepExtractionReport",
     "PrepExtractionSweep",
@@ -109,6 +129,17 @@ MAX_RECORDS_PER_PASS = 40
 _RECORD_CHARACTERS = MAX_JUDGE_CHUNKS * MAX_JUDGE_CHUNK_CHARACTERS
 #: The daytime horizon: only Meetings this soon.
 _DAYTIME_HORIZON = timedelta(hours=24)
+#: D-1: when this many records fail per call at the start of a pass, before any
+#: judge call of the pass has answered, the step asks the judge one synthetic
+#: probe. A failing probe is a systemic fault (the judge model not pulled or
+#: misspelled, the server unable to load it): the pass ends uncounted. An
+#: answered probe proves the judge works, so the failures are the records' own.
+SYSTEMIC_FAILURE_RECORDS = 2
+#: The probe's synthetic excerpt: no record text, nothing to extract.
+_PROBE_TITLE = "Synthetic probe"
+_PROBE_TEXT = "Synthetic probe line with nothing to extract."
+#: How long a `gave_up` row stands before the step tries the record afresh.
+DEFAULT_GAVE_UP_RETRY_HOURS = 24
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +154,8 @@ class PrepExtractionBudget:
     zone: ZoneInfo
     #: Counted failures before a record is `gave_up` under its key.
     max_attempts: int = DEFAULT_MAX_EXTRACTION_ATTEMPTS
+    #: Hours after which a `gave_up` row is cleared and the record tried afresh.
+    gave_up_retry_hours: int = DEFAULT_GAVE_UP_RETRY_HOURS
 
 
 @dataclass(slots=True)
@@ -132,6 +165,9 @@ class PrepExtractionReport:
     model: str
     prompt_version: str
     counts: dict[str, int] = field(default_factory=dict)
+    #: D-1: the pass ended on a systemic judge fault, nothing counted against records.
+    systemic_failure: bool = False
+    systemic_reason: str | None = None
 
     def add(self, name: str, amount: int = 1) -> None:
         self.counts[name] = self.counts.get(name, 0) + amount
@@ -144,6 +180,22 @@ class _Work:
     source: RecordSource
     version_id: str
     attempts: int
+
+
+@dataclass(slots=True)
+class _Pass:
+    """One pass's running state (D-1)."""
+
+    started: float
+    #: The pass's judge-call allowance (the probe is held to it too).
+    allowed: int
+    #: Records the pass began judging.
+    records_started: int = 0
+    #: Whether any judge call of this pass returned a usable answer.
+    answered: bool = False
+    #: Per-call failures not yet counted: counted once the pass proves the judge
+    #: answers, or when the record was the only one the pass started.
+    deferred: list[PrepExtractionRecord] = field(default_factory=list)
 
 
 class _PassEnded(Exception):  # noqa: N818 - control flow, never raised out of the pass
@@ -186,8 +238,9 @@ class PrepExtractionSweep:
             report.add("skipped_unavailable")
             return report
         horizon = timedelta(days=budget.horizon_days) if off_hours else _DAYTIME_HORIZON
+        self._expire_gave_up(principal_id, now, report)
         work = self._pending(principal_id, now, now + horizon, report)
-        started_records = 0
+        state = _Pass(started=started, allowed=allowed)
         try:
             for item in work[:MAX_RECORDS_PER_PASS]:
                 text = self._text(principal_id, item)
@@ -202,11 +255,17 @@ class PrepExtractionSweep:
                 if report.counts.get("judge_calls", 0) + len(chunks) > allowed:
                     report.add("budget_exhausted")
                     break
-                started_records += 1
-                first = started_records == 1
-                self._extract(principal_id, item, text, chunks, truncated, report, started, first)
+                state.records_started += 1
+                self._extract(principal_id, item, text, chunks, truncated, report, state)
         except _PassEnded:
             pass
+        if state.deferred and not report.systemic_failure:
+            # No judge call of the pass answered: a per-call failure counts only
+            # when its record was the only one the pass started (it failed alone).
+            if state.records_started == 1:
+                self._count_deferred(principal_id, state, report)
+            else:
+                report.add("failures_uncounted", len(state.deferred))
         report.add("judge_calls", 0)  # every pass reports it, a pass with no call too
         return report
 
@@ -218,8 +277,7 @@ class PrepExtractionSweep:
         chunks: tuple[JudgeChunk, ...],
         truncated: bool,
         report: PrepExtractionReport,
-        started: float,
-        first: bool,
+        state: _Pass,
     ) -> None:
         """Judge one record's chunks and store the outcome; each call counts on `report`.
 
@@ -229,9 +287,9 @@ class PrepExtractionSweep:
         bad = unlocated = 0
         runtime_version = ""
         for chunk in chunks:
-            if self._monotonic() - started > self._budget.max_seconds:
+            if self._monotonic() - state.started > self._budget.max_seconds:
                 report.add("deadline_reached")
-                if first:
+                if state.records_started == 1:
                     self._fail(
                         principal_id,
                         item,
@@ -260,20 +318,33 @@ class PrepExtractionSweep:
                     report.add("model_unavailable")
                     raise _PassEnded from None
                 report.add("model_call_failed")
-                self._fail(
-                    principal_id,
+                failure = self._record(
                     item,
                     text,
-                    chunks,
-                    truncated,
-                    ExtractionFailure.MODEL_CALL_FAILED,
-                    report,
+                    chunk_count=len(chunks),
+                    bad=0,
+                    unlocated=0,
+                    truncated=truncated,
+                    runtime_version="",
+                    failure=ExtractionFailure.MODEL_CALL_FAILED,
                 )
+                if state.answered:
+                    self._count(principal_id, failure, report)
+                    return
+                state.deferred.append(failure)
+                if len(state.deferred) >= SYSTEMIC_FAILURE_RECORDS:
+                    self._check_systemic(principal_id, state, report)
                 return
             except LocalModelBadOutput:
                 bad += 1
                 report.add("bad_output_chunks")
+                if not state.answered:  # unusable output still proves the judge answers
+                    state.answered = True
+                    self._count_deferred(principal_id, state, report)
                 continue
+            if not state.answered:
+                state.answered = True
+                self._count_deferred(principal_id, state, report)
             runtime_version = result.runtime_version or runtime_version
             items, dropped = parse_judge_output(result.output, chunk, item.source)
             kept.extend(items)
@@ -306,6 +377,16 @@ class PrepExtractionSweep:
         report.add("records_extracted")
         report.add("items_extracted", len(reduced))
         report.add("unlocated_items", unlocated)
+
+    def _expire_gave_up(
+        self, principal_id: str, now: datetime, report: PrepExtractionReport
+    ) -> None:
+        """D-1 cool-down: clear `gave_up` rows older than the retry window (attempts reset)."""
+        before = now - timedelta(hours=self._budget.gave_up_retry_hours)
+        with self._unit_of_work() as uow:
+            cleared = uow.meeting_prep.clear_gave_up_extractions(principal_id, before=before)
+        if cleared:
+            report.add("gave_up_cleared", cleared)
 
     def _pending(
         self, principal_id: str, now: datetime, until: datetime, report: PrepExtractionReport
@@ -411,11 +492,64 @@ class PrepExtractionSweep:
             runtime_version="",
             failure=failure,
         )
+        self._count(principal_id, record, report)
+
+    def _check_systemic(
+        self, principal_id: str, state: _Pass, report: PrepExtractionReport
+    ) -> None:
+        """D-1: every record so far failed per call and nothing answered; probe the judge.
+
+        An answered probe (even unusable output) proves the judge works: the
+        deferred failures are the records' own and are counted, and the pass goes
+        on. A failing probe, or no allowance left for one, ends the pass with
+        nothing counted; a failing probe flags it `systemic_failure`.
+        """
+        if report.counts.get("judge_calls", 0) + 1 > state.allowed:
+            report.add("probe_skipped_no_budget")
+            report.add("failures_uncounted", len(state.deferred))
+            state.deferred.clear()
+            raise _PassEnded
+        report.add("judge_calls")
+        report.add("probe_calls")
+        try:
+            self._model.judge(
+                JudgeRequest(
+                    task=EXTRACTION_TASK,
+                    prompt_version=EXTRACTION_PROMPT_VERSION,
+                    system=judge_system_prompt(),
+                    user=judge_user_prompt(_PROBE_TITLE, RecordSource.NOTES, _PROBE_TEXT),
+                    json_schema=EXTRACTION_SCHEMA,
+                    max_input_chars=MAX_JUDGE_INPUT_CHARACTERS,
+                )
+            )
+        except LocalModelBadOutput:
+            pass  # the judge answered; the answer is irrelevant
+        except LocalModelUnavailable:
+            report.systemic_failure = True
+            report.systemic_reason = ExtractionFailure.MODEL_CALL_FAILED.value
+            report.add("systemic_failure")
+            report.add("failures_uncounted", len(state.deferred))
+            state.deferred.clear()
+            raise _PassEnded from None
+        state.answered = True
+        self._count_deferred(principal_id, state, report)
+
+    def _count_deferred(
+        self, principal_id: str, state: _Pass, report: PrepExtractionReport
+    ) -> None:
+        for record in state.deferred:
+            self._count(principal_id, record, report)
+        state.deferred.clear()
+
+    def _count(
+        self, principal_id: str, record: PrepExtractionRecord, report: PrepExtractionReport
+    ) -> None:
+        failure = record.failure_reason or ""
         with self._unit_of_work() as uow:
             state = uow.meeting_prep.record_extraction_failure(
                 principal_id, record, max_attempts=self._budget.max_attempts
             )
         report.add("records_failed")
-        report.add(f"failed_{failure.value}")
+        report.add(f"failed_{failure}")
         if state == ExtractionState.GAVE_UP:
             report.add("records_gave_up")

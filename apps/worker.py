@@ -739,13 +739,21 @@ def vector_index_steps(settings: Settings, engine: Engine, principal_id: str) ->
 
 
 def prep_extraction_log_fields(report: PrepExtractionReport) -> dict[str, object]:
-    """The extraction pass's one line: the judge model, the prompt version and counts."""
-    return {
+    """The extraction pass's one line: the judge model, the prompt version and counts.
+
+    `systemic_failure` is `true` (with its closed `systemic_reason`) when the pass
+    ended on a judge fault that failed every record it tried (D-1).
+    """
+    fields: dict[str, object] = {
         "event": "prep_extraction.sweep",
         "model": report.model,
         "prompt_version": report.prompt_version,
+        "systemic_failure": report.systemic_failure,
         "counts": dict(sorted(report.counts.items())),
     }
+    if report.systemic_reason is not None:
+        fields["systemic_reason"] = report.systemic_reason
+    return fields
 
 
 def _sweep_prep_extraction(sweep: PrepExtractionSweep, principal_id: str) -> bool:

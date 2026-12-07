@@ -977,9 +977,14 @@ class PrepPlanner:
         excerpts = _record_text_admitted(served=served, grants=grants, remote=remote)
 
         def refine_of(latest: PrepPlanRecord | None) -> list[str]:
+            held = [] if latest is None else list(latest.refine_terms)
             if cited_terms is not None:
-                return _merged_terms(cited_terms, terms)
-            return [] if latest is None else list(latest.refine_terms)
+                # D-2: a refine adds its terms to the newest version's (read under
+                # the lock the second time), never to the cited version's alone,
+                # so two concurrent refines keep each other's terms. One `plan_id`
+                # per Meeting: the newest version's terms include the cited ones.
+                return _merged_terms(held if latest is not None else cited_terms, terms)
+            return held
 
         def searches(inputs: _PlanInputs) -> tuple[dict[str, object], dict[str, object]]:
             semantic = self._semantic(

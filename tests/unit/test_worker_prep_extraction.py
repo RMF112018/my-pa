@@ -14,7 +14,7 @@ import apps.worker as worker
 import pytest
 from pydantic import ValidationError
 
-from my_pa.application.prep_extraction import PrepExtractionReport
+from my_pa.application.prep_extraction import DEFAULT_GAVE_UP_RETRY_HOURS, PrepExtractionReport
 from my_pa.bootstrap.settings import Settings, SettingsError
 from my_pa.domain.meeting.prep_plan import DEFAULT_MAX_EXTRACTION_ATTEMPTS, MAX_JUDGE_CHUNKS
 from my_pa.infrastructure.jobs.cycle_scheduler import (
@@ -51,9 +51,27 @@ def test_a_pass_logs_one_closed_line(capsys: pytest.CaptureFixture[str]) -> None
             "event": "prep_extraction.sweep",
             "model": "judge:1",
             "prompt_version": "prep-extract-v1",
+            "systemic_failure": False,
             "counts": {"records_extracted": 2},
         }
     ]
+
+
+def test_a_systemic_judge_fault_is_flagged_on_the_line(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """D-1: `systemic_failure: true` with its closed reason."""
+    report = PrepExtractionReport(
+        "judge:1",
+        "prep-extract-v1",
+        {"systemic_failure": 1, "failures_uncounted": 2},
+        systemic_failure=True,
+        systemic_reason="model_call_failed",
+    )
+    assert worker._sweep_prep_extraction(_Sweep(report), PRINCIPAL) is True  # type: ignore[arg-type]
+    (line,) = _lines(capsys)
+    assert line["systemic_failure"] is True
+    assert line["systemic_reason"] == "model_call_failed"
 
 
 def test_a_failing_pass_is_one_line_and_still_completes(
@@ -97,6 +115,9 @@ def test_the_settings_default_off_with_the_documented_budget() -> None:
     assert fields["prep_extraction_daytime_max_calls"].default == 20
     assert fields["prep_extraction_max_seconds"].default == 600
     assert fields["prep_extraction_max_attempts"].default == DEFAULT_MAX_EXTRACTION_ATTEMPTS == 3
+    assert (
+        fields["prep_extraction_gave_up_retry_hours"].default == DEFAULT_GAVE_UP_RETRY_HOURS == 24
+    )
     assert fields["prep_extraction_horizon_days"].default == 7
     assert fields["prep_extraction_window"].default == "20:00-06:00"
     assert fields["prep_extraction_timezone"].default == "America/New_York"
@@ -121,6 +142,8 @@ def test_the_settings_default_off_with_the_documented_budget() -> None:
         {"prep_extraction_max_calls": 0},
         {"prep_extraction_max_attempts": 0},
         {"prep_extraction_max_attempts": 21},
+        {"prep_extraction_gave_up_retry_hours": 0},
+        {"prep_extraction_gave_up_retry_hours": 721},
     ],
 )
 def test_bad_settings_are_refused(values: dict[str, object]) -> None:

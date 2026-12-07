@@ -170,6 +170,7 @@ def prep_extraction_sweep(settings: Settings, engine: Engine) -> PrepExtractionS
             daytime_max_calls=settings.prep_extraction_daytime_max_calls,
             max_seconds=float(settings.prep_extraction_max_seconds),
             max_attempts=settings.prep_extraction_max_attempts,
+            gave_up_retry_hours=settings.prep_extraction_gave_up_retry_hours,
             horizon_days=settings.prep_extraction_horizon_days,
             window=parse_daily_window(settings.prep_extraction_window),
             zone=ZoneInfo(settings.prep_extraction_timezone),

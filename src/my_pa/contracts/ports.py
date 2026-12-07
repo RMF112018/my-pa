@@ -6416,6 +6416,14 @@ class MeetingPrepRepository(ABC):
         """
 
     @abstractmethod
+    def clear_gave_up_extractions(self, principal_id: str, *, before: datetime) -> int:
+        """Delete this partition's `gave_up` ledger rows last changed before `before`.
+
+        The records are then tried afresh, their attempts reset (D-1 cool-down);
+        the number of rows cleared.
+        """
+
+    @abstractmethod
     def meeting_exists(self, principal_id: str, meeting_id: str) -> bool:
         """Whether the Meeting exists in this partition (one statement)."""
 

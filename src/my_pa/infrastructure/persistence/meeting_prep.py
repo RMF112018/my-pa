@@ -2,8 +2,9 @@
 
 The prep plans, runs, items and the extraction ledger, plus the evidence
 existence check a submit makes. Every SELECT composes `principal_scoped` over
-the table it reads, every INSERT `principal_bound_values`; nothing here
-deletes, and the three evidence tables refuse UPDATE. The ledger's one row per
+the table it reads, every INSERT `principal_bound_values`; the three evidence
+tables refuse UPDATE and DELETE, and the one DELETE here (expired `gave_up`
+ledger rows) reaches the partition through `partition_criterion`. The ledger's one row per
 key changes only through its own INSERT's `ON CONFLICT DO UPDATE` (the conflict
 target includes `principal_id`, so an attempt can only reach its own
 partition's row): a failure counts an attempt, a success replaces an incomplete
@@ -17,7 +18,7 @@ from datetime import datetime
 from types import MappingProxyType
 from typing import Any, Final
 
-from sqlalchemy import Column, Connection, Row, Table, case, insert, select, tuple_
+from sqlalchemy import Column, Connection, Row, Table, case, delete, insert, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from my_pa.contracts.ports import (
@@ -30,6 +31,7 @@ from my_pa.contracts.ports import (
 from my_pa.domain.meeting.model import MeetingStatus
 from my_pa.infrastructure.persistence.principal_scope import (
     capture_context,
+    partition_criterion,
     principal_bound_values,
     principal_scoped,
 )
@@ -396,6 +398,16 @@ class SqlMeetingPrepRepository(MeetingPrepRepository):
             ).returning(prep_extractions.c.state)
         ).first()
         return None if row is None else str(row[0])
+
+    def clear_gave_up_extractions(self, principal_id: str, *, before: datetime) -> int:
+        cleared = self._connection.execute(
+            delete(prep_extractions).where(
+                partition_criterion(prep_extractions, capture_context(principal_id)),
+                prep_extractions.c.state == "gave_up",
+                prep_extractions.c.updated_at < before,
+            )
+        )
+        return int(cleared.rowcount or 0)
 
     def meeting_exists(self, principal_id: str, meeting_id: str) -> bool:
         row = self._connection.execute(

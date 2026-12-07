@@ -23,13 +23,13 @@ import hashlib
 import json
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Final
 from zoneinfo import ZoneInfo
 
 import pytest
-from sqlalchemy import Engine, func, select, text
+from sqlalchemy import Engine, func, select, text, update
 from sqlalchemy.exc import DBAPIError
 
 from my_pa.adapters.normalization import normalize
@@ -57,6 +57,7 @@ from my_pa.domain.meeting.prep import (
     PrepRunRequest,
     render_prep_markdown,
 )
+from my_pa.domain.meeting.prep_plan import DEFAULT_MAX_EXTRACTION_ATTEMPTS
 from my_pa.domain.reports.creator import CreatorKind, derive_creator
 from my_pa.domain.reports.transfer import client_ref_of
 from my_pa.domain.source.registry import issue_identifier
@@ -670,6 +671,76 @@ def test_a_record_that_keeps_timing_out_no_longer_blocks_the_queue(world: World)
     assert len(carry["extracted"]) >= 1
 
 
+def test_a_missing_judge_model_never_gives_the_queue_up(world: World) -> None:
+    """D-1: every judge call failing while the server answers is systemic, never counted.
+
+    The reviewer's scenario: the judge model not pulled (HTTP 404) while
+    `/api/version` still answers. Each pass fails two records, probes the judge,
+    the probe fails too, and the pass ends with nothing counted; once the model
+    is pulled, every record extracts.
+    """
+    upcoming, _ = world.series()
+    world.model.judge_mode = "unavailable"  # every judge call fails; the server is up
+    for _ in range(DEFAULT_MAX_EXTRACTION_ATTEMPTS + 2):
+        counts = world.sweep()
+        assert counts["systemic_failure"] == 1 and counts["failures_uncounted"] == 2
+        assert (counts["judge_calls"], counts["probe_calls"]) == (3, 1)
+        assert counts.get("records_failed", 0) == 0
+    assert world.ledger() == []
+    carry = world.ok("prep.plan.read", {"meeting_id": upcoming})["carry_forward"]
+    assert carry["extraction_state"] == "pending"
+    assert {entry["state"] for entry in carry["extraction_pending"]} == {"not_extracted"}
+
+    world.model.judge_mode = "answer"  # the model is pulled
+    assert world.sweep()["records_extracted"] == 6
+    assert {state for _, state, _, _ in world.ledger()} == {"complete"}
+
+
+def test_two_poisoned_records_first_are_counted_once_the_probe_answers(world: World) -> None:
+    """D-1: an answered probe proves the judge works, so the records' failures count."""
+    world.series()
+    world.model.poison = ("Week 4 notes", "opening of week 4")  # the first two in order
+    counts = world.sweep(max_calls=3)  # the two poisoned records and the probe
+    assert counts.get("systemic_failure", 0) == 0
+    assert (counts["judge_calls"], counts["probe_calls"], counts["records_failed"]) == (3, 1, 2)
+    assert sorted((state, attempts) for _, state, attempts, _ in world.ledger()) == [
+        ("failed", 1),
+        ("failed", 1),
+    ]
+
+
+def test_a_gave_up_record_is_tried_afresh_after_the_cool_down(world: World) -> None:
+    """D-1: `gave_up` older than the retry hours is cleared and the record tried again."""
+    world.series()
+    world.model.poison = ("Week 4 notes",)
+    world.sweep(max_calls=1, max_attempts=1)  # one call, one attempt: given up at once
+    assert [(state, attempts) for _, state, attempts, _ in world.ledger()] == [("gave_up", 1)]
+    world.model.poison = ()
+
+    _age_ledger(world, hours=23)  # inside the window: still given up
+    assert world.sweep(max_calls=1).get("gave_up_cleared", 0) == 0
+    assert ("gave_up", 1) in [(state, attempts) for _, state, attempts, _ in world.ledger()]
+
+    _age_ledger(world, hours=2)  # 25 hours now: cleared, attempts reset, extracted
+    counts = world.sweep(max_calls=120)
+    assert counts["gave_up_cleared"] == 1
+    assert {(state, attempts) for _, state, attempts, _ in world.ledger()} == {("complete", 1)}
+
+
+def _age_ledger(world: World, *, hours: int) -> None:
+    """Move every `gave_up` row's `updated_at` (and `created_at`) back by `hours`."""
+    shift = timedelta(hours=hours)
+    with world.engine.begin() as connection:
+        connection.execute(
+            update(prep_extractions)
+            .where(prep_extractions.c.state == "gave_up")
+            .values(
+                created_at=prep_extractions.c.created_at - shift,
+                updated_at=prep_extractions.c.updated_at - shift,
+            )
+        )
+
+
 def test_a_failed_record_is_tried_after_the_untried_ones(world: World) -> None:
     """S-1 ordering: a counted failure moves the record behind every untried record."""
     world.series()
@@ -868,6 +939,36 @@ def test_a_change_between_the_search_and_the_lock_is_in_the_stored_version(
     identifiers = {entry["identifier"] for entry in plan["carry_forward"]["identifiers"]}
     assert "rfi:777" in identifiers  # the stored version reflects the locked re-read
     assert len(calls) == 2  # the moved topics were searched again
+
+
+def test_two_interleaved_refines_keep_each_others_terms(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D-2: a refine merges its terms onto the newest version's, read under the lock."""
+    from my_pa.application.meeting_prep import PrepPlanner
+
+    upcoming, _ = world.series()
+    plan = world.ok("prep.plan.read", {"meeting_id": upcoming})
+    cited = world.ok("prep.plan.refine", {"plan_id": plan["plan_id"], "terms": ["tower crane"]})
+    original = PrepPlanner._semantic
+    calls: list[int] = []
+
+    def racing(self: PrepPlanner, topics: Any, **kwargs: Any) -> dict[str, object]:  # noqa: ANN401
+        calls.append(len(topics))
+        if len(calls) == 1:  # refine B commits while refine A is still searching
+            world.ok("prep.plan.refine", {"plan_id": plan["plan_id"], "terms": ["RFI 174"]})
+        return original(self, topics, **kwargs)
+
+    monkeypatch.setattr(PrepPlanner, "_semantic", racing)
+    refined = world.ok("prep.plan.refine", {"plan_id": plan["plan_id"], "terms": ["slab pour"]})
+    assert cited["version"] == 2 and refined["version"] == 4  # B was version 3
+    assert refined["refine_terms"] == ["tower crane", "RFI 174", "slab pour"]
+    monkeypatch.undo()
+    assert world.ok("prep.plan.read", {"meeting_id": upcoming})["refine_terms"] == [
+        "tower crane",
+        "RFI 174",
+        "slab pour",
+    ]
 
 
 def test_the_plan_reports_the_totals_of_its_capped_lists(world: World) -> None:

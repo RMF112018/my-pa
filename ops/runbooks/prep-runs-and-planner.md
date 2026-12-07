@@ -15,7 +15,7 @@ Migration `9f3c7d2e5a18` (down `cbec1fa7014e`, WP-SUS-2) adds four tables in `kn
 | `prep_plans` | one row per version of a Meeting's research plan (`plan_id`, `version_number`, the plan document, its digest, the refine terms) | append-only (UPDATE, DELETE, TRUNCATE refused) |
 | `prep_runs` | one submitted prep run: server-derived `prep_platform` and `writer_ref`, the cited plan version, `prep_items_v1` / `prep_render_v2`, the manifest digest over the items and the brief's digest (UNIQUE per Meeting: idempotent by content), the brief's SHA-256 (`brief_sha256`, NULL without a brief), the prep version it wrote | append-only |
 | `prep_items` | the run's items in order, with their evidence refs | append-only |
-| `prep_extractions` | the local-judge extraction ledger: one row per (record version, model, prompt version, extractor version), in state `complete` (the items), `failed` (a counted attempt, retried) or `gave_up`, with `attempts` and the last `failure_reason` | no DELETE; the row of a key changes only by the step's own upsert |
+| `prep_extractions` | the local-judge extraction ledger: one row per (record version, model, prompt version, extractor version), in state `complete` (the items), `failed` (a counted attempt, retried) or `gave_up`, with `attempts` and the last `failure_reason` | the row of a key changes only by the step's own upsert; the step deletes `gave_up` rows past the cool-down (§4), and the operator reset (§4) deletes incomplete rows |
 
 and admits the four `prep.` names and one purpose to the audit vocabulary (346
 capabilities, 80 purposes):
@@ -88,7 +88,9 @@ transaction waits on the model.
 
 `prep.plan.refine {plan_id, terms}` adds 1 to 12 terms (at most 12 per plan, 200
 characters each); each becomes a topic, is searched, and the plan's next version
-records the terms. Later plan reads keep them. **Known limit:** terms are never
+records the terms. Later plan reads keep them. A refine adds its terms to the
+**newest** version's terms, read again under the Meeting row lock, so two
+concurrent refines keep each other's terms (D-2). **Known limit:** terms are never
 removed, so once a plan holds 12, `prep.plan.refine` refuses (`invalid_request`
 `terms`) for that Meeting; a plan read still works and keeps the 12.
 
@@ -210,6 +212,43 @@ queue.
   `extraction_pending` with `state: gave_up` and the reason. A new judge model,
   prompt version or extractor version is a new key and tries it again; so does
   a new version of the record.
+- **A systemic judge fault** (D-1: the judge model not pulled or misspelled,
+  HTTP 404; the server unable to load it, HTTP 500; while `/api/version` still
+  answers). The exact rule: a per-call failure is counted at once only when a
+  judge call of the same pass has already answered (usable output or not).
+  Until then it is **held**: the pass's first answer counts every held failure;
+  a pass that ends having started exactly one record counts that record's held
+  failure (it failed alone, so a lone poisoned record still reaches `gave_up`);
+  any other held failure ends uncounted (`failures_uncounted`). When **2**
+  records (`SYSTEMIC_FAILURE_RECORDS`) have failed per call and nothing has
+  answered, the step sends the judge one synthetic probe (no record text; one
+  `judge_calls`, counted in `probe_calls` and held to the allowance). An
+  answered probe proves the judge works: the held failures are counted and the
+  pass goes on. A failing probe ends the pass with **nothing counted**, and the
+  `prep_extraction.sweep` line carries `"systemic_failure": true,
+  "systemic_reason": "model_call_failed"` (count `systemic_failure`). Fix the
+  model (`ollama pull <MY_PA_LOCAL_MODEL_JUDGE_MODEL>`, free memory); the next
+  pass extracts. `deadline` and `all_chunks_bad` failures are counted as above.
+- **Cool-down.** Each pass first deletes this Principal's `gave_up` rows last
+  changed more than `MY_PA_PREP_EXTRACTION_GAVE_UP_RETRY_HOURS` (default 24)
+  ago (count `gave_up_cleared`): the records are tried afresh, attempts reset
+  to zero. A record that still fails gives up again after
+  `MY_PA_PREP_EXTRACTION_MAX_ATTEMPTS` more passes, so a truly bad record costs
+  at most that many calls per chunk a day.
+- **Operator reset** (no prep CLI exists; exact SQL, read-write role, any time:
+  the step's upsert tolerates a missing row). To retry every incomplete record
+  now, attempts reset:
+
+  ```sql
+  BEGIN;
+  DELETE FROM knowledge.prep_extractions WHERE state IN ('failed', 'gave_up');
+  -- check the row count, then
+  COMMIT;
+  ```
+
+  Narrow it with `AND principal_id = '<principal>'`, `AND model = '<judge model>'`
+  or `AND failure_reason = 'model_call_failed'`. `complete` rows are never
+  deleted by this; no trigger refuses the DELETE.
 
 Budget (S-2): a record is all its chunks in one pass or nothing, and a pass
 never makes more judge calls than its allowance, its first record included. A
@@ -241,6 +280,7 @@ Defaults and load:
 | `MY_PA_PREP_EXTRACTION_HORIZON_DAYS` | `7` | how far ahead off-hours passes look |
 | `MY_PA_PREP_EXTRACTION_MAX_SECONDS` | `600` | one pass's deadline |
 | `MY_PA_PREP_EXTRACTION_MAX_ATTEMPTS` | `3` | counted failures before a record is `gave_up` (1..20) |
+| `MY_PA_PREP_EXTRACTION_GAVE_UP_RETRY_HOURS` | `24` | hours before a `gave_up` row is cleared and the record tried afresh (1..720) |
 | `MY_PA_PREP_CLIENT_PLATFORMS` | empty | `platform=oauth_client_id,...` for `chatllm`, `chatgpt`, `grok`, `claude` |
 
 At the defaults the step makes at most 480 judge calls an hour off-hours and 80

@@ -11726,6 +11726,20 @@ class _MeetingPrep(MeetingPrepRepository):
         )
         return state
 
+    def clear_gave_up_extractions(self, principal_id: str, *, before: datetime) -> int:
+        kept = [
+            (owner, r)
+            for owner, r in self._world.prep_extractions
+            if not (
+                owner == principal_id
+                and r.state == "gave_up"
+                and (r.updated_at or r.created_at) < before
+            )
+        ]
+        cleared = len(self._world.prep_extractions) - len(kept)
+        self._world.prep_extractions[:] = kept
+        return cleared
+
     def meeting_exists(self, principal_id: str, meeting_id: str) -> bool:
         return (principal_id, meeting_id) in self._world.meetings
 

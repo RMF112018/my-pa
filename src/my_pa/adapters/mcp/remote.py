@@ -138,6 +138,11 @@ _WRITE_PURPOSES: Final = frozenset(
         # writes are disabled and routed to `my_pa.read`. `file_workspace_read`
         # (and so `files.download.begin`) stays out.
         Purpose.FILE_WORKSPACE_AUTHORING,
+        # PREPLOOP WP3: `prep.plan.read` and `prep.plan.refine` persist plan
+        # versions (additive writes, the `entities.merge.preview` precedent), so
+        # they are remote writes: write-gated and routed to `my_pa.write`.
+        # `prep.run.read` stays under `meeting_read`.
+        Purpose.MEETING_PREP_PLANNING,
         # P6 XER import S7-4a (contract section 10.7): the 2 P6 writes' purposes.
         # Without them the import and the selection would be classified remote
         # reads -- published while writes are disabled and routed to `my_pa.read`.

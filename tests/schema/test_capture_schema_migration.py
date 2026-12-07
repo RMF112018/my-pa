@@ -1794,6 +1794,14 @@ def test_the_span_cardinality_triggers_are_deferred_and_leave_no_residue(
             # tables, and its guards on the existing Situation, Project-link and
             # linked native tables; name them so the equality stays one.
             *LINEAGE_TRIGGERS,
+            # PREPLOOP WP2/WP3. `9f3c7d2e5a18` installs an append-only guard and
+            # a TRUNCATE refusal on each of the prep plans, runs and items.
+            "prep_plans_are_append_only",
+            "prep_plans_refuse_truncate",
+            "prep_runs_are_append_only",
+            "prep_runs_refuse_truncate",
+            "prep_items_are_append_only",
+            "prep_items_refuse_truncate",
         }
         for name in ("a_proposal_cites_at_least_one_span", "a_span_link_leaves_its_proposal_cited"):
             assert "CONSTRAINT TRIGGER" in triggers[name]

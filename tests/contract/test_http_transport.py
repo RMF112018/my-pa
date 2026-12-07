@@ -107,6 +107,7 @@ from tests.meeting_record_samples import (
     meeting_record_commands,
     meeting_record_payloads,
 )
+from tests.prep_samples import prep_commands, prep_payloads, prep_plan_id, stage_prep_plan
 from tests.project_reports_reads_samples import (
     PROJECT_REPORTS_READ_CAPABILITIES,
     project_reports_commands,
@@ -2140,6 +2141,13 @@ def payloads_for(scene: Scene, record: KnowledgeRecord) -> dict[Capability, dict
         **meeting_record_payloads("http"),
         **semantic_search_payloads("http"),
         **standup_signals_payloads("http"),
+        # PREPLOOP WP2/WP3: the staged Meeting, and a staged plan to refine.
+        **prep_payloads(
+            scene.meeting_id,
+            stage_prep_plan(
+                scene.world, scene.principal.principal_id, scene.meeting_id, prep_plan_id("http")
+            ),
+        ),
     }
 
 
@@ -3565,6 +3573,7 @@ def commands_for(
         **meeting_record_commands("http"),
         **semantic_search_commands("http"),
         **standup_signals_commands("http"),
+        **prep_commands(scene.meeting_id, prep_plan_id("http")),
     }
 
 

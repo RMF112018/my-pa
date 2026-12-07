@@ -101,6 +101,7 @@ from tests.meeting_context_samples import (
     meeting_context_payloads,
 )
 from tests.meeting_record_samples import MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD
+from tests.prep_samples import prep_payloads, prep_plan_id, stage_prep_plan
 from tests.project_reports_reads_samples import (
     PROJECT_REPORTS_READ_CAPABILITIES,
     project_reports_payloads,
@@ -2418,6 +2419,16 @@ def payloads_for(scene: Scene, record: KnowledgeRecord) -> dict[Capability, dict
         **semantic_search_payloads("parity"),
         # WP-SUS-2: no standup signal store is composed, so the three are `unavailable`.
         **standup_signals_payloads("parity"),
+        # PREPLOOP WP2/WP3: the staged Meeting, and a staged plan to refine.
+        **prep_payloads(
+            scene.meeting_id,
+            stage_prep_plan(
+                scene.world,
+                scene.principal.principal_id,
+                scene.meeting_id,
+                prep_plan_id("parity"),
+            ),
+        ),
     }
 
 

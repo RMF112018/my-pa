@@ -119,6 +119,14 @@ accept.
     With the switch off and `MY_PA_LOCAL_MODEL_INDEX_CAPTURES` off, the same
     interval and lock run a model-free purge of the owner-gated kinds' rows
     instead (`vector_index.purge`), whenever the plane runs for another switch;
+  - the prep extraction step (`MY_PA_PREP_EXTRACTION_ENABLED` with
+    `MY_PA_LOCAL_MODEL_ENABLED`, PREPLOOP WP3): every
+    `MY_PA_PREP_EXTRACTION_INTERVAL_SECONDS` (default 900, and at once on
+    start), under its own lock (`PREP_EXTRACTION_LOCK_KEY`), one bounded pass of
+    `application.prep_extraction.PrepExtractionSweep`: the local judge extracts
+    the open items of upcoming Meetings' prior occurrences into
+    `prep_extractions`, with one counts-only line (`prep_extraction.sweep`). The
+    model asleep is a counted skip; the step never fails;
   - the meeting notebook step (`MY_PA_MEETING_NOTEBOOKS_ENABLED`, WP-RMNB):
     every tick (`DEFAULT_CYCLE_POLL_SECONDS`), under its own lock
     (`MEETING_NOTEBOOKS_LOCK_KEY`, the one `notebooks deliver` takes), it
@@ -219,6 +227,7 @@ from my_pa.application.meeting_notebook_delivery import (
     NotebookRunReport,
 )
 from my_pa.application.meeting_sync_apply import MeetingSyncApplier, MeetingSyncApplyReport
+from my_pa.application.prep_extraction import PrepExtractionReport, PrepExtractionSweep
 from my_pa.application.project_reports_rederive import ProjectReportsRederiver, RederiveReport
 from my_pa.application.service import ApplicationService
 from my_pa.application.standup_signals import StandupSignalPass, StandupSignalReport
@@ -230,7 +239,12 @@ from my_pa.bootstrap.communications_ingest import (
     meeting_sync_applier,
 )
 from my_pa.bootstrap.gateway import local_principal
-from my_pa.bootstrap.local_model import gated_purge, index_sweep, semantic_signal_sweep
+from my_pa.bootstrap.local_model import (
+    gated_purge,
+    index_sweep,
+    prep_extraction_sweep,
+    semantic_signal_sweep,
+)
 from my_pa.bootstrap.meeting_notebooks import (
     MEETING_NOTEBOOKS_LOCK_KEY,
     NotebookCompositionError,
@@ -250,6 +264,7 @@ from my_pa.infrastructure.jobs.capture_pipeline import (
 from my_pa.infrastructure.jobs.cycle_scheduler import (
     COMMS_INGEST_LOCK_KEY,
     DEFAULT_CYCLE_POLL_SECONDS,
+    PREP_EXTRACTION_LOCK_KEY,
     PROJECT_REPORTS_POLL_LOCK_KEY,
     VECTOR_INDEX_LOCK_KEY,
     CycleSchedulerRun,
@@ -723,6 +738,51 @@ def vector_index_steps(settings: Settings, engine: Engine, principal_id: str) ->
     ]
 
 
+def prep_extraction_log_fields(report: PrepExtractionReport) -> dict[str, object]:
+    """The extraction pass's one line: the judge model, the prompt version and counts.
+
+    `systemic_failure` is `true` (with its closed `systemic_reason`) when the pass
+    ended on a judge fault that failed every record it tried (D-1).
+    """
+    fields: dict[str, object] = {
+        "event": "prep_extraction.sweep",
+        "model": report.model,
+        "prompt_version": report.prompt_version,
+        "systemic_failure": report.systemic_failure,
+        "counts": dict(sorted(report.counts.items())),
+    }
+    if report.systemic_reason is not None:
+        fields["systemic_reason"] = report.systemic_reason
+    return fields
+
+
+def _sweep_prep_extraction(sweep: PrepExtractionSweep, principal_id: str) -> bool:
+    """Run one PREPLOOP WP3 extraction pass without ever failing the step."""
+    try:
+        _log_line(prep_extraction_log_fields(sweep.sweep(principal_id)))
+    except Exception:
+        _log_line({"event": "prep_extraction.sweep", "counts": {"run_failed": 1}})
+    return True
+
+
+def prep_extraction_steps(
+    settings: Settings, engine: Engine, principal_id: str
+) -> list[IntervalStep]:
+    """The prep extraction step on the cycles plane: on only with both switches."""
+    if not (settings.prep_extraction_enabled and settings.local_model_enabled):
+        return []
+    sweep = prep_extraction_sweep(settings, engine)
+    return [
+        IntervalStep(
+            name="prep_extraction",
+            event="prep_extraction",
+            lock_key=PREP_EXTRACTION_LOCK_KEY,
+            interval_seconds=settings.prep_extraction_interval_seconds,
+            run_once=lambda: _sweep_prep_extraction(sweep, principal_id),
+        )
+    ]
+
+
 def _comms_ingest_step(
     lifecycle: IngestionLifecycle,
     applier: MeetingSyncApplier,
@@ -1006,6 +1066,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
                 )
             )
         steps.extend(vector_index_steps(settings, engine, local_principal().principal_id))
+        steps.extend(prep_extraction_steps(settings, engine, local_principal().principal_id))
         if settings.meeting_notebooks_enabled:
             # Review round 1, finding 10: a notebook composition failure disables
             # this step only (one closed line); the rest of the plane runs.

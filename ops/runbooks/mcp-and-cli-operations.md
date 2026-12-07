@@ -79,7 +79,7 @@ refuses, MCP and the CLI refuse, with the same code, the same message, the same
 The public vocabulary declares the capabilities counted in
 [`docs/generated/repository-state.md`](../../docs/generated/repository-state.md).
 `tests/contract/test_transport_parity.py` distinguishes that vocabulary from
-the three hundred and thirty-one command-backed names and holds positive request
+the three hundred and thirty-five command-backed names and holds positive request
 and response parity over the latter set. Its
 separate unwired contract is vacuous now that no declared name is left without one,
 without an MCP tool or command schema, while the generic HTTP/CLI name path
@@ -223,17 +223,17 @@ one declared capability, `tools`, and nothing else.
 ## The tool list
 
 `tools/list` returns the tools **this process can serve**, and that is not the
-same as the tools this build implements. The build declares **331** capability
-names; 331 have application commands/handlers and no declared name is left without one.
+same as the tools this build implements. The build declares **335** capability
+names; 335 have application commands/handlers and no declared name is left without one.
 The measured application composition with GoodNotes pull enabled has
-**139 application-available capabilities**: 331 implemented handlers less the six
+**143 application-available capabilities**: 335 implemented handlers less the six
 `documents.`, fifty-five `entities.`, nine `relationship_memory.`, and the seven
 `knowledge.assertions.`, one `knowledge.discovery.checkpoint` and one
 `record_events.provenance` handlers and the thirty-four record lineage S1, S2, S3 and S3.1 handlers (`issues.`, `records.`, `meetings.notes.`)
 (`MY_PA_LINEAGE_ENABLED`) and the seven record lineage S4 Program-reporting handlers (`MY_PA_PROGRAM_REPORTING_ENABLED`) and the seven CPM Workbench Schedule handlers (`MY_PA_SCHEDULE_ENABLED`) and the twenty-six Schedule Scenarios S6-3 plane handlers (`MY_PA_SCHEDULE_SCENARIOS_ENABLED` with the Schedule switch) and the four `reports.transfer.` uploads (`begin`, `append`, `finalize`, `abort`) behind `MY_PA_REPORT_CONTENT_ROOT` (the report content store and its transfer staging) and the seventeen files workspace `files.` handlers behind `MY_PA_FILES_WORKSPACE_ROOT` and the three `communications.` reads, `meetings.context.read` and the two mail status override writes behind `MY_PA_COMMUNICATIONS_ENABLED` and the seven P6 XER import handlers behind `MY_PA_SCHEDULE_P6_ENABLED` (with the Schedule switch) and the five `project_reports.` reads behind `MY_PA_PROJECT_REPORTS_ENABLED`, whose composition gates remain off. A local stdio MCP session has no authenticated
 client identity, so it additionally withholds the three client-bound GoodNotes
-pull operations and publishes **136 tools**. An authenticated MCP client against
-that same 139-capability application composition sees all 139. These figures are
+pull operations and publishes **140 tools**. An authenticated MCP client against
+that same 143-capability application composition sees all 143. These figures are
 derived in `test_current_state_docs_derive_the_default_capability_split` from a
 real `ApplicationService` and `published_tools`, not from a second list.
 
@@ -242,8 +242,8 @@ configured**, and nothing else gates them. There is no default location and no
 inference: with the variable unset the composition root builds no managed byte
 store, `capabilities.get` omits those names, `tools/list` omits those tools, and
 a `tools/call` naming one is refused `unsupported`. Set the variable and the
-same application composition serves 139 capabilities; its unauthenticated local
-stdio MCP publication serves 139. The remaining composition-gated names are the
+same application composition serves 146 capabilities; its unauthenticated local
+stdio MCP publication serves 143. The remaining composition-gated names are the
 fifty-five `entities.` names, which `D-RI-20`
 gates behind `MY_PA_RELATIONSHIP_INTELLIGENCE_ENABLED` on exactly the same terms
 — and whose thirty-eight writes need
@@ -252,7 +252,7 @@ the plane switch alone still withholds its write half — and the nine
 `relationship_memory.` names, which need the plane variable *and*
 `MY_PA_RELATIONSHIP_MEMORY_ENABLED`; and the seven `knowledge.assertions.` names and `knowledge.discovery.checkpoint`, which need
 `MY_PA_KNOWLEDGE_ASSERTIONS_ENABLED` and the plane variable; a fully composed authenticated child publishes
-all 331 implemented tools, every declared name now having a handler. An operator who expects `documents.create`
+all 335 implemented tools, every declared name now having a handler. An operator who expects `documents.create`
 on the list and does not find it should look at that variable first — it is the
 only thing that decides it. (Pointing the plane at real storage is `EXT-10` and
 remains operator-gated; `docs/operations/mcv-limitations.md` section 13 states
@@ -261,10 +261,10 @@ the same gating and the plane's limits.)
 Measured against a real child process — `.venv/bin/python apps/gateway.py mcp`
 — by
 `tests/contract/test_mcp_transport.py::test_a_real_child_process_publishes_only_what_it_was_composed_with`
-(unconfigured local stdio: 136, with the three authenticated-client capabilities
+(unconfigured local stdio: 140, with the three authenticated-client capabilities
 absent) and
 `::test_a_child_with_a_managed_root_publishes_every_locally_available_capability`
-(fully feature-composed local stdio: 326, excluding those three and the two
+(fully feature-composed local stdio: 330, excluding those three and the two
 KLP-WP-04 Knowledge discovery capabilities, which are served only to an
 authenticated remote client).
 
@@ -556,7 +556,7 @@ composition and in every MCP publication that composition produces.
   family, and each Meeting capability appears in it only for an authenticated
   client whose grants, purpose, capability version and write gates admit it.
 - **Desired ChatLLM profile.** The repository's ChatLLM data profile is
-  `chatllm-data-v27` (WP-SUS-2: v26 plus `standup_signals.pack`, `standup_signals.list` and `standup_signals.review`, `DATA_REQUIRED` with no switch (the reads are empty while the standup signal pass is off), in the profile for ChatLLM, ChatGPT, Grok and Claude alike; see [`standup-signals.md`](standup-signals.md) sections 6-10. v26 was WP-LMR-2: v25 plus `knowledge.semantic_search`, `DATA_REQUIRED` (no switch: it answers `unavailable` while no local model is composed, and each source kind is searched only under the caller's own read grant for it), in the profile for ChatLLM, ChatGPT, Grok and Claude alike; see [`local-model-index.md`](local-model-index.md) section 7. v25 is PREPLOOP WP1: v24 plus `meetings.transcript.attach` and `meetings.record.read`, `DATA_REQUIRED` (no switch: the attach answers `unavailable` until `MY_PA_MEETING_TRANSCRIPTS_WORKSPACE_ID` names a files workspace, and the record read serves notes and stored transcripts either way), in the profile for ChatLLM, ChatGPT and Grok alike; see [`meeting-record.md`](meeting-record.md). v24 is WP-CSIG: v23 plus `constraint_signals.list` and `constraint_signals.review`, `DATA_CONDITIONAL` on the Constraint Management plane (no switch of their own), granted to ChatLLM, ChatGPT and Grok alike; with the plane off it desires exactly v23. v23 is WP-CEREF: v22 plus `constraint_external_refs.list`, `.resolve`, `.bind` and `.unbind`, `DATA_CONDITIONAL` on the Constraint Management plane (no switch of their own), granted to ChatLLM, ChatGPT and Grok alike; with the plane off it desires exactly v22. v22 is WP-MS3: v21 plus `communications.status.set_override` and `communications.status.clear_override`, `DATA_CONDITIONAL` on `MY_PA_COMMUNICATIONS_ENABLED` (no switch of their own, ruling Q9), write grants under `communications_status_authoring` for ChatLLM, ChatGPT and Grok alike; with the switch off it desires exactly v21. v21 is meeting context WP5-S5: v20 plus `meetings.context.read`, `DATA_CONDITIONAL` on `MY_PA_COMMUNICATIONS_ENABLED` (no switch of its own, ruling D2), its grant to the operator profile only, purpose `communications_read`; v21 with that switch off desires exactly the v20 set; v20, project-report reads WP4P-S4: v19 plus the 5 `project_reports.*` reads, `DATA_CONDITIONAL` on `MY_PA_PROJECT_REPORTS_ENABLED`, their grants to the operator profile only, purpose `project_reports_read`; v20 with that switch off desires exactly the v19 set; v19, P6 XER import S7-4a: v17 plus the 7 P6 names, `schedule_publications.import_p6` and `schedule_p6_fields.set_captured` as write grants and the 5 `schedule_p6_*` reads, all `DATA_CONDITIONAL` on `MY_PA_SCHEDULE_P6_ENABLED` over `MY_PA_SCHEDULE_ENABLED`; v19 with that switch off desires exactly the v17 set; `chatllm-data-v18` was never issued; v17, communications intelligence WP4-S5: v16 plus the 3 `communications.*` reads, `DATA_CONDITIONAL` on `MY_PA_COMMUNICATIONS_ENABLED`, their grants to the operator profile only, purpose `communications_read`; v17 with that switch off desires exactly the v16 set; v16, WP3b-S4: v15 plus `meetings.provider.review` and `meetings.provider.reconcile`, both `DATA_REQUIRED` on the core plane, the profile to activate at the consolidated goal deploy instead of v15 (Manager ruling D13), their grants to the operator profile only (R-OP-2); v15, WP2-W3: v14 plus `meetings.provider.bind`, `DATA_REQUIRED` on the core plane; v14, files workspace WP5: the 17 `files.*` names, `DATA_CONDITIONAL` on `MY_PA_FILES_WORKSPACE_ROOT`; v14 with that root unset desires exactly the v13 set). Since `chatllm-data-v3` it has classified the six
+  `chatllm-data-v28` (PREPLOOP WP2/WP3: v27 plus `prep.plan.read`, `prep.plan.refine`, `prep.run.submit` and `prep.run.read`, `DATA_REQUIRED` (no switch: the plan answers its semantic searches `not_composed` or `unavailable` while no local model is composed or reachable, and each source kind is searched only under the caller's own read grant for it; `prep.plan.read` and `prep.plan.refine` persist plan versions, so they are remote writes; `prep.run.submit` takes the client's formatted brief as an optional `brief_markdown`, stored verbatim as the prep with a footer naming the run (`prep_render_v2`), the items staying on the run), in the profile for ChatLLM, ChatGPT, Grok and Claude alike; defined, not yet applied; see [`prep-runs-and-planner.md`](prep-runs-and-planner.md). v27 is WP-SUS-2: v26 plus `standup_signals.pack`, `standup_signals.list` and `standup_signals.review`, `DATA_REQUIRED` with no switch (the reads are empty while the standup signal pass is off), in the profile for ChatLLM, ChatGPT, Grok and Claude alike; see [`standup-signals.md`](standup-signals.md) sections 6-10. v26 was WP-LMR-2: v25 plus `knowledge.semantic_search`, `DATA_REQUIRED` (no switch: it answers `unavailable` while no local model is composed, and each source kind is searched only under the caller's own read grant for it), in the profile for ChatLLM, ChatGPT, Grok and Claude alike; see [`local-model-index.md`](local-model-index.md) section 7. v25 is PREPLOOP WP1: v24 plus `meetings.transcript.attach` and `meetings.record.read`, `DATA_REQUIRED` (no switch: the attach answers `unavailable` until `MY_PA_MEETING_TRANSCRIPTS_WORKSPACE_ID` names a files workspace, and the record read serves notes and stored transcripts either way), in the profile for ChatLLM, ChatGPT and Grok alike; see [`meeting-record.md`](meeting-record.md). v24 is WP-CSIG: v23 plus `constraint_signals.list` and `constraint_signals.review`, `DATA_CONDITIONAL` on the Constraint Management plane (no switch of their own), granted to ChatLLM, ChatGPT and Grok alike; with the plane off it desires exactly v23. v23 is WP-CEREF: v22 plus `constraint_external_refs.list`, `.resolve`, `.bind` and `.unbind`, `DATA_CONDITIONAL` on the Constraint Management plane (no switch of their own), granted to ChatLLM, ChatGPT and Grok alike; with the plane off it desires exactly v22. v22 is WP-MS3: v21 plus `communications.status.set_override` and `communications.status.clear_override`, `DATA_CONDITIONAL` on `MY_PA_COMMUNICATIONS_ENABLED` (no switch of their own, ruling Q9), write grants under `communications_status_authoring` for ChatLLM, ChatGPT and Grok alike; with the switch off it desires exactly v21. v21 is meeting context WP5-S5: v20 plus `meetings.context.read`, `DATA_CONDITIONAL` on `MY_PA_COMMUNICATIONS_ENABLED` (no switch of its own, ruling D2), its grant to the operator profile only, purpose `communications_read`; v21 with that switch off desires exactly the v20 set; v20, project-report reads WP4P-S4: v19 plus the 5 `project_reports.*` reads, `DATA_CONDITIONAL` on `MY_PA_PROJECT_REPORTS_ENABLED`, their grants to the operator profile only, purpose `project_reports_read`; v20 with that switch off desires exactly the v19 set; v19, P6 XER import S7-4a: v17 plus the 7 P6 names, `schedule_publications.import_p6` and `schedule_p6_fields.set_captured` as write grants and the 5 `schedule_p6_*` reads, all `DATA_CONDITIONAL` on `MY_PA_SCHEDULE_P6_ENABLED` over `MY_PA_SCHEDULE_ENABLED`; v19 with that switch off desires exactly the v17 set; `chatllm-data-v18` was never issued; v17, communications intelligence WP4-S5: v16 plus the 3 `communications.*` reads, `DATA_CONDITIONAL` on `MY_PA_COMMUNICATIONS_ENABLED`, their grants to the operator profile only, purpose `communications_read`; v17 with that switch off desires exactly the v16 set; v16, WP3b-S4: v15 plus `meetings.provider.review` and `meetings.provider.reconcile`, both `DATA_REQUIRED` on the core plane, the profile to activate at the consolidated goal deploy instead of v15 (Manager ruling D13), their grants to the operator profile only (R-OP-2); v15, WP2-W3: v14 plus `meetings.provider.bind`, `DATA_REQUIRED` on the core plane; v14, files workspace WP5: the 17 `files.*` names, `DATA_CONDITIONAL` on `MY_PA_FILES_WORKSPACE_ROOT`; v14 with that root unset desires exactly the v13 set). Since `chatllm-data-v3` it has classified the six
   `meetings.` names as `DATA_REQUIRED`: reads under `meeting_read`, writes under
   `meeting_authoring`; `chatllm-data-v4` adds `record_events.list` under
   `record_event_read`; `chatllm-data-v5` adds `capture.archive` and
@@ -836,10 +836,10 @@ python -m alembic heads
 python apps/cli/health.py
 python apps/cli/remote_mcp.py profile-diff \
   --oauth-client-id "$OAUTH_CLIENT_ID" --scope my-pa.read \
-  --resource "$OAUTH_AUDIENCE" --profile-version chatllm-data-v27
+  --resource "$OAUTH_AUDIENCE" --profile-version chatllm-data-v28
 python apps/cli/remote_mcp.py profile-plan \
   --oauth-client-id "$OAUTH_CLIENT_ID" --scope my-pa.read \
-  --resource "$OAUTH_AUDIENCE" --profile-version chatllm-data-v27
+  --resource "$OAUTH_AUDIENCE" --profile-version chatllm-data-v28
 ```
 
 `apps/cli/health.py` answers `not_at_head` for a database below `c8e4a1b70d35`,

@@ -153,42 +153,43 @@
       "21384d55cef8",
       "52622d5f6336",
       "361d8c179150",
-      "cbec1fa7014e"
+      "cbec1fa7014e",
+      "9f3c7d2e5a18"
     ],
     "heads": [
-      "cbec1fa7014e"
+      "9f3c7d2e5a18"
     ],
-    "revision_files": 153
+    "revision_files": 154
   },
   "census": {
-    "architecture": 11050,
-    "database": 8066,
+    "architecture": 11114,
+    "database": 8120,
     "evaluation": 2,
-    "fast_collected": 62035,
+    "fast_collected": 62863,
     "fast_skipped": 138,
-    "mypy_files": 875,
-    "src_modules": 656,
-    "test_modules": 1196
+    "mypy_files": 881,
+    "src_modules": 661,
+    "test_modules": 1201
   },
   "chatllm": {
     "classes": {
       "CHATLLM_COMPATIBILITY_ONLY": 2,
       "CHATLLM_CONTROL_PLANE_EXCLUDED": 33,
       "CHATLLM_DATA_CONDITIONAL": 200,
-      "CHATLLM_DATA_REQUIRED": 94,
+      "CHATLLM_DATA_REQUIRED": 98,
       "CHATLLM_OPERATOR_DECISION_REQUIRED": 2,
       "CHATLLM_RETIRED": 0
     },
-    "policy_sha256": "fbfafb1e99932bf34471b45b1ddc77dbbff08a59cc62864eb2f24b6dbba89360",
-    "version": "chatllm-data-v27"
+    "policy_sha256": "8f63260982927fb99ba23b6a7e91bb40d60344d813e6d269ceda920aeff324d9",
+    "version": "chatllm-data-v28"
   },
   "counts": {
-    "alembic_revisions": 153,
-    "capability": 331,
-    "chatllm_policy_entries": 331,
-    "id_kind": 204,
-    "purpose": 79,
-    "safe_detail": 498
+    "alembic_revisions": 154,
+    "capability": 335,
+    "chatllm_policy_entries": 335,
+    "id_kind": 208,
+    "purpose": 80,
+    "safe_detail": 513
   },
   "vocabulary": {
     "capability": [
@@ -405,6 +406,10 @@
       "meetings.series.update",
       "meetings.transcript.attach",
       "meetings.update",
+      "prep.plan.read",
+      "prep.plan.refine",
+      "prep.run.read",
+      "prep.run.submit",
       "programs.members.resolve",
       "programs.overview",
       "project_controls.configure",
@@ -728,7 +733,11 @@
       "mtr",
       "stls",
       "stsg",
-      "stsr"
+      "stsr",
+      "prun",
+      "pitm",
+      "pplan",
+      "pxtr"
     ],
     "purpose": [
       "bounded_enrollment",
@@ -778,6 +787,7 @@
       "lineage_backfill",
       "meeting_authoring",
       "meeting_note_history_read",
+      "meeting_prep_planning",
       "meeting_read",
       "meeting_record_read",
       "program_reporting_read",
@@ -852,6 +862,7 @@
       "blocks_cycle",
       "body",
       "body_markdown",
+      "brief_markdown",
       "bulk_operation_id",
       "byte_count",
       "calendar",
@@ -979,11 +990,14 @@
       "evidence",
       "evidence_anchor",
       "evidence_anchors",
+      "evidence_id",
       "evidence_invalid",
+      "evidence_kind",
       "evidence_refs",
       "exists",
       "expected_alias_version",
       "expected_data_date",
+      "expected_discussion",
       "expected_entity_version",
       "expected_hold_revision",
       "expected_identifier_version",
@@ -1044,6 +1058,9 @@
       "invalid_path",
       "is_preferred",
       "issue_id",
+      "item_kind",
+      "item_rationale",
+      "item_title",
       "items",
       "job_title",
       "kind",
@@ -1146,6 +1163,8 @@
       "period",
       "person_entity_id",
       "pinned",
+      "plan_id",
+      "plan_version",
       "plane",
       "positions",
       "postal_code",
@@ -1233,6 +1252,11 @@
       "session_id",
       "set_id",
       "sha256",
+      "sharepoint_drive_item_id",
+      "sharepoint_last_modified",
+      "sharepoint_query_id",
+      "sharepoint_title",
+      "sharepoint_url",
       "situation_id",
       "size",
       "size_bytes",
@@ -1269,6 +1293,7 @@
       "target",
       "target_id",
       "task_id",
+      "terms",
       "text",
       "ticket_invalid",
       "timezone_name",

@@ -504,6 +504,11 @@ TABLES_ABOVE: Final[frozenset[str]] = frozenset(
         # WP-SUS-2 stacks the standup signal runs and signals.
         "standup_signal_runs",
         "standup_signals",
+        # PREPLOOP WP2/WP3 stacks the prep plans, runs, items and extraction ledger.
+        "prep_plans",
+        "prep_runs",
+        "prep_items",
+        "prep_extractions",
     }
 )
 

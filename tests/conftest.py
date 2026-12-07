@@ -87,6 +87,7 @@ from my_pa.contracts.ports import (
     CaptureSummary,
     CommitmentManagementRepository,
     CommitmentManagementUnitOfWork,
+    CommunicationSelfAddresses,
     CommunicationsRepository,
     ConstraintManagementRepository,
     ConstraintManagementUnitOfWork,
@@ -131,6 +132,7 @@ from my_pa.contracts.ports import (
     MeetingListPage,
     MeetingNoteRecord,
     MeetingPrepRecord,
+    MeetingPrepRepository,
     MeetingPrepVersionRecord,
     MeetingProviderBindingRecord,
     MeetingProviderKeyTombstoneRecord,
@@ -155,6 +157,10 @@ from my_pa.contracts.ports import (
     OperationQueue,
     PortError,
     PreferenceConflictError,
+    PrepExtractionRecord,
+    PrepItemRecord,
+    PrepPlanRecord,
+    PrepRunRecord,
     ProgramReadUnitOfWork,
     ProjectReportBindingRecord,
     ProjectReportBindingRevisionRecord,
@@ -1383,6 +1389,13 @@ class World:
     meeting_history: dict[tuple[str, str], MeetingHistoryView] = field(default_factory=dict)
     meeting_note_versions: dict[tuple[str, str], MeetingNoteRecord] = field(default_factory=dict)
     meeting_prep_versions: dict[tuple[str, str], MeetingPrepRecord] = field(default_factory=dict)
+    #: PREPLOOP WP2/WP3 prep plans, runs, items and the extraction ledger, each
+    #: `(principal_id, record)` in insertion order. The append-only triggers, the
+    #: content UNIQUE and the ledger key are proved in `tests/database`.
+    prep_plans: list[tuple[str, PrepPlanRecord]] = field(default_factory=list)
+    prep_runs: list[tuple[str, PrepRunRecord]] = field(default_factory=list)
+    prep_items: list[tuple[str, PrepItemRecord]] = field(default_factory=list)
+    prep_extractions: list[tuple[str, PrepExtractionRecord]] = field(default_factory=list)
     meeting_series_history: dict[tuple[str, str], MeetingSeriesHistoryView] = field(
         default_factory=dict
     )
@@ -11557,6 +11570,185 @@ class _UnmodelledPlane:
         raise NotImplementedError(f"the FAST world does not model {self._name}.{item}")
 
 
+class _OwnerAddressesOnly(_UnmodelledPlane):
+    """Communications in a FAST world: no mail, so the owner has no addresses.
+
+    PREPLOOP WP3's planner reads the owner's addresses to drop the owner from a
+    Meeting's attendees; every other communications read stays unmodelled.
+    """
+
+    def context_self_addresses(
+        self, principal_id: str, *, limit: int
+    ) -> CommunicationSelfAddresses:
+        return CommunicationSelfAddresses(addresses=(), total=0, verified=False)
+
+
+class _MeetingPrep(MeetingPrepRepository):
+    """PREPLOOP WP2/WP3 prep plans, runs and the ledger over a `World` (FAST tier only)."""
+
+    def __init__(self, world: World) -> None:
+        self._world = world
+
+    def _plans(self, principal_id: str) -> list[PrepPlanRecord]:
+        return [r for owner, r in self._world.prep_plans if owner == principal_id]
+
+    def _runs(self, principal_id: str) -> list[PrepRunRecord]:
+        return [r for owner, r in self._world.prep_runs if owner == principal_id]
+
+    def latest_plan(self, principal_id: str, meeting_id: str) -> PrepPlanRecord | None:
+        found = [r for r in self._plans(principal_id) if r.meeting_id == meeting_id]
+        return max(found, key=lambda r: r.version_number, default=None)
+
+    def read_plan(
+        self, principal_id: str, plan_id: str, version_number: int | None = None
+    ) -> PrepPlanRecord | None:
+        found = [
+            r
+            for r in self._plans(principal_id)
+            if r.plan_id == plan_id and version_number in (None, r.version_number)
+        ]
+        return max(found, key=lambda r: r.version_number, default=None)
+
+    def insert_plan(self, principal_id: str, record: PrepPlanRecord) -> None:
+        self._world.prep_plans.append((principal_id, record))
+
+    def run_by_content(
+        self, principal_id: str, meeting_id: str, content_sha256: str
+    ) -> PrepRunRecord | None:
+        for run in self._runs(principal_id):
+            if run.meeting_id == meeting_id and run.content_sha256 == content_sha256:
+                return run
+        return None
+
+    def insert_run(
+        self, principal_id: str, run: PrepRunRecord, items: Sequence[PrepItemRecord]
+    ) -> None:
+        self._world.prep_runs.append((principal_id, run))
+        self._world.prep_items.extend((principal_id, item) for item in items)
+
+    def list_runs(
+        self, principal_id: str, meeting_id: str, *, limit: int
+    ) -> tuple[PrepRunRecord, ...]:
+        found = [r for r in self._runs(principal_id) if r.meeting_id == meeting_id]
+        return tuple(sorted(found, key=lambda r: (r.created_at, r.run_id), reverse=True)[:limit])
+
+    def list_items(self, principal_id: str, run_ids: Sequence[str]) -> tuple[PrepItemRecord, ...]:
+        wanted = set(run_ids)
+        found = [i for owner, i in self._world.prep_items if owner == principal_id]
+        return tuple(
+            sorted((i for i in found if i.run_id in wanted), key=lambda i: (i.run_id, i.ordinal))
+        )
+
+    def existing_records(
+        self, principal_id: str, kind: str, record_ids: Sequence[str]
+    ) -> frozenset[str]:
+        # Only Meetings are modelled here; every other kind is absent in a FAST world.
+        if kind != "meeting":
+            return frozenset()
+        return frozenset(i for i in record_ids if (principal_id, i) in self._world.meetings)
+
+    def extractions(
+        self,
+        principal_id: str,
+        versions: Sequence[tuple[str, str]],
+        *,
+        model: str,
+        prompt_version: str,
+        extractor_version: str,
+    ) -> dict[tuple[str, str], PrepExtractionRecord]:
+        wanted = set(versions)
+        return {
+            (r.source, r.source_version_id): r
+            for owner, r in self._world.prep_extractions
+            if owner == principal_id
+            and (r.source, r.source_version_id) in wanted
+            and (r.model, r.prompt_version, r.extractor_version)
+            == (model, prompt_version, extractor_version)
+        }
+
+    def _held_extraction(self, principal_id: str, record: PrepExtractionRecord) -> int | None:
+        key = (
+            record.source,
+            record.source_version_id,
+            record.model,
+            record.prompt_version,
+            record.extractor_version,
+        )
+        for index, (owner, r) in enumerate(self._world.prep_extractions):
+            if owner == principal_id and key == (
+                r.source,
+                r.source_version_id,
+                r.model,
+                r.prompt_version,
+                r.extractor_version,
+            ):
+                return index
+        return None
+
+    def insert_extraction(self, principal_id: str, record: PrepExtractionRecord) -> bool:
+        index = self._held_extraction(principal_id, record)
+        if index is None:
+            self._world.prep_extractions.append((principal_id, record))
+            return True
+        held = self._world.prep_extractions[index][1]
+        if held.state == "complete":
+            return False
+        self._world.prep_extractions[index] = (
+            principal_id,
+            replace(record, extraction_id=held.extraction_id, attempts=held.attempts + 1),
+        )
+        return True
+
+    def record_extraction_failure(
+        self, principal_id: str, record: PrepExtractionRecord, *, max_attempts: int
+    ) -> str | None:
+        index = self._held_extraction(principal_id, record)
+        if index is None:
+            state = "gave_up" if max_attempts <= 1 else "failed"
+            self._world.prep_extractions.append(
+                (principal_id, replace(record, state=state, attempts=1, items=()))
+            )
+            return state
+        held = self._world.prep_extractions[index][1]
+        if held.state != "failed":
+            return None
+        attempts = held.attempts + 1
+        state = "gave_up" if attempts >= max_attempts else "failed"
+        self._world.prep_extractions[index] = (
+            principal_id,
+            replace(
+                held,
+                state=state,
+                attempts=attempts,
+                failure_reason=record.failure_reason,
+                updated_at=record.updated_at,
+            ),
+        )
+        return state
+
+    def clear_gave_up_extractions(self, principal_id: str, *, before: datetime) -> int:
+        kept = [
+            (owner, r)
+            for owner, r in self._world.prep_extractions
+            if not (
+                owner == principal_id
+                and r.state == "gave_up"
+                and (r.updated_at or r.created_at) < before
+            )
+        ]
+        cleared = len(self._world.prep_extractions) - len(kept)
+        self._world.prep_extractions[:] = kept
+        return cleared
+
+    def meeting_exists(self, principal_id: str, meeting_id: str) -> bool:
+        return (principal_id, meeting_id) in self._world.meetings
+
+    def meetings_starting(
+        self, principal_id: str, *, start: datetime, until: datetime, limit: int
+    ) -> tuple[str, ...]:
+        raise NotImplementedError("the FAST world does not sweep prep extraction")
+
+
 class InMemoryReportContentStore(ReportContentStore):
     """`ReportContentStore` in memory (WP05 C2), for the FAST tier.
 
@@ -13192,7 +13384,12 @@ class FakeUnitOfWork(UnitOfWork):
     @property
     def communications(self) -> CommunicationsRepository:
         """The WP3a communications rows: not modelled in FAST worlds, as `issues`."""
-        return cast("CommunicationsRepository", _UnmodelledPlane("communications"))
+        return cast("CommunicationsRepository", _OwnerAddressesOnly("communications"))
+
+    @property
+    def meeting_prep(self) -> MeetingPrepRepository:
+        """PREPLOOP WP2/WP3 prep plans, runs and the extraction ledger over this `World`."""
+        return _MeetingPrep(self._world)
 
     @property
     def meeting_sync(self) -> MeetingSyncRepository:

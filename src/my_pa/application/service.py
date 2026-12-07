@@ -345,6 +345,8 @@ from my_pa.application.commands import (
     ReadMeetingNoteVersion,
     ReadMeetingRecords,
     ReadPortfolioConstraintOverview,
+    ReadPrepPlan,
+    ReadPrepRuns,
     ReadProgramOverview,
     ReadProject,
     ReadProjectControlsStatus,
@@ -368,6 +370,7 @@ from my_pa.application.commands import (
     RecordIssueHandoff,
     RecordScheduleScenarioOutput,
     RecordTask,
+    RefinePrepPlan,
     ReinstateRecordAssociation,
     RejectScheduleBaseline,
     ReleaseReportHold,
@@ -432,6 +435,7 @@ from my_pa.application.commands import (
     StartGsqsB0,
     SubmitGoodNotesProposal,
     SubmitKnowledgeAssertion,
+    SubmitPrepRun,
     SupersedeEntityAlias,
     SupersedeEntityIdentifier,
     SupersedeEntityName,
@@ -476,6 +480,7 @@ from my_pa.application.communications_search import (
     read_payload,
     search_payload,
 )
+from my_pa.application.communications_search import SearchRequest as MailSearchRequest
 from my_pa.application.communications_status_overrides import apply_override, lock_timed_out
 from my_pa.application.constraint_management import (
     ConstraintCategoryMutationResult,
@@ -691,6 +696,7 @@ from my_pa.application.lineage_visibility import (
 from my_pa.application.managed_documents import ManagedDocumentService
 from my_pa.application.meeting_context import MeetingContextReads
 from my_pa.application.meeting_context import context_payload as meeting_context_payload
+from my_pa.application.meeting_prep import KeywordSearch, PrepPlanner, PrepRuns
 from my_pa.application.meeting_provider_reconcile import (
     MeetingProviderReconciliation,
     ReconcileResult,
@@ -779,7 +785,7 @@ from my_pa.application.tasks import (
     TaskMutationReceipt,
     task_record_event,
 )
-from my_pa.contracts.local_model import LocalModelPort
+from my_pa.contracts.local_model import EmbedRequest, LocalModelError, LocalModelPort
 from my_pa.contracts.ports import (
     Acceptance,
     AuthoringConflictError,
@@ -1003,6 +1009,7 @@ from my_pa.domain.meeting.model import (
     MeetingStaleVersionError,
     MeetingUnavailableError,
 )
+from my_pa.domain.meeting.prep import PrepPlatform, platform_of_client
 from my_pa.domain.policy.decision import POLICY_VERSION
 from my_pa.domain.policy.knowledge_review_authority import (
     InconsistentKnowledgeReviewCompositionError,
@@ -4993,6 +5000,17 @@ _PREPARED_QUERY: ContextVar[PreparedQuery | None] = ContextVar(
 )
 
 
+#: PREPLOOP WP3: the plan's topic vectors, embedded ahead of the transaction by
+#: `ApplicationService._prep_topics_prepared` (text -> vector), or `None`.
+_PREPARED_TOPICS: ContextVar[Mapping[str, tuple[float, ...]] | None] = ContextVar(
+    "prepared_prep_topics", default=None
+)
+#: Why the topic texts are embedded (a closed word for the adapter's counts).
+_PREP_TOPIC_EMBED_PURPOSE: Final = "search"
+#: The most messages one plan identifier search reads.
+_PREP_KEYWORD_LIMIT: Final = 5
+
+
 @contextmanager
 def _semantic_query_prepared(
     command: object,
@@ -5219,8 +5237,21 @@ class ApplicationService:
         local_model_embed_model: str = "",
         semantic_index: Callable[[], AbstractContextManager[SemanticIndex]] | None = None,
         standup_signals: Callable[[], AbstractContextManager[StandupSignalStore]] | None = None,
+        local_model_judge_model: str = "",
+        prep_client_platforms: Mapping[str, PrepPlatform] | None = None,
+        prep_extraction_enabled: bool = False,
     ) -> None:
         self._unit_of_work = unit_of_work
+        #: PREPLOOP WP2/WP3: the OAuth client id -> prep platform map
+        #: (`MY_PA_PREP_CLIENT_PLATFORMS`), and the planner, which reads the
+        #: extraction ledger under the configured judge model and never calls it.
+        self._prep_client_platforms: Mapping[str, PrepPlatform] = MappingProxyType(
+            dict(prep_client_platforms or {})
+        )
+        self._prep_runs = PrepRuns()
+        self._prep_planner = PrepPlanner(
+            judge_model=local_model_judge_model, extraction_enabled=prep_extraction_enabled
+        )
         #: WP-LMR-2: the owner's local model (`None` -- the default, and always
         #: while `MY_PA_LOCAL_MODEL_ENABLED` is off -- makes
         #: `knowledge.semantic_search` answer `unavailable`), the embed model whose
@@ -5836,6 +5867,7 @@ class ApplicationService:
         with (
             _report_content_decode_permit(command),
             _semantic_query_prepared(command, self._local_model, capability_grants),
+            self._prep_topics_prepared(command, principal, capability_grants, at),
             self._unit_of_work() as unit_of_work,
         ):
             if mismatch:
@@ -18753,6 +18785,227 @@ class ApplicationService:
         )
         return _Result(payload=payload, disclosure=unenrolled_disclosure(authorization.at))
 
+    # ---- prep runs and plans (PREPLOOP WP2/WP3) ---------------------------------
+
+    @contextmanager
+    def _prep_topics_prepared(
+        self,
+        command: object,
+        principal: Principal,
+        capability_grants: frozenset[tuple[Capability, Purpose | None]] | None,
+        at: datetime,
+    ) -> Iterator[None]:
+        """Embed a prep plan's topic texts ahead of the transaction, for its handler.
+
+        Only for `prep.plan.read` and `prep.plan.refine`, with a model and an
+        index composed, and a caller that is local or holds a grant on the name
+        (a caller refused anyway never wakes the model). The topics are read in
+        a short transaction of their own; the model answers under the query
+        deadline with no transaction open. Anything short of vectors for every
+        topic -- a model asleep, failing or slow, a Meeting not found -- leaves
+        nothing prepared, and the plan answers `semantic_state: unavailable`
+        (or its own refusal). Never the judge.
+        """
+        prepared: Mapping[str, tuple[float, ...]] | None = None
+        model = self._local_model
+        if (
+            isinstance(command, ReadPrepPlan | RefinePrepPlan)
+            and model is not None
+            and self._semantic_index is not None
+            and (
+                capability_grants is None
+                or any(granted is command.capability for granted, _ in capability_grants)
+            )
+        ):
+            prepared = self._prep_topic_vectors(model, command, principal.principal_id, at)
+        token = _PREPARED_TOPICS.set(prepared)
+        try:
+            yield
+        finally:
+            _PREPARED_TOPICS.reset(token)
+
+    def _prep_topic_vectors(
+        self,
+        model: LocalModelPort,
+        command: ReadPrepPlan | RefinePrepPlan,
+        principal_id: str,
+        at: datetime,
+    ) -> Mapping[str, tuple[float, ...]] | None:
+        try:
+            with self._unit_of_work() as unit_of_work:
+                texts = self._prep_planner.topic_texts(
+                    unit_of_work,
+                    principal_id,
+                    meeting_id=command.meeting_id if isinstance(command, ReadPrepPlan) else None,
+                    plan_id=command.plan_id if isinstance(command, RefinePrepPlan) else None,
+                    terms=command.refine_terms() if isinstance(command, RefinePrepPlan) else (),
+                    now=at,
+                )
+        except (ApplicationError, NotImplementedError):
+            return None
+        if not texts:
+            return None
+        try:
+            if not model.available(fresh=True):
+                return None
+            result = model.embed(EmbedRequest(texts=texts, purpose=_PREP_TOPIC_EMBED_PURPOSE))
+        except LocalModelError:
+            return None
+        if len(result.vectors) != len(texts) or not all(result.vectors):
+            return None
+        return MappingProxyType(dict(zip(texts, result.vectors, strict=True)))
+
+    def _prep_keyword_search_in(
+        self, unit_of_work: UnitOfWork, authorization: Authorization
+    ) -> KeywordSearch | None:
+        """The identifier mail search a plan runs, or `None` when the caller may not.
+
+        Served only while the communications plane is, and for a remote caller
+        only under its own grant on `communications.search`; every result is
+        what that search would answer the caller.
+        """
+        held = authorization.capability_grants
+        if not self._communications_enabled or (
+            held is not None and not granted_purposes(Capability.COMMUNICATIONS_SEARCH, held)
+        ):
+            return None
+        version = self._communications_identifier_version
+        reads: CommunicationsReads = (
+            CommunicationsReads(
+                unit_of_work=lambda: nullcontext(unit_of_work),
+                clock=lambda: authorization.at,
+                automated_senders=self._communications_automated_senders,
+            )
+            if version is None
+            else CommunicationsReads(
+                unit_of_work=lambda: nullcontext(unit_of_work),
+                identifier_version=version,
+                clock=lambda: authorization.at,
+                automated_senders=self._communications_automated_senders,
+            )
+        )
+        grants = (
+            None
+            if held is None
+            else tuple(
+                (granted.value, None if purpose is None else purpose.value)
+                for granted, purpose in held
+            )
+        )
+        principal_id = authorization.principal.principal_id
+
+        def search(identifier: str) -> list[dict[str, object]]:
+            try:
+                answer = reads.search(
+                    principal_id,
+                    MailSearchRequest(identifiers=(identifier,), limit=_PREP_KEYWORD_LIMIT),
+                    grants=grants,
+                )
+            except ApplicationError:
+                return []
+            return [
+                {
+                    "message_id": result.message_id,
+                    "message_time": format_rfc3339(result.message_time),
+                    "subject": result.subject,
+                }
+                for result in answer.results
+            ]
+
+        return search
+
+    def _prep_plan(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        command: ReadPrepPlan | RefinePrepPlan,
+    ) -> _Result:
+        """`prep.plan.read` and `prep.plan.refine`: one plan version, never the judge."""
+        grants = authorization.capability_grants
+        require_write_grant(grants, command.capability)
+        payload = self._prep_planner.plan(
+            unit_of_work,
+            authorization.principal.principal_id,
+            meeting_id=command.meeting_id if isinstance(command, ReadPrepPlan) else None,
+            plan_id=command.plan_id if isinstance(command, RefinePrepPlan) else None,
+            terms=command.refine_terms() if isinstance(command, RefinePrepPlan) else (),
+            now=authorization.at,
+            vectors=_PREPARED_TOPICS.get(),
+            index=self._semantic_index if self._local_model is not None else None,
+            embed_model=self._local_model_embed_model,
+            served=self.available_capabilities,
+            grants=grants,
+            remote=knowledge_is_remote(authorization),
+            keyword_search=self._prep_keyword_search_in(unit_of_work, authorization),
+        )
+        # Rankings and extracted items are computed by the local model over
+        # digest-checked source text: derived, not source.
+        disclosure = unenrolled_disclosure(authorization.at).model_copy(
+            update={
+                "trust": Trust(
+                    level=TrustLevel.SOURCE_BOUND_DERIVED, basis=SEMANTIC_SEARCH_TRUST_BASIS
+                )
+            }
+        )
+        return _Result(payload=payload, disclosure=disclosure)
+
+    def _prep_plan_read(
+        self, unit_of_work: UnitOfWork, authorization: Authorization, command: ReadPrepPlan
+    ) -> _Result:
+        """`prep.plan.read`: the Meeting's research plan, versioned (PREPLOOP WP3)."""
+        return self._prep_plan(unit_of_work, authorization, command)
+
+    def _prep_plan_refine(
+        self, unit_of_work: UnitOfWork, authorization: Authorization, command: RefinePrepPlan
+    ) -> _Result:
+        """`prep.plan.refine`: the plan's next version with the client's terms (WP3)."""
+        return self._prep_plan(unit_of_work, authorization, command)
+
+    def _prep_run_submit(
+        self, unit_of_work: UnitOfWork, authorization: Authorization, command: SubmitPrepRun
+    ) -> _Result:
+        """`prep.run.submit`: store a run and write its rendering as the prep (WP2).
+
+        The platform and writer come from the Authorization only: the client's
+        mapped platform (`local` for a local caller, `other` for an unmapped
+        client) and its creator pseudonym; the payload names neither.
+        """
+        require_write_grant(authorization.capability_grants, command.capability)
+        platform = platform_of_client(
+            self._prep_client_platforms,
+            authorization.authenticated_client_id
+            if authorization.transport is CaptureTransport.REMOTE_CLIENT
+            else None,
+        )
+        writer_ref = client_ref_of(_report_creator(authorization))
+        with _translated(), _meeting_translated():
+            payload = self._prep_runs.submit(
+                unit_of_work,
+                authorization.principal.principal_id,
+                command.run_request(),
+                prep_platform=platform.value,
+                writer_ref=writer_ref,
+                now=authorization.at,
+                correlation_id=authorization.correlation_id,
+            )
+        return _Result(
+            payload=payload,
+            disclosure=unenrolled_disclosure(authorization.at, trust_basis=_MEETING_TRUST_BASIS),
+        )
+
+    def _prep_run_read(
+        self, unit_of_work: UnitOfWork, authorization: Authorization, command: ReadPrepRuns
+    ) -> _Result:
+        """`prep.run.read`: the Meeting's runs and its current prep's gradability (WP2)."""
+        require_read_grant(authorization.capability_grants, command.capability)
+        payload = self._prep_runs.read(
+            unit_of_work, authorization.principal.principal_id, command.meeting_id
+        )
+        return _Result(
+            payload=payload,
+            disclosure=unenrolled_disclosure(authorization.at, trust_basis=_MEETING_TRUST_BASIS),
+        )
+
     def _files(
         self, unit_of_work: UnitOfWork, authorization: Authorization, command: Command
     ) -> _Result:
@@ -20857,6 +21110,10 @@ _HANDLERS: Final[Mapping[Capability, Callable[..., _Result]]] = MappingProxyType
         Capability.STANDUP_SIGNALS_PACK: ApplicationService._standup_signals_pack,
         Capability.STANDUP_SIGNALS_LIST: ApplicationService._standup_signals_list,
         Capability.STANDUP_SIGNALS_REVIEW: ApplicationService._standup_signals_review,
+        Capability.PREP_PLAN_READ: ApplicationService._prep_plan_read,
+        Capability.PREP_PLAN_REFINE: ApplicationService._prep_plan_refine,
+        Capability.PREP_RUN_SUBMIT: ApplicationService._prep_run_submit,
+        Capability.PREP_RUN_READ: ApplicationService._prep_run_read,
         Capability.ISSUES_CREATE: ApplicationService._issues_create,
         Capability.ISSUES_READ: ApplicationService._issues_read,
         Capability.ISSUES_LIST: ApplicationService._issues_list,

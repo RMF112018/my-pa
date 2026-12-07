@@ -230,6 +230,8 @@ def test_non_lineage_tool_annotations_are_unchanged() -> None:
         - {Capability.KNOWLEDGE_SEMANTIC_SEARCH.value}
         # WP-SUS-2: the three `standup_signals.*` names are new.
         - {name for name in _tools() if name.startswith("standup_signals.")}
+        # PREPLOOP WP2/WP3: the four `prep.*` names are new.
+        - {name for name in _tools() if name.startswith("prep.")}
     )
     assert len(others) == 192
     for name in sorted(others):

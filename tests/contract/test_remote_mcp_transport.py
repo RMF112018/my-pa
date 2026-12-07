@@ -552,6 +552,11 @@ def test_canonical_tool_annotations_match_read_and_write_behavior(scene: Scene) 
     writes = {
         # PREPLOOP WP1: an attach adds a version and retires the current one.
         Capability.MEETINGS_TRANSCRIPT_ATTACH,
+        # PREPLOOP WP2/WP3: a plan read or refine persists a plan version
+        # (additive); a submit writes a run and the Meeting's prep version.
+        Capability.PREP_PLAN_READ,
+        Capability.PREP_PLAN_REFINE,
+        Capability.PREP_RUN_SUBMIT,
         # WP-CEREF: a bind inserts a pairing (additive); unbind is destructive below.
         Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
@@ -804,6 +809,8 @@ def test_canonical_tool_annotations_match_read_and_write_behavior(scene: Scene) 
         Capability.STANDUP_SIGNALS_REVIEW,
         # PREPLOOP WP1: an attach moves which transcript version is current.
         Capability.MEETINGS_TRANSCRIPT_ATTACH,
+        # PREPLOOP WP2: a submit retires the Meeting's current prep version.
+        Capability.PREP_RUN_SUBMIT,
     }
     for capability in Capability:
         tool = tools.get(capability.value)

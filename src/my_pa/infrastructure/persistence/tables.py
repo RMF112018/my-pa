@@ -16588,6 +16588,279 @@ standup_signals = Table(
     Index("standup_signals_by_meeting_state", "principal_id", "meeting_id", "state", "signal_id"),
 )
 
+
+#: PREPLOOP WP2/WP3 (revision `9f3c7d2e5a18`). The research plan of a Meeting,
+#: versioned: one row per version, every version of a Meeting under one
+#: `plan_id`; `plan_document` is the plan exactly as answered (bounded by the
+#: plan rule) and `refine_terms` the client terms recorded so far. Append-only.
+PREP_PLATFORMS: Final = frozenset({"chatllm", "chatgpt", "grok", "claude", "local", "other"})
+PREP_ITEM_KINDS: Final = frozenset(
+    {
+        "topic",
+        "open_item",
+        "decision_pending",
+        "risk",
+        "rfi",
+        "submittal",
+        "constraint",
+        "follow_up",
+    }
+)
+PREP_RECORD_SOURCES: Final = frozenset({"notes", "transcript"})
+PREP_EXTRACTION_STATES: Final = frozenset({"complete", "failed", "gave_up"})
+PREP_EXTRACTION_FAILURES: Final = frozenset({"model_call_failed", "deadline", "all_chunks_bad"})
+
+prep_plans = Table(
+    "prep_plans",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("plan_id", Text, nullable=False),
+    Column("version_number", Integer, nullable=False),
+    Column("meeting_id", Text, nullable=False),
+    Column("plan_rule", Text, nullable=False),
+    Column("content_sha256", Text, nullable=False),
+    Column("plan_document", JSONB, nullable=False),
+    Column("refine_terms", JSONB, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint("principal_id", "plan_id", "version_number", name="prep_plans_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("plan_id", IdKind.PREP_PLAN),
+    _is_identifier("meeting_id", IdKind.MEETING),
+    CheckConstraint("version_number >= 1", name="a_prep_plan_version_is_positive"),
+    CheckConstraint("plan_rule ~ '^[a-z][a-z0-9_]{0,63}$'", name="a_prep_plan_rule_is_a_token"),
+    CheckConstraint(f"content_sha256 ~ '{_MEETING_DIGEST}'", name="a_prep_plan_digest_is_sha256"),
+    CheckConstraint(
+        "jsonb_typeof(plan_document) = 'object' AND jsonb_typeof(refine_terms) = 'array'",
+        name="a_prep_plan_document_is_an_object",
+    ),
+    UniqueConstraint(
+        "principal_id",
+        "meeting_id",
+        "version_number",
+        name="one_prep_plan_version_number_per_meeting",
+    ),
+    UniqueConstraint(
+        "principal_id",
+        "plan_id",
+        "version_number",
+        "meeting_id",
+        name="a_prep_plan_version_is_identified_within_its_meeting",
+    ),
+    ForeignKeyConstraint(
+        ["meeting_id", "principal_id"],
+        [f"{SCHEMA}.meetings.meeting_id", f"{SCHEMA}.meetings.principal_id"],
+        ondelete="RESTRICT",
+        name="a_prep_plan_belongs_to_a_meeting_of_its_principal",
+    ),
+)
+
+#: One submitted prep run of a Meeting (PREPLOOP WP2): the server-derived
+#: platform and writer, the plan version it cites (both or neither), the rules
+#: it was validated and rendered under, its content digest (UNIQUE per Meeting:
+#: idempotent by content) and the prep version its rendering became. Append-only.
+prep_runs = Table(
+    "prep_runs",
+    METADATA,
+    Column("run_id", Text, nullable=False),
+    Column("principal_id", Text, nullable=False),
+    Column("meeting_id", Text, nullable=False),
+    Column("prep_platform", Text, nullable=False),
+    Column("writer_ref", Text, nullable=False),
+    Column("plan_id", Text),
+    Column("plan_version", Integer),
+    Column("item_rule", Text, nullable=False),
+    Column("render_rule", Text, nullable=False),
+    Column("content_sha256", Text, nullable=False),
+    Column("prep_version_id", Text, nullable=False),
+    Column("item_count", Integer, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    # `prep_render_v2`: the SHA-256 of the brief the run sent, or NULL.
+    Column("brief_sha256", Text),
+    PrimaryKeyConstraint("run_id", name="prep_runs_pkey"),
+    _is_identifier("run_id", IdKind.PREP_RUN),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("meeting_id", IdKind.MEETING),
+    _is_identifier("prep_version_id", IdKind.MEETING_PREP_VERSION),
+    _one_of("prep_platform", PREP_PLATFORMS, name="a_prep_run_platform_is_known"),
+    CheckConstraint("length(writer_ref) BETWEEN 1 AND 300", name="a_prep_run_writer_is_bounded"),
+    CheckConstraint(
+        "(plan_id IS NULL) = (plan_version IS NULL)",
+        name="a_prep_run_cites_a_plan_and_its_version_together",
+    ),
+    CheckConstraint(
+        f"plan_id IS NULL OR plan_id ~ '^{IdKind.PREP_PLAN.value}_{_IDENTIFIER_SUFFIX}$'",
+        name="plan_id_is_an_opaque_identifier",
+    ),
+    CheckConstraint(
+        "item_rule ~ '^[a-z][a-z0-9_]{0,63}$' AND render_rule ~ '^[a-z][a-z0-9_]{0,63}$'",
+        name="a_prep_run_rules_are_tokens",
+    ),
+    CheckConstraint(f"content_sha256 ~ '{_MEETING_DIGEST}'", name="a_prep_run_digest_is_sha256"),
+    CheckConstraint(
+        f"brief_sha256 IS NULL OR brief_sha256 ~ '{_MEETING_DIGEST}'",
+        name="a_prep_run_brief_digest_is_sha256",
+    ),
+    CheckConstraint("item_count BETWEEN 1 AND 40", name="a_prep_run_item_count_is_bounded"),
+    UniqueConstraint(
+        "run_id", "principal_id", name="a_prep_run_is_identified_within_its_principal"
+    ),
+    UniqueConstraint(
+        "principal_id", "meeting_id", "content_sha256", name="one_prep_run_per_content"
+    ),
+    ForeignKeyConstraint(
+        ["meeting_id", "principal_id"],
+        [f"{SCHEMA}.meetings.meeting_id", f"{SCHEMA}.meetings.principal_id"],
+        ondelete="RESTRICT",
+        name="a_prep_run_belongs_to_a_meeting_of_its_principal",
+    ),
+    ForeignKeyConstraint(
+        ["principal_id", "plan_id", "plan_version", "meeting_id"],
+        [
+            f"{SCHEMA}.prep_plans.principal_id",
+            f"{SCHEMA}.prep_plans.plan_id",
+            f"{SCHEMA}.prep_plans.version_number",
+            f"{SCHEMA}.prep_plans.meeting_id",
+        ],
+        ondelete="RESTRICT",
+        name="a_prep_run_cites_a_plan_of_its_meeting",
+    ),
+    ForeignKeyConstraint(
+        ["prep_version_id", "meeting_id", "principal_id"],
+        [
+            f"{SCHEMA}.meeting_prep_versions.prep_version_id",
+            f"{SCHEMA}.meeting_prep_versions.meeting_id",
+            f"{SCHEMA}.meeting_prep_versions.principal_id",
+        ],
+        ondelete="RESTRICT",
+        name="a_prep_run_names_a_prep_of_its_meeting",
+    ),
+)
+
+#: One item of a prep run, in submitted order; `evidence` is the validated ref
+#: array exactly as the canonical manifest states it. Append-only.
+prep_items = Table(
+    "prep_items",
+    METADATA,
+    Column("item_id", Text, nullable=False),
+    Column("principal_id", Text, nullable=False),
+    Column("run_id", Text, nullable=False),
+    Column("ordinal", Integer, nullable=False),
+    Column("kind", Text, nullable=False),
+    Column("title", Text, nullable=False),
+    Column("rationale", Text, nullable=False),
+    Column("expected_discussion", Boolean, nullable=False),
+    Column("evidence", JSONB, nullable=False),
+    PrimaryKeyConstraint("item_id", name="prep_items_pkey"),
+    _is_identifier("item_id", IdKind.PREP_ITEM),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("run_id", IdKind.PREP_RUN),
+    CheckConstraint("ordinal BETWEEN 1 AND 40", name="a_prep_item_ordinal_is_bounded"),
+    _one_of("kind", PREP_ITEM_KINDS, name="a_prep_item_kind_is_known"),
+    CheckConstraint("length(title) BETWEEN 1 AND 300", name="a_prep_item_title_is_bounded"),
+    CheckConstraint("length(rationale) <= 2000", name="a_prep_item_rationale_is_bounded"),
+    CheckConstraint(
+        "jsonb_typeof(evidence) = 'array' AND jsonb_array_length(evidence) <= 10",
+        name="a_prep_item_evidence_is_a_bounded_array",
+    ),
+    UniqueConstraint("principal_id", "run_id", "ordinal", name="one_prep_item_per_ordinal"),
+    ForeignKeyConstraint(
+        ["run_id", "principal_id"],
+        [f"{SCHEMA}.prep_runs.run_id", f"{SCHEMA}.prep_runs.principal_id"],
+        ondelete="RESTRICT",
+        name="a_prep_item_belongs_to_a_run_of_its_principal",
+    ),
+)
+
+#: The extraction ledger (PREPLOOP WP3, Amendment LM): one local-judge extraction
+#: of one record version (`notes`: a note version; `transcript`: a transcript
+#: version) under one (model, prompt version). UNIQUE over that key is the
+#: cache key, so a model or prompt change extracts again. `items` is the reduced
+#: item array with verified spans; the provenance and the counts say how it was
+#: made. A cache: rows are only ever inserted.
+prep_extractions = Table(
+    "prep_extractions",
+    METADATA,
+    Column("extraction_id", Text, nullable=False),
+    Column("principal_id", Text, nullable=False),
+    Column("meeting_id", Text, nullable=False),
+    Column("source", Text, nullable=False),
+    Column("source_version_id", Text, nullable=False),
+    Column("source_sha256", Text, nullable=False),
+    Column("model", Text, nullable=False),
+    Column("prompt_version", Text, nullable=False),
+    Column("runtime_version", Text, nullable=False),
+    Column("extractor_version", Text, nullable=False),
+    Column("items", JSONB, nullable=False),
+    Column("chunk_count", Integer, nullable=False),
+    Column("bad_output_chunks", Integer, nullable=False),
+    Column("unlocated_items", Integer, nullable=False),
+    Column("truncated", Boolean, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("state", Text, nullable=False),
+    Column("attempts", Integer, nullable=False),
+    Column("failure_reason", Text),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint("extraction_id", name="prep_extractions_pkey"),
+    _is_identifier("extraction_id", IdKind.PREP_EXTRACTION),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("meeting_id", IdKind.MEETING),
+    _one_of("source", PREP_RECORD_SOURCES, name="a_prep_extraction_source_is_known"),
+    CheckConstraint(
+        "source_version_id ~ '^(mnote|mtr)_[A-Za-z0-9]{8,64}$'",
+        name="a_prep_extraction_names_a_record_version",
+    ),
+    CheckConstraint(
+        f"source_sha256 ~ '{_MEETING_DIGEST}'", name="a_prep_extraction_digest_is_sha256"
+    ),
+    CheckConstraint(
+        "length(model) BETWEEN 1 AND 200 AND length(prompt_version) BETWEEN 1 AND 64 "
+        "AND length(runtime_version) <= 64 AND length(extractor_version) BETWEEN 1 AND 64",
+        name="a_prep_extraction_provenance_is_bounded",
+    ),
+    CheckConstraint(
+        "jsonb_typeof(items) = 'array' AND jsonb_array_length(items) <= 25",
+        name="a_prep_extraction_items_are_a_bounded_array",
+    ),
+    CheckConstraint(
+        "chunk_count >= 0 AND bad_output_chunks BETWEEN 0 AND chunk_count AND unlocated_items >= 0",
+        name="a_prep_extraction_counts_are_consistent",
+    ),
+    _one_of("state", PREP_EXTRACTION_STATES, name="a_prep_extraction_state_is_known"),
+    _one_of(
+        "failure_reason",
+        PREP_EXTRACTION_FAILURES,
+        name="a_prep_extraction_failure_reason_is_known",
+    ),
+    CheckConstraint(
+        "(state = 'complete') = (failure_reason IS NULL)",
+        name="only_an_incomplete_prep_extraction_has_a_failure_reason",
+    ),
+    CheckConstraint(
+        "state = 'complete' OR jsonb_array_length(items) = 0",
+        name="an_incomplete_prep_extraction_holds_no_items",
+    ),
+    CheckConstraint(
+        "attempts >= 1 AND updated_at >= created_at",
+        name="a_prep_extraction_counts_its_attempts",
+    ),
+    UniqueConstraint(
+        "principal_id",
+        "source",
+        "source_version_id",
+        "model",
+        "prompt_version",
+        "extractor_version",
+        name="one_prep_extraction_per_record_version_and_extractor_key",
+    ),
+    ForeignKeyConstraint(
+        ["meeting_id", "principal_id"],
+        [f"{SCHEMA}.meetings.meeting_id", f"{SCHEMA}.meetings.principal_id"],
+        ondelete="RESTRICT",
+        name="a_prep_extraction_belongs_to_a_meeting_of_its_principal",
+    ),
+)
+
+
 meeting_series_history = Table(
     "meeting_series_history",
     METADATA,

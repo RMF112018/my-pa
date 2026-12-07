@@ -1349,6 +1349,29 @@ class Capability(StrEnum):
     STANDUP_SIGNALS_PACK = "standup_signals.pack"
     STANDUP_SIGNALS_LIST = "standup_signals.list"
     STANDUP_SIGNALS_REVIEW = "standup_signals.review"
+    #: PREPLOOP WP3 (Amendment LM): the versioned research plan of one of the
+    #: Principal's own Meetings -- the last <=3 occurrences with bounded note and
+    #: transcript excerpts, the carry-forward (identifiers with spans and the
+    #: local judge's cached extractions), per-topic my-pa searches and the
+    #: SharePoint queries the client runs itself. Never calls the judge. A write
+    #: under `Purpose.MEETING_PREP_PLANNING` only, by what it persists (a plan
+    #: version a run cites, the `entities.merge.preview` reading); additive;
+    #: scopeless; not operator-only; no switch.
+    PREP_PLAN_READ = "prep.plan.read"
+    #: PREPLOOP WP3: run my-pa searches for client-proposed terms, record them on
+    #: the plan and bump its version. Same purpose; additive; scopeless.
+    PREP_PLAN_REFINE = "prep.plan.refine"
+    #: PREPLOOP WP2: submit one prep run -- a manifest of items with evidence --
+    #: for one of the Principal's own Meetings; the rendered markdown becomes the
+    #: Meeting's new prep version through the `meetings.update` prep path.
+    #: Idempotent by content (no `idempotency_key`). A write under
+    #: `Purpose.MEETING_AUTHORING` (authoring the Meeting's prep); not additive
+    #: (it moves the prep head); scopeless; not operator-only; no switch.
+    PREP_RUN_SUBMIT = "prep.run.submit"
+    #: PREPLOOP WP2: the prep runs of one of the Principal's own Meetings, with
+    #: their items. A read under `Purpose.MEETING_READ` (what `meetings.read`
+    #: discloses of the prep); scopeless; not operator-only; no switch.
+    PREP_RUN_READ = "prep.run.read"
 
 
 class NativeSourceCapability(StrEnum):
@@ -2131,6 +2154,12 @@ _PERMITTED_PURPOSES: Mapping[AuthorizedCapability, frozenset[Purpose]] = Mapping
         Capability.STANDUP_SIGNALS_PACK: frozenset({Purpose.STANDUP_SIGNALS_READ}),
         Capability.STANDUP_SIGNALS_LIST: frozenset({Purpose.STANDUP_SIGNALS_READ}),
         Capability.STANDUP_SIGNALS_REVIEW: frozenset({Purpose.STANDUP_SIGNALS_AUTHORING}),
+        # PREPLOOP WP2/WP3: the plan reads and refines under the one planning
+        # purpose of their own; a run is Meeting authoring and its read a Meeting read.
+        Capability.PREP_PLAN_READ: frozenset({Purpose.MEETING_PREP_PLANNING}),
+        Capability.PREP_PLAN_REFINE: frozenset({Purpose.MEETING_PREP_PLANNING}),
+        Capability.PREP_RUN_SUBMIT: frozenset({Purpose.MEETING_AUTHORING}),
+        Capability.PREP_RUN_READ: frozenset({Purpose.MEETING_READ}),
         NativeSourceCapability.DISCOVER: frozenset({Purpose.SOURCE_INSPECTION}),
         NativeSourceCapability.CONFIGURE: frozenset({Purpose.BOUNDED_ENROLLMENT}),
         NativeSourceCapability.PREFLIGHT: frozenset({Purpose.SECURITY_VALIDATION}),
@@ -2294,6 +2323,13 @@ _WRITE_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
         # PREPLOOP WP1: the attach changes product-owned state (and moves the
         # current transcript, so it is not additive). The record read is absent.
         Capability.MEETINGS_TRANSCRIPT_ATTACH,
+        # PREPLOOP WP2/WP3: a plan read or refine persists a plan version a run
+        # later cites (the `entities.merge.preview` reading: classified by what it
+        # persists); a submit stores a run and moves the Meeting's prep head. The
+        # run read is absent.
+        Capability.PREP_PLAN_READ,
+        Capability.PREP_PLAN_REFINE,
+        Capability.PREP_RUN_SUBMIT,
         # WP-CEREF: both pairing writes change product-owned state.
         Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
@@ -2446,6 +2482,11 @@ _ADDITIVE_WRITE_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
         # are untouched after one.
         Capability.ENTITIES_MERGE_PREVIEW,
         Capability.ENTITIES_SPLIT_PREVIEW,
+        # PREPLOOP WP3: a plan read or refine inserts a plan version (and its
+        # first plan row) and reaches nothing that existed; `prep.run.submit`
+        # moves the Meeting's prep head, so it stays out.
+        Capability.PREP_PLAN_READ,
+        Capability.PREP_PLAN_REFINE,
         # `entities.merge` is deliberately absent: it redirects entities,
         # reparents and coalesces children, supersedes self-edges and invalidates
         # dependent proposals. It is the destructive half of this plane.

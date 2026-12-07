@@ -329,6 +329,11 @@ _SCOPELESS: frozenset[Capability] = frozenset(
         Capability.STANDUP_SIGNALS_PACK,
         Capability.STANDUP_SIGNALS_LIST,
         Capability.STANDUP_SIGNALS_REVIEW,
+        # PREPLOOP WP2/WP3: the caller's own Meeting, its plan and its runs.
+        Capability.PREP_PLAN_READ,
+        Capability.PREP_PLAN_REFINE,
+        Capability.PREP_RUN_SUBMIT,
+        Capability.PREP_RUN_READ,
         # WP-CEREF: a pairing names a Project and a Constraint, never a source.
         Capability.CONSTRAINT_EXTERNAL_REFS_LIST,
         Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE,

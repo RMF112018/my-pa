@@ -619,6 +619,7 @@ __all__ = [
     "MeetingNoteVersionRecord",
     "MeetingNotebookRepository",
     "MeetingPrepRecord",
+    "MeetingPrepRepository",
     "MeetingPrepVersionRecord",
     "MeetingProviderBindingRecord",
     "MeetingProviderKeyTombstoneRecord",
@@ -647,6 +648,10 @@ __all__ = [
     "Operation",
     "OperationQueue",
     "PortError",
+    "PrepExtractionRecord",
+    "PrepItemRecord",
+    "PrepPlanRecord",
+    "PrepRunRecord",
     "ProgramMemberEdges",
     "ProgramMembershipRepository",
     "ProgramMetricsRepository",
@@ -6252,6 +6257,183 @@ class RecordEventReader(ABC):
         raise NotImplementedError
 
 
+@dataclass(frozen=True, slots=True)
+class PrepPlanRecord:
+    """One version of a Meeting's research plan (PREPLOOP WP3)."""
+
+    plan_id: str
+    meeting_id: str
+    version_number: int
+    plan_rule: str
+    content_sha256: str
+    plan_document: Mapping[str, Any] = field(repr=False)
+    refine_terms: tuple[str, ...]
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class PrepRunRecord:
+    """One stored prep run (PREPLOOP WP2); the platform and writer are server-derived."""
+
+    run_id: str
+    meeting_id: str
+    prep_platform: str
+    writer_ref: str
+    plan_id: str | None
+    plan_version: int | None
+    item_rule: str
+    render_rule: str
+    content_sha256: str
+    prep_version_id: str
+    item_count: int
+    created_at: datetime
+    #: The SHA-256 of the brief the run sent (`prep_render_v2`), or `None`; the
+    #: brief itself is the text of `prep_version_id`, not stored twice.
+    brief_sha256: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PrepItemRecord:
+    """One item of a stored prep run, with its evidence refs as canonical objects."""
+
+    item_id: str
+    run_id: str
+    ordinal: int
+    kind: str
+    title: str
+    rationale: str
+    expected_discussion: bool
+    evidence: tuple[Mapping[str, Any], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PrepExtractionRecord:
+    """One ledger row: a record version's extraction under (model, prompt, extractor).
+
+    `state` is `complete` (the items), `failed` (a counted attempt, retried) or
+    `gave_up` (no further attempt under this key); `failure_reason` names the last
+    failure and is `None` exactly when complete. `attempts` counts every attempt.
+    """
+
+    extraction_id: str
+    meeting_id: str
+    source: str
+    source_version_id: str
+    source_sha256: str
+    model: str
+    prompt_version: str
+    runtime_version: str
+    extractor_version: str
+    items: tuple[Mapping[str, Any], ...] = field(repr=False)
+    chunk_count: int
+    bad_output_chunks: int
+    unlocated_items: int
+    truncated: bool
+    created_at: datetime
+    state: str = "complete"
+    attempts: int = 1
+    failure_reason: str | None = None
+    #: When the row last changed; `None` means `created_at`.
+    updated_at: datetime | None = None
+
+
+class MeetingPrepRepository(ABC):
+    """The prep plans, runs, items and extraction ledger rows (PREPLOOP WP2/WP3).
+
+    Every statement is constrained to the named Principal's partition.
+    """
+
+    @abstractmethod
+    def latest_plan(self, principal_id: str, meeting_id: str) -> PrepPlanRecord | None:
+        """The newest plan version of the Meeting, or `None`."""
+
+    @abstractmethod
+    def read_plan(
+        self, principal_id: str, plan_id: str, version_number: int | None = None
+    ) -> PrepPlanRecord | None:
+        """One plan version (the newest when `version_number` is `None`), or `None`."""
+
+    @abstractmethod
+    def insert_plan(self, principal_id: str, record: PrepPlanRecord) -> None:
+        """Insert one plan version."""
+
+    @abstractmethod
+    def run_by_content(
+        self, principal_id: str, meeting_id: str, content_sha256: str
+    ) -> PrepRunRecord | None:
+        """The run of the Meeting with this content digest, or `None`."""
+
+    @abstractmethod
+    def insert_run(
+        self, principal_id: str, run: PrepRunRecord, items: Sequence[PrepItemRecord]
+    ) -> None:
+        """Insert one run and its items."""
+
+    @abstractmethod
+    def list_runs(
+        self, principal_id: str, meeting_id: str, *, limit: int
+    ) -> tuple[PrepRunRecord, ...]:
+        """The Meeting's runs, newest first, at most `limit`."""
+
+    @abstractmethod
+    def list_items(self, principal_id: str, run_ids: Sequence[str]) -> tuple[PrepItemRecord, ...]:
+        """The items of the named runs, by run then ordinal."""
+
+    @abstractmethod
+    def existing_records(
+        self, principal_id: str, kind: str, record_ids: Sequence[str]
+    ) -> frozenset[str]:
+        """Which of `record_ids` name a record of evidence kind `kind` in this partition."""
+
+    @abstractmethod
+    def extractions(
+        self,
+        principal_id: str,
+        versions: Sequence[tuple[str, str]],
+        *,
+        model: str,
+        prompt_version: str,
+        extractor_version: str,
+    ) -> dict[tuple[str, str], PrepExtractionRecord]:
+        """The ledger rows (any state) of `(source, source_version_id)` pairs under the key."""
+
+    @abstractmethod
+    def insert_extraction(self, principal_id: str, record: PrepExtractionRecord) -> bool:
+        """Store a `complete` extraction, replacing a `failed` or `gave_up` row of its key.
+
+        A `complete` row already held is kept; `True` when this call stored it.
+        """
+
+    @abstractmethod
+    def record_extraction_failure(
+        self, principal_id: str, record: PrepExtractionRecord, *, max_attempts: int
+    ) -> str | None:
+        """Count one failed attempt at `record`'s key; the row's resulting state.
+
+        A new key starts at one attempt; a `failed` row gains one, becoming
+        `gave_up` at `max_attempts`. A `complete` or `gave_up` row is left as it is
+        (`None` is returned).
+        """
+
+    @abstractmethod
+    def clear_gave_up_extractions(self, principal_id: str, *, before: datetime) -> int:
+        """Delete this partition's `gave_up` ledger rows last changed before `before`.
+
+        The records are then tried afresh, their attempts reset (D-1 cool-down);
+        the number of rows cleared.
+        """
+
+    @abstractmethod
+    def meeting_exists(self, principal_id: str, meeting_id: str) -> bool:
+        """Whether the Meeting exists in this partition (one statement)."""
+
+    @abstractmethod
+    def meetings_starting(
+        self, principal_id: str, *, start: datetime, until: datetime, limit: int
+    ) -> tuple[str, ...]:
+        """Meetings not cancelled that start in `[start, until)`, soonest first."""
+
+
 class UnitOfWork(ABC):
     """One transaction, and the repositories that run inside it.
 
@@ -6286,6 +6468,16 @@ class UnitOfWork(ABC):
         a buffer raises inside the transaction, so the canonical change rolls
         back with it rather than committing with no event. Every SQL unit of
         work overrides this, and nothing may catch the refusal to skip staging.
+        """
+        raise NotImplementedError
+
+    @property
+    def meeting_prep(self) -> MeetingPrepRepository:
+        """The prep plans, runs, items and extraction ledger (PREPLOOP WP2/WP3).
+
+        A refusing default rather than an abstract member, on the
+        `record_events` precedent: a double that never serves prep need not
+        carry it. Every SQL unit of work overrides this.
         """
         raise NotImplementedError
 

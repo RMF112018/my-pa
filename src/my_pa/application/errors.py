@@ -972,6 +972,25 @@ class SafeDetail(StrEnum):
     INCLUDE_DERIVED = "include_derived"
     LOCAL_MODEL = "local_model"
     USE_KEYWORD_SEARCH = "use_keyword_search"
+    #: PREPLOOP WP2/WP3: the request fields of `prep.run.submit`,
+    #: `prep.plan.refine` and the item and evidence fields they validate.
+    #: `MEETING_ID`, `ITEMS` and `EVIDENCE` are reused.
+    PLAN_ID = "plan_id"
+    PLAN_VERSION = "plan_version"
+    ITEM_KIND = "item_kind"
+    ITEM_TITLE = "item_title"
+    ITEM_RATIONALE = "item_rationale"
+    EXPECTED_DISCUSSION = "expected_discussion"
+    EVIDENCE_KIND = "evidence_kind"
+    EVIDENCE_ID = "evidence_id"
+    SHAREPOINT_URL = "sharepoint_url"
+    SHAREPOINT_TITLE = "sharepoint_title"
+    SHAREPOINT_DRIVE_ITEM_ID = "sharepoint_drive_item_id"
+    SHAREPOINT_LAST_MODIFIED = "sharepoint_last_modified"
+    SHAREPOINT_QUERY_ID = "sharepoint_query_id"
+    TERMS = "terms"
+    #: `prep.run.submit`'s optional brief (`prep_render_v2`).
+    BRIEF_MARKDOWN = "brief_markdown"
 
 
 #: The complete set of sentences a public error may carry. Flat on purpose: a

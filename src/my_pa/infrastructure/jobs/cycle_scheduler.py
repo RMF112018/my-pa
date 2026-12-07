@@ -67,6 +67,7 @@ __all__ = [
     "CYCLE_SCHEDULER_LOCK_KEY",
     "DEFAULT_COMMS_INGEST_POLL_SECONDS",
     "DEFAULT_CYCLE_POLL_SECONDS",
+    "PREP_EXTRACTION_LOCK_KEY",
     "PROJECT_REPORTS_POLL_LOCK_KEY",
     "VECTOR_INDEX_LOCK_KEY",
     "CycleSchedulerRun",
@@ -111,6 +112,10 @@ PROJECT_REPORTS_POLL_LOCK_KEY: Final = advisory_lock_key(b"my-pa-project-reports
 #: The session advisory-lock key of the vector index step (WP-LMR-1): its own, so
 #: an index pass never holds up an ingestion poll's lock, nor waits on one.
 VECTOR_INDEX_LOCK_KEY: Final = advisory_lock_key(b"my-pa-vector-index")
+
+#: The session advisory-lock key of the prep extraction step (PREPLOOP WP3): its
+#: own, so a judge pass never holds the index step's lock, nor waits on it.
+PREP_EXTRACTION_LOCK_KEY: Final = advisory_lock_key(b"my-pa-prep-extraction")
 
 type RunFor = Callable[[date], bool]
 type Log = Callable[[Mapping[str, object]], None]

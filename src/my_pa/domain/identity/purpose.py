@@ -563,3 +563,10 @@ class Purpose(StrEnum):
     # of its own for `standup_signals.review`, which changes only a signal's state.
     STANDUP_SIGNALS_READ = "standup_signals_read"
     STANDUP_SIGNALS_AUTHORING = "standup_signals_authoring"
+    # PREPLOOP WP3 (Amendment LM), on `D-91`: would reuse widen the grant?
+    # `meeting_record_read` would: it discloses record text and nothing else,
+    # and a plan also answers per-topic search hits across planes (each kind
+    # still under the caller's own read grant). `semantic_search_read` would:
+    # it never discloses record text. A purpose of its own, implied by no
+    # other, used by exactly `prep.plan.read` and `prep.plan.refine`.
+    MEETING_PREP_PLANNING = "meeting_prep_planning"

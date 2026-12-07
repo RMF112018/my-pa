@@ -262,7 +262,7 @@ def test_full_plane_effective_target_is_one_hundred_forty_nine() -> None:
     """
     composed = composed_capabilities(IMPLEMENTED, _FULL_PLANES)
     desired = desired_effective_capabilities(composed)
-    assert len(desired) == 190  # PREPLOOP WP1: +2, WP-LMR-2: +1, WP-SUS-2: +3
+    assert len(desired) == 194  # PREPLOOP WP1 +2, WP-LMR-2 +1, WP-SUS-2 +3, WP2/WP3 +4
     assert Capability.MEETINGS_PROVIDER_BIND in desired
     assert Capability.REPORTS_PUBLISH in desired
     assert desired >= _WP06_TRANSFER
@@ -285,7 +285,7 @@ def test_default_plane_effective_target_is_eighty_three() -> None:
     # and v12's eleven Reports Modernization names (`reports.publish`, the five
     # report management names and the five `reports.transfer.*` names), and
     # v15's `meetings.provider.bind`, and v16's review and reconcile.
-    assert len(desired) == 124  # PREPLOOP WP1: +2, WP-LMR-2: +1, WP-SUS-2: +3
+    assert len(desired) == 128  # PREPLOOP WP1 +2, WP-LMR-2 +1, WP-SUS-2 +3, WP2/WP3 +4
     assert Capability.MEETINGS_PROVIDER_BIND in desired
     assert desired >= _WP06_TRANSFER
     assert Capability.REPORTS_PUBLISH in desired
@@ -1433,7 +1433,7 @@ def test_v25_adds_exactly_the_two_meeting_record_names_on_every_composition() ->
     operator-gated; nothing here issues one.
     """
     # WP-LMR-2 moved the current profile on to v26; v25's own additions hold.
-    assert CHATLLM_DATA_PROFILE_VERSION == STANDUP_SIGNALS_PROFILE
+    assert CHATLLM_DATA_PROFILE_VERSION == PREP_PROFILE
     for capability, purpose, write in (
         (Capability.MEETINGS_TRANSCRIPT_ATTACH, Purpose.MEETING_AUTHORING, True),
         (Capability.MEETINGS_RECORD_READ, Purpose.MEETING_RECORD_READ, False),
@@ -1483,7 +1483,7 @@ def test_a_v24_converged_client_plans_exactly_the_two_meeting_record_adds() -> N
         scope=SCOPE,
     )
     assert not diff.is_healthy()
-    assert diff.profile_version == STANDUP_SIGNALS_PROFILE  # WP-LMR-2: the current profile
+    assert diff.profile_version == PREP_PROFILE  # the current profile
     assert diff.add == _MEETING_RECORD
     assert diff.renew == frozenset()
     actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
@@ -1516,7 +1516,7 @@ def test_v26_adds_exactly_semantic_search_on_every_composition() -> None:
     desires them. One profile serves ChatLLM, ChatGPT, Grok and Claude (grant
     parity); the grants stay operator-gated and nothing here issues one.
     """
-    assert CHATLLM_DATA_PROFILE_VERSION == STANDUP_SIGNALS_PROFILE
+    assert CHATLLM_DATA_PROFILE_VERSION == PREP_PROFILE
     capability = Capability.KNOWLEDGE_SEMANTIC_SEARCH
     policy = CHATLLM_CAPABILITY_POLICY[capability]
     assert policy.classification is ChatLLMCapabilityClass.DATA_REQUIRED
@@ -1567,7 +1567,7 @@ def test_a_v25_converged_client_plans_exactly_the_semantic_search_add() -> None:
         scope=SCOPE,
     )
     assert not diff.is_healthy()
-    assert diff.profile_version == STANDUP_SIGNALS_PROFILE
+    assert diff.profile_version == PREP_PROFILE  # the current profile
     assert diff.add == _SEMANTIC_SEARCH
     assert diff.renew == frozenset()
     actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
@@ -1581,11 +1581,10 @@ def test_a_v25_converged_client_plans_exactly_the_semantic_search_add() -> None:
     )
 
 
-# ---- WP-SUS-2 (STANDUP_SIGNALS_PROFILE = v26 + the three standup signal names) ----
-#: TODO(WP-SUS-2): the profile number is the next free one at merge time
-#: (`CHATLLM_DATA_PROFILE_VERSION` in `domain/identity/chatllm_capability_policy.py`
-#: is the single constant); these tests read it rather than restate it.
-STANDUP_SIGNALS_PROFILE = CHATLLM_DATA_PROFILE_VERSION
+# ---- WP-SUS-2 (chatllm-data-v27 = v26 + the three standup signal names) ----
+STANDUP_SIGNALS_PROFILE = "chatllm-data-v27"
+#: PREPLOOP WP2/WP3: the current profile, v27 + the four prep names.
+PREP_PROFILE = "chatllm-data-v28"
 
 _STANDUP_SIGNALS = frozenset(
     {
@@ -1659,7 +1658,7 @@ def test_a_v26_converged_client_plans_exactly_the_three_standup_signal_adds() ->
         scope=SCOPE,
     )
     assert not diff.is_healthy()
-    assert diff.profile_version == STANDUP_SIGNALS_PROFILE
+    assert diff.profile_version == PREP_PROFILE  # the current profile
     assert diff.add == _STANDUP_SIGNALS
     actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
     added = {
@@ -1671,4 +1670,102 @@ def test_a_v26_converged_client_plans_exactly_the_three_standup_signal_adds() ->
         Capability.STANDUP_SIGNALS_PACK: ("add", Purpose.STANDUP_SIGNALS_READ, False),
         Capability.STANDUP_SIGNALS_LIST: ("add", Purpose.STANDUP_SIGNALS_READ, False),
         Capability.STANDUP_SIGNALS_REVIEW: ("add", Purpose.STANDUP_SIGNALS_AUTHORING, True),
+    }
+
+
+# ---- PREPLOOP WP2/WP3 (chatllm-data-v28 = WP-SUS-2's v27 + the four prep names) ----
+
+_PREP = frozenset(
+    {
+        Capability.PREP_PLAN_READ,
+        Capability.PREP_PLAN_REFINE,
+        Capability.PREP_RUN_SUBMIT,
+        Capability.PREP_RUN_READ,
+    }
+)
+
+
+def test_v28_adds_exactly_the_four_prep_names_on_every_composition() -> None:
+    """chatllm-data-v28 = v27 (WP-SUS-2) + `prep.plan.read`, `.refine`, `prep.run.submit`, `.read`.
+
+    `DATA_REQUIRED`, no switch: the plan's semantic searches answer `not_composed`
+    or `unavailable` without a local model, and each source kind is searched only
+    under the caller's own read grant. The plan read and refine persist plan
+    versions, so they are write grants under `meeting_prep_planning`; the submit
+    is a write under `meeting_authoring`; the run read a read under `meeting_read`.
+    Across every composition (each of the 14 plane switches on and off) removing
+    the four leaves exactly the v27 desired set, and the semantic search is
+    desired exactly where v27 desires it. One profile serves ChatLLM, ChatGPT, Grok
+    and Claude (grant parity); defined here, applied by the operator.
+    """
+    assert CHATLLM_DATA_PROFILE_VERSION == PREP_PROFILE
+    for capability, purpose, write in (
+        (Capability.PREP_PLAN_READ, Purpose.MEETING_PREP_PLANNING, True),
+        (Capability.PREP_PLAN_REFINE, Purpose.MEETING_PREP_PLANNING, True),
+        (Capability.PREP_RUN_SUBMIT, Purpose.MEETING_AUTHORING, True),
+        (Capability.PREP_RUN_READ, Purpose.MEETING_READ, False),
+    ):
+        policy = CHATLLM_CAPABILITY_POLICY[capability]
+        assert policy.classification is ChatLLMCapabilityClass.DATA_REQUIRED
+        assert policy.composition_prerequisite is ChatLLMCompositionPrerequisite.ALWAYS
+        assert chatllm_grant_purpose(capability) is purpose
+        assert resolve_remote_purpose(capability, None) is purpose
+        assert is_write_capability(capability) is write
+    names = (
+        "managed_documents",
+        "relationship_intelligence",
+        "relationship_intelligence_writes",
+        "relationship_memory",
+        "constraints",
+        "knowledge_assertions",
+        "lineage",
+        "program_reporting",
+        "schedule",
+        "schedule_scenarios",
+        "files_workspace",
+        "communications",
+        "schedule_p6",
+        "project_reports",
+    )
+    for bits in range(1 << len(names)):
+        planes = ChatLLMCompositionPlanes(
+            **{name: bool(bits & (1 << index)) for index, name in enumerate(names)}
+        )
+        v28 = desired_effective_capabilities(composed_capabilities(frozenset(Capability), planes))
+        v27 = desired_effective_capabilities(
+            composed_capabilities(frozenset(Capability) - _PREP, planes)
+        )
+        assert v28 - v27 == _PREP, planes
+        assert v28 & _SEMANTIC_SEARCH == v27 & _SEMANTIC_SEARCH, planes
+
+
+def test_a_v27_converged_client_plans_exactly_the_four_prep_adds() -> None:
+    """A client converged on v27 (WP-SUS-2) needs exactly the four new grants."""
+    composed = composed_capabilities(IMPLEMENTED, _FULL_PLANES)
+    desired = desired_effective_capabilities(composed)
+    assert desired >= _PREP | _SEMANTIC_SEARCH
+    grants = tuple(_grant(capability) for capability in desired - _PREP)
+    diff = diff_chatllm_data_profile(
+        implemented=IMPLEMENTED,
+        composed=composed,
+        grants=grants,
+        now=NOW,
+        resource=RESOURCE,
+        scope=SCOPE,
+    )
+    assert not diff.is_healthy()
+    assert diff.profile_version == PREP_PROFILE
+    assert diff.add == _PREP
+    assert diff.renew == frozenset()
+    actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
+    added = {action.capability: action for action in actions if action.kind != "noop"}
+    assert set(added) == _PREP
+    assert {
+        capability: (action.kind, action.purpose, action.is_write)
+        for capability, action in added.items()
+    } == {
+        Capability.PREP_PLAN_READ: ("add", Purpose.MEETING_PREP_PLANNING, True),
+        Capability.PREP_PLAN_REFINE: ("add", Purpose.MEETING_PREP_PLANNING, True),
+        Capability.PREP_RUN_SUBMIT: ("add", Purpose.MEETING_AUTHORING, True),
+        Capability.PREP_RUN_READ: ("add", Purpose.MEETING_READ, False),
     }

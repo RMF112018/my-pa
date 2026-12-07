@@ -271,6 +271,8 @@ from my_pa.application.commands import (
     ReadMeetingNoteVersion,
     ReadMeetingRecords,
     ReadPortfolioConstraintOverview,
+    ReadPrepPlan,
+    ReadPrepRuns,
     ReadProgramOverview,
     ReadProject,
     ReadProjectControlsStatus,
@@ -294,6 +296,7 @@ from my_pa.application.commands import (
     RecordIssueHandoff,
     RecordScheduleScenarioOutput,
     RecordTask,
+    RefinePrepPlan,
     ReinstateRecordAssociation,
     RejectScheduleBaseline,
     ReleaseReportHold,
@@ -359,6 +362,7 @@ from my_pa.application.commands import (
     StatFile,
     SubmitGoodNotesProposal,
     SubmitKnowledgeAssertion,
+    SubmitPrepRun,
     SupersedeEntityAlias,
     SupersedeEntityIdentifier,
     SupersedeEntityName,
@@ -871,6 +875,12 @@ def _requested_scope(
             | PackStandupSignals()
             | ListStandupSignals()
             | ReviewStandupSignals()
+            # PREPLOOP WP2/WP3: prep runs and plans name the caller's own
+            # Meetings and plans, never a configured source.
+            | ReadPrepPlan()
+            | RefinePrepPlan()
+            | SubmitPrepRun()
+            | ReadPrepRuns()
             # WP-MS3: the override writes name the caller's own message or
             # conversation, never a configured source.
             | SetCommunicationStatusOverride()

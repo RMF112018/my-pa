@@ -168,6 +168,7 @@ from my_pa.application.commands import (
     GetTaskHistory,
     ImportScheduleP6Publication,
     ImportSchedulePublication,
+    LeasePrepReview,
     ListCaptures,
     ListCommitments,
     ListCommitmentsV2,
@@ -197,6 +198,8 @@ from my_pa.application.commands import (
     ListMeetingNoteVersions,
     ListMeetings,
     ListPortfolioConstraints,
+    ListPrepReviewDisputes,
+    ListPrepReviewsDue,
     ListProjects,
     ListRecordEvents,
     ListRelationshipMemories,
@@ -272,6 +275,8 @@ from my_pa.application.commands import (
     ReadMeetingRecords,
     ReadPortfolioConstraintOverview,
     ReadPrepPlan,
+    ReadPrepReview,
+    ReadPrepReviewPacket,
     ReadPrepRuns,
     ReadProgramOverview,
     ReadProject,
@@ -337,6 +342,7 @@ from my_pa.application.commands import (
     ReviseManagedDocument,
     ReviseRelationshipMemory,
     RevokeScheduleBaseline,
+    RulePrepReview,
     SearchCaptures,
     SearchCommitments,
     SearchCommitmentsV2,
@@ -362,6 +368,7 @@ from my_pa.application.commands import (
     StatFile,
     SubmitGoodNotesProposal,
     SubmitKnowledgeAssertion,
+    SubmitPrepReview,
     SubmitPrepRun,
     SupersedeEntityAlias,
     SupersedeEntityIdentifier,
@@ -881,6 +888,14 @@ def _requested_scope(
             | RefinePrepPlan()
             | SubmitPrepRun()
             | ReadPrepRuns()
+            # PREPLOOP WP4: reviews name the caller's own runs and leases.
+            | ListPrepReviewsDue()
+            | LeasePrepReview()
+            | ReadPrepReviewPacket()
+            | SubmitPrepReview()
+            | ListPrepReviewDisputes()
+            | RulePrepReview()
+            | ReadPrepReview()
             # WP-MS3: the override writes name the caller's own message or
             # conversation, never a configured source.
             | SetCommunicationStatusOverride()

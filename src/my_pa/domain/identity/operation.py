@@ -1372,6 +1372,39 @@ class Capability(StrEnum):
     #: their items. A read under `Purpose.MEETING_READ` (what `meetings.read`
     #: discloses of the prep); scopeless; not operator-only; no switch.
     PREP_RUN_READ = "prep.run.read"
+    #: PREPLOOP WP4 (Amendment LM, Q-2, Q-3): the runs a client may grade as the
+    #: second opinion -- record-ready, gradable, not yet client-graded, not
+    #: closed and prepared on a platform other than the caller's (server-derived),
+    #: oldest Meeting first. Never a grade. A read under
+    #: `Purpose.MEETING_PREP_REVIEW`; scopeless; not operator-only; no switch.
+    PREP_REVIEWS_DUE = "prep.reviews.due"
+    #: PREPLOOP WP4: lease exactly one due run to the caller (one active lease
+    #: per writer and per run; TTL `MY_PA_PREP_REVIEW_LEASE_MINUTES`). A write
+    #: under `Purpose.MEETING_PREP_REVIEW_AUTHORING`; not additive (it expires
+    #: stale leases); scopeless; not operator-only.
+    PREP_REVIEW_LEASE = "prep.review.lease"
+    #: PREPLOOP WP4: the blind grading packet of the caller's active lease -- the
+    #: items (title, kind, expected_discussion), the transcript and the notes;
+    #: never a rationale, evidence, brief, grade or lesson. Record text, so a read
+    #: under `Purpose.MEETING_RECORD_READ` (as `meetings.record.read`); scopeless.
+    PREP_REVIEW_PACKET_READ = "prep.review.packet.read"
+    #: PREPLOOP WP4: submit the caller's grade for its leased run (spans checked
+    #: against the transcript, writer from auth); ends the lease; idempotent by
+    #: content. A write under `Purpose.MEETING_PREP_REVIEW_AUTHORING`; scopeless.
+    PREP_REVIEW_SUBMIT = "prep.review.submit"
+    #: PREPLOOP WP4: the disputed runs (both grades in, disagreeing, no ruling),
+    #: with both grades. A read under `Purpose.MEETING_PREP_REVIEW`; scopeless.
+    PREP_REVIEW_DISPUTES = "prep.review.disputes"
+    #: PREPLOOP WP4: the operator's ruling on a disputed run. Operator-only and
+    #: attested to the local operator surface (the schedule baseline decision
+    #: precedent: the handler calls `attested_lineage_authority`), so no remote
+    #: or stdio-MCP caller can satisfy it. A write under
+    #: `Purpose.MEETING_PREP_REVIEW_AUTHORING`; additive (inserts the ruling).
+    PREP_REVIEW_RULE = "prep.review.rule"
+    #: PREPLOOP WP4: one run's reconciliation -- its state, and only once unsealed
+    #: the grades, the item agreement and the metrics. A read under
+    #: `Purpose.MEETING_PREP_REVIEW`; scopeless; not operator-only.
+    PREP_REVIEW_READ = "prep.review.read"
 
 
 class NativeSourceCapability(StrEnum):
@@ -1500,6 +1533,10 @@ _OPERATOR_ONLY: frozenset[AuthorizedCapability] = frozenset(
         Capability.SCHEDULE_BASELINES_REJECT,
         Capability.SCHEDULE_BASELINES_REVOKE,
         Capability.SCHEDULE_BASELINES_SET_GOVERNING,
+        # PREPLOOP WP4: the ruling on a disputed grade is the operator's alone,
+        # attested to the local operator surface (the baseline decisions'
+        # precedent), so it is never published remotely.
+        Capability.PREP_REVIEW_RULE,
     }
 )
 
@@ -2160,6 +2197,15 @@ _PERMITTED_PURPOSES: Mapping[AuthorizedCapability, frozenset[Purpose]] = Mapping
         Capability.PREP_PLAN_REFINE: frozenset({Purpose.MEETING_PREP_PLANNING}),
         Capability.PREP_RUN_SUBMIT: frozenset({Purpose.MEETING_AUTHORING}),
         Capability.PREP_RUN_READ: frozenset({Purpose.MEETING_READ}),
+        # PREPLOOP WP4: the review reads and writes under two purposes of their
+        # own; the packet is record text, as `meetings.record.read`.
+        Capability.PREP_REVIEWS_DUE: frozenset({Purpose.MEETING_PREP_REVIEW}),
+        Capability.PREP_REVIEW_LEASE: frozenset({Purpose.MEETING_PREP_REVIEW_AUTHORING}),
+        Capability.PREP_REVIEW_PACKET_READ: frozenset({Purpose.MEETING_RECORD_READ}),
+        Capability.PREP_REVIEW_SUBMIT: frozenset({Purpose.MEETING_PREP_REVIEW_AUTHORING}),
+        Capability.PREP_REVIEW_DISPUTES: frozenset({Purpose.MEETING_PREP_REVIEW}),
+        Capability.PREP_REVIEW_RULE: frozenset({Purpose.MEETING_PREP_REVIEW_AUTHORING}),
+        Capability.PREP_REVIEW_READ: frozenset({Purpose.MEETING_PREP_REVIEW}),
         NativeSourceCapability.DISCOVER: frozenset({Purpose.SOURCE_INSPECTION}),
         NativeSourceCapability.CONFIGURE: frozenset({Purpose.BOUNDED_ENROLLMENT}),
         NativeSourceCapability.PREFLIGHT: frozenset({Purpose.SECURITY_VALIDATION}),
@@ -2330,6 +2376,10 @@ _WRITE_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
         Capability.PREP_PLAN_READ,
         Capability.PREP_PLAN_REFINE,
         Capability.PREP_RUN_SUBMIT,
+        # PREPLOOP WP4: a lease, a grade and a ruling persist review state.
+        Capability.PREP_REVIEW_LEASE,
+        Capability.PREP_REVIEW_SUBMIT,
+        Capability.PREP_REVIEW_RULE,
         # WP-CEREF: both pairing writes change product-owned state.
         Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
@@ -2487,6 +2537,9 @@ _ADDITIVE_WRITE_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
         # moves the Meeting's prep head, so it stays out.
         Capability.PREP_PLAN_READ,
         Capability.PREP_PLAN_REFINE,
+        # PREPLOOP WP4: a ruling inserts one row and reaches nothing that existed;
+        # a lease expires stale leases and a submit ends its lease, so both stay out.
+        Capability.PREP_REVIEW_RULE,
         # `entities.merge` is deliberately absent: it redirects entities,
         # reparents and coalesces children, supersedes self-edges and invalidates
         # dependent proposals. It is the destructive half of this plane.

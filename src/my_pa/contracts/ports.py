@@ -649,8 +649,14 @@ __all__ = [
     "OperationQueue",
     "PortError",
     "PrepExtractionRecord",
+    "PrepGradeRecord",
+    "PrepGradingFailureRecord",
     "PrepItemRecord",
     "PrepPlanRecord",
+    "PrepReviewCandidate",
+    "PrepReviewLeaseRecord",
+    "PrepReviewRepository",
+    "PrepReviewRulingRecord",
     "PrepRunRecord",
     "ProgramMemberEdges",
     "ProgramMembershipRepository",
@@ -6434,6 +6440,168 @@ class MeetingPrepRepository(ABC):
         """Meetings not cancelled that start in `[start, until)`, soonest first."""
 
 
+@dataclass(frozen=True, slots=True)
+class PrepReviewCandidate:
+    """A record-ready, gradable prep run (PREPLOOP WP4).
+
+    Its Meeting has a current transcript and its prep head is the prep the run
+    wrote; the transcript fields are the current version's.
+    """
+
+    run_id: str
+    meeting_id: str
+    prep_platform: str
+    item_count: int
+    run_created_at: datetime
+    meeting_title: str
+    meeting_start_at: datetime
+    transcript_id: str
+    transcript_characters: int
+    transcript_utterances: int
+
+
+@dataclass(frozen=True, slots=True)
+class PrepGradeRecord:
+    """One stored grade of a run (PREPLOOP WP4); the writer and platform are server-derived."""
+
+    grade_id: str
+    run_id: str
+    meeting_id: str
+    grader_kind: str
+    grader_platform: str | None
+    writer_ref: str
+    model: str | None
+    runtime_version: str | None
+    prompt_version: str
+    transcript_id: str
+    content_sha256: str
+    verdicts: tuple[Mapping[str, Any], ...] = field(repr=False)
+    unanticipated: tuple[Mapping[str, Any], ...] = field(repr=False)
+    useful: int
+    useful_reasons: tuple[str, ...] = field(repr=False)
+    counts: Mapping[str, int]
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class PrepReviewLeaseRecord:
+    """One reviewer lease (PREPLOOP WP4): `active`, `submitted` or `expired`."""
+
+    lease_id: str
+    run_id: str
+    writer_ref: str
+    platform: str
+    state: str
+    created_at: datetime
+    expires_at: datetime
+    ended_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PrepReviewRulingRecord:
+    """The operator's ruling on a disputed run (PREPLOOP WP4)."""
+
+    ruling_id: str
+    run_id: str
+    verdicts: tuple[Mapping[str, Any], ...]
+    useful: int | None
+    content_sha256: str
+    ruled_by: str
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class PrepGradingFailureRecord:
+    """One counted local-grading failure at a ledger key (PREPLOOP WP4)."""
+
+    failure_id: str
+    run_id: str
+    transcript_id: str
+    model: str
+    prompt_version: str
+    failure_reason: str
+    created_at: datetime
+    attempts: int = 1
+    gave_up: bool = False
+
+
+class PrepReviewRepository(ABC):
+    """Grades, reviewer leases, rulings and grading failures (PREPLOOP WP4).
+
+    Every statement is constrained to the named Principal's partition.
+    """
+
+    @abstractmethod
+    def review_candidates(
+        self,
+        principal_id: str,
+        *,
+        run_ids: Sequence[str] | None = None,
+        limit: int,
+        gradable_only: bool = True,
+        open_since: datetime | None = None,
+        without_client_grade: bool = False,
+        disputable: bool = False,
+    ) -> tuple[PrepReviewCandidate, ...]:
+        """Record-ready runs (all, or of `run_ids`), oldest Meeting first.
+
+        `gradable_only`: only runs whose prep is still the Meeting's current prep;
+        `open_since`: only runs with no grade at or before it (not closed);
+        `without_client_grade`: only runs no client has graded; `disputable`: only
+        runs with both kinds of grade and no ruling.
+        """
+
+    @abstractmethod
+    def grades(self, principal_id: str, run_ids: Sequence[str]) -> tuple[PrepGradeRecord, ...]:
+        """Every grade of the named runs, oldest first."""
+
+    @abstractmethod
+    def insert_grade(self, principal_id: str, record: PrepGradeRecord) -> bool:
+        """Insert a grade; `False` (nothing stored) when its kind's UNIQUE already holds one."""
+
+    @abstractmethod
+    def expire_leases(self, principal_id: str, *, now: datetime) -> int:
+        """Mark this partition's active leases expired at or before `now`; how many."""
+
+    @abstractmethod
+    def insert_lease(self, principal_id: str, record: PrepReviewLeaseRecord) -> bool:
+        """Insert an active lease; `False` when the run or the writer already holds one."""
+
+    @abstractmethod
+    def active_leases(self, principal_id: str) -> tuple[PrepReviewLeaseRecord, ...]:
+        """Every active lease of this partition (expired ones included until marked)."""
+
+    @abstractmethod
+    def read_lease(
+        self, principal_id: str, lease_id: str, *, for_update: bool = False
+    ) -> PrepReviewLeaseRecord | None:
+        """One lease, locked `FOR UPDATE` when asked, or `None`."""
+
+    @abstractmethod
+    def end_lease(self, principal_id: str, lease_id: str, *, state: str, at: datetime) -> None:
+        """Move an active lease to `submitted` or `expired`."""
+
+    @abstractmethod
+    def ruling(self, principal_id: str, run_id: str) -> PrepReviewRulingRecord | None:
+        """The run's ruling, or `None`."""
+
+    @abstractmethod
+    def insert_ruling(self, principal_id: str, record: PrepReviewRulingRecord) -> bool:
+        """Insert the run's ruling; `False` when it already has one."""
+
+    @abstractmethod
+    def grading_failures(
+        self, principal_id: str, *, model: str, prompt_version: str
+    ) -> dict[tuple[str, str], PrepGradingFailureRecord]:
+        """The counted failures under (model, prompt), by (run id, transcript id)."""
+
+    @abstractmethod
+    def record_grading_failure(
+        self, principal_id: str, record: PrepGradingFailureRecord, *, max_attempts: int
+    ) -> bool:
+        """Count one failure at the record's key; whether the key has now given up."""
+
+
 class UnitOfWork(ABC):
     """One transaction, and the repositories that run inside it.
 
@@ -6478,6 +6646,15 @@ class UnitOfWork(ABC):
         A refusing default rather than an abstract member, on the
         `record_events` precedent: a double that never serves prep need not
         carry it. Every SQL unit of work overrides this.
+        """
+        raise NotImplementedError
+
+    @property
+    def prep_reviews(self) -> PrepReviewRepository:
+        """Grades, leases, rulings and grading failures (PREPLOOP WP4).
+
+        A refusing default, on the `meeting_prep` precedent; every SQL unit of
+        work overrides it.
         """
         raise NotImplementedError
 

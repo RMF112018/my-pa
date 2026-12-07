@@ -1863,6 +1863,10 @@ def build_gateway_runtime(
             prep_extraction_enabled=(
                 settings.prep_extraction_enabled and settings.local_model_enabled
             ),
+            # PREPLOOP WP4: the review deadline (sealing and closure) and the
+            # reviewer lease lifetime.
+            prep_review_deadline_hours=settings.prep_review_deadline_hours,
+            prep_review_lease_minutes=settings.prep_review_lease_minutes,
         ),
         principal=principal,
         authenticate=entra_authenticator(settings, control_engine) if entra else None,

@@ -245,6 +245,7 @@ from my_pa.application.commands import (
     GetTaskHistory,
     ImportScheduleP6Publication,
     ImportSchedulePublication,
+    LeasePrepReview,
     ListCaptures,
     ListCommitments,
     ListCommitmentsV2,
@@ -273,6 +274,8 @@ from my_pa.application.commands import (
     ListMeetingNoteVersions,
     ListMeetings,
     ListPortfolioConstraints,
+    ListPrepReviewDisputes,
+    ListPrepReviewsDue,
     ListProjects,
     ListRecordEvents,
     ListRelationshipMemories,
@@ -346,6 +349,8 @@ from my_pa.application.commands import (
     ReadMeetingRecords,
     ReadPortfolioConstraintOverview,
     ReadPrepPlan,
+    ReadPrepReview,
+    ReadPrepReviewPacket,
     ReadPrepRuns,
     ReadProgramOverview,
     ReadProject,
@@ -412,6 +417,7 @@ from my_pa.application.commands import (
     ReviseManagedDocumentCommand,
     ReviseRelationshipMemory,
     RevokeScheduleBaseline,
+    RulePrepReview,
     SearchCaptures,
     SearchCommitments,
     SearchCommitmentsV2,
@@ -435,6 +441,7 @@ from my_pa.application.commands import (
     StartGsqsB0,
     SubmitGoodNotesProposal,
     SubmitKnowledgeAssertion,
+    SubmitPrepReview,
     SubmitPrepRun,
     SupersedeEntityAlias,
     SupersedeEntityIdentifier,
@@ -716,6 +723,7 @@ from my_pa.application.meetings import (
     MeetingWriteResult,
 )
 from my_pa.application.model_gate import BoundedModelGate
+from my_pa.application.prep_review import PrepReviews
 from my_pa.application.producer_origin import ProducerOriginError, ProducerOriginRegistry
 from my_pa.application.program_membership import (
     PROGRAM_ROOT_FAMILIES,
@@ -1010,6 +1018,10 @@ from my_pa.domain.meeting.model import (
     MeetingUnavailableError,
 )
 from my_pa.domain.meeting.prep import PrepPlatform, platform_of_client
+from my_pa.domain.meeting.prep_review import (
+    DEFAULT_LEASE_MINUTES,
+    DEFAULT_REVIEW_DEADLINE_HOURS,
+)
 from my_pa.domain.policy.decision import POLICY_VERSION
 from my_pa.domain.policy.knowledge_review_authority import (
     InconsistentKnowledgeReviewCompositionError,
@@ -5240,6 +5252,8 @@ class ApplicationService:
         local_model_judge_model: str = "",
         prep_client_platforms: Mapping[str, PrepPlatform] | None = None,
         prep_extraction_enabled: bool = False,
+        prep_review_deadline_hours: int = DEFAULT_REVIEW_DEADLINE_HOURS,
+        prep_review_lease_minutes: int = DEFAULT_LEASE_MINUTES,
     ) -> None:
         self._unit_of_work = unit_of_work
         #: PREPLOOP WP2/WP3: the OAuth client id -> prep platform map
@@ -5249,6 +5263,11 @@ class ApplicationService:
             dict(prep_client_platforms or {})
         )
         self._prep_runs = PrepRuns()
+        #: PREPLOOP WP4: the client second opinion, sealing and reconciliation.
+        self._prep_reviews = PrepReviews(
+            deadline=timedelta(hours=prep_review_deadline_hours),
+            lease_ttl=timedelta(minutes=prep_review_lease_minutes),
+        )
         self._prep_planner = PrepPlanner(
             judge_model=local_model_judge_model, extraction_enabled=prep_extraction_enabled
         )
@@ -19006,6 +19025,133 @@ class ApplicationService:
             disclosure=unenrolled_disclosure(authorization.at, trust_basis=_MEETING_TRUST_BASIS),
         )
 
+    # ---- prep reviews (PREPLOOP WP4) ----------------------------------------------
+
+    def _prep_reviewer(self, authorization: Authorization) -> tuple[str, str]:
+        """The caller's server-derived (platform, writer ref); the payload names neither."""
+        platform = platform_of_client(
+            self._prep_client_platforms,
+            authorization.authenticated_client_id
+            if authorization.transport is CaptureTransport.REMOTE_CLIENT
+            else None,
+        )
+        return platform.value, client_ref_of(_report_creator(authorization))
+
+    @staticmethod
+    def _prep_review_result(authorization: Authorization, payload: dict[str, object]) -> _Result:
+        return _Result(
+            payload=payload,
+            disclosure=unenrolled_disclosure(authorization.at, trust_basis=_MEETING_TRUST_BASIS),
+        )
+
+    def _prep_reviews_due(
+        self, unit_of_work: UnitOfWork, authorization: Authorization, command: ListPrepReviewsDue
+    ) -> _Result:
+        """`prep.reviews.due`: the runs the caller may grade (WP4); never a grade."""
+        require_read_grant(authorization.capability_grants, command.capability)
+        platform, writer = self._prep_reviewer(authorization)
+        payload = self._prep_reviews.due(
+            unit_of_work,
+            authorization.principal.principal_id,
+            platform=platform,
+            writer_ref=writer,
+            now=authorization.at,
+        )
+        return self._prep_review_result(authorization, payload)
+
+    def _prep_review_lease(
+        self, unit_of_work: UnitOfWork, authorization: Authorization, command: LeasePrepReview
+    ) -> _Result:
+        """`prep.review.lease`: one run to the caller (AC4.5, AC4.6)."""
+        require_write_grant(authorization.capability_grants, command.capability)
+        platform, writer = self._prep_reviewer(authorization)
+        payload = self._prep_reviews.lease(
+            unit_of_work,
+            authorization.principal.principal_id,
+            command.run_id,
+            platform=platform,
+            writer_ref=writer,
+            now=authorization.at,
+        )
+        return self._prep_review_result(authorization, payload)
+
+    def _prep_review_packet_read(
+        self, unit_of_work: UnitOfWork, authorization: Authorization, command: ReadPrepReviewPacket
+    ) -> _Result:
+        """`prep.review.packet.read`: the blind packet of the caller's lease (WP4)."""
+        require_read_grant(authorization.capability_grants, command.capability)
+        _platform, writer = self._prep_reviewer(authorization)
+        payload = self._prep_reviews.packet(
+            unit_of_work,
+            authorization.principal.principal_id,
+            command.lease_id,
+            transcript_offset=command.transcript_offset,
+            transcript_limit=command.transcript_limit,
+            writer_ref=writer,
+            now=authorization.at,
+        )
+        return self._prep_review_result(authorization, payload)
+
+    def _prep_review_submit(
+        self, unit_of_work: UnitOfWork, authorization: Authorization, command: SubmitPrepReview
+    ) -> _Result:
+        """`prep.review.submit`: the caller's grade, writer from auth (AC4.1, AC4.3)."""
+        require_write_grant(authorization.capability_grants, command.capability)
+        platform, writer = self._prep_reviewer(authorization)
+        payload = self._prep_reviews.submit(
+            unit_of_work,
+            authorization.principal.principal_id,
+            command.lease_id,
+            command.grade(),
+            platform=platform,
+            writer_ref=writer,
+            now=authorization.at,
+        )
+        return self._prep_review_result(authorization, payload)
+
+    def _prep_review_disputes(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        command: ListPrepReviewDisputes,
+    ) -> _Result:
+        """`prep.review.disputes`: the disputed runs with both grades (WP4)."""
+        require_read_grant(authorization.capability_grants, command.capability)
+        payload = self._prep_reviews.disputes(
+            unit_of_work, authorization.principal.principal_id, now=authorization.at
+        )
+        return self._prep_review_result(authorization, payload)
+
+    def _prep_review_rule(
+        self, unit_of_work: UnitOfWork, authorization: Authorization, command: RulePrepReview
+    ) -> _Result:
+        """`prep.review.rule`: the operator's ruling, attested to the local surface (WP4)."""
+        require_write_grant(authorization.capability_grants, command.capability)
+        attested_lineage_authority(authorization)
+        payload = self._prep_reviews.rule(
+            unit_of_work,
+            authorization.principal.principal_id,
+            command.run_id,
+            command.verdicts,
+            command.useful,
+            ruled_by=client_ref_of(_report_creator(authorization)),
+            now=authorization.at,
+        )
+        return self._prep_review_result(authorization, payload)
+
+    def _prep_review_read(
+        self, unit_of_work: UnitOfWork, authorization: Authorization, command: ReadPrepReview
+    ) -> _Result:
+        """`prep.review.read`: a run's reconciliation, grades only once unsealed (AC4.2)."""
+        require_read_grant(authorization.capability_grants, command.capability)
+        payload = self._prep_reviews.read(
+            unit_of_work,
+            authorization.principal.principal_id,
+            command.run_id,
+            now=authorization.at,
+        )
+        return self._prep_review_result(authorization, payload)
+
     def _files(
         self, unit_of_work: UnitOfWork, authorization: Authorization, command: Command
     ) -> _Result:
@@ -21114,6 +21260,13 @@ _HANDLERS: Final[Mapping[Capability, Callable[..., _Result]]] = MappingProxyType
         Capability.PREP_PLAN_REFINE: ApplicationService._prep_plan_refine,
         Capability.PREP_RUN_SUBMIT: ApplicationService._prep_run_submit,
         Capability.PREP_RUN_READ: ApplicationService._prep_run_read,
+        Capability.PREP_REVIEWS_DUE: ApplicationService._prep_reviews_due,
+        Capability.PREP_REVIEW_LEASE: ApplicationService._prep_review_lease,
+        Capability.PREP_REVIEW_PACKET_READ: ApplicationService._prep_review_packet_read,
+        Capability.PREP_REVIEW_SUBMIT: ApplicationService._prep_review_submit,
+        Capability.PREP_REVIEW_DISPUTES: ApplicationService._prep_review_disputes,
+        Capability.PREP_REVIEW_RULE: ApplicationService._prep_review_rule,
+        Capability.PREP_REVIEW_READ: ApplicationService._prep_review_read,
         Capability.ISSUES_CREATE: ApplicationService._issues_create,
         Capability.ISSUES_READ: ApplicationService._issues_read,
         Capability.ISSUES_LIST: ApplicationService._issues_list,

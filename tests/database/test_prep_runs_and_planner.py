@@ -758,17 +758,53 @@ def test_a_failed_record_is_tried_after_the_untried_ones(world: World) -> None:
 def test_the_deadline_counts_only_against_the_record_that_outlasted_the_pass(
     world: World,
 ) -> None:
-    """S-1: the first record alone running the pass out of seconds is a counted attempt."""
-    world.series()
-    ticks = iter([0.0, 1000.0])  # the start, then past the deadline at the first chunk
+    """S-1: the first record alone running the pass out of seconds is a counted attempt.
+
+    D2-1: it has started once it made a judge call, so it is two chunks long and
+    the deadline falls at its second.
+    """
+    _, prior = world.series()
+    _replace_notes(world, prior[3], _long_notes(2))  # two chunks, first in order
+    ticks = iter([0.0, 0.0, 1000.0])  # the start, its first chunk, then past the deadline
     counts = world.sweep(monotonic=lambda: next(ticks, 1000.0))
     assert counts["deadline_reached"] == 1 and counts["failed_deadline"] == 1
+    assert counts["judge_calls"] == 1
     assert [(state, reason) for _, state, _, reason in world.ledger()] == [("failed", "deadline")]
     # A later record the deadline cuts is not counted: the time went to the first.
     times = iter([0.0, 0.0, 1000.0])  # the start, one record, then the deadline
     counts = world.sweep(monotonic=lambda: next(times, 1000.0))
     assert counts["records_extracted"] == 1 and counts["deadline_reached"] == 1
     assert counts.get("records_failed", 0) == 0
+
+
+def test_a_record_the_deadline_cuts_before_its_first_call_has_not_started(
+    world: World,
+) -> None:
+    """D2-1: a deadline shorter than one judge call no longer loops a poisoned record uncounted.
+
+    The reviewer's harness: the first record's one call fails per call after
+    60 s, past the 30 s deadline; the healthy record behind it is cut before it
+    makes any call. That record has not started, so the pass started exactly
+    one record and the poisoned record's held failure is counted.
+    """
+    world.series()
+    world.model.poison = ("Week 4 notes",)  # the newest occurrence's notes: first in order
+    clock = [0.0]
+    answer = world.model.judge
+
+    def slow(request: JudgeRequest) -> JudgeResult:
+        clock[0] += 60.0  # one call outlasts the whole pass
+        return answer(request)
+
+    world.model.judge = slow  # type: ignore[method-assign]
+    counts = world.sweep(max_seconds=30.0, monotonic=lambda: clock[0])
+    assert counts["judge_calls"] == 1 and counts["deadline_reached"] == 1
+    assert counts.get("failures_uncounted", 0) == 0
+    assert counts.get("failed_deadline", 0) == 0  # the cut record is not charged
+    # Counted (attempts 1), so the next pass tries the untried records first.
+    assert [(state, n, reason) for _, state, n, reason in world.ledger()] == [
+        ("failed", 1, "model_call_failed")
+    ]
 
 
 def test_a_record_larger_than_the_allowance_is_skipped_and_never_overruns_it(

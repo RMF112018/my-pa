@@ -756,6 +756,12 @@ class _Body:
 #: `prep.run.read` answers the items' `title` and `rationale`. None of those
 #: three responses' text is stored (none of the earlier three answers a
 #: `subject`, `title` or `rationale` key, so their stored bodies are unchanged).
+#: PREPLOOP WP4: `prep.review.packet.read` answers the transcript and notes
+#: (`text`) and the item titles (`title`), as `meetings.record.read` does;
+#: `prep.review.read`, `.disputes` and `.rule` answer the grades' unanticipated
+#: topics (`topic`) and `useful_reasons`, paraphrases of the transcript. None of
+#: the earlier omitting responses answers a `topic` or `useful_reasons` key, so
+#: their stored bodies are unchanged.
 _TEXT_OMITTED_REQUESTS: Final = frozenset({"files.write_text"})
 _TEXT_OMITTED_RESPONSES: Final = frozenset(
     {
@@ -765,10 +771,16 @@ _TEXT_OMITTED_RESPONSES: Final = frozenset(
         "prep.plan.read",
         "prep.plan.refine",
         "prep.run.read",
+        "prep.review.packet.read",
+        "prep.review.read",
+        "prep.review.disputes",
+        "prep.review.rule",
     }
 )
 #: The keys whose values an omitting capability never stores.
-_OMITTED_KEYS: Final = frozenset({"text", "snippet", "subject", "title", "rationale"})
+_OMITTED_KEYS: Final = frozenset(
+    {"text", "snippet", "subject", "title", "rationale", "topic", "useful_reasons"}
+)
 #: What an omitted file text becomes.
 OMITTED: Final = "[OMITTED]"
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
+from datetime import timedelta
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import Engine
@@ -28,6 +29,7 @@ from my_pa.application.embedding_sweep import (
     purge_gated_kinds,
 )
 from my_pa.application.prep_extraction import PrepExtractionBudget, PrepExtractionSweep
+from my_pa.application.prep_grading import PrepGradingBudget, PrepGradingSweep
 from my_pa.bootstrap.settings import Settings
 from my_pa.contracts.ports import AuditSink, UnitOfWork
 from my_pa.domain.audit.events import AuditEvent
@@ -44,6 +46,7 @@ __all__ = [
     "index_sweep",
     "local_model",
     "prep_extraction_sweep",
+    "prep_grading_sweep",
     "semantic_signal_sweep",
 ]
 
@@ -174,6 +177,30 @@ def prep_extraction_sweep(settings: Settings, engine: Engine) -> PrepExtractionS
             horizon_days=settings.prep_extraction_horizon_days,
             window=parse_daily_window(settings.prep_extraction_window),
             zone=ZoneInfo(settings.prep_extraction_timezone),
+        ),
+        clock=utc_now,
+    )
+
+
+def prep_grading_sweep(settings: Settings, engine: Engine) -> PrepGradingSweep:
+    """PREPLOOP WP4: the `prep_grading` pass over `engine`, under the configured budget.
+
+    It shares the off-hours window and zone of `prep_extraction`; each read and
+    each grade insert is one plain transaction that writes no audit row (a grade
+    is the local judge's derived output, as the extraction ledger is).
+    """
+    return PrepGradingSweep(
+        unit_of_work=_extraction_unit_of_work(engine),
+        model=local_model(settings),
+        judge_model=settings.local_model_judge_model,
+        budget=PrepGradingBudget(
+            max_calls=settings.prep_grading_max_calls,
+            daytime_max_calls=settings.prep_grading_daytime_max_calls,
+            max_seconds=float(settings.prep_grading_max_seconds),
+            window=parse_daily_window(settings.prep_extraction_window),
+            zone=ZoneInfo(settings.prep_extraction_timezone),
+            deadline=timedelta(hours=settings.prep_review_deadline_hours),
+            max_attempts=settings.prep_grading_max_attempts,
         ),
         clock=utc_now,
     )

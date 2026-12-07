@@ -68,6 +68,7 @@ __all__ = [
     "DEFAULT_COMMS_INGEST_POLL_SECONDS",
     "DEFAULT_CYCLE_POLL_SECONDS",
     "PREP_EXTRACTION_LOCK_KEY",
+    "PREP_GRADING_LOCK_KEY",
     "PROJECT_REPORTS_POLL_LOCK_KEY",
     "VECTOR_INDEX_LOCK_KEY",
     "CycleSchedulerRun",
@@ -116,6 +117,10 @@ VECTOR_INDEX_LOCK_KEY: Final = advisory_lock_key(b"my-pa-vector-index")
 #: The session advisory-lock key of the prep extraction step (PREPLOOP WP3): its
 #: own, so a judge pass never holds the index step's lock, nor waits on it.
 PREP_EXTRACTION_LOCK_KEY: Final = advisory_lock_key(b"my-pa-prep-extraction")
+
+#: The session advisory-lock key of the prep grading step (PREPLOOP WP4): its
+#: own, so a grading pass never holds the extraction or index step's lock.
+PREP_GRADING_LOCK_KEY: Final = advisory_lock_key(b"my-pa-prep-grading")
 
 type RunFor = Callable[[date], bool]
 type Log = Callable[[Mapping[str, object]], None]

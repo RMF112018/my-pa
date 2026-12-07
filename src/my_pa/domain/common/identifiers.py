@@ -707,6 +707,15 @@ class IdKind(StrEnum):
     PREP_ITEM = "pitm"
     PREP_PLAN = "pplan"
     PREP_EXTRACTION = "pxtr"
+    #: PREPLOOP WP4: one grade of a prep run (`prep_grades`), one reviewer lease
+    #: (`prep_review_leases`), one operator ruling (`prep_review_rulings`) and one
+    #: counted local-grading failure (`prep_grading_failures`). Checked against
+    #: every prior member: none collides, none is a prefix of another. Appended
+    #: last: `IdKind` is append-only.
+    PREP_GRADE = "pgrd"
+    PREP_REVIEW_LEASE = "plse"
+    PREP_REVIEW_RULING = "prul"
+    PREP_GRADING_FAILURE = "pgfl"
 
 
 class InvalidIdentifierError(ValueError):

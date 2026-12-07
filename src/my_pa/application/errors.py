@@ -991,6 +991,39 @@ class SafeDetail(StrEnum):
     TERMS = "terms"
     #: `prep.run.submit`'s optional brief (`prep_render_v2`).
     BRIEF_MARKDOWN = "brief_markdown"
+    #: PREPLOOP WP4: the review fields and refusals of `prep.review.*`.
+    #: `RUN_ID`, `CONFIDENCE`, `TRANSCRIPT_OFFSET` and `TRANSCRIPT_LIMIT` are reused.
+    LEASE_ID = "lease_id"
+    ITEM_ID = "item_id"
+    VERDICT = "verdict"
+    VERDICTS = "verdicts"
+    SPAN = "span"
+    UNANTICIPATED = "unanticipated"
+    TOPIC = "topic"
+    IMPORTANCE = "importance"
+    USEFUL = "useful"
+    USEFUL_REASONS = "useful_reasons"
+    #: The caller already holds an active lease (AC4.6).
+    LEASE_HELD = "lease_held"
+    #: Another reviewer holds the run's active lease.
+    RUN_LEASED = "run_leased"
+    #: The run was prepared on the caller's own platform (AC4.5, Q-2).
+    OWN_PLATFORM = "own_platform"
+    #: The caller's client is mapped to no reviewer platform.
+    PLATFORM_UNMAPPED = "platform_unmapped"
+    #: The run is not due for a client review (not record-ready, not gradable,
+    #: already client-graded, or closed).
+    NOT_DUE = "not_due"
+    #: The lease is no longer active (expired or already submitted).
+    LEASE_EXPIRED = "lease_expired"
+    #: The run already has a client grade with other content.
+    ALREADY_GRADED = "already_graded"
+    #: The run's review deadline has passed.
+    REVIEW_CLOSED = "review_closed"
+    #: The run is not disputed (a ruling settles only a dispute).
+    NOT_DISPUTED = "not_disputed"
+    #: The run already has a ruling with other content.
+    ALREADY_RULED = "already_ruled"
 
 
 #: The complete set of sentences a public error may carry. Flat on purpose: a

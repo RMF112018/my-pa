@@ -1,0 +1,411 @@
+"""PREPLOOP WP4: the `prep_grading` cycle step -- my-pa's own grade from the local judge.
+
+One bounded pass. It finds the record-ready, gradable runs that are not closed
+(`PrepReviews`' rule: no grade older than `MY_PA_PREP_REVIEW_DEADLINE_HOURS`)
+and have no local grade under the ledger key (run, current transcript version,
+judge model, `prep-grade-v1`), oldest Meeting first, and grades each against its
+transcript (Amendment LM: the local judge is my-pa's grader).
+
+**Map-reduce.** The transcript is cut on utterance boundaries into chunks of at
+most `MAX_GRADE_CHUNK_CHARACTERS` (at most `MAX_GRADE_CHUNKS`; past that the
+grade is `truncated`), and the items into groups whose block fits
+`MAX_ITEMS_BLOCK_CHARACTERS`, so every prompt stays within the port's
+`MAX_GRADE_INPUT_CHARACTERS`. Each (chunk, group) is one judgement (task
+`prep_grade_judge`): a verdict per item with the stamps that show it, and, for the
+first group of each chunk, the chunk's topics. The reduce keeps each item's best
+verdict over the chunks (covered > partial > not_covered) with its spans and
+confidence; the unanticipated topics are the chunk topics minus those the judge
+matched to an item (`reduce_local_grade`). `useful` follows
+`prep_grade_useful_v1` (`local_useful`). A stamp that is not an utterance of the
+chunk is dropped and counted (`spans_dropped`), never stored; a covered or
+partial verdict left with no span becomes not_covered (`unsupported_verdicts`).
+
+**When and how much.** Inside the off-hours window shared with
+`prep_extraction` (`MY_PA_PREP_EXTRACTION_WINDOW`, default 20:00-06:00
+America/New_York) a pass may make `MY_PA_PREP_GRADING_MAX_CALLS` judge calls
+(default 90 per `MY_PA_PREP_GRADING_INTERVAL_SECONDS` = 1,800 s: 180/h);
+outside it `MY_PA_PREP_GRADING_DAYTIME_MAX_CALLS` (default 0: none). Settings
+refuse an extraction-plus-grading worst case above 500 calls per hour. A run is
+all its calls or nothing: a run needing more than the pass's whole allowance is
+skipped (`run_exceeds_allowance`), one that fits the allowance but not what is
+left ends the pass (`budget_exhausted`). Every pass stops at
+`MY_PA_PREP_GRADING_MAX_SECONDS`.
+
+**Failure** (claude-f9's judge guidance). `LocalModelUnavailable` ends the pass:
+the run in hand is left ungraded and **not** marked done or counted (every
+grading prompt has the same bound, so a per-call failure says nothing about one
+run). `LocalModelBadOutput` is counted (`bad_output_calls`) and the pass moves on
+to the next judgement. A run whose every judgement was unusable, or that alone
+ran the pass out of seconds after its first judge call, is a counted failure
+(`prep_grading_failures`); after `MY_PA_PREP_GRADING_MAX_ATTEMPTS` (default 3) the
+key gives up. Reads run in short transactions of their own; no transaction is
+open while the model answers.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from datetime import time as day_time
+from zoneinfo import ZoneInfo
+
+from my_pa.contracts.local_model import (
+    JudgeRequest,
+    LocalModelBadOutput,
+    LocalModelPort,
+    LocalModelUnavailable,
+)
+from my_pa.contracts.ports import (
+    PrepGradeRecord,
+    PrepGradingFailureRecord,
+    PrepReviewCandidate,
+    UnitOfWork,
+)
+from my_pa.domain.common.identifiers import IdKind
+from my_pa.domain.meeting.prep_plan import in_daily_window
+from my_pa.domain.meeting.prep_review import (
+    GRADE_JUDGE_SCHEMA,
+    GRADE_PROMPT_VERSION,
+    GRADE_TASK,
+    LOCAL_JUDGE_WRITER,
+    MAX_GRADE_CHUNK_CHARACTERS,
+    MAX_GRADE_CHUNKS,
+    MAX_GRADE_INPUT_CHARACTERS,
+    GraderKind,
+    ItemRef,
+    LocalGradeDraft,
+    grade_items_prompt,
+    grade_system_prompt,
+    grade_user_prompt,
+    group_items,
+    local_useful,
+    parse_grade_output,
+    reduce_local_grade,
+)
+from my_pa.domain.search.semantic_sources import chunk_transcript
+from my_pa.domain.source.registry import issue_identifier
+
+__all__ = [
+    "DEFAULT_GRADING_MAX_ATTEMPTS",
+    "MAX_RUNS_PER_PASS",
+    "PrepGradingBudget",
+    "PrepGradingReport",
+    "PrepGradingSweep",
+    "grading_chunks",
+]
+
+#: The most runs one pass examines.
+MAX_RUNS_PER_PASS = 40
+#: The most candidate runs one pass reads.
+_MAX_CANDIDATES = 200
+#: `MY_PA_PREP_GRADING_MAX_ATTEMPTS`'s default.
+DEFAULT_GRADING_MAX_ATTEMPTS = 3
+
+
+@dataclass(frozen=True, slots=True)
+class PrepGradingBudget:
+    """One pass's budget (module doc)."""
+
+    max_calls: int
+    daytime_max_calls: int
+    max_seconds: float
+    window: tuple[day_time, day_time]
+    zone: ZoneInfo
+    deadline: timedelta
+    max_attempts: int = DEFAULT_GRADING_MAX_ATTEMPTS
+
+
+@dataclass(slots=True)
+class PrepGradingReport:
+    """Closed counts of one pass."""
+
+    model: str
+    prompt_version: str
+    counts: dict[str, int] = field(default_factory=dict)
+
+    def add(self, name: str, amount: int = 1) -> None:
+        self.counts[name] = self.counts.get(name, 0) + amount
+
+
+@dataclass(frozen=True, slots=True)
+class _Chunk:
+    text: str
+    utterances: frozenset[int]
+
+
+def grading_chunks(text: str) -> tuple[tuple[_Chunk, ...], bool]:
+    """The transcript cut for grading, and whether chunks past `MAX_GRADE_CHUNKS` were cut.
+
+    One utterance longer than the chunk bound is cut at the bound (its stamp is
+    at its start, so the cut keeps it).
+    """
+    chunks: list[_Chunk] = []
+    for excerpt, _locator in chunk_transcript(text, limit=MAX_GRADE_CHUNK_CHARACTERS):
+        piece = excerpt[:MAX_GRADE_CHUNK_CHARACTERS]
+        stamps = frozenset(
+            int(str(inner["start_seconds"])) for _t, inner in chunk_transcript(piece, limit=1)
+        )
+        chunks.append(_Chunk(piece, stamps))
+    return tuple(chunks[:MAX_GRADE_CHUNKS]), len(chunks) > MAX_GRADE_CHUNKS
+
+
+@dataclass(frozen=True, slots=True)
+class _Work:
+    candidate: PrepReviewCandidate
+    attempts: int
+
+
+class _PassEnded(Exception):  # noqa: N818 - control flow, never raised out of the pass
+    pass
+
+
+@dataclass(slots=True)
+class _Pass:
+    started: float
+    allowed: int
+    #: Runs that made at least one judge call this pass (D2-1's rule).
+    runs_started: int = 0
+
+
+class PrepGradingSweep:
+    """The `prep_grading` step's one pass (module doc)."""
+
+    def __init__(
+        self,
+        *,
+        unit_of_work: Callable[[], UnitOfWork],
+        model: LocalModelPort,
+        judge_model: str,
+        budget: PrepGradingBudget,
+        clock: Callable[[], datetime],
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._unit_of_work = unit_of_work
+        self._model = model
+        self._judge_model = judge_model
+        self._budget = budget
+        self._clock = clock
+        self._monotonic = monotonic
+
+    def sweep(self, principal_id: str) -> PrepGradingReport:
+        report = PrepGradingReport(self._judge_model, GRADE_PROMPT_VERSION)
+        state = _Pass(started=self._monotonic(), allowed=0)
+        now = self._clock()
+        budget = self._budget
+        off_hours = in_daily_window(now.astimezone(budget.zone).time(), budget.window)
+        report.add("off_hours" if off_hours else "daytime")
+        state.allowed = budget.max_calls if off_hours else budget.daytime_max_calls
+        report.add("judge_calls", 0)
+        if state.allowed < 1:
+            report.add("skipped_no_budget")
+            return report
+        if not self._model.available(fresh=True):
+            report.add("skipped_unavailable")
+            return report
+        work = self._pending(principal_id, now, report)
+        try:
+            for item in work[:MAX_RUNS_PER_PASS]:
+                inputs = self._inputs(principal_id, item.candidate)
+                if inputs is None:
+                    report.add("runs_gone")
+                    continue
+                items, titles, text = inputs
+                chunks, truncated = grading_chunks(text)
+                groups = group_items(titles)
+                calls = len(chunks) * len(groups)
+                if calls > state.allowed:
+                    report.add("run_exceeds_allowance")
+                    continue
+                if report.counts["judge_calls"] + calls > state.allowed:
+                    report.add("budget_exhausted")
+                    break
+                self._grade(principal_id, item, items, groups, chunks, truncated, report, state)
+        except _PassEnded:
+            pass
+        return report
+
+    # ------------------------------------------------------------------ reads
+
+    def _pending(self, principal_id: str, now: datetime, report: PrepGradingReport) -> list[_Work]:
+        with self._unit_of_work() as uow:
+            reviews = uow.prep_reviews
+            candidates = reviews.review_candidates(
+                principal_id, limit=_MAX_CANDIDATES, open_since=now - self._budget.deadline
+            )
+            grades = reviews.grades(principal_id, [c.run_id for c in candidates])
+            failures = reviews.grading_failures(
+                principal_id, model=self._judge_model, prompt_version=GRADE_PROMPT_VERSION
+            )
+        graded = {
+            (grade.run_id, grade.transcript_id)
+            for grade in grades
+            if grade.grader_kind == GraderKind.LOCAL_JUDGE.value
+            and grade.model == self._judge_model
+            and grade.prompt_version == GRADE_PROMPT_VERSION
+        }
+        work: list[_Work] = []
+        for candidate in candidates:
+            key = (candidate.run_id, candidate.transcript_id)
+            if key in graded:
+                continue
+            failure = failures.get(key)
+            if failure is not None and failure.gave_up:
+                report.add("runs_given_up")
+                continue
+            work.append(_Work(candidate, 0 if failure is None else failure.attempts))
+        report.add("runs_pending", len(work))
+        # Untried runs first, then the fewest-failed; stable, so oldest Meeting first.
+        return sorted(work, key=lambda entry: entry.attempts)
+
+    def _inputs(
+        self, principal_id: str, candidate: PrepReviewCandidate
+    ) -> tuple[list[ItemRef], list[tuple[int, str, str]], str] | None:
+        with self._unit_of_work() as uow:
+            records = uow.meeting_prep.list_items(principal_id, [candidate.run_id])
+            heads = uow.meetings.read_record_heads(
+                principal_id,
+                [candidate.meeting_id],
+                transcript_offset=0,
+                transcript_limit=MAX_GRADE_CHUNKS * MAX_GRADE_CHUNK_CHARACTERS,
+            )
+        transcript = heads[0].transcript if heads else None
+        if not records or transcript is None or transcript.transcript_id != candidate.transcript_id:
+            return None
+        items = [ItemRef(r.item_id, r.ordinal, r.expected_discussion) for r in records]
+        titles = [(r.ordinal, r.kind, r.title) for r in records]
+        return items, titles, heads[0].transcript_text
+
+    # ---------------------------------------------------------------- grading
+
+    def _grade(
+        self,
+        principal_id: str,
+        item: _Work,
+        items: list[ItemRef],
+        groups: tuple[tuple[tuple[int, str, str], ...], ...],
+        chunks: tuple[_Chunk, ...],
+        truncated: bool,
+        report: PrepGradingReport,
+        state: _Pass,
+    ) -> None:
+        candidate = item.candidate
+        draft = LocalGradeDraft(ordinals={ref.ordinal: ref.item_id for ref in items})
+        started = False
+        answered = bad = 0
+        runtime_version = ""
+        for chunk in chunks:
+            for index, group in enumerate(groups):
+                if self._monotonic() - state.started > self._budget.max_seconds:
+                    report.add("deadline_reached")
+                    # D2-1: a run counts as started only once it made a judge call,
+                    # and only the pass's sole started run is charged the deadline.
+                    if started and state.runs_started == 1:
+                        self._fail(principal_id, candidate, "deadline", report)
+                    raise _PassEnded
+                if not started:
+                    started = True
+                    state.runs_started += 1
+                report.add("judge_calls")
+                try:
+                    result = self._model.judge(
+                        JudgeRequest(
+                            task=GRADE_TASK,
+                            prompt_version=GRADE_PROMPT_VERSION,
+                            system=grade_system_prompt(),
+                            user=grade_user_prompt(
+                                candidate.meeting_title, grade_items_prompt(group), chunk.text
+                            ),
+                            json_schema=GRADE_JUDGE_SCHEMA,
+                            max_input_chars=MAX_GRADE_INPUT_CHARACTERS,
+                        )
+                    )
+                except LocalModelUnavailable:
+                    # Skip without marking done: the run stays ungraded and uncounted.
+                    report.add("model_unavailable")
+                    raise _PassEnded from None
+                except LocalModelBadOutput:
+                    bad += 1
+                    report.add("bad_output_calls")
+                    continue
+                answered += 1
+                runtime_version = result.runtime_version or runtime_version
+                parse_grade_output(
+                    result.output,
+                    draft,
+                    group=[ordinal for ordinal, _kind, _title in group],
+                    utterances=chunk.utterances,
+                    with_topics=index == 0,
+                )
+        if answered == 0:
+            self._fail(principal_id, candidate, "all_chunks_bad", report)
+            return
+        verdicts, unanticipated = reduce_local_grade(draft)
+        useful, reasons = local_useful(items, verdicts, len(unanticipated))
+        document = {
+            "verdicts": [verdict.document() for verdict in verdicts],
+            "unanticipated": [topic.document() for topic in unanticipated],
+            "useful": useful,
+            "useful_reasons": list(reasons),
+        }
+        digest = hashlib.sha256(
+            json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        record = PrepGradeRecord(
+            grade_id=issue_identifier(IdKind.PREP_GRADE),
+            run_id=candidate.run_id,
+            meeting_id=candidate.meeting_id,
+            grader_kind=GraderKind.LOCAL_JUDGE.value,
+            grader_platform=None,
+            writer_ref=LOCAL_JUDGE_WRITER,
+            model=self._judge_model,
+            runtime_version=runtime_version[:64],
+            prompt_version=GRADE_PROMPT_VERSION,
+            transcript_id=candidate.transcript_id,
+            content_sha256=digest,
+            verdicts=tuple(document["verdicts"]),  # type: ignore[arg-type]
+            unanticipated=tuple(document["unanticipated"]),  # type: ignore[arg-type]
+            useful=useful,
+            useful_reasons=reasons,
+            counts={
+                "chunks": len(chunks),
+                "item_groups": len(groups),
+                "bad_output_calls": bad,
+                "spans_dropped": draft.spans_dropped,
+                "unsupported_verdicts": draft.unsupported_verdicts,
+                "truncated": int(truncated),
+            },
+            created_at=self._clock(),
+        )
+        with self._unit_of_work() as uow:
+            stored = uow.prep_reviews.insert_grade(principal_id, record)
+        report.add("runs_graded" if stored else "runs_already_graded")
+        report.add("spans_dropped", draft.spans_dropped)
+
+    def _fail(
+        self,
+        principal_id: str,
+        candidate: PrepReviewCandidate,
+        reason: str,
+        report: PrepGradingReport,
+    ) -> None:
+        record = PrepGradingFailureRecord(
+            failure_id=issue_identifier(IdKind.PREP_GRADING_FAILURE),
+            run_id=candidate.run_id,
+            transcript_id=candidate.transcript_id,
+            model=self._judge_model,
+            prompt_version=GRADE_PROMPT_VERSION,
+            failure_reason=reason,
+            created_at=self._clock(),
+        )
+        with self._unit_of_work() as uow:
+            gave_up = uow.prep_reviews.record_grading_failure(
+                principal_id, record, max_attempts=self._budget.max_attempts
+            )
+        report.add("runs_failed")
+        report.add(f"failed_{reason}")
+        if gave_up:
+            report.add("runs_gave_up")

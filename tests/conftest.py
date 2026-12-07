@@ -158,8 +158,14 @@ from my_pa.contracts.ports import (
     PortError,
     PreferenceConflictError,
     PrepExtractionRecord,
+    PrepGradeRecord,
+    PrepGradingFailureRecord,
     PrepItemRecord,
     PrepPlanRecord,
+    PrepReviewCandidate,
+    PrepReviewLeaseRecord,
+    PrepReviewRepository,
+    PrepReviewRulingRecord,
     PrepRunRecord,
     ProgramReadUnitOfWork,
     ProjectReportBindingRecord,
@@ -1396,6 +1402,11 @@ class World:
     prep_runs: list[tuple[str, PrepRunRecord]] = field(default_factory=list)
     prep_items: list[tuple[str, PrepItemRecord]] = field(default_factory=list)
     prep_extractions: list[tuple[str, PrepExtractionRecord]] = field(default_factory=list)
+    #: PREPLOOP WP4 grades and reviewer leases, `(principal_id, record)`. The
+    #: partial UNIQUEs, the lease race and the record-ready join are proved in
+    #: `tests/database`; a FAST world has no record-ready run.
+    prep_grades: list[tuple[str, PrepGradeRecord]] = field(default_factory=list)
+    prep_review_leases: list[tuple[str, PrepReviewLeaseRecord]] = field(default_factory=list)
     meeting_series_history: dict[tuple[str, str], MeetingSeriesHistoryView] = field(
         default_factory=dict
     )
@@ -11749,6 +11760,99 @@ class _MeetingPrep(MeetingPrepRepository):
         raise NotImplementedError("the FAST world does not sweep prep extraction")
 
 
+class _PrepReviews(PrepReviewRepository):
+    """PREPLOOP WP4 grades and leases over a `World` (FAST tier only).
+
+    A FAST world stores no transcript text, so no run is record-ready: every
+    candidate read is empty and every `prep.review.*` call over a synthetic id
+    answers the handler's refusal. The SQL repository is proved in
+    `tests/database/test_prep_grading_and_review.py`.
+    """
+
+    def __init__(self, world: World) -> None:
+        self._world = world
+
+    def review_candidates(
+        self,
+        principal_id: str,
+        *,
+        run_ids: Sequence[str] | None = None,
+        limit: int,
+        gradable_only: bool = True,
+        open_since: datetime | None = None,
+        without_client_grade: bool = False,
+        disputable: bool = False,
+    ) -> tuple[PrepReviewCandidate, ...]:
+        return ()
+
+    def grades(self, principal_id: str, run_ids: Sequence[str]) -> tuple[PrepGradeRecord, ...]:
+        wanted = set(run_ids)
+        return tuple(
+            r
+            for owner, r in self._world.prep_grades
+            if owner == principal_id and r.run_id in wanted
+        )
+
+    def insert_grade(self, principal_id: str, record: PrepGradeRecord) -> bool:
+        self._world.prep_grades.append((principal_id, record))
+        return True
+
+    def _leases(self, principal_id: str) -> list[PrepReviewLeaseRecord]:
+        return [r for owner, r in self._world.prep_review_leases if owner == principal_id]
+
+    def _replace_lease(self, principal_id: str, lease: PrepReviewLeaseRecord) -> None:
+        self._world.prep_review_leases[:] = [
+            (owner, lease if owner == principal_id and r.lease_id == lease.lease_id else r)
+            for owner, r in self._world.prep_review_leases
+        ]
+
+    def expire_leases(self, principal_id: str, *, now: datetime) -> int:
+        expired = [
+            r for r in self._leases(principal_id) if r.state == "active" and r.expires_at <= now
+        ]
+        for lease in expired:
+            self._replace_lease(principal_id, replace(lease, state="expired", ended_at=now))
+        return len(expired)
+
+    def insert_lease(self, principal_id: str, record: PrepReviewLeaseRecord) -> bool:
+        if any(
+            r.state == "active" and (r.run_id == record.run_id or r.writer_ref == record.writer_ref)
+            for r in self._leases(principal_id)
+        ):
+            return False
+        self._world.prep_review_leases.append((principal_id, record))
+        return True
+
+    def active_leases(self, principal_id: str) -> tuple[PrepReviewLeaseRecord, ...]:
+        return tuple(r for r in self._leases(principal_id) if r.state == "active")
+
+    def read_lease(
+        self, principal_id: str, lease_id: str, *, for_update: bool = False
+    ) -> PrepReviewLeaseRecord | None:
+        return next((r for r in self._leases(principal_id) if r.lease_id == lease_id), None)
+
+    def end_lease(self, principal_id: str, lease_id: str, *, state: str, at: datetime) -> None:
+        lease = self.read_lease(principal_id, lease_id)
+        if lease is not None and lease.state == "active":
+            self._replace_lease(principal_id, replace(lease, state=state, ended_at=at))
+
+    def ruling(self, principal_id: str, run_id: str) -> PrepReviewRulingRecord | None:
+        return None
+
+    def insert_ruling(self, principal_id: str, record: PrepReviewRulingRecord) -> bool:
+        raise NotImplementedError("the FAST world has no disputed run to rule on")
+
+    def grading_failures(
+        self, principal_id: str, *, model: str, prompt_version: str
+    ) -> dict[tuple[str, str], PrepGradingFailureRecord]:
+        return {}
+
+    def record_grading_failure(
+        self, principal_id: str, record: PrepGradingFailureRecord, *, max_attempts: int
+    ) -> bool:
+        raise NotImplementedError("the FAST world does not sweep prep grading")
+
+
 class InMemoryReportContentStore(ReportContentStore):
     """`ReportContentStore` in memory (WP05 C2), for the FAST tier.
 
@@ -13390,6 +13494,11 @@ class FakeUnitOfWork(UnitOfWork):
     def meeting_prep(self) -> MeetingPrepRepository:
         """PREPLOOP WP2/WP3 prep plans, runs and the extraction ledger over this `World`."""
         return _MeetingPrep(self._world)
+
+    @property
+    def prep_reviews(self) -> PrepReviewRepository:
+        """PREPLOOP WP4 grades and reviewer leases over this `World`."""
+        return _PrepReviews(self._world)
 
     @property
     def meeting_sync(self) -> MeetingSyncRepository:

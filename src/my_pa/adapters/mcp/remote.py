@@ -143,6 +143,11 @@ _WRITE_PURPOSES: Final = frozenset(
         # they are remote writes: write-gated and routed to `my_pa.write`.
         # `prep.run.read` stays under `meeting_read`.
         Purpose.MEETING_PREP_PLANNING,
+        # PREPLOOP WP4: a lease, a grade and a ruling persist review state, so
+        # `prep.review.lease`, `.submit` and `.rule` are remote writes. The review
+        # reads stay under `meeting_prep_review` (and the packet under
+        # `meeting_record_read`).
+        Purpose.MEETING_PREP_REVIEW_AUTHORING,
         # P6 XER import S7-4a (contract section 10.7): the 2 P6 writes' purposes.
         # Without them the import and the selection would be classified remote
         # reads -- published while writes are disabled and routed to `my_pa.read`.

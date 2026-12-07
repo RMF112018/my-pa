@@ -24,8 +24,8 @@ stands in front of the healthy ones.
 **Budget (S-2).** A record is all its chunks or nothing, and the allowance is
 never exceeded, the first record of a pass included: a record with more chunks
 than the pass's whole allowance is skipped (`record_exceeds_allowance`; a
-daytime pass leaves it to an off-hours one, whose default allowance, 120, is
-above the `MAX_JUDGE_CHUNKS` = 80 any record can need); a record that fits the
+daytime pass leaves it to an off-hours one, whose default allowance, 80, is
+the `MAX_JUDGE_CHUNKS` = 80 any record can need); a record that fits the
 allowance but not what is left of it ends the pass (`budget_exhausted`).
 
 **Failure (S-1).** `LocalModelUnavailable` while `available(fresh=True)` also
@@ -38,9 +38,15 @@ stored as the key's `failed` row, and the pass moves on to the next record:
 * the seconds deadline reached in the first record the pass started
   (`deadline`: the record alone outlasted the pass; a later record the
   deadline cuts is left uncounted, the time having gone to the records before
-  it);
+  it). A record has started only once it made a judge call (D2-1), so a record
+  the deadline cuts before its first call never makes an earlier record's held
+  failure look like one of two;
 * every chunk answering unusable output (`all_chunks_bad`; a record with only
   some bad chunks is stored `complete` with `bad_output_chunks`).
+
+**Budget, shared (PREPLOOP WP4).** The default off-hours allowance is 80 calls
+per 900 s pass (320/h); with `prep_grading` on, Settings refuse an
+extraction-plus-grading worst case above 500 calls per hour.
 
 After `MY_PA_PREP_EXTRACTION_MAX_ATTEMPTS` (default 3) counted failures the
 row is `gave_up`: not tried again under that key, and the plan shows it in
@@ -189,7 +195,7 @@ class _Pass:
     started: float
     #: The pass's judge-call allowance (the probe is held to it too).
     allowed: int
-    #: Records the pass began judging.
+    #: Records the pass began judging: those that made at least one judge call (D2-1).
     records_started: int = 0
     #: Whether any judge call of this pass returned a usable answer.
     answered: bool = False
@@ -255,7 +261,6 @@ class PrepExtractionSweep:
                 if report.counts.get("judge_calls", 0) + len(chunks) > allowed:
                     report.add("budget_exhausted")
                     break
-                state.records_started += 1
                 self._extract(principal_id, item, text, chunks, truncated, report, state)
         except _PassEnded:
             pass
@@ -286,10 +291,15 @@ class PrepExtractionSweep:
         kept: list[ExtractedItem] = []
         bad = unlocated = 0
         runtime_version = ""
+        started = False
         for chunk in chunks:
             if self._monotonic() - state.started > self._budget.max_seconds:
                 report.add("deadline_reached")
-                if state.records_started == 1:
+                # D2-1: only a record that made a judge call has started, and only
+                # the pass's sole started record is charged the deadline. A record
+                # cut before its first call is neither started nor counted, so it
+                # cannot leave an earlier record's held failure uncounted.
+                if started and state.records_started == 1:
                     self._fail(
                         principal_id,
                         item,
@@ -300,6 +310,9 @@ class PrepExtractionSweep:
                         report,
                     )
                 raise _PassEnded
+            if not started:
+                started = True
+                state.records_started += 1
             report.add("judge_calls")
             try:
                 result = self._model.judge(

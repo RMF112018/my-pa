@@ -1,0 +1,760 @@
+"""PREPLOOP WP4: independent grading -- the local judge, the client second opinion, sealing.
+
+Marked `database` (a disposable head-migrated clone). Every capability call goes
+through `normalize` and `ApplicationService.invoke` on the production SQL unit
+of work, as `test_prep_runs_and_planner.py`'s; the grading step is the
+production `PrepGradingSweep` over the production unit of work with a
+deterministic fake `LocalModelPort` (never a real runtime). Every title, note,
+transcript and identifier here is synthetic.
+
+AC4.1 a span naming no transcript line is refused and nothing is stored;
+AC4.2 grades stay sealed at the capability boundary -- for the prep client and
+for the reviewer -- until both graders answered or the deadline passed; AC4.3
+a payload's writer or platform is ignored; AC4.4 a Meeting with no transcript
+is never due; AC4.5 a lease on the caller's own platform is refused; AC4.6 a
+second lease while one is active is refused. Reconciliation settles, disputes,
+settles by the deadline with one grader and by the operator's ruling.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import threading
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import datetime, time, timedelta
+from pathlib import Path
+from typing import Any, Final
+from zoneinfo import ZoneInfo
+
+import pytest
+from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
+
+from my_pa.adapters.normalization import normalize
+from my_pa.application import prep_grading as prep_grading_module
+from my_pa.application.file_workspace import FileWorkspaceApplication
+from my_pa.application.prep_grading import PrepGradingBudget, PrepGradingSweep
+from my_pa.application.service import ApplicationService
+from my_pa.bootstrap.local_model import index_reader
+from my_pa.contracts.local_model import (
+    JudgeRequest,
+    JudgeResult,
+    LocalModelBadOutput,
+    LocalModelUnavailable,
+)
+from my_pa.contracts.ports import PrepReviewLeaseRecord
+from my_pa.contracts.v1.envelope import ResponseEnvelope
+from my_pa.domain.common.identifiers import IdKind
+from my_pa.domain.identity.operation import Capability
+from my_pa.domain.identity.operator_surface import OperatorSurface
+from my_pa.domain.identity.principal import Principal, PrincipalKind
+from my_pa.domain.meeting.prep import PrepPlatform
+from my_pa.domain.meeting.prep_review import GRADE_TASK, transcript_stamps
+from my_pa.domain.reports.creator import CreatorKind, derive_creator
+from my_pa.domain.reports.transfer import client_ref_of
+from my_pa.domain.source.registry import issue_identifier
+from my_pa.infrastructure.database.engine import create_database_engine
+from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceStore
+from my_pa.infrastructure.persistence.audit import SqlAlchemyAuditSink
+from my_pa.infrastructure.persistence.prep_reviews import SqlPrepReviewRepository
+from my_pa.infrastructure.persistence.tables import (
+    prep_grades,
+    prep_grading_failures,
+    prep_review_leases,
+)
+from my_pa.infrastructure.persistence.unit_of_work import SqlAlchemyUnitOfWork
+from tests.conftest import DEFAULT_LIMITS
+from tests.contract.test_meeting_mcp import _insert_partition
+from tests.contract.test_transport_parity import document
+from tests.database.test_embedding_chunks import MODEL
+from tests.database.test_prep_runs_and_planner import (
+    CLAUDE_CLIENT,
+    NOW,
+    OTHER_CLIENT,
+    PREFIX,
+    WORKSPACE,
+    PrepModel,
+    World,
+    _canonical,
+)
+
+pytestmark = pytest.mark.database
+
+CHATGPT_CLIENT: Final = "synthetic-chatgpt-client"
+GROK_CLIENT: Final = "synthetic-grok-client"
+JUDGE: Final = "judge:test"
+TRANSCRIPT: Final = (
+    "---\nformat: timestamped_md_v1\n---\n"
+    "[00:00:05] Speaker A: opening of the synthetic meeting\n"
+    "[00:01:10] Speaker B: the RFI 174 answer is due Friday\n"
+    "[00:02:20] Speaker A: the crane pad decision is pending\n"
+    "[00:03:30] Speaker B: a budget overrun on the slab\n"
+)
+RATIONALE: Final = "Synthetic rationale 5512 never shown to a reviewer"
+EVIDENCE_TITLE: Final = "Synthetic evidence 7781 never shown to a reviewer"
+ITEM_LINE: Final = re.compile(r"^(\d+)\. \[[^\]]*\] (.*)$")
+STAMP: Final = re.compile(r"^\[(\d\d:\d\d:\d\d)\] ")
+
+
+class GradeModel(PrepModel):
+    """`PrepModel`, plus a grading judge that cites the lines naming each item.
+
+    An item is covered when an excerpt line holds its title's first two words;
+    item 1 also cites an invented stamp (`09:09:09`), which the step must drop.
+    The topics are the `budget` lines (unanticipated) and the `crane` lines
+    (matched to the item about the crane pad).
+    """
+
+    def judge(self, request: JudgeRequest) -> JudgeResult:
+        if request.task != GRADE_TASK:
+            return super().judge(request)
+        self.judgements.append(request)
+        if self.judge_mode == "asleep":
+            self.up = False
+            raise LocalModelUnavailable("asleep")
+        if self.judge_mode == "bad":
+            raise LocalModelBadOutput("not json")
+        block = request.user.split("<prep_items>\n", 1)[1].split("\n</prep_items>", 1)[0]
+        excerpt = request.user.split("<excerpt>\n", 1)[1].rsplit("\n</excerpt>", 1)[0]
+        lines = [
+            (match.group(1), line.lower())
+            for line in excerpt.splitlines()
+            if (match := STAMP.match(line))
+        ]
+        items: list[dict[str, object]] = []
+        crane: int | None = None
+        for entry in block.splitlines():
+            found = ITEM_LINE.match(entry)
+            assert found is not None
+            ordinal, title = int(found.group(1)), found.group(2).lower()
+            key = " ".join(title.split()[:2])
+            stamps = [stamp for stamp, text in lines if key in text]
+            if "crane" in title:
+                crane = ordinal
+            if ordinal == 1:
+                stamps.append("09:09:09")  # invented: never stored
+            items.append(
+                {
+                    "ordinal": ordinal,
+                    "verdict": "covered" if stamps else "not_covered",
+                    "stamps": stamps,
+                    "confidence": 0.9,
+                }
+            )
+        topics = [
+            {"topic": "Budget overrun", "stamp": stamp, "importance": "high"}
+            for stamp, text in lines
+            if "budget" in text
+        ] + [
+            {"topic": "Crane pad", "stamp": stamp, "matches_ordinal": crane}
+            for stamp, text in lines
+            if "crane" in text
+        ]
+        return JudgeResult(
+            output={"items": items, "topics": topics},
+            model=JUDGE,
+            prompt_version=request.prompt_version,
+            runtime_version="runtime-test",
+            latency_ms=1,
+            input_truncated=False,
+        )
+
+
+@dataclass
+class GradeWorld(World):
+    now: datetime = NOW
+
+    def service(self, *, composed: bool = True) -> ApplicationService:
+        audit = SqlAlchemyAuditSink(self.audit_engine)
+        store = FilesystemFileWorkspaceStore(self.root)
+        return ApplicationService(
+            unit_of_work=lambda: SqlAlchemyUnitOfWork(self.engine, audit=audit),
+            limits=DEFAULT_LIMITS,
+            clock=lambda: self.now,
+            communications_enabled=True,
+            file_workspace=FileWorkspaceApplication(store=store, workspace_id=WORKSPACE),
+            meeting_transcripts_workspace_id=WORKSPACE,
+            meeting_transcripts_prefix=PREFIX,
+            local_model=self.model if composed else None,
+            local_model_embed_model=MODEL,
+            semantic_index=index_reader(self.engine) if composed else None,
+            local_model_judge_model=self.judge_model,
+            prep_client_platforms={
+                CLAUDE_CLIENT: PrepPlatform.CLAUDE,
+                CHATGPT_CLIENT: PrepPlatform.CHATGPT,
+                GROK_CLIENT: PrepPlatform.GROK,
+            },
+            prep_extraction_enabled=True,
+        )
+
+    def grade(self, **budget: Any) -> dict[str, int]:  # noqa: ANN401
+        audit = SqlAlchemyAuditSink(self.audit_engine)
+        values: dict[str, Any] = {
+            "max_calls": 90,
+            "daytime_max_calls": 0,
+            "max_seconds": 600.0,
+            "window": (time(20), time(6)),
+            "zone": ZoneInfo("America/New_York"),
+            "deadline": timedelta(hours=72),
+        }
+        values.update(budget)
+        sweep = PrepGradingSweep(
+            unit_of_work=lambda: SqlAlchemyUnitOfWork(self.engine, audit=audit),
+            model=self.model,
+            judge_model=self.judge_model,
+            budget=PrepGradingBudget(**values),
+            clock=lambda: self.now,
+        )
+        return sweep.sweep(self.mine).counts
+
+    def ready(
+        self, start: str, *, client: str = CLAUDE_CLIENT, title: str = "Synthetic OAC"
+    ) -> str:
+        """A record-ready Meeting with a gradable run prepared by `client`; the run id."""
+        meeting_id = str(self.meeting(start, title=title)["meeting_id"])
+        data = TRANSCRIPT.encode()
+        relative = f"{meeting_id}/transcript.md"
+        target = self.root / PREFIX / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        self.ok(
+            "meetings.transcript.attach",
+            {
+                "meeting_id": meeting_id,
+                "workspace_path": relative,
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "size_bytes": len(data),
+                "format": "timestamped_md_v1",
+                "recording": {
+                    "source": "plaud",
+                    "source_recording_id": f"rec-{meeting_id}",
+                    "source_version": 1,
+                    "started_at": start,
+                    "duration_ms": 240_000,
+                    "language": "en-US",
+                },
+            },
+        )
+        run = self.ok("prep.run.submit", _items(meeting_id), client=client)["run"]
+        return str(run["run_id"])
+
+    def items(self, run_id: str) -> list[str]:
+        meeting = self.run_meeting(run_id)
+        runs = self.ok("prep.run.read", {"meeting_id": meeting})["runs"]
+        run = next(r for r in runs if r["run_id"] == run_id)
+        return [str(item["item_id"]) for item in run["items"]]
+
+    def run_meeting(self, run_id: str) -> str:
+        with self.engine.connect() as connection:
+            row = connection.execute(
+                select(prep_grades.c.meeting_id).where(prep_grades.c.run_id == run_id)
+            ).first()
+        if row is not None:
+            return str(row[0])
+        from my_pa.infrastructure.persistence.tables import prep_runs
+
+        with self.engine.connect() as connection:
+            return str(
+                connection.execute(
+                    select(prep_runs.c.meeting_id).where(prep_runs.c.run_id == run_id)
+                ).scalar_one()
+            )
+
+    def rule(self, payload: dict[str, Any]) -> ResponseEnvelope:
+        """`prep.review.rule` from the local operator's CLI surface (the attested channel)."""
+        principal = Principal(self.mine, PrincipalKind.OPERATOR, authenticated=True)
+        metadata, command = normalize(
+            "prep.review.rule", document(Capability.PREP_REVIEW_RULE, self.mine, payload)
+        )
+        return self.service().invoke(
+            metadata, command, principal=principal, operator_surface=OperatorSurface.CLI
+        )
+
+    def ruled(self, payload: dict[str, Any]) -> dict[str, Any]:
+        envelope = self.rule(payload)
+        assert envelope.error is None, envelope.error
+        result = envelope.to_canonical_dict()["result"]
+        assert isinstance(result, dict)
+        return result
+
+    def grades(self) -> list[dict[str, Any]]:
+        with self.engine.connect() as connection:
+            rows = connection.execute(select(prep_grades).order_by(prep_grades.c.created_at))
+            return [dict(row._mapping) for row in rows]
+
+
+def _items(meeting_id: str) -> dict[str, Any]:
+    return {
+        "meeting_id": meeting_id,
+        "items": [
+            {
+                "kind": "rfi",
+                "title": "RFI 174 answer due Friday",
+                "rationale": RATIONALE,
+                "expected_discussion": True,
+                "evidence": [
+                    {
+                        "kind": "sharepoint",
+                        "url": "https://example.invalid/sites/p/RFI-174.pdf",
+                        "title": EVIDENCE_TITLE,
+                        "last_modified": "2026-11-30T12:00:00Z",
+                        "query_id": "spq_0123456789ab",
+                    }
+                ],
+            },
+            {
+                "kind": "decision_pending",
+                "title": "Crane pad decision",
+                "expected_discussion": True,
+            },
+            {"kind": "topic", "title": "Window mockup", "expected_discussion": False},
+        ],
+    }
+
+
+def _client_grade(items: list[str], *, crane: str = "covered", useful: int = 4) -> dict[str, Any]:
+    rfi, crane_id, window = items
+    return {
+        "verdicts": [
+            {"item_id": rfi, "verdict": "covered", "spans": [{"start": "00:01:10"}]},
+            {"item_id": crane_id, "verdict": crane, "spans": [{"start": "00:02:20"}]},
+            {"item_id": window, "verdict": "not_covered"},
+        ],
+        "unanticipated": [
+            {"topic": "Budget overrun", "spans": [{"start": "00:03:30"}], "importance": "high"}
+        ],
+        "useful": useful,
+        "useful_reasons": ["synthetic reason"],
+    }
+
+
+@pytest.fixture
+def world(disposable_database: str, tmp_path: Path) -> Iterator[GradeWorld]:
+    engine = create_database_engine(disposable_database)
+    audit_engine = create_database_engine(disposable_database)
+    root = tmp_path / "workspace"
+    (root / PREFIX).mkdir(parents=True)
+    try:
+        with engine.begin() as connection:
+            mine = _insert_partition(connection).principal.principal_id
+            theirs = _insert_partition(connection).principal.principal_id
+        yield GradeWorld(engine, audit_engine, root, mine, theirs, model=GradeModel())
+    finally:
+        engine.dispose()
+        audit_engine.dispose()
+
+
+def _lease(world: GradeWorld, client: str, run_id: str | None = None) -> dict[str, Any]:
+    payload = {} if run_id is None else {"run_id": run_id}
+    return world.ok("prep.review.lease", payload, client=client)
+
+
+def _submit(world: GradeWorld, client: str, lease_id: str, grade: dict[str, Any]) -> dict[str, Any]:
+    return world.ok("prep.review.submit", {"lease_id": lease_id, **grade}, client=client)
+
+
+def _review(world: GradeWorld, run_id: str, client: str | None = None) -> dict[str, Any]:
+    return world.ok("prep.review.read", {"run_id": run_id}, client=client)
+
+
+# ============================================================ the local judge
+
+
+def test_the_local_judge_grades_a_ready_run_and_drops_invented_spans(world: GradeWorld) -> None:
+    run_id = world.ready("2026-12-01T15:00:00Z")
+    counts = world.grade()
+    assert counts["runs_graded"] == 1 and counts["judge_calls"] == 1
+    assert counts["spans_dropped"] == 1  # item 1's invented 09:09:09
+    (grade,) = world.grades()
+    assert grade["run_id"] == run_id
+    assert (grade["grader_kind"], grade["grader_platform"]) == ("local_judge", None)
+    assert (grade["model"], grade["runtime_version"], grade["prompt_version"]) == (
+        JUDGE,
+        "runtime-test",
+        "prep-grade-v1",
+    )
+    assert grade["writer_ref"] == "my_pa:prep_grading"
+    stamps = transcript_stamps(TRANSCRIPT)
+    cited = [s for v in grade["verdicts"] for s in v["spans"]] + [
+        s for u in grade["unanticipated"] for s in u["spans"]
+    ]
+    assert cited and all(s["start_seconds"] in stamps for s in cited)
+    assert 9 * 3600 + 9 * 60 + 9 not in {s["start_seconds"] for s in cited}
+    assert [v["verdict"] for v in grade["verdicts"]] == ["covered", "covered", "not_covered"]
+    # The crane topic matched an item; the budget topic is the miss.
+    assert [u["topic"] for u in grade["unanticipated"]] == ["Budget overrun"]
+    assert grade["counts"]["spans_dropped"] == 1
+    # precision 1.0, recall 2/3: 1 + floor(4 x 0.8333 + 0.5) = 4.
+    assert grade["useful"] == 4
+    # The ledger key holds: the same pass again makes no call.
+    assert world.grade().get("judge_calls", 0) == 0
+
+
+def test_a_stored_grade_refuses_update_and_delete(world: GradeWorld) -> None:
+    world.ready("2026-12-01T15:00:00Z")
+    world.grade()
+    for statement in (
+        "UPDATE knowledge.prep_grades SET useful = 1",
+        "DELETE FROM knowledge.prep_grades",
+    ):
+        with pytest.raises(DBAPIError, match="refuses"), world.engine.begin() as connection:
+            connection.execute(text(statement))
+    assert len(world.grades()) == 1
+
+
+def test_the_ledger_key_includes_the_prompt_version_and_the_model(
+    world: GradeWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.ready("2026-12-01T15:00:00Z")
+    world.grade()
+    monkeypatch.setattr(prep_grading_module, "GRADE_PROMPT_VERSION", "prep-grade-v2")
+    assert world.grade()["runs_graded"] == 1
+    world.judge_model = "judge:other"
+    assert world.grade()["runs_graded"] == 1
+    keys = {(g["model"], g["prompt_version"]) for g in world.grades()}
+    assert keys == {
+        (JUDGE, "prep-grade-v1"),
+        (JUDGE, "prep-grade-v2"),
+        ("judge:other", "prep-grade-v2"),
+    }
+
+
+def test_an_unavailable_model_leaves_the_run_ungraded_and_not_done(world: GradeWorld) -> None:
+    world.ready("2026-12-01T15:00:00Z")
+    world.model.judge_mode = "asleep"
+    counts = world.grade()
+    assert counts["model_unavailable"] == 1
+    assert world.grades() == [] and world.count(prep_grading_failures) == 0
+    world.model.judge_mode = "answer"
+    world.model.up = True
+    assert world.grade()["runs_graded"] == 1
+
+
+def test_a_run_whose_every_judgement_is_bad_is_counted_and_given_up(world: GradeWorld) -> None:
+    world.ready("2026-12-01T15:00:00Z")
+    world.model.judge_mode = "bad"
+    for attempt in (1, 2, 3):
+        counts = world.grade(max_attempts=3)
+        assert counts["failed_all_chunks_bad"] == 1
+        with world.engine.connect() as connection:
+            attempts, gave_up = connection.execute(
+                select(prep_grading_failures.c.attempts, prep_grading_failures.c.gave_up)
+            ).one()
+        assert (attempts, gave_up) == (attempt, attempt == 3)
+    assert world.grade().get("judge_calls", 0) == 0
+    assert world.grades() == []
+
+
+def test_a_meeting_without_a_transcript_is_never_graded_or_due(world: GradeWorld) -> None:
+    """AC4.4."""
+    meeting_id = str(world.meeting("2026-12-01T15:00:00Z", title="Synthetic")["meeting_id"])
+    world.ok("prep.run.submit", _items(meeting_id), client=CLAUDE_CLIENT)
+    assert world.grade().get("runs_pending", 0) == 0
+    assert world.ok("prep.reviews.due", {}, client=CHATGPT_CLIENT)["due"] == []
+
+
+def test_the_budget_and_the_daytime_rule_bound_a_pass(world: GradeWorld) -> None:
+    world.ready("2026-12-01T15:00:00Z")
+    world.now = NOW + timedelta(hours=14)  # 11:00 New York: daytime
+    assert world.grade()["skipped_no_budget"] == 1
+    world.now = NOW
+    assert world.grade(max_calls=0 + 1)["runs_graded"] == 1
+
+
+# ===================================================== due, lease, packet, submit
+
+
+def test_a_reviewer_leases_reads_a_blind_packet_and_submits(world: GradeWorld) -> None:
+    run_id = world.ready("2026-12-01T15:00:00Z")
+    due = world.ok("prep.reviews.due", {}, client=CHATGPT_CLIENT)
+    assert [entry["run_id"] for entry in due["due"]] == [run_id]
+    assert due["due"][0]["prep_platform"] == "claude"
+    lease = _lease(world, CHATGPT_CLIENT)
+    assert lease["outcome"] == "leased"
+    lease_id = lease["lease"]["lease_id"]
+
+    packet = world.ok("prep.review.packet.read", {"lease_id": lease_id}, client=CHATGPT_CLIENT)
+    assert set(packet["items"][0]) == {"item_id", "ordinal", "kind", "title", "expected_discussion"}
+    assert "[00:03:30] Speaker B: a budget overrun on the slab" in packet["transcript"]["text"]
+    assert packet["transcript"]["next_offset"] is None
+    text = repr(packet)
+    for withheld in (RATIONALE, EVIDENCE_TITLE, "grade", "rationale", "evidence", "useful"):
+        assert withheld not in text
+    assert packet["untrusted_content"].startswith("inert_data")
+
+    items = world.items(run_id)
+    receipt = _submit(world, CHATGPT_CLIENT, lease_id, _client_grade(items))
+    assert receipt["outcome"] == "submitted"
+    assert "verdicts" not in repr(receipt)
+    again = _submit(world, CHATGPT_CLIENT, lease_id, _client_grade(items))
+    assert again["outcome"] == "replayed"
+    with world.engine.connect() as connection:
+        assert connection.execute(select(prep_review_leases.c.state)).scalar_one() == "submitted"
+    assert world.ok("prep.reviews.due", {}, client=CHATGPT_CLIENT)["due"] == []
+
+
+def test_a_span_outside_the_transcript_is_refused_and_nothing_stored(world: GradeWorld) -> None:
+    """AC4.1."""
+    run_id = world.ready("2026-12-01T15:00:00Z")
+    lease_id = _lease(world, CHATGPT_CLIENT)["lease"]["lease_id"]
+    grade = _client_grade(world.items(run_id))
+    grade["verdicts"][0]["spans"] = [{"start": "00:01:11"}]  # no line starts there
+    code, details = world.refused(
+        "prep.review.submit", {"lease_id": lease_id, **grade}, client=CHATGPT_CLIENT
+    )
+    assert (code, details) == ("invalid_request", ["span"])
+    assert world.grades() == []
+
+
+def test_a_payload_writer_or_platform_is_ignored(world: GradeWorld) -> None:
+    """AC4.3: the grade's writer and platform come from authentication."""
+    run_id = world.ready("2026-12-01T15:00:00Z")
+    lease_id = _lease(world, CHATGPT_CLIENT)["lease"]["lease_id"]
+    forged = {
+        **_client_grade(world.items(run_id)),
+        "writer_ref": "forged-writer",
+        "grader_platform": "claude",
+        "platform": "grok",
+    }
+    assert _submit(world, CHATGPT_CLIENT, lease_id, forged)["outcome"] == "submitted"
+    (grade,) = world.grades()
+    assert grade["grader_platform"] == "chatgpt"
+    assert grade["writer_ref"] == client_ref_of(
+        derive_creator(CreatorKind.REMOTE_CLIENT, CHATGPT_CLIENT)
+    )
+
+
+def test_a_lease_on_the_callers_own_platform_is_refused(world: GradeWorld) -> None:
+    """AC4.5: the preparer is never its own second opinion."""
+    run_id = world.ready("2026-12-01T15:00:00Z")
+    assert world.ok("prep.reviews.due", {}, client=CLAUDE_CLIENT)["due"] == []
+    code, details = world.refused("prep.review.lease", {"run_id": run_id}, client=CLAUDE_CLIENT)
+    assert (code, details) == ("conflict", ["own_platform"])
+    assert world.ok("prep.review.lease", {}, client=CLAUDE_CLIENT)["outcome"] == "nothing_due"
+    # An unmapped client reviews nothing.
+    code, details = world.refused("prep.review.lease", {}, client=OTHER_CLIENT)
+    assert (code, details) == ("conflict", ["platform_unmapped"])
+
+
+def test_a_second_lease_while_one_is_active_is_refused(world: GradeWorld) -> None:
+    """AC4.6: one active lease per writer."""
+    first = world.ready("2026-12-01T15:00:00Z")
+    second = world.ready("2026-12-02T15:00:00Z")
+    lease = _lease(world, CHATGPT_CLIENT, first)
+    code, details = world.refused("prep.review.lease", {"run_id": second}, client=CHATGPT_CLIENT)
+    assert (code, details) == ("conflict", ["lease_held"])
+    held = _lease(world, CHATGPT_CLIENT)
+    assert held["outcome"] == "held"
+    assert held["lease"]["lease_id"] == lease["lease"]["lease_id"]
+    # Another reviewer may not take the leased run, but takes the next one.
+    code, details = world.refused("prep.review.lease", {"run_id": first}, client=GROK_CLIENT)
+    assert (code, details) == ("conflict", ["run_leased"])
+    assert _lease(world, GROK_CLIENT)["lease"]["run_id"] == second
+
+
+def test_an_expired_lease_returns_the_run_to_the_queue(world: GradeWorld) -> None:
+    run_id = world.ready("2026-12-01T15:00:00Z")
+    lease_id = _lease(world, CHATGPT_CLIENT)["lease"]["lease_id"]
+    world.now = NOW + timedelta(minutes=45)
+    assert _lease(world, GROK_CLIENT)["lease"]["run_id"] == run_id
+    code, details = world.refused(
+        "prep.review.submit",
+        {"lease_id": lease_id, **_client_grade(world.items(run_id))},
+        client=CHATGPT_CLIENT,
+    )
+    assert (code, details) == ("conflict", ["lease_expired"])
+    code, details = world.refused(
+        "prep.review.packet.read", {"lease_id": lease_id}, client=CHATGPT_CLIENT
+    )
+    assert (code, details) == ("conflict", ["lease_expired"])
+
+
+def test_two_writers_racing_for_one_run_exactly_one_wins(world: GradeWorld) -> None:
+    """The partial UNIQUE serializes concurrent leases: one lands, the other answers `False`."""
+    run_id = world.ready("2026-12-01T15:00:00Z")
+
+    def lease(writer: str) -> PrepReviewLeaseRecord:
+        return PrepReviewLeaseRecord(
+            lease_id=issue_identifier(IdKind.PREP_REVIEW_LEASE),
+            run_id=run_id,
+            writer_ref=writer,
+            platform="chatgpt",
+            state="active",
+            created_at=NOW,
+            expires_at=NOW + timedelta(minutes=45),
+        )
+
+    results: dict[str, bool] = {}
+    with world.engine.connect() as first:
+        transaction = first.begin()
+        results["first"] = SqlPrepReviewRepository(first).insert_lease(
+            world.mine, lease("writer-one")
+        )
+
+        def second() -> None:
+            with world.engine.begin() as connection:
+                results["second"] = SqlPrepReviewRepository(connection).insert_lease(
+                    world.mine, lease("writer-two")
+                )
+
+        thread = threading.Thread(target=second)
+        thread.start()
+        thread.join(timeout=1.0)
+        assert thread.is_alive(), "the second insert must wait on the first's index entry"
+        transaction.commit()
+        thread.join(timeout=10.0)
+    assert results == {"first": True, "second": False}
+    assert world.count(prep_review_leases) == 1
+
+
+# ======================================================== sealing and reconciliation
+
+
+def test_grades_stay_sealed_at_the_capability_boundary_until_both_answer(
+    world: GradeWorld,
+) -> None:
+    """AC4.2, for the prep client (claude) and for the reviewer (chatgpt)."""
+    run_id = world.ready("2026-12-01T15:00:00Z")
+    pending = _review(world, run_id, CLAUDE_CLIENT)
+    assert (pending["state"], pending["sealed"]) == ("pending", True)
+    world.grade()
+    for client in (CLAUDE_CLIENT, CHATGPT_CLIENT, None):
+        sealed = _review(world, run_id, client)
+        assert (sealed["state"], sealed["sealed"], sealed["grades_received"]) == ("sealed", True, 1)
+        assert not {"grades", "agreement", "settled", "metrics"} & set(sealed)
+    lease_id = _lease(world, CHATGPT_CLIENT)["lease"]["lease_id"]
+    packet = world.ok("prep.review.packet.read", {"lease_id": lease_id}, client=CHATGPT_CLIENT)
+    assert "Budget overrun" not in repr(packet)  # the local judge's topic stays sealed
+    assert world.ok("prep.review.disputes", {}, client=CLAUDE_CLIENT)["disputes"] == []
+
+    world.now = NOW + timedelta(minutes=30)
+    _submit(world, CHATGPT_CLIENT, lease_id, _client_grade(world.items(run_id)))
+    for client in (CLAUDE_CLIENT, CHATGPT_CLIENT):
+        unsealed = _review(world, run_id, client)
+        assert unsealed["sealed"] is False
+        assert {g["grader_kind"] for g in unsealed["grades"]} == {"local_judge", "client"}
+        assert (unsealed["state"], unsealed["settled_by"]) == ("settled", "agreement")
+        metrics = unsealed["metrics"]
+        assert (metrics["precision"], metrics["recall"], metrics["usefulness"]) == (
+            1.0,
+            0.6667,
+            4.0,
+        )
+
+
+def test_the_deadline_with_one_grade_settles_as_single_grader(world: GradeWorld) -> None:
+    run_id = world.ready("2026-12-01T15:00:00Z")
+    world.grade()
+    world.now = NOW + timedelta(hours=72) - timedelta(seconds=1)
+    assert _review(world, run_id, CLAUDE_CLIENT)["state"] == "sealed"
+    world.now = NOW + timedelta(hours=72)
+    settled = _review(world, run_id, CLAUDE_CLIENT)
+    assert (settled["state"], settled["settled_by"], settled["sealed"]) == (
+        "settled",
+        "single_grader",
+        False,
+    )
+    # Closed: no longer due, and a late lease is refused.
+    assert world.ok("prep.reviews.due", {}, client=CHATGPT_CLIENT)["due"] == []
+    code, details = world.refused("prep.review.lease", {"run_id": run_id}, client=CHATGPT_CLIENT)
+    assert (code, details) == ("conflict", ["not_due"])
+
+
+def test_a_disagreement_is_disputed_until_the_operator_rules(world: GradeWorld) -> None:
+    run_id = world.ready("2026-12-01T15:00:00Z")
+    world.grade()
+    lease_id = _lease(world, CHATGPT_CLIENT)["lease"]["lease_id"]
+    items = world.items(run_id)
+    _submit(world, CHATGPT_CLIENT, lease_id, _client_grade(items, crane="partial"))
+    disputed = _review(world, run_id)
+    assert disputed["state"] == "disputed"
+    agreement = disputed["agreement"]["items"]
+    assert [entry["agree"] for entry in agreement] == [True, False, True]
+    disputes = world.ok("prep.review.disputes", {}, client=CHATGPT_CLIENT)
+    assert [entry["run_id"] for entry in disputes["disputes"]] == [run_id]
+
+    ruling = {
+        "run_id": run_id,
+        "verdicts": [
+            {"item_id": items[0], "verdict": "covered"},
+            {"item_id": items[1], "verdict": "partial"},
+            {"item_id": items[2], "verdict": "not_covered"},
+        ],
+        "useful": 3,
+    }
+    # A remote client never rules: the ruling is attested to the local operator.
+    code, _ = world.refused("prep.review.rule", ruling, client=CHATGPT_CLIENT)
+    assert code == "denied"
+    # Nor does a local caller without the attested operator surface.
+    code, _ = world.refused("prep.review.rule", ruling)
+    assert code == "denied"
+    ruled = world.ruled(ruling)
+    assert (ruled["outcome"], ruled["state"], ruled["settled_by"]) == (
+        "ruled",
+        "settled",
+        "operator_ruling",
+    )
+    assert ruled["metrics"]["precision"] == 0.75  # (1 + 0.5) / 2
+    assert world.ruled(ruling)["outcome"] == "replayed"
+    assert world.ok("prep.review.disputes", {})["disputes"] == []
+
+
+def test_an_agreeing_run_cannot_be_ruled(world: GradeWorld) -> None:
+    run_id = world.ready("2026-12-01T15:00:00Z")
+    world.grade()
+    lease_id = _lease(world, CHATGPT_CLIENT)["lease"]["lease_id"]
+    items = world.items(run_id)
+    _submit(world, CHATGPT_CLIENT, lease_id, _client_grade(items))
+    envelope = world.rule(
+        {"run_id": run_id, "verdicts": [{"item_id": i, "verdict": "covered"} for i in items]}
+    )
+    assert envelope.error is not None
+    assert (envelope.error.code.value, list(envelope.error.safe_details)) == (
+        "conflict",
+        ["not_disputed"],
+    )
+
+
+# ================================================================ isolation
+
+
+def test_another_principal_reaches_no_run_grade_or_lease(world: GradeWorld) -> None:
+    run_id = world.ready("2026-12-01T15:00:00Z")
+    world.grade()
+    lease_id = _lease(world, CHATGPT_CLIENT)["lease"]["lease_id"]
+    theirs = world.theirs
+    assert world.ok("prep.reviews.due", {}, principal_id=theirs, client=GROK_CLIENT)["due"] == []
+    code, _ = world.refused("prep.review.read", {"run_id": run_id}, principal_id=theirs)
+    assert code == "not_found"
+    code, _ = world.refused(
+        "prep.review.packet.read",
+        {"lease_id": lease_id},
+        principal_id=theirs,
+        client=CHATGPT_CLIENT,
+    )
+    assert code == "not_found"
+    assert world.ok("prep.review.disputes", {}, principal_id=theirs)["disputes"] == []
+
+
+def test_meetings_context_and_the_plan_read_are_unchanged_by_grading(world: GradeWorld) -> None:
+    run_id = world.ready("2026-12-01T15:00:00Z")
+    meeting_id = world.run_meeting(run_id)
+
+    def context() -> str:
+        return _canonical(world.ok("meetings.context.read", {"meeting_ids": [meeting_id]}))
+
+    def plan() -> dict[str, Any]:
+        return world.ok("prep.plan.read", {"meeting_id": meeting_id})
+
+    plan()  # the first read stores the plan's version 1
+    before, plan_before = context(), plan()
+    assert plan_before["version_created"] is False
+    world.grade()
+    lease_id = _lease(world, CHATGPT_CLIENT)["lease"]["lease_id"]
+    world.now = NOW + timedelta(minutes=30)
+    _submit(world, CHATGPT_CLIENT, lease_id, _client_grade(world.items(run_id)))
+    world.now = NOW
+    assert context() == before
+    assert plan() == plan_before

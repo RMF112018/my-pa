@@ -762,7 +762,10 @@ class _Body:
 #: topics (`topic`) and `useful_reasons`, paraphrases of the transcript. None of
 #: the earlier omitting responses answers a `topic` or `useful_reasons` key, so
 #: their stored bodies are unchanged.
-_TEXT_OMITTED_REQUESTS: Final = frozenset({"files.write_text"})
+#: PREPLOOP WP4 N-2: `prep.review.submit`'s request carries the same topic and
+#: reason texts (`topic`, `useful_reasons`), so its request is omitted the same
+#: way; `files.write_text`'s request names neither key, so it is unchanged.
+_TEXT_OMITTED_REQUESTS: Final = frozenset({"files.write_text", "prep.review.submit"})
 _TEXT_OMITTED_RESPONSES: Final = frozenset(
     {
         "files.preview",

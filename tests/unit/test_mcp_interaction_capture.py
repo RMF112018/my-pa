@@ -2272,9 +2272,33 @@ def test_the_prep_review_texts_are_omitted_from_the_stored_response(capability: 
     assert OMITTED in stored
 
 
+def test_the_prep_review_submit_request_texts_are_omitted() -> None:
+    """PREPLOOP WP4 N-2: a submitted grade's topics and reasons are never stored."""
+    topic, reason = "Synthetic topic 4471", "Synthetic reason 5582"
+    request = _files_call(
+        "prep.review.submit",
+        {
+            "payload": {
+                "lease_id": "plse_x",
+                "verdicts": [],
+                "unanticipated": [{"topic": topic, "spans": [{"start": "00:00:01"}]}],
+                "useful": 3,
+                "useful_reasons": [reason],
+            }
+        },
+    )
+    row = _row(_exchange(request, _files_result({"result": {"outcome": "submitted"}})))
+    assert row["capability"] == "prep.review.submit"
+    stored = _serialized(row)
+    for text in (topic, reason):
+        assert text not in stored
+    assert OMITTED in stored
+
+
 def test_the_omitted_capabilities_are_exactly_the_content_bearing_ones() -> None:
     """Pins the lists: a new content-bearing capability is added here on purpose."""
-    assert frozenset({"files.write_text"}) == capture._TEXT_OMITTED_REQUESTS
+    # PREPLOOP WP4 N-2: the submit request carries topic and reason texts.
+    assert frozenset({"files.write_text", "prep.review.submit"}) == capture._TEXT_OMITTED_REQUESTS
     assert (
         frozenset(
             {

@@ -143,3 +143,14 @@ def test_the_combined_cap_applies_only_with_grading_on() -> None:
     _settings(prep_extraction_max_calls=120)
     with pytest.raises((SettingsError, ValidationError)):
         _settings(prep_extraction_max_calls=120, prep_grading_enabled=True)
+
+
+def test_grading_refuses_an_allowance_below_the_longest_single_group_run() -> None:
+    """B-4: with grading on, `MAX_CALLS` is at least `MAX_GRADE_CHUNKS` (60)."""
+    from my_pa.domain.meeting.prep_review import MAX_GRADE_CHUNKS
+
+    assert MAX_GRADE_CHUNKS == 60
+    _settings(prep_grading_max_calls=59)  # off: not checked
+    with pytest.raises((SettingsError, ValidationError), match="at least 60"):
+        _settings(prep_grading_enabled=True, prep_grading_max_calls=59)
+    _settings(prep_grading_enabled=True, prep_grading_max_calls=60)

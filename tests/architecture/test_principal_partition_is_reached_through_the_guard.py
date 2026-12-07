@@ -135,8 +135,9 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         "infrastructure/persistence/meeting_prep.py",
         # PREPLOOP WP4: prep grades, reviewer leases, rulings and the grading
         # failure ledger. Reads through `principal_scoped`, joins and correlated
-        # subqueries through `matching_partition_criterion`, the lease UPDATEs
-        # through `partition_criterion`, every insert through `principal_bound_values`.
+        # subqueries through `matching_partition_criterion`, the lease UPDATEs and
+        # the over-budget DELETE through `partition_criterion`, every insert
+        # through `principal_bound_values`.
         "infrastructure/persistence/prep_reviews.py",
         "infrastructure/persistence/capture.py",
         # CRL-WP-03's Capture root lifecycle repository. Every statement it
@@ -607,12 +608,13 @@ PER_MODULE_ONLY: Final = {
         "PREPLOOP WP4: every SELECT composes `principal_scoped` over the grade, lease, "
         "ruling, failure or prep run table it reads through the module's `_scoped` helper; "
         "the candidate read's joins to `meetings` and `meeting_transcripts` and its "
-        "correlated subqueries over `meeting_prep_versions`, `prep_grades` and "
-        "`prep_review_rulings` use `matching_partition_criterion`; the lease expiry and "
-        "end UPDATEs compose `partition_criterion`; every INSERT is stamped through "
-        "`principal_bound_values` by `_bound`, and the failure ledger's "
-        "`ON CONFLICT DO UPDATE` keys include `principal_id`. Nothing deletes. Per module "
-        "because the statements are built through those local helpers."
+        "correlated subqueries over `meeting_prep_versions`, `prep_grades`, "
+        "`prep_review_rulings` and `prep_grading_failures` use "
+        "`matching_partition_criterion`; the lease expiry and end UPDATEs and the "
+        "over-budget reopen DELETE compose `partition_criterion`; every INSERT is stamped "
+        "through `principal_bound_values` by `_bound`, and the failure ledger's "
+        "`ON CONFLICT DO UPDATE` keys include `principal_id`. Per module because the "
+        "statements are built through those local helpers."
     ),
     "infrastructure/persistence/constraint_external_refs.py": (
         "WP-CEREF: every SELECT composes `principal_scoped` over the pairing table "

@@ -18,7 +18,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any, Final
 
-from sqlalchemy import Column, Connection, Row, Table, and_, case, exists, select, update
+from sqlalchemy import Column, Connection, Row, Table, and_, case, delete, exists, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from my_pa.contracts.ports import (
@@ -29,6 +29,7 @@ from my_pa.contracts.ports import (
     PrepReviewRepository,
     PrepReviewRulingRecord,
 )
+from my_pa.domain.meeting.prep_review import REVIEWER_PLATFORMS
 from my_pa.infrastructure.persistence.principal_scope import (
     capture_context,
     matching_partition_criterion,
@@ -106,6 +107,7 @@ def _failure(row: Row[Any]) -> PrepGradingFailureRecord:
         created_at=row.created_at,
         attempts=row.attempts,
         gave_up=row.gave_up,
+        calls_needed=row.calls_needed,
     )
 
 
@@ -127,6 +129,8 @@ class SqlPrepReviewRepository(PrepReviewRepository):
         open_since: datetime | None = None,
         without_client_grade: bool = False,
         disputable: bool = False,
+        reviewable_by: str | None = None,
+        ungraded_locally: tuple[str, str] | None = None,
     ) -> tuple[PrepReviewCandidate, ...]:
         columns: list[Column[Any]] = [
             prep_runs.c.run_id,
@@ -195,6 +199,34 @@ class SqlPrepReviewRepository(PrepReviewRepository):
                     select(prep_review_rulings.c.ruling_id).where(
                         prep_review_rulings.c.run_id == prep_runs.c.run_id,
                         matching_partition_criterion(prep_review_rulings, prep_runs),
+                    )
+                ),
+            )
+        if reviewable_by is not None:
+            # B-3: the caller's own platform and unmapped preparers are never due,
+            # so they are left out before the limit, never filling the window.
+            others = sorted(name for name in REVIEWER_PLATFORMS if name != reviewable_by)
+            statement = statement.where(prep_runs.c.prep_platform.in_(others))
+        if ungraded_locally is not None:
+            # B-3: a run already graded, or given up, under the ledger key on the
+            # current transcript is left out before the limit.
+            model, prompt_version = ungraded_locally
+            statement = statement.where(
+                ~any_grade(
+                    graded.c.grader_kind == "local_judge",
+                    graded.c.model == model,
+                    graded.c.prompt_version == prompt_version,
+                    graded.c.transcript_id == meeting_transcripts.c.transcript_id,
+                ),
+                ~exists(
+                    select(prep_grading_failures.c.failure_id).where(
+                        prep_grading_failures.c.run_id == prep_runs.c.run_id,
+                        matching_partition_criterion(prep_grading_failures, prep_runs),
+                        prep_grading_failures.c.transcript_id
+                        == meeting_transcripts.c.transcript_id,
+                        prep_grading_failures.c.model == model,
+                        prep_grading_failures.c.prompt_version == prompt_version,
+                        prep_grading_failures.c.gave_up,
                     )
                 ),
             )
@@ -401,6 +433,7 @@ class SqlPrepReviewRepository(PrepReviewRepository):
                     "attempts": 1,
                     "gave_up": max_attempts <= 1,
                     "failure_reason": record.failure_reason,
+                    "calls_needed": record.calls_needed,
                     "created_at": record.created_at,
                     "updated_at": record.created_at,
                 },
@@ -415,6 +448,7 @@ class SqlPrepReviewRepository(PrepReviewRepository):
                     "attempts": attempts,
                     "gave_up": case((attempts >= max_attempts, True), else_=False),
                     "failure_reason": excluded.failure_reason,
+                    "calls_needed": excluded.calls_needed,
                     "updated_at": excluded.updated_at,
                 },
                 # A key that gave up stays given up.
@@ -422,3 +456,17 @@ class SqlPrepReviewRepository(PrepReviewRepository):
             ).returning(prep_grading_failures.c.gave_up)
         ).first()
         return True if row is None else bool(row[0])
+
+    def reopen_over_budget(
+        self, principal_id: str, *, model: str, prompt_version: str, max_calls: int
+    ) -> int:
+        deleted = self._connection.execute(
+            delete(prep_grading_failures).where(
+                partition_criterion(prep_grading_failures, capture_context(principal_id)),
+                prep_grading_failures.c.model == model,
+                prep_grading_failures.c.prompt_version == prompt_version,
+                prep_grading_failures.c.failure_reason == "over_budget",
+                prep_grading_failures.c.calls_needed <= max_calls,
+            )
+        )
+        return int(deleted.rowcount or 0)

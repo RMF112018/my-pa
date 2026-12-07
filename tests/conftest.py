@@ -11782,6 +11782,8 @@ class _PrepReviews(PrepReviewRepository):
         open_since: datetime | None = None,
         without_client_grade: bool = False,
         disputable: bool = False,
+        reviewable_by: str | None = None,
+        ungraded_locally: tuple[str, str] | None = None,
     ) -> tuple[PrepReviewCandidate, ...]:
         return ()
 
@@ -11850,6 +11852,11 @@ class _PrepReviews(PrepReviewRepository):
     def record_grading_failure(
         self, principal_id: str, record: PrepGradingFailureRecord, *, max_attempts: int
     ) -> bool:
+        raise NotImplementedError("the FAST world does not sweep prep grading")
+
+    def reopen_over_budget(
+        self, principal_id: str, *, model: str, prompt_version: str, max_calls: int
+    ) -> int:
         raise NotImplementedError("the FAST world does not sweep prep grading")
 
 

@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 __all__ = [
     "PREP_CAPABILITIES",
     "PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD",
+    "PREP_REVIEW_UNMAPPED_ON_EMPTY_WORLD",
     "prep_commands",
     "prep_meeting_id",
     "prep_payloads",
@@ -65,12 +66,17 @@ PREP_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
 #: record-ready and no lease is held, so each answers `not_found`.
 PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD: Final[frozenset[Capability]] = frozenset(
     {
-        Capability.PREP_REVIEW_LEASE,
         Capability.PREP_REVIEW_PACKET_READ,
         Capability.PREP_REVIEW_SUBMIT,
         Capability.PREP_REVIEW_RULE,
         Capability.PREP_REVIEW_READ,
     }
+)
+#: PREPLOOP WP4 corrective cycle 1 (B-6): the FAST harness callers are no
+#: reviewer platform, so a lease is refused `conflict` `platform_unmapped`
+#: before any run is looked up.
+PREP_REVIEW_UNMAPPED_ON_EMPTY_WORLD: Final[frozenset[Capability]] = frozenset(
+    {Capability.PREP_REVIEW_LEASE}
 )
 #: Synthetic WP4 ids: a run and a lease nobody holds.
 _RUN_ID: Final = "prun_syntheticprep0001"

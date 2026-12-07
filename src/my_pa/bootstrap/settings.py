@@ -88,6 +88,7 @@ from my_pa.domain.identity.webauthn_relying_party import (
 from my_pa.domain.meeting.context import parse_automated_senders
 from my_pa.domain.meeting.prep import parse_client_platforms
 from my_pa.domain.meeting.prep_plan import parse_daily_window
+from my_pa.domain.meeting.prep_review import MAX_GRADE_CHUNKS
 from my_pa.domain.meeting.standup_notebook import parse_project_map
 from my_pa.domain.source.enrollment import MAX_ENROLLMENT_DEPTH
 
@@ -922,7 +923,8 @@ class Settings(StrictModel):
     #: The most judge calls one grading pass makes inside the off-hours window,
     #: env `MY_PA_PREP_GRADING_MAX_CALLS`, 1..2,000, default 90 (180/h at the
     #: default interval). With grading on, Settings refuse an extraction-plus-
-    #: grading worst case above `PREP_JUDGE_CALLS_PER_HOUR_CAP` (500).
+    #: grading worst case above `PREP_JUDGE_CALLS_PER_HOUR_CAP` (500), and a value
+    #: below `MAX_GRADE_CHUNKS` (60, the longest single-group run's calls).
     prep_grading_max_calls: int = Field(default=90, ge=1, le=2000)
     #: The most judge calls one grading pass makes outside the window, env
     #: `MY_PA_PREP_GRADING_DAYTIME_MAX_CALLS`, 0..500, default 0 (none by day).
@@ -1495,6 +1497,13 @@ class Settings(StrictModel):
             parse_daily_window(self.prep_extraction_window)
         except ValueError as error:
             raise SettingsError(f"MY_PA_PREP_EXTRACTION_WINDOW: {error}") from None
+        if self.prep_grading_enabled and self.prep_grading_max_calls < MAX_GRADE_CHUNKS:
+            # B-4: a single-group run needs up to `MAX_GRADE_CHUNKS` calls; an
+            # off-hours allowance below that leaves long meetings ungradable.
+            raise SettingsError(
+                f"MY_PA_PREP_GRADING_MAX_CALLS must be at least {MAX_GRADE_CHUNKS} "
+                "(the judge calls of the longest single-group run) when grading is on"
+            )
         if self.prep_grading_enabled:
             # PREPLOOP WP4: extraction plus grading share one judge; their
             # worst-case calls per hour, in and out of the window, stay within

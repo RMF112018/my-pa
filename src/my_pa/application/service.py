@@ -723,7 +723,7 @@ from my_pa.application.meetings import (
     MeetingWriteResult,
 )
 from my_pa.application.model_gate import BoundedModelGate
-from my_pa.application.prep_review import PrepReviews
+from my_pa.application.prep_review import LeaseEndedRefusal, PrepReviews
 from my_pa.application.producer_origin import ProducerOriginError, ProducerOriginRegistry
 from my_pa.application.program_membership import (
     PROGRAM_ROOT_FAMILIES,
@@ -19095,18 +19095,25 @@ class ApplicationService:
     def _prep_review_submit(
         self, unit_of_work: UnitOfWork, authorization: Authorization, command: SubmitPrepReview
     ) -> _Result:
-        """`prep.review.submit`: the caller's grade, writer from auth (AC4.1, AC4.3)."""
+        """`prep.review.submit`: the caller's grade, writer from auth (AC4.1, AC4.3).
+
+        B-5: a refusal that ended the lease is a committed refusal, so the lease
+        end survives it.
+        """
         require_write_grant(authorization.capability_grants, command.capability)
         platform, writer = self._prep_reviewer(authorization)
-        payload = self._prep_reviews.submit(
-            unit_of_work,
-            authorization.principal.principal_id,
-            command.lease_id,
-            command.grade(),
-            platform=platform,
-            writer_ref=writer,
-            now=authorization.at,
-        )
+        try:
+            payload = self._prep_reviews.submit(
+                unit_of_work,
+                authorization.principal.principal_id,
+                command.lease_id,
+                command.grade(),
+                platform=platform,
+                writer_ref=writer,
+                now=authorization.at,
+            )
+        except LeaseEndedRefusal as refusal:
+            raise _CommitRejectedConflictError(refusal.failure) from None
         return self._prep_review_result(authorization, payload)
 
     def _prep_review_disputes(

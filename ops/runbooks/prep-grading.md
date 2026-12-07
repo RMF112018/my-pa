@@ -66,7 +66,10 @@ parity rule) when the operator decides.
 The grading step shares `MY_PA_PREP_EXTRACTION_WINDOW` (default `20:00-06:00`)
 and `MY_PA_PREP_EXTRACTION_TIMEZONE` (default `America/New_York`) with
 `prep_extraction`. Reviewer platforms come from `MY_PA_PREP_CLIENT_PLATFORMS`
-(PR-A); a client not named there is `other` and reviews nothing.
+(PR-A); a client not named there is `other` and reviews nothing, and a local
+caller (stdio, CLI) is `local` and reviews nothing either (§4).
+With grading on, Settings refuse `MY_PA_PREP_GRADING_MAX_CALLS` below 60 (the
+calls of the longest single-group run, §3).
 
 ## 3. The `prep_grading` step and its budget
 
@@ -76,34 +79,52 @@ One bounded pass per interval, under its own advisory lock
 1. **Eligible runs:** record-ready, gradable (the run's prep is still the
    Meeting's current prep), not closed (no grade older than the deadline), no
    local grade under the ledger key (run, current transcript version, judge
-   model, `prep-grade-v1`), not given up. Oldest Meeting first; untried runs
-   before failed ones. At most 40 runs a pass.
+   model, `prep-grade-v1`), not given up. These exclusions are applied in the
+   query before its limit, so given-up and already-graded runs never fill the
+   window. Oldest Meeting first; untried runs before failed ones (fewer counted
+   failures first). At most 40 runs a pass.
 2. **Map-reduce per run.** The transcript is cut on utterance boundaries into
    chunks of at most 4,500 code points (at most 60; past that the grade's
    `counts.truncated` is 1) and the items into groups whose block fits 2,000
    code points, so every prompt fits the 8,000-code-point judge input. Each
    (chunk, group) is one judge call, task `prep_grade_judge`, prompt
    `prep-grade-v1`: a verdict per item with the `[hh:mm:ss]` stamps that show it,
-   and for the chunk's first group the chunk's topics. The reduce keeps each
-   item's best verdict over the chunks; the unanticipated topics are the chunk
-   topics minus those the judge matched to an item. `useful` is
+   and, from every group, the chunk's topics. The reduce keeps each item's best
+   verdict over the chunks; a topic is anticipated (dropped from the
+   unanticipated list) when any group matched it to an item, when another group
+   of the same chunk matched the same topic, or when its stamp is a span some
+   item was graded `covered` or `partial` on. `useful` is
    `prep_grade_useful_v1`: 1 + 4 x the mean of precision and recall, rounded half
    up.
 3. **Spans.** A stamp that is not an utterance line of its chunk is dropped and
    counted (`spans_dropped`) and never stored; a `covered` or `partial` verdict
    left with no span becomes `not_covered` (`unsupported_verdicts`).
-4. **Failure.** On `LocalModelUnavailable` the run in hand stays ungraded and
-   is **not** counted; a fresh availability check then ends the pass when the
-   model is down (`model_unavailable`), or moves on to the next run when only
-   the call failed (`model_call_failed`). `LocalModelBadOutput` is counted
-   (`bad_output_calls`) and the pass moves on. A run whose every call was bad
-   (`all_chunks_bad`), or that alone ran the pass out of seconds after its first
-   judge call (`deadline`), is a counted failure; after
-   `MY_PA_PREP_GRADING_MAX_ATTEMPTS` the key gives up. A new model or prompt
-   version is a new key.
-5. **Allowance.** A run is all its calls or nothing: one needing more than the
-   pass's whole allowance is skipped (`run_exceeds_allowance`), one that fits
-   the allowance but not what is left ends the pass (`budget_exhausted`).
+4. **Failure** (the extraction step's held-failure pattern). On
+   `LocalModelUnavailable` the run in hand stays ungraded; a fresh availability
+   check ends the pass when the model is down (`model_unavailable`, nothing
+   counted). When only the call failed (`model_call_failed`) the failure is
+   counted at once if any call of the pass has answered (bad output included),
+   otherwise it is held and counted as soon as a later call answers; a run alone
+   in its pass has its held failure counted at pass end. When two runs fail with
+   no answer, one synthetic probe call decides: it answers and the held failures
+   count, or it fails (`systemic_failure`) and nothing is counted
+   (`failures_uncounted`). `LocalModelBadOutput` is counted (`bad_output_calls`)
+   and the pass moves on. A run whose every call was bad (`all_chunks_bad`),
+   more than half its calls bad (`mostly_bad`: no grade is stored), or that
+   alone ran the pass out of seconds after its first judge call (`deadline`),
+   is a counted failure; after `MY_PA_PREP_GRADING_MAX_ATTEMPTS` the key gives
+   up. A new model or prompt version is a new key.
+5. **Allowance.** A run is all its calls or nothing. Its calls are chunks x item
+   groups. One needing more than `MY_PA_PREP_GRADING_MAX_CALLS` is recorded given
+   up at once with reason `over_budget` and the calls it needs
+   (`runs_over_budget`); each pass reopens those that now fit the allowance
+   (`over_budget_reopened`). The floor of 60 covers every single-group run (at
+   most 60 chunks); a run with more items than one group holds needs up to 60 x
+   groups calls, so to grade a large meeting raise `MAX_CALLS` (within the
+   combined cap, §Budget) and the next pass reopens it. One that fits the
+   pass's allowance but not the daytime allowance is skipped
+   (`run_exceeds_allowance`); one that does not fit what is left of the pass is
+   skipped (`budget_exhausted`) and the pass goes on to smaller runs behind it.
 
 **Budget.** Extraction and grading share one judge. Off-hours at the defaults:
 extraction 80 calls per 900 s (320/h) plus grading 90 per 1,800 s (180/h) is
@@ -124,10 +145,17 @@ writer come from its sign-in, never from the payload (AC4.3).
   shown.
 - `prep.review.lease {run_id?}` leases one run (the oldest due one without
   `run_id`). One active lease per writer (AC4.6: a second is refused
-  `lease_held`; the same run again answers `held`); one per run (`run_leased`);
-  own platform `own_platform`; closed or graded `not_due`; unmapped caller
-  `platform_unmapped`. A lease lives `MY_PA_PREP_REVIEW_LEASE_MINUTES`; an
-  expired lease returns the run to the queue.
+  `lease_held`; the same run again answers `held`, but only while that run is
+  still due: a held lease on a run that has closed or been graded is ended
+  `expired` and the call goes on to lease the next due run); one per run
+  (`run_leased`); own platform `own_platform`; closed or graded `not_due`.
+  **Reviewers are the mapped remote platforms only**: an unmapped client
+  (`other`) and a local caller (`local`: stdio, CLI) are refused
+  `platform_unmapped` and see nothing due. The exclusions (own platform,
+  unmapped preparer, client-graded, closed) are applied in the query before
+  its limit, so runs a reviewer can never take never fill its list. A lease
+  lives `MY_PA_PREP_REVIEW_LEASE_MINUTES`; an expired lease returns the run to
+  the queue.
 - `prep.review.packet.read {lease_id, transcript_offset?, transcript_limit?}`:
   the items (`item_id`, `ordinal`, `kind`, `title`, `expected_discussion` only),
   one page of the transcript (each line starts with its stamp) and the notes.
@@ -138,7 +166,12 @@ writer come from its sign-in, never from the payload (AC4.3).
   (`{start, end?}`, stamps of transcript lines), `not_covered` none; a span that
   names no transcript line is refused `invalid_request` `span` and nothing is
   stored (AC4.1). The lease ends `submitted`. The same grade again answers
-  `replayed`; another `already_graded`. The answer is a receipt only.
+  `replayed`; another `already_graded`. The answer is a receipt only. A submit
+  refused because the run can no longer take the grade (`review_closed`,
+  `already_graded`, `own_platform`, `not_due`) also ends the lease (`expired`,
+  committed with the refusal), so the reviewer goes straight back to
+  `prep.review.lease {}`. The capture of the submit omits its texts (topics,
+  reasons).
 
 The client prompt is `client-reviewer-prompt-v1` (kept with the PREPLOOP
 manager files, not in this repository).
@@ -148,9 +181,10 @@ manager files, not in this repository).
 `prep.review.read {run_id}` answers `state` and, once unsealed, the grades, the
 item agreement, the settled verdicts and the metrics. A run is **unsealed** when
 both a local and a client grade exist, or `MY_PA_PREP_REVIEW_DEADLINE_HOURS` have
-passed since its first grade. Sealed, the answer is the state (`pending` with no
-grade, `sealed` otherwise), the deadline and how many grader kinds answered --
-nothing else, for the prep client and the reviewer alike (AC4.2).
+passed since its first grade. Sealed, the answer is `{rule, state: "sealed"}`
+and nothing else -- the same with no grade or one, so it reveals neither a
+grade's existence nor its time -- for the prep client and the reviewer alike
+(AC4.2). Unsealed, it adds the deadline and how many grader kinds answered.
 
 ## 6. Reconciliation, disputes and rulings
 
@@ -161,7 +195,11 @@ Derived on every read (`prep_reconcile_v1`), never stored:
 - otherwise **disputed** until the operator rules;
 - the deadline passed with one grade: **settled** (`single_grader`); the run is
   closed to further grades;
-- a ruling: **settled** (`operator_ruling`).
+- a ruling: **settled** (`operator_ruling`); a ruling takes precedence over
+  any grade that lands after it.
+
+Only grades on the run's current transcript version are reconciled together;
+a grade on an earlier version is kept but never paired with a newer one.
 
 The local judge's topics are the settled unanticipated list. Metrics:
 precision = (covered + 1/2 partial) / expected items; recall = anticipated /
@@ -205,12 +243,11 @@ grade, lease, ruling, failure or audit event of the new names exists,
 
 ## 9. Known limitations
 
-- A topic is matched to an item only within its chunk's first item group, so a
-  run whose items need several groups may list as unanticipated a topic that
-  matches an item of a later group.
-- A run whose calls keep timing out while the model answers is never counted,
-  so it stays first in order and costs one call (up to the judge timeout) every
-  pass before the step moves on. The extraction step's held-failure probe is not
-  repeated here.
+- A topic matched to an item by no group, on a stamp no item cites, stays
+  unanticipated even if a human would match it; the anticipation test is the
+  judge's match or a shared stamp, not semantic comparison.
+- A run whose call fails while the model answers is counted once the judge has
+  answered in the pass and gives up after `MAX_ATTEMPTS`; until then it costs up
+  to its calls once a pass, behind every untried run.
 - Grades quote transcript stamps and short topic and reason texts; the capture
   of the review reads omits them (`topic`, `useful_reasons`, `text`, `title`).

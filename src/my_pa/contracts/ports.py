@@ -6523,6 +6523,8 @@ class PrepGradingFailureRecord:
     created_at: datetime
     attempts: int = 1
     gave_up: bool = False
+    #: `over_budget` only: the judge calls the run needs (chunks x item groups).
+    calls_needed: int | None = None
 
 
 class PrepReviewRepository(ABC):
@@ -6542,13 +6544,19 @@ class PrepReviewRepository(ABC):
         open_since: datetime | None = None,
         without_client_grade: bool = False,
         disputable: bool = False,
+        reviewable_by: str | None = None,
+        ungraded_locally: tuple[str, str] | None = None,
     ) -> tuple[PrepReviewCandidate, ...]:
         """Record-ready runs (all, or of `run_ids`), oldest Meeting first.
 
         `gradable_only`: only runs whose prep is still the Meeting's current prep;
         `open_since`: only runs with no grade at or before it (not closed);
         `without_client_grade`: only runs no client has graded; `disputable`: only
-        runs with both kinds of grade and no ruling.
+        runs with both kinds of grade and no ruling; `reviewable_by` (a reviewer
+        platform): only runs prepared on another reviewer platform;
+        `ungraded_locally` (model, prompt version): only runs with neither a local
+        grade nor a given-up failure under that key on the current transcript.
+        Every filter is applied before the limit (B-3: nothing starves the window).
         """
 
     @abstractmethod
@@ -6600,6 +6608,12 @@ class PrepReviewRepository(ABC):
         self, principal_id: str, record: PrepGradingFailureRecord, *, max_attempts: int
     ) -> bool:
         """Count one failure at the record's key; whether the key has now given up."""
+
+    @abstractmethod
+    def reopen_over_budget(
+        self, principal_id: str, *, model: str, prompt_version: str, max_calls: int
+    ) -> int:
+        """Delete the `over_budget` failures under (model, prompt) that now fit; how many."""
 
 
 class UnitOfWork(ABC):

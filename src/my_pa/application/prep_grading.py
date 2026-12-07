@@ -11,11 +11,12 @@ most `MAX_GRADE_CHUNK_CHARACTERS` (at most `MAX_GRADE_CHUNKS`; past that the
 grade is `truncated`), and the items into groups whose block fits
 `MAX_ITEMS_BLOCK_CHARACTERS`, so every prompt stays within the port's
 `MAX_GRADE_INPUT_CHARACTERS`. Each (chunk, group) is one judgement (task
-`prep_grade_judge`): a verdict per item with the stamps that show it, and, for the
-first group of each chunk, the chunk's topics. The reduce keeps each item's best
-verdict over the chunks (covered > partial > not_covered) with its spans and
-confidence; the unanticipated topics are the chunk topics minus those the judge
-matched to an item (`reduce_local_grade`). `useful` follows
+`prep_grade_judge`): a verdict per item with the stamps that show it, and the
+chunk's topics. The reduce keeps each item's best verdict over the chunks
+(covered > partial > not_covered) with its spans and confidence; the
+unanticipated topics are the chunk topics minus those matched to any item of
+the run, in any group, or citing a stamp a covered or partial verdict cites
+(`reduce_local_grade`, B-2). `useful` follows
 `prep_grade_useful_v1` (`local_useful`). A stamp that is not an utterance of the
 chunk is dropped and counted (`spans_dropped`), never stored; a covered or
 partial verdict left with no span becomes not_covered (`unsupported_verdicts`).
@@ -25,24 +26,48 @@ partial verdict left with no span becomes not_covered (`unsupported_verdicts`).
 America/New_York) a pass may make `MY_PA_PREP_GRADING_MAX_CALLS` judge calls
 (default 90 per `MY_PA_PREP_GRADING_INTERVAL_SECONDS` = 1,800 s: 180/h);
 outside it `MY_PA_PREP_GRADING_DAYTIME_MAX_CALLS` (default 0: none). Settings
-refuse an extraction-plus-grading worst case above 500 calls per hour. A run is
-all its calls or nothing: a run needing more than the pass's whole allowance is
-skipped (`run_exceeds_allowance`), one that fits the allowance but not what is
-left ends the pass (`budget_exhausted`). Every pass stops at
-`MY_PA_PREP_GRADING_MAX_SECONDS`.
+refuse an extraction-plus-grading worst case above 500 calls per hour, and a
+`MY_PA_PREP_GRADING_MAX_CALLS` below `MAX_GRADE_CHUNKS` (60, the most any
+single-group run needs). A run is all its calls or nothing (chunks x item
+groups):
 
-**Failure** (claude-f9's judge guidance). On `LocalModelUnavailable` the run in
-hand is left ungraded and **not** marked done or counted. A fresh availability
-check then decides: the model down ends the pass (`model_unavailable`); the
-model still up means the call alone failed (`model_call_failed`), so the pass
-moves on to the next run and one such run never blocks the runs behind it. It
-is never counted, so a missing judge model never gives the queue up.
+* more than `MY_PA_PREP_GRADING_MAX_CALLS` (the off-hours allowance, the
+  largest): recorded given up at once, reason `over_budget` with the calls it
+  needs (`runs_over_budget`, B-4), and left out of later passes; each pass first
+  reopens the `over_budget` rows the allowance now covers;
+* more than this pass's allowance (a daytime pass): skipped
+  (`run_exceeds_allowance`) for an off-hours pass;
+* more than what is left of the allowance: skipped (`budget_exhausted`) and
+  the pass goes on, so a smaller run behind it can still be graded (B-1).
+
+Every pass stops at `MY_PA_PREP_GRADING_MAX_SECONDS`.
+
+**Order.** The candidate read leaves out, before its limit, every run already
+graded or given up under the ledger key (B-3); untried runs come before runs
+with counted failures (fewest first), oldest Meeting first.
+
+**Failure** (claude-f9's judge guidance; PR-A S-1/D-1's pattern, B-1).
+`LocalModelUnavailable` while a fresh availability check says the model is
+down ends the pass (`model_unavailable`) with the run in hand unstored and
+uncounted. While the model answers, the call alone failed
+(`model_call_failed`, a per-call timeout): it is a counted failure at once when
+a judge call of this pass has already answered (usable or not), so a run that
+fails late in its calls reaches `gave_up`; before any answer it is held. The
+first answer of the pass counts every held failure; a pass that ends having
+started exactly one run counts that run's held failure; otherwise held failures
+end uncounted (`failures_uncounted`). When `SYSTEMIC_FAILURE_RUNS` (2) runs have
+failed per call with no answer yet, the step asks the judge one synthetic probe
+(`probe_calls`): an answered probe counts the held failures and the pass goes
+on; a failing one ends the pass, `systemic_failure`, nothing counted (a judge
+model not pulled or unable to load).
+
 `LocalModelBadOutput` is counted (`bad_output_calls`) and the pass moves on to
-the next judgement. A run whose every judgement was unusable, or that alone
-ran the pass out of seconds after its first judge call, is a counted failure
-(`prep_grading_failures`); after `MY_PA_PREP_GRADING_MAX_ATTEMPTS` (default 3) the
-key gives up. Reads run in short transactions of their own; no transaction is
-open while the model answers.
+the next judgement. A run whose every judgement was unusable (`all_chunks_bad`),
+more than half of whose judgements were (`mostly_bad`, N-3: such a grade is not
+stored), or that alone ran the pass out of seconds after its first judge call
+(`deadline`) is a counted failure (`prep_grading_failures`); after
+`MY_PA_PREP_GRADING_MAX_ATTEMPTS` (default 3) the key gives up. Reads run in
+short transactions of their own; no transaction is open while the model answers.
 """
 
 from __future__ import annotations
@@ -95,6 +120,7 @@ from my_pa.domain.source.registry import issue_identifier
 __all__ = [
     "DEFAULT_GRADING_MAX_ATTEMPTS",
     "MAX_RUNS_PER_PASS",
+    "SYSTEMIC_FAILURE_RUNS",
     "PrepGradingBudget",
     "PrepGradingReport",
     "PrepGradingSweep",
@@ -107,6 +133,12 @@ MAX_RUNS_PER_PASS = 40
 _MAX_CANDIDATES = 200
 #: `MY_PA_PREP_GRADING_MAX_ATTEMPTS`'s default.
 DEFAULT_GRADING_MAX_ATTEMPTS = 3
+#: B-1 (PR-A D-1's rule): runs failing per call, with no answer yet, before a probe.
+SYSTEMIC_FAILURE_RUNS = 2
+#: The probe's synthetic prompt: no record text.
+_PROBE_TITLE = "Synthetic probe"
+_PROBE_ITEMS = "1. [topic] Synthetic probe item"
+_PROBE_TEXT = "[00:00:00] Speaker: Synthetic probe line with nothing to grade."
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,6 +204,12 @@ class _Pass:
     allowed: int
     #: Runs that made at least one judge call this pass (D2-1's rule).
     runs_started: int = 0
+    #: Whether any judge call of this pass answered (usable or not).
+    answered: bool = False
+    #: Per-call failures not yet counted (B-1, the D-1 rule).
+    deferred: list[PrepReviewCandidate] = field(default_factory=list)
+    #: The pass ended on a systemic judge fault.
+    systemic: bool = False
 
 
 class PrepGradingSweep:
@@ -209,9 +247,13 @@ class PrepGradingSweep:
         if not self._model.available(fresh=True):
             report.add("skipped_unavailable")
             return report
+        self._reopen_over_budget(principal_id, report)
         work = self._pending(principal_id, now, report)
         try:
             for item in work[:MAX_RUNS_PER_PASS]:
+                if report.counts["judge_calls"] >= state.allowed:
+                    report.add("budget_exhausted")
+                    break
                 inputs = self._inputs(principal_id, item.candidate)
                 if inputs is None:
                     report.add("runs_gone")
@@ -220,16 +262,41 @@ class PrepGradingSweep:
                 chunks, truncated = grading_chunks(text)
                 groups = group_items(titles)
                 calls = len(chunks) * len(groups)
+                if calls > budget.max_calls:
+                    # B-4: no pass can grade it; record it, visibly, as given up.
+                    self._fail(
+                        principal_id, item.candidate, "over_budget", report, calls_needed=calls
+                    )
+                    report.add("runs_over_budget")
+                    continue
                 if calls > state.allowed:
                     report.add("run_exceeds_allowance")
                     continue
                 if report.counts["judge_calls"] + calls > state.allowed:
+                    # B-1: skip it, not the pass: a smaller run behind may still fit.
                     report.add("budget_exhausted")
-                    break
+                    continue
                 self._grade(principal_id, item, items, groups, chunks, truncated, report, state)
         except _PassEnded:
             pass
+        if state.deferred and not state.systemic:
+            if state.runs_started == 1:
+                self._count_deferred(principal_id, state, report)
+            else:
+                report.add("failures_uncounted", len(state.deferred))
+                state.deferred.clear()
         return report
+
+    def _reopen_over_budget(self, principal_id: str, report: PrepGradingReport) -> None:
+        with self._unit_of_work() as uow:
+            reopened = uow.prep_reviews.reopen_over_budget(
+                principal_id,
+                model=self._judge_model,
+                prompt_version=GRADE_PROMPT_VERSION,
+                max_calls=self._budget.max_calls,
+            )
+        if reopened:
+            report.add("over_budget_reopened", reopened)
 
     # ------------------------------------------------------------------ reads
 
@@ -237,7 +304,10 @@ class PrepGradingSweep:
         with self._unit_of_work() as uow:
             reviews = uow.prep_reviews
             candidates = reviews.review_candidates(
-                principal_id, limit=_MAX_CANDIDATES, open_since=now - self._budget.deadline
+                principal_id,
+                limit=_MAX_CANDIDATES,
+                open_since=now - self._budget.deadline,
+                ungraded_locally=(self._judge_model, GRADE_PROMPT_VERSION),
             )
             grades = reviews.grades(principal_id, [c.run_id for c in candidates])
             failures = reviews.grading_failures(
@@ -300,8 +370,8 @@ class PrepGradingSweep:
         started = False
         answered = bad = 0
         runtime_version = ""
-        for chunk in chunks:
-            for index, group in enumerate(groups):
+        for chunk_index, chunk in enumerate(chunks):
+            for group in groups:
                 if self._monotonic() - state.started > self._budget.max_seconds:
                     report.add("deadline_reached")
                     # D2-1: a run counts as started only once it made a judge call,
@@ -327,19 +397,27 @@ class PrepGradingSweep:
                         )
                     )
                 except LocalModelUnavailable:
-                    # Skip without marking done: the run stays ungraded and uncounted.
-                    if self._model.available(fresh=True):
-                        # The model still answers: this call failed (a timeout on
-                        # this run's prompt). Leave the run, uncounted, and go on,
-                        # so one such run never blocks the runs behind it.
-                        report.add("model_call_failed")
+                    if not self._model.available(fresh=True):
+                        # The model itself is down: end the pass, count nothing.
+                        report.add("model_unavailable")
+                        raise _PassEnded from None
+                    # B-1: the model answers, so this call failed (a per-call
+                    # timeout). Counted once the pass proved the judge answers
+                    # (this run's earlier calls included); held otherwise.
+                    report.add("model_call_failed")
+                    if state.answered:
+                        self._fail(principal_id, candidate, "model_call_failed", report)
                         return
-                    report.add("model_unavailable")
-                    raise _PassEnded from None
+                    state.deferred.append(candidate)
+                    if len(state.deferred) >= SYSTEMIC_FAILURE_RUNS:
+                        self._check_systemic(principal_id, state, report)
+                    return
                 except LocalModelBadOutput:
                     bad += 1
                     report.add("bad_output_calls")
+                    self._answered(principal_id, state, report)
                     continue
+                self._answered(principal_id, state, report)
                 answered += 1
                 runtime_version = result.runtime_version or runtime_version
                 parse_grade_output(
@@ -347,10 +425,15 @@ class PrepGradingSweep:
                     draft,
                     group=[ordinal for ordinal, _kind, _title in group],
                     utterances=chunk.utterances,
-                    with_topics=index == 0,
+                    with_topics=True,
+                    chunk=chunk_index,
                 )
         if answered == 0:
             self._fail(principal_id, candidate, "all_chunks_bad", report)
+            return
+        if bad * 2 > answered + bad:
+            # N-3: a grade most of whose judgements were unusable is not stored.
+            self._fail(principal_id, candidate, "mostly_bad", report)
             return
         verdicts, unanticipated = reduce_local_grade(draft)
         useful, reasons = local_useful(items, verdicts, len(unanticipated))
@@ -394,12 +477,55 @@ class PrepGradingSweep:
         report.add("runs_graded" if stored else "runs_already_graded")
         report.add("spans_dropped", draft.spans_dropped)
 
+    def _answered(self, principal_id: str, state: _Pass, report: PrepGradingReport) -> None:
+        """A judge call answered (usable or not): the judge works; count held failures."""
+        if not state.answered:
+            state.answered = True
+            self._count_deferred(principal_id, state, report)
+
+    def _count_deferred(self, principal_id: str, state: _Pass, report: PrepGradingReport) -> None:
+        for candidate in state.deferred:
+            self._fail(principal_id, candidate, "model_call_failed", report)
+        state.deferred.clear()
+
+    def _check_systemic(self, principal_id: str, state: _Pass, report: PrepGradingReport) -> None:
+        """B-1 (PR-A D-1): every run so far failed per call and nothing answered; probe."""
+        if report.counts["judge_calls"] + 1 > state.allowed:
+            report.add("probe_skipped_no_budget")
+            report.add("failures_uncounted", len(state.deferred))
+            state.deferred.clear()
+            raise _PassEnded
+        report.add("judge_calls")
+        report.add("probe_calls")
+        try:
+            self._model.judge(
+                JudgeRequest(
+                    task=GRADE_TASK,
+                    prompt_version=GRADE_PROMPT_VERSION,
+                    system=grade_system_prompt(),
+                    user=grade_user_prompt(_PROBE_TITLE, _PROBE_ITEMS, _PROBE_TEXT),
+                    json_schema=GRADE_JUDGE_SCHEMA,
+                    max_input_chars=MAX_GRADE_INPUT_CHARACTERS,
+                )
+            )
+        except LocalModelBadOutput:
+            pass  # the judge answered; the answer is irrelevant
+        except LocalModelUnavailable:
+            state.systemic = True
+            report.add("systemic_failure")
+            report.add("failures_uncounted", len(state.deferred))
+            state.deferred.clear()
+            raise _PassEnded from None
+        self._answered(principal_id, state, report)
+
     def _fail(
         self,
         principal_id: str,
         candidate: PrepReviewCandidate,
         reason: str,
         report: PrepGradingReport,
+        *,
+        calls_needed: int | None = None,
     ) -> None:
         record = PrepGradingFailureRecord(
             failure_id=issue_identifier(IdKind.PREP_GRADING_FAILURE),
@@ -409,10 +535,13 @@ class PrepGradingSweep:
             prompt_version=GRADE_PROMPT_VERSION,
             failure_reason=reason,
             created_at=self._clock(),
+            calls_needed=calls_needed,
         )
+        # B-4: an over-budget run gives up at once (no pass can grade it).
+        max_attempts = 1 if reason == "over_budget" else self._budget.max_attempts
         with self._unit_of_work() as uow:
             gave_up = uow.prep_reviews.record_grading_failure(
-                principal_id, record, max_attempts=self._budget.max_attempts
+                principal_id, record, max_attempts=max_attempts
             )
         report.add("runs_failed")
         report.add(f"failed_{reason}")

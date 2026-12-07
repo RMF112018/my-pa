@@ -5,14 +5,21 @@ authenticated `principal_id`, the caller's **server-derived** platform
 (`MY_PA_PREP_CLIENT_PLATFORMS`; `local` for a local caller) and writer reference
 as parameters. No payload ever names a platform or a writer.
 
+**Reviewers** (B-6). Only a caller signed in as one of the mapped reviewer
+platforms (`chatllm`, `chatgpt`, `grok`, `claude`) reviews. A local caller
+(stdio MCP, the CLI, the gateway's local operator: platform `local`) and an
+unmapped client (`other`) are due nothing and refused `platform_unmapped`: their
+independence from the preparing platform cannot be shown.
+
 **Due** (`prep.reviews.due`). A run is due for a client review when it is
 record-ready (its Meeting has a current transcript), gradable (its prep is the
 Meeting's current prep), has no client grade, is not closed (no grade yet, or
 the first grade younger than the deadline), and was prepared on another
 platform than the caller's (Q-2). A run prepared by an unmapped client
-(`other`) is never due: its platform is unknown, so independence is unprovable;
-it settles on the local grade alone. An unmapped caller (`other`) is due
-nothing. Oldest Meeting first; at most `MAX_DUE` entries from the first
+(`other`) or locally is never due: its platform is unknown, so independence is
+unprovable; it settles on the local grade alone. Runs the caller can never
+review (its own platform's, unmapped ones) are left out before the candidate
+limit (B-3). Oldest Meeting first; at most `MAX_DUE` entries from the first
 `MAX_CANDIDATES` record-ready runs. A run another writer holds an unexpired
 lease on is left out; the caller's own leased run is marked `leased_by_you`.
 A Meeting with no transcript never appears (AC4.4). No grade is ever shown.
@@ -20,7 +27,9 @@ A Meeting with no transcript never appears (AC4.4). No grade is ever shown.
 **Lease** (`prep.review.lease`, Q-3). Expired leases are marked first; then one
 active lease is inserted for the caller's writer. A writer holding an active
 lease on another run is refused `lease_held` (AC4.6); the same run again
-answers the held lease (`held`). A run on the caller's own platform is
+answers the held lease (`held`) -- unless that run is no longer due (closed,
+graded, superseded), when the held lease is ended `expired` and the call
+proceeds as if none were held (B-5). A run on the caller's own platform is
 refused `own_platform` (AC4.5); one not due `not_due`; one another writer holds
 `run_leased`. Two sessions racing for one run: the partial UNIQUEs let exactly
 one insert land. TTL `MY_PA_PREP_REVIEW_LEASE_MINUTES` (default 45); an
@@ -34,12 +43,16 @@ closed; the grade grades every item of the run exactly once, every span names
 an utterance of the current transcript (AC4.1); the writer and platform come
 from authentication (AC4.3). The lease ends `submitted`. Idempotent by content:
 the same grade for the same run answers `replayed`, another `already_graded`.
+A refusal that no later submit on this lease could overcome (`already_graded`,
+`review_closed`, `own_platform`, `not_due`) ends the lease `expired`, and that
+end is committed with the refusal (B-5).
 The answer is a receipt; it never echoes a grade (AC4.2).
 
 **Sealing** (AC4.2). `prep.review.read` and `prep.review.disputes` show a
 grade only when the run is unsealed (`is_unsealed`): both kinds graded, or the
 deadline passed since the first grade. Sealed, `prep.review.read` answers the
-state, the deadline and how many grader kinds have answered -- nothing else.
+state `sealed` and the rule -- nothing else, not even whether a grade exists
+(N-1).
 
 **Ruling** (`prep.review.rule`). Operator-only, attested to the local operator
 surface (the handler's check). Only a `disputed` run; every item once; stored
@@ -95,6 +108,7 @@ __all__ = [
     "MAX_DISPUTES",
     "MAX_DUE",
     "PACKET_NOTICE",
+    "LeaseEndedRefusal",
     "PrepReviews",
     "grade_refusal",
 ]
@@ -129,6 +143,18 @@ _GRADE_DETAILS: Final[Mapping[str, SafeDetail]] = {
 }
 
 
+class LeaseEndedRefusal(Exception):  # noqa: N818 - carries a refusal, not a fault
+    """A submit refusal that ended the lease; the caller commits, then raises `failure`.
+
+    B-5: the lease end must survive the refusal, so the handler carries it out
+    after the shared unit of work commits (the committed-refusal path).
+    """
+
+    def __init__(self, failure: ConflictError) -> None:
+        super().__init__("submit refused; lease ended")
+        self.failure = failure
+
+
 def grade_refusal(error: GradeInvalidError) -> InvalidRequestError:
     """A grade refusal as `invalid_request` naming its one field token."""
     return InvalidRequestError(_GRADE_DETAILS[error.field.value])
@@ -147,6 +173,7 @@ def _stored(record: PrepGradeRecord) -> StoredGrade:
         unanticipated=tuple(Unanticipated.from_document(entry) for entry in record.unanticipated),
         useful=record.useful,
         created_at=record.created_at,
+        transcript_id=record.transcript_id,
     )
 
 
@@ -172,7 +199,8 @@ def _grade_payload(record: PrepGradeRecord) -> dict[str, object]:
 def _formatted(document: Mapping[str, object]) -> dict[str, object]:
     found = dict(document)
     deadline = found.get("deadline_at")
-    found["deadline_at"] = format_rfc3339(deadline) if isinstance(deadline, datetime) else None
+    if isinstance(deadline, datetime):  # absent while sealed (N-1)
+        found["deadline_at"] = format_rfc3339(deadline)
     return found
 
 
@@ -207,6 +235,7 @@ class PrepReviews:
         open_at: datetime | None = None,
         without_client_grade: bool = False,
         disputable: bool = False,
+        reviewable_by: str | None = None,
     ) -> list[_Run]:
         reviews = uow.prep_reviews
         candidates = reviews.review_candidates(
@@ -217,6 +246,7 @@ class PrepReviews:
             open_since=None if open_at is None else open_at - self._deadline,
             without_client_grade=without_client_grade,
             disputable=disputable,
+            reviewable_by=reviewable_by,
         )
         grades = reviews.grades(principal_id, [candidate.run_id for candidate in candidates])
         by_run: dict[str, list[PrepGradeRecord]] = {}
@@ -237,7 +267,8 @@ class PrepReviews:
 
     @staticmethod
     def _reviewer(platform: str) -> bool:
-        return platform in REVIEWER_PLATFORMS or platform == "local"
+        """B-6: only a mapped reviewer platform reviews; `local` and `other` never."""
+        return platform in REVIEWER_PLATFORMS
 
     @staticmethod
     def _items(uow: UnitOfWork, principal_id: str, run_id: str) -> list[ItemRef]:
@@ -270,7 +301,9 @@ class PrepReviews:
                 for lease in uow.prep_reviews.active_leases(principal_id)
                 if lease.expires_at > now
             }
-            for run in self._runs(uow, principal_id, open_at=now, without_client_grade=True):
+            for run in self._runs(
+                uow, principal_id, open_at=now, without_client_grade=True, reviewable_by=platform
+            ):
                 if not self._is_due(run, platform, now):
                     continue
                 lease = leases.get(run.candidate.run_id)
@@ -333,9 +366,14 @@ class PrepReviews:
         ]
         if held:
             lease = held[0]
-            if run_id is None or lease.run_id == run_id:
-                return {"outcome": "held", "lease": self._lease_payload(lease)}
-            raise ConflictError(SafeDetail.LEASE_HELD)
+            current = self._runs(uow, principal_id, [lease.run_id])
+            if current and self._is_due(current[0], platform, now):
+                if run_id is None or lease.run_id == run_id:
+                    return {"outcome": "held", "lease": self._lease_payload(lease)}
+                raise ConflictError(SafeDetail.LEASE_HELD)
+            # B-5: the held run is no longer due (closed, graded, superseded):
+            # end the lease and go on as if none were held.
+            reviews.end_lease(principal_id, lease.lease_id, state="expired", at=now)
         taken = {lease.run_id for lease in reviews.active_leases(principal_id)}
         if run_id is not None:
             runs = self._runs(uow, principal_id, [run_id])
@@ -353,7 +391,11 @@ class PrepReviews:
                 (
                     entry
                     for entry in self._runs(
-                        uow, principal_id, open_at=now, without_client_grade=True
+                        uow,
+                        principal_id,
+                        open_at=now,
+                        without_client_grade=True,
+                        reviewable_by=platform,
                     )
                     if self._is_due(entry, platform, now) and entry.candidate.run_id not in taken
                 ),
@@ -510,9 +552,18 @@ class PrepReviews:
         lease = reviews.read_lease(principal_id, lease_id, for_update=True)
         if lease is None or lease.writer_ref != writer_ref:
             raise NotFoundError(SafeDetail.LEASE_ID)
+        if not self._reviewer(platform):
+            raise ConflictError(SafeDetail.PLATFORM_UNMAPPED)
+
+        def ended(detail: SafeDetail) -> LeaseEndedRefusal:
+            # B-5: no later submit on this lease can succeed: end it with the refusal.
+            if lease.state == "active":
+                reviews.end_lease(principal_id, lease_id, state="expired", at=now)
+            return LeaseEndedRefusal(ConflictError(detail))
+
         runs = self._runs(uow, principal_id, [lease.run_id])
         if not runs:
-            raise ConflictError(SafeDetail.NOT_DUE)
+            raise ended(SafeDetail.NOT_DUE)
         run = runs[0]
         items = self._items(uow, principal_id, lease.run_id)
         heads = uow.meetings.read_record_heads(
@@ -522,7 +573,7 @@ class PrepReviews:
             transcript_limit=MAX_TRANSCRIPT_CHARACTERS,
         )
         if not heads or heads[0].transcript is None:
-            raise ConflictError(SafeDetail.NOT_DUE)
+            raise ended(SafeDetail.NOT_DUE)
         try:
             submission = GradeSubmission.build(
                 verdicts=grade.get("verdicts"),
@@ -539,13 +590,13 @@ class PrepReviews:
         if held is not None:
             if held.content_sha256 == digest and held.writer_ref == writer_ref:
                 return self._receipt("replayed", held, lease_id)
-            raise ConflictError(SafeDetail.ALREADY_GRADED)
+            raise ended(SafeDetail.ALREADY_GRADED)
         if lease.state != "active" or lease.expires_at <= now:
             raise ConflictError(SafeDetail.LEASE_EXPIRED)
         if run.candidate.prep_platform == platform:
-            raise ConflictError(SafeDetail.OWN_PLATFORM)
+            raise ended(SafeDetail.OWN_PLATFORM)
         if self._closed(run.grades, now):
-            raise ConflictError(SafeDetail.REVIEW_CLOSED)
+            raise ended(SafeDetail.REVIEW_CLOSED)
         document = submission.document()
         record = PrepGradeRecord(
             grade_id=issue_identifier(IdKind.PREP_GRADE),
@@ -608,6 +659,7 @@ class PrepReviews:
             ruling_useful=None if ruling is None else ruling.useful,
             now=now,
             deadline=self._deadline,
+            transcript_id=run.candidate.transcript_id,
         )
         found: dict[str, object] = {
             "run_id": run.candidate.run_id,

@@ -29,10 +29,13 @@ local and the client grade exist, or `MY_PA_PREP_REVIEW_DEADLINE_HOURS`
 an item agrees when both verdicts are the same (`partial` matches only
 `partial`); every item agreeing and `useful` differing by at most 1 is
 `settled` (`agreement`), anything else `disputed` until the operator rules
-(`operator_ruling`). Past the deadline with one grade the run settles on it
-(`single_grader`). Before any grade it is `pending`; with grades but sealed,
-`sealed`. Nothing of it is stored: it is derived from the grades, the ruling and
-the clock on every read, so it can never go stale at the deadline.
+(`operator_ruling`; a ruling then stands whatever grade lands after it). Past
+the deadline with one grade the run settles on it (`single_grader`). Only the
+grades of one transcript version are reconciled: the current one's when any
+exists. Until unsealed the state is `sealed`, with no grade yet or one (the
+answer does not say which, nor when). Nothing of it is stored: it is derived
+from the grades, the ruling and the clock on every read, so it can never go
+stale at the deadline.
 
 **Metrics** of a settled run: precision = (covered + 1/2 partial) / expected
 items; recall = anticipated / (anticipated + unanticipated), where anticipated is
@@ -174,7 +177,6 @@ class Importance(StrEnum):
 class ReconciliationState(StrEnum):
     """A run's reconciliation state (derived on every read, never stored)."""
 
-    PENDING = "pending"
     SEALED = "sealed"
     SETTLED = "settled"
     DISPUTED = "disputed"
@@ -526,6 +528,8 @@ class StoredGrade:
     unanticipated: tuple[Unanticipated, ...]
     useful: int
     created_at: datetime
+    #: The transcript version the grade graded (N-5: only one version is reconciled).
+    transcript_id: str = ""
 
 
 def is_unsealed(grades: Sequence[StoredGrade], *, now: datetime, deadline: timedelta) -> bool:
@@ -581,69 +585,101 @@ def reconcile(
     ruling_useful: int | None,
     now: datetime,
     deadline: timedelta,
+    transcript_id: str | None = None,
 ) -> dict[str, object]:
     """A run's reconciliation (module doc): state, agreement detail, settled grade, metrics.
 
-    The caller shows the grades and this detail only when `is_unsealed`;
-    sealed, the answer names the state and the deadline and nothing else.
+    The caller shows the grades and this detail only when `is_unsealed`.
+    Sealed -- no grade yet, or one kind graded and the deadline not passed --
+    the answer is the rule and `sealed` and nothing else (N-1: neither whether
+    a grade exists nor when it was written).
+
+    N-5: only the grades of one transcript version are reconciled, those of
+    `transcript_id` (the current one) when any exists, and an operator ruling
+    settles the run whatever grades land after it.
     """
-    first = min((grade.created_at for grade in grades), default=None)
-    deadline_at = None if first is None else first + deadline
-    document: dict[str, object] = {
-        "rule": RECONCILE_RULE,
-        "deadline_at": deadline_at,
+    document: dict[str, object] = {"rule": RECONCILE_RULE}
+    if not grades or not is_unsealed(grades, now=now, deadline=deadline):
+        return {**document, "state": ReconciliationState.SEALED.value}
+    first = min(grade.created_at for grade in grades)
+    document = {
+        **document,
+        "deadline_at": first + deadline,
         "grades_received": len({grade.grader_kind for grade in grades}),
     }
-    if not grades:
-        return {**document, "state": ReconciliationState.PENDING.value}
-    if not is_unsealed(grades, now=now, deadline=deadline):
-        return {**document, "state": ReconciliationState.SEALED.value}
-    local = _newest(grades, GraderKind.LOCAL_JUDGE)
-    client = _newest(grades, GraderKind.CLIENT)
+    current = [
+        grade for grade in grades if transcript_id is None or grade.transcript_id == transcript_id
+    ] or list(grades)
+    local = _newest(current, GraderKind.LOCAL_JUDGE)
+    client = _newest(current, GraderKind.CLIENT)
     order = {item.item_id: item for item in items}
+    if local is not None and client is not None:
+        local_verdicts = {verdict.item_id: verdict.verdict for verdict in local.verdicts}
+        client_verdicts = {verdict.item_id: verdict.verdict for verdict in client.verdicts}
+        agreement = [
+            {
+                "item_id": item.item_id,
+                "ordinal": item.ordinal,
+                "local_verdict": _value(local_verdicts.get(item.item_id)),
+                "client_verdict": _value(client_verdicts.get(item.item_id)),
+                "agree": local_verdicts.get(item.item_id) is not None
+                and local_verdicts.get(item.item_id) == client_verdicts.get(item.item_id),
+            }
+            for item in sorted(order.values(), key=lambda entry: entry.ordinal)
+        ]
+        difference = abs(local.useful - client.useful)
+        document = {
+            **document,
+            "agreement": {
+                "items": agreement,
+                "items_agreeing": sum(1 for entry in agreement if entry["agree"]),
+                "useful": {
+                    "local": local.useful,
+                    "client": client.useful,
+                    "difference": difference,
+                },
+            },
+        }
+    # The local judge is my-pa's grader (Amendment LM): its topics are the
+    # settled unanticipated list whichever way the run settles.
+    topics_from = local if local is not None else client
+    assert topics_from is not None  # noqa: S101 - grades is not empty
+    unanticipated = len(topics_from.unanticipated)
+    usefuls = [grade.useful for grade in (local, client) if grade is not None]
+    mean_useful = round(sum(usefuls) / len(usefuls), 2)
+    if ruling is not None:
+        # N-5: a ruling settles the run; a grade landing after it never sets it aside.
+        return {
+            **document,
+            "state": ReconciliationState.SETTLED.value,
+            "settled_by": SettledBy.OPERATOR_RULING.value,
+            "settled": _settled(ruling),
+            "metrics": metrics(
+                items,
+                ruling,
+                unanticipated=unanticipated,
+                useful=float(ruling_useful) if ruling_useful is not None else mean_useful,
+            ),
+        }
     if local is None or client is None:
-        single = local if local is not None else client
-        assert single is not None  # noqa: S101 - grades is not empty
-        settled = {verdict.item_id: verdict.verdict for verdict in single.verdicts}
+        settled = {verdict.item_id: verdict.verdict for verdict in topics_from.verdicts}
         return {
             **document,
             "state": ReconciliationState.SETTLED.value,
             "settled_by": SettledBy.SINGLE_GRADER.value,
             "settled": _settled(settled),
             "metrics": metrics(
-                items,
-                settled,
-                unanticipated=len(single.unanticipated),
-                useful=float(single.useful),
+                items, settled, unanticipated=unanticipated, useful=float(topics_from.useful)
             ),
         }
     local_verdicts = {verdict.item_id: verdict.verdict for verdict in local.verdicts}
-    client_verdicts = {verdict.item_id: verdict.verdict for verdict in client.verdicts}
-    agreement = [
-        {
-            "item_id": item.item_id,
-            "ordinal": item.ordinal,
-            "local_verdict": _value(local_verdicts.get(item.item_id)),
-            "client_verdict": _value(client_verdicts.get(item.item_id)),
-            "agree": local_verdicts.get(item.item_id) is not None
-            and local_verdicts.get(item.item_id) == client_verdicts.get(item.item_id),
-        }
-        for item in sorted(order.values(), key=lambda entry: entry.ordinal)
-    ]
-    difference = abs(local.useful - client.useful)
-    agreed = all(entry["agree"] for entry in agreement) and difference <= 1
-    document = {
-        **document,
-        "agreement": {
-            "items": agreement,
-            "items_agreeing": sum(1 for entry in agreement if entry["agree"]),
-            "useful": {"local": local.useful, "client": client.useful, "difference": difference},
-        },
-    }
-    # The local judge is my-pa's grader (Amendment LM): its topics are the
-    # settled unanticipated list whichever way the run settles.
-    unanticipated = len(local.unanticipated)
-    mean_useful = round((local.useful + client.useful) / 2, 2)
+    agreed = (
+        all(
+            entry["agree"]
+            for entry in document["agreement"]["items"]  # type: ignore[index]
+        )
+        and abs(local.useful - client.useful) <= 1
+    )
     if agreed:
         return {
             **document,
@@ -654,16 +690,7 @@ def reconcile(
                 items, local_verdicts, unanticipated=unanticipated, useful=mean_useful
             ),
         }
-    if ruling is None:
-        return {**document, "state": ReconciliationState.DISPUTED.value}
-    useful = float(ruling_useful) if ruling_useful is not None else mean_useful
-    return {
-        **document,
-        "state": ReconciliationState.SETTLED.value,
-        "settled_by": SettledBy.OPERATOR_RULING.value,
-        "settled": _settled(ruling),
-        "metrics": metrics(items, ruling, unanticipated=unanticipated, useful=useful),
-    }
+    return {**document, "state": ReconciliationState.DISPUTED.value}
 
 
 def _value(verdict: Verdict | None) -> str | None:
@@ -794,7 +821,8 @@ class LocalGradeDraft:
 
     ordinals: Mapping[int, str]
     answers: dict[int, _ItemAnswer] = field(default_factory=dict)
-    topics: list[tuple[str, int, Importance, int | None]] = field(default_factory=list)
+    #: (topic, stamp seconds, importance, matched ordinal, chunk index).
+    topics: list[tuple[str, int, Importance, int | None, int]] = field(default_factory=list)
     spans_dropped: int = 0
     unsupported_verdicts: int = 0
 
@@ -806,11 +834,14 @@ def parse_grade_output(
     group: Sequence[int],
     utterances: frozenset[int],
     with_topics: bool,
+    chunk: int = 0,
 ) -> None:
     """Fold one judgement into `draft`; an invented stamp is dropped and counted.
 
     `group` is the ordinals the judgement was asked about, `utterances` the
-    stamps (seconds) of the chunk's utterance lines.
+    stamps (seconds) of the chunk's utterance lines, `chunk` the chunk's index
+    (B-2: a topic one item group matched is anticipated in every group's answer
+    for that chunk).
     """
     asked = set(group)
     raw_items = output.get("items")
@@ -867,13 +898,21 @@ def parse_grade_output(
             importance = Importance.MEDIUM
         matches = raw.get("matches_ordinal")
         matched = matches if isinstance(matches, int) and not isinstance(matches, bool) else None
-        draft.topics.append((_flat(topic)[:MAX_TOPIC_CHARACTERS], seconds, importance, matched))
+        draft.topics.append(
+            (_flat(topic)[:MAX_TOPIC_CHARACTERS], seconds, importance, matched, chunk)
+        )
 
 
 def reduce_local_grade(
     draft: LocalGradeDraft,
 ) -> tuple[tuple[ItemVerdict, ...], tuple[Unanticipated, ...]]:
-    """The reduce: each item's best verdict with its spans; topics minus the matched items."""
+    """The reduce: each item's best verdict with its spans; topics minus the matched items.
+
+    B-2: every item group is asked for topics, and a topic is anticipated (not
+    listed) when the judge matched it to any item of the run, when another
+    group's answer for the same chunk matched the same topic, or when its stamp
+    is one a covered or partial verdict cites.
+    """
     order = [_RANK_VERDICT[rank] for rank in range(3)]
     verdicts: list[ItemVerdict] = []
     for ordinal, item_id in sorted(draft.ordinals.items()):
@@ -886,11 +925,26 @@ def reduce_local_grade(
         if verdict is Verdict.NOT_COVERED:
             spans = ()
         verdicts.append(ItemVerdict(item_id, verdict, spans, round(answer.confidence, 2)))
+    matched_in_chunk = {
+        (chunk, topic.casefold())
+        for topic, _seconds, _importance, matched, chunk in draft.topics
+        if matched is not None and matched in draft.ordinals
+    }
+    cited = {
+        span.start_seconds
+        for answer in draft.answers.values()
+        if answer.rank > _RANK[Verdict.NOT_COVERED]
+        for span in answer.spans
+    }
     topics: dict[str, Unanticipated] = {}
-    for topic, seconds, importance, matched in draft.topics:
-        if matched is not None and matched in draft.ordinals:
-            continue  # the judge matched it to an item: anticipated, not a miss
+    for topic, seconds, importance, matched, chunk in draft.topics:
         key = topic.casefold()
+        if (
+            (matched is not None and matched in draft.ordinals)
+            or (chunk, key) in matched_in_chunk
+            or seconds in cited
+        ):
+            continue  # anticipated by an item of the run, not a miss
         held = topics.get(key)
         if held is None:
             if len(topics) < MAX_LOCAL_UNANTICIPATED:

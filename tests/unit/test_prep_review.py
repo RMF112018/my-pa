@@ -250,9 +250,11 @@ def _stored(
     useful: int,
     at: datetime = T0,
     topics: int = 0,
+    transcript: str = "mtr_synthetic0001",
+    grade_id: str | None = None,
 ) -> StoredGrade:
     return StoredGrade(
-        grade_id=f"pgrd_synthetic{kind.value.replace('_', '')}",
+        grade_id=grade_id or f"pgrd_synthetic{kind.value.replace('_', '')}",
         grader_kind=kind,
         grader_platform=None if kind is GraderKind.LOCAL_JUDGE else "chatgpt",
         verdicts=tuple(ItemVerdict(i, v, (), 1.0) for i, v in verdicts.items()),
@@ -261,6 +263,7 @@ def _stored(
         ),
         useful=useful,
         created_at=at,
+        transcript_id=transcript,
     )
 
 
@@ -278,12 +281,10 @@ def test_one_grade_stays_sealed_until_the_deadline() -> None:
     assert not is_unsealed([], now=T0, deadline=DEADLINE)
     assert not is_unsealed([local], now=T0 + DEADLINE - timedelta(seconds=1), deadline=DEADLINE)
     sealed = reconcile(ITEMS, [local], ruling=None, ruling_useful=None, now=T0, deadline=DEADLINE)
-    assert sealed == {
-        "rule": "prep_reconcile_v1",
-        "deadline_at": T0 + DEADLINE,
-        "grades_received": 1,
-        "state": "sealed",
-    }
+    # N-1: sealed says neither whether a grade exists nor when it was written.
+    assert sealed == {"rule": "prep_reconcile_v1", "state": "sealed"}
+    nothing = reconcile(ITEMS, [], ruling=None, ruling_useful=None, now=T0, deadline=DEADLINE)
+    assert nothing == sealed
     assert is_unsealed([local], now=T0 + DEADLINE, deadline=DEADLINE)
 
 
@@ -338,3 +339,114 @@ def test_a_disagreement_is_disputed_until_the_operator_rules(
     assert (ruled["state"], ruled["settled_by"]) == ("settled", "operator_ruling")
     assert ruled["metrics"]["precision"] == 1.0  # type: ignore[index]
     assert ruled["metrics"]["usefulness"] == 5.0  # type: ignore[index]
+
+
+def test_a_ruling_stands_even_when_the_grades_now_agree() -> None:
+    """N-5: a grade landing after the ruling never turns it into `agreement`."""
+    local = _stored(GraderKind.LOCAL_JUDGE, AGREED, useful=4)
+    client = _stored(GraderKind.CLIENT, AGREED, useful=4)
+    ruling = {A: Verdict.PARTIAL, B: Verdict.PARTIAL, C: Verdict.NOT_COVERED}
+    found = reconcile(
+        ITEMS, [local, client], ruling=ruling, ruling_useful=None, now=T0, deadline=DEADLINE
+    )
+    assert (found["state"], found["settled_by"]) == ("settled", "operator_ruling")
+    assert "agreement" in found
+
+
+def test_only_the_current_transcripts_grades_are_reconciled() -> None:
+    """N-5: a newer local grade on another transcript version is not paired with the client's."""
+    disagreeing = {A: Verdict.NOT_COVERED, B: Verdict.NOT_COVERED, C: Verdict.NOT_COVERED}
+    old_local = _stored(GraderKind.LOCAL_JUDGE, AGREED, useful=4, transcript="mtr_old00001")
+    new_local = _stored(
+        GraderKind.LOCAL_JUDGE,
+        disagreeing,
+        useful=1,
+        at=T0 + timedelta(hours=1),
+        transcript="mtr_new00001",
+        grade_id="pgrd_syntheticnewlocal",
+    )
+    client = _stored(GraderKind.CLIENT, AGREED, useful=4, transcript="mtr_old00001")
+    grades = [old_local, new_local, client]
+    on_old = reconcile(
+        ITEMS,
+        grades,
+        ruling=None,
+        ruling_useful=None,
+        now=T0 + timedelta(hours=2),
+        deadline=DEADLINE,
+        transcript_id="mtr_old00001",
+    )
+    assert (on_old["state"], on_old["settled_by"]) == ("settled", "agreement")
+    on_new = reconcile(
+        ITEMS,
+        grades,
+        ruling=None,
+        ruling_useful=None,
+        now=T0 + timedelta(hours=2),
+        deadline=DEADLINE,
+        transcript_id="mtr_new00001",
+    )
+    # Only the new version's local grade: it settles alone, never against the old client grade.
+    assert (on_new["state"], on_new["settled_by"]) == ("settled", "single_grader")
+
+
+def test_a_topic_one_group_misses_and_another_group_covers_is_anticipated() -> None:
+    """B-2, the reviewer's case: recall 1.0, not 0.6667."""
+    draft = LocalGradeDraft(ordinals={1: A, 2: B})
+    utterances = frozenset({5, 70, 140})
+    parse_grade_output(
+        {
+            "items": [{"ordinal": 1, "verdict": "covered", "stamps": ["00:00:05"]}],
+            "topics": [{"topic": "Crane pad", "stamp": "00:02:20", "matches_ordinal": None}],
+        },
+        draft,
+        group=[1],
+        utterances=utterances,
+        with_topics=True,
+        chunk=0,
+    )
+    parse_grade_output(
+        {
+            "items": [{"ordinal": 2, "verdict": "covered", "stamps": ["00:02:20"]}],
+            "topics": [],
+        },
+        draft,
+        group=[2],
+        utterances=utterances,
+        with_topics=True,
+        chunk=0,
+    )
+    verdicts, topics = reduce_local_grade(draft)
+    assert [v.verdict for v in verdicts] == [Verdict.COVERED, Verdict.COVERED]
+    assert topics == ()
+    found = metrics(
+        ITEMS[:2],
+        {v.item_id: v.verdict for v in verdicts},
+        unanticipated=len(topics),
+        useful=None,
+    )
+    assert found["recall"] == 1.0
+
+
+def test_a_topic_another_group_matched_in_the_same_chunk_is_anticipated() -> None:
+    """B-2: group 1 lists the topic unmatched, group 2 matches it to its item."""
+    draft = LocalGradeDraft(ordinals={1: A, 2: B})
+    utterances = frozenset({5, 70, 140})
+    topic = {"topic": "Crane pad", "stamp": "00:01:10"}
+    parse_grade_output(
+        {"items": [], "topics": [{**topic, "matches_ordinal": None}]},
+        draft,
+        group=[1],
+        utterances=utterances,
+        with_topics=True,
+        chunk=3,
+    )
+    parse_grade_output(
+        {"items": [], "topics": [{**topic, "matches_ordinal": 2}]},
+        draft,
+        group=[2],
+        utterances=utterances,
+        with_topics=True,
+        chunk=3,
+    )
+    assert reduce_local_grade(draft)[1] == ()

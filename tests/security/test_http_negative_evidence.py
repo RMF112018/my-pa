@@ -100,6 +100,7 @@ from tests.meeting_record_samples import (
 from tests.prep_samples import (
     PREP_CAPABILITIES,
     PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD,
+    PREP_REVIEW_UNMAPPED_ON_EMPTY_WORLD,
     prep_payloads,
     prep_plan_id,
     stage_prep_plan,
@@ -201,13 +202,16 @@ INJECTED_DOCUMENT = (
 _UNAVAILABLE_HERE = MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD | (
     SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD | STANDUP_SIGNALS_UNAVAILABLE_ON_EMPTY_WORLD
 )
-#: PREPLOOP WP4: no record-ready run and no lease here, so `404`.
-_NOT_FOUND_HERE = PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD
+#: PREPLOOP WP4: no record-ready run and no lease here, so `404`; a lease from
+#: this harness's caller (no reviewer platform) is `409` (corrective cycle 1, B-6).
+_NOT_FOUND_HERE = PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD | PREP_REVIEW_UNMAPPED_ON_EMPTY_WORLD
 
 
 def _expected_status(capability: Capability) -> int:
     if capability in _UNAVAILABLE_HERE:
         return 503
+    if capability in PREP_REVIEW_UNMAPPED_ON_EMPTY_WORLD:
+        return 409
     if capability in _NOT_FOUND_HERE:
         return 404
     return 200

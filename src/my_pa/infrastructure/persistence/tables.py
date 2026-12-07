@@ -16865,7 +16865,9 @@ prep_extractions = Table(
 PREP_GRADER_KINDS: Final = frozenset({"local_judge", "client"})
 PREP_GRADER_PLATFORMS: Final = frozenset({"chatllm", "chatgpt", "grok", "claude", "local"})
 PREP_LEASE_STATES: Final = frozenset({"active", "submitted", "expired"})
-PREP_GRADING_FAILURES: Final = frozenset({"all_chunks_bad", "deadline"})
+PREP_GRADING_FAILURES: Final = frozenset(
+    {"all_chunks_bad", "deadline", "model_call_failed", "mostly_bad", "over_budget"}
+)
 
 #: One grade of a prep run (PREPLOOP WP4): my-pa's local judge (`local_judge`,
 #: with its model tuple, no platform) or a client's second opinion (`client`,
@@ -17069,6 +17071,8 @@ prep_grading_failures = Table(
     Column("attempts", Integer, nullable=False),
     Column("gave_up", Boolean, nullable=False),
     Column("failure_reason", Text, nullable=False),
+    # `over_budget`: the judge calls the run needs (chunks x item groups).
+    Column("calls_needed", Integer, nullable=True),
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
     PrimaryKeyConstraint("failure_id", name="prep_grading_failures_pkey"),
@@ -17081,6 +17085,10 @@ prep_grading_failures = Table(
         "attempts >= 1 AND updated_at >= created_at AND length(model) BETWEEN 1 AND 200 "
         "AND length(prompt_version) BETWEEN 1 AND 64",
         name="a_prep_grading_failure_counts_its_attempts",
+    ),
+    CheckConstraint(
+        "calls_needed IS NULL OR calls_needed >= 1",
+        name="a_prep_grading_failure_counts_the_calls_it_needed",
     ),
     UniqueConstraint(
         "principal_id",

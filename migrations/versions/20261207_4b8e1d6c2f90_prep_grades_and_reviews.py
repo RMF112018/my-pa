@@ -186,6 +186,7 @@ _PREP_GRADING_FAILURES_DDL: Final = """
       attempts INTEGER NOT NULL,
       gave_up BOOLEAN NOT NULL,
       failure_reason TEXT NOT NULL,
+      calls_needed INTEGER,
       created_at TIMESTAMP WITH TIME ZONE NOT NULL,
       updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
       CONSTRAINT prep_grading_failures_pkey PRIMARY KEY (failure_id),
@@ -197,7 +198,9 @@ _PREP_GRADING_FAILURES_DDL: Final = """
       CONSTRAINT transcript_id_is_an_opaque_identifier CHECK (transcript_id ~
         '^mtr_[A-Za-z0-9]{8,64}$'),
       CONSTRAINT a_prep_grading_failure_reason_is_known CHECK (failure_reason IN
-        ('all_chunks_bad', 'deadline')),
+        ('all_chunks_bad', 'deadline', 'model_call_failed', 'mostly_bad', 'over_budget')),
+      CONSTRAINT a_prep_grading_failure_counts_the_calls_it_needed CHECK (calls_needed IS NULL
+        OR calls_needed >= 1),
       CONSTRAINT a_prep_grading_failure_counts_its_attempts CHECK (attempts >= 1 AND
         updated_at >= created_at AND length(model) BETWEEN 1 AND 200 AND length(prompt_version)
         BETWEEN 1 AND 64),

@@ -116,8 +116,13 @@ class GradeModel(PrepModel):
             raise LocalModelUnavailable("asleep")
         if self.judge_mode == "bad":
             raise LocalModelBadOutput("not json")
+        if any(m in request.user for m in getattr(self, "sleep_on", ())):
+            self.up = False  # the Mac went to sleep mid-pass
+            raise LocalModelUnavailable("asleep")
         if any(p in request.user for p in self.poison):
             raise LocalModelUnavailable("timed out")  # the model itself is still up
+        if any(g in request.user for g in self.garbled):
+            raise LocalModelBadOutput("not json")
         block = request.user.split("<prep_items>\n", 1)[1].split("\n</prep_items>", 1)[0]
         excerpt = request.user.split("<excerpt>\n", 1)[1].rsplit("\n</excerpt>", 1)[0]
         lines = [
@@ -292,6 +297,17 @@ class GradeWorld(World):
             return [dict(row._mapping) for row in rows]
 
 
+def _long_transcript(lines: int, *, mark: dict[int, str] | None = None) -> str:
+    """`lines` utterances of ~4,400 code points each: one grading chunk per line."""
+    marks = mark or {}
+    body = "".join(
+        f"[{n // 3600:02d}:{n // 60 % 60:02d}:{n % 60:02d}] Speaker A: "
+        f"{marks.get(n, '')} {'filler ' * 620}\n"
+        for n in range(1, lines + 1)
+    )
+    return "---\nformat: timestamped_md_v1\n---\n" + body
+
+
 def _items(meeting_id: str) -> dict[str, Any]:
     return {
         "meeting_id": meeting_id,
@@ -439,21 +455,151 @@ def test_an_unavailable_model_leaves_the_run_ungraded_and_not_done(world: GradeW
     assert world.grade()["runs_graded"] == 1
 
 
-def test_a_call_that_fails_while_the_model_answers_never_blocks_the_runs_behind(
+def _failure(world: GradeWorld, run_id: str) -> tuple[int, bool, str] | None:
+    with world.engine.connect() as connection:
+        row = connection.execute(
+            select(
+                prep_grading_failures.c.attempts,
+                prep_grading_failures.c.gave_up,
+                prep_grading_failures.c.failure_reason,
+            ).where(prep_grading_failures.c.run_id == run_id)
+        ).first()
+    return None if row is None else (int(row[0]), bool(row[1]), str(row[2]))
+
+
+def test_a_call_that_fails_while_the_model_answers_is_counted_once_the_judge_answers(
     world: GradeWorld,
 ) -> None:
-    """A poisoned run (its call times out, the model still up) is skipped, uncounted."""
-    world.ready("2026-12-01T15:00:00Z", transcript=TRANSCRIPT + "[00:04:40] Speaker A: POISON\n")
+    """B-1: a poisoned run is counted (held until an answer proves the judge) and gives up."""
+    poisoned = world.ready(
+        "2026-12-01T15:00:00Z", transcript=TRANSCRIPT + "[00:04:40] Speaker A: POISON\n"
+    )
     healthy = world.ready("2026-12-02T15:00:00Z")
     world.model.poison = ("POISON",)
-    for _ in range(4):  # never counted, so never given up
-        counts = world.grade()
-        assert counts["model_call_failed"] == 1
-        assert counts.get("model_unavailable", 0) == 0
-        assert world.count(prep_grading_failures) == 0
+    counts = world.grade()
+    assert (counts["model_call_failed"], counts["runs_graded"]) == (1, 1)
+    assert _failure(world, poisoned) == (1, False, "model_call_failed")
+    for attempt in (2, 3):  # alone in its pass: its held failure is counted
+        assert world.grade()["model_call_failed"] == 1
+        assert _failure(world, poisoned) == (attempt, attempt == 3, "model_call_failed")
+    assert world.grade().get("judge_calls", 0) == 0  # given up: left out
     assert [g["run_id"] for g in world.grades()] == [healthy]
-    world.model.poison = ()
-    assert world.grade()["runs_graded"] == 1
+
+
+def test_a_run_failing_late_never_blocks_the_healthy_run_behind_it(world: GradeWorld) -> None:
+    """B-1, the reviewer's scenario: 59 chunks poisoned at chunk 58, ahead of a 36-chunk run."""
+    long_poisoned = _long_transcript(59, mark={58: "POISON"})
+    assert len(prep_grading_module.grading_chunks(long_poisoned)[0]) == 59
+    poisoned = world.ready("2026-12-01T15:00:00Z", transcript=long_poisoned)
+    healthy = world.ready("2026-12-02T15:00:00Z", transcript=_long_transcript(36))
+    world.model.poison = ("POISON",)
+    first = world.grade()
+    # 57 answered calls proved the judge: the 58th call's failure is counted.
+    assert (first["judge_calls"], first["model_call_failed"]) == (58, 1)
+    assert first["budget_exhausted"] == 1  # the healthy run did not fit what was left
+    assert _failure(world, poisoned) == (1, False, "model_call_failed")
+    second = world.grade()
+    # The failed run goes behind the untried one: the healthy run is graded.
+    assert second["runs_graded"] == 1
+    assert [g["run_id"] for g in world.grades()] == [healthy]
+    for _ in range(2):
+        world.grade()
+    assert _failure(world, poisoned) == (3, True, "model_call_failed")
+    assert world.grade().get("judge_calls", 0) == 0
+
+
+def test_a_late_failure_is_counted_even_when_the_model_then_goes_down(world: GradeWorld) -> None:
+    """B-1: the run's own answered calls proved the judge, so its failure counts at once."""
+    poisoned = world.ready(
+        "2026-12-01T15:00:00Z", transcript=_long_transcript(3, mark={3: "POISON"})
+    )
+    world.ready("2026-12-02T15:00:00Z", transcript=_long_transcript(2, mark={1: "SLEEP"}))
+    world.model.poison = ("POISON",)
+    world.model.sleep_on = ("SLEEP",)  # type: ignore[attr-defined]
+    counts = world.grade()
+    assert (counts["model_call_failed"], counts["model_unavailable"]) == (1, 1)
+    assert _failure(world, poisoned) == (1, False, "model_call_failed")
+
+
+def test_a_run_that_does_not_fit_what_is_left_is_skipped_not_the_pass(world: GradeWorld) -> None:
+    """B-1: `budget_exhausted` skips the run; a smaller run behind it is still graded."""
+    world.ready("2026-12-01T15:00:00Z", transcript=_long_transcript(50))
+    world.ready("2026-12-02T15:00:00Z", transcript=_long_transcript(50))
+    small = world.ready("2026-12-03T15:00:00Z")
+    counts = world.grade()
+    assert (counts["runs_graded"], counts["budget_exhausted"], counts["judge_calls"]) == (2, 1, 51)
+    assert small in {g["run_id"] for g in world.grades()}
+
+
+def test_a_systemic_judge_fault_counts_nothing(world: GradeWorld) -> None:
+    """B-1 (PR-A D-1): two runs fail per call with no answer, and the probe fails too."""
+    world.ready("2026-12-01T15:00:00Z")
+    world.ready("2026-12-02T15:00:00Z")
+    world.model.poison = ("Speaker",)  # every prompt, the probe's included
+    counts = world.grade()
+    assert (counts["systemic_failure"], counts["probe_calls"]) == (1, 1)
+    assert counts["failures_uncounted"] == 2
+    assert world.count(prep_grading_failures) == 0
+
+
+def test_a_mostly_bad_grade_is_a_counted_failure_not_a_grade(world: GradeWorld) -> None:
+    """N-3: more than half the judgements unusable: no grade is stored."""
+    run_id = world.ready(
+        "2026-12-01T15:00:00Z", transcript=_long_transcript(3, mark={1: "GARBLE", 2: "GARBLE"})
+    )
+    world.model.garbled = ("GARBLE",)
+    counts = world.grade()
+    assert (counts["bad_output_calls"], counts["failed_mostly_bad"]) == (2, 1)
+    assert world.grades() == []
+    assert _failure(world, run_id) == (1, False, "mostly_bad")
+
+
+def test_a_run_over_the_whole_allowance_is_recorded_and_reopened_when_it_fits(
+    world: GradeWorld,
+) -> None:
+    """B-4: recorded given up `over_budget` with the calls it needs; reopened once it fits."""
+    run_id = world.ready("2026-12-01T15:00:00Z", transcript=_long_transcript(36))
+    counts = world.grade(max_calls=30)
+    assert (counts["runs_over_budget"], counts["judge_calls"]) == (1, 0)
+    assert _failure(world, run_id) == (1, True, "over_budget")
+    with world.engine.connect() as connection:
+        needed = connection.execute(select(prep_grading_failures.c.calls_needed)).scalar_one()
+    assert needed == 36
+    assert world.grade(max_calls=30).get("runs_pending", 0) == 0  # left out, not re-read
+    counts = world.grade(max_calls=90)
+    assert (counts["over_budget_reopened"], counts["runs_graded"]) == (1, 1)
+
+
+def test_given_up_runs_never_starve_the_candidate_window(
+    world: GradeWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B-3: the exclusions are applied before the limit (scaled down to 2 here)."""
+    monkeypatch.setattr(prep_grading_module, "_MAX_CANDIDATES", 2)
+    world.ready("2026-12-01T15:00:00Z")
+    world.ready("2026-12-02T15:00:00Z")
+    world.model.judge_mode = "bad"
+    assert world.grade(max_attempts=1)["runs_gave_up"] == 2
+    healthy = world.ready("2026-12-03T15:00:00Z")
+    world.model.judge_mode = "answer"
+    counts = world.grade(max_attempts=1)
+    assert (counts["runs_pending"], counts["runs_graded"]) == (1, 1)
+    assert [g["run_id"] for g in world.grades()] == [healthy]
+
+
+def test_runs_a_reviewer_can_never_take_never_starve_its_due_list(
+    world: GradeWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B-3: own-platform and unmapped runs are left out before the limit (2 here)."""
+    from my_pa.application import prep_review as prep_review_module
+
+    monkeypatch.setattr(prep_review_module, "MAX_CANDIDATES", 2)
+    world.ready("2026-12-01T15:00:00Z", client=CHATGPT_CLIENT)
+    world.ready("2026-12-02T15:00:00Z", client=OTHER_CLIENT)
+    world.ready("2026-12-03T15:00:00Z", client=CHATGPT_CLIENT)
+    due_run = world.ready("2026-12-04T15:00:00Z", client=CLAUDE_CLIENT)
+    due = world.ok("prep.reviews.due", {}, client=CHATGPT_CLIENT)
+    assert [entry["run_id"] for entry in due["due"]] == [due_run]
+    assert _lease(world, CHATGPT_CLIENT)["lease"]["run_id"] == due_run
 
 
 def test_a_run_whose_every_judgement_is_bad_is_counted_and_given_up(world: GradeWorld) -> None:
@@ -595,6 +741,78 @@ def test_an_expired_lease_returns_the_run_to_the_queue(world: GradeWorld) -> Non
     assert (code, details) == ("conflict", ["lease_expired"])
 
 
+def _lease_state(world: GradeWorld, lease_id: str) -> str:
+    with world.engine.connect() as connection:
+        return str(
+            connection.execute(
+                select(prep_review_leases.c.state).where(prep_review_leases.c.lease_id == lease_id)
+            ).scalar_one()
+        )
+
+
+def test_a_refused_submit_on_a_closed_run_ends_the_lease(world: GradeWorld) -> None:
+    """B-5, the reviewer's scenario: the refusal commits the lease end; no `held` loop."""
+    run_id = world.ready("2026-12-01T15:00:00Z")
+    world.grade()  # the local grade at T
+    world.now = NOW + timedelta(hours=71, minutes=50)
+    lease_id = _lease(world, CHATGPT_CLIENT)["lease"]["lease_id"]
+    world.now = NOW + timedelta(hours=72, minutes=1)
+    code, details = world.refused(
+        "prep.review.submit",
+        {"lease_id": lease_id, **_client_grade(world.items(run_id))},
+        client=CHATGPT_CLIENT,
+    )
+    assert (code, details) == ("conflict", ["review_closed"])
+    assert _lease_state(world, lease_id) == "expired"  # committed with the refusal
+    assert _lease(world, CHATGPT_CLIENT)["outcome"] == "nothing_due"
+
+
+def test_a_held_lease_on_a_run_no_longer_due_is_never_handed_back(world: GradeWorld) -> None:
+    """B-5: `lease {}` ends a held lease whose run closed, then leases the next due run."""
+    closed = world.ready("2026-12-01T15:00:00Z")
+    world.grade()
+    world.now = NOW + timedelta(hours=71, minutes=50)
+    lease_id = _lease(world, CHATGPT_CLIENT, closed)["lease"]["lease_id"]
+    nxt = world.ready("2026-12-02T15:00:00Z")
+    world.now = NOW + timedelta(hours=72, minutes=1)
+    answer = _lease(world, CHATGPT_CLIENT)
+    assert (answer["outcome"], answer["lease"]["run_id"]) == ("leased", nxt)
+    assert _lease_state(world, lease_id) == "expired"
+
+
+def test_a_local_caller_reviews_nothing(world: GradeWorld) -> None:
+    """B-6: a local (stdio, CLI) caller is no reviewer platform: due nothing, refused."""
+    run_id = world.ready("2026-12-01T15:00:00Z")
+    due = world.ok("prep.reviews.due", {})
+    assert (due["reviewer_platform"], due["eligible"], due["due"]) == ("local", False, [])
+    for payload in ({}, {"run_id": run_id}):
+        code, details = world.refused("prep.review.lease", payload)
+        assert (code, details) == ("conflict", ["platform_unmapped"])
+
+
+def test_a_ruling_stands_whatever_grade_lands_after_it(world: GradeWorld) -> None:
+    """N-5: a later local grade (a new prompt version) never sets the ruling aside."""
+    run_id = world.ready("2026-12-01T15:00:00Z")
+    world.grade()
+    lease_id = _lease(world, CHATGPT_CLIENT)["lease"]["lease_id"]
+    items = world.items(run_id)
+    world.now = NOW + timedelta(minutes=30)
+    _submit(world, CHATGPT_CLIENT, lease_id, _client_grade(items, crane="partial"))
+    ruling = {
+        "run_id": run_id,
+        "verdicts": [
+            {"item_id": items[0], "verdict": "covered"},
+            {"item_id": items[1], "verdict": "covered"},
+            {"item_id": items[2], "verdict": "not_covered"},
+        ],
+    }
+    world.ruled(ruling)
+    world.judge_model = "judge:other"  # a new ledger key: a second local grade lands
+    assert world.grade()["runs_graded"] == 1
+    review = _review(world, run_id)
+    assert (review["state"], review["settled_by"]) == ("settled", "operator_ruling")
+
+
 def test_two_writers_racing_for_one_run_exactly_one_wins(world: GradeWorld) -> None:
     """The partial UNIQUE serializes concurrent leases: one lands, the other answers `False`."""
     run_id = world.ready("2026-12-01T15:00:00Z")
@@ -641,13 +859,15 @@ def test_grades_stay_sealed_at_the_capability_boundary_until_both_answer(
 ) -> None:
     """AC4.2, for the prep client (claude) and for the reviewer (chatgpt)."""
     run_id = world.ready("2026-12-01T15:00:00Z")
-    pending = _review(world, run_id, CLAUDE_CLIENT)
-    assert (pending["state"], pending["sealed"]) == ("pending", True)
+    before = _review(world, run_id, CLAUDE_CLIENT)
+    assert (before["state"], before["sealed"]) == ("sealed", True)
     world.grade()
     for client in (CLAUDE_CLIENT, CHATGPT_CLIENT, None):
         sealed = _review(world, run_id, client)
-        assert (sealed["state"], sealed["sealed"], sealed["grades_received"]) == ("sealed", True, 1)
-        assert not {"grades", "agreement", "settled", "metrics"} & set(sealed)
+        # N-1: a sealed answer is the same with no grade or one: no existence, no time.
+        assert sealed == before
+        assert not {"grades", "agreement", "settled", "metrics", "deadline_at"} & set(sealed)
+        assert "grades_received" not in sealed
     lease_id = _lease(world, CHATGPT_CLIENT)["lease"]["lease_id"]
     packet = world.ok("prep.review.packet.read", {"lease_id": lease_id}, client=CHATGPT_CLIENT)
     assert "Budget overrun" not in repr(packet)  # the local judge's topic stays sealed

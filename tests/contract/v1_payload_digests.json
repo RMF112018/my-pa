@@ -360,9 +360,23 @@
         "prep.run.submit"
       ],
       "section": "tools"
+    },
+    {
+      "date": "2026-12-06",
+      "kind": "added",
+      "names": [
+        "prep.review.disputes",
+        "prep.review.lease",
+        "prep.review.packet.read",
+        "prep.review.read",
+        "prep.review.rule",
+        "prep.review.submit",
+        "prep.reviews.due"
+      ],
+      "section": "tools"
     }
   ],
-  "seal": "9d5ae0d31ee58b95fb5cbad591190fcf4971ad9e4399fc80bb97118113182b98",
+  "seal": "22fbb4300fbe950e1838c3ce3ab696607d18650ecf11e7299431698879cc7eb7",
   "tools": {
     "canvas.workspace.get": "65876ad8f7197a4e8465b3a9019dd234b782f605dfda37d10c1026b660941fb3",
     "canvas.workspace.put": "985bbd6cd28bbaffe0520daa1883b0503a592f4369171a366ca14de8b43a5a8b",
@@ -579,6 +593,13 @@
     "meetings.update": "aff9e97c5c3cd80a512e53bb91ec30b9dba8582099489df1b231c3db3af462b2",
     "prep.plan.read": "e556a49d51bfeb5905e230b05bb7b6394e679d06cdc3f3be56931019fcd4e5be",
     "prep.plan.refine": "dcdc1d21fc7e147d763c79ba8e94a711cf654229fff4df7af7d3f505a761d6d7",
+    "prep.review.disputes": "d746974fa9afd5e951f76f9af38954b0ad7f436f2120dc974da65e5ee39f856f",
+    "prep.review.lease": "09e25c06270b5a6ba172f142768a034d347c4275e47fe36af9e1e0330dea8fb9",
+    "prep.review.packet.read": "f69205087aae3baec714a05423afe0902e82702e7ba9ee3f59623c9222a628de",
+    "prep.review.read": "c16a0cba05b0350c7c4d123de434ae8018d99ff06edd4353469544ede020a322",
+    "prep.review.rule": "cab7a1c10abb2c2037b28f114f2ad02fd966edb3bce91e0bbfb636a43d5b5b3a",
+    "prep.review.submit": "11a53fabf2f2872d8361850a0de4bd09dc977032852cd28dd1616669b0ccc942",
+    "prep.reviews.due": "d746974fa9afd5e951f76f9af38954b0ad7f436f2120dc974da65e5ee39f856f",
     "prep.run.read": "e556a49d51bfeb5905e230b05bb7b6394e679d06cdc3f3be56931019fcd4e5be",
     "prep.run.submit": "e5b245b996557dad21c20ff0b083b3e61ecb6c3ab3a9ba8e285ec501e3a894c8",
     "programs.members.resolve": "14b318360e1457e33dd462ea255a6b0cc0ba0884bb96681725d8794099b0ac15",

@@ -31,11 +31,14 @@ skipped (`run_exceeds_allowance`), one that fits the allowance but not what is
 left ends the pass (`budget_exhausted`). Every pass stops at
 `MY_PA_PREP_GRADING_MAX_SECONDS`.
 
-**Failure** (claude-f9's judge guidance). `LocalModelUnavailable` ends the pass:
-the run in hand is left ungraded and **not** marked done or counted (every
-grading prompt has the same bound, so a per-call failure says nothing about one
-run). `LocalModelBadOutput` is counted (`bad_output_calls`) and the pass moves on
-to the next judgement. A run whose every judgement was unusable, or that alone
+**Failure** (claude-f9's judge guidance). On `LocalModelUnavailable` the run in
+hand is left ungraded and **not** marked done or counted. A fresh availability
+check then decides: the model down ends the pass (`model_unavailable`); the
+model still up means the call alone failed (`model_call_failed`), so the pass
+moves on to the next run and one such run never blocks the runs behind it. It
+is never counted, so a missing judge model never gives the queue up.
+`LocalModelBadOutput` is counted (`bad_output_calls`) and the pass moves on to
+the next judgement. A run whose every judgement was unusable, or that alone
 ran the pass out of seconds after its first judge call, is a counted failure
 (`prep_grading_failures`); after `MY_PA_PREP_GRADING_MAX_ATTEMPTS` (default 3) the
 key gives up. Reads run in short transactions of their own; no transaction is
@@ -325,6 +328,12 @@ class PrepGradingSweep:
                     )
                 except LocalModelUnavailable:
                     # Skip without marking done: the run stays ungraded and uncounted.
+                    if self._model.available(fresh=True):
+                        # The model still answers: this call failed (a timeout on
+                        # this run's prompt). Leave the run, uncounted, and go on,
+                        # so one such run never blocks the runs behind it.
+                        report.add("model_call_failed")
+                        return
                     report.add("model_unavailable")
                     raise _PassEnded from None
                 except LocalModelBadOutput:

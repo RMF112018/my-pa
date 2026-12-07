@@ -107,7 +107,13 @@ from tests.meeting_record_samples import (
     meeting_record_commands,
     meeting_record_payloads,
 )
-from tests.prep_samples import prep_commands, prep_payloads, prep_plan_id, stage_prep_plan
+from tests.prep_samples import (
+    PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD,
+    prep_commands,
+    prep_payloads,
+    prep_plan_id,
+    stage_prep_plan,
+)
 from tests.project_reports_reads_samples import (
     PROJECT_REPORTS_READ_CAPABILITIES,
     project_reports_commands,
@@ -638,6 +644,8 @@ _UNSUPPORTED_CAPABILITIES = _UNCOMPOSED_CAPABILITIES
 _NOT_FOUND_ON_EMPTY_WORLD = frozenset(
     {
         Capability.TASKS_BULK_CONFIRM,
+        # PREPLOOP WP4: no record-ready run and no lease in an empty world.
+        *PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD,
     }
 )
 _SYNTHETIC_NOTEBOOK_ID = "gnnb_" + "a" * 24

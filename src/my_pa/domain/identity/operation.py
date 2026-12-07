@@ -2197,7 +2197,7 @@ _PERMITTED_PURPOSES: Mapping[AuthorizedCapability, frozenset[Purpose]] = Mapping
         Capability.PREP_PLAN_REFINE: frozenset({Purpose.MEETING_PREP_PLANNING}),
         Capability.PREP_RUN_SUBMIT: frozenset({Purpose.MEETING_AUTHORING}),
         Capability.PREP_RUN_READ: frozenset({Purpose.MEETING_READ}),
-        # PREPLOOP WP4: the review reads and writes under two purposes of their
+        # PREPLOOP WP4: the review reads and writes under purposes of their
         # own; the packet is record text, as `meetings.record.read`.
         Capability.PREP_REVIEWS_DUE: frozenset({Purpose.MEETING_PREP_REVIEW}),
         Capability.PREP_REVIEW_LEASE: frozenset({Purpose.MEETING_PREP_REVIEW_AUTHORING}),

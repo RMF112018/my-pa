@@ -20,7 +20,6 @@ from typing import Any, Final
 
 from sqlalchemy import Column, Connection, Row, Table, and_, case, exists, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.orm import aliased
 
 from my_pa.contracts.ports import (
     PrepGradeRecord,
@@ -32,6 +31,7 @@ from my_pa.contracts.ports import (
 )
 from my_pa.infrastructure.persistence.principal_scope import (
     capture_context,
+    matching_partition_criterion,
     partition_criterion,
     principal_bound_values,
     principal_scoped,
@@ -128,7 +128,6 @@ class SqlPrepReviewRepository(PrepReviewRepository):
         without_client_grade: bool = False,
         disputable: bool = False,
     ) -> tuple[PrepReviewCandidate, ...]:
-        successor = aliased(meeting_prep_versions)
         columns: list[Column[Any]] = [
             prep_runs.c.run_id,
             prep_runs.c.meeting_id,
@@ -147,14 +146,14 @@ class SqlPrepReviewRepository(PrepReviewRepository):
                 meetings,
                 and_(
                     meetings.c.meeting_id == prep_runs.c.meeting_id,
-                    meetings.c.principal_id == prep_runs.c.principal_id,
+                    matching_partition_criterion(meetings, prep_runs),
                 ),
             )
             .join(
                 meeting_transcripts,
                 and_(
                     meeting_transcripts.c.meeting_id == prep_runs.c.meeting_id,
-                    meeting_transcripts.c.principal_id == prep_runs.c.principal_id,
+                    matching_partition_criterion(meeting_transcripts, prep_runs),
                     meeting_transcripts.c.is_current,
                 ),
             )
@@ -165,19 +164,20 @@ class SqlPrepReviewRepository(PrepReviewRepository):
             # Gradable: the run wrote the Meeting's current prep (nothing supersedes it).
             statement = statement.where(
                 ~exists(
-                    select(successor.c.prep_version_id).where(
-                        successor.c.supersedes_prep_version_id == prep_runs.c.prep_version_id,
-                        successor.c.principal_id == prep_runs.c.principal_id,
+                    select(meeting_prep_versions.c.prep_version_id).where(
+                        meeting_prep_versions.c.supersedes_prep_version_id
+                        == prep_runs.c.prep_version_id,
+                        matching_partition_criterion(meeting_prep_versions, prep_runs),
                     )
                 )
             )
-        graded = aliased(prep_grades)
+        graded = prep_grades
 
         def any_grade(*criteria: Any) -> Any:  # noqa: ANN401
             return exists(
                 select(graded.c.grade_id).where(
                     graded.c.run_id == prep_runs.c.run_id,
-                    graded.c.principal_id == prep_runs.c.principal_id,
+                    matching_partition_criterion(graded, prep_runs),
                     *criteria,
                 )
             )
@@ -194,7 +194,7 @@ class SqlPrepReviewRepository(PrepReviewRepository):
                 ~exists(
                     select(prep_review_rulings.c.ruling_id).where(
                         prep_review_rulings.c.run_id == prep_runs.c.run_id,
-                        prep_review_rulings.c.principal_id == prep_runs.c.principal_id,
+                        matching_partition_criterion(prep_review_rulings, prep_runs),
                     )
                 ),
             )

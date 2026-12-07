@@ -1,7 +1,7 @@
 """`4b8e1d6c2f90` creates the prep grade, lease, ruling and failure tables and admits their names.
 
 Driven directly, like `9f3c7d2e5a18`'s test: upgrade to exactly this revision
-and see the four tables, the guards and the seven `prep.review` names and two
+and see the four tables, the guards and the `prep.review` names and their
 purposes admitted; downgrade one revision and see them go with everything else
 standing and the parent's CHECKs restored byte-identical; and see the
 downgrade refuse, deleting nothing, once an audit event names a new name or a

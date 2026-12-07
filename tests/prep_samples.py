@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "PREP_CAPABILITIES",
+    "PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD",
     "prep_commands",
     "prep_meeting_id",
     "prep_payloads",
@@ -43,7 +44,7 @@ __all__ = [
 ]
 
 #: The eleven, always composed (chatllm-data-v28 and v29: no switch). PREPLOOP
-#: WP4 adds the seven `prep.review*` names; in a FAST world no run is
+#: WP4 adds the `prep.review*` names; in a FAST world no run is
 #: record-ready, so each answers its refusal (`not_found` or `denied`).
 PREP_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
     {
@@ -56,6 +57,17 @@ PREP_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
         Capability.PREP_REVIEW_PACKET_READ,
         Capability.PREP_REVIEW_SUBMIT,
         Capability.PREP_REVIEW_DISPUTES,
+        Capability.PREP_REVIEW_RULE,
+        Capability.PREP_REVIEW_READ,
+    }
+)
+#: The WP4 names that name a run or a lease: in a FAST world no run is
+#: record-ready and no lease is held, so each answers `not_found`.
+PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD: Final[frozenset[Capability]] = frozenset(
+    {
+        Capability.PREP_REVIEW_LEASE,
+        Capability.PREP_REVIEW_PACKET_READ,
+        Capability.PREP_REVIEW_SUBMIT,
         Capability.PREP_REVIEW_RULE,
         Capability.PREP_REVIEW_READ,
     }

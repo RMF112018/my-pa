@@ -269,6 +269,13 @@ def test_capability_names_match_the_published_contract() -> None:
         "prep.plan.refine",
         "prep.run.submit",
         "prep.run.read",
+        "prep.reviews.due",
+        "prep.review.lease",
+        "prep.review.packet.read",
+        "prep.review.submit",
+        "prep.review.disputes",
+        "prep.review.rule",
+        "prep.review.read",
         "meetings.create",
         "meetings.read",
         "meetings.list",
@@ -486,6 +493,9 @@ def test_the_operator_only_set_is_enrollment_and_governed_identity_correction() 
         Capability.REPORTS_HOLD_RELEASE,
         Capability.REPORTS_RETENTION_SET,
         Capability.REPORTS_RETENTION_GET,
+        # PREPLOOP WP4: the operator's ruling on a disputed prep grade is attested
+        # to the local operator surface on the same D-16 departure.
+        Capability.PREP_REVIEW_RULE,
         # Schedule Scenarios S6-3 (contract sections 12.3, 15.3): baseline
         # approval, rejection, revocation and the governing designation are
         # attested to the local operator surface on the same D-16 departure.

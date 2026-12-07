@@ -557,6 +557,11 @@ def test_canonical_tool_annotations_match_read_and_write_behavior(scene: Scene) 
         Capability.PREP_PLAN_READ,
         Capability.PREP_PLAN_REFINE,
         Capability.PREP_RUN_SUBMIT,
+        # PREPLOOP WP4: a lease and a submit persist review state; the ruling
+        # (additive, operator-only, never remotely published) is listed for symmetry.
+        Capability.PREP_REVIEW_LEASE,
+        Capability.PREP_REVIEW_SUBMIT,
+        Capability.PREP_REVIEW_RULE,
         # WP-CEREF: a bind inserts a pairing (additive); unbind is destructive below.
         Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
@@ -811,6 +816,9 @@ def test_canonical_tool_annotations_match_read_and_write_behavior(scene: Scene) 
         Capability.MEETINGS_TRANSCRIPT_ATTACH,
         # PREPLOOP WP2: a submit retires the Meeting's current prep version.
         Capability.PREP_RUN_SUBMIT,
+        # PREPLOOP WP4: a lease expires stale leases; a submit ends the lease.
+        Capability.PREP_REVIEW_LEASE,
+        Capability.PREP_REVIEW_SUBMIT,
     }
     for capability in Capability:
         tool = tools.get(capability.value)

@@ -574,7 +574,7 @@ class Purpose(StrEnum):
     # `meeting_prep_planning` would: it persists plans and runs searches; a
     # reviewer needs neither. `meeting_record_read` would: it discloses record
     # text, which the due list, a grade and a reconciliation never do (the
-    # packet, which does, stays under `meeting_record_read`). Two purposes of
+    # packet, which does, stays under `meeting_record_read`). Purposes of
     # their own, implied by no other: the review reads (`prep.reviews.due`,
     # `prep.review.disputes`, `prep.review.read`) and the review writes
     # (`prep.review.lease`, `prep.review.submit`, `prep.review.rule`).

@@ -116,6 +116,8 @@ class GradeModel(PrepModel):
             raise LocalModelUnavailable("asleep")
         if self.judge_mode == "bad":
             raise LocalModelBadOutput("not json")
+        if any(p in request.user for p in self.poison):
+            raise LocalModelUnavailable("timed out")  # the model itself is still up
         block = request.user.split("<prep_items>\n", 1)[1].split("\n</prep_items>", 1)[0]
         excerpt = request.user.split("<excerpt>\n", 1)[1].rsplit("\n</excerpt>", 1)[0]
         lines = [
@@ -210,11 +212,16 @@ class GradeWorld(World):
         return sweep.sweep(self.mine).counts
 
     def ready(
-        self, start: str, *, client: str = CLAUDE_CLIENT, title: str = "Synthetic OAC"
+        self,
+        start: str,
+        *,
+        client: str = CLAUDE_CLIENT,
+        title: str = "Synthetic OAC",
+        transcript: str = TRANSCRIPT,
     ) -> str:
         """A record-ready Meeting with a gradable run prepared by `client`; the run id."""
         meeting_id = str(self.meeting(start, title=title)["meeting_id"])
-        data = TRANSCRIPT.encode()
+        data = transcript.encode()
         relative = f"{meeting_id}/transcript.md"
         target = self.root / PREFIX / relative
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -429,6 +436,23 @@ def test_an_unavailable_model_leaves_the_run_ungraded_and_not_done(world: GradeW
     assert world.grades() == [] and world.count(prep_grading_failures) == 0
     world.model.judge_mode = "answer"
     world.model.up = True
+    assert world.grade()["runs_graded"] == 1
+
+
+def test_a_call_that_fails_while_the_model_answers_never_blocks_the_runs_behind(
+    world: GradeWorld,
+) -> None:
+    """A poisoned run (its call times out, the model still up) is skipped, uncounted."""
+    world.ready("2026-12-01T15:00:00Z", transcript=TRANSCRIPT + "[00:04:40] Speaker A: POISON\n")
+    healthy = world.ready("2026-12-02T15:00:00Z")
+    world.model.poison = ("POISON",)
+    for _ in range(4):  # never counted, so never given up
+        counts = world.grade()
+        assert counts["model_call_failed"] == 1
+        assert counts.get("model_unavailable", 0) == 0
+        assert world.count(prep_grading_failures) == 0
+    assert [g["run_id"] for g in world.grades()] == [healthy]
+    world.model.poison = ()
     assert world.grade()["runs_graded"] == 1
 
 

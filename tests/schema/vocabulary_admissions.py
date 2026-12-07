@@ -134,6 +134,21 @@ CAPABILITY_ADMISSIONS: Final[Mapping[str, tuple[str, frozenset[str]]]] = Mapping
             "9f3c7d2e5a18",
             frozenset({"prep.plan.read", "prep.plan.refine", "prep.run.submit", "prep.run.read"}),
         ),
+        # PREPLOOP WP4: the prep grades and reviews revision.
+        "prep_grades_and_reviews": (
+            "4b8e1d6c2f90",
+            frozenset(
+                {
+                    "prep.reviews.due",
+                    "prep.review.lease",
+                    "prep.review.packet.read",
+                    "prep.review.submit",
+                    "prep.review.disputes",
+                    "prep.review.rule",
+                    "prep.review.read",
+                }
+            ),
+        ),
     }
 )
 
@@ -167,6 +182,11 @@ PURPOSE_ADMISSIONS: Final[Mapping[str, tuple[str, frozenset[str]]]] = MappingPro
         ),
         # PREPLOOP WP3: the prep runs and planner revision.
         "meeting_prep_planning": ("9f3c7d2e5a18", frozenset({"meeting_prep_planning"})),
+        # PREPLOOP WP4: the prep grades and reviews revision.
+        "meeting_prep_review": (
+            "4b8e1d6c2f90",
+            frozenset({"meeting_prep_review", "meeting_prep_review_authoring"}),
+        ),
     }
 )
 

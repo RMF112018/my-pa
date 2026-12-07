@@ -90,8 +90,8 @@ from my_pa.contracts.ports import (
     MeetingRepository,
     MeetingSyncRepository,
     Operation,
-    PrepReviewRepository,
     OperationQueue,
+    PrepReviewRepository,
     ProjectReportReadsRepository,
     ProjectReportsRepository,
     ProjectRepository,
@@ -235,9 +235,9 @@ from my_pa.infrastructure.persistence.lineage_backfill import SqlLineageBackfill
 from my_pa.infrastructure.persistence.managed_documents import SqlManagedDocumentRepository
 from my_pa.infrastructure.persistence.meeting_notebooks import SqlMeetingNotebookRepository
 from my_pa.infrastructure.persistence.meeting_prep import SqlMeetingPrepRepository
-from my_pa.infrastructure.persistence.prep_reviews import SqlPrepReviewRepository
 from my_pa.infrastructure.persistence.meeting_sync import SqlMeetingSyncRepository
 from my_pa.infrastructure.persistence.meetings import SqlMeetingRepository
+from my_pa.infrastructure.persistence.prep_reviews import SqlPrepReviewRepository
 from my_pa.infrastructure.persistence.principal_scope import capture_context
 from my_pa.infrastructure.persistence.project_report_reads import (
     SqlProjectReportReadsRepository,

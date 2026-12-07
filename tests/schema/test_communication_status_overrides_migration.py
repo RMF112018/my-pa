@@ -201,7 +201,8 @@ def test_the_audit_sets_are_the_previous_sets_plus_exactly_the_new_names() -> No
             "standup_signals.review",
         }
         | {
-            # PREPLOOP WP2/WP3's four prep names, admitted by `9f3c7d2e5a18`.
+            # PREPLOOP WP2/WP3's four prep names, admitted by `9f3c7d2e5a18`, and
+            # WP4's `prep.review*` names, admitted by `4b8e1d6c2f90`.
             c.value
             for c in Capability
             if c.value.startswith("prep.")
@@ -224,6 +225,9 @@ def test_the_audit_sets_are_the_previous_sets_plus_exactly_the_new_names() -> No
         "standup_signals_authoring",
         # PREPLOOP WP2/WP3's `meeting_prep_planning` likewise.
         "meeting_prep_planning",
+        # PREPLOOP WP4's two review purposes likewise.
+        "meeting_prep_review",
+        "meeting_prep_review_authoring",
     }
 
 

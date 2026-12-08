@@ -135,9 +135,16 @@ and adding one would need a migration, so ELR-1b adds none. The pass never write
 **Mention rules** (`domain.search.entity_mentions`), all deterministic:
 
 * one dictionary per pass from the active keys of active persons and
-  organizations (the same keys as section 1.2), tokenised as above; the text is
-  tokenised once and every position is looked up as word n-grams of 1 to 6 tokens
-  (time linear in the text, no per-name pattern);
+  organizations as **written**: display names, typed names and aliases, never the
+  `canonical_name` (stored case-folded and stripped of diacritics, it would give a
+  one-token organization a lower-case spelling); tokenised as above, with the
+  curly apostrophe read as `'`; the text is tokenised once and every position is
+  looked up as word n-grams of 1 to 6 tokens (time linear in the text, no per-name
+  pattern). A key longer than 6 tokens is never found in running text (a
+  documented limit; party labels still match it exactly);
+* a trailing possessive `'s` (or `’s`) is cut from a text token before lookup and
+  ends the name there (`Jo Sample's` matches `Jo Sample`; `Jo's Sample` does not);
+  no other suffix is removed;
 * a person key needs at least 2 tokens; an organization key of one token needs at
   least 6 characters **and** the text must spell it exactly as stored
   (case-sensitive); organization keys of two tokens or more ignore case;
@@ -148,7 +155,10 @@ and adding one would need a migration, so ELR-1b adds none. The pass never write
   matched and breaks any match across it; so do clause punctuation (`Jo, Sample`,
   `Jo. Sample`; an initial `J.` is allowed) and an opening bracket or quote;
 * for transcripts and notes, each utterance line's stamp and speaker label are
-  removed first (the speaker rule links them) and each line is scanned alone;
+  removed first (the speaker rule links them) and each line is scanned alone. As
+  in the transcript parser, the text before the first `:` of a stamped line is
+  its speaker label, so a speaker-less stamped line holding a colon loses the
+  text before it (a documented limit, consistent with the parser);
 * at most 25 distinct entities per source, first occurrences kept; a source that
   hits the cap counts `mention_cap` once;
 * method `name_exact` or `alias_exact` after the key's source;

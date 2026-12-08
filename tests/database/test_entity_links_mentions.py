@@ -72,7 +72,9 @@ def _pass(engine: Engine) -> EntityLinkPass:
     )
 
 
-def _entity(engine: Engine, name: str, *, kind: str = "person") -> str:
+def _entity(
+    engine: Engine, name: str, *, kind: str = "person", canonical: str | None = None
+) -> str:
     entity_id = issue_identifier(IdKind.ENTITY)
     with engine.begin() as connection:
         connection.execute(
@@ -80,7 +82,7 @@ def _entity(engine: Engine, name: str, *, kind: str = "person") -> str:
                 entity_id=entity_id,
                 principal_id=P,
                 entity_type=kind,
-                canonical_name=name,
+                canonical_name=name if canonical is None else canonical,
                 display_name=name,
             )
         )
@@ -400,3 +402,23 @@ def test_coverage_dry_run_and_mention_sample_are_counts_and_pseudonyms_only(
     rendered = repr((dry, sample))
     for secret in ("Somebody", "Jo Sample", world["task"], world["jo"]):
         assert secret not in rendered
+
+
+def test_a_normalized_canonical_name_never_makes_a_lowercase_mention(
+    migrated_engine: Engine, world: dict[str, str]
+) -> None:
+    """Production shape: the canonical name is stored case-folded, unlike the
+    display name; the loader keeps it out of the mention dictionary."""
+    wombat = _entity(migrated_engine, "Wombatco", kind="organization", canonical="wombatco")
+    verb = _task(migrated_engine, "Files", "we will wombatco the files")
+    name = _task(migrated_engine, "Hiring", "we hired Wombatco today")
+    _chunk(migrated_engine, Kind.TASK, verb, "1")
+    _chunk(migrated_engine, Kind.TASK, name, "1")
+    with migrated_engine.begin() as connection:
+        entries = SqlEntityLinkStore(connection).directory(P)
+    held = {(e.value, e.as_written) for e in entries if e.entity_id == wombat}
+    assert held == {("Wombatco", True), ("wombatco", False)}
+    _pass(migrated_engine).run(P)
+    linked = {(s, e) for k, s, e, r, _ in _links(migrated_engine) if r == "mention"}
+    assert (name, wombat) in linked
+    assert (verb, wombat) not in linked

@@ -444,9 +444,23 @@ class SqlEntityLinkStore:
             ).where(owner.c.entity_type.in_(_DIRECTORY_TYPES), owner.c.status == _ACTIVE)
         )
         for row in rows:
-            for value in {row.display_name, row.canonical_name}:
+            found.append(
+                DirectoryEntry(
+                    row.entity_id, row.entity_type, row.status, KeyKind.NAME, row.display_name
+                )
+            )
+            if row.canonical_name != row.display_name:
+                # Stored normalized (case-folded, no diacritics): an exact-name key,
+                # never a mention spelling (`DirectoryEntry.as_written`).
                 found.append(
-                    DirectoryEntry(row.entity_id, row.entity_type, row.status, KeyKind.NAME, value)
+                    DirectoryEntry(
+                        row.entity_id,
+                        row.entity_type,
+                        row.status,
+                        KeyKind.NAME,
+                        row.canonical_name,
+                        as_written=False,
+                    )
                 )
         for table, value_column, kind in (
             (entity_names, "display_value", KeyKind.NAME),

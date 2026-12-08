@@ -31,12 +31,13 @@ refuse an extraction-plus-grading worst case above 500 calls per hour, and a
 single-group run needs). A run is all its calls or nothing (chunks x item
 groups):
 
-* more than `MY_PA_PREP_GRADING_MAX_CALLS` (the off-hours allowance, the
-  largest): recorded given up at once, reason `over_budget` with the calls it
-  needs (`runs_over_budget`, B-4), and left out of later passes; each pass first
-  reopens the `over_budget` rows the allowance now covers;
-* more than this pass's allowance (a daytime pass): skipped
-  (`run_exceeds_allowance`) for an off-hours pass;
+* more than the largest allowance any pass can have (the off-hours or the
+  daytime allowance, whichever is larger; D-3): recorded given up at once,
+  reason `over_budget` with the calls it needs (`runs_over_budget`, B-4), and
+  left out of later passes; each pass first reopens the `over_budget` rows the
+  largest allowance now covers, keeping the key's earlier counted attempts (D-5);
+* more than this pass's allowance (the smaller of the two): skipped
+  (`run_exceeds_allowance`) for a pass with the larger one;
 * more than what is left of the allowance: skipped (`budget_exhausted`) and
   the pass goes on, so a smaller run behind it can still be graded (B-1).
 
@@ -153,6 +154,11 @@ class PrepGradingBudget:
     deadline: timedelta
     max_attempts: int = DEFAULT_GRADING_MAX_ATTEMPTS
 
+    @property
+    def largest_allowance(self) -> int:
+        """D-3: the most calls any pass (off-hours or daytime) may make."""
+        return max(self.max_calls, self.daytime_max_calls)
+
 
 @dataclass(slots=True)
 class PrepGradingReport:
@@ -262,7 +268,7 @@ class PrepGradingSweep:
                 chunks, truncated = grading_chunks(text)
                 groups = group_items(titles)
                 calls = len(chunks) * len(groups)
-                if calls > budget.max_calls:
+                if calls > budget.largest_allowance:
                     # B-4: no pass can grade it; record it, visibly, as given up.
                     self._fail(
                         principal_id, item.candidate, "over_budget", report, calls_needed=calls
@@ -293,7 +299,7 @@ class PrepGradingSweep:
                 principal_id,
                 model=self._judge_model,
                 prompt_version=GRADE_PROMPT_VERSION,
-                max_calls=self._budget.max_calls,
+                max_calls=self._budget.largest_allowance,
             )
         if reopened:
             report.add("over_budget_reopened", reopened)

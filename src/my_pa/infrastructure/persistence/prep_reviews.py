@@ -18,7 +18,19 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any, Final
 
-from sqlalchemy import Column, Connection, Row, Table, and_, case, delete, exists, select, update
+from sqlalchemy import (
+    Column,
+    Connection,
+    Row,
+    Table,
+    and_,
+    case,
+    delete,
+    exists,
+    func,
+    select,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from my_pa.contracts.ports import (
@@ -227,6 +239,25 @@ class SqlPrepReviewRepository(PrepReviewRepository):
                         prep_grading_failures.c.model == model,
                         prep_grading_failures.c.prompt_version == prompt_version,
                         prep_grading_failures.c.gave_up,
+                    )
+                ),
+                # D-1 (cycle 2): a run whose grades already pair (a local and a
+                # client grade on one transcript version) or that the operator
+                # ruled is never regraded on a newer version, so a settled or
+                # disputed pair is never displaced by a lone new local grade.
+                ~exists(
+                    select(graded.c.transcript_id)
+                    .where(
+                        graded.c.run_id == prep_runs.c.run_id,
+                        matching_partition_criterion(graded, prep_runs),
+                    )
+                    .group_by(graded.c.transcript_id)
+                    .having(func.count(func.distinct(graded.c.grader_kind)) >= 2)
+                ),
+                ~exists(
+                    select(prep_review_rulings.c.ruling_id).where(
+                        prep_review_rulings.c.run_id == prep_runs.c.run_id,
+                        matching_partition_criterion(prep_review_rulings, prep_runs),
                     )
                 ),
             )
@@ -460,13 +491,27 @@ class SqlPrepReviewRepository(PrepReviewRepository):
     def reopen_over_budget(
         self, principal_id: str, *, model: str, prompt_version: str, max_calls: int
     ) -> int:
+        # D-5: reopening takes back only the `over_budget` count itself. A key
+        # whose only count it was is deleted; one with earlier counted attempts
+        # keeps them, given up no longer, and is not reopened again.
+        reopenable = (
+            partition_criterion(prep_grading_failures, capture_context(principal_id)),
+            prep_grading_failures.c.model == model,
+            prep_grading_failures.c.prompt_version == prompt_version,
+            prep_grading_failures.c.failure_reason == "over_budget",
+            prep_grading_failures.c.gave_up,
+            prep_grading_failures.c.calls_needed <= max_calls,
+        )
         deleted = self._connection.execute(
-            delete(prep_grading_failures).where(
-                partition_criterion(prep_grading_failures, capture_context(principal_id)),
-                prep_grading_failures.c.model == model,
-                prep_grading_failures.c.prompt_version == prompt_version,
-                prep_grading_failures.c.failure_reason == "over_budget",
-                prep_grading_failures.c.calls_needed <= max_calls,
+            delete(prep_grading_failures).where(*reopenable, prep_grading_failures.c.attempts <= 1)
+        )
+        kept = self._connection.execute(
+            update(prep_grading_failures)
+            .where(*reopenable, prep_grading_failures.c.attempts > 1)
+            .values(
+                attempts=prep_grading_failures.c.attempts - 1,
+                gave_up=False,
+                calls_needed=None,
             )
         )
-        return int(deleted.rowcount or 0)
+        return int(deleted.rowcount or 0) + int(kept.rowcount or 0)

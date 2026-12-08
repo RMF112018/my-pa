@@ -668,7 +668,10 @@ class PrepReviews:
             **_formatted(document),
         }
         unsealed = is_unsealed(
-            [_stored(grade) for grade in run.grades], now=now, deadline=self._deadline
+            [_stored(grade) for grade in run.grades],
+            now=now,
+            deadline=self._deadline,
+            transcript_id=run.candidate.transcript_id,
         )
         found["sealed"] = not unsealed
         if unsealed:

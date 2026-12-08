@@ -532,15 +532,54 @@ class StoredGrade:
     transcript_id: str = ""
 
 
-def is_unsealed(grades: Sequence[StoredGrade], *, now: datetime, deadline: timedelta) -> bool:
-    """AC4.2: both kinds graded, or the deadline passed since the first grade."""
+def is_unsealed(
+    grades: Sequence[StoredGrade],
+    *,
+    now: datetime,
+    deadline: timedelta,
+    transcript_id: str | None = None,
+) -> bool:
+    """AC4.2: both kinds graded one transcript version, or the deadline passed.
+
+    The deadline runs from the run's first grade on any version; the two kinds
+    must have graded the version `reconciled_grades` picks (cycle 2, D-1).
+    """
     if not grades:
         return False
-    kinds = {grade.grader_kind for grade in grades}
+    kinds = {grade.grader_kind for grade in reconciled_grades(grades, transcript_id)}
     if kinds >= {GraderKind.LOCAL_JUDGE, GraderKind.CLIENT}:
         return True
     first = min(grade.created_at for grade in grades)
     return now >= first + deadline
+
+
+def reconciled_grades(
+    grades: Sequence[StoredGrade], transcript_id: str | None
+) -> list[StoredGrade]:
+    """The one transcript version's grades a run is reconciled on (N-5, D-1).
+
+    The current version (`transcript_id`) when both kinds graded it; else the
+    latest version both kinds graded, so a settled or disputed pair is never
+    displaced by a lone grade on a newer transcript; else the current
+    version's grades; else all of them.
+    """
+    if transcript_id is None:
+        return list(grades)
+    by_version: dict[str, list[StoredGrade]] = {}
+    for grade in grades:
+        by_version.setdefault(grade.transcript_id, []).append(grade)
+    both = {GraderKind.LOCAL_JUDGE, GraderKind.CLIENT}
+    paired = [
+        version
+        for version in by_version.values()
+        if {grade.grader_kind for grade in version} >= both
+    ]
+    current = by_version.get(transcript_id, [])
+    if {grade.grader_kind for grade in current} >= both:
+        return current
+    if paired:
+        return max(paired, key=lambda version: max(grade.created_at for grade in version))
+    return current or list(grades)
 
 
 def _newest(grades: Sequence[StoredGrade], kind: GraderKind) -> StoredGrade | None:
@@ -594,12 +633,15 @@ def reconcile(
     the answer is the rule and `sealed` and nothing else (N-1: neither whether
     a grade exists nor when it was written).
 
-    N-5: only the grades of one transcript version are reconciled, those of
-    `transcript_id` (the current one) when any exists, and an operator ruling
-    settles the run whatever grades land after it.
+    N-5 and D-1: only the grades of one transcript version are reconciled
+    (`reconciled_grades`): the current version when both kinds graded it, else
+    the latest version both kinds graded, else the current version's grades.
+    An operator ruling settles the run whatever grades land after it.
     """
     document: dict[str, object] = {"rule": RECONCILE_RULE}
-    if not grades or not is_unsealed(grades, now=now, deadline=deadline):
+    if not grades or not is_unsealed(
+        grades, now=now, deadline=deadline, transcript_id=transcript_id
+    ):
         return {**document, "state": ReconciliationState.SEALED.value}
     first = min(grade.created_at for grade in grades)
     document = {
@@ -607,9 +649,7 @@ def reconcile(
         "deadline_at": first + deadline,
         "grades_received": len({grade.grader_kind for grade in grades}),
     }
-    current = [
-        grade for grade in grades if transcript_id is None or grade.transcript_id == transcript_id
-    ] or list(grades)
+    current = reconciled_grades(grades, transcript_id)
     local = _newest(current, GraderKind.LOCAL_JUDGE)
     client = _newest(current, GraderKind.CLIENT)
     order = {item.item_id: item for item in items}
@@ -912,6 +952,12 @@ def reduce_local_grade(
     listed) when the judge matched it to any item of the run, when another
     group's answer for the same chunk matched the same topic, or when its stamp
     is one a covered or partial verdict cites.
+
+    D-2 (cycle 2): the groups phrase one topic independently, so unmatched
+    topics are deduplicated on (chunk, stamp) as well as on text: a second
+    phrasing at a stamp another topic of the same chunk already holds is the
+    same topic, and a topic at a (chunk, stamp) any group matched to an item is
+    anticipated whatever its wording.
     """
     order = [_RANK_VERDICT[rank] for rank in range(3)]
     verdicts: list[ItemVerdict] = []
@@ -930,6 +976,11 @@ def reduce_local_grade(
         for topic, _seconds, _importance, matched, chunk in draft.topics
         if matched is not None and matched in draft.ordinals
     }
+    matched_at = {
+        (chunk, seconds)
+        for _topic, seconds, _importance, matched, chunk in draft.topics
+        if matched is not None and matched in draft.ordinals
+    }
     cited = {
         span.start_seconds
         for answer in draft.answers.values()
@@ -937,14 +988,18 @@ def reduce_local_grade(
         for span in answer.spans
     }
     topics: dict[str, Unanticipated] = {}
+    stamped: dict[tuple[int, int], str] = {}  # (chunk, stamp) -> the topic holding it
     for topic, seconds, importance, matched, chunk in draft.topics:
         key = topic.casefold()
         if (
             (matched is not None and matched in draft.ordinals)
             or (chunk, key) in matched_in_chunk
+            or (chunk, seconds) in matched_at
             or seconds in cited
         ):
             continue  # anticipated by an item of the run, not a miss
+        key = stamped.get((chunk, seconds), key)  # another phrasing of a held topic
+        stamped.setdefault((chunk, seconds), key)
         held = topics.get(key)
         if held is None:
             if len(topics) < MAX_LOCAL_UNANTICIPATED:

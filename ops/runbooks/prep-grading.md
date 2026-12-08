@@ -79,7 +79,10 @@ One bounded pass per interval, under its own advisory lock
 1. **Eligible runs:** record-ready, gradable (the run's prep is still the
    Meeting's current prep), not closed (no grade older than the deadline), no
    local grade under the ledger key (run, current transcript version, judge
-   model, `prep-grade-v1`), not given up. These exclusions are applied in the
+   model, `prep-grade-v1`), not given up, and not already paired or ruled: a
+   run with a local and a client grade on one transcript version, or with an
+   operator ruling, is never regraded, so a new transcript version (or a new
+   model or prompt) never displaces a settled or disputed pair. These exclusions are applied in the
    query before its limit, so given-up and already-graded runs never fill the
    window. Oldest Meeting first; untried runs before failed ones (fewer counted
    failures first). At most 40 runs a pass.
@@ -93,7 +96,10 @@ One bounded pass per interval, under its own advisory lock
    verdict over the chunks; a topic is anticipated (dropped from the
    unanticipated list) when any group matched it to an item, when another group
    of the same chunk matched the same topic, or when its stamp is a span some
-   item was graded `covered` or `partial` on. `useful` is
+   item was graded `covered` or `partial` on. Because each group phrases a
+   topic on its own, unmatched topics are deduplicated on (chunk, stamp) as well
+   as on text, and a topic at a (chunk, stamp) any group matched to an item is
+   anticipated whatever its wording. `useful` is
    `prep_grade_useful_v1`: 1 + 4 x the mean of precision and recall, rounded half
    up.
 3. **Spans.** A stamp that is not an utterance line of its chunk is dropped and
@@ -115,10 +121,12 @@ One bounded pass per interval, under its own advisory lock
    is a counted failure; after `MY_PA_PREP_GRADING_MAX_ATTEMPTS` the key gives
    up. A new model or prompt version is a new key.
 5. **Allowance.** A run is all its calls or nothing. Its calls are chunks x item
-   groups. One needing more than `MY_PA_PREP_GRADING_MAX_CALLS` is recorded given
-   up at once with reason `over_budget` and the calls it needs
-   (`runs_over_budget`); each pass reopens those that now fit the allowance
-   (`over_budget_reopened`). The floor of 60 covers every single-group run (at
+   groups. One needing more than the largest allowance any pass can have
+   (`MY_PA_PREP_GRADING_MAX_CALLS` or `MY_PA_PREP_GRADING_DAYTIME_MAX_CALLS`,
+   whichever is larger) is recorded given up at once with reason `over_budget`
+   and the calls it needs (`runs_over_budget`); each pass reopens those that now
+   fit (`over_budget_reopened`). Reopening takes back only the `over_budget`
+   count: a key's earlier counted attempts stand. The floor of 60 covers every single-group run (at
    most 60 chunks); a run with more items than one group holds needs up to 60 x
    groups calls, so to grade a large meeting raise `MAX_CALLS` (within the
    combined cap, §Budget) and the next pass reopens it. One that fits the
@@ -180,8 +188,8 @@ manager files, not in this repository).
 
 `prep.review.read {run_id}` answers `state` and, once unsealed, the grades, the
 item agreement, the settled verdicts and the metrics. A run is **unsealed** when
-both a local and a client grade exist, or `MY_PA_PREP_REVIEW_DEADLINE_HOURS` have
-passed since its first grade. Sealed, the answer is `{rule, state: "sealed"}`
+a local and a client grade exist on the transcript version it is reconciled on
+(§6), or `MY_PA_PREP_REVIEW_DEADLINE_HOURS` have passed since its first grade. Sealed, the answer is `{rule, state: "sealed"}`
 and nothing else -- the same with no grade or one, so it reveals neither a
 grade's existence nor its time -- for the prep client and the reviewer alike
 (AC4.2). Unsealed, it adds the deadline and how many grader kinds answered.
@@ -198,8 +206,12 @@ Derived on every read (`prep_reconcile_v1`), never stored:
 - a ruling: **settled** (`operator_ruling`); a ruling takes precedence over
   any grade that lands after it.
 
-Only grades on the run's current transcript version are reconciled together;
-a grade on an earlier version is kept but never paired with a newer one.
+Grades pair only within one transcript version. The run is reconciled on its
+current version when both kinds graded it, else on the latest version both
+kinds graded (a re-versioned transcript never turns a settled or disputed pair
+into `single_grader`, and a disputed run stays disputed until ruled), else on
+the current version's grades. A local grade on one version and a client grade
+on another are never paired: the run stays sealed until the deadline or a pair.
 
 The local judge's topics are the settled unanticipated list. Metrics:
 precision = (covered + 1/2 partial) / expected items; recall = anticipated /

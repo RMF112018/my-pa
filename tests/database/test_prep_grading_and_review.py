@@ -252,6 +252,31 @@ class GradeWorld(World):
         run = self.ok("prep.run.submit", _items(meeting_id), client=client)["run"]
         return str(run["run_id"])
 
+    def reattach(self, run_id: str, transcript: str, *, version: int) -> None:
+        """A new version of the run's Meeting transcript (the current one from now on)."""
+        meeting_id = self.run_meeting(run_id)
+        data = transcript.encode()
+        relative = f"{meeting_id}/transcript-v{version}.md"
+        (self.root / PREFIX / relative).write_bytes(data)
+        self.ok(
+            "meetings.transcript.attach",
+            {
+                "meeting_id": meeting_id,
+                "workspace_path": relative,
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "size_bytes": len(data),
+                "format": "timestamped_md_v1",
+                "recording": {
+                    "source": "plaud",
+                    "source_recording_id": f"rec-{meeting_id}",
+                    "source_version": version,
+                    "started_at": "2026-12-01T15:00:00Z",
+                    "duration_ms": 240_000,
+                    "language": "en-US",
+                },
+            },
+        )
+
     def items(self, run_id: str) -> list[str]:
         meeting = self.run_meeting(run_id)
         runs = self.ok("prep.run.read", {"meeting_id": meeting})["runs"]
@@ -570,6 +595,33 @@ def test_a_run_over_the_whole_allowance_is_recorded_and_reopened_when_it_fits(
     assert (counts["over_budget_reopened"], counts["runs_graded"]) == (1, 1)
 
 
+def test_over_budget_is_measured_against_the_largest_allowance(world: GradeWorld) -> None:
+    """D-3 (cycle 2): a daytime allowance larger than the off-hours one is a pass it can fit."""
+    run_id = world.ready("2026-12-01T15:00:00Z", transcript=_long_transcript(36))
+    counts = world.grade(max_calls=30, daytime_max_calls=60)
+    assert counts.get("runs_over_budget", 0) == 0
+    assert counts["run_exceeds_allowance"] == 1  # an off-hours pass: skipped, not given up
+    assert _failure(world, run_id) is None
+
+
+def test_reopening_an_over_budget_run_keeps_its_earlier_counted_attempts(
+    world: GradeWorld,
+) -> None:
+    """D-5 (cycle 2): the reopen takes back only the `over_budget` count itself."""
+    run_id = world.ready(
+        "2026-12-01T15:00:00Z", transcript=_long_transcript(36, mark={2: "POISON"})
+    )
+    world.model.poison = ("POISON",)
+    assert world.grade()["model_call_failed"] == 1
+    assert _failure(world, run_id) == (1, False, "model_call_failed")
+    assert world.grade(max_calls=30)["runs_over_budget"] == 1
+    assert _failure(world, run_id) == (2, True, "over_budget")
+    counts = world.grade(max_calls=90)
+    assert counts["over_budget_reopened"] == 1
+    # The earlier counted failure stands; the poisoned call counts a second one.
+    assert _failure(world, run_id) == (2, False, "model_call_failed")
+
+
 def test_given_up_runs_never_starve_the_candidate_window(
     world: GradeWorld, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -791,7 +843,8 @@ def test_a_local_caller_reviews_nothing(world: GradeWorld) -> None:
 
 
 def test_a_ruling_stands_whatever_grade_lands_after_it(world: GradeWorld) -> None:
-    """N-5: a later local grade (a new prompt version) never sets the ruling aside."""
+    """N-5: the ruling stands; D-1 (cycle 2): a ruled run is never regraded, even under
+    a new ledger key (the domain precedence for a grade landing anyway is unit-tested)."""
     run_id = world.ready("2026-12-01T15:00:00Z")
     world.grade()
     lease_id = _lease(world, CHATGPT_CLIENT)["lease"]["lease_id"]
@@ -807,8 +860,8 @@ def test_a_ruling_stands_whatever_grade_lands_after_it(world: GradeWorld) -> Non
         ],
     }
     world.ruled(ruling)
-    world.judge_model = "judge:other"  # a new ledger key: a second local grade lands
-    assert world.grade()["runs_graded"] == 1
+    world.judge_model = "judge:other"  # a new ledger key
+    assert world.grade().get("runs_graded", 0) == 0
     review = _review(world, run_id)
     assert (review["state"], review["settled_by"]) == ("settled", "operator_ruling")
 
@@ -943,6 +996,37 @@ def test_a_disagreement_is_disputed_until_the_operator_rules(world: GradeWorld) 
     assert ruled["metrics"]["precision"] == 0.75  # (1 + 0.5) / 2
     assert world.ruled(ruling)["outcome"] == "replayed"
     assert world.ok("prep.review.disputes", {})["disputes"] == []
+
+
+def test_a_disputed_run_stays_disputed_when_its_transcript_is_reversioned(
+    world: GradeWorld,
+) -> None:
+    """D-1 (cycle 2), the reviewer's scenario: a new transcript version within the
+    deadline never regrades a paired run, so the dispute stands until it is ruled."""
+    run_id = world.ready("2026-12-01T15:00:00Z")
+    world.grade()
+    lease_id = _lease(world, CHATGPT_CLIENT)["lease"]["lease_id"]
+    items = world.items(run_id)
+    _submit(world, CHATGPT_CLIENT, lease_id, _client_grade(items, crane="partial"))
+    assert _review(world, run_id)["state"] == "disputed"
+    world.now = NOW + timedelta(hours=4)
+    world.reattach(run_id, TRANSCRIPT + "[00:04:40] Speaker A: a late correction\n", version=2)
+    assert world.grade().get("runs_graded", 0) == 0  # the pair is never displaced
+    review = _review(world, run_id)
+    assert (review["state"], review["sealed"]) == ("disputed", False)
+    disputes = world.ok("prep.review.disputes", {}, client=CHATGPT_CLIENT)
+    assert [entry["run_id"] for entry in disputes["disputes"]] == [run_id]
+    ruled = world.ruled(
+        {
+            "run_id": run_id,
+            "verdicts": [
+                {"item_id": items[0], "verdict": "covered"},
+                {"item_id": items[1], "verdict": "partial"},
+                {"item_id": items[2], "verdict": "not_covered"},
+            ],
+        }
+    )
+    assert (ruled["outcome"], ruled["settled_by"]) == ("ruled", "operator_ruling")
 
 
 def test_an_agreeing_run_cannot_be_ruled(world: GradeWorld) -> None:

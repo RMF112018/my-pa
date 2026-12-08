@@ -353,8 +353,8 @@ def test_a_ruling_stands_even_when_the_grades_now_agree() -> None:
     assert "agreement" in found
 
 
-def test_only_the_current_transcripts_grades_are_reconciled() -> None:
-    """N-5: a newer local grade on another transcript version is not paired with the client's."""
+def test_only_one_transcript_versions_grades_are_reconciled() -> None:
+    """N-5 and D-1: grades pair within one version; a lone newer grade never displaces a pair."""
     disagreeing = {A: Verdict.NOT_COVERED, B: Verdict.NOT_COVERED, C: Verdict.NOT_COVERED}
     old_local = _stored(GraderKind.LOCAL_JUDGE, AGREED, useful=4, transcript="mtr_old00001")
     new_local = _stored(
@@ -386,8 +386,57 @@ def test_only_the_current_transcripts_grades_are_reconciled() -> None:
         deadline=DEADLINE,
         transcript_id="mtr_new00001",
     )
-    # Only the new version's local grade: it settles alone, never against the old client grade.
-    assert (on_new["state"], on_new["settled_by"]) == ("settled", "single_grader")
+    # The new version has a local grade only: the old pair still reconciles (D-1),
+    # never the new local grade alone nor paired with the old client grade.
+    assert (on_new["state"], on_new["settled_by"]) == ("settled", "agreement")
+    assert on_new["agreement"]["useful"]["local"] == 4  # type: ignore[index]
+
+
+def test_a_disputed_pair_stays_disputed_after_a_reversion() -> None:
+    """D-1, the reviewer's case: disputed on T1, a T2 local grade at hour 4: still disputed."""
+    disagreeing = {A: Verdict.COVERED, B: Verdict.NOT_COVERED, C: Verdict.NOT_COVERED}
+    local = _stored(GraderKind.LOCAL_JUDGE, AGREED, useful=4, transcript="mtr_t1")
+    client = _stored(GraderKind.CLIENT, disagreeing, useful=2, transcript="mtr_t1")
+    newer = _stored(
+        GraderKind.LOCAL_JUDGE,
+        AGREED,
+        useful=4,
+        at=T0 + timedelta(hours=4),
+        transcript="mtr_t2",
+        grade_id="pgrd_syntheticnewer",
+    )
+    found = reconcile(
+        ITEMS,
+        [local, client, newer],
+        ruling=None,
+        ruling_useful=None,
+        now=T0 + timedelta(hours=5),
+        deadline=DEADLINE,
+        transcript_id="mtr_t2",
+    )
+    assert found["state"] == "disputed"
+
+
+def test_kinds_split_across_versions_stay_sealed_until_the_deadline() -> None:
+    """D-1: a local grade on T1 and a client grade on T2 are never paired; sealed until due."""
+    local = _stored(GraderKind.LOCAL_JUDGE, AGREED, useful=4, transcript="mtr_t1")
+    client = _stored(
+        GraderKind.CLIENT, AGREED, useful=4, at=T0 + timedelta(hours=1), transcript="mtr_t2"
+    )
+    grades = [local, client]
+    assert not is_unsealed(
+        grades, now=T0 + timedelta(hours=2), deadline=DEADLINE, transcript_id="mtr_t2"
+    )
+    sealed = reconcile(
+        ITEMS,
+        grades,
+        ruling=None,
+        ruling_useful=None,
+        now=T0 + timedelta(hours=2),
+        deadline=DEADLINE,
+        transcript_id="mtr_t2",
+    )
+    assert sealed == {"rule": "prep_reconcile_v1", "state": "sealed"}
 
 
 def test_a_topic_one_group_misses_and_another_group_covers_is_anticipated() -> None:
@@ -449,4 +498,46 @@ def test_a_topic_another_group_matched_in_the_same_chunk_is_anticipated() -> Non
         with_topics=True,
         chunk=3,
     )
+    assert reduce_local_grade(draft)[1] == ()
+
+
+def test_two_phrasings_of_one_topic_at_one_stamp_count_once() -> None:
+    """D-2 (cycle 2), the reviewer's case: "pour date" and "pour timing" at one stamp."""
+    draft = LocalGradeDraft(ordinals={1: A, 2: B})
+    utterances = frozenset({5, 70, 140})
+    for group, phrasing in (([1], "Crane pad pour date"), ([2], "Crane pad pour timing")):
+        parse_grade_output(
+            {
+                "items": [],
+                "topics": [{"topic": phrasing, "stamp": "00:02:20", "matches_ordinal": None}],
+            },
+            draft,
+            group=group,
+            utterances=utterances,
+            with_topics=True,
+            chunk=0,
+        )
+    topics = reduce_local_grade(draft)[1]
+    assert [topic.topic for topic in topics] == ["Crane pad pour date"]
+
+
+def test_a_phrasing_at_a_stamp_another_group_matched_is_anticipated() -> None:
+    """D-2: group 2 matched its phrasing to an item, so group 1's other phrasing is no miss."""
+    draft = LocalGradeDraft(ordinals={1: A, 2: B})
+    utterances = frozenset({5, 70, 140})
+    for group, phrasing, matched in (
+        ([1], "Crane pad pour date", None),
+        ([2], "Crane pad pour timing", 2),
+    ):
+        parse_grade_output(
+            {
+                "items": [],
+                "topics": [{"topic": phrasing, "stamp": "00:02:20", "matches_ordinal": matched}],
+            },
+            draft,
+            group=group,
+            utterances=utterances,
+            with_topics=True,
+            chunk=0,
+        )
     assert reduce_local_grade(draft)[1] == ()

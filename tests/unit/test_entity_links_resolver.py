@@ -278,16 +278,28 @@ def test_each_scope_digest_moves_only_when_a_key_of_its_scope_does() -> None:
     assert moved[:2] == (email, person) and moved[2] != name
 
 
-def test_each_kind_reads_the_digest_of_its_registered_scope() -> None:
+def test_each_kind_reads_the_digest_of_its_registered_scopes() -> None:
+    """A kind of one scope reads that scope's digest unchanged (ELR-1's standup
+    items keep theirs); a kind of several reads a digest distinct from each."""
     directory = _directory()
-    email, person, _ = _scopes(directory)
-    assert {k: directory.digest_for(k) for k in LINKED_KINDS} == {
-        Kind.COMMUNICATION_MESSAGE: email,
-        Kind.MEETING: email,
-        Kind.MEETING_TRANSCRIPT: person,
-        Kind.MEETING_NOTE: person,
-        Kind.STANDUP_ITEM: person,
-    }
+    email, person, name = _scopes(directory)
+    digests = {k: directory.digest_for(k) for k in LINKED_KINDS}
+    assert digests[Kind.STANDUP_ITEM] == person
+    for kind in (
+        Kind.CONSTRAINT,
+        Kind.TASK,
+        Kind.CAPTURE,
+        Kind.KNOWLEDGE_ASSERTION,
+        Kind.MEETING_PREP,
+        Kind.INTELLIGENCE_ARTIFACT,
+        Kind.SCHEDULE_ACTIVITY,
+    ):
+        assert digests[kind] == name
+    assert digests[Kind.COMMUNICATION_MESSAGE] == digests[Kind.MEETING]
+    assert digests[Kind.MEETING_TRANSCRIPT] == digests[Kind.MEETING_NOTE]
+    combined = {digests[Kind.MEETING], digests[Kind.MEETING_NOTE]}
+    assert len(combined) == 2
+    assert combined.isdisjoint({email, person, name})
 
 
 def test_speaker_labels_use_the_transcript_grammar() -> None:
@@ -302,10 +314,10 @@ def test_speaker_labels_use_the_transcript_grammar() -> None:
 
 def test_a_kind_without_links_is_refused() -> None:
     with pytest.raises(ValueError, match="carries no entity links"):
-        resolve(_source(Kind.TASK), _directory())
+        resolve(_source(Kind.ENTITY), _directory())
 
 
-def test_the_registry_holds_exactly_the_four_elr1_resolvers() -> None:
+def test_the_registry_holds_the_elr1_and_elr1b_resolvers() -> None:
     assert (
         set(RESOLVERS)
         == set(LINKED_KINDS)
@@ -314,9 +326,23 @@ def test_the_registry_holds_exactly_the_four_elr1_resolvers() -> None:
             Kind.MEETING,
             Kind.MEETING_TRANSCRIPT,
             Kind.MEETING_NOTE,
+            Kind.MEETING_PREP,
             Kind.STANDUP_ITEM,
+            Kind.CONSTRAINT,
+            Kind.TASK,
+            Kind.CAPTURE,
+            Kind.KNOWLEDGE_ASSERTION,
+            Kind.INTELLIGENCE_ARTIFACT,
+            Kind.SCHEDULE_ACTIVITY,
         }
     )
+    # The ELR-1 kinds keep their single rule first; ELR-1b only appends.
+    assert [len(RESOLVERS[k]) for k in (Kind.STANDUP_ITEM, Kind.MEETING, Kind.CONSTRAINT)] == [
+        1,
+        2,
+        2,
+    ]
+    assert RESOLVERS[Kind.STANDUP_ITEM][0].scope is DirectoryScope.PERSON_NAME
 
 
 def test_a_new_kind_is_one_registered_function_over_the_shared_rules() -> None:

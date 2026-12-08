@@ -459,20 +459,17 @@ def test_coverage_counts_per_kind(migrated_engine: Engine, world: dict[str, str]
     _pass(migrated_engine).run(P)
     with migrated_engine.begin() as connection:
         rows = {row.kind: row for row in SqlEntityLinkStore(connection).coverage(P)}
-    assert set(rows) == {
-        "communication_message",
-        "meeting",
-        "meeting_transcript",
-        "meeting_note",
-        "standup_item",
-    }
+    assert set(rows) == {kind.value for kind in LINKED_KINDS}
     assert (rows["meeting"].sources, rows["meeting"].linked_sources, rows["meeting"].entities) == (
         1,
         1,
         2,
     )
     assert rows["communication_message"].entities == 2
+    assert rows["meeting"].roles == (("attendee", 1, 1), ("organizer", 1, 1))
+    assert rows["meeting_transcript"].roles == (("speaker", 2, 2),)
     assert (rows["meeting_note"].sources, rows["meeting_note"].linked_sources) == (0, 0)
+    assert rows["meeting_note"].roles == ()
 
 
 def test_an_email_key_relinks_only_the_kinds_that_resolve_by_email(
@@ -492,10 +489,24 @@ def test_a_person_name_relinks_only_the_kinds_that_resolve_by_name(
 ) -> None:
     _pass(migrated_engine).run(P)
     _alias(migrated_engine, P, world["jo"], "Joanna Sample")
-    assert sorted(_kinds_seen(migrated_engine)) == ["meeting_transcript", "standup_item"]
-    assert _pass(migrated_engine).run(P).counts["sources_seen"] == 2
-    # An organization's name is outside every ELR-1 kind's scope.
+    # A person name moves the person-name scope (speakers, members) and, since
+    # ELR-1b, the all-names scope every mention kind reads (mail and meetings too).
+    assert sorted(_kinds_seen(migrated_engine)) == [
+        "communication_message",
+        "meeting",
+        "meeting_transcript",
+        "standup_item",
+    ]
+    assert _pass(migrated_engine).run(P).counts["sources_seen"] == 4
+    # An organization's name moves only the kinds with a name rule (mentions):
+    # never the standup item, whose member rule reads person names only.
     _typed_name(migrated_engine, P, world["acme"], "Acme Builders Group")
+    assert sorted(_kinds_seen(migrated_engine)) == [
+        "communication_message",
+        "meeting",
+        "meeting_transcript",
+    ]
+    _pass(migrated_engine).run(P)
     assert _kinds_seen(migrated_engine) == []
     second = _pass(migrated_engine).run(P)
     assert second.counts["sources_seen"] == 0

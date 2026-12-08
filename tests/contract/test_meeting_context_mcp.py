@@ -322,12 +322,16 @@ def test_the_tool_schema_publishes_the_design_bounds() -> None:
         "never split across pages",
         "only mail stored by then",
         "may then repeat or be missed",
+        "ingest was still in progress while the first page was read",
+        "re-reads from the first page",
         "null (unknown, not zero)",
         "scope_changed_restart_required",
         "pulse and history null",
     ):
         assert statement in cursor["description"], statement
-    assert "loop while next_cursor is not null" in properties["per_meeting_limit"]["description"]
+    limit_text = properties["per_meeting_limit"]["description"]
+    assert "loop while next_cursor is not null" in limit_text
+    assert "null on a continuation page that read nothing" in limit_text
     ids = properties["meeting_ids"]
     assert (ids["type"], ids["minItems"], ids["maxItems"], ids["uniqueItems"]) == (
         "array",

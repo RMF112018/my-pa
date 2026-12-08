@@ -157,11 +157,24 @@ and may change between pages). The token (`domain/communications/cursor.py`,
   conversation not yet emitted -- never joins the set, never replaces a
   representative and never moves a conversation ahead of the cursor: the pages
   together are page 1's matched set (`MeetingContextCandidateQuery.seen_by`).
-* *What is not frozen* (stated to clients): a change to a message already
-  stored -- its participants reconciled, its body re-screened -- can still
-  re-rank it between pages, so a conversation may then repeat or be missed.
-  A changed search-text or identifier derivation, or a changed Meeting, is not
-  this case: it is in `s` and restarts.
+* *What is not frozen* (stated to clients; corrective cycle 2, Manager
+  rulings D-1 and D-2):
+
+  - a change to a message already stored -- its participants reconciled, its
+    body re-screened, or its search text re-derived while a re-derivation is
+    running (`s` holds the *set* of search-text versions, so it restarts only
+    when that set changes, not as each row converts) -- can still re-rank it
+    between pages, so a conversation may then repeat or be missed;
+  - mail whose ingest transaction was still in progress while page 1 was read
+    (typically a few seconds: the snapshot's `first_seen_at` is stamped when
+    the transaction starts, the messages commit at its end) is admitted on a
+    later page although page 1 never saw it, and can, rarely, become a pending
+    conversation's representative ahead of the cursor, so that conversation is
+    skipped. No snapshot-visibility check is made (ruled out: text only).
+
+  A client that needs certainty re-reads from page 1. A changed Meeting, a
+  changed identifier version or a new search-text version is not this case:
+  it is in `b` or `s` and restarts.
 * *Binding.* `b`: the capability, the Principal, the Meeting id, the lookback,
   the read instant, the rule versions (address, title terms, ranking, status,
   self address), the identifier version and the automated senders: another

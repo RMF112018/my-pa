@@ -392,9 +392,18 @@
       "reason": "WP-CTXPAGE corrective cycle 1: the cursor and per_meeting_limit descriptions state the frozen-by-storage paging, the per-page truncated_waiting_on_me and the null matched_total (descriptions only; no field added or removed)",
       "section": "tools",
       "to": "d73058c5a0d87fdce9e68cc0d35575e9021605a8cb58510fa2ce23c567e61374"
+    },
+    {
+      "date": "2026-12-08",
+      "from": "d73058c5a0d87fdce9e68cc0d35575e9021605a8cb58510fa2ce23c567e61374",
+      "kind": "changed",
+      "name": "meetings.context.read",
+      "reason": "WP-CTXPAGE corrective cycle 2 (Manager D-1..D-3): the cursor and per_meeting_limit descriptions state the in-flight-ingest and re-derivation exceptions and the null matched_total on an empty contination page (descriptions only)",
+      "section": "tools",
+      "to": "36c0b7f98f103c19e78a40f551a73768e9b64302e7e0ffb2c83c1dba6e204e66"
     }
   ],
-  "seal": "d29ddb871d11f505ae9fb24b7daa6fcbb9f31119b020411ea06762a8c9ccda8d",
+  "seal": "a7925fd3b0989818854ae35363bbef722d60f8363a64505ccdfb6fd6bfa17406",
   "tools": {
     "canvas.workspace.get": "65876ad8f7197a4e8465b3a9019dd234b782f605dfda37d10c1026b660941fb3",
     "canvas.workspace.put": "985bbd6cd28bbaffe0520daa1883b0503a592f4369171a366ca14de8b43a5a8b",
@@ -595,7 +604,7 @@
     "knowledge.reveal": "3b6382065901930ab2bd17a4c5e2f0c03e9a562e73917a77373e9d6cbf9ef580",
     "knowledge.search": "91bfa2a647992147e862a63622fdddada3a845228e80812ab1509836de0a6960",
     "knowledge.semantic_search": "6db604ff9f4bf626d72fb802a169f177a3bda8c5fae96608c1bdfb920a3a953e",
-    "meetings.context.read": "d73058c5a0d87fdce9e68cc0d35575e9021605a8cb58510fa2ce23c567e61374",
+    "meetings.context.read": "36c0b7f98f103c19e78a40f551a73768e9b64302e7e0ffb2c83c1dba6e204e66",
     "meetings.create": "91e75e369dd1b3890f5963a5f8193e94c121292aa1a2365c3d223ca1a93ef4d7",
     "meetings.list": "fd6b857004d8905d125a22fc4afba8ee5121cac22c7d87a34bd9c47ddba18cb2",
     "meetings.notes.read_version": "6d33ed547df8c869cd05db054a28740fd7f0be2d107ab9b64e152441d7b753ea",

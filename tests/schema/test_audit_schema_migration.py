@@ -514,6 +514,9 @@ TABLES_ABOVE: Final[frozenset[str]] = frozenset(
         "prep_review_leases",
         "prep_review_rulings",
         "prep_grading_failures",
+        # WP-ELR-1 stacks the source entity links and their per-source states.
+        "source_entity_links",
+        "source_entity_link_states",
     }
 )
 

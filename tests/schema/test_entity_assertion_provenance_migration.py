@@ -421,6 +421,9 @@ def test_downgrading_one_step_removes_exactly_these_two_tables(migrated_engine: 
         "prep_review_leases",
         "prep_review_rulings",
         "prep_grading_failures",
+        # WP-ELR-1 stacks the source entity links and their per-source states.
+        "source_entity_links",
+        "source_entity_link_states",
     }
     assert {
         "entities",

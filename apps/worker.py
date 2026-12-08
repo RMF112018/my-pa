@@ -153,7 +153,14 @@ accept.
     standup tracking list export found in the files workspace's meeting folders
     as an immutable snapshot (`application.standup_snapshots`), with one
     counts-only `standup_snapshots.run` line. A misconfigured workspace disables
-    this step only (`standup_snapshots.disabled`, `workspace_misconfigured`).
+    this step only (`standup_snapshots.disabled`, `workspace_misconfigured`);
+  - the entity link step (`MY_PA_ENTITY_LINKS_ENABLED`, WP-ELR-1; no local model
+    needed): every `MY_PA_ENTITY_LINKS_INTERVAL_SECONDS` (default 900, and at
+    once on start), under its own lock (`ENTITY_LINKS_LOCK_KEY`, the one
+    `entity_links run` takes), one bounded, model-free pass that resolves which
+    entities each indexed source mentions by exact rules and replaces its rows
+    in `source_entity_links` (`application.entity_links`), with one counts-only
+    `entity_links.run` line. It never fails the step.
 
   Either ingestion step polls at fixed daily slots instead of every interval
   when its `MY_PA_COMMUNICATIONS_INGEST_POLL_AT` or
@@ -229,6 +236,7 @@ from my_pa.application.constraint_signals import (
 )
 from my_pa.application.daily_cycle import DailyCycleRunner
 from my_pa.application.embedding_sweep import IndexSweep, IndexSweepReport
+from my_pa.application.entity_links import EntityLinkPass
 from my_pa.application.ingestion import IngestionLifecycle, IngestRunReport
 from my_pa.application.meeting_notebook_delivery import (
     MeetingNotebookDelivery,
@@ -247,6 +255,7 @@ from my_pa.bootstrap.communications_ingest import (
     ingestion_lifecycle,
     meeting_sync_applier,
 )
+from my_pa.bootstrap.entity_links import ENTITY_LINKS_LOCK_KEY, entity_link_pass
 from my_pa.bootstrap.gateway import local_principal
 from my_pa.bootstrap.local_model import (
     gated_purge,
@@ -749,6 +758,43 @@ def vector_index_steps(settings: Settings, engine: Engine, principal_id: str) ->
     ]
 
 
+def _run_entity_links(links: EntityLinkPass, principal_id: str) -> bool:
+    """Run one WP-ELR-1 link pass without ever failing the step.
+
+    Bounded by `MY_PA_ENTITY_LINKS_MAX_SOURCES` and `_MAX_SECONDS`; a store
+    failure inside the pass is a count in its report, and anything else is one
+    closed line (`entity_links.run` with `run_failed`). The links are derived, so
+    a failed pass is never a reason to retry or alarm.
+    """
+    try:
+        report = links.run(principal_id)
+        _log_line({"event": "entity_links.run", "counts": dict(sorted(report.counts.items()))})
+    except Exception:
+        _log_line({"event": "entity_links.run", "counts": {"run_failed": 1}})
+    return True
+
+
+def entity_links_steps(settings: Settings, engine: Engine, principal_id: str) -> list[IntervalStep]:
+    """The entity link step on the cycles plane: on only with its own switch.
+
+    It needs no local model: the rules are exact and model-free. It is composed
+    after the vector index step, whose sources it reads, on its own lock and
+    interval, so neither ever waits on the other.
+    """
+    if not settings.entity_links_enabled:
+        return []
+    links = entity_link_pass(settings, engine)
+    return [
+        IntervalStep(
+            name="entity_links",
+            event="entity_links",
+            lock_key=ENTITY_LINKS_LOCK_KEY,
+            interval_seconds=settings.entity_links_interval_seconds,
+            run_once=lambda: _run_entity_links(links, principal_id),
+        )
+    ]
+
+
 def prep_extraction_log_fields(report: PrepExtractionReport) -> dict[str, object]:
     """The extraction pass's one line: the judge model, the prompt version and counts.
 
@@ -1015,8 +1061,8 @@ def _run_cycles(args: argparse.Namespace) -> int:
 
     Refused before an engine is built unless `MY_PA_CYCLE_SCHEDULER_ENABLED`,
     `MY_PA_COMMUNICATIONS_INGEST_ENABLED`, `MY_PA_PROJECT_REPORTS_INGEST_ENABLED`,
-    `MY_PA_LOCAL_MODEL_ENABLED`, `MY_PA_MEETING_NOTEBOOKS_ENABLED` or
-    `MY_PA_STANDUP_SNAPSHOTS_ENABLED` is on. The
+    `MY_PA_LOCAL_MODEL_ENABLED`, `MY_PA_MEETING_NOTEBOOKS_ENABLED`,
+    `MY_PA_STANDUP_SNAPSHOTS_ENABLED` or `MY_PA_ENTITY_LINKS_ENABLED` is on. The
     Principal is the fixed local operator (`local_principal`): every remote OAuth client row is
     constrained to it, so it owns ChatLLM's cycles and the ingested
     communications. The daily begin step goes through a minimal
@@ -1033,6 +1079,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
         or settings.local_model_enabled
         or settings.meeting_notebooks_enabled
         or settings.standup_snapshots_enabled
+        or settings.entity_links_enabled
     ):
         print("plane cycles disabled")
         return 2
@@ -1112,6 +1159,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
                 )
             )
         steps.extend(vector_index_steps(settings, engine, local_principal().principal_id))
+        steps.extend(entity_links_steps(settings, engine, local_principal().principal_id))
         steps.extend(prep_extraction_steps(settings, engine, local_principal().principal_id))
         steps.extend(prep_grading_steps(settings, engine, local_principal().principal_id))
         if settings.meeting_notebooks_enabled:

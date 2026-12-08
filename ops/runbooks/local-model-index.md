@@ -50,6 +50,10 @@ messages outranked substantive mail in searches. Rows indexed before that rule a
 removed by the next sweep (`sources_removed`). The per-kind rules live in
 `infrastructure/persistence/embedding_chunks.py`.
 
+Which entities the indexed mail, meetings, transcripts, notes and standup items
+mention is resolved separately, model-free, by the entity link step
+(`MY_PA_ENTITY_LINKS_ENABLED`, WP-ELR-1): see [`entity-links.md`](entity-links.md).
+
 ## 2. Configuration
 
 | Setting | Default | Meaning |

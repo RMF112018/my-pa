@@ -1,0 +1,179 @@
+"""WP-ELR-1: the entity link pass over the shared vector index's sources.
+
+Model-free and deterministic. One pass (`EntityLinkPass.run`):
+
+1. reads the entity directory and builds it under the exact rules
+   (`domain.search.entity_links.EntityDirectory`), with one digest per
+   directory scope; a kind's sources are re-resolved only when the digest of the
+   scope its resolver reads (email keys or person names) moves;
+2. lists the indexed sources of the linked kinds whose links are missing or whose
+   link version or scope digest moved, at most `max_sources`: never-linked sources
+   first, then those whose input moved, then digest-only refreshes, newest first
+   within each;
+3. for each, while `max_seconds` lasts, reads its input through its kind's
+   registered loader, resolves it through its kind's registered resolver
+   (`domain.search.entity_links.RESOLVERS`) and
+   replaces its links and state in one transaction (one source's failure is
+   counted, `source_failed`, and the pass goes on); a source the time budget did
+   not reach is `deferred` to the next pass;
+4. sweeps the links of vanished sources and of entities no longer active.
+
+It writes only `source_entity_links` and `source_entity_link_states`: never an
+entity, an attendee or any identity row. Its report is closed count names and
+integers only, never an address, a name or a source id. A second pass with
+nothing changed lists nothing and writes nothing.
+"""
+
+from __future__ import annotations
+
+import time
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Final, Protocol
+
+from my_pa.domain.common.time import utc_now
+from my_pa.domain.search.entity_links import (
+    LINK_COUNTS,
+    LINKED_KINDS,
+    DirectoryEntry,
+    EntityDirectory,
+    KindCoverage,
+    Link,
+    SourceInput,
+    StaleSource,
+    resolve,
+)
+from my_pa.domain.search.semantic_sources import SemanticSourceKind
+
+__all__ = [
+    "DEFAULT_MAX_SECONDS",
+    "DEFAULT_MAX_SOURCES",
+    "REPORT_COUNTS",
+    "EntityLinkPass",
+    "EntityLinkReport",
+    "EntityLinkSettings",
+    "EntityLinkStore",
+    "coverage_payload",
+]
+
+#: The most sources one pass resolves.
+DEFAULT_MAX_SOURCES: Final = 2000
+#: The longest one pass resolves sources, in seconds (the sweep runs after it).
+DEFAULT_MAX_SECONDS: Final = 120
+
+#: Every count a report may carry: the design's names plus the failure and budget ones.
+REPORT_COUNTS: Final = (*LINK_COUNTS, "deferred", "lookup_failed", "source_failed", "sweep_failed")
+
+
+class EntityLinkStore(Protocol):
+    """The slice of `infrastructure.persistence.entity_links` this pass uses."""
+
+    def directory(self, principal_id: str) -> list[DirectoryEntry]: ...
+
+    def stale_sources(
+        self, principal_id: str, digests: Mapping[SemanticSourceKind, str], limit: int
+    ) -> list[StaleSource]: ...
+
+    def load(self, principal_id: str, source: StaleSource) -> SourceInput: ...
+
+    def replace(
+        self,
+        principal_id: str,
+        source: StaleSource,
+        digest: str,
+        wanted: Sequence[Link],
+        now: datetime,
+    ) -> tuple[int, int]: ...
+
+    def sweep(self, principal_id: str) -> int: ...
+
+    def coverage(self, principal_id: str) -> list[KindCoverage]: ...
+
+
+type Sessions = Callable[[], AbstractContextManager[EntityLinkStore]]
+
+
+@dataclass(frozen=True, slots=True)
+class EntityLinkSettings:
+    """One pass's budget."""
+
+    max_sources: int = DEFAULT_MAX_SOURCES
+    max_seconds: float = float(DEFAULT_MAX_SECONDS)
+
+
+@dataclass(frozen=True, slots=True)
+class EntityLinkReport:
+    """Closed count names and integers only."""
+
+    counts: Mapping[str, int]
+
+
+class EntityLinkPass:
+    """One bounded, idempotent link pass (module docstring)."""
+
+    def __init__(
+        self,
+        *,
+        sessions: Sessions,
+        settings: EntityLinkSettings,
+        clock: Callable[[], datetime] = utc_now,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._sessions = sessions
+        self._settings = settings
+        self._clock = clock
+        self._monotonic = monotonic
+
+    def run(self, principal_id: str) -> EntityLinkReport:
+        started = self._monotonic()
+        counts: Counter[str] = Counter(dict.fromkeys(LINK_COUNTS, 0))
+        try:
+            with self._sessions() as store:
+                now = self._clock()
+                directory = EntityDirectory.build(store.directory(principal_id), now)
+                digests = {kind: directory.digest_for(kind) for kind in LINKED_KINDS}
+                stale = store.stale_sources(principal_id, digests, self._settings.max_sources)
+        except Exception:
+            counts["lookup_failed"] += 1
+            return EntityLinkReport(dict(sorted(counts.items())))
+        for position, source in enumerate(stale):
+            if self._monotonic() - started >= self._settings.max_seconds:
+                counts["deferred"] += len(stale) - position
+                break
+            counts["sources_seen"] += 1
+            try:
+                with self._sessions() as store:
+                    resolution = resolve(store.load(principal_id, source), directory)
+                    written, removed = store.replace(
+                        principal_id, source, digests[source.kind], resolution.links, now
+                    )
+            except Exception:
+                counts["source_failed"] += 1
+                continue
+            counts.update(resolution.counts)
+            counts["sources_linked"] += 1 if resolution.links else 0
+            counts["links_written"] += written
+            counts["links_removed"] += removed
+        try:
+            with self._sessions() as store:
+                counts["links_removed"] += store.sweep(principal_id)
+        except Exception:
+            counts["sweep_failed"] += 1
+        return EntityLinkReport(dict(sorted(counts.items())))
+
+
+def coverage_payload(rows: Sequence[KindCoverage]) -> list[dict[str, object]]:
+    """Counts only, per kind: sources, linked sources, distinct entities and the share."""
+    return [
+        {
+            "source_kind": row.kind,
+            "sources": row.sources,
+            "linked_sources": row.linked_sources,
+            "entities": row.entities,
+            "share": round(row.linked_sources / row.sources, 4) if row.sources else 0.0,
+        }
+        for row in rows
+    ]

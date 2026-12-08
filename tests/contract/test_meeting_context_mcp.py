@@ -319,7 +319,10 @@ def test_the_tool_schema_publishes_the_design_bounds() -> None:
     for statement in (
         "exactly that one Meeting",
         "cursor_requires_single_meeting",
-        "no gap and no repeat",
+        "never split across pages",
+        "only mail stored by then",
+        "may then repeat or be missed",
+        "null (unknown, not zero)",
         "scope_changed_restart_required",
         "pulse and history null",
     ):

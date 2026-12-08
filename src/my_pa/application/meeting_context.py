@@ -143,28 +143,46 @@ and may change between pages). The token (`domain/communications/cursor.py`,
 * *Order.* `_context_order` is already total -- its last key, the message id
   (binary), is unique per Meeting after the collapse -- so no tie-breaker is
   added and no first page changes. A continuation page seeks strictly after the
-  key (`_context_after`), after the collapse, over the same candidate set: a
-  conversation is one representative row, so it is never split across pages
-  nor repeated. It costs what the first page costs (the whole matched set is
-  ranked for `matched_total` and the status summary either way), never more.
-* *Freezing.* Every page reads the first page's window (the read instant is
-  in the token), so mail newer than page 1 is outside it; mail stored later
-  but dated inside the window either sorts after the position (and appears) or
-  before it (and is absent). Nothing shifts a later page.
+  key (`_context_after`), after the collapse: a conversation is one
+  representative row, so it is never split across pages. It costs what the
+  first page costs (the whole matched set is ranked for `matched_total` and
+  the status summary either way), never more.
+* *Freezing (corrective cycle 1, B-1).* Every page reads the first page's
+  window (the read instant is in the token, clamped to no later than the
+  server's now: a client can recompute `b`, so the instant is not trusted to
+  widen the window). And a continuation page admits only messages first
+  stored at or before that instant (their first snapshot's `first_seen_at`;
+  every message has one: `first_snapshot_id` is NOT NULL), **before** the
+  collapse. So mail stored after page 1 -- a new message, or a reply into a
+  conversation not yet emitted -- never joins the set, never replaces a
+  representative and never moves a conversation ahead of the cursor: the pages
+  together are page 1's matched set (`MeetingContextCandidateQuery.seen_by`).
+* *What is not frozen* (stated to clients): a change to a message already
+  stored -- its participants reconciled, its body re-screened -- can still
+  re-rank it between pages, so a conversation may then repeat or be missed.
+  A changed search-text or identifier derivation, or a changed Meeting, is not
+  this case: it is in `s` and restarts.
 * *Binding.* `b`: the capability, the Principal, the Meeting id, the lookback,
   the read instant, the rule versions (address, title terms, ranking, status,
   self address), the identifier version and the automated senders: another
   answers `conflict` / `cursor`. `s`: the grants on `meetings.context.read`
   and the digest of the Meeting's resolved candidate inputs (its keys with
   their bridged spellings, identifiers, counted and distinctive title terms,
-  Project number and window): a change answers `page.cursor_state`
-  `scope_changed_restart_required` with no message, and the client restarts
-  without the cursor. Malformed is `invalid_request` / `cursor`.
+  Project number and window) and of the Principal's search-text versions (a
+  re-derivation re-ranks): a change answers `page.cursor_state`
+  `scope_changed_restart_required` with no message, `matched_total` and
+  `status_summary` null, and the client restarts without the cursor.
+  Malformed is `invalid_request` / `cursor`. The token carries no secret: a
+  client that recomputes `b` can mint one, but only over its own partition.
 * *A continuation page* answers the Meeting core, attendees, provider binding
-  and the communications section exactly as a first page (`matched_total`
-  and `status_summary` over the whole matched set; `truncated`: more remain
-  after this page), with `pulse` and `history` null and `page.continuation`
-  true; neither is read.
+  and the communications section as a first page (`matched_total` and
+  `status_summary` over the frozen matched set; `truncated`: more remain
+  after this page; `status_summary.truncated_waiting_on_me`: a waiting
+  conversation remains after this page, so it is false on the last), with
+  `pulse` and `history` null and `page.continuation` true; neither is read.
+  A continuation page that finds nothing after the cursor answers
+  `matched_total` and `status_summary` null (unknown, never "nothing
+  matched").
 
 **Errors.** A malformed request is `invalid_request` with one SafeDetail token
 naming the field and the rule (WP5-2 V2-3: `meeting_ids_count`,
@@ -588,7 +606,9 @@ class CommunicationsContext:
     window: ContextWindow
     inputs: ContextInputs
     missing: tuple[MissingInput, ...]
-    matched_total: int
+    #: WP-CTXPAGE: `None` on a continuation page that read nothing (a restart,
+    #: or nothing found after the cursor): unknown, never "nothing matched".
+    matched_total: int | None
     truncated: bool
     messages: tuple[ContextMessage, ...]
     coverage: RangeCoverageView
@@ -930,11 +950,18 @@ def _status_summary(
     `finals`: per representative, its conversation's final status and that
     row's staleness (`status_summary(finals_of=...)`). Each matched
     conversation has exactly one representative, so counting the
-    representatives counts the conversations; and the page is the first of
-    them, so a waiting conversation is returned exactly when its
-    representative is.
+    representatives counts the conversations.
+
+    WP-CTXPAGE (corrective cycle 1, N-1): `truncated_waiting_on_me` is per
+    page: a waiting conversation remains *after* this page. The page is the
+    first of the representatives after the cursor (`after_message_ids` on a
+    continuation, the whole set on a first page), so one remains exactly when
+    fewer waiting ones are returned than wait after the cursor.
     """
     matched = page[0].matched_message_ids if page else ()
+    following = matched
+    if page and page[0].after_total is not None:
+        following = page[0].after_message_ids
     # WP-MCS C1 (F-1): counted by value (a C loop over the matched set), not per id.
     counted = Counter(map(finals.get, matched))
     by_status = dict.fromkeys((status.value for status in MailStatus), 0)
@@ -947,12 +974,14 @@ def _status_summary(
         by_status[final] += count
         stale += count if is_stale else 0
     waiting = MailStatus.WAITING_ON_ME.value
-    # The page is the first of the representatives, so a waiting conversation was
-    # cut exactly when fewer waiting ones are returned than are matched.
-    returned_waiting = sum(
-        1 for row in page if (finals.get(row.message_id) or ("", False))[0] == waiting
-    )
-    truncated = by_status[waiting] > returned_waiting
+
+    def waits(message_id: str) -> bool:
+        return (finals.get(message_id) or ("", False))[0] == waiting
+
+    # The page is the first of the representatives after the cursor, so a waiting
+    # conversation remains exactly when fewer are returned than wait after it.
+    returned_waiting = sum(1 for row in page if waits(row.message_id))
+    truncated = sum(1 for m in following if waits(m)) > returned_waiting
     return ContextStatusSummary(
         conversations_total=len(matched),
         by_status=by_status,
@@ -1034,15 +1063,19 @@ def _pulse(
     )
 
 
-def _inputs_digest(asked: MeetingContextCandidateInput | None) -> str:
+def _inputs_digest(
+    asked: MeetingContextCandidateInput | None, search_text_versions: Sequence[str] = ()
+) -> str:
     """WP-CTXPAGE: SHA-256 of what one Meeting asks the candidate statement, ordinal aside.
 
     Everything that decides its candidate set and their order: a change
     re-ranks the set, so an open cursor restarts (`scope_changed_restart_required`).
+    Corrective cycle 1 (N-3): the Principal's search-text versions too, since a
+    re-derivation rewrites the documents the title rank reads.
     """
-    document: object = None
+    document: dict[str, object] = {"search_text_versions": sorted(search_text_versions)}
     if asked is not None:
-        document = {
+        document |= {
             "addresses": sorted([spelling, key] for spelling, key in asked.addresses),
             "distinctive_title_terms": list(asked.distinctive_title_terms),
             "identifiers": sorted([kind, value] for kind, value in asked.identifiers),
@@ -1198,8 +1231,10 @@ class MeetingContextReads:
         cursor's read instant), never re-reads `pulse` or `history`, and
         resumes strictly after the cursor's key.
         """
-        # The window's "now": the first page's read instant on every later page.
-        read_at = now if continuation is None else continuation.position.read_at
+        # The window's "now": the first page's read instant on every later page,
+        # never later than this read's own now (N-6: a client can recompute `b`).
+        # It needs no lower clamp: `lookback_window` never inverts a window.
+        read_at = now if continuation is None else min(continuation.position.read_at, now)
         communications = unit.communications
         versions = ContextVersions(
             search_text_versions=communications.list_search_text_versions(principal_id),
@@ -1269,7 +1304,10 @@ class MeetingContextReads:
         held = grant_digest(grants, reads=MEETING_CONTEXT_READS)
         inputs_of = {meeting.ordinal: meeting for meeting in asked}
         scopes = [
-            scope_digest(held, inputs=_inputs_digest(inputs_of.get(ordinal)))
+            scope_digest(
+                held,
+                inputs=_inputs_digest(inputs_of.get(ordinal), versions.search_text_versions),
+            )
             for ordinal in range(len(plans))
         ]
         cursor_state = None
@@ -1297,6 +1335,8 @@ class MeetingContextReads:
                     limit=limit,
                     automated_senders=self._automated_senders,
                     after=after,
+                    # B-1: a continuation admits only mail stored by page 1's instant.
+                    seen_by=None if continuation is None else read_at,
                 ),
             )
         lanes: Mapping[str, tuple[tuple[str, str], ...]] = {}
@@ -1344,6 +1384,8 @@ class MeetingContextReads:
         for ordinal, plan in enumerate(plans):
             mine = pages[ordinal]
             total = mine[0].matched_total if mine else 0
+            # N-2: a continuation that read nothing knows no total.
+            unknown = continuation is not None and not mine
             # On a continuation page, what follows the cursor; else the whole set.
             remaining = total
             if mine and mine[0].after_total is not None:
@@ -1379,7 +1421,7 @@ class MeetingContextReads:
                         window=plan.window,
                         inputs=plan.inputs,
                         missing=plan.missing,
-                        matched_total=total,
+                        matched_total=None if unknown else total,
                         truncated=remaining > len(mine),
                         messages=tuple(
                             _message(
@@ -1391,7 +1433,11 @@ class MeetingContextReads:
                             for row in mine
                         ),
                         coverage=range_view(summary, plan.window.start, plan.window.end),
-                        status_summary=_status_summary(mine, recorded.finals) if computed else None,
+                        status_summary=(
+                            _status_summary(mine, recorded.finals)
+                            if computed and not unknown
+                            else None
+                        ),
                         next_cursor=next_cursor,
                     ),
                     pulse=pulse[ordinal],

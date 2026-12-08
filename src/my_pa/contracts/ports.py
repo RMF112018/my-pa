@@ -15976,6 +15976,11 @@ class MeetingContextCandidateQuery:
     #: `meeting_context_rank_v2` total order, `(automated, tier, overlap, rank,
     #: message_time, message_id)`, after the collapse; `None` for a first page.
     after: tuple[bool, int, int, int, datetime, str] | None = None
+    #: WP-CTXPAGE corrective cycle 1 (B-1): a continuation page admits only the
+    #: messages whose first snapshot was first seen at or before this instant
+    #: (page 1's read instant), before the collapse, so mail stored after page 1
+    #: never joins the set nor replaces a representative; `None`: no bound.
+    seen_by: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -16004,7 +16009,8 @@ class MeetingContextCandidateRow:
 
     WP-CTXPAGE: `after_total` counts the Meeting's representatives strictly
     after the query's `after` key (the page's and the rest); `None` on a first
-    page, where it would equal `matched_total`.
+    page, where it would equal `matched_total`. `after_message_ids` names them,
+    on a continuation page's first row only.
     """
 
     ordinal: int
@@ -16035,6 +16041,9 @@ class MeetingContextCandidateRow:
     automated: bool = False
     matched_message_ids: tuple[str, ...] = ()
     after_total: int | None = None
+    #: WP-CTXPAGE (N-1): on a continuation page's first row, the ids of every
+    #: representative after the cursor (the page's and the rest); else empty.
+    after_message_ids: tuple[str, ...] = ()
 
 
 class CommunicationsRepository(ABC):
@@ -16565,7 +16574,8 @@ class CommunicationsRepository(ABC):
         at most `query.limit` per Meeting. WP-CTXPAGE: with `query.after`, only
         the representatives strictly after that key (a seek, after the collapse,
         over the same candidate set; `matched_total` and `matched_message_ids`
-        still cover the whole set, the latter on the page's first row).
+        still cover the whole set, the latter on the page's first row). With
+        `query.seen_by`, only messages first seen by then are candidates.
         """
 
     @abstractmethod

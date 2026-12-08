@@ -36,6 +36,7 @@ from typing import Any, Final
 
 import pytest
 
+from my_pa.application.commands import UpdateMeeting
 from my_pa.application.communications_status import CommunicationsRestatus
 from my_pa.application.meeting_context import (
     MeetingContext,
@@ -44,11 +45,17 @@ from my_pa.application.meeting_context import (
     MeetingContextRequest,
     context_payload,
 )
-from my_pa.contracts.ports import MeetingContextCandidateQuery, MeetingContextCandidateRow
+from my_pa.contracts.ports import (
+    IngestSnapshotRecord,
+    IngestSnapshotStatus,
+    MeetingContextCandidateQuery,
+    MeetingContextCandidateRow,
+)
 from my_pa.infrastructure.persistence.communications import SqlCommunicationsRepository
 from tests.database.communications_search_world import NOW, at, unit_of_work
 from tests.database.test_meeting_context_communications import (
     NUMBER,
+    SELF,
     A,
     B,
     Scene,
@@ -315,3 +322,161 @@ def test_the_first_page_is_mains_answer_but_next_cursor_and_page(
     assert isinstance(entry["communications"].pop("next_cursor"), str)  # type: ignore[index]
     golden = json.loads(GOLDEN.read_text(encoding="utf-8"))
     assert _normalized(payload) == golden
+
+
+# ---- corrective cycle 1 ----------------------------------------------------------------------
+
+#: Page 1 is read at NOW; mail stored between pages is first seen here; later pages read at LATER.
+STORED: Final = NOW + timedelta(minutes=5)
+LATER: Final = NOW + timedelta(minutes=10)
+
+
+def stored_late(scene: Scene, day: int) -> None:
+    """Every message dated on `day` from now on is in a snapshot first seen at `STORED`."""
+    w = scene.mail
+    snapshot_id = f"isnp_srch{w.tag}late{day:02d}"
+    with unit_of_work(scene.engine)() as unit:
+        unit.ingestion.insert_snapshot(
+            w.principal_id,
+            IngestSnapshotRecord(
+                snapshot_id=snapshot_id,
+                ingest_source_id=w.source_id,
+                file_sha256="0" * 63 + str(day % 10),
+                byte_count=1024,
+                observed_version_token=None,
+                first_seen_at=STORED,
+            ),
+        )
+        unit.ingestion.finalize_snapshot(
+            w.principal_id,
+            snapshot_id,
+            status=IngestSnapshotStatus.INGESTED,
+            rejection_code=None,
+            parser_version="evidence_v2-1.0",
+        )
+    w.days[day] = snapshot_id
+
+
+def later_pages(
+    scene: Scene, meeting: str, first: MeetingContextAnswer
+) -> list[MeetingContextAnswer]:
+    answers = [first]
+    while (token := one(answers[-1]).communications.next_cursor) is not None:
+        answers.append(read(scene, meeting, token, clock=lambda: LATER, per_meeting_limit=PAGE))
+        assert len(answers) < 50
+    return answers
+
+
+def test_a_reply_stored_between_pages_never_drops_its_conversation(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B-1: a reply into a conversation still ahead neither replaces it nor hides it."""
+    meeting = seed(scene)
+    whole = unbounded(scene, meeting, monkeypatch)
+    first = read(scene, meeting, per_meeting_limit=PAGE)
+    emitted = set(ids(first))
+    pending = [r for r in whole if r.conversation_id and r.message_id not in emitted]
+    target = pending[-1]
+    assert [r.message_id for r in whole].index(target.message_id) >= 2 * PAGE  # page 3
+    stored_late(scene, 20)
+    reply = scene.mail.message(
+        600,
+        subject="Re: Coordination reply",
+        text=f"Reply. Project {NUMBER}.",
+        when=at(20, 23, 59),  # inside the window, ahead of every other message
+        conversation=target.conversation_id,
+        participants=(("from", A), ("to", B)),
+    )
+    # A fresh first page sees it (tier 1, both attendees) as its conversation's representative.
+    assert ids(read(scene, meeting, clock=lambda: LATER, per_meeting_limit=PAGE))[0] == reply
+    answers = later_pages(scene, meeting, first)
+    paged = [m for a in answers for m in ids(a)]
+    assert paged == [row.message_id for row in whole]
+    assert len(paged) == len(set(paged)) == one(first).communications.matched_total
+    assert target.message_id in paged and reply not in paged
+    assert {one(a).communications.matched_total for a in answers} == {REPRESENTATIVES}
+
+
+def test_truncated_waiting_on_me_is_per_page(scene: Scene) -> None:
+    """N-1: a waiting conversation remains after this page; false on the last page."""
+    meeting = seed(scene)
+    for n in range(1, 9):
+        scene.mail.message(
+            700 + n,
+            subject=f"Question {n}",
+            # Half name the Project number (tier 1: the first page), half do not (the last).
+            text=f"Can you confirm by Friday? Project {NUMBER}." if n % 2 else "Can you confirm?",
+            when=at(8, 9, n),
+            participants=(("from", A), ("to", SELF)),
+        )
+    CommunicationsRestatus(unit_of_work=unit_of_work(scene.engine), clock=lambda: NOW).restatus(
+        scene.principal_id
+    )
+    answers = every_page(scene, meeting)
+    sections = [one(a).communications for a in answers]
+
+    def waiting(section: Any) -> int:  # noqa: ANN401
+        return sum(
+            1
+            for m in section.messages
+            if m.status is not None and m.status.conversation.status == "waiting_on_me"
+        )
+
+    per_page = [waiting(s) for s in sections]
+    assert per_page[0] > 0 and per_page[-1] > 0, per_page
+    for k, section in enumerate(sections):
+        summary = section.status_summary
+        assert summary is not None
+        assert summary.waiting_on_me_conversations_total == sum(per_page)
+        assert summary.truncated_waiting_on_me == (sum(per_page[k + 1 :]) > 0)
+    assert sections[-1].status_summary.truncated_waiting_on_me is False  # type: ignore[union-attr]
+
+
+def test_a_batch_cursor_continues_alone(scene: Scene) -> None:
+    """N-7: a batch answer's cursor continues with its Meeting alone, on PostgreSQL."""
+    meeting = seed(scene)
+    other = scene.meeting("other", title="Unrelated", emails=("nobody.ctx@example.test",))
+    batch = reads(scene).read(
+        scene.principal_id,
+        MeetingContextRequest(meeting_ids=(other, meeting), per_meeting_limit=PAGE),
+        grants=(("meetings.context.read", None),),
+    )
+    quiet, cut = batch.meetings
+    assert quiet.communications.next_cursor is None
+    token = cut.communications.next_cursor
+    assert token is not None
+    alone = every_page(scene, meeting)
+    second = read(scene, meeting, token, per_meeting_limit=PAGE)
+    assert second.page.cursor_state is None
+    assert ids(second) == ids(alone[1])
+
+
+def test_changed_grants_restart_on_postgres(scene: Scene) -> None:
+    """N-7: another grant set answers `scope_changed_restart_required`, nothing read."""
+    meeting = seed(scene)
+    token = one(read(scene, meeting, per_meeting_limit=PAGE)).communications.next_cursor
+    answer = reads(scene).read(
+        scene.principal_id,
+        MeetingContextRequest(meeting_ids=(meeting,), cursor=token),
+        grants=(("meetings.context.read", "prep"),),
+    )
+    assert answer.page.cursor_state == "scope_changed_restart_required"
+    section = one(answer).communications
+    assert (section.messages, section.matched_total, section.status_summary) == ((), None, None)
+
+
+def test_a_meeting_edited_between_pages_restarts(scene: Scene) -> None:
+    """N-7: a new identifier in the description changes the inputs digest: restart."""
+    meeting = seed(scene)
+    token = one(read(scene, meeting, per_meeting_limit=PAGE)).communications.next_cursor
+    scene.ok(
+        UpdateMeeting(
+            meeting_id=meeting,
+            expected_version=1,
+            idempotency_key="paging-edit",
+            description="RFI 42 is open.",
+        )
+    )
+    answer = read(scene, meeting, token, per_meeting_limit=PAGE)
+    assert answer.page.cursor_state == "scope_changed_restart_required"
+    assert ids(answer) == []

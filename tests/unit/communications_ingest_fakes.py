@@ -1604,7 +1604,12 @@ class FakeCommunications(CommunicationsRepository):
             for n, row in enumerate(following[: query.limit]):
                 rows.append(
                     replace(
-                        row, after_total=len(following), matched_message_ids=ids if n == 0 else ()
+                        row,
+                        after_total=len(following),
+                        matched_message_ids=ids if n == 0 else (),
+                        after_message_ids=(
+                            tuple(r.message_id for r in following) if n == 0 else ()
+                        ),
                     )
                 )
         return tuple(rows)

@@ -217,8 +217,8 @@ def _probe_counts(answer: MeetingContextAnswer) -> list[dict[str, object]]:
             reason.value for message in section.messages for reason in message.matched_by
         )
         pulse = context.pulse
-        # A first page always answers its pulse; only a continuation (never measured) has none.
-        assert pulse is not None  # noqa: S101
+        if pulse is None:  # only a continuation answers none, and none is measured
+            raise RuntimeError("measure-context read a continuation page")
         rfi_states = Counter(rfi.match.state for rfi in pulse.rfis)
         found.append(
             {

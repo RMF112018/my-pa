@@ -416,3 +416,74 @@ def test_a_malformed_context_position(document: object) -> None:
     token = base64.urlsafe_b64encode(raw).decode().rstrip("=")
     with pytest.raises(CursorMalformedError):
         decode_cursor(token, context_position)
+
+
+# ---- corrective cycle 1 --------------------------------------------------------------------
+
+
+def test_a_continuation_that_finds_nothing_knows_no_total() -> None:
+    """N-2: an empty continuation page answers `matched_total` null, never 0."""
+    paging = Paging()
+    first = paging.read(per_meeting_limit=TOTAL - 1)
+    token = _cursor_of(first)
+    paging.f.mail.context_rows = paging.f.mail.context_rows[:-1]  # the last moved away
+    (context,) = paging.read(token).meetings
+    section = context.communications
+    assert (section.messages, section.matched_total, section.status_summary) == ((), None, None)
+    assert (section.truncated, section.next_cursor) == (False, None)
+    (entry,) = context_payload(paging.read(token))["meetings"]  # type: ignore[misc]
+    assert entry["communications"]["matched_total"] is None  # type: ignore[index]
+
+
+def test_a_restart_knows_no_total() -> None:
+    """N-2: `scope_changed_restart_required` answers `matched_total` null."""
+    paging = Paging()
+    token = _cursor_of(paging.read(per_meeting_limit=2))
+    answer = paging.read(token, grants=())
+    assert answer.page.cursor_state == "scope_changed_restart_required"
+    assert answer.meetings[0].communications.matched_total is None
+
+
+def test_a_search_text_rederivation_restarts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """N-3: the Principal's search-text versions are in `s`."""
+    paging = Paging()
+    token = _cursor_of(paging.read(per_meeting_limit=2))
+    communications = type(paging.f.unit.communications)
+    monkeypatch.setattr(
+        communications,
+        "list_search_text_versions",
+        lambda self, principal_id: ("comms_search_text_v2", "comms_search_text_v3"),
+    )
+    answer = paging.read(token)
+    assert answer.page.cursor_state == "scope_changed_restart_required"
+
+
+def test_a_future_read_instant_is_clamped_to_now() -> None:
+    """N-6: a client can recompute `b`; its instant never widens the window past now."""
+    paging = Paging(start=NOW + timedelta(days=2))
+    token = _cursor_of(paging.read(per_meeting_limit=2))
+    assert token is not None
+    decoded = decode_cursor(token, context_position)
+    position = decoded.position
+    assert isinstance(position, ContextPosition)
+    future = NOW + timedelta(days=1)
+    reads = paging.reads()
+    forged = encode_cursor(
+        CommunicationsCursor(
+            reads._binding(P, paging.meeting, 14, future),
+            decoded.scope,
+            ContextPosition(
+                position.automated,
+                position.tier,
+                position.overlap,
+                position.rank,
+                position.message_time,
+                position.message_id,
+                future,
+            ),
+        )
+    )
+    paging.clock.at = NOW + timedelta(hours=1)
+    answer = paging.read(forged, reads=reads)
+    window = answer.meetings[0].communications.window
+    assert window.end == NOW + timedelta(hours=1)

@@ -1,4 +1,4 @@
-"""WP-ELR-1: the entity link pass over the shared vector index's sources.
+"""WP-ELR-1/1b: the entity link pass over the shared vector index's sources.
 
 Model-free and deterministic. One pass (`EntityLinkPass.run`):
 
@@ -11,8 +11,10 @@ Model-free and deterministic. One pass (`EntityLinkPass.run`):
    first, then those whose input moved, then digest-only refreshes, newest first
    within each;
 3. for each, while `max_seconds` lasts, reads its input through its kind's
-   registered loader, resolves it through its kind's registered resolver
-   (`domain.search.entity_links.RESOLVERS`) and
+   registered loader (prefetched `LOAD_BATCH` sources at a time in one read-only
+   transaction, `EntityLinkStore.load_many`; if that batch read fails, each of its
+   sources is read on its own), resolves it through its kind's registered rules
+   (`domain.search.entity_links.RESOLVERS`, unioned) and
    replaces its links and state in one transaction (one source's failure is
    counted, `source_failed`, and the pass goes on); a source the time budget did
    not reach is `deferred` to the next pass;
@@ -28,7 +30,7 @@ from __future__ import annotations
 
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime
@@ -42,6 +44,7 @@ from my_pa.domain.search.entity_links import (
     EntityDirectory,
     KindCoverage,
     Link,
+    Resolution,
     SourceInput,
     StaleSource,
     resolve,
@@ -51,18 +54,23 @@ from my_pa.domain.search.semantic_sources import SemanticSourceKind
 __all__ = [
     "DEFAULT_MAX_SECONDS",
     "DEFAULT_MAX_SOURCES",
+    "LOAD_BATCH",
     "REPORT_COUNTS",
     "EntityLinkPass",
     "EntityLinkReport",
     "EntityLinkSettings",
     "EntityLinkStore",
     "coverage_payload",
+    "outcome_payload",
 ]
 
 #: The most sources one pass resolves.
 DEFAULT_MAX_SOURCES: Final = 2000
 #: The longest one pass resolves sources, in seconds (the sweep runs after it).
 DEFAULT_MAX_SECONDS: Final = 120
+
+#: Sources whose input one prefetch reads together.
+LOAD_BATCH: Final = 200
 
 #: Every count a report may carry: the design's names plus the failure and budget ones.
 REPORT_COUNTS: Final = (*LINK_COUNTS, "deferred", "lookup_failed", "source_failed", "sweep_failed")
@@ -78,6 +86,8 @@ class EntityLinkStore(Protocol):
     ) -> list[StaleSource]: ...
 
     def load(self, principal_id: str, source: StaleSource) -> SourceInput: ...
+
+    def load_many(self, principal_id: str, sources: Sequence[StaleSource]) -> list[SourceInput]: ...
 
     def replace(
         self,
@@ -139,14 +149,20 @@ class EntityLinkPass:
         except Exception:
             counts["lookup_failed"] += 1
             return EntityLinkReport(dict(sorted(counts.items())))
+        inputs: dict[int, SourceInput] = {}
         for position, source in enumerate(stale):
             if self._monotonic() - started >= self._settings.max_seconds:
                 counts["deferred"] += len(stale) - position
                 break
+            if position % LOAD_BATCH == 0:
+                inputs = self._prefetch(principal_id, stale, position)
             counts["sources_seen"] += 1
             try:
                 with self._sessions() as store:
-                    resolution = resolve(store.load(principal_id, source), directory)
+                    loaded = inputs.get(position)
+                    if loaded is None:
+                        loaded = store.load(principal_id, source)
+                    resolution = resolve(loaded, directory)
                     written, removed = store.replace(
                         principal_id, source, digests[source.kind], resolution.links, now
                     )
@@ -164,6 +180,53 @@ class EntityLinkPass:
             counts["sweep_failed"] += 1
         return EntityLinkReport(dict(sorted(counts.items())))
 
+    def _prefetch(
+        self, principal_id: str, stale: Sequence[StaleSource], start: int
+    ) -> dict[int, SourceInput]:
+        """The inputs of `stale[start : start + LOAD_BATCH]` by position, or none when
+        the batch read fails (each source is then read on its own)."""
+        batch = stale[start : start + LOAD_BATCH]
+        try:
+            with self._sessions() as store:
+                loaded = store.load_many(principal_id, batch)
+        except Exception:
+            return {}
+        if len(loaded) != len(batch):
+            return {}
+        return {start + offset: value for offset, value in enumerate(loaded)}
+
+
+def outcome_payload(
+    kind: str, resolutions: Iterable[Resolution], *, top: int = 10
+) -> dict[str, object]:
+    """Counts only, for one kind's dry run: sources resolved, links per role, the
+    closed outcome counts, and the `top` most frequent unlinked outcomes by key
+    pseudonym (`(outcome, key digest)` with the number of sources showing it)."""
+    sampled = 0
+    linked = 0
+    roles: Counter[str] = Counter()
+    counts: Counter[str] = Counter()
+    misses: Counter[tuple[str, str]] = Counter()
+    for resolution in resolutions:
+        sampled += 1
+        linked += 1 if resolution.links else 0
+        roles.update(link.role.value for link in resolution.links)
+        counts.update(resolution.counts)
+        misses.update(set(resolution.misses))
+    return {
+        "source_kind": kind,
+        "sampled": sampled,
+        "linked_sources": linked,
+        "links_by_role": dict(sorted(roles.items())),
+        "outcomes": dict(sorted(counts.items())),
+        "top_unlinked": [
+            {"outcome": outcome, "key": key, "sources": number}
+            for (outcome, key), number in sorted(
+                misses.items(), key=lambda item: (-item[1], item[0])
+            )[:top]
+        ],
+    }
+
 
 def coverage_payload(rows: Sequence[KindCoverage]) -> list[dict[str, object]]:
     """Counts only, per kind: sources, linked sources, distinct entities and the share."""
@@ -174,6 +237,9 @@ def coverage_payload(rows: Sequence[KindCoverage]) -> list[dict[str, object]]:
             "linked_sources": row.linked_sources,
             "entities": row.entities,
             "share": round(row.linked_sources / row.sources, 4) if row.sources else 0.0,
+            "roles": {
+                role: {"links": links, "entities": entities} for role, links, entities in row.roles
+            },
         }
         for row in rows
     ]

@@ -3,10 +3,13 @@
 Model-free and deterministic. One pass (`EntityLinkPass.run`):
 
 1. reads the entity directory and builds it under the exact rules
-   (`domain.search.entity_links.EntityDirectory`), whose digest changes whenever
-   an active key appears, moves or goes;
+   (`domain.search.entity_links.EntityDirectory`), with one digest per
+   directory scope; a kind's sources are re-resolved only when the digest of the
+   scope its resolver reads (email keys or person names) moves;
 2. lists the indexed sources of the linked kinds whose links are missing or whose
-   link version or directory digest moved, newest first, at most `max_sources`;
+   link version or scope digest moved, at most `max_sources`: never-linked sources
+   first, then those whose input moved, then digest-only refreshes, newest first
+   within each;
 3. for each, while `max_seconds` lasts, reads its input through its kind's
    registered loader, resolves it through its kind's registered resolver
    (`domain.search.entity_links.RESOLVERS`) and
@@ -34,6 +37,7 @@ from typing import Final, Protocol
 from my_pa.domain.common.time import utc_now
 from my_pa.domain.search.entity_links import (
     LINK_COUNTS,
+    LINKED_KINDS,
     DirectoryEntry,
     EntityDirectory,
     KindCoverage,
@@ -42,6 +46,7 @@ from my_pa.domain.search.entity_links import (
     StaleSource,
     resolve,
 )
+from my_pa.domain.search.semantic_sources import SemanticSourceKind
 
 __all__ = [
     "DEFAULT_MAX_SECONDS",
@@ -68,7 +73,9 @@ class EntityLinkStore(Protocol):
 
     def directory(self, principal_id: str) -> list[DirectoryEntry]: ...
 
-    def stale_sources(self, principal_id: str, digest: str, limit: int) -> list[StaleSource]: ...
+    def stale_sources(
+        self, principal_id: str, digests: Mapping[SemanticSourceKind, str], limit: int
+    ) -> list[StaleSource]: ...
 
     def load(self, principal_id: str, source: StaleSource) -> SourceInput: ...
 
@@ -127,9 +134,8 @@ class EntityLinkPass:
             with self._sessions() as store:
                 now = self._clock()
                 directory = EntityDirectory.build(store.directory(principal_id), now)
-                stale = store.stale_sources(
-                    principal_id, directory.digest, self._settings.max_sources
-                )
+                digests = {kind: directory.digest_for(kind) for kind in LINKED_KINDS}
+                stale = store.stale_sources(principal_id, digests, self._settings.max_sources)
         except Exception:
             counts["lookup_failed"] += 1
             return EntityLinkReport(dict(sorted(counts.items())))
@@ -142,7 +148,7 @@ class EntityLinkPass:
                 with self._sessions() as store:
                     resolution = resolve(store.load(principal_id, source), directory)
                     written, removed = store.replace(
-                        principal_id, source, directory.digest, resolution.links, now
+                        principal_id, source, digests[source.kind], resolution.links, now
                     )
             except Exception:
                 counts["source_failed"] += 1

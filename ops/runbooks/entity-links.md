@@ -14,7 +14,7 @@ plane runs one bounded, deterministic, **model-free** pass that answers that fro
 exact rules only and stores the answer beside the vectors, in
 `knowledge.source_entity_links` (one row per source, entity and role, with the
 rule that made it) and `knowledge.source_entity_link_states` (one row per source:
-the version and entity directory digest it was resolved against).
+the link version and the directory-scope digest it was resolved against).
 
 ### 1.1 A registry any source kind plugs into
 
@@ -31,8 +31,18 @@ source kind registers two small functions, and nothing else changes:
   (`email`, `person_name`) or reads the directory's `names` and `entity_types`
   for a rule of its own.
 
+Each resolver also declares the **directory scope** it reads
+(`DirectoryScope`): `email` (mail participants, meeting attendees),
+`person_name` (persons' names, aliases and display names: transcript and note
+speakers, standup members) or `name` (persons and organizations, for ELR-1b's
+mention resolver). Each scope has its own digest, and a kind's sources are
+re-resolved only when the digest of *its* scope moves.
+
 Optionally, a kind whose link input is not covered by the index's source version
-registers a fingerprint statement in `FINGERPRINTS` (mail and meetings do).
+registers a fingerprint statement in `FINGERPRINTS` (mail: its participant count,
+sound because participant rows are insert-only, pinned by
+`tests/architecture/test_communication_participants_are_insert_only.py`; a
+meeting: a digest of its attendee rows; a standup item: its team member).
 The table admits every index source kind and every role below already, and the
 step and the `coverage` CLI iterate over the registered kinds, so a new resolver
 needs no migration, no step change and no CLI change. (The registry is two
@@ -73,11 +83,11 @@ has no speaker and links nothing.)
   first name alone (a label of one word never matches), never the model.
 * A key two entities share is **ambiguous**: no link, counted.
 
-A pass lists the indexed sources whose links are missing or whose input moved
-(the index's source version; for mail also its participant count, for a meeting
-also a digest of its attendee rows) or whose directory digest moved (any active
-key added, changed or retired), newest first, at most
-`MY_PA_ENTITY_LINKS_MAX_SOURCES`, and resolves them while
+A pass lists the indexed sources whose links are missing, whose input moved (the
+index's source version plus the kind's fingerprint) or whose scope digest moved,
+at most `MY_PA_ENTITY_LINKS_MAX_SOURCES`: never-linked sources first, then those
+whose input moved, then digest-only refreshes, newest first within each, so a
+refresh backlog never delays a first link. It resolves them while
 `MY_PA_ENTITY_LINKS_MAX_SECONDS` lasts, replacing each source's links and state in
 one transaction. It then sweeps the links of sources no longer indexed and of
 entities no longer `active`. A second pass with nothing changed writes nothing.
@@ -104,18 +114,33 @@ One `entity_links.run` line per pass carries closed counts only: `sources_seen`,
 
 1. Back up, then apply migration `a7e2c4b19d36` (revises `9f3c7d2e5a18`; additive:
    two new tables, nothing existing altered).
-2. Optional backfill before the switch, under the step's lock:
+2. Backfill before the switch, under the step's lock, **while the entity
+   directory is quiet** (no entity import or edit running):
    `PYTHONPATH=src python -m my_pa.bootstrap.entity_links run`, repeated until
-   `sources_seen` is `0`. It prints counts only; any failure is
-   `{"refused": "run_failed"}`, a held lock `{"refused": "lock_held"}`.
+   `sources_seen` is `0` (each run resolves at most
+   `MY_PA_ENTITY_LINKS_MAX_SOURCES`). A directory change during the backfill
+   only re-queues the affected kinds, so it still converges, but more slowly.
+   It prints counts only; any failure is `{"refused": "run_failed"}`, a held
+   lock `{"refused": "lock_held"}`.
 3. Set `MY_PA_ENTITY_LINKS_ENABLED=true` on the cycle scheduler and recreate it.
 4. Check: `PYTHONPATH=src python -m my_pa.bootstrap.entity_links coverage` prints,
    per source kind, the indexed sources, those with at least one link, the distinct
    entities linked and the linked share. Counts only.
 
-A change to many directory keys at once (a bulk entity import) moves the digest,
-so every indexed source is re-resolved over the following passes, newest first,
-`MY_PA_ENTITY_LINKS_MAX_SOURCES` at a time.
+**Any single active-key change** -- not only a bulk import -- re-resolves every
+indexed source of the kinds whose scope it touches: one new, edited or retired
+email re-queues all mail and meetings; one new person name or alias, or a person
+deactivated, re-queues all transcripts, notes and standup items. They are worked
+off over the following passes, `MY_PA_ENTITY_LINKS_MAX_SOURCES` at a time, after
+any never-linked source. A directory that changes every interval therefore keeps
+the older sources of the affected kinds in a refresh backlog; their links stay
+as last resolved meanwhile (an entity no longer `active` is swept at once).
+
+**Links follow the index.** A source no longer in `embedding_chunks` loses its
+links at the next sweep. A local-model switch or a kind purge in the vector
+index (`local-model-index.md`) therefore removes the links of the affected
+sources until they are re-indexed; the next passes then link them again as
+never-linked sources.
 
 ## 4. Rollback
 

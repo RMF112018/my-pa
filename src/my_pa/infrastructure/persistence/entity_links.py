@@ -23,7 +23,9 @@ kinds (one row per `(source_kind, source_id)` in `embedding_chunks`), each with 
 `FINGERPRINTS`, a fingerprint of input the index version does not cover (mail: the
 number of participant rows, which are only ever added; a meeting: an MD5 of its
 attendee rows). A source is stale when it has no state row, or its state's link
-version or directory digest differs. Newest first (`item_time`), bounded by `limit`.
+version or the digest of its kind's directory scope differs. Never-linked sources
+first, then moved link versions, then digest-only refreshes, newest first within
+each (`item_time`), bounded by `limit`.
 """
 
 from __future__ import annotations
@@ -127,6 +129,15 @@ def _indexed(context: PrincipalContext) -> Select[Any]:
 
 
 def _participant_counts(context: PrincipalContext) -> Select[Any]:
+    """A message's participant row count, as its fingerprint.
+
+    Sound only because `communication_participants` is insert-only: ingestion adds
+    a participant observed later (`insert_participants`, `ON CONFLICT DO NOTHING`)
+    and nothing updates or deletes one, so any change to a message's participants
+    moves the count. `tests/architecture/test_communication_participants_are_insert_only.py`
+    pins that; a writer that updates or deletes them must replace this count with a
+    digest of the rows.
+    """
     p = communication_participants
     return principal_scoped(
         select(
@@ -162,6 +173,43 @@ def _attendee_digests(context: PrincipalContext) -> Select[Any]:
     ).group_by(a.c.meeting_id)
 
 
+def _current_standup_items(context: PrincipalContext, *columns: ColumnElement[Any]) -> Select[Any]:
+    """`columns` of the items of each list's current snapshot (the index's rule: the
+    newest snapshot with at least one item), keyed as the index keys them."""
+    snaps, rows = standup_list_snapshots, standup_items
+    newer = cast(Table, snaps.alias("newer_standup_snapshots"))
+    superseded = (
+        select(literal(1))
+        .where(
+            matching_partition_criterion(newer, snaps),
+            newer.c.list_name == snaps.c.list_name,
+            newer.c.row_count > 0,
+            tuple_(newer.c.as_of_date, newer.c.exported_at, newer.c.snapshot_id)
+            > tuple_(snaps.c.as_of_date, snaps.c.exported_at, snaps.c.snapshot_id),
+        )
+        .exists()
+    )
+    joined = rows.join(
+        snaps,
+        and_(
+            matching_partition_criterion(snaps, rows),
+            snaps.c.snapshot_id == rows.c.snapshot_id,
+        ),
+    )
+    return principal_scoped(select(*columns).select_from(joined), rows, context).where(~superseded)
+
+
+def _standup_members(context: PrincipalContext) -> Select[Any]:
+    """An item's team member, as its fingerprint: the index versions an item by its
+    text and `Modified`, so a reassignment with an unchanged `Modified` would not move it."""
+    rows, snaps = standup_items, standup_list_snapshots
+    return _current_standup_items(
+        context,
+        func.concat(snaps.c.list_name, ":", rows.c.item_key).label("source_id"),
+        func.concat(":m", func.md5(func.coalesce(rows.c.team_member, ""))).label("fingerprint"),
+    )
+
+
 #: Kind -> its fingerprint statement (`source_id`, `fingerprint`), for input the
 #: index's source version does not cover. A kind absent here is versioned by the
 #: index alone.
@@ -170,6 +218,7 @@ FINGERPRINTS: Final[Mapping[SemanticSourceKind, Callable[[PrincipalContext], Sel
         {
             SemanticSourceKind.COMMUNICATION_MESSAGE: _participant_counts,
             SemanticSourceKind.MEETING: _attendee_digests,
+            SemanticSourceKind.STANDUP_ITEM: _standup_members,
         }
     )
 )
@@ -264,29 +313,10 @@ def _load_standup_item(
     list_name, separator, item_key = source.source_id.partition(":")
     if not separator:
         return _input(context, source)
-    snaps, rows = standup_list_snapshots, standup_items
-    newer = cast(Table, snaps.alias("newer_standup_snapshots"))
-    superseded = (
-        select(literal(1))
-        .where(
-            matching_partition_criterion(newer, snaps),
-            newer.c.list_name == snaps.c.list_name,
-            newer.c.row_count > 0,
-            tuple_(newer.c.as_of_date, newer.c.exported_at, newer.c.snapshot_id)
-            > tuple_(snaps.c.as_of_date, snaps.c.exported_at, snaps.c.snapshot_id),
-        )
-        .exists()
-    )
-    joined = rows.join(
-        snaps,
-        and_(
-            matching_partition_criterion(snaps, rows),
-            snaps.c.snapshot_id == rows.c.snapshot_id,
-        ),
-    )
+    rows, snaps = standup_items, standup_list_snapshots
     member = connection.execute(
-        principal_scoped(select(rows.c.team_member).select_from(joined), rows, context).where(
-            ~superseded, snaps.c.list_name == list_name, rows.c.item_key == item_key
+        _current_standup_items(context, rows.c.team_member).where(
+            snaps.c.list_name == list_name, rows.c.item_key == item_key
         )
     ).scalar_one_or_none()
     return _input(context, source, records=({"member": member},) if member else ())
@@ -385,8 +415,16 @@ class SqlEntityLinkStore:
 
     # --- which sources to resolve ---------------------------------------------------
 
-    def stale_sources(self, principal_id: str, digest: str, limit: int) -> list[StaleSource]:
-        """Indexed sources with no state, or a moved link version or digest; newest first."""
+    def stale_sources(
+        self, principal_id: str, digests: Mapping[SemanticSourceKind, str], limit: int
+    ) -> list[StaleSource]:
+        """Indexed sources with no state, or a moved link version, or a moved digest of
+        the directory scope their kind reads (`digests`, per kind).
+
+        Ordered so a backlog of refreshes never delays a first link: never-linked
+        sources first, then those whose link version moved, then digest-only
+        refreshes; newest first within each.
+        """
         context = capture_context(principal_id)
         indexed = _indexed(context).subquery("indexed")
         joined: Any = indexed
@@ -418,23 +456,35 @@ class SqlEntityLinkStore:
                 states.c.source_id == indexed.c.source_id,
             ),
         )
+        digest = case(
+            *((indexed.c.source_kind == kind.value, value) for kind, value in digests.items()),
+            else_=literal(""),
+        )
+        priority = case(
+            (states.c.source_id.is_(None), 0),
+            (states.c.link_version != version, 1),
+            else_=2,
+        )
         inner = (
             select(
                 indexed.c.source_kind,
                 indexed.c.source_id,
                 indexed.c.item_time,
                 version.label("link_version"),
+                priority.label("priority"),
             )
             .select_from(joined)
             .where(
+                indexed.c.source_kind.in_([kind.value for kind in digests]),
                 (states.c.source_id.is_(None))
                 | (states.c.directory_digest != digest)
-                | (states.c.link_version != version)
+                | (states.c.link_version != version),
             )
         ).subquery("stale")
         rows = self._connection.execute(
             select(inner.c.source_kind, inner.c.source_id, inner.c.link_version)
             .order_by(
+                inner.c.priority,
                 inner.c.item_time.desc().nulls_last(),
                 inner.c.source_kind,
                 inner.c.source_id,

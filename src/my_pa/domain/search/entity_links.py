@@ -4,12 +4,15 @@ Pure and standard-library only: nothing here reads a table, calls a model or rea
 a clock. It never writes identity data: a link is a derived row beside the vector
 index, not an entity fact.
 
-**The framework.** `RESOLVERS` maps a `SemanticSourceKind` to one `KindResolver`:
+**The framework.** `RESOLVERS` maps a `SemanticSourceKind` to one `KindRule`: a
+`KindResolver` and the `DirectoryScope` it reads (email keys, person names, or
+all names), whose digest alone decides when a directory change re-links the
+kind's sources. A `KindResolver` is
 a function from a `SourceInput` (the Principal, the source's id and link version,
 its text and/or structured records, as the persistence layer's loader for that
 kind read them) and the `EntityDirectory` to a `Resolution` (distinct
 `(entity_id, role, method)` links plus closed outcome counts). A resolver composes
-the shared exact rules through a `LinkCollector` (`email`, `name`), or reads the
+the shared exact rules through a `LinkCollector` (`email`, `person_name`), or reads the
 directory itself (`EntityDirectory.names`, `entity_types`) for a rule of its own.
 Adding a kind is one entry here and one loader entry in
 `infrastructure.persistence.entity_links.LOADERS`: the link table admits every
@@ -67,10 +70,12 @@ __all__ = [
     "RESOLVERS",
     "RESOLVER_VERSION",
     "DirectoryEntry",
+    "DirectoryScope",
     "EntityDirectory",
     "KeyKind",
     "KindCoverage",
     "KindResolver",
+    "KindRule",
     "Link",
     "LinkCollector",
     "LinkMethod",
@@ -84,7 +89,7 @@ __all__ = [
     "speaker_labels",
 ]
 
-#: The rules' version: part of the directory digest, so a rule change re-links.
+#: The rules' version: part of every directory digest, so a rule change re-links.
 RESOLVER_VERSION: Final = "entity_links_v1"
 #: The fewest words a person name must have to be matched at all.
 MIN_NAME_TOKENS: Final = 2
@@ -249,14 +254,28 @@ def _in_effect(entry: DirectoryEntry, now: datetime) -> bool:
     return entry.effective_to is None or entry.effective_to > now
 
 
+class DirectoryScope(StrEnum):
+    """The part of the directory a kind's resolver reads, so its digest covers only that.
+
+    A change to a key outside a kind's scope never re-resolves that kind's sources:
+    a new email re-links mail and meetings, not transcripts; a new person name the
+    reverse. `NAME` (persons and organizations) is for ELR-1b's mention resolver.
+    """
+
+    EMAIL = "email"
+    PERSON_NAME = "person_name"
+    NAME = "name"
+
+
 @dataclass(frozen=True, slots=True)
 class EntityDirectory:
-    """The active keys: email -> entities, name -> {entity: method}, entity -> type."""
+    """The active keys: email -> entities, name -> {entity: method}, entity -> type,
+    and one digest per `DirectoryScope`."""
 
     emails: Mapping[str, frozenset[str]]
     names: Mapping[str, Mapping[str, LinkMethod]]
     entity_types: Mapping[str, str]
-    digest: str
+    digests: Mapping[DirectoryScope, str]
 
     @classmethod
     def build(cls, entries: Iterable[DirectoryEntry], now: datetime) -> EntityDirectory:
@@ -274,20 +293,48 @@ class EntityDirectory:
             # A name and an alias of one entity: the name is the stronger rule.
             if held.get(entry.entity_id) is not LinkMethod.NAME_EXACT:
                 held[entry.entity_id] = _METHOD[entry.key_kind]
-        digest = hashlib.sha256(RESOLVER_VERSION.encode())
-        for key in sorted(emails):
-            digest.update(f"\x1ee\x1f{key}\x1f{','.join(sorted(emails[key]))}".encode())
-        for key in sorted(names):
-            held_names = ",".join(f"{e}={m.value}" for e, m in sorted(names[key].items()))
-            digest.update(f"\x1en\x1f{key}\x1f{held_names}".encode())
-        for entity_id in sorted(types):
-            digest.update(f"\x1et\x1f{entity_id}\x1f{types[entity_id]}".encode())
         return cls(
             emails=MappingProxyType({k: frozenset(v) for k, v in emails.items()}),
             names=MappingProxyType({k: MappingProxyType(v) for k, v in names.items()}),
             entity_types=MappingProxyType(types),
-            digest=digest.hexdigest(),
+            digests=MappingProxyType(
+                {
+                    DirectoryScope.EMAIL: _email_digest(emails),
+                    DirectoryScope.PERSON_NAME: _name_digest(names, types, persons_only=True),
+                    DirectoryScope.NAME: _name_digest(names, types, persons_only=False),
+                }
+            ),
         )
+
+    def digest_for(self, kind: SemanticSourceKind) -> str:
+        """The digest of the scope `kind`'s registered resolver reads."""
+        return self.digests[RESOLVERS[kind].scope]
+
+
+def _email_digest(emails: Mapping[str, set[str]]) -> str:
+    digest = hashlib.sha256(f"{RESOLVER_VERSION}\x1e{DirectoryScope.EMAIL}".encode())
+    for key in sorted(emails):
+        digest.update(f"\x1e{key}\x1f{','.join(sorted(emails[key]))}".encode())
+    return digest.hexdigest()
+
+
+def _name_digest(
+    names: Mapping[str, Mapping[str, LinkMethod]],
+    types: Mapping[str, str],
+    *,
+    persons_only: bool,
+) -> str:
+    scope = DirectoryScope.PERSON_NAME if persons_only else DirectoryScope.NAME
+    digest = hashlib.sha256(f"{RESOLVER_VERSION}\x1e{scope}".encode())
+    for key in sorted(names):
+        held = sorted(
+            f"{entity}={types.get(entity, '')}={method.value}"
+            for entity, method in names[key].items()
+            if not persons_only or types.get(entity) == _PERSON
+        )
+        if held:
+            digest.update(f"\x1e{key}\x1f{','.join(held)}".encode())
+    return digest.hexdigest()
 
 
 class LinkCollector:
@@ -340,6 +387,14 @@ class LinkCollector:
 
 #: One kind's rule: its loaded input and the directory to its links and counts.
 type KindResolver = Callable[[SourceInput, EntityDirectory], Resolution]
+
+
+@dataclass(frozen=True, slots=True)
+class KindRule:
+    """A registered kind: its resolver and the directory scope that resolver reads."""
+
+    resolver: KindResolver
+    scope: DirectoryScope
 
 
 def speaker_labels(text: str | None) -> tuple[str, ...]:
@@ -413,13 +468,13 @@ def _members(source: SourceInput, directory: EntityDirectory) -> Resolution:
 
 
 #: The resolver registry: one rule per linked kind (module docstring).
-RESOLVERS: Final[Mapping[SemanticSourceKind, KindResolver]] = MappingProxyType(
+RESOLVERS: Final[Mapping[SemanticSourceKind, KindRule]] = MappingProxyType(
     {
-        SemanticSourceKind.COMMUNICATION_MESSAGE: _mail,
-        SemanticSourceKind.MEETING: _meeting,
-        SemanticSourceKind.MEETING_TRANSCRIPT: _speakers,
-        SemanticSourceKind.MEETING_NOTE: _speakers,
-        SemanticSourceKind.STANDUP_ITEM: _members,
+        SemanticSourceKind.COMMUNICATION_MESSAGE: KindRule(_mail, DirectoryScope.EMAIL),
+        SemanticSourceKind.MEETING: KindRule(_meeting, DirectoryScope.EMAIL),
+        SemanticSourceKind.MEETING_TRANSCRIPT: KindRule(_speakers, DirectoryScope.PERSON_NAME),
+        SemanticSourceKind.MEETING_NOTE: KindRule(_speakers, DirectoryScope.PERSON_NAME),
+        SemanticSourceKind.STANDUP_ITEM: KindRule(_members, DirectoryScope.PERSON_NAME),
     }
 )
 
@@ -429,7 +484,7 @@ LINKED_KINDS: Final = tuple(kind for kind in SemanticSourceKind if kind in RESOL
 
 def resolve(source: SourceInput, directory: EntityDirectory) -> Resolution:
     """The links one source makes under its kind's registered resolver."""
-    resolver = RESOLVERS.get(source.kind)
-    if resolver is None:
+    rule = RESOLVERS.get(source.kind)
+    if rule is None:
         raise ValueError(f"source kind {source.kind.value} carries no entity links")
-    return resolver(source, directory)
+    return rule.resolver(source, directory)

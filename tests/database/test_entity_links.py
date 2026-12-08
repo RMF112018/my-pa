@@ -27,6 +27,7 @@ from sqlalchemy.exc import IntegrityError
 from my_pa.application.entity_links import EntityLinkPass, EntityLinkSettings, EntityLinkStore
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.search.entity_links import (
+    LINKED_KINDS,
     EntityDirectory,
     Link,
     LinkMethod,
@@ -267,6 +268,18 @@ def _count(engine: Engine, table: object) -> int:
         return int(connection.execute(select(func.count()).select_from(table)).scalar_one())  # type: ignore[arg-type]
 
 
+def _digests(store: SqlEntityLinkStore) -> dict[Kind, str]:
+    directory = EntityDirectory.build(store.directory(P), NOW)
+    return {kind: directory.digest_for(kind) for kind in LINKED_KINDS}
+
+
+def _kinds_seen(engine: Engine) -> list[str]:
+    """The kinds a pass would resolve now, in its order."""
+    with engine.begin() as connection:
+        store = SqlEntityLinkStore(connection)
+        return [s.kind.value for s in store.stale_sources(P, _digests(store), 100)]
+
+
 @pytest.fixture
 def world(migrated_engine: Engine) -> dict[str, str]:
     """Jo (email + name), Sam (email + alias), Acme (organization email), mail, a
@@ -341,15 +354,14 @@ def test_the_listing_is_newest_first_and_bounded(
 ) -> None:
     with migrated_engine.begin() as connection:
         store = SqlEntityLinkStore(connection)
-        digest = EntityDirectory.build(store.directory(P), NOW).digest
-        top = store.stale_sources(P, digest, 2)
-        every = store.stale_sources(P, digest, 10)
+        top = store.stale_sources(P, _digests(store), 2)
+        every = store.stale_sources(P, _digests(store), 10)
     assert [s.source_id for s in top] == [world["item"], world["meeting"]]
     assert [s.source_id for s in every][2:] == [world["transcript"], world["mail"]]
     versions = {s.source_id: s.link_version for s in every}
     assert versions[world["mail"]] == "m1:p3"
     assert versions[world["meeting"]].startswith("1:a")
-    assert versions[world["item"]] == "digest"
+    assert versions[world["item"]].startswith("digest:m")
 
 
 def test_an_attendee_change_relinks_only_that_meeting(
@@ -461,3 +473,69 @@ def test_coverage_counts_per_kind(migrated_engine: Engine, world: dict[str, str]
     )
     assert rows["communication_message"].entities == 2
     assert (rows["meeting_note"].sources, rows["meeting_note"].linked_sources) == (0, 0)
+
+
+def test_an_email_key_relinks_only_the_kinds_that_resolve_by_email(
+    migrated_engine: Engine, world: dict[str, str]
+) -> None:
+    _pass(migrated_engine).run(P)
+    _email(migrated_engine, P, world["sam"], "sam.second@example.test")
+    assert sorted(_kinds_seen(migrated_engine)) == ["communication_message", "meeting"]
+    report = _pass(migrated_engine).run(P)
+    assert report.counts["sources_seen"] == 2
+    assert report.counts["links_written"] == 0
+    assert _pass(migrated_engine).run(P).counts["sources_seen"] == 0
+
+
+def test_a_person_name_relinks_only_the_kinds_that_resolve_by_name(
+    migrated_engine: Engine, world: dict[str, str]
+) -> None:
+    _pass(migrated_engine).run(P)
+    _alias(migrated_engine, P, world["jo"], "Joanna Sample")
+    assert sorted(_kinds_seen(migrated_engine)) == ["meeting_transcript", "standup_item"]
+    assert _pass(migrated_engine).run(P).counts["sources_seen"] == 2
+    # An organization's name is outside every ELR-1 kind's scope.
+    _typed_name(migrated_engine, P, world["acme"], "Acme Builders Group")
+    assert _kinds_seen(migrated_engine) == []
+    second = _pass(migrated_engine).run(P)
+    assert second.counts["sources_seen"] == 0
+    assert second.counts["links_written"] == second.counts["links_removed"] == 0
+
+
+def test_a_never_linked_source_is_not_delayed_behind_refreshes(
+    migrated_engine: Engine, world: dict[str, str]
+) -> None:
+    """More stale sources than the budget: first links, then moved inputs, then
+    digest-only refreshes, newest first within each."""
+    _pass(migrated_engine).run(P)
+    # Every email-scope source now needs a digest-only refresh...
+    _email(migrated_engine, P, world["sam"], "sam.second@example.test")
+    # ...the (older) mail's input moved too...
+    with migrated_engine.begin() as connection:
+        connection.execute(
+            update(embedding_chunks)
+            .where(embedding_chunks.c.source_id == world["mail"])
+            .values(source_version="m2")
+        )
+    # ...and the oldest source of all has never been linked.
+    fresh = _meeting(migrated_engine, [("jo.sample@example.test", False)])
+    _chunk(migrated_engine, Kind.MEETING, fresh, "1", datetime(2026, 1, 1, tzinfo=UTC))
+    with migrated_engine.begin() as connection:
+        store = SqlEntityLinkStore(connection)
+        order = [s.source_id for s in store.stale_sources(P, _digests(store), 10)]
+    assert order == [fresh, world["mail"], world["meeting"]]
+    report = _pass(migrated_engine, max_sources=1).run(P)
+    assert report.counts["sources_seen"] == 1
+    assert ("meeting", fresh, world["jo"], "attendee", "email_exact") in _links(migrated_engine)
+
+
+def test_a_member_reassignment_relinks_with_the_index_version_unchanged(
+    migrated_engine: Engine, world: dict[str, str]
+) -> None:
+    _pass(migrated_engine).run(P)
+    with migrated_engine.begin() as connection:
+        connection.execute(update(standup_items).values(team_member="Jo Sample"))
+    report = _pass(migrated_engine).run(P)
+    assert report.counts["sources_seen"] == 1
+    members = {(e, r) for k, _, e, r, _ in _links(migrated_engine) if k == "standup_item"}
+    assert members == {(world["jo"], "member")}

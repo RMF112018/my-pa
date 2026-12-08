@@ -10,7 +10,7 @@ never a failed step. The settings default off with the documented budget.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Final
@@ -63,7 +63,9 @@ class _Store:
             raise RuntimeError("private detail")
         return [DirectoryEntry(JO, "person", "active", KeyKind.EMAIL, "jo@example.test")]
 
-    def stale_sources(self, principal_id: str, digest: str, limit: int) -> list[StaleSource]:
+    def stale_sources(
+        self, principal_id: str, digests: Mapping[Kind, str], limit: int
+    ) -> list[StaleSource]:
         self.limits.append(limit)
         return self.stale[:limit]
 

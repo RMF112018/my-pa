@@ -19,6 +19,7 @@ from my_pa.domain.search.entity_links import (
     PARTICIPANT_ROLES,
     RESOLVERS,
     DirectoryEntry,
+    DirectoryScope,
     EntityDirectory,
     KeyKind,
     Link,
@@ -252,12 +253,41 @@ def test_a_name_and_an_alias_of_one_entity_is_one_name_link() -> None:
     assert result.links == (Link(JO, LinkRole.SPEAKER, LinkMethod.NAME_EXACT),)
 
 
-def test_the_directory_digest_moves_only_when_an_active_key_does() -> None:
-    same = _directory()
-    assert same.digest == _directory().digest
-    assert same.digest == _directory(_email(TWIN, "t@example.test", state="retired")).digest
-    assert same.digest != _directory(_email(TWIN, "t@example.test")).digest
-    assert same.digest != _directory(_name(TWIN, "Tay Example")).digest
+def _scopes(directory: EntityDirectory) -> tuple[str, str, str]:
+    d = directory.digests
+    return d[DirectoryScope.EMAIL], d[DirectoryScope.PERSON_NAME], d[DirectoryScope.NAME]
+
+
+def test_each_scope_digest_moves_only_when_a_key_of_its_scope_does() -> None:
+    email, person, name = _scopes(_directory())
+    assert _scopes(_directory()) == (email, person, name)
+    # A retired key, or one outside its window, moves nothing.
+    assert _scopes(_directory(_email(TWIN, "t@example.test", state="retired"))) == (
+        email,
+        person,
+        name,
+    )
+    # A new email moves the email scope only.
+    moved = _scopes(_directory(_email(TWIN, "t@example.test")))
+    assert moved[0] != email and moved[1:] == (person, name)
+    # A new person name moves both name scopes, never the email scope.
+    moved = _scopes(_directory(_name(TWIN, "Tay Example")))
+    assert moved[0] == email and moved[1] != person and moved[2] != name
+    # An organization name moves the all-names scope (ELR-1b's) only.
+    moved = _scopes(_directory(_name(TWIN, "Tay Builders", entity_type="organization")))
+    assert moved[:2] == (email, person) and moved[2] != name
+
+
+def test_each_kind_reads_the_digest_of_its_registered_scope() -> None:
+    directory = _directory()
+    email, person, _ = _scopes(directory)
+    assert {k: directory.digest_for(k) for k in LINKED_KINDS} == {
+        Kind.COMMUNICATION_MESSAGE: email,
+        Kind.MEETING: email,
+        Kind.MEETING_TRANSCRIPT: person,
+        Kind.MEETING_NOTE: person,
+        Kind.STANDUP_ITEM: person,
+    }
 
 
 def test_speaker_labels_use_the_transcript_grammar() -> None:

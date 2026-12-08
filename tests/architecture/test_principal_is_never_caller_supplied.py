@@ -251,6 +251,8 @@ VERIFIED_CALLER_STATEMENTS: Final = {
     "bootstrap/meeting_notebooks.py": (("local_principal", "principal_id"),),
     # WP-SUS-1's operator CLI, in the same shape: the fixed local operator.
     "bootstrap/standup_snapshots.py": (("local_principal", "principal_id"),),
+    # WP-ELR-1's operator CLI, in the same shape: the fixed local operator.
+    "bootstrap/entity_links.py": (("local_principal", "principal_id"),),
     # WP-SUS-2's operator CLI, in the same shape: the fixed local operator.
     "bootstrap/standup_signals.py": (("local_principal", "principal_id"),),
     # Auth-state classification reads the stored local account's principal_id

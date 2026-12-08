@@ -1041,6 +1041,18 @@ class Settings(StrictModel):
     standup_signals_project_map: str = (
         "Residences=TBRR|residences;Fitness=TBRF|fitness;Golf Maintenance=TBRG|golf"
     )
+    #: WP-ELR-1: the entity link step, env `MY_PA_ENTITY_LINKS_ENABLED`. Default off;
+    #: needs no local model. On, the `cycles` plane resolves, by exact rules only
+    #: (email address, exact full name or alias), which entities each indexed mail,
+    #: meeting, transcript, note and standup item mentions. It writes only
+    #: `source_entity_links` and `source_entity_link_states`, never an entity.
+    entity_links_enabled: bool = False
+    #: `MY_PA_ENTITY_LINKS_INTERVAL_SECONDS`: how often the step runs.
+    entity_links_interval_seconds: int = Field(default=900, ge=60, le=86_400)
+    #: `MY_PA_ENTITY_LINKS_MAX_SOURCES`: the most sources one pass resolves.
+    entity_links_max_sources: int = Field(default=2000, ge=1, le=100_000)
+    #: `MY_PA_ENTITY_LINKS_MAX_SECONDS`: the longest one pass resolves sources.
+    entity_links_max_seconds: int = Field(default=120, ge=5, le=3600)
     #: The poll step's interval in seconds, env
     #: `MY_PA_COMMUNICATIONS_INGEST_POLL_SECONDS` (contract section 19: 15
     #: minutes). A file is read once its size and version token held still

@@ -139,6 +139,12 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # the over-budget reopen DELETE and UPDATE through `partition_criterion`,
         # every insert through `principal_bound_values`.
         "infrastructure/persistence/prep_reviews.py",
+        # WP-ELR-1's source entity links: every read through `principal_scoped`
+        # (the index, the directory and the mention tables), every join and
+        # correlated subquery through `matching_partition_criterion` or
+        # `partition_criterion`, every delete through `partition_criterion`, every
+        # insert (the state upsert included) through `principal_bound_values`.
+        "infrastructure/persistence/entity_links.py",
         "infrastructure/persistence/capture.py",
         # CRL-WP-03's Capture root lifecycle repository. Every statement it
         # builds reaches the partition: the root lock, the latest-event and
@@ -592,6 +598,16 @@ PER_MODULE_ONLY: Final = {
         "completing run's superseded-signal DELETEs `partition_criterion`, every "
         "INSERT `principal_bound_values`; the linked-message read is the Constraint "
         "signal module's own partitioned read."
+    ),
+    "infrastructure/persistence/entity_links.py": (
+        "WP-ELR-1: every SELECT composes `principal_scoped` over the index, directory and "
+        "mention table it reads (the directory's joins to `entities`, the standup item's "
+        "snapshot join and the sweep's and coverage's index subqueries "
+        "`matching_partition_criterion`; the state join of the stale listing and every "
+        "link read and DELETE `partition_criterion`), every INSERT `principal_bound_values`. "
+        "The state upsert's `ON CONFLICT DO UPDATE` is on its key, which includes "
+        "`principal_id`, so it reaches only the inserting partition's row. Per module "
+        "because the link reads and deletes share one locally composed predicate."
     ),
     "infrastructure/persistence/meeting_prep.py": (
         "PREPLOOP WP2/WP3: every SELECT composes `principal_scoped` over the prep table it "

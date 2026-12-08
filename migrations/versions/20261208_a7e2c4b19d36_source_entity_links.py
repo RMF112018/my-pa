@@ -1,7 +1,7 @@
 """Source entity links: which entities an indexed source mentions (WP-ELR-1).
 
 Revision ID: a7e2c4b19d36
-Revises: 9f3c7d2e5a18
+Revises: 4b8e1d6c2f90
 Create Date: 2026-12-08
 
 The one additive revision of WP-ELR-1, on the sole head `9f3c7d2e5a18`

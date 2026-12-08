@@ -564,6 +564,7 @@ from my_pa.domain.schedule.scenario.cpm import CpmStatus
 from my_pa.domain.schedule.scenario.model import VersionLabel
 from my_pa.domain.schedule.scenario.outputs import OutputKind
 from my_pa.domain.schedule.series_match import MatchOutcome, MatchReason
+from my_pa.domain.search.entity_links import LinkMethod, LinkRole
 from my_pa.domain.search.semantic_sources import SemanticSourceKind
 from my_pa.domain.situation.continuity import (
     ClosureEvidenceKind,
@@ -26921,4 +26922,77 @@ embedding_chunks = Table(
         "project_id",
         "item_time",
     ),
+)
+
+#: WP-ELR-1: which entities an indexed source mentions, resolved by exact rules only
+#: (`domain.search.entity_links`). One row per (source, entity, role); `method` is the
+#: rule that made it. `source_kind` admits the index's whole vocabulary and `role`
+#: ELR-1b's roles too, so a resolver registered for another kind changes no CHECK.
+#: Derived from the index and the entity directory, so the
+#: entity foreign key cascades: a link never holds an entity in place. Nothing here
+#: is identity data; the link step writes no entity table.
+source_entity_links = Table(
+    "source_entity_links",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("source_kind", Text, nullable=False),
+    Column("source_id", Text, nullable=False),
+    Column("entity_id", Text, nullable=False),
+    Column("role", Text, nullable=False),
+    Column("method", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id",
+        "source_kind",
+        "source_id",
+        "entity_id",
+        "role",
+        name="source_entity_links_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("entity_id", IdKind.ENTITY),
+    _one_of("source_kind", SemanticSourceKind, name="a_source_entity_link_kind_is_known"),
+    CheckConstraint(
+        "char_length(source_id) BETWEEN 1 AND 256",
+        name="a_source_entity_link_source_is_bounded",
+    ),
+    _one_of("role", LinkRole, name="a_source_entity_link_role_is_known"),
+    _one_of("method", LinkMethod, name="a_source_entity_link_method_is_known"),
+    ForeignKeyConstraint(
+        ["entity_id", "principal_id"],
+        [f"{SCHEMA}.entities.entity_id", f"{SCHEMA}.entities.principal_id"],
+        ondelete="CASCADE",
+        name="a_source_entity_link_names_an_entity_of_its_principal",
+    ),
+    Index("source_entity_links_by_entity", "principal_id", "entity_id"),
+)
+
+#: WP-ELR-1: one row per linked source: the link version (the index's source version
+#: plus, for mail and meetings, a fingerprint of the participants or attendees) and
+#: the entity directory digest it was resolved against. A source whose version and
+#: digest both match is not re-read, which is what keeps a pass over unchanged
+#: sources from writing anything.
+source_entity_link_states = Table(
+    "source_entity_link_states",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("source_kind", Text, nullable=False),
+    Column("source_id", Text, nullable=False),
+    Column("link_version", Text, nullable=False),
+    Column("directory_digest", Text, nullable=False),
+    Column("link_count", Integer, nullable=False),
+    Column("resolved_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id", "source_kind", "source_id", name="source_entity_link_states_pkey"
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _one_of("source_kind", SemanticSourceKind, name="a_source_link_state_kind_is_known"),
+    CheckConstraint(
+        "char_length(source_id) BETWEEN 1 AND 256 AND char_length(link_version) BETWEEN 1 AND 400",
+        name="a_source_link_state_reference_is_bounded",
+    ),
+    CheckConstraint(
+        "directory_digest ~ '^[0-9a-f]{64}$'", name="a_source_link_state_digest_is_sha256"
+    ),
+    CheckConstraint("link_count BETWEEN 0 AND 100000", name="a_source_link_state_count_is_bounded"),
 )

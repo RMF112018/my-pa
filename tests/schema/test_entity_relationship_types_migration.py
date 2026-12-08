@@ -489,6 +489,9 @@ def test_downgrading_one_step_removes_exactly_this_table_and_restores_the_origin
         "prep_review_leases",
         "prep_review_rulings",
         "prep_grading_failures",
+        # WP-ELR-1 stacks the source entity links and their per-source states.
+        "source_entity_links",
+        "source_entity_link_states",
     }
     # The rest of the entity plane survives the downgrade of this revision alone.
     assert {

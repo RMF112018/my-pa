@@ -705,6 +705,8 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
     "4b8e1d6c2f90": frozenset(
         {"prep_grades", "prep_review_leases", "prep_review_rulings", "prep_grading_failures"}
     ),
+    # WP-ELR-1: the source entity links and their per-source states.
+    "a7e2c4b19d36": frozenset({"source_entity_links", "source_entity_link_states"}),
 }
 
 #: The union of the two lists above. Stated as a name because two tests compare

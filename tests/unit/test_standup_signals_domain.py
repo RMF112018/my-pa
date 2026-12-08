@@ -24,6 +24,7 @@ from my_pa.domain.meeting.standup_notebook import (
     read_notebook,
     same_person,
     split_project_prefix,
+    strip_title,
     title_match_score,
 )
 from my_pa.domain.meeting.standup_signals import (
@@ -166,6 +167,76 @@ def test_flag_and_confidence_tails_and_wrapped_rows_are_read() -> None:
     assert second.text == "one long line that the transcription wrapped"
     assert second.confidence == "high"
     assert third.blocked and not third.cancel
+
+
+PERSON_PAGES = """\
+# Standup \u2014 Handwritten notes \u2014 2030-01-10
+
+Source: `20300110-example-standup.annotated.pdf`
+
+Handwriting only. DONE denotes a handwritten check. [?] denotes uncertain handwriting.
+
+## Jo Sample \u2014 page 7
+
+- 02 \u00b7 `K-1` \u00b7 Pump room ATP review \u00b7 **DONE \u2713**
+- 04 \u00b7 `K-2` \u00b7 Fence permit to city: Due 1/17/30
+  - second line of the same row
+  extra wrapped words
+- 05 \u00b7 `K-3` \u00b7 Pool heater [?] quote \u00b7 **BLOCKED**
+- 06 \u00b7 `K-4` \u00b7 Glazing shop drawings \u00b7 **CANCELLED**
+
+## Avery Example \u2014 page 8
+
+- 01: Call the glazier about the mockup
+- 02: Weather was nice today
+
+## Reconciliation note
+
+- 09 \u00b7 `K-9` \u00b7 not a row: it is after the pages
+"""
+
+
+def test_person_page_layout_reads_keys_marks_members_and_pages() -> None:
+    parsed = read_notebook(PERSON_PAGES)
+    assert parsed.unparsed == 0
+    first, second, third, fourth, fifth, sixth = parsed.rows
+    assert (first.item_key, first.page, first.member, first.label) == ("K-1", 7, "Jo Sample", "02")
+    assert first.done and not first.blocked and not first.cancel
+    assert first.title_in_text and first.section is NotebookSection.OTHER
+    assert first.confidence == "high" and first.text == "Pump room ATP review"
+    assert second.text is not None and second.text.startswith("Fence permit to city: Due 1/17/30")
+    assert "second line of the same row" in second.text and "extra wrapped words" in second.text
+    assert third.blocked and third.confidence == "medium"
+    assert third.text == "Pool heater quote"
+    assert fourth.cancel and not fourth.done
+    assert (fifth.item_key, fifth.member, fifth.section) == (
+        None,
+        "Avery Example",
+        NotebookSection.NOTES,
+    )
+    assert not fifth.title_in_text and fifth.text == "Call the glazier about the mockup"
+    assert sixth.text == "Weather was nice today"
+    assert [row.page for row in parsed.rows] == [7, 7, 7, 7, 8, 8]
+
+
+def test_person_page_layout_never_raises_and_old_layout_still_reads() -> None:
+    assert read_notebook("## Jo Sample \u2014 page 3\n- 99 \u00b7 `` \u00b7 x").unparsed == 0
+    assert (
+        read_notebook("## Jo Sample \u2014 page 3\n- 99 \u00b7 `bad\u200bkey` \u00b7 x")
+        .rows[0]
+        .item_key
+        is None
+    )
+    assert len(parse_notebook(NOTEBOOK)) == len(parse_notebook(NOTEBOOK + PERSON_PAGES)) - 6
+
+
+def test_strip_title_leaves_only_the_handwriting() -> None:
+    assert strip_title("Fence permit to city: Due 1/17/30", "Fence permit to city") == "Due 1/17/30"
+    assert strip_title("Pump room ATP review", "pump room ATP review") is None
+    assert strip_title("Zo\u00eb's  pump (room): done", "Zoe's pump room") == "done"
+    assert strip_title("Other words entirely", "Pump room") == "Other words entirely"
+    assert strip_title("Pump", "Pump room") == "Pump"
+    assert strip_title(None, "Pump room") is None and strip_title("", "x") is None
 
 
 def test_transcription_file_names() -> None:

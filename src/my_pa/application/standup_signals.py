@@ -94,7 +94,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from datetime import time as day_time
 from typing import Any, Final, Protocol
@@ -130,6 +130,7 @@ from my_pa.domain.meeting.standup_notebook import (
     normalise_title,
     read_notebook,
     same_person,
+    strip_title,
     title_match_score,
 )
 from my_pa.domain.meeting.standup_signals import (
@@ -861,6 +862,8 @@ class StandupSignalPass:
             )
         parsed = read_notebook(notebook[1]) if notebook else None
         counts["notebook_rows_unparsed"] += parsed.unparsed if parsed is not None else 0
+        if parsed is not None and not parsed.rows:
+            counts["notebook_no_rows"] += 1
         rows_by_item, new_rows = self._match_rows(
             parsed.rows if parsed is not None else (), live, counts
         )
@@ -974,11 +977,16 @@ class StandupSignalPass:
         """Keyed rows by item; keyless rows by a clear title match, else new candidates."""
         by_item: dict[str, list[tuple[NotebookRow, bool]]] = {}
         new: list[NotebookRow] = []
-        keys = {item.item_key for item in live}
+        by_key = {item.item_key: item for item in live}
         for row in rows:
             if row.item_key is not None:
-                if row.item_key in keys:
-                    by_item.setdefault(row.item_key, []).append((row, True))
+                known = by_key.get(row.item_key)
+                if known is not None:
+                    if row.title_in_text:
+                        row = replace(
+                            row, text=strip_title(row.text, known.title), title_in_text=False
+                        )
+                    by_item.setdefault(known.item_key, []).append((row, True))
                 continue
             title = row.printed_reference or row.text
             if not title:

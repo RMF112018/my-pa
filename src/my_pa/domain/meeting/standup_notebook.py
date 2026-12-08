@@ -22,6 +22,25 @@ note. `(checkbox only)` is no text. A `— printed reference: X` tail names a pr
 item by its title. The three flags and the confidence are read from the row's end,
 so a `|` inside the text is kept.
 
+**The person-page layout** (`standup_notebook_v2`). A transcription may instead carry
+one `## <Member> \u2014 page N` heading per handwritten page (no `### <Section>`
+headings) and one bullet per row, with the printed item key and title as context and a
+mark at the end:
+
+```text
+- 02 \u00b7 `TBR-ST-0001` \u00b7 Pump room ATP review \u00b7 **DONE \u2713**
+- 04 \u00b7 `TBR-ST-0002` \u00b7 Fence permit: Due 12/9/26
+  - an indented sub-bullet continues the row
+- 01: Call the glazier (no key: a handwritten row)
+```
+
+`**DONE ...**`, `**BLOCKED ...**` and `**CANCEL ...**` are the three marks; `[?]` marks
+an uncertain reading (the row's confidence reads `medium`, else `high`). A keyed row's
+text still begins with the printed title (`NotebookRow.title_in_text`; `strip_title`
+removes it once the item is known, so only the handwriting is left as ink). A keyless
+row is a Notes row: a new item only when it reads as an action. A page of this layout
+that yields no row is counted by the caller (`notebook_no_rows`), never silent.
+
 **Tolerant by rule.** The parser never raises on content: a line that is not a row
 is ignored, a row wrapped over up to `MAX_CONTINUATION_LINES` following lines (that
 are not themselves a bullet or a heading) is read whole, a flag or confidence value
@@ -82,11 +101,12 @@ __all__ = [
     "read_notebook",
     "same_person",
     "split_project_prefix",
+    "strip_title",
     "title_match_score",
 ]
 
 #: The rules' version (part of a signal run's idempotency key).
-NOTEBOOK_PARSER_VERSION: Final = "standup_notebook_v1"
+NOTEBOOK_PARSER_VERSION: Final = "standup_notebook_v2"
 #: The longest transcription read, in characters.
 MAX_NOTEBOOK_CHARS: Final = 512 * 1024
 #: The most rows read from one transcription.
@@ -118,6 +138,18 @@ _FLAGS: Final = re.compile(
     re.IGNORECASE,
 )
 _KEYED: Final = re.compile(r"\A`(?P<key>[^`]{1,80})`\s*:?\s*(?P<text>.*)\Z")
+_PAGE_V2: Final = re.compile(
+    r"\A#{1,2}\s+(?P<member>.+?)\s*[\u2014\u2013:-]+\s*page\s+(?P<page>\d{1,4})\b.*\Z",
+    re.IGNORECASE,
+)
+_ROW_V2: Final = re.compile(
+    r"\A[-*]\s+(?P<label>\+?\d{1,3})\s*"
+    r"(?:\u00b7\s*`(?P<key>[^`]{1,80})`\s*(?:\u00b7\s*)?|[\u00b7:]\s*)(?P<rest>.*)\Z"
+)
+_MARK_V2: Final = re.compile(
+    r"\*\*\s*(?P<mark>DONE|BLOCKED|CANCEL(?:LED)?)\b[^*]*\*\*", re.IGNORECASE
+)
+_UNCERTAIN_V2: Final = "[?]"
 _PRINTED: Final = re.compile(
     r"\s*[\u2014\u2013-]+\s*printed reference:\s*(?P<ref>.+)\Z", re.IGNORECASE
 )
@@ -217,6 +249,7 @@ class NotebookRow:
     done: bool = False
     cancel: bool = False
     confidence: str | None = None
+    title_in_text: bool = False
 
     @property
     def locator(self) -> str:
@@ -287,6 +320,62 @@ def _row(
     )
 
 
+def _row_v2(match: re.Match[str], row_no: int, page: int | None, member: str | None) -> NotebookRow:
+    """One person-page row: the key and title as context, the marks at the end."""
+    rest = match.group("rest")
+    marks = {found.group("mark").upper()[:4] for found in _MARK_V2.finditer(rest)}
+    rest = _MARK_V2.sub(" ", rest)
+    uncertain = _UNCERTAIN_V2 in rest
+    rest = rest.replace(_UNCERTAIN_V2, " ").strip(" \u00b7")
+    raw_key = match.group("key")
+    key = raw_key.strip() if raw_key is not None and is_valid_item_key(raw_key.strip()) else None
+    return NotebookRow(
+        row_no=row_no,
+        page=page,
+        label=match.group("label"),
+        section=NotebookSection.OTHER if key is not None else NotebookSection.NOTES,
+        item_key=key,
+        member=member,
+        text=_clean(rest),
+        blocked="BLOC" in marks,
+        done="DONE" in marks,
+        cancel="CANC" in marks,
+        confidence="medium" if uncertain else "high",
+        title_in_text=key is not None,
+    )
+
+
+def strip_title(text: str | None, title: str | None) -> str | None:
+    """The handwriting after a printed title at the start of `text`, else `text` itself.
+
+    The match is word by word, case and accents folded, punctuation ignored; a text
+    that is only the title leaves nothing (`None`). A text that does not begin with the
+    title is returned whole: when unsure the owner's words are kept, not dropped.
+    """
+    if not text:
+        return None
+    wanted = [_fold(word).strip(".,;:!?()\"'") for word in (title or "").split()]
+    wanted = [word for word in wanted if word]
+    words = text.split()
+    taken = 0
+    used = 0
+    for word in words:
+        if taken >= len(wanted):
+            break
+        norm = _fold(word).strip(".,;:!?()\"'")
+        if not norm:
+            used += 1
+            continue
+        if norm != wanted[taken]:
+            return text
+        taken += 1
+        used += 1
+    if taken < len(wanted) or not wanted:
+        return text
+    rest = " ".join(words[used:]).lstrip(" :\u00b7-\u2014\u2013")
+    return _clean(rest)
+
+
 def _page_member(heading: re.Match[str], previous: str | None) -> str | None:
     """The page's member; a `(continued)` page keeps the previous page's."""
     raw = heading.group("member") or heading.group("paren") or ""
@@ -309,13 +398,23 @@ def read_notebook(text: str) -> NotebookParse:
     member: str | None = None
     section = NotebookSection.OTHER
     pending: list[str] = []
+    person_pages = False
+    pending_v2 = False
 
     def flush() -> None:
-        nonlocal unparsed
+        nonlocal unparsed, pending_v2
         if not pending:
             return
         joined = " ".join(pending)
         pending.clear()
+        was_v2, pending_v2 = pending_v2, False
+        if was_v2:
+            matched_v2 = _ROW_V2.match(joined)
+            if matched_v2 is None or page is None:
+                unparsed += 1
+            else:
+                rows.append(_row_v2(matched_v2, len(rows) + 1, page, member))
+            return
         matched = _ROW.match(joined)
         row = (
             _row(matched, len(rows) + 1, page, member, section)
@@ -337,13 +436,32 @@ def read_notebook(text: str) -> NotebookParse:
         heading = _PAGE.match(line)
         if heading is not None:
             flush()
+            person_pages = False
             page = int(heading.group("page"))
             member = _page_member(heading, member)
             section = NotebookSection.OTHER
             continue
+        person = _PAGE_V2.match(line)
+        if person is not None:
+            flush()
+            person_pages = True
+            page = int(person.group("page"))
+            member = _clean(person.group("member"))
+            section = NotebookSection.OTHER
+            continue
         if _OTHER_H2.match(line):
             flush()
+            person_pages = False
             page, member, section = None, None, NotebookSection.OTHER
+            continue
+        indented = raw[:1] in (" ", "\t")
+        if person_pages and pending_v2 and indented and len(pending) <= MAX_CONTINUATION_LINES:
+            pending.append(line)
+            continue
+        if person_pages and _ROW_V2.match(line) is not None:
+            flush()
+            pending.append(line)
+            pending_v2 = True
             continue
         named = _SECTION.match(line)
         if named is not None:

@@ -16861,6 +16861,252 @@ prep_extractions = Table(
 )
 
 
+#: PREPLOOP WP4: the closed vocabularies of grades and leases.
+PREP_GRADER_KINDS: Final = frozenset({"local_judge", "client"})
+PREP_GRADER_PLATFORMS: Final = frozenset({"chatllm", "chatgpt", "grok", "claude", "local"})
+PREP_LEASE_STATES: Final = frozenset({"active", "submitted", "expired"})
+PREP_GRADING_FAILURES: Final = frozenset(
+    {"all_chunks_bad", "deadline", "model_call_failed", "mostly_bad", "over_budget"}
+)
+
+#: One grade of a prep run (PREPLOOP WP4): my-pa's local judge (`local_judge`,
+#: with its model tuple, no platform) or a client's second opinion (`client`,
+#: with its server-derived platform and writer, no model). `verdicts` grades
+#: every item with validated transcript spans; `unanticipated` lists the missed
+#: topics. A local grade is UNIQUE per (run, transcript version, model, prompt
+#: version) -- the grading ledger key -- and a run has at most one client grade.
+#: Append-only.
+prep_grades = Table(
+    "prep_grades",
+    METADATA,
+    Column("grade_id", Text, nullable=False),
+    Column("principal_id", Text, nullable=False),
+    Column("run_id", Text, nullable=False),
+    Column("meeting_id", Text, nullable=False),
+    Column("grader_kind", Text, nullable=False),
+    Column("grader_platform", Text),
+    Column("writer_ref", Text, nullable=False),
+    Column("model", Text),
+    Column("runtime_version", Text),
+    Column("prompt_version", Text, nullable=False),
+    Column("transcript_id", Text, nullable=False),
+    Column("content_sha256", Text, nullable=False),
+    Column("verdicts", JSONB, nullable=False),
+    Column("unanticipated", JSONB, nullable=False),
+    Column("useful", Integer, nullable=False),
+    Column("useful_reasons", JSONB, nullable=False),
+    Column("counts", JSONB, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint("grade_id", name="prep_grades_pkey"),
+    _is_identifier("grade_id", IdKind.PREP_GRADE),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("run_id", IdKind.PREP_RUN),
+    _is_identifier("meeting_id", IdKind.MEETING),
+    _is_identifier("transcript_id", IdKind.MEETING_TRANSCRIPT),
+    _one_of("grader_kind", PREP_GRADER_KINDS, name="a_prep_grade_grader_kind_is_known"),
+    _one_of("grader_platform", PREP_GRADER_PLATFORMS, name="a_prep_grade_grader_platform_is_known"),
+    CheckConstraint(
+        "(grader_kind = 'local_judge' AND grader_platform IS NULL AND model IS NOT NULL "
+        "AND runtime_version IS NOT NULL) OR (grader_kind = 'client' AND grader_platform "
+        "IS NOT NULL AND model IS NULL AND runtime_version IS NULL)",
+        name="a_prep_grade_names_its_platform_or_its_model",
+    ),
+    CheckConstraint(
+        "length(writer_ref) BETWEEN 1 AND 300 AND length(prompt_version) BETWEEN 1 AND 64 "
+        "AND (model IS NULL OR length(model) BETWEEN 1 AND 200) "
+        "AND (runtime_version IS NULL OR length(runtime_version) <= 64)",
+        name="a_prep_grade_provenance_is_bounded",
+    ),
+    CheckConstraint(f"content_sha256 ~ '{_MEETING_DIGEST}'", name="a_prep_grade_digest_is_sha256"),
+    CheckConstraint(
+        "jsonb_typeof(verdicts) = 'array' AND jsonb_array_length(verdicts) BETWEEN 1 AND 40 "
+        "AND jsonb_typeof(unanticipated) = 'array' AND jsonb_array_length(unanticipated) <= 20 "
+        "AND jsonb_typeof(useful_reasons) = 'array' "
+        "AND jsonb_array_length(useful_reasons) BETWEEN 1 AND 5 "
+        "AND jsonb_typeof(counts) = 'object'",
+        name="a_prep_grade_document_is_bounded",
+    ),
+    CheckConstraint("useful BETWEEN 1 AND 5", name="a_prep_grade_useful_is_one_to_five"),
+    UniqueConstraint(
+        "grade_id", "principal_id", name="a_prep_grade_is_identified_within_its_principal"
+    ),
+    ForeignKeyConstraint(
+        ["run_id", "principal_id"],
+        [f"{SCHEMA}.prep_runs.run_id", f"{SCHEMA}.prep_runs.principal_id"],
+        ondelete="RESTRICT",
+        name="a_prep_grade_grades_a_run_of_its_principal",
+    ),
+    ForeignKeyConstraint(
+        ["meeting_id", "principal_id"],
+        [f"{SCHEMA}.meetings.meeting_id", f"{SCHEMA}.meetings.principal_id"],
+        ondelete="RESTRICT",
+        name="a_prep_grade_belongs_to_a_meeting_of_its_principal",
+    ),
+    Index(
+        "one_local_prep_grade_per_ledger_key",
+        "principal_id",
+        "run_id",
+        "transcript_id",
+        "model",
+        "prompt_version",
+        unique=True,
+        postgresql_where=text("grader_kind = 'local_judge'"),
+    ),
+    Index(
+        "one_client_prep_grade_per_run",
+        "principal_id",
+        "run_id",
+        unique=True,
+        postgresql_where=text("grader_kind = 'client'"),
+    ),
+)
+
+#: One reviewer lease of a prep run (PREPLOOP WP4, Q-3): the server-derived
+#: writer and platform of the client holding it and when it expires. One
+#: `active` lease per run and one per writer (partial UNIQUEs: two sessions
+#: racing for one run, exactly one wins); an expired lease is marked `expired`
+#: by the next lease, a submitted one `submitted`. The only mutable column set
+#: is `state` and `ended_at`.
+prep_review_leases = Table(
+    "prep_review_leases",
+    METADATA,
+    Column("lease_id", Text, nullable=False),
+    Column("principal_id", Text, nullable=False),
+    Column("run_id", Text, nullable=False),
+    Column("writer_ref", Text, nullable=False),
+    Column("platform", Text, nullable=False),
+    Column("state", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False),
+    Column("ended_at", DateTime(timezone=True)),
+    PrimaryKeyConstraint("lease_id", name="prep_review_leases_pkey"),
+    _is_identifier("lease_id", IdKind.PREP_REVIEW_LEASE),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("run_id", IdKind.PREP_RUN),
+    _one_of("platform", PREP_GRADER_PLATFORMS, name="a_prep_review_lease_platform_is_known"),
+    _one_of("state", PREP_LEASE_STATES, name="a_prep_review_lease_state_is_known"),
+    CheckConstraint(
+        "length(writer_ref) BETWEEN 1 AND 300", name="a_prep_review_lease_writer_is_bounded"
+    ),
+    CheckConstraint(
+        "expires_at > created_at AND (state = 'active') = (ended_at IS NULL) "
+        "AND (ended_at IS NULL OR ended_at >= created_at)",
+        name="a_prep_review_lease_times_are_consistent",
+    ),
+    ForeignKeyConstraint(
+        ["run_id", "principal_id"],
+        [f"{SCHEMA}.prep_runs.run_id", f"{SCHEMA}.prep_runs.principal_id"],
+        ondelete="RESTRICT",
+        name="a_prep_review_lease_leases_a_run_of_its_principal",
+    ),
+    Index(
+        "one_active_prep_review_lease_per_run",
+        "principal_id",
+        "run_id",
+        unique=True,
+        postgresql_where=text("state = 'active'"),
+    ),
+    Index(
+        "one_active_prep_review_lease_per_writer",
+        "principal_id",
+        "writer_ref",
+        unique=True,
+        postgresql_where=text("state = 'active'"),
+    ),
+)
+
+#: The operator's ruling on a disputed run (PREPLOOP WP4): every item's verdict
+#: and, optionally, the usefulness. One per run; append-only.
+prep_review_rulings = Table(
+    "prep_review_rulings",
+    METADATA,
+    Column("ruling_id", Text, nullable=False),
+    Column("principal_id", Text, nullable=False),
+    Column("run_id", Text, nullable=False),
+    Column("verdicts", JSONB, nullable=False),
+    Column("useful", Integer),
+    Column("content_sha256", Text, nullable=False),
+    Column("ruled_by", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint("ruling_id", name="prep_review_rulings_pkey"),
+    _is_identifier("ruling_id", IdKind.PREP_REVIEW_RULING),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("run_id", IdKind.PREP_RUN),
+    CheckConstraint(
+        "jsonb_typeof(verdicts) = 'array' AND jsonb_array_length(verdicts) BETWEEN 1 AND 40",
+        name="a_prep_review_ruling_verdicts_are_bounded",
+    ),
+    CheckConstraint(
+        "useful IS NULL OR useful BETWEEN 1 AND 5", name="a_prep_review_ruling_useful_is_bounded"
+    ),
+    CheckConstraint(
+        f"content_sha256 ~ '{_MEETING_DIGEST}'", name="a_prep_review_ruling_digest_is_sha256"
+    ),
+    CheckConstraint(
+        "length(ruled_by) BETWEEN 1 AND 300", name="a_prep_review_ruling_ruler_is_bounded"
+    ),
+    UniqueConstraint("principal_id", "run_id", name="one_prep_review_ruling_per_run"),
+    ForeignKeyConstraint(
+        ["run_id", "principal_id"],
+        [f"{SCHEMA}.prep_runs.run_id", f"{SCHEMA}.prep_runs.principal_id"],
+        ondelete="RESTRICT",
+        name="a_prep_review_ruling_rules_a_run_of_its_principal",
+    ),
+)
+
+#: The local grading step's counted failures (PREPLOOP WP4), one row per ledger
+#: key (run, transcript version, model, prompt version): a record whose every
+#: judgement was unusable, or that alone outlasted a pass. At `max_attempts` the
+#: row is `gave_up` under that key. A sleeping or unreachable model is never
+#: counted. Rows change only through their own INSERT's `ON CONFLICT DO UPDATE`.
+prep_grading_failures = Table(
+    "prep_grading_failures",
+    METADATA,
+    Column("failure_id", Text, nullable=False),
+    Column("principal_id", Text, nullable=False),
+    Column("run_id", Text, nullable=False),
+    Column("transcript_id", Text, nullable=False),
+    Column("model", Text, nullable=False),
+    Column("prompt_version", Text, nullable=False),
+    Column("attempts", Integer, nullable=False),
+    Column("gave_up", Boolean, nullable=False),
+    Column("failure_reason", Text, nullable=False),
+    # `over_budget`: the judge calls the run needs (chunks x item groups).
+    Column("calls_needed", Integer, nullable=True),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint("failure_id", name="prep_grading_failures_pkey"),
+    _is_identifier("failure_id", IdKind.PREP_GRADING_FAILURE),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("run_id", IdKind.PREP_RUN),
+    _is_identifier("transcript_id", IdKind.MEETING_TRANSCRIPT),
+    _one_of("failure_reason", PREP_GRADING_FAILURES, name="a_prep_grading_failure_reason_is_known"),
+    CheckConstraint(
+        "attempts >= 1 AND updated_at >= created_at AND length(model) BETWEEN 1 AND 200 "
+        "AND length(prompt_version) BETWEEN 1 AND 64",
+        name="a_prep_grading_failure_counts_its_attempts",
+    ),
+    CheckConstraint(
+        "calls_needed IS NULL OR calls_needed >= 1",
+        name="a_prep_grading_failure_counts_the_calls_it_needed",
+    ),
+    UniqueConstraint(
+        "principal_id",
+        "run_id",
+        "transcript_id",
+        "model",
+        "prompt_version",
+        name="one_prep_grading_failure_per_ledger_key",
+    ),
+    ForeignKeyConstraint(
+        ["run_id", "principal_id"],
+        [f"{SCHEMA}.prep_runs.run_id", f"{SCHEMA}.prep_runs.principal_id"],
+        ondelete="RESTRICT",
+        name="a_prep_grading_failure_counts_a_run_of_its_principal",
+    ),
+)
+
+
 meeting_series_history = Table(
     "meeting_series_history",
     METADATA,

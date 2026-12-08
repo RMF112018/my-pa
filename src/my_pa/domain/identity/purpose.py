@@ -570,3 +570,13 @@ class Purpose(StrEnum):
     # it never discloses record text. A purpose of its own, implied by no
     # other, used by exactly `prep.plan.read` and `prep.plan.refine`.
     MEETING_PREP_PLANNING = "meeting_prep_planning"
+    # PREPLOOP WP4 (Amendment LM, Q-2), on `D-91`: would reuse widen the grant?
+    # `meeting_prep_planning` would: it persists plans and runs searches; a
+    # reviewer needs neither. `meeting_record_read` would: it discloses record
+    # text, which the due list, a grade and a reconciliation never do (the
+    # packet, which does, stays under `meeting_record_read`). Purposes of
+    # their own, implied by no other: the review reads (`prep.reviews.due`,
+    # `prep.review.disputes`, `prep.review.read`) and the review writes
+    # (`prep.review.lease`, `prep.review.submit`, `prep.review.rule`).
+    MEETING_PREP_REVIEW = "meeting_prep_review"
+    MEETING_PREP_REVIEW_AUTHORING = "meeting_prep_review_authoring"

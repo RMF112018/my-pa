@@ -15,8 +15,9 @@ from typing import Final
 
 from my_pa.domain.identity.operation import Capability
 
-#: v27 is WP-SUS-2's standup signals; v28 is PREPLOOP WP2/WP3's four prep names.
-CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v28"
+#: v27 is WP-SUS-2's standup signals; v28 is PREPLOOP WP2/WP3's four prep names;
+#: v29 is PREPLOOP WP4's six review names.
+CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v29"
 
 
 class ChatLLMCapabilityClass(StrEnum):
@@ -165,6 +166,17 @@ _DATA_REQUIRED: Final[frozenset[Capability]] = frozenset(
         Capability.PREP_PLAN_REFINE,
         Capability.PREP_RUN_SUBMIT,
         Capability.PREP_RUN_READ,
+        # chatllm-data-v29 (PREPLOOP WP4): the client second opinion -- the due
+        # list, the lease, the blind packet, the submit, the disputes and the
+        # reconciliation read -- identical for all four clients (grant parity);
+        # independence is `reviewer_platform != prep_platform`, enforced by the
+        # server from the authenticated client, never by grants. No switch.
+        Capability.PREP_REVIEWS_DUE,
+        Capability.PREP_REVIEW_LEASE,
+        Capability.PREP_REVIEW_PACKET_READ,
+        Capability.PREP_REVIEW_SUBMIT,
+        Capability.PREP_REVIEW_DISPUTES,
+        Capability.PREP_REVIEW_READ,
         Capability.REPORTS_BEGIN_CYCLE,
         Capability.REPORTS_COMMIT,
         Capability.REPORTS_LATEST,
@@ -555,6 +567,11 @@ _CONTROL_PLANE_EXCLUDED: Final[frozenset[Capability]] = frozenset(
         Capability.SCHEDULE_BASELINES_REJECT,
         Capability.SCHEDULE_BASELINES_REVOKE,
         Capability.SCHEDULE_BASELINES_SET_GOVERNING,
+        # PREPLOOP WP4: the operator's ruling on a disputed grade is attested to
+        # the local operator surface. Excluded, so an active grant on it is
+        # `UNEXPECTED_CONTROL_PLANE_GRANT`; publication withholds it as operator
+        # kind (`_OPERATOR_ONLY`).
+        Capability.PREP_REVIEW_RULE,
     }
 )
 
@@ -854,6 +871,7 @@ _EXCLUSION_RATIONALE: Final[Mapping[Capability, str]] = MappingProxyType(
         Capability.SCHEDULE_BASELINES_REJECT: _SCHEDULE_BASELINE_APPROVAL_EXCLUSION,
         Capability.SCHEDULE_BASELINES_REVOKE: _SCHEDULE_BASELINE_APPROVAL_EXCLUSION,
         Capability.SCHEDULE_BASELINES_SET_GOVERNING: _SCHEDULE_BASELINE_APPROVAL_EXCLUSION,
+        Capability.PREP_REVIEW_RULE: "operator-only, attested-local prep grade ruling",
     }
 )
 

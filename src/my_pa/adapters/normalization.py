@@ -191,6 +191,7 @@ from my_pa.application.commands import (
     GetTaskHistory,
     ImportScheduleP6Publication,
     ImportSchedulePublication,
+    LeasePrepReview,
     ListCaptures,
     ListCommitments,
     ListCommitmentsV2,
@@ -220,6 +221,8 @@ from my_pa.application.commands import (
     ListMeetingNoteVersions,
     ListMeetings,
     ListPortfolioConstraints,
+    ListPrepReviewDisputes,
+    ListPrepReviewsDue,
     ListProjects,
     ListRecordEvents,
     ListRelationshipMemories,
@@ -295,6 +298,8 @@ from my_pa.application.commands import (
     ReadMeetingRecords,
     ReadPortfolioConstraintOverview,
     ReadPrepPlan,
+    ReadPrepReview,
+    ReadPrepReviewPacket,
     ReadPrepRuns,
     ReadProgramOverview,
     ReadProject,
@@ -361,6 +366,7 @@ from my_pa.application.commands import (
     ReviseManagedDocument,
     ReviseRelationshipMemory,
     RevokeScheduleBaseline,
+    RulePrepReview,
     SearchCaptures,
     SearchCommitments,
     SearchCommitmentsV2,
@@ -386,6 +392,7 @@ from my_pa.application.commands import (
     StatFile,
     SubmitGoodNotesProposal,
     SubmitKnowledgeAssertion,
+    SubmitPrepReview,
     SubmitPrepRun,
     SupersedeEntityAlias,
     SupersedeEntityIdentifier,
@@ -3083,6 +3090,39 @@ def _submit_prep_run(payload: Mapping[str, Any]) -> Command:
     return SubmitPrepRun(**converted)
 
 
+#: The writer fields `prep.review.submit` derives; a payload's are ignored.
+_SERVER_DERIVED_REVIEW_FIELDS: Final = frozenset(
+    {"writer_ref", "grader_platform", "grader_kind", "prep_platform", "platform"}
+)
+
+
+def _submit_prep_review(payload: Mapping[str, Any]) -> Command:
+    """`prep.review.submit` (PREPLOOP WP4): arrays become tuples.
+
+    A `writer_ref`, `grader_platform`, `grader_kind`, `prep_platform` or
+    `platform` in the payload is dropped here, unread: the grade's writer and
+    platform come from the authenticated client (AC4.3), so a client cannot
+    submit as another.
+    """
+    converted = {
+        name: value for name, value in payload.items() if name not in _SERVER_DERIVED_REVIEW_FIELDS
+    }
+    for name in ("verdicts", "unanticipated", "useful_reasons"):
+        supplied = converted.get(name)
+        if isinstance(supplied, list):
+            converted[name] = tuple(supplied)
+    return SubmitPrepReview(**converted)
+
+
+def _rule_prep_review(payload: Mapping[str, Any]) -> Command:
+    """`prep.review.rule` (PREPLOOP WP4): the verdict array becomes a tuple."""
+    converted = dict(payload)
+    supplied = converted.get("verdicts")
+    if isinstance(supplied, list):
+        converted["verdicts"] = tuple(supplied)
+    return RulePrepReview(**converted)
+
+
 def _read_prep_runs(payload: Mapping[str, Any]) -> Command:
     """`prep.run.read` (PREPLOOP WP2): no conversion; the command checks all."""
     return ReadPrepRuns(**payload)
@@ -3432,6 +3472,13 @@ _BUILDERS: Mapping[Capability, Callable[[Mapping[str, Any]], Command]] = Mapping
         Capability.PREP_PLAN_REFINE: _refine_prep_plan,
         Capability.PREP_RUN_SUBMIT: _submit_prep_run,
         Capability.PREP_RUN_READ: _read_prep_runs,
+        Capability.PREP_REVIEWS_DUE: lambda payload: ListPrepReviewsDue(**payload),
+        Capability.PREP_REVIEW_LEASE: lambda payload: LeasePrepReview(**payload),
+        Capability.PREP_REVIEW_PACKET_READ: lambda payload: ReadPrepReviewPacket(**payload),
+        Capability.PREP_REVIEW_SUBMIT: _submit_prep_review,
+        Capability.PREP_REVIEW_DISPUTES: lambda payload: ListPrepReviewDisputes(**payload),
+        Capability.PREP_REVIEW_RULE: _rule_prep_review,
+        Capability.PREP_REVIEW_READ: lambda payload: ReadPrepReview(**payload),
         Capability.RECORD_EVENTS_LIST: _list_record_events,
         Capability.RECORD_EVENTS_PROVENANCE: lambda payload: GetRecordEventProvenance(**payload),
         Capability.KNOWLEDGE_ASSERTIONS_READ: lambda payload: ReadKnowledgeAssertion(**payload),

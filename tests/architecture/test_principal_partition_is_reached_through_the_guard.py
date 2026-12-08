@@ -133,6 +133,12 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # evidence existence check. Every read through `principal_scoped`, every
         # insert through `principal_bound_values`; nothing updates or deletes.
         "infrastructure/persistence/meeting_prep.py",
+        # PREPLOOP WP4: prep grades, reviewer leases, rulings and the grading
+        # failure ledger. Reads through `principal_scoped`, joins and correlated
+        # subqueries through `matching_partition_criterion`, the lease UPDATEs and
+        # the over-budget reopen DELETE and UPDATE through `partition_criterion`,
+        # every insert through `principal_bound_values`.
+        "infrastructure/persistence/prep_reviews.py",
         "infrastructure/persistence/capture.py",
         # CRL-WP-03's Capture root lifecycle repository. Every statement it
         # builds reaches the partition: the root lock, the latest-event and
@@ -597,6 +603,19 @@ PER_MODULE_ONLY: Final = {
         "`ON CONFLICT DO UPDATE` on its key, which includes `principal_id`, so it can "
         "reach only the inserting partition's row. Per module because the statements are "
         "built through those two local helpers rather than by calling the guard inline."
+    ),
+    "infrastructure/persistence/prep_reviews.py": (
+        "PREPLOOP WP4: every SELECT composes `principal_scoped` over the grade, lease, "
+        "ruling, failure or prep run table it reads through the module's `_scoped` helper; "
+        "the candidate read's joins to `meetings` and `meeting_transcripts` and its "
+        "correlated subqueries over `meeting_prep_versions`, `prep_grades`, "
+        "`prep_review_rulings` and `prep_grading_failures` use "
+        "`matching_partition_criterion`; the lease expiry and end UPDATEs and the "
+        "over-budget reopen DELETE and UPDATE compose `partition_criterion`; every "
+        "INSERT is stamped through `principal_bound_values` by `_bound`, and the "
+        "failure ledger's "
+        "`ON CONFLICT DO UPDATE` keys include `principal_id`. Per module because the "
+        "statements are built through those local helpers."
     ),
     "infrastructure/persistence/constraint_external_refs.py": (
         "WP-CEREF: every SELECT composes `principal_scoped` over the pairing table "

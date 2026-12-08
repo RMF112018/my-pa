@@ -484,6 +484,11 @@ def test_downgrading_one_step_removes_exactly_this_table_and_restores_the_origin
         "prep_runs",
         "prep_items",
         "prep_extractions",
+        # PREPLOOP WP4 stacks the prep grades, leases, rulings and grading failures.
+        "prep_grades",
+        "prep_review_leases",
+        "prep_review_rulings",
+        "prep_grading_failures",
     }
     # The rest of the entity plane survives the downgrade of this revision alone.
     assert {

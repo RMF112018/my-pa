@@ -1185,7 +1185,11 @@ jobs:
     # ~100 s of setup and profile-proof overhead (3071 - 2971).
     # Of 90 minutes (5400 s): ~70% projected, main 57%.
     # Measurement headroom, not an SLA.
-    timeout-minutes: 90
+    # 2026-12-08 (PREPLOOP WP4, #430): #429 took 89.5 min and #430 was cancelled
+    # at 90 min twice with pytest at 99%, so the tier now needs ~91 min on a
+    # slow runner. Raised to 120 minutes (~75% projected); sharding this job is
+    # the follow-up if it keeps growing.
+    timeout-minutes: 120
     services:
       postgres:
         image: postgres:17

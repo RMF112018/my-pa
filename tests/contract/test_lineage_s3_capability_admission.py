@@ -321,14 +321,18 @@ def test_existing_v1_shapes_are_unchanged_by_s3() -> None:
     # `semantic_search_read` after that, and WP-SUS-2 its two standup signal
     # purposes after that, and PREPLOOP WP3
     # `meeting_prep_planning` after those; the history below is checked on what precedes them.
-    assert list(published[-5:]) == [
+    # PREPLOOP WP4 appends `meeting_prep_review` and
+    # `meeting_prep_review_authoring` after `meeting_prep_planning`.
+    assert list(published[-7:]) == [
         "meeting_record_read",
         "semantic_search_read",
         "standup_signals_read",
         "standup_signals_authoring",
         "meeting_prep_planning",
+        "meeting_prep_review",
+        "meeting_prep_review_authoring",
     ]
-    published = published[:-5]
+    published = published[:-7]
     # CPM Workbench S5b-2 appends its 2 purposes after S4's (contract 3.12),
     # and Reports Modernization WP03 its `report_lifecycle` after those, and
     # WP05b `report_hold` and `report_retention` after that.

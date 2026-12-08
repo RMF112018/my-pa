@@ -1,4 +1,4 @@
-"""Synthetic sample payloads for the PREPLOOP WP2/WP3 prep capabilities.
+"""Synthetic sample payloads for the PREPLOOP WP2/WP3 prep and WP4 review capabilities.
 
 The transport suites keep one valid payload (and one built command) per
 handler-backed capability. Every id here is synthetic; each payload passes its
@@ -13,7 +13,19 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final
 
-from my_pa.application.commands import ReadPrepPlan, ReadPrepRuns, RefinePrepPlan, SubmitPrepRun
+from my_pa.application.commands import (
+    LeasePrepReview,
+    ListPrepReviewDisputes,
+    ListPrepReviewsDue,
+    ReadPrepPlan,
+    ReadPrepReview,
+    ReadPrepReviewPacket,
+    ReadPrepRuns,
+    RefinePrepPlan,
+    RulePrepReview,
+    SubmitPrepReview,
+    SubmitPrepRun,
+)
 from my_pa.contracts.ports import PrepPlanRecord
 from my_pa.domain.identity.operation import Capability
 from my_pa.domain.meeting.prep_plan import PREP_PLAN_RULE
@@ -23,6 +35,8 @@ if TYPE_CHECKING:
 
 __all__ = [
     "PREP_CAPABILITIES",
+    "PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD",
+    "PREP_REVIEW_UNMAPPED_ON_EMPTY_WORLD",
     "prep_commands",
     "prep_meeting_id",
     "prep_payloads",
@@ -30,15 +44,45 @@ __all__ = [
     "stage_prep_plan",
 ]
 
-#: The four, always composed (chatllm-data-v28: no switch).
+#: The eleven, always composed (chatllm-data-v28 and v29: no switch). PREPLOOP
+#: WP4 adds the `prep.review*` names; in a FAST world no run is
+#: record-ready, so each answers its refusal (`not_found` or `denied`).
 PREP_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
     {
         Capability.PREP_PLAN_READ,
         Capability.PREP_PLAN_REFINE,
         Capability.PREP_RUN_SUBMIT,
         Capability.PREP_RUN_READ,
+        Capability.PREP_REVIEWS_DUE,
+        Capability.PREP_REVIEW_LEASE,
+        Capability.PREP_REVIEW_PACKET_READ,
+        Capability.PREP_REVIEW_SUBMIT,
+        Capability.PREP_REVIEW_DISPUTES,
+        Capability.PREP_REVIEW_RULE,
+        Capability.PREP_REVIEW_READ,
     }
 )
+#: The WP4 names that name a run or a lease: in a FAST world no run is
+#: record-ready and no lease is held, so each answers `not_found`.
+PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD: Final[frozenset[Capability]] = frozenset(
+    {
+        Capability.PREP_REVIEW_PACKET_READ,
+        Capability.PREP_REVIEW_SUBMIT,
+        Capability.PREP_REVIEW_RULE,
+        Capability.PREP_REVIEW_READ,
+    }
+)
+#: PREPLOOP WP4 corrective cycle 1 (B-6): the FAST harness callers are no
+#: reviewer platform, so a lease is refused `conflict` `platform_unmapped`
+#: before any run is looked up.
+PREP_REVIEW_UNMAPPED_ON_EMPTY_WORLD: Final[frozenset[Capability]] = frozenset(
+    {Capability.PREP_REVIEW_LEASE}
+)
+#: Synthetic WP4 ids: a run and a lease nobody holds.
+_RUN_ID: Final = "prun_syntheticprep0001"
+_LEASE_ID: Final = "plse_syntheticprep0001"
+_ITEM_ID: Final = "pitm_syntheticprep0001"
+_VERDICTS: Final = ({"item_id": _ITEM_ID, "verdict": "not_covered"},)
 
 _ITEMS: Final = (
     {
@@ -96,6 +140,18 @@ def prep_payloads(meeting_id: str, plan_id: str) -> dict[Capability, dict[str, A
         Capability.PREP_PLAN_REFINE: {"plan_id": plan_id, "terms": ["synthetic crane pad"]},
         Capability.PREP_RUN_SUBMIT: {"meeting_id": meeting_id, "items": [dict(i) for i in _ITEMS]},
         Capability.PREP_RUN_READ: {"meeting_id": meeting_id},
+        Capability.PREP_REVIEWS_DUE: {},
+        Capability.PREP_REVIEW_LEASE: {"run_id": _RUN_ID},
+        Capability.PREP_REVIEW_PACKET_READ: {"lease_id": _LEASE_ID},
+        Capability.PREP_REVIEW_SUBMIT: {
+            "lease_id": _LEASE_ID,
+            "verdicts": [dict(v) for v in _VERDICTS],
+            "useful": 3,
+            "useful_reasons": ["synthetic reason"],
+        },
+        Capability.PREP_REVIEW_DISPUTES: {},
+        Capability.PREP_REVIEW_RULE: {"run_id": _RUN_ID, "verdicts": [dict(v) for v in _VERDICTS]},
+        Capability.PREP_REVIEW_READ: {"run_id": _RUN_ID},
     }
 
 
@@ -110,4 +166,18 @@ def prep_commands(meeting_id: str, plan_id: str) -> dict[Capability, Any]:
             meeting_id=meeting_id, items=tuple(dict(i) for i in _ITEMS)
         ),
         Capability.PREP_RUN_READ: ReadPrepRuns(meeting_id=meeting_id),
+        Capability.PREP_REVIEWS_DUE: ListPrepReviewsDue(),
+        Capability.PREP_REVIEW_LEASE: LeasePrepReview(run_id=_RUN_ID),
+        Capability.PREP_REVIEW_PACKET_READ: ReadPrepReviewPacket(lease_id=_LEASE_ID),
+        Capability.PREP_REVIEW_SUBMIT: SubmitPrepReview(
+            lease_id=_LEASE_ID,
+            verdicts=tuple(dict(v) for v in _VERDICTS),
+            useful=3,
+            useful_reasons=("synthetic reason",),
+        ),
+        Capability.PREP_REVIEW_DISPUTES: ListPrepReviewDisputes(),
+        Capability.PREP_REVIEW_RULE: RulePrepReview(
+            run_id=_RUN_ID, verdicts=tuple(dict(v) for v in _VERDICTS)
+        ),
+        Capability.PREP_REVIEW_READ: ReadPrepReview(run_id=_RUN_ID),
     }

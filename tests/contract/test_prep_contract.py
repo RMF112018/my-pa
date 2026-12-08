@@ -52,7 +52,8 @@ def test_the_four_are_classified_as_designed() -> None:
         assert is_write_capability(additive) and not is_destructive_capability(additive)
     assert is_destructive_capability(Capability.PREP_RUN_SUBMIT)
     assert not is_write_capability(Capability.PREP_RUN_READ)
-    assert CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v28"
+    # PREPLOOP WP4 moved the current profile on to v29 (v28 plus its six).
+    assert CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v29"
 
 
 def test_every_domain_refusal_token_is_a_public_safe_detail() -> None:
@@ -164,3 +165,58 @@ def test_no_restricted_mcp_database_profile_can_serve_a_prep_capability(
     assert ceiling, "the ceiling is a real, non-empty set"
     assert {name for name in ceiling if name.startswith("prep.")} == set()
     assert not {name for name in MCP_PROFILE_OPT_IN_CAPABILITY_NAMES if name.startswith("prep.")}
+
+
+# ---- PREPLOOP WP4: the seven `prep.review*` names ----------------------------------
+
+
+def test_the_seven_review_names_are_classified_as_designed() -> None:
+    from my_pa.domain.identity.operation import is_operator_only
+
+    reads = {
+        Capability.PREP_REVIEWS_DUE: Purpose.MEETING_PREP_REVIEW,
+        Capability.PREP_REVIEW_PACKET_READ: Purpose.MEETING_RECORD_READ,
+        Capability.PREP_REVIEW_DISPUTES: Purpose.MEETING_PREP_REVIEW,
+        Capability.PREP_REVIEW_READ: Purpose.MEETING_PREP_REVIEW,
+    }
+    writes = {
+        Capability.PREP_REVIEW_LEASE: Purpose.MEETING_PREP_REVIEW_AUTHORING,
+        Capability.PREP_REVIEW_SUBMIT: Purpose.MEETING_PREP_REVIEW_AUTHORING,
+        Capability.PREP_REVIEW_RULE: Purpose.MEETING_PREP_REVIEW_AUTHORING,
+    }
+    for capability, purpose in {**reads, **writes}.items():
+        assert permitted_purposes(capability) == {purpose}, capability
+        assert is_write_capability(capability) is (capability in writes), capability
+    assert is_destructive_capability(Capability.PREP_REVIEW_LEASE)
+    assert is_destructive_capability(Capability.PREP_REVIEW_SUBMIT)
+    assert not is_destructive_capability(Capability.PREP_REVIEW_RULE)  # additive
+    assert {c for c in Capability if is_operator_only(c) and c.value.startswith("prep.")} == {
+        Capability.PREP_REVIEW_RULE
+    }
+
+
+def test_every_grade_refusal_token_is_a_public_safe_detail() -> None:
+    from my_pa.application.prep_review import grade_refusal
+    from my_pa.domain.meeting.prep_review import GradeField, GradeInvalidError
+
+    public = {detail.value for detail in SafeDetail}
+    for field in GradeField:
+        refusal = grade_refusal(GradeInvalidError(field))
+        assert [detail.value for detail in refusal.safe_details] == [field.value]
+        assert field.value in public
+
+
+@pytest.mark.parametrize("forged", ["writer_ref", "grader_platform", "platform", "prep_platform"])
+def test_the_normalizer_drops_a_payload_writer_or_platform_from_a_grade(forged: str) -> None:
+    payload = {
+        "lease_id": "plse_prepcontract0001",
+        "verdicts": [{"item_id": "pitm_prepcontract0001", "verdict": "not_covered"}],
+        "useful": 3,
+        "useful_reasons": ["synthetic"],
+        forged: "forged",
+    }
+    _, command = normalize(
+        "prep.review.submit", document(Capability.PREP_REVIEW_SUBMIT, PRINCIPAL, payload)
+    )
+    assert forged not in repr(command)
+    assert "forged" not in repr(command.grade())  # type: ignore[union-attr]

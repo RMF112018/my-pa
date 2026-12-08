@@ -107,7 +107,14 @@ from tests.meeting_record_samples import (
     meeting_record_commands,
     meeting_record_payloads,
 )
-from tests.prep_samples import prep_commands, prep_payloads, prep_plan_id, stage_prep_plan
+from tests.prep_samples import (
+    PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD,
+    PREP_REVIEW_UNMAPPED_ON_EMPTY_WORLD,
+    prep_commands,
+    prep_payloads,
+    prep_plan_id,
+    stage_prep_plan,
+)
 from tests.project_reports_reads_samples import (
     PROJECT_REPORTS_READ_CAPABILITIES,
     project_reports_commands,
@@ -638,8 +645,13 @@ _UNSUPPORTED_CAPABILITIES = _UNCOMPOSED_CAPABILITIES
 _NOT_FOUND_ON_EMPTY_WORLD = frozenset(
     {
         Capability.TASKS_BULK_CONFIRM,
+        # PREPLOOP WP4: no record-ready run and no lease in an empty world.
+        *PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD,
     }
 )
+#: PREPLOOP WP4 corrective cycle 1 (B-6): this harness's caller is no reviewer
+#: platform, so a lease is `409` `platform_unmapped`.
+_UNMAPPED_REVIEWER = PREP_REVIEW_UNMAPPED_ON_EMPTY_WORLD
 _SYNTHETIC_NOTEBOOK_ID = "gnnb_" + "a" * 24
 _SYNTHETIC_OCCURRENCE_ID = "gnocc_" + "b" * 24
 
@@ -3686,6 +3698,11 @@ def test_every_capability_is_reachable_over_http(
     payload = payloads_for(scene, record)[capability]
     reply = wire.send(capability.value, document_for(capability, scene, payload))
     envelope = reply.document()
+    if capability in _UNMAPPED_REVIEWER:
+        assert reply.status == 409, reply.body
+        assert envelope["error"]["code"] == "conflict"
+        assert envelope["error"]["safe_details"] == ["platform_unmapped"]
+        return
     if capability in _NOT_FOUND_ON_EMPTY_WORLD:
         assert reply.status == 404, reply.body
         assert envelope["error"]["code"] == "not_found"
@@ -4619,7 +4636,9 @@ def test_the_body_is_the_envelope_the_application_produced(
     assert len(service.envelopes) == 1, "one request reached the application once"
     produced = service.envelopes[0]
     assert reply.body == produced.to_canonical_json()
-    if capability in _NOT_FOUND_ON_EMPTY_WORLD:
+    if capability in _UNMAPPED_REVIEWER:
+        expected_status = 409
+    elif capability in _NOT_FOUND_ON_EMPTY_WORLD:
         expected_status = 404
     elif capability in _UNSUPPORTED_CAPABILITIES:
         expected_status = 501

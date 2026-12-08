@@ -88,6 +88,7 @@ from my_pa.domain.identity.webauthn_relying_party import (
 from my_pa.domain.meeting.context import parse_automated_senders
 from my_pa.domain.meeting.prep import parse_client_platforms
 from my_pa.domain.meeting.prep_plan import parse_daily_window
+from my_pa.domain.meeting.prep_review import MAX_GRADE_CHUNKS
 from my_pa.domain.meeting.standup_notebook import parse_project_map
 from my_pa.domain.source.enrollment import MAX_ENROLLMENT_DEPTH
 
@@ -351,6 +352,11 @@ def compact_chatllm_publication(
         and bool(allowlisted_client_ids)
         and authenticated_client_id in allowlisted_client_ids
     )
+
+
+#: PREPLOOP WP4: the most judge calls per hour `prep_extraction` and
+#: `prep_grading` may make together (worst case), beside the index step.
+PREP_JUDGE_CALLS_PER_HOUR_CAP: Final = 500
 
 
 class Settings(StrictModel):
@@ -876,9 +882,11 @@ class Settings(StrictModel):
     #: `MY_PA_PREP_EXTRACTION_HORIZON_DAYS`, 1..30, default 7.
     prep_extraction_horizon_days: int = Field(default=7, ge=1, le=30)
     #: The most judge calls one pass makes inside the off-hours window, env
-    #: `MY_PA_PREP_EXTRACTION_MAX_CALLS`, 1..2,000, default 120 (480/h at the
-    #: default interval, beside the index step's ~240/h: under the ~800/h budget).
-    prep_extraction_max_calls: int = Field(default=120, ge=1, le=2000)
+    #: `MY_PA_PREP_EXTRACTION_MAX_CALLS`, 1..2,000, default 80 (320/h at the
+    #: default interval; PREPLOOP WP4 lowered it from 120 so extraction plus
+    #: grading stay within 500/h, beside the index step's ~240/h: under ~800/h).
+    #: Keep it at least 80 (`MAX_JUDGE_CHUNKS`), or the longest records wait.
+    prep_extraction_max_calls: int = Field(default=80, ge=1, le=2000)
     #: The most judge calls one pass makes outside the window, only for Meetings
     #: starting within 24 hours, env `MY_PA_PREP_EXTRACTION_DAYTIME_MAX_CALLS`,
     #: 0..500, default 20 (0: none by day).
@@ -901,6 +909,40 @@ class Settings(StrictModel):
     #: The window's zone, env `MY_PA_PREP_EXTRACTION_TIMEZONE`, an IANA zone,
     #: default `America/New_York`.
     prep_extraction_timezone: str = "America/New_York"
+    #: PREPLOOP WP4: the local-judge grading step, env `MY_PA_PREP_GRADING_ENABLED`.
+    #: Default off. On (with `local_model_enabled`), the `cycles` plane runs
+    #: `prep_grading` every `MY_PA_PREP_GRADING_INTERVAL_SECONDS`: one bounded pass
+    #: that grades record-ready, gradable prep runs against their transcripts
+    #: (task `prep_grade_judge`, prompt `prep-grade-v1`) and stores my-pa's grade
+    #: in `prep_grades`. It shares the off-hours window and zone of
+    #: `prep_extraction` (`MY_PA_PREP_EXTRACTION_WINDOW`, `..._TIMEZONE`).
+    prep_grading_enabled: bool = False
+    #: The grading step's interval, env `MY_PA_PREP_GRADING_INTERVAL_SECONDS`,
+    #: 60..86,400, default 1,800.
+    prep_grading_interval_seconds: int = Field(default=1800, ge=60, le=86_400)
+    #: The most judge calls one grading pass makes inside the off-hours window,
+    #: env `MY_PA_PREP_GRADING_MAX_CALLS`, 1..2,000, default 90 (180/h at the
+    #: default interval). With grading on, Settings refuse an extraction-plus-
+    #: grading worst case above `PREP_JUDGE_CALLS_PER_HOUR_CAP` (500), and a value
+    #: below `MAX_GRADE_CHUNKS` (60, the longest single-group run's calls).
+    prep_grading_max_calls: int = Field(default=90, ge=1, le=2000)
+    #: The most judge calls one grading pass makes outside the window, env
+    #: `MY_PA_PREP_GRADING_DAYTIME_MAX_CALLS`, 0..500, default 0 (none by day).
+    prep_grading_daytime_max_calls: int = Field(default=0, ge=0, le=500)
+    #: The longest one grading pass runs, in seconds, env
+    #: `MY_PA_PREP_GRADING_MAX_SECONDS`, 10..3,600, default 900.
+    prep_grading_max_seconds: int = Field(default=900, ge=10, le=3600)
+    #: Counted failures (every judgement unusable, or the run alone outlasting a
+    #: pass) before the step gives up on a run under its ledger key, env
+    #: `MY_PA_PREP_GRADING_MAX_ATTEMPTS`, 1..20, default 3.
+    prep_grading_max_attempts: int = Field(default=3, ge=1, le=20)
+    #: Hours after a run's first grade when its grades unseal with one grade
+    #: and the run closes to further grades, env
+    #: `MY_PA_PREP_REVIEW_DEADLINE_HOURS`, 1..720, default 72.
+    prep_review_deadline_hours: int = Field(default=72, ge=1, le=720)
+    #: A reviewer lease's lifetime, env `MY_PA_PREP_REVIEW_LEASE_MINUTES`,
+    #: 5..240, default 45.
+    prep_review_lease_minutes: int = Field(default=45, ge=5, le=240)
     #: WP-RMNB N6: the meeting notebook step, env `MY_PA_MEETING_NOTEBOOKS_ENABLED`.
     #: Default off. On, the `cycles` plane runs the step every tick: it builds a
     #: notebook for each Meeting starting within the lead time that has an
@@ -1455,6 +1497,34 @@ class Settings(StrictModel):
             parse_daily_window(self.prep_extraction_window)
         except ValueError as error:
             raise SettingsError(f"MY_PA_PREP_EXTRACTION_WINDOW: {error}") from None
+        if self.prep_grading_enabled and self.prep_grading_max_calls < MAX_GRADE_CHUNKS:
+            # B-4: a single-group run needs up to `MAX_GRADE_CHUNKS` calls; an
+            # off-hours allowance below that leaves long meetings ungradable.
+            raise SettingsError(
+                f"MY_PA_PREP_GRADING_MAX_CALLS must be at least {MAX_GRADE_CHUNKS} "
+                "(the judge calls of the longest single-group run) when grading is on"
+            )
+        if self.prep_grading_enabled:
+            # PREPLOOP WP4: extraction plus grading share one judge; their
+            # worst-case calls per hour, in and out of the window, stay within
+            # the cap beside the index step's ~240/h (under ~800/h in all).
+            for window, extraction, grading in (
+                ("off-hours", self.prep_extraction_max_calls, self.prep_grading_max_calls),
+                (
+                    "daytime",
+                    self.prep_extraction_daytime_max_calls,
+                    self.prep_grading_daytime_max_calls,
+                ),
+            ):
+                hourly = extraction * -(
+                    -3600 // self.prep_extraction_interval_seconds
+                ) + grading * -(-3600 // self.prep_grading_interval_seconds)
+                if hourly > PREP_JUDGE_CALLS_PER_HOUR_CAP:
+                    raise SettingsError(
+                        "MY_PA_PREP_GRADING_MAX_CALLS: prep extraction plus grading may "
+                        f"make at most {PREP_JUDGE_CALLS_PER_HOUR_CAP} judge calls per hour "
+                        f"({window})"
+                    )
         try:
             ZoneInfo(self.prep_extraction_timezone)
         except (ZoneInfoNotFoundError, ValueError):

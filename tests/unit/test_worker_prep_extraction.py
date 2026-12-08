@@ -111,7 +111,7 @@ def test_the_settings_default_off_with_the_documented_budget() -> None:
     fields = Settings.model_fields
     assert fields["prep_extraction_enabled"].default is False
     assert fields["prep_extraction_interval_seconds"].default == 900
-    assert fields["prep_extraction_max_calls"].default == 120
+    assert fields["prep_extraction_max_calls"].default == 80
     assert fields["prep_extraction_daytime_max_calls"].default == 20
     assert fields["prep_extraction_max_seconds"].default == 600
     assert fields["prep_extraction_max_attempts"].default == DEFAULT_MAX_EXTRACTION_ATTEMPTS == 3
@@ -122,9 +122,11 @@ def test_the_settings_default_off_with_the_documented_budget() -> None:
     assert fields["prep_extraction_window"].default == "20:00-06:00"
     assert fields["prep_extraction_timezone"].default == "America/New_York"
     assert fields["prep_client_platforms"].default == ""
-    # The judge load at the defaults: 120 calls per 900 s pass is 480/h, and the
-    # index step's ~240/h keeps the total under the ~800/h budget.
+    # The judge load at the defaults: 80 calls per 900 s pass is 320/h (PREPLOOP
+    # WP4 lowered it from 120 so extraction plus grading stay within 500/h), and
+    # the index step's ~240/h keeps the total under the ~800/h budget.
     per_hour = 3600 // 900 * fields["prep_extraction_max_calls"].default
+    assert per_hour == 320
     assert per_hour + 240 < 800
     # S-2: a pass never exceeds its allowance, so the daytime load is at most
     # 20 calls per pass (80/h), and the off-hours allowance fits any one record.

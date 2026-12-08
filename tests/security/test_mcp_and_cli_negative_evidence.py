@@ -1099,6 +1099,12 @@ FILE_WORKSPACE_AUTHORING_EXEMPTION = frozenset(
     }
 )
 
+#: PREPLOOP WP4's one read the substring proxy refuses -- `prep.review.disputes`
+#: carries `put` inside "disputes". It reads the acting Principal's own prep
+#: grades and reaches no source provider and no enrollment; the review writes
+#: (`prep.review.lease`, `.submit`, `.rule`) carry no listed verb.
+PREP_REVIEW_DISPUTES_EXEMPTION = frozenset({Capability.PREP_REVIEW_DISPUTES})
+
 
 def test_neither_transport_routes_a_mutating_capability() -> None:
     """The tool list and the CLI's positional, and no name that mutates a *source*.
@@ -1135,6 +1141,7 @@ def test_neither_transport_routes_a_mutating_capability() -> None:
         | ISSUE_AUTHORING_EXEMPTION
         | SCHEDULE_SCENARIO_AUTHORING_EXEMPTION
         | FILE_WORKSPACE_AUTHORING_EXEMPTION
+        | PREP_REVIEW_DISPUTES_EXEMPTION
     )
     checked = [c for c in IMPLEMENTED_CAPABILITIES if c not in exempt]
     assert len(checked) == len(IMPLEMENTED_CAPABILITIES) - len(exempt)

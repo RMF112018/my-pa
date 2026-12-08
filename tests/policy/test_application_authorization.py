@@ -179,6 +179,7 @@ from my_pa.application.commands import (
     GetSourceStatus,
     GetTaskHistory,
     ImportSchedulePublication,
+    LeasePrepReview,
     ListCaptures,
     ListCommitments,
     ListCommitmentsV2,
@@ -206,6 +207,8 @@ from my_pa.application.commands import (
     ListMeetingNoteVersions,
     ListMeetings,
     ListPortfolioConstraints,
+    ListPrepReviewDisputes,
+    ListPrepReviewsDue,
     ListProjects,
     ListRecordEvents,
     ListRelationshipMemories,
@@ -257,6 +260,8 @@ from my_pa.application.commands import (
     ReadMeetingRecords,
     ReadPortfolioConstraintOverview,
     ReadPrepPlan,
+    ReadPrepReview,
+    ReadPrepReviewPacket,
     ReadPrepRuns,
     ReadProgramOverview,
     ReadProject,
@@ -311,6 +316,7 @@ from my_pa.application.commands import (
     ReviseEntityRelationship,
     ReviseManagedDocument,
     ReviseRelationshipMemory,
+    RulePrepReview,
     SearchCaptures,
     SearchCommitments,
     SearchCommitmentsV2,
@@ -330,6 +336,7 @@ from my_pa.application.commands import (
     StartGsqsB0,
     SubmitGoodNotesProposal,
     SubmitKnowledgeAssertion,
+    SubmitPrepReview,
     SubmitPrepRun,
     SupersedeEntityAlias,
     SupersedeEntityIdentifier,
@@ -1072,6 +1079,24 @@ def commands_for(scene: Scene) -> dict[Capability, Command]:
             items=({"kind": "topic", "title": "Synthetic topic"},),
         ),
         Capability.PREP_RUN_READ: ReadPrepRuns(meeting_id=issue_identifier(IdKind.MEETING)),
+        # PREPLOOP WP4: prep reviews, on minted identifiers.
+        Capability.PREP_REVIEWS_DUE: ListPrepReviewsDue(),
+        Capability.PREP_REVIEW_LEASE: LeasePrepReview(run_id=issue_identifier(IdKind.PREP_RUN)),
+        Capability.PREP_REVIEW_PACKET_READ: ReadPrepReviewPacket(
+            lease_id=issue_identifier(IdKind.PREP_REVIEW_LEASE)
+        ),
+        Capability.PREP_REVIEW_SUBMIT: SubmitPrepReview(
+            lease_id=issue_identifier(IdKind.PREP_REVIEW_LEASE),
+            verdicts=({"item_id": issue_identifier(IdKind.PREP_ITEM), "verdict": "not_covered"},),
+            useful=3,
+            useful_reasons=("synthetic",),
+        ),
+        Capability.PREP_REVIEW_DISPUTES: ListPrepReviewDisputes(),
+        Capability.PREP_REVIEW_RULE: RulePrepReview(
+            run_id=issue_identifier(IdKind.PREP_RUN),
+            verdicts=({"item_id": issue_identifier(IdKind.PREP_ITEM), "verdict": "covered"},),
+        ),
+        Capability.PREP_REVIEW_READ: ReadPrepReview(run_id=issue_identifier(IdKind.PREP_RUN)),
         # PC-CM-IMP-WP07's handler-backed Constraint Management mutations, on the same
         # terms: minted identifiers and a version of 1, so a denial test fails on
         # the authority and never on the shape.
@@ -2322,6 +2347,14 @@ SCOPED_CAPABILITIES = [
         Capability.PREP_PLAN_REFINE,
         Capability.PREP_RUN_SUBMIT,
         Capability.PREP_RUN_READ,
+        # PREPLOOP WP4: prep reviews (scopeless; the caller's own runs and leases).
+        Capability.PREP_REVIEWS_DUE,
+        Capability.PREP_REVIEW_LEASE,
+        Capability.PREP_REVIEW_PACKET_READ,
+        Capability.PREP_REVIEW_SUBMIT,
+        Capability.PREP_REVIEW_DISPUTES,
+        Capability.PREP_REVIEW_RULE,
+        Capability.PREP_REVIEW_READ,
     }
 ]
 
@@ -2718,6 +2751,14 @@ def test_the_capabilities_outside_the_scope_matrix_are_the_domains_own() -> None
         Capability.PREP_PLAN_REFINE,
         Capability.PREP_RUN_SUBMIT,
         Capability.PREP_RUN_READ,
+        # PREPLOOP WP4: prep reviews (scopeless; the caller's own runs and leases).
+        Capability.PREP_REVIEWS_DUE,
+        Capability.PREP_REVIEW_LEASE,
+        Capability.PREP_REVIEW_PACKET_READ,
+        Capability.PREP_REVIEW_SUBMIT,
+        Capability.PREP_REVIEW_DISPUTES,
+        Capability.PREP_REVIEW_RULE,
+        Capability.PREP_REVIEW_READ,
     }
     excluded = set(Capability) - set(SCOPED_CAPABILITIES)
     assert excluded == {Capability.SOURCES_ENROLL, *scopeless_capabilities}

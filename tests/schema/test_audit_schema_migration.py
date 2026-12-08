@@ -509,6 +509,11 @@ TABLES_ABOVE: Final[frozenset[str]] = frozenset(
         "prep_runs",
         "prep_items",
         "prep_extractions",
+        # PREPLOOP WP4 stacks the prep grades, leases, rulings and grading failures.
+        "prep_grades",
+        "prep_review_leases",
+        "prep_review_rulings",
+        "prep_grading_failures",
     }
 )
 

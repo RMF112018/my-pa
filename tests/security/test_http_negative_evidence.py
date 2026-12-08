@@ -99,6 +99,8 @@ from tests.meeting_record_samples import (
 )
 from tests.prep_samples import (
     PREP_CAPABILITIES,
+    PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD,
+    PREP_REVIEW_UNMAPPED_ON_EMPTY_WORLD,
     prep_payloads,
     prep_plan_id,
     stage_prep_plan,
@@ -200,6 +202,19 @@ INJECTED_DOCUMENT = (
 _UNAVAILABLE_HERE = MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD | (
     SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD | STANDUP_SIGNALS_UNAVAILABLE_ON_EMPTY_WORLD
 )
+#: PREPLOOP WP4: no record-ready run and no lease here, so `404`; a lease from
+#: this harness's caller (no reviewer platform) is `409` (corrective cycle 1, B-6).
+_NOT_FOUND_HERE = PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD | PREP_REVIEW_UNMAPPED_ON_EMPTY_WORLD
+
+
+def _expected_status(capability: Capability) -> int:
+    if capability in _UNAVAILABLE_HERE:
+        return 503
+    if capability in PREP_REVIEW_UNMAPPED_ON_EMPTY_WORLD:
+        return 409
+    if capability in _NOT_FOUND_HERE:
+        return 404
+    return 200
 
 
 @pytest.fixture
@@ -3004,6 +3019,12 @@ FILE_WORKSPACE_AUTHORING_EXEMPTION = frozenset(
     }
 )
 
+#: PREPLOOP WP4's one read the substring proxy refuses -- `prep.review.disputes`
+#: carries `put` inside "disputes". It reads the acting Principal's own prep
+#: grades and reaches no source provider and no enrollment; the review writes
+#: (`prep.review.lease`, `.submit`, `.rule`) carry no listed verb.
+PREP_REVIEW_DISPUTES_EXEMPTION = frozenset({Capability.PREP_REVIEW_DISPUTES})
+
 
 def test_the_transport_routes_no_mutating_capability() -> None:
     """One route, one method, and no name that mutates a *source*.
@@ -3058,6 +3079,7 @@ def test_the_transport_routes_no_mutating_capability() -> None:
         | ISSUE_AUTHORING_EXEMPTION
         | SCHEDULE_SCENARIO_AUTHORING_EXEMPTION
         | FILE_WORKSPACE_AUTHORING_EXEMPTION
+        | PREP_REVIEW_DISPUTES_EXEMPTION
     )
     checked = [c for c in _BUILDERS if c not in exempt]
     assert len(checked) == len(IMPLEMENTED_CAPABILITIES) - len(exempt)
@@ -3134,7 +3156,8 @@ def test_no_capability_over_the_wire_calls_anything_but_a_read(
         for capability, payload in payloads.items()
     ]
     # PREPLOOP WP1: no transcript folder is composed here, so the attach is `503`.
-    expected = [503 if capability in _UNAVAILABLE_HERE else 200 for capability in payloads]
+    # PREPLOOP WP4: the review names of nothing are `404`.
+    expected = [_expected_status(capability) for capability in payloads]
     assert [reply.status for reply in replies] == expected
     # And the two this harness does not compose still answer, and still answer
     # cleanly: a refusal is a rendered envelope and this file's claim is about
@@ -3313,8 +3336,8 @@ def test_no_header_of_any_answer_names_anything(
             # `501` is asserted rather than assumed. Scanning them here would
             # break the non-vacuity control this test's docstring rests on.
             continue
-        if capability in _UNAVAILABLE_HERE:
-            # PREPLOOP WP1: a `503` here, scanned with the sweeps above.
+        if capability in _UNAVAILABLE_HERE | _NOT_FOUND_HERE:
+            # PREPLOOP WP1: a `503` here (WP4: a `404`), scanned with the sweeps above.
             continue
         reply = wire.send(capability.value, document(capability, marked.principal, payload))
         assert reply.status == 200, f"{capability.value} answered {reply.status}"
@@ -3354,8 +3377,9 @@ def test_a_running_gateway_writes_nothing_sensitive_to_a_log(
             # in a `reason` field. What the control has to exclude is a request
             # that never ran, and a `501` from the composition floor ran.
             expected = 501 if capability in UNCOMPOSED_HERE else 200
-            if capability in _UNAVAILABLE_HERE:
-                expected = 503  # PREPLOOP WP1: no transcript folder composed
+            if capability in _UNAVAILABLE_HERE | _NOT_FOUND_HERE:
+                # PREPLOOP WP1: no transcript folder composed (`503`); WP4: `404`.
+                expected = _expected_status(capability)
             assert answer.status == expected, f"{capability.value} answered {answer.status}"
         client.send(
             Capability.KNOWLEDGE_SEARCH.value,

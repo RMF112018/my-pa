@@ -17,7 +17,7 @@ Migration `9f3c7d2e5a18` (down `cbec1fa7014e`, WP-SUS-2) adds four tables in `kn
 | `prep_items` | the run's items in order, with their evidence refs | append-only |
 | `prep_extractions` | the local-judge extraction ledger: one row per (record version, model, prompt version, extractor version), in state `complete` (the items), `failed` (a counted attempt, retried) or `gave_up`, with `attempts` and the last `failure_reason` | the row of a key changes only by the step's own upsert; the step deletes `gave_up` rows past the cool-down (§4), and the operator reset (§4) deletes incomplete rows |
 
-and admits the four `prep.` names and one purpose to the audit vocabulary (346
+and admits the `prep.plan.*` and `prep.run.*` names and `meeting_prep_planning` to the audit vocabulary (346
 capabilities, 80 purposes):
 
 | Capability | Kind | Purpose |
@@ -254,7 +254,7 @@ Budget (S-2): a record is all its chunks in one pass or nothing, and a pass
 never makes more judge calls than its allowance, its first record included. A
 record with more chunks than the pass's whole allowance is skipped
 (`record_exceeds_allowance`): a daytime pass (20) leaves it to an off-hours one
-(120, above the 80 chunks any record can have). Keep `MY_PA_PREP_EXTRACTION_MAX_CALLS`
+(80, the 80 chunks any record can have; PREPLOOP WP4 lowered it from 120). Keep `MY_PA_PREP_EXTRACTION_MAX_CALLS`
 at 80 or more, or the longest records are never extracted (they stay
 `not_extracted`). A record that fits the allowance but not what is left of it
 ends the pass (`budget_exhausted`).
@@ -275,7 +275,7 @@ Defaults and load:
 | `MY_PA_PREP_EXTRACTION_INTERVAL_SECONDS` | `900` | one pass each |
 | `MY_PA_PREP_EXTRACTION_WINDOW` | `20:00-06:00` | off-hours window (may wrap midnight) |
 | `MY_PA_PREP_EXTRACTION_TIMEZONE` | `America/New_York` | the window's zone |
-| `MY_PA_PREP_EXTRACTION_MAX_CALLS` | `120` | judge calls per pass off-hours |
+| `MY_PA_PREP_EXTRACTION_MAX_CALLS` | `80` | judge calls per pass off-hours (120 before PREPLOOP WP4) |
 | `MY_PA_PREP_EXTRACTION_DAYTIME_MAX_CALLS` | `20` | judge calls per pass by day, only for Meetings within 24 h |
 | `MY_PA_PREP_EXTRACTION_HORIZON_DAYS` | `7` | how far ahead off-hours passes look |
 | `MY_PA_PREP_EXTRACTION_MAX_SECONDS` | `600` | one pass's deadline |
@@ -283,9 +283,16 @@ Defaults and load:
 | `MY_PA_PREP_EXTRACTION_GAVE_UP_RETRY_HOURS` | `24` | hours before a `gave_up` row is cleared and the record tried afresh (1..720) |
 | `MY_PA_PREP_CLIENT_PLATFORMS` | empty | `platform=oauth_client_id,...` for `chatllm`, `chatgpt`, `grok`, `claude` |
 
-At the defaults the step makes at most 480 judge calls an hour off-hours and 80
-by day (the allowance is a hard cap, the first record of a pass included); with
-the index step's ~240 an hour the total stays under the ~800/h budget.
+At the defaults the step makes at most 320 judge calls an hour off-hours and 80
+by day (the allowance is a hard cap, the first record of a pass included). With
+the `prep_grading` step on, Settings refuse an extraction-plus-grading worst case
+above 500 calls an hour ([`prep-grading.md`](prep-grading.md) §3); with the index
+step's ~240 an hour the total stays under the ~800/h budget.
+
+A record has started only once it made a judge call (PREPLOOP WP4, review
+finding D2-1): a record the deadline cuts before its first call is neither
+started nor charged, so a pass whose deadline is shorter than one judge call
+still counts the first record's held failure.
 
 ## 4a. Known follow-ups
 

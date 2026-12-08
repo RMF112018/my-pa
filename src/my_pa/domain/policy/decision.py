@@ -334,6 +334,14 @@ _SCOPELESS: frozenset[Capability] = frozenset(
         Capability.PREP_PLAN_REFINE,
         Capability.PREP_RUN_SUBMIT,
         Capability.PREP_RUN_READ,
+        # PREPLOOP WP4: the caller's own runs, leases and grades.
+        Capability.PREP_REVIEWS_DUE,
+        Capability.PREP_REVIEW_LEASE,
+        Capability.PREP_REVIEW_PACKET_READ,
+        Capability.PREP_REVIEW_SUBMIT,
+        Capability.PREP_REVIEW_DISPUTES,
+        Capability.PREP_REVIEW_RULE,
+        Capability.PREP_REVIEW_READ,
         # WP-CEREF: a pairing names a Project and a Constraint, never a source.
         Capability.CONSTRAINT_EXTERNAL_REFS_LIST,
         Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE,

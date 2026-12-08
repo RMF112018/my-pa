@@ -101,7 +101,13 @@ from tests.meeting_context_samples import (
     meeting_context_payloads,
 )
 from tests.meeting_record_samples import MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD
-from tests.prep_samples import prep_payloads, prep_plan_id, stage_prep_plan
+from tests.prep_samples import (
+    PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD,
+    PREP_REVIEW_UNMAPPED_ON_EMPTY_WORLD,
+    prep_payloads,
+    prep_plan_id,
+    stage_prep_plan,
+)
 from tests.project_reports_reads_samples import (
     PROJECT_REPORTS_READ_CAPABILITIES,
     project_reports_payloads,
@@ -3015,6 +3021,8 @@ ATTESTED_LOCAL_HERE: frozenset[Capability] = frozenset(
         and c not in MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD
         and c not in SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD
         and c not in STANDUP_SIGNALS_UNAVAILABLE_ON_EMPTY_WORLD
+        and c not in PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD
+        and c not in PREP_REVIEW_UNMAPPED_ON_EMPTY_WORLD
     ],
     ids=lambda c: c.value,
 )
@@ -3115,6 +3123,60 @@ def test_an_unconfigured_transcript_folder_refuses_identically_over_all_three_tr
         assert answer.document["error"]["code"] == "unavailable", name
         assert answer.document["request_id"] == request["request_id"]
     assert_same_answer(answers, request, capability.value)
+
+
+@pytest.mark.parametrize(
+    "capability",
+    sorted(PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD - {Capability.PREP_REVIEW_RULE}),
+    ids=lambda c: c.value,
+)
+def test_a_prep_review_of_nothing_refuses_identically_over_all_three_transports(
+    capability: Capability, staged: tuple[Scene, KnowledgeRecord]
+) -> None:
+    """PREPLOOP WP4: no record-ready run and no lease here, so `not_found` everywhere."""
+    scene, record = staged
+    request = document(
+        capability, scene.principal.principal_id, payloads_for(scene, record)[capability]
+    )
+    answers = answers_for(scene, capability.value, request)
+    for name, answer in answers.items():
+        assert answer.document["error"] is not None, f"{name} answered {capability.value}"
+        assert answer.document["error"]["code"] == "not_found", name
+        assert answer.document["request_id"] == request["request_id"]
+    assert_same_answer(answers, request, capability.value)
+
+
+def test_a_prep_review_lease_from_no_reviewer_platform_refuses_identically(
+    staged: tuple[Scene, KnowledgeRecord],
+) -> None:
+    """PREPLOOP WP4 corrective cycle 1 (B-6): `conflict` `platform_unmapped` everywhere."""
+    scene, record = staged
+    capability = Capability.PREP_REVIEW_LEASE
+    request = document(
+        capability, scene.principal.principal_id, payloads_for(scene, record)[capability]
+    )
+    answers = answers_for(scene, capability.value, request)
+    for name, answer in answers.items():
+        assert answer.document["error"] is not None, f"{name} answered {capability.value}"
+        assert answer.document["error"]["code"] == "conflict", name
+        assert answer.document["error"]["safe_details"] == ["platform_unmapped"], name
+    assert_same_answer(answers, request, capability.value)
+
+
+def test_the_prep_review_ruling_is_attested_to_the_local_operator_surface(
+    staged: tuple[Scene, KnowledgeRecord],
+) -> None:
+    """PREPLOOP WP4: the CLI and the HTTP gateway reach the run (`not_found` here);
+    stdio MCP, with no operator surface, is `denied` before anything is read."""
+    scene, record = staged
+    capability = Capability.PREP_REVIEW_RULE
+    request = document(
+        capability, scene.principal.principal_id, payloads_for(scene, record)[capability]
+    )
+    answers = answers_for(scene, capability.value, request)
+    for name in ("http", "cli"):
+        assert answers[name].document["error"]["code"] == "not_found", name
+    assert answers["mcp"].document["error"]["code"] == "denied"
 
 
 def test_the_mask_hides_a_minted_identifier_and_nothing_else(

@@ -179,16 +179,19 @@ def test_v1_tool_schemas_are_unchanged_by_s4() -> None:
     # PREPLOOP WP1 appends `meeting_record_read` after all of them, and
     # WP-LMR-2 `semantic_search_read` after that, and WP-SUS-2
     # `standup_signals_read` and `standup_signals_authoring` after that, and
-    # PREPLOOP WP3 `meeting_prep_planning` after those.
-    assert len(published) == 80
-    assert published[-5:] == [
+    # PREPLOOP WP3 `meeting_prep_planning` after those, and PREPLOOP WP4
+    # `meeting_prep_review` and `meeting_prep_review_authoring` after that.
+    assert len(published) == 82
+    assert published[-7:] == [
         "meeting_record_read",
         "semantic_search_read",
         "standup_signals_read",
         "standup_signals_authoring",
         "meeting_prep_planning",
+        "meeting_prep_review",
+        "meeting_prep_review_authoring",
     ]
-    published = published[:-5]
+    published = published[:-7]
     basis = published[:-16]
     assert hashlib.sha256(json.dumps(basis, separators=(",", ":")).encode("utf-8")).hexdigest() == (
         BASIS_PURPOSE_ENUM_SHA256

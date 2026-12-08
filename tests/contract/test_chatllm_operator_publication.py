@@ -121,6 +121,8 @@ async def test_full_inventory_catalog_without_execution(scene: Scene) -> None:
         Capability.REPORTS_HOLD_RELEASE.value,
         Capability.REPORTS_RETENTION_SET.value,
         Capability.REPORTS_RETENTION_GET.value,
+        # PREPLOOP WP4: the operator-only, attested-local prep grade ruling.
+        Capability.PREP_REVIEW_RULE.value,
         # Schedule Scenarios S6-3 (contract section 15.12.2): the 4 attested
         # operator baseline writes are never remotely published.
         Capability.SCHEDULE_BASELINES_APPROVE.value,
@@ -165,8 +167,10 @@ async def test_full_inventory_catalog_without_execution(scene: Scene) -> None:
         and not c.value.startswith("project_reports.")
         # Nor WP5-S5's meeting context read (chatllm-data-v21).
         and c.value != "meetings.context.read"
+        # Nor PREPLOOP WP4's operator-only ruling, never remotely published.
+        and c.value != "prep.review.rule"
     }
-    assert len(deployed) == 207  # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4
+    assert len(deployed) == 213  # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6
     assert deployed <= names
 
 

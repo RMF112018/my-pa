@@ -1802,6 +1802,12 @@ def test_the_span_cardinality_triggers_are_deferred_and_leave_no_residue(
             "prep_runs_refuse_truncate",
             "prep_items_are_append_only",
             "prep_items_refuse_truncate",
+            # PREPLOOP WP4. `4b8e1d6c2f90` installs the same pair on the prep
+            # grades and the operator's rulings.
+            "prep_grades_are_append_only",
+            "prep_grades_refuse_truncate",
+            "prep_review_rulings_are_append_only",
+            "prep_review_rulings_refuse_truncate",
         }
         for name in ("a_proposal_cites_at_least_one_span", "a_span_link_leaves_its_proposal_cited"):
             assert "CONSTRAINT TRIGGER" in triggers[name]

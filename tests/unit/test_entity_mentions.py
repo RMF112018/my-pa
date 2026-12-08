@@ -134,6 +134,39 @@ def test_a_one_token_org_key_needs_six_characters_and_its_exact_spelling() -> No
     assert _mentioned("NWX shipped") == set()
 
 
+def test_a_normalized_canonical_name_is_never_a_mention_spelling() -> None:
+    """Production shape: `canonical_name` is stored case-folded and stripped, so it
+    differs from the display name; only the display spelling may match."""
+    wombat = "ent_wombatco000001"
+    display = _org(wombat, "Wombatco")
+    canonical = DirectoryEntry(
+        wombat, "organization", "active", KeyKind.NAME, "wombatco", as_written=False
+    )
+    assert _mentioned("we will wombatco the files", display, canonical) == set()
+    assert _mentioned("we hired Wombatco today", display, canonical) == {wombat}
+    # The canonical name stays a key of the exact (ELR-1) name rules.
+    assert wombat in _directory(display, canonical).names["wombatco"]
+
+
+def test_a_possessive_is_cut_and_ends_the_name() -> None:
+    assert _mentioned("read Jo Sample's report") == {JO}
+    assert _mentioned("read Jo Sample\u2019s report") == {JO}
+    assert _mentioned("read JO SAMPLE'S report") == {JO}
+    assert _mentioned("Jo's Sample tray") == set()
+    assert _mentioned("Northwind's offer") == {NORTHWIND}
+    assert _mentioned("northwind's offer") == set()
+    # One token is still one token: a possessive never makes a first name match.
+    assert _mentioned("Jo's report") == set()
+
+
+def test_a_curly_apostrophe_reads_as_a_straight_one_in_names_and_text() -> None:
+    curly = _key(TWIN, "Jo O\u2019Sample")
+    straight = _key(TWIN, "Jo O'Sample")
+    assert _mentioned("met Jo O'Sample", curly) == {TWIN}
+    assert _mentioned("met Jo O\u2019Sample", straight) == {TWIN}
+    assert phrase_key("Jo O\u2019Sample") == phrase_key("Jo O'Sample") == "jo o'sample"
+
+
 def test_a_one_token_org_spelling_change_moves_only_the_name_scope() -> None:
     before = _directory().digests
     after = EntityDirectory.build(

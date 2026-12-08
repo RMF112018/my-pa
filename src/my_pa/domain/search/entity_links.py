@@ -25,10 +25,13 @@ every such kind), one loader entry in
 index kind and every role already, and the step and the CLI iterate over
 `LINKED_KINDS`, so neither changes.
 
-**The directory** (`EntityDirectory.build`). An entity takes part only while its
-status is `active`. Its email keys are its `email` communication methods that are
-`active` and whose effective window holds `now` (`effective_from` unset or not
-after it, `effective_to` unset or after it), compared case-folded. Its name keys
+**The directory** (`EntityDirectory.build`). The mention dictionary (ELR-1b)
+reads only values stored as written (`DirectoryEntry.as_written`): display names,
+typed names and aliases, never the normalized `canonical_name`. An entity takes
+part only while its status is `active`. Its email keys are its `email`
+communication methods that are `active` and whose effective window holds `now`
+(`effective_from` unset or not after it, `effective_to` unset or after it),
+compared case-folded. Its name keys
 are its `display_name` and `canonical_name` and its `active` typed names
 (`name_exact`) and aliases (`alias_exact`) in their effective window, compared
 after NFKC, case folding and whitespace collapsing, nothing else: no accent
@@ -223,7 +226,14 @@ type Record = Mapping[str, str | bool | None]
 
 @dataclass(frozen=True, slots=True)
 class DirectoryEntry:
-    """One key of one entity as stored, before the activity rules are applied."""
+    """One key of one entity as stored, before the activity rules are applied.
+
+    `as_written` is false for a value the system stores normalized rather than as
+    a person wrote it (an entity's `canonical_name`: case-folded and stripped of
+    diacritics). Such a value is a key of the exact name rules (`names`), but never
+    of the mention dictionary: its lower-case spelling would let a one-token
+    organization match a common word.
+    """
 
     entity_id: str
     entity_type: str
@@ -233,6 +243,7 @@ class DirectoryEntry:
     state: str = _ACTIVE
     effective_from: datetime | None = None
     effective_to: datetime | None = None
+    as_written: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -356,9 +367,10 @@ class EntityDirectory:
             if entry.key_kind is KeyKind.EMAIL:
                 emails.setdefault(_email_key(entry.value), set()).add(entry.entity_id)
                 continue
-            spelled.append(
-                (entry.entity_id, entry.entity_type, entry.value, _METHOD[entry.key_kind].value)
-            )
+            if entry.as_written:
+                spelled.append(
+                    (entry.entity_id, entry.entity_type, entry.value, _METHOD[entry.key_kind].value)
+                )
             held = names.setdefault(name_key(entry.value), {})
             # A name and an alias of one entity: the name is the stronger rule.
             if held.get(entry.entity_id) is not LinkMethod.NAME_EXACT:

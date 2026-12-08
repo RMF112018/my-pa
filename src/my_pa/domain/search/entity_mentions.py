@@ -7,10 +7,10 @@ text: the text is cut into tokens once and each position is looked up as word
 n-grams of 1 to `MAX_KEY_TOKENS` tokens in a dictionary (never one pattern per
 name).
 
-**A phrase's tokens** (`phrase_tokens`): NFKC, split on whitespace, each token's
-surrounding punctuation and symbols stripped (`&` alone is dropped: `Example & Sons`
-is the two tokens `Example Sons`). A key is its tokens case-folded and joined by one
-space.
+**A phrase's tokens** (`phrase_tokens`): NFKC, the right single quotation mark
+(the curly apostrophe) read as `'`, split on whitespace, each token's surrounding
+punctuation and symbols stripped (`&` alone is dropped: `Example & Sons` is the two
+tokens `Example Sons`). A key is its tokens case-folded and joined by one space.
 
 **Text tokens** (`text_tokens`) follow the same rule, and in addition mark where an
 n-gram may not continue, so a match never spans two clauses:
@@ -22,7 +22,11 @@ n-gram may not continue, so a match never spans two clauses:
   token (an initial, `J.`) ends its run: `Sample, Example` and `Jo. Sample` never
   join (so a key with a mid-phrase abbreviation, `Example Co. Holdings`, does not
   match running text; conservative on purpose);
-* any other token of punctuation only (`-`, `|`) is a barrier.
+* any other token of punctuation only (`-`, `|`) is a barrier;
+* a trailing possessive `'s` (`Jo Sample's`, any case) is cut from the token before
+  lookup, and the token then ends its run (`Jo's Sample` never joins). This is the
+  only suffix removed: no other stemming. The one-token organization spelling rule
+  still applies to what remains (`Wombatco's` matches only as `Wombatco`).
 
 **Matching** (`scan`). At each position the longest key the dictionary holds wins
 (a key inside a longer match at the same position, or inside it at a later position,
@@ -66,7 +70,7 @@ __all__ = [
 ]
 
 #: The mention rules' version: part of the `name` scope digest, so a rule change re-links.
-MENTION_RULES_VERSION: Final = "entity_mentions_v1"
+MENTION_RULES_VERSION: Final = "entity_mentions_v2"
 #: The longest key, in tokens, a text is searched for.
 MAX_KEY_TOKENS: Final = 6
 #: The fewest tokens a person key must have to match.
@@ -78,6 +82,11 @@ MENTION_CAP: Final = 25
 
 _PERSON: Final = "person"
 _ORGANIZATION: Final = "organization"
+#: Read as a straight apostrophe in names and text.
+_APOSTROPHES: Final = str.maketrans({"\u2019": "'"})
+#: The possessive suffix cut from a text token (compared case-insensitively).
+_POSSESSIVE: Final = "'s"
+
 #: Punctuation-only tokens that join (dropped without breaking a run).
 _TRANSPARENT: Final = frozenset({"&"})
 #: An utterance line: `[mm:ss]` or `[hh:mm:ss]`, then the rest (the transcript
@@ -105,11 +114,15 @@ def _split(raw: str) -> tuple[str, str, str]:
 def phrase_tokens(value: str) -> tuple[str, ...]:
     """A name's tokens as written (NFKC, surrounding punctuation stripped)."""
     found: list[str] = []
-    for raw in unicodedata.normalize("NFKC", value).split():
+    for raw in _normalized(value).split():
         _, core, _ = _split(raw)
         if core:
             found.append(core)
     return tuple(found)
+
+
+def _normalized(value: str) -> str:
+    return unicodedata.normalize("NFKC", value).translate(_APOSTROPHES)
 
 
 def phrase_key(value: str) -> str:
@@ -146,7 +159,7 @@ def text_tokens(text: str) -> list[Token]:
             last = tokens[-1]
             tokens[-1] = Token(last.text, last.key, False)
 
-    for raw in unicodedata.normalize("NFKC", text).split():
+    for raw in _normalized(text).split():
         if _is_address(raw):
             barrier()
             continue
@@ -157,8 +170,12 @@ def text_tokens(text: str) -> list[Token]:
             continue
         if lead:
             barrier()
+        possessive = len(core) > len(_POSSESSIVE) and core[-2:].casefold() == _POSSESSIVE
+        if possessive:
+            core = core[: -len(_POSSESSIVE)]
         initial = trail == "." and len(core) == 1
-        tokens.append(Token(core, core.casefold(), not trail or initial))
+        joins = (not trail or initial) and not possessive
+        tokens.append(Token(core, core.casefold(), joins))
     return tokens
 
 

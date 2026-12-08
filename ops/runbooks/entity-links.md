@@ -1,8 +1,9 @@
-# Source entity links (WP-ELR-1)
+# Source entity links (WP-ELR-1, WP-ELR-1b)
 
 **UNEXECUTED / OPERATOR-GATED.** Nothing here has been run against the canonical
 database or the NAS. Applying migration `a7e2c4b19d36` and turning the step on are
-operator steps; this document authorizes neither.
+operator steps; this document authorizes neither. ELR-1b adds no migration, no
+table and no setting: only resolvers on the same framework (section 1.3).
 
 ## 1. What it does
 
@@ -24,25 +25,36 @@ source kind registers two small functions, and nothing else changes:
 * a **loader** (`infrastructure.persistence.entity_links.LOADERS[kind]`): reads one
   source's `SourceInput` -- the Principal, the source id and link version, its
   free `text` and/or its structured `records` -- inside the pass's transaction;
-* a **resolver** (`domain.search.entity_links.RESOLVERS[kind]`): pure, from that
+* one or more **rules** (`domain.search.entity_links.RESOLVERS[kind]`, a tuple of
+  `KindRule`; ELR-1b): each a resolver, pure, from that
   input and the `EntityDirectory` to a `Resolution`: distinct
   `(entity_id, role, method)` links plus counted outcomes from the closed count
   names. It composes the shared exact rules through `LinkCollector`
   (`email`, `person_name`) or reads the directory's `names` and `entity_types`
   for a rule of its own.
 
-Each resolver also declares the **directory scope** it reads
+A kind with several rules (mail: participants and mentions) gets the **union** of
+their outputs in one replace per source: links merged (one entity and role keeps
+the stronger method), counts summed. A rule that reads only the text the vector
+index embeds (`KindRule.reads_index_text`, the mention rule) needs no loader: the
+store reads that text for every such source in batches through the index's own
+readers (`SqlChunkRepository.load_sources` and `document_chunks`), so the links are
+derived from exactly the text that is searchable.
+
+Each rule also declares the **directory scope** it reads
 (`DirectoryScope`): `email` (mail participants, meeting attendees),
 `person_name` (persons' names, aliases and display names: transcript and note
 speakers, standup members) or `name` (persons and organizations, for ELR-1b's
-mention resolver). Each scope has its own digest, and a kind's sources are
-re-resolved only when the digest of *its* scope moves.
+mention resolver and constraint parties). Each scope has its own digest, and a
+kind's sources are re-resolved only when the digest of *its* scope moves; a kind
+whose rules read several scopes re-resolves when any of them moves.
 
 Optionally, a kind whose link input is not covered by the index's source version
 registers a fingerprint statement in `FINGERPRINTS` (mail: its participant count,
 sound because participant rows are insert-only, pinned by
 `tests/architecture/test_communication_participants_are_insert_only.py`; a
-meeting: a digest of its attendee rows; a standup item: its team member).
+meeting: a digest of its attendee rows; a standup item: its team member; a
+constraint: a digest of its party rows).
 The table admits every index source kind and every role below already, and the
 step and the `coverage` CLI iterate over the registered kinds, so a new resolver
 needs no migration, no step change and no CLI change. (The registry is two
@@ -53,12 +65,8 @@ Roles (closed CHECK): `sender`, `recipient`, `cc`, `attendee`, `organizer`,
 `speaker`, `member`, `author`, `bic`, `responsible`, `mention`. Methods (closed
 CHECK): `email_exact`, `name_exact`, `alias_exact`.
 
-ELR-1 registers only the four resolvers below. **ELR-1b** (a follow-up package)
-is planned to register, with no framework change: constraint parties (roles
-`bic`/`responsible`), task comment and report authors (`author`), and a
-dictionary mention resolver (`mention`: exact, word-boundary, unambiguous, with a
-minimum name length) over constraint, task, capture, knowledge assertion, meeting
-note/prep/transcript, intelligence artifact and schedule activity text.
+ELR-1 registered the four resolvers of section 1.2; ELR-1b adds those of section
+1.3. `author` stays admitted but unused (section 1.3).
 
 ### 1.2 The ELR-1 rules
 
@@ -98,8 +106,70 @@ yet (no capability, no search change); that is ELR-2.
 
 One `entity_links.run` line per pass carries closed counts only: `sources_seen`,
 `sources_linked`, `links_written`, `ambiguous`, `unresolved_speaker`, `no_match`,
-`links_removed`, and `deferred` (time budget), `source_failed`, `lookup_failed`,
+`links_removed`, `unresolved_party`, `party_skipped`, `mention_cap` (ELR-1b), and `deferred` (time budget), `source_failed`, `lookup_failed`,
 `sweep_failed`. No address, name, id or database error text is ever logged.
+
+### 1.3 What ELR-1b adds
+
+| Source kind | Mention | Rule | Role | Scope |
+| --- | --- | --- | --- | --- |
+| `constraint` | each BIC / Responsible party label (`project_constraint_parties`, read only) | exact person or organization key | `bic`, `responsible` | `name` |
+| `constraint`, `task`, `capture`, `knowledge_assertion`, `meeting`, `meeting_note`, `meeting_prep`, `meeting_transcript`, `intelligence_artifact`, `schedule_activity`, `communication_message` | the text the index embeds for the source | dictionary mention rule | `mention` | `name` |
+
+The mention rule is added **beside** the ELR-1 rules: mail keeps its participant
+links, meetings their attendees, transcripts and notes their speakers.
+`standup_item` gets no mention rule (its member rule is unchanged, scope
+`person_name` only).
+
+**Party rule.** The label (`display_label`, else `original_label`) is normalized
+(NFKC, case-folded, whitespace collapsed, each token's surrounding punctuation
+stripped) and must equal exactly one active person's or organization's display
+name, canonical name, typed name or alias; a person label needs two tokens. Two
+holders: `ambiguous`; none: `unresolved_party`. A party already bound to an entity
+(`party_kind = entity`) is linked only when its label resolves by the same rule to
+that very entity (so `name_exact`/`alias_exact` stay truthful); otherwise, and for
+a `principal` party, it is `party_skipped`. No method value means "bound upstream",
+and adding one would need a migration, so ELR-1b adds none. The pass never writes
+`project_constraint_parties`.
+
+**Mention rules** (`domain.search.entity_mentions`), all deterministic:
+
+* one dictionary per pass from the active keys of active persons and
+  organizations (the same keys as section 1.2), tokenised as above; the text is
+  tokenised once and every position is looked up as word n-grams of 1 to 6 tokens
+  (time linear in the text, no per-name pattern);
+* a person key needs at least 2 tokens; an organization key of one token needs at
+  least 6 characters **and** the text must spell it exactly as stored
+  (case-sensitive); organization keys of two tokens or more ignore case;
+* a key two distinct entities hold is `ambiguous` (counted once per key per
+  source; no link); the longest key at a position wins and a key inside a longer
+  match yields nothing;
+* a token holding `@`, `://` or starting `www.` (an address, a URL) is never
+  matched and breaks any match across it; so do clause punctuation (`Jo, Sample`,
+  `Jo. Sample`; an initial `J.` is allowed) and an opening bracket or quote;
+* for transcripts and notes, each utterance line's stamp and speaker label are
+  removed first (the speaker rule links them) and each line is scanned alone;
+* at most 25 distinct entities per source, first occurrences kept; a source that
+  hits the cap counts `mention_cap` once;
+* method `name_exact` or `alias_exact` after the key's source;
+* there is no owner entity in the directory (ELR-1 has no notion of one either),
+  so a mention of the owner is linked like any other.
+
+**Authors: none.** Task comment authors are `principal`, `assistant` or `system`
+with an opaque principal-side identifier, and report version authors are
+`local_principal` or `remote_client` with a pseudonym: neither names an entity,
+and neither table's author is part of an indexed source. No author rule is
+registered; the `author` role stays unused.
+
+**Scopes.** Both ELR-1b rules read `name` (persons and organizations, as
+tokenised, with the stored spelling of every one-token key, and the mention
+rules' version). A person or organization name change therefore re-resolves
+every kind with a mention or party rule, never `standup_item`; an email change
+re-resolves mail and meetings only. The first ELR-1b pass re-resolves every
+source of the mention kinds once (their digest moved).
+
+**New counts** (closed): `unresolved_party`, `party_skipped`, `mention_cap`, beside
+`ambiguous` (now also from parties and mentions).
 
 ## 2. Settings
 
@@ -125,12 +195,51 @@ One `entity_links.run` line per pass carries closed counts only: `sources_seen`,
 3. Set `MY_PA_ENTITY_LINKS_ENABLED=true` on the cycle scheduler and recreate it.
 4. Check: `PYTHONPATH=src python -m my_pa.bootstrap.entity_links coverage` prints,
    per source kind, the indexed sources, those with at least one link, the distinct
-   entities linked and the linked share. Counts only.
+   entities linked, the linked share and, per role, its links and distinct
+   entities. Then one `dry_run` line per kind: its newest `--sample` sources
+   (default 200; `--sample 0` skips) resolved in a `READ ONLY`, rolled-back
+   transaction, with outcome counts and the ten most frequent unlinked outcomes,
+   each named only by a 12-hex SHA-256 prefix of its normalized key. Counts only.
+
+### 3.1 Rolling out ELR-1b
+
+1. Enable ELR-1 first (above) and let it converge (`sources_seen` `0`).
+2. Before deploying ELR-1b, nothing to migrate. After deploying, run
+   `coverage --sample 200` and read the `dry_run` lines: a high `ambiguous` count
+   for one key pseudonym points at a duplicate name in the directory; a high
+   `unresolved_party` at party labels with no entity.
+3. Backfill per kind, under the lock: `run`, repeated until `sources_seen` is `0`.
+   The pass works never-linked sources first (the new kinds: constraints, tasks,
+   captures, assertions, prep, artifacts, activities), then the ELR-1 kinds whose
+   digest moved (mail, meetings, transcripts, notes). Mail is the largest kind
+   (thousands of messages, bodies up to tens of KB) and schedule activities next;
+   expect several passes of `MY_PA_ENTITY_LINKS_MAX_SOURCES`.
+4. Mention kinds last: review precision before anything reads the links (ELR-2).
+
+### 3.2 Reviewing mention precision without text
+
+`PYTHONPATH=src python -m my_pa.bootstrap.entity_links mentions-sample --kind task --limit 20`
+prints, for up to `--limit` (at most 500) sources of a mention kind with stored
+mention links (spread by a hash of their id, so repeatable), one line each: the
+SHA-256 prefix of the source id, the mention count per method and the SHA-256
+prefixes of the entity ids; then a totals line. No name, no text, no raw id. The
+owner reviews precision through a separate, owner-side path: hash their own
+source and entity ids locally to find the sampled rows, then read them in the
+product. A prefix is a pseudonym, not anonymisation: keep the output
+operator-side.
+
+**False positives to watch.** A common two-word phrase that is also a person's
+full name, an organization whose multi-word name is a common phrase (case is
+ignored for those), and a one-token organization name that is also a capitalised
+word at the start of a sentence (six characters or more, spelled as stored). The
+remedy is the directory (retire or narrow the alias), not the rules.
 
 **Any single active-key change** -- not only a bulk import -- re-resolves every
 indexed source of the kinds whose scope it touches: one new, edited or retired
 email re-queues all mail and meetings; one new person name or alias, or a person
-deactivated, re-queues all transcripts, notes and standup items. They are worked
+deactivated, re-queues every linked kind (since ELR-1b, every mention kind reads
+names: that includes all mail); one organization name re-queues every kind but
+standup items. With mail bodies that is the expensive case. They are worked
 off over the following passes, `MY_PA_ENTITY_LINKS_MAX_SOURCES` at a time, after
 any never-linked source. A directory that changes every interval therefore keeps
 the older sources of the affected kinds in a refresh backlog; their links stay

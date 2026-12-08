@@ -374,9 +374,18 @@
         "prep.reviews.due"
       ],
       "section": "tools"
+    },
+    {
+      "date": "2026-12-08",
+      "from": "72b24ce54ba75cc5adb128c857e6baf987c692f0076d974380d0f0cea18c47e4",
+      "kind": "changed",
+      "name": "meetings.context.read",
+      "reason": "WP-CTXPAGE: meetings.context.read gains the optional cursor (one Meeting, paged by its communications.next_cursor; additive, a request without it answers as before)",
+      "section": "tools",
+      "to": "bf7c263a77adc181c10deebce7dfedb4a694601877f04fc09845956bfaa17821"
     }
   ],
-  "seal": "22fbb4300fbe950e1838c3ce3ab696607d18650ecf11e7299431698879cc7eb7",
+  "seal": "89b002fa71d08b5d440a95cf2b094238c488823a6b09a6c966d4bb1c3b1d3246",
   "tools": {
     "canvas.workspace.get": "65876ad8f7197a4e8465b3a9019dd234b782f605dfda37d10c1026b660941fb3",
     "canvas.workspace.put": "985bbd6cd28bbaffe0520daa1883b0503a592f4369171a366ca14de8b43a5a8b",
@@ -577,7 +586,7 @@
     "knowledge.reveal": "3b6382065901930ab2bd17a4c5e2f0c03e9a562e73917a77373e9d6cbf9ef580",
     "knowledge.search": "91bfa2a647992147e862a63622fdddada3a845228e80812ab1509836de0a6960",
     "knowledge.semantic_search": "6db604ff9f4bf626d72fb802a169f177a3bda8c5fae96608c1bdfb920a3a953e",
-    "meetings.context.read": "72b24ce54ba75cc5adb128c857e6baf987c692f0076d974380d0f0cea18c47e4",
+    "meetings.context.read": "bf7c263a77adc181c10deebce7dfedb4a694601877f04fc09845956bfaa17821",
     "meetings.create": "91e75e369dd1b3890f5963a5f8193e94c121292aa1a2365c3d223ca1a93ef4d7",
     "meetings.list": "fd6b857004d8905d125a22fc4afba8ee5121cac22c7d87a34bd9c47ddba18cb2",
     "meetings.notes.read_version": "6d33ed547df8c869cd05db054a28740fd7f0be2d107ab9b64e152441d7b753ea",

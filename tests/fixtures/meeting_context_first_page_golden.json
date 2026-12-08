@@ -1,0 +1,2101 @@
+{
+ "limits": {
+  "lookback_days": 14,
+  "per_meeting_limit": 50
+ },
+ "meetings": [
+  {
+   "communications": {
+    "coverage": {
+     "earliest_covered": "2026-11-08T00:00:00.000Z",
+     "end": "2026-11-21T09:00:00.000Z",
+     "freshness_seconds": 216001,
+     "gaps": [
+      {
+       "end": "2026-11-07T23:59:59.000Z",
+       "start": "2026-11-07T09:00:00.000Z"
+      },
+      {
+       "end": "2026-11-21T09:00:00.000Z",
+       "start": "2026-11-19T00:00:00.000Z"
+      }
+     ],
+     "gaps_total": 2,
+     "intervals": [
+      {
+       "end": "2026-11-18T23:59:59.000Z",
+       "start": "2026-11-08T00:00:00.000Z"
+      }
+     ],
+     "intervals_total": 1,
+     "lanes": [
+      {
+       "key_kind": "inbox",
+       "lane": "mail",
+       "latest_authorized": true,
+       "latest_state": "complete",
+       "role": "inbox"
+      }
+     ],
+     "latest_covered": "2026-11-18T23:59:59.000Z",
+     "snapshot_count": 11,
+     "start": "2026-11-07T09:00:00.000Z",
+     "state": "partial"
+    },
+    "inputs": {
+     "attendee_keys": 2,
+     "attendees_without_address": 0,
+     "bridge_truncated": false,
+     "identifier_scan_truncated": false,
+     "identifiers": [],
+     "project_number": "used",
+     "self_attendees": 0,
+     "title_term_classes": {
+      "absent": 0,
+      "common": 0,
+      "distinctive": 0,
+      "ubiquitous": 1
+     },
+     "title_terms": 1
+    },
+    "matched_total": 140,
+    "messages": [
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants",
+       "project_number"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000084",
+      "message_time": "2026-11-15T10:00:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 84. Project SYN-4417.",
+      "status": null,
+      "subject": "Coordination item 4",
+      "tier": 1,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants",
+       "project_number"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000028",
+      "message_time": "2026-11-14T10:01:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 28. Project SYN-4417.",
+      "status": null,
+      "subject": "Coordination item 3",
+      "tier": 1,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 3,
+      "conversation_id": "conv-4",
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants",
+       "project_number"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000112",
+      "message_time": "2026-11-10T10:01:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 112. Project SYN-4417.",
+      "status": null,
+      "subject": "Coordination item 2",
+      "tier": 1,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants",
+       "project_number"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000056",
+      "message_time": "2026-11-09T10:02:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 56. Project SYN-4417.",
+      "status": null,
+      "subject": "Coordination item 1",
+      "tier": 1,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants",
+       "project_number"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000098",
+      "message_time": "2026-11-18T10:02:00.000Z",
+      "participant_overlap": 1,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 98. Project SYN-4417.",
+      "status": null,
+      "subject": "Coordination item 3",
+      "tier": 1,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants",
+       "project_number"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000021",
+      "message_time": "2026-11-18T10:00:00.000Z",
+      "participant_overlap": 1,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 21. Project SYN-4417.",
+      "status": null,
+      "subject": "Coordination item 1",
+      "tier": 1,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 3,
+      "conversation_id": "conv-6",
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants",
+       "project_number"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000119",
+      "message_time": "2026-11-17T10:02:00.000Z",
+      "participant_overlap": 1,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 119. Project SYN-4417.",
+      "status": null,
+      "subject": "Coordination item 4",
+      "tier": 1,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants",
+       "project_number"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000042",
+      "message_time": "2026-11-17T10:00:00.000Z",
+      "participant_overlap": 1,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 42. Project SYN-4417.",
+      "status": null,
+      "subject": "Coordination item 2",
+      "tier": 1,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants",
+       "project_number"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000063",
+      "message_time": "2026-11-16T10:00:00.000Z",
+      "participant_overlap": 1,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 63. Project SYN-4417.",
+      "status": null,
+      "subject": "Coordination item 3",
+      "tier": 1,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants",
+       "project_number"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000007",
+      "message_time": "2026-11-15T10:01:00.000Z",
+      "participant_overlap": 1,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 7. Project SYN-4417.",
+      "status": null,
+      "subject": "Coordination item 2",
+      "tier": 1,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 3,
+      "conversation_id": "conv-1",
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants",
+       "project_number"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000105",
+      "message_time": "2026-11-14T10:00:00.000Z",
+      "participant_overlap": 1,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 105. Project SYN-4417.",
+      "status": null,
+      "subject": "Coordination item 0",
+      "tier": 1,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants",
+       "project_number"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000049",
+      "message_time": "2026-11-13T10:01:00.000Z",
+      "participant_overlap": 1,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 49. Project SYN-4417.",
+      "status": null,
+      "subject": "Coordination item 4",
+      "tier": 1,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 3,
+      "conversation_id": "conv-8",
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants",
+       "project_number"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000126",
+      "message_time": "2026-11-13T10:00:00.000Z",
+      "participant_overlap": 1,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 126. Project SYN-4417.",
+      "status": null,
+      "subject": "Coordination item 1",
+      "tier": 1,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants",
+       "project_number"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000147",
+      "message_time": "2026-11-12T10:00:00.000Z",
+      "participant_overlap": 1,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 147. Project SYN-4417.",
+      "status": null,
+      "subject": "Coordination item 2",
+      "tier": 1,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants",
+       "project_number"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000014",
+      "message_time": "2026-11-11T10:02:00.000Z",
+      "participant_overlap": 1,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 14. Project SYN-4417.",
+      "status": null,
+      "subject": "Coordination item 4",
+      "tier": 1,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants",
+       "project_number"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000091",
+      "message_time": "2026-11-11T10:01:00.000Z",
+      "participant_overlap": 1,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 91. Project SYN-4417.",
+      "status": null,
+      "subject": "Coordination item 1",
+      "tier": 1,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants",
+       "project_number"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000035",
+      "message_time": "2026-11-10T10:02:00.000Z",
+      "participant_overlap": 1,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 35. Project SYN-4417.",
+      "status": null,
+      "subject": "Coordination item 0",
+      "tier": 1,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants",
+       "project_number"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000133",
+      "message_time": "2026-11-09T10:01:00.000Z",
+      "participant_overlap": 1,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 133. Project SYN-4417.",
+      "status": null,
+      "subject": "Coordination item 3",
+      "tier": 1,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants",
+       "project_number"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000077",
+      "message_time": "2026-11-08T10:02:00.000Z",
+      "participant_overlap": 1,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 77. Project SYN-4417.",
+      "status": null,
+      "subject": "Coordination item 2",
+      "tier": 1,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants",
+       "project_number"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000154",
+      "message_time": "2026-11-08T10:01:00.000Z",
+      "participant_overlap": 1,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 154. Project SYN-4417.",
+      "status": null,
+      "subject": "Coordination item 4",
+      "tier": 1,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000032",
+      "message_time": "2026-11-18T10:02:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 32.",
+      "status": null,
+      "subject": "Coordination item 2",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000076",
+      "message_time": "2026-11-18T10:01:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 76.",
+      "status": null,
+      "subject": "Coordination item 1",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000152",
+      "message_time": "2026-11-17T10:02:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 152.",
+      "status": null,
+      "subject": "Coordination item 2",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000064",
+      "message_time": "2026-11-17T10:01:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 64.",
+      "status": null,
+      "subject": "Coordination item 4",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 3,
+      "conversation_id": "conv-2",
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000108",
+      "message_time": "2026-11-17T10:00:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 108.",
+      "status": null,
+      "subject": "Coordination item 3",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000008",
+      "message_time": "2026-11-16T10:02:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 8.",
+      "status": null,
+      "subject": "Coordination item 3",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000052",
+      "message_time": "2026-11-16T10:01:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 52.",
+      "status": null,
+      "subject": "Coordination item 2",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000096",
+      "message_time": "2026-11-16T10:00:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 96.",
+      "status": null,
+      "subject": "Coordination item 1",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 3,
+      "conversation_id": "conv-9",
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000128",
+      "message_time": "2026-11-15T10:02:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 128.",
+      "status": null,
+      "subject": "Coordination item 3",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 3,
+      "conversation_id": "conv-5",
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000116",
+      "message_time": "2026-11-14T10:02:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 116.",
+      "status": null,
+      "subject": "Coordination item 1",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000072",
+      "message_time": "2026-11-14T10:00:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 72.",
+      "status": null,
+      "subject": "Coordination item 2",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000148",
+      "message_time": "2026-11-13T10:01:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 148.",
+      "status": null,
+      "subject": "Coordination item 3",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000016",
+      "message_time": "2026-11-13T10:01:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 16.",
+      "status": null,
+      "subject": "Coordination item 1",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000092",
+      "message_time": "2026-11-12T10:02:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 92.",
+      "status": null,
+      "subject": "Coordination item 2",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000136",
+      "message_time": "2026-11-12T10:01:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 136.",
+      "status": null,
+      "subject": "Coordination item 1",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000004",
+      "message_time": "2026-11-12T10:01:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 4.",
+      "status": null,
+      "subject": "Coordination item 4",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000048",
+      "message_time": "2026-11-12T10:00:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 48.",
+      "status": null,
+      "subject": "Coordination item 3",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000036",
+      "message_time": "2026-11-11T10:00:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 36.",
+      "status": null,
+      "subject": "Coordination item 1",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000068",
+      "message_time": "2026-11-10T10:02:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 68.",
+      "status": null,
+      "subject": "Coordination item 3",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000156",
+      "message_time": "2026-11-10T10:00:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 156.",
+      "status": null,
+      "subject": "Coordination item 1",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000024",
+      "message_time": "2026-11-10T10:00:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 24.",
+      "status": null,
+      "subject": "Coordination item 4",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000144",
+      "message_time": "2026-11-09T10:00:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 144.",
+      "status": null,
+      "subject": "Coordination item 4",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000012",
+      "message_time": "2026-11-09T10:00:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 12.",
+      "status": null,
+      "subject": "Coordination item 2",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000044",
+      "message_time": "2026-11-08T10:02:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 44.",
+      "status": null,
+      "subject": "Coordination item 4",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000088",
+      "message_time": "2026-11-08T10:01:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 88.",
+      "status": null,
+      "subject": "Coordination item 3",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>",
+       "matt_<bravo.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000132",
+      "message_time": "2026-11-08T10:00:00.000Z",
+      "participant_overlap": 2,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 132.",
+      "status": null,
+      "subject": "Coordination item 2",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000131",
+      "message_time": "2026-11-18T10:02:00.000Z",
+      "participant_overlap": 1,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 131.",
+      "status": null,
+      "subject": "Coordination item 1",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000065",
+      "message_time": "2026-11-18T10:02:00.000Z",
+      "participant_overlap": 1,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 65.",
+      "status": null,
+      "subject": "Coordination item 0",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 1,
+      "conversation_id": null,
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000142",
+      "message_time": "2026-11-18T10:01:00.000Z",
+      "participant_overlap": 1,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 142.",
+      "status": null,
+      "subject": "Coordination item 2",
+      "tier": 4,
+      "title_match": "none"
+     },
+     {
+      "automated": false,
+      "body_state": "present",
+      "conversation_hits": 3,
+      "conversation_id": "conv-3",
+      "flags": {
+       "identity_conflict": false,
+       "participants_disagreed": false,
+       "participants_reconciled": false,
+       "search_text_flags": [],
+       "source_unavailable": false
+      },
+      "has_attachments": false,
+      "lanes": [
+       {
+        "folder_role": "inbox",
+        "lane_verification": "verified"
+       }
+      ],
+      "matched_attendee_ids": [
+       "matt_<alpha.ctx@example.test>"
+      ],
+      "matched_by": [
+       "participants"
+      ],
+      "matched_identifiers": [],
+      "message_id": "cmsg_srchm000109",
+      "message_time": "2026-11-18T10:01:00.000Z",
+      "participant_overlap": 1,
+      "rank": 0,
+      "search_text_version": "comms_search_text_v2",
+      "sender_address": "alpha.ctx@example.test",
+      "snippet": "Synthetic body 109.",
+      "status": null,
+      "subject": "Coordination item 4",
+      "tier": 4,
+      "title_match": "none"
+     }
+    ],
+    "missing": [
+     "no_identifiers",
+     "provider_unbound"
+    ],
+    "state": "ok",
+    "status_summary": null,
+    "truncated": true,
+    "window": {
+     "clipped_to_now": false,
+     "end": "2026-11-21T09:00:00.000Z",
+     "start": "2026-11-07T09:00:00.000Z"
+    }
+   },
+   "history": {
+    "basis": "none",
+    "occurrences": [],
+    "occurrences_total": 0,
+    "truncated": false
+   },
+   "meeting": {
+    "attendees": [
+     {
+      "attendee_id": "matt_<alpha.ctx@example.test>",
+      "display_name": null,
+      "email": "alpha.ctx@example.test",
+      "entity_id": null,
+      "is_organizer": false,
+      "is_self": false,
+      "response_status": "unknown"
+     },
+     {
+      "attendee_id": "matt_<bravo.ctx@example.test>",
+      "display_name": null,
+      "email": "bravo.ctx@example.test",
+      "entity_id": null,
+      "is_organizer": false,
+      "is_self": false,
+      "response_status": "unknown"
+     }
+    ],
+    "end_at": null,
+    "meeting_id": "mtg_0000",
+    "meeting_series_id": null,
+    "project_id": "prj_0001",
+    "series_title": null,
+    "start_at": "2026-11-21T09:00:00.000Z",
+    "status": "scheduled",
+    "timezone_name": "UTC",
+    "title": "Coordination",
+    "version": 1
+   },
+   "provider_binding": {
+    "binding": null,
+    "state": "unbound"
+   },
+   "pulse": {
+    "reason": "reads_disabled",
+    "state": "unavailable"
+   }
+  }
+ ],
+ "not_found": [],
+ "self_addresses": {
+  "count": 1,
+  "rule": "self_from_sent_lane_v3",
+  "state": "derived",
+  "used": 1
+ },
+ "status_stale": 161,
+ "status_state": "not_computed",
+ "versions": {
+  "address_rule": "casefold_bridge_v1",
+  "automated_senders_count": 1,
+  "history_rule": "meeting_history_v1",
+  "identifier_version": "comms_identifiers_v2",
+  "identifier_version_pending": 0,
+  "ranking_rule": "meeting_context_rank_v2",
+  "recall_notes": [
+   "rfi_prefixed_number_unrecognized",
+   "identifier_recall_bounded_by_extractor"
+  ],
+  "search_text_versions": [
+   "comms_search_text_v2"
+  ],
+  "status_rule": "mail_status_v1",
+  "title_terms_rule": "meeting_title_terms_v2"
+ }
+}

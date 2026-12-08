@@ -951,6 +951,8 @@ class SafeDetail(StrEnum):
     MEETING_IDS_FORMAT = "meeting_ids_format"
     LOOKBACK_DAYS_RANGE = "lookback_days_range"
     PER_MEETING_LIMIT_RANGE = "per_meeting_limit_range"
+    #: WP-CTXPAGE: a `meetings.context.read` cursor names more than one Meeting.
+    CURSOR_REQUIRES_SINGLE_MEETING = "cursor_requires_single_meeting"
     #: PREPLOOP WP1: the request fields of `meetings.transcript.attach` and
     #: `meetings.record.read`, and the attach's refusals: the bytes read are not
     #: the stated size or digest (`conflict`), the path would leave the Meetings

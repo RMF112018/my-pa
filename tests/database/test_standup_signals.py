@@ -676,6 +676,42 @@ def test_a_notebook_that_cannot_be_read_skips_the_standup(
     assert "runs_opened" not in report.counts and _runs(world) == 0
 
 
+PERSON_PAGES_NOTEBOOK: Final = (
+    "# Standup \u2014 Handwritten notes \u2014 2026-12-04\n\n"
+    "## Avery Example \u2014 page 3\n\n"
+    "- 01 \u00b7 `K-3` \u00b7 Crane date \u00b7 **DONE \u2713**\n"
+    "- 02 \u00b7 `K-2` \u00b7 Fence permit: Permit filed 12/3\n"
+    "- 03: Call the glazier about the mockup\n"
+)
+
+
+def test_the_person_page_layout_confirms_marks_and_keeps_only_the_handwriting(
+    world: World,
+) -> None:
+    (world.root / NOTEBOOK_PATH).write_text(PERSON_PAGES_NOTEBOOK, encoding="utf-8")
+    report = world.standup_pass().sweep(PRINCIPAL_A)
+    assert report.counts["runs_completed"] == 1
+    assert "notebook_no_rows" not in report.counts
+    signals = _by(_signals(world))
+    done = signals[("K-3", "item_update")]
+    assert (done["suggested_status"], done["confidence"]) == ("closed", "notebook_confirmed")
+    # The printed title is context: only the handwriting after it is the ink.
+    ink = signals[("K-2", "item_update")]
+    assert ink["draft_update"].endswith("Permit filed 12/3")
+    assert "Fence permit" not in ink["draft_update"]
+    (new,) = [s for (key, kind), s in signals.items() if kind == "new_item"]
+    assert new["draft_row"]["title"] == "Call the glazier about the mockup"
+
+
+def test_a_notebook_that_yields_no_row_is_counted_never_silent(world: World) -> None:
+    (world.root / NOTEBOOK_PATH).write_text(
+        "# Standup\n\nA layout nobody parses.\n", encoding="utf-8"
+    )
+    report = world.standup_pass().sweep(PRINCIPAL_A)
+    assert report.counts["notebook_no_rows"] == 1
+    assert report.counts["runs_completed"] == 1
+
+
 def test_an_absent_notebook_is_no_notebook(world: World) -> None:
     (world.root / NOTEBOOK_PATH).unlink()
     report = world.standup_pass().sweep(PRINCIPAL_A)

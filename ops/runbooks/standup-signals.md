@@ -140,7 +140,14 @@ Per item, cheapest first:
    Member`, `## Page N of M — Member`, `## Page N (Member)`, `# Page N — Member` and
    `(continued)` pages, flag values with trailing words (`yes (faint)`) and rows
    wrapped over up to three lines; a row-like line it still cannot read is counted
-   (`notebook_rows_unparsed`). A handwritten row in a Notes section becomes a new
+   (`notebook_rows_unparsed`). `standup_notebook_v2` also reads the person-page layout
+   (`## Member — page N`, rows `- 02 · \`KEY\` · title · **DONE ✓**`, `**BLOCKED**`,
+   `**CANCEL**`, `[?]` for an uncertain reading, indented sub-bullets continuing a row,
+   keyless rows `- 01: text` as Notes rows): the printed title is context and only the
+   handwriting after it becomes ink. A notebook that yields no row at all is counted
+   (`notebook_no_rows`), never silently ignored: check the layout when it appears.
+   A parser version change is a new run key, so the next pass redrafts every standup
+   in the lookback. A handwritten row in a Notes section becomes a new
    item only when it reads as an action (first word, after any project code, an
    imperative such as call, send, follow, order, review, submit, or a TODO/Action
    marker); other notes are counted (`notes_rows_skipped`).

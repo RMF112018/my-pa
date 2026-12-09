@@ -26,6 +26,7 @@ __all__ = [
     "field_notes_pdf",
     "notebook_fonts",
     "notebook_pdf",
+    "required_notebook_fonts",
 ]
 
 MEETING: Final = NotebookMeeting(
@@ -92,6 +93,22 @@ def notebook_fonts() -> FontFiles:
         pytest.skip(
             "DejaVuSans.ttf and DejaVuSans-Bold.ttf are absent (install fonts-dejavu-core "
             "or set MY_PA_MEETING_NOTEBOOKS_FONT_DIR); the renderer cannot be exercised"
+        )
+    return fonts
+
+
+def required_notebook_fonts() -> FontFiles:
+    """DejaVu Sans and Bold, or FAIL (never skip): WP-RMNT-2's write tests.
+
+    Those tests carry the `--force` and ink guards; a run without the fonts
+    must not pass silently with all of them skipped. Set
+    `MY_PA_MEETING_NOTEBOOKS_FONT_DIR` or install fonts-dejavu-core.
+    """
+    fonts = locate_fonts(os.environ.get("MY_PA_MEETING_NOTEBOOKS_FONT_DIR") or None)
+    if fonts is None:
+        pytest.fail(
+            "DejaVuSans.ttf and DejaVuSans-Bold.ttf are absent: the notebook write tests "
+            "need them (install fonts-dejavu-core or set MY_PA_MEETING_NOTEBOOKS_FONT_DIR)"
         )
     return fonts
 

@@ -1060,6 +1060,9 @@ class Settings(StrictModel):
     notebook_writes_run_budget_s: int = Field(default=120, ge=10, le=600)
     #: `MY_PA_NOTEBOOK_SUMMARY_ARCHIVE_FOLDER`: the cloud folder the originals go to.
     notebook_summary_archive_folder: str = "/TBR/Archive/_pre-summary originals"
+    #: WP-RMNT-2: no summary insert while the notebook was modified on the
+    #: tablet this recently (the user may still be writing).
+    notebook_summary_quiet_minutes: int = Field(default=60, ge=0, le=1_440)
     #: WP-SUS-1: the standup snapshot step, env `MY_PA_STANDUP_SNAPSHOTS_ENABLED`.
     #: Default off. On, the `cycles` plane looks in the files workspace's meeting
     #: folders for standup tracking list exports (`*standup*tracking*.csv`) and
@@ -1513,6 +1516,12 @@ class Settings(StrictModel):
             or any(ord(char) < 32 for char in folder)
         ):
             raise SettingsError("MY_PA_NOTEBOOK_SUMMARY_ARCHIVE_FOLDER must be an absolute folder")
+        if self.notebook_writes_run_budget_s <= self.meeting_notebooks_rmapi_timeout_s:
+            raise SettingsError(
+                "MY_PA_NOTEBOOK_WRITES_RUN_BUDGET_S must exceed "
+                "MY_PA_MEETING_NOTEBOOKS_RMAPI_TIMEOUT_S: an insert keeps one upload's "
+                "timeout in reserve before it moves anything"
+            )
 
     def _check_standup_snapshots(self) -> None:
         """WP-SUS-1: a well-formed prefix always; a configured workspace when the step is on."""

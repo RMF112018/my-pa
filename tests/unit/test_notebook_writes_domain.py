@@ -18,6 +18,7 @@ from my_pa.domain.meeting.notebook_writes import (
     clean_summary,
     ink_sequence,
     is_plaud_summary,
+    is_transcription_page,
     printed_titles,
     rebuild_front,
     summary_digest,
@@ -226,3 +227,69 @@ def test_trailing_typed_pages_are_found_by_their_marker() -> None:
     texts = ("user", f"x {SUMMARY_MARKER}", "user", footer, footer)
     assert trailing_marked(texts, TRANSCRIPTION_MARKER) == 2
     assert trailing_marked(texts[:3], TRANSCRIPTION_MARKER) == 0
+
+
+# ---- WP-RMNT-2 corrective cycle 1 ------------------------------------------------------
+
+
+def test_the_rebuild_refuses_ink_on_a_summary_page_it_would_replace() -> None:
+    first = _rebuild(_members(rmdoc()), 2)
+    first[f"{NEW_DOC}/{FRONT[1]}.rm"] = b"user ink on the summary"
+    with pytest.raises(NotebookWriteError) as inked:
+        rebuild_front(
+            first,
+            pdf=b"%PDF-synthetic",
+            pdf_pages=1 + 4,
+            old_front=FRONT[:2],
+            old_pdf_front=2,
+            document_id="22222222-2222-4333-8444-555555555555",
+            page_ids=("e1",),
+        )
+    assert inked.value.code == "summary_pages_inked"
+
+
+def test_the_rebuild_carries_every_member_folder_and_refuses_unknown_members() -> None:
+    members = _members(rmdoc())
+    members[f"{DOCUMENT_ID}.highlights/{PAGE_IDS[1]}.json"] = b'{"highlights": []}'
+    members[f"{DOCUMENT_ID}.thumbnails/{PAGE_IDS[1]}.png"] = b"png"
+    rebuilt = _rebuild(members, 1)
+    assert rebuilt[f"{NEW_DOC}.highlights/{PAGE_IDS[1]}.json"] == b'{"highlights": []}'
+    assert rebuilt[f"{NEW_DOC}.thumbnails/{PAGE_IDS[1]}.png"] == b"png"
+    for stray in (f"{DOCUMENT_ID}.epub", "elsewhere/file.json", "loose.txt"):
+        with pytest.raises(NotebookWriteError) as unknown:
+            _rebuild({**members, stray: b"?"}, 1)
+        assert unknown.value.code == "member_unknown"
+
+
+@pytest.mark.parametrize("format_version", [1, 2])
+def test_the_rebuild_refuses_a_content_that_leaves_out_a_pdf_page(format_version: int) -> None:
+    members = _members(rmdoc(format_version=format_version))
+    content = _content(members, DOCUMENT_ID)
+    if format_version == 2:
+        content["cPages"]["pages"] = content["cPages"]["pages"][:3]  # type: ignore[index]
+    else:
+        content["pages"] = content["pages"][:3]  # type: ignore[index]
+        content["redirectionPageMap"] = [0, 1, 2]
+    members[f"{DOCUMENT_ID}.content"] = json.dumps(content).encode()
+    with pytest.raises(NotebookWriteError) as incomplete:
+        _rebuild(members, 1)
+    assert incomplete.value.code == "content_incomplete"
+
+
+def test_the_typed_marker_leads_the_footer_and_needs_the_whole_phrase() -> None:
+    client = "Client-" + "AbCdEfGhJkMnPqRsTuVwXyZ0123456789" * 6
+    footer = transcription_footer(client[:200], 2)
+    assert footer.startswith(f"{TRANSCRIPTION_MARKER} — TYPED BY MY PA")
+    assert is_transcription_page(footer[:40] + "…")  # a truncated tail keeps the marker
+    # The 2026-12-05 pilot's footer (marker last) is still recognised ...
+    assert is_transcription_page(
+        "TRANSCRIPTION  /  client  /  v1  /  NOT HANDWRITING — TYPED BY MY PA"
+    )
+    # ... but the bare words on a user's printed page are not.
+    assert not is_transcription_page("Template: write here, NOT HANDWRITING practice")
+    assert trailing_marked(("user", "NOT HANDWRITING alone"), TRANSCRIPTION_MARKER) == 0
+
+
+def test_a_plaud_link_alone_is_not_a_summary() -> None:
+    assert not is_plaud_summary("Folded into RES, see [rec](plaud://recording/x)")
+    assert is_plaud_summary("## Plaud Summary\n- point")

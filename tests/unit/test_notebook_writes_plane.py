@@ -24,7 +24,7 @@ from my_pa.domain.meeting.notebook_writes import (
 from my_pa.infrastructure.meeting_notebooks.render import page_texts
 from my_pa.infrastructure.meeting_notebooks.typed_pages import TypedPages
 from tests.meeting_notebook_fake_rmapi import FakeRmapi
-from tests.meeting_notebook_fixtures import notebook_fonts
+from tests.meeting_notebook_fixtures import required_notebook_fonts
 from tests.unit.test_meeting_notebook_plane import _ALWAYS, _DB, _run, _Service
 
 _ON = {
@@ -44,8 +44,12 @@ def test_defaults_are_off_hourly_and_two_minute_budget() -> None:
     assert settings.notebook_writes_interval_seconds == 3600
     assert settings.notebook_writes_run_budget_s == 120
     assert settings.notebook_summary_archive_folder == "/TBR/Archive/_pre-summary originals"
+    assert settings.notebook_summary_quiet_minutes == 60
     configured = composition.notebook_write_settings(load_settings(_ON))
     assert configured.run_budget.total_seconds() == 120
+    # One upload's per-call timeout is kept in reserve before an insert moves anything.
+    assert configured.insert_reserve.total_seconds() == settings.meeting_notebooks_rmapi_timeout_s
+    assert configured.quiet_period.total_seconds() == 3600
 
 
 @pytest.mark.parametrize(
@@ -57,6 +61,8 @@ def test_defaults_are_off_hourly_and_two_minute_budget() -> None:
         ({"MY_PA_NOTEBOOK_SUMMARY_ARCHIVE_FOLDER": "/TBR/../x"}, "ARCHIVE_FOLDER"),
         ({"MY_PA_NOTEBOOK_WRITES_INTERVAL_SECONDS": "60"}, "interval"),
         ({"MY_PA_NOTEBOOK_WRITES_RUN_BUDGET_S": "601"}, "budget"),
+        ({"MY_PA_NOTEBOOK_WRITES_RUN_BUDGET_S": "45"}, "RMAPI_TIMEOUT_S"),
+        ({"MY_PA_NOTEBOOK_SUMMARY_QUIET_MINUTES": "1441"}, "quiet"),
     ],
 )
 def test_bad_settings_refuse_at_startup(override: dict[str, str], message: str) -> None:
@@ -186,7 +192,7 @@ def _rmdoc_bytes() -> bytes:
 def test_typed_pages_embed_dejavu_and_carry_their_markers() -> None:
     import pypdfium2 as pdfium  # type: ignore[import-untyped]
 
-    pages = TypedPages(notebook_fonts())
+    pages = TypedPages(required_notebook_fonts())
     items = tuple(LayoutItem("bullet", f"Synthetic item {n} " + "word " * 30) for n in range(40))
     summary = pages.summary_pdf(
         items, size=(509.345, 679.127), topic="Synthetic", date_label="d", time_label="t"

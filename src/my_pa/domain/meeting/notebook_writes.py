@@ -60,6 +60,7 @@ __all__ = [
     "clean_summary",
     "ink_sequence",
     "is_plaud_summary",
+    "is_transcription_page",
     "printed_titles",
     "rebuild_front",
     "summary_digest",
@@ -74,6 +75,10 @@ SUMMARY_MARKER: Final = "PLAUD SUMMARY"
 SUMMARY_FOOTER: Final = "PLAUD SUMMARY  /  TYPED BY MY PA"
 #: Text every transcription page carries in its footer (and a user page never does).
 TRANSCRIPTION_MARKER: Final = "NOT HANDWRITING"
+#: The whole phrase a transcription page is recognised by: the marker, then
+#: `TYPED BY MY PA` (any dash between). It opens the footer, so a long client
+#: id can never truncate it away (only the client segment is cut).
+_TYPED_PHRASE: Final = re.compile(r"NOT HANDWRITING\W{1,8}TYPED BY MY PA")
 #: Bounds: summary pages are numbered `a` + one letter, so at most 26 fit before
 #: an existing page; 20 is the cap. A summary longer than that is not inserted.
 MAX_SUMMARY_PAGES: Final = 20
@@ -141,8 +146,12 @@ _TABLE_RULE: Final = re.compile(r"^\|[\s:|-]+\|$")
 
 
 def is_plaud_summary(markdown: str) -> bool:
-    """A Meeting note the Plaud client published (module docstring)."""
-    return bool(_SUMMARY_HEADING.search(markdown)) or "plaud://" in markdown
+    """A Meeting note the Plaud client published: it has a `Plaud Summary` heading.
+
+    A `plaud://` link alone is not enough (a note that only points at a
+    recording is not its summary).
+    """
+    return bool(_SUMMARY_HEADING.search(markdown))
 
 
 def clean_summary(markdown: str) -> tuple[str, ...]:
@@ -305,18 +314,29 @@ def transcription_items(
 
 
 def transcription_footer(client: str, version: int) -> str:
-    """`TRANSCRIPTION / {client} / v{version}`, marked as typed (`TRANSCRIPTION_MARKER`)."""
-    return (
-        f"TRANSCRIPTION  /  {client[:60]}  /  v{version}  /  "
-        f"{TRANSCRIPTION_MARKER} — TYPED BY MY PA"
-    )
+    """The typed-page marker first, then `TRANSCRIPTION / v{version} / {client}`.
+
+    The marker leads so the renderer's truncation of a long footer can only
+    ever cut the client id (the last segment), never the marker.
+    """
+    return f"{TRANSCRIPTION_MARKER} — TYPED BY MY PA  /  TRANSCRIPTION  /  v{version}  /  {client}"
+
+
+def is_transcription_page(text: str) -> bool:
+    """A page my-pa (or the 2026-12-05 pilot) typed: its footer's whole marker phrase."""
+    return bool(_TYPED_PHRASE.search(text))
 
 
 def trailing_marked(texts: Sequence[str], marker: str) -> int:
-    """How many pages at the end of a PDF carry `marker` (its trailing typed block)."""
+    """How many pages at the end of a PDF carry `marker` (its trailing typed block).
+
+    For the transcription marker the whole footer phrase is required
+    (`is_transcription_page`), not the bare words anywhere on the page.
+    """
     count = 0
     for text in reversed(texts):
-        if marker not in text:
+        matched = is_transcription_page(text) if marker == TRANSCRIPTION_MARKER else marker in text
+        if not matched:
             break
         count += 1
     return count
@@ -377,6 +397,7 @@ def _rebuild_v2(
         raise NotebookWriteError("summary_pages_missing")
     kept: list[dict[str, object]] = []
     found: list[int] = []
+    named: list[int | None] = []
     for page in pages:
         if not isinstance(page, dict):
             raise NotebookWriteError("content_unreadable")
@@ -389,6 +410,7 @@ def _rebuild_v2(
             # Only pages after my-pa's own front pages are known to sort after
             # `a?`; anything else would interleave with the summary.
             raise NotebookWriteError("front_order_unknown")
+        named.append(redir)
         if redir is not None:
             if redir < old_pdf_front:
                 raise NotebookWriteError("front_redir_conflict")
@@ -399,6 +421,10 @@ def _rebuild_v2(
         kept.append(page)
     if sorted(found) != list(range(old_pdf_front)) or len(found) != len(old_front):
         raise NotebookWriteError("summary_pages_missing")
+    _check_covered(
+        [*found, *named],
+        old_pdf_pages=pdf_pages - len(page_ids) + old_pdf_front,
+    )
     front: list[dict[str, object]] = [
         {
             "id": page_id,
@@ -409,8 +435,21 @@ def _rebuild_v2(
     ]
     c_pages["pages"] = front + kept
     c_pages["original"] = {"timestamp": _TIMESTAMP, "value": pdf_pages}
+    if "originalPageCount" in content:
+        content["originalPageCount"] = pdf_pages
     live = [page for page in front + kept if not _deleted(page)]
     content["pageCount"] = len(live)
+
+
+def _check_covered(redirs: Sequence[int | None], *, old_pdf_pages: int) -> None:
+    """Every page of the old PDF is named by exactly one page (`content_incomplete`).
+
+    A `.content` that leaves a PDF page out (or names one twice) is not one
+    the rebuild understands: its shifted pages could not be checked.
+    """
+    named = sorted(redir for redir in redirs if redir is not None and redir >= 0)
+    if named != list(range(old_pdf_pages)):
+        raise NotebookWriteError("content_incomplete")
 
 
 def _deleted(page: Mapping[str, object]) -> bool:
@@ -449,6 +488,10 @@ def _rebuild_v1(
         if value < old_pdf_front:
             raise NotebookWriteError("front_redir_conflict")
         shifted.append(value - old_pdf_front + len(page_ids))
+    _check_covered(
+        [value for value in redirect if isinstance(value, int)],
+        old_pdf_pages=pdf_pages - len(page_ids) + old_pdf_front,
+    )
     content["pages"] = list(page_ids) + list(ids[count:])
     content["redirectionPageMap"] = list(range(len(page_ids))) + shifted
     content["originalPageCount"] = pdf_pages
@@ -471,7 +514,10 @@ def rebuild_front(
     PDF without its first `old_pdf_front` pages (`pdf_pages` in all).
     `old_front` names the page ids of a previous summary to replace (empty for
     a first insert). Every member under the old document's folder (`.rm` and
-    per-page metadata) is copied unchanged under the new document id.
+    per-page metadata) and under any `{old}.<suffix>/` folder (highlights,
+    thumbnails, text conversion) is copied unchanged under the new document
+    id; any other member refuses (`member_unknown`), and so does ink on a
+    page being replaced (`summary_pages_inked`).
     """
     if not page_ids or len(page_ids) > MAX_SUMMARY_PAGES:
         raise NotebookWriteError("summary_too_long")
@@ -485,6 +531,11 @@ def rebuild_front(
         raise NotebookWriteError(error.code) from None
     if old == document_id:
         raise NotebookWriteError("identifier_invalid")
+    inked_front = [page_id for page_id in old_front if f"{old}/{page_id}.rm" in members]
+    if inked_front:
+        # Someone wrote on a summary page: replacing it would leave that `.rm`
+        # attached to no page (ink made invisible). Never rebuilt over.
+        raise NotebookWriteError("summary_pages_inked")
     try:
         content = json.loads(members[f"{old}.content"].decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
@@ -534,8 +585,17 @@ def rebuild_front(
         rebuilt[pagedata_name.replace(old, document_id, 1)] = "\n".join(
             [""] * len(page_ids) + lines[len(old_front) :]
         ).encode("utf-8")
-    prefix = f"{old}/"
+    known = {f"{old}.{suffix}" for suffix in ("content", "pdf", "metadata", "pagedata")}
+    replaced_ids = tuple(old_front)
     for name, data in members.items():
-        if name.startswith(prefix):
-            rebuilt[f"{document_id}/{name[len(prefix) :]}"] = data
+        if name in known:
+            continue
+        head, slash, rest = name.partition("/")
+        if not slash or not (head == old or head.startswith(f"{old}.")):
+            # Not a member this rebuild knows how to carry: refuse rather than
+            # silently leave it out of the new document.
+            raise NotebookWriteError("member_unknown")
+        if head == old and rest.startswith(replaced_ids):
+            continue  # the replaced summary pages' own per-page files
+        rebuilt[f"{document_id}{head[len(old) :]}/{rest}"] = data
     return rebuilt

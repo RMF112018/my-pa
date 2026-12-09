@@ -15,7 +15,10 @@ It answers as rmapi v0.0.35 was observed to answer (coordinator, 2026-12-05):
   document there and keeps its `.content` page ids and `.rm` files (a page is
   added for each new PDF page, an un-inked page past the PDF's end dropped);
   `rename_pages_on_content_only` makes it regenerate every page id instead,
-  the unverified real-cloud behaviour RMNT-2 must fail safe on. `put
+  the unverified real-cloud behaviour RMNT-2 must fail safe on, and
+  `drop_rm_on_content_only` loses one `.rm` (a stroke gone).
+  `put_document_lands_then_fails` uploads the `.rmdoc` and still exits 1 (a
+  timeout after the upload completed). `put
   <name>.rmdoc <folder>` uploads a document under a free name (refused when
   taken, as rmapi does without `--force`); `mv <path> <folder>` moves an entry
   (its source unescaped as rmapi's glob would).
@@ -88,11 +91,13 @@ import base64, io
 archives = behaviour.setdefault("archives", {{}})
 def stamp():
     behaviour["stamps"] = behaviour.get("stamps", 0) + 1
-    return "2026-12-09T10:%02d:%02dZ" % divmod(behaviour["stamps"], 60)
+    # Before the write tests' clock (2026-09-15 13:30): an upload leaves the
+    # notebook quiet for the next run.
+    return "2026-09-15T10:%02d:%02dZ" % divmod(behaviour["stamps"], 60)
 def has_rm(encoded):
     with zipfile.ZipFile(io.BytesIO(base64.b64decode(encoded))) as opened:
         return any(name.endswith(".rm") for name in opened.namelist())
-def content_only(encoded, pdf, rename):
+def content_only(encoded, pdf, rename, drop_rm=False):
     import pypdfium2
     with zipfile.ZipFile(io.BytesIO(base64.b64decode(encoded))) as opened:
         members = {{name: opened.read(name) for name in opened.namelist()}}
@@ -141,6 +146,10 @@ def content_only(encoded, pdf, rename):
             member = doc + "/" + old + ".rm"
             if member in members:
                 members[doc + "/" + new + ".rm"] = members.pop(member)
+    if drop_rm:
+        lost = sorted(n for n in members if n.endswith(".rm"))[:1]
+        for name in lost:
+            del members[name]
     members[doc + ".content"] = json.dumps(content).encode()
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as out:
@@ -177,7 +186,8 @@ if verb == "put":
             sys.stderr.write("Error:  file doesn't exist\\n")
             sys.exit(1)
         archives[path] = content_only(
-            archives[path], local.read_bytes(), behaviour.get("rename_pages_on_content_only")
+            archives[path], local.read_bytes(), behaviour.get("rename_pages_on_content_only"),
+            behaviour.get("drop_rm_on_content_only"),
         )
         entries[path]["modified"] = stamp()
         save()
@@ -195,6 +205,9 @@ if verb == "put":
         archives[path] = base64.b64encode(data).decode("ascii")
         entries[path] = {{"id": doc, "version": 0, "modified": stamp()}}
         save()
+        if behaviour.get("put_document_lands_then_fails"):
+            sys.stderr.write("Error:  timeout\\n")
+            sys.exit(1)
         sys.exit(0)
     behaviour["puts"] = behaviour.get("puts", 0) + 1
     # The real cloud keeps Version 0 across tablet edits and replaces.

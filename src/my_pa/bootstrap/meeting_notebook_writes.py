@@ -70,6 +70,8 @@ def notebook_write_settings(settings: Settings) -> NotebookWriteSettings:
         timezone=settings.cycle_scheduler_timezone,
         archive_folder=settings.notebook_summary_archive_folder,
         run_budget=timedelta(seconds=settings.notebook_writes_run_budget_s),
+        insert_reserve=timedelta(seconds=settings.meeting_notebooks_rmapi_timeout_s),
+        quiet_period=timedelta(minutes=settings.notebook_summary_quiet_minutes),
     )
 
 
@@ -131,12 +133,18 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def unblock_notebook(engine: Engine, principal_id: str, remote_path: str) -> str:
-    """Clear a notebook's write block (the operator checked it on the tablet)."""
-    with notebook_read_sessions(engine)() as store:
-        state = store.write_state(principal_id, remote_path)
-        if state is None or state.blocked_reason is None:
-            return "not_blocked"
-        store.save_write_state(principal_id, replace(state, blocked_reason=None), utc_now())
+    """Clear a notebook's write block (the operator checked it on the tablet).
+
+    Under the notebook lock, so it never interleaves with a running write step.
+    """
+    with single_flight(engine, key=MEETING_NOTEBOOKS_LOCK_KEY) as held:
+        if not held:
+            return "lock_held"
+        with notebook_read_sessions(engine)() as store:
+            state = store.write_state(principal_id, remote_path)
+            if state is None or state.blocked_reason is None:
+                return "not_blocked"
+            store.save_write_state(principal_id, replace(state, blocked_reason=None), utc_now())
     return "unblocked"
 
 

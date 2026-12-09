@@ -82,9 +82,11 @@ def _meeting(engine: Engine) -> None:
 
 def _read(engine: Engine, *, status: str = "transcribed", appended: bool = False) -> None:
     _meeting(engine)
-    values = "NULL, NULL, NULL, NULL"
-    if appended:
-        values = "'nbtx_aaaa0001aaaa0001', 5, 2, :at"
+    append = (
+        {"tx": "nbtx_aaaa0001aaaa0001", "first": 5, "count": 2, "appended_at": AT}
+        if appended
+        else {"tx": None, "first": None, "count": None, "appended_at": None}
+    )
     with engine.begin() as connection:
         connection.execute(
             text(
@@ -94,9 +96,10 @@ def _read(engine: Engine, *, status: str = "transcribed", appended: bool = False
                 "updated_at, appended_transcription_id, appended_first_page, "
                 "appended_page_count, appended_at) VALUES (:read, :principal, "
                 "'mtg_aaaa0001aaaa0001', '/TBR/TBR Standup/n', 'n', 1, :status, "
-                f"repeat('a', 64), '{{2,4}}', 4, 'doc-1', repeat('b', 64), :at, :at, {values})"
+                "repeat('a', 64), '{2,4}', 4, 'doc-1', repeat('b', 64), :at, :at, "
+                ":tx, :first, :count, :appended_at)"
             ),
-            {"read": READ, "principal": PRINCIPAL, "status": status, "at": AT},
+            {"read": READ, "principal": PRINCIPAL, "status": status, "at": AT, **append},
         )
 
 

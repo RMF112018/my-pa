@@ -152,42 +152,80 @@ For each `transcribed` read:
    read goes `stale` (`ink_changed`), nothing is uploaded, and the next pull
    makes the new ink `pending`.
 2. The base page count comes from this download's PDF. Typed pages an earlier
-   append left at the end (footer `... NOT HANDWRITING — TYPED BY MY PA`) are
-   dropped and replaced, never stacked. Ink on any of those pages refuses the
-   append (`failed`, `ink_on_transcription_pages`).
+   append left at the end (the whole footer phrase `NOT HANDWRITING — TYPED BY
+   MY PA`, not the bare words) are dropped and replaced, never stacked. Ink on
+   any of those pages refuses the append (`failed`,
+   `ink_on_transcription_pages`). **The 2026-12-05 pilot's hand-appended pages
+   on the 12/04 and 12/07 notebooks carry the same footer, so the first
+   product append to those notebooks replaces them** (expected: the product
+   pages supersede the pilot's).
 3. The newest transcription is drawn as "Transcription" pages (DejaVu; page
    and person, section labels, DONE/BLOCKED/CANCEL, `[?]` kept, footer
-   `TRANSCRIPTION / {client} / v{version}`). The same pages already at the end:
-   `already_appended`, nothing uploaded.
+   `NOT HANDWRITING — TYPED BY MY PA / TRANSCRIPTION / v{version} / {client}`:
+   the marker first, so a long client id is what gets truncated). A page whose
+   text lacks the marker is never uploaded (`failed`, `typed_marker_missing`).
+   The same pages already at the end: `already_appended`, nothing uploaded.
 4. A second `stat` (the notebook must not have moved), then
    `rmapi put --content-only <name>.pdf <folder>`: only the PDF changes; page
    ids and every `.rm` stay, so the ink set does not move.
-5. `get` again: the ink set and the page count (base + appended) must match.
-   The read becomes `appended` with `appended_first_page`/`_page_count`.
+5. `get` again (never cut short by the run budget): the ink set and the page
+   count (base + appended) must match. The read becomes `appended` with
+   `appended_first_page`/`_page_count`. A different ink set in which every
+   earlier stroke is still present is new ink (`stale`,
+   `ink_changed_after_append`); a stroke that is gone blocks the notebook
+   `ink_missing_after_append`, fails the read and logs a
+   `notebook_append.notice` line.
 
 ### 9.2 Plaud summary insert (`MY_PA_NOTEBOOK_SUMMARY_INSERT_ENABLED`)
 
 For each delivered notebook whose Meeting ended 15 minutes to 7 days ago and has
-a Plaud summary **of its own** (the Meeting's newest note version with a
-`Plaud Summary` heading or a `plaud://` link, else `summary.md` beside the
-Meeting's own current transcript under `My PA/Meetings/`). Never another
-Meeting's. An unchanged summary is a database read only.
+a Plaud summary **of its own**: the Meeting's newest note version when it has a
+`Plaud Summary` heading (a `plaud://` link alone is not a summary), else
+`summary.md` beside the Meeting's own current transcript under
+`My PA/Meetings/`. Never another Meeting's: a transcript folder (or file) also
+attached to another Meeting is refused (`summary_ambiguous`, nothing written).
+An unchanged summary is a database read only. A name containing `*`, `?` or
+`\` (rmapi's `mv` globs) is blocked `name_unsupported` before any download.
 
-1. `get`. A page 1 already carrying `PLAUD SUMMARY` that my-pa did not insert
+1. `stat`. Modified on the tablet within `MY_PA_NOTEBOOK_SUMMARY_QUIET_MINUTES`
+   (60), or an unreadable `ModifiedClient`: `notebook_active`, nothing
+   downloaded; the next run looks again.
+2. `get`. A page 1 already carrying `PLAUD SUMMARY` that my-pa did not insert
    (the 2026-12-05 pilot notebooks) is recorded `external` and never touched.
-2. The `.rmdoc` is rebuilt: new document id, summary pages in front with new
-   page ids, every `redir` shifted, every `.rm` copied. A revised summary
-   replaces the pages recorded for the previous one. The rebuild's ink set
-   (summary pages unnumbered) must equal the download's.
-3. The new page ids are recorded as pending; a second `get` and `stat` must
-   show the same ink and identity (`changed_during_insert` otherwise).
-4. `rmapi mv` the original into
+   Pages recorded as pending by an earlier insert whose outcome was never
+   saved (a crash, or a block since cleared) are adopted as the summary when
+   they are the notebook's first pages and carry the footer.
+3. The `.rmdoc` is rebuilt: new document id, summary pages in front with new
+   page ids, every `redir` shifted, every `.rm` and every `<doc>.<suffix>/`
+   member (highlights, thumbnails) copied. A revised summary replaces the
+   pages recorded for the previous one. Refused, and the notebook blocked (the
+   next run would only repeat it): ink on a summary page being replaced
+   (`summary_pages_inked`), a member the rebuild does not know
+   (`member_unknown`), a `.content` that leaves a PDF page out
+   (`content_incomplete`) or that it cannot place (`front_order_unknown`,
+   `front_redir_conflict`, `content_unreadable`, ...). The rebuild's ink set
+   (summary pages unnumbered) must equal the download's (`rebuild_mismatch`,
+   blocked).
+4. The new page ids are recorded as pending; the archive folder is made; a
+   second `get` and `stat` must show the same ink and identity
+   (`changed_during_insert` otherwise). Less than one rmapi per-call timeout
+   of run budget left: `budget_exhausted`, nothing moved.
+5. `rmapi mv` the original into
    `MY_PA_NOTEBOOK_SUMMARY_ARCHIVE_FOLDER/<original document id>/` (one folder
    per original, so two inserts never collide), then `rmapi put` the rebuild
-   (no `--force`). A failed `put` moves the original back (`put_failed`); if
-   that also fails the notebook is blocked `restore_failed` — the original is
-   in the archive folder: move it back by hand.
-5. `get` again: same ink set, PDF = summary + the rest. The page ids become the
+   (no `--force`). From the `mv` on, no call is cut short by the run budget
+   (each keeps its per-call timeout), so a run may overrun its budget by a few
+   calls. A failed `put` first `stat`s the path: the rebuild there means the
+   upload landed (verified as below); anything else there blocks
+   `put_uncertain` and nothing is moved back over it; nothing there moves the
+   original back and blocks `put_failed`; if that move also fails,
+   `restore_failed`.
+6. The archived original must be the same document with the same ink as the
+   race guard saw. Otherwise strokes that synced between the guard and the
+   `mv` exist only in the archived original: blocked
+   `original_changed_after_guard`, with a `notebook_summary.notice` line naming
+   the archive folder.
+7. `get` again: same ink set, PDF = summary + the rest. The page ids become the
    notebook's summary pages.
 
 ### 9.3 Blocks
@@ -202,8 +240,16 @@ A verify that fails after an upload blocks the notebook
 | `insert_unverified` | After the insert the ink set or the page count differs. | Compare with the archived original. |
 | `summary_pages_missing` | The recorded summary pages are gone or no longer carry the footer (the user deleted or edited them). | Decide whether to re-insert. |
 | `restore_failed` | `put` and the move back both failed. | Move the original back from the archive folder. |
+| `put_failed` | The upload failed and the original was moved back. Never retried hourly. | Why rmapi refused the `.rmdoc`; clear to retry once. |
+| `put_uncertain` | The upload reported failure but something is at the notebook's path. Nothing was moved back. | Which document is at the path (the rebuild, under a cloud-chosen id?) and that the original is in the archive folder. A rebuild left there is adopted on the next run after clearing. |
+| `original_changed_after_guard` | Strokes synced between the last check and the `mv`: they are only in the archived original. | Copy the strokes back from the archived original (the notice names its folder). |
+| `ink_missing_after_append` | A stroke present before the append is gone after it. The read is `failed`. | Compare on the tablet; the cloud's `put --content-only` behaviour. |
+| `summary_pages_inked` | The user wrote on a summary page; a revision would hide that ink. | Move that ink first, or leave the old summary. |
+| `rebuild_mismatch`, `member_unknown`, `content_incomplete`, `front_*`, `content_*` | The rebuild refused a notebook it does not understand. | The notebook's `.content`/members; report it. |
+| `name_unsupported` | The name has a character rmapi's `mv` globs. | Rename the notebook. |
 
 ```text
+# under the notebook lock: answers lock_held while a write step runs
 PYTHONPATH=src python -m my_pa.bootstrap.meeting_notebook_writes unblock \
     --remote-path "/TBR/TBR Meetings/<name>" --expected-database NAME
 ```
@@ -215,7 +261,8 @@ PYTHONPATH=src python -m my_pa.bootstrap.meeting_notebook_writes unblock \
 | `MY_PA_NOTEBOOK_APPEND_ENABLED` | `false` | The append step. Needs the rmapi credential (absolute) and the DejaVu fonts. |
 | `MY_PA_NOTEBOOK_SUMMARY_INSERT_ENABLED` | `false` | The summary insert step. Same needs. |
 | `MY_PA_NOTEBOOK_WRITES_INTERVAL_SECONDS` | `3600` | 300..86400, each step. |
-| `MY_PA_NOTEBOOK_WRITES_RUN_BUDGET_S` | `120` | 10..600, each run. |
+| `MY_PA_NOTEBOOK_WRITES_RUN_BUDGET_S` | `120` | 10..600, each run; must exceed `MY_PA_MEETING_NOTEBOOKS_RMAPI_TIMEOUT_S` (an insert keeps one per-call timeout in reserve before it moves anything). |
+| `MY_PA_NOTEBOOK_SUMMARY_QUIET_MINUTES` | `60` | 0..1440: no insert while the notebook was modified on the tablet this recently. |
 | `MY_PA_NOTEBOOK_SUMMARY_ARCHIVE_FOLDER` | `/TBR/Archive/_pre-summary originals` | Absolute cloud folder for originals. |
 
 `b5d9f3a7c218` (down revision `e3b7a1c95d20`) adds the four `appended_*`
@@ -246,8 +293,19 @@ Each runs every guard of its step once, now. Refusals: `target_mismatch`,
    page id after `put --content-only`, (b) the typed pages are at the end, and
    (c) the next `pull` answers `unchanged`. Run `summary` on the same scratch
    notebook and confirm (d) the ink still sits on the right pages, (e) the next
-   `pull` answers `unchanged`. If (a) fails the append ends `page_ids_changed`
-   and blocks the notebook: leave the append switch off and report.
+   `pull` answers `unchanged`, and (f) the original is in the archive folder.
+   Also check:
+   (g) a re-transcription with FEWER typed pages, then the tablet shows no
+   stale or blank trailing pages;
+   (h) a page added on the tablet after the typed block, then an append (the
+   added page must survive, and its ink is a new read);
+   (i) on the tablet itself after the insert, that every stroke sits on the
+   right page -- the digest trusts the `.content` my-pa wrote and cannot see
+   this;
+   (j) the `ModifiedClient` format rmapi prints is readable (otherwise every
+   insert answers `notebook_active`).
+   If (a) fails the append ends `page_ids_changed` and blocks the notebook:
+   leave the append switch off and report.
 3. Turn `MY_PA_NOTEBOOK_SUMMARY_INSERT_ENABLED` on; then, after one transcribed
    read has been appended by the CLI and checked on the tablet,
    `MY_PA_NOTEBOOK_APPEND_ENABLED`.

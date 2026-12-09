@@ -18,7 +18,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import ColumnElement, Table, and_, func, select, update
+from sqlalchemy import ColumnElement, Table, and_, func, or_, select, update
 from sqlalchemy.engine import Connection, RowMapping
 
 from my_pa.domain.meeting.notebook_reads import (
@@ -558,10 +558,21 @@ class SqlNotebookReadStore:
         )
         return tuple((row.note_version_id, row.content_markdown) for row in rows)
 
-    def transcript_location(self, principal_id: str, meeting_id: str) -> tuple[str, str] | None:
-        """The Meeting's own current transcript: (workspace id, path)."""
+    def transcript_location(
+        self, principal_id: str, meeting_id: str
+    ) -> tuple[str, str, bool] | None:
+        """The Meeting's own current transcript: (workspace id, path, shared).
+
+        `shared` is true when any other Meeting of the Principal has a
+        transcript in the same folder of the same workspace, or the same file
+        (by sha256): a `summary.md` there is not this Meeting's alone.
+        """
         row = self._connection.execute(
-            select(meeting_transcripts.c.workspace_id, meeting_transcripts.c.path)
+            select(
+                meeting_transcripts.c.workspace_id,
+                meeting_transcripts.c.path,
+                meeting_transcripts.c.sha256,
+            )
             .where(
                 _mine(meeting_transcripts, principal_id),
                 meeting_transcripts.c.meeting_id == meeting_id,
@@ -570,7 +581,25 @@ class SqlNotebookReadStore:
             .order_by(meeting_transcripts.c.version_number.desc())
             .limit(1)
         ).first()
-        return None if row is None else (row.workspace_id, row.path)
+        if row is None:
+            return None
+        folder = row.path.rpartition("/")[0]
+        shared = self._connection.execute(
+            select(meeting_transcripts.c.transcript_id)
+            .where(
+                _mine(meeting_transcripts, principal_id),
+                meeting_transcripts.c.meeting_id != meeting_id,
+                or_(
+                    meeting_transcripts.c.sha256 == row.sha256,
+                    and_(
+                        meeting_transcripts.c.workspace_id == row.workspace_id,
+                        meeting_transcripts.c.path.startswith(f"{folder}/", autoescape=True),
+                    ),
+                ),
+            )
+            .limit(1)
+        ).first()
+        return row.workspace_id, row.path, shared is not None
 
     # ---- the capabilities ------------------------------------------------------------
 

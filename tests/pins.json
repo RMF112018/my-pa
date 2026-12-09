@@ -166,9 +166,9 @@
   },
   "census": {
     "architecture": 11276,
-    "database": 8254,
+    "database": 8279,
     "evaluation": 2,
-    "fast_collected": 65126,
+    "fast_collected": 65134,
     "fast_skipped": 138,
     "mypy_files": 897,
     "src_modules": 674,
@@ -192,7 +192,7 @@
     "chatllm_policy_entries": 348,
     "id_kind": 216,
     "purpose": 82,
-    "safe_detail": 540
+    "safe_detail": 541
   },
   "vocabulary": {
     "capability": [
@@ -1299,6 +1299,7 @@
       "sha256",
       "sharepoint_drive_item_id",
       "sharepoint_last_modified",
+      "sharepoint_modified_after_start",
       "sharepoint_query_id",
       "sharepoint_title",
       "sharepoint_url",

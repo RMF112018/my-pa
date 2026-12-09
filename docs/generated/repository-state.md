@@ -31,7 +31,7 @@ plans link here instead of restating them.
 | Capabilities | 348 |
 | Purposes | 82 |
 | IdKinds | 216 |
-| SafeDetails | 540 |
+| SafeDetails | 541 |
 | ChatLLM data profile version | `chatllm-data-v30` |
 | ChatLLM policy entries | 348 |
 | ChatLLM `CHATLLM_COMPATIBILITY_ONLY` entries | 2 |
@@ -57,9 +57,9 @@ measurable at collection and is carried (`regen --measure --fast-skipped N`).
 
 | Tier or corpus | Selection | Collected | A green execution requires |
 | --- | --- | --- | --- |
-| FAST | `pytest -m "not slow and not database and not network and not connector and not evaluation and not e2e and not recovery"` | 65,126 | 64,988 passed, 138 skipped |
+| FAST | `pytest -m "not slow and not database and not network and not connector and not evaluation and not e2e and not recovery"` | 65,134 | 64,996 passed, 138 skipped |
 | Architecture | `pytest tests/architecture` | 11,276 | 11,276 passed, 0 skipped |
-| Database | `pytest -m "database or recovery or e2e"` | 8,254 | 8,254 passed, 0 skipped |
+| Database | `pytest -m "database or recovery or e2e"` | 8,279 | 8,279 passed, 0 skipped |
 | Evaluation | `pytest -m "evaluation"` | 2 | 2 passed |
 | mypy corpus | `mypy` (`[tool.mypy] files`) | 897 files | no issues found |
 | Source modules | `find src/my_pa -name "*.py"` | 674 |  |

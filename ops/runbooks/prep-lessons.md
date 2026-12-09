@@ -36,7 +36,7 @@ Migration `5c1e7a9d3b42` (down `a7e2c4b19d36`, PR-B) adds four tables in
 | --- | --- | --- |
 | `prep_gap_searches` | one my-pa gap search of a settled run under its (grades, embed model) key: the subjects (kind, terms, spans, agreement; **never text**) and the finds (source refs and scores only) | append-only; UNIQUE per (run, grades key, model) |
 | `prep_gap_reports` | one client SharePoint report, stored as reported: server-derived writer and platform, up to 20 finds each citing a gap query id | append-only; UNIQUE per (run, content digest) |
-| `prep_lessons` | one lesson's current state: scope, kind, structured payload, status, grade ids, evidence, confirmations, expiry, activation and revert times | never deleted; CHECKs: evidence carries at least one grade id **and** one span or find ref (AC5.1); payload structured per kind (no free text); one live lesson per identity (partial UNIQUE) |
+| `prep_lessons` | one lesson's current state: scope, kind, structured payload, status, the newest 50 grade ids, **every** grade id it ever held (`held_grade_ids`), the held set when last reverted (`reverted_grade_ids`), evidence, confirmations, expiry, activation and revert times | never deleted; CHECKs: evidence carries at least one grade id **and** one span or find ref (AC5.1); payload structured per kind (no free text; a source is an https `*.sharepoint.com` URL with only `side`, `url` and a whitespace-free `drive_item_id`); `held_grade_ids` holds `grade_ids`, and `reverted_grade_ids` is set exactly when `reverted_at` is; one live lesson per identity (partial UNIQUE) |
 | `prep_lesson_events` | `created`, `confirmed`, `promoted`, `vetoed`, `expired`, `dropped`, `reverted`, with reason and actor | append-only |
 
 and admits the six `prep.gaps.*`, `prep.lesson*` and `prep.trends.read` names to the audit vocabulary (359 capabilities, 82
@@ -61,6 +61,30 @@ Record text (subject and query text, evidence quotes) is answered only under the
 caller's own `meetings.record.read` grant (the plan excerpts' gate); without it
 those fields are `null` and the answer says `excerpts: withheld_no_grant`. The
 capture plane never stores them (`text`, `title`, `quote` omitted).
+
+Terms follow the same gate. A topic's terms are tokens of the transcript, so
+without `meetings.record.read`: a topic subject's `terms` is `null`, a topic
+yields **no** SharePoint query (only a missed item's title identifiers may stand
+in for its text), and a term lesson's payload is `{"terms": null}` /
+`{"term": null}` in `prep.lessons.list`, `lessons_shadow` and
+`carry_forward.lesson_topics`. The read is never refused for it.
+
+`prep.gaps.search` answers my-pa's stored finds only for the source kinds the
+caller may read, by the plan's own rule (`admit_kinds`): a task find needs
+`tasks.read`, a transcript chunk `meetings.record.read`, and so on.
+`my_pa.searched_kinds` and `my_pa.excluded_kinds` (with `not_granted`,
+`not_served` or `not_indexed`) say which.
+
+`prep.gaps.due` lists, oldest Meeting first, only runs with at least one query
+**for this caller**, and `due_total` counts that same set, so runs with nothing
+to search can never fill the 50 slots. A run any grading failure names is never
+due and never searched.
+
+`prep.gaps.report` refuses a find whose URL is not https on a `*.sharepoint.com`
+host (`sharepoint_url`; SharePoint Online serves every tenant there) and a find
+modified at or after the Meeting start (`sharepoint_modified_after_start`,
+AC5.2). A find **without** `last_modified` is accepted and stored, but its date
+is unknown, so it is never lesson evidence; the clients should always send it.
 
 ## 2. Settings
 
@@ -182,8 +206,13 @@ was applied to is compared with the last (up to 5) settled runs of its scope
 before it was activated (at least 2 needed). If mean recall or precision dropped
 by `MY_PA_PREP_LESSON_REVERT_METRIC_DROP` or more, or mean usefulness by
 `MY_PA_PREP_LESSON_REVERT_USEFUL_DROP` or more, it returns to `shadow` with a
-`reverted` event naming the metric. A reverted lesson is re-promotable only from
-evidence graded after the revert.
+`reverted` event naming the metric. Only runs whose plan version was created
+since the lesson's current activation count as applied; a run an earlier
+activation applied it to is neither "after" nor baseline. A reverted lesson is
+re-promotable only from evidence resting on a grade id it did **not** hold when it
+was reverted (`reverted_grade_ids`, the veto's rule): a late SharePoint report
+on an old run, or a re-search of old runs after an embed-model change, never
+re-promotes it.
 
 ## 8. Backtest
 
@@ -200,6 +229,18 @@ per series and globally. Read-only (every transaction `SET TRANSACTION READ
 ONLY`), no model call, no switch needed. `series_with_3_or_more_runs` counts the
 series the apply gate (§6) needs. `PYTHONPATH=src python -m
 my_pa.bootstrap.prep_lessons run` is one step pass now, under the step's lock.
+
+**Known limits.**
+
+- The backtest pairs a run with the gap search made under the grades key it
+  had as of the replayed Meeting. A run whose settlement changed since
+  (`single_grader` then, `agreement` now) has no search under that key, so it is
+  replayed without its finds: lessons are under-applied. That is conservative
+  (never a leak) but biases the apply gate toward "no change".
+- AC5.2 on the my-pa side rests on the index's `item_time`. Meeting notes and
+  transcripts are dated by their Meeting's start, so a note or transcript of an
+  *earlier* Meeting attached after the searched Meeting started still counts as
+  "before". The SharePoint side is enforced on `last_modified` (§1).
 
 ## 9. The clients
 

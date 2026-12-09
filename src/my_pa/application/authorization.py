@@ -198,6 +198,8 @@ from my_pa.application.commands import (
     ListMeetingNoteVersions,
     ListMeetings,
     ListPortfolioConstraints,
+    ListPrepGapsDue,
+    ListPrepLessons,
     ListPrepReviewDisputes,
     ListPrepReviewsDue,
     ListProjects,
@@ -278,6 +280,7 @@ from my_pa.application.commands import (
     ReadPrepReview,
     ReadPrepReviewPacket,
     ReadPrepRuns,
+    ReadPrepTrends,
     ReadProgramOverview,
     ReadProject,
     ReadProjectControlsStatus,
@@ -310,6 +313,7 @@ from my_pa.application.commands import (
     ReopenIssue,
     ReorderConstraintCategories,
     ReportLineageBackfill,
+    ReportPrepGaps,
     ResolveConstraintExternalRefs,
     ResolveConstraintSyncConflict,
     ResolveEntity,
@@ -356,6 +360,7 @@ from my_pa.application.commands import (
     SearchKnowledgeAssertions,
     SearchMeetings,
     SearchPortfolioConstraints,
+    SearchPrepGaps,
     SearchRelationshipMemories,
     SearchTasks,
     SemanticSearch,
@@ -387,6 +392,7 @@ from my_pa.application.commands import (
     UpdateMeetingSeries,
     UpdateProject,
     UpdateTask,
+    VetoPrepLesson,
     VoidConstraint,
     WaitingOn,
     WaitingOnV2,
@@ -896,6 +902,14 @@ def _requested_scope(
             | ListPrepReviewDisputes()
             | RulePrepReview()
             | ReadPrepReview()
+            # PREPLOOP WP5/WP6: gaps, lessons and trends name the caller's own
+            # runs and lessons, never a configured source.
+            | ListPrepGapsDue()
+            | SearchPrepGaps()
+            | ReportPrepGaps()
+            | ListPrepLessons()
+            | VetoPrepLesson()
+            | ReadPrepTrends()
             # WP-MS3: the override writes name the caller's own message or
             # conversation, never a configured source.
             | SetCommunicationStatusOverride()

@@ -765,7 +765,14 @@ class _Body:
 #: PREPLOOP WP4 N-2: `prep.review.submit`'s request carries the same topic and
 #: reason texts (`topic`, `useful_reasons`), so its request is omitted the same
 #: way; `files.write_text`'s request names neither key, so it is unchanged.
-_TEXT_OMITTED_REQUESTS: Final = frozenset({"files.write_text", "prep.review.submit"})
+#: PREPLOOP WP5/WP6: `prep.gaps.due` and `prep.gaps.search` answer subject and
+#: query texts (`text`); `prep.lessons.list` answers evidence quotes of the
+#: transcript (`quote`, a key no earlier omitting response answers, so their
+#: stored bodies are unchanged); `prep.gaps.report`'s request carries the
+#: reported document titles (`title`), so its request is omitted the same way.
+_TEXT_OMITTED_REQUESTS: Final = frozenset(
+    {"files.write_text", "prep.review.submit", "prep.gaps.report"}
+)
 _TEXT_OMITTED_RESPONSES: Final = frozenset(
     {
         "files.preview",
@@ -778,11 +785,14 @@ _TEXT_OMITTED_RESPONSES: Final = frozenset(
         "prep.review.read",
         "prep.review.disputes",
         "prep.review.rule",
+        "prep.gaps.due",
+        "prep.gaps.search",
+        "prep.lessons.list",
     }
 )
 #: The keys whose values an omitting capability never stores.
 _OMITTED_KEYS: Final = frozenset(
-    {"text", "snippet", "subject", "title", "rationale", "topic", "useful_reasons"}
+    {"text", "snippet", "subject", "title", "rationale", "topic", "useful_reasons", "quote"}
 )
 #: What an omitted file text becomes.
 OMITTED: Final = "[OMITTED]"

@@ -135,6 +135,15 @@ accept.
     record-ready prep runs against their transcripts into `prep_grades`, with
     one counts-only line (`prep_grading.sweep`). The model asleep is a counted
     skip; the step never fails;
+  - the prep lessons step (`MY_PA_PREP_LESSONS_ENABLED` with
+    `MY_PA_LOCAL_MODEL_ENABLED`, PREPLOOP WP5): every
+    `MY_PA_PREP_LESSONS_INTERVAL_SECONDS` (default 1,800, and at once on start),
+    under its own lock (`PREP_LESSONS_LOCK_KEY`), one bounded pass of
+    `application.prep_lessons.PrepLessonsSweep`: gap search of settled runs
+    (embeds within its own slice and the off-hours window) into
+    `prep_gap_searches`, then lesson derivation, promotion, expiry, the cap
+    and auto-revert, with one counts-only line (`prep_lessons.sweep`). The
+    model asleep leaves runs unsearched; the step never fails;
   - the meeting notebook step (`MY_PA_MEETING_NOTEBOOKS_ENABLED`, WP-RMNB):
     every tick (`DEFAULT_CYCLE_POLL_SECONDS`), under its own lock
     (`MEETING_NOTEBOOKS_LOCK_KEY`, the one `notebooks deliver` takes), it
@@ -245,6 +254,7 @@ from my_pa.application.meeting_notebook_delivery import (
 from my_pa.application.meeting_sync_apply import MeetingSyncApplier, MeetingSyncApplyReport
 from my_pa.application.prep_extraction import PrepExtractionReport, PrepExtractionSweep
 from my_pa.application.prep_grading import PrepGradingReport, PrepGradingSweep
+from my_pa.application.prep_lessons import PrepLessonsReport, PrepLessonsSweep
 from my_pa.application.project_reports_rederive import ProjectReportsRederiver, RederiveReport
 from my_pa.application.service import ApplicationService
 from my_pa.application.standup_signals import StandupSignalPass, StandupSignalReport
@@ -262,6 +272,7 @@ from my_pa.bootstrap.local_model import (
     index_sweep,
     prep_extraction_sweep,
     prep_grading_sweep,
+    prep_lessons_sweep,
     semantic_signal_sweep,
 )
 from my_pa.bootstrap.meeting_notebooks import (
@@ -285,6 +296,7 @@ from my_pa.infrastructure.jobs.cycle_scheduler import (
     DEFAULT_CYCLE_POLL_SECONDS,
     PREP_EXTRACTION_LOCK_KEY,
     PREP_GRADING_LOCK_KEY,
+    PREP_LESSONS_LOCK_KEY,
     PROJECT_REPORTS_POLL_LOCK_KEY,
     VECTOR_INDEX_LOCK_KEY,
     CycleSchedulerRun,
@@ -875,6 +887,36 @@ def prep_grading_steps(settings: Settings, engine: Engine, principal_id: str) ->
     ]
 
 
+def prep_lessons_log_fields(report: PrepLessonsReport) -> dict[str, object]:
+    """The lessons pass's one line: counts only."""
+    return {"event": "prep_lessons.sweep", "counts": dict(sorted(report.counts.items()))}
+
+
+def _sweep_prep_lessons(sweep: PrepLessonsSweep, principal_id: str) -> bool:
+    """Run one PREPLOOP WP5 lessons pass without ever failing the step."""
+    try:
+        _log_line(prep_lessons_log_fields(sweep.sweep(principal_id)))
+    except Exception:
+        _log_line({"event": "prep_lessons.sweep", "counts": {"run_failed": 1}})
+    return True
+
+
+def prep_lessons_steps(settings: Settings, engine: Engine, principal_id: str) -> list[IntervalStep]:
+    """The prep lessons step on the cycles plane: on only with both switches."""
+    if not (settings.prep_lessons_enabled and settings.local_model_enabled):
+        return []
+    sweep = prep_lessons_sweep(settings, engine)
+    return [
+        IntervalStep(
+            name="prep_lessons",
+            event="prep_lessons",
+            lock_key=PREP_LESSONS_LOCK_KEY,
+            interval_seconds=settings.prep_lessons_interval_seconds,
+            run_once=lambda: _sweep_prep_lessons(sweep, principal_id),
+        )
+    ]
+
+
 def _comms_ingest_step(
     lifecycle: IngestionLifecycle,
     applier: MeetingSyncApplier,
@@ -1162,6 +1204,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
         steps.extend(entity_links_steps(settings, engine, local_principal().principal_id))
         steps.extend(prep_extraction_steps(settings, engine, local_principal().principal_id))
         steps.extend(prep_grading_steps(settings, engine, local_principal().principal_id))
+        steps.extend(prep_lessons_steps(settings, engine, local_principal().principal_id))
         if settings.meeting_notebooks_enabled:
             # Review round 1, finding 10: a notebook composition failure disables
             # this step only (one closed line); the rest of the plane runs.

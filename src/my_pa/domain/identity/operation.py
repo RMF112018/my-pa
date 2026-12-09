@@ -1405,6 +1405,31 @@ class Capability(StrEnum):
     #: the grades, the item agreement and the metrics. A read under
     #: `Purpose.MEETING_PREP_REVIEW`; scopeless; not operator-only.
     PREP_REVIEW_READ = "prep.review.read"
+    #: PREPLOOP WP5: the settled runs whose SharePoint gap queries no client has
+    #: reported yet, oldest first, with the queries. A read under
+    #: `Purpose.MEETING_PREP_REVIEW`; scopeless.
+    PREP_GAPS_DUE = "prep.gaps.due"
+    #: PREPLOOP WP5: one settled run's gap subjects, my-pa's stored finds (the
+    #: cycle step searches; the read never does) and the SharePoint queries. A
+    #: read under `Purpose.MEETING_PREP_REVIEW`; scopeless.
+    PREP_GAPS_SEARCH = "prep.gaps.search"
+    #: PREPLOOP WP5: the caller's SharePoint finds for one run's gap queries,
+    #: stored as reported (writer from auth); idempotent by content. A write
+    #: under `Purpose.MEETING_PREP_REVIEW_AUTHORING`; additive (inserts one row).
+    PREP_GAPS_REPORT = "prep.gaps.report"
+    #: PREPLOOP WP5/WP6: the lessons, their evidence and events, and the later
+    #: settled grades of the runs each was applied to. A read under
+    #: `Purpose.MEETING_PREP_REVIEW`; scopeless.
+    PREP_LESSONS_LIST = "prep.lessons.list"
+    #: PREPLOOP WP5: the operator's veto of one lesson: never applied again, never
+    #: re-promoted from the same evidence. Operator-only and attested to the
+    #: local operator surface (the `prep.review.rule` precedent). A write under
+    #: `Purpose.MEETING_PREP_REVIEW_AUTHORING`; not additive (ends a lesson).
+    PREP_LESSON_VETO = "prep.lesson.veto"
+    #: PREPLOOP WP6: precision, recall and usefulness of settled runs per series
+    #: and globally over a window, with counts (sealed runs counted, never
+    #: measured). A read under `Purpose.MEETING_PREP_REVIEW`; scopeless.
+    PREP_TRENDS_READ = "prep.trends.read"
 
 
 class NativeSourceCapability(StrEnum):
@@ -1537,6 +1562,8 @@ _OPERATOR_ONLY: frozenset[AuthorizedCapability] = frozenset(
         # attested to the local operator surface (the baseline decisions'
         # precedent), so it is never published remotely.
         Capability.PREP_REVIEW_RULE,
+        # PREPLOOP WP5: a lesson veto follows the ruling's convention.
+        Capability.PREP_LESSON_VETO,
     }
 )
 
@@ -2206,6 +2233,14 @@ _PERMITTED_PURPOSES: Mapping[AuthorizedCapability, frozenset[Purpose]] = Mapping
         Capability.PREP_REVIEW_DISPUTES: frozenset({Purpose.MEETING_PREP_REVIEW}),
         Capability.PREP_REVIEW_RULE: frozenset({Purpose.MEETING_PREP_REVIEW_AUTHORING}),
         Capability.PREP_REVIEW_READ: frozenset({Purpose.MEETING_PREP_REVIEW}),
+        # PREPLOOP WP5/WP6: the gap, lesson and trend reads and writes reuse the
+        # review purposes (no new purpose; the audit purpose CHECK is unchanged).
+        Capability.PREP_GAPS_DUE: frozenset({Purpose.MEETING_PREP_REVIEW}),
+        Capability.PREP_GAPS_SEARCH: frozenset({Purpose.MEETING_PREP_REVIEW}),
+        Capability.PREP_GAPS_REPORT: frozenset({Purpose.MEETING_PREP_REVIEW_AUTHORING}),
+        Capability.PREP_LESSONS_LIST: frozenset({Purpose.MEETING_PREP_REVIEW}),
+        Capability.PREP_LESSON_VETO: frozenset({Purpose.MEETING_PREP_REVIEW_AUTHORING}),
+        Capability.PREP_TRENDS_READ: frozenset({Purpose.MEETING_PREP_REVIEW}),
         NativeSourceCapability.DISCOVER: frozenset({Purpose.SOURCE_INSPECTION}),
         NativeSourceCapability.CONFIGURE: frozenset({Purpose.BOUNDED_ENROLLMENT}),
         NativeSourceCapability.PREFLIGHT: frozenset({Purpose.SECURITY_VALIDATION}),
@@ -2380,6 +2415,9 @@ _WRITE_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
         Capability.PREP_REVIEW_LEASE,
         Capability.PREP_REVIEW_SUBMIT,
         Capability.PREP_REVIEW_RULE,
+        # PREPLOOP WP5: a gap report and a lesson veto persist review state.
+        Capability.PREP_GAPS_REPORT,
+        Capability.PREP_LESSON_VETO,
         # WP-CEREF: both pairing writes change product-owned state.
         Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
@@ -2540,6 +2578,9 @@ _ADDITIVE_WRITE_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
         # PREPLOOP WP4: a ruling inserts one row and reaches nothing that existed;
         # a lease expires stale leases and a submit ends its lease, so both stay out.
         Capability.PREP_REVIEW_RULE,
+        # PREPLOOP WP5: a gap report inserts one row and reaches nothing that
+        # existed; a veto ends an existing lesson, so it stays out.
+        Capability.PREP_GAPS_REPORT,
         # `entities.merge` is deliberately absent: it redirects entities,
         # reparents and coalesces children, supersedes self-edges and invalidates
         # dependent proposals. It is the destructive half of this plane.

@@ -649,9 +649,15 @@ __all__ = [
     "OperationQueue",
     "PortError",
     "PrepExtractionRecord",
+    "PrepGapReportRecord",
+    "PrepGapSearchRecord",
     "PrepGradeRecord",
     "PrepGradingFailureRecord",
     "PrepItemRecord",
+    "PrepLessonEventRecord",
+    "PrepLessonRecord",
+    "PrepLessonRepository",
+    "PrepLessonRunRecord",
     "PrepPlanRecord",
     "PrepReviewCandidate",
     "PrepReviewLeaseRecord",
@@ -6616,6 +6622,193 @@ class PrepReviewRepository(ABC):
         """Delete the `over_budget` failures under (model, prompt) that now fit; how many."""
 
 
+@dataclass(frozen=True, slots=True)
+class PrepLessonRunRecord:
+    """A graded, record-ready prep run with what scopes it (PREPLOOP WP5)."""
+
+    run_id: str
+    meeting_id: str
+    meeting_title: str
+    meeting_start_at: datetime
+    meeting_series_id: str | None
+    project_id: str | None
+    project_number: str | None
+    transcript_id: str
+    plan_id: str | None
+    plan_version: int | None
+    prep_platform: str
+    run_created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class PrepGapSearchRecord:
+    """One my-pa gap search of a settled run: subjects (no text) and finds (refs)."""
+
+    search_id: str
+    run_id: str
+    meeting_id: str
+    grades_key: str
+    model: str
+    subjects: tuple[Mapping[str, Any], ...] = field(repr=False)
+    finds: tuple[Mapping[str, Any], ...] = field(repr=False)
+    meeting_start_at: datetime
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class PrepGapReportRecord:
+    """One client's SharePoint gap report, stored as reported."""
+
+    report_id: str
+    run_id: str
+    writer_ref: str
+    platform: str
+    content_sha256: str
+    finds: tuple[Mapping[str, Any], ...] = field(repr=False)
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class PrepLessonRecord:
+    """One lesson's current state (`prep_lessons`)."""
+
+    lesson_id: str
+    identity_sha256: str
+    scope: str
+    scope_key: str
+    kind: str
+    payload: Mapping[str, Any]
+    status: str
+    grade_ids: tuple[str, ...]
+    evidence: tuple[Mapping[str, Any], ...] = field(repr=False)
+    confirmations: int
+    revision: int
+    created_at: datetime
+    last_confirmed_at: datetime
+    expires_at: datetime
+    activated_at: datetime | None = None
+    reverted_at: datetime | None = None
+    ended_at: datetime | None = None
+    end_reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PrepLessonEventRecord:
+    """One append-only lesson event."""
+
+    event_id: str
+    lesson_id: str
+    event: str
+    reason: str | None
+    detail: Mapping[str, Any]
+    actor: str
+    created_at: datetime
+
+
+class PrepLessonRepository(ABC):
+    """Gap searches, gap reports, lessons and lesson events (PREPLOOP WP5/WP6).
+
+    Every statement is constrained to the named Principal's partition.
+    """
+
+    @abstractmethod
+    def lesson_runs(
+        self,
+        principal_id: str,
+        *,
+        run_ids: Sequence[str] | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        limit: int,
+    ) -> tuple[PrepLessonRunRecord, ...]:
+        """Record-ready runs with at least one grade, newest Meeting first."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def runs_with_grading_failures(
+        self, principal_id: str, run_ids: Sequence[str]
+    ) -> frozenset[str]:
+        """The runs any `prep_grading_failures` row names (they yield no evidence)."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def rulings(
+        self, principal_id: str, run_ids: Sequence[str]
+    ) -> dict[str, PrepReviewRulingRecord]:
+        """The operator rulings of the runs, by run."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def gap_searches(
+        self, principal_id: str, run_ids: Sequence[str]
+    ) -> tuple[PrepGapSearchRecord, ...]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def insert_gap_search(self, principal_id: str, record: PrepGapSearchRecord) -> bool:
+        """`True` when stored; a search under the same key already held stores nothing."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def gap_reports(
+        self, principal_id: str, run_ids: Sequence[str]
+    ) -> tuple[PrepGapReportRecord, ...]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def insert_gap_report(self, principal_id: str, record: PrepGapReportRecord) -> bool:
+        """`True` when stored; the same content for the run already held stores nothing."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def lessons(
+        self,
+        principal_id: str,
+        *,
+        scopes: Sequence[tuple[str, str]] | None = None,
+        statuses: Sequence[str] | None = None,
+        identities: Sequence[str] | None = None,
+        lesson_ids: Sequence[str] | None = None,
+        limit: int,
+    ) -> tuple[PrepLessonRecord, ...]:
+        """Lessons matching every filter given, oldest first."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def insert_lesson(self, principal_id: str, record: PrepLessonRecord) -> bool:
+        """`True` when stored; a live lesson of the same identity already held stores nothing."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def update_lesson(
+        self, principal_id: str, record: PrepLessonRecord, *, expected_revision: int
+    ) -> bool:
+        """Write the mutable fields when the row is still at `expected_revision`."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def insert_lesson_event(self, principal_id: str, record: PrepLessonEventRecord) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def lesson_events(
+        self, principal_id: str, lesson_ids: Sequence[str], *, before: datetime | None = None
+    ) -> tuple[PrepLessonEventRecord, ...]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def vetoed_identities(
+        self, principal_id: str, *, before: datetime
+    ) -> dict[str, frozenset[str]]:
+        """Identities vetoed before `before`, with the grade ids each vetoed lesson held."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def applied_runs(self, principal_id: str, *, limit: int) -> dict[str, tuple[str, ...]]:
+        """Lesson id -> the runs submitted against a plan version that applied it (AC6.2)."""
+        raise NotImplementedError
+
+
 class UnitOfWork(ABC):
     """One transaction, and the repositories that run inside it.
 
@@ -6668,6 +6861,15 @@ class UnitOfWork(ABC):
         """Grades, leases, rulings and grading failures (PREPLOOP WP4).
 
         A refusing default, on the `meeting_prep` precedent; every SQL unit of
+        work overrides it.
+        """
+        raise NotImplementedError
+
+    @property
+    def prep_lessons(self) -> PrepLessonRepository:
+        """Gap searches, gap reports, lessons and lesson events (PREPLOOP WP5/WP6).
+
+        A refusing default, on the `prep_reviews` precedent; every SQL unit of
         work overrides it.
         """
         raise NotImplementedError

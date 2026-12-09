@@ -716,6 +716,16 @@ class IdKind(StrEnum):
     PREP_REVIEW_LEASE = "plse"
     PREP_REVIEW_RULING = "prul"
     PREP_GRADING_FAILURE = "pgfl"
+    #: PREPLOOP WP5/WP6: one my-pa gap search of a settled run
+    #: (`prep_gap_searches`), one client SharePoint gap report
+    #: (`prep_gap_reports`), one lesson (`prep_lessons`) and one lesson event
+    #: (`prep_lesson_events`). Checked against every prior member: none
+    #: collides, none is a prefix of another. Appended last: `IdKind` is
+    #: append-only.
+    PREP_GAP_SEARCH = "pgsr"
+    PREP_GAP_REPORT = "pgrp"
+    PREP_LESSON = "plsn"
+    PREP_LESSON_EVENT = "plev"
 
 
 class InvalidIdentifierError(ValueError):

@@ -88,10 +88,11 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Final
+from typing import Any, Final
 
 from my_pa.application.errors import InvalidRequestError, NotFoundError, SafeDetail
 from my_pa.application.meetings import MeetingApplication
+from my_pa.application.prep_lessons import PrepLessons, meeting_scopes
 from my_pa.application.semantic_search import (
     Grants,
     SemanticIndex,
@@ -104,6 +105,7 @@ from my_pa.contracts.ports import (
     MeetingContextInput,
     MeetingRecordHead,
     PrepItemRecord,
+    PrepLessonRecord,
     PrepPlanRecord,
     PrepRunRecord,
     UnitOfWork,
@@ -129,6 +131,7 @@ from my_pa.domain.meeting.prep import (
     PrepRunRequest,
     render_prep_markdown,
 )
+from my_pa.domain.meeting.prep_lessons import RANK_RULE, LessonKind, LessonStatus, rank_by_terms
 from my_pa.domain.meeting.prep_plan import (
     EXTRACTION_PROMPT_VERSION,
     EXTRACTION_TASK,
@@ -470,6 +473,8 @@ class _PlanInputs:
     titles: Mapping[str, str]
     topics: tuple[Topic, ...]
     topics_truncated: bool
+    #: The owner's address keys (the attendee-set lesson scope excludes them).
+    self_keys: frozenset[str] = frozenset()
 
 
 @dataclass(slots=True)
@@ -506,9 +511,14 @@ def _excerpt(text: str, limit: int) -> dict[str, object]:
 class PrepPlanner:
     """`prep.plan.read` and `prep.plan.refine` (module doc). Never calls the judge."""
 
-    def __init__(self, *, judge_model: str, extraction_enabled: bool) -> None:
+    def __init__(
+        self, *, judge_model: str, extraction_enabled: bool, lessons_apply: bool = False
+    ) -> None:
         self._judge_model = judge_model
         self._extraction_enabled = extraction_enabled
+        #: `MY_PA_PREP_LESSONS_APPLY` (WP6, default off): off, the plan is the
+        #: WP5 plan exactly (lessons only listed in `lessons_shadow`).
+        self._lessons_apply = lessons_apply
 
     # ----------------------------------------------------------- the inputs
 
@@ -693,6 +703,7 @@ class PrepPlanner:
             },
             topics=topics,
             topics_truncated=topics_truncated,
+            self_keys=self_keys,
         )
 
     def topic_texts(
@@ -942,6 +953,15 @@ class PrepPlanner:
             "untrusted_content": UNTRUSTED_CONTENT_NOTICE,
         }
 
+    def _with_lessons(
+        self, document: dict[str, object], lessons: Sequence[PrepLessonRecord]
+    ) -> dict[str, object]:
+        """`lessons_shadow` always; the lessons applied only under the apply switch."""
+        if self._lessons_apply:
+            document = apply_lessons(document, lessons)
+        document["lessons_shadow"] = [_shadow_entry(lesson) for lesson in lessons]
+        return document
+
     def plan(
         self,
         uow: UnitOfWork,
@@ -974,7 +994,7 @@ class PrepPlanner:
             cited_terms = cited.refine_terms
         if meeting_id is None:  # pragma: no cover - the commands name one or the other
             raise NotFoundError(SafeDetail.MEETING_ID)
-        excerpts = _record_text_admitted(served=served, grants=grants, remote=remote)
+        excerpts = record_text_admitted(served=served, grants=grants, remote=remote)
 
         def refine_of(latest: PrepPlanRecord | None) -> list[str]:
             held = [] if latest is None else list(latest.refine_terms)
@@ -1018,6 +1038,10 @@ class PrepPlanner:
             semantic, keyword = searches(locked)
         refine, inputs = locked_refine, locked
         document = self._document(inputs, refine, semantic, keyword)
+        lessons = PrepLessons.plan_lessons(
+            uow, principal_id, meeting_scopes(inputs.meeting, inputs.self_keys)
+        )
+        document = self._with_lessons(document, lessons)
         digest = _sha256(_canonical(document))
         record = latest
         created = record is None or record.content_sha256 != digest
@@ -1043,7 +1067,89 @@ class PrepPlanner:
         }
 
 
-def _record_text_admitted(
+def _shadow_entry(lesson: PrepLessonRecord) -> dict[str, object]:
+    return {
+        "lesson_id": lesson.lesson_id,
+        "scope": lesson.scope,
+        "kind": lesson.kind,
+        "payload": dict(lesson.payload),
+        "status": lesson.status,
+    }
+
+
+def apply_lessons(
+    document: Mapping[str, object], lessons: Sequence[PrepLessonRecord]
+) -> dict[str, object]:
+    """WP6 (`MY_PA_PREP_LESSONS_APPLY` on): the active lessons applied to a plan.
+
+    * `require_topic`: `carry_forward.lesson_topics` lists its terms and lesson id;
+    * `boost_term` / `demote_term`: `topics` and the semantic results are
+      re-ordered by `prep_rank_lessons_v1` (stable; nothing added or removed);
+    * `prefer_source`: a SharePoint query naming the source and the lesson;
+    * `drop_item_kind`: guidance only (`lessons_applied`), never a removed item.
+
+    `lessons_applied` lists each lesson id and the change it made, and
+    `versions.lessons_rank_rule` records the ranking rule (AC6.2 attribution
+    is the plan version a run is submitted against).
+    """
+    plan: dict[str, Any] = json.loads(_canonical(document))
+    active = [lesson for lesson in lessons if lesson.status == LessonStatus.ACTIVE.value]
+    applied: list[dict[str, object]] = []
+    boost: list[str] = []
+    demote: list[str] = []
+    lesson_topics: list[dict[str, object]] = []
+    for lesson in active:
+        payload = dict(lesson.payload)
+        if lesson.kind == LessonKind.REQUIRE_TOPIC.value:
+            lesson_topics.append({"lesson_id": lesson.lesson_id, "terms": payload.get("terms")})
+            applied.append({"lesson_id": lesson.lesson_id, "change": "carry_forward"})
+        elif lesson.kind == LessonKind.BOOST_TERM.value:
+            boost.append(str(payload.get("term")))
+            applied.append({"lesson_id": lesson.lesson_id, "change": "ranked_up"})
+        elif lesson.kind == LessonKind.DEMOTE_TERM.value:
+            demote.append(str(payload.get("term")))
+            applied.append({"lesson_id": lesson.lesson_id, "change": "ranked_down"})
+        elif lesson.kind == LessonKind.PREFER_SOURCE.value:
+            source = payload.get("source")
+            plan["sharepoint_queries"].append(
+                {
+                    "query_id": "lq_" + lesson.identity_sha256[:16],
+                    "text": None,
+                    "topic_id": None,
+                    "expected_doc_types": [],
+                    "why": "lesson_prefer_source",
+                    "lesson_id": lesson.lesson_id,
+                    "source": source,
+                }
+            )
+            applied.append({"lesson_id": lesson.lesson_id, "change": "sharepoint_query"})
+        elif lesson.kind == LessonKind.DROP_ITEM_KIND.value:
+            applied.append(
+                {
+                    "lesson_id": lesson.lesson_id,
+                    "change": "guidance",
+                    "guidance": f"do not prepare `{payload.get('item_kind')}` items",
+                }
+            )
+    plan["carry_forward"]["lesson_topics"] = lesson_topics
+    if boost or demote:
+        topics = plan["topics"]
+        order = rank_by_terms(
+            [str(topic.get("text") or "") for topic in topics], boost=boost, demote=demote
+        )
+        plan["topics"] = [topics[index] for index in order]
+        position = {topic["topic_id"]: index for index, topic in enumerate(plan["topics"])}
+        semantic = plan["myp_searches"]["semantic"]
+        semantic["results"] = sorted(
+            semantic.get("results", []),
+            key=lambda entry: position.get(entry.get("topic_id"), len(position)),
+        )
+    plan["lessons_applied"] = applied
+    plan["versions"]["lessons_rank_rule"] = RANK_RULE
+    return plan
+
+
+def record_text_admitted(
     *, served: frozenset[Capability], grants: Grants | None, remote: bool
 ) -> bool:
     """Whether the caller may see note and transcript text (Q1).

@@ -557,6 +557,27 @@ def test_a_veto_blocks_application_and_re_promotion_from_the_same_evidence(
     assert not set(fresh["grade_ids"]) & set(old["grade_ids"])
 
 
+def test_a_veto_whose_row_the_database_refuses_is_a_conflict(
+    world: LessonWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review DD-2: a refused veto write answers `conflict`, never an internal error."""
+    from my_pa.contracts.ports import PrepLessonRowRefused
+
+    world.settle("2026-12-01T15:00:00Z")
+    world.lessons_pass()
+    lesson_id = world.topic_lesson()["lesson_id"]
+
+    def refuse(*_args: object, **_kwargs: object) -> bool:
+        raise PrepLessonRowRefused("a_synthetic_check")
+
+    monkeypatch.setattr(SqlPrepLessonRepository, "update_lesson", refuse)
+    envelope = world.veto(lesson_id)
+    assert envelope.error is not None
+    assert envelope.to_canonical_dict()["error"]["code"] == "conflict"
+    monkeypatch.undo()
+    assert world.topic_lesson()["status"] != "vetoed"
+
+
 def test_the_cap_drops_the_weakest_with_its_reason(world: LessonWorld) -> None:
     # The budget topic recurs at two Meetings (2 confirmations); every other
     # lesson of the global scope rests on one: those are the weakest.

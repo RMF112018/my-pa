@@ -1708,9 +1708,14 @@ class PrepLessons:
             ended_at=now,
             end_reason="operator_veto",
         )
-        if not uow.prep_lessons.update_lesson(
-            principal_id, vetoed, expected_revision=lesson.revision
-        ):
+        try:
+            updated = uow.prep_lessons.update_lesson(
+                principal_id, vetoed, expected_revision=lesson.revision
+            )
+        except PrepLessonRowRefused as error:
+            # A row the database refuses is a conflict, never an internal error.
+            raise ConflictError(SafeDetail.LESSON_NOT_LIVE) from error
+        if not updated:
             raise ConflictError(SafeDetail.LESSON_NOT_LIVE)
         _event(
             uow,

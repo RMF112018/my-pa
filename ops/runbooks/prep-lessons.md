@@ -174,6 +174,11 @@ at most 300 runs, so every grade id it can still derive evidence from fits well
 inside the bound. A confirmation that would pass it ends the lesson instead
 (`expired`, reason `held_overflow`, a `dropped` event) holding the newest 2,000:
 a live lesson never keeps fewer consumed ids than it rested on.
+Known limit (review DD-1): the newest 2,000 are kept by insertion order while a
+pass reads runs by meeting start, so after a backfill or a mass re-grade a
+successor lesson can, rarely, be recreated from old in-window evidence; and a
+lesson confirmed often enough ends `held_overflow` for bookkeeping alone. Veto
+it again if that happens; a consumed watermark is the follow-up if it recurs.
 
 **Refused rows.** Each lesson insert and update runs in its own savepoint. A row
 the database refuses (a CHECK) is skipped, counted as `refused_rows` and logged

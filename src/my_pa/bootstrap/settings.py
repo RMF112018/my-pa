@@ -1096,6 +1096,10 @@ class Settings(StrictModel):
     entity_links_max_sources: int = Field(default=2000, ge=1, le=100_000)
     #: `MY_PA_ENTITY_LINKS_MAX_SECONDS`: the longest one pass resolves sources.
     entity_links_max_seconds: int = Field(default=120, ge=5, le=3600)
+    #: `MY_PA_ENTITY_LINKS_CROWDED_ORGANIZATION_PERSONS`: an organization with at
+    #: least this many affiliated persons is never mentioned by name (its people
+    #: link by email and name); 0 turns the rule off.
+    entity_links_crowded_organization_persons: int = Field(default=2, ge=0, le=1000)
     #: `MY_PA_ENTITY_LINKS_MENTION_EXCLUDE`: comma-separated `ent_...` ids that no
     #: text mention links to (the owner, the project's own name): too common to
     #: discriminate. Their participant links (email, name) are unaffected.

@@ -110,6 +110,7 @@ def entity_link_pass(
             max_sources=settings.entity_links_max_sources,
             max_seconds=float(settings.entity_links_max_seconds),
             mention_exclude=_excluded(settings.entity_links_mention_exclude),
+            crowded_organization_persons=settings.entity_links_crowded_organization_persons,
         ),
         clock=clock,
     )
@@ -238,6 +239,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         with _read_only(engine) as reader:
             rows = reader.coverage(principal)
             excluded = _excluded(settings.entity_links_mention_exclude)
+            crowd = settings.entity_links_crowded_organization_persons
+            if crowd > 0:
+                excluded = excluded | reader.crowded_organizations(principal, crowd)
             dry = _dry_run(reader, principal, args.sample, excluded) if args.sample else []
         for row in coverage_payload(rows):
             _print(row)

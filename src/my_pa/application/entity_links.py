@@ -52,6 +52,7 @@ from my_pa.domain.search.entity_links import (
 from my_pa.domain.search.semantic_sources import SemanticSourceKind
 
 __all__ = [
+    "DEFAULT_CROWDED_PERSONS",
     "DEFAULT_MAX_SECONDS",
     "DEFAULT_MAX_SOURCES",
     "LOAD_BATCH",
@@ -66,6 +67,7 @@ __all__ = [
 
 #: The most sources one pass resolves.
 DEFAULT_MAX_SOURCES: Final = 2000
+DEFAULT_CROWDED_PERSONS: Final = 2
 #: The longest one pass resolves sources, in seconds (the sweep runs after it).
 DEFAULT_MAX_SECONDS: Final = 120
 
@@ -80,6 +82,8 @@ class EntityLinkStore(Protocol):
     """The slice of `infrastructure.persistence.entity_links` this pass uses."""
 
     def directory(self, principal_id: str) -> list[DirectoryEntry]: ...
+
+    def crowded_organizations(self, principal_id: str, minimum: int) -> frozenset[str]: ...
 
     def stale_sources(
         self, principal_id: str, digests: Mapping[SemanticSourceKind, str], limit: int
@@ -114,6 +118,8 @@ class EntityLinkSettings:
     max_seconds: float = float(DEFAULT_MAX_SECONDS)
     #: Entities no text mention links to (`MY_PA_ENTITY_LINKS_MENTION_EXCLUDE`).
     mention_exclude: frozenset[str] = frozenset()
+    #: An organization with this many affiliated persons is never mentioned (0: off).
+    crowded_organization_persons: int = DEFAULT_CROWDED_PERSONS
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,9 +151,11 @@ class EntityLinkPass:
         try:
             with self._sessions() as store:
                 now = self._clock()
-                directory = EntityDirectory.build(
-                    store.directory(principal_id), now, self._settings.mention_exclude
-                )
+                excluded = self._settings.mention_exclude
+                minimum = self._settings.crowded_organization_persons
+                if minimum > 0:
+                    excluded = excluded | store.crowded_organizations(principal_id, minimum)
+                directory = EntityDirectory.build(store.directory(principal_id), now, excluded)
                 digests = {kind: directory.digest_for(kind) for kind in LINKED_KINDS}
                 stale = store.stale_sources(principal_id, digests, self._settings.max_sources)
         except Exception:

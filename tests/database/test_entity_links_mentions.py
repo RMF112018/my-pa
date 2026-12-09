@@ -39,6 +39,7 @@ from my_pa.infrastructure.persistence.tables import (
     entities,
     entity_communication_methods,
     entity_names,
+    entity_person_organization_affiliations,
     project_constraint_parties,
     project_constraints,
     projects,
@@ -422,3 +423,43 @@ def test_a_normalized_canonical_name_never_makes_a_lowercase_mention(
     linked = {(s, e) for k, s, e, r, _ in _links(migrated_engine) if r == "mention"}
     assert (name, wombat) in linked
     assert (verb, wombat) not in linked
+
+
+def test_crowded_organizations_are_the_ones_with_enough_affiliated_persons(
+    migrated_engine: Engine, world: dict[str, str]
+) -> None:
+    """ELR-1c: an organization with two affiliated persons is crowded at 2, not at 3;
+    one with a single person never is, and a retired affiliation does not count."""
+    w = world
+    pat = _entity(migrated_engine, "Pat Example")
+    lee = _entity(migrated_engine, "Lee Example")
+    rows = (
+        ("poaf_elrc00000000001", w["jo"], w["glazing"], "active"),
+        ("poaf_elrc00000000002", w["sam"], w["glazing"], "active"),
+        ("poaf_elrc00000000003", pat, w["northwind"], "active"),
+        ("poaf_elrc00000000004", lee, w["northwind"], "retired"),
+    )
+    with migrated_engine.begin() as connection:
+        for affiliation, person, organization, state in rows:
+            gone = {"retired_at": NOW, "effective_to": NOW} if state == "retired" else {}
+            connection.execute(
+                insert(entity_person_organization_affiliations).values(
+                    affiliation_id=affiliation,
+                    principal_id=P,
+                    person_entity_id=person,
+                    organization_entity_id=organization,
+                    affiliation_type_code="employment",
+                    state=state,
+                    version=1,
+                    **gone,
+                )
+            )
+    with migrated_engine.connect() as connection:
+        store = SqlEntityLinkStore(connection)
+        assert store.crowded_organizations(P, 2) == {w["glazing"]}
+        assert store.crowded_organizations(P, 3) == frozenset()
+    # The pass: the crowded organization is no longer mentioned, the other still is.
+    _pass(migrated_engine).run(P)
+    mentioned = {e for k, s, e, r, m in _links(migrated_engine) if r == "mention"}
+    assert w["glazing"] not in mentioned
+    assert w["northwind"] in mentioned

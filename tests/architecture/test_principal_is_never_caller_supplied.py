@@ -255,6 +255,8 @@ VERIFIED_CALLER_STATEMENTS: Final = {
     "bootstrap/entity_links.py": (("local_principal", "principal_id"),),
     # WP-SUS-2's operator CLI, in the same shape: the fixed local operator.
     "bootstrap/standup_signals.py": (("local_principal", "principal_id"),),
+    # PREPLOOP WP5/WP6's operator CLI (backtest, run), in the same shape.
+    "bootstrap/prep_lessons.py": (("local_principal", "principal_id"),),
     # Auth-state classification reads the stored local account's principal_id
     # to judge the fixed binding. The snapshot is assembled from rows, not
     # from a request body.

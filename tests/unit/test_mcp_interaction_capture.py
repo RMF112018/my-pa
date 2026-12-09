@@ -2298,7 +2298,11 @@ def test_the_prep_review_submit_request_texts_are_omitted() -> None:
 def test_the_omitted_capabilities_are_exactly_the_content_bearing_ones() -> None:
     """Pins the lists: a new content-bearing capability is added here on purpose."""
     # PREPLOOP WP4 N-2: the submit request carries topic and reason texts.
-    assert frozenset({"files.write_text", "prep.review.submit"}) == capture._TEXT_OMITTED_REQUESTS
+    # PREPLOOP WP5: a gap report's finds carry the reported document titles.
+    assert (
+        frozenset({"files.write_text", "prep.review.submit", "prep.gaps.report"})
+        == capture._TEXT_OMITTED_REQUESTS
+    )
     assert (
         frozenset(
             {
@@ -2316,14 +2320,62 @@ def test_the_omitted_capabilities_are_exactly_the_content_bearing_ones() -> None
                 "prep.review.read",
                 "prep.review.disputes",
                 "prep.review.rule",
+                # PREPLOOP WP5/WP6: gap subjects and query texts, and the
+                # transcript quotes a lesson's evidence carries.
+                "prep.gaps.due",
+                "prep.gaps.search",
+                "prep.lessons.list",
             }
         )
         == capture._TEXT_OMITTED_RESPONSES
     )
     assert (
-        frozenset({"text", "snippet", "subject", "title", "rationale", "topic", "useful_reasons"})
+        frozenset(
+            {"text", "snippet", "subject", "title", "rationale", "topic", "useful_reasons", "quote"}
+        )
         == capture._OMITTED_KEYS
     )
+
+
+@pytest.mark.parametrize("capability", ["prep.gaps.due", "prep.gaps.search", "prep.lessons.list"])
+def test_the_prep_gap_and_lesson_texts_are_omitted_from_the_stored_response(
+    capability: str,
+) -> None:
+    """PREPLOOP WP5/WP6: missed subjects, query texts and transcript quotes."""
+    subject, query = "Synthetic subject 6611", "Synthetic query 7722"
+    quote = "[00:00:09] Synthetic quoted line 8833"
+    request = _files_call(capability, {"payload": {"run_id": "prun_x"}})
+    envelope = {
+        "result": {
+            "subjects": [{"text": subject}],
+            "sharepoint_queries": [{"query_id": "gq_x", "text": query}],
+            "lessons": [{"evidence": [{"kind": "span", "quote": quote}]}],
+        }
+    }
+    row = _row(_exchange(request, _files_result(envelope)))
+    assert row["capability"] == capability
+    stored = _serialized(row)
+    for text in (subject, query, quote):
+        assert text not in stored
+    assert OMITTED in stored
+
+
+def test_the_prep_gap_report_request_titles_are_omitted() -> None:
+    """PREPLOOP WP5: a reported document's title is never stored."""
+    title = "Synthetic document title 9944"
+    request = _files_call(
+        "prep.gaps.report",
+        {
+            "payload": {
+                "run_id": "prun_x",
+                "finds": [{"query_id": "gq_x", "url": "https://example.invalid/a", "title": title}],
+            }
+        },
+    )
+    row = _row(_exchange(request, _files_result({"result": {"outcome": "reported"}})))
+    assert row["capability"] == "prep.gaps.report"
+    assert title not in _serialized(row)
+    assert OMITTED in _serialized(row)
 
 
 def test_a_preview_response_that_is_not_json_is_not_stored() -> None:

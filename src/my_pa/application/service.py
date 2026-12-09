@@ -274,6 +274,8 @@ from my_pa.application.commands import (
     ListMeetingNoteVersions,
     ListMeetings,
     ListPortfolioConstraints,
+    ListPrepGapsDue,
+    ListPrepLessons,
     ListPrepReviewDisputes,
     ListPrepReviewsDue,
     ListProjects,
@@ -352,6 +354,7 @@ from my_pa.application.commands import (
     ReadPrepReview,
     ReadPrepReviewPacket,
     ReadPrepRuns,
+    ReadPrepTrends,
     ReadProgramOverview,
     ReadProject,
     ReadProjectControlsStatus,
@@ -383,6 +386,7 @@ from my_pa.application.commands import (
     ReopenIssue,
     ReorderConstraintCategories,
     ReportLineageBackfill,
+    ReportPrepGaps,
     Representation,
     ResolveConstraintExternalRefs,
     ResolveConstraintSyncConflict,
@@ -430,6 +434,7 @@ from my_pa.application.commands import (
     SearchKnowledgeAssertions,
     SearchMeetings,
     SearchPortfolioConstraints,
+    SearchPrepGaps,
     SearchRelationshipMemories,
     SearchTasks,
     SemanticSearch,
@@ -459,6 +464,7 @@ from my_pa.application.commands import (
     UpdateMeetingSeries,
     UpdateProject,
     UpdateTask,
+    VetoPrepLesson,
     VoidConstraint,
     WaitingOn,
     WaitingOnV2,
@@ -703,7 +709,12 @@ from my_pa.application.lineage_visibility import (
 from my_pa.application.managed_documents import ManagedDocumentService
 from my_pa.application.meeting_context import MeetingContextReads
 from my_pa.application.meeting_context import context_payload as meeting_context_payload
-from my_pa.application.meeting_prep import KeywordSearch, PrepPlanner, PrepRuns
+from my_pa.application.meeting_prep import (
+    KeywordSearch,
+    PrepPlanner,
+    PrepRuns,
+    record_text_admitted,
+)
 from my_pa.application.meeting_provider_reconcile import (
     MeetingProviderReconciliation,
     ReconcileResult,
@@ -723,6 +734,7 @@ from my_pa.application.meetings import (
     MeetingWriteResult,
 )
 from my_pa.application.model_gate import BoundedModelGate
+from my_pa.application.prep_lessons import GAP_SEMANTIC_KINDS, PrepLessons
 from my_pa.application.prep_review import LeaseEndedRefusal, PrepReviews
 from my_pa.application.producer_origin import ProducerOriginError, ProducerOriginRegistry
 from my_pa.application.program_membership import (
@@ -5254,6 +5266,7 @@ class ApplicationService:
         prep_extraction_enabled: bool = False,
         prep_review_deadline_hours: int = DEFAULT_REVIEW_DEADLINE_HOURS,
         prep_review_lease_minutes: int = DEFAULT_LEASE_MINUTES,
+        prep_lessons_apply: bool = False,
     ) -> None:
         self._unit_of_work = unit_of_work
         #: PREPLOOP WP2/WP3: the OAuth client id -> prep platform map
@@ -5268,8 +5281,13 @@ class ApplicationService:
             deadline=timedelta(hours=prep_review_deadline_hours),
             lease_ttl=timedelta(minutes=prep_review_lease_minutes),
         )
+        #: PREPLOOP WP5/WP6: gaps, lessons and trends (reads of the cycle step's
+        #: output; nothing here calls a model).
+        self._prep_lessons = PrepLessons(deadline=timedelta(hours=prep_review_deadline_hours))
         self._prep_planner = PrepPlanner(
-            judge_model=local_model_judge_model, extraction_enabled=prep_extraction_enabled
+            judge_model=local_model_judge_model,
+            extraction_enabled=prep_extraction_enabled,
+            lessons_apply=prep_lessons_apply,
         )
         #: WP-LMR-2: the owner's local model (`None` -- the default, and always
         #: while `MY_PA_LOCAL_MODEL_ENABLED` is off -- makes
@@ -19159,6 +19177,111 @@ class ApplicationService:
         )
         return self._prep_review_result(authorization, payload)
 
+    def _prep_record_text(self, authorization: Authorization) -> bool:
+        """N-4: record text (subjects, queries, quotes) only under `meetings.record.read`."""
+        return record_text_admitted(
+            served=self.available_capabilities,
+            grants=authorization.capability_grants,
+            remote=knowledge_is_remote(authorization),
+        )
+
+    def _prep_gaps_due(
+        self, unit_of_work: UnitOfWork, authorization: Authorization, command: ListPrepGapsDue
+    ) -> _Result:
+        """`prep.gaps.due`: settled runs whose SharePoint gaps are unreported (WP5)."""
+        require_read_grant(authorization.capability_grants, command.capability)
+        payload = self._prep_lessons.gaps_due(
+            unit_of_work,
+            authorization.principal.principal_id,
+            now=authorization.at,
+            admitted=self._prep_record_text(authorization),
+        )
+        return self._prep_review_result(authorization, payload)
+
+    def _prep_gaps_search(
+        self, unit_of_work: UnitOfWork, authorization: Authorization, command: SearchPrepGaps
+    ) -> _Result:
+        """`prep.gaps.search`: one settled run's gaps; never searches inline (WP5)."""
+        require_read_grant(authorization.capability_grants, command.capability)
+        payload = self._prep_lessons.gaps_search(
+            unit_of_work,
+            authorization.principal.principal_id,
+            command.run_id,
+            now=authorization.at,
+            admitted=self._prep_record_text(authorization),
+            # B-1: the stored finds under the plan's own source-kind admission.
+            admission=admit_kinds(
+                GAP_SEMANTIC_KINDS,
+                served=self.available_capabilities,
+                grants=authorization.capability_grants,
+                remote=knowledge_is_remote(authorization),
+            ),
+            embed_model=self._local_model_embed_model,
+        )
+        return self._prep_review_result(authorization, payload)
+
+    def _prep_gaps_report(
+        self, unit_of_work: UnitOfWork, authorization: Authorization, command: ReportPrepGaps
+    ) -> _Result:
+        """`prep.gaps.report`: the caller's SharePoint finds, writer from auth (WP5)."""
+        require_write_grant(authorization.capability_grants, command.capability)
+        platform, writer = self._prep_reviewer(authorization)
+        payload = self._prep_lessons.gaps_report(
+            unit_of_work,
+            authorization.principal.principal_id,
+            command.run_id,
+            command.finds,
+            platform=platform,
+            writer_ref=writer,
+            now=authorization.at,
+        )
+        return self._prep_review_result(authorization, payload)
+
+    def _prep_lessons_list(
+        self, unit_of_work: UnitOfWork, authorization: Authorization, command: ListPrepLessons
+    ) -> _Result:
+        """`prep.lessons.list`: lessons, evidence and applied runs (WP5/WP6)."""
+        require_read_grant(authorization.capability_grants, command.capability)
+        payload = self._prep_lessons.lessons_list(
+            unit_of_work,
+            authorization.principal.principal_id,
+            scope=command.scope,
+            status=command.status,
+            now=authorization.at,
+            admitted=self._prep_record_text(authorization),
+        )
+        return self._prep_review_result(authorization, payload)
+
+    def _prep_lesson_veto(
+        self, unit_of_work: UnitOfWork, authorization: Authorization, command: VetoPrepLesson
+    ) -> _Result:
+        """`prep.lesson.veto`: operator only, attested to the local surface (AC5.3)."""
+        require_write_grant(authorization.capability_grants, command.capability)
+        attested_lineage_authority(authorization)
+        payload = self._prep_lessons.lesson_veto(
+            unit_of_work,
+            authorization.principal.principal_id,
+            command.lesson_id,
+            command.reason,
+            actor=client_ref_of(_report_creator(authorization)),
+            now=authorization.at,
+        )
+        return self._prep_review_result(authorization, payload)
+
+    def _prep_trends_read(
+        self, unit_of_work: UnitOfWork, authorization: Authorization, command: ReadPrepTrends
+    ) -> _Result:
+        """`prep.trends.read`: settled-run quality per series and globally (WP6)."""
+        require_read_grant(authorization.capability_grants, command.capability)
+        payload = self._prep_lessons.trends(
+            unit_of_work,
+            authorization.principal.principal_id,
+            series_id=command.meeting_series_id,
+            window_days=command.window_days,
+            now=authorization.at,
+        )
+        return self._prep_review_result(authorization, payload)
+
     def _files(
         self, unit_of_work: UnitOfWork, authorization: Authorization, command: Command
     ) -> _Result:
@@ -21286,6 +21409,12 @@ _HANDLERS: Final[Mapping[Capability, Callable[..., _Result]]] = MappingProxyType
         Capability.PREP_REVIEW_SUBMIT: ApplicationService._prep_review_submit,
         Capability.PREP_REVIEW_DISPUTES: ApplicationService._prep_review_disputes,
         Capability.PREP_REVIEW_RULE: ApplicationService._prep_review_rule,
+        Capability.PREP_GAPS_DUE: ApplicationService._prep_gaps_due,
+        Capability.PREP_GAPS_SEARCH: ApplicationService._prep_gaps_search,
+        Capability.PREP_GAPS_REPORT: ApplicationService._prep_gaps_report,
+        Capability.PREP_LESSONS_LIST: ApplicationService._prep_lessons_list,
+        Capability.PREP_LESSON_VETO: ApplicationService._prep_lesson_veto,
+        Capability.PREP_TRENDS_READ: ApplicationService._prep_trends_read,
         Capability.PREP_REVIEW_READ: ApplicationService._prep_review_read,
         Capability.ISSUES_CREATE: ApplicationService._issues_create,
         Capability.ISSUES_READ: ApplicationService._issues_read,

@@ -91,6 +91,7 @@ from my_pa.contracts.ports import (
     MeetingSyncRepository,
     Operation,
     OperationQueue,
+    PrepLessonRepository,
     PrepReviewRepository,
     ProjectReportReadsRepository,
     ProjectReportsRepository,
@@ -237,6 +238,7 @@ from my_pa.infrastructure.persistence.meeting_notebooks import SqlMeetingNoteboo
 from my_pa.infrastructure.persistence.meeting_prep import SqlMeetingPrepRepository
 from my_pa.infrastructure.persistence.meeting_sync import SqlMeetingSyncRepository
 from my_pa.infrastructure.persistence.meetings import SqlMeetingRepository
+from my_pa.infrastructure.persistence.prep_lessons import SqlPrepLessonRepository
 from my_pa.infrastructure.persistence.prep_reviews import SqlPrepReviewRepository
 from my_pa.infrastructure.persistence.principal_scope import capture_context
 from my_pa.infrastructure.persistence.project_report_reads import (
@@ -1556,6 +1558,11 @@ class SqlAlchemyUnitOfWork(UnitOfWork):
     def prep_reviews(self) -> PrepReviewRepository:
         """Grades, leases, rulings and grading failures (PREPLOOP WP4)."""
         return SqlPrepReviewRepository(self._open)
+
+    @property
+    def prep_lessons(self) -> PrepLessonRepository:
+        """Gap searches, gap reports, lessons and lesson events (PREPLOOP WP5/WP6)."""
+        return SqlPrepLessonRepository(self._open)
 
     @property
     def ingestion(self) -> IngestionRepository:

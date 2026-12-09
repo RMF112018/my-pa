@@ -202,7 +202,8 @@ def test_the_audit_sets_are_the_previous_sets_plus_exactly_the_new_names() -> No
         }
         | {
             # PREPLOOP WP2/WP3's four prep names, admitted by `9f3c7d2e5a18`, and
-            # WP4's `prep.review*` names, admitted by `4b8e1d6c2f90`.
+            # WP4's `prep.review*` names, admitted by `4b8e1d6c2f90`, and WP5/WP6's
+            # gap, lesson and trend names, admitted by `5c1e7a9d3b42`.
             c.value
             for c in Capability
             if c.value.startswith("prep.")

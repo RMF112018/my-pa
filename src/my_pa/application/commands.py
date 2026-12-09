@@ -756,6 +756,8 @@ __all__ = [
     "ListIntelligenceArtifacts",
     "ListManagedDocuments",
     "ListManagedDocumentsCommand",
+    "ListPrepGapsDue",
+    "ListPrepLessons",
     "ListPrepReviewDisputes",
     "ListPrepReviewsDue",
     "ListProjects",
@@ -785,6 +787,7 @@ __all__ = [
     "ReadPrepReview",
     "ReadPrepReviewPacket",
     "ReadPrepRuns",
+    "ReadPrepTrends",
     "ReadProject",
     "ReadTask",
     "ReconcileMeetingProviders",
@@ -794,6 +797,7 @@ __all__ = [
     "RecordTask",
     "RefinePrepPlan",
     "RenameFile",
+    "ReportPrepGaps",
     "Representation",
     "ResolveIntelligenceSet",
     "RestoreCapture",
@@ -816,6 +820,7 @@ __all__ = [
     "SearchGoodNotes",
     "SearchIntelligenceArtifacts",
     "SearchKnowledge",
+    "SearchPrepGaps",
     "SearchTasks",
     "SemanticSearch",
     "SetCommunicationStatusOverride",
@@ -833,6 +838,7 @@ __all__ = [
     "UpdateEntity",
     "UpdateProject",
     "UpdateTask",
+    "VetoPrepLesson",
     "WaitingOn",
     "WriteFileText",
     "parse_files_history_cursor",
@@ -16287,6 +16293,191 @@ class ReadPrepReview:
         _prep_review_id(self.run_id, IdKind.PREP_RUN, SafeDetail.RUN_ID)
 
 
+#: The most SharePoint finds one `prep.gaps.report` carries (PREPLOOP WP5).
+MAX_PREP_GAP_FINDS: Final = 20
+#: `prep.lesson.veto`'s reason: one line.
+MAX_PREP_VETO_REASON_CHARACTERS: Final = 500
+_PREP_LESSON_SCOPES: Final = ("series", "project", "attendee_set", "global")
+_PREP_LESSON_STATUSES: Final = ("shadow", "active", "vetoed", "expired")
+
+
+@dataclass(frozen=True, slots=True)
+class ListPrepGapsDue:
+    """List the settled prep runs whose SharePoint gap queries nobody has reported yet.
+
+    Oldest meeting first, at most 50, each with its SharePoint queries: what the
+    meeting discussed that the prep missed (an item graded not covered, or a
+    topic nobody anticipated). Run each query in SharePoint (search only for
+    documents modified before the meeting), then report what you found with
+    `prep.gaps.report`. Query text is shown only with `meetings.record.read`.
+    """
+
+    capability: ClassVar[Capability] = Capability.PREP_GAPS_DUE
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType({})
+
+
+@dataclass(frozen=True, slots=True)
+class SearchPrepGaps:
+    """Read one settled prep run's gaps: subjects, my-pa's finds and the SharePoint queries.
+
+    my-pa's own search runs in the background (only content dated before the
+    meeting started); `my_pa.state` is pending until it has. A sealed or
+    disputed run is refused (`not_settled`). Subject and query text are shown
+    only with `meetings.record.read`.
+    """
+
+    capability: ClassVar[Capability] = Capability.PREP_GAPS_SEARCH
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {"run_id": _meeting_id_schema(IdKind.PREP_RUN, "A settled prep run of yours.")}
+    )
+
+    run_id: str
+
+    def __post_init__(self) -> None:
+        _prep_review_id(self.run_id, IdKind.PREP_RUN, SafeDetail.RUN_ID)
+
+
+@dataclass(frozen=True, slots=True)
+class ReportPrepGaps:
+    """Report the SharePoint documents your gap queries found for one settled run.
+
+    Each find cites one of the run's `query_id`s and names the document by
+    `url` (https) and optionally `drive_item_id`, `title` and `last_modified`.
+    Stored exactly as reported (my-pa never reads SharePoint); the same report
+    again is answered `replayed`. An empty `finds` reports that nothing was
+    found. Your platform comes from your sign-in.
+    """
+
+    capability: ClassVar[Capability] = Capability.PREP_GAPS_REPORT
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "run_id": _meeting_id_schema(IdKind.PREP_RUN, "A run from prep.gaps.due."),
+            "finds": {
+                "maxItems": MAX_PREP_GAP_FINDS,
+                "items": {
+                    "type": "object",
+                    "required": ["query_id", "url"],
+                    "properties": {
+                        "query_id": {"type": "string", "maxLength": 64},
+                        "url": {"type": "string", "maxLength": 2048},
+                        "drive_item_id": {"type": "string", "maxLength": 256},
+                        "title": {"type": "string", "maxLength": 300},
+                        "last_modified": {"type": "string", "maxLength": 40},
+                    },
+                },
+                "description": "The documents found, each citing its query (may be empty).",
+            },
+        }
+    )
+
+    run_id: str
+    finds: tuple[dict[str, object], ...] = field(repr=False)
+
+    def __post_init__(self) -> None:
+        _prep_review_id(self.run_id, IdKind.PREP_RUN, SafeDetail.RUN_ID)
+        finds: object = self.finds
+        if not isinstance(finds, tuple) or len(finds) > MAX_PREP_GAP_FINDS:
+            raise InvalidRequestError(SafeDetail.FINDS)
+        if not all(isinstance(find, dict) for find in finds):
+            raise InvalidRequestError(SafeDetail.FINDS)
+
+
+@dataclass(frozen=True, slots=True)
+class ListPrepLessons:
+    """List the prep lessons: what past grading taught, with its evidence.
+
+    Each lesson has a scope (series, project, attendee_set, global), a kind and
+    a structured payload, a status (shadow: listed only; active: applied when
+    the apply switch is on; vetoed; expired), its evidence (grade ids, spans,
+    finds), its events and the later settled grades of the runs it was applied
+    to. Filter by `scope` and `status`. Evidence quotes need `meetings.record.read`.
+    """
+
+    capability: ClassVar[Capability] = Capability.PREP_LESSONS_LIST
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "scope": {"type": "string", "enum": list(_PREP_LESSON_SCOPES)},
+            "status": {"type": "string", "enum": list(_PREP_LESSON_STATUSES)},
+        }
+    )
+
+    scope: str | None = None
+    status: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.scope is not None and self.scope not in _PREP_LESSON_SCOPES:
+            raise InvalidRequestError(SafeDetail.SCOPE)
+        if self.status is not None and self.status not in _PREP_LESSON_STATUSES:
+            raise InvalidRequestError(SafeDetail.STATUS)
+
+
+@dataclass(frozen=True, slots=True)
+class VetoPrepLesson:
+    """Operator only: veto one lesson; it is never applied or re-promoted from that evidence."""
+
+    capability: ClassVar[Capability] = Capability.PREP_LESSON_VETO
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "lesson_id": _meeting_id_schema(IdKind.PREP_LESSON, "A shadow or active lesson."),
+            "reason": {
+                "type": "string",
+                "maxLength": MAX_PREP_VETO_REASON_CHARACTERS,
+                "description": "Why, one line.",
+            },
+        }
+    )
+
+    lesson_id: str
+    reason: str
+
+    def __post_init__(self) -> None:
+        _prep_review_id(self.lesson_id, IdKind.PREP_LESSON, SafeDetail.LESSON_ID)
+        reason: object = self.reason
+        if (
+            not isinstance(reason, str)
+            or not reason.strip()
+            or len(reason) > MAX_PREP_VETO_REASON_CHARACTERS
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in reason)
+        ):
+            raise InvalidRequestError(SafeDetail.REASON)
+
+
+@dataclass(frozen=True, slots=True)
+class ReadPrepTrends:
+    """Read prep quality over a window: precision, recall and usefulness per series and overall.
+
+    Only settled runs are measured; sealed and disputed runs are counted, never
+    measured. `window_days` 7..365 (default 90); `meeting_series_id` narrows to
+    one series.
+    """
+
+    capability: ClassVar[Capability] = Capability.PREP_TRENDS_READ
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "meeting_series_id": _meeting_id_schema(IdKind.MEETING_SERIES, "One series."),
+            "window_days": {"minimum": 7, "maximum": 365, "description": "Default 90."},
+        }
+    )
+
+    meeting_series_id: str | None = None
+    window_days: int = 90
+
+    def __post_init__(self) -> None:
+        if self.meeting_series_id is not None:
+            _prep_review_id(
+                self.meeting_series_id, IdKind.MEETING_SERIES, SafeDetail.MEETING_SERIES_ID
+            )
+        days: object = self.window_days
+        if isinstance(days, bool) or not isinstance(days, int) or not 7 <= days <= 365:
+            raise InvalidRequestError(SafeDetail.WINDOW_DAYS)
+
+
 def _prep_meeting_id(value: object) -> str:
     if not isinstance(value, str):
         raise PrepInvalidError(PrepField.MEETING_ID)
@@ -22372,6 +22563,12 @@ type Command = (
     | ListPrepReviewDisputes
     | RulePrepReview
     | ReadPrepReview
+    | ListPrepGapsDue
+    | SearchPrepGaps
+    | ReportPrepGaps
+    | ListPrepLessons
+    | VetoPrepLesson
+    | ReadPrepTrends
     | ReconcileMeetingProviders
     | ListRecordEvents
     | GetRecordEventProvenance

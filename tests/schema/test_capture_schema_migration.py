@@ -1808,6 +1808,17 @@ def test_the_span_cardinality_triggers_are_deferred_and_leave_no_residue(
             "prep_grades_refuse_truncate",
             "prep_review_rulings_are_append_only",
             "prep_review_rulings_refuse_truncate",
+            # PREPLOOP WP5/WP6. `5c1e7a9d3b42` installs the pair on the gap
+            # searches, gap reports and lesson events, and a delete refusal and
+            # a TRUNCATE refusal on the lessons.
+            "prep_gap_searches_are_append_only",
+            "prep_gap_searches_refuse_truncate",
+            "prep_gap_reports_are_append_only",
+            "prep_gap_reports_refuse_truncate",
+            "prep_lesson_events_are_append_only",
+            "prep_lesson_events_refuse_truncate",
+            "prep_lessons_are_never_deleted",
+            "prep_lessons_refuse_truncate",
         }
         for name in ("a_proposal_cites_at_least_one_span", "a_span_link_leaves_its_proposal_cited"):
             assert "CONSTRAINT TRIGGER" in triggers[name]

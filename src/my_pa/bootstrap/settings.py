@@ -87,6 +87,7 @@ from my_pa.domain.identity.webauthn_relying_party import (
 )
 from my_pa.domain.meeting.context import parse_automated_senders
 from my_pa.domain.meeting.prep import parse_client_platforms
+from my_pa.domain.meeting.prep_lessons import MAX_GAP_SUBJECTS
 from my_pa.domain.meeting.prep_plan import parse_daily_window
 from my_pa.domain.meeting.prep_review import MAX_GRADE_CHUNKS
 from my_pa.domain.meeting.standup_notebook import parse_project_map
@@ -357,6 +358,10 @@ def compact_chatllm_publication(
 #: PREPLOOP WP4: the most judge calls per hour `prep_extraction` and
 #: `prep_grading` may make together (worst case), beside the index step.
 PREP_JUDGE_CALLS_PER_HOUR_CAP: Final = 500
+#: PREPLOOP WP5: the most embed calls per hour `prep_lessons` may make (its own
+#: slice; it makes no judge calls). Worst case in all: judge 500 + index ~240 +
+#: lessons 40 (defaults) = 780, under the ~800/h the local model is sized for.
+PREP_LESSON_EMBEDS_PER_HOUR_CAP: Final = 60
 
 
 class Settings(StrictModel):
@@ -943,6 +948,44 @@ class Settings(StrictModel):
     #: A reviewer lease's lifetime, env `MY_PA_PREP_REVIEW_LEASE_MINUTES`,
     #: 5..240, default 45.
     prep_review_lease_minutes: int = Field(default=45, ge=5, le=240)
+    #: PREPLOOP WP5: the `prep_lessons` step, env `MY_PA_PREP_LESSONS_ENABLED`.
+    #: Default off. On, the `cycles` plane runs it every
+    #: `MY_PA_PREP_LESSONS_INTERVAL_SECONDS`: gap search of settled runs (one
+    #: embed of each subject, within the shared off-hours window), then lesson
+    #: derivation, promotion, expiry, the cap and auto-revert. Lessons are only
+    #: listed (`lessons_shadow`) unless `MY_PA_PREP_LESSONS_APPLY` is on too.
+    prep_lessons_enabled: bool = False
+    #: WP6: apply the active lessons to `prep.plan.read`, env
+    #: `MY_PA_PREP_LESSONS_APPLY`. Default off: the plan is the WP5 plan exactly.
+    prep_lessons_apply: bool = False
+    #: Seconds between passes, env `MY_PA_PREP_LESSONS_INTERVAL_SECONDS`,
+    #: 60..86,400, default 1,800.
+    prep_lessons_interval_seconds: int = Field(default=1800, ge=60, le=86_400)
+    #: Subject embeds one off-hours pass may make, env
+    #: `MY_PA_PREP_LESSONS_MAX_EMBEDS`, 1..200, default 20 (at least the 20
+    #: subjects of the largest run when the step is on).
+    prep_lessons_max_embeds: int = Field(default=20, ge=1, le=200)
+    #: By day, env `MY_PA_PREP_LESSONS_DAYTIME_MAX_EMBEDS`, 0..200, default 0.
+    prep_lessons_daytime_max_embeds: int = Field(default=0, ge=0, le=200)
+    #: The longest one pass runs, env `MY_PA_PREP_LESSONS_MAX_SECONDS`,
+    #: 10..3,600, default 300 (above `MY_PA_LOCAL_MODEL_TIMEOUT_S`).
+    prep_lessons_max_seconds: int = Field(default=300, ge=10, le=3600)
+    #: Days a lesson lives without reconfirmation, env
+    #: `MY_PA_PREP_LESSON_TTL_DAYS`, 1..730, default 90 (reset when a new
+    #: Meeting confirms it).
+    prep_lesson_ttl_days: int = Field(default=90, ge=1, le=730)
+    #: Live lessons per scope, env `MY_PA_PREP_LESSON_CAP_PER_SCOPE`, 1..100,
+    #: default 12; overflow drops the weakest (AC5.4).
+    prep_lesson_cap_per_scope: int = Field(default=12, ge=1, le=100)
+    #: WP6 auto-revert (AC6.3): settled applied runs before an active lesson is
+    #: judged, env `MY_PA_PREP_LESSON_REVERT_MIN_RUNS`, 1..50, default 3.
+    prep_lesson_revert_min_runs: int = Field(default=3, ge=1, le=50)
+    #: The drop in mean precision or recall that reverts it, env
+    #: `MY_PA_PREP_LESSON_REVERT_METRIC_DROP`, 0.01..1.0, default 0.15.
+    prep_lesson_revert_metric_drop: float = Field(default=0.15, ge=0.01, le=1.0)
+    #: The drop in mean usefulness (1..5) that reverts it, env
+    #: `MY_PA_PREP_LESSON_REVERT_USEFUL_DROP`, 0.1..4.0, default 1.0.
+    prep_lesson_revert_useful_drop: float = Field(default=1.0, ge=0.1, le=4.0)
     #: WP-RMNB N6: the meeting notebook step, env `MY_PA_MEETING_NOTEBOOKS_ENABLED`.
     #: Default off. On, the `cycles` plane runs the step every tick: it builds a
     #: notebook for each Meeting starting within the lead time that has an
@@ -1537,6 +1580,43 @@ class Settings(StrictModel):
                         f"make at most {PREP_JUDGE_CALLS_PER_HOUR_CAP} judge calls per hour "
                         f"({window})"
                     )
+        # N-6: a pass must outlast one model call, or its first slow call always
+        # overruns the pass and the deadline never bounds anything.
+        for env, enabled, seconds in (
+            (
+                "MY_PA_PREP_EXTRACTION_MAX_SECONDS",
+                self.prep_extraction_enabled,
+                self.prep_extraction_max_seconds,
+            ),
+            (
+                "MY_PA_PREP_GRADING_MAX_SECONDS",
+                self.prep_grading_enabled,
+                self.prep_grading_max_seconds,
+            ),
+            (
+                "MY_PA_PREP_LESSONS_MAX_SECONDS",
+                self.prep_lessons_enabled,
+                self.prep_lessons_max_seconds,
+            ),
+        ):
+            if enabled and seconds <= self.local_model_timeout_s:
+                raise SettingsError(
+                    f"{env} must exceed MY_PA_LOCAL_MODEL_TIMEOUT_S when its step is on"
+                )
+        if self.prep_lessons_enabled:
+            if self.prep_lessons_max_embeds < MAX_GAP_SUBJECTS:
+                raise SettingsError(
+                    f"MY_PA_PREP_LESSONS_MAX_EMBEDS must be at least {MAX_GAP_SUBJECTS} "
+                    "(the subjects of the largest run) when the step is on"
+                )
+            per_pass = max(self.prep_lessons_max_embeds, self.prep_lessons_daytime_max_embeds)
+            if per_pass * -(-3600 // self.prep_lessons_interval_seconds) > (
+                PREP_LESSON_EMBEDS_PER_HOUR_CAP
+            ):
+                raise SettingsError(
+                    "MY_PA_PREP_LESSONS_MAX_EMBEDS: prep lessons may make at most "
+                    f"{PREP_LESSON_EMBEDS_PER_HOUR_CAP} embed calls per hour"
+                )
         try:
             ZoneInfo(self.prep_extraction_timezone)
         except (ZoneInfoNotFoundError, ValueError):

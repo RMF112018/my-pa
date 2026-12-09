@@ -108,6 +108,7 @@ from tests.meeting_record_samples import (
     meeting_record_payloads,
 )
 from tests.prep_samples import (
+    PREP_LESSON_NOT_FOUND_ON_EMPTY_WORLD,
     PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD,
     PREP_REVIEW_UNMAPPED_ON_EMPTY_WORLD,
     prep_commands,
@@ -647,6 +648,8 @@ _NOT_FOUND_ON_EMPTY_WORLD = frozenset(
         Capability.TASKS_BULK_CONFIRM,
         # PREPLOOP WP4: no record-ready run and no lease in an empty world.
         *PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD,
+        # PREPLOOP WP5: no settled run and no lesson in an empty world.
+        *PREP_LESSON_NOT_FOUND_ON_EMPTY_WORLD,
     }
 )
 #: PREPLOOP WP4 corrective cycle 1 (B-6): this harness's caller is no reviewer

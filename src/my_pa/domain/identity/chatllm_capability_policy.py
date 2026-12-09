@@ -16,8 +16,9 @@ from typing import Final
 from my_pa.domain.identity.operation import Capability
 
 #: v27 is WP-SUS-2's standup signals; v28 is PREPLOOP WP2/WP3's four prep names;
-#: v29 is PREPLOOP WP4's six review names.
-CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v29"
+#: v29 is PREPLOOP WP4's six review names; v30 is PREPLOOP WP5/WP6's five gap,
+#: lesson and trend names (the lesson veto is control-plane excluded).
+CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v30"
 
 
 class ChatLLMCapabilityClass(StrEnum):
@@ -177,6 +178,14 @@ _DATA_REQUIRED: Final[frozenset[Capability]] = frozenset(
         Capability.PREP_REVIEW_SUBMIT,
         Capability.PREP_REVIEW_DISPUTES,
         Capability.PREP_REVIEW_READ,
+        # chatllm-data-v30 (PREPLOOP WP5/WP6): gap correction (the due list, one
+        # run's gaps, the SharePoint report), the lesson list and the trends --
+        # identical for all four clients (grant parity). The veto is excluded.
+        Capability.PREP_GAPS_DUE,
+        Capability.PREP_GAPS_SEARCH,
+        Capability.PREP_GAPS_REPORT,
+        Capability.PREP_LESSONS_LIST,
+        Capability.PREP_TRENDS_READ,
         Capability.REPORTS_BEGIN_CYCLE,
         Capability.REPORTS_COMMIT,
         Capability.REPORTS_LATEST,
@@ -572,6 +581,8 @@ _CONTROL_PLANE_EXCLUDED: Final[frozenset[Capability]] = frozenset(
         # `UNEXPECTED_CONTROL_PLANE_GRANT`; publication withholds it as operator
         # kind (`_OPERATOR_ONLY`).
         Capability.PREP_REVIEW_RULE,
+        # PREPLOOP WP5: the lesson veto follows the ruling's convention.
+        Capability.PREP_LESSON_VETO,
     }
 )
 
@@ -872,6 +883,7 @@ _EXCLUSION_RATIONALE: Final[Mapping[Capability, str]] = MappingProxyType(
         Capability.SCHEDULE_BASELINES_REVOKE: _SCHEDULE_BASELINE_APPROVAL_EXCLUSION,
         Capability.SCHEDULE_BASELINES_SET_GOVERNING: _SCHEDULE_BASELINE_APPROVAL_EXCLUSION,
         Capability.PREP_REVIEW_RULE: "operator-only, attested-local prep grade ruling",
+        Capability.PREP_LESSON_VETO: "operator-only, attested-local prep lesson veto",
     }
 )
 

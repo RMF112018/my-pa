@@ -330,6 +330,7 @@ from my_pa.domain.meeting.model import (
     MeetingOutcome,
     MeetingStatus,
 )
+from my_pa.domain.meeting.prep_lessons import MAX_HELD_GRADE_IDS, SHAREPOINT_URL_RULE
 from my_pa.domain.meeting.standup_list import StandupStatus
 from my_pa.domain.meeting.standup_list import WarningCode as StandupWarningCode
 from my_pa.domain.meeting.transcript import (
@@ -17107,6 +17108,250 @@ prep_grading_failures = Table(
     ),
 )
 
+
+#: PREPLOOP WP5: the closed sets of the lesson store. Frozen literals, repeated
+#: verbatim in migration `5c1e7a9d3b42` (which imports nothing from here).
+_PREP_LESSON_TERM: Final = "^[a-z0-9][a-z0-9._:#/-]{0,63}$"
+PREP_LESSON_EVIDENCE_CHECK: Final = (
+    "jsonb_typeof(grade_ids) = 'array' AND jsonb_array_length(grade_ids) BETWEEN 1 AND 50 "
+    "AND jsonb_typeof(evidence) = 'array' AND jsonb_array_length(evidence) BETWEEN 1 AND 50 "
+    "AND NOT jsonb_path_exists(evidence, "
+    '\'$[*] ? (!(@.kind == "span" || @.kind == "find") '
+    '|| !exists(@.ref ? (@.type() == "object")))\')'
+)
+PREP_LESSON_PAYLOAD_CHECK: Final = (
+    "jsonb_typeof(payload) = 'object' AND ("
+    "(kind = 'require_topic' AND payload - 'terms' = '{}'::jsonb "
+    "AND jsonb_typeof(payload -> 'terms') = 'array' "
+    "AND jsonb_array_length(payload -> 'terms') BETWEEN 1 AND 4 "
+    'AND NOT jsonb_path_exists(payload, \'$.terms[*] ? (@.type() != "string" || '
+    f'!(@ like_regex "{_PREP_LESSON_TERM}"))\')) '
+    "OR (kind IN ('boost_term', 'demote_term') AND payload - 'term' = '{}'::jsonb "
+    f"AND (payload ->> 'term') ~ '{_PREP_LESSON_TERM}') "
+    "OR (kind = 'drop_item_kind' AND payload - 'item_kind' = '{}'::jsonb "
+    "AND (payload ->> 'item_kind') IN ('constraint', 'decision_pending', 'follow_up', "
+    "'open_item', 'rfi', 'risk', 'submittal', 'topic')) "
+    "OR (kind = 'prefer_source' AND payload - 'source' = '{}'::jsonb "
+    "AND (payload -> 'source' ->> 'side') = 'sharepoint' "
+    "AND jsonb_typeof(payload -> 'source') = 'object' "
+    "AND jsonb_typeof(payload -> 'source' -> 'url') = 'string' "
+    "AND (payload -> 'source') - 'side' - 'url' - 'drive_item_id' = '{}'::jsonb "
+    f"AND (payload -> 'source' ->> 'url') ~ '^{SHAREPOINT_URL_RULE}$' "
+    "AND length(payload -> 'source' ->> 'url') <= 2048 "
+    "AND (NOT (payload -> 'source') ? 'drive_item_id' "
+    "OR (jsonb_typeof(payload -> 'source' -> 'drive_item_id') = 'string' "
+    "AND (payload -> 'source' ->> 'drive_item_id') ~ '^[^[:space:]]+$' "
+    "AND length(payload -> 'source' ->> 'drive_item_id') <= 256))))"
+)
+
+#: N-5/B-4: `held_grade_ids` is every grade id the lesson's evidence ever rested on
+#: (never truncated; it holds `grade_ids`), `reverted_grade_ids` the held set when
+#: it was last reverted (exactly when `reverted_at` is set).
+PREP_LESSON_GRADES_CHECK: Final = (
+    "jsonb_typeof(held_grade_ids) = 'array' AND held_grade_ids @> grade_ids "
+    f"AND jsonb_array_length(held_grade_ids) <= {MAX_HELD_GRADE_IDS} "
+    "AND (reverted_at IS NULL) = (reverted_grade_ids IS NULL) "
+    "AND (reverted_grade_ids IS NULL OR jsonb_typeof(reverted_grade_ids) = 'array')"
+)
+
+#: One my-pa gap search of a settled run (PREPLOOP WP5): its subjects (kind,
+#: item id, terms, spans -- never the subject text) and the indexed records the
+#: embedding search found for each, dated before the Meeting started. One per
+#: (run, grades key, embed model); append-only.
+prep_gap_searches = Table(
+    "prep_gap_searches",
+    METADATA,
+    Column("search_id", Text, nullable=False),
+    Column("principal_id", Text, nullable=False),
+    Column("run_id", Text, nullable=False),
+    Column("meeting_id", Text, nullable=False),
+    Column("grades_key", Text, nullable=False),
+    Column("model", Text, nullable=False),
+    Column("subjects", JSONB, nullable=False),
+    Column("finds", JSONB, nullable=False),
+    Column("meeting_start_at", DateTime(timezone=True), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint("search_id", name="prep_gap_searches_pkey"),
+    _is_identifier("search_id", IdKind.PREP_GAP_SEARCH),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("run_id", IdKind.PREP_RUN),
+    _is_identifier("meeting_id", IdKind.MEETING),
+    CheckConstraint(
+        f"grades_key ~ '{_MEETING_DIGEST}' AND length(model) BETWEEN 1 AND 200",
+        name="a_prep_gap_search_names_its_key",
+    ),
+    CheckConstraint(
+        "jsonb_typeof(subjects) = 'array' AND jsonb_array_length(subjects) <= 20 "
+        "AND jsonb_typeof(finds) = 'array' AND jsonb_array_length(finds) <= 100",
+        name="a_prep_gap_search_is_bounded",
+    ),
+    UniqueConstraint(
+        "principal_id", "run_id", "grades_key", "model", name="one_prep_gap_search_per_key"
+    ),
+    ForeignKeyConstraint(
+        ["run_id", "principal_id"],
+        [f"{SCHEMA}.prep_runs.run_id", f"{SCHEMA}.prep_runs.principal_id"],
+        ondelete="RESTRICT",
+        name="a_prep_gap_search_searches_a_run_of_its_principal",
+    ),
+    ForeignKeyConstraint(
+        ["meeting_id", "principal_id"],
+        [f"{SCHEMA}.meetings.meeting_id", f"{SCHEMA}.meetings.principal_id"],
+        ondelete="RESTRICT",
+        name="a_prep_gap_search_belongs_to_a_meeting_of_its_principal",
+    ),
+)
+
+#: One client's SharePoint gap report for a settled run (PREPLOOP WP5): the
+#: finds exactly as reported (never fetched), the writer and platform derived
+#: from authentication. Idempotent by content; append-only.
+prep_gap_reports = Table(
+    "prep_gap_reports",
+    METADATA,
+    Column("report_id", Text, nullable=False),
+    Column("principal_id", Text, nullable=False),
+    Column("run_id", Text, nullable=False),
+    Column("writer_ref", Text, nullable=False),
+    Column("platform", Text, nullable=False),
+    Column("content_sha256", Text, nullable=False),
+    Column("finds", JSONB, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint("report_id", name="prep_gap_reports_pkey"),
+    _is_identifier("report_id", IdKind.PREP_GAP_REPORT),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("run_id", IdKind.PREP_RUN),
+    CheckConstraint(
+        "platform IN ('chatgpt', 'chatllm', 'claude', 'grok', 'local', 'other') "
+        "AND length(writer_ref) BETWEEN 1 AND 300",
+        name="a_prep_gap_report_names_its_writer",
+    ),
+    CheckConstraint(
+        f"content_sha256 ~ '{_MEETING_DIGEST}'", name="a_prep_gap_report_digest_is_sha256"
+    ),
+    CheckConstraint(
+        "jsonb_typeof(finds) = 'array' AND jsonb_array_length(finds) <= 20",
+        name="a_prep_gap_report_is_bounded",
+    ),
+    UniqueConstraint(
+        "principal_id", "run_id", "content_sha256", name="one_prep_gap_report_per_content"
+    ),
+    ForeignKeyConstraint(
+        ["run_id", "principal_id"],
+        [f"{SCHEMA}.prep_runs.run_id", f"{SCHEMA}.prep_runs.principal_id"],
+        ondelete="RESTRICT",
+        name="a_prep_gap_report_reports_a_run_of_its_principal",
+    ),
+)
+
+#: The lesson store's current state (PREPLOOP WP5/WP6): one row per lesson,
+#: mutable only in its status and confirmation fields (every change is also an
+#: append-only `prep_lesson_events` row). At most one live (`shadow` or
+#: `active`) lesson per identity; a lesson holds at least one grade id and one
+#: evidence ref (AC5.1, `a_prep_lesson_has_its_evidence`) and a structured
+#: payload, never free text (`a_prep_lesson_payload_is_structured`).
+prep_lessons = Table(
+    "prep_lessons",
+    METADATA,
+    Column("lesson_id", Text, nullable=False),
+    Column("principal_id", Text, nullable=False),
+    Column("identity_sha256", Text, nullable=False),
+    Column("scope", Text, nullable=False),
+    Column("scope_key", Text, nullable=False),
+    Column("kind", Text, nullable=False),
+    Column("payload", JSONB, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("grade_ids", JSONB, nullable=False),
+    Column("evidence", JSONB, nullable=False),
+    Column("held_grade_ids", JSONB, nullable=False),
+    Column("confirmations", Integer, nullable=False),
+    Column("revision", Integer, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("last_confirmed_at", DateTime(timezone=True), nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False),
+    Column("activated_at", DateTime(timezone=True)),
+    Column("reverted_at", DateTime(timezone=True)),
+    Column("reverted_grade_ids", JSONB),
+    Column("ended_at", DateTime(timezone=True)),
+    Column("end_reason", Text),
+    PrimaryKeyConstraint("lesson_id", name="prep_lessons_pkey"),
+    _is_identifier("lesson_id", IdKind.PREP_LESSON),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    CheckConstraint(
+        f"identity_sha256 ~ '{_MEETING_DIGEST}'", name="a_prep_lesson_identity_is_sha256"
+    ),
+    CheckConstraint(
+        "scope IN ('attendee_set', 'global', 'project', 'series') AND "
+        "((scope = 'global') = (scope_key = 'global')) AND length(scope_key) BETWEEN 1 AND 128",
+        name="a_prep_lesson_scope_is_known",
+    ),
+    CheckConstraint(
+        "kind IN ('boost_term', 'demote_term', 'drop_item_kind', 'prefer_source', 'require_topic')",
+        name="a_prep_lesson_kind_is_known",
+    ),
+    CheckConstraint(
+        "status IN ('active', 'expired', 'shadow', 'vetoed')",
+        name="a_prep_lesson_status_is_known",
+    ),
+    CheckConstraint(PREP_LESSON_EVIDENCE_CHECK, name="a_prep_lesson_has_its_evidence"),
+    CheckConstraint(PREP_LESSON_PAYLOAD_CHECK, name="a_prep_lesson_payload_is_structured"),
+    CheckConstraint(PREP_LESSON_GRADES_CHECK, name="a_prep_lesson_holds_its_grade_ids"),
+    CheckConstraint(
+        "confirmations >= 1 AND revision >= 1 AND last_confirmed_at >= created_at "
+        "AND expires_at > last_confirmed_at "
+        "AND (status IN ('shadow', 'active')) = (ended_at IS NULL) "
+        "AND (status = 'active') = (activated_at IS NOT NULL) "
+        "AND (ended_at IS NULL) = (end_reason IS NULL) "
+        "AND (end_reason IS NULL OR length(end_reason) BETWEEN 1 AND 64)",
+        name="a_prep_lesson_state_is_consistent",
+    ),
+    UniqueConstraint(
+        "lesson_id", "principal_id", name="a_prep_lesson_is_identified_within_its_principal"
+    ),
+    Index(
+        "one_live_prep_lesson_per_identity",
+        "principal_id",
+        "identity_sha256",
+        unique=True,
+        postgresql_where=text("status IN ('shadow', 'active')"),
+    ),
+    Index("prep_lessons_by_scope", "principal_id", "scope", "scope_key"),
+)
+
+#: Every change of a lesson, append-only (PREPLOOP WP5/WP6): created, confirmed,
+#: promoted, vetoed (with the operator's reason), expired, dropped (cap
+#: overflow, with its reason) and reverted (with the metrics that tripped it).
+prep_lesson_events = Table(
+    "prep_lesson_events",
+    METADATA,
+    Column("event_id", Text, nullable=False),
+    Column("principal_id", Text, nullable=False),
+    Column("lesson_id", Text, nullable=False),
+    Column("event", Text, nullable=False),
+    Column("reason", Text),
+    Column("detail", JSONB, nullable=False),
+    Column("actor", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint("event_id", name="prep_lesson_events_pkey"),
+    _is_identifier("event_id", IdKind.PREP_LESSON_EVENT),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("lesson_id", IdKind.PREP_LESSON),
+    CheckConstraint(
+        "event IN ('confirmed', 'created', 'dropped', 'expired', 'promoted', 'reverted', 'vetoed')",
+        name="a_prep_lesson_event_is_known",
+    ),
+    CheckConstraint(
+        "(reason IS NULL OR length(reason) BETWEEN 1 AND 500) "
+        "AND jsonb_typeof(detail) = 'object' AND length(actor) BETWEEN 1 AND 300",
+        name="a_prep_lesson_event_is_bounded",
+    ),
+    ForeignKeyConstraint(
+        ["lesson_id", "principal_id"],
+        [f"{SCHEMA}.prep_lessons.lesson_id", f"{SCHEMA}.prep_lessons.principal_id"],
+        ondelete="RESTRICT",
+        name="a_prep_lesson_event_belongs_to_a_lesson_of_its_principal",
+    ),
+    Index("prep_lesson_events_by_lesson", "principal_id", "lesson_id", "created_at"),
+)
 
 meeting_series_history = Table(
     "meeting_series_history",

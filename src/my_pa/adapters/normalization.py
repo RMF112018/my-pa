@@ -221,6 +221,8 @@ from my_pa.application.commands import (
     ListMeetingNoteVersions,
     ListMeetings,
     ListPortfolioConstraints,
+    ListPrepGapsDue,
+    ListPrepLessons,
     ListPrepReviewDisputes,
     ListPrepReviewsDue,
     ListProjects,
@@ -301,6 +303,7 @@ from my_pa.application.commands import (
     ReadPrepReview,
     ReadPrepReviewPacket,
     ReadPrepRuns,
+    ReadPrepTrends,
     ReadProgramOverview,
     ReadProject,
     ReadProjectControlsStatus,
@@ -333,6 +336,7 @@ from my_pa.application.commands import (
     ReopenIssue,
     ReorderConstraintCategories,
     ReportLineageBackfill,
+    ReportPrepGaps,
     Representation,
     ResolveConstraintExternalRefs,
     ResolveConstraintSyncConflict,
@@ -380,6 +384,7 @@ from my_pa.application.commands import (
     SearchKnowledgeAssertions,
     SearchMeetings,
     SearchPortfolioConstraints,
+    SearchPrepGaps,
     SearchRelationshipMemories,
     SearchTasks,
     SemanticSearch,
@@ -411,6 +416,7 @@ from my_pa.application.commands import (
     UpdateMeetingSeries,
     UpdateProject,
     UpdateTask,
+    VetoPrepLesson,
     VoidConstraint,
     WaitingOn,
     WaitingOnV2,
@@ -3123,6 +3129,21 @@ def _rule_prep_review(payload: Mapping[str, Any]) -> Command:
     return RulePrepReview(**converted)
 
 
+def _report_prep_gaps(payload: Mapping[str, Any]) -> Command:
+    """`prep.gaps.report` (PREPLOOP WP5): the finds array becomes a tuple.
+
+    A `writer_ref`, `platform` or the like in the payload is dropped here,
+    unread: the report's writer and platform come from authentication.
+    """
+    converted = {
+        name: value for name, value in payload.items() if name not in _SERVER_DERIVED_REVIEW_FIELDS
+    }
+    supplied = converted.get("finds")
+    if isinstance(supplied, list):
+        converted["finds"] = tuple(supplied)
+    return ReportPrepGaps(**converted)
+
+
 def _read_prep_runs(payload: Mapping[str, Any]) -> Command:
     """`prep.run.read` (PREPLOOP WP2): no conversion; the command checks all."""
     return ReadPrepRuns(**payload)
@@ -3479,6 +3500,12 @@ _BUILDERS: Mapping[Capability, Callable[[Mapping[str, Any]], Command]] = Mapping
         Capability.PREP_REVIEW_DISPUTES: lambda payload: ListPrepReviewDisputes(**payload),
         Capability.PREP_REVIEW_RULE: _rule_prep_review,
         Capability.PREP_REVIEW_READ: lambda payload: ReadPrepReview(**payload),
+        Capability.PREP_GAPS_DUE: lambda payload: ListPrepGapsDue(**payload),
+        Capability.PREP_GAPS_SEARCH: lambda payload: SearchPrepGaps(**payload),
+        Capability.PREP_GAPS_REPORT: _report_prep_gaps,
+        Capability.PREP_LESSONS_LIST: lambda payload: ListPrepLessons(**payload),
+        Capability.PREP_LESSON_VETO: lambda payload: VetoPrepLesson(**payload),
+        Capability.PREP_TRENDS_READ: lambda payload: ReadPrepTrends(**payload),
         Capability.RECORD_EVENTS_LIST: _list_record_events,
         Capability.RECORD_EVENTS_PROVENANCE: lambda payload: GetRecordEventProvenance(**payload),
         Capability.KNOWLEDGE_ASSERTIONS_READ: lambda payload: ReadKnowledgeAssertion(**payload),

@@ -30,10 +30,17 @@ from my_pa.application.embedding_sweep import (
 )
 from my_pa.application.prep_extraction import PrepExtractionBudget, PrepExtractionSweep
 from my_pa.application.prep_grading import PrepGradingBudget, PrepGradingSweep
+from my_pa.application.prep_lessons import (
+    LessonPolicy,
+    PrepLessonsBudget,
+    PrepLessonsSweep,
+    lesson_policy,
+)
 from my_pa.bootstrap.settings import Settings
 from my_pa.contracts.ports import AuditSink, UnitOfWork
 from my_pa.domain.audit.events import AuditEvent
 from my_pa.domain.common.time import utc_now
+from my_pa.domain.meeting.prep_lessons import RevertThresholds
 from my_pa.domain.meeting.prep_plan import parse_daily_window
 from my_pa.infrastructure.local_model.ollama import OllamaLocalModel
 from my_pa.infrastructure.persistence.constraint_signals import SqlSemanticSignalStore
@@ -47,6 +54,8 @@ __all__ = [
     "local_model",
     "prep_extraction_sweep",
     "prep_grading_sweep",
+    "prep_lesson_policy",
+    "prep_lessons_sweep",
     "semantic_signal_sweep",
 ]
 
@@ -201,6 +210,45 @@ def prep_grading_sweep(settings: Settings, engine: Engine) -> PrepGradingSweep:
             zone=ZoneInfo(settings.prep_extraction_timezone),
             deadline=timedelta(hours=settings.prep_review_deadline_hours),
             max_attempts=settings.prep_grading_max_attempts,
+        ),
+        clock=utc_now,
+    )
+
+
+def prep_lesson_policy(settings: Settings) -> LessonPolicy:
+    """PREPLOOP WP5/WP6: TTL, cap and auto-revert thresholds, from validated settings."""
+    return lesson_policy(
+        ttl_days=settings.prep_lesson_ttl_days,
+        cap=settings.prep_lesson_cap_per_scope,
+        revert=RevertThresholds(
+            min_runs=settings.prep_lesson_revert_min_runs,
+            metric_drop=settings.prep_lesson_revert_metric_drop,
+            useful_drop=settings.prep_lesson_revert_useful_drop,
+        ),
+        deadline_hours=settings.prep_review_deadline_hours,
+        embed_model=settings.local_model_embed_model,
+    )
+
+
+def prep_lessons_sweep(settings: Settings, engine: Engine) -> PrepLessonsSweep:
+    """PREPLOOP WP5: the `prep_lessons` pass over `engine`, under its own embed slice.
+
+    It shares the off-hours window and zone of `prep_extraction`. Gap searches,
+    lessons and lesson events are derived state; each transaction writes no
+    audit row (the extraction ledger's precedent). The index is read through
+    the read-only `index_reader`.
+    """
+    return PrepLessonsSweep(
+        unit_of_work=_extraction_unit_of_work(engine),
+        model=local_model(settings),
+        index=index_reader(engine),
+        policy=prep_lesson_policy(settings),
+        budget=PrepLessonsBudget(
+            max_embeds=settings.prep_lessons_max_embeds,
+            daytime_max_embeds=settings.prep_lessons_daytime_max_embeds,
+            max_seconds=float(settings.prep_lessons_max_seconds),
+            window=parse_daily_window(settings.prep_extraction_window),
+            zone=ZoneInfo(settings.prep_extraction_timezone),
         ),
         clock=utc_now,
     )

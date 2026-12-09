@@ -1,4 +1,4 @@
-"""Persistence for WP-ELR-1 source entity links: the directory, the mentions, the links.
+"""Persistence for WP-ELR-1/1b source entity links: the directory, the mentions, the links.
 
 One `Connection` (one transaction) per store. Every statement is partitioned
 through `principal_scope`: reads through `principal_scoped`, joins and correlated
@@ -7,23 +7,30 @@ deletes through `partition_criterion`, inserts through `principal_bound_values`.
 It reads the index (`embedding_chunks`), the entity directory (`entities`,
 `entity_names`, `entity_aliases`, `entity_communication_methods`) and the
 sources' mentions (`communication_participants`, `meeting_attendees`,
-`meeting_transcripts`, `meeting_note_versions`, `standup_items`), and writes only
+`meeting_transcripts`, `meeting_note_versions`, `standup_items`,
+`project_constraint_parties`) and, for the mention rule, the text the vector index
+embeds (the index's own source readers, `SqlChunkRepository.load_sources`, cut by
+`document_chunks`), and writes only
 `source_entity_links` and `source_entity_link_states`. It never writes an entity,
 an attendee or any identity table.
 
-**The loader registry** (`LOADERS`). One function per linked kind reads one
-source's `SourceInput` (its text and/or structured records) for the kind's
-resolver in `domain.search.entity_links.RESOLVERS`; the two registries name the
-same kinds (checked at import). Adding a kind is one loader here and one resolver
-there; the tables, the step and the CLI do not change.
+**The loader registry** (`LOADERS`). One function per linked kind with a rule
+that reads records or raw text reads one source's `SourceInput` for the kind's
+rules in `domain.search.entity_links.RESOLVERS`; a kind whose rules read only the
+indexed text needs none (checked at import). `load_many` adds the indexed text
+(`SourceInput.chunks`) of every `INDEX_TEXT_KINDS` source, one statement per kind
+per batch, so a pass over thousands of sources does not issue one text query
+each. Adding a kind is at most one loader here and one rule there; the tables, the
+step and the CLI do not change.
 
 **Which sources are stale** (`stale_sources`). The indexed sources of the linked
 kinds (one row per `(source_kind, source_id)` in `embedding_chunks`), each with its
 *link version*: the index's source version, plus, for a kind registered in
 `FINGERPRINTS`, a fingerprint of input the index version does not cover (mail: the
 number of participant rows, which are only ever added; a meeting: an MD5 of its
-attendee rows). A source is stale when it has no state row, or its state's link
-version or the digest of its kind's directory scope differs. Never-linked sources
+attendee rows; a constraint: an MD5 of its party rows). A source is stale when it
+has no state row, or its state's link version or the digest of its kind's
+directory scope differs. Never-linked sources
 first, then moved link versions, then digest-only refreshes, newest first within
 each (`item_time`), bounded by `limit`.
 """
@@ -31,6 +38,7 @@ each (`item_time`), bounded by `limit`.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace as _with
 from datetime import datetime
 from types import MappingProxyType
 from typing import Any, Final, cast
@@ -55,6 +63,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.sql import ColumnElement, Select
 
 from my_pa.domain.search.entity_links import (
+    INDEX_TEXT_KINDS,
     LINKED_KINDS,
     RESOLVERS,
     DirectoryEntry,
@@ -67,7 +76,8 @@ from my_pa.domain.search.entity_links import (
     SourceInput,
     StaleSource,
 )
-from my_pa.domain.search.semantic_sources import SemanticSourceKind
+from my_pa.domain.search.semantic_sources import SemanticSourceKind, document_chunks
+from my_pa.infrastructure.persistence.embedding_chunks import SqlChunkRepository
 from my_pa.infrastructure.persistence.principal_scope import (
     PrincipalContext,
     capture_context,
@@ -86,6 +96,7 @@ from my_pa.infrastructure.persistence.tables import (
     meeting_attendees,
     meeting_note_versions,
     meeting_transcripts,
+    project_constraint_parties,
     source_entity_link_states,
     source_entity_links,
     standup_items,
@@ -210,6 +221,37 @@ def _standup_members(context: PrincipalContext) -> Select[Any]:
     )
 
 
+def _party_digests(context: PrincipalContext) -> Select[Any]:
+    """A constraint's party rows, as its fingerprint: a party edit need not bump the
+    constraint's own version."""
+    q = project_constraint_parties
+    row = func.concat_ws(
+        "|",
+        q.c.party_assignment_id,
+        q.c.role,
+        sql_cast(q.c.ordinal, Text),
+        q.c.party_kind,
+        func.coalesce(q.c.entity_id, ""),
+        func.coalesce(q.c.display_label, ""),
+        func.coalesce(q.c.original_label, ""),
+    )
+    return principal_scoped(
+        select(
+            q.c.constraint_id.label("source_id"),
+            func.concat(
+                ":q",
+                func.md5(
+                    func.string_agg(
+                        row, aggregate_order_by(literal_column("','"), q.c.party_assignment_id)
+                    )
+                ),
+            ).label("fingerprint"),
+        ),
+        q,
+        context,
+    ).group_by(q.c.constraint_id)
+
+
 #: Kind -> its fingerprint statement (`source_id`, `fingerprint`), for input the
 #: index's source version does not cover. A kind absent here is versioned by the
 #: index alone.
@@ -219,6 +261,7 @@ FINGERPRINTS: Final[Mapping[SemanticSourceKind, Callable[[PrincipalContext], Sel
             SemanticSourceKind.COMMUNICATION_MESSAGE: _participant_counts,
             SemanticSourceKind.MEETING: _attendee_digests,
             SemanticSourceKind.STANDUP_ITEM: _standup_members,
+            SemanticSourceKind.CONSTRAINT: _party_digests,
         }
     )
 )
@@ -322,7 +365,40 @@ def _load_standup_item(
     return _input(context, source, records=({"member": member},) if member else ())
 
 
-#: The loader registry: one per linked kind (module docstring).
+def _load_constraint_parties(
+    connection: Connection, context: PrincipalContext, source: StaleSource
+) -> SourceInput:
+    """The constraint's BIC and Responsible parties: role, kind, bound entity, label.
+
+    Read only; `project_constraint_parties` is never written here.
+    """
+    q = project_constraint_parties
+    rows = connection.execute(
+        principal_scoped(
+            select(q.c.role, q.c.party_kind, q.c.entity_id, q.c.display_label, q.c.original_label),
+            q,
+            context,
+        )
+        .where(q.c.constraint_id == source.source_id)
+        .order_by(q.c.role, q.c.ordinal)
+    )
+    return _input(
+        context,
+        source,
+        records=tuple(
+            {
+                "party_role": r.role,
+                "party_kind": r.party_kind,
+                "entity_id": r.entity_id,
+                "label": r.display_label or r.original_label,
+            }
+            for r in rows
+        ),
+    )
+
+
+#: The loader registry: one per linked kind with a rule that reads records or raw
+#: text (module docstring).
 LOADERS: Final[Mapping[SemanticSourceKind, Loader]] = MappingProxyType(
     {
         SemanticSourceKind.COMMUNICATION_MESSAGE: _load_mail,
@@ -330,10 +406,15 @@ LOADERS: Final[Mapping[SemanticSourceKind, Loader]] = MappingProxyType(
         SemanticSourceKind.MEETING_TRANSCRIPT: _load_transcript,
         SemanticSourceKind.MEETING_NOTE: _load_note,
         SemanticSourceKind.STANDUP_ITEM: _load_standup_item,
+        SemanticSourceKind.CONSTRAINT: _load_constraint_parties,
     }
 )
-if set(LOADERS) != set(RESOLVERS):  # pragma: no cover - an import-time wiring check
-    raise RuntimeError("every linked kind has exactly one loader and one resolver")
+if set(LOADERS) != {
+    kind for kind, rules in RESOLVERS.items() if any(not rule.reads_index_text for rule in rules)
+}:  # pragma: no cover - an import-time wiring check
+    raise RuntimeError("every linked kind with a record rule has exactly one loader")
+#: Rows of one batch's text statement.
+_TEXT_BATCH: Final = 500
 
 
 class SqlEntityLinkStore:
@@ -363,9 +444,23 @@ class SqlEntityLinkStore:
             ).where(owner.c.entity_type.in_(_DIRECTORY_TYPES), owner.c.status == _ACTIVE)
         )
         for row in rows:
-            for value in {row.display_name, row.canonical_name}:
+            found.append(
+                DirectoryEntry(
+                    row.entity_id, row.entity_type, row.status, KeyKind.NAME, row.display_name
+                )
+            )
+            if row.canonical_name != row.display_name:
+                # Stored normalized (case-folded, no diacritics): an exact-name key,
+                # never a mention spelling (`DirectoryEntry.as_written`).
                 found.append(
-                    DirectoryEntry(row.entity_id, row.entity_type, row.status, KeyKind.NAME, value)
+                    DirectoryEntry(
+                        row.entity_id,
+                        row.entity_type,
+                        row.status,
+                        KeyKind.NAME,
+                        row.canonical_name,
+                        as_written=False,
+                    )
                 )
         for table, value_column, kind in (
             (entity_names, "display_value", KeyKind.NAME),
@@ -499,11 +594,102 @@ class SqlEntityLinkStore:
     # --- one source's input -------------------------------------------------------
 
     def load(self, principal_id: str, source: StaleSource) -> SourceInput:
-        """The source's input through its kind's registered loader."""
-        loader = LOADERS.get(source.kind)
-        if loader is None:
-            raise ValueError(f"source kind {source.kind.value} carries no entity links")
-        return loader(self._connection, capture_context(principal_id), source)
+        """The source's input through its kind's registered loader and, for a kind
+        with a mention rule, the text the index embeds for it."""
+        return self.load_many(principal_id, [source])[0]
+
+    def load_many(self, principal_id: str, sources: Sequence[StaleSource]) -> list[SourceInput]:
+        """Each source's input, in order: its loader's records or raw text, plus its
+        indexed text (`chunks`), read for each kind in batches.
+
+        A source no longer current in its kind's index reader has no text; its
+        records are still read.
+        """
+        if any(source.kind not in RESOLVERS for source in sources):
+            raise ValueError("source kind carries no entity links")
+        context = capture_context(principal_id)
+        wanted: dict[SemanticSourceKind, list[str]] = {}
+        for source in sources:
+            if source.kind in INDEX_TEXT_KINDS:
+                wanted.setdefault(source.kind, []).append(source.source_id)
+        texts: dict[tuple[SemanticSourceKind, str], tuple[str, ...]] = {}
+        documents = SqlChunkRepository(self._connection)
+        for kind, ids in wanted.items():
+            unique = list(dict.fromkeys(ids))
+            for start in range(0, len(unique), _TEXT_BATCH):
+                for document in documents.load_sources(
+                    principal_id, kind, unique[start : start + _TEXT_BATCH]
+                ):
+                    texts[(kind, document.source_id)] = tuple(
+                        chunk.text for chunk in document_chunks(document)
+                    )
+        found: list[SourceInput] = []
+        for source in sources:
+            loader = LOADERS.get(source.kind)
+            base = (
+                loader(self._connection, context, source)
+                if loader is not None
+                else _input(context, source)
+            )
+            found.append(_with(base, chunks=texts.get((source.kind, source.source_id), ())))
+        return found
+
+    # --- read-only samples for the operator CLI -----------------------------------
+
+    def indexed_sources(
+        self, principal_id: str, kind: SemanticSourceKind, limit: int
+    ) -> list[StaleSource]:
+        """The newest `limit` indexed sources of `kind`, for a read-only dry run."""
+        indexed = _indexed(capture_context(principal_id)).subquery("indexed")
+        rows = self._connection.execute(
+            select(indexed.c.source_id, indexed.c.source_version)
+            .where(indexed.c.source_kind == kind.value)
+            .order_by(indexed.c.item_time.desc().nulls_last(), indexed.c.source_id)
+            .limit(limit)
+        )
+        return [StaleSource(kind, row.source_id, row.source_version) for row in rows]
+
+    def mention_sample(
+        self, principal_id: str, kind: SemanticSourceKind, limit: int
+    ) -> list[tuple[str, tuple[tuple[str, str], ...]]]:
+        """Up to `limit` sources of `kind` with mention links, spread by a hash of
+        their id (deterministic), each with its `(entity_id, method)` mentions."""
+        context = capture_context(principal_id)
+        mentioned = (
+            principal_scoped(select(links_table.c.source_id), links_table, context)
+            .where(
+                links_table.c.source_kind == kind.value,
+                links_table.c.role == LinkRole.MENTION.value,
+            )
+            .distinct()
+            .subquery("mentioned")
+        )
+        ids = [
+            row.source_id
+            for row in self._connection.execute(
+                select(mentioned.c.source_id)
+                .order_by(func.md5(mentioned.c.source_id), mentioned.c.source_id)
+                .limit(limit)
+            )
+        ]
+        held: dict[str, list[tuple[str, str]]] = {source_id: [] for source_id in ids}
+        for start in range(0, len(ids), _BATCH):
+            rows = self._connection.execute(
+                principal_scoped(
+                    select(links_table.c.source_id, links_table.c.entity_id, links_table.c.method),
+                    links_table,
+                    context,
+                )
+                .where(
+                    links_table.c.source_kind == kind.value,
+                    links_table.c.role == LinkRole.MENTION.value,
+                    links_table.c.source_id.in_(ids[start : start + _BATCH]),
+                )
+                .order_by(links_table.c.source_id, links_table.c.entity_id)
+            )
+            for row in rows:
+                held[row.source_id].append((row.entity_id, row.method))
+        return [(source_id, tuple(held[source_id])) for source_id in ids]
 
     # --- writing one source's links -------------------------------------------------
 
@@ -622,7 +808,8 @@ class SqlEntityLinkStore:
     # --- coverage -------------------------------------------------------------------
 
     def coverage(self, principal_id: str) -> list[KindCoverage]:
-        """Per linked kind: indexed sources, those with a link, distinct entities linked."""
+        """Per linked kind: indexed sources, those with a link, distinct entities
+        linked, and per role its links and distinct entities."""
         context = capture_context(principal_id)
         indexed = _indexed(context).subquery("indexed")
         totals: dict[str, int] = {
@@ -642,6 +829,25 @@ class SqlEntityLinkStore:
             )
             .exists()
         )
+        roles: dict[str, list[tuple[str, int, int]]] = {}
+        for row in self._connection.execute(
+            principal_scoped(
+                select(
+                    links_table.c.source_kind,
+                    links_table.c.role,
+                    func.count().label("links"),
+                    func.count(func.distinct(links_table.c.entity_id)).label("entities"),
+                ),
+                links_table,
+                context,
+            )
+            .where(in_index)
+            .group_by(links_table.c.source_kind, links_table.c.role)
+            .order_by(links_table.c.source_kind, links_table.c.role)
+        ):
+            roles.setdefault(row.source_kind, []).append(
+                (row.role, int(row.links), int(row.entities))
+            )
         linked = {
             row.source_kind: (row.sources, row.entities)
             for row in self._connection.execute(
@@ -664,6 +870,7 @@ class SqlEntityLinkStore:
                 sources=int(totals.get(kind, 0)),
                 linked_sources=int(linked.get(kind, (0, 0))[0]),
                 entities=int(linked.get(kind, (0, 0))[1]),
+                roles=tuple(roles.get(kind, ())),
             )
             for kind in _KIND_VALUES
         ]

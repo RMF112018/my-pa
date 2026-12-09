@@ -57,6 +57,8 @@ class _Store:
         self.limits: list[int] = []
         self.replaced: list[str] = []
         self.sweeps = 0
+        self.batches: list[int] = []
+        self.single_loads = 0
 
     def directory(self, principal_id: str) -> list[DirectoryEntry]:
         if "directory" in self.fail_on:
@@ -69,7 +71,17 @@ class _Store:
         self.limits.append(limit)
         return self.stale[:limit]
 
+    def load_many(self, principal_id: str, sources: Sequence[StaleSource]) -> list[SourceInput]:
+        self.batches.append(len(sources))
+        found = [self._input(principal_id, source) for source in sources]
+        self.single_loads -= len(sources)
+        return found
+
     def load(self, principal_id: str, source: StaleSource) -> SourceInput:
+        return self._input(principal_id, source)
+
+    def _input(self, principal_id: str, source: StaleSource) -> SourceInput:
+        self.single_loads += 1
         if source.source_id in self.fail_on:
             raise RuntimeError("private detail")
         return SourceInput(
@@ -163,6 +175,24 @@ def test_a_failing_source_is_counted_and_the_pass_goes_on() -> None:
     assert report.counts["source_failed"] == 1
     assert report.counts["sources_linked"] == 2
     assert store.replaced == [stale[0].source_id, stale[2].source_id]
+
+
+def test_inputs_are_prefetched_in_batches_and_a_failing_batch_reads_each_source() -> None:
+    from my_pa.application.entity_links import LOAD_BATCH
+
+    store = _Store(_stale(LOAD_BATCH + 5))
+    report = _pass(store).run(PRINCIPAL)
+    assert store.batches == [LOAD_BATCH, 5]
+    assert store.single_loads == 0
+    assert report.counts["sources_linked"] == LOAD_BATCH + 5
+
+    stale = _stale(3)
+    failing = _Store(stale, fail_on=frozenset({stale[1].source_id}))
+    report = _pass(failing).run(PRINCIPAL)
+    # The batch read failed as a whole; each source was then read on its own.
+    assert failing.batches == [3]
+    assert report.counts["source_failed"] == 1
+    assert failing.replaced == [stale[0].source_id, stale[2].source_id]
 
 
 def test_a_failing_lookup_or_sweep_is_counted_and_never_raises() -> None:

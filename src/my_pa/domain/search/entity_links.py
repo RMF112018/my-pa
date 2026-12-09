@@ -1,28 +1,37 @@
-"""WP-ELR-1: which entities an indexed source mentions, a registry of exact resolvers.
+"""WP-ELR-1/1b: which entities an indexed source mentions, a registry of exact resolvers.
 
 Pure and standard-library only: nothing here reads a table, calls a model or reads
 a clock. It never writes identity data: a link is a derived row beside the vector
 index, not an entity fact.
 
-**The framework.** `RESOLVERS` maps a `SemanticSourceKind` to one `KindRule`: a
-`KindResolver` and the `DirectoryScope` it reads (email keys, person names, or
-all names), whose digest alone decides when a directory change re-links the
-kind's sources. A `KindResolver` is
+**The framework.** `RESOLVERS` maps a `SemanticSourceKind` to its `KindRule`s (one
+or more, ELR-1b): each a `KindResolver` and the `DirectoryScope` it reads (email
+keys, person names, or all names). A kind's digest is its one scope's digest, or,
+for a kind whose rules read several scopes, a digest of those scopes' digests; it
+alone decides when a directory change re-links the kind's sources. The rules'
+outputs are unioned (`resolve`): their links merged (one `(entity, role)` keeps the
+stronger method) and their counts summed, so one replace per source still writes
+exactly the union. A `KindResolver` is
 a function from a `SourceInput` (the Principal, the source's id and link version,
 its text and/or structured records, as the persistence layer's loader for that
 kind read them) and the `EntityDirectory` to a `Resolution` (distinct
 `(entity_id, role, method)` links plus closed outcome counts). A resolver composes
 the shared exact rules through a `LinkCollector` (`email`, `person_name`), or reads the
 directory itself (`EntityDirectory.names`, `entity_types`) for a rule of its own.
-Adding a kind is one entry here and one loader entry in
+Adding a kind is one entry here and, unless its rules read only the indexed text
+(`KindRule.reads_index_text`, which the persistence layer loads in batches for
+every such kind), one loader entry in
 `infrastructure.persistence.entity_links.LOADERS`: the link table admits every
 index kind and every role already, and the step and the CLI iterate over
 `LINKED_KINDS`, so neither changes.
 
-**The directory** (`EntityDirectory.build`). An entity takes part only while its
-status is `active`. Its email keys are its `email` communication methods that are
-`active` and whose effective window holds `now` (`effective_from` unset or not
-after it, `effective_to` unset or after it), compared case-folded. Its name keys
+**The directory** (`EntityDirectory.build`). The mention dictionary (ELR-1b)
+reads only values stored as written (`DirectoryEntry.as_written`): display names,
+typed names and aliases, never the normalized `canonical_name`. An entity takes
+part only while its status is `active`. Its email keys are its `email`
+communication methods that are `active` and whose effective window holds `now`
+(`effective_from` unset or not after it, `effective_to` unset or after it),
+compared case-folded. Its name keys
 are its `display_name` and `canonical_name` and its `active` typed names
 (`name_exact`) and aliases (`alias_exact`) in their effective window, compared
 after NFKC, case folding and whitespace collapsing, nothing else: no accent
@@ -45,6 +54,31 @@ A key that maps to more than one distinct entity is ambiguous: no link, counted
 `ambiguous`. A person name of fewer than `MIN_NAME_TOKENS` words never matches (a
 first name alone is never enough), whatever an alias says. An unmatched email or
 member is `no_match`; an unmatched speaker label is `unresolved_speaker`.
+
+**ELR-1b adds:**
+
+* `constraint` parties (`_parties`, scope `name`): each BIC / Responsible party's
+  label against the person *and* organization keys (`entity_mentions.phrase_key`:
+  NFKC, case-folded, surrounding punctuation stripped), role `bic` or
+  `responsible`, linked only when exactly one active entity holds the key (a person
+  key needs `MIN_NAME_TOKENS` tokens). Unmatched: `unresolved_party`. A party
+  already bound to an entity (`party_kind` `entity`) is linked only when its label
+  resolves by the same rule to that very entity, so the stored method stays
+  truthful; otherwise, and for a `principal` party, it is `party_skipped` (no
+  method value says "bound upstream", and adding one needs a migration);
+* a dictionary **mention** rule (`_mentions`, scope `name`, role `mention`) over the
+  text the vector index embeds (`SourceInput.chunks`), under
+  `domain.search.entity_mentions`' rules; for transcripts and notes the utterance
+  stamps and speaker labels are removed first (the speaker rule links them). At
+  most `MENTION_CAP` distinct entities per source (first occurrences); a source
+  that hit the cap counts `mention_cap` once. Each distinct ambiguous key counts
+  `ambiguous` once per source.
+
+Authors are not linked: task comment authors (`principal`, `assistant`,
+`system` plus an opaque principal-side id) and report version authors
+(`local_principal`, `remote_client` plus a pseudonym) name the caller, never an
+entity, and neither is indexed text. There is no owner entity in the directory,
+so a mention of the owner is linked like any other.
 """
 
 from __future__ import annotations
@@ -60,13 +94,26 @@ from types import MappingProxyType
 from typing import Final
 
 from my_pa.domain.meeting.transcript import TranscriptFormatError, parse_transcript
+from my_pa.domain.search.entity_mentions import (
+    MENTION_CAP,
+    MENTION_RULES_VERSION,
+    MentionIndex,
+    key_digest,
+    phrase_key,
+    phrase_tokens,
+    scan,
+    strip_speaker_labels,
+    text_tokens,
+)
 from my_pa.domain.search.semantic_sources import SemanticSourceKind
 
 __all__ = [
+    "INDEX_TEXT_KINDS",
     "LINKED_KINDS",
     "LINK_COUNTS",
     "MIN_NAME_TOKENS",
     "PARTICIPANT_ROLES",
+    "PARTY_ROLES",
     "RESOLVERS",
     "RESOLVER_VERSION",
     "DirectoryEntry",
@@ -103,6 +150,9 @@ LINK_COUNTS: Final = (
     "unresolved_speaker",
     "no_match",
     "links_removed",
+    "unresolved_party",
+    "party_skipped",
+    "mention_cap",
 )
 
 _ACTIVE: Final = "active"
@@ -112,9 +162,9 @@ _PERSON: Final = "person"
 class LinkRole(StrEnum):
     """What part the entity plays in the source (the stored CHECK's vocabulary).
 
-    `author`, `bic`, `responsible` and `mention` are admitted for ELR-1b's
-    resolvers (constraint parties, comment and report authors, dictionary
-    mentions); no ELR-1 resolver produces them.
+    `bic`, `responsible` (constraint parties) and `mention` (the dictionary rule)
+    are ELR-1b's. `author` is admitted but produced by no resolver (the module
+    docstring says why).
     """
 
     SENDER = "sender"
@@ -157,6 +207,11 @@ PARTICIPANT_ROLES: Final[Mapping[str, LinkRole]] = MappingProxyType(
     }
 )
 
+#: Constraint party role (`project_constraint_parties.role`) -> link role.
+PARTY_ROLES: Final[Mapping[str, LinkRole]] = MappingProxyType(
+    {"bic": LinkRole.BIC, "responsible": LinkRole.RESPONSIBLE}
+)
+
 _METHOD: Final[Mapping[KeyKind, LinkMethod]] = MappingProxyType(
     {
         KeyKind.EMAIL: LinkMethod.EMAIL_EXACT,
@@ -171,7 +226,14 @@ type Record = Mapping[str, str | bool | None]
 
 @dataclass(frozen=True, slots=True)
 class DirectoryEntry:
-    """One key of one entity as stored, before the activity rules are applied."""
+    """One key of one entity as stored, before the activity rules are applied.
+
+    `as_written` is false for a value the system stores normalized rather than as
+    a person wrote it (an entity's `canonical_name`: case-folded and stripped of
+    diacritics). Such a value is a key of the exact name rules (`names`), but never
+    of the mention dictionary: its lower-case spelling would let a one-token
+    organization match a common word.
+    """
 
     entity_id: str
     entity_type: str
@@ -181,6 +243,7 @@ class DirectoryEntry:
     state: str = _ACTIVE
     effective_from: datetime | None = None
     effective_to: datetime | None = None
+    as_written: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,8 +252,10 @@ class SourceInput:
 
     `records` hold the source's structured mentions, one mapping per row (mail:
     `field`, `address`; meeting: `email`, `organizer`, `removed`; standup item:
-    `member`). `text` holds its free text (a transcript, a note). Neither is ever
-    logged.
+    `member`; constraint: `party_role`, `party_kind`, `entity_id`, `label`). `text`
+    holds its raw free text (a transcript, a note) for the speaker rule. `chunks`
+    hold the text the vector index embeds for it, for the mention rule. None is
+    ever logged.
     """
 
     principal_id: str
@@ -199,6 +264,7 @@ class SourceInput:
     link_version: str = ""
     text: str | None = field(default=None, repr=False)
     records: tuple[Record, ...] = field(default=(), repr=False)
+    chunks: tuple[str, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,12 +278,14 @@ class StaleSource:
 
 @dataclass(frozen=True, slots=True)
 class KindCoverage:
-    """Counts only: one kind's indexed sources, linked sources and distinct entities."""
+    """Counts only: one kind's indexed sources, linked sources and distinct entities,
+    and per role `(role, links, distinct entities)`."""
 
     kind: str
     sources: int
     linked_sources: int
     entities: int
+    roles: tuple[tuple[str, int, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True, order=True)
@@ -231,10 +299,16 @@ class Link:
 
 @dataclass(frozen=True, slots=True)
 class Resolution:
-    """The links of one source (sorted, distinct) and its closed counts."""
+    """The links of one source (sorted, distinct) and its closed counts.
+
+    `misses` name, per unlinked outcome, a pseudonym of its normalized key
+    (`entity_mentions.key_digest`), for the counts-only coverage report; never
+    the key itself.
+    """
 
     links: tuple[Link, ...]
     counts: Mapping[str, int]
+    misses: tuple[tuple[str, str], ...] = ()
 
 
 def _email_key(value: str) -> str:
@@ -259,7 +333,9 @@ class DirectoryScope(StrEnum):
 
     A change to a key outside a kind's scope never re-resolves that kind's sources:
     a new email re-links mail and meetings, not transcripts; a new person name the
-    reverse. `NAME` (persons and organizations) is for ELR-1b's mention resolver.
+    reverse. `NAME` (persons and organizations, tokenised as the mention rule
+    reads them, with the stored spelling of every one-token key) is ELR-1b's:
+    constraint parties and mentions.
     """
 
     EMAIL = "email"
@@ -270,18 +346,20 @@ class DirectoryScope(StrEnum):
 @dataclass(frozen=True, slots=True)
 class EntityDirectory:
     """The active keys: email -> entities, name -> {entity: method}, entity -> type,
-    and one digest per `DirectoryScope`."""
+    the mention dictionary, and one digest per `DirectoryScope`."""
 
     emails: Mapping[str, frozenset[str]]
     names: Mapping[str, Mapping[str, LinkMethod]]
     entity_types: Mapping[str, str]
     digests: Mapping[DirectoryScope, str]
+    mentions: MentionIndex
 
     @classmethod
     def build(cls, entries: Iterable[DirectoryEntry], now: datetime) -> EntityDirectory:
         emails: dict[str, set[str]] = {}
         names: dict[str, dict[str, LinkMethod]] = {}
         types: dict[str, str] = {}
+        spelled: list[tuple[str, str, str, str]] = []
         for entry in entries:
             if not _in_effect(entry, now) or not entry.value.strip():
                 continue
@@ -289,10 +367,15 @@ class EntityDirectory:
             if entry.key_kind is KeyKind.EMAIL:
                 emails.setdefault(_email_key(entry.value), set()).add(entry.entity_id)
                 continue
+            if entry.as_written:
+                spelled.append(
+                    (entry.entity_id, entry.entity_type, entry.value, _METHOD[entry.key_kind].value)
+                )
             held = names.setdefault(name_key(entry.value), {})
             # A name and an alias of one entity: the name is the stronger rule.
             if held.get(entry.entity_id) is not LinkMethod.NAME_EXACT:
                 held[entry.entity_id] = _METHOD[entry.key_kind]
+        mentions = MentionIndex.build(spelled, strongest=LinkMethod.NAME_EXACT.value)
         return cls(
             emails=MappingProxyType({k: frozenset(v) for k, v in emails.items()}),
             names=MappingProxyType({k: MappingProxyType(v) for k, v in names.items()}),
@@ -301,14 +384,25 @@ class EntityDirectory:
                 {
                     DirectoryScope.EMAIL: _email_digest(emails),
                     DirectoryScope.PERSON_NAME: _name_digest(names, types, persons_only=True),
-                    DirectoryScope.NAME: _name_digest(names, types, persons_only=False),
+                    DirectoryScope.NAME: _mention_digest(mentions),
                 }
             ),
+            mentions=mentions,
         )
 
     def digest_for(self, kind: SemanticSourceKind) -> str:
-        """The digest of the scope `kind`'s registered resolver reads."""
-        return self.digests[RESOLVERS[kind].scope]
+        """The digest of the scope(s) `kind`'s registered rules read.
+
+        One scope: that scope's digest, unchanged from ELR-1. Several: a digest of
+        each scope's name and digest, so a change in any of them moves it.
+        """
+        scopes = tuple(dict.fromkeys(rule.scope for rule in RESOLVERS[kind]))
+        if len(scopes) == 1:
+            return self.digests[scopes[0]]
+        digest = hashlib.sha256(f"{RESOLVER_VERSION}\x1ecombined".encode())
+        for scope in scopes:
+            digest.update(f"\x1e{scope}\x1f{self.digests[scope]}".encode())
+        return digest.hexdigest()
 
 
 def _email_digest(emails: Mapping[str, set[str]]) -> str:
@@ -337,6 +431,23 @@ def _name_digest(
     return digest.hexdigest()
 
 
+def _mention_digest(index: MentionIndex) -> str:
+    """The `name` scope: every tokenised key of every person and organization, its
+    holders' types and methods, and the stored spellings of one-token keys (the
+    case-sensitive organization rule reads them)."""
+    digest = hashlib.sha256(
+        f"{RESOLVER_VERSION}\x1e{DirectoryScope.NAME}\x1e{MENTION_RULES_VERSION}".encode()
+    )
+    for key in sorted(index.keys):
+        held = sorted(
+            f"{entity}={index.entity_types.get(entity, '')}={method}"
+            for entity, method in index.keys[key].items()
+        )
+        spellings = ",".join(sorted(index.spellings.get(key, ())))
+        digest.update(f"\x1e{key}\x1f{','.join(held)}\x1f{spellings}".encode())
+    return digest.hexdigest()
+
+
 class LinkCollector:
     """The shared exact rules a resolver composes, and its links and counts so far."""
 
@@ -344,6 +455,12 @@ class LinkCollector:
         self.directory = directory
         self._links: dict[tuple[str, LinkRole], LinkMethod] = {}
         self.counts: Counter[str] = Counter()
+        self._misses: list[tuple[str, str]] = []
+
+    def miss(self, outcome: str, key: str) -> None:
+        """Count one unlinked outcome, remembering only a pseudonym of its key."""
+        self.counts[outcome] += 1
+        self._misses.append((outcome, key_digest(key)))
 
     def add(self, entity_id: str, role: LinkRole, method: LinkMethod) -> None:
         """One link; the same entity and role twice keeps the stronger method."""
@@ -373,16 +490,41 @@ class LinkCollector:
             held = self.directory.names.get(key, {})
             hits = {e: m for e, m in held.items() if self.directory.entity_types.get(e) == _PERSON}
         if not hits:
-            self.counts[unmatched] += 1
+            self.miss(unmatched, key)
         elif len(hits) > 1:
-            self.counts["ambiguous"] += 1
+            self.miss("ambiguous", key)
         else:
             ((entity_id, method),) = hits.items()
             self.add(entity_id, role, method)
 
+    def party(self, label: str) -> tuple[str, LinkMethod] | None:
+        """The one active person or organization a party label names exactly, else
+        `None` after counting `ambiguous` or `unresolved_party`.
+
+        The label's `phrase_key` against every tokenised key; a person needs at
+        least `MIN_NAME_TOKENS` tokens, an organization any.
+        """
+        key = phrase_key(label)
+        width = len(phrase_tokens(label))
+        held = self.directory.mentions.keys.get(key, {}) if key else {}
+        types = self.directory.mentions.entity_types
+        eligible = [e for e in held if types.get(e) != _PERSON or width >= MIN_NAME_TOKENS]
+        if not eligible:
+            self.miss("unresolved_party", key)
+            return None
+        if len(held) > 1:
+            self.miss("ambiguous", key)
+            return None
+        ((entity_id, method),) = held.items()
+        return entity_id, LinkMethod(method)
+
     def resolution(self) -> Resolution:
         links = tuple(sorted(Link(e, r, m) for (e, r), m in self._links.items()))
-        return Resolution(links=links, counts=MappingProxyType(dict(self.counts)))
+        return Resolution(
+            links=links,
+            counts=MappingProxyType(dict(self.counts)),
+            misses=tuple(self._misses),
+        )
 
 
 #: One kind's rule: its loaded input and the directory to its links and counts.
@@ -391,10 +533,13 @@ type KindResolver = Callable[[SourceInput, EntityDirectory], Resolution]
 
 @dataclass(frozen=True, slots=True)
 class KindRule:
-    """A registered kind: its resolver and the directory scope that resolver reads."""
+    """One rule of a registered kind: its resolver, the directory scope it reads, and
+    whether it reads the indexed text (`SourceInput.chunks`) rather than a loader's
+    records or raw text."""
 
     resolver: KindResolver
     scope: DirectoryScope
+    reads_index_text: bool = False
 
 
 def speaker_labels(text: str | None) -> tuple[str, ...]:
@@ -467,24 +612,115 @@ def _members(source: SourceInput, directory: EntityDirectory) -> Resolution:
     return collect.resolution()
 
 
-#: The resolver registry: one rule per linked kind (module docstring).
-RESOLVERS: Final[Mapping[SemanticSourceKind, KindRule]] = MappingProxyType(
+def _parties(source: SourceInput, directory: EntityDirectory) -> Resolution:
+    """Constraint BIC / Responsible parties by exact label (module docstring)."""
+    collect = LinkCollector(directory)
+    seen: set[tuple[LinkRole, str, str, str]] = set()
+    for record in source.records:
+        role = PARTY_ROLES.get(_text(record, "party_role") or "")
+        if role is None:
+            continue
+        kind = _text(record, "party_kind") or ""
+        bound = _text(record, "entity_id") or ""
+        label = _text(record, "label") or ""
+        if (role, kind, bound, phrase_key(label)) in seen:
+            continue
+        seen.add((role, kind, bound, phrase_key(label)))
+        if kind == "principal" or (kind == "entity" and not label.strip()):
+            collect.counts["party_skipped"] += 1
+            continue
+        hit = collect.party(label)
+        if hit is None:
+            continue
+        entity_id, method = hit
+        if kind == "entity" and entity_id != bound:
+            collect.counts["party_skipped"] += 1
+            continue
+        collect.add(entity_id, role, method)
+    return collect.resolution()
+
+
+def _mention_resolver(*, spoken: bool) -> KindResolver:
+    """The dictionary mention rule over the indexed text; `spoken` first removes
+    utterance stamps and speaker labels."""
+
+    def mentions(source: SourceInput, directory: EntityDirectory) -> Resolution:
+        collect = LinkCollector(directory)
+        linked: dict[str, None] = {}
+        ambiguous: dict[str, None] = {}
+        capped = False
+        for chunk in source.chunks:
+            segments = strip_speaker_labels(chunk) if spoken else (chunk,)
+            for segment in segments:
+                for hit in scan(text_tokens(segment), directory.mentions):
+                    if hit.entity_id is None:
+                        ambiguous.setdefault(hit.key, None)
+                        continue
+                    if hit.entity_id not in linked and len(linked) >= MENTION_CAP:
+                        capped = True
+                        continue
+                    linked.setdefault(hit.entity_id, None)
+                    collect.add(hit.entity_id, LinkRole.MENTION, LinkMethod(hit.method))
+        for key in ambiguous:
+            collect.miss("ambiguous", key)
+        if capped:
+            collect.counts["mention_cap"] += 1
+        return collect.resolution()
+
+    return mentions
+
+
+_MENTIONS: Final = KindRule(_mention_resolver(spoken=False), DirectoryScope.NAME, True)
+_SPOKEN_MENTIONS: Final = KindRule(_mention_resolver(spoken=True), DirectoryScope.NAME, True)
+_SPEAKERS: Final = KindRule(_speakers, DirectoryScope.PERSON_NAME)
+
+#: The resolver registry: each linked kind's rules, unioned (module docstring).
+RESOLVERS: Final[Mapping[SemanticSourceKind, tuple[KindRule, ...]]] = MappingProxyType(
     {
-        SemanticSourceKind.COMMUNICATION_MESSAGE: KindRule(_mail, DirectoryScope.EMAIL),
-        SemanticSourceKind.MEETING: KindRule(_meeting, DirectoryScope.EMAIL),
-        SemanticSourceKind.MEETING_TRANSCRIPT: KindRule(_speakers, DirectoryScope.PERSON_NAME),
-        SemanticSourceKind.MEETING_NOTE: KindRule(_speakers, DirectoryScope.PERSON_NAME),
-        SemanticSourceKind.STANDUP_ITEM: KindRule(_members, DirectoryScope.PERSON_NAME),
+        SemanticSourceKind.COMMUNICATION_MESSAGE: (
+            KindRule(_mail, DirectoryScope.EMAIL),
+            _MENTIONS,
+        ),
+        SemanticSourceKind.MEETING: (KindRule(_meeting, DirectoryScope.EMAIL), _MENTIONS),
+        SemanticSourceKind.MEETING_NOTE: (_SPEAKERS, _SPOKEN_MENTIONS),
+        SemanticSourceKind.MEETING_PREP: (_MENTIONS,),
+        SemanticSourceKind.MEETING_TRANSCRIPT: (_SPEAKERS, _SPOKEN_MENTIONS),
+        SemanticSourceKind.CONSTRAINT: (KindRule(_parties, DirectoryScope.NAME), _MENTIONS),
+        SemanticSourceKind.TASK: (_MENTIONS,),
+        SemanticSourceKind.CAPTURE: (_MENTIONS,),
+        SemanticSourceKind.KNOWLEDGE_ASSERTION: (_MENTIONS,),
+        SemanticSourceKind.INTELLIGENCE_ARTIFACT: (_MENTIONS,),
+        SemanticSourceKind.SCHEDULE_ACTIVITY: (_MENTIONS,),
+        SemanticSourceKind.STANDUP_ITEM: (KindRule(_members, DirectoryScope.PERSON_NAME),),
     }
 )
 
 #: The kinds that carry links, in the stored vocabulary's order.
 LINKED_KINDS: Final = tuple(kind for kind in SemanticSourceKind if kind in RESOLVERS)
+#: The kinds one of whose rules reads the indexed text (`SourceInput.chunks`).
+INDEX_TEXT_KINDS: Final = frozenset(
+    kind for kind, rules in RESOLVERS.items() if any(rule.reads_index_text for rule in rules)
+)
 
 
 def resolve(source: SourceInput, directory: EntityDirectory) -> Resolution:
-    """The links one source makes under its kind's registered resolver."""
-    rule = RESOLVERS.get(source.kind)
-    if rule is None:
+    """The union of the links one source makes under its kind's registered rules.
+
+    One `(entity, role)` found by two rules keeps the stronger method; the counts
+    and misses are summed.
+    """
+    rules = RESOLVERS.get(source.kind)
+    if rules is None:
         raise ValueError(f"source kind {source.kind.value} carries no entity links")
-    return rule.resolver(source, directory)
+    if len(rules) == 1:
+        return rules[0].resolver(source, directory)
+    collect = LinkCollector(directory)
+    misses: list[tuple[str, str]] = []
+    for rule in rules:
+        part = rule.resolver(source, directory)
+        for link in part.links:
+            collect.add(link.entity_id, link.role, link.method)
+        collect.counts.update(part.counts)
+        misses.extend(part.misses)
+    merged = collect.resolution()
+    return Resolution(links=merged.links, counts=merged.counts, misses=tuple(misses))

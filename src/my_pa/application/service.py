@@ -19321,9 +19321,11 @@ class ApplicationService:
         through `_HANDLERS` meets the same refusal. `MY_PA_PROJECT_REPORTS_ENABLED`
         is passed through to the `pulse` section, which answers `unavailable` /
         `reads_disabled` without a read when it is off. An unknown or foreign
-        Meeting is listed in `not_found` and never fails the batch. No cursor:
-        a Meeting cut at `per_meeting_limit` says `truncated`, and so does the
-        disclosure.
+        Meeting is listed in `not_found` and never fails the batch. WP-CTXPAGE:
+        a Meeting cut at `per_meeting_limit` says `truncated` and answers its
+        `next_cursor` in its communications section, bound to the caller's
+        grants on the name; the disclosure says truncated, as before, and
+        carries no cursor (a batch may hold several).
         """
         if not self._communications_enabled:
             raise UnsupportedError()
@@ -19346,8 +19348,19 @@ class ApplicationService:
                 automated_senders=self._communications_automated_senders,
             )
         )
+        held = authorization.capability_grants
+        grants = (
+            None
+            if held is None
+            else tuple(
+                (granted.value, None if purpose is None else purpose.value)
+                for granted, purpose in held
+            )
+        )
         with _translated():
-            answer = reads.read(authorization.principal.principal_id, command.context_request())
+            answer = reads.read(
+                authorization.principal.principal_id, command.context_request(), grants=grants
+            )
         truncated = any(context.communications.truncated for context in answer.meetings)
         return _Result(
             payload=meeting_context_payload(answer),

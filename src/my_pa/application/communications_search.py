@@ -88,6 +88,7 @@ from my_pa.domain.communications.coverage import (
 from my_pa.domain.communications.cursor import (
     MAX_CURSOR_CHARACTERS,
     CommunicationsCursor,
+    ContextPosition,
     CursorMalformedError,
     SearchPosition,
     ThreadPosition,
@@ -825,7 +826,10 @@ class CommunicationsReads:
             raise ConflictError(SafeDetail.CURSOR)
         if cursor.scope != scope:
             return False
-        return cursor.position
+        position = cursor.position
+        if isinstance(position, ContextPosition):  # pragma: no cover - `parse` never yields one
+            raise InvalidRequestError(SafeDetail.CURSOR)
+        return position
 
     @staticmethod
     def _scope(grants: Iterable[tuple[str, str | None]] | None) -> str:

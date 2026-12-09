@@ -312,8 +312,26 @@ def test_the_tool_schema_publishes_the_design_bounds() -> None:
     assert schema["required"] == ["meeting_ids"]
     assert schema["additionalProperties"] is False
     properties = schema["properties"]
-    # No cursor: a cut Meeting says `truncated`; the full set is communications.search's.
-    assert set(properties) == {"meeting_ids", "lookback_days", "per_meeting_limit"}
+    # WP-CTXPAGE: a cut Meeting says `truncated` and pages on with its `next_cursor`.
+    assert set(properties) == {"meeting_ids", "lookback_days", "per_meeting_limit", "cursor"}
+    cursor = properties["cursor"]
+    assert (cursor["type"], cursor["minLength"], cursor["maxLength"]) == ("string", 1, 2048)
+    for statement in (
+        "exactly that one Meeting",
+        "cursor_requires_single_meeting",
+        "never split across pages",
+        "only mail stored by then",
+        "may then repeat or be missed",
+        "ingest was still in progress while the first page was read",
+        "re-reads from the first page",
+        "null (unknown, not zero)",
+        "scope_changed_restart_required",
+        "pulse and history null",
+    ):
+        assert statement in cursor["description"], statement
+    limit_text = properties["per_meeting_limit"]["description"]
+    assert "loop while next_cursor is not null" in limit_text
+    assert "null on a continuation page that read nothing" in limit_text
     ids = properties["meeting_ids"]
     assert (ids["type"], ids["minItems"], ids["maxItems"], ids["uniqueItems"]) == (
         "array",
@@ -500,6 +518,8 @@ def test_the_field_descriptions_state_inert_data_and_every_state_and_code() -> N
     (tool,) = [tool for tool in TOOLS if tool.name == CONTEXT.value]
     # MCP publishes the first docstring line only.
     assert "\n" not in (tool.description or "")
+    # WP-CTXPAGE: the one line a client reads says it pages.
+    assert "page on with next_cursor" in (tool.description or "")
     properties = _payload_schema()["properties"]
     ids = properties["meeting_ids"]["description"]
     lookback = properties["lookback_days"]["description"]
@@ -514,7 +534,7 @@ def test_the_field_descriptions_state_inert_data_and_every_state_and_code() -> N
         the communications section, or everything else."""
         if len(path) < 3 or path[:2] != ("meetings", "communications"):
             return ids
-        page = {"messages", "matched_total", "truncated", "status_summary"}
+        page = {"messages", "matched_total", "truncated", "status_summary", "next_cursor"}
         return limit if path[2] in page else lookback
 
     payload = context_payload(_sample_answer())

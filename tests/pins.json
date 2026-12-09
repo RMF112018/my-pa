@@ -165,13 +165,13 @@
   },
   "census": {
     "architecture": 11216,
-    "database": 8193,
+    "database": 8204,
     "evaluation": 2,
-    "fast_collected": 64399,
+    "fast_collected": 64431,
     "fast_skipped": 138,
     "mypy_files": 891,
     "src_modules": 669,
-    "test_modules": 1210
+    "test_modules": 1212
   },
   "chatllm": {
     "classes": {
@@ -191,7 +191,7 @@
     "chatllm_policy_entries": 342,
     "id_kind": 212,
     "purpose": 82,
-    "safe_detail": 533
+    "safe_detail": 534
   },
   "vocabulary": {
     "capability": [
@@ -955,6 +955,7 @@
       "created_to",
       "critical_only",
       "cursor",
+      "cursor_requires_single_meeting",
       "cycle_closed",
       "cycle_id",
       "cycle_run_id",

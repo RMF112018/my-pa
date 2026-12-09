@@ -20,8 +20,18 @@ every page (the record-lineage S3 precedent, `domain/lineage/cursor.py`).
   `scope_changed_restart_required`.
 * `p` is the last emitted item's key in the read's total order:
   - search (section 14): `[tier, rank, overlap, "<instant>", "cmsg_..."]`;
-  - thread view: `["<instant>", "cmsg_..."]`.
+  - thread view: `["<instant>", "cmsg_..."]`;
+  - `meetings.context.read` (WP-CTXPAGE): `[automated, tier, overlap, rank,
+    "<instant>", "cmsg_...", "<read instant>"]`, the last emitted message's
+    key in `meeting_context_rank_v2` (automated is 0 or 1) and the first
+    page's read instant, frozen so every later page reads the same window.
   Instants are RFC 3339 UTC with microseconds (`2026-11-17T12:00:00.000000Z`).
+
+The Meeting context cursor binds its grants on `MEETING_CONTEXT_READS` and,
+in `s`, the digest of the Meeting's resolved inputs (`scope_digest(inputs=)`):
+a changed input set (an edited Meeting, a reclassed title term, other owner
+addresses) re-ranks the set, so the read answers
+`scope_changed_restart_required`. The search and thread formats are unchanged.
 """
 
 from __future__ import annotations
@@ -41,10 +51,13 @@ __all__ = [
     "COMMUNICATIONS_READ_GENERATION",
     "CURSOR_VERSION",
     "MAX_CURSOR_CHARACTERS",
+    "MEETING_CONTEXT_READS",
     "CommunicationsCursor",
+    "ContextPosition",
     "CursorMalformedError",
     "SearchPosition",
     "ThreadPosition",
+    "context_position",
     "cursor_binding",
     "decode_cursor",
     "encode_cursor",
@@ -67,6 +80,9 @@ COMMUNICATIONS_READ_GENERATION: Final = 1
 COMMUNICATIONS_READS: Final = frozenset(
     {"communications.coverage", "communications.read", "communications.search"}
 )
+
+#: WP-CTXPAGE: the read whose grants decide what a Meeting context cursor may continue.
+MEETING_CONTEXT_READS: Final = frozenset({"meetings.context.read"})
 
 _KEYS: Final = frozenset({"v", "b", "s", "p"})
 _BASE64URL: Final = re.compile(r"\A[A-Za-z0-9_-]{1,2048}\Z")
@@ -104,11 +120,32 @@ class ThreadPosition:
     message_id: str
 
 
+@dataclass(frozen=True, slots=True, order=True)
+class ContextPosition:
+    """WP-CTXPAGE: a Meeting context message's key in `meeting_context_rank_v2`.
+
+    `(automated, tier, overlap, rank, message_time, message_id)` is the total
+    order's key (automated ASC, tier ASC, overlap DESC, rank DESC, time DESC,
+    id DESC); `read_at` is the first page's read instant, frozen in the token.
+    """
+
+    automated: bool
+    tier: int
+    overlap: int
+    rank: int
+    message_time: datetime
+    message_id: str
+    read_at: datetime
+
+
+type Position = SearchPosition | ThreadPosition | ContextPosition
+
+
 @dataclass(frozen=True, slots=True)
 class CommunicationsCursor:
     binding: str
     scope: str
-    position: SearchPosition | ThreadPosition
+    position: Position
 
 
 def _canonical_bytes(document: object) -> bytes:
@@ -138,8 +175,12 @@ def parse_instant_token(token: object) -> datetime:
         raise CursorMalformedError("an instant is malformed") from error
 
 
-def grant_digest(grants: Iterable[tuple[str, str | None]] | None) -> str | None:
-    """SHA-256 over the caller's sorted grants on the `communications.*` reads.
+def grant_digest(
+    grants: Iterable[tuple[str, str | None]] | None,
+    *,
+    reads: frozenset[str] = COMMUNICATIONS_READS,
+) -> str | None:
+    """SHA-256 over the caller's sorted grants on `reads` (the `communications.*` reads).
 
     `(capability, purpose)` pairs as stored tokens (a capability-wide grant has
     purpose `None`). `None` for a local caller, which holds no grant set.
@@ -147,17 +188,28 @@ def grant_digest(grants: Iterable[tuple[str, str | None]] | None) -> str | None:
     if grants is None:
         return None
     relevant = sorted(
-        {(granted, purpose) for granted, purpose in grants if granted in COMMUNICATIONS_READS},
+        {(granted, purpose) for granted, purpose in grants if granted in reads},
         key=lambda pair: (pair[0], "" if pair[1] is None else pair[1], pair[1] is None),
     )
     return _sha256([[granted, purpose] for granted, purpose in relevant])
 
 
 def scope_digest(
-    grants_digest: str | None, *, generation: int = COMMUNICATIONS_READ_GENERATION
+    grants_digest: str | None,
+    *,
+    generation: int = COMMUNICATIONS_READ_GENERATION,
+    inputs: str | None = None,
 ) -> str:
-    """`s`: the grant digest and the read generation, together."""
-    return _sha256({"generation": generation, "grant_digest": grants_digest})
+    """`s`: the grant digest and the read generation, together.
+
+    WP-CTXPAGE: `inputs`, the digest of a Meeting context read's resolved
+    inputs, joins them when given; without it the document (and so every
+    search and thread token) is unchanged.
+    """
+    document: dict[str, object] = {"generation": generation, "grant_digest": grants_digest}
+    if inputs is not None:
+        document["inputs"] = inputs
+    return _sha256(document)
 
 
 def cursor_binding(
@@ -179,7 +231,17 @@ def cursor_binding(
     )
 
 
-def _position_document(position: SearchPosition | ThreadPosition) -> list[object]:
+def _position_document(position: Position) -> list[object]:
+    if isinstance(position, ContextPosition):
+        return [
+            int(position.automated),
+            position.tier,
+            position.overlap,
+            position.rank,
+            instant_token(position.message_time),
+            position.message_id,
+            instant_token(position.read_at),
+        ]
     if isinstance(position, SearchPosition):
         return [
             position.tier,
@@ -243,13 +305,28 @@ def thread_position(document: object) -> ThreadPosition:
     )
 
 
-def decode_cursor(
-    token: object, position: Callable[[object], SearchPosition | ThreadPosition]
-) -> CommunicationsCursor:
+def context_position(document: object) -> ContextPosition:
+    """`[automated, tier, overlap, rank, instant, message id, read instant]`; malformed else."""
+    if not isinstance(document, list) or len(document) != 7:
+        raise CursorMalformedError("a context position is malformed")
+    automated, tier, overlap, rank, instant, message_id, read_at = document
+    return ContextPosition(
+        automated=bool(_integer(automated, 0, 1)),
+        tier=_integer(tier, 1, 7),
+        overlap=_integer(overlap, 0, 1_000),
+        rank=_integer(rank, 0, _MAX_RANK),
+        message_time=parse_instant_token(instant),
+        message_id=_message_id(message_id),
+        read_at=parse_instant_token(read_at),
+    )
+
+
+def decode_cursor(token: object, position: Callable[[object], Position]) -> CommunicationsCursor:
     """Shape only: the decoded token, or `CursorMalformedError`.
 
-    `position` is the read's own position parser (`search_position` or
-    `thread_position`). Nothing is compared with a request, Principal or grant.
+    `position` is the read's own position parser (`search_position`,
+    `thread_position` or `context_position`). Nothing is compared with a
+    request, Principal or grant.
     """
     if (
         not isinstance(token, str)

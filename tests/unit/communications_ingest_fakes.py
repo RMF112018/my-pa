@@ -1575,12 +1575,43 @@ class FakeCommunications(CommunicationsRepository):
     ) -> tuple[MeetingContextCandidateRow, ...]:
         self.w.context_calls.append(query)
         ordinals = {meeting.ordinal for meeting in query.meetings}
+        if query.after is not None:
+            return self._context_after(ordinals, query)
         kept: dict[int, int] = {}
         rows: list[MeetingContextCandidateRow] = []
         for row in self.w.context_rows:
             if row.ordinal in ordinals and kept.get(row.ordinal, 0) < query.limit:
                 kept[row.ordinal] = kept.get(row.ordinal, 0) + 1
                 rows.append(row)
+        return tuple(rows)
+
+    def _context_after(
+        self, ordinals: Collection[int], query: MeetingContextCandidateQuery
+    ) -> tuple[MeetingContextCandidateRow, ...]:
+        """WP-CTXPAGE: the canned rows (in their order) after the one the cursor names.
+
+        The canned rows stand for the representatives in rank order; the
+        statement's whole-set ids move to the page's first row, as in SQL.
+        """
+        assert query.after is not None
+        last = query.after[5]
+        rows: list[MeetingContextCandidateRow] = []
+        for ordinal in sorted(ordinals):
+            mine = [row for row in self.w.context_rows if row.ordinal == ordinal]
+            ids = next((row.matched_message_ids for row in mine if row.matched_message_ids), ())
+            names = [row.message_id for row in mine]
+            following = mine[names.index(last) + 1 :] if last in names else mine
+            for n, row in enumerate(following[: query.limit]):
+                rows.append(
+                    replace(
+                        row,
+                        after_total=len(following),
+                        matched_message_ids=ids if n == 0 else (),
+                        after_message_ids=(
+                            tuple(r.message_id for r in following) if n == 0 else ()
+                        ),
+                    )
+                )
         return tuple(rows)
 
     def list_message_identifiers(

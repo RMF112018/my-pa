@@ -2872,6 +2872,31 @@ def _context_order(columns: _Columns) -> tuple[ColumnElement[Any], ...]:
     )
 
 
+def _context_after(
+    columns: _Columns, after: tuple[bool, int, int, int, datetime, str]
+) -> ColumnElement[bool]:
+    """WP-CTXPAGE: strictly after `after` in `_context_order` (its key, column for column).
+
+    automated ASC, tier ASC, overlap DESC, rank DESC, time DESC, id DESC
+    (binary): the last key is unique per Meeting, so the order is total and a
+    seek neither repeats nor skips a representative.
+    """
+    automated, tier, overlap, rank, at, message_id = after
+    # A bound boolean (SQLAlchemy reads a bare `> True` as an `IS` comparison).
+    flag = literal(automated, Boolean)
+    keys: tuple[tuple[ColumnElement[bool], ColumnElement[bool]], ...] = (
+        (columns.automated > flag, columns.automated == flag),
+        (columns.tier > tier, columns.tier == tier),
+        (columns.overlap < overlap, columns.overlap == overlap),
+        (columns.rank < rank, columns.rank == rank),
+        (columns.message_time < at, columns.message_time == at),
+    )
+    following: ColumnElement[bool] = columns.message_id.collate("C") < message_id
+    for beyond, equal in reversed(keys):
+        following = or_(beyond, and_(equal, following))
+    return following
+
+
 def _messages_alias(name: str) -> Table:
     return cast(Table, communication_messages.alias(name))
 
@@ -2935,19 +2960,54 @@ def _context_statement(principal_id: str, query: MeetingContextCandidateQuery) -
         .over(partition_by=representatives.c.ord)
         .label("matched_message_ids"),
     ).subquery("numbered")
-    page = select(numbered).where(numbered.c.position <= query.limit).subquery("page")
+    first_position: ColumnElement[Any]
+    if query.after is None:
+        page = select(numbered).where(numbered.c.position <= query.limit).subquery("page")
+        first_position = page.c.position
+    else:
+        # WP-CTXPAGE: a continuation page seeks strictly after the cursor's key in
+        # the same total order, over the same representatives (the collapse and the
+        # whole-set total and ids above are untouched), and numbers what follows.
+        following = (
+            select(
+                numbered,
+                func.row_number()
+                .over(partition_by=numbered.c.ord, order_by=_context_order(numbered.c))
+                .label("page_position"),
+                func.count().over(partition_by=numbered.c.ord).label("after_total"),
+                # N-1: the representatives after the cursor, for the per-page
+                # `truncated_waiting_on_me`; answered on the page's first row only.
+                func.array_agg(numbered.c.message_id)
+                .over(partition_by=numbered.c.ord)
+                .label("after_message_ids"),
+            )
+            .where(_context_after(numbered.c, query.after))
+            .subquery("following")
+        )
+        page = select(following).where(following.c.page_position <= query.limit).subquery("page")
+        first_position = page.c.page_position
     snippet = case(
         (page_messages.c.body_state.in_(_NO_TEXT_BODY_STATES), literal(None, Text)),
         else_=func.left(page_messages.c.search_text, SNIPPET_CHARACTERS),
     )
     first_only = case(
-        (page.c.position == 1, page.c.matched_message_ids),
+        (first_position == 1, page.c.matched_message_ids),
         else_=literal([], ARRAY(Text)),
     )
+    on_first: list[ColumnElement[Any]] = []
+    if query.after is not None:
+        on_first.append(
+            case(
+                (first_position == 1, page.c.after_message_ids),
+                else_=literal([], ARRAY(Text)),
+            ).label("after_message_ids")
+        )
+    wide = {"matched_message_ids", "after_message_ids"}
     return (
         select(
-            *(column for column in page.c if column.name != "matched_message_ids"),
+            *(column for column in page.c if column.name not in wide),
             first_only.label("matched_message_ids"),
+            *on_first,
             page_messages.c.subject,
             page_messages.c.sender_address,
             page_messages.c.has_attachments,
@@ -3378,9 +3438,33 @@ def _context_parts(principal_id: str, query: MeetingContextCandidateQuery) -> Su
                 ),
             )
         )
+        .where(*_stored_by(principal_id, candidate_messages, query.seen_by))
         .subquery("candidates")
     )
     return candidates
+
+
+def _stored_by(
+    principal_id: str, messages: Table, seen_by: datetime | None
+) -> tuple[ColumnElement[bool], ...]:
+    """WP-CTXPAGE B-1: the message was first stored at or before `seen_by` (none: no bound).
+
+    Its first snapshot's `first_seen_at` (`first_snapshot_id` is NOT NULL, so
+    every message has one). Applied to the candidates, before the conversation
+    collapse and its `conversation_hits` window, so a later reply neither joins
+    the set nor becomes a conversation's representative.
+    """
+    if seen_by is None:
+        return ()
+    snapshots = ingest_snapshots
+    return (
+        exists().where(
+            _mine(snapshots, principal_id),
+            matching_partition_criterion(snapshots, messages),
+            snapshots.c.snapshot_id == messages.c.first_snapshot_id,
+            snapshots.c.first_seen_at <= seen_by,
+        ),
+    )
 
 
 def _to_candidate(row: Row[Any]) -> MeetingContextCandidateRow:
@@ -3416,6 +3500,8 @@ def _to_candidate(row: Row[Any]) -> MeetingContextCandidateRow:
         snippet=row.snippet,
         # WP-MCS; the WP5 equivalence reference's statement predates the column.
         matched_message_ids=tuple(row._mapping.get("matched_message_ids") or ()),
+        after_total=row._mapping.get("after_total"),
+        after_message_ids=tuple(row._mapping.get("after_message_ids") or ()),
     )
 
 

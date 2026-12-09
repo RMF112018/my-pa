@@ -15102,8 +15102,9 @@ _MEETING_CONTEXT_IDS_DESCRIPTION: Final = (
     "rule; count, the distinct addresses found; used, the at most 20 excluded), "
     "status_state (whether every mail status is current, as communications.search says "
     "it: ready; partial_stale, some are stale; or not_computed, no full status pass yet, "
-    "so every status and status_summary is null) and status_stale (how many messages "
-    "lack a current status). Each "
+    "so every status and status_summary is null), status_stale (how many messages "
+    "lack a current status) and page (continuation: this answer continues a cursor; "
+    "cursor_state: null, or scope_changed_restart_required, see cursor). Each "
     "Meeting answers meeting (meeting_id, title, status scheduled or cancelled, "
     "start_at, end_at, timezone_name, meeting_series_id, series_title, project_id, "
     "version, and attendees: attendee_id, display_name, email, entity_id, is_organizer, "
@@ -15207,10 +15208,13 @@ _MEETING_CONTEXT_LOOKBACK_DESCRIPTION: Final = (
     "enrollment, not mail coverage."
 )
 _MEETING_CONTEXT_LIMIT_DESCRIPTION: Final = (
-    "messages: at most this many per Meeting (the cap; there is no cursor and no next "
-    "page: raise this, up to 50, or narrow the lookback), one per conversation "
-    "(conversation_hits counts its matches); matched_total and truncated say what was "
-    "left out. Each "
+    "messages: at most this many per Meeting (the page size, up to 50), one per "
+    "conversation (conversation_hits counts its matches); matched_total counts every "
+    "matched conversation (null on a continuation page that read nothing), "
+    "truncated says more remain after this page, and "
+    "communications.next_cursor (null when none remains) pages through the rest: "
+    "to read every match, call again with that Meeting alone and cursor set to it, "
+    "and loop while next_cursor is not null. Each "
     "message has message_id, message_time, subject, sender_address, conversation_id, "
     "has_attachments, body_state (present, withheld: removed by a privacy screen, empty, "
     "or truncated), tier, participant_overlap (attendees matched), rank (title-term text "
@@ -15252,15 +15256,40 @@ _MEETING_CONTEXT_LIMIT_DESCRIPTION: Final = (
     "null while not computed: conversations_total (equal to matched_total), by_status "
     "(the conversations per final conversation status, every status listed), "
     "without_status (no status stored yet), stale, waiting_on_me_conversations_total "
-    "and truncated_waiting_on_me (a waiting_on_me conversation is not among the "
-    "returned messages: raise per_meeting_limit, or use communications.search with "
-    "status waiting_on_me). Read a message in full with communications.read."
+    "and truncated_waiting_on_me (a waiting_on_me conversation remains after this "
+    "page: page on with next_cursor, or use communications.search with status "
+    "waiting_on_me; false on the last page). Read a message in full with communications.read."
+)
+_MEETING_CONTEXT_CURSOR_DESCRIPTION: Final = (
+    "Paging: a Meeting's communications.next_cursor from an earlier answer, sent with "
+    "meeting_ids holding exactly that one Meeting (else invalid_request "
+    "cursor_requires_single_meeting) and the same lookback_days; per_meeting_limit is "
+    "the page size and may change. The next page continues the same order over the "
+    "matched set as it stood at the first page: its window, and only mail stored by "
+    "then (mail stored later, a reply included, is never added and never moves a "
+    "conversation); a conversation is never split across pages. Exceptions, rare: a "
+    "message already stored that changes between pages (its participants reconciled, "
+    "its body re-screened, or its search text re-derived while a re-derivation is "
+    "running) can be re-ranked, so a conversation may then repeat or be missed; and "
+    "mail whose ingest was still in progress while the first page was read (typically "
+    "a few seconds) can appear on a later page and, rarely, cause one conversation to "
+    "be skipped. A client that needs certainty re-reads from the first page. "
+    "matched_total and status_summary cover that whole set; truncated and "
+    "next_cursor say whether more remain. A continuation page answers the Meeting, "
+    "provider_binding and communications as before, with pulse and history null and "
+    "page.continuation true; when it finds nothing after the cursor, matched_total "
+    "and status_summary are null (unknown, not zero). Another Principal's, another "
+    "Meeting's or another lookback's cursor is conflict cursor; a malformed one "
+    "invalid_request cursor. page.cursor_state scope_changed_restart_required (no "
+    "messages, matched_total and status_summary null) means your grants, the "
+    "Meeting's inputs (attendees, identifiers, title, Project number) or the mail's "
+    "derived search text changed: start again without a cursor."
 )
 
 
 @dataclass(frozen=True, slots=True)
 class ReadMeetingContext:
-    """Read the communications and project-report context of up to 10 of your Meetings.
+    """Read the mail and project-report context of up to 10 Meetings; page on with next_cursor.
 
     For each Meeting: its core and attendees, its provider binding state, the
     messages its attendees, identifiers, Project number and title terms match
@@ -15297,12 +15326,19 @@ class ReadMeetingContext:
                 "default": DEFAULT_PER_MEETING_LIMIT,
                 "description": _MEETING_CONTEXT_LIMIT_DESCRIPTION,
             },
+            "cursor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": COMMUNICATIONS_MAX_CURSOR_CHARACTERS,
+                "description": _MEETING_CONTEXT_CURSOR_DESCRIPTION,
+            },
         }
     )
 
     meeting_ids: tuple[str, ...]
     lookback_days: int = DEFAULT_LOOKBACK_DAYS
     per_meeting_limit: int = DEFAULT_PER_MEETING_LIMIT
+    cursor: str | None = None
 
     def __post_init__(self) -> None:
         ids, _lookback, _limit = check_context_request(self.context_request())
@@ -15317,6 +15353,7 @@ class ReadMeetingContext:
             meeting_ids=self.meeting_ids,
             lookback_days=self.lookback_days,
             per_meeting_limit=self.per_meeting_limit,
+            cursor=self.cursor,
         )
 
 

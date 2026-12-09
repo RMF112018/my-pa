@@ -131,9 +131,76 @@ description text; a body is read with `meetings.read` (the current note head,
 under `meeting_read`). Reports cannot target a Meeting (the closed
 `AssociationTargetKind`), so the history carries none.
 
+**Paging (WP-CTXPAGE).** Each Meeting's communications section answers
+`next_cursor`: non-null exactly when matched representatives remain after its
+page (`truncated`). A cursor is bound to one Meeting, so a batch answer hands
+out one per cut Meeting and each continues with that Meeting alone
+(`meeting_ids` of exactly one, `cursor`; `per_meeting_limit` is the page size
+and may change between pages). The token (`domain/communications/cursor.py`,
+`ContextPosition`) carries the last emitted message's key in the
+`meeting_context_rank_v2` order and the first page's read instant:
+
+* *Order.* `_context_order` is already total -- its last key, the message id
+  (binary), is unique per Meeting after the collapse -- so no tie-breaker is
+  added and no first page changes. A continuation page seeks strictly after the
+  key (`_context_after`), after the collapse: a conversation is one
+  representative row, so it is never split across pages. It costs what the
+  first page costs (the whole matched set is ranked for `matched_total` and
+  the status summary either way), never more.
+* *Freezing (corrective cycle 1, B-1).* Every page reads the first page's
+  window (the read instant is in the token, clamped to no later than the
+  server's now: a client can recompute `b`, so the instant is not trusted to
+  widen the window). And a continuation page admits only messages first
+  stored at or before that instant (their first snapshot's `first_seen_at`;
+  every message has one: `first_snapshot_id` is NOT NULL), **before** the
+  collapse. So mail stored after page 1 -- a new message, or a reply into a
+  conversation not yet emitted -- never joins the set, never replaces a
+  representative and never moves a conversation ahead of the cursor: the pages
+  together are page 1's matched set (`MeetingContextCandidateQuery.seen_by`).
+* *What is not frozen* (stated to clients; corrective cycle 2, Manager
+  rulings D-1 and D-2):
+
+  - a change to a message already stored -- its participants reconciled, its
+    body re-screened, or its search text re-derived while a re-derivation is
+    running (`s` holds the *set* of search-text versions, so it restarts only
+    when that set changes, not as each row converts) -- can still re-rank it
+    between pages, so a conversation may then repeat or be missed;
+  - mail whose ingest transaction was still in progress while page 1 was read
+    (typically a few seconds: the snapshot's `first_seen_at` is stamped when
+    the transaction starts, the messages commit at its end) is admitted on a
+    later page although page 1 never saw it, and can, rarely, become a pending
+    conversation's representative ahead of the cursor, so that conversation is
+    skipped. No snapshot-visibility check is made (ruled out: text only).
+
+  A client that needs certainty re-reads from page 1. A changed Meeting, a
+  changed identifier version or a new search-text version is not this case:
+  it is in `b` or `s` and restarts.
+* *Binding.* `b`: the capability, the Principal, the Meeting id, the lookback,
+  the read instant, the rule versions (address, title terms, ranking, status,
+  self address), the identifier version and the automated senders: another
+  answers `conflict` / `cursor`. `s`: the grants on `meetings.context.read`
+  and the digest of the Meeting's resolved candidate inputs (its keys with
+  their bridged spellings, identifiers, counted and distinctive title terms,
+  Project number and window) and of the Principal's search-text versions (a
+  re-derivation re-ranks): a change answers `page.cursor_state`
+  `scope_changed_restart_required` with no message, `matched_total` and
+  `status_summary` null, and the client restarts without the cursor.
+  Malformed is `invalid_request` / `cursor`. The token carries no secret: a
+  client that recomputes `b` can mint one, but only over its own partition.
+* *A continuation page* answers the Meeting core, attendees, provider binding
+  and the communications section as a first page (`matched_total` and
+  `status_summary` over the frozen matched set; `truncated`: more remain
+  after this page; `status_summary.truncated_waiting_on_me`: a waiting
+  conversation remains after this page, so it is false on the last), with
+  `pulse` and `history` null and `page.continuation` true; neither is read.
+  A continuation page that finds nothing after the cursor answers
+  `matched_total` and `status_summary` null (unknown, never "nothing
+  matched").
+
 **Errors.** A malformed request is `invalid_request` with one SafeDetail token
 naming the field and the rule (WP5-2 V2-3: `meeting_ids_count`,
-`meeting_ids_format`, `lookback_days_range`, `per_meeting_limit_range`; the MCP
+`meeting_ids_format`, `lookback_days_range`, `per_meeting_limit_range`;
+WP-CTXPAGE: `cursor`, `cursor_requires_single_meeting`; the MCP
 boundary adds `meeting_ids_duplicate`). An unknown and a foreign
 Meeting are both listed in `not_found`, indistinguishably, and never fail the
 batch; there is no per-Meeting authorization beyond the Principal partition.
@@ -141,8 +208,10 @@ batch; there is no per-Meeting authorization beyond the Principal partition.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -151,6 +220,7 @@ from typing import Final
 
 from my_pa.application.communications_ingest import communications_source_ids, coverage_facts
 from my_pa.application.communications_search import (
+    SCOPE_CHANGED_RESTART_REQUIRED,
     SNIPPET_CHARACTERS,
     STATUS_NOT_COMPUTED,
     Flags,
@@ -164,7 +234,7 @@ from my_pa.application.communications_search import (
     status_state_of,
     status_view_payload,
 )
-from my_pa.application.errors import InvalidRequestError, SafeDetail
+from my_pa.application.errors import ConflictError, InvalidRequestError, SafeDetail
 from my_pa.application.project_reports_reads import (
     MAX_RFI_NUMBERS,
     RFI_NONE,
@@ -197,6 +267,20 @@ from my_pa.domain.communications.addresses import (
     bridge_pattern,
 )
 from my_pa.domain.communications.coverage import summarize_coverage
+from my_pa.domain.communications.cursor import (
+    MAX_CURSOR_CHARACTERS,
+    MEETING_CONTEXT_READS,
+    CommunicationsCursor,
+    ContextPosition,
+    CursorMalformedError,
+    context_position,
+    cursor_binding,
+    decode_cursor,
+    encode_cursor,
+    grant_digest,
+    instant_token,
+    scope_digest,
+)
 from my_pa.domain.communications.identifiers import (
     IDENTIFIER_VERSION,
     IdentifierKind,
@@ -246,6 +330,7 @@ __all__ = [
     "ContextAttendee",
     "ContextInputs",
     "ContextMessage",
+    "ContextPage",
     "ContextState",
     "ContextStatusSummary",
     "ContextTitleTermClasses",
@@ -386,10 +471,17 @@ class MeetingContextRequest:
     meeting_ids: Sequence[str] = ()
     lookback_days: int = DEFAULT_LOOKBACK_DAYS
     per_meeting_limit: int = DEFAULT_PER_MEETING_LIMIT
+    #: WP-CTXPAGE: a Meeting's `next_cursor`, with exactly that one Meeting.
+    cursor: str | None = None
 
 
 def check_context_request(request: MeetingContextRequest) -> tuple[tuple[str, ...], int, int]:
-    """The deduplicated ids (first occurrence kept) and the two bounds; `invalid_request` else."""
+    """The deduplicated ids (first occurrence kept) and the two bounds; `invalid_request` else.
+
+    WP-CTXPAGE: a cursor is a string of at most `MAX_CURSOR_CHARACTERS`
+    (`cursor`) and only with exactly one Meeting id
+    (`cursor_requires_single_meeting`); its content is checked by the read.
+    """
     value: object = request.meeting_ids
     # WP5-2 V2-3: one token per error, naming the field and the rule it broke.
     if isinstance(value, str) or not isinstance(value, Sequence):
@@ -410,6 +502,12 @@ def check_context_request(request: MeetingContextRequest) -> tuple[tuple[str, ..
     limit: object = request.per_meeting_limit
     if type(limit) is not int or not 1 <= limit <= MAX_PER_MEETING_LIMIT:
         raise InvalidRequestError(SafeDetail.PER_MEETING_LIMIT_RANGE)
+    cursor: object = request.cursor
+    if cursor is not None:
+        if not isinstance(cursor, str) or not 1 <= len(cursor) <= MAX_CURSOR_CHARACTERS:
+            raise InvalidRequestError(SafeDetail.CURSOR)
+        if len(value) != 1:
+            raise InvalidRequestError(SafeDetail.CURSOR_REQUIRES_SINGLE_MEETING)
     return tuple(ids), lookback, limit
 
 
@@ -521,12 +619,16 @@ class CommunicationsContext:
     window: ContextWindow
     inputs: ContextInputs
     missing: tuple[MissingInput, ...]
-    matched_total: int
+    #: WP-CTXPAGE: `None` on a continuation page that read nothing (a restart,
+    #: or nothing found after the cursor): unknown, never "nothing matched".
+    matched_total: int | None
     truncated: bool
     messages: tuple[ContextMessage, ...]
     coverage: RangeCoverageView
     #: WP-MCS: `None` while `status_state` is `not_computed`.
     status_summary: ContextStatusSummary | None = None
+    #: WP-CTXPAGE: the token for the page after this one; `None` when none remains.
+    next_cursor: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -590,8 +692,9 @@ class MeetingContext:
     provider_binding_state: ProviderBindingState
     provider_binding: MeetingProviderBindingView | None
     communications: CommunicationsContext
-    pulse: PulseContext = PULSE_READS_DISABLED
-    history: MeetingHistory = NO_HISTORY
+    #: WP-CTXPAGE: `None` on a continuation page (neither is read).
+    pulse: PulseContext | None = PULSE_READS_DISABLED
+    history: MeetingHistory | None = NO_HISTORY
 
 
 @dataclass(frozen=True, slots=True)
@@ -612,6 +715,16 @@ class SelfAddresses:
 
 
 @dataclass(frozen=True, slots=True)
+class ContextPage:
+    """WP-CTXPAGE: whether this answer continues a cursor, and what became of it."""
+
+    continuation: bool = False
+    #: `scope_changed_restart_required` when the cursor's grants or the
+    #: Meeting's resolved inputs changed: no message is answered; restart.
+    cursor_state: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class MeetingContextAnswer:
     meetings: tuple[MeetingContext, ...]
     not_found: tuple[str, ...]
@@ -621,6 +734,15 @@ class MeetingContextAnswer:
     self_addresses: SelfAddresses
     #: WP-MCS: `communications.search`'s `status_state` (and its stale count).
     status_state: StatusState = NOT_COMPUTED
+    page: ContextPage = ContextPage()
+
+
+@dataclass(frozen=True, slots=True)
+class _Continuation:
+    """A decoded cursor whose binding matched: its scope and where to resume."""
+
+    scope: str
+    position: ContextPosition
 
 
 # --- the per-Meeting plan (pure) ---------------------------------------------------------
@@ -841,11 +963,18 @@ def _status_summary(
     `finals`: per representative, its conversation's final status and that
     row's staleness (`status_summary(finals_of=...)`). Each matched
     conversation has exactly one representative, so counting the
-    representatives counts the conversations; and the page is the first of
-    them, so a waiting conversation is returned exactly when its
-    representative is.
+    representatives counts the conversations.
+
+    WP-CTXPAGE (corrective cycle 1, N-1): `truncated_waiting_on_me` is per
+    page: a waiting conversation remains *after* this page. The page is the
+    first of the representatives after the cursor (`after_message_ids` on a
+    continuation, the whole set on a first page), so one remains exactly when
+    fewer waiting ones are returned than wait after the cursor.
     """
     matched = page[0].matched_message_ids if page else ()
+    following = matched
+    if page and page[0].after_total is not None:
+        following = page[0].after_message_ids
     # WP-MCS C1 (F-1): counted by value (a C loop over the matched set), not per id.
     counted = Counter(map(finals.get, matched))
     by_status = dict.fromkeys((status.value for status in MailStatus), 0)
@@ -858,12 +987,14 @@ def _status_summary(
         by_status[final] += count
         stale += count if is_stale else 0
     waiting = MailStatus.WAITING_ON_ME.value
-    # The page is the first of the representatives, so a waiting conversation was
-    # cut exactly when fewer waiting ones are returned than are matched.
-    returned_waiting = sum(
-        1 for row in page if (finals.get(row.message_id) or ("", False))[0] == waiting
-    )
-    truncated = by_status[waiting] > returned_waiting
+
+    def waits(message_id: str) -> bool:
+        return (finals.get(message_id) or ("", False))[0] == waiting
+
+    # The page is the first of the representatives after the cursor, so a waiting
+    # conversation remains exactly when fewer are returned than wait after it.
+    returned_waiting = sum(1 for row in page if waits(row.message_id))
+    truncated = sum(1 for m in following if waits(m)) > returned_waiting
     return ContextStatusSummary(
         conversations_total=len(matched),
         by_status=by_status,
@@ -945,6 +1076,31 @@ def _pulse(
     )
 
 
+def _inputs_digest(
+    asked: MeetingContextCandidateInput | None, search_text_versions: Sequence[str] = ()
+) -> str:
+    """WP-CTXPAGE: SHA-256 of what one Meeting asks the candidate statement, ordinal aside.
+
+    Everything that decides its candidate set and their order: a change
+    re-ranks the set, so an open cursor restarts (`scope_changed_restart_required`).
+    Corrective cycle 1 (N-3): the Principal's search-text versions too, since a
+    re-derivation rewrites the documents the title rank reads.
+    """
+    document: dict[str, object] = {"search_text_versions": sorted(search_text_versions)}
+    if asked is not None:
+        document |= {
+            "addresses": sorted([spelling, key] for spelling, key in asked.addresses),
+            "distinctive_title_terms": list(asked.distinctive_title_terms),
+            "identifiers": sorted([kind, value] for kind, value in asked.identifiers),
+            "project_number": asked.project_number,
+            "title_terms": list(asked.title_terms),
+            "window_end": instant_token(asked.window_end),
+            "window_start": instant_token(asked.window_start),
+        }
+    canonical = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
 # --- the service -------------------------------------------------------------------------
 
 
@@ -969,12 +1125,74 @@ class MeetingContextReads:
         #: `MY_PA_PROJECT_REPORTS_ENABLED` (ruling D8): off, no `pulse` read is made.
         self._project_reports_enabled = project_reports_enabled
 
-    def read(self, principal_id: str, request: MeetingContextRequest) -> MeetingContextAnswer:
+    def read(
+        self,
+        principal_id: str,
+        request: MeetingContextRequest,
+        *,
+        grants: Iterable[tuple[str, str | None]] | None = None,
+    ) -> MeetingContextAnswer:
+        """The answer; `grants` (the caller's, `None` for a local one) scope its cursors."""
         meeting_ids, lookback_days, limit = check_context_request(request)
         now = self._clock()
+        continuation = None
+        if request.cursor is not None:
+            continuation = self._continuation(
+                principal_id, meeting_ids[0], lookback_days, request.cursor
+            )
         with self._unit_of_work() as unit:
             found = unit.meetings.read_context_inputs(principal_id, meeting_ids)
-            return self._assemble(unit, principal_id, meeting_ids, found, lookback_days, limit, now)
+            return self._assemble(
+                unit,
+                principal_id,
+                meeting_ids,
+                found,
+                lookback_days,
+                limit,
+                now,
+                grants=grants,
+                continuation=continuation,
+            )
+
+    # --- cursors (WP-CTXPAGE; the module docstring's "Paging") ----------------------------
+
+    def _binding(
+        self, principal_id: str, meeting_id: str, lookback_days: int, read_at: datetime
+    ) -> str:
+        """`b`: one Meeting's request, its frozen read instant and every rule that orders it."""
+        return cursor_binding(
+            capability=MEETINGS_CONTEXT_READ,
+            principal_id=principal_id,
+            request={
+                "address_rule": ADDRESS_RULE,
+                "automated_senders": list(self._automated_senders),
+                "lookback_days": lookback_days,
+                "meeting_id": meeting_id,
+                "ranking_rule": RANKING_RULE,
+                "read_at": instant_token(read_at),
+                "self_address_rule": SELF_ADDRESS_RULE,
+                "status_rule": RULE_VERSION,
+                "title_terms_rule": TITLE_TERMS_RULE,
+            },
+            identifier_version=self._identifier_version,
+        )
+
+    def _continuation(
+        self, principal_id: str, meeting_id: str, lookback_days: int, token: str
+    ) -> _Continuation:
+        """The decoded cursor; `invalid_request` / `cursor` or `conflict` / `cursor` else."""
+        try:
+            cursor = decode_cursor(token, context_position)
+        except CursorMalformedError:
+            raise InvalidRequestError(SafeDetail.CURSOR) from None
+        position = cursor.position
+        if not isinstance(position, ContextPosition):  # pragma: no cover - the parser's type
+            raise InvalidRequestError(SafeDetail.CURSOR)
+        if cursor.binding != self._binding(
+            principal_id, meeting_id, lookback_days, position.read_at
+        ):
+            raise ConflictError(SafeDetail.CURSOR)
+        return _Continuation(scope=cursor.scope, position=position)
 
     def read_inputs(
         self,
@@ -1016,8 +1234,20 @@ class MeetingContextReads:
         lookback_days: int,
         limit: int,
         now: datetime,
+        *,
+        grants: Iterable[tuple[str, str | None]] | None = None,
+        continuation: _Continuation | None = None,
     ) -> MeetingContextAnswer:
-        """Everything after the Meeting inputs, inside the caller's unit of work."""
+        """Everything after the Meeting inputs, inside the caller's unit of work.
+
+        WP-CTXPAGE: a continuation reads the window of its first page (the
+        cursor's read instant), never re-reads `pulse` or `history`, and
+        resumes strictly after the cursor's key.
+        """
+        # The window's "now": the first page's read instant on every later page,
+        # never later than this read's own now (N-6: a client can recompute `b`).
+        # It needs no lower clamp: `lookback_window` never inverts a window.
+        read_at = now if continuation is None else min(continuation.position.read_at, now)
         communications = unit.communications
         versions = ContextVersions(
             search_text_versions=communications.list_search_text_versions(principal_id),
@@ -1048,7 +1278,7 @@ class MeetingContextReads:
             _plan(
                 meeting,
                 lookback_days=lookback_days,
-                now=now,
+                now=read_at,
                 self_keys=self_keys,
                 self_state=self_state,
                 bridge_truncated=bridge_truncated,
@@ -1083,6 +1313,31 @@ class MeetingContextReads:
             for ordinal, plan in enumerate(plans)
             if plan.asks
         ]
+        # WP-CTXPAGE `s`: the grants on this read and each Meeting's resolved inputs.
+        held = grant_digest(grants, reads=MEETING_CONTEXT_READS)
+        inputs_of = {meeting.ordinal: meeting for meeting in asked}
+        scopes = [
+            scope_digest(
+                held,
+                inputs=_inputs_digest(inputs_of.get(ordinal), versions.search_text_versions),
+            )
+            for ordinal in range(len(plans))
+        ]
+        cursor_state = None
+        after = None
+        if continuation is not None and plans:
+            if scopes[0] != continuation.scope:
+                cursor_state = SCOPE_CHANGED_RESTART_REQUIRED
+                asked = []
+            position = continuation.position
+            after = (
+                position.automated,
+                position.tier,
+                position.overlap,
+                position.rank,
+                position.message_time,
+                position.message_id,
+            )
         rows: tuple[MeetingContextCandidateRow, ...] = ()
         if asked:
             rows = communications.context_candidates(
@@ -1092,6 +1347,9 @@ class MeetingContextReads:
                     identifier_version=self._identifier_version,
                     limit=limit,
                     automated_senders=self._automated_senders,
+                    after=after,
+                    # B-1: a continuation admits only mail stored by page 1's instant.
+                    seen_by=None if continuation is None else read_at,
                 ),
             )
         lanes: Mapping[str, tuple[tuple[str, str], ...]] = {}
@@ -1128,13 +1386,43 @@ class MeetingContextReads:
             only=frozenset(returned),
         )
         # PULSE-AC-16: everything above is communications; the pulse reads follow.
-        pulse = self._pulse(unit, principal_id, plans, pages)
-        # WP-SERIESCTX: the Meeting-plane history, after both (1 or 2 statements).
-        history = self._history(unit, principal_id, plans, now)
+        # WP-CTXPAGE: a continuation page reads neither (both null).
+        pulse: Sequence[PulseContext | None] = [None] * len(plans)
+        history: Sequence[MeetingHistory | None] = [None] * len(plans)
+        if continuation is None:
+            pulse = self._pulse(unit, principal_id, plans, pages)
+            # WP-SERIESCTX: the Meeting-plane history, after both (1 or 2 statements).
+            history = self._history(unit, principal_id, plans, now)
         contexts = []
         for ordinal, plan in enumerate(plans):
             mine = pages[ordinal]
             total = mine[0].matched_total if mine else 0
+            # N-2: a continuation that read nothing knows no total.
+            unknown = continuation is not None and not mine
+            # On a continuation page, what follows the cursor; else the whole set.
+            remaining = total
+            if mine and mine[0].after_total is not None:
+                remaining = mine[0].after_total
+            next_cursor = None
+            if remaining > len(mine):
+                last = mine[-1]
+                next_cursor = encode_cursor(
+                    CommunicationsCursor(
+                        binding=self._binding(
+                            principal_id, plan.meeting.meeting_id, lookback_days, read_at
+                        ),
+                        scope=scopes[ordinal],
+                        position=ContextPosition(
+                            automated=last.automated,
+                            tier=last.tier,
+                            overlap=last.overlap,
+                            rank=last.rank,
+                            message_time=last.message_time,
+                            message_id=last.message_id,
+                            read_at=read_at,
+                        ),
+                    )
+                )
             contexts.append(
                 MeetingContext(
                     meeting=plan.meeting,
@@ -1146,8 +1434,8 @@ class MeetingContextReads:
                         window=plan.window,
                         inputs=plan.inputs,
                         missing=plan.missing,
-                        matched_total=total,
-                        truncated=total > len(mine),
+                        matched_total=None if unknown else total,
+                        truncated=remaining > len(mine),
                         messages=tuple(
                             _message(
                                 plan,
@@ -1158,7 +1446,12 @@ class MeetingContextReads:
                             for row in mine
                         ),
                         coverage=range_view(summary, plan.window.start, plan.window.end),
-                        status_summary=_status_summary(mine, recorded.finals) if computed else None,
+                        status_summary=(
+                            _status_summary(mine, recorded.finals)
+                            if computed and not unknown
+                            else None
+                        ),
+                        next_cursor=next_cursor,
                     ),
                     pulse=pulse[ordinal],
                     history=history[ordinal],
@@ -1177,6 +1470,7 @@ class MeetingContextReads:
                 used=len(owner.addresses),
             ),
             status_state=status_state,
+            page=ContextPage(continuation=continuation is not None, cursor_state=cursor_state),
         )
 
     def _history(
@@ -1366,6 +1660,7 @@ def _communications_payload(section: CommunicationsContext) -> dict[str, object]
         ],
         "status_summary": _status_summary_payload(section.status_summary),
         "coverage": _range_coverage(section.coverage),
+        "next_cursor": section.next_cursor,
     }
 
 
@@ -1382,7 +1677,9 @@ def _status_summary_payload(summary: ContextStatusSummary | None) -> dict[str, o
     }
 
 
-def _pulse_payload(section: PulseContext) -> dict[str, object]:
+def _pulse_payload(section: PulseContext | None) -> dict[str, object] | None:
+    if section is None:
+        return None
     if section.state is PulseState.NOT_LINKED:
         return {"state": section.state.value}
     if section.state is PulseState.UNAVAILABLE:
@@ -1409,7 +1706,9 @@ def _pulse_payload(section: PulseContext) -> dict[str, object]:
     }
 
 
-def _history_payload(history: MeetingHistory) -> dict[str, object]:
+def _history_payload(history: MeetingHistory | None) -> dict[str, object] | None:
+    if history is None:
+        return None
     return {
         "basis": history.basis.value,
         "occurrences": [
@@ -1507,4 +1806,8 @@ def context_payload(answer: MeetingContextAnswer) -> dict[str, object]:
         },
         "status_state": answer.status_state.state,
         "status_stale": answer.status_state.stale,
+        "page": {
+            "continuation": answer.page.continuation,
+            "cursor_state": answer.page.cursor_state,
+        },
     }

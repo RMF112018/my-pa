@@ -8,13 +8,16 @@ submitted JSON.
 (the page order), `<doc>.pdf` (the document's own PDF, if it has one) and
 `<doc>/<page id>.rm` (one per page with handwriting). The ink set is the sorted
 list of (page id, SHA-256 of that `.rm`). Its digest (`ink_set_sha256`) is the
-SHA-256, as compact JSON, of the page count and of each `.rm`'s (1-based
-position, page id, SHA-256) in position order (0 for a `.rm` of a deleted
-page). Positions are in it on purpose (WP-RMNT-1 corrective cycle 1, D3): the
-design's id-and-hash digest stays equal when a page is inserted before an
-inked page or pages are reordered, and a read's `ink_pages`, PNGs and any
-transcription's page numbers are positional (WP-RMNT-2 appends by position).
-Any such move is a new ink set, so a new version. The ink pages
+SHA-256, as compact JSON, of each `.rm`'s (1-based position, page id, SHA-256)
+in position order (0 for a `.rm` of a deleted page). Positions are in it on
+purpose (WP-RMNT-1 corrective cycle 1, D3): the design's id-and-hash digest
+stays equal when a page is inserted before an inked page or pages are
+reordered, and a read's `ink_pages`, PNGs and any transcription's page numbers
+are positional. Any such move is a new ink set, so a new version. The page
+count is deliberately *not* in it (corrective cycle 2, D4): a page added after
+the last inked page moves no inked page, so it changes nothing a read or a
+transcription refers to, and WP-RMNT-2's append adds exactly such pages. The
+ink pages
 are the 1-based positions, in the document's page order, of the pages that have
 a `.rm`. Both `.content` formats are read:
 
@@ -181,20 +184,14 @@ class InkSet:
         return self.pages[position - 1]
 
 
-def ink_set_digest(
-    ink: Iterable[tuple[str, str]], *, positions: Mapping[str, int], page_count: int
-) -> str:
-    """The digest of the page count and each `.rm`'s (position, page id, SHA-256).
+def ink_set_digest(ink: Iterable[tuple[str, str]], *, positions: Mapping[str, int]) -> str:
+    """The digest of each `.rm`'s (position, page id, SHA-256), in position order.
 
     `positions` maps a live page id to its 1-based position; a `.rm` of a page
     not in it (a deleted page) takes position 0.
     """
     entries = sorted((positions.get(page_id, 0), page_id, digest) for page_id, digest in ink)
-    encoded = json.dumps(
-        {"page_count": page_count, "ink": [list(entry) for entry in entries]},
-        separators=(",", ":"),
-        sort_keys=True,
-    )
+    encoded = json.dumps([list(entry) for entry in entries], separators=(",", ":"))
     return hashlib.sha256(encoded.encode("ascii")).hexdigest()
 
 
@@ -306,7 +303,6 @@ def ink_set(members: Mapping[str, bytes]) -> InkSet:
         sha256=ink_set_digest(
             ink,
             positions={page.page_id: page.position for page in pages},
-            page_count=len(pages),
         ),
         pdf_member=pdf_member if pdf_member in members else None,
     )

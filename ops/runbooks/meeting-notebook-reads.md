@@ -20,9 +20,10 @@ handwriting recognition.
   1. `rmapi stat`. The same document id and `ModifiedClient` as the stored read
      means unchanged: nothing is downloaded.
   2. `rmapi get` downloads the `.rmdoc`. The **ink set** is each page's `.rm`
-     sha256 with its page id and position; its digest, `ink_set_sha256`, also
-     covers the page count, so an inserted or reordered page is a new ink set
-     (a read's pages and transcriptions are positional). No `.rm` files:
+     sha256 with its page id and position, so a page inserted before an inked
+     page, or a reorder, is a new ink set (a read's pages and transcriptions
+     are positional). A page added after the last inked page is not: it moves
+     no ink, and the stored `page_count` stays that of the rendered version. No `.rm` files:
      nothing is stored (`no_ink`). An unchanged ink set (a sync that only moved
      the mtime, or a replaced document with the same pages): the read records
      the new document id and mtime, nothing else.
@@ -38,7 +39,7 @@ handwriting recognition.
      goes `stale`. A copy goes to the files workspace, create-only, at
      `My PA/Notebooks/Annotated/{date}/{notebook}/v{version}/page-NN.png` and
      `{notebook}.annotations.pdf`. A transient NAS failure (`nas_unavailable`,
-     `nas_digest_mismatch`) is retried by later runs, least recently tried
+     `nas_digest_mismatch`, `nas_quota`, `nas_workspace_read_only`) is retried by later runs, least recently tried
      first, so one failing read never holds back the others. Any other refusal
      (for example `nas_exists`: a different file is already at a page path) is
      permanent for that read: it is recorded in `nas_refusal` and the pages are
@@ -55,7 +56,8 @@ handwriting recognition.
   `ink_set_sha256`. A newer ink version answers `conflict` for a new document;
   the same document again answers `replayed` (also after the read went stale).
   The replay key leaves out `transcribed_at`. A read keeps at most 20
-  transcriptions; past that a new one answers `conflict`. The next run exports it to the version folder as
+  transcriptions; past that a new one answers `invalid_request` with detail
+  `limit` (not `conflict`, which tells a client to list again). The next run exports it to the version folder as
   `transcription-{id}.json` and `.md`.
 * **Bounded.** One run stops after `MY_PA_NOTEBOOK_READS_RUN_BUDGET_S` (60 s),
   least recently checked notebooks first. The first `timeout` or `unreachable`

@@ -16597,8 +16597,10 @@ class SubmitNotebookTranscription:
     high/medium/low) and `unreadable` (`page`, `note`); `source_file`,
     `source_sha256`, `transcribed_at` and `transcriber` are optional. A newer
     ink version answers `conflict` (list again); a page that is not an ink page
-    or a document over 256 KB is refused. The same document again answers the
-    stored one (`replayed`). Your client is taken from your sign-in.
+    or a document over 256 KB is refused, and so is a new document once a read
+    holds 20 (`invalid_request`, detail `limit`; do not retry). The same document
+    again answers the stored one (`replayed`). Your client is taken from your
+    sign-in.
     """
 
     capability: ClassVar[Capability] = Capability.NOTEBOOKS_TRANSCRIPTION_SUBMIT

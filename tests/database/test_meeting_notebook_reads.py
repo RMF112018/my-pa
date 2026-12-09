@@ -19,7 +19,7 @@ from sqlalchemy import Engine, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from my_pa.application import meeting_notebook_reads as reads_module
-from my_pa.application.errors import ConflictError, InvalidRequestError, NotFoundError
+from my_pa.application.errors import ConflictError, InvalidRequestError, NotFoundError, SafeDetail
 from my_pa.application.meeting_notebook_reads import (
     NotebookReadSettings,
     NotebookReadsPull,
@@ -386,8 +386,11 @@ def test_a_permanently_refused_page_copy_stops_and_its_transcription_still_expor
     assert service.export(reads.world.mine) == {}
 
 
+@pytest.mark.parametrize(
+    "failure", ["nas_unavailable", "nas_digest_mismatch", "nas_quota", "nas_workspace_read_only"]
+)
 def test_a_transiently_failing_page_copy_rotates_behind_the_others(
-    reads: Reads, monkeypatch: pytest.MonkeyPatch
+    reads: Reads, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     """D1: a retryable failure is retried, but least recently tried first."""
     monkeypatch.setattr(reads_module, "MAX_EXPORTS_PER_RUN", 1)
@@ -396,7 +399,7 @@ def test_a_transiently_failing_page_copy_rotates_behind_the_others(
 
     def flaky(self: NotebookReadsPull, principal_id: str, path: str, data: bytes) -> str:
         if "Synthetic-first" in path and "/page-" in path:
-            return "nas_unavailable"
+            return failure
         return real(self, principal_id, path, data)
 
     monkeypatch.setattr(reads_module.NotebookReadsPull, "_write_once", flaky)
@@ -409,12 +412,12 @@ def test_a_transiently_failing_page_copy_rotates_behind_the_others(
     for read in _pending(reads):
         _submit(reads, read)
     service = reads.service()
-    assert service.export(reads.world.mine) == {"nas_unavailable": 1}
+    assert service.export(reads.world.mine) == {failure: 1}
     assert _read_row(reads, first)["nas_refusal"] is None
     assert _read_row(reads, first)["exported_transcription_id"] is not None
     assert service.export(reads.world.mine) == {"exported": 1}
     assert _read_row(reads, second)["exported_transcription_id"] is not None
-    assert service.export(reads.world.mine) == {"nas_unavailable": 1}
+    assert service.export(reads.world.mine) == {failure: 1}
 
 
 def test_a_replaced_document_with_the_same_ink_is_downloaded_once(reads: Reads) -> None:
@@ -470,6 +473,38 @@ def test_transcriptions_per_read_are_bounded(reads: Reads, monkeypatch: pytest.M
     (read,) = _pending(reads)
     _submit(reads, read, transcription=transcription(text="One"))
     _submit(reads, read, transcription=transcription(text="Two"))
-    with pytest.raises(ConflictError):
+    with pytest.raises(InvalidRequestError) as refused:
         _submit(reads, read, transcription=transcription(text="Three"))
+    assert SafeDetail.LIMIT in refused.value.safe_details
     assert _submit(reads, read, transcription=transcription(text="One"))["replayed"] is True
+
+
+def test_a_page_added_after_the_last_inked_page_leaves_the_read_unchanged(reads: Reads) -> None:
+    """Corrective cycle 2, D4: a trailing page (WP-RMNT-2's append) is not new ink."""
+    reads.puller.set(reads.path, rmdoc(), annotated_pdf(4), "2026-12-07T10:00:00Z")
+    service = reads.service()
+    service.run_due(reads.world.mine)
+    (read,) = _pending(reads)
+    _submit(reads, read)
+    reads.puller.set(
+        reads.path, rmdoc(extra_blank_after=3), annotated_pdf(5), "2026-12-07T11:00:00Z"
+    )
+    reads.puller.calls.clear()
+    counts = dict(service.run_due(reads.world.mine).counts)
+    assert counts["unchanged"] == 1 and "pulled" not in counts
+    assert reads.puller.verbs() == ["stat", "get"]
+    assert _rows(reads.world.engine) == [(1, "transcribed")]
+
+
+def test_a_page_inserted_before_an_inked_page_is_a_new_version(reads: Reads) -> None:
+    """Corrective cycle 2: the positional half of D3 stands."""
+    reads.puller.set(reads.path, rmdoc(), annotated_pdf(4), "2026-12-07T10:00:00Z")
+    service = reads.service()
+    service.run_due(reads.world.mine)
+    reads.puller.set(
+        reads.path, rmdoc(extra_blank_after=0), annotated_pdf(5), "2026-12-07T11:00:00Z"
+    )
+    assert dict(service.run_due(reads.world.mine).counts)["pulled"] == 1
+    assert _rows(reads.world.engine) == [(1, "stale"), (2, "pending")]
+    (read,) = _pending(reads)
+    assert read["ink_pages"] == [3, 5] and read["page_count"] == 5

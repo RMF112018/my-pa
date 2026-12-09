@@ -57,7 +57,7 @@ def test_the_digest_moves_with_any_stroke_and_not_with_order() -> None:
     changed = ink_set(_members(rmdoc(inked={1: b"a", 3: b"b2"})))
     positions = {page.page_id: page.position for page in first.pages}
     assert first.sha256 == again.sha256
-    assert first.sha256 == ink_set_digest(first.ink, positions=positions, page_count=4)
+    assert first.sha256 == ink_set_digest(first.ink, positions=positions)
     assert changed.sha256 != first.sha256
 
 
@@ -69,14 +69,21 @@ def test_the_digest_moves_when_inked_pages_trade_places() -> None:
     assert swapped.sha256 != first.sha256
 
 
-def test_the_digest_moves_when_a_blank_page_is_inserted() -> None:
+def test_the_digest_moves_when_a_blank_page_is_inserted_before_ink() -> None:
     """Corrective cycle 1, D3: a blank page before an inked page shifts its position."""
     first = ink_set(_members(rmdoc(inked={1: b"a"})))
     inserted = ink_set(_members(rmdoc(inked={1: b"a"}, extra_blank_after=0)))
     assert first.ink == inserted.ink
     assert inserted.sha256 != first.sha256
+
+
+def test_a_page_added_after_the_last_inked_page_keeps_the_digest() -> None:
+    """Corrective cycle 2, D4: a trailing page (WP-RMNT-2's append) moves no ink."""
+    first = ink_set(_members(rmdoc(inked={1: b"a"})))
     trailing = ink_set(_members(rmdoc(inked={1: b"a"}, extra_blank_after=3)))
-    assert trailing.ink_pages == first.ink_pages and trailing.sha256 != first.sha256
+    assert len(trailing.pages) == len(first.pages) + 1
+    assert trailing.ink_pages == first.ink_pages
+    assert trailing.sha256 == first.sha256
 
 
 def test_no_ink_is_an_empty_set() -> None:

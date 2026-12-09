@@ -127,9 +127,12 @@ _MAX_MEMBERS: Final = 5_000
 _MAX_ARCHIVE_BYTES: Final = 300_000_000
 #: The most transcriptions one read keeps (a replay of the same content is free).
 MAX_TRANSCRIPTIONS_PER_READ: Final = 20
-#: Page-copy outcomes worth retrying on a later run; any other `nas_*` refusal is
+#: Page-copy outcomes worth retrying on a later run (a full quota or a read-only
+#: workspace can clear without touching the read); any other `nas_*` refusal is
 #: permanent for that read (recorded, never retried; see the runbook to clear it).
-_TRANSIENT_NAS_CODES: Final = frozenset({"nas_unavailable", "nas_digest_mismatch"})
+_TRANSIENT_NAS_CODES: Final = frozenset(
+    {"nas_unavailable", "nas_digest_mismatch", "nas_quota", "nas_workspace_read_only"}
+)
 CIRCUIT_OPEN: Final = timedelta(minutes=5)
 CIRCUIT_REASONS: Final = frozenset({"timeout", "unreachable"})
 _DEFAULT_PENDING_LIMIT: Final = 20
@@ -425,8 +428,10 @@ class NotebookReadsPull:
         if len(ink.ink_pages) > MAX_INK_PAGES:
             return PullOutcome(path, "too_many_ink_pages")
         if current is not None and current.ink_set_sha256 == ink.sha256:
-            # The digest covers page positions and the page count, so equal
-            # digests mean the same ink on the same pages. Record the identity
+            # The digest covers each inked page's position, so equal digests
+            # mean the same ink on the same pages (a page added after the last
+            # inked one is not a change; the stored `page_count` stays that of
+            # the rendered version). Record the identity
             # seen (a replaced document keeps its ink) so the next run is a stat.
             with self._sessions() as store:
                 store.touch_remote(
@@ -784,7 +789,9 @@ def submit_payload(
             }
         _current(read, version)
         if store.transcription_count(principal_id, read_id) >= MAX_TRANSCRIPTIONS_PER_READ:
-            raise ConflictError(SafeDetail.TRANSCRIPTION, SafeDetail.LIMIT)
+            # Not `conflict`: that tells a client to list again, and a newer
+            # listing would not lift this cap. Refused as a request, not retried.
+            raise InvalidRequestError(SafeDetail.TRANSCRIPTION, SafeDetail.LIMIT)
         record = NotebookTranscriptionRecord(
             transcription_id=issue_identifier(IdKind.NOTEBOOK_TRANSCRIPTION),
             read_id=read_id,

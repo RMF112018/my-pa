@@ -109,9 +109,15 @@ def entity_link_pass(
         settings=EntityLinkSettings(
             max_sources=settings.entity_links_max_sources,
             max_seconds=float(settings.entity_links_max_seconds),
+            mention_exclude=_excluded(settings.entity_links_mention_exclude),
+            crowded_organization_persons=settings.entity_links_crowded_organization_persons,
         ),
         clock=clock,
     )
+
+
+def _excluded(value: str) -> frozenset[str]:
+    return frozenset(item for item in value.split(",") if item)
 
 
 def _print(document: Mapping[str, object]) -> None:
@@ -169,9 +175,11 @@ def _read_only(engine: Engine) -> Iterator[SqlEntityLinkStore]:
         raise EntityLinkStoreError("store_failed") from None
 
 
-def _dry_run(store: SqlEntityLinkStore, principal: str, limit: int) -> list[dict[str, object]]:
+def _dry_run(
+    store: SqlEntityLinkStore, principal: str, limit: int, exclude: frozenset[str] = frozenset()
+) -> list[dict[str, object]]:
     """Each linked kind's newest `limit` sources resolved without writing anything."""
-    directory = EntityDirectory.build(store.directory(principal), utc_now())
+    directory = EntityDirectory.build(store.directory(principal), utc_now(), exclude)
     payloads: list[dict[str, object]] = []
     for kind in LINKED_KINDS:
         sources = store.indexed_sources(principal, kind, limit)
@@ -230,7 +238,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         with _read_only(engine) as reader:
             rows = reader.coverage(principal)
-            dry = _dry_run(reader, principal, args.sample) if args.sample else []
+            excluded = _excluded(settings.entity_links_mention_exclude)
+            crowd = settings.entity_links_crowded_organization_persons
+            if crowd > 0:
+                excluded = excluded | reader.crowded_organizations(principal, crowd)
+            dry = _dry_run(reader, principal, args.sample, excluded) if args.sample else []
         for row in coverage_payload(rows):
             _print(row)
         if dry:

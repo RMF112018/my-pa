@@ -93,6 +93,7 @@ from my_pa.infrastructure.persistence.tables import (
     entity_aliases,
     entity_communication_methods,
     entity_names,
+    entity_person_organization_affiliations,
     meeting_attendees,
     meeting_note_versions,
     meeting_transcripts,
@@ -424,6 +425,26 @@ class SqlEntityLinkStore:
         self._connection = connection
 
     # --- the directory --------------------------------------------------------------
+
+    def crowded_organizations(self, principal_id: str, minimum: int) -> frozenset[str]:
+        """The organizations with at least `minimum` distinct active affiliated persons.
+
+        Their people link by email and exact name; the company's own name, said in
+        passing, adds little (ELR-1c).
+        """
+        context = capture_context(principal_id)
+        owner = entity_person_organization_affiliations
+        rows = self._connection.execute(
+            principal_scoped(
+                select(owner.c.organization_entity_id)
+                .where(owner.c.state == _ACTIVE, owner.c.organization_entity_id.is_not(None))
+                .group_by(owner.c.organization_entity_id)
+                .having(func.count(owner.c.person_entity_id.distinct()) >= minimum),
+                owner,
+                context,
+            )
+        )
+        return frozenset(row.organization_entity_id for row in rows)
 
     def directory(self, principal_id: str) -> list[DirectoryEntry]:
         """Every key of every active person or organization (the rules filter again)."""

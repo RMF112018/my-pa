@@ -153,6 +153,7 @@ LINK_COUNTS: Final = (
     "unresolved_party",
     "party_skipped",
     "mention_cap",
+    "mention_redundant",
 )
 
 _ACTIVE: Final = "active"
@@ -355,7 +356,15 @@ class EntityDirectory:
     mentions: MentionIndex
 
     @classmethod
-    def build(cls, entries: Iterable[DirectoryEntry], now: datetime) -> EntityDirectory:
+    def build(
+        cls,
+        entries: Iterable[DirectoryEntry],
+        now: datetime,
+        mention_exclude: frozenset[str] = frozenset(),
+    ) -> EntityDirectory:
+        """The active directory. `mention_exclude` names entities (the owner, the
+        project's own name) that no text mention links to; their emails, names and
+        aliases still resolve by exact participant rules."""
         emails: dict[str, set[str]] = {}
         names: dict[str, dict[str, LinkMethod]] = {}
         types: dict[str, str] = {}
@@ -367,7 +376,7 @@ class EntityDirectory:
             if entry.key_kind is KeyKind.EMAIL:
                 emails.setdefault(_email_key(entry.value), set()).add(entry.entity_id)
                 continue
-            if entry.as_written:
+            if entry.as_written and entry.entity_id not in mention_exclude:
                 spelled.append(
                     (entry.entity_id, entry.entity_type, entry.value, _METHOD[entry.key_kind].value)
                 )
@@ -723,4 +732,20 @@ def resolve(source: SourceInput, directory: EntityDirectory) -> Resolution:
         collect.counts.update(part.counts)
         misses.extend(part.misses)
     merged = collect.resolution()
-    return Resolution(links=merged.links, counts=merged.counts, misses=tuple(misses))
+    links, redundant = _without_redundant_mentions(merged.links)
+    counts = dict(merged.counts)
+    if redundant:
+        counts["mention_redundant"] = redundant
+    return Resolution(links=links, counts=MappingProxyType(counts), misses=tuple(misses))
+
+
+def _without_redundant_mentions(links: tuple[Link, ...]) -> tuple[tuple[Link, ...], int]:
+    """Drop a mention of an entity the source already links by a participant role
+    (sender, recipient, attendee, speaker, member, party): the stronger link says more."""
+    participants = {link.entity_id for link in links if link.role is not LinkRole.MENTION}
+    kept = tuple(
+        link
+        for link in links
+        if link.role is not LinkRole.MENTION or link.entity_id not in participants
+    )
+    return kept, len(links) - len(kept)

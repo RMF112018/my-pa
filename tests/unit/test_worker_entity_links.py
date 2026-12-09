@@ -65,6 +65,9 @@ class _Store:
             raise RuntimeError("private detail")
         return [DirectoryEntry(JO, "person", "active", KeyKind.EMAIL, "jo@example.test")]
 
+    def crowded_organizations(self, principal_id: str, minimum: int) -> frozenset[str]:
+        return frozenset()
+
     def stale_sources(
         self, principal_id: str, digests: Mapping[Kind, str], limit: int
     ) -> list[StaleSource]:

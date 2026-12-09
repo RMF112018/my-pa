@@ -79,6 +79,8 @@ def _read(row: RowMapping) -> NotebookReadRecord:
         updated_at=row["updated_at"],
         meeting_title=row.get("meeting_title"),
         meeting_start_at=row.get("meeting_start_at"),
+        nas_refusal=row["nas_refusal"],
+        export_attempted_at=row["export_attempted_at"],
     )
 
 
@@ -268,11 +270,40 @@ class SqlNotebookReadStore:
         )
 
     def touch_remote(
-        self, principal_id: str, read_id: str, modified_client: str | None, at: datetime
+        self,
+        principal_id: str,
+        read_id: str,
+        document_id: str,
+        modified_client: str | None,
+        at: datetime,
     ) -> None:
-        """The cloud document moved but its ink did not: remember what we saw."""
+        """The cloud document moved (or was replaced) but its ink did not: remember it."""
         self._update(
-            principal_id, read_id, {"remote_modified_client": modified_client, "updated_at": at}
+            principal_id,
+            read_id,
+            {
+                "document_id": document_id,
+                "remote_modified_client": modified_client,
+                "updated_at": at,
+            },
+        )
+
+    def record_export_attempt(
+        self, principal_id: str, read_id: str, at: datetime, *, refusal: str | None
+    ) -> None:
+        """The export pass tried this read; a permanent page-copy refusal stops its retries."""
+        values: dict[str, object] = {"export_attempted_at": at, "updated_at": at}
+        if refusal is not None:
+            values["nas_refusal"] = refusal
+        self._update(principal_id, read_id, values)
+
+    def transcription_count(self, principal_id: str, read_id: str) -> int:
+        return int(
+            self._connection.execute(
+                select(func.count())
+                .select_from(transcriptions)
+                .where(_mine(transcriptions, principal_id), transcriptions.c.read_id == read_id)
+            ).scalar_one()
         )
 
     def set_nas_folder(self, principal_id: str, read_id: str, folder: str, at: datetime) -> None:
@@ -309,7 +340,12 @@ class SqlNotebookReadStore:
         return bool(result.rowcount)
 
     def unexported(self, principal_id: str, *, limit: int) -> tuple[NotebookReadRecord, ...]:
-        """Non-stale reads whose page copy or newest transcription is not on the NAS yet."""
+        """Non-stale reads whose page copy or newest transcription is not on the NAS yet.
+
+        A read whose page copy was refused for good (`nas_refusal`) is due only
+        for a transcription. Least recently tried first, so a read that keeps
+        failing rotates behind the others instead of holding the head.
+        """
         newest = (
             select(transcriptions.c.transcription_id)
             .where(
@@ -325,7 +361,7 @@ class SqlNotebookReadStore:
             .where(
                 _mine(reads, principal_id),
                 reads.c.status != NotebookReadStatus.STALE.value,
-                reads.c.nas_folder.is_(None)
+                (reads.c.nas_folder.is_(None) & reads.c.nas_refusal.is_(None))
                 | (
                     newest.is_not(None)
                     & (
@@ -334,7 +370,11 @@ class SqlNotebookReadStore:
                     )
                 ),
             )
-            .order_by(reads.c.created_at, reads.c.read_id)
+            .order_by(
+                reads.c.export_attempted_at.asc().nulls_first(),
+                reads.c.created_at,
+                reads.c.read_id,
+            )
             .limit(limit)
         ).mappings()
         return tuple(_read(row) for row in rows)

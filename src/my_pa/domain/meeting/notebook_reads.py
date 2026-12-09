@@ -7,8 +7,14 @@ submitted JSON.
 **The ink set** (design T1). A `.rmdoc` is a zip of one document: `<doc>.content`
 (the page order), `<doc>.pdf` (the document's own PDF, if it has one) and
 `<doc>/<page id>.rm` (one per page with handwriting). The ink set is the sorted
-list of (page id, SHA-256 of that `.rm`), and its digest
-(`ink_set_sha256`) is the SHA-256 of that list as compact JSON. The ink pages
+list of (page id, SHA-256 of that `.rm`). Its digest (`ink_set_sha256`) is the
+SHA-256, as compact JSON, of the page count and of each `.rm`'s (1-based
+position, page id, SHA-256) in position order (0 for a `.rm` of a deleted
+page). Positions are in it on purpose (WP-RMNT-1 corrective cycle 1, D3): the
+design's id-and-hash digest stays equal when a page is inserted before an
+inked page or pages are reordered, and a read's `ink_pages`, PNGs and any
+transcription's page numbers are positional (WP-RMNT-2 appends by position).
+Any such move is a new ink set, so a new version. The ink pages
 are the 1-based positions, in the document's page order, of the pages that have
 a `.rm`. Both `.content` formats are read:
 
@@ -175,10 +181,20 @@ class InkSet:
         return self.pages[position - 1]
 
 
-def ink_set_digest(ink: Iterable[tuple[str, str]]) -> str:
-    """The SHA-256 of the sorted (page id, `.rm` SHA-256) list as compact JSON."""
-    ordered = sorted((page_id, digest) for page_id, digest in ink)
-    encoded = json.dumps([list(pair) for pair in ordered], separators=(",", ":"))
+def ink_set_digest(
+    ink: Iterable[tuple[str, str]], *, positions: Mapping[str, int], page_count: int
+) -> str:
+    """The digest of the page count and each `.rm`'s (position, page id, SHA-256).
+
+    `positions` maps a live page id to its 1-based position; a `.rm` of a page
+    not in it (a deleted page) takes position 0.
+    """
+    entries = sorted((positions.get(page_id, 0), page_id, digest) for page_id, digest in ink)
+    encoded = json.dumps(
+        {"page_count": page_count, "ink": [list(entry) for entry in entries]},
+        separators=(",", ":"),
+        sort_keys=True,
+    )
     return hashlib.sha256(encoded.encode("ascii")).hexdigest()
 
 
@@ -287,7 +303,11 @@ def ink_set(members: Mapping[str, bytes]) -> InkSet:
         pages=pages,
         ink=tuple(ink),
         ink_pages=ink_pages,
-        sha256=ink_set_digest(ink),
+        sha256=ink_set_digest(
+            ink,
+            positions={page.page_id: page.position for page in pages},
+            page_count=len(pages),
+        ),
         pdf_member=pdf_member if pdf_member in members else None,
     )
 
@@ -472,9 +492,17 @@ def validate_transcription(document: object, *, ink_pages: Sequence[int]) -> Val
     )
     if len(canonical.encode("utf-8")) > MAX_TRANSCRIPTION_BYTES:
         raise TranscriptionError("too_large", "transcription")
+    # The digest (the replay key) leaves out `transcribed_at`: a client that
+    # restamps the time on a retry replays rather than storing a second row.
+    keyed = json.dumps(
+        {key: value for key, value in canonical_document.items() if key != "transcribed_at"},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
     return ValidTranscription(
         canonical=canonical,
-        sha256=hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+        sha256=hashlib.sha256(keyed.encode("utf-8")).hexdigest(),
         document=canonical_document,
         entry_count=total,
         pages=tuple(sorted(seen)),
@@ -563,6 +591,9 @@ class NotebookReadRecord:
     #: The Meeting's title and start, joined on read for the client listing.
     meeting_title: str | None = None
     meeting_start_at: datetime | None = None
+    #: A permanent refusal of the page copy, and the export pass's last try.
+    nas_refusal: str | None = None
+    export_attempted_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)

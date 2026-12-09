@@ -16257,6 +16257,12 @@ meeting_notebook_reads = Table(
     Column("annotations_sha256", Text, nullable=False),
     Column("nas_folder", Text),
     Column("exported_transcription_id", Text),
+    #: A permanent refusal of the read's page copy (a closed `nas_*` token): the
+    #: export pass stops retrying the pages, and still exports transcriptions.
+    Column("nas_refusal", Text),
+    #: When the export pass last tried this read; it takes the least recently
+    #: tried first, so one failing read never starves the others.
+    Column("export_attempted_at", DateTime(timezone=True)),
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
     PrimaryKeyConstraint("read_id", name="meeting_notebook_reads_pkey"),
@@ -16303,6 +16309,10 @@ meeting_notebook_reads = Table(
         "exported_transcription_id IS NULL OR exported_transcription_id ~ "
         f"'^{IdKind.NOTEBOOK_TRANSCRIPTION.value}_{_IDENTIFIER_SUFFIX}$'",
         name="a_notebook_read_export_is_an_identifier",
+    ),
+    CheckConstraint(
+        "nas_refusal IS NULL OR nas_refusal ~ '^nas_[a-z0-9_]{1,60}$'",
+        name="a_notebook_read_nas_refusal_is_a_token",
     ),
     CheckConstraint("updated_at >= created_at", name="a_notebook_read_updates_after_it_is_made"),
     UniqueConstraint(

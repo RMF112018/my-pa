@@ -158,6 +158,10 @@ ADMISSIBLE_FOREIGN_IMPORTS: Final[frozenset[str]] = frozenset(
         # (`mcp.shared.exceptions.MCPError`, the SDK's error type, not a server).
         "base64",
         "secrets",
+        # WP-RMNT-1 corrective cycle 1: a notebook page image is checked against
+        # its declared SHA-256 before it is answered as an image block.
+        "binascii",
+        "hashlib",
         "mcp.shared.exceptions",
         "collections.abc",
         "contextlib",

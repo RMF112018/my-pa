@@ -211,6 +211,7 @@ def test_the_projection_matches_only_its_own_schema() -> None:
         [_page(_png(1), byte_length=3)],
         [_page(_png(1), media_type="image/jpeg")],
         [_page(_png(1), sha256="x")],
+        [_page(_png(1), sha256="0" * 64)],
         [_page(_png(1), content_base64="")],
         [{"page": 1}],
     ],

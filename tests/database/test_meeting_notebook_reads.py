@@ -18,6 +18,7 @@ import pytest
 from sqlalchemy import Engine, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
+from my_pa.application import meeting_notebook_reads as reads_module
 from my_pa.application.errors import ConflictError, InvalidRequestError, NotFoundError
 from my_pa.application.meeting_notebook_reads import (
     NotebookReadSettings,
@@ -55,8 +56,10 @@ class Puller:
     calls: list[tuple[str, str]] = field(default_factory=list)
     bump_on_geta: bool = False
 
-    def set(self, path: str, archive: bytes, pdf: bytes, modified: str) -> None:
-        self.docs[path] = RemoteDocument("doc-1", 1, modified)
+    def set(
+        self, path: str, archive: bytes, pdf: bytes, modified: str, document_id: str = "doc-1"
+    ) -> None:
+        self.docs[path] = RemoteDocument(document_id, 1, modified)
         self.archives[path] = archive
         self.pdfs[path] = pdf
 
@@ -312,3 +315,161 @@ def test_the_nas_copy_never_overwrites_a_different_file(reads: Reads) -> None:
     assert _rows(reads.world.engine) == [(1, "pending")]
     with reads.world.engine.connect() as connection:
         assert connection.execute(select(meeting_notebook_reads.c.nas_folder)).scalar() is None
+
+
+# ---- corrective cycle 1 -------------------------------------------------------------
+
+
+def _submit(reads: Reads, read: dict[str, object], **overrides: object) -> dict[str, object]:
+    arguments: dict[str, object] = {
+        "client_id": "chatgpt",
+        "read_id": read["read_id"],
+        "version": read["version"],
+        "ink_set_sha256": read["ink_set_sha256"],
+        "transcription": transcription(),
+        "at": AFTER + timedelta(minutes=5),
+    }
+    arguments.update(overrides)
+    return submit_payload(reads.sessions(), reads.world.mine, **arguments)  # type: ignore[arg-type]
+
+
+def _pending(reads: Reads) -> list[dict[str, object]]:
+    listed = pending_payload(reads.sessions(), reads.world.mine, limit=20, cursor=None)
+    return listed["reads"]  # type: ignore[return-value]
+
+
+def _two_pilots(reads: Reads, *, block_first: bool) -> tuple[str, str, Path]:
+    """Two reads of one Meeting, oldest first; optionally a foreign file blocks the first."""
+    first = "/TBR/TBR Standup/20261204-0900-Synthetic-first"
+    second = "/TBR/TBR Standup/20261204-0900-Synthetic-second"
+    day = START.astimezone(ZoneInfo(ZONE)).date().isoformat()
+    blocked = reads.world.root / "My PA/Notebooks/Annotated" / day / "20261204-0900-Synthetic-first"
+    if block_first:
+        (blocked / "v1").mkdir(parents=True)
+        (blocked / "v1" / "page-02.png").write_bytes(b"someone else's file")
+    for path in (first, second):
+        reads.puller.set(path, rmdoc(), annotated_pdf(4), "2026-12-04T10:00:00Z")
+        reads.now += timedelta(seconds=1)
+        assert reads.service().pull_now(reads.world.mine, reads.meeting_id, path).code == "pulled"
+    return first, second, blocked / "v1"
+
+
+def _read_row(reads: Reads, path: str) -> dict[str, object]:
+    with reads.world.engine.connect() as connection:
+        return dict(
+            connection.execute(
+                select(meeting_notebook_reads).where(meeting_notebook_reads.c.remote_path == path)
+            )
+            .mappings()
+            .one()
+        )
+
+
+def test_a_permanently_refused_page_copy_stops_and_its_transcription_still_exports(
+    reads: Reads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D1: `nas_exists` is recorded, never retried, and never holds the export head."""
+    monkeypatch.setattr(reads_module, "MAX_EXPORTS_PER_RUN", 1)
+    first, second, blocked = _two_pilots(reads, block_first=True)
+    assert _read_row(reads, first)["nas_folder"] is None
+    for read in _pending(reads):
+        _submit(reads, read)
+    service = reads.service()
+    service.export(reads.world.mine)
+    service.export(reads.world.mine)
+    row = _read_row(reads, first)
+    assert row["nas_refusal"] == "nas_exists" and row["export_attempted_at"] is not None
+    assert row["exported_transcription_id"] is not None
+    assert _read_row(reads, second)["exported_transcription_id"] is not None
+    assert len(list(blocked.glob("transcription-*.json"))) == 1
+    assert (blocked / "page-02.png").read_bytes() == b"someone else's file"
+    assert service.export(reads.world.mine) == {}
+
+
+def test_a_transiently_failing_page_copy_rotates_behind_the_others(
+    reads: Reads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D1: a retryable failure is retried, but least recently tried first."""
+    monkeypatch.setattr(reads_module, "MAX_EXPORTS_PER_RUN", 1)
+    first, second, _ = _two_pilots(reads, block_first=False)
+    real = reads_module.NotebookReadsPull._write_once
+
+    def flaky(self: NotebookReadsPull, principal_id: str, path: str, data: bytes) -> str:
+        if "Synthetic-first" in path and "/page-" in path:
+            return "nas_unavailable"
+        return real(self, principal_id, path, data)
+
+    monkeypatch.setattr(reads_module.NotebookReadsPull, "_write_once", flaky)
+    with reads.world.engine.begin() as connection:
+        connection.execute(
+            meeting_notebook_reads.update()
+            .where(meeting_notebook_reads.c.remote_path == first)
+            .values(nas_folder=None)
+        )
+    for read in _pending(reads):
+        _submit(reads, read)
+    service = reads.service()
+    assert service.export(reads.world.mine) == {"nas_unavailable": 1}
+    assert _read_row(reads, first)["nas_refusal"] is None
+    assert _read_row(reads, first)["exported_transcription_id"] is not None
+    assert service.export(reads.world.mine) == {"exported": 1}
+    assert _read_row(reads, second)["exported_transcription_id"] is not None
+    assert service.export(reads.world.mine) == {"nas_unavailable": 1}
+
+
+def test_a_replaced_document_with_the_same_ink_is_downloaded_once(reads: Reads) -> None:
+    """D2: the new document id is recorded, so the next run is a stat only."""
+    reads.puller.set(reads.path, rmdoc(), annotated_pdf(4), "2026-12-07T10:00:00Z")
+    service = reads.service()
+    service.run_due(reads.world.mine)
+    reads.puller.set(
+        reads.path, rmdoc(), annotated_pdf(4), "2026-12-07T12:00:00Z", document_id="doc-2"
+    )
+    reads.puller.calls.clear()
+    assert dict(service.run_due(reads.world.mine).counts) == {"unchanged": 1}
+    assert reads.puller.verbs() == ["stat", "get"]
+    reads.puller.calls.clear()
+    assert dict(service.run_due(reads.world.mine).counts) == {"unchanged": 1}
+    assert reads.puller.verbs() == ["stat"]
+    assert _rows(reads.world.engine) == [(1, "pending")]
+
+
+def test_pages_that_trade_places_are_a_new_version(reads: Reads) -> None:
+    """D3: same strokes and ink positions, but a different page at each: re-pulled."""
+    reads.puller.set(reads.path, rmdoc(), annotated_pdf(4), "2026-12-07T10:00:00Z")
+    service = reads.service()
+    service.run_due(reads.world.mine)
+    reads.puller.set(reads.path, rmdoc(swap=(1, 3)), annotated_pdf(4), "2026-12-07T11:00:00Z")
+    assert dict(service.run_due(reads.world.mine).counts)["pulled"] == 1
+    assert _rows(reads.world.engine) == [(1, "stale"), (2, "pending")]
+
+
+def test_a_replayed_submit_on_a_stale_read_answers_replayed(reads: Reads) -> None:
+    """N4: a retry of a submit that landed before a newer version is not a conflict."""
+    reads.puller.set(reads.path, rmdoc(), annotated_pdf(4), "2026-12-07T10:00:00Z")
+    service = reads.service()
+    service.run_due(reads.world.mine)
+    (read,) = _pending(reads)
+    stored = _submit(reads, read)
+    reads.puller.set(
+        reads.path, rmdoc(inked={1: b"ink-one", 3: b"more"}), annotated_pdf(4), "2026-12-07T11:00Z"
+    )
+    service.run_due(reads.world.mine)
+    again = _submit(reads, read)
+    assert again["replayed"] is True and again["status"] == "stale"
+    assert again["transcription_id"] == stored["transcription_id"]
+    with pytest.raises(ConflictError):
+        _submit(reads, read, transcription=transcription(text="Something new"))
+
+
+def test_transcriptions_per_read_are_bounded(reads: Reads, monkeypatch: pytest.MonkeyPatch) -> None:
+    """N5: past the cap a new transcription is refused; a replay still answers."""
+    monkeypatch.setattr(reads_module, "MAX_TRANSCRIPTIONS_PER_READ", 2)
+    reads.puller.set(reads.path, rmdoc(), annotated_pdf(4), "2026-12-07T10:00:00Z")
+    reads.service().run_due(reads.world.mine)
+    (read,) = _pending(reads)
+    _submit(reads, read, transcription=transcription(text="One"))
+    _submit(reads, read, transcription=transcription(text="Two"))
+    with pytest.raises(ConflictError):
+        _submit(reads, read, transcription=transcription(text="Three"))
+    assert _submit(reads, read, transcription=transcription(text="One"))["replayed"] is True

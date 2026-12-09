@@ -128,3 +128,28 @@ def test_the_cli_refuses_without_a_puller(
     )
     assert code == 1
     assert json.loads(capsys.readouterr().out) == {"refused": "puller_unconfigured"}
+
+
+def test_an_archive_past_the_total_cap_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Corrective cycle 1, N6: the summed member sizes are bounded, not only each one."""
+    from my_pa.application import meeting_notebook_reads as module
+    from my_pa.domain.meeting.notebook_reads import NotebookFormatError
+    from tests.notebook_reads_fixtures import rmdoc
+
+    archive = rmdoc()
+    sizes = sorted(len(data) for data in module._archive_members(archive).values())
+    monkeypatch.setattr(module, "_MAX_ARCHIVE_BYTES", sum(sizes) - 1)
+    monkeypatch.setattr(module, "_MAX_MEMBER_BYTES", sizes[-1])
+    with pytest.raises(NotebookFormatError) as refused:
+        module._archive_members(archive)
+    assert refused.value.code == "archive_too_large"
+
+
+def test_an_unexpected_error_logs_a_closed_code() -> None:
+    """Corrective cycle 1, N7: a driver's own `.code` (e.g. `gkpj`) never reaches a log."""
+    from my_pa.application.meeting_notebook_reads import _store_error_code
+
+    class DriverError(Exception):
+        code = "gkpj"
+
+    assert _store_error_code(DriverError()) == "internal_error"

@@ -63,19 +63,24 @@ def rmdoc(
     pdf: bytes | None = None,
     deleted: Sequence[int] = (),
     extra_blank_after: int | None = None,
+    swap: tuple[int, int] | None = None,
 ) -> bytes:
     """A synthetic `.rmdoc` of `pages` PDF pages; `inked` maps 0-based page -> `.rm` bytes.
 
     `deleted` marks those 0-based pages deleted (format 2); `extra_blank_after`
-    inserts a blank tablet page (no PDF page) after that 0-based page.
+    inserts a blank tablet page (no PDF page) after that 0-based page; `swap`
+    exchanges the tablet order of two 0-based pages (format 2).
     """
     inked = dict(inked if inked is not None else {1: b"ink-one", 3: b"ink-three"})
     ids = list(PAGE_IDS[:pages])
+    order = list(range(pages))
+    if swap is not None:
+        order[swap[0]], order[swap[1]] = order[swap[1]], order[swap[0]]
     entries: list[dict[str, object]] = []
     for index, page_id in enumerate(ids):
         entry: dict[str, object] = {
             "id": page_id,
-            "idx": {"timestamp": "1:2", "value": f"b{chr(ord('a') + index * 2)}"},
+            "idx": {"timestamp": "1:2", "value": f"b{chr(ord('a') + order[index] * 2)}"},
             "redir": {"timestamp": "1:2", "value": index},
         }
         if index in deleted:

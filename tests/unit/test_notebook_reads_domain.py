@@ -55,8 +55,28 @@ def test_the_digest_moves_with_any_stroke_and_not_with_order() -> None:
     first = ink_set(_members(rmdoc(inked={1: b"a", 3: b"b"})))
     again = ink_set(_members(rmdoc(inked={3: b"b", 1: b"a"})))
     changed = ink_set(_members(rmdoc(inked={1: b"a", 3: b"b2"})))
-    assert first.sha256 == again.sha256 == ink_set_digest(first.ink)
+    positions = {page.page_id: page.position for page in first.pages}
+    assert first.sha256 == again.sha256
+    assert first.sha256 == ink_set_digest(first.ink, positions=positions, page_count=4)
     assert changed.sha256 != first.sha256
+
+
+def test_the_digest_moves_when_inked_pages_trade_places() -> None:
+    """Corrective cycle 1, D3: same strokes, same ink positions, different pages."""
+    first = ink_set(_members(rmdoc(inked={1: b"a", 3: b"b"})))
+    swapped = ink_set(_members(rmdoc(inked={1: b"a", 3: b"b"}, swap=(1, 3))))
+    assert first.ink == swapped.ink and first.ink_pages == swapped.ink_pages == (2, 4)
+    assert swapped.sha256 != first.sha256
+
+
+def test_the_digest_moves_when_a_blank_page_is_inserted() -> None:
+    """Corrective cycle 1, D3: a blank page before an inked page shifts its position."""
+    first = ink_set(_members(rmdoc(inked={1: b"a"})))
+    inserted = ink_set(_members(rmdoc(inked={1: b"a"}, extra_blank_after=0)))
+    assert first.ink == inserted.ink
+    assert inserted.sha256 != first.sha256
+    trailing = ink_set(_members(rmdoc(inked={1: b"a"}, extra_blank_after=3)))
+    assert trailing.ink_pages == first.ink_pages and trailing.sha256 != first.sha256
 
 
 def test_no_ink_is_an_empty_set() -> None:
@@ -88,6 +108,18 @@ def test_a_valid_transcription_is_canonical_and_idempotent() -> None:
     assert first.sha256 == second.sha256
     assert first.entry_count == 1
     assert first.pages == (2,)
+
+
+def test_a_restamped_transcription_has_the_same_replay_key() -> None:
+    """Corrective cycle 1, N5: `transcribed_at` is kept but is not in the digest."""
+    stamped = {**transcription((2,)), "transcribed_at": "2026-12-09T10:00:00Z"}
+    restamped = {**transcription((2,)), "transcribed_at": "2026-12-09T10:05:00Z"}
+    first = validate_transcription(stamped, ink_pages=(2, 4))
+    second = validate_transcription(restamped, ink_pages=(2, 4))
+    assert first.canonical != second.canonical
+    assert first.sha256 == second.sha256
+    edited = validate_transcription(transcription((2,), text="Other"), ink_pages=(2, 4))
+    assert edited.sha256 != first.sha256
 
 
 def test_a_page_that_is_not_an_ink_page_is_refused() -> None:

@@ -79,6 +79,8 @@ _READS_DDL: Final = f"""
       annotations_sha256 TEXT NOT NULL,
       nas_folder TEXT,
       exported_transcription_id TEXT,
+      nas_refusal TEXT,
+      export_attempted_at TIMESTAMP WITH TIME ZONE,
       created_at TIMESTAMP WITH TIME ZONE NOT NULL,
       updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
       CONSTRAINT meeting_notebook_reads_pkey PRIMARY KEY (read_id),
@@ -109,6 +111,8 @@ _READS_DDL: Final = f"""
         length(nas_folder) BETWEEN 1 AND 1024),
       CONSTRAINT a_notebook_read_export_is_an_identifier CHECK (exported_transcription_id IS
         NULL OR exported_transcription_id ~ '^nbtx_[A-Za-z0-9]{{8,64}}$'),
+      CONSTRAINT a_notebook_read_nas_refusal_is_a_token CHECK (nas_refusal IS NULL OR
+        nas_refusal ~ '^nas_[a-z0-9_]{{1,60}}$'),
       CONSTRAINT a_notebook_read_updates_after_it_is_made CHECK (updated_at >= created_at),
       CONSTRAINT meeting_notebook_reads_principal_read_is_unique UNIQUE (principal_id, read_id),
       CONSTRAINT one_notebook_read_per_path_and_version UNIQUE (principal_id, remote_path,

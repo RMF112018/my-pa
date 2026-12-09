@@ -101,6 +101,7 @@ __all__ = [
     "LOCAL_OPERATOR_CLIENT",
     "MAX_EXPORTS_PER_RUN",
     "MAX_NOTEBOOKS_PER_RUN",
+    "MAX_TRANSCRIPTIONS_PER_READ",
     "NotebookPageRenderer",
     "NotebookReadSettings",
     "NotebookReadStore",
@@ -119,9 +120,16 @@ LOCAL_OPERATOR_CLIENT: Final = "local_operator"
 #: The most notebooks one run considers, and the most reads one run copies to the NAS.
 MAX_NOTEBOOKS_PER_RUN: Final = 200
 MAX_EXPORTS_PER_RUN: Final = 10
-#: The largest `.rmdoc` member the pull reads, and the members it reads at most.
+#: The largest `.rmdoc` member the pull reads, the members it reads at most, and
+#: the most bytes it decompresses from one archive in all.
 _MAX_MEMBER_BYTES: Final = 100_000_000
 _MAX_MEMBERS: Final = 5_000
+_MAX_ARCHIVE_BYTES: Final = 300_000_000
+#: The most transcriptions one read keeps (a replay of the same content is free).
+MAX_TRANSCRIPTIONS_PER_READ: Final = 20
+#: Page-copy outcomes worth retrying on a later run; any other `nas_*` refusal is
+#: permanent for that read (recorded, never retried; see the runbook to clear it).
+_TRANSIENT_NAS_CODES: Final = frozenset({"nas_unavailable", "nas_digest_mismatch"})
 CIRCUIT_OPEN: Final = timedelta(minutes=5)
 CIRCUIT_REASONS: Final = frozenset({"timeout", "unreachable"})
 _DEFAULT_PENDING_LIMIT: Final = 20
@@ -146,8 +154,17 @@ class NotebookReadStore(Protocol):
         read_pages: Sequence[NotebookReadPage],
     ) -> None: ...
     def touch_remote(
-        self, principal_id: str, read_id: str, modified_client: str | None, at: datetime
+        self,
+        principal_id: str,
+        read_id: str,
+        document_id: str,
+        modified_client: str | None,
+        at: datetime,
     ) -> None: ...
+    def record_export_attempt(
+        self, principal_id: str, read_id: str, at: datetime, *, refusal: str | None
+    ) -> None: ...
+    def transcription_count(self, principal_id: str, read_id: str) -> int: ...
     def set_nas_folder(
         self, principal_id: str, read_id: str, folder: str, at: datetime
     ) -> None: ...
@@ -227,10 +244,10 @@ class PullReport:
 
 
 def _store_error_code(error: Exception) -> str:
+    """A closed code for a log line: the delivery error's own, else `internal_error`."""
     if isinstance(error, NotebookDeliveryError):
         return error.code
-    code = getattr(error, "code", None)
-    return code if isinstance(code, str) and code.isidentifier() else "internal_error"
+    return "internal_error"
 
 
 def _archive_members(archive: bytes) -> dict[str, bytes]:
@@ -241,11 +258,13 @@ def _archive_members(archive: bytes) -> dict[str, bytes]:
             if len(infos) > _MAX_MEMBERS:
                 raise NotebookFormatError("archive_too_large")
             members: dict[str, bytes] = {}
+            total = 0
             for info in infos:
                 name = info.filename
                 if info.is_dir() or not name.endswith((".content", ".pdf", ".rm")):
                     continue
-                if info.file_size > _MAX_MEMBER_BYTES:
+                total += info.file_size
+                if info.file_size > _MAX_MEMBER_BYTES or total > _MAX_ARCHIVE_BYTES:
                     raise NotebookFormatError("archive_too_large")
                 members[name] = opened.read(info)
             return members
@@ -406,9 +425,16 @@ class NotebookReadsPull:
         if len(ink.ink_pages) > MAX_INK_PAGES:
             return PullOutcome(path, "too_many_ink_pages")
         if current is not None and current.ink_set_sha256 == ink.sha256:
+            # The digest covers page positions and the page count, so equal
+            # digests mean the same ink on the same pages. Record the identity
+            # seen (a replaced document keeps its ink) so the next run is a stat.
             with self._sessions() as store:
                 store.touch_remote(
-                    principal_id, current.read_id, first.modified_client, self._clock()
+                    principal_id,
+                    current.read_id,
+                    first.document_id,
+                    first.modified_client,
+                    self._clock(),
                 )
             return PullOutcome(path, "unchanged", current.read_id, current.version)
         annotations = pull.annotations(path)
@@ -509,17 +535,44 @@ class NotebookReadsPull:
         return counts
 
     def _export_one(self, principal_id: str, read: NotebookReadRecord) -> str:
-        folder = read.nas_folder or self._folder(
+        """Copy the pages (unless refused for good), then the newest transcription.
+
+        A failed page copy never holds back the transcription: its files have
+        their own names in the same folder. A permanent refusal is recorded so
+        the pages are not tried again; every attempt is stamped so the pass
+        rotates through failing reads instead of retrying the same ones first.
+        """
+        refusal: str | None = None
+        try:
+            page_code, refusal = self._export_pages(principal_id, read)
+            code = self._export_transcription(principal_id, read)
+            return page_code if code == "exported" and page_code != "exported" else code
+        finally:
+            with self._sessions() as store:
+                store.record_export_attempt(
+                    principal_id, read.read_id, self._clock(), refusal=refusal
+                )
+
+    def _export_folder(self, read: NotebookReadRecord) -> str:
+        return read.nas_folder or self._folder(
             read.meeting_start_at or read.created_at, None, read.notebook_name, read.version
         )
-        if read.nas_folder is None:
-            with self._sessions() as store:
-                stored = store.pages(principal_id, read.read_id, read.ink_pages)
-            code = self._copy_pages(principal_id, folder, stored, read.notebook_name, None)
-            if code != "nas_written":
-                return code
-            with self._sessions() as store:
-                store.set_nas_folder(principal_id, read.read_id, folder, self._clock())
+
+    def _export_pages(self, principal_id: str, read: NotebookReadRecord) -> tuple[str, str | None]:
+        if read.nas_folder is not None or read.nas_refusal is not None:
+            return "exported", None
+        folder = self._export_folder(read)
+        with self._sessions() as store:
+            stored = store.pages(principal_id, read.read_id, read.ink_pages)
+        code = self._copy_pages(principal_id, folder, stored, read.notebook_name, None)
+        if code != "nas_written":
+            return code, (None if code in _TRANSIENT_NAS_CODES else code)
+        with self._sessions() as store:
+            store.set_nas_folder(principal_id, read.read_id, folder, self._clock())
+        return "exported", None
+
+    def _export_transcription(self, principal_id: str, read: NotebookReadRecord) -> str:
+        folder = self._export_folder(read)
         with self._sessions() as store:
             latest = store.latest_transcription(principal_id, read.read_id)
         if latest is None or latest.transcription_id == read.exported_transcription_id:
@@ -699,7 +752,11 @@ def submit_payload(
 ) -> dict[str, object]:
     """`notebooks.transcription.submit`: store one transcription of the current version."""
     with sessions() as store:
-        read = _current(store.read_for_update(principal_id, read_id), version)
+        read = store.read_for_update(principal_id, read_id)
+        if read is None:
+            raise NotFoundError(SafeDetail.READ_ID)
+        if read.version != version:
+            raise ConflictError(SafeDetail.VERSION)
         if read.ink_set_sha256 != ink_set_sha256:
             raise ConflictError(SafeDetail.INK_SET_SHA256)
         try:
@@ -712,6 +769,8 @@ def submit_payload(
             if refusal.code == "too_large":
                 raise InvalidRequestError(SafeDetail.TRANSCRIPTION, SafeDetail.TOO_LARGE) from None
             raise InvalidRequestError(SafeDetail.TRANSCRIPTION) from None
+        # A replay is answered before staleness: a client retrying a submit that
+        # landed before a newer version was pulled sees `replayed`, not a conflict.
         existing = store.transcription_by_digest(principal_id, read_id, valid.sha256)
         if existing is not None:
             return {
@@ -723,6 +782,9 @@ def submit_payload(
                 "document_sha256": existing.document_sha256,
                 "replayed": True,
             }
+        _current(read, version)
+        if store.transcription_count(principal_id, read_id) >= MAX_TRANSCRIPTIONS_PER_READ:
+            raise ConflictError(SafeDetail.TRANSCRIPTION, SafeDetail.LIMIT)
         record = NotebookTranscriptionRecord(
             transcription_id=issue_identifier(IdKind.NOTEBOOK_TRANSCRIPTION),
             read_id=read_id,

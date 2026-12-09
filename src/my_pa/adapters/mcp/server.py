@@ -88,6 +88,9 @@ trust.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
+import hashlib
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -298,8 +301,8 @@ def _notebook_pages_from_result(
     blocks, which follow the text in page order -- and the image blocks. The
     base64 is not duplicated into the text block: a client model reads the
     text, and 4 pages of base64 there would be hundreds of thousands of tokens.
-    A page that matches the schema but not its own length is a sentinel, never
-    a silent text-only success.
+    A page that matches the schema but not its own length or SHA-256 (checked
+    against the decoded bytes) is a sentinel, never a silent text-only success.
     """
     if not isinstance(result, dict):
         return None
@@ -361,6 +364,12 @@ def _notebook_image(
         or byte_length < 1
         or len(content_base64) != ((byte_length + 2) // 3) * 4
     ):
+        return None
+    try:
+        decoded = base64.b64decode(content_base64, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if len(decoded) != byte_length or hashlib.sha256(decoded).hexdigest() != sha256:
         return None
     shown = {
         **page,

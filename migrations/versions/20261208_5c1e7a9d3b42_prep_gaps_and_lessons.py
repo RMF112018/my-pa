@@ -124,7 +124,9 @@ _PREP_GAP_REPORTS_DDL: Final = f"""
 _EVIDENCE_CHECK: Final = (
     "jsonb_typeof(grade_ids) = 'array' AND jsonb_array_length(grade_ids) BETWEEN 1 AND 50 "
     "AND jsonb_typeof(evidence) = 'array' AND jsonb_array_length(evidence) BETWEEN 1 AND 50 "
-    'AND NOT jsonb_path_exists(evidence, \'$[*] ? (@.kind != "span" && @.kind != "find")\')'
+    "AND NOT jsonb_path_exists(evidence, "
+    '\'$[*] ? (!(@.kind == "span" || @.kind == "find") '
+    '|| !exists(@.ref ? (@.type() == "object")))\')'
 )
 #: A payload is one of the structured shapes, never free text.
 _PAYLOAD_CHECK: Final = (
@@ -141,7 +143,8 @@ _PAYLOAD_CHECK: Final = (
     "'open_item', 'rfi', 'risk', 'submittal', 'topic')) "
     "OR (kind = 'prefer_source' AND payload - 'source' = '{}'::jsonb "
     "AND (payload -> 'source' ->> 'side') = 'sharepoint' "
-    "AND (payload -> 'source' ->> 'url') ~ '^https://[^[:space:]]{1,2040}$'))"
+    "AND (payload -> 'source' ->> 'url') ~ '^https://[^[:space:]]+$' "
+    "AND length(payload -> 'source' ->> 'url') <= 2048))"
 )
 
 _PREP_LESSONS_DDL: Final = f"""

@@ -17114,7 +17114,9 @@ _PREP_LESSON_TERM: Final = "^[a-z0-9][a-z0-9._:#/-]{0,63}$"
 PREP_LESSON_EVIDENCE_CHECK: Final = (
     "jsonb_typeof(grade_ids) = 'array' AND jsonb_array_length(grade_ids) BETWEEN 1 AND 50 "
     "AND jsonb_typeof(evidence) = 'array' AND jsonb_array_length(evidence) BETWEEN 1 AND 50 "
-    'AND NOT jsonb_path_exists(evidence, \'$[*] ? (@.kind != "span" && @.kind != "find")\')'
+    "AND NOT jsonb_path_exists(evidence, "
+    '\'$[*] ? (!(@.kind == "span" || @.kind == "find") '
+    '|| !exists(@.ref ? (@.type() == "object")))\')'
 )
 PREP_LESSON_PAYLOAD_CHECK: Final = (
     "jsonb_typeof(payload) = 'object' AND ("
@@ -17130,7 +17132,8 @@ PREP_LESSON_PAYLOAD_CHECK: Final = (
     "'open_item', 'rfi', 'risk', 'submittal', 'topic')) "
     "OR (kind = 'prefer_source' AND payload - 'source' = '{}'::jsonb "
     "AND (payload -> 'source' ->> 'side') = 'sharepoint' "
-    "AND (payload -> 'source' ->> 'url') ~ '^https://[^[:space:]]{1,2040}$'))"
+    "AND (payload -> 'source' ->> 'url') ~ '^https://[^[:space:]]+$' "
+    "AND length(payload -> 'source' ->> 'url') <= 2048))"
 )
 
 #: One my-pa gap search of a settled run (PREPLOOP WP5): its subjects (kind,

@@ -28,6 +28,7 @@ from my_pa.domain.meeting.notebook_reads import (
     NotebookReadStatus,
     NotebookTranscriptionRecord,
 )
+from my_pa.domain.meeting.notebook_writes import NotebookWriteState
 from my_pa.infrastructure.persistence.principal_scope import (
     capture_context,
     matching_partition_criterion,
@@ -35,16 +36,20 @@ from my_pa.infrastructure.persistence.principal_scope import (
     principal_bound_values,
 )
 from my_pa.infrastructure.persistence.tables import (
+    meeting_note_versions,
     meeting_notebook_deliveries,
     meeting_notebook_read_pages,
     meeting_notebook_reads,
     meeting_notebook_transcriptions,
+    meeting_notebook_writes,
+    meeting_transcripts,
     meetings,
 )
 
 __all__ = ["SqlNotebookReadStore"]
 
 reads = meeting_notebook_reads
+writes = meeting_notebook_writes
 pages = meeting_notebook_read_pages
 transcriptions = meeting_notebook_transcriptions
 deliveries = meeting_notebook_deliveries
@@ -81,6 +86,10 @@ def _read(row: RowMapping) -> NotebookReadRecord:
         meeting_start_at=row.get("meeting_start_at"),
         nas_refusal=row["nas_refusal"],
         export_attempted_at=row["export_attempted_at"],
+        meeting_timezone=row.get("meeting_timezone"),
+        appended_transcription_id=row["appended_transcription_id"],
+        appended_first_page=row["appended_first_page"],
+        appended_page_count=row["appended_page_count"],
     )
 
 
@@ -379,6 +388,190 @@ class SqlNotebookReadStore:
         ).mappings()
         return tuple(_read(row) for row in rows)
 
+    # ---- writing back (WP-RMNT-2) ----------------------------------------------------
+
+    def own_page_ids(self, principal_id: str, remote_path: str) -> frozenset[str]:
+        """The page ids my-pa inserted into this notebook (done or under way)."""
+        state = self.write_state(principal_id, remote_path)
+        if state is None:
+            return frozenset()
+        return frozenset(state.summary_page_ids) | frozenset(state.pending_page_ids)
+
+    def write_state(self, principal_id: str, remote_path: str) -> NotebookWriteState | None:
+        row = (
+            self._connection.execute(
+                select(writes).where(
+                    _mine(writes, principal_id), writes.c.remote_path == remote_path
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if row is None:
+            return None
+        return NotebookWriteState(
+            remote_path=row["remote_path"],
+            meeting_id=row["meeting_id"],
+            summary_page_ids=tuple(row["summary_page_ids"]),
+            pending_page_ids=tuple(row["pending_page_ids"]),
+            summary_sha256=row["summary_sha256"],
+            summary_source=row["summary_source"],
+            summary_document_id=row["summary_document_id"],
+            blocked_reason=row["blocked_reason"],
+        )
+
+    def save_write_state(self, principal_id: str, state: NotebookWriteState, at: datetime) -> None:
+        """Insert or replace the notebook's row; `blocked_at` follows `blocked_reason`."""
+        existing = (
+            self._connection.execute(
+                select(
+                    writes.c.blocked_reason,
+                    writes.c.blocked_at,
+                    writes.c.summary_document_id,
+                    writes.c.summary_inserted_at,
+                )
+                .where(_mine(writes, principal_id), writes.c.remote_path == state.remote_path)
+                .with_for_update()
+            )
+            .mappings()
+            .one_or_none()
+        )
+        blocked_at = None
+        if state.blocked_reason is not None:
+            same = existing is not None and existing["blocked_reason"] == state.blocked_reason
+            blocked_at = existing["blocked_at"] if same and existing is not None else at
+        inserted_at = existing["summary_inserted_at"] if existing is not None else None
+        if existing is None or existing["summary_document_id"] != state.summary_document_id:
+            inserted_at = at
+        values: dict[str, object] = {
+            "meeting_id": state.meeting_id,
+            "summary_page_ids": list(state.summary_page_ids),
+            "pending_page_ids": list(state.pending_page_ids),
+            "summary_sha256": state.summary_sha256,
+            "summary_source": state.summary_source,
+            "summary_document_id": state.summary_document_id,
+            "summary_inserted_at": inserted_at if state.summary_document_id else None,
+            "blocked_reason": state.blocked_reason,
+            "blocked_at": blocked_at,
+            "updated_at": at,
+        }
+        if existing is None:
+            self._connection.execute(
+                writes.insert().values(
+                    **_bound(
+                        writes,
+                        principal_id,
+                        {"remote_path": state.remote_path, "created_at": at, **values},
+                    )
+                )
+            )
+            return
+        self._connection.execute(
+            update(writes)
+            .where(_mine(writes, principal_id), writes.c.remote_path == state.remote_path)
+            .values(**values)
+        )
+
+    def transcribed_reads(self, principal_id: str, *, limit: int) -> tuple[NotebookReadRecord, ...]:
+        """Reads waiting for the append step, oldest first."""
+        rows = self._connection.execute(
+            self._reads_with_meeting()
+            .where(
+                _mine(reads, principal_id),
+                reads.c.status == NotebookReadStatus.TRANSCRIBED.value,
+            )
+            .order_by(reads.c.updated_at, reads.c.read_id)
+            .limit(limit)
+        ).mappings()
+        return tuple(_read(row) for row in rows)
+
+    def mark_appended(
+        self,
+        principal_id: str,
+        read_id: str,
+        transcription_id: str,
+        first_page: int,
+        page_count: int,
+        at: datetime,
+    ) -> bool:
+        """`transcribed` -> `appended`, only while `transcription_id` is still its newest."""
+        read = self.read_for_update(principal_id, read_id)
+        latest = self.latest_transcription(principal_id, read_id)
+        if (
+            read is None
+            or read.status is not NotebookReadStatus.TRANSCRIBED
+            or latest is None
+            or latest.transcription_id != transcription_id
+        ):
+            return False
+        self._update(
+            principal_id,
+            read_id,
+            {
+                "status": NotebookReadStatus.APPENDED.value,
+                "reason_code": None,
+                "appended_transcription_id": transcription_id,
+                "appended_first_page": first_page,
+                "appended_page_count": page_count,
+                "appended_at": at,
+                "updated_at": at,
+            },
+        )
+        return True
+
+    def mark_read(
+        self,
+        principal_id: str,
+        read_id: str,
+        status: NotebookReadStatus,
+        reason_code: str | None,
+        at: datetime,
+        *,
+        expected: Sequence[NotebookReadStatus],
+    ) -> bool:
+        """Compare-and-set the status with a closed reason code."""
+        result = self._connection.execute(
+            update(reads)
+            .where(
+                _mine(reads, principal_id),
+                reads.c.read_id == read_id,
+                reads.c.status.in_([state.value for state in expected]),
+            )
+            .values(status=status.value, reason_code=reason_code, updated_at=at)
+        )
+        return bool(result.rowcount)
+
+    def note_versions(
+        self, principal_id: str, meeting_id: str, *, limit: int
+    ) -> tuple[tuple[str, str], ...]:
+        """The Meeting's own note versions, newest first: (note version id, markdown)."""
+        rows = self._connection.execute(
+            select(
+                meeting_note_versions.c.note_version_id, meeting_note_versions.c.content_markdown
+            )
+            .where(
+                _mine(meeting_note_versions, principal_id),
+                meeting_note_versions.c.meeting_id == meeting_id,
+            )
+            .order_by(meeting_note_versions.c.version_number.desc())
+            .limit(limit)
+        )
+        return tuple((row.note_version_id, row.content_markdown) for row in rows)
+
+    def transcript_location(self, principal_id: str, meeting_id: str) -> tuple[str, str] | None:
+        """The Meeting's own current transcript: (workspace id, path)."""
+        row = self._connection.execute(
+            select(meeting_transcripts.c.workspace_id, meeting_transcripts.c.path)
+            .where(
+                _mine(meeting_transcripts, principal_id),
+                meeting_transcripts.c.meeting_id == meeting_id,
+                meeting_transcripts.c.is_current.is_(True),
+            )
+            .order_by(meeting_transcripts.c.version_number.desc())
+            .limit(1)
+        ).first()
+        return None if row is None else (row.workspace_id, row.path)
+
     # ---- the capabilities ------------------------------------------------------------
 
     def _reads_with_meeting(self) -> Any:  # noqa: ANN401 - a Select
@@ -386,6 +579,7 @@ class SqlNotebookReadStore:
             reads,
             meetings.c.title.label("meeting_title"),
             meetings.c.start_at.label("meeting_start_at"),
+            meetings.c.timezone_name.label("meeting_timezone"),
         ).select_from(
             reads.join(
                 meetings,

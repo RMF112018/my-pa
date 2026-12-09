@@ -648,6 +648,7 @@ __all__ = [
     "NotebookDeliveryStatus",
     "NotebookMeetingInput",
     "NotebookPullPort",
+    "NotebookWritePort",
     "Operation",
     "OperationQueue",
     "PortError",
@@ -18089,3 +18090,35 @@ class NotebookPullPort(ABC):
     @abstractmethod
     def annotations(self, path: str) -> bytes:
         """The document as a PDF with its handwriting drawn, one page per document page."""
+
+
+class NotebookWritePort(NotebookPullPort):
+    """Writing typed pages back into a notebook (WP-RMNT-2 T3 and the summary insert).
+
+    Four verbs on top of the pull's, none of which can delete handwriting:
+    `put_content_only` (rmapi `put --content-only`: the document's PDF is
+    replaced, its `.content`, page ids and `.rm` files kept), `put_document`
+    (rmapi `put` of an `.rmdoc`, never `--force`: refused when the name is
+    taken), `move` (rmapi `mv` into an existing folder) and `ensure_folder`.
+    Every failure is `NotebookDeliveryError` with a closed code.
+    """
+
+    @abstractmethod
+    def with_time_left(self, seconds: float) -> NotebookWritePort:
+        """This writer with every call capped at what is left of `seconds` from now."""
+
+    @abstractmethod
+    def put_content_only(self, folder: str, name: str, pdf: bytes) -> None:
+        """Replace the PDF of the existing document `folder/name`, keeping its pages and ink."""
+
+    @abstractmethod
+    def put_document(self, folder: str, name: str, rmdoc: bytes) -> None:
+        """Upload `rmdoc` as a new document `folder/name`; refused if one is there."""
+
+    @abstractmethod
+    def move(self, path: str, folder: str) -> None:
+        """Move the entry at `path` into the existing `folder`, keeping its name."""
+
+    @abstractmethod
+    def ensure_folder(self, folder: str) -> None:
+        """Create `folder` (each missing component) unless it exists."""

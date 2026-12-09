@@ -719,6 +719,8 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
             "meeting_notebook_transcriptions",
         }
     ),
+    # WP-RMNT-2: what my-pa wrote into each notebook.
+    "b5d9f3a7c218": frozenset({"meeting_notebook_writes"}),
 }
 
 #: The union of the two lists above. Stated as a name because two tests compare

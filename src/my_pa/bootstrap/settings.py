@@ -1040,6 +1040,26 @@ class Settings(StrictModel):
     #: `MY_PA_NOTEBOOK_READS_RUN_BUDGET_S`: one pull run's wall-clock budget, so
     #: it never holds the notebook lock long enough to starve the delivery step.
     notebook_reads_run_budget_s: int = Field(default=60, ge=10, le=600)
+    #: WP-RMNT-2: the transcription append step, env `MY_PA_NOTEBOOK_APPEND_ENABLED`.
+    #: Default off. On, the `cycles` plane puts each `transcribed` notebook read's
+    #: transcription at the end of its notebook as typed pages, with rmapi
+    #: `put --content-only` (the document's own PDF plus those pages; never
+    #: `--force`), replacing the pages of an earlier transcription, and checks
+    #: the handwriting is unchanged before and after. Uses the delivery step's
+    #: rmapi credential, fonts, per-call timeout and lock.
+    notebook_append_enabled: bool = False
+    #: WP-RMNT-2: the Plaud summary insert, env `MY_PA_NOTEBOOK_SUMMARY_INSERT_ENABLED`.
+    #: Default off. On, the `cycles` plane puts the Meeting's own Plaud summary in
+    #: front of each delivered notebook (15 minutes to 7 days after its end) by
+    #: rebuilding the document, moving the original to
+    #: `MY_PA_NOTEBOOK_SUMMARY_ARCHIVE_FOLDER` and uploading the rebuild.
+    notebook_summary_insert_enabled: bool = False
+    #: `MY_PA_NOTEBOOK_WRITES_INTERVAL_SECONDS`: how often each write step runs.
+    notebook_writes_interval_seconds: int = Field(default=3_600, ge=300, le=86_400)
+    #: `MY_PA_NOTEBOOK_WRITES_RUN_BUDGET_S`: one write run's wall-clock budget.
+    notebook_writes_run_budget_s: int = Field(default=120, ge=10, le=600)
+    #: `MY_PA_NOTEBOOK_SUMMARY_ARCHIVE_FOLDER`: the cloud folder the originals go to.
+    notebook_summary_archive_folder: str = "/TBR/Archive/_pre-summary originals"
     #: WP-SUS-1: the standup snapshot step, env `MY_PA_STANDUP_SNAPSHOTS_ENABLED`.
     #: Default off. On, the `cycles` plane looks in the files workspace's meeting
     #: folders for standup tracking list exports (`*standup*tracking*.csv`) and
@@ -1475,6 +1495,25 @@ class Settings(StrictModel):
                 "MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID names no configured files workspace"
             )
 
+    def _check_notebook_writes(self) -> None:
+        """WP-RMNT-2: the delivery step's credential and an absolute archive folder."""
+        if not (self.notebook_append_enabled or self.notebook_summary_insert_enabled):
+            return
+        config = self.meeting_notebooks_rmapi_config
+        if not config or not config.startswith("/") or "\x00" in config:
+            raise SettingsError(
+                "MY_PA_NOTEBOOK_APPEND_ENABLED and MY_PA_NOTEBOOK_SUMMARY_INSERT_ENABLED need "
+                "MY_PA_MEETING_NOTEBOOKS_RMAPI_CONFIG as an absolute path"
+            )
+        folder = self.notebook_summary_archive_folder
+        if (
+            not folder.startswith("/")
+            or folder.endswith("/")
+            or any(part in ("", ".", "..") for part in folder[1:].split("/"))
+            or any(ord(char) < 32 for char in folder)
+        ):
+            raise SettingsError("MY_PA_NOTEBOOK_SUMMARY_ARCHIVE_FOLDER must be an absolute folder")
+
     def _check_standup_snapshots(self) -> None:
         """WP-SUS-1: a well-formed prefix always; a configured workspace when the step is on."""
         try:
@@ -1718,6 +1757,7 @@ class Settings(StrictModel):
         self._check_meeting_transcripts()
         self._check_meeting_notebooks()
         self._check_notebook_reads()
+        self._check_notebook_writes()
         self._check_standup_snapshots()
         self._check_standup_signals()
         if self.remote_mcp_enabled and not all(

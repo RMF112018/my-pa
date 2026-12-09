@@ -1,4 +1,4 @@
-# Meeting notebook reads from the reMarkable (WP-RMNT-1)
+# Meeting notebook reads from the reMarkable (WP-RMNT-1, WP-RMNT-2)
 
 **UNEXECUTED / OPERATOR-GATED.** Nothing here has been run against the canonical
 database, the NAS or the reMarkable cloud. Applying migration `e3b7a1c95d20`,
@@ -63,8 +63,15 @@ handwriting recognition.
   least recently checked notebooks first. The first `timeout` or `unreachable`
   opens a 5-minute circuit. The step takes the delivery step's lock
   (`MEETING_NOTEBOOKS_LOCK_KEY`): one rmapi process on the credential at a time.
-* **Never.** No `put`, no `mkdir`, no write to the cloud. No PNG or page text in
-  a log line (counts and closed codes only).
+* **Never.** The pull runs no `put`, no `mkdir`, no write to the cloud (the
+  writes are section 9's own steps). No PNG or page text in a log line (counts
+  and closed codes only).
+* **my-pa's own pages.** The Plaud summary pages section 9 inserts in front are
+  recorded (`meeting_notebook_writes.summary_page_ids`) and the pull does not
+  number them: positions count the user's pages only, so the insert moves no
+  inked position and identical ink stays the same read. Ink written ON a
+  summary page drops that exclusion for the download (every page is numbered),
+  so it is read, never skipped.
 
 The manual `Annotated/{date}/` flat files and `manifest.json` from the
 2026-12-04 pilot are left as they are; versioned folders supersede them.
@@ -128,3 +135,125 @@ The migration downgrade refuses once a read exists, by design.
   watermark on pages; the render is for transcription only.
 * `geta` must render every tablet page in order; the page-count check fails
   closed when it does not.
+
+## 9. Writing back (WP-RMNT-2)
+
+**UNEXECUTED / OPERATOR-GATED**, like the rest. Applying `b5d9f3a7c218` and
+turning either switch on are operator steps. Two `cycles`-plane steps, each
+under the notebook lock and `MY_PA_NOTEBOOK_WRITES_RUN_BUDGET_S` (120 s), each
+with one counts-only `notebook_append.run` / `notebook_summary.run` line.
+Neither ever runs `put --force` (it deletes handwriting).
+
+### 9.1 Transcription append (`MY_PA_NOTEBOOK_APPEND_ENABLED`)
+
+For each `transcribed` read:
+
+1. `stat` and `get`; the ink set is recomputed. Different from the read's: the
+   read goes `stale` (`ink_changed`), nothing is uploaded, and the next pull
+   makes the new ink `pending`.
+2. The base page count comes from this download's PDF. Typed pages an earlier
+   append left at the end (footer `... NOT HANDWRITING — TYPED BY MY PA`) are
+   dropped and replaced, never stacked. Ink on any of those pages refuses the
+   append (`failed`, `ink_on_transcription_pages`).
+3. The newest transcription is drawn as "Transcription" pages (DejaVu; page
+   and person, section labels, DONE/BLOCKED/CANCEL, `[?]` kept, footer
+   `TRANSCRIPTION / {client} / v{version}`). The same pages already at the end:
+   `already_appended`, nothing uploaded.
+4. A second `stat` (the notebook must not have moved), then
+   `rmapi put --content-only <name>.pdf <folder>`: only the PDF changes; page
+   ids and every `.rm` stay, so the ink set does not move.
+5. `get` again: the ink set and the page count (base + appended) must match.
+   The read becomes `appended` with `appended_first_page`/`_page_count`.
+
+### 9.2 Plaud summary insert (`MY_PA_NOTEBOOK_SUMMARY_INSERT_ENABLED`)
+
+For each delivered notebook whose Meeting ended 15 minutes to 7 days ago and has
+a Plaud summary **of its own** (the Meeting's newest note version with a
+`Plaud Summary` heading or a `plaud://` link, else `summary.md` beside the
+Meeting's own current transcript under `My PA/Meetings/`). Never another
+Meeting's. An unchanged summary is a database read only.
+
+1. `get`. A page 1 already carrying `PLAUD SUMMARY` that my-pa did not insert
+   (the 2026-12-05 pilot notebooks) is recorded `external` and never touched.
+2. The `.rmdoc` is rebuilt: new document id, summary pages in front with new
+   page ids, every `redir` shifted, every `.rm` copied. A revised summary
+   replaces the pages recorded for the previous one. The rebuild's ink set
+   (summary pages unnumbered) must equal the download's.
+3. The new page ids are recorded as pending; a second `get` and `stat` must
+   show the same ink and identity (`changed_during_insert` otherwise).
+4. `rmapi mv` the original into
+   `MY_PA_NOTEBOOK_SUMMARY_ARCHIVE_FOLDER/<original document id>/` (one folder
+   per original, so two inserts never collide), then `rmapi put` the rebuild
+   (no `--force`). A failed `put` moves the original back (`put_failed`); if
+   that also fails the notebook is blocked `restore_failed` — the original is
+   in the archive folder: move it back by hand.
+5. `get` again: same ink set, PDF = summary + the rest. The page ids become the
+   notebook's summary pages.
+
+### 9.3 Blocks
+
+A verify that fails after an upload blocks the notebook
+(`meeting_notebook_writes.blocked_reason`); both steps skip it until cleared:
+
+| Reason | Meaning | Check before clearing |
+| --- | --- | --- |
+| `page_ids_changed` | The cloud renamed the pages but every stroke is intact. The typed pages are in. The next pull makes one new version of the same ink. | Real-cloud behaviour of `put` (section 9.6). Clearing allows appends again; if the cloud renames on every `put`, each append costs one re-transcription. |
+| `append_unverified` | The page count after the append is not base + appended. | Open the notebook on the tablet. |
+| `insert_unverified` | After the insert the ink set or the page count differs. | Compare with the archived original. |
+| `summary_pages_missing` | The recorded summary pages are gone or no longer carry the footer (the user deleted or edited them). | Decide whether to re-insert. |
+| `restore_failed` | `put` and the move back both failed. | Move the original back from the archive folder. |
+
+```text
+PYTHONPATH=src python -m my_pa.bootstrap.meeting_notebook_writes unblock \
+    --remote-path "/TBR/TBR Meetings/<name>" --expected-database NAME
+```
+
+### 9.4 Settings and migration
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `MY_PA_NOTEBOOK_APPEND_ENABLED` | `false` | The append step. Needs the rmapi credential (absolute) and the DejaVu fonts. |
+| `MY_PA_NOTEBOOK_SUMMARY_INSERT_ENABLED` | `false` | The summary insert step. Same needs. |
+| `MY_PA_NOTEBOOK_WRITES_INTERVAL_SECONDS` | `3600` | 300..86400, each step. |
+| `MY_PA_NOTEBOOK_WRITES_RUN_BUDGET_S` | `120` | 10..600, each run. |
+| `MY_PA_NOTEBOOK_SUMMARY_ARCHIVE_FOLDER` | `/TBR/Archive/_pre-summary originals` | Absolute cloud folder for originals. |
+
+`b5d9f3a7c218` (down revision `e3b7a1c95d20`) adds the four `appended_*`
+columns to `meeting_notebook_reads` and creates `meeting_notebook_writes`. No
+capability, purpose or profile changes. The downgrade refuses while a write row
+or an appended read exists.
+
+### 9.5 Operator CLI
+
+```text
+PYTHONPATH=src python -m my_pa.bootstrap.meeting_notebook_writes append READ_ID \
+    --expected-database NAME
+PYTHONPATH=src python -m my_pa.bootstrap.meeting_notebook_writes summary MEETING_ID \
+    --remote-path "/TBR/TBR Meetings/<name>" --expected-database NAME
+```
+
+Each runs every guard of its step once, now. Refusals: `target_mismatch`,
+`writer_unconfigured`, `fonts_missing`, `lock_held`.
+
+### 9.6 Activation order
+
+1. Apply `b5d9f3a7c218`.
+2. **Scratch-notebook check on the real cloud first** (never a real meeting's
+   notebook): copy a throwaway notebook with two inked pages into a scratch
+   folder, pull it (`meeting_notebook_reads pull`), submit a transcription,
+   then `append` it with the CLI. Download it again and confirm on the tablet
+   and in the `.rmdoc` that (a) every `.rm` is byte-identical and keeps its
+   page id after `put --content-only`, (b) the typed pages are at the end, and
+   (c) the next `pull` answers `unchanged`. Run `summary` on the same scratch
+   notebook and confirm (d) the ink still sits on the right pages, (e) the next
+   `pull` answers `unchanged`. If (a) fails the append ends `page_ids_changed`
+   and blocks the notebook: leave the append switch off and report.
+3. Turn `MY_PA_NOTEBOOK_SUMMARY_INSERT_ENABLED` on; then, after one transcribed
+   read has been appended by the CLI and checked on the tablet,
+   `MY_PA_NOTEBOOK_APPEND_ENABLED`.
+
+### 9.7 Rollback
+
+Set both switches `false` and recreate the scheduler. Appended pages and inserted
+summaries stay in the notebooks; each original of a summary insert is in the
+archive folder.

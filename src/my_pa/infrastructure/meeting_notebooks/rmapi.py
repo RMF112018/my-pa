@@ -7,8 +7,9 @@ nothing else:
 
 * **Fixed program, fixed verbs.** The binary path is a constant of the
   composition (tests pass a fake script); the only verbs are `stat`, `mkdir`
-  `get` and `put --force`, and for the notebook reads (WP-RMNT-1) `geta`,
-  which writes `<name>-annotations.pdf`: the document with its handwriting
+  `get` and `put --force`, for the notebook reads (WP-RMNT-1) `geta`, and
+  for writing back (WP-RMNT-2, below) `put --content-only`, `put` and `mv`.
+  `geta` writes `<name>-annotations.pdf`: the document with its handwriting
   drawn by rmapi. Their arguments are a cloud folder and a document name,
   both validated here (absolute, no control character, no `..`, never starting
   with `-`). No URL or host is passed or configurable: the subprocess
@@ -36,9 +37,17 @@ nothing else:
   `has_ink` comes first: it `stat`s the path and, when a document is there,
   `get`s it (an `.rmdoc` zip) into a private directory and reports whether
   the archive holds any `*.rm` page file (one per inked page). The service
-  never calls `put` over ink. `--content-only` is never used either: a
+  never calls `put` over ink. The delivery never uses `--content-only`: a
   rebuilt PDF would shift the page layout under the ink. The folder is
   created, component by component, only when `stat` says it is missing.
+* **Writing back (WP-RMNT-2)** adds three verbs and still never `--force`:
+  `put --content-only <name>.pdf <folder>` replaces the PDF of an existing
+  document and keeps its `.content`, page ids and `.rm` files (the
+  transcription append only adds pages after every existing one, so no
+  stroke moves); `put <name>.rmdoc <folder>` uploads a rebuilt document under
+  a name that must be free (rmapi refuses a taken one without `--force`); and
+  `mv <path> <folder>`, whose source rmapi globs, so `[` and `]` are escaped
+  and a name with `*` or `?` is refused.
 
 The credential file is read and refreshed by rmapi itself (it rewrites the
 user token), which is why the NAS mount is read-write; this module never opens
@@ -62,7 +71,7 @@ from typing import Final
 from my_pa.contracts.ports import (
     NotebookDeliveryError,
     NotebookDeliveryPort,
-    NotebookPullPort,
+    NotebookWritePort,
     RemoteDocument,
 )
 
@@ -179,7 +188,14 @@ def _only_file(work: Path, suffixes: tuple[str, ...], code: str) -> bytes:
     return found[0].read_bytes()
 
 
-class RmapiDelivery(NotebookDeliveryPort, NotebookPullPort):
+def _glob_escaped(path: str) -> str:
+    """`path` for rmapi `mv`, which globs its source: brackets escaped, wildcards refused."""
+    if "*" in path or "?" in path or "\\" in path:
+        raise NotebookDeliveryError("invalid_target")
+    return path.replace("[", "\\[").replace("]", "\\]")
+
+
+class RmapiDelivery(NotebookDeliveryPort, NotebookWritePort):
     """The reMarkable cloud through rmapi (module docstring)."""
 
     def __init__(
@@ -287,6 +303,35 @@ class RmapiDelivery(NotebookDeliveryPort, NotebookPullPort):
             local.chmod(0o600)
             self._checked_call(("put", "--force", str(local), folder))
         return f"{folder}/{name}"
+
+    # ---- writing back (WP-RMNT-2) ----------------------------------------------------
+
+    def put_content_only(self, folder: str, name: str, pdf: bytes) -> None:
+        folder = _checked_folder(folder)
+        name = _checked_name(name)
+        with tempfile.TemporaryDirectory(prefix="my-pa-notebook-") as work:
+            local = Path(work) / f"{name}.pdf"
+            local.write_bytes(pdf)
+            local.chmod(0o600)
+            self._checked_call(("put", "--content-only", str(local), folder))
+
+    def put_document(self, folder: str, name: str, rmdoc: bytes) -> None:
+        folder = _checked_folder(folder)
+        name = _checked_name(name)
+        with tempfile.TemporaryDirectory(prefix="my-pa-notebook-") as work:
+            local = Path(work) / f"{name}.rmdoc"
+            local.write_bytes(rmdoc)
+            local.chmod(0o600)
+            self._checked_call(("put", str(local), folder))
+
+    def move(self, path: str, folder: str) -> None:
+        path = _checked_folder(path)
+        _checked_name(path.rpartition("/")[2])
+        folder = _checked_folder(folder)
+        self._checked_call(("mv", _glob_escaped(path), folder))
+
+    def ensure_folder(self, folder: str) -> None:
+        self._ensure_folder(_checked_folder(folder))
 
     # ---- internals --------------------------------------------------------------------
 

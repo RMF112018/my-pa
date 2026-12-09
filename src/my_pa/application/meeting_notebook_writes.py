@@ -1,0 +1,767 @@
+"""Write back into reMarkable notebooks: the transcription append and the Plaud summary insert.
+
+WP-RMNT-2 (design T3 and "Plaud summary as page 1"). Two `cycles`-plane steps,
+each off unless its own switch is on (`MY_PA_NOTEBOOK_APPEND_ENABLED`,
+`MY_PA_NOTEBOOK_SUMMARY_INSERT_ENABLED`), both under the notebook lock (one
+rmapi process at a time on the shared credential, never overlapping a
+delivery or a pull), each inside its own run budget. Neither ever runs
+`put --force`, the one rmapi verb that deletes handwriting.
+
+**The append** (`NotebookWriter.append_due`) takes each `transcribed` read:
+
+1. Downloads the notebook and recomputes its ink set (with my-pa's own summary
+   pages unnumbered). Different from the read's: the read goes `stale`
+   (`ink_changed`) and the next pull makes a new `pending` version; nothing is
+   written over ink nobody has read (AC-T5).
+2. Takes the base page count from that fresh download (never the read's stored
+   count) and finds the typed transcription pages an earlier append left at
+   the end (their `NOT HANDWRITING` footer). Ink on any of those pages refuses
+   the append (`ink_on_transcription_pages`): dropping them would orphan it.
+3. Draws the read's newest transcription as typed pages (header, page and
+   person, section labels, DONE/BLOCKED/CANCEL marks, `[?]` kept, footer
+   `TRANSCRIPTION / {client} / v{version}`), and builds the document's own PDF
+   without the earlier typed pages plus the new ones: a re-transcription
+   replaces, never stacks. Identical pages already there: `already_appended`,
+   nothing uploaded.
+4. `stat`s again (the document must not have moved since the download), then
+   `put --content-only`: only the PDF changes; page ids, `.content` and every
+   `.rm` stay, so the ink digest does not move and the read stays `appended`.
+5. Downloads again and verifies: the same ink digest, and the PDF page count =
+   base + appended. Then `appended` with the page range recorded.
+
+**The summary insert** (`NotebookWriter.summary_due`) takes each delivered
+notebook whose Meeting ended inside the window and has a Plaud summary of its
+OWN -- the Meeting's newest note version that is one, else `summary.md` beside
+the Meeting's own current transcript. Never another Meeting's (no
+substitution). An unchanged summary digest is `unchanged` with no rmapi call.
+Otherwise:
+
+1. Downloads; a page 1 that already carries `PLAUD SUMMARY` that my-pa did not
+   put there (the 2026-12-05 manual pilot) is recorded as `external` and never
+   rewritten.
+2. Rebuilds the `.rmdoc` (`domain.meeting.notebook_writes.rebuild_front`): a
+   new document id, the summary pages in front with new page ids, every
+   `redir` shifted, every `.rm` copied; a revised summary replaces the pages
+   recorded for the previous one. The rebuild's ink digest (summary pages
+   unnumbered) must equal the download's before anything is uploaded.
+3. Records the new page ids as pending, re-downloads and compares the ink and
+   the cloud identity (race guard), `mv`s the original into
+   `{archive}/{original document id}` and `put`s the rebuilt document (no
+   `--force`). A failed `put` moves the original back.
+4. Downloads again: the ink digest must be equal and the PDF = summary pages +
+   the rest. Then the page ids are recorded as the notebook's summary pages,
+   which the pull leaves out of its numbering: identical ink stays the same
+   read (no new pending version).
+
+**Failing safe.** A verify that fails after an upload blocks the notebook
+(`meeting_notebook_writes.blocked_reason`): no further append or insert until
+the operator clears it. `page_ids_changed` is the case where the cloud
+renamed the pages but kept every stroke (the ink sequence is equal): the
+pages are there, so the read is still `appended`, but the next pull will see a
+new ink set once, and the block keeps that from becoming an append loop. No
+path deletes or overwrites a `.rm`.
+"""
+
+from __future__ import annotations
+
+import io
+import time
+import uuid
+import zipfile
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
+from functools import partial
+from typing import Final, Protocol
+from zoneinfo import ZoneInfo
+
+from my_pa.contracts.ports import (
+    FileWorkspaceStore,
+    NotebookDeliveryError,
+    NotebookWritePort,
+    RemoteDocument,
+)
+from my_pa.domain.files.errors import FilesRefusal
+from my_pa.domain.meeting.notebook_reads import (
+    DueNotebook,
+    InkSet,
+    NotebookFormatError,
+    NotebookReadPage,
+    NotebookReadRecord,
+    NotebookReadStatus,
+    NotebookTranscriptionRecord,
+    ink_set,
+)
+from my_pa.domain.meeting.notebook_writes import (
+    MAX_SUMMARY_CHARACTERS,
+    MAX_SUMMARY_PAGES,
+    MAX_TRANSCRIPTION_PAGES,
+    SUMMARY_MARKER,
+    TRANSCRIPTION_MARKER,
+    LayoutItem,
+    NotebookWriteError,
+    NotebookWriteState,
+    clean_summary,
+    ink_sequence,
+    is_plaud_summary,
+    rebuild_front,
+    summary_digest,
+    summary_items,
+    trailing_marked,
+    transcription_footer,
+    transcription_items,
+)
+
+__all__ = [
+    "DEFAULT_ARCHIVE_FOLDER",
+    "MAX_WRITES_PER_RUN",
+    "NotebookWriteSettings",
+    "NotebookWriteStore",
+    "NotebookWriter",
+    "TypedPageRenderer",
+    "WriteOutcome",
+    "WriteReport",
+]
+
+#: Where the original of a notebook goes before its rebuilt copy is uploaded
+#: (one sub-folder per original document id, so two inserts never collide).
+DEFAULT_ARCHIVE_FOLDER: Final = "/TBR/Archive/_pre-summary originals"
+MAX_WRITES_PER_RUN: Final = 50
+#: The Meeting's note versions looked at for a Plaud summary, newest first.
+_NOTE_VERSIONS: Final = 20
+_MAX_MEMBER_BYTES: Final = 100_000_000
+_MAX_MEMBERS: Final = 5_000
+_MAX_ARCHIVE_BYTES: Final = 300_000_000
+_SUMMARY_FILE: Final = "summary.md"
+_MEETINGS_PREFIX: Final = "My PA/Meetings/"
+#: rmapi outcomes after which the step stops for this run (as the pull does).
+_CIRCUIT: Final = frozenset({"timeout", "unreachable", "budget_exhausted", "auth_refused"})
+#: Outcomes that leave nothing changed and need no log line.
+_QUIET: Final = frozenset({"unchanged", "no_summary", "append_blocked", "summary_blocked"})
+
+type Log = Callable[[Mapping[str, object]], None]
+
+
+class NotebookWriteStore(Protocol):
+    """The slice of `persistence.meeting_notebook_reads.SqlNotebookReadStore` used here."""
+
+    def due_notebooks(
+        self, principal_id: str, *, ended_after: datetime, ended_before: datetime, limit: int
+    ) -> tuple[DueNotebook, ...]: ...
+    def meeting(self, principal_id: str, meeting_id: str) -> DueNotebook | None: ...
+    def read(self, principal_id: str, read_id: str) -> NotebookReadRecord | None: ...
+    def own_page_ids(self, principal_id: str, remote_path: str) -> frozenset[str]: ...
+    def write_state(self, principal_id: str, remote_path: str) -> NotebookWriteState | None: ...
+    def save_write_state(
+        self, principal_id: str, state: NotebookWriteState, at: datetime
+    ) -> None: ...
+    def transcribed_reads(
+        self, principal_id: str, *, limit: int
+    ) -> tuple[NotebookReadRecord, ...]: ...
+    def latest_transcription(
+        self, principal_id: str, read_id: str
+    ) -> NotebookTranscriptionRecord | None: ...
+    def pages(
+        self, principal_id: str, read_id: str, numbers: Sequence[int]
+    ) -> tuple[NotebookReadPage, ...]: ...
+    def mark_appended(
+        self,
+        principal_id: str,
+        read_id: str,
+        transcription_id: str,
+        first_page: int,
+        page_count: int,
+        at: datetime,
+    ) -> bool: ...
+    def mark_read(
+        self,
+        principal_id: str,
+        read_id: str,
+        status: NotebookReadStatus,
+        reason_code: str | None,
+        at: datetime,
+        *,
+        expected: Sequence[NotebookReadStatus],
+    ) -> bool: ...
+    def note_versions(
+        self, principal_id: str, meeting_id: str, *, limit: int
+    ) -> tuple[tuple[str, str], ...]: ...
+    def transcript_location(self, principal_id: str, meeting_id: str) -> tuple[str, str] | None: ...
+
+
+type Sessions = Callable[[], AbstractContextManager[NotebookWriteStore]]
+
+
+class TypedPageRenderer(Protocol):
+    """`infrastructure.meeting_notebooks.typed_pages.TypedPages`."""
+
+    def page_count(self, pdf: bytes) -> int: ...
+    def page_size(self, pdf: bytes, index: int) -> tuple[float, float]: ...
+    def page_texts(self, pdf: bytes) -> tuple[str, ...]: ...
+    def compose(self, parts: Sequence[tuple[bytes, int, int]]) -> bytes: ...
+    def summary_pdf(
+        self,
+        items: Sequence[LayoutItem],
+        *,
+        size: tuple[float, float],
+        topic: str,
+        date_label: str,
+        time_label: str,
+    ) -> bytes: ...
+    def transcription_pdf(
+        self,
+        items: Sequence[LayoutItem],
+        *,
+        size: tuple[float, float],
+        topic: str,
+        date_label: str,
+        time_label: str,
+        footer: str,
+        first_page: int,
+        total_pages: int | None = None,
+    ) -> bytes: ...
+
+
+@dataclass(frozen=True, slots=True)
+class NotebookWriteSettings:
+    """`MY_PA_NOTEBOOK_WRITES_*` and the archive folder, validated by `bootstrap.settings`."""
+
+    timezone: str
+    archive_folder: str = DEFAULT_ARCHIVE_FOLDER
+    #: The summary insert's window, as the pull's: from the Meeting's end ...
+    after_end: timedelta = timedelta(minutes=15)
+    #: ... until this long after it.
+    window: timedelta = timedelta(days=7)
+    #: One run's wall-clock budget.
+    run_budget: timedelta = timedelta(seconds=120)
+
+
+@dataclass(frozen=True, slots=True)
+class WriteOutcome:
+    """One notebook: a closed code, and the read it concerned when there was one."""
+
+    remote_path: str
+    code: str
+    read_id: str | None = None
+    detail: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class WriteReport:
+    due: int
+    counts: Mapping[str, int]
+
+
+class _Stop(Exception):  # noqa: N818 - an internal early return with its outcome code
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _all_members(archive: bytes) -> dict[str, bytes]:
+    """Every file member of one `.rmdoc`, bounded (the rebuild copies them)."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(archive)) as opened:
+            infos = [info for info in opened.infolist() if not info.is_dir()]
+            if len(infos) > _MAX_MEMBERS:
+                raise NotebookFormatError("archive_too_large")
+            total = 0
+            members: dict[str, bytes] = {}
+            for info in infos:
+                total += info.file_size
+                if info.file_size > _MAX_MEMBER_BYTES or total > _MAX_ARCHIVE_BYTES:
+                    raise NotebookFormatError("archive_too_large")
+                if info.filename.startswith("/") or ".." in info.filename.split("/"):
+                    raise NotebookFormatError("archive_unreadable")
+                members[info.filename] = opened.read(info)
+            return members
+    except (zipfile.BadZipFile, OSError, RuntimeError):
+        raise NotebookFormatError("archive_unreadable") from None
+
+
+def _zipped(members: Mapping[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name in sorted(members):
+            archive.writestr(name, members[name])
+    return buffer.getvalue()
+
+
+def _same(first: RemoteDocument, second: RemoteDocument | None) -> bool:
+    return (
+        second is not None
+        and second.document_id == first.document_id
+        and second.modified_client == first.modified_client
+        and second.version == first.version
+    )
+
+
+def _split(path: str) -> tuple[str, str]:
+    folder, _, name = path.rpartition("/")
+    return folder, name
+
+
+class NotebookWriter:
+    """The append and summary insert steps and their operator CLI (module docstring)."""
+
+    def __init__(
+        self,
+        *,
+        sessions: Sessions,
+        writer: NotebookWritePort | None,
+        renderer: TypedPageRenderer,
+        stores: Callable[[str], FileWorkspaceStore],
+        settings: NotebookWriteSettings,
+        clock: Callable[[], datetime],
+        log: Log,
+        monotonic: Callable[[], float] = time.monotonic,
+        new_id: Callable[[], str] = lambda: str(uuid.uuid4()),
+    ) -> None:
+        self._sessions = sessions
+        self._writer = writer
+        self._renderer = renderer
+        self._stores = stores
+        self._settings = settings
+        self._clock = clock
+        self._log = log
+        self._monotonic = monotonic
+        self._new_id = new_id
+
+    # ---- the steps ------------------------------------------------------------------
+
+    def append_due(self, principal_id: str) -> WriteReport:
+        with self._sessions() as store:
+            due = store.transcribed_reads(principal_id, limit=MAX_WRITES_PER_RUN)
+        return self._run(
+            due,
+            lambda read, deadline: self._append_one(principal_id, read, deadline),
+            lambda read: read.remote_path,
+            "notebook_append.notebook",
+        )
+
+    def summary_due(self, principal_id: str) -> WriteReport:
+        now = self._clock()
+        with self._sessions() as store:
+            due = store.due_notebooks(
+                principal_id,
+                ended_after=now - self._settings.window,
+                ended_before=now - self._settings.after_end,
+                limit=MAX_WRITES_PER_RUN,
+            )
+        return self._run(
+            due,
+            lambda notebook, deadline: self._summary_one(principal_id, notebook, deadline),
+            lambda notebook: notebook.remote_path,
+            "notebook_summary.notebook",
+        )
+
+    def append_now(self, principal_id: str, read_id: str) -> WriteOutcome:
+        """`notebook-writes append`: one `transcribed` read now (operator CLI)."""
+        with self._sessions() as store:
+            read = store.read(principal_id, read_id)
+        if read is None:
+            return WriteOutcome("", "not_found")
+        if read.status is not NotebookReadStatus.TRANSCRIBED:
+            return WriteOutcome(read.remote_path, "not_transcribed", read.read_id)
+        deadline = self._monotonic() + self._settings.run_budget.total_seconds()
+        return self._guarded(
+            read.remote_path,
+            lambda: self._append_one(principal_id, read, deadline),
+            "notebook_append.notebook",
+        )
+
+    def summary_now(self, principal_id: str, meeting_id: str, remote_path: str) -> WriteOutcome:
+        """`notebook-writes summary`: one notebook now, ignoring the window (operator CLI)."""
+        with self._sessions() as store:
+            meeting = store.meeting(principal_id, meeting_id)
+        if meeting is None:
+            return WriteOutcome(remote_path, "not_found")
+        notebook = replace(meeting, remote_path=remote_path)
+        deadline = self._monotonic() + self._settings.run_budget.total_seconds()
+        return self._guarded(
+            remote_path,
+            lambda: self._summary_one(principal_id, notebook, deadline),
+            "notebook_summary.notebook",
+        )
+
+    # ---- the run --------------------------------------------------------------------
+
+    def _run[T](
+        self,
+        due: Sequence[T],
+        one: Callable[[T, float], WriteOutcome],
+        path_of: Callable[[T], str],
+        event: str,
+    ) -> WriteReport:
+        started = self._monotonic()
+        deadline = started + self._settings.run_budget.total_seconds()
+        counts: dict[str, int] = {}
+        if due and self._writer is None:
+            return WriteReport(due=len(due), counts={"writer_unconfigured": 1})
+        for index, item in enumerate(due):
+            if self._monotonic() >= deadline:
+                counts["budget_exhausted"] = counts.get("budget_exhausted", 0) + len(due) - index
+                break
+            outcome = self._guarded(path_of(item), partial(one, item, deadline), event)
+            counts[outcome.code] = counts.get(outcome.code, 0) + 1
+            if outcome.code in _CIRCUIT:
+                left = len(due) - index - 1
+                if left:
+                    counts["circuit_open"] = left
+                break
+        return WriteReport(due=len(due), counts=dict(sorted(counts.items())))
+
+    def _guarded(self, path: str, run: Callable[[], WriteOutcome], event: str) -> WriteOutcome:
+        if self._writer is None:
+            return WriteOutcome(path, "writer_unconfigured")
+        try:
+            outcome = run()
+        except _Stop as stop:
+            outcome = WriteOutcome(path, stop.code)
+        except NotebookDeliveryError as error:
+            outcome = WriteOutcome(path, error.code, detail=error.redacted_excerpt)
+        except (NotebookFormatError, NotebookWriteError) as error:
+            outcome = WriteOutcome(path, error.code)
+        except Exception:
+            outcome = WriteOutcome(path, "internal_error")
+        if outcome.code not in _QUIET:
+            self._log({"event": event, "outcome": outcome.code, "read_id": outcome.read_id})
+        return outcome
+
+    def _bounded(self, deadline: float) -> NotebookWritePort:
+        if self._writer is None:
+            raise _Stop("writer_unconfigured")
+        left = deadline - self._monotonic()
+        if left <= 0:
+            raise _Stop("budget_exhausted")
+        return self._writer.with_time_left(left)
+
+    def _fetch(
+        self, writer: NotebookWritePort, path: str, own: frozenset[str]
+    ) -> tuple[dict[str, bytes], InkSet]:
+        members = _all_members(writer.download(path))
+        return members, ink_set(members, own_pages=own)
+
+    def _labels(self, start: datetime | None, timezone: str | None) -> tuple[str, str]:
+        if start is None:
+            return "", ""
+        try:
+            zone = ZoneInfo(timezone or self._settings.timezone)
+        except (KeyError, ValueError):
+            zone = ZoneInfo(self._settings.timezone)
+        local = start.astimezone(zone)
+        clock = local.strftime("%I:%M %p").lstrip("0")
+        return local.strftime("%m/%d/%y"), f"{clock} {local.tzname() or ''}".rstrip()
+
+    def _block(self, principal_id: str, state: NotebookWriteState, reason: str) -> None:
+        with self._sessions() as store:
+            store.save_write_state(
+                principal_id, replace(state, blocked_reason=reason), self._clock()
+            )
+
+    # ---- the append -----------------------------------------------------------------
+
+    def _append_one(
+        self, principal_id: str, read: NotebookReadRecord, deadline: float
+    ) -> WriteOutcome:
+        path = read.remote_path
+        folder, name = _split(path)
+        with self._sessions() as store:
+            state = store.write_state(principal_id, path) or NotebookWriteState(
+                remote_path=path, meeting_id=read.meeting_id
+            )
+            own = store.own_page_ids(principal_id, path)
+            latest = store.latest_transcription(principal_id, read.read_id)
+            stored = store.pages(principal_id, read.read_id, read.ink_pages)
+        if state.blocked_reason is not None:
+            return WriteOutcome(path, "append_blocked", read.read_id)
+        if latest is None:
+            return WriteOutcome(path, "no_transcription", read.read_id)
+        writer = self._bounded(deadline)
+        first = writer.stat(path)
+        if first is None:
+            return self._fail(principal_id, read, "notebook_missing")
+        members, ink = self._fetch(writer, path, own)
+        if ink.sha256 != read.ink_set_sha256:
+            # New or different handwriting: never append over unread ink. The
+            # next pull makes the new version pending (design T3 step 1).
+            with self._sessions() as store:
+                store.mark_read(
+                    principal_id,
+                    read.read_id,
+                    NotebookReadStatus.STALE,
+                    "ink_changed",
+                    self._clock(),
+                    expected=(NotebookReadStatus.TRANSCRIBED,),
+                )
+            return WriteOutcome(path, "ink_changed", read.read_id)
+        pdf = members.get(ink.pdf_member) if ink.pdf_member else None
+        if pdf is None:
+            return self._fail(principal_id, read, "no_document_pdf")
+        texts = self._renderer.page_texts(pdf)
+        old = trailing_marked(texts, TRANSCRIPTION_MARKER)
+        base = len(texts) - old
+        if base < 1:
+            return self._fail(principal_id, read, "no_document_pdf")
+        inked = {page_id for page_id, _ in ink.ink}
+        if old and any(
+            page.page_id in inked and page.pdf_index is not None and page.pdf_index >= base
+            for page in ink.pages
+        ):
+            return self._fail(principal_id, read, "ink_on_transcription_pages")
+        tablet = {}
+        for number in read.ink_pages:
+            try:
+                tablet[number] = ink.tablet_position(number)
+            except KeyError:
+                return self._fail(principal_id, read, "ink_pages_unknown")
+        items = transcription_items(
+            latest.document,
+            tablet_pages=tablet,
+            typed_texts={page.number: page.typed_text for page in stored},
+        )
+        date_label, time_label = self._labels(read.meeting_start_at, read.meeting_timezone)
+        typed = self._renderer.transcription_pdf(
+            items,
+            size=self._renderer.page_size(pdf, base - 1),
+            topic=read.meeting_title or read.notebook_name,
+            date_label=date_label,
+            time_label=time_label,
+            footer=transcription_footer(latest.client_id, read.version),
+            first_page=base + 1,
+        )
+        added = self._renderer.page_count(typed)
+        if added > MAX_TRANSCRIPTION_PAGES:
+            return self._fail(principal_id, read, "transcription_too_long")
+        if old == added and texts[base:] == self._renderer.page_texts(typed):
+            return self._appended(principal_id, read, latest, base, added, "already_appended")
+        combined = self._renderer.compose([(pdf, 0, base), (typed, 0, added)])
+        if not _same(first, writer.stat(path)):
+            raise _Stop("changed_during_append")
+        writer.put_content_only(folder, name, combined)
+        after_members, after = self._fetch(writer, path, own)
+        if after.sha256 != ink.sha256:
+            if ink_sequence(after) == ink_sequence(ink):
+                # The cloud renamed the pages and kept every stroke: the typed
+                # pages are in, but the next pull will see a new ink set once.
+                # Block the notebook so that cannot become an append loop.
+                self._block(principal_id, state, "page_ids_changed")
+                outcome = self._appended(principal_id, read, latest, base, added, "appended")
+                return replace(outcome, code="page_ids_changed")
+            with self._sessions() as store:
+                store.mark_read(
+                    principal_id,
+                    read.read_id,
+                    NotebookReadStatus.STALE,
+                    "ink_changed_after_append",
+                    self._clock(),
+                    expected=(NotebookReadStatus.TRANSCRIBED,),
+                )
+            return WriteOutcome(path, "ink_changed_after_append", read.read_id)
+        after_pdf = after_members.get(after.pdf_member) if after.pdf_member else None
+        if after_pdf is None or self._renderer.page_count(after_pdf) != base + added:
+            self._block(principal_id, state, "append_unverified")
+            return self._fail(principal_id, read, "append_unverified")
+        return self._appended(principal_id, read, latest, base, added, "appended")
+
+    def _appended(
+        self,
+        principal_id: str,
+        read: NotebookReadRecord,
+        latest: NotebookTranscriptionRecord,
+        base: int,
+        added: int,
+        code: str,
+    ) -> WriteOutcome:
+        with self._sessions() as store:
+            done = store.mark_appended(
+                principal_id,
+                read.read_id,
+                latest.transcription_id,
+                base + 1,
+                added,
+                self._clock(),
+            )
+        # A newer submit landed meanwhile: the read stays `transcribed` and the
+        # next run appends that one in place of these pages.
+        return WriteOutcome(read.remote_path, code if done else "superseded", read.read_id)
+
+    def _fail(self, principal_id: str, read: NotebookReadRecord, reason: str) -> WriteOutcome:
+        with self._sessions() as store:
+            store.mark_read(
+                principal_id,
+                read.read_id,
+                NotebookReadStatus.FAILED,
+                reason,
+                self._clock(),
+                expected=(NotebookReadStatus.TRANSCRIBED,),
+            )
+        return WriteOutcome(read.remote_path, reason, read.read_id)
+
+    # ---- the summary insert ---------------------------------------------------------
+
+    def _summary(self, principal_id: str, meeting_id: str) -> tuple[str, str] | None:
+        """The Meeting's OWN Plaud summary: (source, markdown), or None. Never another's."""
+        with self._sessions() as store:
+            notes = store.note_versions(principal_id, meeting_id, limit=_NOTE_VERSIONS)
+            location = store.transcript_location(principal_id, meeting_id)
+        for _note_version_id, markdown in notes:
+            if is_plaud_summary(markdown):
+                return "note_version", markdown
+        if location is None:
+            return None
+        workspace_id, transcript = location
+        folder = transcript.rpartition("/")[0]
+        if not folder.startswith(_MEETINGS_PREFIX):
+            return None
+        text = self._read_file(workspace_id, f"{folder}/{_SUMMARY_FILE}")
+        return None if text is None else ("transcript_folder", text)
+
+    def _read_file(self, workspace_id: str, path: str) -> str | None:
+        try:
+            store = self._stores(workspace_id)
+            entry = store.stat(path)
+            if entry.size is None or entry.size > MAX_SUMMARY_CHARACTERS * 4:
+                return None
+            reader = store.open_download(path, expected_version=entry.version)
+            try:
+                data = b"".join(reader.read_range(0, entry.size))
+            finally:
+                reader.close()
+        except FilesRefusal:
+            return None
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        return text if len(text) <= MAX_SUMMARY_CHARACTERS else None
+
+    def _summary_one(
+        self, principal_id: str, notebook: DueNotebook, deadline: float
+    ) -> WriteOutcome:
+        path = notebook.remote_path
+        folder, name = _split(path)
+        with self._sessions() as store:
+            state = store.write_state(principal_id, path) or NotebookWriteState(
+                remote_path=path, meeting_id=notebook.meeting_id
+            )
+            own = store.own_page_ids(principal_id, path)
+        if state.blocked_reason is not None:
+            return WriteOutcome(path, "summary_blocked")
+        found = self._summary(principal_id, notebook.meeting_id)
+        if found is None:
+            return WriteOutcome(path, "no_summary")
+        source, markdown = found
+        items = summary_items(clean_summary(markdown))
+        if not items:
+            return WriteOutcome(path, "summary_empty")
+        digest = summary_digest(items)
+        if state.summary_sha256 == digest:
+            return WriteOutcome(path, "unchanged")
+        writer = self._bounded(deadline)
+        first = writer.stat(path)
+        if first is None:
+            return WriteOutcome(path, "missing")
+        members, ink = self._fetch(writer, path, own)
+        pdf = members.get(ink.pdf_member) if ink.pdf_member else None
+        if pdf is None:
+            return WriteOutcome(path, "no_document_pdf")
+        texts = self._renderer.page_texts(pdf)
+        old_front = state.summary_page_ids
+        if not old_front:
+            if texts and SUMMARY_MARKER in texts[0]:
+                # Inserted by hand (the 2026-12-05 pilot): its pages are not
+                # ours to number or replace. Remember the summary so later runs
+                # are a database read only.
+                with self._sessions() as store:
+                    store.save_write_state(
+                        principal_id,
+                        replace(state, summary_sha256=digest, summary_source="external"),
+                        self._clock(),
+                    )
+                return WriteOutcome(path, "summary_external")
+        else:
+            present = {page.page_id for page in ink.pages}
+            if not set(old_front) <= present or any(
+                SUMMARY_MARKER not in text for text in texts[: len(old_front)]
+            ):
+                self._block(principal_id, state, "summary_pages_missing")
+                return WriteOutcome(path, "summary_pages_missing")
+        kept = len(texts) - len(old_front)
+        if kept < 1:
+            return WriteOutcome(path, "no_document_pdf")
+        date_label, time_label = self._labels(notebook.start_at, notebook.timezone_name)
+        summary = self._renderer.summary_pdf(
+            items,
+            size=self._renderer.page_size(pdf, len(old_front)),
+            topic=notebook.title,
+            date_label=date_label,
+            time_label=time_label,
+        )
+        count = self._renderer.page_count(summary)
+        if count > MAX_SUMMARY_PAGES:
+            return WriteOutcome(path, "summary_too_long")
+        combined = self._renderer.compose([(summary, 0, count), (pdf, len(old_front), len(texts))])
+        document_id = self._new_id()
+        page_ids = tuple(self._new_id() for _ in range(count))
+        rebuilt = rebuild_front(
+            members,
+            pdf=combined,
+            pdf_pages=count + kept,
+            old_front=old_front,
+            old_pdf_front=len(old_front),
+            document_id=document_id,
+            page_ids=page_ids,
+        )
+        if ink_set(rebuilt, own_pages=frozenset(page_ids)).sha256 != ink.sha256:
+            return WriteOutcome(path, "rebuild_mismatch")
+        archive = _zipped(rebuilt)
+        # The new ids are recorded before anything is uploaded: whatever
+        # happens next, a pull never numbers them as the user's pages.
+        pending = replace(state, pending_page_ids=page_ids)
+        with self._sessions() as store:
+            store.save_write_state(principal_id, pending, self._clock())
+        # Race guard: the ink and the cloud identity must still be what we read.
+        _again_members, again = self._fetch(writer, path, own)
+        if again.sha256 != ink.sha256 or not _same(first, writer.stat(path)):
+            return WriteOutcome(path, "changed_during_insert")
+        holding = f"{self._settings.archive_folder}/{first.document_id}"
+        writer.ensure_folder(holding)
+        writer.move(path, holding)
+        try:
+            writer.put_document(folder, name, archive)
+        except NotebookDeliveryError as error:
+            try:
+                writer.move(f"{holding}/{name}", folder)
+            except NotebookDeliveryError:
+                self._block(principal_id, pending, "restore_failed")
+                return WriteOutcome(path, "restore_failed", detail=error.redacted_excerpt)
+            return WriteOutcome(path, "put_failed", detail=error.redacted_excerpt)
+        after_members, after = self._fetch(writer, path, own | frozenset(page_ids))
+        after_pdf = after_members.get(after.pdf_member) if after.pdf_member else None
+        if after.sha256 != ink.sha256:
+            reason = (
+                "page_ids_changed"
+                if ink_sequence(after) == ink_sequence(ink)
+                else "insert_unverified"
+            )
+            self._block(principal_id, pending, reason)
+            return WriteOutcome(path, reason)
+        if after_pdf is None or self._renderer.page_count(after_pdf) != count + kept:
+            self._block(principal_id, pending, "insert_unverified")
+            return WriteOutcome(path, "insert_unverified")
+        with self._sessions() as store:
+            store.save_write_state(
+                principal_id,
+                replace(
+                    state,
+                    summary_page_ids=page_ids,
+                    pending_page_ids=(),
+                    summary_sha256=digest,
+                    summary_source=source,
+                    summary_document_id=document_id,
+                ),
+                self._clock(),
+            )
+        return WriteOutcome(path, "inserted" if not old_front else "replaced")

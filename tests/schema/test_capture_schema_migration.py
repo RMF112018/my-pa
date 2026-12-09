@@ -1819,6 +1819,12 @@ def test_the_span_cardinality_triggers_are_deferred_and_leave_no_residue(
             "prep_lesson_events_refuse_truncate",
             "prep_lessons_are_never_deleted",
             "prep_lessons_refuse_truncate",
+            # WP-RMNT-1. `e3b7a1c95d20` installs an append-only guard and a
+            # TRUNCATE refusal on the notebook read pages and transcriptions.
+            "meeting_notebook_read_pages_are_append_only",
+            "meeting_notebook_read_pages_refuse_truncate",
+            "meeting_notebook_transcriptions_are_append_only",
+            "meeting_notebook_transcriptions_refuse_truncate",
         }
         for name in ("a_proposal_cites_at_least_one_span", "a_span_link_leaves_its_proposal_cited"):
             assert "CONSTRAINT TRIGGER" in triggers[name]

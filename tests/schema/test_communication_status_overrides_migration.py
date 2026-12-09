@@ -208,6 +208,8 @@ def test_the_audit_sets_are_the_previous_sets_plus_exactly_the_new_names() -> No
             for c in Capability
             if c.value.startswith("prep.")
         }
+        # WP-RMNT-1's notebook transcription names, admitted by `e3b7a1c95d20`.
+        | {c.value for c in Capability if c.value.startswith("notebooks.")}
     )
     assert after == ({c.value for c in Capability} - later) | {
         c.value for c in NativeSourceCapability

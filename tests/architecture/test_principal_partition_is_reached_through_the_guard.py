@@ -208,6 +208,11 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # shape: every SELECT composes `_mine`, the ledger upsert `_bound`, the
         # ledger-to-Meeting join `matching_partition_criterion`.
         "infrastructure/persistence/meeting_notebooks.py",
+        # WP-RMNT-1's notebook reads, pages and transcriptions, in the same shape:
+        # every SELECT and UPDATE composes `_mine`, every INSERT `_bound`, and the
+        # delivery-to-Meeting, read-to-Meeting and newest-transcription joins
+        # `matching_partition_criterion`.
+        "infrastructure/persistence/meeting_notebook_reads.py",
         # WP-SUS-1's standup list snapshots and items: every SELECT composes
         # `principal_scoped`, every INSERT (the ON CONFLICT snapshot included)
         # `principal_bound_values`. No join, no UPDATE, no DELETE.
@@ -776,6 +781,12 @@ PER_MODULE_ONLY: Final = {
         "WP-RMNB: every SELECT composes `_mine` over `partition_criterion`, the ledger "
         "upsert (ON CONFLICT) `_bound` over `principal_bound_values`, the ledger-to-Meeting "
         "join `matching_partition_criterion`; not yet in a dedicated statement-level scanner."
+    ),
+    "infrastructure/persistence/meeting_notebook_reads.py": (
+        "WP-RMNT-1: every SELECT/UPDATE composes `_mine` over `partition_criterion`, every "
+        "INSERT `_bound` over `principal_bound_values`, the delivery-to-Meeting, "
+        "read-to-Meeting and newest-transcription joins `matching_partition_criterion`; "
+        "not yet in a dedicated statement-level scanner."
     ),
     "infrastructure/persistence/project_reports.py": (
         "project reports WP3P-S3: every SELECT/UPDATE composes `_mine` over "

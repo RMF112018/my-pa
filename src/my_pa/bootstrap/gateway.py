@@ -278,6 +278,7 @@ from my_pa.infrastructure.persistence.entity_reenrichment import (
     ReenrichmentTables,
     SqlReenrichmentWorkRepository,
 )
+from my_pa.infrastructure.persistence.meeting_notebook_reads import SqlNotebookReadStore
 from my_pa.infrastructure.persistence.principal_scope import capture_context
 from my_pa.infrastructure.persistence.program_reads import SqlAlchemyProgramReadUnitOfWork
 from my_pa.infrastructure.persistence.registry import configured_source_roots
@@ -1517,6 +1518,19 @@ def standup_signal_sessions(
     return session
 
 
+def notebook_read_sessions(
+    engine: Engine,
+) -> Callable[[], AbstractContextManager[SqlNotebookReadStore]]:
+    """WP-RMNT-1: one transaction per call over the notebook read tables."""
+
+    @contextmanager
+    def session() -> Iterator[SqlNotebookReadStore]:
+        with engine.begin() as connection:
+            yield SqlNotebookReadStore(connection)
+
+    return session
+
+
 def build_gateway_runtime(
     settings: Settings,
     *,
@@ -1855,6 +1869,10 @@ def build_gateway_runtime(
             # (an injected `data_engine` holds no privilege on them). Absent, the
             # three `standup_signals.*` names answer `unavailable`.
             standup_signals=standup_signal_sessions(work_engine) if data_engine is None else None,
+            # WP-RMNT-1: the notebook read tables, never in a restricted
+            # composition. Absent, the three `notebooks.transcription.*` names
+            # answer `unavailable`.
+            notebook_reads=notebook_read_sessions(work_engine) if data_engine is None else None,
             # PREPLOOP WP2/WP3: the client -> prep platform map, and the judge
             # model whose extraction ledger rows the planner reads (it never
             # calls the judge; the cycles plane's `prep_extraction` step does).

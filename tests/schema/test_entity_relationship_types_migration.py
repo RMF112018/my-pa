@@ -497,6 +497,10 @@ def test_downgrading_one_step_removes_exactly_this_table_and_restores_the_origin
         "prep_gap_reports",
         "prep_lessons",
         "prep_lesson_events",
+        # WP-RMNT-1 stacks the notebook reads, their pages and transcriptions.
+        "meeting_notebook_reads",
+        "meeting_notebook_read_pages",
+        "meeting_notebook_transcriptions",
     }
     # The rest of the entity plane survives the downgrade of this revision alone.
     assert {

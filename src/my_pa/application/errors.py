@@ -1040,6 +1040,13 @@ class SafeDetail(StrEnum):
     LESSON_NOT_LIVE = "lesson_not_live"
     #: AC5.2: a reported SharePoint find was modified at or after the Meeting start.
     SHAREPOINT_MODIFIED_AFTER_START = "sharepoint_modified_after_start"
+    #: WP-RMNT-1: the fields and refusals of `notebooks.transcription.*`.
+    #: `VERSION`, `LIMIT`, `CURSOR`, `TRANSCRIPTION` and `TOO_LARGE` are reused.
+    READ_ID = "read_id"
+    INK_SET_SHA256 = "ink_set_sha256"
+    PAGES = "pages"
+    #: A page named is not one of the read's ink pages.
+    NOT_INK_PAGE = "not_ink_page"
 
 
 #: The complete set of sentences a public error may carry. Flat on purpose: a

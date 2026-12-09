@@ -101,6 +101,10 @@ from tests.meeting_context_samples import (
     meeting_context_payloads,
 )
 from tests.meeting_record_samples import MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD
+from tests.notebook_reads_samples import (
+    NOTEBOOK_READS_UNAVAILABLE_ON_EMPTY_WORLD,
+    notebook_reads_payloads,
+)
 from tests.prep_samples import (
     PREP_LESSON_NOT_FOUND_ON_EMPTY_WORLD,
     PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD,
@@ -2426,6 +2430,8 @@ def payloads_for(scene: Scene, record: KnowledgeRecord) -> dict[Capability, dict
         **semantic_search_payloads("parity"),
         # WP-SUS-2: no standup signal store is composed, so the three are `unavailable`.
         **standup_signals_payloads("parity"),
+        # WP-RMNT-1: no notebook read store is composed, so the three are `unavailable`.
+        **notebook_reads_payloads("parity"),
         # PREPLOOP WP2/WP3: the staged Meeting, and a staged plan to refine.
         **prep_payloads(
             scene.meeting_id,
@@ -3022,6 +3028,7 @@ ATTESTED_LOCAL_HERE: frozenset[Capability] = frozenset(
         and c not in MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD
         and c not in SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD
         and c not in STANDUP_SIGNALS_UNAVAILABLE_ON_EMPTY_WORLD
+        and c not in NOTEBOOK_READS_UNAVAILABLE_ON_EMPTY_WORLD
         and c not in PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD
         and c not in PREP_REVIEW_UNMAPPED_ON_EMPTY_WORLD
         and c not in PREP_LESSON_NOT_FOUND_ON_EMPTY_WORLD
@@ -3108,6 +3115,7 @@ def test_uncomposed_capabilities_refuse_identically_over_all_three_transports(
         MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD
         | SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD
         | STANDUP_SIGNALS_UNAVAILABLE_ON_EMPTY_WORLD
+        | NOTEBOOK_READS_UNAVAILABLE_ON_EMPTY_WORLD
     ),
     ids=lambda c: c.value,
 )

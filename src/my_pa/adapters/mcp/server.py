@@ -62,7 +62,13 @@ The `ResponseEnvelope`'s canonical JSON, verbatim, remains the canonical JSON
 text block — the same bytes the HTTP transport writes as its body. When an
 authorized success result matches the pinned-raster projection shape, a second
 image content block is appended whose data is the same base64 string already in
-that envelope. Failures and non-matching successes stay one text block.
+that envelope. A `notebooks.transcription.pages` success (WP-RMNT-1) is the one answer whose
+text block is not the envelope verbatim: each page's PNG becomes its own image
+block, in page order after the text, and the text carries `content_base64:
+null` and `inline_image` (the block's position) in its place, so a client model
+reads the pages as images rather than as hundreds of thousands of base64
+characters. The HTTP transport still answers the full envelope. Failures and
+non-matching successes stay one text block.
 `isError` is set from the envelope's own `error`, so the protocol's success flag
 is a function of the answer rather than a second judgement about it.
 
@@ -141,6 +147,8 @@ from my_pa.domain.common.time import utc_now
 from my_pa.domain.identity.operation import Capability
 from my_pa.domain.identity.principal import Principal
 from my_pa.domain.identity.purpose import Purpose
+from my_pa.domain.meeting.notebook_reads import MAX_PAGES_PER_CALL as NOTEBOOK_MAX_PAGES_PER_CALL
+from my_pa.domain.meeting.notebook_reads import PAGES_SCHEMA as NOTEBOOK_PAGES_SCHEMA
 from my_pa.domain.source.registry import issue_identifier
 
 __all__ = ["SERVER_NAME", "McpAccess", "create_mcp_server", "published_tools", "serve_stdio"]
@@ -276,6 +284,51 @@ def _image_from_mapping(
     return ImageContent(type="image", data=content_base64, mime_type="image/png")
 
 
+def _notebook_pages_from_result(
+    result: object,
+) -> tuple[dict[str, Any], tuple[ImageContent, ...]] | object | None:
+    """Project a `notebooks.transcription.pages` answer as one image block per page.
+
+    WP-RMNT-1. Shape-matched like the raster projection: a result whose
+    `schema` is the pages schema, with 1 to 4 pages each carrying a PNG
+    (`media_type`, `content_base64`, `sha256`, `byte_length`). Returns the
+    result to render as text -- each page's `content_base64` replaced by `null`
+    and `inline_image` set to that page's 0-based position among the image
+    blocks, which follow the text in page order -- and the image blocks.
+    The base64 is not duplicated into the text block: a client model reads the
+    text, and 4 pages of base64 there would be hundreds of thousands of tokens.
+    A page that matches the schema but not its own length is a sentinel, never
+    a silent text-only success.
+    """
+    if not isinstance(result, dict) or result.get("schema") != NOTEBOOK_PAGES_SCHEMA:
+        return None
+    pages = result.get("pages")
+    if not isinstance(pages, list) or not 1 <= len(pages) <= NOTEBOOK_MAX_PAGES_PER_CALL:
+        return _INCONSISTENT_RASTER
+    images: list[ImageContent] = []
+    elided: list[dict[str, Any]] = []
+    for index, page in enumerate(pages):
+        image = page.get("image") if isinstance(page, dict) else None
+        if not isinstance(image, dict):
+            return _INCONSISTENT_RASTER
+        data = image.get("content_base64")
+        length = image.get("byte_length")
+        if (
+            image.get("media_type") != "image/png"
+            or not isinstance(data, str)
+            or not data
+            or not _is_hex64(image.get("sha256"))
+            or not isinstance(length, int)
+            or isinstance(length, bool)
+            or length < 1
+            or len(data) != ((length + 2) // 3) * 4
+        ):
+            return _INCONSISTENT_RASTER
+        images.append(ImageContent(type="image", data=data, mime_type="image/png"))
+        elided.append({**page, "image": {**image, "content_base64": None, "inline_image": index}})
+    return {**result, "pages": elided}, tuple(images)
+
+
 #: Files-workspace contract section 17.3: the scheme of a workspace resource
 #: a remote client reads through `resources/read`.
 _WORKSPACE_RESOURCE_SCHEME = "mcp-files://"
@@ -351,12 +404,12 @@ def _answer(
     authenticated_client_id: str | None = None,
     database_witness: McpWitnessBinding | None = None,
     response_metadata: dict[str, Any] | None = None,
-) -> tuple[str, bool, ImageContent | ResourceLink | None]:
-    """One tool call, executed synchronously: text, failure flag, optional extra block.
+) -> tuple[str, bool, tuple[ImageContent | ResourceLink, ...]]:
+    """One tool call, executed synchronously: text, failure flag, extra blocks.
 
-    The extra block is the pinned-raster image, or -- on the remote transport
-    only -- a download ticket's `resource_link` (files-workspace contract
-    section 17.3).
+    The extra blocks are the pinned-raster image, the notebook page images
+    (WP-RMNT-1), or -- on the remote transport only -- a download ticket's
+    `resource_link` (files-workspace contract section 17.3).
 
     Runs in a worker thread. Nothing awaits inside it and nothing it calls is
     async, which is the property that keeps the boundary one function wide.
@@ -375,7 +428,7 @@ def _answer(
         # canonical tool. Eligible only inside the request's canonical set; it
         # then takes the canonical path below, exactly as a non-compact call.
         if name not in canonical_targets:
-            return _problem(UnsupportedError()).to_canonical_json(), True, None
+            return _problem(UnsupportedError()).to_canonical_json(), True, ()
     elif canonical_targets is not None:
         try:
             name, request_arguments = prepare_compact_call(
@@ -385,12 +438,12 @@ def _answer(
                 return (
                     render_describe(request_arguments, allowed_canonical=canonical_targets),
                     False,
-                    None,
+                    (),
                 )
         except ApplicationError as refusal:
-            return _problem(refusal).to_canonical_json(), True, None
+            return _problem(refusal).to_canonical_json(), True, ()
         except Exception:
-            return _problem(InternalError()).to_canonical_json(), True, None
+            return _problem(InternalError()).to_canonical_json(), True, ()
     if transport is CaptureTransport.REMOTE_CLIENT:
         try:
             request_arguments = compose_remote_arguments(
@@ -402,20 +455,20 @@ def _answer(
                 authenticated_client_id=authenticated_client_id,
             )
         except InvalidRequestError as refusal:
-            return _problem(refusal).to_canonical_json(), True, None
+            return _problem(refusal).to_canonical_json(), True, ()
         except UnsupportedError as refusal:
-            return _problem(refusal).to_canonical_json(), True, None
+            return _problem(refusal).to_canonical_json(), True, ()
     try:
         metadata, command = normalize(name, _document(request_arguments))
     except ApplicationError as refusal:
-        return _problem(refusal).to_canonical_json(), True, None
+        return _problem(refusal).to_canonical_json(), True, ()
     except Exception:
-        return _problem(InternalError()).to_canonical_json(), True, None
+        return _problem(InternalError()).to_canonical_json(), True, ()
     if allowed_capability_purposes is not None and not (
         (metadata.capability, None) in allowed_capability_purposes
         or (metadata.capability, metadata.purpose) in allowed_capability_purposes
     ):
-        return _problem(UnsupportedError()).to_canonical_json(), True, None
+        return _problem(UnsupportedError()).to_canonical_json(), True, ()
     # Establish context inside the executor thread; run_in_executor does not
     # promise to propagate the async caller's ContextVars. Eligibility is a
     # server-composed binding, never a caller field or capability grant.
@@ -436,21 +489,27 @@ def _answer(
             if witness is not None and envelope.error is None and response_metadata is not None:
                 response_metadata.update(witness.metadata(envelope.correlation_id))
         except Exception:
-            return _problem(InternalError()).to_canonical_json(), True, None
+            return _problem(InternalError()).to_canonical_json(), True, ()
     finally:
         current_mcp_database_witness.reset(token)
     if envelope.error is not None:
-        return envelope.to_canonical_json(), True, None
+        return envelope.to_canonical_json(), True, ()
     if transport is CaptureTransport.REMOTE_CLIENT:
         link = _resource_link_from_result(envelope.result)
         if link is not None:
-            return envelope.to_canonical_json(), False, link
+            return envelope.to_canonical_json(), False, (link,)
+    pages = _notebook_pages_from_result(envelope.result)
+    if isinstance(pages, tuple):
+        shown, images = pages
+        return envelope.model_copy(update={"result": shown}).to_canonical_json(), False, images
+    if pages is not None:
+        return _problem(InternalError()).to_canonical_json(), True, ()
     projected = _image_from_result(envelope.result)
     if isinstance(projected, ImageContent):
-        return envelope.to_canonical_json(), False, projected
+        return envelope.to_canonical_json(), False, (projected,)
     if projected is None:
-        return envelope.to_canonical_json(), False, None
-    return _problem(InternalError()).to_canonical_json(), True, None
+        return envelope.to_canonical_json(), False, ()
+    return _problem(InternalError()).to_canonical_json(), True, ()
 
 
 def published_tools(
@@ -660,10 +719,10 @@ def create_mcp_server(
         release_here = True
         try:
             if call_timeout_seconds is None:
-                text, failed, image = await future
+                text, failed, extra = await future
             else:
                 try:
-                    text, failed, image = await asyncio.wait_for(
+                    text, failed, extra = await asyncio.wait_for(
                         asyncio.shield(future), timeout=call_timeout_seconds
                     )
                 except TimeoutError:
@@ -696,8 +755,8 @@ def create_mcp_server(
                     text=json.dumps(response_metadata, sort_keys=True, separators=(",", ":")),
                 )
             )
-        if not failed and image is not None:
-            content.append(image)
+        if not failed:
+            content.extend(extra)
         if max_result_bytes is not None and _result_bytes(content) > max_result_bytes:
             text, failed = _problem(InternalError()).to_canonical_json(), True
             content = [TextContent(type="text", text=text)]

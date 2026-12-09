@@ -197,6 +197,7 @@ from my_pa.application.commands import (
     ListManagedDocuments,
     ListMeetingNoteVersions,
     ListMeetings,
+    ListPendingNotebookTranscriptions,
     ListPortfolioConstraints,
     ListPrepGapsDue,
     ListPrepLessons,
@@ -275,6 +276,7 @@ from my_pa.application.commands import (
     ReadMeetingContext,
     ReadMeetingNoteVersion,
     ReadMeetingRecords,
+    ReadNotebookTranscriptionPages,
     ReadPortfolioConstraintOverview,
     ReadPrepPlan,
     ReadPrepReview,
@@ -373,6 +375,7 @@ from my_pa.application.commands import (
     StatFile,
     SubmitGoodNotesProposal,
     SubmitKnowledgeAssertion,
+    SubmitNotebookTranscription,
     SubmitPrepReview,
     SubmitPrepRun,
     SupersedeEntityAlias,
@@ -910,6 +913,10 @@ def _requested_scope(
             | ListPrepLessons()
             | VetoPrepLesson()
             | ReadPrepTrends()
+            # WP-RMNT-1: the caller's own notebook reads, never a configured source.
+            | ListPendingNotebookTranscriptions()
+            | ReadNotebookTranscriptionPages()
+            | SubmitNotebookTranscription()
             # WP-MS3: the override writes name the caller's own message or
             # conversation, never a configured source.
             | SetCommunicationStatusOverride()

@@ -220,6 +220,7 @@ from my_pa.application.commands import (
     ListManagedDocuments,
     ListMeetingNoteVersions,
     ListMeetings,
+    ListPendingNotebookTranscriptions,
     ListPortfolioConstraints,
     ListPrepGapsDue,
     ListPrepLessons,
@@ -298,6 +299,7 @@ from my_pa.application.commands import (
     ReadMeetingContext,
     ReadMeetingNoteVersion,
     ReadMeetingRecords,
+    ReadNotebookTranscriptionPages,
     ReadPortfolioConstraintOverview,
     ReadPrepPlan,
     ReadPrepReview,
@@ -397,6 +399,7 @@ from my_pa.application.commands import (
     StatFile,
     SubmitGoodNotesProposal,
     SubmitKnowledgeAssertion,
+    SubmitNotebookTranscription,
     SubmitPrepReview,
     SubmitPrepRun,
     SupersedeEntityAlias,
@@ -3052,6 +3055,14 @@ def _semantic_search(payload: Mapping[str, Any]) -> Command:
     return SemanticSearch(**converted)
 
 
+def _read_notebook_transcription_pages(payload: Mapping[str, Any]) -> Command:
+    """`notebooks.transcription.pages` (WP-RMNT-1): the page array becomes a tuple."""
+    converted = dict(payload)
+    if isinstance(converted.get("pages"), list):
+        converted["pages"] = tuple(converted["pages"])
+    return ReadNotebookTranscriptionPages(**converted)
+
+
 def _review_standup_signals(payload: Mapping[str, Any]) -> Command:
     """`standup_signals.review` (WP-SUS-2): the JSON array becomes a tuple."""
     converted = dict(payload)
@@ -3506,6 +3517,13 @@ _BUILDERS: Mapping[Capability, Callable[[Mapping[str, Any]], Command]] = Mapping
         Capability.PREP_LESSONS_LIST: lambda payload: ListPrepLessons(**payload),
         Capability.PREP_LESSON_VETO: lambda payload: VetoPrepLesson(**payload),
         Capability.PREP_TRENDS_READ: lambda payload: ReadPrepTrends(**payload),
+        Capability.NOTEBOOKS_TRANSCRIPTION_PENDING: lambda payload: (
+            ListPendingNotebookTranscriptions(**payload)
+        ),
+        Capability.NOTEBOOKS_TRANSCRIPTION_PAGES: _read_notebook_transcription_pages,
+        Capability.NOTEBOOKS_TRANSCRIPTION_SUBMIT: lambda payload: SubmitNotebookTranscription(
+            **payload
+        ),
         Capability.RECORD_EVENTS_LIST: _list_record_events,
         Capability.RECORD_EVENTS_PROVENANCE: lambda payload: GetRecordEventProvenance(**payload),
         Capability.KNOWLEDGE_ASSERTIONS_READ: lambda payload: ReadKnowledgeAssertion(**payload),

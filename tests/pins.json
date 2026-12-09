@@ -157,12 +157,13 @@
       "9f3c7d2e5a18",
       "4b8e1d6c2f90",
       "a7e2c4b19d36",
-      "5c1e7a9d3b42"
+      "5c1e7a9d3b42",
+      "e3b7a1c95d20"
     ],
     "heads": [
-      "5c1e7a9d3b42"
+      "e3b7a1c95d20"
     ],
-    "revision_files": 157
+    "revision_files": 158
   },
   "census": {
     "architecture": 11276,
@@ -179,20 +180,20 @@
       "CHATLLM_COMPATIBILITY_ONLY": 2,
       "CHATLLM_CONTROL_PLANE_EXCLUDED": 35,
       "CHATLLM_DATA_CONDITIONAL": 200,
-      "CHATLLM_DATA_REQUIRED": 109,
+      "CHATLLM_DATA_REQUIRED": 112,
       "CHATLLM_OPERATOR_DECISION_REQUIRED": 2,
       "CHATLLM_RETIRED": 0
     },
-    "policy_sha256": "6b071a633465536e4067aab21abef1886c72015cd7b824c7f38a3559ea5f52e6",
-    "version": "chatllm-data-v30"
+    "policy_sha256": "d3abc7b5b5ee06aaf0c0f53d6eaf5cef635ba091c93b51eab6b898ed3d6b8131",
+    "version": "chatllm-data-v33"
   },
   "counts": {
-    "alembic_revisions": 157,
-    "capability": 348,
-    "chatllm_policy_entries": 348,
-    "id_kind": 216,
+    "alembic_revisions": 158,
+    "capability": 351,
+    "chatllm_policy_entries": 351,
+    "id_kind": 218,
     "purpose": 82,
-    "safe_detail": 541
+    "safe_detail": 545
   },
   "vocabulary": {
     "capability": [
@@ -409,6 +410,9 @@
       "meetings.series.update",
       "meetings.transcript.attach",
       "meetings.update",
+      "notebooks.transcription.pages",
+      "notebooks.transcription.pending",
+      "notebooks.transcription.submit",
       "prep.gaps.due",
       "prep.gaps.report",
       "prep.gaps.search",
@@ -761,7 +765,9 @@
       "pgsr",
       "pgrp",
       "plsn",
-      "plev"
+      "plev",
+      "nbrd",
+      "nbtx"
     ],
     "purpose": [
       "bounded_enrollment",
@@ -1085,6 +1091,7 @@
       "include_statement",
       "include_text",
       "include_withdrawn",
+      "ink_set_sha256",
       "invalid_evidence_reference",
       "invalid_path",
       "is_preferred",
@@ -1159,6 +1166,7 @@
       "not_disputed",
       "not_due",
       "not_found",
+      "not_ink_page",
       "not_settled",
       "note",
       "note_version_id",
@@ -1188,6 +1196,7 @@
       "own_platform",
       "page_size",
       "page_version_id",
+      "pages",
       "parents",
       "part",
       "participant_entity_id",
@@ -1240,6 +1249,7 @@
       "quota",
       "ranked_candidates",
       "raw_value",
+      "read_id",
       "reason",
       "record_families",
       "record_family",

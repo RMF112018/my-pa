@@ -1,0 +1,133 @@
+"""WP-RMNT-1: ink sets of synthetic `.rmdoc` archives and transcription validation."""
+
+from __future__ import annotations
+
+import io
+import json
+import zipfile
+
+import pytest
+
+from my_pa.domain.meeting.notebook_reads import (
+    MAX_TRANSCRIPTION_BYTES,
+    NotebookFormatError,
+    TranscriptionError,
+    heading_of,
+    ink_set,
+    ink_set_digest,
+    validate_transcription,
+)
+from tests.notebook_reads_fixtures import DOCUMENT_ID, PAGE_IDS, rmdoc, transcription
+
+
+def _members(archive: bytes) -> dict[str, bytes]:
+    with zipfile.ZipFile(io.BytesIO(archive)) as opened:
+        return {name: opened.read(name) for name in opened.namelist()}
+
+
+def test_format_2_ink_pages_are_positions_in_idx_order() -> None:
+    ink = ink_set(_members(rmdoc(pages=4, inked={1: b"a", 3: b"b"})))
+    assert ink.ink_pages == (2, 4)
+    assert ink.document_id == DOCUMENT_ID
+    assert [page.pdf_index for page in ink.pages] == [0, 1, 2, 3]
+    assert ink.pdf_member == f"{DOCUMENT_ID}.pdf"
+
+
+def test_format_1_reads_the_page_list_and_redirection_map() -> None:
+    ink = ink_set(_members(rmdoc(pages=3, inked={0: b"a"}, format_version=1)))
+    assert ink.ink_pages == (1,)
+    assert [page.page_id for page in ink.pages] == list(PAGE_IDS[:3])
+
+
+def test_a_deleted_page_is_not_a_position() -> None:
+    ink = ink_set(_members(rmdoc(pages=4, inked={3: b"b"}, deleted=(1,))))
+    assert len(ink.pages) == 3
+    assert ink.ink_pages == (3,)
+
+
+def test_an_inserted_blank_page_has_no_pdf_page() -> None:
+    ink = ink_set(_members(rmdoc(pages=2, inked={-1: b"blank-ink"}, extra_blank_after=0)))
+    assert [page.pdf_index for page in ink.pages] == [0, None, 1]
+    assert ink.ink_pages == (2,)
+
+
+def test_the_digest_moves_with_any_stroke_and_not_with_order() -> None:
+    first = ink_set(_members(rmdoc(inked={1: b"a", 3: b"b"})))
+    again = ink_set(_members(rmdoc(inked={3: b"b", 1: b"a"})))
+    changed = ink_set(_members(rmdoc(inked={1: b"a", 3: b"b2"})))
+    assert first.sha256 == again.sha256 == ink_set_digest(first.ink)
+    assert changed.sha256 != first.sha256
+
+
+def test_no_ink_is_an_empty_set() -> None:
+    assert ink_set(_members(rmdoc(inked={}))).ink_pages == ()
+
+
+@pytest.mark.parametrize(
+    ("members", "code"),
+    [
+        ({}, "content_missing"),
+        ({"a.content": b"not json"}, "content_unreadable"),
+        ({"a.content": json.dumps({"formatVersion": 9}).encode()}, "content_format_unknown"),
+        (
+            {"a.content": json.dumps({"formatVersion": 2, "cPages": {}}).encode()},
+            "content_unreadable",
+        ),
+    ],
+)
+def test_an_unreadable_archive_is_refused(members: dict[str, bytes], code: str) -> None:
+    with pytest.raises(NotebookFormatError) as raised:
+        ink_set(members)
+    assert raised.value.code == code
+
+
+def test_a_valid_transcription_is_canonical_and_idempotent() -> None:
+    first = validate_transcription(transcription((2,)), ink_pages=(2, 4))
+    reordered = dict(reversed(list(transcription((2,)).items())))
+    second = validate_transcription(reordered, ink_pages=(2, 4))
+    assert first.sha256 == second.sha256
+    assert first.entry_count == 1
+    assert first.pages == (2,)
+
+
+def test_a_page_that_is_not_an_ink_page_is_refused() -> None:
+    with pytest.raises(TranscriptionError) as raised:
+        validate_transcription(transcription((3,)), ink_pages=(2, 4))
+    assert raised.value.code == "not_ink_page"
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda doc: doc.update(schema="notebook_transcription_v2"),
+        lambda doc: doc.update(extra=1),
+        lambda doc: doc["pages"][0]["entries"][0].update(section="minutes"),
+        lambda doc: doc["pages"][0]["entries"][0].update(confidence="sure"),
+        lambda doc: doc["pages"][0]["entries"][0].update(text=""),
+        lambda doc: doc["pages"][0]["entries"][0].update(done="yes"),
+        lambda doc: doc["pages"][0]["entries"][0].update(text="x\x00y"),
+        lambda doc: doc.update(source_sha256="nothex"),
+        lambda doc: doc.update(pages=[], unreadable=[]),
+        lambda doc: doc["pages"].append(dict(doc["pages"][0])),
+    ],
+)
+def test_a_malformed_transcription_is_refused(mutate: object) -> None:
+    document = transcription((2,))
+    mutate(document)  # type: ignore[operator]
+    with pytest.raises(TranscriptionError):
+        validate_transcription(document, ink_pages=(2, 4))
+
+
+def test_an_oversize_transcription_is_refused() -> None:
+    document = transcription((2,))
+    entry = document["pages"][0]["entries"][0]  # type: ignore[index]
+    document["pages"][0]["entries"] = [dict(entry, text="w" * 1_900) for _ in range(200)]  # type: ignore[index]
+    assert MAX_TRANSCRIPTION_BYTES < 200 * 1_900
+    with pytest.raises(TranscriptionError) as raised:
+        validate_transcription(document, ink_pages=(2,))
+    assert raised.value.code == "too_large"
+
+
+def test_heading_is_the_first_typed_line() -> None:
+    assert heading_of("\n  Field   Notes - Alex \nmore") == "Field Notes - Alex"
+    assert heading_of("") is None

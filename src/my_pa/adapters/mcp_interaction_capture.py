@@ -770,8 +770,19 @@ class _Body:
 #: transcript (`quote`, a key no earlier omitting response answers, so their
 #: stored bodies are unchanged); `prep.gaps.report`'s request carries the
 #: reported document titles (`title`), so its request is omitted the same way.
+#: WP-RMNT-1: `notebooks.transcription.pages` answers the handwritten pages as
+#: MCP image blocks (`data`) with the typed page text (`typed_text`, `heading`)
+#: and the Meeting title (`meeting_title`, `notebook_name`), and `.pending`
+#: answers the titles; `notebooks.transcription.submit`'s request carries the
+#: transcription (`text`, `note`, `person`). None of the earlier omitting bodies
+#: answers any of those six new keys.
 _TEXT_OMITTED_REQUESTS: Final = frozenset(
-    {"files.write_text", "prep.review.submit", "prep.gaps.report"}
+    {
+        "files.write_text",
+        "prep.review.submit",
+        "prep.gaps.report",
+        "notebooks.transcription.submit",
+    }
 )
 _TEXT_OMITTED_RESPONSES: Final = frozenset(
     {
@@ -788,11 +799,29 @@ _TEXT_OMITTED_RESPONSES: Final = frozenset(
         "prep.gaps.due",
         "prep.gaps.search",
         "prep.lessons.list",
+        "notebooks.transcription.pending",
+        "notebooks.transcription.pages",
     }
 )
 #: The keys whose values an omitting capability never stores.
 _OMITTED_KEYS: Final = frozenset(
-    {"text", "snippet", "subject", "title", "rationale", "topic", "useful_reasons", "quote"}
+    {
+        "text",
+        "snippet",
+        "subject",
+        "title",
+        "rationale",
+        "topic",
+        "useful_reasons",
+        "quote",
+        "data",
+        "typed_text",
+        "heading",
+        "meeting_title",
+        "notebook_name",
+        "note",
+        "person",
+    }
 )
 #: What an omitted file text becomes.
 OMITTED: Final = "[OMITTED]"

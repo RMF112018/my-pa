@@ -7,6 +7,8 @@ It answers as rmapi v0.0.35 was observed to answer (coordinator, 2026-12-05):
 * `stat` on a missing entry, or one in a missing folder, prints
   `Error:  file doesn't exist` (two spaces) on stderr and exits 1;
 * `get <path>` writes `<name>.rmdoc` (a zip) into the working directory;
+* `geta <path>` writes `<name>-annotations.pdf` (WP-RMNT-1; the PDF set with
+  `annotated`);
 * `put` replaces (a new `ID` on `--force`; `Version` stays 0, as on the real cloud),
   `mkdir` makes a folder.
 
@@ -18,6 +20,7 @@ code, stdout, stderr, a sleep, no file). Every call is appended to
 
 from __future__ import annotations
 
+import base64
 import json
 import sys
 from pathlib import Path
@@ -79,8 +82,31 @@ if verb == "put":
                      "modified": "2026-12-05T15:47:44Z"}}
     save()
     sys.exit(0)
+if verb == "geta":
+    if answer.get("no_file"):
+        sys.exit(0)
+    # WP-RMNT-1: the annotations PDF set for that path (rmapi names it
+    # `<name>-annotations.pdf`), after any configured state change.
+    import base64
+    pdf = behaviour.get("annotations", {{}}).get(args[1])
+    if pdf is None:
+        sys.stderr.write("Error:  file doesn't exist\\n")
+        sys.exit(1)
+    Path(args[1].rsplit("/", 1)[-1] + "-annotations.pdf").write_bytes(base64.b64decode(pdf))
+    if behaviour.get("bump_after_geta"):
+        entry = entries.get(args[1])
+        if entry is not None:
+            entry["modified"] = "2026-12-09T09:59:59Z"
+            save()
+    sys.exit(0)
 if verb == "get":
     if answer.get("no_file"):
+        sys.exit(0)
+    archive = behaviour.get("archives", {{}}).get(args[1])
+    if archive is not None:
+        # WP-RMNT-1: a whole synthetic `.rmdoc` set for that path.
+        import base64
+        Path(args[1].rsplit("/", 1)[-1] + ".rmdoc").write_bytes(base64.b64decode(archive))
         sys.exit(0)
     members = behaviour.get("members", ["doc.content", "doc.metadata", "doc.pdf"])
     with zipfile.ZipFile(Path(args[1].rsplit("/", 1)[-1] + ".rmdoc"), "w") as archive:
@@ -142,6 +168,24 @@ class FakeRmapi:
     def members(self, *names: str) -> None:
         self.load()
         self.state["members"] = list(names)
+        self.save()
+
+    def archive(self, path: str, rmdoc: bytes) -> None:
+        """WP-RMNT-1: what `get <path>` writes."""
+        self.load()
+        self.state.setdefault("archives", {})[path] = base64.b64encode(rmdoc).decode("ascii")
+        self.save()
+
+    def annotated(self, path: str, pdf: bytes) -> None:
+        """WP-RMNT-1: what `geta <path>` writes."""
+        self.load()
+        self.state.setdefault("annotations", {})[path] = base64.b64encode(pdf).decode("ascii")
+        self.save()
+
+    def bump_after_geta(self) -> None:
+        """WP-RMNT-1: `geta` moves the document's `ModifiedClient` (a sync mid-pull)."""
+        self.load()
+        self.state["bump_after_geta"] = True
         self.save()
 
     def calls(self) -> list[dict[str, Any]]:

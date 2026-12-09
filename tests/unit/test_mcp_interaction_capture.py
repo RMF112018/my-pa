@@ -2299,8 +2299,16 @@ def test_the_omitted_capabilities_are_exactly_the_content_bearing_ones() -> None
     """Pins the lists: a new content-bearing capability is added here on purpose."""
     # PREPLOOP WP4 N-2: the submit request carries topic and reason texts.
     # PREPLOOP WP5: a gap report's finds carry the reported document titles.
+    # WP-RMNT-1: a notebook submit carries the transcribed handwriting.
     assert (
-        frozenset({"files.write_text", "prep.review.submit", "prep.gaps.report"})
+        frozenset(
+            {
+                "files.write_text",
+                "prep.review.submit",
+                "prep.gaps.report",
+                "notebooks.transcription.submit",
+            }
+        )
         == capture._TEXT_OMITTED_REQUESTS
     )
     assert (
@@ -2325,13 +2333,34 @@ def test_the_omitted_capabilities_are_exactly_the_content_bearing_ones() -> None
                 "prep.gaps.due",
                 "prep.gaps.search",
                 "prep.lessons.list",
+                # WP-RMNT-1: the pending list carries Meeting titles; the pages
+                # carry the page images and their typed text.
+                "notebooks.transcription.pending",
+                "notebooks.transcription.pages",
             }
         )
         == capture._TEXT_OMITTED_RESPONSES
     )
     assert (
         frozenset(
-            {"text", "snippet", "subject", "title", "rationale", "topic", "useful_reasons", "quote"}
+            {
+                "text",
+                "snippet",
+                "subject",
+                "title",
+                "rationale",
+                "topic",
+                "useful_reasons",
+                "quote",
+                # WP-RMNT-1.
+                "data",
+                "typed_text",
+                "heading",
+                "meeting_title",
+                "notebook_name",
+                "note",
+                "person",
+            }
         )
         == capture._OMITTED_KEYS
     )
@@ -2575,3 +2604,51 @@ def test_the_unparsed_body_check_is_cheap_and_total_on_odd_input() -> None:
         row = _row(_exchange(raw_request=raw, request_overflowed=True))
         assert time.perf_counter() - started < 30
         assert row["capability"] is None
+
+
+def test_the_notebook_pages_images_and_typed_text_are_omitted_from_the_stored_response() -> None:
+    """WP-RMNT-1: page images, typed page text, headings and Meeting titles are never stored."""
+    typed, title = "Field Notes - Synthetic Person 9911", "Synthetic standup 9922"
+    image = "iVBORw0KGgoSyntheticPngData9933"
+    request = _files_call(
+        "notebooks.transcription.pages", {"payload": {"read_id": "nbrd_x", "version": 1}}
+    )
+    envelope = {
+        "result": {
+            "meeting_title": title,
+            "notebook_name": title,
+            "pages": [{"page": 2, "heading": typed, "typed_text": typed, "image": {}}],
+        }
+    }
+    result = _files_result(envelope)
+    result["result"]["content"].append({"type": "image", "data": image, "mimeType": "image/png"})
+    row = _row(_exchange(request, result))
+    assert row["capability"] == "notebooks.transcription.pages"
+    stored = _serialized(row)
+    for text in (typed, title, image):
+        assert text not in stored
+    assert OMITTED in stored
+
+
+def test_the_notebook_submit_request_texts_are_omitted() -> None:
+    """WP-RMNT-1: transcribed handwriting, people and unreadable notes are never stored."""
+    line, person, note = "Synthetic line 4411", "Synthetic Person 4422", "Synthetic note 4433"
+    request = _files_call(
+        "notebooks.transcription.submit",
+        {
+            "payload": {
+                "read_id": "nbrd_x",
+                "version": 1,
+                "ink_set_sha256": "a" * 64,
+                "transcription": {
+                    "pages": [{"page": 2, "person": person, "entries": [{"text": line}]}],
+                    "unreadable": [{"page": 2, "note": note}],
+                },
+            }
+        },
+    )
+    row = _row(_exchange(request, _files_result({"result": {"replayed": False}})))
+    stored = _serialized(row)
+    for text in (line, person, note):
+        assert text not in stored
+    assert OMITTED in stored

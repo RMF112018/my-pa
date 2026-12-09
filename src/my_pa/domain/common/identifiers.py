@@ -726,6 +726,13 @@ class IdKind(StrEnum):
     PREP_GAP_REPORT = "pgrp"
     PREP_LESSON = "plsn"
     PREP_LESSON_EVENT = "plev"
+    #: WP-RMNT-1: one ink-set version of a reMarkable notebook pulled for
+    #: transcription (`meeting_notebook_reads`) and one client transcription of
+    #: it (`meeting_notebook_transcriptions`). Checked against every prior
+    #: member: none collides, none is a prefix of another. Appended last:
+    #: `IdKind` is append-only.
+    NOTEBOOK_READ = "nbrd"
+    NOTEBOOK_TRANSCRIPTION = "nbtx"
 
 
 class InvalidIdentifierError(ValueError):

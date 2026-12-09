@@ -572,6 +572,8 @@ def test_canonical_tool_annotations_match_read_and_write_behavior(scene: Scene) 
         Capability.CONSTRAINT_SIGNALS_REVIEW,
         # WP-SUS-2: a review decides a standup signal for good.
         Capability.STANDUP_SIGNALS_REVIEW,
+        # WP-RMNT-1: a submit stores a transcription and moves the read's status.
+        Capability.NOTEBOOKS_TRANSCRIPTION_SUBMIT,
         Capability.SOURCES_ENROLL,
         Capability.CAPTURE_CREATE,
         Capability.CAPTURE_REVISE,
@@ -825,6 +827,8 @@ def test_canonical_tool_annotations_match_read_and_write_behavior(scene: Scene) 
         Capability.PREP_REVIEW_SUBMIT,
         # PREPLOOP WP5: a veto retires a live lesson for good.
         Capability.PREP_LESSON_VETO,
+        # WP-RMNT-1: a submit moves the read's status and supersedes the export.
+        Capability.NOTEBOOKS_TRANSCRIPTION_SUBMIT,
     }
     for capability in Capability:
         tool = tools.get(capability.value)

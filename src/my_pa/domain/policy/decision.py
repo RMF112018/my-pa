@@ -349,6 +349,10 @@ _SCOPELESS: frozenset[Capability] = frozenset(
         Capability.PREP_LESSONS_LIST,
         Capability.PREP_LESSON_VETO,
         Capability.PREP_TRENDS_READ,
+        # WP-RMNT-1: the caller's own notebook reads, never a configured source.
+        Capability.NOTEBOOKS_TRANSCRIPTION_PENDING,
+        Capability.NOTEBOOKS_TRANSCRIPTION_PAGES,
+        Capability.NOTEBOOKS_TRANSCRIPTION_SUBMIT,
         # WP-CEREF: a pairing names a Project and a Constraint, never a source.
         Capability.CONSTRAINT_EXTERNAL_REFS_LIST,
         Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE,

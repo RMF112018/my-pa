@@ -101,6 +101,7 @@ from my_pa.contracts.ports import (
     PrepGradeRecord,
     PrepLessonEventRecord,
     PrepLessonRecord,
+    PrepLessonRowRefused,
     PrepLessonRunRecord,
     PrepReviewRulingRecord,
     UnitOfWork,
@@ -116,6 +117,7 @@ from my_pa.domain.meeting.prep_lessons import (
     LESSONS_RULE,
     LESSONS_WRITER,
     MAX_FINDS_PER_SUBJECT,
+    MAX_HELD_GRADE_IDS,
     MAX_LESSON_EVIDENCE,
     MAX_LESSON_GRADE_IDS,
     MAX_REPORT_FINDS,
@@ -570,9 +572,23 @@ class PrepLessonsReport:
     """Closed counts of one pass."""
 
     counts: dict[str, int] = field(default_factory=dict)
+    #: D-1: each row the database refused, as closed facts (identity prefix,
+    #: kind, constraint name; never a payload value).
+    refused: list[dict[str, object]] = field(default_factory=list)
 
     def add(self, name: str, amount: int = 1) -> None:
         self.counts[name] = self.counts.get(name, 0) + amount
+
+    def refuse(self, lesson: PrepLessonRecord, error: PrepLessonRowRefused) -> None:
+        """Count and record one refused lesson row; the pass goes on without it."""
+        self.add("refused_rows")
+        self.refused.append(
+            {
+                "identity": lesson.identity_sha256[:16],
+                "kind": lesson.kind,
+                "constraint": error.constraint,
+            }
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -732,9 +748,14 @@ def maintain(
                 created_at=now,
                 last_confirmed_at=now,
                 expires_at=now + policy.ttl,
-                held_grade_ids=_held((), fresh),
+                held_grade_ids=_held((), fresh)[-MAX_HELD_GRADE_IDS:],
             )
-            if store.insert_lesson(principal_id, record):
+            try:
+                stored = store.insert_lesson(principal_id, record)
+            except PrepLessonRowRefused as error:
+                report.refuse(record, error)  # D-1: skipped; the rest of the pass commits
+                continue
+            if stored:
                 _event(
                     uow,
                     principal_id,
@@ -755,16 +776,44 @@ def maintain(
         kept, grade_ids = _bounded([*old, *added])
         meetings = {entry.meeting_id for entry in kept}
         new_meeting = bool({entry.meeting_id for entry in added} - {e.meeting_id for e in old})
+        held_ids = _held(live.held_grade_ids, added)
+        if len(held_ids) > MAX_HELD_GRADE_IDS:
+            # D-3: never a live lesson with fewer consumed ids than it rested on:
+            # it ends here, holding the newest ids (module doc of the domain).
+            newest = held_ids[-MAX_HELD_GRADE_IDS:]
+            overflowed = replace(
+                _ended(live, now=now, reason="held_overflow"),
+                held_grade_ids=newest,
+                grade_ids=newest[-MAX_LESSON_GRADE_IDS:],
+                evidence=tuple(entry.document() for entry in kept),
+            )
+            _transition(
+                uow,
+                principal_id,
+                live,
+                overflowed,
+                LessonEventKind.DROPPED,
+                report,
+                now=now,
+                reason="held_overflow",
+                detail={"held_cap": MAX_HELD_GRADE_IDS},
+            )
+            continue
         updated = replace(
             live,
             grade_ids=tuple(grade_ids),
-            held_grade_ids=_held(live.held_grade_ids, added),
+            held_grade_ids=held_ids,
             evidence=tuple(entry.document() for entry in kept),
             confirmations=max(1, len(meetings)),
             last_confirmed_at=now if new_meeting else live.last_confirmed_at,
             expires_at=now + policy.ttl if new_meeting else live.expires_at,
         )
-        if store.update_lesson(principal_id, updated, expected_revision=live.revision):
+        try:
+            confirmed = store.update_lesson(principal_id, updated, expected_revision=live.revision)
+        except PrepLessonRowRefused as error:
+            report.refuse(updated, error)
+            continue
+        if confirmed:
             _event(
                 uow,
                 principal_id,
@@ -791,7 +840,14 @@ def _transition(
     reason: str | None,
     detail: Mapping[str, object] | None = None,
 ) -> bool:
-    if not uow.prep_lessons.update_lesson(principal_id, updated, expected_revision=lesson.revision):
+    try:
+        changed = uow.prep_lessons.update_lesson(
+            principal_id, updated, expected_revision=lesson.revision
+        )
+    except PrepLessonRowRefused as error:
+        report.refuse(updated, error)  # D-1: skipped; the rest of the pass commits
+        return False
+    if not changed:
         report.add("conflicts")
         return False
     _event(uow, principal_id, lesson.lesson_id, event, now=now, reason=reason, detail=detail)

@@ -1085,6 +1085,22 @@ def _shadow_entry(lesson: PrepLessonRecord, *, terms: bool = True) -> dict[str, 
     }
 
 
+def _applied_entry(lesson: PrepLessonRecord, change: str) -> dict[str, object]:
+    """One `lessons_applied` entry.
+
+    D-2: the activation is part of the plan, so a lesson reverted and then
+    re-promoted always mints a new plan version, and a run submitted against it
+    counts toward the new activation's auto-revert, never a stale one.
+    """
+    return {
+        "lesson_id": lesson.lesson_id,
+        "activated_at": (
+            None if lesson.activated_at is None else format_rfc3339(lesson.activated_at)
+        ),
+        "change": change,
+    }
+
+
 def apply_lessons(
     document: Mapping[str, object], lessons: Sequence[PrepLessonRecord], *, terms: bool = True
 ) -> dict[str, object]:
@@ -1098,9 +1114,11 @@ def apply_lessons(
 
     `lessons_applied` lists each lesson id and the change it made, and
     `versions.lessons_rank_rule` records the ranking rule (AC6.2 attribution
-    is the plan version a run is submitted against). `terms` False (no
-    `meetings.record.read`, N-2) lists `lesson_topics` with `terms: None`; the
-    ranking still uses them.
+    is the plan version a run is submitted against). Each entry carries the
+    lesson's `activated_at` (D-2). `terms` False (no `meetings.record.read`,
+    N-2/D-4) lists `lesson_topics` with `terms: None` and applies no
+    `boost_term` / `demote_term`: the topics keep their default order and no
+    `ranked_up` / `ranked_down` entry is listed.
     """
     plan: dict[str, Any] = json.loads(_canonical(document))
     active = [lesson for lesson in lessons if lesson.status == LessonStatus.ACTIVE.value]
@@ -1114,13 +1132,19 @@ def apply_lessons(
             lesson_topics.append(
                 {"lesson_id": lesson.lesson_id, "terms": payload.get("terms") if terms else None}
             )
-            applied.append({"lesson_id": lesson.lesson_id, "change": "carry_forward"})
+            applied.append(_applied_entry(lesson, "carry_forward"))
+        elif (
+            lesson.kind in (LessonKind.BOOST_TERM.value, LessonKind.DEMOTE_TERM.value) and not terms
+        ):
+            # D-4: without `meetings.record.read` the terms are withheld, so the
+            # plan neither re-ranks by them nor says it did: the default order.
+            continue
         elif lesson.kind == LessonKind.BOOST_TERM.value:
             boost.append(str(payload.get("term")))
-            applied.append({"lesson_id": lesson.lesson_id, "change": "ranked_up"})
+            applied.append(_applied_entry(lesson, "ranked_up"))
         elif lesson.kind == LessonKind.DEMOTE_TERM.value:
             demote.append(str(payload.get("term")))
-            applied.append({"lesson_id": lesson.lesson_id, "change": "ranked_down"})
+            applied.append(_applied_entry(lesson, "ranked_down"))
         elif lesson.kind == LessonKind.PREFER_SOURCE.value:
             source = payload.get("source")
             plan["sharepoint_queries"].append(
@@ -1134,12 +1158,11 @@ def apply_lessons(
                     "source": source,
                 }
             )
-            applied.append({"lesson_id": lesson.lesson_id, "change": "sharepoint_query"})
+            applied.append(_applied_entry(lesson, "sharepoint_query"))
         elif lesson.kind == LessonKind.DROP_ITEM_KIND.value:
             applied.append(
                 {
-                    "lesson_id": lesson.lesson_id,
-                    "change": "guidance",
+                    **_applied_entry(lesson, "guidance"),
                     "guidance": f"do not prepare `{payload.get('item_kind')}` items",
                 }
             )

@@ -13,12 +13,14 @@ commits: the caller owns the transaction.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Any
 
 from sqlalchemy import Connection, Row, Table, and_, exists, func, null, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import DataError, IntegrityError
 
 from my_pa.contracts.ports import (
     PrepGapReportRecord,
@@ -27,6 +29,7 @@ from my_pa.contracts.ports import (
     PrepLessonEventRecord,
     PrepLessonRecord,
     PrepLessonRepository,
+    PrepLessonRowRefused,
     PrepLessonRunRecord,
     PrepReviewRulingRecord,
 )
@@ -60,6 +63,22 @@ def _scoped(columns: Sequence[Any], table: Table, principal_id: str) -> Any:  # 
 
 def _bound(table: Table, principal_id: str, values: dict[str, object]) -> dict[str, object]:
     return principal_bound_values(values, table, capture_context(principal_id))
+
+
+@contextmanager
+def _refusable(connection: Connection) -> Iterator[None]:
+    """One lesson write in its own savepoint (D-1).
+
+    A CHECK (or a value the column refuses) rolls back only this savepoint and
+    surfaces as `PrepLessonRowRefused` naming the constraint, so one poisoned
+    row never aborts the whole pass's transaction.
+    """
+    try:
+        with connection.begin_nested():
+            yield
+    except (IntegrityError, DataError) as error:
+        diag = getattr(error.orig, "diag", None)
+        raise PrepLessonRowRefused(getattr(diag, "constraint_name", None)) from None
 
 
 def _lesson(row: Row[Any]) -> PrepLessonRecord:
@@ -372,26 +391,28 @@ class SqlPrepLessonRepository(PrepLessonRepository):
             "created_at": record.created_at,
             **_lesson_values(record),
         }
-        stored = self._connection.execute(
-            pg_insert(prep_lessons)
-            .values(_bound(prep_lessons, principal_id, values))
-            .on_conflict_do_nothing()
-            .returning(prep_lessons.c.lesson_id)
-        ).first()
+        with _refusable(self._connection):
+            stored = self._connection.execute(
+                pg_insert(prep_lessons)
+                .values(_bound(prep_lessons, principal_id, values))
+                .on_conflict_do_nothing()
+                .returning(prep_lessons.c.lesson_id)
+            ).first()
         return stored is not None
 
     def update_lesson(
         self, principal_id: str, record: PrepLessonRecord, *, expected_revision: int
     ) -> bool:
-        result = self._connection.execute(
-            update(prep_lessons)
-            .where(
-                partition_criterion(prep_lessons, capture_context(principal_id)),
-                prep_lessons.c.lesson_id == record.lesson_id,
-                prep_lessons.c.revision == expected_revision,
+        with _refusable(self._connection):
+            result = self._connection.execute(
+                update(prep_lessons)
+                .where(
+                    partition_criterion(prep_lessons, capture_context(principal_id)),
+                    prep_lessons.c.lesson_id == record.lesson_id,
+                    prep_lessons.c.revision == expected_revision,
+                )
+                .values(revision=expected_revision + 1, **_lesson_values(record))
             )
-            .values(revision=expected_revision + 1, **_lesson_values(record))
-        )
         return result.rowcount == 1
 
     def insert_lesson_event(self, principal_id: str, record: PrepLessonEventRecord) -> None:

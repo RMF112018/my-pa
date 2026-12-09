@@ -330,6 +330,7 @@ from my_pa.domain.meeting.model import (
     MeetingOutcome,
     MeetingStatus,
 )
+from my_pa.domain.meeting.prep_lessons import MAX_HELD_GRADE_IDS, SHAREPOINT_URL_RULE
 from my_pa.domain.meeting.standup_list import StandupStatus
 from my_pa.domain.meeting.standup_list import WarningCode as StandupWarningCode
 from my_pa.domain.meeting.transcript import (
@@ -17135,8 +17136,7 @@ PREP_LESSON_PAYLOAD_CHECK: Final = (
     "AND jsonb_typeof(payload -> 'source') = 'object' "
     "AND jsonb_typeof(payload -> 'source' -> 'url') = 'string' "
     "AND (payload -> 'source') - 'side' - 'url' - 'drive_item_id' = '{}'::jsonb "
-    "AND (payload -> 'source' ->> 'url') ~* "
-    "'^https://[a-z0-9-]+(\\.[a-z0-9-]+)*\\.sharepoint\\.com([/?#][^[:space:]]*)?$' "
+    f"AND (payload -> 'source' ->> 'url') ~ '^{SHAREPOINT_URL_RULE}$' "
     "AND length(payload -> 'source' ->> 'url') <= 2048 "
     "AND (NOT (payload -> 'source') ? 'drive_item_id' "
     "OR (jsonb_typeof(payload -> 'source' -> 'drive_item_id') = 'string' "
@@ -17149,6 +17149,7 @@ PREP_LESSON_PAYLOAD_CHECK: Final = (
 #: it was last reverted (exactly when `reverted_at` is set).
 PREP_LESSON_GRADES_CHECK: Final = (
     "jsonb_typeof(held_grade_ids) = 'array' AND held_grade_ids @> grade_ids "
+    f"AND jsonb_array_length(held_grade_ids) <= {MAX_HELD_GRADE_IDS} "
     "AND (reverted_at IS NULL) = (reverted_grade_ids IS NULL) "
     "AND (reverted_grade_ids IS NULL OR jsonb_typeof(reverted_grade_ids) = 'array')"
 )

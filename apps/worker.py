@@ -888,8 +888,14 @@ def prep_grading_steps(settings: Settings, engine: Engine, principal_id: str) ->
 
 
 def prep_lessons_log_fields(report: PrepLessonsReport) -> dict[str, object]:
-    """The lessons pass's one line: counts only."""
-    return {"event": "prep_lessons.sweep", "counts": dict(sorted(report.counts.items()))}
+    """The lessons pass's one line: counts, and each refused row's closed facts (D-1)."""
+    fields: dict[str, object] = {
+        "event": "prep_lessons.sweep",
+        "counts": dict(sorted(report.counts.items())),
+    }
+    if report.refused:
+        fields["refused"] = [dict(entry) for entry in report.refused]
+    return fields
 
 
 def _sweep_prep_lessons(sweep: PrepLessonsSweep, principal_id: str) -> bool:

@@ -658,6 +658,7 @@ __all__ = [
     "PrepLessonEventRecord",
     "PrepLessonRecord",
     "PrepLessonRepository",
+    "PrepLessonRowRefused",
     "PrepLessonRunRecord",
     "PrepPlanRecord",
     "PrepReviewCandidate",
@@ -6623,6 +6624,15 @@ class PrepReviewRepository(ABC):
         """Delete the `over_budget` failures under (model, prompt) that now fit; how many."""
 
 
+class PrepLessonRowRefused(Exception):  # noqa: N818 - names the outcome, as `LocalModelBadOutput`
+    """The database refused one lesson row (a CHECK); its savepoint was rolled back (D-1)."""
+
+    def __init__(self, constraint: str | None) -> None:
+        super().__init__(constraint or "refused")
+        #: The refusing constraint's name (never a value), or `None` when unnamed.
+        self.constraint = constraint
+
+
 @dataclass(frozen=True, slots=True)
 class PrepLessonApplication:
     """One run submitted against a plan version that applied a lesson (AC6.2, N-1)."""
@@ -6798,14 +6808,22 @@ class PrepLessonRepository(ABC):
 
     @abstractmethod
     def insert_lesson(self, principal_id: str, record: PrepLessonRecord) -> bool:
-        """`True` when stored; a live lesson of the same identity already held stores nothing."""
+        """`True` when stored; a live lesson of the same identity already held stores nothing.
+
+        Inside its own savepoint: a row the database refuses (a CHECK) raises
+        `PrepLessonRowRefused` and leaves the caller's transaction usable (D-1).
+        """
         raise NotImplementedError
 
     @abstractmethod
     def update_lesson(
         self, principal_id: str, record: PrepLessonRecord, *, expected_revision: int
     ) -> bool:
-        """Write the mutable fields when the row is still at `expected_revision`."""
+        """Write the mutable fields when the row is still at `expected_revision`.
+
+        Inside its own savepoint, as `insert_lesson`: a refused row raises
+        `PrepLessonRowRefused` and the caller's transaction stays usable.
+        """
         raise NotImplementedError
 
     @abstractmethod

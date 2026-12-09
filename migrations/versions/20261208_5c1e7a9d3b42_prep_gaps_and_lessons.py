@@ -128,6 +128,14 @@ _EVIDENCE_CHECK: Final = (
     '\'$[*] ? (!(@.kind == "span" || @.kind == "find") '
     '|| !exists(@.ref ? (@.type() == "object")))\')'
 )
+#: D-1: frozen copy of `my_pa.domain.meeting.prep_lessons.SHAREPOINT_URL_RULE`
+#: (a test proves them equal and runs one URL corpus through both): explicit
+#: ASCII classes, case-sensitive `~`, never case folding.
+_SHAREPOINT_URL_RULE: Final = (
+    r"https://[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*"
+    r"\.[Ss][Hh][Aa][Rr][Ee][Pp][Oo][Ii][Nn][Tt]\.[Cc][Oo][Mm]"
+    r"([/?#][!-~]*)?"
+)
 #: A payload is one of the structured shapes, never free text.
 _PAYLOAD_CHECK: Final = (
     "jsonb_typeof(payload) = 'object' AND ("
@@ -146,8 +154,7 @@ _PAYLOAD_CHECK: Final = (
     "AND jsonb_typeof(payload -> 'source') = 'object' "
     "AND jsonb_typeof(payload -> 'source' -> 'url') = 'string' "
     "AND (payload -> 'source') - 'side' - 'url' - 'drive_item_id' = '{}'::jsonb "
-    "AND (payload -> 'source' ->> 'url') ~* "
-    "'^https://[a-z0-9-]+(\\.[a-z0-9-]+)*\\.sharepoint\\.com([/?#][^[:space:]]*)?$' "
+    f"AND (payload -> 'source' ->> 'url') ~ '^{_SHAREPOINT_URL_RULE}$' "
     "AND length(payload -> 'source' ->> 'url') <= 2048 "
     "AND (NOT (payload -> 'source') ? 'drive_item_id' "
     "OR (jsonb_typeof(payload -> 'source' -> 'drive_item_id') = 'string' "
@@ -160,6 +167,7 @@ _PAYLOAD_CHECK: Final = (
 #: it was last reverted (exactly when `reverted_at` is set).
 _GRADES_CHECK: Final = (
     "jsonb_typeof(held_grade_ids) = 'array' AND held_grade_ids @> grade_ids "
+    "AND jsonb_array_length(held_grade_ids) <= 2000 "
     "AND (reverted_at IS NULL) = (reverted_grade_ids IS NULL) "
     "AND (reverted_grade_ids IS NULL OR jsonb_typeof(reverted_grade_ids) = 'array')"
 )

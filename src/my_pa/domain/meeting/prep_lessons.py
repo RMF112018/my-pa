@@ -72,7 +72,6 @@ from datetime import datetime
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Final
-from urllib.parse import urlsplit
 
 from my_pa.domain.common.time import format_rfc3339
 from my_pa.domain.meeting.prep import PrepItemKind
@@ -97,14 +96,17 @@ __all__ = [
     "LESSONS_RULE",
     "LESSONS_WRITER",
     "MAX_GAP_SUBJECTS",
+    "MAX_HELD_GRADE_IDS",
     "MAX_LESSON_EVIDENCE",
     "MAX_LESSON_GRADE_IDS",
     "MAX_REPORT_FINDS",
+    "MAX_SHAREPOINT_URL_CHARACTERS",
     "MAX_TERMS",
     "RANK_RULE",
     "REVERT_BASELINE_MAX",
     "REVERT_BASELINE_MIN",
     "SHAREPOINT_HOST_SUFFIX",
+    "SHAREPOINT_URL_RULE",
     "TERM_PATTERN",
     "Candidate",
     "Evidence",
@@ -159,6 +161,12 @@ MAX_TERMS: Final = 4
 MAX_TERM_CHARACTERS: Final = 64
 #: The most grade ids and evidence refs one lesson keeps (newest kept).
 MAX_LESSON_GRADE_IDS: Final = 50
+#: D-3: the bound of a lesson's `held_grade_ids`. A pass reads at most 300 runs
+#: (`MAX_LESSON_RUNS`), each with a handful of reconciled grades, so every grade
+#: id a pass can still derive evidence from fits well inside it. A confirmation
+#: that would exceed it ends the lesson (`dropped`, `held_overflow`) holding the
+#: newest ids, rather than keeping a live lesson with fewer consumed ids.
+MAX_HELD_GRADE_IDS: Final = 2000
 MAX_LESSON_EVIDENCE: Final = 50
 #: Two graders' topics agree when their spans start within this many seconds.
 SPAN_AGREEMENT_SECONDS: Final = 60
@@ -292,27 +300,30 @@ def attendee_key(emails: Iterable[str]) -> str | None:
 
 
 SHAREPOINT_HOST_SUFFIX: Final = ".sharepoint.com"
+#: The one rule for a `prefer_source` URL, shared verbatim by the database CHECK
+#: (`a_prep_lesson_payload_is_structured`, as `'^' || SHAREPOINT_URL_RULE || '$'`)
+#: and `sharepoint_url_allowed` (`re.fullmatch`), so the two can never disagree
+#: (D-1). Every character class is an explicit ASCII range, matched on the raw
+#: URL with no case folding: `https://`, one or more `[A-Za-z0-9-]` labels, then
+#: `sharepoint.com` in any ASCII case, then nothing or a `/`, `?` or `#` and
+#: printable ASCII only (`!`..`~`: no space, no control, no non-ASCII). A U+212A
+#: KELVIN SIGN (which lower-cases to `k`), U+0130 or U+017F, user info, a port and
+#: a trailing dot are all refused before anything folds case.
+SHAREPOINT_URL_RULE: Final = (
+    r"https://[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*"
+    r"\.[Ss][Hh][Aa][Rr][Ee][Pp][Oo][Ii][Nn][Tt]\.[Cc][Oo][Mm]"
+    r"([/?#][!-~]*)?"
+)
+MAX_SHAREPOINT_URL_CHARACTERS: Final = 2048
+_SHAREPOINT_URL: Final = re.compile(SHAREPOINT_URL_RULE)
 
 
 def sharepoint_url_allowed(url: object) -> bool:
-    """Whether `url` is an https URL on a `*.sharepoint.com` host (no user info, no port)."""
-    if not isinstance(url, str) or not 1 <= len(url) <= 2048 or any(c.isspace() for c in url):
-        return False
-    try:
-        parts = urlsplit(url)
-        host = parts.hostname
-        port = parts.port
-    except ValueError:
-        return False
-    if parts.scheme != "https" or host is None or port is not None or "@" in parts.netloc:
-        return False
-    if parts.netloc.casefold() != host:
-        return False
-    label = host[: -len(SHAREPOINT_HOST_SUFFIX)]
+    """Whether `url` matches `SHAREPOINT_URL_RULE` exactly, at most 2048 characters."""
     return (
-        host.endswith(SHAREPOINT_HOST_SUFFIX)
-        and bool(label)
-        and re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)*", label) is not None
+        isinstance(url, str)
+        and 1 <= len(url) <= MAX_SHAREPOINT_URL_CHARACTERS
+        and _SHAREPOINT_URL.fullmatch(url) is not None
     )
 
 

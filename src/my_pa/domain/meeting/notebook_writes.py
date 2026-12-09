@@ -116,7 +116,8 @@ class NotebookWriteState:
     `summary_page_ids`: the summary pages in front now; `pending_page_ids`: an
     insert's new ids, recorded before the upload; `blocked_reason`: set when a
     write could not be verified, and every further write waits for the
-    operator.
+    operator; `summary_blocked_reason`: a refusal of the summary insert only
+    (the append still runs).
     """
 
     remote_path: str
@@ -127,6 +128,7 @@ class NotebookWriteState:
     summary_source: str | None = None
     summary_document_id: str | None = None
     blocked_reason: str | None = None
+    summary_blocked_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

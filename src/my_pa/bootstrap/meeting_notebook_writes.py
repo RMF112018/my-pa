@@ -142,9 +142,15 @@ def unblock_notebook(engine: Engine, principal_id: str, remote_path: str) -> str
             return "lock_held"
         with notebook_read_sessions(engine)() as store:
             state = store.write_state(principal_id, remote_path)
-            if state is None or state.blocked_reason is None:
+            if state is None or (
+                state.blocked_reason is None and state.summary_blocked_reason is None
+            ):
                 return "not_blocked"
-            store.save_write_state(principal_id, replace(state, blocked_reason=None), utc_now())
+            store.save_write_state(
+                principal_id,
+                replace(state, blocked_reason=None, summary_blocked_reason=None),
+                utc_now(),
+            )
     return "unblocked"
 
 

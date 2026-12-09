@@ -107,6 +107,18 @@ def _transcription(row: RowMapping) -> NotebookTranscriptionRecord:
     )
 
 
+def _block_dated(
+    existing: RowMapping | None, prefix: str, reason: str | None, at: datetime
+) -> datetime | None:
+    """When a block began: kept while the same reason stays, `at` for a new one."""
+    if reason is None:
+        return None
+    if existing is not None and existing[f"{prefix}_reason"] == reason:
+        at_before: datetime | None = existing[f"{prefix}_at"]
+        return at_before
+    return at
+
+
 class SqlNotebookReadStore:
     """The store the pull step and the `notebooks.transcription.*` names use (module docstring)."""
 
@@ -418,15 +430,18 @@ class SqlNotebookReadStore:
             summary_source=row["summary_source"],
             summary_document_id=row["summary_document_id"],
             blocked_reason=row["blocked_reason"],
+            summary_blocked_reason=row["summary_blocked_reason"],
         )
 
     def save_write_state(self, principal_id: str, state: NotebookWriteState, at: datetime) -> None:
-        """Insert or replace the notebook's row; `blocked_at` follows `blocked_reason`."""
+        """Insert or replace the notebook's row; each `*_blocked_at` follows its reason."""
         existing = (
             self._connection.execute(
                 select(
                     writes.c.blocked_reason,
                     writes.c.blocked_at,
+                    writes.c.summary_blocked_reason,
+                    writes.c.summary_blocked_at,
                     writes.c.summary_document_id,
                     writes.c.summary_inserted_at,
                 )
@@ -436,10 +451,10 @@ class SqlNotebookReadStore:
             .mappings()
             .one_or_none()
         )
-        blocked_at = None
-        if state.blocked_reason is not None:
-            same = existing is not None and existing["blocked_reason"] == state.blocked_reason
-            blocked_at = existing["blocked_at"] if same and existing is not None else at
+        blocked_at = _block_dated(existing, "blocked", state.blocked_reason, at)
+        summary_blocked_at = _block_dated(
+            existing, "summary_blocked", state.summary_blocked_reason, at
+        )
         inserted_at = existing["summary_inserted_at"] if existing is not None else None
         if existing is None or existing["summary_document_id"] != state.summary_document_id:
             inserted_at = at
@@ -453,6 +468,8 @@ class SqlNotebookReadStore:
             "summary_inserted_at": inserted_at if state.summary_document_id else None,
             "blocked_reason": state.blocked_reason,
             "blocked_at": blocked_at,
+            "summary_blocked_reason": state.summary_blocked_reason,
+            "summary_blocked_at": summary_blocked_at,
             "updated_at": at,
         }
         if existing is None:

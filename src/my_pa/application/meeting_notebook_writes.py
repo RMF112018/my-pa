@@ -70,7 +70,12 @@ Otherwise:
 
 A refusal of the rebuild itself that the next run would only repeat (ink on a
 summary page, a `.content` or member the rebuild does not understand) blocks
-the notebook instead of being retried every hour.
+the summary insert of that notebook (`summary_blocked_reason`) instead of
+being retried every hour; the append is never stopped by it. Only a write
+whose effect on the notebook is uncertain blocks both steps. An `mv` that
+reports failure is checked like a failed `put`: both places are `stat`ed and
+the original moved back when it is in the archive (`move_failed`,
+`move_uncertain`).
 
 **Failing safe.** A verify that fails after an upload blocks the notebook
 (`meeting_notebook_writes.blocked_reason`): no further append or insert until
@@ -531,6 +536,13 @@ class NotebookWriter:
                 principal_id, replace(state, blocked_reason=reason), self._clock()
             )
 
+    def _summary_block(self, principal_id: str, state: NotebookWriteState, reason: str) -> None:
+        """Stop the summary insert only: a refusal that says nothing about the append."""
+        with self._sessions() as store:
+            store.save_write_state(
+                principal_id, replace(state, summary_blocked_reason=reason), self._clock()
+            )
+
     def _notice(self, event: str, code: str, **fields: object) -> None:
         """The one-line failure notice (design T3 step 4): a closed code, no content."""
         self._log({"event": event, "notice": code, **fields})
@@ -644,16 +656,29 @@ class NotebookWriter:
                     "notebook_append.notice", "ink_missing_after_append", read_id=read.read_id
                 )
                 return self._fail(principal_id, read, "ink_missing_after_append")
+            moved = Counter(digest for _p, digest in after.ink) == Counter(
+                digest for _p, digest in ink.ink
+            )
+            if moved:
+                # The very same strokes, on other pages or in another order,
+                # and not a plain rename: the upload moved them, not the user.
+                # The read goes stale (the next pull versions the new places
+                # once), and the block stops a re-transcription loop.
+                self._block(principal_id, state, "ink_moved_after_append")
+                self._notice(
+                    "notebook_append.notice", "ink_moved_after_append", read_id=read.read_id
+                )
             with self._sessions() as store:
                 store.mark_read(
                     principal_id,
                     read.read_id,
                     NotebookReadStatus.STALE,
-                    "ink_changed_after_append",
+                    "ink_moved_after_append" if moved else "ink_changed_after_append",
                     self._clock(),
                     expected=(NotebookReadStatus.TRANSCRIBED,),
                 )
-            return WriteOutcome(path, "ink_changed_after_append", read.read_id)
+            code = "ink_moved_after_append" if moved else "ink_changed_after_append"
+            return WriteOutcome(path, code, read.read_id)
         after_pdf = after_members.get(after.pdf_member) if after.pdf_member else None
         if after_pdf is None or self._renderer.page_count(after_pdf) != base + added:
             self._block(principal_id, state, "append_unverified")
@@ -746,11 +771,11 @@ class NotebookWriter:
                 remote_path=path, meeting_id=notebook.meeting_id
             )
             own = store.own_page_ids(principal_id, path)
-        if state.blocked_reason is not None:
+        if state.blocked_reason is not None or state.summary_blocked_reason is not None:
             return WriteOutcome(path, "summary_blocked")
         if _GLOB.intersection(path):
             # rmapi's `mv` globs its source: such a name is never moved.
-            self._block(principal_id, state, "name_unsupported")
+            self._summary_block(principal_id, state, "name_unsupported")
             return WriteOutcome(path, "name_unsupported")
         found = self._summary(principal_id, notebook.meeting_id)
         if found is None:
@@ -804,7 +829,7 @@ class NotebookWriter:
             if not set(old_front) <= present or any(
                 SUMMARY_MARKER not in text for text in texts[: len(old_front)]
             ):
-                self._block(principal_id, state, "summary_pages_missing")
+                self._summary_block(principal_id, state, "summary_pages_missing")
                 return WriteOutcome(path, "summary_pages_missing")
         kept = len(texts) - len(old_front)
         if kept < 1:
@@ -837,12 +862,12 @@ class NotebookWriter:
             )
         except NotebookWriteError as error:
             if error.code in _PERMANENT_REBUILD:
-                self._block(principal_id, state, error.code)
+                self._summary_block(principal_id, state, error.code)
             raise
         if ink_set(rebuilt, own_pages=frozenset(page_ids)).sha256 != ink.sha256:
             # The rebuild would move or orphan a stroke: never uploaded, and
             # never retried hourly either.
-            self._block(principal_id, state, "rebuild_mismatch")
+            self._summary_block(principal_id, state, "rebuild_mismatch")
             return WriteOutcome(path, "rebuild_mismatch")
         archive = _zipped(rebuilt)
         # The new ids are recorded before anything is uploaded: whatever
@@ -861,10 +886,17 @@ class NotebookWriter:
         if deadline - self._monotonic() < self._settings.insert_reserve.total_seconds():
             # Not enough budget left for the upload: nothing is moved this run.
             return WriteOutcome(path, "budget_exhausted")
-        writer.move(path, holding)
+        archived = f"{holding}/{name}"
+        try:
+            writer.move(path, holding)
+        except NotebookDeliveryError as error:
+            return WriteOutcome(
+                path,
+                self._after_failed_move(principal_id, pending, path, folder, archived, first),
+                detail=error.redacted_excerpt,
+            )
         # From here on nothing is cut short by the run budget (module docstring).
         unbounded = self._unbounded()
-        archived = f"{holding}/{name}"
         try:
             unbounded.put_document(folder, name, archive)
         except NotebookDeliveryError as error:
@@ -931,21 +963,80 @@ class NotebookWriter:
         `put_failed`; if the move back fails too, `restore_failed`.
         """
         unbounded = self._unbounded()
+        holding = archived.rpartition("/")[0]
         try:
             there = unbounded.stat(path)
         except NotebookDeliveryError:
+            there = None
+            uncertain = True
+        else:
+            uncertain = there is not None
+        if there is not None and there.document_id == document_id:
+            return None
+        if uncertain:
             self._block(principal_id, pending, "put_uncertain")
-            return "put_uncertain"
-        if there is not None:
-            if there.document_id == document_id:
-                return None
-            self._block(principal_id, pending, "put_uncertain")
+            self._notice("notebook_summary.notice", "put_uncertain", archive=holding)
             return "put_uncertain"
         try:
             unbounded.move(archived, folder)
         except NotebookDeliveryError:
             self._block(principal_id, pending, "restore_failed")
-            self._notice("notebook_summary.notice", "restore_failed")
+            self._notice("notebook_summary.notice", "restore_failed", archive=holding)
             return "restore_failed"
-        self._block(principal_id, pending, "put_failed")
+        # The original is back where it was: only the summary insert stops.
+        self._summary_block(principal_id, pending, "put_failed")
+        self._notice("notebook_summary.notice", "put_failed", archive=holding)
         return "put_failed"
+
+    def _after_failed_move(
+        self,
+        principal_id: str,
+        pending: NotebookWriteState,
+        path: str,
+        folder: str,
+        archived: str,
+        first: RemoteDocument,
+    ) -> str:
+        """After an `mv` error: where is the original? Blocked with a notice unless unmoved.
+
+        rmapi may report a failure (a timeout) after the move landed. Both
+        places are looked at without the budget cap. The original at its path
+        and nothing in the archive: nothing moved (`move_failed`, not blocked:
+        the next run retries). The original in the archive and nothing at its path: it is moved
+        back (`move_uncertain`, summary only); if that fails, or the two places
+        cannot both be read, the notebook is blocked `move_uncertain` for both
+        steps and the notice names the archive folder.
+        """
+        unbounded = self._unbounded()
+        holding = archived.rpartition("/")[0]
+        try:
+            there = unbounded.stat(path)
+            held = unbounded.stat(archived)
+        except NotebookDeliveryError:
+            there = held = None
+            readable = False
+        else:
+            readable = True
+        original_home = readable and there is not None and there.document_id == first.document_id
+        if original_home and held is None:
+            # Nothing moved: the notebook is untouched, the next run retries.
+            return "move_failed"
+        archived_only = (
+            readable
+            and there is None
+            and held is not None
+            and held.document_id == first.document_id
+        )
+        if archived_only:
+            try:
+                unbounded.move(archived, folder)
+            except NotebookDeliveryError:
+                pass
+            else:
+                # Back where it was: only the summary insert stops.
+                self._summary_block(principal_id, pending, "move_uncertain")
+                self._notice("notebook_summary.notice", "move_uncertain", archive=holding)
+                return "move_uncertain"
+        self._block(principal_id, pending, "move_uncertain")
+        self._notice("notebook_summary.notice", "move_uncertain", archive=holding)
+        return "move_uncertain"

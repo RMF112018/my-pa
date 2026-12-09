@@ -560,7 +560,9 @@ def test_a_failed_upload_puts_the_original_back_and_blocks(bench: Bench) -> None
     assert entries[PATH]["id"] == DOCUMENT_ID
     assert bench.fake.stored_archive(PATH) == before
     # D1: blocked, so the next hourly run never moves the notebook out again.
-    assert bench.state()["blocked_reason"] == "put_failed"
+    assert bench.state()["summary_blocked_reason"] == "put_failed"
+    assert bench.state()["blocked_reason"] is None  # the append is not stopped
+    assert any(log.get("notice") == "put_failed" for log in bench.logs)
     moves = _verbs(bench).count("mv")
     assert dict(writer.summary_due(bench.world.mine).counts) == {"summary_blocked": 1}
     assert _verbs(bench).count("mv") == moves
@@ -654,7 +656,7 @@ def test_ink_on_a_summary_page_blocks_a_revision_instead_of_orphaning_it(bench: 
     puts = len(bench.put_args())
     assert dict(writer.summary_due(bench.world.mine).counts) == {"summary_pages_inked": 1}
     assert len(bench.put_args()) == puts and _verbs(bench).count("mv") == 1
-    assert bench.state()["blocked_reason"] == "summary_pages_inked"
+    assert bench.state()["summary_blocked_reason"] == "summary_pages_inked"
     # Never retried hourly: the next run is a database read.
     calls = len(bench.fake.calls())
     assert dict(writer.summary_due(bench.world.mine).counts) == {"summary_blocked": 1}
@@ -737,7 +739,7 @@ def test_the_restore_runs_even_when_the_run_budget_is_spent(
     assert dict(bench.writer().summary_due(bench.world.mine).counts) == {"put_failed": 1}
     entries = bench.fake.load()["entries"]
     assert entries[PATH]["id"] == DOCUMENT_ID and ARCHIVED not in entries
-    assert bench.state()["blocked_reason"] == "put_failed"
+    assert bench.state()["summary_blocked_reason"] == "put_failed"
 
 
 def test_an_upload_that_landed_but_reported_failure_is_verified_not_moved_back(
@@ -772,6 +774,11 @@ def test_something_else_at_the_path_after_a_failed_upload_is_never_moved_over(
     assert dict(writer.summary_due(bench.world.mine).counts) == {"put_uncertain": 1}
     assert _verbs(bench).count("mv") == 1
     assert bench.state()["blocked_reason"] == "put_uncertain"
+    assert {
+        "event": "notebook_summary.notice",
+        "notice": "put_uncertain",
+        "archive": ARCHIVED.rpartition("/")[0],
+    } in bench.logs
     monkeypatch.setattr(RmapiDelivery, "put_document", real)
     # The operator checks it and clears the block; the pages recorded as
     # pending are adopted as the summary (never frozen as `external`), so a
@@ -897,11 +904,11 @@ def test_unblock_waits_for_the_notebook_lock(bench: Bench) -> None:
     bench.notebook(rmdoc())
     bench.fake.flag("fail_put_document")
     bench.writer().summary_due(bench.world.mine)
-    assert bench.state()["blocked_reason"] == "put_failed"
+    assert bench.state()["summary_blocked_reason"] == "put_failed"
     with single_flight(bench.world.engine, key=MEETING_NOTEBOOKS_LOCK_KEY) as held:
         assert held
         assert unblock_notebook(bench.world.engine, bench.world.mine, PATH) == "lock_held"
-    assert bench.state()["blocked_reason"] == "put_failed"
+    assert bench.state()["summary_blocked_reason"] == "put_failed"
     assert unblock_notebook(bench.world.engine, bench.world.mine, PATH) == "unblocked"
 
 
@@ -916,3 +923,103 @@ def test_a_name_rmapi_would_glob_is_refused_before_any_download(bench: Bench) ->
     counts = dict(bench.writer().summary_due(bench.world.mine).counts)
     assert counts == {"inserted": 1, "name_unsupported": 1}
     assert not any(glob_path in " ".join(call["args"]) for call in bench.fake.calls())
+
+
+# ---- WP-RMNT-2 corrective cycle 2 ------------------------------------------------------
+
+
+def _summary_notices(bench: Bench, code: str) -> list[Mapping[str, object]]:
+    return [log for log in bench.logs if log.get("notice") == code]
+
+
+def test_a_move_that_landed_but_reported_failure_is_moved_back_and_blocked(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Delta review P7: rmapi's `mv` completes, then exits non-zero (a timeout).
+    bench.notebook(rmdoc())
+    real = RmapiDelivery.move
+    calls: list[str] = []
+
+    def move(self: RmapiDelivery, path: str, folder: str) -> None:
+        calls.append(path)
+        real(self, path, folder)
+        if len(calls) == 1:
+            raise NotebookDeliveryError("timeout")
+
+    monkeypatch.setattr(RmapiDelivery, "move", move)
+    writer = bench.writer()
+    assert dict(writer.summary_due(bench.world.mine).counts) == {"move_uncertain": 1}
+    entries = bench.fake.load()["entries"]
+    # Never stranded in the archive: the original is back at its path.
+    assert entries[PATH]["id"] == DOCUMENT_ID and ARCHIVED not in entries
+    assert bench.put_args() == []
+    state = bench.state()
+    assert (state["blocked_reason"], state["summary_blocked_reason"]) == (None, "move_uncertain")
+    assert _summary_notices(bench, "move_uncertain")
+    assert dict(writer.summary_due(bench.world.mine).counts) == {"summary_blocked": 1}
+    bench.no_force()
+
+
+def test_a_move_that_cannot_be_undone_blocks_both_steps(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench.notebook(rmdoc())
+    real = RmapiDelivery.move
+    calls: list[str] = []
+
+    def move(self: RmapiDelivery, path: str, folder: str) -> None:
+        calls.append(path)
+        if len(calls) == 1:
+            real(self, path, folder)
+        raise NotebookDeliveryError("timeout")  # landed once, then never again
+
+    monkeypatch.setattr(RmapiDelivery, "move", move)
+    assert dict(bench.writer().summary_due(bench.world.mine).counts) == {"move_uncertain": 1}
+    assert ARCHIVED in bench.fake.load()["entries"]  # the original, kept safe there
+    assert bench.state()["blocked_reason"] == "move_uncertain"
+    assert {
+        "event": "notebook_summary.notice",
+        "notice": "move_uncertain",
+        "archive": ARCHIVED.rpartition("/")[0],
+    } in bench.logs
+
+
+def test_a_move_that_did_not_happen_is_retried_not_blocked(bench: Bench) -> None:
+    bench.notebook(rmdoc())
+    bench.fake.answer("mv", code=1, stderr="Error:  timeout\n")
+    assert dict(bench.writer().summary_due(bench.world.mine).counts) == {"move_failed": 1}
+    assert bench.fake.load()["entries"][PATH]["id"] == DOCUMENT_ID
+    state = bench.state()
+    assert (state["blocked_reason"], state["summary_blocked_reason"]) == (None, None)
+
+
+def test_a_summary_refusal_never_stops_the_append(bench: Bench) -> None:
+    members = _members(rmdoc())
+    members["loose-member.txt"] = b"a member the rebuild does not know"
+    bench.notebook(_zip(members))
+    bench.pull().run_due(bench.world.mine)
+    bench.submit()
+    writer = bench.writer()
+    assert dict(writer.summary_due(bench.world.mine).counts) == {"member_unknown": 1}
+    state = bench.state()
+    assert (state["blocked_reason"], state["summary_blocked_reason"]) == (None, "member_unknown")
+    # The summary block stops the summary only: the append still runs.
+    assert dict(writer.append_due(bench.world.mine).counts) == {"appended": 1}
+    assert dict(writer.summary_due(bench.world.mine).counts) == {"summary_blocked": 1}
+    # `unblock` clears the summary block too.
+    assert unblock_notebook(bench.world.engine, bench.world.mine, PATH) == "unblocked"
+    assert bench.state()["summary_blocked_reason"] is None
+    bench.no_force()
+
+
+def test_strokes_moved_by_the_append_block_instead_of_looping(bench: Bench) -> None:
+    bench.notebook(rmdoc(inked={1: b"ink-one", 3: b"ink-three"}))
+    bench.pull().run_due(bench.world.mine)
+    bench.submit()
+    bench.fake.flag("swap_rm_on_content_only")
+    counts = dict(bench.writer().append_due(bench.world.mine).counts)
+    assert counts == {"ink_moved_after_append": 1}
+    assert bench.state()["blocked_reason"] == "ink_moved_after_append"
+    assert bench.rows() == [(1, "stale")]
+    assert any(log.get("notice") == "ink_moved_after_append" for log in bench.logs)
+    bench.no_force()

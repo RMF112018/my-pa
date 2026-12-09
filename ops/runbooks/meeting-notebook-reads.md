@@ -174,7 +174,10 @@ For each `transcribed` read:
    earlier stroke is still present is new ink (`stale`,
    `ink_changed_after_append`); a stroke that is gone blocks the notebook
    `ink_missing_after_append`, fails the read and logs a
-   `notebook_append.notice` line.
+   `notebook_append.notice` line. The very same strokes on other pages (the
+   upload moved them, not a plain rename) also block,
+   `ink_moved_after_append`: the read goes `stale` and the next pull versions
+   the new places once, but no re-transcription loop can follow.
 
 ### 9.2 Plaud summary insert (`MY_PA_NOTEBOOK_SUMMARY_INSERT_ENABLED`)
 
@@ -189,7 +192,13 @@ An unchanged summary is a database read only. A name containing `*`, `?` or
 
 1. `stat`. Modified on the tablet within `MY_PA_NOTEBOOK_SUMMARY_QUIET_MINUTES`
    (60), or an unreadable `ModifiedClient`: `notebook_active`, nothing
-   downloaded; the next run looks again.
+   downloaded; the next run looks again. **This compares my-pa's clock with
+   the tablet-reported `ModifiedClient`:** a tablet clock running ahead of the
+   server delays every insert by that skew (safe direction; a skew beyond a day
+   means no insert until it is corrected), and a tablet clock behind shortens
+   the quiet period by the same amount. After my-pa's own `put`,
+   `ModifiedClient` is the upload time, so a revised summary waits one quiet
+   period.
 2. `get`. A page 1 already carrying `PLAUD SUMMARY` that my-pa did not insert
    (the 2026-12-05 pilot notebooks) is recorded `external` and never touched.
    Pages recorded as pending by an earlier insert whose outcome was never
@@ -213,7 +222,14 @@ An unchanged summary is a database read only. A name containing `*`, `?` or
 5. `rmapi mv` the original into
    `MY_PA_NOTEBOOK_SUMMARY_ARCHIVE_FOLDER/<original document id>/` (one folder
    per original, so two inserts never collide), then `rmapi put` the rebuild
-   (no `--force`). From the `mv` on, no call is cut short by the run budget
+   (no `--force`). An `mv` that reports failure is checked like a failed `put`:
+   both places are `stat`ed. The original still at its path and nothing in the
+   archive: nothing moved (`move_failed`, retried next run). The original in
+   the archive and nothing at its path (the move landed, then timed out): it
+   is moved back and the summary insert is blocked `move_uncertain`, with a
+   notice. Anything else, or a move back that fails: `move_uncertain` blocks
+   both steps, with a notice naming the archive folder.
+   From the `mv` on, no call is cut short by the run budget
    (each keeps its per-call timeout), so a run may overrun its budget by a few
    calls. A failed `put` first `stat`s the path: the rebuild there means the
    upload landed (verified as below); anything else there blocks
@@ -230,22 +246,38 @@ An unchanged summary is a database read only. A name containing `*`, `?` or
 
 ### 9.3 Blocks
 
-A verify that fails after an upload blocks the notebook
-(`meeting_notebook_writes.blocked_reason`); both steps skip it until cleared:
+Two scopes. A **summary block** (`meeting_notebook_writes.summary_blocked_reason`)
+stops only the summary insert: a refusal of the summary rebuild, or a failed
+upload after which the original is back where it was. The transcription
+append keeps running. A **notebook block** (`blocked_reason`) stops both steps:
+a write whose effect on the notebook could not be verified. `unblock` clears
+both. Every block that involves the archive folder logs a
+`notebook_summary.notice` line (`put_failed`, `put_uncertain`,
+`restore_failed`, `move_uncertain`, `original_changed_after_guard`).
+
+Notebook blocks:
 
 | Reason | Meaning | Check before clearing |
 | --- | --- | --- |
 | `page_ids_changed` | The cloud renamed the pages but every stroke is intact. The typed pages are in. The next pull makes one new version of the same ink. | Real-cloud behaviour of `put` (section 9.6). Clearing allows appends again; if the cloud renames on every `put`, each append costs one re-transcription. |
 | `append_unverified` | The page count after the append is not base + appended. | Open the notebook on the tablet. |
 | `insert_unverified` | After the insert the ink set or the page count differs. | Compare with the archived original. |
-| `summary_pages_missing` | The recorded summary pages are gone or no longer carry the footer (the user deleted or edited them). | Decide whether to re-insert. |
 | `restore_failed` | `put` and the move back both failed. | Move the original back from the archive folder. |
-| `put_failed` | The upload failed and the original was moved back. Never retried hourly. | Why rmapi refused the `.rmdoc`; clear to retry once. |
+| `move_uncertain` (notebook scope) | `mv` reported failure and the original could not be put back at its path (or the places could not be read). | Where the original is: its path, or the archive folder the notice names. |
+| `ink_moved_after_append` | After the append the same strokes sit on other pages. | Compare on the tablet; the cloud's `put --content-only` behaviour. |
 | `put_uncertain` | The upload reported failure but something is at the notebook's path. Nothing was moved back. | Which document is at the path (the rebuild, under a cloud-chosen id?) and that the original is in the archive folder. A rebuild left there is adopted on the next run after clearing. |
 | `original_changed_after_guard` | Strokes synced between the last check and the `mv`: they are only in the archived original. | Copy the strokes back from the archived original (the notice names its folder). |
 | `ink_missing_after_append` | A stroke present before the append is gone after it. The read is `failed`. | Compare on the tablet; the cloud's `put --content-only` behaviour. |
+
+Summary blocks (the append keeps running):
+
+| Reason | Meaning | Check before clearing |
+| --- | --- | --- |
+| `put_failed` | The upload failed and the original was moved back. Never retried hourly. | Why rmapi refused the `.rmdoc`; clear to retry once. |
+| `move_uncertain` (summary scope) | `mv` reported failure after it landed; the original was moved back. | That the notebook is at its path; clear to retry. |
+| `summary_pages_missing` | The recorded summary pages are gone or lost their footer. | Decide whether to re-insert. |
 | `summary_pages_inked` | The user wrote on a summary page; a revision would hide that ink. | Move that ink first, or leave the old summary. |
-| `rebuild_mismatch`, `member_unknown`, `content_incomplete`, `front_*`, `content_*` | The rebuild refused a notebook it does not understand. | The notebook's `.content`/members; report it. |
+| `rebuild_mismatch`, `member_unknown`, `content_incomplete`, `front_*`, `content_*`, `metadata_unreadable`, `pagedata_unreadable` | The rebuild refused a notebook it does not understand. | The notebook's `.content`/members; report it. |
 | `name_unsupported` | The name has a character rmapi's `mv` globs. | Rename the notebook. |
 
 ```text
@@ -303,7 +335,15 @@ Each runs every guard of its step once, now. Refusals: `target_mismatch`,
    right page -- the digest trusts the `.content` my-pa wrote and cannot see
    this;
    (j) the `ModifiedClient` format rmapi prints is readable (otherwise every
-   insert answers `notebook_active`).
+   insert answers `notebook_active`), and the tablet's clock agrees with the
+   server's;
+   (k) a real `.rmdoc` from `rmapi get` has no top-level member beyond
+   `<id>.content`, `.pdf`, `.metadata`, `.pagedata` and the `<id>/` and
+   `<id>.<suffix>/` folders (otherwise every insert is summary-blocked
+   `member_unknown`);
+   (l) after a real content-only append, the `.content` names every PDF page,
+   typed pages included (otherwise the next summary revision is
+   summary-blocked `content_incomplete`).
    If (a) fails the append ends `page_ids_changed` and blocks the notebook:
    leave the append switch off and report.
 3. Turn `MY_PA_NOTEBOOK_SUMMARY_INSERT_ENABLED` on; then, after one transcribed

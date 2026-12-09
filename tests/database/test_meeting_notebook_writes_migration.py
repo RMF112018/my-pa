@@ -153,3 +153,25 @@ def test_the_downgrade_refuses_while_a_write_is_recorded(
     with pytest.raises(DBAPIError, match="refusing to downgrade"):
         command.downgrade(_config(), _parent())
     assert _shape(engine_at_revision) == (True, set(COLUMNS))
+
+
+def test_a_summary_block_carries_its_date(engine_at_revision: Engine) -> None:
+    _meeting(engine_at_revision)
+    insert = (
+        "INSERT INTO knowledge.meeting_notebook_writes (principal_id, remote_path, "
+        "meeting_id, summary_page_ids, pending_page_ids, summary_blocked_reason, "
+        "summary_blocked_at, created_at, updated_at) VALUES (:principal, :path, "
+        "'mtg_aaaa0001aaaa0001', '{}', '{}', 'member_unknown', :blocked_at, :at, :at)"
+    )
+    with (
+        pytest.raises(IntegrityError, match="a_notebook_write_summary_block_is_dated"),
+        engine_at_revision.begin() as connection,
+    ):
+        connection.execute(
+            text(insert),
+            {"principal": PRINCIPAL, "path": "/TBR/a", "blocked_at": None, "at": AT},
+        )
+    with engine_at_revision.begin() as connection:
+        connection.execute(
+            text(insert), {"principal": PRINCIPAL, "path": "/TBR/b", "blocked_at": AT, "at": AT}
+        )

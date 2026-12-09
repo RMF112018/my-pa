@@ -19,9 +19,10 @@ reads). In order it:
 3. creates `meeting_notebook_writes` -- one row per notebook (Principal and
    cloud path): the page ids of the Plaud summary pages my-pa inserted in front
    (the pull leaves them out of its page numbering) and of an insert under way,
-   the summary's digest, source and the document id it produced, and a
+   the summary's digest, source and the document id it produced, a
    `blocked_reason` that stops every further write to that notebook until the
-   operator clears it.
+   operator clears it, and a `summary_blocked_reason` that stops only the
+   summary insert (a refusal of the summary rebuild never stops the append).
 
 No capability, purpose or profile changes: both writes are `cycles`-plane steps
 and an operator CLI, never an MCP name. The foreign key is composite with
@@ -98,6 +99,8 @@ _WRITES_DDL: Final = f"""
       summary_inserted_at TIMESTAMP WITH TIME ZONE,
       blocked_reason TEXT,
       blocked_at TIMESTAMP WITH TIME ZONE,
+      summary_blocked_reason TEXT,
+      summary_blocked_at TIMESTAMP WITH TIME ZONE,
       created_at TIMESTAMP WITH TIME ZONE NOT NULL,
       updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
       CONSTRAINT meeting_notebook_writes_pkey PRIMARY KEY (principal_id, remote_path),
@@ -122,6 +125,10 @@ _WRITES_DDL: Final = f"""
         blocked_reason ~ '^[a-z][a-z0-9_]{{0,63}}$'),
       CONSTRAINT a_notebook_write_block_is_dated CHECK ((blocked_reason IS NULL) = (blocked_at
         IS NULL)),
+      CONSTRAINT a_notebook_write_summary_block_is_a_token CHECK (summary_blocked_reason IS
+        NULL OR summary_blocked_reason ~ '^[a-z][a-z0-9_]{{0,63}}$'),
+      CONSTRAINT a_notebook_write_summary_block_is_dated CHECK ((summary_blocked_reason IS
+        NULL) = (summary_blocked_at IS NULL)),
       CONSTRAINT a_notebook_write_updates_after_it_is_made CHECK (updated_at >= created_at),
       CONSTRAINT a_notebook_write_belongs_to_a_meeting_of_its_principal FOREIGN KEY
         (meeting_id, principal_id) REFERENCES knowledge.meetings (meeting_id, principal_id)

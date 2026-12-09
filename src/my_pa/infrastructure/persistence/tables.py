@@ -16487,7 +16487,9 @@ meeting_notebook_transcriptions = Table(
 #: `pending_page_ids` those of an insert under way (recorded before the upload,
 #: so a crash between upload and commit still leaves them known). A
 #: `blocked_reason` stops every further write to that notebook until the
-#: operator clears it (`ops/runbooks/meeting-notebook-reads.md`).
+#: operator clears it (`ops/runbooks/meeting-notebook-reads.md`);
+#: `summary_blocked_reason` stops only the summary insert (a refusal of the
+#: summary rebuild never stops the transcription append).
 meeting_notebook_writes = Table(
     "meeting_notebook_writes",
     METADATA,
@@ -16502,6 +16504,8 @@ meeting_notebook_writes = Table(
     Column("summary_inserted_at", DateTime(timezone=True)),
     Column("blocked_reason", Text),
     Column("blocked_at", DateTime(timezone=True)),
+    Column("summary_blocked_reason", Text),
+    Column("summary_blocked_at", DateTime(timezone=True)),
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
     PrimaryKeyConstraint("principal_id", "remote_path", name="meeting_notebook_writes_pkey"),
@@ -16541,6 +16545,14 @@ meeting_notebook_writes = Table(
     CheckConstraint(
         "(blocked_reason IS NULL) = (blocked_at IS NULL)",
         name="a_notebook_write_block_is_dated",
+    ),
+    CheckConstraint(
+        "summary_blocked_reason IS NULL OR summary_blocked_reason ~ '^[a-z][a-z0-9_]{0,63}$'",
+        name="a_notebook_write_summary_block_is_a_token",
+    ),
+    CheckConstraint(
+        "(summary_blocked_reason IS NULL) = (summary_blocked_at IS NULL)",
+        name="a_notebook_write_summary_block_is_dated",
     ),
     CheckConstraint("updated_at >= created_at", name="a_notebook_write_updates_after_it_is_made"),
     ForeignKeyConstraint(

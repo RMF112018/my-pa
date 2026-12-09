@@ -16,7 +16,8 @@ It answers as rmapi v0.0.35 was observed to answer (coordinator, 2026-12-05):
   added for each new PDF page, an un-inked page past the PDF's end dropped);
   `rename_pages_on_content_only` makes it regenerate every page id instead,
   the unverified real-cloud behaviour RMNT-2 must fail safe on, and
-  `drop_rm_on_content_only` loses one `.rm` (a stroke gone).
+  `drop_rm_on_content_only` loses one `.rm` (a stroke gone), and
+  `swap_rm_on_content_only` swaps two pages' `.rm` (the same strokes, moved).
   `put_document_lands_then_fails` uploads the `.rmdoc` and still exits 1 (a
   timeout after the upload completed). `put
   <name>.rmdoc <folder>` uploads a document under a free name (refused when
@@ -97,7 +98,7 @@ def stamp():
 def has_rm(encoded):
     with zipfile.ZipFile(io.BytesIO(base64.b64decode(encoded))) as opened:
         return any(name.endswith(".rm") for name in opened.namelist())
-def content_only(encoded, pdf, rename, drop_rm=False):
+def content_only(encoded, pdf, rename, drop_rm=False, swap_rm=False):
     import pypdfium2
     with zipfile.ZipFile(io.BytesIO(base64.b64decode(encoded))) as opened:
         members = {{name: opened.read(name) for name in opened.namelist()}}
@@ -146,6 +147,9 @@ def content_only(encoded, pdf, rename, drop_rm=False):
             member = doc + "/" + old + ".rm"
             if member in members:
                 members[doc + "/" + new + ".rm"] = members.pop(member)
+    if swap_rm:
+        first, second = sorted(n for n in members if n.endswith(".rm"))[:2]
+        members[first], members[second] = members[second], members[first]
     if drop_rm:
         lost = sorted(n for n in members if n.endswith(".rm"))[:1]
         for name in lost:
@@ -188,6 +192,7 @@ if verb == "put":
         archives[path] = content_only(
             archives[path], local.read_bytes(), behaviour.get("rename_pages_on_content_only"),
             behaviour.get("drop_rm_on_content_only"),
+            behaviour.get("swap_rm_on_content_only"),
         )
         entries[path]["modified"] = stamp()
         save()

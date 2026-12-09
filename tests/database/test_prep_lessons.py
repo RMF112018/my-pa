@@ -660,17 +660,42 @@ def test_ac6_2_and_ac6_3_attribution_and_auto_revert(world: LessonWorld) -> None
 
 
 def test_ac5_2_a_lesson_whose_only_evidence_is_later_has_no_effect(world: LessonWorld) -> None:
-    early = world.settle("2026-11-20T15:00:00Z", transcript=GOOD)
-    world.settle("2026-11-25T15:00:00Z")  # the only evidence of the budget lesson
+    """Each run is graded, searched and learned from the evening after its Meeting
+    (21:00 New York, off-hours), so what was known when is real."""
+    final = world.now
+
+    def settle_at(start: datetime, transcript: str) -> str:
+        world.now = start + timedelta(hours=11)
+        run_id = world.settle(start.isoformat().replace("+00:00", "Z"), transcript=transcript)
+        world.now += timedelta(minutes=30)
+        world.lessons_pass()  # the cycle's pass that evening: search and lessons
+        return run_id
+
+    def replay() -> dict[str, Any]:
+        with SqlAlchemyUnitOfWork(
+            world.engine, audit=SqlAlchemyAuditSink(world.audit_engine)
+        ) as uow:
+            return backtest(uow, world.mine, now=world.now, policy=world.policy())["global"]
+
+    assert settle_at(datetime(2026, 11, 20, 15, tzinfo=UTC), GOOD)
+    # The only evidence of the budget lesson, five days after the first Meeting.
+    settle_at(datetime(2026, 11, 25, 15, tzinfo=UTC), TRANSCRIPT)
+    world.now = final
     world.lessons_pass()
     assert world.topic_lesson()["status"] == "active"
-    with SqlAlchemyUnitOfWork(world.engine, audit=SqlAlchemyAuditSink(world.audit_engine)) as uow:
-        result = backtest(uow, world.mine, now=world.now, policy=world.policy())
-    assert result["global"]["runs"] == 2
-    # The 11-20 Meeting is replayed with no lesson: its later evidence leaks nothing.
-    per_run = result["global"]
-    assert per_run["without_lessons"] == per_run["with_lessons"]
-    assert early
+    replayed = replay()
+    assert replayed["runs"] == 2
+    # The 11-20 Meeting is replayed with no lesson: its later evidence leaks nothing,
+    # and the 11-25 Meeting had no earlier evidence either.
+    assert replayed["without_lessons"] == replayed["with_lessons"]
+    # The control: a Meeting after the evidence is replayed with the lesson, so
+    # the equality above is the filter's doing, not a backtest that applies nothing.
+    settle_at(datetime(2026, 11, 30, 15, tzinfo=UTC), GOOD)
+    world.now = final
+    world.lessons_pass()
+    replayed = replay()
+    assert replayed["runs"] == 3
+    assert replayed["without_lessons"] != replayed["with_lessons"]
 
 
 def test_the_backtest_is_read_only(world: LessonWorld, disposable_database: str) -> None:

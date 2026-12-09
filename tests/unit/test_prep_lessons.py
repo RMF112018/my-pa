@@ -341,6 +341,11 @@ def test_revert_thresholds() -> None:
         "usefulness_drop"
     )
     assert revert_reason([_metrics(0.8, 0.8, 3.5)] * 3, base, RevertThresholds()) is None
+    # A drop of exactly the threshold reverts (binary-exact values: 0.75 - 0.5 == 0.25).
+    exact = [_metrics(0.75, 0.75, 4)] * 5
+    assert revert_reason(
+        [_metrics(0.75, 0.5, 4)] * 3, exact, RevertThresholds(metric_drop=0.25)
+    ) == ("recall_drop")
     assert revert_reason(
         [_metrics(0.8, 0.75, 4)] * 3, base, RevertThresholds(metric_drop=0.05)
     ) == ("recall_drop")

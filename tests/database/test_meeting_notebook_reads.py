@@ -1,4 +1,4 @@
-"""WP-RMNT-1: the notebook read pull, its tables and the three capability payloads.
+"""WP-RMNT-1: the notebook read pull, its tables and the `notebooks.transcription.*` payloads.
 
 A fake in-process puller (never rmapi, never the cloud) serves synthetic
 `.rmdoc` archives and annotation PDFs; pdfium renders them for real; the

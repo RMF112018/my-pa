@@ -2,7 +2,7 @@
 
 **UNEXECUTED / OPERATOR-GATED.** Nothing here has been run against the canonical
 database, the NAS or the reMarkable cloud. Applying migration `e3b7a1c95d20`,
-granting the three names to the clients (`chatllm-data-v33`) and turning the
+granting the `notebooks.transcription.*` names to the clients (`chatllm-data-v33`) and turning the
 step on are operator steps; this document authorizes none of them.
 
 **Depends on WP-RMNB** (`meeting-notebooks.md`): the same image (pinned rmapi
@@ -70,8 +70,8 @@ step's (`meeting-notebooks.md` section 3).
 `e3b7a1c95d20` (down revision `5c1e7a9d3b42`) creates
 `knowledge.meeting_notebook_reads`, `knowledge.meeting_notebook_read_pages`
 (PNG bytes, append-only) and `knowledge.meeting_notebook_transcriptions`
-(append-only), and restates `audit_events.capability_is_known` with the three
-names. The downgrade refuses while any read or an audit event naming one of the
+(append-only), and restates `audit_events.capability_is_known` with the
+`notebooks.transcription.*` names. The downgrade refuses while any read or an audit event naming one of the
 names exists.
 
 ## 4. Grants
@@ -104,7 +104,7 @@ prints the pending reads (ids, versions, ink pages; no titles).
 ## 7. Rollback
 
 Set `MY_PA_NOTEBOOK_READS_ENABLED=false` and recreate the scheduler: nothing new
-is pulled; stored reads stay readable. Removing the grants hides the three names.
+is pulled; stored reads stay readable. Removing the grants hides the notebook names.
 The migration downgrade refuses once a read exists, by design.
 
 ## 8. Known risks

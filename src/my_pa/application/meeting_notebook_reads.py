@@ -425,10 +425,10 @@ class NotebookReadsPull:
         images = self._renderer.render_pages(annotations, ink.ink_pages)
         read_pages = []
         for image in images:
-            typed = self._renderer.typed_text(base_pdf, ink.page(image.position).pdf_index)
+            typed = self._renderer.typed_text(base_pdf, ink.at(image.position).pdf_index)
             read_pages.append(
                 NotebookReadPage(
-                    page=image.position,
+                    number=image.position,
                     png=image.png,
                     png_sha256=image.sha256,
                     width=image.width,
@@ -486,7 +486,7 @@ class NotebookReadsPull:
         name: str,
         annotations: bytes | None,
     ) -> str:
-        files = [(f"{folder}/page-{page.page:02d}.png", page.png) for page in read_pages]
+        files = [(f"{folder}/page-{page.number:02d}.png", page.png) for page in read_pages]
         if annotations is not None:
             files.append((f"{folder}/{name}.annotations.pdf", annotations))
         for path, data in files:
@@ -657,7 +657,7 @@ def pages_payload(
             chosen.append(number)
             total += size
         stored = store.pages(principal_id, read_id, chosen)
-    if [page.page for page in stored] != chosen:
+    if [page.number for page in stored] != chosen:
         raise ConflictError(SafeDetail.PAGES)
     left = [number for number in requested if number not in chosen]
     if not left:
@@ -668,7 +668,7 @@ def pages_payload(
         **_read_summary(read),
         "pages": [
             {
-                "page": page.page,
+                "page": page.number,
                 "heading": page.heading,
                 "typed_text": page.typed_text,
                 "image": {

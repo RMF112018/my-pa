@@ -171,7 +171,7 @@ class InkSet:
     #: The member name of the document's own PDF, if the archive has one.
     pdf_member: str | None
 
-    def page(self, position: int) -> NotebookPage:
+    def at(self, position: int) -> NotebookPage:
         return self.pages[position - 1]
 
 
@@ -567,9 +567,9 @@ class NotebookReadRecord:
 
 @dataclass(frozen=True, slots=True)
 class NotebookReadPage:
-    """One ink page of a read: the PNG and its typed context."""
+    """One ink page of a read: its 1-based position (`number`), the PNG and its typed context."""
 
-    page: int
+    number: int
     png: bytes = field(repr=False)
     png_sha256: str
     width: int

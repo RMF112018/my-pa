@@ -97,7 +97,7 @@ def _transcription(row: RowMapping) -> NotebookTranscriptionRecord:
 
 
 class SqlNotebookReadStore:
-    """The store the pull step and the three capabilities use (module docstring)."""
+    """The store the pull step and the `notebooks.transcription.*` names use (module docstring)."""
 
     def __init__(self, connection: Connection) -> None:
         self._connection = connection
@@ -246,7 +246,7 @@ class SqlNotebookReadStore:
                         principal_id,
                         {
                             "read_id": record.read_id,
-                            "page": page.page,
+                            "page": page.number,
                             "png_bytes": page.png,
                             "png_sha256": page.png_sha256,
                             "byte_length": len(page.png),
@@ -417,7 +417,7 @@ class SqlNotebookReadStore:
         ).mappings()
         return tuple(
             NotebookReadPage(
-                page=row["page"],
+                number=row["page"],
                 png=bytes(row["png_bytes"]),
                 png_sha256=row["png_sha256"],
                 width=row["width"],

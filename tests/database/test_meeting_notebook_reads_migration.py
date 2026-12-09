@@ -1,4 +1,4 @@
-"""`e3b7a1c95d20` creates the notebook read tables and admits the three notebook names.
+"""`e3b7a1c95d20` creates the notebook read tables and admits the notebook names.
 
 Upgrade to exactly this revision: the three tables are there and an audit event
 naming `notebooks.transcription.submit` is admitted. Downgrade one revision:

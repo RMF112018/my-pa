@@ -81,7 +81,7 @@ class _Store:
     ) -> tuple[NotebookReadPage, ...]:
         return tuple(
             NotebookReadPage(
-                page=page,
+                number=page,
                 png=self.pngs[page],
                 png_sha256=hashlib.sha256(self.pngs[page]).hexdigest(),
                 width=8,

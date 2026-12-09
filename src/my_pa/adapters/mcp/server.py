@@ -289,44 +289,91 @@ def _notebook_pages_from_result(
 ) -> tuple[dict[str, Any], tuple[ImageContent, ...]] | object | None:
     """Project a `notebooks.transcription.pages` answer as one image block per page.
 
-    WP-RMNT-1. Shape-matched like the raster projection: a result whose
+    WP-RMNT-1. Shape-matched like the raster projection, and by the same keyword
+    unpacking (a request-derived mapping is never subscripted): a result whose
     `schema` is the pages schema, with 1 to 4 pages each carrying a PNG
     (`media_type`, `content_base64`, `sha256`, `byte_length`). Returns the
     result to render as text -- each page's `content_base64` replaced by `null`
     and `inline_image` set to that page's 0-based position among the image
-    blocks, which follow the text in page order -- and the image blocks.
-    The base64 is not duplicated into the text block: a client model reads the
+    blocks, which follow the text in page order -- and the image blocks. The
+    base64 is not duplicated into the text block: a client model reads the
     text, and 4 pages of base64 there would be hundreds of thousands of tokens.
     A page that matches the schema but not its own length is a sentinel, never
     a silent text-only success.
     """
-    if not isinstance(result, dict) or result.get("schema") != NOTEBOOK_PAGES_SCHEMA:
+    if not isinstance(result, dict):
         return None
-    pages = result.get("pages")
+    try:
+        return _notebook_pages_from_mapping(**result)
+    except TypeError:
+        return None
+
+
+def _notebook_pages_from_mapping(
+    *, schema: object = None, pages: object = None, **rest: object
+) -> tuple[dict[str, Any], tuple[ImageContent, ...]] | object | None:
+    if schema != NOTEBOOK_PAGES_SCHEMA:
+        return None
     if not isinstance(pages, list) or not 1 <= len(pages) <= NOTEBOOK_MAX_PAGES_PER_CALL:
         return _INCONSISTENT_RASTER
     images: list[ImageContent] = []
-    elided: list[dict[str, Any]] = []
-    for index, page in enumerate(pages):
-        image = page.get("image") if isinstance(page, dict) else None
-        if not isinstance(image, dict):
+    shown: list[dict[str, Any]] = []
+    for index, entry in enumerate(pages):
+        if not isinstance(entry, dict):
             return _INCONSISTENT_RASTER
-        data = image.get("content_base64")
-        length = image.get("byte_length")
-        if (
-            image.get("media_type") != "image/png"
-            or not isinstance(data, str)
-            or not data
-            or not _is_hex64(image.get("sha256"))
-            or not isinstance(length, int)
-            or isinstance(length, bool)
-            or length < 1
-            or len(data) != ((length + 2) // 3) * 4
-        ):
+        try:
+            projected = _notebook_page(index, **entry)
+        except TypeError:
             return _INCONSISTENT_RASTER
-        images.append(ImageContent(type="image", data=data, mime_type="image/png"))
-        elided.append({**page, "image": {**image, "content_base64": None, "inline_image": index}})
-    return {**result, "pages": elided}, tuple(images)
+        if projected is None:
+            return _INCONSISTENT_RASTER
+        page, image = projected
+        shown.append(page)
+        images.append(image)
+    return {**rest, "schema": schema, "pages": shown}, tuple(images)
+
+
+def _notebook_page(
+    index: int, *, image: object = None, **rest: object
+) -> tuple[dict[str, Any], ImageContent] | None:
+    if not isinstance(image, dict):
+        return None
+    return _notebook_image(index, rest, **image)
+
+
+def _notebook_image(
+    index: int,
+    page: dict[str, object],
+    *,
+    media_type: object = None,
+    content_base64: object = None,
+    sha256: object = None,
+    byte_length: object = None,
+    **rest: object,
+) -> tuple[dict[str, Any], ImageContent] | None:
+    if (
+        media_type != "image/png"
+        or not isinstance(content_base64, str)
+        or not content_base64
+        or not _is_hex64(sha256)
+        or not isinstance(byte_length, int)
+        or isinstance(byte_length, bool)
+        or byte_length < 1
+        or len(content_base64) != ((byte_length + 2) // 3) * 4
+    ):
+        return None
+    shown = {
+        **page,
+        "image": {
+            **rest,
+            "media_type": media_type,
+            "content_base64": None,
+            "inline_image": index,
+            "sha256": sha256,
+            "byte_length": byte_length,
+        },
+    }
+    return shown, ImageContent(type="image", data=content_base64, mime_type="image/png")
 
 
 #: Files-workspace contract section 17.3: the scheme of a workspace resource

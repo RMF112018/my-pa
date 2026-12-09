@@ -112,6 +112,8 @@ class EntityLinkSettings:
 
     max_sources: int = DEFAULT_MAX_SOURCES
     max_seconds: float = float(DEFAULT_MAX_SECONDS)
+    #: Entities no text mention links to (`MY_PA_ENTITY_LINKS_MENTION_EXCLUDE`).
+    mention_exclude: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,7 +145,9 @@ class EntityLinkPass:
         try:
             with self._sessions() as store:
                 now = self._clock()
-                directory = EntityDirectory.build(store.directory(principal_id), now)
+                directory = EntityDirectory.build(
+                    store.directory(principal_id), now, self._settings.mention_exclude
+                )
                 digests = {kind: directory.digest_for(kind) for kind in LINKED_KINDS}
                 stale = store.stale_sources(principal_id, digests, self._settings.max_sources)
         except Exception:

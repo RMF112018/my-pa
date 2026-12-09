@@ -242,8 +242,8 @@ def test_a_transcript_links_speakers_and_mentions_but_no_label_as_a_mention() ->
     assert set(result.links) == {
         Link(JO, LinkRole.SPEAKER, LinkMethod.NAME_EXACT),
         Link(SAM, LinkRole.SPEAKER, LinkMethod.NAME_EXACT),
-        Link(SAM, LinkRole.MENTION, LinkMethod.NAME_EXACT),
     }
+    assert result.counts["mention_redundant"] == 1
 
 
 def test_mail_participants_and_mentions_union_into_one_resolution() -> None:
@@ -259,9 +259,35 @@ def test_mail_participants_and_mentions_union_into_one_resolution() -> None:
     result = resolve(source, _directory(twin))
     assert set(result.links) == {
         Link(JO, LinkRole.SENDER, LinkMethod.EMAIL_EXACT),
-        Link(JO, LinkRole.MENTION, LinkMethod.NAME_EXACT),
     }
-    assert dict(result.counts) == {"no_match": 1, "ambiguous": 1}
+    assert dict(result.counts) == {"no_match": 1, "ambiguous": 1, "mention_redundant": 1}
+
+
+def test_a_mention_of_a_non_participant_is_kept() -> None:
+    source = _text(
+        Kind.COMMUNICATION_MESSAGE,
+        "Hi, copying Sam Example.",
+        records=({"field": "from", "address": "jo.sample@example.test"},),
+    )
+    assert set(resolve(source, _directory()).links) == {
+        Link(JO, LinkRole.SENDER, LinkMethod.EMAIL_EXACT),
+        Link(SAM, LinkRole.MENTION, LinkMethod.NAME_EXACT),
+    }
+
+
+def test_an_excluded_entity_is_never_mentioned_but_still_resolves_by_email() -> None:
+    directory = EntityDirectory.build(BASE, NOW, frozenset({SAM}))
+    source = _text(
+        Kind.COMMUNICATION_MESSAGE,
+        "Jo Sample met Sam Example.",
+        records=({"field": "from", "address": "jo.sample@example.test"},),
+    )
+    assert {(link.entity_id, link.role) for link in resolve(source, directory).links} == {
+        (JO, LinkRole.SENDER)
+    }
+    plain = EntityDirectory.build(BASE, NOW)
+    kind = Kind.COMMUNICATION_MESSAGE
+    assert plain.digest_for(kind) != directory.digest_for(kind)
 
 
 def test_every_index_text_kind_is_a_linked_kind_and_counts_are_closed() -> None:

@@ -70,7 +70,7 @@ __all__ = [
 ]
 
 #: The mention rules' version: part of the `name` scope digest, so a rule change re-links.
-MENTION_RULES_VERSION: Final = "entity_mentions_v2"
+MENTION_RULES_VERSION: Final = "entity_mentions_v3"
 #: The longest key, in tokens, a text is searched for.
 MAX_KEY_TOKENS: Final = 6
 #: The fewest tokens a person key must have to match.

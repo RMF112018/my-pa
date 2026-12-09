@@ -189,6 +189,7 @@ source of the mention kinds once (their digest moved).
 | `MY_PA_ENTITY_LINKS_INTERVAL_SECONDS` | `900` | how often the step runs (own lock) |
 | `MY_PA_ENTITY_LINKS_MAX_SOURCES` | `2000` | sources resolved per pass |
 | `MY_PA_ENTITY_LINKS_MAX_SECONDS` | `120` | the longest a pass resolves sources |
+| `MY_PA_ENTITY_LINKS_MENTION_EXCLUDE` | empty | comma-separated `ent_...` ids no text mention links to (the owner, the project's own name). Their email and exact-name participant links are unchanged. Changing it re-resolves every source with a name rule |
 
 ## 3. Enable
 
@@ -269,3 +270,13 @@ never-linked sources.
   `DELETE FROM knowledge.source_entity_link_states;` -- derived data, rebuilt by
   the next pass.
 * Schema: `alembic downgrade 9f3c7d2e5a18` drops both tables.
+
+
+## Mention tuning (ELR-1c)
+
+A mention of an entity the same source already links by a participant role (sender,
+recipient, cc, attendee, organizer, speaker, member, party) is dropped and counted
+`mention_redundant`: the stronger link says more. `MY_PA_ENTITY_LINKS_MENTION_EXCLUDE`
+removes the owner and the project's own name from the mention dictionary, since they
+appear in nearly every source and cannot discriminate. Mention rules are `v3`, so every
+source with a name rule re-resolves once after deploy (about the ELR-1 backfill, 2 hours).

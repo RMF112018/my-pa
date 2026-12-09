@@ -300,8 +300,8 @@ def test_parties_and_mentions_link_by_the_exact_rules_and_a_second_pass_writes_n
 def test_mail_participants_and_mentions_are_one_replace(
     migrated_engine: Engine, world: dict[str, str]
 ) -> None:
-    """The union: a participant and a mention of one entity are two rows of one
-    source, written together, and removing the mention keeps the participant."""
+    """The union: a participant link and a mention of the same entity collapse to the
+    participant (ELR-1c); the source's indexed text still carries the mention."""
     w = world
     mail = w["copy"]
     _chunk(migrated_engine, Kind.COMMUNICATION_MESSAGE, mail, "m1")
@@ -319,7 +319,7 @@ def test_mail_participants_and_mentions_are_one_replace(
         )
     _pass(migrated_engine).run(P)
     mine = {(e, r, m) for k, s, e, r, m in _links(migrated_engine) if s == mail}
-    assert mine == {(w["jo"], "sender", "email_exact"), (w["jo"], "mention", "name_exact")}
+    assert mine == {(w["jo"], "sender", "email_exact")}
     source = StaleSource(Kind.COMMUNICATION_MESSAGE, mail, "m1:p1")
     with migrated_engine.begin() as connection:
         loaded = SqlEntityLinkStore(connection).load(P, source)

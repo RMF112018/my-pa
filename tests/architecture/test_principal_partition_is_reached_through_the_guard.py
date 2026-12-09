@@ -139,6 +139,11 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # the over-budget reopen DELETE and UPDATE through `partition_criterion`,
         # every insert through `principal_bound_values`.
         "infrastructure/persistence/prep_reviews.py",
+        # PREPLOOP WP5/WP6: gap searches and reports, lessons and lesson events.
+        # Reads through `principal_scoped`, the applied-runs join through
+        # `matching_partition_criterion`, the lesson CAS UPDATE through
+        # `partition_criterion`, every insert through `principal_bound_values`.
+        "infrastructure/persistence/prep_lessons.py",
         # WP-ELR-1's source entity links: every read through `principal_scoped`
         # (the index, the directory and the mention tables), every join and
         # correlated subquery through `matching_partition_criterion` or
@@ -632,6 +637,18 @@ PER_MODULE_ONLY: Final = {
         "failure ledger's "
         "`ON CONFLICT DO UPDATE` keys include `principal_id`. Per module because the "
         "statements are built through those local helpers."
+    ),
+    "infrastructure/persistence/prep_lessons.py": (
+        "PREPLOOP WP5/WP6: every SELECT composes `principal_scoped` over the gap search, "
+        "gap report, lesson, lesson event, prep run, grade, ruling or failure table it "
+        "reads through the module's `_scoped` helper; the run read's joins to "
+        "`meetings`, `meeting_transcripts` and `prep_grades`, the vetoed-identity join of "
+        "`prep_lesson_events` to `prep_lessons` and the applied-runs join of `prep_runs` "
+        "to `prep_plans` use `matching_partition_criterion`; the lesson compare-and-set "
+        "UPDATE composes `partition_criterion`; every INSERT is stamped through "
+        "`principal_bound_values` by `_bound` (`ON CONFLICT DO NOTHING`, never an "
+        "update); nothing deletes. Per module because the statements "
+        "are built through those local helpers."
     ),
     "infrastructure/persistence/constraint_external_refs.py": (
         "WP-CEREF: every SELECT composes `principal_scoped` over the pairing table "

@@ -207,6 +207,8 @@ from my_pa.application.commands import (
     ListMeetingNoteVersions,
     ListMeetings,
     ListPortfolioConstraints,
+    ListPrepGapsDue,
+    ListPrepLessons,
     ListPrepReviewDisputes,
     ListPrepReviewsDue,
     ListProjects,
@@ -263,6 +265,7 @@ from my_pa.application.commands import (
     ReadPrepReview,
     ReadPrepReviewPacket,
     ReadPrepRuns,
+    ReadPrepTrends,
     ReadProgramOverview,
     ReadProject,
     ReadProjectControlsStatus,
@@ -286,6 +289,7 @@ from my_pa.application.commands import (
     ReopenIssue,
     ReorderConstraintCategories,
     ReportLineageBackfill,
+    ReportPrepGaps,
     ResolveConstraintExternalRefs,
     ResolveConstraintSyncConflict,
     ResolveEntity,
@@ -328,6 +332,7 @@ from my_pa.application.commands import (
     SearchKnowledgeAssertions,
     SearchMeetings,
     SearchPortfolioConstraints,
+    SearchPrepGaps,
     SearchRelationshipMemories,
     SearchTasks,
     SemanticSearch,
@@ -354,6 +359,7 @@ from my_pa.application.commands import (
     UpdateMeetingSeries,
     UpdateProject,
     UpdateTask,
+    VetoPrepLesson,
     VoidConstraint,
     WaitingOn,
     WaitingOnV2,
@@ -1097,6 +1103,18 @@ def commands_for(scene: Scene) -> dict[Capability, Command]:
             verdicts=({"item_id": issue_identifier(IdKind.PREP_ITEM), "verdict": "covered"},),
         ),
         Capability.PREP_REVIEW_READ: ReadPrepReview(run_id=issue_identifier(IdKind.PREP_RUN)),
+        # PREPLOOP WP5/WP6: gaps, lessons and trends, on minted identifiers.
+        Capability.PREP_GAPS_DUE: ListPrepGapsDue(),
+        Capability.PREP_GAPS_SEARCH: SearchPrepGaps(run_id=issue_identifier(IdKind.PREP_RUN)),
+        Capability.PREP_GAPS_REPORT: ReportPrepGaps(
+            run_id=issue_identifier(IdKind.PREP_RUN),
+            finds=({"query_id": "gq_0123456789abcdef", "url": "https://example.invalid/a.pdf"},),
+        ),
+        Capability.PREP_LESSONS_LIST: ListPrepLessons(),
+        Capability.PREP_LESSON_VETO: VetoPrepLesson(
+            lesson_id=issue_identifier(IdKind.PREP_LESSON), reason="synthetic"
+        ),
+        Capability.PREP_TRENDS_READ: ReadPrepTrends(),
         # PC-CM-IMP-WP07's handler-backed Constraint Management mutations, on the same
         # terms: minted identifiers and a version of 1, so a denial test fails on
         # the authority and never on the shape.
@@ -2355,6 +2373,13 @@ SCOPED_CAPABILITIES = [
         Capability.PREP_REVIEW_DISPUTES,
         Capability.PREP_REVIEW_RULE,
         Capability.PREP_REVIEW_READ,
+        # PREPLOOP WP5/WP6: gaps, lessons and trends (scopeless; the caller's own runs).
+        Capability.PREP_GAPS_DUE,
+        Capability.PREP_GAPS_SEARCH,
+        Capability.PREP_GAPS_REPORT,
+        Capability.PREP_LESSONS_LIST,
+        Capability.PREP_LESSON_VETO,
+        Capability.PREP_TRENDS_READ,
     }
 ]
 
@@ -2759,6 +2784,13 @@ def test_the_capabilities_outside_the_scope_matrix_are_the_domains_own() -> None
         Capability.PREP_REVIEW_DISPUTES,
         Capability.PREP_REVIEW_RULE,
         Capability.PREP_REVIEW_READ,
+        # PREPLOOP WP5/WP6: gaps, lessons and trends (scopeless; the caller's own runs).
+        Capability.PREP_GAPS_DUE,
+        Capability.PREP_GAPS_SEARCH,
+        Capability.PREP_GAPS_REPORT,
+        Capability.PREP_LESSONS_LIST,
+        Capability.PREP_LESSON_VETO,
+        Capability.PREP_TRENDS_READ,
     }
     excluded = set(Capability) - set(SCOPED_CAPABILITIES)
     assert excluded == {Capability.SOURCES_ENROLL, *scopeless_capabilities}

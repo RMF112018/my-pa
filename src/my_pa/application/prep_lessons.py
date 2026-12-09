@@ -542,7 +542,7 @@ def _event(
             lesson_id=lesson_id,
             event=event.value,
             reason=reason,
-            detail=dict(detail or {}),
+            facts=dict(detail or {}),
             actor=actor,
             created_at=now,
         ),
@@ -1409,7 +1409,7 @@ class PrepLessons:
                 {
                     "event": event.event,
                     "reason": event.reason,
-                    "detail": dict(event.detail),
+                    "detail": dict(event.facts),
                     "actor": event.actor,
                     "created_at": format_rfc3339(event.created_at),
                 }

@@ -6700,7 +6700,9 @@ class PrepLessonEventRecord:
     lesson_id: str
     event: str
     reason: str | None
-    detail: Mapping[str, Any]
+    #: The event's facts (column `detail`). Not named `detail`: a port method of
+    #: that name reaches a memory row, and the capability walk keys on names.
+    facts: Mapping[str, Any]
     actor: str
     created_at: datetime
 

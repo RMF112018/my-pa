@@ -144,6 +144,10 @@ IMPORTERS = {
     # the owner's addresses through `address_match_key` (as the notebook does).
     "domain/meeting/prep_plan.py",
     "application/meeting_prep.py",
+    # PREPLOOP WP5: a lesson's attendee-set scope keys the owner's addresses
+    # through `address_match_key`, exactly as the planner does, so the scope a
+    # lesson is derived under is the scope the planner looks it up under.
+    "application/prep_lessons.py",
 }
 
 

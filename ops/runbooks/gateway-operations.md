@@ -48,8 +48,8 @@ request does too, because `1a4c9e77b2d5` creates the capture tables and widens
 `apps/gateway.py` routes every public capability (the count is generated into
 [`docs/generated/repository-state.md`](../../docs/generated/repository-state.md)) over HTTP on
 loopback. Every one has an application handler. A default process serves
-one hundred and fifty: one hundred and ninety-two handler-implemented capabilities are composition-withheld, and none
-is structurally unwired, so 192 of 342 total capabilities are unavailable or unwired.
+one hundred and fifty-six: one hundred and ninety-two handler-implemented capabilities are composition-withheld, and none
+is structurally unwired, so 192 of 348 total capabilities are unavailable or unwired.
 One request is one call to `ApplicationService.invoke`, and the response body is
 the envelope that call produced — the transport maps and does not decide.
 
@@ -177,7 +177,7 @@ reaches the handler, which refuses with `unsupported` and the transport maps tha
 to **`501`**. This section already discloses the source-root gate below in the
 same detail; it said nothing about these two, which is the omission being
 corrected. `capabilities.get` on such a process reports readiness `degraded` and
-`192 of 342 total capabilities are unavailable or unwired.` rather than `ready`.
+`192 of 348 total capabilities are unavailable or unwired.` rather than `ready`.
 
 **It is bound to `127.0.0.1` and there is no option to bind elsewhere.** That is
 `D-30` and `AGENTS.md` §5: `P00-OD-010` — which authentication mechanism this

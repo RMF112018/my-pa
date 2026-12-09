@@ -99,6 +99,7 @@ from tests.meeting_record_samples import (
 )
 from tests.prep_samples import (
     PREP_CAPABILITIES,
+    PREP_LESSON_NOT_FOUND_ON_EMPTY_WORLD,
     PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD,
     PREP_REVIEW_UNMAPPED_ON_EMPTY_WORLD,
     prep_payloads,
@@ -204,7 +205,12 @@ _UNAVAILABLE_HERE = MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD | (
 )
 #: PREPLOOP WP4: no record-ready run and no lease here, so `404`; a lease from
 #: this harness's caller (no reviewer platform) is `409` (corrective cycle 1, B-6).
-_NOT_FOUND_HERE = PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD | PREP_REVIEW_UNMAPPED_ON_EMPTY_WORLD
+#: PREPLOOP WP5: no settled run and no lesson here either, so `404`.
+_NOT_FOUND_HERE = (
+    PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD
+    | PREP_REVIEW_UNMAPPED_ON_EMPTY_WORLD
+    | PREP_LESSON_NOT_FOUND_ON_EMPTY_WORLD
+)
 
 
 def _expected_status(capability: Capability) -> int:

@@ -156,12 +156,13 @@
       "cbec1fa7014e",
       "9f3c7d2e5a18",
       "4b8e1d6c2f90",
-      "a7e2c4b19d36"
+      "a7e2c4b19d36",
+      "5c1e7a9d3b42"
     ],
     "heads": [
-      "a7e2c4b19d36"
+      "5c1e7a9d3b42"
     ],
-    "revision_files": 156
+    "revision_files": 157
   },
   "census": {
     "architecture": 11227,
@@ -176,22 +177,22 @@
   "chatllm": {
     "classes": {
       "CHATLLM_COMPATIBILITY_ONLY": 2,
-      "CHATLLM_CONTROL_PLANE_EXCLUDED": 34,
+      "CHATLLM_CONTROL_PLANE_EXCLUDED": 35,
       "CHATLLM_DATA_CONDITIONAL": 200,
-      "CHATLLM_DATA_REQUIRED": 104,
+      "CHATLLM_DATA_REQUIRED": 109,
       "CHATLLM_OPERATOR_DECISION_REQUIRED": 2,
       "CHATLLM_RETIRED": 0
     },
-    "policy_sha256": "a8043101b91afde54883b2c9ec5940468358b8f90f938912614f233a9cd2c523",
-    "version": "chatllm-data-v29"
+    "policy_sha256": "6b071a633465536e4067aab21abef1886c72015cd7b824c7f38a3559ea5f52e6",
+    "version": "chatllm-data-v30"
   },
   "counts": {
-    "alembic_revisions": 156,
-    "capability": 342,
-    "chatllm_policy_entries": 342,
-    "id_kind": 212,
+    "alembic_revisions": 157,
+    "capability": 348,
+    "chatllm_policy_entries": 348,
+    "id_kind": 216,
     "purpose": 82,
-    "safe_detail": 534
+    "safe_detail": 540
   },
   "vocabulary": {
     "capability": [
@@ -408,6 +409,11 @@
       "meetings.series.update",
       "meetings.transcript.attach",
       "meetings.update",
+      "prep.gaps.due",
+      "prep.gaps.report",
+      "prep.gaps.search",
+      "prep.lesson.veto",
+      "prep.lessons.list",
       "prep.plan.read",
       "prep.plan.refine",
       "prep.review.disputes",
@@ -419,6 +425,7 @@
       "prep.reviews.due",
       "prep.run.read",
       "prep.run.submit",
+      "prep.trends.read",
       "programs.members.resolve",
       "programs.overview",
       "project_controls.configure",
@@ -750,7 +757,11 @@
       "pgrd",
       "plse",
       "prul",
-      "pgfl"
+      "pgfl",
+      "pgsr",
+      "pgrp",
+      "plsn",
+      "plev"
     ],
     "purpose": [
       "bounded_enrollment",
@@ -1034,6 +1045,7 @@
       "field_key",
       "file_handle_refused",
       "file_handle_unsupported",
+      "finds",
       "focus_area_id",
       "focus_entity_id",
       "folder_role",
@@ -1092,6 +1104,8 @@
       "lease_held",
       "lease_id",
       "length",
+      "lesson_id",
+      "lesson_not_live",
       "lifecycle",
       "lifecycle_state",
       "lifecycle_states",
@@ -1145,6 +1159,7 @@
       "not_disputed",
       "not_due",
       "not_found",
+      "not_settled",
       "note",
       "note_version_id",
       "notebook_id",
@@ -1266,6 +1281,7 @@
       "schedule_activity_id",
       "scheduled_at",
       "schema_version",
+      "scope",
       "scope_entity_id",
       "scope_text",
       "seeds",
@@ -1368,6 +1384,7 @@
       "version_id",
       "version_number",
       "virtual_meeting_url",
+      "window_days",
       "workspace_id",
       "workspace_path",
       "workspace_read_only"

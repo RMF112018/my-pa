@@ -371,6 +371,10 @@ EXEMPT_PROPERTIES: Final[frozenset[tuple[str, str]]] = frozenset(
         # never fetches, opens or resolves either (contract: never fetched).
         ("prep.run.submit", "url"),
         ("prep.run.submit", "drive_item_id"),
+        # PREPLOOP WP5: a gap find carries the same SharePoint evidence ref,
+        # validated by the same `EvidenceRef.build`; stored as data, never fetched.
+        ("prep.gaps.report", "url"),
+        ("prep.gaps.report", "drive_item_id"),
         # Files workspace WP5 (ADR-019, files-workspace contract sections 2-3): the
         # one plane whose subject *is* a location. A `path`, `to_path` or `new_name`
         # is workspace-relative, validated per section 3 (no `..`, empty or `.`
@@ -861,8 +865,9 @@ def test_the_location_scan_would_catch_one() -> None:
     # import S7-4a's workspace `path` and its 2 reads' nested sort `direction`.
     # Plus PREPLOOP WP1's Meetings-folder-relative `workspace_path` on the attach.
     # Plus PREPLOOP WP2's SharePoint evidence `url` and `drive_item_id` on the
-    # submit, stored as reported and never fetched.
-    assert len(EXEMPT_PROPERTIES) == 101
+    # submit, stored as reported and never fetched. Plus PREPLOOP WP5's same pair
+    # on a gap report's finds.
+    assert len(EXEMPT_PROPERTIES) == 103
     for tool_name, property_name in EXEMPT_PROPERTIES:
         tool = next(entry for entry in TOOLS if entry.name == tool_name)
         assert property_name in set(_schema_property_names(tool.input_schema))

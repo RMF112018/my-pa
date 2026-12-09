@@ -310,6 +310,13 @@ SANCTIONED_VECTOR_READERS: Final = {
         "kind admitted by the same per-kind read grant, derived text excluded, "
         "snippets rebuilt by the search use case's fresh-snippet check"
     ),
+    "src/my_pa/application/prep_lessons.py": (
+        "PREPLOOP WP5 gap search (owner-approved plan 2026-12-05): the prep_lessons "
+        "cycle step embeds a settled run's missed subjects and ranks them in one "
+        "nearest_many pass bounded to content dated before the Meeting started, "
+        "derived text excluded; it serves no capability directly and returns no hit "
+        "to a caller, only stored finds a person reads through prep.gaps.search"
+    ),
 }
 #: The capabilities the sanctioned retrieval serves. Exact.
 SANCTIONED_VECTOR_CAPABILITIES: Final = (
@@ -544,7 +551,7 @@ def test_the_vocabularies_are_closed_at_the_sizes_they_declare() -> None:
     assert len(PORTED_VECTOR_NAMES) == 27
     assert len(SANCTIONED_VECTOR_NAMES) == 4
     assert len(SANCTIONED_VECTOR_MODULES) == 1
-    assert len(SANCTIONED_VECTOR_READERS) == 6
+    assert len(SANCTIONED_VECTOR_READERS) == 7  # PREPLOOP WP5: the gap search
     assert len(SANCTIONED_VECTOR_CAPABILITIES) == 3
 
 

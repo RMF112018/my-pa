@@ -385,7 +385,7 @@ class SqlPrepLessonRepository(PrepLessonRepository):
             "lesson_id": record.lesson_id,
             "event": record.event,
             "reason": record.reason,
-            "detail": dict(record.detail),
+            "detail": dict(record.facts),
             "actor": record.actor,
             "created_at": record.created_at,
         }
@@ -399,7 +399,14 @@ class SqlPrepLessonRepository(PrepLessonRepository):
         if not lesson_ids:
             return ()
         statement = (
-            _scoped(list(prep_lesson_events.c), prep_lesson_events, principal_id)
+            _scoped(
+                [
+                    *(c for c in prep_lesson_events.c if c.name != "detail"),
+                    prep_lesson_events.c["detail"].label("facts"),
+                ],
+                prep_lesson_events,
+                principal_id,
+            )
             .where(prep_lesson_events.c.lesson_id.in_(list(lesson_ids)))
             .order_by(prep_lesson_events.c.created_at, prep_lesson_events.c.event_id)
         )
@@ -411,7 +418,7 @@ class SqlPrepLessonRepository(PrepLessonRepository):
                 lesson_id=row.lesson_id,
                 event=row.event,
                 reason=row.reason,
-                detail=dict(row.detail),
+                facts=dict(row.facts),
                 actor=row.actor,
                 created_at=row.created_at,
             )

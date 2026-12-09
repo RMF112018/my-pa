@@ -1,7 +1,7 @@
 """`5c1e7a9d3b42` creates the gap search, gap report, lesson and lesson event tables.
 
 Driven directly, like `4b8e1d6c2f90`'s test: upgrade to exactly this revision
-and see the four tables, their guards and the six new capability names
+and see the four tables, their guards and the new WP5/WP6 `prep.*` names (six)
 admitted (no new purpose); downgrade one revision and see them go with the
 parent's capability CHECK restored byte-identical; and see the downgrade
 refuse, deleting nothing, once an audit event names a new name or a lesson row

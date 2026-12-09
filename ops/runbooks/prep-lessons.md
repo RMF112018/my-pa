@@ -39,7 +39,7 @@ Migration `5c1e7a9d3b42` (down `a7e2c4b19d36`, PR-B) adds four tables in
 | `prep_lessons` | one lesson's current state: scope, kind, structured payload, status, grade ids, evidence, confirmations, expiry, activation and revert times | never deleted; CHECKs: evidence carries at least one grade id **and** one span or find ref (AC5.1); payload structured per kind (no free text); one live lesson per identity (partial UNIQUE) |
 | `prep_lesson_events` | `created`, `confirmed`, `promoted`, `vetoed`, `expired`, `dropped`, `reverted`, with reason and actor | append-only |
 
-and admits six capability names to the audit vocabulary (359 capabilities, 82
+and admits the six `prep.gaps.*`, `prep.lesson*` and `prep.trends.read` names to the audit vocabulary (359 capabilities, 82
 purposes; no new purpose):
 
 | Capability | Kind | Purpose | Who |

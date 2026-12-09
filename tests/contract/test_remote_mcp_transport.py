@@ -562,6 +562,10 @@ def test_canonical_tool_annotations_match_read_and_write_behavior(scene: Scene) 
         Capability.PREP_REVIEW_LEASE,
         Capability.PREP_REVIEW_SUBMIT,
         Capability.PREP_REVIEW_RULE,
+        # PREPLOOP WP5: a gap report persists finds (additive); the lesson veto
+        # (operator-only, never remotely published) is listed for symmetry.
+        Capability.PREP_GAPS_REPORT,
+        Capability.PREP_LESSON_VETO,
         # WP-CEREF: a bind inserts a pairing (additive); unbind is destructive below.
         Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,
@@ -819,6 +823,8 @@ def test_canonical_tool_annotations_match_read_and_write_behavior(scene: Scene) 
         # PREPLOOP WP4: a lease expires stale leases; a submit ends the lease.
         Capability.PREP_REVIEW_LEASE,
         Capability.PREP_REVIEW_SUBMIT,
+        # PREPLOOP WP5: a veto retires a live lesson for good.
+        Capability.PREP_LESSON_VETO,
     }
     for capability in Capability:
         tool = tools.get(capability.value)

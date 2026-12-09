@@ -262,7 +262,8 @@ def test_full_plane_effective_target_is_one_hundred_forty_nine() -> None:
     """
     composed = composed_capabilities(IMPLEMENTED, _FULL_PLANES)
     desired = desired_effective_capabilities(composed)
-    assert len(desired) == 200  # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6
+    # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6, WP5/WP6 +5
+    assert len(desired) == 205
     assert Capability.MEETINGS_PROVIDER_BIND in desired
     assert Capability.REPORTS_PUBLISH in desired
     assert desired >= _WP06_TRANSFER
@@ -285,7 +286,8 @@ def test_default_plane_effective_target_is_eighty_three() -> None:
     # and v12's eleven Reports Modernization names (`reports.publish`, the five
     # report management names and the five `reports.transfer.*` names), and
     # v15's `meetings.provider.bind`, and v16's review and reconcile.
-    assert len(desired) == 134  # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6
+    # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6, WP5/WP6 +5
+    assert len(desired) == 139
     assert Capability.MEETINGS_PROVIDER_BIND in desired
     assert desired >= _WP06_TRANSFER
     assert Capability.REPORTS_PUBLISH in desired
@@ -1433,7 +1435,7 @@ def test_v25_adds_exactly_the_two_meeting_record_names_on_every_composition() ->
     operator-gated; nothing here issues one.
     """
     # WP-LMR-2 moved the current profile on to v26; v25's own additions hold.
-    assert CHATLLM_DATA_PROFILE_VERSION == REVIEW_PROFILE
+    assert CHATLLM_DATA_PROFILE_VERSION == LESSONS_PROFILE
     for capability, purpose, write in (
         (Capability.MEETINGS_TRANSCRIPT_ATTACH, Purpose.MEETING_AUTHORING, True),
         (Capability.MEETINGS_RECORD_READ, Purpose.MEETING_RECORD_READ, False),
@@ -1483,7 +1485,7 @@ def test_a_v24_converged_client_plans_exactly_the_two_meeting_record_adds() -> N
         scope=SCOPE,
     )
     assert not diff.is_healthy()
-    assert diff.profile_version == REVIEW_PROFILE  # the current profile
+    assert diff.profile_version == LESSONS_PROFILE  # the current profile
     assert diff.add == _MEETING_RECORD
     assert diff.renew == frozenset()
     actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
@@ -1516,7 +1518,7 @@ def test_v26_adds_exactly_semantic_search_on_every_composition() -> None:
     desires them. One profile serves ChatLLM, ChatGPT, Grok and Claude (grant
     parity); the grants stay operator-gated and nothing here issues one.
     """
-    assert CHATLLM_DATA_PROFILE_VERSION == REVIEW_PROFILE
+    assert CHATLLM_DATA_PROFILE_VERSION == LESSONS_PROFILE
     capability = Capability.KNOWLEDGE_SEMANTIC_SEARCH
     policy = CHATLLM_CAPABILITY_POLICY[capability]
     assert policy.classification is ChatLLMCapabilityClass.DATA_REQUIRED
@@ -1567,7 +1569,7 @@ def test_a_v25_converged_client_plans_exactly_the_semantic_search_add() -> None:
         scope=SCOPE,
     )
     assert not diff.is_healthy()
-    assert diff.profile_version == REVIEW_PROFILE  # the current profile
+    assert diff.profile_version == LESSONS_PROFILE  # the current profile
     assert diff.add == _SEMANTIC_SEARCH
     assert diff.renew == frozenset()
     actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
@@ -1585,8 +1587,11 @@ def test_a_v25_converged_client_plans_exactly_the_semantic_search_add() -> None:
 STANDUP_SIGNALS_PROFILE = "chatllm-data-v27"
 #: PREPLOOP WP2/WP3: v27 + the four prep names.
 PREP_PROFILE = "chatllm-data-v28"
-#: PREPLOOP WP4: the current profile, v28 + the six client `prep.review*` names.
+#: PREPLOOP WP4: v28 + the six client `prep.review*` names.
 REVIEW_PROFILE = "chatllm-data-v29"
+#: PREPLOOP WP5/WP6: the current profile, v29 + the five client gap, lesson and
+#: trend names.
+LESSONS_PROFILE = "chatllm-data-v30"
 
 _STANDUP_SIGNALS = frozenset(
     {
@@ -1660,7 +1665,7 @@ def test_a_v26_converged_client_plans_exactly_the_three_standup_signal_adds() ->
         scope=SCOPE,
     )
     assert not diff.is_healthy()
-    assert diff.profile_version == REVIEW_PROFILE  # the current profile
+    assert diff.profile_version == LESSONS_PROFILE  # the current profile
     assert diff.add == _STANDUP_SIGNALS
     actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
     added = {
@@ -1700,7 +1705,7 @@ def test_v28_adds_exactly_the_four_prep_names_on_every_composition() -> None:
     desired exactly where v27 desires it. One profile serves ChatLLM, ChatGPT, Grok
     and Claude (grant parity); defined here, applied by the operator.
     """
-    assert CHATLLM_DATA_PROFILE_VERSION == REVIEW_PROFILE
+    assert CHATLLM_DATA_PROFILE_VERSION == LESSONS_PROFILE
     for capability, purpose, write in (
         (Capability.PREP_PLAN_READ, Purpose.MEETING_PREP_PLANNING, True),
         (Capability.PREP_PLAN_REFINE, Purpose.MEETING_PREP_PLANNING, True),
@@ -1756,7 +1761,7 @@ def test_a_v27_converged_client_plans_exactly_the_four_prep_adds() -> None:
         scope=SCOPE,
     )
     assert not diff.is_healthy()
-    assert diff.profile_version == REVIEW_PROFILE
+    assert diff.profile_version == LESSONS_PROFILE
     assert diff.add == _PREP
     assert diff.renew == frozenset()
     actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
@@ -1800,7 +1805,7 @@ def test_v29_adds_exactly_the_six_review_names_on_every_composition() -> None:
     desired set. One profile serves ChatLLM, ChatGPT, Grok and Claude (grant
     parity); defined here, applied by the operator.
     """
-    assert CHATLLM_DATA_PROFILE_VERSION == REVIEW_PROFILE
+    assert CHATLLM_DATA_PROFILE_VERSION == LESSONS_PROFILE
     for capability, purpose, write in (
         (Capability.PREP_REVIEWS_DUE, Purpose.MEETING_PREP_REVIEW, False),
         (Capability.PREP_REVIEW_LEASE, Purpose.MEETING_PREP_REVIEW_AUTHORING, True),
@@ -1860,7 +1865,7 @@ def test_a_v28_converged_client_plans_exactly_the_six_review_adds() -> None:
         scope=SCOPE,
     )
     assert not diff.is_healthy()
-    assert diff.profile_version == REVIEW_PROFILE
+    assert diff.profile_version == LESSONS_PROFILE
     assert diff.add == _REVIEW
     assert diff.renew == frozenset()
     actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
@@ -1875,4 +1880,106 @@ def test_a_v28_converged_client_plans_exactly_the_six_review_adds() -> None:
         Capability.PREP_REVIEW_SUBMIT: ("add", Purpose.MEETING_PREP_REVIEW_AUTHORING, True),
         Capability.PREP_REVIEW_DISPUTES: ("add", Purpose.MEETING_PREP_REVIEW, False),
         Capability.PREP_REVIEW_READ: ("add", Purpose.MEETING_PREP_REVIEW, False),
+    }
+
+
+# ---- PREPLOOP WP5/WP6 (chatllm-data-v30 = v29 + the five client gap, lesson and trend names) ----
+
+_LESSONS = frozenset(
+    {
+        Capability.PREP_GAPS_DUE,
+        Capability.PREP_GAPS_SEARCH,
+        Capability.PREP_GAPS_REPORT,
+        Capability.PREP_LESSONS_LIST,
+        Capability.PREP_TRENDS_READ,
+    }
+)
+
+
+def test_v30_adds_exactly_the_five_lesson_names_on_every_composition() -> None:
+    """chatllm-data-v30 = v29 + `prep.gaps.due`, `.search`, `.report`, `prep.lessons.list`
+    and `prep.trends.read`.
+
+    `DATA_REQUIRED`, no switch. The reads are under `meeting_prep_review`; the
+    gap report a write under `meeting_prep_review_authoring`. `prep.lesson.veto`
+    is operator-only and attested to the local operator surface (the
+    `prep.review.rule` convention), so it is excluded and never desired. Across
+    every composition removing the five leaves exactly the v29 desired set. One
+    profile serves ChatLLM, ChatGPT, Grok and Claude (grant parity); defined
+    here, applied by the operator.
+    """
+    assert CHATLLM_DATA_PROFILE_VERSION == LESSONS_PROFILE
+    for capability, purpose, write in (
+        (Capability.PREP_GAPS_DUE, Purpose.MEETING_PREP_REVIEW, False),
+        (Capability.PREP_GAPS_SEARCH, Purpose.MEETING_PREP_REVIEW, False),
+        (Capability.PREP_GAPS_REPORT, Purpose.MEETING_PREP_REVIEW_AUTHORING, True),
+        (Capability.PREP_LESSONS_LIST, Purpose.MEETING_PREP_REVIEW, False),
+        (Capability.PREP_TRENDS_READ, Purpose.MEETING_PREP_REVIEW, False),
+    ):
+        policy = CHATLLM_CAPABILITY_POLICY[capability]
+        assert policy.classification is ChatLLMCapabilityClass.DATA_REQUIRED
+        assert policy.composition_prerequisite is ChatLLMCompositionPrerequisite.ALWAYS
+        assert chatllm_grant_purpose(capability) is purpose
+        assert resolve_remote_purpose(capability, None) is purpose
+        assert is_write_capability(capability) is write
+    veto = CHATLLM_CAPABILITY_POLICY[Capability.PREP_LESSON_VETO]
+    assert veto.classification is ChatLLMCapabilityClass.CONTROL_PLANE_EXCLUDED
+    assert is_write_capability(Capability.PREP_LESSON_VETO)
+    names = (
+        "managed_documents",
+        "relationship_intelligence",
+        "relationship_intelligence_writes",
+        "relationship_memory",
+        "constraints",
+        "knowledge_assertions",
+        "lineage",
+        "program_reporting",
+        "schedule",
+        "schedule_scenarios",
+        "files_workspace",
+        "communications",
+        "schedule_p6",
+        "project_reports",
+    )
+    for bits in range(1 << len(names)):
+        planes = ChatLLMCompositionPlanes(
+            **{name: bool(bits & (1 << index)) for index, name in enumerate(names)}
+        )
+        v30 = desired_effective_capabilities(composed_capabilities(frozenset(Capability), planes))
+        v29 = desired_effective_capabilities(
+            composed_capabilities(frozenset(Capability) - _LESSONS, planes)
+        )
+        assert v30 - v29 == _LESSONS, planes
+        assert Capability.PREP_LESSON_VETO not in v30, planes
+
+
+def test_a_v29_converged_client_plans_exactly_the_five_lesson_adds() -> None:
+    """A client converged on v29 (PR-B) needs exactly the five new grants."""
+    composed = composed_capabilities(IMPLEMENTED, _FULL_PLANES)
+    desired = desired_effective_capabilities(composed)
+    assert desired >= _LESSONS
+    grants = tuple(_grant(capability) for capability in desired - _LESSONS)
+    diff = diff_chatllm_data_profile(
+        implemented=IMPLEMENTED,
+        composed=composed,
+        grants=grants,
+        now=NOW,
+        resource=RESOURCE,
+        scope=SCOPE,
+    )
+    assert not diff.is_healthy()
+    assert diff.profile_version == LESSONS_PROFILE
+    assert diff.add == _LESSONS
+    assert diff.renew == frozenset()
+    actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
+    added = {action.capability: action for action in actions if action.kind != "noop"}
+    assert {
+        capability: (action.kind, action.purpose, action.is_write)
+        for capability, action in added.items()
+    } == {
+        Capability.PREP_GAPS_DUE: ("add", Purpose.MEETING_PREP_REVIEW, False),
+        Capability.PREP_GAPS_SEARCH: ("add", Purpose.MEETING_PREP_REVIEW, False),
+        Capability.PREP_GAPS_REPORT: ("add", Purpose.MEETING_PREP_REVIEW_AUTHORING, True),
+        Capability.PREP_LESSONS_LIST: ("add", Purpose.MEETING_PREP_REVIEW, False),
+        Capability.PREP_TRENDS_READ: ("add", Purpose.MEETING_PREP_REVIEW, False),
     }

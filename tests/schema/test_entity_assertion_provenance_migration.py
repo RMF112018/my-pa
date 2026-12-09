@@ -424,6 +424,11 @@ def test_downgrading_one_step_removes_exactly_these_two_tables(migrated_engine: 
         # WP-ELR-1 stacks the source entity links and their per-source states.
         "source_entity_links",
         "source_entity_link_states",
+        # PREPLOOP WP5/WP6 stacks the gap searches and reports, lessons and lesson events.
+        "prep_gap_searches",
+        "prep_gap_reports",
+        "prep_lessons",
+        "prep_lesson_events",
     }
     assert {
         "entities",

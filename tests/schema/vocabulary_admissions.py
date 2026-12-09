@@ -149,6 +149,20 @@ CAPABILITY_ADMISSIONS: Final[Mapping[str, tuple[str, frozenset[str]]]] = Mapping
                 }
             ),
         ),
+        # PREPLOOP WP5/WP6: the prep gaps and lessons revision.
+        "prep_gaps_and_lessons": (
+            "5c1e7a9d3b42",
+            frozenset(
+                {
+                    "prep.gaps.due",
+                    "prep.gaps.search",
+                    "prep.gaps.report",
+                    "prep.lessons.list",
+                    "prep.lesson.veto",
+                    "prep.trends.read",
+                }
+            ),
+        ),
     }
 )
 

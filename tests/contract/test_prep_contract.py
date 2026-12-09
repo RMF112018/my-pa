@@ -52,8 +52,9 @@ def test_the_four_are_classified_as_designed() -> None:
         assert is_write_capability(additive) and not is_destructive_capability(additive)
     assert is_destructive_capability(Capability.PREP_RUN_SUBMIT)
     assert not is_write_capability(Capability.PREP_RUN_READ)
-    # PREPLOOP WP4 moved the current profile on to v29 (v28 plus its six).
-    assert CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v29"
+    # PREPLOOP WP4 moved the current profile on to v29 (v28 plus its six), and
+    # WP5/WP6 to v30 (v29 plus its five).
+    assert CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v30"
 
 
 def test_every_domain_refusal_token_is_a_public_safe_detail() -> None:
@@ -191,8 +192,32 @@ def test_the_seven_review_names_are_classified_as_designed() -> None:
     assert is_destructive_capability(Capability.PREP_REVIEW_SUBMIT)
     assert not is_destructive_capability(Capability.PREP_REVIEW_RULE)  # additive
     assert {c for c in Capability if is_operator_only(c) and c.value.startswith("prep.")} == {
-        Capability.PREP_REVIEW_RULE
+        Capability.PREP_REVIEW_RULE,
+        # PREPLOOP WP5: the lesson veto follows the ruling's convention.
+        Capability.PREP_LESSON_VETO,
     }
+
+
+def test_the_six_lesson_names_are_classified_as_designed() -> None:
+    """PREPLOOP WP5/WP6: reads under review, the report additive, the veto operator-only."""
+    from my_pa.domain.identity.operation import is_operator_only
+
+    reads = {
+        Capability.PREP_GAPS_DUE: Purpose.MEETING_PREP_REVIEW,
+        Capability.PREP_GAPS_SEARCH: Purpose.MEETING_PREP_REVIEW,
+        Capability.PREP_LESSONS_LIST: Purpose.MEETING_PREP_REVIEW,
+        Capability.PREP_TRENDS_READ: Purpose.MEETING_PREP_REVIEW,
+    }
+    writes = {
+        Capability.PREP_GAPS_REPORT: Purpose.MEETING_PREP_REVIEW_AUTHORING,
+        Capability.PREP_LESSON_VETO: Purpose.MEETING_PREP_REVIEW_AUTHORING,
+    }
+    for capability, purpose in {**reads, **writes}.items():
+        assert permitted_purposes(capability) == {purpose}, capability
+        assert is_write_capability(capability) is (capability in writes), capability
+        assert is_operator_only(capability) is (capability is Capability.PREP_LESSON_VETO)
+    assert not is_destructive_capability(Capability.PREP_GAPS_REPORT)  # additive
+    assert is_destructive_capability(Capability.PREP_LESSON_VETO)
 
 
 def test_every_grade_refusal_token_is_a_public_safe_detail() -> None:

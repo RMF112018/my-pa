@@ -158,9 +158,15 @@ from my_pa.contracts.ports import (
     PortError,
     PreferenceConflictError,
     PrepExtractionRecord,
+    PrepGapReportRecord,
+    PrepGapSearchRecord,
     PrepGradeRecord,
     PrepGradingFailureRecord,
     PrepItemRecord,
+    PrepLessonEventRecord,
+    PrepLessonRecord,
+    PrepLessonRepository,
+    PrepLessonRunRecord,
     PrepPlanRecord,
     PrepReviewCandidate,
     PrepReviewLeaseRecord,
@@ -11860,6 +11866,93 @@ class _PrepReviews(PrepReviewRepository):
         raise NotImplementedError("the FAST world does not sweep prep grading")
 
 
+class _PrepLessons(PrepLessonRepository):
+    """PREPLOOP WP5/WP6 gaps and lessons over a `World` (FAST tier only).
+
+    A FAST world has no record-ready run (no transcript text), so no run is
+    graded, no gap is searched or reported and no lesson is derived: every read
+    is empty and every `prep.gaps.*` call over a synthetic id answers the
+    handler's refusal. The SQL repository is proved in
+    `tests/database/test_prep_lessons.py`.
+    """
+
+    def __init__(self, world: World) -> None:
+        self._world = world
+
+    def lesson_runs(
+        self,
+        principal_id: str,
+        *,
+        run_ids: Sequence[str] | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        limit: int,
+    ) -> tuple[PrepLessonRunRecord, ...]:
+        return ()
+
+    def runs_with_grading_failures(
+        self, principal_id: str, run_ids: Sequence[str]
+    ) -> frozenset[str]:
+        return frozenset()
+
+    def rulings(
+        self, principal_id: str, run_ids: Sequence[str]
+    ) -> dict[str, PrepReviewRulingRecord]:
+        return {}
+
+    def gap_searches(
+        self, principal_id: str, run_ids: Sequence[str]
+    ) -> tuple[PrepGapSearchRecord, ...]:
+        return ()
+
+    def insert_gap_search(self, principal_id: str, record: PrepGapSearchRecord) -> bool:
+        raise NotImplementedError("the FAST world does not sweep prep lessons")
+
+    def gap_reports(
+        self, principal_id: str, run_ids: Sequence[str]
+    ) -> tuple[PrepGapReportRecord, ...]:
+        return ()
+
+    def insert_gap_report(self, principal_id: str, record: PrepGapReportRecord) -> bool:
+        raise NotImplementedError("the FAST world has no settled run to report on")
+
+    def lessons(
+        self,
+        principal_id: str,
+        *,
+        scopes: Sequence[tuple[str, str]] | None = None,
+        statuses: Sequence[str] | None = None,
+        identities: Sequence[str] | None = None,
+        lesson_ids: Sequence[str] | None = None,
+        limit: int,
+    ) -> tuple[PrepLessonRecord, ...]:
+        return ()
+
+    def insert_lesson(self, principal_id: str, record: PrepLessonRecord) -> bool:
+        raise NotImplementedError("the FAST world does not sweep prep lessons")
+
+    def update_lesson(
+        self, principal_id: str, record: PrepLessonRecord, *, expected_revision: int
+    ) -> bool:
+        raise NotImplementedError("the FAST world holds no lesson")
+
+    def insert_lesson_event(self, principal_id: str, record: PrepLessonEventRecord) -> None:
+        raise NotImplementedError("the FAST world holds no lesson")
+
+    def lesson_events(
+        self, principal_id: str, lesson_ids: Sequence[str], *, before: datetime | None = None
+    ) -> tuple[PrepLessonEventRecord, ...]:
+        return ()
+
+    def vetoed_identities(
+        self, principal_id: str, *, before: datetime
+    ) -> dict[str, frozenset[str]]:
+        return {}
+
+    def applied_runs(self, principal_id: str, *, limit: int) -> dict[str, tuple[str, ...]]:
+        return {}
+
+
 class InMemoryReportContentStore(ReportContentStore):
     """`ReportContentStore` in memory (WP05 C2), for the FAST tier.
 
@@ -13506,6 +13599,11 @@ class FakeUnitOfWork(UnitOfWork):
     def prep_reviews(self) -> PrepReviewRepository:
         """PREPLOOP WP4 grades and reviewer leases over this `World`."""
         return _PrepReviews(self._world)
+
+    @property
+    def prep_lessons(self) -> PrepLessonRepository:
+        """PREPLOOP WP5/WP6 gaps and lessons over this `World` (always empty)."""
+        return _PrepLessons(self._world)
 
     @property
     def meeting_sync(self) -> MeetingSyncRepository:

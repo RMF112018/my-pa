@@ -325,21 +325,22 @@ def test_v13_targets() -> None:
     chatllm-data-v16 (WP3b-S4) adds its 2 `DATA_REQUIRED` names everywhere.
     """
     full = _desired(_planes(**_FULL))
-    # PREPLOOP WP4: +6 everywhere.
-    assert len(full) == 200  # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6
-    assert len(_desired(_planes(constraints=True))) == 134
+    # PREPLOOP WP4: +6 everywhere; WP5/WP6: +5 everywhere.
+    # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6, WP5/WP6 +5
+    assert len(full) == 205
+    assert len(_desired(_planes(constraints=True))) == 139
     # The scenario switch alone (without the Schedule switch) composes nothing.
     assert _desired(_planes(**_FULL, schedule_scenarios=True)) == full
     with_schedule = _desired(_planes(**_FULL, schedule=True))
-    assert len(with_schedule) == 206
+    assert len(with_schedule) == 211
     with_scenarios = _desired(_planes(**_FULL, schedule=True, schedule_scenarios=True))
-    assert len(with_scenarios) == 228
+    assert len(with_scenarios) == 233
     assert with_scenarios - with_schedule == _CLIENT_USABLE
     everything = {"lineage": True, "program_reporting": True, "schedule": True}
-    assert len(_desired(_planes(**_FULL, **everything))) == 240
-    assert len(_desired(_planes(**_FULL, **everything, schedule_scenarios=True))) == 262
-    assert len(_desired(_planes(constraints=True, **everything))) == 172
-    assert len(_desired(_planes(constraints=True, **everything, schedule_scenarios=True))) == 194
+    assert len(_desired(_planes(**_FULL, **everything))) == 245
+    assert len(_desired(_planes(**_FULL, **everything, schedule_scenarios=True))) == 267
+    assert len(_desired(_planes(constraints=True, **everything))) == 177
+    assert len(_desired(_planes(constraints=True, **everything, schedule_scenarios=True))) == 199
     # Files workspace WP5 (chatllm-data-v14): its own flag, 1,024 -> 2,048.
     # Communications WP4-S5 (chatllm-data-v17): its own flag, 2,048 -> 4,096.
     # P6 XER import S7-4a: the 13th plane flag (`schedule_p6`), 4,096 -> 8,192.

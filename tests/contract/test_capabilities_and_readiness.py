@@ -276,6 +276,12 @@ def test_capability_names_match_the_published_contract() -> None:
         "prep.review.disputes",
         "prep.review.rule",
         "prep.review.read",
+        "prep.gaps.due",
+        "prep.gaps.search",
+        "prep.gaps.report",
+        "prep.lessons.list",
+        "prep.lesson.veto",
+        "prep.trends.read",
         "meetings.create",
         "meetings.read",
         "meetings.list",
@@ -496,6 +502,8 @@ def test_the_operator_only_set_is_enrollment_and_governed_identity_correction() 
         # PREPLOOP WP4: the operator's ruling on a disputed prep grade is attested
         # to the local operator surface on the same D-16 departure.
         Capability.PREP_REVIEW_RULE,
+        # PREPLOOP WP5: the lesson veto follows the ruling's convention.
+        Capability.PREP_LESSON_VETO,
         # Schedule Scenarios S6-3 (contract sections 12.3, 15.3): baseline
         # approval, rejection, revocation and the governing designation are
         # attested to the local operator surface on the same D-16 departure.

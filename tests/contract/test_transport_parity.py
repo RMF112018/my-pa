@@ -102,6 +102,7 @@ from tests.meeting_context_samples import (
 )
 from tests.meeting_record_samples import MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD
 from tests.prep_samples import (
+    PREP_LESSON_NOT_FOUND_ON_EMPTY_WORLD,
     PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD,
     PREP_REVIEW_UNMAPPED_ON_EMPTY_WORLD,
     prep_payloads,
@@ -3023,6 +3024,7 @@ ATTESTED_LOCAL_HERE: frozenset[Capability] = frozenset(
         and c not in STANDUP_SIGNALS_UNAVAILABLE_ON_EMPTY_WORLD
         and c not in PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD
         and c not in PREP_REVIEW_UNMAPPED_ON_EMPTY_WORLD
+        and c not in PREP_LESSON_NOT_FOUND_ON_EMPTY_WORLD
     ],
     ids=lambda c: c.value,
 )
@@ -3161,6 +3163,43 @@ def test_a_prep_review_lease_from_no_reviewer_platform_refuses_identically(
         assert answer.document["error"]["code"] == "conflict", name
         assert answer.document["error"]["safe_details"] == ["platform_unmapped"], name
     assert_same_answer(answers, request, capability.value)
+
+
+@pytest.mark.parametrize(
+    "capability",
+    sorted(PREP_LESSON_NOT_FOUND_ON_EMPTY_WORLD - {Capability.PREP_LESSON_VETO}),
+    ids=lambda c: c.value,
+)
+def test_a_prep_gap_of_nothing_refuses_identically_over_all_three_transports(
+    capability: Capability, staged: tuple[Scene, KnowledgeRecord]
+) -> None:
+    """PREPLOOP WP5: no settled run here, so `not_found` `run_id` everywhere."""
+    scene, record = staged
+    request = document(
+        capability, scene.principal.principal_id, payloads_for(scene, record)[capability]
+    )
+    answers = answers_for(scene, capability.value, request)
+    for name, answer in answers.items():
+        assert answer.document["error"] is not None, f"{name} answered {capability.value}"
+        assert answer.document["error"]["code"] == "not_found", name
+        assert answer.document["request_id"] == request["request_id"]
+    assert_same_answer(answers, request, capability.value)
+
+
+def test_the_prep_lesson_veto_is_attested_to_the_local_operator_surface(
+    staged: tuple[Scene, KnowledgeRecord],
+) -> None:
+    """PREPLOOP WP5: the CLI and the HTTP gateway reach the lesson (`not_found` here);
+    stdio MCP, with no operator surface, is `denied` before anything is read."""
+    scene, record = staged
+    capability = Capability.PREP_LESSON_VETO
+    request = document(
+        capability, scene.principal.principal_id, payloads_for(scene, record)[capability]
+    )
+    answers = answers_for(scene, capability.value, request)
+    for name in ("http", "cli"):
+        assert answers[name].document["error"]["code"] == "not_found", name
+    assert answers["mcp"].document["error"]["code"] == "denied"
 
 
 def test_the_prep_review_ruling_is_attested_to_the_local_operator_surface(

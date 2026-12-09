@@ -81,7 +81,11 @@ to search can never fill the 50 slots. A run any grading failure names is never
 due and never searched.
 
 `prep.gaps.report` refuses a find whose URL is not https on a `*.sharepoint.com`
-host (`sharepoint_url`; SharePoint Online serves every tenant there) and a find
+host (`sharepoint_url`; SharePoint Online serves every tenant there). The rule
+is one regular expression, `SHAREPOINT_URL_RULE`, matched on the raw URL with
+explicit ASCII classes and no case folding, and the database CHECK holds the same
+text verbatim, so the two cannot disagree: a U+212A KELVIN SIGN, U+0130, U+017F,
+a non-ASCII path, user info, a port or a trailing dot is refused by both and a find
 modified at or after the Meeting start (`sharepoint_modified_after_start`,
 AC5.2). A find **without** `last_modified` is accepted and stored, but its date
 is unknown, so it is never lesson evidence; the clients should always send it.
@@ -165,6 +169,18 @@ its scope. A `single_grader` settlement counts only toward recurrence.
 **Expiry.** `MY_PA_PREP_LESSON_TTL_DAYS` after its last confirmation from a new
 Meeting (`expired`, reason `ttl`).
 
+**Held grade ids.** `held_grade_ids` is bounded at 2,000 (a CHECK). A pass reads
+at most 300 runs, so every grade id it can still derive evidence from fits well
+inside the bound. A confirmation that would pass it ends the lesson instead
+(`expired`, reason `held_overflow`, a `dropped` event) holding the newest 2,000:
+a live lesson never keeps fewer consumed ids than it rested on.
+
+**Refused rows.** Each lesson insert and update runs in its own savepoint. A row
+the database refuses (a CHECK) is skipped, counted as `refused_rows` and logged
+in the step's line (`refused`: identity prefix, kind, constraint name; never a
+value), and the rest of the pass commits. One bad stored report can never stop
+the pass.
+
 **Cap** (AC5.4). Past `MY_PA_PREP_LESSON_CAP_PER_SCOPE` live lessons in a scope,
 the weakest (fewest confirmations, then oldest `last_confirmed_at`, then id) are
 dropped: `expired` with reason `cap_overflow` and a `dropped` event.
@@ -187,7 +203,9 @@ plan:
 
 - `require_topic`: `carry_forward.lesson_topics` with its terms and lesson id;
 - `boost_term` / `demote_term`: `topics` and the semantic results re-ordered by
-  `prep_rank_lessons_v1` (stable; nothing added or removed);
+  `prep_rank_lessons_v1` (stable; nothing added or removed). For a caller
+  without `meetings.record.read` they are not applied at all (their terms are
+  withheld): the default order, and no `ranked_up` / `ranked_down` entry;
 - `prefer_source`: one more SharePoint query naming the source and the lesson;
 - `drop_item_kind`: guidance in `lessons_applied` only.
 
@@ -206,8 +224,10 @@ was applied to is compared with the last (up to 5) settled runs of its scope
 before it was activated (at least 2 needed). If mean recall or precision dropped
 by `MY_PA_PREP_LESSON_REVERT_METRIC_DROP` or more, or mean usefulness by
 `MY_PA_PREP_LESSON_REVERT_USEFUL_DROP` or more, it returns to `shadow` with a
-`reverted` event naming the metric. Only runs whose plan version was created
-since the lesson's current activation count as applied; a run an earlier
+`reverted` event naming the metric. Each `lessons_applied` entry carries the
+lesson's `activated_at`, so a re-activated lesson always gets a new plan version.
+Only runs whose plan version was created since the lesson's current activation
+count as applied; a run an earlier
 activation applied it to is neither "after" nor baseline. A reverted lesson is
 re-promotable only from evidence resting on a grade id it did **not** hold when it
 was reverted (`reverted_grade_ids`, the veto's rule): a late SharePoint report

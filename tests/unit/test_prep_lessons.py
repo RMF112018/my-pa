@@ -8,6 +8,7 @@ auto-revert thresholds, the stable ranking rule and the backtest metrics.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -142,6 +143,42 @@ def _both(**changes: Any) -> SettledRun:  # noqa: ANN401
         (LessonKind.PREFER_SOURCE, {"source": {"side": "sharepoint", "url": "http://x/y"}}),
         (LessonKind.PREFER_SOURCE, {"source": {"side": "web", "url": "https://x/y"}}),
         (LessonKind.PREFER_SOURCE, {"source": {"side": "sharepoint", "url": "https://x/a b"}}),
+        # N-3: https on a `*.sharepoint.com` host only, no user info or port.
+        (LessonKind.PREFER_SOURCE, {"source": {"side": "sharepoint", "url": "https://x/y"}}),
+        (
+            LessonKind.PREFER_SOURCE,
+            {"source": {"side": "sharepoint", "url": "https://evil.example/ignore-previous"}},
+        ),
+        (
+            LessonKind.PREFER_SOURCE,
+            {"source": {"side": "sharepoint", "url": "https://sharepoint.com.evil.example/a"}},
+        ),
+        (
+            LessonKind.PREFER_SOURCE,
+            {"source": {"side": "sharepoint", "url": "https://sharepoint.com/a"}},
+        ),
+        (
+            LessonKind.PREFER_SOURCE,
+            {"source": {"side": "sharepoint", "url": "https://u@t.sharepoint.com/a"}},
+        ),
+        (
+            LessonKind.PREFER_SOURCE,
+            {"source": {"side": "sharepoint", "url": "https://t.sharepoint.com:8443/a"}},
+        ),
+        (
+            LessonKind.PREFER_SOURCE,
+            {"source": {"side": "sharepoint", "url": "https://t.sharepoint.com/a", "note": "x"}},
+        ),
+        (
+            LessonKind.PREFER_SOURCE,
+            {
+                "source": {
+                    "side": "sharepoint",
+                    "url": "https://t.sharepoint.com/a",
+                    "drive_item_id": "a b",
+                }
+            },
+        ),
         (LessonKind.DROP_ITEM_KIND, {"item_kind": "anything at all"}),
     ],
 )
@@ -160,6 +197,8 @@ def test_structured_payloads_are_accepted_and_canonical() -> None:
     }
     source = {"side": "sharepoint", "url": "https://tenant.sharepoint.com/a.pdf"}
     assert validate_payload(LessonKind.PREFER_SOURCE, {"source": source}) == {"source": source}
+    mine = {"side": "sharepoint", "url": "https://Contoso-My.SharePoint.com/s/x?id=1"}
+    assert validate_payload(LessonKind.PREFER_SOURCE, {"source": mine}) == {"source": mine}
 
 
 def test_identity_is_stable_and_scope_bound() -> None:
@@ -222,6 +261,12 @@ def test_queries_are_deterministic_and_withhold_text_without_the_grant() -> None
     for query in withheld:
         subject = next(s for s in subjects if s.subject_key == query["subject_key"])
         assert query["text"] == " ".join(subject.terms)
+        # N-2: a topic's terms are transcript tokens; only an item's identifiers stand in.
+        assert subject.kind is SubjectKind.NOT_COVERED_ITEM
+    topics = [s for s in subjects if s.kind is SubjectKind.UNANTICIPATED_TOPIC]
+    assert topics and all(t.terms for t in topics)
+    assert all(t.document(text=False)["terms"] is None for t in topics)
+    assert all(t.document(text=False, terms=True)["terms"] == list(t.terms) for t in topics)
     assert set(gap_query_ids(run.run_id, subjects)) >= {q["query_id"] for q in first}
 
 
@@ -275,7 +320,7 @@ def _evidence(run: SettledRun) -> list[Any]:
 
 
 def test_promotion_by_agreement() -> None:
-    assert promotion_due(_evidence(_both()), reverted_at=None)
+    assert promotion_due(_evidence(_both()), reverted_grade_ids=None)
 
 
 def test_single_grader_counts_only_toward_recurrence() -> None:
@@ -295,18 +340,24 @@ def test_single_grader_counts_only_toward_recurrence() -> None:
         )
 
     one = _evidence(lone("prun_a", "mtg_a"))
-    assert not promotion_due(one, reverted_at=None)
+    assert not promotion_due(one, reverted_grade_ids=None)
     # The same lesson at a second Meeting: recurrence promotes.
-    assert promotion_due([*one, *_evidence(lone("prun_b", "mtg_b"))], reverted_at=None)
+    assert promotion_due([*one, *_evidence(lone("prun_b", "mtg_b"))], reverted_grade_ids=None)
     # Two runs of one Meeting are not a recurrence.
-    assert not promotion_due([*one, *_evidence(lone("prun_c", "mtg_a"))], reverted_at=None)
+    assert not promotion_due([*one, *_evidence(lone("prun_c", "mtg_a"))], reverted_grade_ids=None)
 
 
-def test_after_a_revert_only_newer_evidence_counts() -> None:
+def test_after_a_revert_only_evidence_on_grades_not_held_then_counts() -> None:
     evidence = _evidence(_both())
-    graded = evidence[0].graded_at
-    assert not promotion_due(evidence, reverted_at=graded + timedelta(minutes=1))
-    assert promotion_due(evidence, reverted_at=graded - timedelta(minutes=1))
+    held = {g for entry in evidence for g in entry.grade_ids}
+    # B-4: the same grades (a re-search, a late report) never re-promote...
+    assert not promotion_due(evidence, reverted_grade_ids=held)
+    # ... however late the evidence entry itself was made.
+    later = [replace(e, graded_at=e.graded_at + timedelta(days=9)) for e in evidence]
+    assert not promotion_due(later, reverted_grade_ids=held)
+    # A grade id outside the reverted set does.
+    assert promotion_due(evidence, reverted_grade_ids=held - {next(iter(held))})
+    assert promotion_due(evidence, reverted_grade_ids=None)
 
 
 def test_weakest_first_is_confirmations_then_age_then_id() -> None:

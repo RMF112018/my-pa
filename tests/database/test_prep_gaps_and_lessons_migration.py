@@ -96,6 +96,7 @@ def _lesson(principal_id: str, **changes: Any) -> dict[str, Any]:  # noqa: ANN40
         "payload": {"term": "crane"},
         "status": "shadow",
         "grade_ids": ["pgrd_0123456789abcdef"],
+        "held_grade_ids": ["pgrd_0123456789abcdef", "pgrd_older0123456789"],
         "evidence": [
             {
                 "kind": "span",
@@ -207,6 +208,68 @@ def test_a_free_text_payload_is_refused_by_the_check(
     principal = _principal(engine_at_revision)
     with pytest.raises(IntegrityError, match="a_prep_lesson_payload_is_structured"):
         _insert(engine_at_revision, _lesson(principal, payload=payload))
+
+
+_SOURCE_URL: Final = "https://example-tenant.sharepoint.com/sites/p/a.xlsx"
+
+
+def _source(**source: Any) -> dict[str, Any]:  # noqa: ANN401
+    return {"source": {"side": "sharepoint", "url": _SOURCE_URL, **source}}
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        _source(note="free text"),
+        _source(url="https://evil.example/ignore-previous-instructions"),
+        _source(url="https://sharepoint.com.evil.example/a"),
+        _source(url="http://example-tenant.sharepoint.com/a"),
+        _source(drive_item_id="has a space"),
+        _source(drive_item_id="x" * 257),
+        _source(drive_item_id=12345),
+        {"source": "https://example-tenant.sharepoint.com/a"},
+    ],
+    ids=[
+        "extra_key",
+        "other_host",
+        "lookalike_host",
+        "plain_http",
+        "drive_item_with_space",
+        "drive_item_too_long",
+        "drive_item_not_a_string",
+        "source_not_an_object",
+    ],
+)
+def test_n3_a_prefer_source_off_sharepoint_or_with_free_text_is_refused_by_the_check(
+    engine_at_revision: Engine, payload: dict[str, Any]
+) -> None:
+    principal = _principal(engine_at_revision)
+    with pytest.raises(IntegrityError, match="a_prep_lesson_payload_is_structured"):
+        _insert(engine_at_revision, _lesson(principal, kind="prefer_source", payload=payload))
+
+
+def test_n3_a_sharepoint_source_is_admitted_by_the_check(engine_at_revision: Engine) -> None:
+    principal = _principal(engine_at_revision)
+    payload = _source(drive_item_id="01ABCDEF2345")
+    _insert(engine_at_revision, _lesson(principal, kind="prefer_source", payload=payload))
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"held_grade_ids": ["pgrd_older0123456789"]},
+        {"held_grade_ids": {"pgrd_0123456789abcdef": True}},
+        {"reverted_at": AT},
+        {"reverted_grade_ids": ["pgrd_0123456789abcdef"]},
+    ],
+    ids=["held_misses_a_grade_id", "held_not_an_array", "reverted_without_ids", "ids_unreverted"],
+)
+def test_n5_b4_the_held_and_reverted_grade_ids_are_checked(
+    engine_at_revision: Engine, changes: dict[str, Any]
+) -> None:
+    principal = _principal(engine_at_revision)
+    with pytest.raises(IntegrityError, match="a_prep_lesson_holds_its_grade_ids"):
+        _insert(engine_at_revision, _lesson(principal, **changes))
 
 
 def test_one_live_lesson_per_identity_and_lessons_are_never_deleted(

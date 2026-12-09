@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
@@ -44,7 +45,12 @@ from my_pa.application.prep_lessons import (
 from my_pa.application.service import ApplicationService
 from my_pa.bootstrap.local_model import index_reader
 from my_pa.bootstrap.prep_lessons import run_backtest
-from my_pa.contracts.local_model import EmbedRequest, EmbedResult, LocalModelUnavailable
+from my_pa.contracts.local_model import (
+    EmbedRequest,
+    EmbedResult,
+    LocalModelBadOutput,
+    LocalModelUnavailable,
+)
 from my_pa.contracts.v1.envelope import ResponseEnvelope
 from my_pa.domain.identity.operation import Capability
 from my_pa.domain.identity.operator_surface import OperatorSurface
@@ -106,7 +112,9 @@ BAD: Final = (
     "[00:00:05] Speaker A: opening of the synthetic meeting\n"
     "[00:03:30] Speaker B: a budget overrun on the slab\n"
 )
-FIND_URL: Final = "https://example.invalid/sites/p/Budget-Overrun.xlsx"
+FIND_URL: Final = "https://example-tenant.sharepoint.com/sites/p/Budget-Overrun.xlsx"
+#: Before every synthetic Meeting here: a find modified then is evidence (AC5.2).
+EARLIER: Final = "2026-11-01T10:00:00Z"
 
 
 @dataclass
@@ -148,15 +156,18 @@ class LessonWorld(GradeWorld):
         values.update(changes)
         return lesson_policy(**values)
 
-    def lessons_pass(self, **policy: Any) -> dict[str, int]:  # noqa: ANN401
+    def lessons_pass(self, *, max_embeds: int = 20, **policy: Any) -> dict[str, int]:  # noqa: ANN401
+        return self.sweep(max_embeds=max_embeds, **policy).sweep(self.mine).counts
+
+    def sweep(self, *, max_embeds: int = 20, **policy: Any) -> PrepLessonsSweep:  # noqa: ANN401
         audit = SqlAlchemyAuditSink(self.audit_engine)
-        sweep = PrepLessonsSweep(
+        return PrepLessonsSweep(
             unit_of_work=lambda: SqlAlchemyUnitOfWork(self.engine, audit=audit),
             model=self.model,
             index=index_reader(self.engine),
             policy=self.policy(**policy),
             budget=PrepLessonsBudget(
-                max_embeds=20,
+                max_embeds=max_embeds,
                 daytime_max_embeds=0,
                 max_seconds=600.0,
                 window=(time(20), time(6)),
@@ -164,7 +175,6 @@ class LessonWorld(GradeWorld):
             ),
             clock=lambda: self.now,
         )
-        return sweep.sweep(self.mine).counts
 
     def settle(self, start: str, *, transcript: str = TRANSCRIPT) -> str:
         """A run both graders agree on (local judge, then a ChatGPT second opinion)."""
@@ -213,13 +223,19 @@ class LessonWorld(GradeWorld):
             metadata, command, principal=principal, operator_surface=OperatorSurface.CLI
         )
 
-    def place(self, source_id: str, text: str, item_time: datetime) -> None:
-        """One indexed Task chunk whose vector is `text`'s, dated `item_time`."""
+    def place(
+        self,
+        source_id: str,
+        text: str,
+        item_time: datetime,
+        kind: SemanticSourceKind = SemanticSourceKind.TASK,
+    ) -> None:
+        """One indexed chunk (a Task's by default) whose vector is `text`'s, dated `item_time`."""
         with self.engine.begin() as connection:
             SqlChunkRepository(connection).replace_source(
                 self.mine,
                 SourceDocument(
-                    kind=SemanticSourceKind.TASK,
+                    kind=kind,
                     source_id=source_id,
                     source_version="1",
                     title=None,
@@ -351,8 +367,7 @@ def test_a_disputed_run_yields_no_gaps_and_no_lessons_until_ruled(world: LessonW
     assert world.lessons() != []
 
 
-def test_a_run_with_a_grading_failure_yields_no_lesson_evidence(world: LessonWorld) -> None:
-    run_id = world.settle("2026-12-01T15:00:00Z")
+def _grading_failure(world: LessonWorld, run_id: str) -> None:
     transcript_id = next(g["transcript_id"] for g in world.grades() if g["run_id"] == run_id)
     with world.engine.begin() as connection:
         connection.execute(
@@ -371,6 +386,11 @@ def test_a_run_with_a_grading_failure_yields_no_lesson_evidence(world: LessonWor
                 updated_at=NOW,
             )
         )
+
+
+def test_a_run_with_a_grading_failure_yields_no_lesson_evidence(world: LessonWorld) -> None:
+    run_id = world.settle("2026-12-01T15:00:00Z")
+    _grading_failure(world, run_id)
     world.lessons_pass()
     assert world.lessons() == []
 
@@ -389,7 +409,14 @@ def test_gaps_due_search_and_report_through_the_capabilities(world: LessonWorld)
     assert searched["my_pa"]["state"] == "pending"  # never searched inline
     report = {
         "run_id": run_id,
-        "finds": [{"query_id": query["query_id"], "url": FIND_URL, "title": "Synthetic sheet"}],
+        "finds": [
+            {
+                "query_id": query["query_id"],
+                "url": FIND_URL,
+                "title": "Synthetic sheet",
+                "last_modified": EARLIER,
+            }
+        ],
         # Ignored: the writer and platform come from authentication.
         "writer_ref": "someone-else",
         "platform": "claude",
@@ -420,20 +447,51 @@ def test_n4_record_text_is_withheld_without_the_record_read_grant(world: LessonW
     withhold = ("meetings.record.read",)
     due = world.ok("prep.gaps.due", {}, client=GROK_CLIENT, withhold=withhold)
     assert due["excerpts"] == "withheld_no_grant"
-    for query in due["due"][0]["sharepoint_queries"]:
-        assert "Budget overrun" not in query["text"]  # terms only, never the topic text
+    # N-2: the topic's terms are transcript tokens, and the missed item's title
+    # names no identifier: nothing to search without the grant, so never due.
+    assert (due["due"], due["due_total"]) == ([], 0)
     searched = world.ok(
         "prep.gaps.search", {"run_id": run_id}, client=GROK_CLIENT, withhold=withhold
     )
     assert all(subject["text"] is None for subject in searched["subjects"])
+    topics = [s for s in searched["subjects"] if s["kind"] == "unanticipated_topic"]
+    assert topics and all(subject["terms"] is None for subject in topics)
+    assert searched["sharepoint_queries"] == []
     listed = world.ok("prep.lessons.list", {}, client=GROK_CLIENT, withhold=withhold)
     spans = [e for lesson in listed["lessons"] for e in lesson["evidence"] if e["kind"] == "span"]
     assert spans and all(entry["quote"] is None for entry in spans)
+    topic_id = world.topic_lesson()["lesson_id"]
+    withheld = {lesson["lesson_id"]: lesson["payload"] for lesson in listed["lessons"]}
+    assert withheld[topic_id] == {"terms": None}  # listed, its terms withheld
     granted = world.ok("prep.lessons.list", {}, client=GROK_CLIENT)
     quoted = [e for lesson in granted["lessons"] for e in lesson["evidence"] if e["kind"] == "span"]
     assert any(entry["quote"] for entry in quoted)
+    shown = {lesson["lesson_id"]: lesson["payload"] for lesson in granted["lessons"]}
+    assert shown[topic_id] == {"terms": ["budget", "overrun"]}
     searched = world.ok("prep.gaps.search", {"run_id": run_id}, client=GROK_CLIENT)
     assert any(subject["text"] for subject in searched["subjects"])
+    assert any(subject["terms"] for subject in searched["subjects"])
+    assert world.ok("prep.gaps.due", {}, client=GROK_CLIENT)["due_total"] == 1
+
+
+def test_n2_the_plan_withholds_lesson_terms_without_the_record_read_grant(
+    world: LessonWorld,
+) -> None:
+    world.settle("2026-12-01T15:00:00Z")
+    world.lessons_pass()
+    topic_id = world.topic_lesson()["lesson_id"]
+    world.apply = True
+    upcoming = str(world.meeting("2026-12-10T15:00:00Z")["meeting_id"])
+    withhold = ("meetings.record.read",)
+    plan = world.ok(
+        "prep.plan.read", {"meeting_id": upcoming}, client=GROK_CLIENT, withhold=withhold
+    )
+    shadow = {entry["lesson_id"]: entry["payload"] for entry in plan["lessons_shadow"]}
+    assert shadow[topic_id] == {"terms": None}
+    assert plan["carry_forward"]["lesson_topics"] == [{"lesson_id": topic_id, "terms": None}]
+    granted = world.ok("prep.plan.read", {"meeting_id": upcoming}, client=GROK_CLIENT)
+    shadow = {entry["lesson_id"]: entry["payload"] for entry in granted["lessons_shadow"]}
+    assert shadow[topic_id] == {"terms": ["budget", "overrun"]}
 
 
 # ============================================================ lessons
@@ -500,12 +558,18 @@ def test_a_veto_blocks_application_and_re_promotion_from_the_same_evidence(
 
 
 def test_the_cap_drops_the_weakest_with_its_reason(world: LessonWorld) -> None:
-    world.settle("2026-12-01T15:00:00Z", transcript=BAD)
+    # The budget topic recurs at two Meetings (2 confirmations); every other
+    # lesson of the global scope rests on one: those are the weakest.
+    world.settle("2026-12-01T15:00:00Z")
+    world.settle("2026-12-02T15:00:00Z", transcript=BAD)
     counts = world.lessons_pass(cap=1)
     live = [lesson for lesson in world.lessons() if lesson["status"] in ("shadow", "active")]
-    assert len(live) == 1
+    assert [(lesson["kind"], lesson["payload"], lesson["confirmations"]) for lesson in live] == [
+        ("require_topic", {"terms": ["budget", "overrun"]}, 2)
+    ]
     dropped = [lesson for lesson in world.lessons() if lesson["end_reason"] == "cap_overflow"]
-    assert dropped
+    assert dropped and all(lesson["confirmations"] == 1 for lesson in dropped)
+    assert {lesson["status"] for lesson in dropped} == {"expired"}
     assert counts["lessons_dropped"] == len(dropped)
     assert world.events("dropped") == len(dropped)
 
@@ -804,3 +868,343 @@ def test_maintain_is_idempotent_per_run_version(world: LessonWorld) -> None:
         maintain(uow, world.mine, now=world.now, policy=world.policy(), report=report)
     assert report.counts.get("lessons_created", 0) == 0
     assert report.counts.get("lessons_confirmed", 0) == 0
+
+
+# ============================================================ corrective cycle 1
+
+
+def _lesson(world: LessonWorld, lesson_id: str) -> dict[str, Any]:
+    return next(lesson for lesson in world.lessons() if lesson["lesson_id"] == lesson_id)
+
+
+def _lesson_events(world: LessonWorld, lesson_id: str) -> list[tuple[str, datetime]]:
+    with world.engine.connect() as connection:
+        return [
+            (row.event, row.created_at)
+            for row in connection.execute(
+                select(prep_lesson_events.c.event, prep_lesson_events.c.created_at)
+                .where(prep_lesson_events.c.lesson_id == lesson_id)
+                .order_by(prep_lesson_events.c.created_at, prep_lesson_events.c.event_id)
+            )
+        ]
+
+
+def _budget_query(world: LessonWorld, run_id: str) -> str:
+    search = world.ok("prep.gaps.search", {"run_id": run_id}, client=GROK_CLIENT)
+    return str(
+        next(
+            q["query_id"]
+            for q in search["sharepoint_queries"]
+            if "budget" in str(q["text"]).casefold()
+        )
+    )
+
+
+def test_b1_gap_search_answers_only_finds_of_kinds_the_caller_may_read(
+    world: LessonWorld,
+) -> None:
+    start = datetime(2026, 12, 1, 15, tzinfo=UTC)
+    run_id = world.settle("2026-12-01T15:00:00Z")
+    world.place("task_before0001", "Budget overrun", start - timedelta(days=3))
+    world.place(
+        "mtr_before000001",
+        "Budget overrun",
+        start - timedelta(days=2),
+        kind=SemanticSourceKind.MEETING_TRANSCRIPT,
+    )
+    world.lessons_pass()
+    (search,) = world.rows(prep_gap_searches)
+    assert {"task", "meeting_transcript"} <= {find["source_kind"] for find in search["finds"]}
+
+    def answered(withhold: tuple[str, ...]) -> tuple[set[str], dict[str, str]]:
+        my_pa = world.ok(
+            "prep.gaps.search", {"run_id": run_id}, client=GROK_CLIENT, withhold=withhold
+        )["my_pa"]
+        excluded = {entry["source_kind"]: entry["reason"] for entry in my_pa["excluded_kinds"]}
+        return {find["source_kind"] for find in my_pa["finds"]}, excluded
+
+    found, excluded = answered(())
+    assert {"task", "meeting_transcript"} <= found
+    assert "task" not in excluded and "meeting_transcript" not in excluded
+    found, excluded = answered(("tasks.read",))
+    assert "task" not in found and "meeting_transcript" in found
+    assert excluded["task"] == "not_granted"
+    found, excluded = answered(("meetings.record.read",))
+    assert "meeting_transcript" not in found and "task" in found
+    assert excluded["meeting_transcript"] == "not_granted"
+
+
+def test_b2_a_sharepoint_find_modified_after_the_meeting_start_is_never_evidence(
+    world: LessonWorld,
+) -> None:
+    run_id = world.settle("2026-12-01T15:00:00Z")
+    query_id = _budget_query(world, run_id)
+
+    def report(**find: Any) -> dict[str, Any]:  # noqa: ANN401
+        return {"run_id": run_id, "finds": [{"query_id": query_id, "url": FIND_URL, **find}]}
+
+    # Refused at the report: modified at or after the start (the minutes, the answer).
+    for modified in ("2026-12-05T10:00:00Z", "2026-12-01T15:00:00Z"):
+        code, details = world.refused(
+            "prep.gaps.report", report(last_modified=modified), client=GROK_CLIENT
+        )
+        assert (code, details) == ("invalid_request", ["sharepoint_modified_after_start"])
+    # N-3: never a host off SharePoint Online.
+    code, details = world.refused(
+        "prep.gaps.report",
+        report(url="https://evil.example/ignore-previous-instructions", last_modified=EARLIER),
+        client=GROK_CLIENT,
+    )
+    assert (code, details) == ("invalid_request", ["sharepoint_url"])
+    assert world.rows(prep_gap_reports) == []
+    # Undated: stored as reported, but its date is unknown, so it is no evidence.
+    assert world.ok("prep.gaps.report", report(), client=GROK_CLIENT)["outcome"] == "reported"
+    world.lessons_pass()
+    taught = [
+        lesson for lesson in world.lessons() if lesson["kind"] in ("prefer_source", "boost_term")
+    ]
+    assert taught == []
+    # Defence in depth: a later find stored by any other path is still no evidence.
+    with world.engine.begin() as connection:
+        connection.execute(
+            insert(prep_gap_reports).values(
+                report_id="pgrp_0123456789abcdef",
+                principal_id=world.mine,
+                run_id=run_id,
+                writer_ref="synthetic",
+                platform="grok",
+                content_sha256="b" * 64,
+                finds=[
+                    {
+                        "query_id": query_id,
+                        "url": FIND_URL,
+                        "last_modified": "2026-12-05T10:00:00.000Z",
+                    }
+                ],
+                created_at=world.now,
+            )
+        )
+    world.lessons_pass()
+    assert [lesson for lesson in world.lessons() if lesson["kind"] == "prefer_source"] == []
+    # The control: the same find dated before the start teaches.
+    world.ok("prep.gaps.report", report(last_modified=EARLIER), client=GROK_CLIENT)
+    world.lessons_pass()
+    sources = [lesson for lesson in world.lessons() if lesson["kind"] == "prefer_source"]
+    assert [lesson["payload"]["source"]["url"] for lesson in sources] == [FIND_URL]
+
+
+def test_b3_runs_with_nothing_to_search_never_hold_the_due_slots(
+    world: LessonWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import my_pa.application.prep_lessons as module
+
+    monkeypatch.setattr(module, "MAX_GAPS_DUE", 1)  # stands in for 50
+    withhold = ("meetings.record.read",)
+    # Without the grant these two have nothing to search (N-2): a topic and an
+    # item whose title names no identifier. They must never take the one slot.
+    world.settle("2026-11-20T15:00:00Z")
+    world.settle("2026-11-21T15:00:00Z")
+    later = world.settle("2026-11-25T15:00:00Z", transcript=BAD)
+    due = world.ok("prep.gaps.due", {}, client=GROK_CLIENT, withhold=withhold)
+    assert [entry["run_id"] for entry in due["due"]] == [later]
+    assert (due["due_total"], due["truncated"]) == (1, False)
+    assert all("budget" not in q["text"].casefold() for q in due["due"][0]["sharepoint_queries"])
+    # With the grant all three have queries: the oldest is listed, the rest counted.
+    granted = world.ok("prep.gaps.due", {}, client=GROK_CLIENT)
+    assert (len(granted["due"]), granted["due_total"], granted["truncated"]) == (1, 3, True)
+
+
+def test_n7_a_run_with_a_grading_failure_is_never_due_nor_searched(
+    world: LessonWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import my_pa.application.prep_lessons as module
+
+    monkeypatch.setattr(module, "MAX_GAPS_DUE", 1)
+    failed = world.settle("2026-11-20T15:00:00Z")
+    _grading_failure(world, failed)
+    later = world.settle("2026-11-25T15:00:00Z")
+    due = world.ok("prep.gaps.due", {}, client=GROK_CLIENT)
+    assert ([entry["run_id"] for entry in due["due"]], due["due_total"]) == ([later], 1)
+    world.lessons_pass()
+    assert {search["run_id"] for search in world.rows(prep_gap_searches)} == {later}
+
+
+def _taught_then_reverted(world: LessonWorld) -> tuple[str, str]:
+    """AC6.3's timeline: lessons taught on 11-22, applied to three bad Meetings,
+    reverted. The teaching run and the `boost_term budget` lesson's id."""
+    world.settle("2026-11-20T15:00:00Z", transcript=GOOD)
+    world.settle("2026-11-21T15:00:00Z", transcript=GOOD)
+    teach = world.settle("2026-11-22T15:00:00Z")
+    world.place("task_before0001", "Budget overrun", datetime(2026, 11, 10, tzinfo=UTC))
+    world.lessons_pass()
+    boost = next(
+        lesson
+        for lesson in world.lessons()
+        if lesson["kind"] == "boost_term" and lesson["payload"] == {"term": "budget"}
+    )
+    assert boost["status"] == "active"
+    world.apply = True
+    world.now = NOW + timedelta(days=4)
+    for day in (7, 8, 9):
+        _bad_applied_run(world, f"2026-12-0{day}T15:00:00Z")
+    world.grade()
+    world.now = world.now + timedelta(hours=73)
+    world.lessons_pass()
+    reverted = _lesson(world, boost["lesson_id"])
+    assert reverted["status"] == "shadow"
+    assert reverted["reverted_grade_ids"] == reverted["held_grade_ids"]
+    return teach, boost["lesson_id"]
+
+
+def test_b4_a_reverted_lesson_is_never_re_promoted_on_the_grades_it_held(
+    world: LessonWorld,
+) -> None:
+    teach, lesson_id = _taught_then_reverted(world)
+    reverted = _lesson(world, lesson_id)
+    # Later that night a client reports a find for the old (pre-revert) agreed run.
+    world.now = world.now + timedelta(hours=1)
+    query_id = _budget_query(world, teach)
+    find = {"query_id": query_id, "url": FIND_URL, "last_modified": EARLIER}
+    world.ok("prep.gaps.report", {"run_id": teach, "finds": [find]}, client=GROK_CLIENT)
+    world.now = world.now + timedelta(hours=1)
+    world.lessons_pass()
+    after = _lesson(world, lesson_id)
+    # The late find is evidence (so the guard, not a missing entry, holds it back) ...
+    assert len(after["evidence"]) > len(reverted["evidence"])
+    # ... but it rests on grades the lesson held when reverted: no re-promotion.
+    assert after["status"] == "shadow"
+    assert [event for event, _ in _lesson_events(world, lesson_id)].count("promoted") == 1
+    assert all(
+        lesson["status"] == "shadow"
+        for lesson in world.lessons()
+        if lesson["reverted_at"] is not None
+    )
+
+
+def test_n1_a_re_promoted_lesson_is_judged_only_on_runs_since_its_activation(
+    world: LessonWorld,
+) -> None:
+    _taught_then_reverted(world)
+    topic = world.topic_lesson()
+    assert topic["status"] == "shadow" and topic["reverted_at"] is not None
+    # New grades: a later agreed Meeting raises the same topic.
+    world.now = world.now + timedelta(hours=1)
+    world.settle("2026-12-12T15:00:00Z")
+    world.now = world.now + timedelta(minutes=30)
+    world.lessons_pass()
+    again = _lesson(world, topic["lesson_id"])
+    assert again["status"] == "active"  # re-promoted on new grade ids
+    # The three bad runs belong to the earlier activation: no immediate revert.
+    events = _lesson_events(world, topic["lesson_id"])
+    assert ("reverted", world.now) not in events
+    assert ("promoted", world.now) in events
+
+
+def test_n5_a_vetoed_lessons_whole_grade_set_is_consumed(world: LessonWorld) -> None:
+    world.settle("2026-12-01T15:00:00Z")
+    world.lessons_pass()
+    topic = world.topic_lesson()
+    assert world.veto(topic["lesson_id"]).error is None
+    held = list(topic["held_grade_ids"])
+    # As if fifty newer grade ids had pushed the run's own out of the shown fifty.
+    newer = [f"pgrd_synthetic{n:06d}" for n in range(50)]
+    with world.engine.begin() as connection:
+        connection.execute(
+            update(prep_lessons)
+            .where(prep_lessons.c.lesson_id == topic["lesson_id"])
+            .values(grade_ids=newer, held_grade_ids=[*held, *newer])
+        )
+    world.lessons_pass()
+    topics = [lesson for lesson in world.lessons() if lesson["kind"] == "require_topic"]
+    assert [(t["lesson_id"], t["status"]) for t in topics] == [(topic["lesson_id"], "vetoed")]
+
+
+def test_two_concurrent_passes_create_and_promote_each_lesson_once(world: LessonWorld) -> None:
+    world.settle("2026-12-01T15:00:00Z")
+    world.sweep()._search(world.mine, world.now, PrepLessonsReport())
+    assert len(world.rows(prep_gap_searches)) == 1
+    assert world.lessons() == []
+    audit = SqlAlchemyAuditSink(world.audit_engine)
+    reports = (PrepLessonsReport(), PrepLessonsReport())
+    failures: list[BaseException] = []
+
+    def second() -> None:
+        try:
+            with SqlAlchemyUnitOfWork(world.engine, audit=audit) as uow:
+                maintain(uow, world.mine, now=world.now, policy=world.policy(), report=reports[1])
+        except BaseException as error:
+            failures.append(error)
+
+    thread = threading.Thread(target=second)
+    with SqlAlchemyUnitOfWork(world.engine, audit=audit) as first:
+        maintain(first, world.mine, now=world.now, policy=world.policy(), report=reports[0])
+        # The second pass starts while the first holds its uncommitted lessons:
+        # its inserts wait on the unique index, then find the first's rows.
+        thread.start()
+        thread.join(timeout=2)
+        assert thread.is_alive()
+    thread.join(timeout=120)
+    assert not thread.is_alive()
+    assert failures == []
+    lessons = world.lessons()
+    assert lessons
+    assert len({lesson["identity_sha256"] for lesson in lessons}) == len(lessons)
+    assert world.events("created") == len(lessons) == reports[0].counts["lessons_created"]
+    assert world.events("promoted") == sum(lesson["status"] == "active" for lesson in lessons)
+    assert reports[1].counts.get("lessons_created", 0) == 0
+    assert reports[1].counts.get("lessons_promoted", 0) == 0
+    assert reports[1].counts.get("conflicts", 0) >= 1
+
+
+def test_ttl_expires_a_lesson_and_a_new_meeting_resets_it(world: LessonWorld) -> None:
+    world.settle("2026-12-01T15:00:00Z")
+    world.lessons_pass()
+    first = world.topic_lesson()
+    assert first["expires_at"] - first["last_confirmed_at"] == timedelta(days=90)
+    world.now = world.now + timedelta(days=30)
+    world.settle("2026-12-20T15:00:00Z")
+    world.lessons_pass()
+    second = world.topic_lesson()
+    assert second["confirmations"] == 2
+    assert second["expires_at"] == world.now + timedelta(days=90)
+    assert second["expires_at"] - first["expires_at"] == timedelta(days=30)
+    world.now = second["expires_at"]
+    world.lessons_pass()
+    ended = world.topic_lesson()
+    assert (ended["status"], ended["end_reason"]) == ("expired", "ttl")
+    assert world.events("expired") >= 1
+
+
+def test_daytime_has_no_embed_allowance_and_the_night_one_runs_out(world: LessonWorld) -> None:
+    world.settle("2026-12-01T15:00:00Z")
+    world.settle("2026-12-02T15:00:00Z")
+    night = world.now
+    world.now = night + timedelta(hours=14)  # 11:00 New York: daytime, no allowance
+    counts = world.lessons_pass()
+    assert (counts["embeds"], counts["budget_exhausted"]) == (0, 2)
+    assert counts.get("runs_searched", 0) == 0
+    assert world.rows(prep_gap_searches) == []
+    world.now = night
+    counts = world.lessons_pass(max_embeds=2)  # one run's two subjects
+    assert (counts["runs_searched"], counts["budget_exhausted"], counts["embeds"]) == (1, 1, 2)
+    (search,) = world.rows(prep_gap_searches)
+    assert len(search["subjects"]) == 2
+
+
+def test_bad_model_output_counts_against_the_allowance_and_stores_nothing(
+    world: LessonWorld,
+) -> None:
+    world.settle("2026-12-01T15:00:00Z")
+    world.settle("2026-12-02T15:00:00Z")
+
+    def garbled(request: EmbedRequest) -> EmbedResult:
+        raise LocalModelBadOutput("garbled")
+
+    world.model.embed = garbled  # type: ignore[method-assign]
+    counts = world.lessons_pass(max_embeds=2)
+    # N-4: the failed call spent its two embeds; the second run waits for the next pass.
+    assert (counts["bad_output"], counts["embeds"], counts["budget_exhausted"]) == (1, 2, 1)
+    assert world.rows(prep_gap_searches) == []
+    assert world.lessons() == []
+    del world.model.embed
+    assert world.lessons_pass()["runs_searched"] == 2

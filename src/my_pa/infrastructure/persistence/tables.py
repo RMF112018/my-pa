@@ -17132,8 +17132,25 @@ PREP_LESSON_PAYLOAD_CHECK: Final = (
     "'open_item', 'rfi', 'risk', 'submittal', 'topic')) "
     "OR (kind = 'prefer_source' AND payload - 'source' = '{}'::jsonb "
     "AND (payload -> 'source' ->> 'side') = 'sharepoint' "
-    "AND (payload -> 'source' ->> 'url') ~ '^https://[^[:space:]]+$' "
-    "AND length(payload -> 'source' ->> 'url') <= 2048))"
+    "AND jsonb_typeof(payload -> 'source') = 'object' "
+    "AND jsonb_typeof(payload -> 'source' -> 'url') = 'string' "
+    "AND (payload -> 'source') - 'side' - 'url' - 'drive_item_id' = '{}'::jsonb "
+    "AND (payload -> 'source' ->> 'url') ~* "
+    "'^https://[a-z0-9-]+(\\.[a-z0-9-]+)*\\.sharepoint\\.com([/?#][^[:space:]]*)?$' "
+    "AND length(payload -> 'source' ->> 'url') <= 2048 "
+    "AND (NOT (payload -> 'source') ? 'drive_item_id' "
+    "OR (jsonb_typeof(payload -> 'source' -> 'drive_item_id') = 'string' "
+    "AND (payload -> 'source' ->> 'drive_item_id') ~ '^[^[:space:]]+$' "
+    "AND length(payload -> 'source' ->> 'drive_item_id') <= 256))))"
+)
+
+#: N-5/B-4: `held_grade_ids` is every grade id the lesson's evidence ever rested on
+#: (never truncated; it holds `grade_ids`), `reverted_grade_ids` the held set when
+#: it was last reverted (exactly when `reverted_at` is set).
+PREP_LESSON_GRADES_CHECK: Final = (
+    "jsonb_typeof(held_grade_ids) = 'array' AND held_grade_ids @> grade_ids "
+    "AND (reverted_at IS NULL) = (reverted_grade_ids IS NULL) "
+    "AND (reverted_grade_ids IS NULL OR jsonb_typeof(reverted_grade_ids) = 'array')"
 )
 
 #: One my-pa gap search of a settled run (PREPLOOP WP5): its subjects (kind,
@@ -17244,6 +17261,7 @@ prep_lessons = Table(
     Column("status", Text, nullable=False),
     Column("grade_ids", JSONB, nullable=False),
     Column("evidence", JSONB, nullable=False),
+    Column("held_grade_ids", JSONB, nullable=False),
     Column("confirmations", Integer, nullable=False),
     Column("revision", Integer, nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False),
@@ -17251,6 +17269,7 @@ prep_lessons = Table(
     Column("expires_at", DateTime(timezone=True), nullable=False),
     Column("activated_at", DateTime(timezone=True)),
     Column("reverted_at", DateTime(timezone=True)),
+    Column("reverted_grade_ids", JSONB),
     Column("ended_at", DateTime(timezone=True)),
     Column("end_reason", Text),
     PrimaryKeyConstraint("lesson_id", name="prep_lessons_pkey"),
@@ -17274,6 +17293,7 @@ prep_lessons = Table(
     ),
     CheckConstraint(PREP_LESSON_EVIDENCE_CHECK, name="a_prep_lesson_has_its_evidence"),
     CheckConstraint(PREP_LESSON_PAYLOAD_CHECK, name="a_prep_lesson_payload_is_structured"),
+    CheckConstraint(PREP_LESSON_GRADES_CHECK, name="a_prep_lesson_holds_its_grade_ids"),
     CheckConstraint(
         "confirmations >= 1 AND revision >= 1 AND last_confirmed_at >= created_at "
         "AND expires_at > last_confirmed_at "

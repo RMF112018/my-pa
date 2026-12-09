@@ -163,6 +163,7 @@ from my_pa.contracts.ports import (
     PrepGradeRecord,
     PrepGradingFailureRecord,
     PrepItemRecord,
+    PrepLessonApplication,
     PrepLessonEventRecord,
     PrepLessonRecord,
     PrepLessonRepository,
@@ -11886,6 +11887,7 @@ class _PrepLessons(PrepLessonRepository):
         run_ids: Sequence[str] | None = None,
         since: datetime | None = None,
         until: datetime | None = None,
+        meeting_series_id: str | None = None,
         limit: int,
     ) -> tuple[PrepLessonRunRecord, ...]:
         return ()
@@ -11949,7 +11951,9 @@ class _PrepLessons(PrepLessonRepository):
     ) -> dict[str, frozenset[str]]:
         return {}
 
-    def applied_runs(self, principal_id: str, *, limit: int) -> dict[str, tuple[str, ...]]:
+    def applied_runs(
+        self, principal_id: str, *, limit: int
+    ) -> dict[str, tuple[PrepLessonApplication, ...]]:
         return {}
 
 

@@ -92,7 +92,7 @@ from typing import Any, Final
 
 from my_pa.application.errors import InvalidRequestError, NotFoundError, SafeDetail
 from my_pa.application.meetings import MeetingApplication
-from my_pa.application.prep_lessons import PrepLessons, meeting_scopes
+from my_pa.application.prep_lessons import PrepLessons, meeting_scopes, withheld_terms
 from my_pa.application.semantic_search import (
     Grants,
     SemanticIndex,
@@ -954,12 +954,20 @@ class PrepPlanner:
         }
 
     def _with_lessons(
-        self, document: dict[str, object], lessons: Sequence[PrepLessonRecord]
+        self,
+        document: dict[str, object],
+        lessons: Sequence[PrepLessonRecord],
+        *,
+        excerpts: bool,
     ) -> dict[str, object]:
-        """`lessons_shadow` always; the lessons applied only under the apply switch."""
+        """`lessons_shadow` always; the lessons applied only under the apply switch.
+
+        N-2: without `meetings.record.read` a term lesson's terms are `None`
+        (they are transcript tokens) in `lessons_shadow` and `lesson_topics`.
+        """
         if self._lessons_apply:
-            document = apply_lessons(document, lessons)
-        document["lessons_shadow"] = [_shadow_entry(lesson) for lesson in lessons]
+            document = apply_lessons(document, lessons, terms=excerpts)
+        document["lessons_shadow"] = [_shadow_entry(lesson, terms=excerpts) for lesson in lessons]
         return document
 
     def plan(
@@ -1041,7 +1049,7 @@ class PrepPlanner:
         lessons = PrepLessons.plan_lessons(
             uow, principal_id, meeting_scopes(inputs.meeting, inputs.self_keys)
         )
-        document = self._with_lessons(document, lessons)
+        document = self._with_lessons(document, lessons, excerpts=excerpts)
         digest = _sha256(_canonical(document))
         record = latest
         created = record is None or record.content_sha256 != digest
@@ -1067,18 +1075,18 @@ class PrepPlanner:
         }
 
 
-def _shadow_entry(lesson: PrepLessonRecord) -> dict[str, object]:
+def _shadow_entry(lesson: PrepLessonRecord, *, terms: bool = True) -> dict[str, object]:
     return {
         "lesson_id": lesson.lesson_id,
         "scope": lesson.scope,
         "kind": lesson.kind,
-        "payload": dict(lesson.payload),
+        "payload": dict(lesson.payload) if terms else withheld_terms(lesson.kind, lesson.payload),
         "status": lesson.status,
     }
 
 
 def apply_lessons(
-    document: Mapping[str, object], lessons: Sequence[PrepLessonRecord]
+    document: Mapping[str, object], lessons: Sequence[PrepLessonRecord], *, terms: bool = True
 ) -> dict[str, object]:
     """WP6 (`MY_PA_PREP_LESSONS_APPLY` on): the active lessons applied to a plan.
 
@@ -1090,7 +1098,9 @@ def apply_lessons(
 
     `lessons_applied` lists each lesson id and the change it made, and
     `versions.lessons_rank_rule` records the ranking rule (AC6.2 attribution
-    is the plan version a run is submitted against).
+    is the plan version a run is submitted against). `terms` False (no
+    `meetings.record.read`, N-2) lists `lesson_topics` with `terms: None`; the
+    ranking still uses them.
     """
     plan: dict[str, Any] = json.loads(_canonical(document))
     active = [lesson for lesson in lessons if lesson.status == LessonStatus.ACTIVE.value]
@@ -1101,7 +1111,9 @@ def apply_lessons(
     for lesson in active:
         payload = dict(lesson.payload)
         if lesson.kind == LessonKind.REQUIRE_TOPIC.value:
-            lesson_topics.append({"lesson_id": lesson.lesson_id, "terms": payload.get("terms")})
+            lesson_topics.append(
+                {"lesson_id": lesson.lesson_id, "terms": payload.get("terms") if terms else None}
+            )
             applied.append({"lesson_id": lesson.lesson_id, "change": "carry_forward"})
         elif lesson.kind == LessonKind.BOOST_TERM.value:
             boost.append(str(payload.get("term")))

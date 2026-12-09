@@ -10,14 +10,23 @@ yields no lesson evidence at all.
 
 **Capabilities.**
 
-* `prep.gaps.due`: settled runs with gap subjects and no SharePoint report yet,
-  oldest Meeting first, at most `MAX_GAPS_DUE`; each with its SharePoint
-  queries. Any platform may report.
+* `prep.gaps.due`: settled runs with no SharePoint report yet and at least one
+  SharePoint query *for this caller* (B-3: a run with nothing to search is
+  never listed, so it can never hold a slot), oldest Meeting first, at most
+  `MAX_GAPS_DUE`; `due_total` counts the same set. A run any grading failure
+  names is never due (it yields no evidence; N-7). Any platform may report.
 * `prep.gaps.search(run_id)`: the run's subjects, my-pa's finds (stored by
-  the cycle step: never searched inline) and the SharePoint queries.
+  the cycle step: never searched inline) and the SharePoint queries. The finds
+  are filtered by `admit_kinds` exactly as the plan's semantic search is: a
+  find of a source kind the caller is not granted (or that is not served) is
+  dropped, and `searched_kinds` / `excluded_kinds` say which (B-1).
 * `prep.gaps.report(run_id, finds)`: the client's SharePoint finds, each citing
   one of the run's gap query ids, stored exactly as reported (never fetched);
-  the writer and platform come from authentication; idempotent by content.
+  the writer and platform come from authentication; idempotent by content. A
+  URL must be https on a `*.sharepoint.com` host (`sharepoint_url`), and a
+  find modified at or after the Meeting start is refused
+  (`sharepoint_modified_after_start`, AC5.2). A find with no `last_modified`
+  is accepted and stored but is never lesson evidence: its date is unknown.
 * `prep.lessons.list(scope?, status?)`: lessons with their evidence, events
   and the later settled grades of the runs each was applied to (AC6.2).
 * `prep.lesson.veto(lesson_id, reason)`: operator-only (attested, as
@@ -30,6 +39,25 @@ yields no lesson evidence at all.
 **N-4.** Subject text, query text and evidence quotes are record text: they are
 answered only under the caller's own `meetings.record.read` grant (the plan
 excerpts' gate); without it they are `null` and `excerpts: withheld_no_grant`.
+Terms are gated the same way (N-2): a topic's terms are tokens of the
+transcript, so without the grant `subjects[].terms` of a topic is `null`, a
+topic yields no SharePoint query (only an item's title identifiers may stand
+in for its text), and a term lesson's payload terms are `null` in
+`prep.lessons.list` and in the plan's `lessons_shadow` / `lesson_topics`. The
+read itself is never refused for it.
+
+**Known limits.**
+
+* N-8: the backtest pairs a run with the gap search made under the grades
+  key it had as of the replayed Meeting. A run whose settlement changed later
+  (`single_grader` then, `agreement` now) has no search under that key, so
+  the backtest under-applies lessons to it: conservative, never a leak, but it
+  biases the apply gate toward "no change".
+* N-9: the semantic index dates Meeting notes and transcripts by their
+  Meeting's start (`item_time`). A note or transcript of an *earlier* Meeting
+  attached after the searched Meeting started still passes `item_time <
+  meeting start`, so a my-pa find can rest on text written after the fact.
+  The SharePoint side is enforced on `last_modified` (above).
 
 **The step** (`PrepLessonsSweep`, `prep_lessons`): gap search for settled runs
 not yet searched under their (grades, embed model) key -- one embedding of
@@ -59,7 +87,7 @@ from my_pa.application.errors import (
     NotFoundError,
     SafeDetail,
 )
-from my_pa.application.semantic_search import SemanticIndex
+from my_pa.application.semantic_search import KindAdmission, SemanticIndex
 from my_pa.contracts.local_model import (
     EmbedRequest,
     LocalModelBadOutput,
@@ -97,6 +125,7 @@ from my_pa.domain.meeting.prep_lessons import (
     GapFind,
     GapSubject,
     LessonEventKind,
+    LessonKind,
     LessonScope,
     LessonStatus,
     RevertThresholds,
@@ -105,6 +134,7 @@ from my_pa.domain.meeting.prep_lessons import (
     SubjectKind,
     attendee_key,
     backtest_metrics,
+    counted_after_revert,
     derive_candidates,
     gap_queries,
     gap_query_ids,
@@ -113,6 +143,7 @@ from my_pa.domain.meeting.prep_lessons import (
     merge_candidates,
     promotion_due,
     revert_reason,
+    sharepoint_url_allowed,
     transcript_range,
     weakest_first,
 )
@@ -146,6 +177,7 @@ __all__ = [
     "backtest",
     "maintain",
     "read_runs",
+    "withheld_terms",
 ]
 
 #: The most graded runs one read, pass or backtest examines (newest Meeting first).
@@ -275,6 +307,7 @@ def read_runs(
     since: datetime | None = None,
     until: datetime | None = None,
     known_before: datetime | None = None,
+    meeting_series_id: str | None = None,
     limit: int = MAX_LESSON_RUNS,
 ) -> list[RunView]:
     """The graded runs and their reconciliation, newest Meeting first.
@@ -284,7 +317,12 @@ def read_runs(
     read, 1 failure read, 1 item read, the 7 context reads and 1 owner read.
     """
     records = uow.prep_lessons.lesson_runs(
-        principal_id, run_ids=run_ids, since=since, until=until, limit=limit
+        principal_id,
+        run_ids=run_ids,
+        since=since,
+        until=until,
+        meeting_series_id=meeting_series_id,
+        limit=limit,
     )
     if not records:
         return []
@@ -408,7 +446,7 @@ def _subject_document(subject: GapSubject, whole: Span | None) -> dict[str, obje
     the transcript.
     """
     return {
-        **subject.document(text=False),
+        **subject.document(text=False, terms=True),
         "text": None,
         "expected": subject.expected,
         "transcript_range": None if whole is None else whole.document(),
@@ -439,14 +477,36 @@ def _subject_of(raw: Mapping[str, Any]) -> GapSubject:
     )
 
 
+def _dated_before(raw: Mapping[str, Any], meeting_start: datetime) -> bool:
+    """AC5.2 on the SharePoint side: a find counts only if modified before the start.
+
+    A find with no (or an unreadable) `last_modified` has an unknown date, so it
+    is never evidence, though `prep.gaps.report` stores it.
+    """
+    value = raw.get("last_modified")
+    if not isinstance(value, str):
+        return False
+    try:
+        modified = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return modified.tzinfo is not None and modified < meeting_start
+
+
 def _finds_of(
     run_id: str,
     subjects: Sequence[GapSubject],
     searches: Sequence[PrepGapSearchRecord],
     reports: Sequence[PrepGapReportRecord],
     *,
+    meeting_start: datetime,
     known_before: datetime | None = None,
 ) -> list[GapFind]:
+    """The finds lesson evidence may rest on (AC5.2: only content dated before the start).
+
+    my-pa's finds were searched with `to_utc` = the Meeting start; a SharePoint
+    find counts only with a `last_modified` before it and an allowed URL.
+    """
     finds: list[GapFind] = []
     for search in searches:
         if known_before is not None and search.created_at >= known_before:
@@ -469,6 +529,8 @@ def _finds_of(
         for index, raw in enumerate(report.finds):
             subject_key = queries.get(str(raw.get("query_id")))
             if subject_key is None:
+                continue
+            if not _dated_before(raw, meeting_start) or not sharepoint_url_allowed(raw.get("url")):
                 continue
             finds.append(
                 GapFind(
@@ -553,6 +615,14 @@ def _evidence_of(lesson: PrepLessonRecord) -> list[Evidence]:
     return [Evidence.from_document(entry) for entry in lesson.evidence]
 
 
+def _held(held: Sequence[str], entries: Sequence[Evidence]) -> tuple[str, ...]:
+    """`held` then every new grade id of `entries`, each once (never truncated; N-5)."""
+    found = dict.fromkeys(held)
+    for entry in entries:
+        found.update(dict.fromkeys(entry.grade_ids))
+    return tuple(found)
+
+
 def _bounded(entries: Sequence[Evidence]) -> tuple[list[Evidence], list[str]]:
     kept = sorted(entries, key=lambda e: (e.graded_at, e.key))[-MAX_LESSON_EVIDENCE:]
     grade_ids: list[str] = []
@@ -582,6 +652,7 @@ def _candidates_of(
             subjects,
             [search],
             reports.get(settled.run_id, []),
+            meeting_start=settled.meeting_start,
             known_before=known_before,
         )
         candidates = derive_candidates(settled, subjects, finds, whole=_whole_of(search.subjects))
@@ -632,11 +703,12 @@ def maintain(
     for identity, candidate in merged.items():
         lessons = held.get(identity, [])
         live = next((lesson for lesson in lessons if lesson.status in _LIVE), None)
+        # N-5: every grade id an ended lesson ever held, not its newest 50.
         consumed = {
             grade_id
             for lesson in lessons
             if lesson.status not in _LIVE
-            for grade_id in lesson.grade_ids
+            for grade_id in lesson.held_grade_ids
         }
         # AC5.3: evidence resting only on grades a vetoed (or ended) lesson
         # held never creates or confirms a lesson; only new grade ids can.
@@ -660,6 +732,7 @@ def maintain(
                 created_at=now,
                 last_confirmed_at=now,
                 expires_at=now + policy.ttl,
+                held_grade_ids=_held((), fresh),
             )
             if store.insert_lesson(principal_id, record):
                 _event(
@@ -685,6 +758,7 @@ def maintain(
         updated = replace(
             live,
             grade_ids=tuple(grade_ids),
+            held_grade_ids=_held(live.held_grade_ids, added),
             evidence=tuple(entry.document() for entry in kept),
             confirmations=max(1, len(meetings)),
             last_confirmed_at=now if new_meeting else live.last_confirmed_at,
@@ -766,13 +840,10 @@ def _lifecycle(
     current: list[PrepLessonRecord] = []
     for lesson in remaining:
         if lesson.status == LessonStatus.SHADOW.value and promotion_due(
-            _evidence_of(lesson), reverted_at=lesson.reverted_at
+            _evidence_of(lesson), reverted_grade_ids=lesson.reverted_grade_ids
         ):
-            evidence = [
-                e
-                for e in _evidence_of(lesson)
-                if lesson.reverted_at is None or e.graded_at > lesson.reverted_at
-            ]
+            # B-4: after a revert only evidence on grades it did not hold then.
+            evidence = counted_after_revert(_evidence_of(lesson), lesson.reverted_grade_ids)
             why = "agreement" if any(e.agreed for e in evidence) else "recurrence"
             promoted = replace(lesson, status=LessonStatus.ACTIVE.value, activated_at=now)
             if _transition(
@@ -825,15 +896,25 @@ def _lifecycle(
     applied = store.applied_runs(principal_id, limit=2000)
     settled = {view.record.run_id: view.settled for view in views if view.settled is not None}
     for lesson in active:
-        runs = [settled[r] for r in applied.get(lesson.lesson_id, ()) if r in settled]
-        after = [run.metrics for run in runs]
         activated = lesson.activated_at or now
+        applications = applied.get(lesson.lesson_id, ())
+        # N-1: only runs whose plan version was made in this activation period.
+        runs = [
+            settled[a.run_id]
+            for a in applications
+            if a.run_id in settled and a.plan_created_at >= activated
+        ]
+        after = [run.metrics for run in runs]
+        ever_applied = {a.run_id for a in applications}
         lesson_scope = (LessonScope(lesson.scope), lesson.scope_key)
         before = sorted(
             (
                 run
                 for run in settled.values()
-                if lesson_scope in run.scopes and run.meeting_start < activated
+                if lesson_scope in run.scopes
+                and run.meeting_start < activated
+                # A run any earlier activation applied the lesson to is no baseline.
+                and run.run_id not in ever_applied
             ),
             key=lambda run: (run.meeting_start, run.run_id),
         )
@@ -842,7 +923,12 @@ def _lifecycle(
         if reason is None:
             continue
         reverted = replace(
-            lesson, status=LessonStatus.SHADOW.value, activated_at=None, reverted_at=now
+            lesson,
+            status=LessonStatus.SHADOW.value,
+            activated_at=None,
+            reverted_at=now,
+            # B-4: re-promotion needs evidence on a grade id outside this set.
+            reverted_grade_ids=lesson.held_grade_ids,
         )
         _transition(
             uow,
@@ -914,7 +1000,10 @@ class PrepLessonsSweep:
                 (
                     view.settled
                     for view in views
-                    if view.settled is not None and view.record.run_id not in done
+                    if view.settled is not None
+                    # N-7: a run a grading failure names yields no evidence.
+                    and view.excluded is None
+                    and view.record.run_id not in done
                 ),
                 key=lambda run: (run.meeting_start, run.run_id),
             )[:MAX_SEARCHES_PER_PASS]
@@ -962,6 +1051,8 @@ class PrepLessonsSweep:
                 report.add("model_unavailable")
                 break
             except LocalModelBadOutput:
+                # N-4: the call was made; it counts against the allowance.
+                report.add("embeds", len(subjects))
                 report.add("bad_output")
                 continue
             report.add("embeds", len(subjects))
@@ -1131,7 +1222,7 @@ def _simulated_active(
         last = max(e.graded_at for e in evidence)
         if last + policy.ttl <= at:
             continue
-        if not promotion_due(evidence, reverted_at=None):
+        if not promotion_due(evidence, reverted_grade_ids=None):
             continue
         alive.append((candidate, len({e.meeting_id for e in evidence}), last))
     by_scope: dict[tuple[LessonScope, str], list[tuple[Candidate, int, datetime]]] = {}
@@ -1147,13 +1238,26 @@ def _simulated_active(
 # ===================================================================== capabilities
 
 
-def _lesson_payload(lesson: PrepLessonRecord) -> dict[str, object]:
+def withheld_terms(kind: str, payload: Mapping[str, object]) -> dict[str, object]:
+    """A lesson payload with its terms `None` (N-2: terms are transcript tokens).
+
+    Without `meetings.record.read` a term lesson is still listed, with its
+    terms withheld; a source or an item kind holds no record text.
+    """
+    if kind == LessonKind.REQUIRE_TOPIC.value:
+        return {"terms": None}
+    if kind in (LessonKind.BOOST_TERM.value, LessonKind.DEMOTE_TERM.value):
+        return {"term": None}
+    return dict(payload)
+
+
+def _lesson_payload(lesson: PrepLessonRecord, *, terms: bool = True) -> dict[str, object]:
     return {
         "lesson_id": lesson.lesson_id,
         "scope": lesson.scope,
         "scope_key": lesson.scope_key,
         "kind": lesson.kind,
-        "payload": dict(lesson.payload),
+        "payload": dict(lesson.payload) if terms else withheld_terms(lesson.kind, lesson.payload),
         "status": lesson.status,
         "confirmations": lesson.confirmations,
         "created_at": format_rfc3339(lesson.created_at),
@@ -1197,11 +1301,20 @@ class PrepLessons:
     def gaps_due(
         self, uow: UnitOfWork, principal_id: str, *, now: datetime, admitted: bool
     ) -> dict[str, object]:
-        """`prep.gaps.due` (module doc). Statements: `read_runs`', 1 report read, 1 record read."""
+        """`prep.gaps.due` (module doc). Statements: `read_runs`', 1 report read.
+
+        B-3: the runs are filtered to those with at least one query for this
+        caller *before* the slice, and `due_total` counts that same set, so runs
+        with nothing to search never hold the `MAX_GAPS_DUE` slots. No transcript
+        is read: with the grant a subject's text (a topic or an item title) is
+        the query; without it only an item's title identifiers are (N-2), and
+        neither depends on the transcript.
+        """
         views = [
             view
             for view in read_runs(uow, principal_id, now=now, deadline=self._deadline)
-            if view.settled is not None
+            # N-7: a run a grading failure names yields no evidence; never due.
+            if view.settled is not None and view.excluded is None
         ]
         reported = {
             report.run_id
@@ -1213,15 +1326,11 @@ class PrepLessons:
             (view for view in views if view.record.run_id not in reported),
             key=lambda view: (view.record.meeting_start_at, view.record.run_id),
         )
-        listed = waiting[:MAX_GAPS_DUE]
-        texts = _transcripts(uow, principal_id, [view.record.meeting_id for view in listed])
         entries: list[dict[str, object]] = []
-        for view in listed:
-            subjects, queries = self._gap_view(
-                uow, principal_id, view, texts.get(view.record.meeting_id, ""), admitted=admitted
-            )
+        for view in waiting:
+            subjects, queries = self._gap_view(uow, principal_id, view, "", admitted=admitted)
             if not queries:
-                continue
+                continue  # nothing to search for this caller: never a slot
             entries.append(
                 {
                     "run_id": view.record.run_id,
@@ -1231,11 +1340,12 @@ class PrepLessons:
                     "sharepoint_queries": queries,
                 }
             )
+        listed = entries[:MAX_GAPS_DUE]
         return {
             "rule": GAPS_RULE,
-            "due": entries,
-            "due_total": len(waiting),
-            "truncated": len(waiting) > len(listed),
+            "due": listed,
+            "due_total": len(entries),
+            "truncated": len(entries) > len(listed),
             "limit": MAX_GAPS_DUE,
             "excerpts": EXCERPTS_INCLUDED if admitted else EXCERPTS_WITHHELD,
             "untrusted_content": UNTRUSTED_NOTICE,
@@ -1260,9 +1370,14 @@ class PrepLessons:
         *,
         now: datetime,
         admitted: bool,
+        admission: KindAdmission,
         embed_model: str,
     ) -> dict[str, object]:
-        """`prep.gaps.search`: subjects, my-pa's stored finds and the SharePoint queries."""
+        """`prep.gaps.search`: subjects, my-pa's stored finds and the SharePoint queries.
+
+        `admission` is `admit_kinds(GAP_SEMANTIC_KINDS, ...)` for the caller (B-1):
+        a stored find of a kind it does not search is never answered.
+        """
         view = self._settled_view(uow, principal_id, run_id, now)
         settled = view.settled
         assert settled is not None  # noqa: S101
@@ -1273,6 +1388,12 @@ class PrepLessons:
         searches = _current_searches(uow, principal_id, [view], embed_model)
         search = searches.get(run_id)
         reports = uow.prep_lessons.gap_reports(principal_id, [run_id])
+        searched = frozenset(kind.value for kind in admission.searched)
+        finds = (
+            []
+            if search is None
+            else [dict(find) for find in search.finds if find.get("source_kind") in searched]
+        )
         return {
             "rule": GAPS_RULE,
             "run_id": run_id,
@@ -1280,13 +1401,18 @@ class PrepLessons:
             "meeting_start_at": format_rfc3339(settled.meeting_start),
             "settled_by": settled.settled_by,
             "excluded": view.excluded,
-            "subjects": [subject.document(text=admitted) for subject in subjects],
+            "subjects": [subject.document(text=admitted, terms=admitted) for subject in subjects],
             "my_pa": {
                 "state": "pending" if search is None else "searched",
                 "model": embed_model,
                 "searched_at": None if search is None else format_rfc3339(search.created_at),
                 "before": format_rfc3339(settled.meeting_start),
-                "finds": [] if search is None else [dict(find) for find in search.finds],
+                "searched_kinds": [kind.value for kind in admission.searched],
+                "excluded_kinds": [
+                    {"source_kind": kind.value, "reason": reason}
+                    for kind, reason in admission.excluded
+                ],
+                "finds": finds,
             },
             "sharepoint_queries": queries,
             "sharepoint_reports": len(reports),
@@ -1326,6 +1452,12 @@ class PrepLessons:
                 raise InvalidRequestError(SafeDetail(error.field.value)) from None
             if ref.query_id not in known:
                 raise InvalidRequestError(SafeDetail.SHAREPOINT_QUERY_ID)
+            if not sharepoint_url_allowed(ref.url):
+                # N-3: only a SharePoint Online host can become a `prefer_source`.
+                raise InvalidRequestError(SafeDetail.SHAREPOINT_URL)
+            if ref.last_modified is not None and ref.last_modified >= settled.meeting_start:
+                # B-2/AC5.2: content modified once the Meeting began is no gap of its prep.
+                raise InvalidRequestError(SafeDetail.SHAREPOINT_MODIFIED_AFTER_START)
             document = ref.document()
             document.pop("kind", None)
             documents.append(document)
@@ -1414,7 +1546,10 @@ class PrepLessons:
                     "created_at": format_rfc3339(event.created_at),
                 }
             )
-        applied = store.applied_runs(principal_id, limit=2000)
+        applied = {
+            lesson_id: tuple(a.run_id for a in applications)
+            for lesson_id, applications in store.applied_runs(principal_id, limit=2000).items()
+        }
         wanted = sorted({r for lesson in listed for r in applied.get(lesson.lesson_id, ())})
         views = {
             view.record.run_id: view
@@ -1451,7 +1586,7 @@ class PrepLessons:
                 )
             entries.append(
                 {
-                    **_lesson_payload(lesson),
+                    **_lesson_payload(lesson, terms=admitted),
                     "evidence": evidence,
                     "events": events.get(lesson.lesson_id, [])[-20:],
                     "applied_runs": runs,
@@ -1548,11 +1683,15 @@ class PrepLessons:
     ) -> dict[str, object]:
         """`prep.trends.read`: settled-run metrics per series and globally, with counts."""
         since = now - timedelta(days=window_days)
-        views = [
-            view
-            for view in read_runs(uow, principal_id, now=now, deadline=self._deadline, since=since)
-            if series_id is None or view.record.meeting_series_id == series_id
-        ]
+        # N-10: the series filter runs in the query, before the read limit.
+        views = read_runs(
+            uow,
+            principal_id,
+            now=now,
+            deadline=self._deadline,
+            since=since,
+            meeting_series_id=series_id,
+        )
 
         def summary(group: Sequence[RunView]) -> dict[str, object]:
             settled = [view for view in group if view.settled is not None]

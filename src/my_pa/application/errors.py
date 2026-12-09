@@ -1028,7 +1028,7 @@ class SafeDetail(StrEnum):
     ALREADY_RULED = "already_ruled"
     #: PREPLOOP WP5/WP6: the fields and refusals of `prep.gaps.*`,
     #: `prep.lessons.list`, `prep.lesson.veto` and `prep.trends.read`.
-    #: `RUN_ID`, `STATUS`, `REASON`, `MEETING_SERIES_ID` and
+    #: `RUN_ID`, `STATUS`, `REASON`, `MEETING_SERIES_ID`, `SHAREPOINT_URL` and
     #: `SHAREPOINT_QUERY_ID` are reused.
     FINDS = "finds"
     LESSON_ID = "lesson_id"
@@ -1038,6 +1038,8 @@ class SafeDetail(StrEnum):
     NOT_SETTLED = "not_settled"
     #: The lesson is no longer live (expired); a veto needs a shadow or active one.
     LESSON_NOT_LIVE = "lesson_not_live"
+    #: AC5.2: a reported SharePoint find was modified at or after the Meeting start.
+    SHAREPOINT_MODIFIED_AFTER_START = "sharepoint_modified_after_start"
 
 
 #: The complete set of sentences a public error may carry. Flat on purpose: a

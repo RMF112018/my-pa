@@ -143,8 +143,25 @@ _PAYLOAD_CHECK: Final = (
     "'open_item', 'rfi', 'risk', 'submittal', 'topic')) "
     "OR (kind = 'prefer_source' AND payload - 'source' = '{}'::jsonb "
     "AND (payload -> 'source' ->> 'side') = 'sharepoint' "
-    "AND (payload -> 'source' ->> 'url') ~ '^https://[^[:space:]]+$' "
-    "AND length(payload -> 'source' ->> 'url') <= 2048))"
+    "AND jsonb_typeof(payload -> 'source') = 'object' "
+    "AND jsonb_typeof(payload -> 'source' -> 'url') = 'string' "
+    "AND (payload -> 'source') - 'side' - 'url' - 'drive_item_id' = '{}'::jsonb "
+    "AND (payload -> 'source' ->> 'url') ~* "
+    "'^https://[a-z0-9-]+(\\.[a-z0-9-]+)*\\.sharepoint\\.com([/?#][^[:space:]]*)?$' "
+    "AND length(payload -> 'source' ->> 'url') <= 2048 "
+    "AND (NOT (payload -> 'source') ? 'drive_item_id' "
+    "OR (jsonb_typeof(payload -> 'source' -> 'drive_item_id') = 'string' "
+    "AND (payload -> 'source' ->> 'drive_item_id') ~ '^[^[:space:]]+$' "
+    "AND length(payload -> 'source' ->> 'drive_item_id') <= 256))))"
+)
+
+#: N-5/B-4: `held_grade_ids` is every grade id the lesson's evidence ever rested on
+#: (never truncated; it holds `grade_ids`), `reverted_grade_ids` the held set when
+#: it was last reverted (exactly when `reverted_at` is set).
+_GRADES_CHECK: Final = (
+    "jsonb_typeof(held_grade_ids) = 'array' AND held_grade_ids @> grade_ids "
+    "AND (reverted_at IS NULL) = (reverted_grade_ids IS NULL) "
+    "AND (reverted_grade_ids IS NULL OR jsonb_typeof(reverted_grade_ids) = 'array')"
 )
 
 _PREP_LESSONS_DDL: Final = f"""
@@ -159,6 +176,7 @@ _PREP_LESSONS_DDL: Final = f"""
       status TEXT NOT NULL,
       grade_ids JSONB NOT NULL,
       evidence JSONB NOT NULL,
+      held_grade_ids JSONB NOT NULL,
       confirmations INTEGER NOT NULL,
       revision INTEGER NOT NULL,
       created_at TIMESTAMP WITH TIME ZONE NOT NULL,
@@ -166,6 +184,7 @@ _PREP_LESSONS_DDL: Final = f"""
       expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
       activated_at TIMESTAMP WITH TIME ZONE,
       reverted_at TIMESTAMP WITH TIME ZONE,
+      reverted_grade_ids JSONB,
       ended_at TIMESTAMP WITH TIME ZONE,
       end_reason TEXT,
       CONSTRAINT prep_lessons_pkey PRIMARY KEY (lesson_id),
@@ -181,6 +200,7 @@ _PREP_LESSONS_DDL: Final = f"""
         'shadow', 'vetoed')),
       CONSTRAINT a_prep_lesson_has_its_evidence CHECK ({_EVIDENCE_CHECK}),
       CONSTRAINT a_prep_lesson_payload_is_structured CHECK ({_PAYLOAD_CHECK}),
+      CONSTRAINT a_prep_lesson_holds_its_grade_ids CHECK ({_GRADES_CHECK}),
       CONSTRAINT a_prep_lesson_state_is_consistent CHECK (confirmations >= 1 AND revision >= 1
         AND last_confirmed_at >= created_at AND expires_at > last_confirmed_at AND (status IN
         ('shadow', 'active')) = (ended_at IS NULL) AND (status = 'active') = (activated_at IS

@@ -17,12 +17,13 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Connection, Row, Table, and_, exists, func, select, tuple_, update
+from sqlalchemy import Connection, Row, Table, and_, exists, func, null, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from my_pa.contracts.ports import (
     PrepGapReportRecord,
     PrepGapSearchRecord,
+    PrepLessonApplication,
     PrepLessonEventRecord,
     PrepLessonRecord,
     PrepLessonRepository,
@@ -81,6 +82,12 @@ def _lesson(row: Row[Any]) -> PrepLessonRecord:
         reverted_at=row.reverted_at,
         ended_at=row.ended_at,
         end_reason=row.end_reason,
+        held_grade_ids=tuple(str(grade) for grade in row.held_grade_ids),
+        reverted_grade_ids=(
+            None
+            if row.reverted_grade_ids is None
+            else tuple(str(grade) for grade in row.reverted_grade_ids)
+        ),
     )
 
 
@@ -96,6 +103,11 @@ def _lesson_values(record: PrepLessonRecord) -> dict[str, object]:
         "reverted_at": record.reverted_at,
         "ended_at": record.ended_at,
         "end_reason": record.end_reason,
+        "held_grade_ids": list(record.held_grade_ids),
+        # SQL NULL, never JSON `null`: the CHECK pairs it with `reverted_at`.
+        "reverted_grade_ids": (
+            null() if record.reverted_grade_ids is None else list(record.reverted_grade_ids)
+        ),
     }
 
 
@@ -114,6 +126,7 @@ class SqlPrepLessonRepository(PrepLessonRepository):
         run_ids: Sequence[str] | None = None,
         since: datetime | None = None,
         until: datetime | None = None,
+        meeting_series_id: str | None = None,
         limit: int,
     ) -> tuple[PrepLessonRunRecord, ...]:
         statement = (
@@ -168,6 +181,8 @@ class SqlPrepLessonRepository(PrepLessonRepository):
             statement = statement.where(meetings.c.start_at >= since)
         if until is not None:
             statement = statement.where(meetings.c.start_at < until)
+        if meeting_series_id is not None:
+            statement = statement.where(meetings.c.meeting_series_id == meeting_series_id)
         return tuple(
             PrepLessonRunRecord(
                 run_id=row.run_id,
@@ -430,7 +445,7 @@ class SqlPrepLessonRepository(PrepLessonRepository):
     ) -> dict[str, frozenset[str]]:
         rows = self._connection.execute(
             _scoped(
-                [prep_lessons.c.identity_sha256, prep_lessons.c.grade_ids],
+                [prep_lessons.c.identity_sha256, prep_lessons.c.held_grade_ids],
                 prep_lessons,
                 principal_id,
             )
@@ -448,13 +463,23 @@ class SqlPrepLessonRepository(PrepLessonRepository):
         ).all()
         found: dict[str, set[str]] = {}
         for row in rows:
-            found.setdefault(row.identity_sha256, set()).update(str(g) for g in row.grade_ids)
+            found.setdefault(row.identity_sha256, set()).update(str(g) for g in row.held_grade_ids)
         return {identity: frozenset(grades) for identity, grades in found.items()}
 
-    def applied_runs(self, principal_id: str, *, limit: int) -> dict[str, tuple[str, ...]]:
+    def applied_runs(
+        self, principal_id: str, *, limit: int
+    ) -> dict[str, tuple[PrepLessonApplication, ...]]:
         applied = prep_plans.c.plan_document["lessons_applied"]
         rows = self._connection.execute(
-            _scoped([prep_runs.c.run_id, applied.label("applied")], prep_runs, principal_id)
+            _scoped(
+                [
+                    prep_runs.c.run_id,
+                    prep_plans.c.created_at.label("plan_created_at"),
+                    applied.label("applied"),
+                ],
+                prep_runs,
+                principal_id,
+            )
             .join(
                 prep_plans,
                 and_(
@@ -467,10 +492,12 @@ class SqlPrepLessonRepository(PrepLessonRepository):
             .order_by(prep_runs.c.created_at.desc(), prep_runs.c.run_id)
             .limit(limit)
         ).all()
-        found: dict[str, list[str]] = {}
+        found: dict[str, list[PrepLessonApplication]] = {}
         for row in rows:
             for entry in row.applied if isinstance(row.applied, list) else []:
                 lesson_id = entry.get("lesson_id") if isinstance(entry, dict) else None
                 if isinstance(lesson_id, str):
-                    found.setdefault(lesson_id, []).append(row.run_id)
+                    found.setdefault(lesson_id, []).append(
+                        PrepLessonApplication(row.run_id, row.plan_created_at)
+                    )
         return {lesson_id: tuple(runs) for lesson_id, runs in found.items()}

@@ -654,6 +654,7 @@ __all__ = [
     "PrepGradeRecord",
     "PrepGradingFailureRecord",
     "PrepItemRecord",
+    "PrepLessonApplication",
     "PrepLessonEventRecord",
     "PrepLessonRecord",
     "PrepLessonRepository",
@@ -6623,6 +6624,16 @@ class PrepReviewRepository(ABC):
 
 
 @dataclass(frozen=True, slots=True)
+class PrepLessonApplication:
+    """One run submitted against a plan version that applied a lesson (AC6.2, N-1)."""
+
+    run_id: str
+    #: When that plan version was created: a run counts toward auto-revert only
+    #: in the activation period its plan version was created in.
+    plan_created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class PrepLessonRunRecord:
     """A graded, record-ready prep run with what scopes it (PREPLOOP WP5)."""
 
@@ -6679,6 +6690,7 @@ class PrepLessonRecord:
     kind: str
     payload: Mapping[str, Any]
     status: str
+    #: The newest at most 50 grade ids (shown); `held_grade_ids` holds every one.
     grade_ids: tuple[str, ...]
     evidence: tuple[Mapping[str, Any], ...] = field(repr=False)
     confirmations: int
@@ -6690,6 +6702,10 @@ class PrepLessonRecord:
     reverted_at: datetime | None = None
     ended_at: datetime | None = None
     end_reason: str | None = None
+    #: Every grade id the lesson's evidence ever rested on (never truncated; N-5).
+    held_grade_ids: tuple[str, ...] = field(default=(), repr=False)
+    #: `held_grade_ids` when the lesson was last reverted (B-4), else `None`.
+    reverted_grade_ids: tuple[str, ...] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -6721,9 +6737,13 @@ class PrepLessonRepository(ABC):
         run_ids: Sequence[str] | None = None,
         since: datetime | None = None,
         until: datetime | None = None,
+        meeting_series_id: str | None = None,
         limit: int,
     ) -> tuple[PrepLessonRunRecord, ...]:
-        """Record-ready runs with at least one grade, newest Meeting first."""
+        """Record-ready runs with at least one grade, newest Meeting first.
+
+        `meeting_series_id` filters in the query, before `limit` (N-10).
+        """
         raise NotImplementedError
 
     @abstractmethod
@@ -6806,8 +6826,11 @@ class PrepLessonRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def applied_runs(self, principal_id: str, *, limit: int) -> dict[str, tuple[str, ...]]:
-        """Lesson id -> the runs submitted against a plan version that applied it (AC6.2)."""
+    def applied_runs(
+        self, principal_id: str, *, limit: int
+    ) -> dict[str, tuple[PrepLessonApplication, ...]]:
+        """Lesson id -> the runs submitted against a plan version that applied it (AC6.2),
+        each with that plan version's creation time (N-1: the activation it belongs to)."""
         raise NotImplementedError
 
 

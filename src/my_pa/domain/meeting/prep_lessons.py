@@ -45,7 +45,13 @@ both graders agreed on (`agreed`: both kinds graded it, it did not settle
 `single_grader`, and both agree on the underlying verdict -- the same item
 `not_covered`, or topics at spans within a minute of each other), or when the
 evidence spans at least 2 distinct Meetings of the scope (recurrence). After an
-auto-revert only evidence graded after the revert counts.
+auto-revert only evidence resting on a grade id the lesson did not hold when it
+was reverted counts (the veto's rule): a re-search of an old run, or a report
+filed late on an old run, never re-promotes it.
+
+**SharePoint sources.** A `prefer_source` URL is https on a `*.sharepoint.com`
+host (`sharepoint_url_allowed`; SharePoint Online serves every tenant there),
+with no user info or port; anything else never becomes a lesson.
 
 **Auto-revert** (AC6.3): an `active` lesson applied to at least
 `DEFAULT_REVERT_MIN_RUNS` settled runs is compared with the last at most
@@ -98,6 +104,7 @@ __all__ = [
     "RANK_RULE",
     "REVERT_BASELINE_MAX",
     "REVERT_BASELINE_MIN",
+    "SHAREPOINT_HOST_SUFFIX",
     "TERM_PATTERN",
     "Candidate",
     "Evidence",
@@ -112,6 +119,7 @@ __all__ = [
     "SettledRun",
     "SubjectKind",
     "attendee_key",
+    "counted_after_revert",
     "derive_candidates",
     "gap_queries",
     "gap_subjects",
@@ -121,6 +129,7 @@ __all__ = [
     "promotion_due",
     "rank_by_terms",
     "revert_reason",
+    "sharepoint_url_allowed",
     "transcript_range",
     "valid_term",
     "validate_payload",
@@ -282,16 +291,38 @@ def attendee_key(emails: Iterable[str]) -> str | None:
 # ----------------------------------------------------------------- payloads
 
 
+SHAREPOINT_HOST_SUFFIX: Final = ".sharepoint.com"
+
+
+def sharepoint_url_allowed(url: object) -> bool:
+    """Whether `url` is an https URL on a `*.sharepoint.com` host (no user info, no port)."""
+    if not isinstance(url, str) or not 1 <= len(url) <= 2048 or any(c.isspace() for c in url):
+        return False
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return False
+    if parts.scheme != "https" or host is None or port is not None or "@" in parts.netloc:
+        return False
+    if parts.netloc.casefold() != host:
+        return False
+    label = host[: -len(SHAREPOINT_HOST_SUFFIX)]
+    return (
+        host.endswith(SHAREPOINT_HOST_SUFFIX)
+        and bool(label)
+        and re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)*", label) is not None
+    )
+
+
 def _sharepoint_source(raw: object) -> dict[str, object]:
     if not isinstance(raw, Mapping) or set(raw) - {"side", "url", "drive_item_id"}:
         raise LessonPayloadError("prefer_source")
     if raw.get("side") != "sharepoint":
         raise LessonPayloadError("prefer_source")
     url = raw.get("url")
-    if not isinstance(url, str) or not 1 <= len(url) <= 2048 or any(c.isspace() for c in url):
-        raise LessonPayloadError("prefer_source")
-    parts = urlsplit(url)
-    if parts.scheme != "https" or not parts.netloc:
+    if not isinstance(url, str) or not sharepoint_url_allowed(url):
         raise LessonPayloadError("prefer_source")
     source: dict[str, object] = {"side": "sharepoint", "url": url}
     drive_item_id = raw.get("drive_item_id")
@@ -310,7 +341,8 @@ def validate_payload(kind: LessonKind, payload: object) -> dict[str, object]:
     """The canonical payload of a lesson of `kind`, or `LessonPayloadError` (never free text).
 
     `require_topic`: 1..4 distinct terms. `boost_term`/`demote_term`: one term.
-    `prefer_source`: a stored SharePoint ref (https URL, optional drive item id).
+    `prefer_source`: a stored SharePoint ref (an https `*.sharepoint.com` URL,
+    optional drive item id).
     `drop_item_kind`: one of the eight item kinds. A term is `TERM_PATTERN`: a
     sentence, an instruction or anything with a space is refused.
     """
@@ -429,17 +461,29 @@ class GapSubject:
     item_kind: str | None = None
     expected: bool = False
 
-    def document(self, *, text: bool) -> dict[str, object]:
+    def document(self, *, text: bool, terms: bool | None = None) -> dict[str, object]:
+        """The subject as JSON; `text`/`terms` False withhold the record-derived parts.
+
+        `terms` defaults to `text`. Withheld, a topic's terms (tokens of the
+        transcript lines its spans name) are `None`; an item's terms (the
+        identifiers its plan title names) are not transcript text and stay.
+        """
+        show_terms = text if terms is None else terms
         return {
             "subject_key": self.subject_key,
             "kind": self.kind.value,
             "text": self.text if text else None,
-            "terms": list(self.terms),
+            "terms": list(self.terms) if show_terms or not self.transcript_derived else None,
             "spans": [span.document() for span in self.spans],
             "item_id": self.item_id,
             "item_kind": self.item_kind,
             "agreed": self.agreed,
         }
+
+    @property
+    def transcript_derived(self) -> bool:
+        """A topic's terms are transcript tokens (N-2); an item's are its title's identifiers."""
+        return self.kind is SubjectKind.UNANTICIPATED_TOPIC
 
 
 def _near(left: Sequence[Span], right: Sequence[Span]) -> bool:
@@ -556,12 +600,19 @@ def gap_queries(
     """One deterministic SharePoint query per subject (rule `prep_gaps_v1`).
 
     The query text is the subject's text when the caller may read record text
-    (N-4), else its terms; a subject with neither yields no query. Only
-    documents modified before the Meeting started answer the question.
+    (N-4), else the identifiers an item's title names; a topic's terms are
+    transcript tokens, so without the grant a topic yields no query (N-2), nor
+    does a subject with no text. Only documents modified before the Meeting
+    started answer the question.
     """
     queries: list[dict[str, object]] = []
     for subject in subjects:
-        words = subject.text if text else " ".join(subject.terms)
+        if text:
+            words = subject.text
+        elif subject.transcript_derived:
+            continue
+        else:
+            words = " ".join(subject.terms)
         words = " ".join(words.split())[:200]
         if not words:
             continue
@@ -777,10 +828,28 @@ def merge_candidates(candidates: Iterable[Candidate]) -> dict[str, Candidate]:
 # ----------------------------------------------------------------- promotion
 
 
-def promotion_due(evidence: Sequence[Evidence], *, reverted_at: datetime | None) -> bool:
+def counted_after_revert(
+    evidence: Sequence[Evidence], reverted_grade_ids: Iterable[str] | None
+) -> list[Evidence]:
+    """The evidence a reverted lesson may be re-promoted on (AC6.3, the veto's rule).
+
+    `reverted_grade_ids` is every grade id the lesson held when it was last
+    reverted (`None`: never reverted). An entry counts only if it rests on a
+    grade id outside that set; an old run re-searched, or reported late, rests
+    on the same grades and never counts.
+    """
+    if reverted_grade_ids is None:
+        return list(evidence)
+    held = frozenset(reverted_grade_ids)
+    return [entry for entry in evidence if not set(entry.grade_ids) <= held]
+
+
+def promotion_due(
+    evidence: Sequence[Evidence], *, reverted_grade_ids: Iterable[str] | None
+) -> bool:
     """Q-4: an agreed run, or the same miss at 2 distinct Meetings; after a revert,
-    only evidence graded after it counts."""
-    counted = [entry for entry in evidence if reverted_at is None or entry.graded_at > reverted_at]
+    only evidence on grades the lesson did not hold then counts."""
+    counted = counted_after_revert(evidence, reverted_grade_ids)
     if any(entry.agreed for entry in counted):
         return True
     return len({entry.meeting_id for entry in counted}) >= 2

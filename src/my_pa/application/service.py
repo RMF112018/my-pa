@@ -734,7 +734,7 @@ from my_pa.application.meetings import (
     MeetingWriteResult,
 )
 from my_pa.application.model_gate import BoundedModelGate
-from my_pa.application.prep_lessons import PrepLessons
+from my_pa.application.prep_lessons import GAP_SEMANTIC_KINDS, PrepLessons
 from my_pa.application.prep_review import LeaseEndedRefusal, PrepReviews
 from my_pa.application.producer_origin import ProducerOriginError, ProducerOriginRegistry
 from my_pa.application.program_membership import (
@@ -19209,6 +19209,13 @@ class ApplicationService:
             command.run_id,
             now=authorization.at,
             admitted=self._prep_record_text(authorization),
+            # B-1: the stored finds under the plan's own source-kind admission.
+            admission=admit_kinds(
+                GAP_SEMANTIC_KINDS,
+                served=self.available_capabilities,
+                grants=authorization.capability_grants,
+                remote=knowledge_is_remote(authorization),
+            ),
             embed_model=self._local_model_embed_model,
         )
         return self._prep_review_result(authorization, payload)

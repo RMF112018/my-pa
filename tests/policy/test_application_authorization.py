@@ -206,6 +206,7 @@ from my_pa.application.commands import (
     ListManagedDocuments,
     ListMeetingNoteVersions,
     ListMeetings,
+    ListPendingNotebookTranscriptions,
     ListPortfolioConstraints,
     ListPrepGapsDue,
     ListPrepLessons,
@@ -260,6 +261,7 @@ from my_pa.application.commands import (
     ReadMeeting,
     ReadMeetingNoteVersion,
     ReadMeetingRecords,
+    ReadNotebookTranscriptionPages,
     ReadPortfolioConstraintOverview,
     ReadPrepPlan,
     ReadPrepReview,
@@ -341,6 +343,7 @@ from my_pa.application.commands import (
     StartGsqsB0,
     SubmitGoodNotesProposal,
     SubmitKnowledgeAssertion,
+    SubmitNotebookTranscription,
     SubmitPrepReview,
     SubmitPrepRun,
     SupersedeEntityAlias,
@@ -1115,6 +1118,17 @@ def commands_for(scene: Scene) -> dict[Capability, Command]:
             lesson_id=issue_identifier(IdKind.PREP_LESSON), reason="synthetic"
         ),
         Capability.PREP_TRENDS_READ: ReadPrepTrends(),
+        # WP-RMNT-1: notebook transcription, on a minted read id and version 1.
+        Capability.NOTEBOOKS_TRANSCRIPTION_PENDING: ListPendingNotebookTranscriptions(),
+        Capability.NOTEBOOKS_TRANSCRIPTION_PAGES: ReadNotebookTranscriptionPages(
+            read_id=issue_identifier(IdKind.NOTEBOOK_READ), version=1
+        ),
+        Capability.NOTEBOOKS_TRANSCRIPTION_SUBMIT: SubmitNotebookTranscription(
+            read_id=issue_identifier(IdKind.NOTEBOOK_READ),
+            version=1,
+            ink_set_sha256="0" * 64,
+            transcription={"schema": "notebook_transcription_v1", "pages": []},
+        ),
         # PC-CM-IMP-WP07's handler-backed Constraint Management mutations, on the same
         # terms: minted identifiers and a version of 1, so a denial test fails on
         # the authority and never on the shape.
@@ -2380,6 +2394,10 @@ SCOPED_CAPABILITIES = [
         Capability.PREP_LESSONS_LIST,
         Capability.PREP_LESSON_VETO,
         Capability.PREP_TRENDS_READ,
+        # WP-RMNT-1: notebook transcription (scopeless; the caller's own notebooks).
+        Capability.NOTEBOOKS_TRANSCRIPTION_PENDING,
+        Capability.NOTEBOOKS_TRANSCRIPTION_PAGES,
+        Capability.NOTEBOOKS_TRANSCRIPTION_SUBMIT,
     }
 ]
 
@@ -2791,6 +2809,10 @@ def test_the_capabilities_outside_the_scope_matrix_are_the_domains_own() -> None
         Capability.PREP_LESSONS_LIST,
         Capability.PREP_LESSON_VETO,
         Capability.PREP_TRENDS_READ,
+        # WP-RMNT-1: notebook transcription (scopeless; the caller's own notebooks).
+        Capability.NOTEBOOKS_TRANSCRIPTION_PENDING,
+        Capability.NOTEBOOKS_TRANSCRIPTION_PAGES,
+        Capability.NOTEBOOKS_TRANSCRIPTION_SUBMIT,
     }
     excluded = set(Capability) - set(SCOPED_CAPABILITIES)
     assert excluded == {Capability.SOURCES_ENROLL, *scopeless_capabilities}

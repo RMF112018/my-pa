@@ -316,3 +316,81 @@ def test_the_downgrade_restores_exactly_the_parent_check(disposable_database: st
         assert _capability_check(engine) == parent
     finally:
         engine.dispose()
+
+
+#: D-1: one URL corpus, run through the application's rule and the database's
+#: CHECK; the two must agree on every entry (and both refuse every trap).
+URL_CORPUS: Final = (
+    ("https://example-tenant.sharepoint.com/sites/p/a.xlsx", True),
+    ("https://Contoso-My.SharePoint.com/s/x?id=1", True),
+    ("https://a.b-c.sharepoint.com", True),
+    ("https://a.sharepoint.com#frag", True),
+    ("https://\u212aontoso.sharepoint.com/sites/p/x.xlsx", False),  # KELVIN SIGN -> "k"
+    ("https://\u0130stanbul.sharepoint.com/a", False),  # I WITH DOT ABOVE
+    ("https://contoso.\u017fharepoint.com/a", False),  # LONG S -> "s"
+    ("https://contoso.sharepo\u0131nt.com/a", False),  # DOTLESS I
+    ("https://contoso.sharepoint.com/\u00e9", False),  # non-ASCII path
+    ("https://contoso\uff0esharepoint.com/a", False),  # FULLWIDTH FULL STOP
+    ("https://sharepoint.com.evil.example/a", False),
+    ("https://evilsharepoint.com/a", False),
+    ("https://sharepoint.com/a", False),
+    ("https://contoso.sharepoint.com./a", False),  # trailing dot
+    ("https://contoso.sharepoint.com:8443/a", False),  # port
+    ("https://user@contoso.sharepoint.com/a", False),  # userinfo
+    ("https://contoso.sharepoint.com\\@evil.example/a", False),
+    ("http://contoso.sharepoint.com/a", False),
+    ("HTTPS://contoso.sharepoint.com/a", False),
+    ("https://contoso.sharepoint.com/a b", False),
+    ("https://contoso.sharepoint.com/a\n", False),
+    ("https://contoso.sharepoint.com/" + "a" * 2048, False),  # over 2048
+)
+
+
+def test_d1_the_check_holds_the_domain_rule_verbatim() -> None:
+    from importlib import util
+
+    from my_pa.domain.meeting.prep_lessons import SHAREPOINT_URL_RULE
+
+    path = next((ROOT / "migrations" / "versions").glob(f"*_{REVISION}_*.py"))
+    spec = util.spec_from_file_location("prep_gaps_and_lessons_revision", path)
+    assert spec is not None and spec.loader is not None
+    module = util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module._SHAREPOINT_URL_RULE == SHAREPOINT_URL_RULE
+
+
+def test_d1_the_application_and_the_check_agree_on_every_url(engine_at_revision: Engine) -> None:
+    from my_pa.domain.meeting.prep_lessons import sharepoint_url_allowed
+
+    principal = _principal(engine_at_revision)
+    for number, (url, expected) in enumerate(URL_CORPUS):
+        values = _lesson(
+            principal,
+            lesson_id=f"plsn_corpus{number:08d}",
+            identity_sha256=f"{number:064x}",
+            kind="prefer_source",
+            payload={"source": {"side": "sharepoint", "url": url}},
+        )
+        try:
+            _insert(engine_at_revision, values)
+            admitted = True
+        except IntegrityError as refusal:
+            assert "a_prep_lesson_payload_is_structured" in str(refusal)
+            admitted = False
+        assert (sharepoint_url_allowed(url), admitted) == (expected, expected), url
+
+
+def test_d3_held_grade_ids_are_bounded_by_the_check(engine_at_revision: Engine) -> None:
+    principal = _principal(engine_at_revision)
+    held = ["pgrd_0123456789abcdef", *(f"pgrd_held{n:08d}" for n in range(1999))]
+    _insert(engine_at_revision, _lesson(principal, held_grade_ids=held))
+    with pytest.raises(IntegrityError, match="a_prep_lesson_holds_its_grade_ids"):
+        _insert(
+            engine_at_revision,
+            _lesson(
+                principal,
+                lesson_id="plsn_overflow0000",
+                identity_sha256="d" * 64,
+                held_grade_ids=[*held, "pgrd_onetoomany0"],
+            ),
+        )

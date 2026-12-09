@@ -1208,3 +1208,146 @@ def test_bad_model_output_counts_against_the_allowance_and_stores_nothing(
     assert world.lessons() == []
     del world.model.embed
     assert world.lessons_pass()["runs_searched"] == 2
+
+
+# ============================================================ corrective cycle 2
+
+KELVIN_URL: Final = "https://\u212aontoso.sharepoint.com/sites/p/x.xlsx"
+
+
+def _poisoned_report(world: LessonWorld, run_id: str, url: str) -> None:
+    """A stored report the application would refuse, written directly (append-only)."""
+    query_id = _budget_query(world, run_id)
+    with world.engine.begin() as connection:
+        connection.execute(
+            insert(prep_gap_reports).values(
+                report_id="pgrp_poisoned00000001",
+                principal_id=world.mine,
+                run_id=run_id,
+                writer_ref="synthetic",
+                platform="grok",
+                content_sha256="e" * 64,
+                finds=[{"query_id": query_id, "url": url, "last_modified": EARLIER}],
+                created_at=world.now,
+            )
+        )
+
+
+def test_d1_a_kelvin_sign_host_is_refused_at_the_report(world: LessonWorld) -> None:
+    run_id = world.settle("2026-12-01T15:00:00Z")
+    find = {"query_id": _budget_query(world, run_id), "url": KELVIN_URL, "last_modified": EARLIER}
+    code, details = world.refused(
+        "prep.gaps.report", {"run_id": run_id, "finds": [find]}, client=GROK_CLIENT
+    )
+    assert (code, details) == ("invalid_request", ["sharepoint_url"])
+    assert world.rows(prep_gap_reports) == []
+
+
+def test_d1_a_poisoned_stored_report_cannot_stop_the_pass(world: LessonWorld) -> None:
+    run_id = world.settle("2026-12-01T15:00:00Z")
+    _poisoned_report(world, run_id, KELVIN_URL)
+    counts = world.lessons_pass()
+    # The application's own rule drops the find: nothing reaches the CHECK.
+    assert counts.get("refused_rows", 0) == 0
+    assert [lesson for lesson in world.lessons() if lesson["kind"] == "prefer_source"] == []
+    assert world.topic_lesson()["status"] == "active"  # the rest of the pass ran
+    assert world.lessons_pass().get("refused_rows", 0) == 0  # and every later one
+
+
+def test_d1_a_row_the_database_refuses_is_skipped_and_the_pass_commits(
+    world: LessonWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defence in depth: were the application's rule ever to drift from the CHECK
+    again, the refused row is counted and skipped in its own savepoint."""
+    import my_pa.application.prep_lessons as application
+    import my_pa.domain.meeting.prep_lessons as domain
+
+    monkeypatch.setattr(application, "sharepoint_url_allowed", lambda url: True)
+    monkeypatch.setattr(domain, "sharepoint_url_allowed", lambda url: True)
+    run_id = world.settle("2026-12-01T15:00:00Z")
+    _poisoned_report(world, run_id, KELVIN_URL)
+    sweep = world.sweep()
+    report = sweep.sweep(world.mine)
+    assert report.counts["refused_rows"] == 1
+    assert report.refused == [
+        {
+            "identity": report.refused[0]["identity"],
+            "kind": "prefer_source",
+            "constraint": "a_prep_lesson_payload_is_structured",
+        }
+    ]
+    kinds = {lesson["kind"] for lesson in world.lessons()}
+    assert "prefer_source" not in kinds
+    assert {"require_topic", "boost_term"} <= kinds  # the rest of the pass committed
+    assert world.topic_lesson()["status"] == "active"
+    assert world.events("created") == len(world.lessons())
+
+
+def test_d3_a_lesson_whose_held_set_would_overflow_is_dropped_holding_the_newest(
+    world: LessonWorld,
+) -> None:
+    from my_pa.domain.meeting.prep_lessons import MAX_HELD_GRADE_IDS
+
+    world.settle("2026-12-01T15:00:00Z")
+    world.lessons_pass()
+    topic = world.topic_lesson()
+    held = list(topic["held_grade_ids"])
+    filler = [f"pgrd_filler{n:08d}" for n in range(MAX_HELD_GRADE_IDS - len(held))]
+    with world.engine.begin() as connection:
+        connection.execute(
+            update(prep_lessons)
+            .where(prep_lessons.c.lesson_id == topic["lesson_id"])
+            .values(held_grade_ids=[*filler, *held])
+        )
+    # A second Meeting confirms it: its grade ids would push the set past the cap.
+    later = world.settle("2026-12-02T15:00:00Z")
+    later_grades = {g["grade_id"] for g in world.grades() if g["run_id"] == later}
+    counts = world.lessons_pass()
+    ended = _lesson(world, topic["lesson_id"])
+    assert (ended["status"], ended["end_reason"]) == ("expired", "held_overflow")
+    assert len(ended["held_grade_ids"]) == MAX_HELD_GRADE_IDS
+    assert later_grades <= set(ended["held_grade_ids"])  # the newest are kept
+    assert counts["lessons_dropped"] >= 1
+    # Never recreated from the grades it held: the veto/revert rule is intact.
+    world.lessons_pass()
+    topics = [lesson for lesson in world.lessons() if lesson["kind"] == "require_topic"]
+    assert [t["lesson_id"] for t in topics] == [topic["lesson_id"]]
+
+
+def test_d2_d4_the_plan_names_each_activation_and_never_ranks_by_withheld_terms(
+    world: LessonWorld,
+) -> None:
+    start = datetime(2026, 12, 1, 15, tzinfo=UTC)
+    world.settle("2026-12-01T15:00:00Z")
+    world.place("task_before0001", "Budget overrun", start - timedelta(days=3))
+    world.lessons_pass()
+    active = {
+        lesson["lesson_id"]: lesson for lesson in world.lessons() if lesson["status"] == "active"
+    }
+    boosts = [i for i, lesson in active.items() if lesson["kind"] == "boost_term"]
+    assert boosts
+    world.apply = True
+    upcoming = str(world.meeting("2026-12-10T15:00:00Z")["meeting_id"])
+    granted = world.ok("prep.plan.read", {"meeting_id": upcoming}, client=GROK_CLIENT)
+    for entry in granted["lessons_applied"]:
+        stamped = active[entry["lesson_id"]]["activated_at"]
+        assert entry["activated_at"] == stamped.isoformat(timespec="milliseconds").replace(
+            "+00:00", "Z"
+        )
+    assert {e["change"] for e in granted["lessons_applied"]} >= {"ranked_up"}
+    withheld = world.ok(
+        "prep.plan.read",
+        {"meeting_id": upcoming},
+        client=GROK_CLIENT,
+        withhold=("meetings.record.read",),
+    )
+    changes = {entry["change"] for entry in withheld["lessons_applied"]}
+    assert not changes & {"ranked_up", "ranked_down"}
+    world.apply = False
+    off = world.ok(
+        "prep.plan.read",
+        {"meeting_id": upcoming},
+        client=GROK_CLIENT,
+        withhold=("meetings.record.read",),
+    )
+    assert [t["topic_id"] for t in withheld["topics"]] == [t["topic_id"] for t in off["topics"]]

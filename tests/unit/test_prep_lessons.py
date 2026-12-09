@@ -14,6 +14,8 @@ from typing import Any
 
 import pytest
 
+from my_pa.application.meeting_prep import apply_lessons
+from my_pa.contracts.ports import PrepLessonRecord
 from my_pa.domain.meeting.prep_lessons import (
     LessonKind,
     LessonPayloadError,
@@ -411,3 +413,67 @@ def test_ranking_is_stable_and_only_reorders() -> None:
     assert sorted(order) == [0, 1, 2, 3]
     assert order == [1, 2, 3, 0]
     assert rank_by_terms(texts, boost=[], demote=[]) == [0, 1, 2, 3]
+
+
+# ----------------------------------------------------------------- apply (D-2, D-4)
+
+
+def _plan() -> dict[str, Any]:
+    return {
+        "topics": [
+            {"topic_id": "tp_a", "text": "crane pad decision"},
+            {"topic_id": "tp_b", "text": "budget overrun on the slab"},
+        ],
+        "myp_searches": {"semantic": {"results": [{"topic_id": "tp_a"}, {"topic_id": "tp_b"}]}},
+        "carry_forward": {},
+        "sharepoint_queries": [],
+        "versions": {},
+    }
+
+
+def _active(kind: LessonKind, payload: dict[str, Any], activated: datetime) -> Any:  # noqa: ANN401
+    return PrepLessonRecord(
+        lesson_id=f"plsn_{kind.value.replace('_', '')}0000",
+        identity_sha256="c" * 64,
+        scope="global",
+        scope_key="global",
+        kind=kind.value,
+        payload=payload,
+        status="active",
+        grade_ids=("pgrd_0123456789abcdef",),
+        evidence=(),
+        confirmations=1,
+        revision=2,
+        created_at=START,
+        last_confirmed_at=START,
+        expires_at=START + timedelta(days=90),
+        activated_at=activated,
+    )
+
+
+def test_d2_an_applied_entry_names_its_activation_so_a_re_activation_is_a_new_plan() -> None:
+    first = _active(LessonKind.BOOST_TERM, {"term": "budget"}, START)
+    again = replace(first, activated_at=START + timedelta(days=3))
+    one, two = apply_lessons(_plan(), [first]), apply_lessons(_plan(), [again])
+    assert one["lessons_applied"] == [
+        {
+            "lesson_id": first.lesson_id,
+            "activated_at": "2026-12-01T15:00:00.000Z",
+            "change": "ranked_up",
+        }
+    ]
+    # Same lessons, same statuses, another activation: another document, so
+    # `prep.plan.read` mints a new version rather than reusing the old one.
+    assert one != two
+
+
+def test_d4_without_the_grant_withheld_terms_never_re_rank_the_plan() -> None:
+    boost = _active(LessonKind.BOOST_TERM, {"term": "budget"}, START)
+    demote = _active(LessonKind.DEMOTE_TERM, {"term": "crane"}, START)
+    granted = apply_lessons(_plan(), [boost, demote])
+    assert [t["topic_id"] for t in granted["topics"]] == ["tp_b", "tp_a"]
+    assert {e["change"] for e in granted["lessons_applied"]} == {"ranked_up", "ranked_down"}
+    withheld = apply_lessons(_plan(), [boost, demote], terms=False)
+    assert withheld["topics"] == _plan()["topics"]  # the default order
+    assert withheld["myp_searches"] == _plan()["myp_searches"]
+    assert withheld["lessons_applied"] == []

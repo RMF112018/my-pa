@@ -516,3 +516,27 @@ the step or touches the communications poll.
 - **Remove the schema:** downgrade one revision. The downgrade deletes undecided
   semantic signals itself. It refuses with `restrict_violation`, deleting
   nothing, while any semantic signal is confirmed or dismissed.
+
+## Derived mail subjects (adding a prefix)
+
+`DERIVED_MAIL_SUBJECTS` in `domain/search/semantic_sources.py` marks the owner's own
+automated mail (briefings, logs) as derived, so `knowledge.semantic_search` hides it
+unless `include_derived` is true. The rule is applied when a message is indexed, so a
+new prefix does not touch rows indexed before it. Re-indexing everything for a flag
+(a `CHUNKING_VERSION` bump) is not worth it; flip the flag in place instead. The index
+is derived data, and the flag is the only column this changes:
+
+```sql
+-- check first: count what would change
+SELECT count(DISTINCT c.source_id)
+FROM knowledge.embedding_chunks c
+JOIN knowledge.communication_messages m ON m.message_id = c.source_id
+WHERE c.source_kind = 'communication_message' AND NOT c.derived
+  AND lower(btrim(regexp_replace(m.subject, '^(\s*(re|fw|fwd)\s*:\s*)+', '', 'i')))
+      ~ '^(daily comms briefing|pcc daily briefing|today''s briefing|abacus ai agent:)';
+-- then the same predicate with UPDATE knowledge.embedding_chunks c SET derived = true
+-- FROM knowledge.communication_messages m WHERE m.message_id = c.source_id AND ...
+```
+
+The constraint-signal and semantic-signal sweeps use the same rule
+(`is_derived_mail`) and now skip these briefings as `skipped_derived`.

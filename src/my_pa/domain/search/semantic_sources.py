@@ -97,6 +97,12 @@ DERIVED_MAIL_SUBJECTS: Final = (
     "sharepoint index update",
     "update proposals",
     "daily executive briefing",
+    # The owner's AI assistants mail their own briefings into the mailbox, most of
+    # them with no sender recorded, so the subject is the only handle.
+    "daily comms briefing",
+    "pcc daily briefing",
+    "today's briefing",
+    "abacus ai agent:",
 )
 
 #: Subject prefixes of calendar protocol mail, never indexed (the same prefixes the

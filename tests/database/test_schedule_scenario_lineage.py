@@ -722,8 +722,8 @@ def predeploy_role(rt: ScheduleRuntime) -> Iterator[str]:
     grants.append(f"GRANT SELECT ON knowledge.smoke_fixture_retirements TO {role}")
     rt.execute(f"CREATE ROLE {role} NOLOGIN")
     try:
-        for grant in grants:
-            rt.execute(grant)
+        for statement in grants:
+            rt.execute(statement)
         yield role
     finally:
         rt.execute(f"DROP OWNED BY {role}")

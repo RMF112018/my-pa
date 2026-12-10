@@ -53,6 +53,7 @@ from sqlalchemy import (
     insert,
     literal,
     literal_column,
+    or_,
     select,
     tuple_,
 )
@@ -62,15 +63,19 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection
 from sqlalchemy.sql import ColumnElement, Select
 
+from my_pa.contracts.ports import EntityLinkReadRepository
 from my_pa.domain.search.entity_links import (
     INDEX_TEXT_KINDS,
     LINKED_KINDS,
     RESOLVERS,
     DirectoryEntry,
+    EntityLinkRow,
+    EntityLinkSubject,
     KeyKind,
     KindCoverage,
     Link,
     LinkMethod,
+    LinkPosition,
     LinkRole,
     Record,
     SourceInput,
@@ -87,6 +92,7 @@ from my_pa.infrastructure.persistence.principal_scope import (
     principal_scoped,
 )
 from my_pa.infrastructure.persistence.tables import (
+    communication_messages,
     communication_participants,
     embedding_chunks,
     entities,
@@ -97,6 +103,7 @@ from my_pa.infrastructure.persistence.tables import (
     meeting_attendees,
     meeting_note_versions,
     meeting_transcripts,
+    meetings,
     project_constraint_parties,
     source_entity_link_states,
     source_entity_links,
@@ -104,7 +111,7 @@ from my_pa.infrastructure.persistence.tables import (
     standup_list_snapshots,
 )
 
-__all__ = ["FINGERPRINTS", "LOADERS", "Loader", "SqlEntityLinkStore"]
+__all__ = ["FINGERPRINTS", "LOADERS", "Loader", "SqlEntityLinkReads", "SqlEntityLinkStore"]
 
 links_table = source_entity_links
 states = source_entity_link_states
@@ -895,3 +902,242 @@ class SqlEntityLinkStore:
             )
             for kind in _KIND_VALUES
         ]
+
+
+# --- WP-ELR-2a: the read consumer ------------------------------------------------------
+
+
+def _bounded(text: str | None, limit: int) -> str | None:
+    """`text` with whitespace collapsed, at most `limit` characters (an ellipsis
+    included), or `None` when nothing is left."""
+    flat = " ".join((text or "").split())
+    if not flat:
+        return None
+    if len(flat) <= limit:
+        return flat
+    return flat[: limit - 1].rstrip() + "…"
+
+
+#: The kinds whose source carries a cheap human label, and the meeting-keyed ones.
+_MAIL: Final = SemanticSourceKind.COMMUNICATION_MESSAGE.value
+_MEETING_KEYED: Final = frozenset(
+    {
+        SemanticSourceKind.MEETING.value,
+        SemanticSourceKind.MEETING_NOTE.value,
+        SemanticSourceKind.MEETING_PREP.value,
+    }
+)
+_TRANSCRIPT: Final = SemanticSourceKind.MEETING_TRANSCRIPT.value
+
+
+class SqlEntityLinkReads(EntityLinkReadRepository):
+    """`EntityLinkReadRepository` on one transaction's connection (WP-ELR-2a).
+
+    Reads `source_entity_links`, the entity directory (`entities`), the index's
+    `item_time` (`embedding_chunks`) for the order, and, for labels only, a
+    message's `subject` or a Meeting's `title`. Never a body.
+    """
+
+    def __init__(self, connection: Connection) -> None:
+        self._connection = connection
+
+    def subject(self, principal_id: str, entity_id: str) -> EntityLinkSubject | None:
+        row = self._connection.execute(
+            principal_scoped(
+                select(
+                    entities.c.entity_id,
+                    entities.c.display_name,
+                    entities.c.entity_type,
+                    entities.c.status,
+                ).where(entities.c.entity_id == entity_id),
+                entities,
+                capture_context(principal_id),
+            )
+        ).first()
+        if row is None:
+            return None
+        return EntityLinkSubject(
+            entity_id=row.entity_id,
+            display_name=row.display_name,
+            entity_type=row.entity_type,
+            status=row.status,
+        )
+
+    def _filtered(
+        self,
+        principal_id: str,
+        entity_id: str,
+        source_kind: str | None,
+        roles: Sequence[str],
+        *columns: ColumnElement[Any],
+    ) -> Select[Any]:
+        statement = principal_scoped(
+            select(*columns), links_table, capture_context(principal_id)
+        ).where(links_table.c.entity_id == entity_id, links_table.c.role.in_(list(roles)))
+        if source_kind is not None:
+            statement = statement.where(links_table.c.source_kind == source_kind)
+        return statement
+
+    def counts(
+        self,
+        principal_id: str,
+        entity_id: str,
+        *,
+        source_kind: str | None,
+        roles: Sequence[str],
+    ) -> tuple[tuple[str, str, int], ...]:
+        if not roles:
+            return ()
+        statement = (
+            self._filtered(
+                principal_id,
+                entity_id,
+                source_kind,
+                roles,
+                links_table.c.source_kind,
+                links_table.c.role,
+                func.count().label("links"),
+            )
+            .group_by(links_table.c.source_kind, links_table.c.role)
+            .order_by(links_table.c.source_kind, links_table.c.role)
+        )
+        return tuple(
+            (row.source_kind, row.role, int(row.links))
+            for row in self._connection.execute(statement)
+        )
+
+    def page(
+        self,
+        principal_id: str,
+        entity_id: str,
+        *,
+        source_kind: str | None,
+        roles: Sequence[str],
+        after: LinkPosition | None,
+        limit: int,
+        label_kinds: frozenset[str],
+        label_chars: int,
+    ) -> tuple[EntityLinkRow, ...]:
+        if not roles or limit < 1:
+            return ()
+        # The source's newest indexed item time: one primary-key prefix probe each.
+        item_time = (
+            select(func.max(chunks.c.item_time))
+            .where(
+                matching_partition_criterion(chunks, links_table),
+                chunks.c.source_kind == links_table.c.source_kind,
+                chunks.c.source_id == links_table.c.source_id,
+            )
+            .scalar_subquery()
+        )
+        linked = self._filtered(
+            principal_id,
+            entity_id,
+            source_kind,
+            roles,
+            links_table.c.source_kind,
+            links_table.c.source_id,
+            links_table.c.role,
+            links_table.c.method,
+            item_time.label("item_time"),
+        ).subquery("linked")
+        key = tuple_(linked.c.source_kind, linked.c.source_id, linked.c.role)
+        statement = select(linked)
+        if after is not None:
+            later = key > tuple_(
+                literal(after.source_kind, Text),
+                literal(after.source_id, Text),
+                literal(after.role, Text),
+            )
+            if after.item_time is None:
+                statement = statement.where(linked.c.item_time.is_(None), later)
+            else:
+                statement = statement.where(
+                    or_(
+                        linked.c.item_time < after.item_time,
+                        linked.c.item_time.is_(None),
+                        and_(linked.c.item_time == after.item_time, later),
+                    )
+                )
+        rows = self._connection.execute(
+            statement.order_by(
+                linked.c.item_time.desc().nulls_last(),
+                linked.c.source_kind,
+                linked.c.source_id,
+                linked.c.role,
+            ).limit(limit)
+        ).all()
+        labels = self._labels(
+            principal_id,
+            [(row.source_kind, row.source_id) for row in rows if row.source_kind in label_kinds],
+        )
+        return tuple(
+            EntityLinkRow(
+                source_kind=row.source_kind,
+                source_id=row.source_id,
+                role=row.role,
+                method=row.method,
+                item_time=row.item_time,
+                label=_bounded(labels.get((row.source_kind, row.source_id)), label_chars),
+            )
+            for row in rows
+        )
+
+    def _labels(
+        self, principal_id: str, sources: Sequence[tuple[str, str]]
+    ) -> dict[tuple[str, str], str]:
+        """A message's subject, a Meeting's (or its note's, prep's or transcript's) title."""
+        context = capture_context(principal_id)
+        mail = sorted({source_id for kind, source_id in sources if kind == _MAIL})
+        meeting_ids = sorted({source_id for kind, source_id in sources if kind in _MEETING_KEYED})
+        transcript_ids = sorted({source_id for kind, source_id in sources if kind == _TRANSCRIPT})
+        found: dict[tuple[str, str], str] = {}
+        if mail:
+            messages = communication_messages
+            for row in self._connection.execute(
+                principal_scoped(
+                    select(messages.c.message_id, messages.c.subject).where(
+                        messages.c.message_id.in_(mail)
+                    ),
+                    messages,
+                    context,
+                )
+            ):
+                if row.subject:
+                    found[(_MAIL, row.message_id)] = row.subject
+        titles: dict[str, str] = {}
+        if meeting_ids:
+            for row in self._connection.execute(
+                principal_scoped(
+                    select(meetings.c.meeting_id, meetings.c.title).where(
+                        meetings.c.meeting_id.in_(meeting_ids)
+                    ),
+                    meetings,
+                    context,
+                )
+            ):
+                titles[row.meeting_id] = row.title
+        for kind, source_id in sources:
+            if kind in _MEETING_KEYED and source_id in titles:
+                found[(kind, source_id)] = titles[source_id]
+        if transcript_ids:
+            transcripts = meeting_transcripts
+            for row in self._connection.execute(
+                principal_scoped(
+                    select(transcripts.c.transcript_id, meetings.c.title)
+                    .select_from(
+                        transcripts.join(
+                            meetings,
+                            and_(
+                                matching_partition_criterion(meetings, transcripts),
+                                meetings.c.meeting_id == transcripts.c.meeting_id,
+                            ),
+                        )
+                    )
+                    .where(transcripts.c.transcript_id.in_(transcript_ids)),
+                    transcripts,
+                    context,
+                )
+            ):
+                found[(_TRANSCRIPT, row.transcript_id)] = row.title
+        return found

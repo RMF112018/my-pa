@@ -19,8 +19,10 @@ from my_pa.domain.identity.operation import Capability
 #: v29 is PREPLOOP WP4's six review names; v30 is PREPLOOP WP5/WP6's five gap,
 #: lesson and trend names (the lesson veto is control-plane excluded); v31 and
 #: v32 are reserved for WP-ELR-2 and WP-ELR-3 (not on main at this writing);
-#: v33 is WP-RMNT-1's three notebook transcription names.
-CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v33"
+#: v33 is WP-RMNT-1's three notebook transcription names; v34 is v33 plus
+#: WP-ELR-2a's `knowledge.entity_links.read` (it ships after v33 is live, so it
+#: takes the next number rather than reserved v31).
+CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v34"
 
 
 class ChatLLMCapabilityClass(StrEnum):
@@ -195,6 +197,9 @@ _DATA_REQUIRED: Final[frozenset[Capability]] = frozenset(
         Capability.NOTEBOOKS_TRANSCRIPTION_PENDING,
         Capability.NOTEBOOKS_TRANSCRIPTION_PAGES,
         Capability.NOTEBOOKS_TRANSCRIPTION_SUBMIT,
+        # chatllm-data-v34 (WP-ELR-2a): one entity's derived source links --
+        # identical for all four clients (grant parity).
+        Capability.KNOWLEDGE_ENTITY_LINKS_READ,
         Capability.REPORTS_BEGIN_CYCLE,
         Capability.REPORTS_COMMIT,
         Capability.REPORTS_LATEST,

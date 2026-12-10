@@ -75,6 +75,7 @@ from my_pa.contracts.ports import (
     ContinuityReadRepository,
     EnrollmentRepository,
     EntitiesRepository,
+    EntityLinkReadRepository,
     EvidenceUnavailableError,
     GoodNotesSemanticRepository,
     IngestionRepository,
@@ -193,6 +194,7 @@ from my_pa.infrastructure.persistence.enrollment import (
 )
 from my_pa.infrastructure.persistence.entity import SqlEntityRepository
 from my_pa.infrastructure.persistence.entity_identity_history import SqlIdentityHistoryQuery
+from my_pa.infrastructure.persistence.entity_links import SqlEntityLinkReads
 from my_pa.infrastructure.persistence.entity_proposal_review import (
     decide_ledger_dispositions,
     entity_proposal_review_case,
@@ -1563,6 +1565,11 @@ class SqlAlchemyUnitOfWork(UnitOfWork):
     def prep_lessons(self) -> PrepLessonRepository:
         """Gap searches, gap reports, lessons and lesson events (PREPLOOP WP5/WP6)."""
         return SqlPrepLessonRepository(self._open)
+
+    @property
+    def entity_links(self) -> EntityLinkReadRepository:
+        """One entity's derived source links, read only (WP-ELR-2a)."""
+        return SqlEntityLinkReads(self._open)
 
     @property
     def ingestion(self) -> IngestionRepository:

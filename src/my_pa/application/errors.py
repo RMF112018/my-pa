@@ -1047,6 +1047,12 @@ class SafeDetail(StrEnum):
     PAGES = "pages"
     #: A page named is not one of the read's ink pages.
     NOT_INK_PAGE = "not_ink_page"
+    #: WP-ELR-2a: `knowledge.semantic_search`'s entity filter and the fields of
+    #: `knowledge.entity_links.read`. `ENTITY_ID`, `LIMIT` and `CURSOR` are reused.
+    ENTITY_IDS = "entity_ids"
+    LINK_ROLES = "link_roles"
+    ROLES = "roles"
+    SOURCE_KIND = "source_kind"
 
 
 #: The complete set of sentences a public error may carry. Flat on purpose: a

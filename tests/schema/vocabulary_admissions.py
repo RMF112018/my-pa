@@ -175,6 +175,9 @@ CAPABILITY_ADMISSIONS: Final[Mapping[str, tuple[str, frozenset[str]]]] = Mapping
                 }
             ),
         ),
+        # WP-ELR-2a: the entity link read revision. The domain declares the name
+        # in the same change.
+        "entity_links_read": ("e9c043e18778", frozenset({"knowledge.entity_links.read"})),
     }
 )
 

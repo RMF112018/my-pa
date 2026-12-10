@@ -110,6 +110,12 @@ from my_pa.application.communications_status_overrides import (
 from my_pa.application.communications_status_overrides import (
     SETTABLE_STATUS_VALUES as OVERRIDE_SETTABLE_STATUS_VALUES,
 )
+from my_pa.application.entity_link_reads import DEFAULT_LIMIT as ENTITY_LINKS_DEFAULT_LIMIT
+from my_pa.application.entity_link_reads import (
+    MAX_CURSOR_CHARACTERS as ENTITY_LINKS_MAX_CURSOR_CHARACTERS,
+)
+from my_pa.application.entity_link_reads import MAX_LIMIT as ENTITY_LINKS_MAX_LIMIT
+from my_pa.application.entity_link_reads import EntityLinksReadRequest
 from my_pa.application.errors import (
     ApplicationError,
     InvalidRequestError,
@@ -231,6 +237,7 @@ from my_pa.application.record_lineage import (
     RelatedReadRequest,
 )
 from my_pa.application.semantic_search import DEFAULT_LIMIT as SEMANTIC_DEFAULT_LIMIT
+from my_pa.application.semantic_search import MAX_ENTITY_IDS as SEMANTIC_MAX_ENTITY_IDS
 from my_pa.application.semantic_search import MAX_LIMIT as SEMANTIC_MAX_LIMIT
 from my_pa.application.semantic_search import MAX_QUERY_CHARS as SEMANTIC_MAX_QUERY_CHARS
 from my_pa.application.semantic_search import SEARCHABLE_KINDS, SemanticSearchRequest
@@ -659,6 +666,7 @@ from my_pa.domain.schedule.p6_reads import (
 from my_pa.domain.schedule.plane import is_intake_name_key
 from my_pa.domain.schedule.scenario.model import MAX_CHANGE_SET_OPS, VersionLabel
 from my_pa.domain.schedule.scenario.snapshot import MAX_MINUTES_PER_SOURCE_UNIT
+from my_pa.domain.search.entity_links import LINKED_KINDS, LinkRole
 from my_pa.domain.search.query import MAX_QUERY_CHARACTERS, SearchQuery, SearchQueryError
 from my_pa.domain.situation.continuity import (
     ClosureEvidenceKind,
@@ -781,6 +789,7 @@ __all__ = [
     "ReadCapture",
     "ReadCommitment",
     "ReadCommunications",
+    "ReadEntityLinks",
     "ReadGoodNotes",
     "ReadIntelligenceArtifact",
     "ReadKnowledge",
@@ -15532,6 +15541,22 @@ class ReadMeetingRecords:
         )
 
 
+#: WP-ELR-2a: the link roles a consumer may name (`knowledge.semantic_search`'s
+#: `link_roles`, `knowledge.entity_links.read`'s `roles`).
+_LINK_ROLES_SCHEMA: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "type": "array",
+        "minItems": 1,
+        "uniqueItems": True,
+        "items": {"type": "string", "enum": [role.value for role in LinkRole]},
+        "description": (
+            "Only links in these roles. Absent is every role except `mention` "
+            "(text mentions are noisier: about half sit in distribution lists and digests)."
+        ),
+    }
+)
+
+
 @dataclass(frozen=True, slots=True)
 class SemanticSearch:
     """Search your own sources by meaning (not keywords): best passage per source.
@@ -15551,6 +15576,12 @@ class SemanticSearch:
     local model is off or asleep the answer is `unavailable` with
     `use_keyword_search`: use `communications.search`, `meetings.search`,
     `constraints.search`, `tasks.search` or `knowledge.assertions.search` instead.
+    `entity_ids` keeps only sources linked to any of those entities (by the
+    derived source entity links) under `link_roles`; the default roles are every
+    participant role (sender, recipient, cc, attendee, organizer, speaker,
+    member, author, bic, responsible) and leave out `mention`, which you must
+    name to include. Kinds that carry no links are then listed in
+    `excluded_kinds` as `not_linkable`.
     """
 
     capability: ClassVar[Capability] = Capability.KNOWLEDGE_SEMANTIC_SEARCH
@@ -15594,6 +15625,15 @@ class SemanticSearch:
                 "maximum": SEMANTIC_MAX_LIMIT,
                 "default": SEMANTIC_DEFAULT_LIMIT,
             },
+            "entity_ids": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": SEMANTIC_MAX_ENTITY_IDS,
+                "uniqueItems": True,
+                "items": _meeting_id_schema(IdKind.ENTITY, "An entity id (`ent_...`)."),
+                "description": "Only sources linked to any of these entities.",
+            },
+            "link_roles": _LINK_ROLES_SCHEMA,
         }
     )
 
@@ -15604,6 +15644,8 @@ class SemanticSearch:
     to_utc: datetime | None = None
     include_derived: bool = False
     limit: int = SEMANTIC_DEFAULT_LIMIT
+    entity_ids: tuple[str, ...] | None = None
+    link_roles: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         self.search_request()
@@ -15618,6 +15660,73 @@ class SemanticSearch:
             to_utc=self.to_utc,
             include_derived=self.include_derived,
             limit=self.limit,
+            entity_ids=self.entity_ids,
+            link_roles=self.link_roles,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ReadEntityLinks:
+    """One entity's derived source links: which mail, Meetings, notes, transcripts,
+    Constraints, standup items and other indexed sources name it, and how.
+
+    Answers the entity (`display_name`, `entity_type`, `status`; `not_found` if
+    it is not yours), `counts` (total, `by_role`, `by_source_kind`) of the links
+    this read pages through, and `links`: newest source first, each with
+    `source_kind`, `source_id`, `role` (sender, recipient, cc, attendee,
+    organizer, speaker, member, bic, responsible, mention, ...), `method`
+    (email_exact, name_exact, alias_exact), `item_time`, and a `label` (a mail
+    subject or Meeting title, at most 120 characters) only where you also hold
+    that kind's read. Metadata only, never body text. `roles` defaults to every
+    role except `mention`; text mentions are noisier (about half sit in
+    distribution lists and digests), so name `mention` to include them. Pass
+    `next_cursor` back as `cursor` for the next page. Open a source with its own
+    read (`communications.read`, `meetings.read`, ...).
+    """
+
+    capability: ClassVar[Capability] = Capability.KNOWLEDGE_ENTITY_LINKS_READ
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "entity_id": _meeting_id_schema(IdKind.ENTITY, "The entity (`ent_...`)."),
+            "source_kind": {
+                "type": "string",
+                "enum": [kind.value for kind in LINKED_KINDS],
+                "description": "Only links of this source kind; absent is every kind.",
+            },
+            "roles": _LINK_ROLES_SCHEMA,
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": ENTITY_LINKS_MAX_LIMIT,
+                "default": ENTITY_LINKS_DEFAULT_LIMIT,
+            },
+            "cursor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": ENTITY_LINKS_MAX_CURSOR_CHARACTERS,
+                "description": "The previous page's `next_cursor`.",
+            },
+        }
+    )
+
+    entity_id: str
+    source_kind: str | None = None
+    roles: tuple[str, ...] | None = None
+    limit: int = ENTITY_LINKS_DEFAULT_LIMIT
+    cursor: str | None = None
+
+    def __post_init__(self) -> None:
+        self.read_request()
+
+    def read_request(self) -> EntityLinksReadRequest:
+        """The validated request this command states."""
+        return EntityLinksReadRequest.build(
+            entity_id=self.entity_id,
+            source_kind=self.source_kind,
+            roles=self.roles,
+            limit=self.limit,
+            cursor=self.cursor,
         )
 
 
@@ -22712,6 +22821,7 @@ type Command = (
     | AttachMeetingTranscript
     | ReadMeetingRecords
     | SemanticSearch
+    | ReadEntityLinks
     | PackStandupSignals
     | ListStandupSignals
     | ReviewStandupSignals

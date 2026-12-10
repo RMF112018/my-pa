@@ -335,6 +335,7 @@ from my_pa.application.commands import (
     ReadConstraintOverview,
     ReadConstraintSyncDelta,
     ReadConstraintSyncState,
+    ReadEntityLinks,
     ReadGoodNotes,
     ReadGoverningScheduleBaseline,
     ReadIntelligenceArtifact,
@@ -554,6 +555,7 @@ from my_pa.application.entity_governance import (
 from my_pa.application.entity_governance import (
     ProposedEvidence as EntityProposedEvidence,
 )
+from my_pa.application.entity_link_reads import LABEL_SOURCES, read_entity_links
 from my_pa.application.entity_reenrichment import (
     TRIGGERS_BY_MUTATION_CAPABILITY,
     ProductionReenrichmentCaller,
@@ -18769,6 +18771,38 @@ class ApplicationService:
         )
         return _Result(payload=payload, disclosure=disclosure)
 
+    # ---- entity links (WP-ELR-2a) --------------------------------------------------
+
+    def _knowledge_entity_links_read(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        command: ReadEntityLinks,
+    ) -> _Result:
+        """`knowledge.entity_links.read`: one owned entity's derived source links.
+
+        The grant re-check first, then the labels' per-kind admission (a label is
+        a subject or title, shown only where the caller may read that kind), then
+        the read, in the caller's own partition.
+        """
+        grants = authorization.capability_grants
+        require_read_grant(grants, command.capability)
+        labels = admit_kinds(
+            LABEL_SOURCES,
+            served=self.available_capabilities,
+            grants=grants,
+            remote=knowledge_is_remote(authorization),
+        )
+        payload = read_entity_links(
+            unit_of_work.entity_links,
+            authorization.principal.principal_id,
+            command.read_request(),
+            labels=frozenset(labels.searched),
+        )
+        # Derived rows (exact-rule links), never source text.
+        disclosure = unenrolled_disclosure(authorization.at)
+        return _Result(payload=payload, disclosure=disclosure)
+
     # ---- standup update signals (WP-SUS-2) -----------------------------------------
 
     def _standup_store(self) -> Callable[[], AbstractContextManager[StandupSignalStore]]:
@@ -21478,6 +21512,7 @@ _HANDLERS: Final[Mapping[Capability, Callable[..., _Result]]] = MappingProxyType
         Capability.MEETINGS_RECORD_READ: ApplicationService._meetings_record_read,
         # WP-LMR-2: no switch; the local model absent or asleep is `unavailable`.
         Capability.KNOWLEDGE_SEMANTIC_SEARCH: ApplicationService._knowledge_semantic_search,
+        Capability.KNOWLEDGE_ENTITY_LINKS_READ: ApplicationService._knowledge_entity_links_read,
         Capability.STANDUP_SIGNALS_PACK: ApplicationService._standup_signals_pack,
         Capability.STANDUP_SIGNALS_LIST: ApplicationService._standup_signals_list,
         Capability.STANDUP_SIGNALS_REVIEW: ApplicationService._standup_signals_review,

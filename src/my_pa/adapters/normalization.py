@@ -285,6 +285,7 @@ from my_pa.application.commands import (
     ReadConstraintOverview,
     ReadConstraintSyncDelta,
     ReadConstraintSyncState,
+    ReadEntityLinks,
     ReadGoodNotes,
     ReadGoverningScheduleBaseline,
     ReadIntelligenceArtifact,
@@ -3044,14 +3045,15 @@ def _read_meeting_records(payload: Mapping[str, Any]) -> Command:
 
 
 def _semantic_search(payload: Mapping[str, Any]) -> Command:
-    """`knowledge.semantic_search` (WP-LMR-2): instants become `datetime`, the kinds a tuple."""
+    """`knowledge.semantic_search` (WP-LMR-2): instants become `datetime`, the arrays tuples."""
     converted = dict(payload)
     for name in ("from_utc", "to_utc"):
         if name in converted:
             converted[name] = _meeting_instant(converted[name])
-    supplied = converted.get("source_kinds")
-    if isinstance(supplied, list):
-        converted["source_kinds"] = tuple(supplied)
+    for name in ("source_kinds", "entity_ids", "link_roles"):
+        supplied = converted.get(name)
+        if isinstance(supplied, list):
+            converted[name] = tuple(supplied)
     return SemanticSearch(**converted)
 
 
@@ -3061,6 +3063,12 @@ def _read_notebook_transcription_pages(payload: Mapping[str, Any]) -> Command:
     if isinstance(converted.get("pages"), list):
         converted["pages"] = tuple(converted["pages"])
     return ReadNotebookTranscriptionPages(**converted)
+def _read_entity_links(payload: Mapping[str, Any]) -> Command:
+    """`knowledge.entity_links.read` (WP-ELR-2a): the roles array becomes a tuple."""
+    converted = dict(payload)
+    if isinstance(converted.get("roles"), list):
+        converted["roles"] = tuple(converted["roles"])
+    return ReadEntityLinks(**converted)
 
 
 def _review_standup_signals(payload: Mapping[str, Any]) -> Command:
@@ -3497,6 +3505,7 @@ _BUILDERS: Mapping[Capability, Callable[[Mapping[str, Any]], Command]] = Mapping
         Capability.MEETINGS_TRANSCRIPT_ATTACH: _attach_meeting_transcript,
         Capability.MEETINGS_RECORD_READ: _read_meeting_records,
         Capability.KNOWLEDGE_SEMANTIC_SEARCH: _semantic_search,
+        Capability.KNOWLEDGE_ENTITY_LINKS_READ: _read_entity_links,
         Capability.STANDUP_SIGNALS_PACK: lambda payload: PackStandupSignals(**payload),
         Capability.STANDUP_SIGNALS_LIST: lambda payload: ListStandupSignals(**payload),
         Capability.STANDUP_SIGNALS_REVIEW: _review_standup_signals,

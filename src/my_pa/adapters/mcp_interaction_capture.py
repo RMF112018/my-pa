@@ -776,6 +776,9 @@ class _Body:
 #: answers the titles; `notebooks.transcription.submit`'s request carries the
 #: transcription (`text`, `note`, `person`). None of the earlier omitting bodies
 #: answers any of those six new keys.
+#: WP-ELR-2a: `knowledge.entity_links.read` answers mail subjects and Meeting
+#: titles as each link's `label` (a key no earlier omitting response answers, so
+#: their stored bodies are unchanged).
 _TEXT_OMITTED_REQUESTS: Final = frozenset(
     {
         "files.write_text",
@@ -801,6 +804,7 @@ _TEXT_OMITTED_RESPONSES: Final = frozenset(
         "prep.lessons.list",
         "notebooks.transcription.pending",
         "notebooks.transcription.pages",
+        "knowledge.entity_links.read",
     }
 )
 #: The keys whose values an omitting capability never stores.
@@ -821,6 +825,7 @@ _OMITTED_KEYS: Final = frozenset(
         "notebook_name",
         "note",
         "person",
+        "label",
     }
 )
 #: What an omitted file text becomes.

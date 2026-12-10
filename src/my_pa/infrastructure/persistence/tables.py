@@ -16237,6 +16237,9 @@ meeting_notebook_deliveries = Table(
 #: new ink set makes the next version and the older read `stale`. Mutable: the
 #: status moves as a client submits and (RMNT-2) the append step runs.
 NOTEBOOK_READ_STATUSES: Final = frozenset({"pending", "transcribed", "appended", "stale", "failed"})
+#: WP-RMNT-2: where an inserted Plaud summary came from (`external`: a notebook
+#: whose page 1 already carried one, inserted by hand; never rewritten).
+NOTEBOOK_SUMMARY_SOURCES: Final = frozenset({"note_version", "transcript_folder", "external"})
 
 meeting_notebook_reads = Table(
     "meeting_notebook_reads",
@@ -16265,6 +16268,12 @@ meeting_notebook_reads = Table(
     Column("export_attempted_at", DateTime(timezone=True)),
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
+    #: WP-RMNT-2 (`b5d9f3a7c218`): the transcription the append step put into
+    #: the notebook, the notebook pages it occupies (1-based) and when.
+    Column("appended_transcription_id", Text),
+    Column("appended_first_page", Integer),
+    Column("appended_page_count", Integer),
+    Column("appended_at", DateTime(timezone=True)),
     PrimaryKeyConstraint("read_id", name="meeting_notebook_reads_pkey"),
     _is_identifier("read_id", IdKind.NOTEBOOK_READ),
     _is_identifier("principal_id", IdKind.PRINCIPAL),
@@ -16315,6 +16324,26 @@ meeting_notebook_reads = Table(
         name="a_notebook_read_nas_refusal_is_a_token",
     ),
     CheckConstraint("updated_at >= created_at", name="a_notebook_read_updates_after_it_is_made"),
+    CheckConstraint(
+        "appended_transcription_id IS NULL OR appended_transcription_id ~ "
+        f"'^{IdKind.NOTEBOOK_TRANSCRIPTION.value}_{_IDENTIFIER_SUFFIX}$'",
+        name="a_notebook_read_append_is_an_identifier",
+    ),
+    CheckConstraint(
+        "(appended_transcription_id IS NULL) = (appended_first_page IS NULL) "
+        "AND (appended_first_page IS NULL) = (appended_page_count IS NULL) "
+        "AND (appended_page_count IS NULL) = (appended_at IS NULL)",
+        name="a_notebook_read_append_is_whole",
+    ),
+    CheckConstraint(
+        "appended_first_page IS NULL OR (appended_first_page BETWEEN 1 AND 1000 "
+        "AND appended_page_count BETWEEN 1 AND 60)",
+        name="a_notebook_read_append_range_is_bounded",
+    ),
+    CheckConstraint(
+        "status <> 'appended' OR appended_first_page IS NOT NULL",
+        name="an_appended_notebook_read_names_its_pages",
+    ),
     UniqueConstraint(
         "principal_id", "read_id", name="meeting_notebook_reads_principal_read_is_unique"
     ),
@@ -16449,6 +16478,88 @@ meeting_notebook_transcriptions = Table(
         ],
         ondelete="RESTRICT",
         name="a_notebook_transcription_belongs_to_a_read_of_its_principal",
+    ),
+)
+
+#: WP-RMNT-2 (`b5d9f3a7c218`): what my-pa wrote into one notebook (one row per
+#: cloud path of a Principal). `summary_page_ids` are the page ids of the Plaud
+#: summary pages it inserted in front (the pull does not number them), and
+#: `pending_page_ids` those of an insert under way (recorded before the upload,
+#: so a crash between upload and commit still leaves them known). A
+#: `blocked_reason` stops every further write to that notebook until the
+#: operator clears it (`ops/runbooks/meeting-notebook-reads.md`);
+#: `summary_blocked_reason` stops only the summary insert (a refusal of the
+#: summary rebuild never stops the transcription append).
+meeting_notebook_writes = Table(
+    "meeting_notebook_writes",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("remote_path", Text, nullable=False),
+    Column("meeting_id", Text, nullable=False),
+    Column("summary_page_ids", ARRAY(Text), nullable=False),
+    Column("pending_page_ids", ARRAY(Text), nullable=False),
+    Column("summary_sha256", Text),
+    Column("summary_source", Text),
+    Column("summary_document_id", Text),
+    Column("summary_inserted_at", DateTime(timezone=True)),
+    Column("blocked_reason", Text),
+    Column("blocked_at", DateTime(timezone=True)),
+    Column("summary_blocked_reason", Text),
+    Column("summary_blocked_at", DateTime(timezone=True)),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint("principal_id", "remote_path", name="meeting_notebook_writes_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("meeting_id", IdKind.MEETING),
+    CheckConstraint(
+        "length(remote_path) BETWEEN 2 AND 1024 AND remote_path LIKE '/%'",
+        name="a_notebook_write_remote_path_is_bounded",
+    ),
+    CheckConstraint(
+        "cardinality(summary_page_ids) <= 20 AND cardinality(pending_page_ids) <= 20 "
+        "AND array_position(summary_page_ids, NULL) IS NULL "
+        "AND array_position(pending_page_ids, NULL) IS NULL",
+        name="a_notebook_write_has_bounded_page_ids",
+    ),
+    CheckConstraint(
+        f"summary_sha256 IS NULL OR summary_sha256 ~ '{_MEETING_DIGEST}'",
+        name="a_notebook_write_summary_digest_is_sha256",
+    ),
+    CheckConstraint(
+        "(summary_sha256 IS NULL) = (summary_source IS NULL)",
+        name="a_notebook_write_summary_has_a_source",
+    ),
+    _one_of(
+        "summary_source",
+        NOTEBOOK_SUMMARY_SOURCES,
+        name="a_notebook_write_summary_source_is_known",
+    ),
+    CheckConstraint(
+        "summary_document_id IS NULL OR length(summary_document_id) BETWEEN 1 AND 128",
+        name="a_notebook_write_document_id_is_bounded",
+    ),
+    CheckConstraint(
+        "blocked_reason IS NULL OR blocked_reason ~ '^[a-z][a-z0-9_]{0,63}$'",
+        name="a_notebook_write_block_is_a_token",
+    ),
+    CheckConstraint(
+        "(blocked_reason IS NULL) = (blocked_at IS NULL)",
+        name="a_notebook_write_block_is_dated",
+    ),
+    CheckConstraint(
+        "summary_blocked_reason IS NULL OR summary_blocked_reason ~ '^[a-z][a-z0-9_]{0,63}$'",
+        name="a_notebook_write_summary_block_is_a_token",
+    ),
+    CheckConstraint(
+        "(summary_blocked_reason IS NULL) = (summary_blocked_at IS NULL)",
+        name="a_notebook_write_summary_block_is_dated",
+    ),
+    CheckConstraint("updated_at >= created_at", name="a_notebook_write_updates_after_it_is_made"),
+    ForeignKeyConstraint(
+        ["meeting_id", "principal_id"],
+        [f"{SCHEMA}.meetings.meeting_id", f"{SCHEMA}.meetings.principal_id"],
+        ondelete="RESTRICT",
+        name="a_notebook_write_belongs_to_a_meeting_of_its_principal",
     ),
 )
 

@@ -163,6 +163,16 @@ accept.
     for each new ink set (`application.meeting_notebook_reads`), with one
     counts-only `notebook_reads.run` line; a misconfigured workspace disables
     this step only (`notebook_reads.disabled`);
+  - the notebook write steps (WP-RMNT-2): `notebook_append`
+    (`MY_PA_NOTEBOOK_APPEND_ENABLED`) puts each `transcribed` read's
+    transcription at the end of its notebook, and `notebook_summary`
+    (`MY_PA_NOTEBOOK_SUMMARY_INSERT_ENABLED`) puts each delivered notebook's
+    own Plaud summary in front (`application.meeting_notebook_writes`); each
+    every `MY_PA_NOTEBOOK_WRITES_INTERVAL_SECONDS` (default 3600) under the
+    notebook lock, within `MY_PA_NOTEBOOK_WRITES_RUN_BUDGET_S`, with one
+    counts-only `notebook_append.run` / `notebook_summary.run` line; missing
+    fonts or a misconfigured workspace disable these steps only
+    (`notebook_writes.disabled`);
   - the standup snapshot step (`MY_PA_STANDUP_SNAPSHOTS_ENABLED`, WP-SUS-1):
     every `MY_PA_STANDUP_SNAPSHOTS_INTERVAL_SECONDS` (default 900, and at once
     on start), under its own lock (`STANDUP_SNAPSHOTS_LOCK_KEY`, the one
@@ -260,6 +270,7 @@ from my_pa.application.meeting_notebook_delivery import (
     NotebookRunReport,
 )
 from my_pa.application.meeting_notebook_reads import NotebookReadsPull, PullReport
+from my_pa.application.meeting_notebook_writes import NotebookWriter, WriteReport
 from my_pa.application.meeting_sync_apply import MeetingSyncApplier, MeetingSyncApplyReport
 from my_pa.application.prep_extraction import PrepExtractionReport, PrepExtractionSweep
 from my_pa.application.prep_grading import PrepGradingReport, PrepGradingSweep
@@ -285,6 +296,7 @@ from my_pa.bootstrap.local_model import (
     semantic_signal_sweep,
 )
 from my_pa.bootstrap.meeting_notebook_reads import notebook_reads_pull
+from my_pa.bootstrap.meeting_notebook_writes import notebook_writer
 from my_pa.bootstrap.meeting_notebooks import (
     MEETING_NOTEBOOKS_LOCK_KEY,
     NotebookCompositionError,
@@ -1098,6 +1110,51 @@ def notebook_reads_step(
     )
 
 
+def notebook_write_step(
+    run: Callable[[str], WriteReport], name: str, principal_id: str, seconds: int
+) -> IntervalStep:
+    """WP-RMNT-2: one bounded write run (`notebook_append` or `notebook_summary`) per interval.
+
+    Under the notebook lock (`MEETING_NOTEBOOKS_LOCK_KEY`), like the delivery and
+    the pull: one rmapi process at a time, and a write never overlaps a pull.
+    An unexpected error is one closed line (`{name}.run`, `run_failed`).
+    """
+
+    def run_once() -> bool:
+        try:
+            report = run(principal_id)
+        except Exception:
+            _log_line({"event": f"{name}.run", "counts": {"run_failed": 1}})
+            return False
+        if report.counts:
+            _log_line({"event": f"{name}.run", "due": report.due, "counts": dict(report.counts)})
+        return True
+
+    return IntervalStep(
+        name=name,
+        event=name,
+        lock_key=MEETING_NOTEBOOKS_LOCK_KEY,
+        interval_seconds=seconds,
+        run_once=run_once,
+    )
+
+
+def _notebook_write_steps(
+    writer: NotebookWriter, settings: Settings, principal_id: str
+) -> list[IntervalStep]:
+    seconds = settings.notebook_writes_interval_seconds
+    steps = []
+    if settings.notebook_summary_insert_enabled:
+        steps.append(
+            notebook_write_step(writer.summary_due, "notebook_summary", principal_id, seconds)
+        )
+    if settings.notebook_append_enabled:
+        steps.append(
+            notebook_write_step(writer.append_due, "notebook_append", principal_id, seconds)
+        )
+    return steps
+
+
 def standup_snapshots_step(
     service: StandupSnapshotIngest, principal_id: str, seconds: int
 ) -> IntervalStep:
@@ -1159,7 +1216,8 @@ def _run_cycles(args: argparse.Namespace) -> int:
     Refused before an engine is built unless `MY_PA_CYCLE_SCHEDULER_ENABLED`,
     `MY_PA_COMMUNICATIONS_INGEST_ENABLED`, `MY_PA_PROJECT_REPORTS_INGEST_ENABLED`,
     `MY_PA_LOCAL_MODEL_ENABLED`, `MY_PA_MEETING_NOTEBOOKS_ENABLED`,
-    `MY_PA_NOTEBOOK_READS_ENABLED`,
+    `MY_PA_NOTEBOOK_READS_ENABLED`, `MY_PA_NOTEBOOK_APPEND_ENABLED`,
+    `MY_PA_NOTEBOOK_SUMMARY_INSERT_ENABLED`,
     `MY_PA_STANDUP_SNAPSHOTS_ENABLED` or `MY_PA_ENTITY_LINKS_ENABLED` is on. The
     Principal is the fixed local operator (`local_principal`): every remote OAuth client row is
     constrained to it, so it owns ChatLLM's cycles and the ingested
@@ -1177,6 +1235,8 @@ def _run_cycles(args: argparse.Namespace) -> int:
         or settings.local_model_enabled
         or settings.meeting_notebooks_enabled
         or settings.notebook_reads_enabled
+        or settings.notebook_append_enabled
+        or settings.notebook_summary_insert_enabled
         or settings.standup_snapshots_enabled
         or settings.entity_links_enabled
     ):
@@ -1290,6 +1350,20 @@ def _run_cycles(args: argparse.Namespace) -> int:
                         local_principal().principal_id,
                         settings.notebook_reads_interval_seconds,
                     )
+                )
+        if settings.notebook_append_enabled or settings.notebook_summary_insert_enabled:
+            # WP-RMNT-2: after the pull, so a tick reads new ink before writing.
+            try:
+                writer = notebook_writer(settings, engine, log=_log_line, eager=True)
+            except NotebookCompositionError as error:
+                _log_line({"event": "notebook_writes.disabled", "reason": error.code})
+            except FileWorkspaceRootError:
+                _log_line(
+                    {"event": "notebook_writes.disabled", "reason": "workspace_misconfigured"}
+                )
+            else:
+                steps.extend(
+                    _notebook_write_steps(writer, settings, local_principal().principal_id)
                 )
         if settings.standup_snapshots_enabled:
             try:

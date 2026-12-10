@@ -526,6 +526,8 @@ TABLES_ABOVE: Final[frozenset[str]] = frozenset(
         "meeting_notebook_reads",
         "meeting_notebook_read_pages",
         "meeting_notebook_transcriptions",
+        # WP-RMNT-2 stacks what my-pa wrote into each notebook.
+        "meeting_notebook_writes",
     }
 )
 

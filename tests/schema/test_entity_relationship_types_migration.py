@@ -501,6 +501,8 @@ def test_downgrading_one_step_removes_exactly_this_table_and_restores_the_origin
         "meeting_notebook_reads",
         "meeting_notebook_read_pages",
         "meeting_notebook_transcriptions",
+        # WP-RMNT-2 stacks what my-pa wrote into each notebook.
+        "meeting_notebook_writes",
     }
     # The rest of the entity plane survives the downgrade of this revision alone.
     assert {

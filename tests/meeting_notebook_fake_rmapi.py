@@ -11,6 +11,21 @@ It answers as rmapi v0.0.35 was observed to answer (coordinator, 2026-12-05):
   `annotated`);
 * `put` replaces (a new `ID` on `--force`; `Version` stays 0, as on the real cloud),
   `mkdir` makes a folder.
+* WP-RMNT-2: `put --content-only <name>.pdf <folder>` swaps the PDF of the
+  document there and keeps its `.content` page ids and `.rm` files (a page is
+  added for each new PDF page, an un-inked page past the PDF's end dropped);
+  `rename_pages_on_content_only` makes it regenerate every page id instead,
+  the unverified real-cloud behaviour RMNT-2 must fail safe on, and
+  `drop_rm_on_content_only` loses one `.rm` (a stroke gone), and
+  `swap_rm_on_content_only` swaps two pages' `.rm` (the same strokes, moved).
+  `put_document_lands_then_fails` uploads the `.rmdoc` and still exits 1 (a
+  timeout after the upload completed). `put
+  <name>.rmdoc <folder>` uploads a document under a free name (refused when
+  taken, as rmapi does without `--force`); `mv <path> <folder>` moves an entry
+  (its source unescaped as rmapi's glob would).
+* **The ink guard**: `put --force` onto a path whose current document holds any
+  `.rm` exits 97 and records the path under `violations` -- a test fails if
+  a write ever reaches for `--force` over handwriting.
 
 Its state lives in `behaviour.json` beside it: the entries that exist (path ->
 id and version), the zip members `get` writes, and per-verb overrides (exit
@@ -38,7 +53,7 @@ state_file = here / "behaviour.json"
 behaviour = json.loads(state_file.read_text())
 args = sys.argv[1:]
 record = {{"args": args, "env": dict(os.environ), "cwd": os.getcwd()}}
-if args and args[0] == "put":
+if args and args[0] == "put" and not args[-2].endswith(".rmdoc"):
     record["uploaded"] = Path(args[-2]).read_bytes().decode("latin-1")
     record["uploaded_name"] = Path(args[-2]).name
     record["mode"] = oct(Path(args[-2]).stat().st_mode & 0o777)
@@ -73,9 +88,132 @@ if verb == "mkdir":
                         "type": "CollectionType", "modified": "2026-12-05T15:00:00Z"}}
     save()
     sys.exit(0)
+import base64, io
+archives = behaviour.setdefault("archives", {{}})
+def stamp():
+    behaviour["stamps"] = behaviour.get("stamps", 0) + 1
+    # Before the write tests' clock (2026-09-15 13:30): an upload leaves the
+    # notebook quiet for the next run.
+    return "2026-09-15T10:%02d:%02dZ" % divmod(behaviour["stamps"], 60)
+def has_rm(encoded):
+    with zipfile.ZipFile(io.BytesIO(base64.b64decode(encoded))) as opened:
+        return any(name.endswith(".rm") for name in opened.namelist())
+def content_only(encoded, pdf, rename, drop_rm=False, swap_rm=False):
+    import pypdfium2
+    with zipfile.ZipFile(io.BytesIO(base64.b64decode(encoded))) as opened:
+        members = {{name: opened.read(name) for name in opened.namelist()}}
+    doc = [n for n in members if "/" not in n and n.endswith(".content")][0][:-8]
+    members[doc + ".pdf"] = pdf
+    document = pypdfium2.PdfDocument(pdf)
+    count = len(document)
+    document.close()
+    content = json.loads(members[doc + ".content"])
+    def fresh():
+        behaviour["ids"] = behaviour.get("ids", 0) + 1
+        return "cc%06d-0000-4000-8000-%012d" % (behaviour["ids"], behaviour["ids"])
+    if content.get("formatVersion") == 2:
+        kept, used = [], set()
+        for page in content["cPages"]["pages"]:
+            redir = page["redir"]["value"] if "redir" in page else None
+            inked = (doc + "/" + page["id"] + ".rm") in members
+            if redir is not None and redir >= count and not inked:
+                continue
+            if redir is not None:
+                used.add(redir)
+            kept.append(page)
+        for index in range(count):
+            if index not in used:
+                order = {{"timestamp": "1:9", "value": "z%04d" % index}}
+                redir = {{"timestamp": "1:9", "value": index}}
+                kept.append({{"id": fresh(), "idx": order, "redir": redir}})
+        content["cPages"]["pages"] = kept
+        ids = [page["id"] for page in kept]
+    else:
+        pairs = [(i, r) for i, r in zip(content["pages"], content["redirectionPageMap"])
+                 if not (r >= count and (doc + "/" + i + ".rm") not in members)]
+        used = {{r for _, r in pairs}}
+        pairs += [(fresh(), index) for index in range(count) if index not in used]
+        content["pages"] = [i for i, _ in pairs]
+        content["redirectionPageMap"] = [r for _, r in pairs]
+        ids = list(content["pages"])
+    if rename:
+        mapping = {{old: fresh() for old in ids}}
+        if content.get("formatVersion") == 2:
+            for page in content["cPages"]["pages"]:
+                page["id"] = mapping[page["id"]]
+        else:
+            content["pages"] = [mapping[i] for i in content["pages"]]
+        for old, new in mapping.items():
+            member = doc + "/" + old + ".rm"
+            if member in members:
+                members[doc + "/" + new + ".rm"] = members.pop(member)
+    if swap_rm:
+        first, second = sorted(n for n in members if n.endswith(".rm"))[:2]
+        members[first], members[second] = members[second], members[first]
+    if drop_rm:
+        lost = sorted(n for n in members if n.endswith(".rm"))[:1]
+        for name in lost:
+            del members[name]
+    members[doc + ".content"] = json.dumps(content).encode()
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as out:
+        for name, data in members.items():
+            out.writestr(name, data)
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+if verb == "mv":
+    source = args[1].replace("\\\\[", "[").replace("\\\\]", "]")
+    target = args[2].rstrip("/")
+    if source not in entries or entries.get(target, {{}}).get("type") != "CollectionType":
+        sys.stderr.write("Error:  file doesn't exist\\n")
+        sys.exit(1)
+    moved = target + "/" + source.rsplit("/", 1)[-1]
+    if moved in entries:
+        sys.stderr.write("Error:  entry already exists\\n")
+        sys.exit(1)
+    entries[moved] = entries.pop(source)
+    if source in archives:
+        archives[moved] = archives.pop(source)
+    save()
+    sys.exit(0)
 if verb == "put":
-    name = Path(args[-2]).stem
+    local = Path(args[-2])
+    flags = args[1:-2]
+    name = local.stem
     path = args[-1].rstrip("/") + "/" + name
+    if "--force" in flags and path in archives and has_rm(archives[path]):
+        behaviour.setdefault("violations", []).append(path)
+        save()
+        sys.stderr.write("VIOLATION: put --force over handwriting\\n")
+        sys.exit(97)
+    if "--content-only" in flags:
+        if path not in entries or path not in archives:
+            sys.stderr.write("Error:  file doesn't exist\\n")
+            sys.exit(1)
+        archives[path] = content_only(
+            archives[path], local.read_bytes(), behaviour.get("rename_pages_on_content_only"),
+            behaviour.get("drop_rm_on_content_only"),
+            behaviour.get("swap_rm_on_content_only"),
+        )
+        entries[path]["modified"] = stamp()
+        save()
+        sys.exit(0)
+    if local.suffix == ".rmdoc":
+        if path in entries:
+            sys.stderr.write("Error:  entry already exists\\n")
+            sys.exit(1)
+        if behaviour.get("fail_put_document"):
+            sys.stderr.write("Error:  upload failed\\n")
+            sys.exit(1)
+        data = local.read_bytes()
+        with zipfile.ZipFile(io.BytesIO(data)) as opened:
+            doc = [n for n in opened.namelist() if "/" not in n and n.endswith(".content")][0][:-8]
+        archives[path] = base64.b64encode(data).decode("ascii")
+        entries[path] = {{"id": doc, "version": 0, "modified": stamp()}}
+        save()
+        if behaviour.get("put_document_lands_then_fails"):
+            sys.stderr.write("Error:  timeout\\n")
+            sys.exit(1)
+        sys.exit(0)
     behaviour["puts"] = behaviour.get("puts", 0) + 1
     # The real cloud keeps Version 0 across tablet edits and replaces.
     entries[path] = {{"id": "doc-" + str(behaviour["puts"]), "version": 0,
@@ -187,6 +325,19 @@ class FakeRmapi:
         self.load()
         self.state["bump_after_geta"] = True
         self.save()
+
+    def flag(self, name: str, value: object = True) -> None:
+        """WP-RMNT-2: set a behaviour switch (`rename_pages_on_content_only`, ...)."""
+        self.load()
+        self.state[name] = value
+        self.save()
+
+    def stored_archive(self, path: str) -> bytes:
+        """WP-RMNT-2: the `.rmdoc` the fake holds for `path` now."""
+        return base64.b64decode(self.load()["archives"][path])
+
+    def violations(self) -> list[str]:
+        return list(self.load().get("violations", []))
 
     def calls(self) -> list[dict[str, Any]]:
         path = self.root / "calls.jsonl"

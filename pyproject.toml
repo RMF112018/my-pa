@@ -214,6 +214,9 @@ classifiers = [
 #                     WP-RMNT-1 use: render the ink pages of rmapi's
 #                     annotations PDF to bounded grayscale PNGs and read each
 #                     page's typed text (`infrastructure/meeting_notebooks/pages.py`).
+#                     WP-RMNT-2 use: read back each page's text (the typed
+#                     pages' footers) and splice page ranges for the append and
+#                     the summary insert (`infrastructure/meeting_notebooks/typed_pages.py`).
 #   reportlab         WP-RMNB (operator-approved, BSD): writes the meeting
 #                     notebook PDFs -- vector text, lines and rectangles with
 #                     embedded DejaVu Sans subsets -- because pdfium cannot

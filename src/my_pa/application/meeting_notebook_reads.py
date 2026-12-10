@@ -150,6 +150,7 @@ class NotebookReadStore(Protocol):
     def meeting(self, principal_id: str, meeting_id: str) -> DueNotebook | None: ...
     def current_read(self, principal_id: str, remote_path: str) -> NotebookReadRecord | None: ...
     def latest_version(self, principal_id: str, remote_path: str) -> int: ...
+    def own_page_ids(self, principal_id: str, remote_path: str) -> frozenset[str]: ...
     def insert_read(
         self,
         principal_id: str,
@@ -408,6 +409,7 @@ class NotebookReadsPull:
             return PullOutcome(path, "missing")
         with self._sessions() as store:
             current = store.current_read(principal_id, path)
+            own_pages = store.own_page_ids(principal_id, path)
         if not force:
             if current is not None and _same_identity(
                 first, current.document_id, current.remote_modified_client
@@ -421,7 +423,9 @@ class NotebookReadsPull:
             ):
                 return PullOutcome(path, "no_ink")
         members = _archive_members(pull.download(path))
-        ink = ink_set(members)
+        # WP-RMNT-2: the summary pages my-pa put in front are not numbered, so
+        # its own insert moves no inked position (`domain` module docstring).
+        ink = ink_set(members, own_pages=own_pages)
         if not ink.ink_pages:
             self._seen[path] = first
             return PullOutcome(path, "no_ink")
@@ -453,13 +457,16 @@ class NotebookReadsPull:
         ):
             return PullOutcome(path, "changed_during_pull")
         base_pdf = members.get(ink.pdf_member) if ink.pdf_member else None
-        images = self._renderer.render_pages(annotations, ink.ink_pages)
+        # The annotations PDF has every page as the tablet shows it; a read's
+        # page numbers are the user's (equal unless my-pa inserted pages).
+        tablet = [ink.tablet_position(position) for position in ink.ink_pages]
+        images = self._renderer.render_pages(annotations, tablet)
         read_pages = []
-        for image in images:
-            typed = self._renderer.typed_text(base_pdf, ink.at(image.position).pdf_index)
+        for position, image in zip(ink.ink_pages, images, strict=True):
+            typed = self._renderer.typed_text(base_pdf, ink.at(position).pdf_index)
             read_pages.append(
                 NotebookReadPage(
-                    number=image.position,
+                    number=position,
                     png=image.png,
                     png_sha256=image.sha256,
                     width=image.width,

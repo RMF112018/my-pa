@@ -19,7 +19,19 @@ the last inked page moves no inked page, so it changes nothing a read or a
 transcription refers to, and WP-RMNT-2's append adds exactly such pages. The
 ink pages
 are the 1-based positions, in the document's page order, of the pages that have
-a `.rm`. Both `.content` formats are read:
+a `.rm`.
+
+**my-pa's own pages** (WP-RMNT-2). `ink_set(..., own_pages=...)` takes the page
+ids my-pa inserted itself (the Plaud summary pages it put in front). They are
+not numbered: positions count the user's pages only, so a front insert moves no
+position and the digest of identical ink is unchanged. Should one of them carry
+a `.rm` (the user wrote on a summary page), the exclusion is dropped for that
+whole download and every page is numbered: the digest then changes, which is
+right, since that is new ink, and no ink is ever left out of the set. Each page
+also keeps its `tablet_position` (its place in the document as the tablet shows
+it), which is what the annotations PDF and a typed page label use.
+
+Both `.content` formats are read:
 
 * `formatVersion` 2: `cPages.pages`, each `{id, idx: {value}, redir?: {value},
   deleted?: {value}}`, ordered by `idx.value` (then id) with deleted pages
@@ -72,6 +84,7 @@ __all__ = [
     "PageImage",
     "TranscriptionError",
     "ValidTranscription",
+    "document_id_of",
     "heading_of",
     "ink_set",
     "ink_set_digest",
@@ -159,11 +172,17 @@ class TranscriptionError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class NotebookPage:
-    """One page in the document's order: its id, 1-based position and PDF page (0-based)."""
+    """One page in the document's order: its id, positions and PDF page (0-based).
+
+    `position` is the 1-based number among the user's pages (0 for a page my-pa
+    inserted, module docstring); `tablet_position` its 1-based place among all
+    live pages.
+    """
 
     page_id: str
     position: int
     pdf_index: int | None
+    tablet_position: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,7 +200,15 @@ class InkSet:
     pdf_member: str | None
 
     def at(self, position: int) -> NotebookPage:
-        return self.pages[position - 1]
+        """The page at user `position` (module docstring); `KeyError` when none."""
+        for page in self.pages:
+            if page.position == position:
+                return page
+        raise KeyError(position)
+
+    def tablet_position(self, position: int) -> int:
+        """The tablet's 1-based place of the page at user `position`."""
+        return self.at(position).tablet_position
 
 
 def ink_set_digest(ink: Iterable[tuple[str, str]], *, positions: Mapping[str, int]) -> str:
@@ -239,7 +266,9 @@ def _ordered_pages(content: Mapping[str, object]) -> tuple[NotebookPage, ...]:
             live.append((order, _checked_page_id(page.get("id")), _int_value(page.get("redir"))))
         live.sort(key=lambda entry: (entry[0], entry[1]))
         return tuple(
-            NotebookPage(page_id=page_id, position=index + 1, pdf_index=pdf)
+            NotebookPage(
+                page_id=page_id, position=index + 1, pdf_index=pdf, tablet_position=index + 1
+            )
             for index, (_order, page_id, pdf) in enumerate(live)
         )
     if version == 1:
@@ -259,22 +288,55 @@ def _ordered_pages(content: Mapping[str, object]) -> tuple[NotebookPage, ...]:
                     page_id=_checked_page_id(page_id),
                     position=index + 1,
                     pdf_index=pdf_index if pdf_index is not None and pdf_index >= 0 else None,
+                    tablet_position=index + 1,
                 )
             )
         return tuple(pages)
     raise NotebookFormatError("content_format_unknown")
 
 
-def ink_set(members: Mapping[str, bytes]) -> InkSet:
-    """The ink set of one `.rmdoc`'s members (name -> bytes); `NotebookFormatError` if not one."""
+def _numbered(
+    pages: tuple[NotebookPage, ...], own_pages: frozenset[str], inked: set[str]
+) -> tuple[NotebookPage, ...]:
+    """Number the user's pages, skipping my-pa's own unless one of them has ink."""
+    if not own_pages or own_pages & inked:
+        return pages
+    numbered: list[NotebookPage] = []
+    position = 0
+    for page in pages:
+        if page.page_id in own_pages:
+            numbered.append(
+                NotebookPage(page.page_id, 0, page.pdf_index, tablet_position=page.tablet_position)
+            )
+            continue
+        position += 1
+        numbered.append(
+            NotebookPage(
+                page.page_id, position, page.pdf_index, tablet_position=page.tablet_position
+            )
+        )
+    return tuple(numbered)
+
+
+def document_id_of(members: Mapping[str, bytes]) -> str:
+    """The document id of one `.rmdoc` (its single top-level `.content`)."""
     contents = [name for name in members if "/" not in name and name.endswith(".content")]
     if len(contents) != 1:
         raise NotebookFormatError("content_missing")
     document_id = contents[0][: -len(".content")]
     if not _PAGE_ID.fullmatch(document_id):
         raise NotebookFormatError("content_missing")
+    return document_id
+
+
+def ink_set(members: Mapping[str, bytes], *, own_pages: frozenset[str] = frozenset()) -> InkSet:
+    """The ink set of one `.rmdoc`'s members (name -> bytes); `NotebookFormatError` if not one.
+
+    `own_pages`: the page ids my-pa inserted (module docstring), not numbered.
+    """
+    document_id = document_id_of(members)
     try:
-        content = json.loads(members[contents[0]].decode("utf-8"))
+        content = json.loads(members[f"{document_id}.content"].decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         raise NotebookFormatError("content_unreadable") from None
     if not isinstance(content, Mapping):
@@ -293,6 +355,7 @@ def ink_set(members: Mapping[str, bytes]) -> InkSet:
         raise NotebookFormatError("too_many_ink_pages")
     ink.sort()
     inked = {page_id for page_id, _ in ink}
+    pages = _numbered(pages, own_pages, inked)
     ink_pages = tuple(page.position for page in pages if page.page_id in inked)
     pdf_member = f"{document_id}.pdf"
     return InkSet(
@@ -302,7 +365,7 @@ def ink_set(members: Mapping[str, bytes]) -> InkSet:
         ink_pages=ink_pages,
         sha256=ink_set_digest(
             ink,
-            positions={page.page_id: page.position for page in pages},
+            positions={page.page_id: page.position for page in pages if page.position},
         ),
         pdf_member=pdf_member if pdf_member in members else None,
     )
@@ -371,13 +434,6 @@ def _optional_text(value: object, limit: int, field: str) -> str | None:
     return value
 
 
-def _required_text(value: object, limit: int, field: str) -> str:
-    text = _optional_text(value, limit, field)
-    if text is None or not text.strip():
-        raise TranscriptionError("invalid_field", field)
-    return text
-
-
 def _flag(value: object, field: str) -> bool:
     if value is None:
         return False
@@ -403,15 +459,27 @@ def _entry(raw: object) -> dict[str, object]:
     confidence = raw.get("confidence")
     if confidence not in CONFIDENCES:
         raise TranscriptionError("invalid_field", "confidence")
+    row = _optional_text(raw.get("row"), _MAX_ROW, "row")
+    item_id = _optional_text(raw.get("item_id"), _MAX_ITEM_ID, "item_id")
+    blocked = _flag(raw.get("blocked"), "blocked")
+    done = _flag(raw.get("done"), "done")
+    cancel = _flag(raw.get("cancel"), "cancel")
+    text = _optional_text(raw.get("text"), _MAX_TEXT, "text")
+    if text is not None and not text.strip():
+        text = None
+    # A tick with no writing beside it is a whole entry: the mark says what
+    # happened and the row or item says to what. Anything else needs text.
+    if text is None and not ((blocked or done or cancel) and (row or item_id)):
+        raise TranscriptionError("invalid_field", "text")
     return {
         "section": section,
-        "row": _optional_text(raw.get("row"), _MAX_ROW, "row"),
-        "item_id": _optional_text(raw.get("item_id"), _MAX_ITEM_ID, "item_id"),
-        "text": _required_text(raw.get("text"), _MAX_TEXT, "text"),
+        "row": row,
+        "item_id": item_id,
+        "text": text,
         "project": _optional_text(raw.get("project"), _MAX_PROJECT, "project"),
-        "blocked": _flag(raw.get("blocked"), "blocked"),
-        "done": _flag(raw.get("done"), "done"),
-        "cancel": _flag(raw.get("cancel"), "cancel"),
+        "blocked": blocked,
+        "done": done,
+        "cancel": cancel,
         "confidence": confidence,
     }
 
@@ -529,7 +597,8 @@ def transcription_markdown(
                 parts.append(str(entry.get("row")))
             if entry.get("item_id"):
                 parts.append(str(entry.get("item_id")))
-            parts.append(str(entry.get("text")))
+            if entry.get("text"):
+                parts.append(str(entry.get("text")))
             if entry.get("project"):
                 parts.append(f"({entry.get('project')})")
             if marks:
@@ -590,6 +659,12 @@ class NotebookReadRecord:
     #: A permanent refusal of the page copy, and the export pass's last try.
     nas_refusal: str | None = None
     export_attempted_at: datetime | None = None
+    #: The Meeting's own time zone, joined on read (the typed pages' header).
+    meeting_timezone: str | None = None
+    #: WP-RMNT-2: what the append step put into the notebook, if anything.
+    appended_transcription_id: str | None = None
+    appended_first_page: int | None = None
+    appended_page_count: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,15 +1,15 @@
 """What my-pa writes back into a reMarkable notebook (WP-RMNT-2).
 
 Revision ID: b5d9f3a7c218
-Revises: e3b7a1c95d20
+Revises: e9c043e18778
 Create Date: 2026-12-09
 
-The one additive revision of WP-RMNT-2, on `e3b7a1c95d20` (WP-RMNT-1's notebook
-reads). In order it:
+The one additive revision of WP-RMNT-2, on `e9c043e18778` (WP-ELR-2a, which
+follows WP-RMNT-1's notebook reads at `e3b7a1c95d20`). In order it:
 
 1. sets `lock_timeout` to 10 s for this revision's transaction only (`SET
    LOCAL`), so a lock that cannot be taken aborts the whole revision and leaves
-   the database at `e3b7a1c95d20`; then takes `ACCESS EXCLUSIVE` on
+   the database at `e9c043e18778`; then takes `ACCESS EXCLUSIVE` on
    `meeting_notebook_reads`, the one existing table it alters;
 2. adds to `meeting_notebook_reads` the append step's record: the
    transcription it put into the notebook (`appended_transcription_id`), the
@@ -44,7 +44,7 @@ from typing import Final
 from alembic import op
 
 revision: str = "b5d9f3a7c218"
-down_revision: str | None = "e3b7a1c95d20"
+down_revision: str | None = "e9c043e18778"
 branch_labels: str | None = None
 depends_on: str | None = None
 
@@ -136,7 +136,7 @@ _WRITES_DDL: Final = f"""
     )
     """
 
-#: `downgrade` refuses while anything holds what `e3b7a1c95d20` cannot, rather
+#: `downgrade` refuses while anything holds what `e9c043e18778` cannot, rather
 #: than deleting the record of what was written into a notebook.
 _REFUSE_DOWNGRADE: Final = """
     DO $$

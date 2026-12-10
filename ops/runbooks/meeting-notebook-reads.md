@@ -297,7 +297,7 @@ PYTHONPATH=src python -m my_pa.bootstrap.meeting_notebook_writes unblock \
 | `MY_PA_NOTEBOOK_SUMMARY_QUIET_MINUTES` | `60` | 0..1440: no insert while the notebook was modified on the tablet this recently. |
 | `MY_PA_NOTEBOOK_SUMMARY_ARCHIVE_FOLDER` | `/TBR/Archive/_pre-summary originals` | Absolute cloud folder for originals. |
 
-`b5d9f3a7c218` (down revision `e3b7a1c95d20`) adds the four `appended_*`
+`b5d9f3a7c218` (down revision `e9c043e18778`, WP-ELR-2a) adds the four `appended_*`
 columns to `meeting_notebook_reads` and creates `meeting_notebook_writes`. No
 capability, purpose or profile changes. The downgrade refuses while a write row
 or an appended read exists.

@@ -48,7 +48,7 @@ def _parent() -> str:
 
 
 def test_the_revision_stacks_on_the_notebook_reads() -> None:
-    assert _parent() == "e3b7a1c95d20"
+    assert _parent() == "e9c043e18778"
 
 
 @pytest.fixture

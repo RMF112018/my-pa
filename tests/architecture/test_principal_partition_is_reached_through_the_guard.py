@@ -150,6 +150,11 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # `partition_criterion`, every delete through `partition_criterion`, every
         # insert (the state upsert included) through `principal_bound_values`.
         "infrastructure/persistence/entity_links.py",
+        # WP-PDI-1's Project Document Intelligence admission catalog: every
+        # statement names the project and reaches the partition through the
+        # module's `_mine` helper (`partition_criterion`), a `principal_scoped`
+        # read, a `matching_partition_criterion` join or `principal_bound_values`.
+        "infrastructure/persistence/project_documents.py",
         "infrastructure/persistence/capture.py",
         # CRL-WP-03's Capture root lifecycle repository. Every statement it
         # builds reaches the partition: the root lock, the latest-event and
@@ -579,6 +584,17 @@ STATEMENT_LEVEL: Final = frozenset(
 #: modules is reached only through an application path that has already resolved
 #: the Principal, which is the same argument the `QUARANTINED` entries make.
 PER_MODULE_ONLY: Final = {
+    "infrastructure/persistence/project_documents.py": (
+        "WP-PDI-1: every SELECT, UPDATE and DELETE over a catalog table composes "
+        "`partition_criterion` through the module's `_mine` helper (which also names the "
+        "project), the project ownership and registration listing reads compose "
+        "`principal_scoped`, the projection rebuild's joins of observations to items and "
+        "enrichment rows `matching_partition_criterion`, and every INSERT (the "
+        "`INSERT ... SELECT` projection copies the partitioned observation's own "
+        "`principal_id`) is stamped through `principal_bound_values`. The upserts' "
+        "`ON CONFLICT` targets are keys that include `principal_id`. Per module because "
+        "the predicate is composed by that one local helper."
+    ),
     "infrastructure/persistence/embedding_chunks.py": (
         "WP-LMR-1: each source reader composes `principal_scoped` over the source table it "
         "reads, its joins and correlated subqueries `matching_partition_criterion` (or "

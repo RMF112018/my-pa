@@ -262,6 +262,7 @@ from my_pa.application.commands import (
     ReadConstraintOverview,
     ReadConstraintSyncDelta,
     ReadConstraintSyncState,
+    ReadEntityLinks,
     ReadGoodNotes,
     ReadGoverningScheduleBaseline,
     ReadIntelligenceArtifact,
@@ -917,6 +918,8 @@ def _requested_scope(
             | ListPendingNotebookTranscriptions()
             | ReadNotebookTranscriptionPages()
             | SubmitNotebookTranscription()
+            # WP-ELR-2a: an entity's derived links name the caller's own entity.
+            | ReadEntityLinks()
             # WP-MS3: the override writes name the caller's own message or
             # conversation, never a configured source.
             | SetCommunicationStatusOverride()

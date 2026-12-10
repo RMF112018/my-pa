@@ -137,6 +137,7 @@ from tests.schedule_scenario_samples import (
     scenario_payloads,
 )
 from tests.semantic_search_samples import (
+    ENTITY_LINKS_NOT_FOUND_ON_EMPTY_WORLD,
     SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD,
     semantic_search_commands,
     semantic_search_payloads,
@@ -655,6 +656,8 @@ _NOT_FOUND_ON_EMPTY_WORLD = frozenset(
         *PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD,
         # PREPLOOP WP5: no settled run and no lesson in an empty world.
         *PREP_LESSON_NOT_FOUND_ON_EMPTY_WORLD,
+        # WP-ELR-2a: no entity in an empty world.
+        *ENTITY_LINKS_NOT_FOUND_ON_EMPTY_WORLD,
     }
 )
 #: PREPLOOP WP4 corrective cycle 1 (B-6): this harness's caller is no reviewer

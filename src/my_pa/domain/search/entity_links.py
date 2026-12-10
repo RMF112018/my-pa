@@ -108,6 +108,7 @@ from my_pa.domain.search.entity_mentions import (
 from my_pa.domain.search.semantic_sources import SemanticSourceKind
 
 __all__ = [
+    "DEFAULT_CONSUMER_ROLES",
     "INDEX_TEXT_KINDS",
     "LINKED_KINDS",
     "LINK_COUNTS",
@@ -119,6 +120,8 @@ __all__ = [
     "DirectoryEntry",
     "DirectoryScope",
     "EntityDirectory",
+    "EntityLinkRow",
+    "EntityLinkSubject",
     "KeyKind",
     "KindCoverage",
     "KindResolver",
@@ -126,6 +129,7 @@ __all__ = [
     "Link",
     "LinkCollector",
     "LinkMethod",
+    "LinkPosition",
     "LinkRole",
     "Record",
     "Resolution",
@@ -196,6 +200,12 @@ class KeyKind(StrEnum):
     NAME = "name"
     ALIAS = "alias"
 
+
+#: WP-ELR-2a: the roles a consumer (`knowledge.semantic_search`'s entity filter,
+#: `knowledge.entity_links.read`) reads when the caller names none: every role but
+#: `mention`. Participant links were verified accurate; about half the mention links
+#: sit in distribution lists and digests (weak relevance), so a mention is opt-in.
+DEFAULT_CONSUMER_ROLES: Final = tuple(role for role in LinkRole if role is not LinkRole.MENTION)
 
 #: Mail participant field -> role. `reply_to` is absent on purpose (module docstring).
 PARTICIPANT_ROLES: Final[Mapping[str, LinkRole]] = MappingProxyType(
@@ -287,6 +297,47 @@ class KindCoverage:
     linked_sources: int
     entities: int
     roles: tuple[tuple[str, int, int], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class EntityLinkSubject:
+    """WP-ELR-2a: the entity a link read is about, as the directory holds it."""
+
+    entity_id: str
+    display_name: str
+    entity_type: str
+    status: str
+
+
+@dataclass(frozen=True, slots=True)
+class LinkPosition:
+    """WP-ELR-2a: a link row's key in the read's total order.
+
+    Newest source first (`item_time` descending, a source with no time after every
+    dated one), then `source_kind`, `source_id` and `role` ascending.
+    """
+
+    item_time: datetime | None
+    source_kind: str
+    source_id: str
+    role: str
+
+
+@dataclass(frozen=True, slots=True)
+class EntityLinkRow:
+    """WP-ELR-2a: one stored link as the read answers it. `label` is a bounded
+    subject or title, or `None` when the kind has none or the caller may not read it."""
+
+    source_kind: str
+    source_id: str
+    role: str
+    method: str
+    item_time: datetime | None
+    label: str | None = field(default=None, repr=False)
+
+    @property
+    def position(self) -> LinkPosition:
+        return LinkPosition(self.item_time, self.source_kind, self.source_id, self.role)
 
 
 @dataclass(frozen=True, slots=True, order=True)

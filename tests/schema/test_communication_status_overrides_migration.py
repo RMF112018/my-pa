@@ -199,6 +199,8 @@ def test_the_audit_sets_are_the_previous_sets_plus_exactly_the_new_names() -> No
             "standup_signals.pack",
             "standup_signals.list",
             "standup_signals.review",
+            # WP-ELR-2a's entity link read, admitted by `e9c043e18778`.
+            "knowledge.entity_links.read",
         }
         | {
             # PREPLOOP WP2/WP3's four prep names, admitted by `9f3c7d2e5a18`, and

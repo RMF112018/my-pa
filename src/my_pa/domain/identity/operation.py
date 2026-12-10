@@ -1445,6 +1445,14 @@ class Capability(StrEnum):
     #: `Purpose.MEETING_AUTHORING`, as `meetings.transcript.attach`; not additive
     #: (it moves the read to `transcribed`).
     NOTEBOOKS_TRANSCRIPTION_SUBMIT = "notebooks.transcription.submit"
+    #: WP-ELR-2a: one entity's derived source links (`source_entity_links`): the
+    #: entity's display name and type, counts by role and by source kind, and a
+    #: page of link rows (kind, source id, role, method, and a bounded subject or
+    #: title label only where the caller may read that kind). Metadata only, never
+    #: body text. Roles default to every role but `mention`. A read under
+    #: `Purpose.ENTITY_READ` (no new purpose); scopeless; not operator-only; no
+    #: switch.
+    KNOWLEDGE_ENTITY_LINKS_READ = "knowledge.entity_links.read"
 
 
 class NativeSourceCapability(StrEnum):
@@ -2263,6 +2271,8 @@ _PERMITTED_PURPOSES: Mapping[AuthorizedCapability, frozenset[Purpose]] = Mapping
         Capability.NOTEBOOKS_TRANSCRIPTION_PENDING: frozenset({Purpose.MEETING_RECORD_READ}),
         Capability.NOTEBOOKS_TRANSCRIPTION_PAGES: frozenset({Purpose.MEETING_RECORD_READ}),
         Capability.NOTEBOOKS_TRANSCRIPTION_SUBMIT: frozenset({Purpose.MEETING_AUTHORING}),
+        # WP-ELR-2a: an entity's links are read under the entity read purpose.
+        Capability.KNOWLEDGE_ENTITY_LINKS_READ: frozenset({Purpose.ENTITY_READ}),
         NativeSourceCapability.DISCOVER: frozenset({Purpose.SOURCE_INSPECTION}),
         NativeSourceCapability.CONFIGURE: frozenset({Purpose.BOUNDED_ENROLLMENT}),
         NativeSourceCapability.PREFLIGHT: frozenset({Purpose.SECURITY_VALIDATION}),

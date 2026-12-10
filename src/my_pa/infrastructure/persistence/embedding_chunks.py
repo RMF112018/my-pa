@@ -120,6 +120,7 @@ from my_pa.infrastructure.persistence.tables import (
     project_constraints,
     schedule_p6_activities,
     schedule_publications,
+    source_entity_links,
     standup_items,
     standup_list_snapshots,
     tasks,
@@ -1041,6 +1042,8 @@ class SqlChunkRepository:
         limit: int = 10,
         best_per_source: bool = False,
         remote: bool = False,
+        entity_ids: Sequence[str] | None = None,
+        link_roles: Sequence[str] | None = None,
     ) -> list[NearestHit]:
         """The `limit` chunks closest to `query_vector` (cosine; both sides normalised).
 
@@ -1050,6 +1053,10 @@ class SqlChunkRepository:
         Assertion that is `withheld_remote` (R6 section 5.2) is filtered here too,
         so it neither takes a candidate place nor counts as a stale drop. Equal
         scores are ordered by (kind, source, chunk), at the cutoff as well.
+
+        WP-ELR-2a: with `entity_ids`, only chunks whose source the derived link
+        table links, for the same Principal, to any of them under one of
+        `link_roles` (an `EXISTS` prefilter); `None` adds no predicate at all.
         """
         if not query_vector:
             return []
@@ -1065,6 +1072,8 @@ class SqlChunkRepository:
             limit=limit,
             best_per_source=best_per_source,
             remote=remote,
+            entity_ids=entity_ids,
+            link_roles=link_roles,
         )[0]
 
     def nearest_many(
@@ -1081,6 +1090,8 @@ class SqlChunkRepository:
         limit: int = 10,
         best_per_source: bool = False,
         remote: bool = False,
+        entity_ids: Sequence[str] | None = None,
+        link_roles: Sequence[str] | None = None,
     ) -> list[list[NearestHit]]:
         """`nearest` for several query vectors of one dimension, in one pass over the index.
 
@@ -1100,6 +1111,8 @@ class SqlChunkRepository:
             limit=limit,
             best_per_source=best_per_source,
             remote=remote,
+            entity_ids=entity_ids,
+            link_roles=link_roles,
         )
 
     def _ranked(
@@ -1116,6 +1129,8 @@ class SqlChunkRepository:
         limit: int,
         best_per_source: bool,
         remote: bool,
+        entity_ids: Sequence[str] | None = None,
+        link_roles: Sequence[str] | None = None,
     ) -> list[list[NearestHit]]:
         """The one scorer behind `nearest` and `nearest_many`."""
         answers: list[list[NearestHit]] = [[] for _ in query_vectors]
@@ -1149,6 +1164,8 @@ class SqlChunkRepository:
             statement = statement.where(chunks.c.derived == false())
         if remote and SemanticSourceKind.KNOWLEDGE_ASSERTION in source_kinds:
             statement = statement.where(_not_withheld_remote(principal_id))
+        if entity_ids is not None:
+            statement = statement.where(_linked_to(entity_ids, link_roles or ()))
         queries = [unpack_vector(pack_vector(vector), dims) for vector in query_vectors]
         mul = operator.mul
         # Only the score and the chunk's coordinates are kept, never the row with
@@ -1530,6 +1547,26 @@ def _not_withheld_remote(principal_id: str) -> ColumnElement[bool]:
         .exists()
     )
     return or_(chunks.c.source_kind != SemanticSourceKind.KNOWLEDGE_ASSERTION.value, ~withheld)
+
+
+def _linked_to(entity_ids: Sequence[str], roles: Sequence[str]) -> ColumnElement[bool]:
+    """WP-ELR-2a: a chunk whose source is linked, in its own Principal's partition, to
+    any of `entity_ids` under one of `roles` (no entity or no role: nothing matches)."""
+    if not entity_ids or not roles:
+        return false()
+    link = cast(Table, source_entity_links.alias("filter_link"))
+    return (
+        select(literal(1))
+        .select_from(link)
+        .where(
+            matching_partition_criterion(link, chunks),
+            link.c.source_kind == chunks.c.source_kind,
+            link.c.source_id == chunks.c.source_id,
+            link.c.entity_id.in_(list(entity_ids)),
+            link.c.role.in_(list(roles)),
+        )
+        .exists()
+    )
 
 
 def _best_per_source(scored: Iterable[_Scored]) -> list[_Scored]:

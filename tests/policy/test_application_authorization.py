@@ -249,6 +249,7 @@ from my_pa.application.commands import (
     ReadConstraintOverview,
     ReadConstraintSyncDelta,
     ReadConstraintSyncState,
+    ReadEntityLinks,
     ReadGoodNotes,
     ReadIntelligenceArtifact,
     ReadIssue,
@@ -1128,6 +1129,10 @@ def commands_for(scene: Scene) -> dict[Capability, Command]:
             version=1,
             ink_set_sha256="0" * 64,
             transcription={"schema": "notebook_transcription_v1", "pages": []},
+        ),
+        # WP-ELR-2a: one entity's links, on a minted identifier.
+        Capability.KNOWLEDGE_ENTITY_LINKS_READ: ReadEntityLinks(
+            entity_id=issue_identifier(IdKind.ENTITY)
         ),
         # PC-CM-IMP-WP07's handler-backed Constraint Management mutations, on the same
         # terms: minted identifiers and a version of 1, so a denial test fails on
@@ -2398,6 +2403,8 @@ SCOPED_CAPABILITIES = [
         Capability.NOTEBOOKS_TRANSCRIPTION_PENDING,
         Capability.NOTEBOOKS_TRANSCRIPTION_PAGES,
         Capability.NOTEBOOKS_TRANSCRIPTION_SUBMIT,
+        # WP-ELR-2a: an entity's links (scopeless; the caller's own entity).
+        Capability.KNOWLEDGE_ENTITY_LINKS_READ,
     }
 ]
 
@@ -2813,6 +2820,8 @@ def test_the_capabilities_outside_the_scope_matrix_are_the_domains_own() -> None
         Capability.NOTEBOOKS_TRANSCRIPTION_PENDING,
         Capability.NOTEBOOKS_TRANSCRIPTION_PAGES,
         Capability.NOTEBOOKS_TRANSCRIPTION_SUBMIT,
+        # WP-ELR-2a: an entity's links (scopeless; the caller's own entity).
+        Capability.KNOWLEDGE_ENTITY_LINKS_READ,
     }
     excluded = set(Capability) - set(SCOPED_CAPABILITIES)
     assert excluded == {Capability.SOURCES_ENROLL, *scopeless_capabilities}

@@ -54,7 +54,7 @@ def test_the_four_are_classified_as_designed() -> None:
     assert not is_write_capability(Capability.PREP_RUN_READ)
     # PREPLOOP WP4 moved the current profile on to v29 (v28 plus its six), and
     # WP5/WP6 to v30 (v29 plus its five).
-    assert CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v33"
+    assert CHATLLM_DATA_PROFILE_VERSION == "chatllm-data-v34"
 
 
 def test_every_domain_refusal_token_is_a_public_safe_detail() -> None:

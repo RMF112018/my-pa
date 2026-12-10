@@ -262,8 +262,8 @@ def test_full_plane_effective_target_is_one_hundred_forty_nine() -> None:
     """
     composed = composed_capabilities(IMPLEMENTED, _FULL_PLANES)
     desired = desired_effective_capabilities(composed)
-    # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6, WP5/WP6 +5, RMNT-1 +3
-    assert len(desired) == 208
+    # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6, WP5/WP6 +5, RMNT-1 +3, ELR-2a +1
+    assert len(desired) == 209
     assert Capability.MEETINGS_PROVIDER_BIND in desired
     assert Capability.REPORTS_PUBLISH in desired
     assert desired >= _WP06_TRANSFER
@@ -286,8 +286,8 @@ def test_default_plane_effective_target_is_eighty_three() -> None:
     # and v12's eleven Reports Modernization names (`reports.publish`, the five
     # report management names and the five `reports.transfer.*` names), and
     # v15's `meetings.provider.bind`, and v16's review and reconcile.
-    # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6, WP5/WP6 +5, RMNT-1 +3
-    assert len(desired) == 142
+    # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6, WP5/WP6 +5, RMNT-1 +3, ELR-2a +1
+    assert len(desired) == 143
     assert Capability.MEETINGS_PROVIDER_BIND in desired
     assert desired >= _WP06_TRANSFER
     assert Capability.REPORTS_PUBLISH in desired
@@ -1591,10 +1591,13 @@ PREP_PROFILE = "chatllm-data-v28"
 REVIEW_PROFILE = "chatllm-data-v29"
 #: PREPLOOP WP5/WP6: v29 + the five client gap, lesson and trend names.
 LESSONS_PROFILE = "chatllm-data-v30"
-#: WP-RMNT-1: the current profile, v30 + the three notebook transcription names.
+#: WP-RMNT-1: v30 + the three notebook transcription names.
 #: v31 and v32 are reserved for WP-ELR-2 and WP-ELR-3 and were never issued here.
 NOTEBOOK_PROFILE = "chatllm-data-v33"
-CURRENT_PROFILE = NOTEBOOK_PROFILE
+#: WP-ELR-2a: the current profile, v33 + `knowledge.entity_links.read` (it ships
+#: after v33 is live, so it takes v34 rather than reserved v31).
+ENTITY_LINKS_PROFILE = "chatllm-data-v34"
+CURRENT_PROFILE = ENTITY_LINKS_PROFILE
 
 _STANDUP_SIGNALS = frozenset(
     {
@@ -2008,7 +2011,7 @@ def test_v33_adds_exactly_the_three_notebook_names_on_every_composition() -> Non
     ChatLLM, ChatGPT, Grok and Claude (grant parity); defined here, applied by
     the operator.
     """
-    assert CHATLLM_DATA_PROFILE_VERSION == NOTEBOOK_PROFILE
+    assert NOTEBOOK_PROFILE == "chatllm-data-v33"
     for capability, purpose, write in (
         (Capability.NOTEBOOKS_TRANSCRIPTION_PENDING, Purpose.MEETING_RECORD_READ, False),
         (Capability.NOTEBOOKS_TRANSCRIPTION_PAGES, Purpose.MEETING_RECORD_READ, False),
@@ -2062,7 +2065,7 @@ def test_a_v30_converged_client_plans_exactly_the_three_notebook_adds() -> None:
         scope=SCOPE,
     )
     assert not diff.is_healthy()
-    assert diff.profile_version == NOTEBOOK_PROFILE
+    assert diff.profile_version == CURRENT_PROFILE
     assert diff.add == _NOTEBOOKS
     assert diff.renew == frozenset()
     actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
@@ -2075,3 +2078,77 @@ def test_a_v30_converged_client_plans_exactly_the_three_notebook_adds() -> None:
         Capability.NOTEBOOKS_TRANSCRIPTION_PAGES: ("add", Purpose.MEETING_RECORD_READ, False),
         Capability.NOTEBOOKS_TRANSCRIPTION_SUBMIT: ("add", Purpose.MEETING_AUTHORING, True),
     }
+
+
+# ---- WP-ELR-2a (chatllm-data-v34 = v33 + knowledge.entity_links.read) ----
+
+_ENTITY_LINKS = frozenset({Capability.KNOWLEDGE_ENTITY_LINKS_READ})
+
+
+def test_v34_adds_exactly_the_entity_link_read_on_every_composition() -> None:
+    """chatllm-data-v34 = v33 + `knowledge.entity_links.read`.
+
+    `DATA_REQUIRED`, no switch, a read under `entity_read`. Across every
+    composition removing it leaves exactly the v33 desired set. One profile serves
+    ChatLLM, ChatGPT, Grok and Claude (grant parity); defined here, applied by the
+    operator.
+    """
+    assert CHATLLM_DATA_PROFILE_VERSION == ENTITY_LINKS_PROFILE
+    capability = Capability.KNOWLEDGE_ENTITY_LINKS_READ
+    policy = CHATLLM_CAPABILITY_POLICY[capability]
+    assert policy.classification is ChatLLMCapabilityClass.DATA_REQUIRED
+    assert policy.composition_prerequisite is ChatLLMCompositionPrerequisite.ALWAYS
+    assert chatllm_grant_purpose(capability) is Purpose.ENTITY_READ
+    assert resolve_remote_purpose(capability, None) is Purpose.ENTITY_READ
+    assert not is_write_capability(capability)
+    names = (
+        "managed_documents",
+        "relationship_intelligence",
+        "relationship_intelligence_writes",
+        "relationship_memory",
+        "constraints",
+        "knowledge_assertions",
+        "lineage",
+        "program_reporting",
+        "schedule",
+        "schedule_scenarios",
+        "files_workspace",
+        "communications",
+        "schedule_p6",
+        "project_reports",
+    )
+    for bits in range(1 << len(names)):
+        planes = ChatLLMCompositionPlanes(
+            **{name: bool(bits & (1 << index)) for index, name in enumerate(names)}
+        )
+        v34 = desired_effective_capabilities(composed_capabilities(frozenset(Capability), planes))
+        v33 = desired_effective_capabilities(
+            composed_capabilities(frozenset(Capability) - _ENTITY_LINKS, planes)
+        )
+        assert v34 - v33 == _ENTITY_LINKS, planes
+
+
+def test_a_v33_converged_client_plans_exactly_the_entity_link_read_add() -> None:
+    """A client converged on v33 needs exactly the one new grant."""
+    composed = composed_capabilities(IMPLEMENTED, _FULL_PLANES)
+    desired = desired_effective_capabilities(composed)
+    assert desired >= _ENTITY_LINKS
+    grants = tuple(_grant(capability) for capability in desired - _ENTITY_LINKS)
+    diff = diff_chatllm_data_profile(
+        implemented=IMPLEMENTED,
+        composed=composed,
+        grants=grants,
+        now=NOW,
+        resource=RESOURCE,
+        scope=SCOPE,
+    )
+    assert not diff.is_healthy()
+    assert diff.profile_version == ENTITY_LINKS_PROFILE
+    assert diff.add == _ENTITY_LINKS
+    assert diff.renew == frozenset()
+    actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
+    added = {action.capability: action for action in actions if action.kind != "noop"}
+    assert {
+        capability: (action.kind, action.purpose, action.is_write)
+        for capability, action in added.items()
+    } == {Capability.KNOWLEDGE_ENTITY_LINKS_READ: ("add", Purpose.ENTITY_READ, False)}

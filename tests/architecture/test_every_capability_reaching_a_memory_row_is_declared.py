@@ -372,6 +372,9 @@ DECLARED: Final = frozenset(
         # Record lineage S3 (section 7.3, R3-F03): the Issue timeline's native
         # plane imports the feed's own visibility predicate, OD-8 term included.
         Capability.ISSUES_TIMELINE,
+        # WP-ELR-2a: the entity link read withholds, for a remote caller, a link to
+        # a `withheld_remote` Knowledge Assertion (R6 section 5.2).
+        Capability.KNOWLEDGE_ENTITY_LINKS_READ,
     }
 )
 
@@ -467,6 +470,14 @@ BEYOND_THE_NINE: Final = {
         "member's (Task, Commitment, Constraint, Meeting, Capture), never "
         "`relationship_memory`, so the term matches no event. No memory column enters the "
         "answer."
+    ),
+    Capability.KNOWLEDGE_ENTITY_LINKS_READ: (
+        "purpose `entity_read`. `knowledge.entity_links.read` (WP-ELR-2a) reads one of the "
+        "eight (`relationship_memory_versions`) and writes none of the eight, and only for a "
+        "remote caller: its link count and link page apply the R6 section 5.2 "
+        "`withheld_remote` EXISTS to every link whose source is a Knowledge Assertion, "
+        "comparing the `classification` of every version of a cited memory under the "
+        "Principal partition. No memory column enters the answer."
     ),
     Capability.CONTEXT_PREPARE: (
         "purpose `context_preparation`. `context.prepare` (KLP-WP-06) reads one of the eight "
@@ -626,6 +637,11 @@ DECLARED_TABLE_REACH: Final[dict[Capability, tuple[frozenset[str], frozenset[str
     ),
     # KLP-WP-06: the Knowledge Assertion context plane's section 5.2 terms.
     Capability.CONTEXT_PREPARE: (
+        frozenset({"relationship_memory_versions"}),
+        frozenset(),
+    ),
+    # WP-ELR-2a: the same section 5.2 `withheld_remote` term, on assertion links.
+    Capability.KNOWLEDGE_ENTITY_LINKS_READ: (
         frozenset({"relationship_memory_versions"}),
         frozenset(),
     ),
@@ -3298,6 +3314,8 @@ def test_the_port_crossings_that_reach_a_memory_row_are_the_two_planes() -> None
     """
     crossings = _memory_reaching_port_methods()
     assert set(crossings) == {
+        # WP-ELR-2a: the link read's remote `withheld_remote` term (R6 section 5.2).
+        "EntityLinkReadRepository",
         # Record lineage S3: the Issue timeline's native plane is the feed
         # module's own read under the OD-8 predicate (`issue_member_events`).
         "IssueTimelineRepository",
@@ -3314,6 +3332,11 @@ def test_the_port_crossings_that_reach_a_memory_row_are_the_two_planes() -> None
         "the producer's crossing is now "
         f"{sorted(crossings['RelationshipMemoryProposalRepository'])}; the whole claim about "
         "that port is that it has exactly one method and a producer can call nothing else"
+    )
+    assert crossings["EntityLinkReadRepository"] == frozenset({"link_counts", "link_page"}), (
+        "the entity link read's crossings are now "
+        f"{sorted(crossings['EntityLinkReadRepository'])}; only the two reads that apply the "
+        "remote `withheld_remote` term may reach a memory row"
     )
     assert crossings["IssueTimelineRepository"] == frozenset({"native_events"}), (
         "the Issue timeline's crossings are now "

@@ -1,4 +1,4 @@
-# Source entity links (WP-ELR-1, WP-ELR-1b)
+# Source entity links (WP-ELR-1, WP-ELR-1b, WP-ELR-2a)
 
 **UNEXECUTED / OPERATOR-GATED.** Nothing here has been run against the canonical
 database or the NAS. Applying migration `a7e2c4b19d36` and turning the step on are
@@ -266,7 +266,7 @@ never-linked sources.
 ## 4. Rollback
 
 * Step: set `MY_PA_ENTITY_LINKS_ENABLED=false` and recreate the scheduler. The
-  rows stay and nothing reads them.
+  rows stay; the ELR-2a consumers (below) keep reading them as they stand.
 * Rows (optional): `DELETE FROM knowledge.source_entity_links;` and
   `DELETE FROM knowledge.source_entity_link_states;` -- derived data, rebuilt by
   the next pass.
@@ -283,3 +283,113 @@ appear in nearly every source and cannot discriminate. An organization with two 
 affiliated persons (the common firms) is likewise never mentioned by name, since its people
 already link by email and exact name (`entity_person_organization_affiliations`, active rows). Mention rules are `v3`, so every
 source with a name rule re-resolves once after deploy (about the ELR-1 backfill, 2 hours).
+
+
+## Consumers (ELR-2a)
+
+**UNEXECUTED / OPERATOR-GATED.** Migration `e9c043e18778` (on `e3b7a1c95d20`, WP-RMNT-1)
+admits `knowledge.entity_links.read` to `audit_events.capability_is_known`; it
+adds no table, no index and no purpose. Applying it, and the `chatllm-data-v34`
+grant, are operator steps; this document authorizes neither.
+
+Two reads consume the links. Both are scoped to the caller's own Principal
+partition, never a body, and both share one role default.
+
+**The role default: every role except `mention`.** The ELR-1/1b audit found the
+participant links (sender, recipient, cc, attendee, organizer, speaker, member,
+bic, responsible; `author` is admitted but never produced) accurate. Mention links
+are accurate in *identity* (the right entity), but about half sit in RFI
+distribution lists and digests, where the entity is named without being
+relevant. So a consumer reads `mention` only when the caller names it
+(`link_roles` / `roles` containing `"mention"`); naming it replaces the default,
+so pass the participant roles too when you want both.
+
+### `knowledge.semantic_search`: the entity filter
+
+Two optional inputs:
+
+* `entity_ids`: 1 to 10 entity ids (`ent_...`, no repeats). Only sources linked
+  to **any** of them are scored;
+* `link_roles`: the roles that count (non-empty, no repeats, from the stored
+  vocabulary). Absent: the default above. Without `entity_ids` it is
+  `invalid_request` (`link_roles`) rather than silently ignored.
+
+The filter is an SQL prefilter on the index read (`SqlChunkRepository.nearest` /
+`nearest_many`): an `EXISTS` over `source_entity_links` in the same partition,
+matching the chunk's `source_kind` and `source_id` (the link table's
+`source_kind` is the index's own vocabulary, so no mapping is needed), probed
+by the primary-key prefix. It narrows the candidates before scoring, so the
+filtered answer is the closest *linked* sources, not a post-filtered top N.
+
+A searched kind that carries no links at all (no resolver registered:
+`entity`, `managed_document`, `file`) cannot match; with a filter it moves to
+`excluded_kinds` with reason `not_linkable` instead of silently returning
+nothing. Admission still comes first: a kind that is not served or not granted
+keeps that reason. The answer then carries `entity_filter` (`entity_ids` and the
+`link_roles` actually applied). **Without `entity_ids` the request, the index
+query and the answer are exactly as before** (no predicate, no `entity_filter`
+key).
+
+### `knowledge.entity_links.read`
+
+A read under `entity_read` (no new purpose), scopeless, not operator-only, no
+switch. Input: `entity_id` (required), optional `source_kind` (a linked kind),
+optional `roles` (default above), `limit` 1..100 (default 25), `cursor`.
+
+Answer:
+
+* `entity`: `entity_id`, `display_name`, `entity_type`, `status` from the entity
+  directory. An entity the Principal does not own (or that does not exist) is
+  `not_found`;
+* `filter`: the `source_kind` and the `roles` applied;
+* `counts`: `total`, `by_role` and `by_source_kind` of the links the read pages
+  through (after the admission and both filters). A point-in-time count: it is a
+  separate statement from each page, so while the link pass writes (a sweep
+  re-deriving this entity's links), `total` can differ from the rows a walk of
+  every page returns. Treat it as a size hint, not a checksum;
+* `links`: `source_kind`, `source_id`, `role`, `method`, `item_time` (the
+  source's newest indexed item time), and `label` (a mail subject, or the
+  Meeting title for a Meeting, its note, prep or transcript; whitespace
+  collapsed, at most 120 characters). No label: the key is absent. Order:
+  newest source first, sources with no item time last, then `source_kind`,
+  `source_id`, `role`;
+* `excluded_kinds`: each linked kind left out, with the semantic search's reason
+  (`not_served`, `not_granted`);
+* `next_cursor`: a keyset cursor bound to the Principal, the entity, the kind
+  filter and the roles; any other filter's cursor is `invalid_request`
+  (`cursor`). Pages stay stable while other links change.
+
+**Admission.** A link says that a source of its kind names the entity, so the
+read applies the semantic search's per-kind admission to everything it returns:
+a kind is read only when this build serves the kind's read capability and, for
+a remote client, the client holds a grant on it (`communications.read` for mail,
+`meetings.read` for Meetings, notes and preps, `constraints.read`, and so on).
+Rows, counts and labels come from admitted kinds alone; a client without
+`communications.read` sees no mail link, not even counted. For a remote client a
+link to a Knowledge Assertion that is `withheld_remote` (R6 section 5.2) is left
+out of rows and counts, as the semantic search leaves out its chunks.
+
+No index was added: the read selects by `(principal_id, entity_id)`
+(`source_entity_links_by_entity`), and each row's item time is a primary-key
+prefix probe of `embedding_chunks`. The order is by that time, so it is computed
+for every link the filters admit before the page is cut: a page costs one probe
+per admitted link of the entity, not per row returned. That is linear in the
+entity's link count; if one entity ever carries too many for that, denormalising `item_time` onto the link row is the
+fix, not a change to this read's contract.
+
+### Grants (`chatllm-data-v34`)
+
+`chatllm-data-v34` = v33 + `knowledge.entity_links.read` (`entity_read`,
+`DATA_REQUIRED`, always composed). One profile serves ChatLLM, ChatGPT, Grok and
+Claude, so the grant is identical across the four (parity rule). Rollout, after
+the migration: run `profile-diff` / `profile-plan` per client (it plans exactly
+the one add for a v33-converged client) and apply it to all four. v31 and v32
+were reserved and never issued; v34 is the number because v33 (WP-RMNT-1)
+shipped first.
+
+### Rollback
+
+Revoke the grant on all four clients. `alembic downgrade e3b7a1c95d20` restores
+the previous CHECK and refuses (`restrict_violation`) while any audit event names
+`knowledge.entity_links.read`. The semantic search filter has no switch: a client
+that stops sending `entity_ids` gets the unfiltered search.

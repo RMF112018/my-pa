@@ -21,23 +21,23 @@ plans link here instead of restating them.
 
 | Figure | Current |
 |---|---|
-| Alembic head | `e3b7a1c95d20` |
-| Alembic revisions | 158 |
+| Alembic head | `e9c043e18778` |
+| Alembic revisions | 159 |
 
 ## Vocabulary
 
 | Figure | Current |
 |---|---|
-| Capabilities | 351 |
+| Capabilities | 352 |
 | Purposes | 82 |
 | IdKinds | 218 |
-| SafeDetails | 545 |
-| ChatLLM data profile version | `chatllm-data-v33` |
-| ChatLLM policy entries | 351 |
+| SafeDetails | 549 |
+| ChatLLM data profile version | `chatllm-data-v34` |
+| ChatLLM policy entries | 352 |
 | ChatLLM `CHATLLM_COMPATIBILITY_ONLY` entries | 2 |
 | ChatLLM `CHATLLM_CONTROL_PLANE_EXCLUDED` entries | 35 |
 | ChatLLM `CHATLLM_DATA_CONDITIONAL` entries | 200 |
-| ChatLLM `CHATLLM_DATA_REQUIRED` entries | 112 |
+| ChatLLM `CHATLLM_DATA_REQUIRED` entries | 113 |
 | ChatLLM `CHATLLM_OPERATOR_DECISION_REQUIRED` entries | 2 |
 | ChatLLM `CHATLLM_RETIRED` entries | 0 |
 
@@ -45,9 +45,9 @@ plans link here instead of restating them.
 
 | Figure | Current |
 |---|---|
-| Published tools with an accepted payload digest | 351 |
+| Published tools with an accepted payload digest | 352 |
 | v1 view models with an accepted field digest | 40 |
-| Acceptance ledger entries | 45 |
+| Acceptance ledger entries | 47 |
 
 ## Test tiers and corpora
 
@@ -57,10 +57,10 @@ measurable at collection and is carried (`regen --measure --fast-skipped N`).
 
 | Tier or corpus | Selection | Collected | A green execution requires |
 | --- | --- | --- | --- |
-| FAST | `pytest -m "not slow and not database and not network and not connector and not evaluation and not e2e and not recovery"` | 65,545 | 65,407 passed, 138 skipped |
-| Architecture | `pytest tests/architecture` | 11,331 | 11,331 passed, 0 skipped |
-| Database | `pytest -m "database or recovery or e2e"` | 8,317 | 8,317 passed, 0 skipped |
+| FAST | `pytest -m "not slow and not database and not network and not connector and not evaluation and not e2e and not recovery"` | 65,721 | 65,583 passed, 138 skipped |
+| Architecture | `pytest tests/architecture` | 11,350 | 11,350 passed, 0 skipped |
+| Database | `pytest -m "database or recovery or e2e"` | 8,333 | 8,333 passed, 0 skipped |
 | Evaluation | `pytest -m "evaluation"` | 2 | 2 passed |
-| mypy corpus | `mypy` (`[tool.mypy] files`) | 903 files | no issues found |
-| Source modules | `find src/my_pa -name "*.py"` | 679 |  |
-| Test modules | `find tests -name "test_*.py"` | 1,225 |  |
+| mypy corpus | `mypy` (`[tool.mypy] files`) | 905 files | no issues found |
+| Source modules | `find src/my_pa -name "*.py"` | 680 |  |
+| Test modules | `find tests -name "test_*.py"` | 1,228 |  |

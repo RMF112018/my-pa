@@ -353,6 +353,9 @@ _SCOPELESS: frozenset[Capability] = frozenset(
         Capability.NOTEBOOKS_TRANSCRIPTION_PENDING,
         Capability.NOTEBOOKS_TRANSCRIPTION_PAGES,
         Capability.NOTEBOOKS_TRANSCRIPTION_SUBMIT,
+        # WP-ELR-2a: an entity's derived links name the caller's own entity and
+        # sources, never a configured source.
+        Capability.KNOWLEDGE_ENTITY_LINKS_READ,
         # WP-CEREF: a pairing names a Project and a Constraint, never a source.
         Capability.CONSTRAINT_EXTERNAL_REFS_LIST,
         Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE,

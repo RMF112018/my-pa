@@ -19,6 +19,22 @@ naming it is `invalid_request`, and an unfiltered search never reaches it.
 `standup_item` (indexed since WP-SUS-1) became searchable with WP-SUS-2, governed by
 `standup_signals.pack`.
 
+**The entity filter (WP-ELR-2a).** `entity_ids` (1 to `MAX_ENTITY_IDS` entity
+ids) keeps only sources that the derived link table (`source_entity_links`,
+WP-ELR-1) links, for the same Principal, to *any* of them under one of
+`link_roles`. The roles default to `DEFAULT_CONSUMER_ROLES`, every role but
+`mention`: participant links (sender, recipient, cc, attendee, organizer,
+speaker, member, bic, responsible) were verified accurate, while about half the
+mention links sit in distribution lists and digests, so `mention` is read only
+when the caller names it. The filter is an SQL prefilter (an `EXISTS` over the
+link table), so it narrows the candidates before scoring rather than dropping
+hits after. A searched kind that carries no links at all (`entity`,
+`managed_document`, `file`: no resolver is registered for it) cannot match; it
+moves to `excluded_kinds` with `not_linkable` rather than silently returning
+nothing. `link_roles` without `entity_ids` is `invalid_request`. A request
+without `entity_ids` is answered exactly as before: no prefilter, no
+`entity_filter` field.
+
 **The query** is embedded through `LocalModelPort` exactly as the index sweep embeds
 a document chunk: the raw text, no instruction prefix, by the configured embed model
 (the WP-LMR evaluation embedded both sides of `qwen3-embedding` the same way), and
@@ -53,14 +69,17 @@ from datetime import datetime
 from types import MappingProxyType
 from typing import Final, Protocol
 
+from my_pa.application.entity_link_reads import link_roles_of
 from my_pa.application.errors import InvalidRequestError, SafeDetail, UnavailableError
 from my_pa.contracts.local_model import (
     EmbedRequest,
     LocalModelError,
     LocalModelPort,
 )
+from my_pa.domain.common.identifiers import IdKind, InvalidIdentifierError, validate_identifier
 from my_pa.domain.identity.operation import Capability, granted_purposes
 from my_pa.domain.identity.purpose import Purpose
+from my_pa.domain.search.entity_links import DEFAULT_CONSUMER_ROLES, LINKED_KINDS, LinkRole
 from my_pa.domain.search.semantic_sources import (
     INDEXED_KINDS,
     SemanticSourceKind,
@@ -70,6 +89,7 @@ from my_pa.domain.search.semantic_sources import (
 
 __all__ = [
     "DEFAULT_LIMIT",
+    "MAX_ENTITY_IDS",
     "MAX_LIMIT",
     "MAX_QUERY_CHARS",
     "SEARCHABLE_KINDS",
@@ -83,6 +103,7 @@ __all__ = [
     "SemanticSearchRequest",
     "admit_kinds",
     "bound_snippet",
+    "entity_filter_admission",
     "fresh_snippets",
     "hit_key",
     "hit_payload",
@@ -93,6 +114,8 @@ __all__ = [
 #: The most hits one answer carries, and the default.
 MAX_LIMIT: Final = 25
 DEFAULT_LIMIT: Final = 10
+#: WP-ELR-2a: the most entity ids one entity filter names.
+MAX_ENTITY_IDS: Final = 10
 #: The longest query, in characters.
 MAX_QUERY_CHARS: Final = 2000
 #: The longest snippet, in characters (an ellipsis included).
@@ -145,6 +168,8 @@ class ExclusionReason:
     NOT_SERVED: Final = "not_served"
     #: The caller holds no grant on the kind's read capability.
     NOT_GRANTED: Final = "not_granted"
+    #: WP-ELR-2a: an entity filter was given and the kind carries no entity links.
+    NOT_LINKABLE: Final = "not_linkable"
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,9 +211,46 @@ def admit_kinds(
     return KindAdmission(searched=tuple(searched), excluded=tuple(excluded))
 
 
+def entity_filter_admission(admission: KindAdmission) -> KindAdmission:
+    """WP-ELR-2a: `admission` with every searched kind that carries no entity links
+    moved to `excluded` as `not_linkable` (an entity filter cannot match it)."""
+    linked = frozenset(LINKED_KINDS)
+    return KindAdmission(
+        searched=tuple(kind for kind in admission.searched if kind in linked),
+        excluded=(
+            *admission.excluded,
+            *(
+                (kind, ExclusionReason.NOT_LINKABLE)
+                for kind in admission.searched
+                if kind not in linked
+            ),
+        ),
+    )
+
+
+def _entity_ids_of(entity_ids: object) -> tuple[str, ...]:
+    if (
+        not isinstance(entity_ids, (list, tuple))
+        or not 1 <= len(entity_ids) <= MAX_ENTITY_IDS
+        or any(not isinstance(entity_id, str) for entity_id in entity_ids)
+        or len(set(entity_ids)) != len(entity_ids)
+    ):
+        raise InvalidRequestError(SafeDetail.ENTITY_IDS)
+    for entity_id in entity_ids:
+        try:
+            validate_identifier(str(entity_id), IdKind.ENTITY)
+        except InvalidIdentifierError:
+            raise InvalidRequestError(SafeDetail.ENTITY_IDS) from None
+    return tuple(str(entity_id) for entity_id in entity_ids)
+
+
 @dataclass(frozen=True, slots=True)
 class SemanticSearchRequest:
-    """A validated request: the query and its SQL prefilters."""
+    """A validated request: the query and its SQL prefilters.
+
+    `entity_ids` is `None` without an entity filter; with one, `link_roles` holds
+    the roles it reads (never empty), else it is `None` too.
+    """
 
     query: str
     source_kinds: tuple[SemanticSourceKind, ...] | None
@@ -197,6 +259,8 @@ class SemanticSearchRequest:
     to_utc: datetime | None
     include_derived: bool
     limit: int
+    entity_ids: tuple[str, ...] | None = None
+    link_roles: tuple[LinkRole, ...] | None = None
 
     @classmethod
     def build(
@@ -209,6 +273,8 @@ class SemanticSearchRequest:
         to_utc: datetime | None,
         include_derived: object,
         limit: object,
+        entity_ids: Sequence[object] | None = None,
+        link_roles: Sequence[object] | None = None,
     ) -> SemanticSearchRequest:
         """The request, or `invalid_request` naming the first bad field."""
         if not isinstance(query, str) or not query.strip() or len(query) > MAX_QUERY_CHARS:
@@ -243,6 +309,14 @@ class SemanticSearchRequest:
             raise InvalidRequestError(SafeDetail.INCLUDE_DERIVED)
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_LIMIT:
             raise InvalidRequestError(SafeDetail.LIMIT)
+        entities: tuple[str, ...] | None = None
+        roles: tuple[LinkRole, ...] | None = None
+        if entity_ids is not None:
+            entities = _entity_ids_of(entity_ids)
+            roles = link_roles_of(link_roles, SafeDetail.LINK_ROLES)
+        elif link_roles is not None:
+            # Roles without entities would be silently ignored: refuse them instead.
+            raise InvalidRequestError(SafeDetail.LINK_ROLES)
         return cls(
             query=query,
             source_kinds=kinds,
@@ -251,6 +325,8 @@ class SemanticSearchRequest:
             to_utc=to_utc,
             include_derived=include_derived,
             limit=limit,
+            entity_ids=entities,
+            link_roles=roles,
         )
 
 
@@ -296,6 +372,8 @@ class SemanticIndex(Protocol):
         limit: int = 10,
         best_per_source: bool = False,
         remote: bool = False,
+        entity_ids: Sequence[str] | None = None,
+        link_roles: Sequence[str] | None = None,
     ) -> Sequence[_Hit]: ...
 
     def nearest_many(
@@ -312,6 +390,8 @@ class SemanticIndex(Protocol):
         limit: int = 10,
         best_per_source: bool = False,
         remote: bool = False,
+        entity_ids: Sequence[str] | None = None,
+        link_roles: Sequence[str] | None = None,
     ) -> Sequence[Sequence[_Hit]]: ...
 
     def load_sources(
@@ -472,8 +552,13 @@ def semantic_search(
     """The answer: best chunk per source, ordered by score, and what was searched.
 
     Nothing is embedded when no kind is admitted. Raises `UnavailableError` when the
-    model or the index is not composed or the model cannot answer.
+    model or the index is not composed or the model cannot answer. With an entity
+    filter, kinds that carry no links are excluded as `not_linkable` and the
+    answer names the filter (`entity_filter`); without one it is unchanged.
     """
+    filtered = request.entity_ids is not None
+    if filtered:
+        admission = entity_filter_admission(admission)
     payload: dict[str, object] = {
         "model": embed_model,
         "searched_kinds": [kind.value for kind in admission.searched],
@@ -483,6 +568,11 @@ def semantic_search(
         "hits": [],
         "stale_dropped": 0,
     }
+    if filtered:
+        payload["entity_filter"] = {
+            "entity_ids": list(request.entity_ids or ()),
+            "link_roles": [role.value for role in request.link_roles or DEFAULT_CONSUMER_ROLES],
+        }
     if not admission.searched:
         return payload
     if model is None or index is None:
@@ -494,19 +584,38 @@ def semantic_search(
     else:
         vector = _embed_query(model, request.query)
     with index() as reader:
-        hits = reader.nearest(
-            principal_id,
-            vector,
-            model=embed_model,
-            source_kinds=admission.searched,
-            project_id=request.project_id,
-            from_utc=request.from_utc,
-            to_utc=request.to_utc,
-            include_derived=request.include_derived,
-            limit=_candidates(request.limit),
-            best_per_source=True,
-            remote=remote,
-        )
+        if request.entity_ids is None:
+            hits = reader.nearest(
+                principal_id,
+                vector,
+                model=embed_model,
+                source_kinds=admission.searched,
+                project_id=request.project_id,
+                from_utc=request.from_utc,
+                to_utc=request.to_utc,
+                include_derived=request.include_derived,
+                limit=_candidates(request.limit),
+                best_per_source=True,
+                remote=remote,
+            )
+        else:
+            hits = reader.nearest(
+                principal_id,
+                vector,
+                model=embed_model,
+                source_kinds=admission.searched,
+                project_id=request.project_id,
+                from_utc=request.from_utc,
+                to_utc=request.to_utc,
+                include_derived=request.include_derived,
+                limit=_candidates(request.limit),
+                best_per_source=True,
+                remote=remote,
+                entity_ids=request.entity_ids,
+                link_roles=tuple(
+                    role.value for role in request.link_roles or DEFAULT_CONSUMER_ROLES
+                ),
+            )
         snippets = _fresh_snippets(reader, principal_id, hits, remote=remote)
     fresh = [hit for hit in hits if _key(hit) in snippets]
     payload["hits"] = [_hit_payload(hit, snippets[_key(hit)]) for hit in fresh[: request.limit]]

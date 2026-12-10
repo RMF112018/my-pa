@@ -424,9 +424,26 @@
         "notebooks.transcription.submit"
       ],
       "section": "tools"
+    },
+    {
+      "date": "2026-12-10",
+      "kind": "added",
+      "names": [
+        "knowledge.entity_links.read"
+      ],
+      "section": "tools"
+    },
+    {
+      "date": "2026-12-10",
+      "from": "6db604ff9f4bf626d72fb802a169f177a3bda8c5fae96608c1bdfb920a3a953e",
+      "kind": "changed",
+      "name": "knowledge.semantic_search",
+      "reason": "WP-ELR-2a: optional entity_ids and link_roles inputs (additive; absent is unchanged)",
+      "section": "tools",
+      "to": "57594e756fe1c688b1ff09361e0510cd840c885eb90bf9c854417f273b94e725"
     }
   ],
-  "seal": "b5c0f14da944ffed26dbaf7496a40b2bff93344d93062767e4d5b22f9c5731a1",
+  "seal": "5d991ca03505075a8faddeea14b2a8ca606a184df7fb3575833882aefa7164e5",
   "tools": {
     "canvas.workspace.get": "65876ad8f7197a4e8465b3a9019dd234b782f605dfda37d10c1026b660941fb3",
     "canvas.workspace.put": "985bbd6cd28bbaffe0520daa1883b0503a592f4369171a366ca14de8b43a5a8b",
@@ -623,10 +640,11 @@
     "knowledge.assertions.submit": "3ff74cf59e5278f417bf2e38d5c8848ecf3bdf8c5cc8cc96ed5d452ab588f1d4",
     "knowledge.coverage": "d746974fa9afd5e951f76f9af38954b0ad7f436f2120dc974da65e5ee39f856f",
     "knowledge.discovery.checkpoint": "53b863d23cdb26b7e4a8f40fbb8d35053332118c3d7e5acdb7fc920b9845d637",
+    "knowledge.entity_links.read": "c7afa49d910c58fadf2288585c3061e90756d31dec53fede82bf9950bec8c4b6",
     "knowledge.read": "3fd14338a32589a1bac799a547ebc1b76245035791ec25f08545b001e6236d85",
     "knowledge.reveal": "3b6382065901930ab2bd17a4c5e2f0c03e9a562e73917a77373e9d6cbf9ef580",
     "knowledge.search": "91bfa2a647992147e862a63622fdddada3a845228e80812ab1509836de0a6960",
-    "knowledge.semantic_search": "6db604ff9f4bf626d72fb802a169f177a3bda8c5fae96608c1bdfb920a3a953e",
+    "knowledge.semantic_search": "57594e756fe1c688b1ff09361e0510cd840c885eb90bf9c854417f273b94e725",
     "meetings.context.read": "36c0b7f98f103c19e78a40f551a73768e9b64302e7e0ffb2c83c1dba6e204e66",
     "meetings.create": "91e75e369dd1b3890f5963a5f8193e94c121292aa1a2365c3d223ca1a93ef4d7",
     "meetings.list": "fd6b857004d8905d125a22fc4afba8ee5121cac22c7d87a34bd9c47ddba18cb2",

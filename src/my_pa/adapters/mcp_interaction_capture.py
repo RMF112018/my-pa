@@ -136,6 +136,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from multiprocessing.connection import Connection
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Final, Protocol, TextIO
 
 __all__ = [
@@ -776,6 +777,9 @@ class _Body:
 #: answers the titles; `notebooks.transcription.submit`'s request carries the
 #: transcription (`text`, `note`, `person`). None of the earlier omitting bodies
 #: answers any of those six new keys.
+#: WP-ELR-2a: `knowledge.entity_links.read` answers mail subjects and Meeting
+#: titles as each link's `label` (a key no earlier omitting response answers, so
+#: their stored bodies are unchanged).
 _TEXT_OMITTED_REQUESTS: Final = frozenset(
     {
         "files.write_text",
@@ -801,6 +805,7 @@ _TEXT_OMITTED_RESPONSES: Final = frozenset(
         "prep.lessons.list",
         "notebooks.transcription.pending",
         "notebooks.transcription.pages",
+        "knowledge.entity_links.read",
     }
 )
 #: The keys whose values an omitting capability never stores.
@@ -822,6 +827,12 @@ _OMITTED_KEYS: Final = frozenset(
         "note",
         "person",
     }
+)
+#: Keys omitted only from the named capability's response (WP-ELR-2a: a link's
+#: `label` is a mail subject or Meeting title there; elsewhere `label` is not
+#: source text). A response whose capability is unresolved omits them all.
+_CAPABILITY_OMITTED_KEYS: Final = MappingProxyType(
+    {"knowledge.entity_links.read": frozenset({"label"})}
 )
 #: What an omitted file text becomes.
 OMITTED: Final = "[OMITTED]"
@@ -865,19 +876,32 @@ def _may_carry_text(raw: bytes) -> bool:
     return any(marker in compact for marker in _TEXT_KEY_MARKERS)
 
 
-def _without_text(value: object) -> object:
-    """`value` with every value under an `_OMITTED_KEYS` key replaced by `OMITTED`."""
+def _omitted_keys(capability: str | None) -> frozenset[str]:
+    """`_OMITTED_KEYS` plus `capability`'s own; every capability's when unresolved."""
+    if capability is None:
+        return _OMITTED_KEYS.union(*_CAPABILITY_OMITTED_KEYS.values())
+    return _OMITTED_KEYS | _CAPABILITY_OMITTED_KEYS.get(capability, frozenset())
+
+
+def _without_text(value: object, keys: frozenset[str] = _OMITTED_KEYS) -> object:
+    """`value` with every value under a `keys` key replaced by `OMITTED`."""
     if isinstance(value, dict):
         return {
-            key: OMITTED if key in _OMITTED_KEYS else _without_text(item)
+            key: OMITTED if key in keys else _without_text(item, keys)
             for key, item in value.items()
         }
     if isinstance(value, list):
-        return [_without_text(item) for item in value]
+        return [_without_text(item, keys) for item in value]
     return value
 
 
-def _process_body(raw: bytes, *, overflowed: bool, omit_text: bool = False) -> _Body:
+def _process_body(
+    raw: bytes,
+    *,
+    overflowed: bool,
+    omit_text: bool = False,
+    omit_keys: frozenset[str] = _OMITTED_KEYS,
+) -> _Body:
     """`overflowed` means `raw` is not the whole body: past the buffer, or never read.
 
     `omit_text` stores the body with every `text` value omitted (`_without_text`);
@@ -898,7 +922,7 @@ def _process_body(raw: bytes, *, overflowed: bool, omit_text: bool = False) -> _
             body.is_json = False
     if body.is_json:
         try:
-            stored = _without_text(body.parsed) if omit_text else body.parsed
+            stored = _without_text(body.parsed, omit_keys) if omit_text else body.parsed
             redacted, body.redactions, body.nul_replaced = redact_json(stored)
             serialized = _dumps(redacted)
         except (ValueError, RecursionError):
@@ -1195,6 +1219,7 @@ def build_interaction_row(
         exchange.response_body,
         overflowed=exchange.response_overflowed,
         omit_text=omit_response,
+        omit_keys=_omitted_keys(capability),
     )
     facts = _response_facts(
         response.parsed if response.is_json else None, exchange.http_status, walk

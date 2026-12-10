@@ -103,7 +103,10 @@ from tests.project_reports_reads_samples import (
 )
 from tests.schedule_p6_samples import SCHEDULE_P6_CAPABILITIES
 from tests.schedule_scenario_samples import SCHEDULE_SCENARIO_CAPABILITIES
-from tests.semantic_search_samples import SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD
+from tests.semantic_search_samples import (
+    ENTITY_LINKS_NOT_FOUND_ON_EMPTY_WORLD,
+    SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD,
+)
 from tests.standup_signals_samples import STANDUP_SIGNALS_UNAVAILABLE_ON_EMPTY_WORLD
 from tests.transports import (
     Answer,
@@ -679,6 +682,8 @@ SCOPED_CAPABILITIES = [
         *MEETING_RECORD_CAPABILITIES,
         # WP-LMR-2: semantic search (scopeless; the caller's own index).
         *SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD,
+        # WP-ELR-2a: entity link read (scopeless; the caller's own entity).
+        *ENTITY_LINKS_NOT_FOUND_ON_EMPTY_WORLD,
         # WP-SUS-2: standup signals (scopeless; the caller's own standups).
         *STANDUP_SIGNALS_UNAVAILABLE_ON_EMPTY_WORLD,
         # WP-RMNT-1: notebook reads (scopeless; the caller's own notebooks).

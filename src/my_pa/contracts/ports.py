@@ -365,6 +365,7 @@ from my_pa.domain.schedule.scenario.model import ScenarioContent, VersionLabel
 from my_pa.domain.schedule.scenario.outputs import OutputKind
 from my_pa.domain.schedule.scenario.snapshot import SnapshotReport
 from my_pa.domain.schedule.series_match import MatchCandidate, MatchOutcome, MatchReason
+from my_pa.domain.search.entity_links import EntityLinkRow, EntityLinkSubject, LinkPosition
 from my_pa.domain.search.query import SearchMatch, SearchQuery, SearchRequest
 from my_pa.domain.situation.continuity import (
     ClosureEvidenceKind,
@@ -519,6 +520,7 @@ __all__ = [
     "EntitiesRepository",
     "EntityChildPage",
     "EntityGraphPage",
+    "EntityLinkReadRepository",
     "EntityMutationAdmission",
     "EntityMutationReceipt",
     "EntitySummary",
@@ -6734,6 +6736,53 @@ class PrepLessonEventRecord:
     created_at: datetime
 
 
+class EntityLinkReadRepository(ABC):
+    """WP-ELR-2a: the derived source entity links of one entity, read only.
+
+    Every statement is constrained to the named Principal's partition and to
+    `kinds`, the source kinds the caller is admitted to (an empty `kinds` reads
+    nothing). `withhold_remote` leaves out every link to a Knowledge Assertion
+    that is `withheld_remote` (R6 section 5.2), as the semantic search does for
+    a remote caller.
+    """
+
+    @abstractmethod
+    def subject(self, principal_id: str, entity_id: str) -> EntityLinkSubject | None:
+        """The entity as the directory holds it, or `None` when the Principal owns none."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def link_counts(
+        self,
+        principal_id: str,
+        entity_id: str,
+        *,
+        kinds: Sequence[str],
+        roles: Sequence[str],
+        withhold_remote: bool,
+    ) -> tuple[tuple[str, str, int], ...]:
+        """`(source_kind, role, links)` for every pair with at least one link."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def link_page(
+        self,
+        principal_id: str,
+        entity_id: str,
+        *,
+        kinds: Sequence[str],
+        roles: Sequence[str],
+        withhold_remote: bool,
+        after: LinkPosition | None,
+        limit: int,
+        label_kinds: frozenset[str],
+        label_chars: int,
+    ) -> tuple[EntityLinkRow, ...]:
+        """At most `limit` links after `after` in `LinkPosition`'s order, each with a
+        label (at most `label_chars`) only when its kind is in `label_kinds`."""
+        raise NotImplementedError
+
+
 class PrepLessonRepository(ABC):
     """Gap searches, gap reports, lessons and lesson events (PREPLOOP WP5/WP6).
 
@@ -6914,6 +6963,15 @@ class UnitOfWork(ABC):
         """Gap searches, gap reports, lessons and lesson events (PREPLOOP WP5/WP6).
 
         A refusing default, on the `prep_reviews` precedent; every SQL unit of
+        work overrides it.
+        """
+        raise NotImplementedError
+
+    @property
+    def entity_links(self) -> EntityLinkReadRepository:
+        """One entity's derived source links, read only (WP-ELR-2a).
+
+        A refusing default, on the `prep_lessons` precedent; every SQL unit of
         work overrides it.
         """
         raise NotImplementedError

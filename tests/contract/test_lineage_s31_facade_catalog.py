@@ -228,6 +228,8 @@ def test_non_lineage_tool_annotations_are_unchanged() -> None:
         - {Capability.MEETINGS_TRANSCRIPT_ATTACH.value, Capability.MEETINGS_RECORD_READ.value}
         # WP-LMR-2: `knowledge.semantic_search` is new.
         - {Capability.KNOWLEDGE_SEMANTIC_SEARCH.value}
+        # WP-ELR-2a: `knowledge.entity_links.read` is new.
+        - {Capability.KNOWLEDGE_ENTITY_LINKS_READ.value}
         # WP-SUS-2: the three `standup_signals.*` names are new.
         - {name for name in _tools() if name.startswith("standup_signals.")}
         # PREPLOOP WP2/WP3: the four `prep.*` names are new.

@@ -607,7 +607,7 @@ class SqlEntityLinkStore:
             )
         ).subquery("stale")
         rows = self._connection.execute(
-            select(inner.c.source_kind, inner.c.source_id, inner.c.link_version)
+            select(inner.c.source_kind, inner.c.source_id, inner.c.link_version, inner.c.priority)
             .order_by(
                 inner.c.priority,
                 inner.c.item_time.desc().nulls_last(),
@@ -617,7 +617,12 @@ class SqlEntityLinkStore:
             .limit(limit)
         )
         return [
-            StaleSource(SemanticSourceKind(row.source_kind), row.source_id, row.link_version)
+            StaleSource(
+                SemanticSourceKind(row.source_kind),
+                row.source_id,
+                row.link_version,
+                directory_changed=row.priority == 2,
+            )
             for row in rows
         ]
 

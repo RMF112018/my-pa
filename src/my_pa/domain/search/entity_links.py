@@ -158,6 +158,7 @@ LINK_COUNTS: Final = (
     "party_skipped",
     "mention_cap",
     "mention_redundant",
+    "directory_changed",
 )
 
 _ACTIVE: Final = "active"
@@ -280,11 +281,17 @@ class SourceInput:
 
 @dataclass(frozen=True, slots=True)
 class StaleSource:
-    """One indexed source whose links must be (re-)resolved, and its link version."""
+    """One indexed source whose links must be (re-)resolved, and its link version.
+
+    `directory_changed` (WP-ELR-2b) is true when the source is listed only because
+    the digest of its kind's directory scope moved: it has a state row and its link
+    version is unchanged. Not part of equality.
+    """
 
     kind: SemanticSourceKind
     source_id: str
     link_version: str
+    directory_changed: bool = field(default=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)

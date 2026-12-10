@@ -106,7 +106,8 @@ yet (no capability, no search change); that is ELR-2.
 
 One `entity_links.run` line per pass carries closed counts only: `sources_seen`,
 `sources_linked`, `links_written`, `ambiguous`, `unresolved_speaker`, `no_match`,
-`links_removed`, `unresolved_party`, `party_skipped`, `mention_cap` (ELR-1b), and `deferred` (time budget), `source_failed`, `lookup_failed`,
+`links_removed`, `unresolved_party`, `party_skipped`, `mention_cap` (ELR-1b),
+`mention_redundant` (ELR-1c), `directory_changed` (ELR-2b, section 3.2), and `deferred` (time budget), `source_failed`, `lookup_failed`,
 `sweep_failed`. No address, name, id or database error text is ever logged.
 
 ### 1.3 What ELR-1b adds
@@ -256,6 +257,25 @@ off over the following passes, `MY_PA_ENTITY_LINKS_MAX_SOURCES` at a time, after
 any never-linked source. A directory that changes every interval therefore keeps
 the older sources of the affected kinds in a refresh backlog; their links stay
 as last resolved meanwhile (an entity no longer `active` is swept at once).
+
+**Directory changes re-resolve already-linked sources (measured, WP-ELR-2b).**
+Binding a new address to an entity links existing mail from that address at the
+next pass, and retiring it unlinks it there; nothing changes before the pass.
+The email key reads every `active` `email` method in its window, whatever its
+`verification_status_code` (unlike `entities.resolve`), so an unverified binding
+links too. This needed no fix: each source's state row stores the digest of its
+kind's scope(s) (section 1.1), and a bind, edit or retire moves the `email` digest,
+so every mail and meeting source is listed again as a digest-only refresh (an
+unchanged directory lists nothing: `sources_seen` `0`). Pinned by
+`tests/database/test_entity_links.py::test_binding_an_address_links_existing_mail_after_the_next_pass_and_retiring_unlinks`.
+ELR-2b adds one count, `directory_changed`: the sources a pass resolved only
+because their scope digest moved (their own input did not). It changes no digest
+and no rule version, so deploying it re-resolves nothing. What it does not make
+cheaper: the refresh is per kind, not per key, so one bound address still
+re-queues every mail and meeting source (the expensive case above). Narrowing it
+to the sources that carry the changed key would need the previous key set (a new
+table, so a migration) or a per-source SQL fingerprint of the directory's answers
+(which re-resolves all mail once on deploy); neither is built.
 
 **Links follow the index.** A source no longer in `embedding_chunks` loses its
 links at the next sweep. A local-model switch or a kind purge in the vector

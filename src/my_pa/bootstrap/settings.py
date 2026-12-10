@@ -1144,6 +1144,12 @@ class Settings(StrictModel):
     entity_links_mention_exclude: str = Field(
         default="", pattern=r"^(ent_[A-Za-z0-9]{8,64})?(,ent_[A-Za-z0-9]{8,64})*$"
     )
+
+    @property
+    def entity_links_mention_exclude_ids(self) -> frozenset[str]:
+        """`entity_links_mention_exclude` as a set of entity ids (empty when unset)."""
+        return frozenset(item for item in self.entity_links_mention_exclude.split(",") if item)
+
     #: The poll step's interval in seconds, env
     #: `MY_PA_COMMUNICATIONS_INGEST_POLL_SECONDS` (contract section 19: 15
     #: minutes). A file is read once its size and version token held still

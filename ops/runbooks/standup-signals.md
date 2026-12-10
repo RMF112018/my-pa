@@ -305,9 +305,17 @@ profile; nothing is stored or applied):
   display, canonical or typed name or alias is exactly the team member (NFKC,
   case-folded, whitespace collapsed; two words or more), the entity link layer's
   member rule. Ambiguous (two persons) or none: `null`.
-* `name_checks`: at most 3 hints, `{kind, text, suggestion}`:
-  * `member_unresolved`: the member is written but has no `member_entity`;
+* `name_checks`: at most 3 hints, `{kind, text, suggestion}`, member hint first:
+  * `member_ambiguous`: the member is exactly the name or alias of two or more
+    active persons; `suggestion` is always `null` (no near match is tried);
+  * `member_unresolved`: the member names no active person exactly;
     `suggestion` is the one person within the near-match bound below, else `null`;
+  * a member that is a placeholder (`TBD`, `TBA`, `N/A`, `None`, `Unknown`,
+    `Unassigned`, `Team`, `All`, `Everyone`) or a single word (`Avery`) is treated
+    as not written: `member_entity` is `null` and no member hint is given. A first
+    name alone is the list's convention, not a misspelling, and the member rule
+    never resolves one (it could name several people), so it is left unresolved
+    rather than guessed;
   * `name_near_match`: a word sequence of the title, latest update or blocker within
     optimal-string-alignment distance 1 (2 for a key of 9 characters or more) of
     exactly one entity's name or alias, and not exactly any entity's name.
@@ -320,9 +328,27 @@ profile; nothing is stored or applied):
     serving `standup_signals.pack`) as on the cycle scheduler, or the pack uses the
     defaults (no ids, threshold 2).
 
+**Entity read grant (deliberate).** The two fields disclose entity ids and display
+names, which no other part of the pack does (it shows the list's own text only, and
+no sibling `standup_signals.*` read returns an entity id, so there is no precedent
+to follow),
+and `standup_signals.pack`'s purpose (`standup_signals_read`) does not cover the
+entity directory. So they are filled only for a caller who may also read entities:
+a local caller, or a remote client holding `entities.get` or
+`knowledge.entity_links.read` (purpose `entity_read`; the latter is always composed
+in `chatllm-data-v34`, so a v34 client gets the fields). Any other caller gets `member_entity: null`
+and `name_checks: []`, and the directory is not read. No capability or profile was
+added.
+
+**New-item drafts carry no checks (deliberate).** A `new_items` draft is the
+model's proposal for a row nobody has written yet: a spelling hint there would
+check the draft rather than the list, and the person rewrites the draft when adding
+the row. Only rows already in the list (`items`, `unaddressed`) are checked.
+
 The directory is read once per pack call (the same rows the link pass reads, in the
 caller's Principal partition) and nothing is cached across calls, so a directory
-edit shows on the next read. A hint is a prompt to check the spelling in the list
+edit shows on the next read. The checks are computed only for the entries of the
+page being answered, not for every item of the run. A hint is a prompt to check the spelling in the list
 or in the directory, never a correction: the person writes the list. Known noise: a
 capitalised word one letter from a one-word organization name (six characters or
 more) at the start of a title. The fields are additive; the request schema and its

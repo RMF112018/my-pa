@@ -10,6 +10,10 @@ from typing import Final
 
 import pytest
 
+from my_pa.application.standup_signals import standup_entity_names_allowed
+from my_pa.domain.identity.operation import Capability
+from my_pa.domain.identity.purpose import Purpose
+from my_pa.domain.meeting.standup_signals import page_units
 from my_pa.domain.search.entity_links import DirectoryEntry, KeyKind
 from my_pa.domain.search.entity_name_checks import (
     MAX_NAME_CHECKS,
@@ -94,8 +98,31 @@ def test_an_ambiguous_member_resolves_to_nothing() -> None:
     directory = NameCheckDirectory.build(entries, NOW)
     assert directory.member_entity("Sam Example") is None
     (check,) = directory.checks("Sam Example")
-    assert check.kind == "member_unresolved"
+    assert check.kind == "member_ambiguous"
     assert check.suggestion is None
+
+
+def test_an_ambiguous_member_never_suggests_a_third_near_person() -> None:
+    entries = [
+        _name("ent_smith1", "person", "Jo Smith", display=True),
+        _name("ent_smith2", "person", "Jo Smith", display=True),
+        _name("ent_smyth", "person", "Jo Smyth", display=True),
+    ]
+    directory = NameCheckDirectory.build(entries, NOW)
+    assert directory.member_entity("Jo Smith") is None
+    assert directory.checks("Jo Smith") == (NameCheck("member_ambiguous", "Jo Smith", None),)
+    # A misspelling near both holders is a tie: no suggestion either.
+    (near,) = directory.checks("Jo Smiht")
+    assert (near.kind, near.suggestion) == ("member_unresolved", None)
+
+
+@pytest.mark.parametrize(
+    "member", ["Avery", "Jo", "TBD", "Unassigned", "team", " n/a ", "Everyone", "", None]
+)
+def test_a_placeholder_or_single_word_member_is_not_written(member: str | None) -> None:
+    directory = _directory()
+    assert directory.member_entity(member) is None
+    assert directory.checks(member, "Order the trailer") == ()
 
 
 def test_a_misspelled_member_is_unresolved_with_a_suggestion() -> None:
@@ -191,3 +218,36 @@ def test_an_inactive_entity_is_never_suggested() -> None:
     ]
     directory = NameCheckDirectory.build(entries, NOW)
     assert directory.checks(None, "Quilworks") == ()
+
+
+# --- the pack's grant gate and per-page enrichment ---------------------------------
+
+
+def test_entity_names_need_an_entity_read_grant() -> None:
+    pack = (Capability.STANDUP_SIGNALS_PACK, Purpose.STANDUP_SIGNALS_READ)
+    assert standup_entity_names_allowed(None)  # a local caller
+    assert not standup_entity_names_allowed(frozenset({pack}))
+    assert standup_entity_names_allowed(
+        frozenset({pack, (Capability.ENTITIES_GET, Purpose.ENTITY_READ)})
+    )
+    assert standup_entity_names_allowed(
+        frozenset({pack, (Capability.KNOWLEDGE_ENTITY_LINKS_READ, None)})
+    )
+    # A grant for a purpose the read does not permit admits nothing.
+    assert not standup_entity_names_allowed(
+        frozenset({pack, (Capability.ENTITIES_GET, Purpose.STANDUP_SIGNALS_READ)})
+    )
+
+
+def test_the_page_enriches_only_the_units_it_reaches() -> None:
+    seen: list[object] = []
+
+    def enrich(section: str, entry: object) -> dict[str, object]:
+        seen.append(dict(entry)["n"])  # type: ignore[call-overload]
+        return {**entry, "extra": section}  # type: ignore[dict-item]
+
+    units = [((0, n, ""), "items", {"n": n}) for n in range(50)]
+    sections, last = page_units(units, after=None, limit=5, enrich=enrich)
+    assert seen == [0, 1, 2, 3, 4]
+    assert [e["extra"] for e in sections["items"]] == ["items"] * 5
+    assert last == (0, 4, "")

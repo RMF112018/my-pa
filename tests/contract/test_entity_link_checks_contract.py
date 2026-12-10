@@ -18,6 +18,7 @@ from my_pa.application.commands import PackStandupSignals, SemanticSearch
 from my_pa.domain.search.entity_links import DirectoryEntry, KeyKind
 from my_pa.domain.search.entity_name_checks import (
     MAX_NAME_CHECKS,
+    MEMBER_AMBIGUOUS,
     MEMBER_UNRESOLVED,
     NAME_NEAR_MATCH,
     NameCheckDirectory,
@@ -35,7 +36,13 @@ def test_the_pack_request_is_unchanged_and_its_answer_fields_are_documented() ->
     schema = payload_schema_for(PackStandupSignals)
     assert set(schema["properties"]) == {"meeting_id", "team_member", "project", "cursor", "limit"}
     documentation = PackStandupSignals.__doc__ or ""
-    for name in ("member_entity", "name_checks", MEMBER_UNRESOLVED, NAME_NEAR_MATCH):
+    for name in (
+        "member_entity",
+        "name_checks",
+        MEMBER_AMBIGUOUS,
+        MEMBER_UNRESOLVED,
+        NAME_NEAR_MATCH,
+    ):
         assert name in documentation
 
 
@@ -53,5 +60,5 @@ def test_the_answer_fields_have_the_documented_shape() -> None:
     for check in checks:
         payload = check.payload()
         assert set(payload) == {"kind", "text", "suggestion"}
-        assert payload["kind"] in {MEMBER_UNRESOLVED, NAME_NEAR_MATCH}
+        assert payload["kind"] in {MEMBER_AMBIGUOUS, MEMBER_UNRESOLVED, NAME_NEAR_MATCH}
         assert payload["suggestion"] == {"entity_id": "ent_a", "display_name": "Jo Sampleton"}

@@ -119,6 +119,8 @@ from my_pa.domain.common.time import utc_now
 from my_pa.domain.files.errors import FilesRefusal
 from my_pa.domain.files.versions import EntryKind
 from my_pa.domain.files.vocabulary import FilesReason
+from my_pa.domain.identity.operation import Capability, granted_purposes
+from my_pa.domain.identity.purpose import Purpose
 from my_pa.domain.meeting.standup_list import SnapshotSummary, StandupItem, StandupStatus
 from my_pa.domain.meeting.standup_notebook import (
     MAX_NOTEBOOK_CHARS,
@@ -194,6 +196,7 @@ __all__ = [
     "list_payload",
     "pack_payload",
     "review_payload",
+    "standup_entity_names_allowed",
 ]
 
 #: Units per pack page by default, and the most a page may ask for.
@@ -1707,14 +1710,17 @@ def pack_payload(
     cursor: str | None = None,
     limit: int = DEFAULT_LIMIT,
     now: datetime | None = None,
+    entity_names: bool = True,
 ) -> dict[str, object]:
     """One page of a standup's update pack (module docstring).
 
     A cursor from another run than the one served now (a newer run completed
     between two pages) is refused with `conflict`: page again from the start.
-    Each item carries `member_entity` and `name_checks` (WP-ELR-2b), against the
-    entity directory read once for this call (`now`: the directory's effective
-    time, default the clock).
+    Each item and unaddressed entry on the page carries `member_entity` and
+    `name_checks` (WP-ELR-2b), against the entity directory read once for this
+    call (`now`: the directory's effective time, default the clock). With
+    `entity_names` false (a caller who may not read entities) the directory is
+    not read and every entry carries `null` and `[]`.
     """
     position = _cursor_key(cursor)
     with sessions() as store:
@@ -1733,9 +1739,12 @@ def pack_payload(
         snapshot = store.snapshot(principal_id, run.snapshot_id)
         items = {item.item_key: item for item in store.items(principal_id, run.snapshot_id)}
         signals = store.run_signals(principal_id, run.run_id)
-        entries, excluded = store.name_check_directory(principal_id)
-    names = NameCheckDirectory.build(entries, now or utc_now(), excluded)
-    units = _pack_units(signals, items, team_member, project, names)
+        names = (
+            NameCheckDirectory.build(*_directory_rows(store, principal_id, now))
+            if entity_names
+            else None
+        )
+    units = _pack_units(signals, items, team_member, project)
     header: dict[str, object] = {
         "meeting": _meeting_header(meeting, run.meeting_id),
         "snapshot": (
@@ -1757,6 +1766,7 @@ def pack_payload(
         limit=limit,
         budget=MAX_PACK_PAGE_BYTES,
         reserved=reserved,
+        enrich=lambda section, entry: _with_names(names, items, section, entry),
     )
     return {
         **header,
@@ -1772,11 +1782,10 @@ def _pack_units(
     items: Mapping[str, StandupItem],
     team_member: str | None,
     project: str | None,
-    names: NameCheckDirectory,
 ) -> list[tuple[_UnitKey, str, Mapping[str, object]]]:
     """The pack's units with their sort keys: items (by list row), new-item drafts (by
-    signal digest), the unaddressed (by list row). An item and an unaddressed entry
-    carry `member_entity` and `name_checks` (`_name_fields`)."""
+    signal digest), the unaddressed (by list row). The name fields are added per
+    page (`_with_names`)."""
 
     def wanted(member: str | None, label: str | None) -> bool:
         if team_member is not None and not same_person(member, team_member):
@@ -1826,10 +1835,9 @@ def _pack_units(
             if item is not None
             else {}
         )
-        checked = _name_fields(names, item)
         update = kinds.get(SignalKind.ITEM_UPDATE.value)
         if update is not None or suggestion is not None:
-            entry: dict[str, object] = {"item_key": key, "current": current, **checked}
+            entry: dict[str, object] = {"item_key": key, "current": current}
             if update is not None:
                 entry.update(
                     {
@@ -1862,22 +1870,62 @@ def _pack_units(
                         "team_member": member,
                         "signal_id": left["signal_id"],
                         "version": left["version"],
-                        **checked,
                     },
                 )
             )
     return sorted(units, key=lambda unit: unit[0])
 
 
-def _name_fields(names: NameCheckDirectory, item: StandupItem | None) -> dict[str, object]:
-    """WP-ELR-2b: the item's team member as an entity (exact rule, else `None`) and
-    at most three name hints over its member, title, latest update and blocker
-    (`domain.search.entity_name_checks`). Derived, never written anywhere."""
-    if item is None:
-        return {"member_entity": None, "name_checks": []}
+#: The entity reads (purpose `entity_read`) any one of whose grants admits a pack's
+#: entity ids and display names (WP-ELR-2b): the directory read itself, and the
+#: entity link read, which already answers display names.
+ENTITY_NAME_READS: Final = (Capability.ENTITIES_GET, Capability.KNOWLEDGE_ENTITY_LINKS_READ)
+
+
+def standup_entity_names_allowed(
+    grants: frozenset[tuple[Capability, Purpose | None]] | None,
+) -> bool:
+    """Whether a pack may carry `member_entity` and `name_checks`: a local caller
+    (`None`), or a remote one holding one of `ENTITY_NAME_READS` for a permitted
+    purpose."""
+    return grants is None or any(granted_purposes(read, grants) for read in ENTITY_NAME_READS)
+
+
+def _directory_rows(
+    store: SignalStore, principal_id: str, now: datetime | None
+) -> tuple[Sequence[DirectoryEntry], datetime, frozenset[str]]:
+    entries, excluded = store.name_check_directory(principal_id)
+    return entries, now or utc_now(), excluded
+
+
+#: The pack sections whose entries are list items (a new-item draft is not one).
+_ITEM_SECTIONS: Final = frozenset({"items", "unaddressed"})
+
+
+def _with_names(
+    names: NameCheckDirectory | None,
+    items: Mapping[str, StandupItem],
+    section: str,
+    entry: Mapping[str, object],
+) -> Mapping[str, object]:
+    """WP-ELR-2b: an item or unaddressed entry with its team member as an entity
+    (exact rule, else `None`) and at most three name hints over its member, title,
+    latest update and blocker (`domain.search.entity_name_checks`). Derived, never
+    written anywhere. `names` is `None` for a caller who may not read entities.
+
+    A new-item draft gets none: its title, member and update are the model's
+    draft of a row nobody has written yet, so a spelling hint would check the
+    draft, not the list, and the person rewrites it when adding the row anyway.
+    """
+    if section not in _ITEM_SECTIONS:
+        return entry
+    item = items.get(str(entry.get("item_key")))
+    if names is None or item is None:
+        return {**entry, "member_entity": None, "name_checks": []}
     member = names.member_entity(item.team_member)
     checks = names.checks(item.team_member, item.title, item.latest_update, item.blocker)
     return {
+        **entry,
         "member_entity": member.payload() if member is not None else None,
         "name_checks": [check.payload() for check in checks],
     }

@@ -1882,9 +1882,7 @@ def build_gateway_runtime(
             standup_signals=(
                 standup_signal_sessions(
                     work_engine,
-                    mention_exclude=frozenset(
-                        item for item in settings.entity_links_mention_exclude.split(",") if item
-                    ),
+                    mention_exclude=settings.entity_links_mention_exclude_ids,
                     crowded_organization_persons=settings.entity_links_crowded_organization_persons,
                 )
                 if data_engine is None

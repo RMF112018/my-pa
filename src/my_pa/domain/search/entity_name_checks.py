@@ -11,9 +11,17 @@ one standup item, it answers
   Mention exclusions do not apply here (the owner is a team member too);
 * `name_checks`: at most `MAX_NAME_CHECKS` hints, in this order:
 
-  - `member_unresolved`: the member is written but resolves to no single
-    person; its `suggestion` is the one person whose key is a near match of
-    the member (below), else `None`;
+  - `member_ambiguous`: the member is exactly the name or alias of two or more
+    active persons; `suggestion` is always `None` (no near match is tried: a
+    near-miss third person would be a worse guess than either holder);
+  - `member_unresolved`: the member names no active person exactly; its
+    `suggestion` is the one person whose key is a near match of the member
+    (below), else `None`.
+
+  A member that is a placeholder (`MEMBER_PLACEHOLDERS`: `TBD`, `Unassigned`,
+  `Team`, ...) or a single word (`Avery`: the member rule never resolves a first
+  name alone) is treated as not written: `member_entity` is `None` and no member
+  hint is given, since the list's own convention, not a misspelling, explains it;
   - `name_near_match`: a word sequence of the item's title, latest update or
     blocker that is a near match of exactly one entity's name or alias,
     left to right, never overlapping, one hint per distinct sequence.
@@ -70,6 +78,8 @@ from my_pa.domain.search.entity_mentions import (
 __all__ = [
     "MAX_NAME_CHECKS",
     "MAX_SCAN_TOKENS",
+    "MEMBER_AMBIGUOUS",
+    "MEMBER_PLACEHOLDERS",
     "MEMBER_UNRESOLVED",
     "NAME_NEAR_MATCH",
     "EntityRef",
@@ -88,6 +98,11 @@ LONG_KEY_CHARS: Final = 9
 MAX_TEXT_CHARS: Final = 120
 
 MEMBER_UNRESOLVED: Final = "member_unresolved"
+MEMBER_AMBIGUOUS: Final = "member_ambiguous"
+#: Team member values that name no one (compared as `name_key`).
+MEMBER_PLACEHOLDERS: Final = frozenset(
+    {"", "tbd", "tba", "n/a", "na", "none", "unknown", "unassigned", "team", "all", "everyone"}
+)
 NAME_NEAR_MATCH: Final = "name_near_match"
 
 _PERSON: Final = "person"
@@ -214,29 +229,33 @@ class NameCheckDirectory:
     def _ref(self, entity_id: str) -> EntityRef:
         return EntityRef(entity_id, self.display_names.get(entity_id, ""))
 
-    def member_entity(self, member: str | None) -> EntityRef | None:
-        """The one active person `member` names exactly (module docstring), else `None`."""
+    def _member_holders(self, member: str | None) -> list[str] | None:
+        """The active persons `member` names exactly, or `None` when it is not
+        written for this rule (a placeholder or a single word)."""
         key = name_key(member or "")
-        if len(key.split()) < MIN_NAME_TOKENS:
+        if key in MEMBER_PLACEHOLDERS or len(key.split()) < MIN_NAME_TOKENS:
             return None
         held = self.directory.names.get(key, {})
-        people = [e for e in held if self.directory.entity_types.get(e) == _PERSON]
-        return self._ref(people[0]) if len(people) == 1 else None
+        return sorted(e for e in held if self.directory.entity_types.get(e) == _PERSON)
+
+    def member_entity(self, member: str | None) -> EntityRef | None:
+        """The one active person `member` names exactly (module docstring), else `None`."""
+        people = self._member_holders(member)
+        return self._ref(people[0]) if people is not None and len(people) == 1 else None
 
     def checks(self, member: str | None, *texts: str | None) -> tuple[NameCheck, ...]:
         """The item's hints, at most `MAX_NAME_CHECKS` (module docstring)."""
         found: list[NameCheck] = []
         seen: set[str] = set()
-        written = " ".join((member or "").split())
-        if written and self.member_entity(member) is None:
+        written = " ".join((member or "").split())[:MAX_TEXT_CHARS]
+        people = self._member_holders(member)
+        if people is not None and len(people) > 1:
+            found.append(NameCheck(MEMBER_AMBIGUOUS, written, None))
+        elif people is not None and not people:
             key = name_key(written)
             hit = _closest(self.persons, key, len(key.split()))
             found.append(
-                NameCheck(
-                    MEMBER_UNRESOLVED,
-                    written[:MAX_TEXT_CHARS],
-                    self._ref(hit) if hit is not None else None,
-                )
+                NameCheck(MEMBER_UNRESOLVED, written, self._ref(hit) if hit is not None else None)
             )
         for text in texts:
             if len(found) >= MAX_NAME_CHECKS:

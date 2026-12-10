@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from enum import StrEnum
@@ -535,6 +535,7 @@ def page_units[K: tuple[object, ...]](
     limit: int,
     budget: int = MAX_PACK_PAGE_BYTES,
     reserved: int = 0,
+    enrich: Callable[[str, Mapping[str, object]], Mapping[str, object]] | None = None,
 ) -> tuple[dict[str, list[Mapping[str, object]]], K | None]:
     """One keyset page of `(key, section, entry)` units, sorted by key.
 
@@ -543,7 +544,9 @@ def page_units[K: tuple[object, ...]](
     between) shifts nothing. At most `limit` units and at most `budget` bytes of
     compact JSON (with `reserved` bytes already spent on the page's header), always
     at least one unit. Answers the sections and the last key shown when more
-    follow (`None` at the end).
+    follow (`None` at the end). `enrich(section, entry)`, when given, completes an
+    entry before it is sized; it runs only for the units the page reaches (the
+    page's own and at most the one that did not fit), never for the whole list.
     """
     ordered = sorted(units, key=lambda unit: unit[0])
     start = 0
@@ -554,6 +557,8 @@ def page_units[K: tuple[object, ...]](
     index = start
     while index < len(ordered) and index - start < limit:
         _, name, entry = ordered[index]
+        if enrich is not None:
+            entry = enrich(name, entry)
         cost = _size(entry) + 1 + (len(name) + 6 if name not in sections else 0)
         if index > start and spent + cost > budget:
             break

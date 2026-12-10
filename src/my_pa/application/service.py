@@ -810,6 +810,9 @@ from my_pa.application.standup_signals import SignalStore as StandupSignalStore
 from my_pa.application.standup_signals import list_payload as standup_list_payload
 from my_pa.application.standup_signals import pack_payload as standup_pack_payload
 from my_pa.application.standup_signals import review_payload as standup_review_payload
+from my_pa.application.standup_signals import (
+    standup_entity_names_allowed,
+)
 from my_pa.application.tasks import (
     TaskManagementService,
     TaskMutationReceipt,
@@ -18821,9 +18824,17 @@ class ApplicationService:
         authorization: Authorization,
         command: PackStandupSignals,
     ) -> _Result:
-        """`standup_signals.pack`: one page of a standup's update pack."""
+        """`standup_signals.pack`: one page of a standup's update pack.
+
+        WP-ELR-2b: the entries' `member_entity` and `name_checks` disclose entity
+        ids and display names, so they are filled only for a caller who may read
+        entities (`standup_entity_names_allowed`: `entities.get` or
+        `knowledge.entity_links.read`); any other caller gets `null` and `[]` and
+        the directory is not read.
+        """
         del unit_of_work
-        require_read_grant(authorization.capability_grants, command.capability)
+        grants = authorization.capability_grants
+        require_read_grant(grants, command.capability)
         payload = standup_pack_payload(
             self._standup_store(),
             authorization.principal.principal_id,
@@ -18832,6 +18843,7 @@ class ApplicationService:
             project=command.project,
             cursor=command.cursor,
             limit=command.limit,
+            entity_names=standup_entity_names_allowed(grants),
         )
         return _Result(payload=payload, disclosure=_standup_disclosure(authorization.at))
 

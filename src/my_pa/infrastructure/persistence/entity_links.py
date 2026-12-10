@@ -127,6 +127,12 @@ _KIND_VALUES: Final = tuple(kind.value for kind in LINKED_KINDS)
 _ACTIVE: Final = "active"
 _DIRECTORY_TYPES: Final = ("person", "organization")
 _EMAIL: Final = "email"
+#: The stale listing's tiers, in the order a pass works them (`stale_sources`): no
+#: state row, a moved link version, then only the scope digest moved (the last is
+#: what `StaleSource.directory_changed` reports).
+_NEVER_LINKED: Final = 0
+_INPUT_MOVED: Final = 1
+_DIGEST_ONLY: Final = 2
 #: Rows per `IN (...)` when deleting by key.
 _BATCH: Final = 500
 
@@ -591,9 +597,9 @@ class SqlEntityLinkStore:
             else_=literal(""),
         )
         priority = case(
-            (states.c.source_id.is_(None), 0),
-            (states.c.link_version != version, 1),
-            else_=2,
+            (states.c.source_id.is_(None), _NEVER_LINKED),
+            (states.c.link_version != version, _INPUT_MOVED),
+            else_=_DIGEST_ONLY,
         )
         inner = (
             select(
@@ -626,7 +632,7 @@ class SqlEntityLinkStore:
                 SemanticSourceKind(row.source_kind),
                 row.source_id,
                 row.link_version,
-                directory_changed=row.priority == 2,
+                directory_changed=row.priority == _DIGEST_ONLY,
             )
             for row in rows
         ]

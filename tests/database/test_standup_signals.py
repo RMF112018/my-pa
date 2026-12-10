@@ -904,3 +904,9 @@ def test_the_pack_resolves_members_and_flags_near_names(world: World) -> None:
     again = pack_payload(excluded, PRINCIPAL_A, now=NOW)
     k2 = next(e for e in again["items"] if e["item_key"] == "K-2")  # type: ignore[union-attr]
     assert k2["name_checks"] == []
+    # A caller who may not read entities gets neither field filled.
+    hidden = pack_payload(world.reads(), PRINCIPAL_A, now=NOW, entity_names=False)
+    entries = [*hidden["items"], *hidden["unaddressed"]]  # type: ignore[misc]
+    assert entries
+    assert all(e["member_entity"] is None and e["name_checks"] == [] for e in entries)
+    assert all("member_entity" not in e for e in hidden["new_items"])  # type: ignore[union-attr]

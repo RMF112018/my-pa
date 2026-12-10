@@ -109,15 +109,11 @@ def entity_link_pass(
         settings=EntityLinkSettings(
             max_sources=settings.entity_links_max_sources,
             max_seconds=float(settings.entity_links_max_seconds),
-            mention_exclude=_excluded(settings.entity_links_mention_exclude),
+            mention_exclude=settings.entity_links_mention_exclude_ids,
             crowded_organization_persons=settings.entity_links_crowded_organization_persons,
         ),
         clock=clock,
     )
-
-
-def _excluded(value: str) -> frozenset[str]:
-    return frozenset(item for item in value.split(",") if item)
 
 
 def _print(document: Mapping[str, object]) -> None:
@@ -238,7 +234,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         with _read_only(engine) as reader:
             rows = reader.coverage(principal)
-            excluded = _excluded(settings.entity_links_mention_exclude)
+            excluded = settings.entity_links_mention_exclude_ids
             crowd = settings.entity_links_crowded_organization_persons
             if crowd > 0:
                 excluded = excluded | reader.crowded_organizations(principal, crowd)

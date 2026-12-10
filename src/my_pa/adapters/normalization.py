@@ -3063,6 +3063,8 @@ def _read_notebook_transcription_pages(payload: Mapping[str, Any]) -> Command:
     if isinstance(converted.get("pages"), list):
         converted["pages"] = tuple(converted["pages"])
     return ReadNotebookTranscriptionPages(**converted)
+
+
 def _read_entity_links(payload: Mapping[str, Any]) -> Command:
     """`knowledge.entity_links.read` (WP-ELR-2a): the roles array becomes a tuple."""
     converted = dict(payload)

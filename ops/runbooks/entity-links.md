@@ -287,9 +287,9 @@ source with a name rule re-resolves once after deploy (about the ELR-1 backfill,
 
 ## Consumers (ELR-2a)
 
-**UNEXECUTED / OPERATOR-GATED.** Migration `e9c043e18778` (on `5c1e7a9d3b42`)
+**UNEXECUTED / OPERATOR-GATED.** Migration `e9c043e18778` (on `e3b7a1c95d20`, WP-RMNT-1)
 admits `knowledge.entity_links.read` to `audit_events.capability_is_known`; it
-adds no table, no index and no purpose. Applying it, and the `chatllm-data-v31`
+adds no table, no index and no purpose. Applying it, and the `chatllm-data-v34`
 grant, are operator steps; this document authorizes neither.
 
 Two reads consume the links. Both are scoped to the caller's own Principal
@@ -377,17 +377,19 @@ per admitted link of the entity, not per row returned. That is linear in the
 entity's link count; if one entity ever carries too many for that, denormalising `item_time` onto the link row is the
 fix, not a change to this read's contract.
 
-### Grants (`chatllm-data-v31`)
+### Grants (`chatllm-data-v34`)
 
-`chatllm-data-v31` = v30 + `knowledge.entity_links.read` (`entity_read`,
+`chatllm-data-v34` = v33 + `knowledge.entity_links.read` (`entity_read`,
 `DATA_REQUIRED`, always composed). One profile serves ChatLLM, ChatGPT, Grok and
 Claude, so the grant is identical across the four (parity rule). Rollout, after
 the migration: run `profile-diff` / `profile-plan` per client (it plans exactly
-the one add for a v30-converged client) and apply it to all four.
+the one add for a v33-converged client) and apply it to all four. v31 and v32
+were reserved and never issued; v34 is the number because v33 (WP-RMNT-1)
+shipped first.
 
 ### Rollback
 
-Revoke the grant on all four clients. `alembic downgrade 5c1e7a9d3b42` restores
+Revoke the grant on all four clients. `alembic downgrade e3b7a1c95d20` restores
 the previous CHECK and refuses (`restrict_violation`) while any audit event names
 `knowledge.entity_links.read`. The semantic search filter has no switch: a client
 that stops sending `entity_ids` gets the unfiltered search.

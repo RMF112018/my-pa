@@ -2362,7 +2362,7 @@ def test_the_omitted_capabilities_are_exactly_the_content_bearing_ones() -> None
                 "notebook_name",
                 "note",
                 "person",
-                    }
+            }
         )
         == capture._OMITTED_KEYS
     )

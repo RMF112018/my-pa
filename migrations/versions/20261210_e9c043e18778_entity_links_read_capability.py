@@ -1,18 +1,18 @@
 """Admit `knowledge.entity_links.read` to the audit vocabulary (WP-ELR-2a).
 
 Revision ID: e9c043e18778
-Revises: 5c1e7a9d3b42
+Revises: e3b7a1c95d20
 Create Date: 2026-12-10
 
-The one additive revision of WP-ELR-2a, on the sole head `5c1e7a9d3b42` (PREPLOOP
-WP5/WP6). In order it:
+The one additive revision of WP-ELR-2a, on the head `e3b7a1c95d20` (WP-RMNT-1).
+In order it:
 
 1. sets `lock_timeout` to 10 s for this revision's transaction only (`SET
    LOCAL`), so a lock that cannot be taken aborts the whole revision with
-   `55P03` and leaves the database at `5c1e7a9d3b42`; then takes `ACCESS
+   `55P03` and leaves the database at `e3b7a1c95d20`; then takes `ACCESS
    EXCLUSIVE` on `audit_events`, the one table it alters;
 2. restates `audit_events.capability_is_known` with the frozen sorted set of
-   360 names (the 359 `5c1e7a9d3b42` admitted plus
+   363 names (the 362 `e3b7a1c95d20` admitted plus
    `knowledge.entity_links.read`). No purpose is added: the read reuses
    `entity_read`.
 
@@ -40,7 +40,7 @@ from typing import Final
 from alembic import op
 
 revision: str = "e9c043e18778"
-down_revision: str | None = "5c1e7a9d3b42"
+down_revision: str | None = "e3b7a1c95d20"
 branch_labels: str | None = None
 depends_on: str | None = None
 
@@ -130,27 +130,29 @@ _CAPABILITIES_BEFORE_THIS_REVISION: Final = (
     "'native_sources.disable', 'native_sources.discover', 'native_sources.pause', "
     "'native_sources.preflight', 'native_sources.reconcile', 'native_sources.resume', "
     "'native_sources.retry', 'native_sources.status', 'native_sources.sync', "
-    "'prep.gaps.due', 'prep.gaps.report', 'prep.gaps.search', 'prep.lesson.veto', "
-    "'prep.lessons.list', 'prep.plan.read', 'prep.plan.refine', 'prep.review.disputes', "
-    "'prep.review.lease', 'prep.review.packet.read', 'prep.review.read', "
-    "'prep.review.rule', 'prep.review.submit', 'prep.reviews.due', 'prep.run.read', "
-    "'prep.run.submit', 'prep.trends.read', 'programs.members.resolve', "
-    "'programs.overview', 'project_controls.configure', 'project_controls.status', "
-    "'project_reports.catalog', 'project_reports.compare', 'project_reports.coverage', "
-    "'project_reports.query', 'project_reports.record_history', 'record_events.list', "
-    "'record_events.provenance', 'records.associations.assert', "
-    "'records.associations.confirm', 'records.associations.contest', "
-    "'records.associations.correct', 'records.associations.end', "
-    "'records.associations.history', 'records.associations.reinstate', "
-    "'records.backfill.plan', 'records.backfill.report', 'records.lineage', "
-    "'records.lineage.related', 'relationship_memory.archive', "
-    "'relationship_memory.create', 'relationship_memory.get', "
-    "'relationship_memory.history', 'relationship_memory.list', "
-    "'relationship_memory.propose', 'relationship_memory.restore', "
-    "'relationship_memory.revise', 'relationship_memory.search', 'reports.archive', "
-    "'reports.begin_cycle', 'reports.commit', 'reports.delete', 'reports.history', "
-    "'reports.hold.place', 'reports.hold.release', 'reports.latest', 'reports.list', "
-    "'reports.manifest', 'reports.publish', 'reports.read', 'reports.record_run_state', "
+    "'notebooks.transcription.pages', 'notebooks.transcription.pending', "
+    "'notebooks.transcription.submit', 'prep.gaps.due', 'prep.gaps.report', "
+    "'prep.gaps.search', 'prep.lesson.veto', 'prep.lessons.list', 'prep.plan.read', "
+    "'prep.plan.refine', 'prep.review.disputes', 'prep.review.lease', "
+    "'prep.review.packet.read', 'prep.review.read', 'prep.review.rule', "
+    "'prep.review.submit', 'prep.reviews.due', 'prep.run.read', 'prep.run.submit', "
+    "'prep.trends.read', 'programs.members.resolve', 'programs.overview', "
+    "'project_controls.configure', 'project_controls.status', 'project_reports.catalog', "
+    "'project_reports.compare', 'project_reports.coverage', 'project_reports.query', "
+    "'project_reports.record_history', 'record_events.list', 'record_events.provenance', "
+    "'records.associations.assert', 'records.associations.confirm', "
+    "'records.associations.contest', 'records.associations.correct', "
+    "'records.associations.end', 'records.associations.history', "
+    "'records.associations.reinstate', 'records.backfill.plan', "
+    "'records.backfill.report', 'records.lineage', 'records.lineage.related', "
+    "'relationship_memory.archive', 'relationship_memory.create', "
+    "'relationship_memory.get', 'relationship_memory.history', "
+    "'relationship_memory.list', 'relationship_memory.propose', "
+    "'relationship_memory.restore', 'relationship_memory.revise', "
+    "'relationship_memory.search', 'reports.archive', 'reports.begin_cycle', "
+    "'reports.commit', 'reports.delete', 'reports.history', 'reports.hold.place', "
+    "'reports.hold.release', 'reports.latest', 'reports.list', 'reports.manifest', "
+    "'reports.publish', 'reports.read', 'reports.record_run_state', "
     "'reports.resolve_set', 'reports.restore', 'reports.retention.get', "
     "'reports.retention.set', 'reports.search', 'reports.transfer.abort', "
     "'reports.transfer.append', 'reports.transfer.begin', 'reports.transfer.finalize', "
@@ -260,11 +262,13 @@ _CAPABILITIES_AT_THIS_REVISION: Final = (
     "'native_sources.configure', 'native_sources.disable', 'native_sources.discover', "
     "'native_sources.pause', 'native_sources.preflight', 'native_sources.reconcile', "
     "'native_sources.resume', 'native_sources.retry', 'native_sources.status', "
-    "'native_sources.sync', 'prep.gaps.due', 'prep.gaps.report', 'prep.gaps.search', "
-    "'prep.lesson.veto', 'prep.lessons.list', 'prep.plan.read', 'prep.plan.refine', "
-    "'prep.review.disputes', 'prep.review.lease', 'prep.review.packet.read', "
-    "'prep.review.read', 'prep.review.rule', 'prep.review.submit', 'prep.reviews.due', "
-    "'prep.run.read', 'prep.run.submit', 'prep.trends.read', 'programs.members.resolve', "
+    "'native_sources.sync', 'notebooks.transcription.pages', "
+    "'notebooks.transcription.pending', 'notebooks.transcription.submit', "
+    "'prep.gaps.due', 'prep.gaps.report', 'prep.gaps.search', 'prep.lesson.veto', "
+    "'prep.lessons.list', 'prep.plan.read', 'prep.plan.refine', 'prep.review.disputes', "
+    "'prep.review.lease', 'prep.review.packet.read', 'prep.review.read', "
+    "'prep.review.rule', 'prep.review.submit', 'prep.reviews.due', 'prep.run.read', "
+    "'prep.run.submit', 'prep.trends.read', 'programs.members.resolve', "
     "'programs.overview', 'project_controls.configure', 'project_controls.status', "
     "'project_reports.catalog', 'project_reports.compare', 'project_reports.coverage', "
     "'project_reports.query', 'project_reports.record_history', 'record_events.list', "
@@ -316,7 +320,7 @@ _NEW_CAPABILITIES: Final = ("knowledge.entity_links.read",)
 
 # ---- downgrade -------------------------------------------------------------------
 
-#: `downgrade` refuses while any audit event names what `5c1e7a9d3b42` cannot,
+#: `downgrade` refuses while any audit event names what `e3b7a1c95d20` cannot,
 #: rather than deleting audit history to make the downgrade pass.
 _REFUSE_DOWNGRADE: Final = """
     DO $$

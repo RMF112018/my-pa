@@ -6,7 +6,7 @@ migrated database. Driven directly, like `21384d55cef8`'s test: upgrade to
 exactly this revision and see the name admitted; downgrade one revision and see
 it refused while everything else stands; see the downgrade refuse, rather than
 lose audit history, once an audit event names it; and see the parent's CHECK
-come back byte-identical. Its parent is `5c1e7a9d3b42`.
+come back byte-identical. Its parent is `e3b7a1c95d20` (WP-RMNT-1).
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ pytestmark = pytest.mark.database
 ROOT: Final = Path(__file__).resolve().parents[2]
 SCHEMA: Final = "knowledge"
 REVISION: Final = "e9c043e18778"
-PARENT: Final = "5c1e7a9d3b42"
+PARENT: Final = "e3b7a1c95d20"
 NAME: Final = "knowledge.entity_links.read"
 PURPOSE: Final = "entity_read"
 
@@ -43,7 +43,7 @@ def _config() -> Config:
     return Config(str(ROOT / "alembic.ini"))
 
 
-def test_the_parent_is_the_prep_lessons_revision() -> None:
+def test_the_parent_is_the_notebook_reads_revision() -> None:
     revision = ScriptDirectory.from_config(_config()).get_revision(REVISION)
     assert revision is not None
     assert revision.down_revision == PARENT
@@ -73,6 +73,7 @@ def test_this_revision_is_what_admits_it(engine_at_revision: Engine) -> None:
 
     _audit(engine_at_revision, capability=SETTLED_CAPABILITY, purpose=SETTLED_PURPOSE)
     _audit(engine_at_revision, capability="prep.trends.read", purpose=SETTLED_PURPOSE)
+    _audit(engine_at_revision, capability="notebooks.transcription.pages", purpose=SETTLED_PURPOSE)
     with pytest.raises(IntegrityError) as refusal:
         _audit(engine_at_revision, capability=NAME, purpose=SETTLED_PURPOSE)
     assert "capability_is_known" in str(refusal.value)

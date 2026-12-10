@@ -74,10 +74,12 @@ transaction. A standup that fails for any other reason is counted
 **The reads.** `pack_payload` builds one page of the update pack of a Meeting's
 last complete run (a running one only before the first completes; a new run
 replaces the pack when it completes): items with something to say, new-item
-drafts, the unaddressed list, under `MAX_PACK_PAGE_BYTES`. Its cursor is bound
-to the run and keyed by a stable sort key (section, list row, subject digest), so
-a signal decided between two pages shifts nothing, and a cursor from a run that
-is no longer served is refused (`conflict`). `list_payload` pages the stored
+drafts, the unaddressed list, under `MAX_PACK_PAGE_BYTES`. Each item and
+unaddressed entry carries `member_entity` and `name_checks` (WP-ELR-2b,
+`domain.search.entity_name_checks`), from the entity directory read once per call.
+Its cursor is bound to the run and keyed by a stable sort key (section, list
+row, subject digest), so a signal decided between two pages shifts nothing, and a
+cursor from a run that is no longer served is refused (`conflict`). `list_payload` pages the stored
 signals; `review_payload` applies or dismisses signals, compare-and-swap on their
 version.
 
@@ -175,6 +177,8 @@ from my_pa.domain.meeting.standup_signals import (
     read_new_items,
     update_line,
 )
+from my_pa.domain.search.entity_links import DirectoryEntry
+from my_pa.domain.search.entity_name_checks import NameCheckDirectory
 from my_pa.domain.search.semantic_sources import (
     SemanticSourceKind,
     chunk_transcript,
@@ -302,6 +306,9 @@ class SignalStore(Protocol):
         self, principal_id: str, message_id: str
     ) -> tuple[str | None, str | None] | None: ...
     def project_labels(self, principal_id: str) -> dict[str, tuple[str, str | None]]: ...
+    def name_check_directory(
+        self, principal_id: str
+    ) -> tuple[Sequence[DirectoryEntry], frozenset[str]]: ...
     def run_by_key(self, principal_id: str, idempotency_key: str) -> _Run | None: ...
     def open_run(
         self,
@@ -1699,11 +1706,15 @@ def pack_payload(
     project: str | None = None,
     cursor: str | None = None,
     limit: int = DEFAULT_LIMIT,
+    now: datetime | None = None,
 ) -> dict[str, object]:
     """One page of a standup's update pack (module docstring).
 
     A cursor from another run than the one served now (a newer run completed
     between two pages) is refused with `conflict`: page again from the start.
+    Each item carries `member_entity` and `name_checks` (WP-ELR-2b), against the
+    entity directory read once for this call (`now`: the directory's effective
+    time, default the clock).
     """
     position = _cursor_key(cursor)
     with sessions() as store:
@@ -1722,7 +1733,9 @@ def pack_payload(
         snapshot = store.snapshot(principal_id, run.snapshot_id)
         items = {item.item_key: item for item in store.items(principal_id, run.snapshot_id)}
         signals = store.run_signals(principal_id, run.run_id)
-    units = _pack_units(signals, items, team_member, project)
+        entries, excluded = store.name_check_directory(principal_id)
+    names = NameCheckDirectory.build(entries, now or utc_now(), excluded)
+    units = _pack_units(signals, items, team_member, project, names)
     header: dict[str, object] = {
         "meeting": _meeting_header(meeting, run.meeting_id),
         "snapshot": (
@@ -1759,9 +1772,11 @@ def _pack_units(
     items: Mapping[str, StandupItem],
     team_member: str | None,
     project: str | None,
+    names: NameCheckDirectory,
 ) -> list[tuple[_UnitKey, str, Mapping[str, object]]]:
     """The pack's units with their sort keys: items (by list row), new-item drafts (by
-    signal digest), the unaddressed (by list row)."""
+    signal digest), the unaddressed (by list row). An item and an unaddressed entry
+    carry `member_entity` and `name_checks` (`_name_fields`)."""
 
     def wanted(member: str | None, label: str | None) -> bool:
         if team_member is not None and not same_person(member, team_member):
@@ -1811,9 +1826,10 @@ def _pack_units(
             if item is not None
             else {}
         )
+        checked = _name_fields(names, item)
         update = kinds.get(SignalKind.ITEM_UPDATE.value)
         if update is not None or suggestion is not None:
-            entry: dict[str, object] = {"item_key": key, "current": current}
+            entry: dict[str, object] = {"item_key": key, "current": current, **checked}
             if update is not None:
                 entry.update(
                     {
@@ -1846,10 +1862,25 @@ def _pack_units(
                         "team_member": member,
                         "signal_id": left["signal_id"],
                         "version": left["version"],
+                        **checked,
                     },
                 )
             )
     return sorted(units, key=lambda unit: unit[0])
+
+
+def _name_fields(names: NameCheckDirectory, item: StandupItem | None) -> dict[str, object]:
+    """WP-ELR-2b: the item's team member as an entity (exact rule, else `None`) and
+    at most three name hints over its member, title, latest update and blocker
+    (`domain.search.entity_name_checks`). Derived, never written anywhere."""
+    if item is None:
+        return {"member_entity": None, "name_checks": []}
+    member = names.member_entity(item.team_member)
+    checks = names.checks(item.team_member, item.title, item.latest_update, item.blocker)
+    return {
+        "member_entity": member.payload() if member is not None else None,
+        "name_checks": [check.payload() for check in checks],
+    }
 
 
 def list_payload(

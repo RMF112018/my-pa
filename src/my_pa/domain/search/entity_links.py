@@ -244,7 +244,8 @@ class DirectoryEntry:
     a person wrote it (an entity's `canonical_name`: case-folded and stripped of
     diacritics). Such a value is a key of the exact name rules (`names`), but never
     of the mention dictionary: its lower-case spelling would let a one-token
-    organization match a common word.
+    organization match a common word. `is_display_name` marks the entity's own
+    `display_name` (WP-ELR-2b: how a hint names the entity); no rule or digest reads it.
     """
 
     entity_id: str
@@ -256,6 +257,7 @@ class DirectoryEntry:
     effective_from: datetime | None = None
     effective_to: datetime | None = None
     as_written: bool = True
+    is_display_name: bool = False
 
 
 @dataclass(frozen=True, slots=True)

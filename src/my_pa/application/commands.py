@@ -15773,7 +15773,13 @@ class PackStandupSignals:
     300 characters, and a `project_suggestion` for a `TBD` item. `new_items`:
     whole-row drafts (title, team member, project, status Open, latest update,
     raised = meeting date, due = meeting date + 7 days, source). `unaddressed`: live
-    items no evidence addressed. Unchanged items are omitted. Filter by
+    items no evidence addressed. Each item and unaddressed entry also carries
+    `member_entity` (`entity_id`, `display_name` of the one person the team member
+    names exactly, else null) and `name_checks` (at most 3 derived hints, `kind`
+    `member_unresolved` or `name_near_match`, `text`, `suggestion` entity or null):
+    a word sequence within one or two letters of an entity name or alias, worth a
+    look before you write the list; never applied by the server. Unchanged items are
+    omitted. Filter by
     `team_member` (first or full name) or `project`; follow `next_cursor` (a cursor
     from a superseded run answers `conflict`: start again). You write the list; apply or
     dismiss each signal with `standup_signals.review` (signal id and version).

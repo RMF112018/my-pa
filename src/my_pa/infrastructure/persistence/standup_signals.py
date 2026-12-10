@@ -34,6 +34,7 @@ from sqlalchemy.sql import Select
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.meeting.standup_list import SnapshotSummary, StandupItem
 from my_pa.domain.meeting.standup_signals import REVIEW_DECISIONS, SignalDraft, SignalState
+from my_pa.domain.search.entity_links import DirectoryEntry
 from my_pa.domain.source.registry import issue_identifier
 from my_pa.infrastructure.persistence.constraint_signals import (
     linked_messages,
@@ -41,6 +42,7 @@ from my_pa.infrastructure.persistence.constraint_signals import (
     semantic_project_labels,
     semantic_self_addresses,
 )
+from my_pa.infrastructure.persistence.entity_links import SqlEntityLinkStore
 from my_pa.infrastructure.persistence.principal_scope import (
     capture_context,
     matching_partition_criterion,
@@ -146,9 +148,31 @@ _SIGNAL_ORDER: Final = (sigs.c.signal_id,)
 class SqlStandupSignalStore:
     """The signal tables (and the sources the pass reads) over one connection."""
 
-    def __init__(self, connection: Connection) -> None:
+    def __init__(
+        self,
+        connection: Connection,
+        *,
+        mention_exclude: frozenset[str] = frozenset(),
+        crowded_organization_persons: int = 2,
+    ) -> None:
         self._connection = connection
         self._snapshots = SqlStandupSnapshotStore(connection)
+        self._mention_exclude = mention_exclude
+        self._crowded = crowded_organization_persons
+
+    # --- the entity directory (WP-ELR-2b name checks) ------------------------------
+
+    def name_check_directory(
+        self, principal_id: str
+    ) -> tuple[list[DirectoryEntry], frozenset[str]]:
+        """The entity link layer's directory rows and its mention exclusions (the
+        configured ids plus the crowded organizations), read as the link pass reads
+        them. Read only."""
+        links = SqlEntityLinkStore(self._connection)
+        excluded = self._mention_exclude
+        if self._crowded > 0:
+            excluded = excluded | links.crowded_organizations(principal_id, self._crowded)
+        return links.directory(principal_id), excluded
 
     # --- the standups --------------------------------------------------------------
 

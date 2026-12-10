@@ -476,7 +476,12 @@ class SqlEntityLinkStore:
         for row in rows:
             found.append(
                 DirectoryEntry(
-                    row.entity_id, row.entity_type, row.status, KeyKind.NAME, row.display_name
+                    row.entity_id,
+                    row.entity_type,
+                    row.status,
+                    KeyKind.NAME,
+                    row.display_name,
+                    is_display_name=True,
                 )
             )
             if row.canonical_name != row.display_name:

@@ -249,6 +249,9 @@ start. A Meeting with no run answers only its `meeting_id`. A synthetic example:
     {"item_key": "K-1",
      "current": {"title": "Pump room ATP", "team_member": "Jo Sample", "project": "North",
                  "status": "Open", "due_date": null},
+     "member_entity": null,
+     "name_checks": [{"kind": "member_unresolved", "text": "Jo Sample",
+                      "suggestion": {"entity_id": "ent_00000000example1", "display_name": "Jo Sampel"}}],
      "signal_id": "stsg_00000000example1", "version": 1,
      "suggested_status": "pending_completion_review",
      "draft_update": "01/10: ATP sent to the owner", "blocker": null,
@@ -262,6 +265,9 @@ start. A Meeting with no run answers only its `meeting_id`. A synthetic example:
     {"item_key": "K-2",
      "current": {"title": "Fence permit", "team_member": "Avery Example", "project": "TBD",
                  "status": "Open", "due_date": null},
+     "member_entity": {"entity_id": "ent_00000000example2", "display_name": "Avery Example"},
+     "name_checks": [{"kind": "name_near_match", "text": "Fence",
+                      "suggestion": {"entity_id": "ent_00000000example3", "display_name": "Fencer"}}],
      "signal_id": "stsg_00000000example2", "version": 1, "suggested_status": null,
      "draft_update": "01/10: ALPHA: Fence permit to city", "blocker": null,
      "confidence": "notebook_title_match",
@@ -282,11 +288,45 @@ start. A Meeting with no run answers only its `meeting_id`. A synthetic example:
      "evidence": []}
   ],
   "unaddressed": [
-    {"item_key": "K-5", "team_member": "Jo Sample", "signal_id": "stsg_00000000example5", "version": 1}
+    {"item_key": "K-5", "team_member": "Jo Sample", "signal_id": "stsg_00000000example5", "version": 1,
+     "member_entity": null, "name_checks": [{"kind": "member_unresolved", "text": "Jo Sample", "suggestion": null}]}
   ],
   "next_cursor": null
 }
 ```
+
+### 9.1 Member and name checks (WP-ELR-2b)
+
+Each `items` and `unaddressed` entry carries two derived, read-time fields
+(`domain.search.entity_name_checks`; no model, no migration, no new capability or
+profile; nothing is stored or applied):
+
+* `member_entity`: `{entity_id, display_name}` of the one active person whose
+  display, canonical or typed name or alias is exactly the team member (NFKC,
+  case-folded, whitespace collapsed; two words or more), the entity link layer's
+  member rule. Ambiguous (two persons) or none: `null`.
+* `name_checks`: at most 3 hints, `{kind, text, suggestion}`:
+  * `member_unresolved`: the member is written but has no `member_entity`;
+    `suggestion` is the one person within the near-match bound below, else `null`;
+  * `name_near_match`: a word sequence of the title, latest update or blocker within
+    optimal-string-alignment distance 1 (2 for a key of 9 characters or more) of
+    exactly one entity's name or alias, and not exactly any entity's name.
+    Guards: same first letter; every word capitalised; a person key needs two words,
+    a one-word organization six characters; no match across clause punctuation
+    (the mention rule's tokens); a tie between two entities gives no hint. The
+    link pass's exclusions apply: `MY_PA_ENTITY_LINKS_MENTION_EXCLUDE` ids and
+    crowded organizations (`MY_PA_ENTITY_LINKS_CROWDED_ORGANIZATION_PERSONS`) are
+    never suggested by `name_near_match`. Set those two on the gateway (the service
+    serving `standup_signals.pack`) as on the cycle scheduler, or the pack uses the
+    defaults (no ids, threshold 2).
+
+The directory is read once per pack call (the same rows the link pass reads, in the
+caller's Principal partition) and nothing is cached across calls, so a directory
+edit shows on the next read. A hint is a prompt to check the spelling in the list
+or in the directory, never a correction: the person writes the list. Known noise: a
+capitalised word one letter from a one-word organization name (six characters or
+more) at the start of a title. The fields are additive; the request schema and its
+v1 digest are unchanged.
 
 Review with `standup_signals.review` (`reviews`: up to 100 of `signal_id`,
 `decision` `apply`|`dismiss`, `expected_version`). Each answer is one outcome:

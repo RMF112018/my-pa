@@ -60,7 +60,7 @@ from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceSto
 from my_pa.infrastructure.persistence.embedding_chunks import SqlChunkRepository
 from my_pa.infrastructure.persistence.standup_signals import SqlStandupSignalStore
 from my_pa.infrastructure.persistence.standup_snapshots import SqlStandupSnapshotStore
-from my_pa.infrastructure.persistence.tables import meeting_transcripts, meetings
+from my_pa.infrastructure.persistence.tables import entities, meeting_transcripts, meetings
 from tests.contract.test_meeting_mcp import _insert_partition
 from tests.database.test_embedding_chunks import MODEL, fake_vector, sweeper
 from tests.database.test_embedding_chunks import FakeModel as FakeEmbedder
@@ -851,3 +851,56 @@ def test_new_settings_are_a_new_run(world: World) -> None:
     world.standup_pass().sweep(PRINCIPAL_A)
     report = world.standup_pass(match_threshold=0.7).sweep(PRINCIPAL_A)
     assert report.counts["runs_opened"] == 1 and report.counts["runs_completed"] == 1
+
+
+def _directory_entity(engine: Engine, principal: str, name: str, kind: str = "person") -> str:
+    entity_id = issue_identifier(IdKind.ENTITY)
+    with engine.begin() as connection:
+        connection.execute(
+            insert(entities).values(
+                entity_id=entity_id,
+                principal_id=principal,
+                entity_type=kind,
+                canonical_name=name.casefold(),
+                display_name=name,
+            )
+        )
+    return entity_id
+
+
+def test_the_pack_resolves_members_and_flags_near_names(world: World) -> None:
+    """WP-ELR-2b: `member_entity` by the exact member rule, `name_checks` for an
+    unresolved member and a near-miss name, read from this Principal's directory
+    only, with the link pass's mention exclusions applied."""
+    avery = _directory_entity(world.engine, PRINCIPAL_A, "Avery Example")
+    jo_typo = _directory_entity(world.engine, PRINCIPAL_A, "Jo Sampel")
+    fencer = _directory_entity(world.engine, PRINCIPAL_A, "Fencer", "organization")
+    # Another Principal's exact "Jo Sample" never resolves this one's member.
+    _directory_entity(world.engine, PRINCIPAL_B, "Jo Sample")
+    world.standup_pass().sweep(PRINCIPAL_A)
+    pack = pack_payload(world.reads(), PRINCIPAL_A, now=NOW)
+    items = {entry["item_key"]: entry for entry in pack["items"]}  # type: ignore[union-attr]
+    assert items["K-3"]["member_entity"] == {"entity_id": avery, "display_name": "Avery Example"}
+    assert items["K-3"]["name_checks"] == []
+    assert items["K-2"]["name_checks"] == [
+        {
+            "kind": "name_near_match",
+            "text": "Fence",
+            "suggestion": {"entity_id": fencer, "display_name": "Fencer"},
+        }
+    ]
+    assert items["K-1"]["member_entity"] is None
+    assert items["K-1"]["name_checks"] == [
+        {
+            "kind": "member_unresolved",
+            "text": "Jo Sample",
+            "suggestion": {"entity_id": jo_typo, "display_name": "Jo Sampel"},
+        }
+    ]
+    (left,) = pack["unaddressed"]  # type: ignore[misc]
+    assert left["member_entity"] is None and left["name_checks"][0]["kind"] == "member_unresolved"
+    # The link pass's exclusions apply: an excluded organization is never suggested.
+    excluded = standup_signal_sessions(world.engine, mention_exclude=frozenset({fencer}))
+    again = pack_payload(excluded, PRINCIPAL_A, now=NOW)
+    k2 = next(e for e in again["items"] if e["item_key"] == "K-2")  # type: ignore[union-attr]
+    assert k2["name_checks"] == []

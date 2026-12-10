@@ -25,10 +25,16 @@ goes on. Per unit:
    (`IngestionLifecycle`'s rule, remembered durably on the kind state, so the
    first poll after start is one observation). A unit whose last failure was
    on this same pointer version waits for its `next_attempt_at` (bounded
-   exponential backoff); a new pointer version is attempted at once.
+   exponential backoff); a new pointer version is attempted at once. Every
+   failure after the `stat`, an unexpected (`internal_error`) one included, is
+   recorded against that pointer version, so the backoff always holds. A
+   symlinked or non-regular pointer is `pointer_unsafe`; an oversized one is
+   `pointer_too_large`, refused before anything about it is recorded.
 3. *Validate outside the database.* Read the pointer, envelope, the generation's
    registry copy and every artifact through `open_download(expected_version=)`,
-   streaming and hashing each one, every size bounded by `max_artifact_bytes`.
+   streaming and hashing each one, every size bounded by `max_artifact_bytes`,
+   a referenced artifact's stat'd length checked against its envelope before
+   it is read, and the unit's total bounded by `max_unit_bytes`.
    The checks are `domain.project_documents.contract`'s. An ENRICHMENT names
    its exact INDEX dependency; if that INDEX is not yet admitted (the empty
    database case) it is read from its registered same-project path, validated
@@ -39,7 +45,11 @@ goes on. Per unit:
    (`SqlProjectDocumentStore.activate`): the head compare-and-swap against the
    head read before validation, a refusal of a generation older than the active
    one, the pointer recheck just before the flip, presence, the current join and
-   the projection. Any outcome but `activated` rolls it all back.
+   the projection. Any outcome but `activated` rolls it all back, except
+   `older_than_active`: PDI-PUB section 9 makes an older pointer history only,
+   so the generation stays stored `dependency_only`, no head moves, and the
+   kind state records `superseded` for that exact pointer version -- terminal,
+   not a failure, and the next poll of the same version reads nothing.
 5. *Reconcile.* After commit the pointer is `stat`ed again; a pointer that moved
    is recorded `pending_reason = pointer_advanced`, and the next poll converges.
 
@@ -94,6 +104,7 @@ from my_pa.domain.project_documents.inventory import map_change_event
 __all__ = [
     "DEFAULT_MAX_ARTIFACT_BYTES",
     "DEFAULT_MAX_UNITS",
+    "DEFAULT_MAX_UNIT_BYTES",
     "AdmissionReport",
     "AdmissionSettings",
     "KindStatus",
@@ -105,6 +116,9 @@ __all__ = [
 
 #: The largest single artifact read (a real producer library TSV is about 9 MB).
 DEFAULT_MAX_ARTIFACT_BYTES: Final = 128 * 1024 * 1024
+#: The most bytes one unit reads in total (every artifact of a generation and of
+#: its dependency), so an oversized publication cannot exhaust the cycles process.
+DEFAULT_MAX_UNIT_BYTES: Final = 512 * 1024 * 1024
 #: The most (registration, kind) units one pass visits.
 DEFAULT_MAX_UNITS: Final = 20
 #: A pointer is a few hundred bytes; anything past this is not one.
@@ -113,6 +127,14 @@ MAX_POINTER_BYTES: Final = 64 * 1024
 KIND_ORDER: Final = (PublicationKind.INDEX, PublicationKind.ENRICHMENT)
 
 _KIND_DIR: Final = {PublicationKind.INDEX: "INDEX", PublicationKind.ENRICHMENT: "ENRICHMENT"}
+#: A pointer the workspace refuses to address as a plain file (a symlink or other
+#: non-regular entry on its path): a durable `pointer_unsafe` failure.
+_UNSAFE_POINTER_REASONS: Final = frozenset(
+    {FilesReason.UNSUPPORTED_ENTRY, FilesReason.INVALID_PATH}
+)
+#: The terminal outcome of a pointer naming a generation older than the active
+#: head (PDI-PUB section 9: history only). Tied to that pointer version.
+SUPERSEDED: Final = "superseded"
 
 
 class ProjectDocumentStore(Protocol):
@@ -275,6 +297,7 @@ def _contract(prefix: str = "") -> Iterator[None]:
 @dataclass(frozen=True, slots=True)
 class AdmissionSettings:
     max_artifact_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES
+    max_unit_bytes: int = DEFAULT_MAX_UNIT_BYTES
     max_units: int = DEFAULT_MAX_UNITS
     retry_base_seconds: int = 900
     retry_max_seconds: int = 86_400
@@ -334,6 +357,14 @@ class _Unit:
     state: KindState
     store: FileWorkspaceStore
     now: datetime
+    #: Bytes read so far in this unit (one cell, so the frozen unit can count).
+    spent: list[int] = field(default_factory=lambda: [0])
+
+    def charge(self, size: int, budget: int) -> None:
+        """Count `size` bytes against the unit's total read budget."""
+        if self.spent[0] + size > budget:
+            raise _UnitFailureError("publication_too_large")
+        self.spent[0] += size
 
     @property
     def project_id(self) -> str:
@@ -351,6 +382,8 @@ def _readiness(state: KindState, head: Head | None) -> str:
     active = None if head is None else head.active_publication_id
     if active is None:
         return "failed" if state.failure_code else "not_admitted"
+    if state.pending_reason == SUPERSEDED and not state.failure_code:
+        return SUPERSEDED
     if (
         state.failure_code
         or state.pending_reason
@@ -495,6 +528,16 @@ class ProjectDocumentAdmission:
         try:
             entry = store.stat(unit.pointer_path)
         except FilesRefusal as refusal:
+            if refusal.reason in _UNSAFE_POINTER_REASONS:
+                return self._fail_unit(
+                    principal_id,
+                    registration,
+                    kind,
+                    state,
+                    _UnitFailureError("pointer_unsafe"),
+                    None,
+                    now,
+                )
             pointer_state = (
                 PointerState.NOT_PUBLISHED
                 if refusal.reason is FilesReason.NOT_FOUND
@@ -511,49 +554,60 @@ class ProjectDocumentAdmission:
                     principal_id, unit.project_id, kind, state=PointerState.UNAVAILABLE, now=now
                 )
             return PointerState.UNAVAILABLE.value
-        if entry.kind is not EntryKind.FILE or entry.size is None:
-            return self._fail_unit(
+        try:
+            return self._observed(unit, entry)
+        except _UnitFailureError as failure:
+            return self._fail_unit(principal_id, registration, kind, state, failure, entry, now)
+        except Exception:  # recorded against this pointer version, so the backoff holds
+            self._fail_unit(
                 principal_id,
                 registration,
                 kind,
                 state,
-                _UnitFailureError("pointer_unsafe"),
+                _UnitFailureError("internal_error"),
                 entry,
                 now,
             )
+            return "unit_failed"
+
+    def _observed(self, unit: _Unit, entry: FileWorkspaceEntry) -> str:
+        """A stat'd pointer: the no-read paths, the stability rule, then admission."""
+        state = unit.state
+        if entry.kind is not EntryKind.FILE or entry.size is None:
+            raise _UnitFailureError("pointer_unsafe")
+        if entry.size > MAX_POINTER_BYTES:
+            raise _UnitFailureError("pointer_too_large")
         with self._sessions() as session:
-            head = session.head(principal_id, unit.project_id, kind)
+            head = session.head(unit.principal, unit.project_id, unit.kind)
         active = None if head is None else head.active_publication_id
-        if (
-            state.pointer_version == entry.version
-            and state.pointer_publication_id is not None
-            and state.pointer_publication_id == active
-            and state.failure_code is None
-            and state.pending_reason is None
-        ):
-            return "unchanged"
+        if state.pointer_version == entry.version and state.failure_code is None:
+            if (
+                state.pointer_publication_id is not None
+                and state.pointer_publication_id == active
+                and state.pending_reason is None
+            ):
+                return "unchanged"
+            if state.pending_reason == SUPERSEDED:
+                return SUPERSEDED
         if (
             state.next_attempt_at is not None
-            and now < state.next_attempt_at
+            and unit.now < state.next_attempt_at
             and state.failure_pointer_version == entry.version
         ):
             return "retry_wait"
         if (state.pointer_size, state.pointer_version) != (entry.size, entry.version):
             with self._sessions() as session:
                 session.record_observation(
-                    principal_id,
+                    unit.principal,
                     unit.project_id,
-                    kind,
+                    unit.kind,
                     state=PointerState.CHANGING,
-                    now=now,
+                    now=unit.now,
                     version=entry.version,
                     size=entry.size,
                 )
             return "skipped_unstable"
-        try:
-            return self._admit(unit, entry, active)
-        except _UnitFailureError as failure:
-            return self._fail_unit(principal_id, registration, kind, state, failure, entry, now)
+        return self._admit(unit, entry, active)
 
     def _fail_unit(
         self,
@@ -584,7 +638,9 @@ class ProjectDocumentAdmission:
 
     def _admit(self, unit: _Unit, entry: FileWorkspaceEntry, active: str | None) -> str:
         registry, registry_bytes = self._registry(unit)
-        _, pointer_bytes = self._read(unit.store, unit.pointer_path, MAX_POINTER_BYTES, entry)
+        _, pointer_bytes = self._read(
+            unit.store, unit.pointer_path, MAX_POINTER_BYTES, entry, unit=unit
+        )
         try:
             pointer = contract.pointer(pointer_bytes, unit.kind, registry)
         except ContractError as error:
@@ -622,6 +678,7 @@ class ProjectDocumentAdmission:
             version=entry.version,
             sha256=pointer_sha,
             committed_utc=pointer.committed_utc,
+            previous_publication_id=pointer.previous_publication_id,
         )
         if existing is not None and existing.publication_id == active:
             with self._sessions() as session:
@@ -657,6 +714,24 @@ class ProjectDocumentAdmission:
                     recheck=lambda: self._unmoved(unit, entry),
                     now=unit.now,
                 )
+                if outcome is ActivationOutcome.OLDER_THAN_ACTIVE:
+                    # History only (PDI-PUB section 9): the generation stays stored
+                    # `dependency_only`, no head moves, and the outcome is terminal
+                    # for this pointer version -- no backoff, no re-validation.
+                    session.record_success(unit.principal, unit.project_id, unit.kind, unit.now)
+                    session.record_observation(
+                        unit.principal,
+                        unit.project_id,
+                        unit.kind,
+                        state=PointerState.OBSERVED,
+                        now=unit.now,
+                        version=entry.version,
+                        size=entry.size,
+                        sha256=pointer_sha,
+                        publication_id=pointer.publication_id,
+                        pending_reason=SUPERSEDED,
+                    )
+                    return SUPERSEDED
                 if outcome not in (ActivationOutcome.ACTIVATED, ActivationOutcome.ALREADY_ACTIVE):
                     raise _RollbackError(outcome)
                 session.record_success(unit.principal, unit.project_id, unit.kind, unit.now)
@@ -669,6 +744,10 @@ class ProjectDocumentAdmission:
                         unit.kind,
                         state=PointerState.CHANGING,
                         now=unit.now,
+                        version=entry.version,
+                        size=entry.size,
+                        sha256=pointer_sha,
+                        publication_id=pointer.publication_id,
                         pending_reason="pointer_advanced",
                     )
                 return "pointer_moved"
@@ -681,6 +760,9 @@ class ProjectDocumentAdmission:
                     unit.kind,
                     state=PointerState.CHANGING,
                     now=unit.now,
+                    version=entry.version,
+                    size=entry.size,
+                    sha256=pointer_sha,
                     publication_id=pointer.publication_id,
                     pending_reason="pointer_advanced",
                 )
@@ -702,8 +784,15 @@ class ProjectDocumentAdmission:
         path: str,
         limit: int,
         entry: FileWorkspaceEntry | None = None,
+        *,
+        unit: _Unit | None = None,
+        expected_size: int | None = None,
     ) -> tuple[FileWorkspaceEntry, bytes]:
-        """One whole file, bound to its observed version, size-bounded, streamed and hashed."""
+        """One whole file, bound to its observed version, size-bounded, streamed and hashed.
+
+        `expected_size` (a referenced artifact's declared length) is checked on
+        the stat, before a byte is read; `unit` charges the read to its budget.
+        """
         try:
             observed = store.stat(path) if entry is None else entry
         except FilesRefusal as refusal:
@@ -718,6 +807,10 @@ class ProjectDocumentAdmission:
             raise _UnitFailureError(ContractFailure.ARTIFACT_UNSAFE.value)
         if observed.size > limit:
             raise _UnitFailureError(ContractFailure.ARTIFACT_TOO_LARGE.value)
+        if expected_size is not None and observed.size != expected_size:
+            raise _UnitFailureError(ContractFailure.ARTIFACT_CORRUPT.value)
+        if unit is not None:
+            unit.charge(observed.size, self._settings.max_unit_bytes)
         chunks: list[bytes] = []
         reader = None
         try:
@@ -736,7 +829,9 @@ class ProjectDocumentAdmission:
 
     def _registry(self, unit: _Unit) -> tuple[Registry, bytes]:
         """The registered root registry, unchanged since registration (else `registry_changed`)."""
-        _, data = self._read(unit.store, unit.registration.registry_path, MAX_POINTER_BYTES * 16)
+        _, data = self._read(
+            unit.store, unit.registration.registry_path, MAX_POINTER_BYTES * 16, unit=unit
+        )
         if hashlib.sha256(data).hexdigest() != unit.registration.registry_sha256:
             raise _UnitFailureError("registry_changed")
         with _contract():
@@ -744,7 +839,13 @@ class ProjectDocumentAdmission:
 
     def _artifact(self, unit: _Unit, ref: contract.ArtifactRef) -> bytes:
         """One referenced payload: present, a regular file, exact length and digest."""
-        _, data = self._read(unit.store, unit.path(ref.path), self._settings.max_artifact_bytes)
+        _, data = self._read(
+            unit.store,
+            unit.path(ref.path),
+            self._settings.max_artifact_bytes,
+            unit=unit,
+            expected_size=ref.bytes,
+        )
         if len(data) != ref.bytes or hashlib.sha256(data).hexdigest() != ref.sha256:
             raise _UnitFailureError(ContractFailure.ARTIFACT_CORRUPT.value)
         return data
@@ -760,7 +861,7 @@ class ProjectDocumentAdmission:
     ) -> tuple[contract.Envelope, str, bytes]:
         prefix = contract.publication_prefix(kind, publication_id)
         path = f"{prefix}/publication.json"
-        _, data = self._read(unit.store, unit.path(path), MAX_POINTER_BYTES * 16)
+        _, data = self._read(unit.store, unit.path(path), MAX_POINTER_BYTES * 16, unit=unit)
         digest = hashlib.sha256(data).hexdigest()
         if expected_sha256 is not None and digest != expected_sha256:
             raise _UnitFailureError("envelope_mismatch")
@@ -772,7 +873,7 @@ class ProjectDocumentAdmission:
             expected_publication_id=publication_id,
         )
         _, copy = self._read(
-            unit.store, unit.path(f"{prefix}/registry.json"), MAX_POINTER_BYTES * 16
+            unit.store, unit.path(f"{prefix}/registry.json"), MAX_POINTER_BYTES * 16, unit=unit
         )
         if copy != registry_bytes:
             raise _UnitFailureError(ContractFailure.REGISTRY_MISMATCH.value)
@@ -842,7 +943,7 @@ class ProjectDocumentAdmission:
                 continue
             count = contract.validate_change_artifact(name, payloads[name])
             artifact = envelope.artifact(name)
-            if artifact is not None and artifact.rows is not None and artifact.rows != count:
+            if artifact is None or artifact.rows != count:  # a `null` count is no count
                 raise _UnitFailureError(ContractFailure.COUNT_MISMATCH.value)
             if name == "changes-latest.json":
                 latest = contract.load_json(payloads[name])

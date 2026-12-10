@@ -17,11 +17,17 @@ the `cycles` plane runs one bounded, **model-free** pass. For each enabled
   never a deletion. If the pointer's version and publication are the ones already
   admitted, the unit is a no-op and reads nothing.
 * needs two polls that see the same pointer size and version token. A unit whose
-  last failure was on this same pointer version waits out its exponential
-  backoff. A new pointer version is attempted at once.
+  last failure was on this same pointer version (an internal error included)
+  waits out its exponential backoff. A new pointer version is attempted at once.
+  A pointer that is a symlink or under one is `pointer_unsafe`; one over 64 KiB is
+  `pointer_too_large`.
 * reads the root registry, the pointer, the envelope, the generation's registry
   copy and every artifact. Each read is version-pinned, size-bounded and hashed
-  outside the database, and the contract's checks are applied in full.
+  outside the database, and the contract's checks are applied in full. An
+  artifact whose length differs from its envelope is `artifact_corrupt` before it
+  is read, and one unit reads at most 512 MiB in all (`publication_too_large`).
+  A field longer than the catalog stores is `field_too_long`; a NUL is
+  `invalid_field`.
 * handles a missing dependency (an empty database). An ENRICHMENT names its exact
   INDEX dependency. If that INDEX is not yet admitted, it is validated and admitted
   `dependency_only`: it moves no head, no presence and no projection.
@@ -101,8 +107,11 @@ PYTHONPATH=src python -m my_pa.bootstrap.project_documents disable --project-id 
 * To stop polling, set `MY_PA_PDI_ADMISSION_ENABLED=false` and recreate the
   scheduler. To stop one kind, run `disable`.
 * Admissions are append-only. A bad generation is replaced by the producer
-  committing a newer pointer. The consumer never rolls a head back to an older
-  generation (`older_than_active`).
+  committing a newer pointer. There is no operator rollback path. A pointer
+  naming a generation older than the active one is history only (PDI-PUB
+  section 9): that generation is stored `dependency_only`, no head moves, and
+  `status` reports the kind `superseded` until the producer commits a new
+  pointer version. Nothing is retried or re-read for that pointer version.
 * Migration downgrade refuses (`restrict_violation`) while any registration
   exists. Deleting the registrations is an explicit operator decision that
   discards the catalog.

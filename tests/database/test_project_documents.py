@@ -40,6 +40,7 @@ from my_pa.infrastructure.persistence.tables import (
     project_document_enrichment_rows,
     project_document_heads,
     project_document_items,
+    project_document_kind_states,
     project_document_observations,
     projects,
 )
@@ -99,12 +100,14 @@ class _CountingStore:
     def __init__(self, inner: FileWorkspaceStore) -> None:
         self.inner = inner
         self.opens = 0
+        self.opened: list[str] = []
 
     def __getattr__(self, name: str) -> Any:  # noqa: ANN401
         return getattr(self.inner, name)
 
     def open_download(self, path: str, **kwargs: Any) -> Any:  # noqa: ANN401
         self.opens += 1
+        self.opened.append(path)
         return self.inner.open_download(path, **kwargs)
 
 
@@ -186,7 +189,12 @@ def _project(engine: Engine, principal: str = PRINCIPAL) -> str:
     return project_id
 
 
-def _service(engine: Engine, store: FileWorkspaceStore, clock: _Clock) -> ProjectDocumentAdmission:
+def _service(
+    engine: Engine,
+    store: FileWorkspaceStore,
+    clock: _Clock,
+    settings: AdmissionSettings | None = None,
+) -> ProjectDocumentAdmission:
     def stores(workspace_id: str) -> FileWorkspaceStore:
         if workspace_id != "mcp":
             raise LookupError(workspace_id)
@@ -195,7 +203,7 @@ def _service(engine: Engine, store: FileWorkspaceStore, clock: _Clock) -> Projec
     return ProjectDocumentAdmission(
         stores=stores,
         sessions=project_document_sessions(engine),
-        settings=AdmissionSettings(retry_base_seconds=900),
+        settings=settings or AdmissionSettings(retry_base_seconds=900),
         clock=clock,
     )
 
@@ -601,6 +609,14 @@ def test_a_pointer_that_moves_before_the_flip_rolls_everything_back(scene: Scene
     assert scene.head(INDEX) is None
     assert scene.count(project_document_admissions) == 0
     assert scene.state(INDEX).pending_reason == "pointer_advanced"
+    # What was observed and validated is kept, not wiped.
+    assert scene.state(INDEX).observed_publication_id is not None
+    assert scene.scalar(
+        select(project_document_kind_states.c.pointer_sha256).where(
+            project_document_kind_states.c.project_id == scene.project_id,
+            project_document_kind_states.c.kind == INDEX.value,
+        )
+    )
     scene.settle()
     assert scene.head(INDEX) is not None
 
@@ -672,16 +688,42 @@ def test_one_failing_project_never_stops_another(scene: Scene, tmp_path: Path) -
     assert report["enrichment_admitted"] == 1
 
 
-def test_an_older_generation_never_replaces_a_newer_head(scene: Scene) -> None:
+def test_an_older_generation_is_superseded_history_and_never_retried(scene: Scene) -> None:
     old = scene.project.index(two_libraries(BASE_TEAM), observed="2026-12-01T00:00:00Z")
     new = scene.project.index(two_libraries(BASE_TEAM[:3]), observed="2026-12-02T00:00:00Z")
     scene.project.point(INDEX, new)
     scene.register(enable=(INDEX,))
     scene.settle()
     scene.project.point(INDEX, old, committed="2026-12-03T00:00:00Z")
-    scene.settle()
+    report = scene.settle()
+    assert report["index_superseded"] == 1
     assert scene.head(INDEX) == new
-    assert _failure(scene, INDEX) == "older_than_active"
+    state = scene.state(INDEX)
+    assert state.readiness == "superseded"
+    assert state.pending_reason == "superseded"
+    assert state.observed_publication_id == old
+    assert (state.failure_code, state.attempts, state.next_attempt_at) == (None, 0, None)
+    stored = scene.rows(
+        select(
+            project_document_admissions.c.publication_id, project_document_admissions.c.state
+        ).where(project_document_admissions.c.project_id == scene.project_id)
+    )
+    assert dict(stored) == {new: "active", old: "dependency_only"}  # kept, as history
+    # The same pointer version is terminal: nothing is read, nothing is inserted.
+    before = scene.store.opens
+    for _ in range(3):
+        assert scene.run()["index_superseded"] == 1
+    assert scene.store.opens == before
+    assert scene.count(project_document_observations) == 5 + 3
+    # A new pointer version naming the same old generation takes the cheap path.
+    scene.project.point(INDEX, old, committed="2026-12-04T00:00:00Z")
+    before = scene.store.opens
+    assert scene.settle()["index_superseded"] == 1
+    assert scene.store.opens - before == 2  # registry and pointer only
+    # Pointing back at the head converges to ready.
+    scene.project.point(INDEX, new, committed="2026-12-05T00:00:00Z")
+    scene.settle()
+    assert scene.state(INDEX).readiness == "ready"
 
 
 def test_the_head_compare_and_swap_refuses_a_stale_expectation(scene: Scene) -> None:
@@ -709,7 +751,7 @@ def test_the_head_compare_and_swap_refuses_a_stale_expectation(scene: Scene) -> 
 
 
 def test_versions_moves_absences_and_conflicts_across_index_generations(scene: Scene) -> None:
-    _publish_base(scene)
+    first_index, _ = _publish_base(scene)
     scene.register()
     scene.settle()
     second_team = (
@@ -721,7 +763,7 @@ def test_versions_moves_absences_and_conflicts_across_index_generations(scene: S
     second = scene.project.index(
         two_libraries(second_team, BASE_SHARED), observed="2026-12-03T00:00:00Z"
     )
-    scene.project.point(INDEX, second, committed="2026-12-03T00:00:00Z")
+    scene.project.point(INDEX, second, committed="2026-12-03T00:00:00Z", previous=first_index)
     report = scene.settle()
     assert report["index_admitted"] == 1
 
@@ -764,7 +806,30 @@ def test_versions_moves_absences_and_conflicts_across_index_generations(scene: S
         )
     )
     assert joins["T-3"] == "orphaned_unmatched"
-    assert joins["T-1"] == "current_content"  # eTag equal; the conflict is the item's
+    # A conflicting file is not current evidence, so the current join cannot match it.
+    assert joins["T-1"] == "orphaned_unmatched"
+    status = scene.service.status(PRINCIPAL, scene.project_id)
+    assert status.current_join is not None
+    assert status.current_join.live_files == status.current_files
+    # Both sides of the conflict are flagged, the earlier generation's row too.
+    assert (
+        scene.scalar(
+            select(func.count()).where(
+                project_document_observations.c.project_id == scene.project_id,
+                project_document_observations.c.item_id == "T-1",
+                project_document_observations.c.etag_conflict.is_(True),
+            )
+        )
+        == 2
+    )
+    assert (
+        scene.scalar(
+            select(project_document_admissions.c.previous_publication_id).where(
+                project_document_admissions.c.publication_id == second
+            )
+        )
+        == first_index
+    )
 
     # The item comes back: presence is current again, never a deletion in between.
     third = scene.project.index(
@@ -880,3 +945,175 @@ def test_an_envelope_that_disagrees_with_its_payload_or_dependency_is_refused(
     scene.settle()
     assert _failure(scene, kind) == code
     assert scene.head(kind) is None
+
+
+# --- corrective cycle (review of #444) ----------------------------------------------
+
+
+@pytest.mark.parametrize("order", ["older_first", "newer_first"])
+def test_an_etag_conflict_is_the_same_whichever_generation_is_stored_first(
+    scene: Scene, order: str
+) -> None:
+    """PLAT-05: a conflicting file never stays current, whatever the insert order."""
+    older = scene.project.index(
+        two_libraries(BASE_TEAM, BASE_SHARED), observed="2026-12-01T00:00:00Z"
+    )
+    newer_team = (*BASE_TEAM[:1], Item("T-1", "Team/Spec.pdf", "etag-1", size=101), *BASE_TEAM[2:])
+    newer = scene.project.index(
+        two_libraries(newer_team, BASE_SHARED), observed="2026-12-02T00:00:00Z"
+    )
+    enr = scene.project.enrichment(
+        BASE_ENRICHMENT, dependency=older, observed="2026-12-01T06:00:00Z"
+    )
+    scene.project.point(ENRICHMENT, enr)
+    if order == "older_first":
+        scene.project.point(INDEX, older)
+        scene.register()
+        scene.settle()
+        scene.project.point(INDEX, newer, committed="2026-12-03T00:00:00Z")
+        scene.settle()
+    else:
+        # The newer INDEX is active before the ENRICHMENT stores its older dependency.
+        scene.project.point(INDEX, newer)
+        scene.register(enable=(INDEX,))
+        scene.settle()
+        assert scene.state(INDEX).readiness == "ready"
+        scene.service.set_enabled(PRINCIPAL, scene.project_id, ENRICHMENT, enabled=True)
+        scene.settle()
+    assert (scene.head(INDEX), scene.head(ENRICHMENT)) == (newer, enr)
+    flagged = scene.rows(
+        select(
+            project_document_admissions.c.publication_id, project_document_observations.c.item_id
+        )
+        .join(
+            project_document_admissions,
+            project_document_admissions.c.admission_id
+            == project_document_observations.c.admission_id,
+        )
+        .where(
+            project_document_observations.c.project_id == scene.project_id,
+            project_document_observations.c.etag_conflict.is_(True),
+        )
+    )
+    assert sorted(flagged) == sorted([(older, "T-1"), (newer, "T-1")])
+    team = DRIVES["Team"]
+    assert (
+        scene.scalar(
+            select(project_document_items.c.presence).where(
+                project_document_items.c.project_id == scene.project_id,
+                project_document_items.c.drive_id == team,
+                project_document_items.c.item_id == "T-1",
+            )
+        )
+        == "etag_conflict"
+    )
+    current = {
+        row.item_id
+        for row in scene.rows(
+            select(project_document_current.c.item_id).where(
+                project_document_current.c.project_id == scene.project_id,
+                project_document_current.c.drive_id == team,
+            )
+        )
+    }
+    assert current == {"T-2", "T-3", "SAME"}
+    join = scene.scalar(
+        select(project_document_enrichment_rows.c.current_join).where(
+            project_document_enrichment_rows.c.project_id == scene.project_id,
+            project_document_enrichment_rows.c.drive_id == team,
+            project_document_enrichment_rows.c.item_id == "T-1",
+        )
+    )
+    assert join == "orphaned_unmatched"
+
+
+def test_an_internal_error_backs_off_on_its_pointer_version(scene: Scene) -> None:
+    _publish_base(scene)
+    scene.register(enable=(INDEX,))
+    scene.run()
+
+    def broken(*_args: Any, **_kwargs: Any) -> None:  # noqa: ANN401
+        raise RuntimeError("synthetic failure inside the promotion")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(SqlProjectDocumentStore, "_rebuild_current", broken)
+        assert scene.run()["index_unit_failed"] == 1
+    state = scene.state(INDEX)
+    assert state.failure_code == "internal_error"
+    assert state.next_attempt_at == scene.clock.now + timedelta(seconds=900)
+    before = scene.store.opens
+    scene.clock.tick(-450)  # the next poll falls inside the backoff
+    assert scene.run()["index_retry_wait"] == 1
+    assert scene.store.opens == before  # nothing re-read
+    assert scene.run()["index_admitted"] == 1  # due again: the fault is gone
+
+
+@pytest.mark.parametrize("link", ["pointer_file", "current_directory"])
+def test_a_symlinked_pointer_is_unsafe_and_recorded(scene: Scene, link: str) -> None:
+    _publish_base(scene)
+    pointer = scene.project.pointer_path(INDEX)
+    if link == "pointer_file":
+        moved = scene.workspace / "elsewhere.json"
+        pointer.rename(moved)
+        pointer.symlink_to(moved)
+    else:
+        directory = pointer.parent
+        moved = scene.workspace / "elsewhere"
+        directory.rename(moved)
+        directory.symlink_to(moved, target_is_directory=True)
+    scene.register(enable=(INDEX,))
+    report = scene.run()
+    assert report["index_failed"] == 1
+    state = scene.state(INDEX)
+    assert state.failure_code == "pointer_unsafe"
+    assert state.pointer_state.value != "unavailable"
+
+
+def test_an_oversized_pointer_is_refused_before_it_is_recorded(scene: Scene) -> None:
+    _publish_base(scene)
+    pointer = scene.project.pointer_path(INDEX)
+    pointer.write_bytes(pointer.read_bytes() + b" " * (1024 * 1024 + 1))
+    scene.register(enable=(INDEX,))
+    assert scene.run()["index_failed"] == 1
+    assert _failure(scene, INDEX) == "pointer_too_large"
+
+
+def test_an_artifact_of_the_wrong_length_is_corrupt_before_it_is_read(scene: Scene) -> None:
+    idx, _ = _publish_base(scene)
+    tsv = scene.project.generation_dir(INDEX, idx) / "TST_Team.tsv"
+    tsv.write_bytes(tsv.read_bytes() + b"\n")
+    scene.register(enable=(INDEX,))
+    scene.settle()
+    assert _failure(scene, INDEX) == "artifact_corrupt"
+    assert not any(path.endswith("/TST_Team.tsv") for path in scene.store.opened)
+
+
+def test_a_unit_stops_at_its_total_read_budget(scene: Scene) -> None:
+    _publish_base(scene)
+    scene.service = _service(
+        scene.engine,
+        scene.store,  # type: ignore[arg-type]
+        scene.clock,
+        AdmissionSettings(retry_base_seconds=900, max_unit_bytes=4096),
+    )
+    scene.register(enable=(INDEX,))
+    scene.settle()
+    assert _failure(scene, INDEX) == "publication_too_large"
+    assert scene.head(INDEX) is None
+
+
+def test_a_change_artifact_without_a_row_count_is_refused(scene: Scene) -> None:
+    change = {"id": "T-1", "change_type": "modified"}
+    idx = scene.project.index(
+        two_libraries(BASE_TEAM, BASE_SHARED), observed="2026-12-01T00:00:00Z", changes=[change]
+    )
+    path = scene.project.generation_dir(INDEX, idx) / "publication.json"
+    document = json.loads(path.read_bytes())
+    for artifact in document["artifacts"]:
+        if artifact["name"] == "changes-latest.json":
+            artifact["rows"] = None
+    path.write_text(json.dumps(document))
+    scene.project.point(INDEX, idx)
+    scene.register(enable=(INDEX,))
+    scene.settle()
+    assert _failure(scene, INDEX) == "count_mismatch"

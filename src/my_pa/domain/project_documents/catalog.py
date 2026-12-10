@@ -144,6 +144,8 @@ class PointerRef:
     version: str
     sha256: str
     committed_utc: datetime
+    #: The producer's declared predecessor (recorded, not trusted as a chain).
+    previous_publication_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

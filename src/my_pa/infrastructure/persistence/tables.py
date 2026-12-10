@@ -27644,6 +27644,7 @@ project_document_admissions = Table(
     Column("pointer_version", Text),
     Column("pointer_sha256", Text),
     Column("committed_utc", DateTime(timezone=True)),
+    Column("previous_publication_id", Text),
     Column("envelope_path", Text, nullable=False),
     Column("envelope_sha256", Text, nullable=False),
     Column("envelope_bytes", Integer, nullable=False),

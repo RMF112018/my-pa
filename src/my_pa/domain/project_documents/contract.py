@@ -146,6 +146,39 @@ COUNT_KEYS: Final = frozenset(
 #: Envelope sizes this consumer reads; the contract's envelopes are a few KiB.
 MAX_JSON_BYTES: Final = 1024 * 1024
 LEGACY_CONFIDENCE: Final = frozenset({"high", "medium", "low"})
+#: The catalog's text bounds (revision 02b6d8252972's CHECKs), enforced before
+#: any row reaches the database: a longer field is `field_too_long`.
+MAX_IDENTITY_CHARS: Final = 256
+MAX_LAST_SYNC_CHARS: Final = 200
+INDEX_FIELD_BOUNDS: Final = {
+    "sharepoint_item_id": MAX_IDENTITY_CHARS,
+    "match_status": 64,
+    "tree_path": 8192,
+    "sharepoint_path": 8192,
+    "item_name": 2048,
+    "web_url": 8192,
+    "etag_or_version": 512,
+    "last_modified_utc": 64,
+    "last_modified_by": 512,
+    "size_bytes": 32,
+    "first_seen_utc": 64,
+    "last_changed_utc": 64,
+    "last_change_type": 64,
+}
+ENRICHMENT_FIELD_BOUNDS: Final = {
+    "sharepoint_item_id": MAX_IDENTITY_CHARS,
+    "source_etag": 512,
+    "doc_type": 512,
+    "csi_division": 512,
+    "vendor": 2048,
+    "keywords": 20000,
+    "summary": 20000,
+    "confidence": 64,
+    "classification_method": 64,
+    "enrichment_status": 64,
+    "enriched_utc": 64,
+    "enrichment_version": 64,
+}
 LIVE: Final = "LIVE"
 
 _HEX64: Final = re.compile(r"[0-9a-f]{64}")
@@ -187,6 +220,8 @@ class ContractFailure(StrEnum):
     COUNT_MISMATCH = "count_mismatch"
     DEPENDENCY_INVALID = "dependency_invalid"
     DEPENDENCY_ABSENT = "dependency_absent"
+    FIELD_TOO_LONG = "field_too_long"
+    INVALID_FIELD = "invalid_field"
 
 
 class ContractError(ValueError):
@@ -235,14 +270,39 @@ def _nonfinite(_: str) -> object:
     raise ContractError(ContractFailure.JSON_INVALID)
 
 
+def _has_nul(value: object) -> bool:
+    """Whether any string (key or value) in a parsed JSON document holds a NUL.
+
+    Iterative, so a deeply nested document cannot exhaust the stack here.
+    """
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            if "\x00" in item:
+                return True
+        elif isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+    return False
+
+
 def load_json(data: bytes, *, failure: ContractFailure = ContractFailure.JSON_INVALID) -> object:
-    """Strict JSON as the contract loads it: `utf-8-sig`, no duplicate key, no NaN."""
+    """Strict JSON as the contract loads it: `utf-8-sig`, no duplicate key, no NaN.
+
+    Nesting deep enough to exhaust the parser's recursion is `failure`, and so
+    is a NUL in any string (PostgreSQL text and `jsonb` cannot hold one).
+    """
     try:
-        return json.loads(
+        value = json.loads(
             data.decode("utf-8-sig"), object_pairs_hook=_unique_pairs, parse_constant=_nonfinite
         )
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         raise ContractError(failure) from None
+    _require(not _has_nul(value), failure)
+    return value
 
 
 def publication_id(
@@ -525,6 +585,10 @@ def pointer(data: bytes, kind: PublicationKind, reg: Registry) -> Pointer:
     path = _str(raw["publication_path"], code)
     _require(path == f"{publication_prefix(kind, publication)}/publication.json", code)
     previous = _opt_str(raw["previous_publication_id"], code, _PUBLICATION_ID)
+    _require(
+        previous is None or previous.startswith(_PREFIX[kind] + "_"),
+        ContractFailure.IDENTITY_MISMATCH,
+    )
     return Pointer(
         kind=kind,
         publication_id=publication,
@@ -706,6 +770,7 @@ def envelope(
     source_state = _enum(source["state"], _SOURCE_STATES, code)
     manifest_sha = _opt_str(source["manifest_sha256"], code, _HEX64)
     last_sync = _opt_str(source["last_sync_et"], code)
+    _require(last_sync is None or len(last_sync) <= MAX_LAST_SYNC_CHARS, code)
     _str(source["observation_basis"], code)
     coverage = _enum(raw["coverage_state"], _COVERAGE, code)
     libraries = raw["libraries"]
@@ -807,7 +872,16 @@ def _tsv(data: bytes, header: tuple[str, ...]) -> list[dict[str, str]]:
             None not in row and all(value is not None for value in row.values()),
             ContractFailure.TSV_MALFORMED,
         )
+        _require(not any("\x00" in value for value in row.values()), ContractFailure.INVALID_FIELD)
     return rows
+
+
+def _bounded(record: Mapping[str, str], bounds: Mapping[str, int]) -> None:
+    """Every bounded field within the catalog's CHECK (`field_too_long`)."""
+    _require(
+        all(len(record[name]) <= limit for name, limit in bounds.items()),
+        ContractFailure.FIELD_TOO_LONG,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -868,7 +942,9 @@ def index_rows(
     counts = {"items": len(records), "files": 0, "folders": 0, "non_live": 0, "live_files": 0}
     rows: list[IndexRow] = []
     folder = (scope.folder_path or "").strip("/")
+    _require(1 <= len(scope.drive_id) <= MAX_IDENTITY_CHARS, ContractFailure.FIELD_TOO_LONG)
     for number, record in enumerate(records, start=1):
+        _bounded(record, INDEX_FIELD_BOUNDS)
         _require(
             record["project"] == project_number
             and record["side"] == scope.side
@@ -1012,7 +1088,9 @@ def enrichment_rows(data: bytes, scope: LibraryScope) -> tuple[EnrichmentRow, ..
     records = _tsv(data, ENRICHMENT_HEADER)
     seen: set[str] = set()
     rows: list[EnrichmentRow] = []
+    _require(1 <= len(scope.drive_id) <= MAX_IDENTITY_CHARS, ContractFailure.FIELD_TOO_LONG)
     for number, record in enumerate(records, start=1):
+        _bounded(record, ENRICHMENT_FIELD_BOUNDS)
         item_id = record["sharepoint_item_id"]
         _require(bool(item_id.strip()) and item_id not in seen, ContractFailure.DUPLICATE_IDENTITY)
         seen.add(item_id)

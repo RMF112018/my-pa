@@ -17,6 +17,14 @@ same transaction -- moves item presence (INDEX), recomputes the active
 ENRICHMENT's current join against the active INDEX, and rebuilds the current
 projection. A caller that gets any outcome but `activated` rolls the whole
 transaction back.
+
+**eTag conflicts** are symmetric: storing an INDEX generation flags its file
+row and every stored row of the same item carrying the same eTag with another
+size. When that flags a row of the active INDEX, the item leaves current
+evidence in the same transaction (presence `etag_conflict`, rejoin, rebuilt
+projection), so the result never depends on which generation was stored first.
+The current join (`_rejoin`, `coverage(current_join=True)`) uses the
+projection's own live set (`current_live_files`).
 """
 
 from __future__ import annotations
@@ -51,6 +59,7 @@ from my_pa.domain.project_documents.contract import (
     classify_enrichment,
 )
 from my_pa.domain.project_documents.inventory import (
+    STICKY_PRESENCE,
     Presence,
     is_etag_conflict,
     next_presence,
@@ -432,6 +441,44 @@ class SqlProjectDocumentStore:
             files.setdefault(row.drive_id, {})[row.item_id] = row.source_etag
         return files
 
+    def current_live_files(
+        self, principal_id: str, project_id: str, admission_id: str
+    ) -> dict[str, dict[str, str]]:
+        """The live files of an INDEX admission that are current evidence.
+
+        The projection's own predicates: no eTag conflict, and the item's
+        presence `current` as last seen in this admission (so a conflicting,
+        out-of-scope or access-revoked file never counts toward the current join).
+        """
+        o, i = observations, items
+        rows = self._connection.execute(
+            select(o.c.drive_id, o.c.item_id, o.c.source_etag)
+            .select_from(
+                o.join(
+                    i,
+                    and_(
+                        matching_partition_criterion(o, i),
+                        i.c.project_id == o.c.project_id,
+                        i.c.drive_id == o.c.drive_id,
+                        i.c.item_id == o.c.item_id,
+                    ),
+                )
+            )
+            .where(
+                self._mine(o, principal_id, project_id),
+                o.c.admission_id == admission_id,
+                o.c.item_kind == "file",
+                o.c.match_status == LIVE,
+                o.c.etag_conflict.is_(False),
+                i.c.presence == Presence.CURRENT.value,
+                i.c.last_seen_admission_id == o.c.admission_id,
+            )
+        ).all()
+        files: dict[str, dict[str, str]] = {}
+        for row in rows:
+            files.setdefault(row.drive_id, {})[row.item_id] = row.source_etag
+        return files
+
     def insert_admission(
         self,
         principal_id: str,
@@ -441,7 +488,13 @@ class SqlProjectDocumentStore:
         dependency_admission_id: str | None,
         now: datetime,
     ) -> str:
-        """Store one validated generation as `dependency_only`, with its rows. Returns its id."""
+        """Store one validated generation as `dependency_only`, with its rows. Returns its id.
+
+        Under the project's advisory lock: storing an INDEX can flag an eTag
+        conflict on an already-active observation (both sides are flagged,
+        whatever the insert order), and the derived current state then follows.
+        """
+        self._lock(principal_id, project_id)
         context = capture_context(principal_id)
         envelope = generation.envelope
         admission_id = issue_identifier(IdKind.PROJECT_DOCUMENT_ADMISSION)
@@ -496,68 +549,139 @@ class SqlProjectDocumentStore:
             )
         )
         if generation.kind is PublicationKind.INDEX:
-            self._insert_observations(principal_id, project_id, admission_id, generation)
+            self._insert_observations(principal_id, project_id, admission_id, generation, now)
         else:
             self._insert_enrichment(principal_id, project_id, admission_id, generation)
         return admission_id
 
     def _insert_observations(
-        self, principal_id: str, project_id: str, admission_id: str, generation: ValidatedGeneration
+        self,
+        principal_id: str,
+        project_id: str,
+        admission_id: str,
+        generation: ValidatedGeneration,
+        now: datetime,
     ) -> None:
+        """Insert one INDEX generation's rows and flag eTag conflicts on both sides.
+
+        A file whose nonblank eTag was stored before with another size conflicts,
+        and so does that earlier row: the result never depends on which of two
+        generations was stored first (PLAT-05).
+        """
         context = capture_context(principal_id)
-        earlier: dict[tuple[str, str], list[tuple[str, str]]] = {}
-        for row in self._connection.execute(
+        earlier: dict[tuple[str, str], list[tuple[str, str, str, bool]]] = {}
+        for stored in self._connection.execute(
             select(
+                observations.c.admission_id,
                 observations.c.drive_id,
                 observations.c.item_id,
                 observations.c.source_etag,
                 observations.c.size_bytes,
-            )
-            .distinct()
-            .where(
+                observations.c.etag_conflict,
+            ).where(
                 self._mine(observations, principal_id, project_id),
                 observations.c.item_kind == "file",
             )
         ):
-            earlier.setdefault((row.drive_id, row.item_id), []).append(
-                (row.source_etag, row.size_bytes)
+            earlier.setdefault((stored.drive_id, stored.item_id), []).append(
+                (stored.admission_id, stored.source_etag, stored.size_bytes, stored.etag_conflict)
             )
-        values = [
-            principal_bound_values(
-                {
-                    "project_id": project_id,
-                    "admission_id": admission_id,
-                    "drive_id": row.drive_id,
-                    "item_id": row.item_id,
-                    "library_side": row.side,
-                    "row_no": row.row_no,
-                    "item_kind": row.item_kind,
-                    "match_status": row.match_status,
-                    "tree_path": row.tree_path,
-                    "sharepoint_path": row.sharepoint_path,
-                    "item_name": row.item_name,
-                    "web_url": row.web_url,
-                    "source_etag": row.source_etag,
-                    "last_modified_utc": row.last_modified_utc,
-                    "last_modified_by": row.last_modified_by,
-                    "size_bytes": row.size_bytes,
-                    "first_seen_utc": row.first_seen_utc,
-                    "last_changed_utc": row.last_changed_utc,
-                    "last_change_type": row.last_change_type,
-                    "etag_conflict": is_etag_conflict(
-                        row.item_kind,
-                        row.source_etag,
-                        row.size_bytes,
-                        earlier.get((row.drive_id, row.item_id), ()),
-                    ),
-                },
-                observations,
-                context,
+        reflag: set[tuple[str, str, str]] = set()
+        values: list[dict[str, object]] = []
+        for row in generation.index_rows:
+            seen = earlier.get((row.drive_id, row.item_id), ())
+            conflict = is_etag_conflict(
+                row.item_kind,
+                row.source_etag,
+                row.size_bytes,
+                [(etag, size) for _, etag, size, _ in seen],
             )
-            for row in generation.index_rows
-        ]
+            if conflict:
+                reflag.update(
+                    (other, row.drive_id, row.item_id)
+                    for other, etag, size, flagged in seen
+                    if not flagged and etag == row.source_etag and size != row.size_bytes
+                )
+            values.append(
+                principal_bound_values(
+                    {
+                        "project_id": project_id,
+                        "admission_id": admission_id,
+                        "drive_id": row.drive_id,
+                        "item_id": row.item_id,
+                        "library_side": row.side,
+                        "row_no": row.row_no,
+                        "item_kind": row.item_kind,
+                        "match_status": row.match_status,
+                        "tree_path": row.tree_path,
+                        "sharepoint_path": row.sharepoint_path,
+                        "item_name": row.item_name,
+                        "web_url": row.web_url,
+                        "source_etag": row.source_etag,
+                        "last_modified_utc": row.last_modified_utc,
+                        "last_modified_by": row.last_modified_by,
+                        "size_bytes": row.size_bytes,
+                        "first_seen_utc": row.first_seen_utc,
+                        "last_changed_utc": row.last_changed_utc,
+                        "last_change_type": row.last_change_type,
+                        "etag_conflict": conflict,
+                    },
+                    observations,
+                    context,
+                )
+            )
         for batch in _batches(values):
             self._connection.execute(observations.insert(), list(batch))
+        if not reflag:
+            return
+        statement = (
+            update(observations)
+            .where(
+                self._mine(observations, principal_id, project_id),
+                observations.c.admission_id == bindparam("b_admission"),
+                observations.c.drive_id == bindparam("b_drive_id"),
+                observations.c.item_id == bindparam("b_item_id"),
+            )
+            .values(etag_conflict=True)
+        )
+        flags = [
+            {"b_admission": other, "b_drive_id": drive, "b_item_id": item}
+            for other, drive, item in sorted(reflag)
+        ]
+        for chunk in _batches(flags):
+            self._connection.execute(statement, list(chunk))
+        active = self._active(principal_id, project_id, PublicationKind.INDEX)
+        keys = {(drive, item) for other, drive, item in reflag if other == active}
+        if active is not None and keys:
+            self._quarantine(principal_id, project_id, active, keys, now)
+
+    def _quarantine(
+        self,
+        principal_id: str,
+        project_id: str,
+        active: str,
+        keys: set[tuple[str, str]],
+        now: datetime,
+    ) -> None:
+        """Active items just found in conflict leave current evidence at once."""
+        statement = (
+            update(items)
+            .where(
+                self._mine(items, principal_id, project_id),
+                items.c.drive_id == bindparam("b_drive_id"),
+                items.c.item_id == bindparam("b_item_id"),
+                items.c.last_seen_admission_id == active,
+                items.c.presence.not_in(
+                    [p.value for p in (*STICKY_PRESENCE, Presence.ETAG_CONFLICT)]
+                ),
+            )
+            .values(presence=Presence.ETAG_CONFLICT.value, presence_changed_at=now, updated_at=now)
+        )
+        bound = [{"b_drive_id": drive, "b_item_id": item} for drive, item in sorted(keys)]
+        for chunk in _batches(bound):
+            self._connection.execute(statement, list(chunk))
+        self._rejoin(principal_id, project_id)
+        self._rebuild_current(principal_id, project_id)
 
     def _insert_enrichment(
         self, principal_id: str, project_id: str, admission_id: str, generation: ValidatedGeneration
@@ -610,9 +734,7 @@ class SqlProjectDocumentStore:
         now: datetime,
     ) -> ActivationOutcome:
         """Promote one admission to the head of its kind (module docstring)."""
-        self._connection.execute(
-            select(func.pg_advisory_xact_lock(_project_lock_key(principal_id, project_id)))
-        )
+        self._lock(principal_id, project_id)
         head = self._connection.execute(
             select(heads)
             .where(self._mine(heads, principal_id, project_id), heads.c.kind == kind.value)
@@ -673,6 +795,7 @@ class SqlProjectDocumentStore:
                 pointer_version=pointer.version,
                 pointer_sha256=pointer.sha256,
                 committed_utc=pointer.committed_utc,
+                previous_publication_id=pointer.previous_publication_id,
                 predecessor_admission_id=head.active_admission_id,
             )
         )
@@ -690,6 +813,12 @@ class SqlProjectDocumentStore:
         self._rejoin(principal_id, project_id)
         self._rebuild_current(principal_id, project_id)
         return ActivationOutcome.ACTIVATED
+
+    def _lock(self, principal_id: str, project_id: str) -> None:
+        """The (Principal, project) transaction advisory lock every catalog change takes."""
+        self._connection.execute(
+            select(func.pg_advisory_xact_lock(_project_lock_key(principal_id, project_id)))
+        )
 
     def _active(self, principal_id: str, project_id: str, kind: PublicationKind) -> str | None:
         head = self.head(principal_id, project_id, kind)
@@ -788,7 +917,9 @@ class SqlProjectDocumentStore:
         if enrichment_id is None:
             return
         index_id = self._active(principal_id, project_id, PublicationKind.INDEX)
-        live = {} if index_id is None else self.live_files(principal_id, project_id, index_id)
+        live = (
+            {} if index_id is None else self.current_live_files(principal_id, project_id, index_id)
+        )
         rows = self._connection.execute(
             select(enrichment).where(
                 self._mine(enrichment, principal_id, project_id),
@@ -964,8 +1095,16 @@ class SqlProjectDocumentStore:
         enrichment_id: str,
         current_join: bool,
     ) -> CoverageCounts:
-        """One join's categories, the index's live files and those without any row."""
-        live = self.live_files(principal_id, project_id, index_id)
+        """One join's categories, the index's live files and those without any row.
+
+        The current join counts only the current-evidence live files (the
+        projection's set); the dependency join, the contract's whole live set.
+        """
+        live = (
+            self.current_live_files(principal_id, project_id, index_id)
+            if current_join
+            else self.live_files(principal_id, project_id, index_id)
+        )
         rows = {
             (row.drive_id, row.item_id)
             for row in self._connection.execute(

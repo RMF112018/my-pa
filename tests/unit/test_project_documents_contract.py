@@ -608,3 +608,100 @@ def test_an_enrichment_tsv_with_a_duplicate_or_blank_id_stops(project: Synthetic
         )
     header = data.replace(b"source_etag", b"etag", 1)
     assert _code(lambda: contract.enrichment_rows(header, scope)) is ContractFailure.HEADER_INVALID
+
+
+# --- catalog bounds and hostile JSON (corrective cycle) -----------------------------
+
+
+@pytest.mark.parametrize(
+    ("item", "code"),
+    [
+        (Item("T-" + "1" * 254, "Team/A.pdf", "e-1"), None),
+        (Item("T-" + "1" * 255, "Team/A.pdf", "e-1"), ContractFailure.FIELD_TOO_LONG),
+        (Item("T-1", "Team/A.pdf", "e" * 512), None),
+        (Item("T-1", "Team/A.pdf", "e" * 513), ContractFailure.FIELD_TOO_LONG),
+        (Item("T-1", "Team/A.pdf", "e-1", size=10**31), None),
+        (Item("T-1", "Team/A.pdf", "e-1", size=10**32), ContractFailure.FIELD_TOO_LONG),
+        (Item("T-1", "Team/" + "a" * 2043, "e-1"), None),
+        (Item("T-1", "Team/" + "a" * 2049, "e-1"), ContractFailure.FIELD_TOO_LONG),
+        (Item("T-1", "Team/A.pdf", "e\x00-1"), ContractFailure.INVALID_FIELD),
+    ],
+    ids=[
+        "id_at_bound",
+        "id_over",
+        "etag_at_bound",
+        "etag_over",
+        "size_at_bound",
+        "size_over",
+        "name_at_bound",
+        "name_over",
+        "nul",
+    ],
+)
+def test_an_index_field_beyond_the_catalog_bound_is_refused(
+    project: SyntheticProject, item: Item, code: ContractFailure | None
+) -> None:
+    pid = project.index(two_libraries((item,)), observed="2026-12-01T00:00:00Z")
+    data, entry = _index_tsv(project, pid)
+    if code is None:
+        assert len(_rows(project, data, entry).rows) == 1
+    else:
+        assert _code(lambda: _rows(project, data, entry)) is code
+
+
+@pytest.mark.parametrize(
+    ("row", "code"),
+    [
+        (Enrichment("T-1", "e-1", keywords="k" * 20000), None),
+        (Enrichment("T-1", "e-1", keywords="k" * 20001), ContractFailure.FIELD_TOO_LONG),
+        (Enrichment("T-1", "e-1", version="v" * 64), None),
+        (Enrichment("T-1", "e-1", version="v" * 65), ContractFailure.FIELD_TOO_LONG),
+        (Enrichment("T-1", "e-1", doc_type="RFI\x00"), ContractFailure.INVALID_FIELD),
+    ],
+    ids=["keywords_at_bound", "keywords_over", "version_at_bound", "version_over", "nul"],
+)
+def test_an_enrichment_field_beyond_the_catalog_bound_is_refused(
+    project: SyntheticProject, row: Enrichment, code: ContractFailure | None
+) -> None:
+    pid = project.index(two_libraries(TEAM), observed="2026-12-01T00:00:00Z")
+    eid = project.enrichment({"Team": (row,)}, dependency=pid, observed="2026-12-01T00:00:00Z")
+    scope = _registry(project).libraries["Team"]
+    data = project.read(
+        f"{contract.publication_prefix(ENRICHMENT, eid)}/{scope.enrichment_filename}"
+    )
+    if code is None:
+        assert len(contract.enrichment_rows(data, scope)) == 1
+    else:
+        assert _code(lambda: contract.enrichment_rows(data, scope)) is code
+
+
+def test_hostile_json_is_invalid_not_a_crash() -> None:
+    deep = b"[" * 200_000 + b"]" * 200_000
+    assert _code(lambda: contract.load_json(deep)) is ContractFailure.JSON_INVALID
+    assert _code(lambda: contract.load_json(b'{"a": "x\\u0000"}')) is ContractFailure.JSON_INVALID
+    assert _code(lambda: contract.load_json(b'{"\\u0000": 1}')) is ContractFailure.JSON_INVALID
+    assert (
+        _code(lambda: contract.load_json(b'[["\\u0000"]]', failure=ContractFailure.POINTER_INVALID))
+        is ContractFailure.POINTER_INVALID
+    )
+
+
+def test_an_envelope_last_sync_beyond_its_bound_is_invalid(project: SyntheticProject) -> None:
+    pid = project.index(two_libraries(TEAM, SHARED), observed="2026-12-01T00:00:00Z")
+    document = _envelope_document(project, INDEX, pid)
+    document["source"]["last_sync_et"] = "x" * 200
+    assert _envelope(project, INDEX, document).source_last_sync_et == "x" * 200
+    document["source"]["last_sync_et"] = "x" * 201
+    assert _code(lambda: _envelope(project, INDEX, document)) is ContractFailure.ENVELOPE_INVALID
+
+
+def test_a_pointer_previous_of_another_kind_is_refused(project: SyntheticProject) -> None:
+    _, document = _pointer_document(project)
+    registry = _registry(project)
+    document["previous_publication_id"] = "idx_" + "1" * 64
+    assert contract.pointer(json.dumps(document).encode(), INDEX, registry).previous_publication_id
+    document["previous_publication_id"] = "enr_" + "1" * 64
+    assert (
+        _code(lambda: contract.pointer(json.dumps(document).encode(), INDEX, registry))
+        is ContractFailure.IDENTITY_MISMATCH
+    )

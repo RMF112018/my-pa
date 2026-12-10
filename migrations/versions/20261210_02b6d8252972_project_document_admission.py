@@ -21,7 +21,8 @@ tables and alters no existing table. In order it:
    This is not the catalog: no row here is read to choose a generation;
 4. creates `project_document_admissions` -- one validated immutable generation
    per (Principal, project, kind, publication id) (UNIQUE): the pointer and
-   envelope references, the registry digest, the dependency (for ENRICHMENT, a
+   envelope references, the pointer's declared `previous_publication_id`
+   (recorded, same kind), the registry digest, the dependency (for ENRICHMENT, a
    scoped foreign key on the exact INDEX admission), the predecessor, source and
    coverage states, timestamps, artifact descriptors and validated counts, and
    the state `active`, `historical` or `dependency_only`;
@@ -168,7 +169,7 @@ _KIND_STATES: Final = f"""
       CONSTRAINT a_pdi_pointer_publication_is_an_id CHECK (pointer_publication_id IS NULL OR
         pointer_publication_id ~ {_PUBLICATION}),
       CONSTRAINT a_pdi_pending_reason_is_known CHECK (pending_reason IS NULL OR pending_reason IN
-        ('pointer_advanced')),
+        ('pointer_advanced', 'superseded')),
       CONSTRAINT a_pdi_attempt_count_is_bounded CHECK (attempts BETWEEN 0 AND 1000000),
       CONSTRAINT a_pdi_failure_code_is_a_code CHECK (failure_code IS NULL OR failure_code ~
         '^[a-z][a-z0-9_]{{0,63}}$'),
@@ -196,6 +197,7 @@ _ADMISSIONS: Final = f"""
       pointer_version TEXT,
       pointer_sha256 TEXT,
       committed_utc TIMESTAMP WITH TIME ZONE,
+      previous_publication_id TEXT,
       envelope_path TEXT NOT NULL,
       envelope_sha256 TEXT NOT NULL,
       envelope_bytes INTEGER NOT NULL,
@@ -234,6 +236,9 @@ _ADMISSIONS: Final = f"""
       CONSTRAINT a_pdi_admission_pointer_is_whole CHECK ((pointer_path IS NULL) = (pointer_version
         IS NULL) AND (pointer_version IS NULL) = (pointer_sha256 IS NULL) AND (pointer_sha256 IS
         NULL) = (committed_utc IS NULL)),
+      CONSTRAINT a_pdi_admission_previous_is_a_same_kind_id CHECK (previous_publication_id IS
+        NULL OR (pointer_path IS NOT NULL AND previous_publication_id ~ {_PUBLICATION} AND
+        left(previous_publication_id, 4) = left(publication_id, 4))),
       CONSTRAINT a_pdi_admission_pointer_is_a_token CHECK (pointer_version IS NULL OR
         pointer_version ~ {_VERSION}),
       CONSTRAINT a_pdi_admission_digests_are_sha256 CHECK (envelope_sha256 ~ {_SHA} AND

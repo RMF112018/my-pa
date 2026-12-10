@@ -15581,7 +15581,11 @@ class SemanticSearch:
     participant role (sender, recipient, cc, attendee, organizer, speaker,
     member, author, bic, responsible) and leave out `mention`, which you must
     name to include. Kinds that carry no links are then listed in
-    `excluded_kinds` as `not_linkable`.
+    `excluded_kinds` as `not_linkable`; a kind is checked for index availability
+    first, so one that is not indexed (or not served or not granted) keeps that
+    reason, `not_indexed` before `not_linkable`. A hit is identified by
+    `source_kind` and `source_id` together: a Meeting and its notes share one
+    `source_id`.
     """
 
     capability: ClassVar[Capability] = Capability.KNOWLEDGE_SEMANTIC_SEARCH
@@ -15631,7 +15635,13 @@ class SemanticSearch:
                 "maxItems": SEMANTIC_MAX_ENTITY_IDS,
                 "uniqueItems": True,
                 "items": _meeting_id_schema(IdKind.ENTITY, "An entity id (`ent_...`)."),
-                "description": "Only sources linked to any of these entities.",
+                "description": (
+                    "Only sources linked to any of these entities. A requested kind the "
+                    "index does not hold is excluded as `not_indexed` before one that "
+                    "carries no links is excluded as `not_linkable`. Identify a hit by "
+                    "`source_kind` and `source_id` together: a Meeting and its notes "
+                    "share one `source_id`."
+                ),
             },
             "link_roles": _LINK_ROLES_SCHEMA,
         }

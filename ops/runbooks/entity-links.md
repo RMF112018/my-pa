@@ -1,4 +1,4 @@
-# Source entity links (WP-ELR-1, WP-ELR-1b, WP-ELR-2a)
+# Source entity links (WP-ELR-1, WP-ELR-1b, WP-ELR-2a, WP-ELR-2b)
 
 **UNEXECUTED / OPERATOR-GATED.** Nothing here has been run against the canonical
 database or the NAS. Applying migration `a7e2c4b19d36` and turning the step on are
@@ -345,10 +345,19 @@ A searched kind that carries no links at all (no resolver registered:
 `entity`, `managed_document`, `file`) cannot match; with a filter it moves to
 `excluded_kinds` with reason `not_linkable` instead of silently returning
 nothing. Admission still comes first: a kind that is not served or not granted
-keeps that reason. The answer then carries `entity_filter` (`entity_ids` and the
+keeps that reason. The order is fixed: index availability, then
+service and grant, then linkability. A requested kind the index does not hold is
+reported `not_indexed` even with `entity_ids`, never `not_linkable` (observed in
+the ELR-2a production test). The answer then carries `entity_filter` (`entity_ids` and the
 `link_roles` actually applied). **Without `entity_ids` the request, the index
 query and the answer are exactly as before** (no predicate, no `entity_filter`
 key).
+
+**A hit's identity is `(source_kind, source_id)`.** A Meeting, its note and its
+prep share the Meeting's `source_id` (the index keys all three by it), so one
+answer can hold a `meeting` and a `meeting_note` hit with the same `source_id`.
+Key, deduplicate or compare hits (and link rows) by the pair, never by
+`source_id` alone.
 
 ### `knowledge.entity_links.read`
 
@@ -413,3 +422,14 @@ Revoke the grant on all four clients. `alembic downgrade e3b7a1c95d20` restores
 the previous CHECK and refuses (`restrict_violation`) while any audit event names
 `knowledge.entity_links.read`. The semantic search filter has no switch: a client
 that stops sending `entity_ids` gets the unfiltered search.
+
+## Not built
+
+**Mail to Project through an organization.** ELR-2 planned to relate mail to a
+Project by expanding a linked organization to the Projects it participates in.
+It is intentionally not built: organization-wide expansion is noisy (every
+message from anyone at a large firm would attach to each of its Projects), and
+the owner ruled to avoid matching on common company names. Mail reaches a
+Project through the existing conversation and participant links of the semantic
+constraint sweep, and through person links; revisit only with a precision
+measurement that shows the expansion helps.

@@ -2362,11 +2362,15 @@ def test_the_omitted_capabilities_are_exactly_the_content_bearing_ones() -> None
                 "notebook_name",
                 "note",
                 "person",
-                "label",
-            }
+                    }
         )
         == capture._OMITTED_KEYS
     )
+    # WP-ELR-2a: `label` is omitted from the entity link read alone.
+    assert dict(capture._CAPABILITY_OMITTED_KEYS) == {
+        "knowledge.entity_links.read": frozenset({"label"})
+    }
+    assert set(capture._CAPABILITY_OMITTED_KEYS) <= capture._TEXT_OMITTED_RESPONSES
 
 
 def test_the_entity_link_labels_are_omitted_from_the_stored_response() -> None:
@@ -2384,6 +2388,15 @@ def test_the_entity_link_labels_are_omitted_from_the_stored_response() -> None:
     stored = _serialized(row)
     assert label not in stored
     assert OMITTED in stored
+
+
+def test_a_label_is_kept_in_another_omitting_capabilitys_response() -> None:
+    """WP-ELR-2a: `label` is omitted only from `knowledge.entity_links.read`."""
+    label = "Synthetic kept label 5522"
+    request = _files_call("prep.gaps.due", {"payload": {}})
+    envelope = {"result": {"gaps": [{"label": label}]}}
+    stored = _serialized(_row(_exchange(request, _files_result(envelope))))
+    assert label in stored
 
 
 @pytest.mark.parametrize("capability", ["prep.gaps.due", "prep.gaps.search", "prep.lessons.list"])

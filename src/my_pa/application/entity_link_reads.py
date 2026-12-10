@@ -7,15 +7,27 @@ for one entity the Principal owns:
 * `entity`: its id, display name, type and status from the entity directory; an
   entity the Principal does not own is `not_found` (indistinguishable from one
   that does not exist);
-* `counts`: the links the read pages through (after the `source_kind` and `roles`
-  filters), in total, by role and by source kind;
+* `counts`: the links the read pages through (after the kind admission and the
+  `source_kind` and `roles` filters), in total, by role and by source kind. A
+  point-in-time count: it is taken in its own statement, so while the link pass
+  writes, `total` can differ from the rows a walk of every page returns;
 * `links`: one page of link rows (`source_kind`, `source_id`, `role`, `method`, the
   source's newest indexed `item_time`), newest source first, a source with no
   time after every dated one, then by kind, source id and role. A row carries a
   `label` (a message's subject or a Meeting's title, at most `LABEL_CHARS`
-  characters) only when its kind is one of `LABEL_SOURCES` *and* the caller may
-  read that kind (`semantic_search.admit_kinds`, the same per-kind admission the
-  semantic search applies); otherwise the key is absent. Never body text.
+  characters) only when its kind is one of `LABEL_SOURCES`; otherwise the key is
+  absent. Never body text;
+* `excluded_kinds`: each linked kind the read left out, with its reason, in the
+  semantic search's words (`not_served`, `not_granted`).
+
+**Admission.** A link discloses that a source of its kind names the entity, so a
+kind is read only when the caller may read that kind's sources: the service
+passes the kinds `semantic_search.admit_kinds` admits (the build serves the
+kind's read capability and, for a remote caller, its grant set holds it). Rows,
+counts and labels all come from the admitted kinds alone; the others appear only
+in `excluded_kinds`. For a remote caller a link to a Knowledge Assertion that is
+`withheld_remote` (R6 section 5.2) is left out of rows and counts alike, as the
+semantic search leaves out its chunks.
 
 **Roles.** `roles` defaults to `DEFAULT_CONSUMER_ROLES`, every role but `mention`:
 participant links were verified accurate, while about half the mention links sit
@@ -64,6 +76,7 @@ __all__ = [
     "encode_cursor",
     "link_roles_of",
     "read_entity_links",
+    "requested_kinds",
 ]
 
 #: The most link rows one page carries, and the default.
@@ -87,7 +100,7 @@ MAX_CURSOR_CHARACTERS: Final = 1024
 _KEYS: Final = frozenset({"v", "b", "p"})
 
 
-def link_roles_of(roles: Sequence[object] | None, detail: SafeDetail) -> tuple[LinkRole, ...]:
+def link_roles_of(roles: object, detail: SafeDetail) -> tuple[LinkRole, ...]:
     """The roles a consumer reads, in enum order: `DEFAULT_CONSUMER_ROLES` when `None`,
     else the named ones (non-empty, each a `LinkRole` value, no repeats), or
     `invalid_request` naming `detail`."""
@@ -95,7 +108,7 @@ def link_roles_of(roles: Sequence[object] | None, detail: SafeDetail) -> tuple[L
         return DEFAULT_CONSUMER_ROLES
     allowed = {role.value: role for role in LinkRole}
     if (
-        isinstance(roles, (str, bytes))
+        not isinstance(roles, (list, tuple))
         or not roles
         or any(not isinstance(role, str) or role not in allowed for role in roles)
         or len(set(roles)) != len(roles)
@@ -157,7 +170,12 @@ def decode_cursor(token: object, binding: str) -> LinkPosition:
         body = json.loads(raw.decode("ascii"))
     except (binascii.Error, ValueError, UnicodeDecodeError):
         raise _malformed() from None
-    if not isinstance(body, dict) or set(body) != _KEYS or body["v"] != CURSOR_VERSION:
+    if (
+        not isinstance(body, dict)
+        or set(body) != _KEYS
+        or type(body["v"]) is not int
+        or body["v"] != CURSOR_VERSION
+    ):
         raise _malformed()
     if body["b"] != binding:
         raise _malformed()
@@ -194,7 +212,7 @@ class EntityLinksReadRequest:
         *,
         entity_id: object,
         source_kind: object,
-        roles: Sequence[object] | None,
+        roles: object,
         limit: object,
         cursor: object,
     ) -> EntityLinksReadRequest:
@@ -258,15 +276,25 @@ def _counted(pairs: Sequence[tuple[str, str, int]]) -> Mapping[str, object]:
     }
 
 
+def requested_kinds(request: EntityLinksReadRequest) -> tuple[SemanticSourceKind, ...]:
+    """The kinds the request reads before admission: its `source_kind`, else every
+    linked kind."""
+    return (request.source_kind,) if request.source_kind is not None else LINKED_KINDS
+
+
 def read_entity_links(
     repository: EntityLinkReadRepository,
     principal_id: str,
     request: EntityLinksReadRequest,
     *,
-    labels: frozenset[SemanticSourceKind],
+    admitted: Sequence[SemanticSourceKind],
+    excluded: Sequence[tuple[SemanticSourceKind, str]],
+    remote: bool,
 ) -> dict[str, object]:
-    """The answer (module docstring). `labels` are the kinds whose labels the
-    caller may read. Raises `NotFoundError` for an entity it does not own."""
+    """The answer (module docstring). `admitted` are the kinds the caller may read
+    (rows, counts and labels come from these alone), `excluded` the others with
+    their reasons; `remote` withholds `withheld_remote` Knowledge Assertions.
+    Raises `NotFoundError` for an entity it does not own."""
     binding = _binding(principal_id, request.entity_id, request.source_kind, request.roles)
     after = decode_cursor(request.cursor, binding) if request.cursor is not None else None
     subject = repository.subject(principal_id, request.entity_id)
@@ -274,16 +302,21 @@ def read_entity_links(
         raise NotFoundError(SafeDetail.ENTITY_ID)
     kind = request.source_kind.value if request.source_kind is not None else None
     roles = tuple(role.value for role in request.roles)
-    counts = repository.counts(principal_id, request.entity_id, source_kind=kind, roles=roles)
+    wanted = frozenset(requested_kinds(request))
+    kinds = tuple(admitted_kind.value for admitted_kind in admitted if admitted_kind in wanted)
+    counts = repository.link_counts(
+        principal_id, request.entity_id, kinds=kinds, roles=roles, withhold_remote=remote
+    )
     # One more than the page, to know whether another follows.
-    rows = repository.page(
+    rows = repository.link_page(
         principal_id,
         request.entity_id,
-        source_kind=kind,
+        kinds=kinds,
         roles=roles,
+        withhold_remote=remote,
         after=after,
         limit=request.limit + 1,
-        label_kinds=frozenset(admitted.value for admitted in labels),
+        label_kinds=frozenset(source.value for source in LABEL_SOURCES) & frozenset(kinds),
         label_chars=LABEL_CHARS,
     )
     page = rows[: request.limit]
@@ -298,5 +331,9 @@ def read_entity_links(
         "filter": {"source_kind": kind, "roles": list(roles)},
         "counts": _counted(counts),
         "links": [_row_payload(row) for row in page],
+        "excluded_kinds": [
+            {"source_kind": excluded_kind.value, "reason": reason}
+            for excluded_kind, reason in excluded
+        ],
         "next_cursor": encode_cursor(binding, page[-1].position) if more and page else None,
     }

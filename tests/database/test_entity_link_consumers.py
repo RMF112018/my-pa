@@ -34,13 +34,14 @@ from my_pa.bootstrap.local_model import index_reader
 from my_pa.contracts.v1.envelope import ResponseEnvelope
 from my_pa.domain.capture.submission import CaptureTransport
 from my_pa.domain.common.identifiers import IdKind
-from my_pa.domain.identity.operation import Capability
+from my_pa.domain.identity.operation import Capability, permitted_purposes
 from my_pa.domain.identity.principal import Principal, PrincipalKind
 from my_pa.domain.identity.purpose import Purpose
 from my_pa.domain.search.semantic_sources import CHUNKING_VERSION, SemanticSourceKind
 from my_pa.domain.source.registry import issue_identifier
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.persistence.audit import SqlAlchemyAuditSink
+from my_pa.infrastructure.persistence.constraints import SqlAlchemyConstraintManagementUnitOfWork
 from my_pa.infrastructure.persistence.embedding_chunks import SqlChunkRepository, pack_vector
 from my_pa.infrastructure.persistence.tables import (
     audit_events,
@@ -55,6 +56,8 @@ from tests.contract.test_meeting_mcp import _insert_partition
 from tests.contract.test_transport_parity import document
 from tests.database.communications_search_world import World as MailWorld
 from tests.database.test_embedding_chunks import MODEL, FakeModel, seed_task, sweeper
+from tests.database.test_knowledge_assertion_repository import KnowledgeRuntime, new_principal
+from tests.security.test_knowledge_assertion_disclosure import link, seed_external, seed_profile
 
 pytestmark = pytest.mark.database
 
@@ -251,6 +254,10 @@ class Service:
             local_model=self.model,
             local_model_embed_model=MODEL,
             semantic_index=index_reader(self.engine),
+            # Served, so the constraint kind is admitted by grant, not by build.
+            constraint_management_unit_of_work=lambda: SqlAlchemyConstraintManagementUnitOfWork(
+                self.engine
+            ),
         )
 
     def call(
@@ -439,19 +446,79 @@ def test_a_source_kind_filter_narrows_rows_and_counts(world: Service) -> None:
     assert result["counts"]["total"] == 2
 
 
-def test_labels_need_the_kind_read_for_a_remote_caller(world: Service) -> None:
-    seeded = _read_world(world)
-    read = (Capability.KNOWLEDGE_ENTITY_LINKS_READ, Purpose.ENTITY_READ)
-    bare = world.ok(READ, {"entity_id": seeded["jo"]}, grants=frozenset({read}))
-    assert len(bare["links"]) == 4
-    assert all("label" not in link for link in bare["links"])
+def _grant(capability: Capability) -> tuple[Capability, Purpose]:
+    return (capability, min(permitted_purposes(capability), key=lambda purpose: purpose.value))
 
-    meetings_read = (Capability.MEETINGS_READ, Purpose.MEETING_READ)
-    with_meetings = world.ok(
-        READ, {"entity_id": seeded["jo"]}, grants=frozenset({read, meetings_read})
+
+def test_a_remote_caller_reads_only_the_kinds_it_holds_a_read_on(world: Service) -> None:
+    """Rows, counts and labels all come from the admitted kinds: a remote caller
+    without the mail and constraint reads sees none of those links, not even
+    counted, and is told why."""
+    seeded = _read_world(world)
+    _link(
+        world.engine,
+        world.mine,
+        K.CONSTRAINT,
+        "con_elrreadcon0001",
+        seeded["jo"],
+        "responsible",
+        "name_exact",
     )
-    labelled = {link["source_kind"]: "label" in link for link in with_meetings["links"]}
-    assert labelled == {"meeting": True, "communication_message": False, "standup_item": False}
+    read = _grant(Capability.KNOWLEDGE_ENTITY_LINKS_READ)
+
+    local = world.ok(READ, {"entity_id": seeded["jo"]})
+    assert local["counts"]["by_source_kind"]["constraint"] == 1
+    assert local["counts"]["by_source_kind"]["communication_message"] == 1
+
+    bare = world.ok(READ, {"entity_id": seeded["jo"]}, grants=frozenset({read}))
+    assert bare["links"] == []
+    assert bare["counts"] == {"total": 0, "by_role": {}, "by_source_kind": {}}
+    reasons = {entry["source_kind"]: entry["reason"] for entry in bare["excluded_kinds"]}
+    assert reasons["communication_message"] == "not_granted"
+    assert reasons["constraint"] == "not_granted"
+    assert reasons["meeting"] == "not_granted"
+
+    meetings_only = world.ok(
+        READ,
+        {"entity_id": seeded["jo"]},
+        grants=frozenset({read, _grant(Capability.MEETINGS_READ)}),
+    )
+    assert {link["source_kind"] for link in meetings_only["links"]} == {"meeting"}
+    assert all(link["label"] == "Synthetic weekly sync" for link in meetings_only["links"])
+    assert meetings_only["counts"] == {
+        "total": 2,
+        "by_role": {"attendee": 1, "organizer": 1},
+        "by_source_kind": {"meeting": 2},
+    }
+    assert seeded["mail"] not in str(meetings_only)
+    assert "con_elrreadcon0001" not in str(meetings_only)
+    reasons = {entry["source_kind"]: entry["reason"] for entry in meetings_only["excluded_kinds"]}
+    assert "meeting" not in reasons
+    assert reasons["communication_message"] == reasons["constraint"] == "not_granted"
+
+    # A kind filter the caller holds no read on reads nothing at all.
+    narrowed = world.ok(
+        READ,
+        {"entity_id": seeded["jo"], "source_kind": "communication_message"},
+        grants=frozenset({read, _grant(Capability.MEETINGS_READ)}),
+    )
+    assert narrowed["links"] == [] and narrowed["counts"]["total"] == 0
+    assert narrowed["excluded_kinds"] == [
+        {"source_kind": "communication_message", "reason": "not_granted"}
+    ]
+
+    with_mail = world.ok(
+        READ,
+        {"entity_id": seeded["jo"]},
+        grants=frozenset(
+            {read, _grant(Capability.MEETINGS_READ), _grant(Capability.COMMUNICATIONS_READ)}
+        ),
+    )
+    assert {link["source_kind"] for link in with_mail["links"]} == {
+        "meeting",
+        "communication_message",
+    }
+    assert with_mail["counts"]["by_source_kind"] == {"communication_message": 1, "meeting": 2}
 
 
 def test_an_entity_of_another_principal_is_not_found(world: Service) -> None:
@@ -489,3 +556,76 @@ def test_newest_first_breaks_time_ties_by_kind_source_and_role(world: Service) -
         "tsk_elrtie0000000",
         "tsk_elrtie0000002",
     ]
+
+
+def test_a_withheld_assertion_link_is_read_locally_and_never_remotely(
+    disposable_database: str,
+) -> None:
+    """A link to a `withheld_remote` Knowledge Assertion (restricted evidence linked
+    after it was made) is a row and a count locally, and neither remotely."""
+    runtime = KnowledgeRuntime(disposable_database)
+    try:
+        principal = new_principal()
+        engine = runtime.engine
+        visible = runtime.create(principal, "elr2-visible", value="Synthetic crane lift north")
+        withheld = runtime.create(principal, "elr2-withheld", value="Synthetic crane lift south")
+        profile = seed_profile(engine, principal, origin_system="outlook_mail", key="elr2")
+        evidence = seed_external(
+            engine, principal, profile, object_id="elr2-object", classification="restricted_local"
+        )
+        link(engine, principal, withheld, evidence)
+        jo = _entity(engine, principal, "Jo Sample")
+        for assertion in (visible, withheld):
+            _link(engine, principal, K.KNOWLEDGE_ASSERTION, assertion["assertion_id"], jo, "member")
+        audit = SqlAlchemyAuditSink(runtime.audit_engine)
+        service = ApplicationService(
+            unit_of_work=lambda: SqlAlchemyUnitOfWork(
+                engine,
+                audit=audit,
+                relationship_memory_enabled=True,
+                relationship_intelligence_enabled=True,
+            ),
+            limits=DEFAULT_LIMITS,
+            clock=lambda: NOW,
+            relationship_intelligence_enabled=True,
+            relationship_memory_enabled=True,
+            knowledge_assertions_enabled=True,
+        )
+        principal_ref = Principal(principal, PrincipalKind.OPERATOR, authenticated=True)
+
+        def read(**remote: Any) -> dict[str, Any]:  # noqa: ANN401
+            metadata, command = normalize(
+                READ, document(Capability(READ), principal, {"entity_id": jo})
+            )
+            envelope = service.invoke(metadata, command, principal=principal_ref, **remote)
+            assert envelope.error is None, envelope.error
+            result = envelope.to_canonical_dict()["result"]
+            assert isinstance(result, dict)
+            return result
+
+        local = read()
+        assert {lk["source_id"] for lk in local["links"]} == {
+            visible["assertion_id"],
+            withheld["assertion_id"],
+        }
+        assert local["counts"]["total"] == 2
+
+        remote = read(
+            transport=CaptureTransport.REMOTE_CLIENT,
+            capability_grants=frozenset(
+                {
+                    _grant(Capability.KNOWLEDGE_ENTITY_LINKS_READ),
+                    _grant(Capability.KNOWLEDGE_ASSERTIONS_READ),
+                }
+            ),
+            authenticated_client_id=CLIENT,
+        )
+        assert [lk["source_id"] for lk in remote["links"]] == [visible["assertion_id"]]
+        assert remote["counts"] == {
+            "total": 1,
+            "by_role": {"member": 1},
+            "by_source_kind": {"knowledge_assertion": 1},
+        }
+        assert withheld["assertion_id"] not in str(remote)
+    finally:
+        runtime.close()

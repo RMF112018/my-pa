@@ -555,7 +555,7 @@ from my_pa.application.entity_governance import (
 from my_pa.application.entity_governance import (
     ProposedEvidence as EntityProposedEvidence,
 )
-from my_pa.application.entity_link_reads import LABEL_SOURCES, read_entity_links
+from my_pa.application.entity_link_reads import read_entity_links, requested_kinds
 from my_pa.application.entity_reenrichment import (
     TRIGGERS_BY_MUTATION_CAPABILITY,
     ProductionReenrichmentCaller,
@@ -18781,23 +18781,28 @@ class ApplicationService:
     ) -> _Result:
         """`knowledge.entity_links.read`: one owned entity's derived source links.
 
-        The grant re-check first, then the labels' per-kind admission (a label is
-        a subject or title, shown only where the caller may read that kind), then
-        the read, in the caller's own partition.
+        The grant re-check first, then the per-kind admission the semantic search
+        applies (a link discloses that a source of its kind names the entity, so
+        rows, counts and labels come only from kinds the caller may read), then
+        the read, in the caller's own partition, with the remote withholding.
         """
         grants = authorization.capability_grants
         require_read_grant(grants, command.capability)
-        labels = admit_kinds(
-            LABEL_SOURCES,
+        request = command.read_request()
+        remote = knowledge_is_remote(authorization)
+        admission = admit_kinds(
+            requested_kinds(request),
             served=self.available_capabilities,
             grants=grants,
-            remote=knowledge_is_remote(authorization),
+            remote=remote,
         )
         payload = read_entity_links(
             unit_of_work.entity_links,
             authorization.principal.principal_id,
-            command.read_request(),
-            labels=frozenset(labels.searched),
+            request,
+            admitted=admission.searched,
+            excluded=admission.excluded,
+            remote=remote,
         )
         # Derived rows (exact-rule links), never source text.
         disclosure = unenrolled_disclosure(authorization.at)

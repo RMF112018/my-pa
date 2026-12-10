@@ -228,9 +228,9 @@ def entity_filter_admission(admission: KindAdmission) -> KindAdmission:
     )
 
 
-def _entity_ids_of(entity_ids: Sequence[object]) -> tuple[str, ...]:
+def _entity_ids_of(entity_ids: object) -> tuple[str, ...]:
     if (
-        isinstance(entity_ids, (str, bytes))
+        not isinstance(entity_ids, (list, tuple))
         or not 1 <= len(entity_ids) <= MAX_ENTITY_IDS
         or any(not isinstance(entity_id, str) for entity_id in entity_ids)
         or len(set(entity_ids)) != len(entity_ids)

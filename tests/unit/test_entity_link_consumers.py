@@ -9,6 +9,8 @@ both against real rows; every value here is synthetic.
 
 from __future__ import annotations
 
+import base64
+import json
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
@@ -117,6 +119,12 @@ def test_mention_is_read_only_when_named() -> None:
         ({"entity_ids": [ENTITY], "link_roles": ["boss"]}, SafeDetail.LINK_ROLES),
         ({"entity_ids": [ENTITY], "link_roles": ["cc", "cc"]}, SafeDetail.LINK_ROLES),
         ({"entity_ids": [ENTITY], "link_roles": "sender"}, SafeDetail.LINK_ROLES),
+        # Only an array: a mapping, a set or a number is refused before it is read.
+        ({"entity_ids": {ENTITY: 1}}, SafeDetail.ENTITY_IDS),
+        ({"entity_ids": {ENTITY}}, SafeDetail.ENTITY_IDS),
+        ({"entity_ids": 7}, SafeDetail.ENTITY_IDS),
+        ({"entity_ids": [ENTITY], "link_roles": {"sender": 1}}, SafeDetail.LINK_ROLES),
+        ({"entity_ids": [ENTITY], "link_roles": 3}, SafeDetail.LINK_ROLES),
         # Roles without entities would be silently ignored: refused.
         ({"link_roles": ["sender"]}, SafeDetail.LINK_ROLES),
     ],
@@ -301,6 +309,9 @@ def test_the_read_command_validates_and_defaults() -> None:
         ({"source_kind": "nonsense"}, SafeDetail.SOURCE_KIND),
         ({"roles": []}, SafeDetail.ROLES),
         ({"roles": ["boss"]}, SafeDetail.ROLES),
+        ({"roles": "sender"}, SafeDetail.ROLES),
+        ({"roles": {"sender": 1}}, SafeDetail.ROLES),
+        ({"roles": 1}, SafeDetail.ROLES),
         ({"limit": 0}, SafeDetail.LIMIT),
         ({"limit": MAX_LIMIT + 1}, SafeDetail.LIMIT),
         ({"limit": True}, SafeDetail.LIMIT),
@@ -333,6 +344,17 @@ def test_a_malformed_cursor_is_invalid_request(token: str) -> None:
     assert SafeDetail.CURSOR in raised.value.safe_details
 
 
+@pytest.mark.parametrize("version", [True, 1.0, "1"])
+def test_a_cursor_version_must_be_the_integer_one(version: object) -> None:
+    body = json.dumps(
+        {"v": version, "b": "b" * 64, "p": [None, "task", "tsk_1", "member"]},
+        separators=(",", ":"),
+    )
+    token = base64.urlsafe_b64encode(body.encode()).decode().rstrip("=")
+    with pytest.raises(InvalidRequestError):
+        decode_cursor(token, "b" * 64)
+
+
 def test_a_cursor_from_another_binding_is_refused() -> None:
     token = encode_cursor("a" * 64, LinkPosition(None, "task", "tsk_1", "member"))
     with pytest.raises(InvalidRequestError):
@@ -347,43 +369,55 @@ class _Links:
     rows: list[EntityLinkRow]
     owned: bool = True
     page_calls: list[dict[str, object]] = field(default_factory=list)
+    count_calls: list[dict[str, object]] = field(default_factory=list)
 
     def subject(self, principal_id: str, entity_id: str) -> EntityLinkSubject | None:
         if not self.owned:
             return None
         return EntityLinkSubject(entity_id, "Synthetic Person", "person", "active")
 
-    def _selected(self, source_kind: str | None, roles: Sequence[str]) -> list[EntityLinkRow]:
-        return [
-            row
-            for row in self.rows
-            if row.role in roles and (source_kind is None or row.source_kind == source_kind)
-        ]
+    def _selected(self, kinds: Sequence[str], roles: Sequence[str]) -> list[EntityLinkRow]:
+        return [row for row in self.rows if row.role in roles and row.source_kind in kinds]
 
-    def counts(
-        self, principal_id: str, entity_id: str, *, source_kind: str | None, roles: Sequence[str]
-    ) -> tuple[tuple[str, str, int], ...]:
-        tally: dict[tuple[str, str], int] = {}
-        for row in self._selected(source_kind, roles):
-            tally[(row.source_kind, row.role)] = tally.get((row.source_kind, row.role), 0) + 1
-        return tuple((kind, role, n) for (kind, role), n in sorted(tally.items()))
-
-    def page(
+    def link_counts(
         self,
         principal_id: str,
         entity_id: str,
         *,
-        source_kind: str | None,
+        kinds: Sequence[str],
         roles: Sequence[str],
+        withhold_remote: bool,
+    ) -> tuple[tuple[str, str, int], ...]:
+        self.count_calls.append({"kinds": tuple(kinds), "withhold_remote": withhold_remote})
+        tally: dict[tuple[str, str], int] = {}
+        for row in self._selected(kinds, roles):
+            tally[(row.source_kind, row.role)] = tally.get((row.source_kind, row.role), 0) + 1
+        return tuple((kind, role, n) for (kind, role), n in sorted(tally.items()))
+
+    def link_page(
+        self,
+        principal_id: str,
+        entity_id: str,
+        *,
+        kinds: Sequence[str],
+        roles: Sequence[str],
+        withhold_remote: bool,
         after: LinkPosition | None,
         limit: int,
         label_kinds: frozenset[str],
         label_chars: int,
     ) -> tuple[EntityLinkRow, ...]:
         self.page_calls.append(
-            {"after": after, "limit": limit, "labels": label_kinds, "chars": label_chars}
+            {
+                "after": after,
+                "limit": limit,
+                "labels": label_kinds,
+                "chars": label_chars,
+                "kinds": tuple(kinds),
+                "withhold_remote": withhold_remote,
+            }
         )
-        ordered = self._selected(source_kind, roles)
+        ordered = self._selected(kinds, roles)
         if after is not None:
             index = [row.position for row in ordered].index(after)
             ordered = ordered[index + 1 :]
@@ -409,17 +443,28 @@ ROWS = [
 ]
 
 
-def _read(links: _Links, labels: tuple[SemanticSourceKind, ...] = (), **kw: object) -> dict:  # type: ignore[type-arg]
+def _read(
+    links: _Links,
+    admitted: Sequence[SemanticSourceKind] = LINKED_KINDS,
+    *,
+    remote: bool = False,
+    **kw: object,
+) -> dict:  # type: ignore[type-arg]
+    excluded = tuple(
+        (kind, ExclusionReason.NOT_GRANTED) for kind in LINKED_KINDS if kind not in admitted
+    )
     return read_entity_links(
         links,  # type: ignore[arg-type]
         PRINCIPAL,
         _read_request(**kw),
-        labels=frozenset(labels),
+        admitted=tuple(admitted),
+        excluded=excluded,
+        remote=remote,
     )
 
 
 def test_the_read_leaves_out_mentions_by_default_and_counts_what_it_pages() -> None:
-    payload = _read(_Links(list(ROWS)), labels=(K.COMMUNICATION_MESSAGE, K.MEETING))
+    payload = _read(_Links(list(ROWS)))
     assert payload["entity"] == {
         "entity_id": ENTITY,
         "display_name": "Synthetic Person",
@@ -443,6 +488,7 @@ def test_the_read_leaves_out_mentions_by_default_and_counts_what_it_pages() -> N
         "label": "Subject A",
     }
     assert payload["next_cursor"] is None
+    assert payload["excluded_kinds"] == []
 
 
 def test_mention_rows_are_read_when_named() -> None:
@@ -451,14 +497,48 @@ def test_mention_rows_are_read_when_named() -> None:
     assert payload["counts"]["by_role"] == {"mention": 2}
 
 
-def test_a_label_is_absent_where_the_caller_may_not_read_the_kind() -> None:
+def test_a_kind_the_caller_may_not_read_is_absent_from_rows_counts_and_labels() -> None:
     links = _Links(list(ROWS))
-    payload = _read(links, labels=(K.MEETING,))
-    by_id = {link["source_id"]: link for link in payload["links"]}
-    assert "label" not in by_id["cmsg_a"]
-    assert by_id["mtg_a"]["label"] == "Weekly"
+    payload = _read(links, admitted=(K.MEETING, K.TASK), roles=[*PARTICIPANT_ROLES, "mention"])
+    assert [link["source_id"] for link in payload["links"]] == ["mtg_a", "tsk_a"]
+    assert payload["links"][0]["label"] == "Weekly"
+    assert payload["counts"] == {
+        "total": 2,
+        "by_role": {"attendee": 1, "mention": 1},
+        "by_source_kind": {"meeting": 1, "task": 1},
+    }
+    excluded = {entry["source_kind"]: entry["reason"] for entry in payload["excluded_kinds"]}
+    assert excluded["communication_message"] == "not_granted"
+    assert "meeting" not in excluded and "task" not in excluded
+    # The repository is asked for the admitted kinds alone, counts and page alike.
+    assert links.count_calls[0]["kinds"] == ("meeting", "task")
+    assert links.page_calls[0]["kinds"] == ("meeting", "task")
     assert links.page_calls[0]["labels"] == frozenset({"meeting"})
     assert links.page_calls[0]["chars"] == LABEL_CHARS
+
+
+def test_a_source_kind_filter_is_intersected_with_the_admission() -> None:
+    links = _Links(list(ROWS))
+    payload = _read(links, admitted=(K.MEETING,), source_kind="communication_message")
+    assert payload["links"] == []
+    assert payload["counts"]["total"] == 0
+    assert links.count_calls[0]["kinds"] == ()
+
+
+def test_nothing_admitted_reads_nothing() -> None:
+    payload = _read(_Links(list(ROWS)), admitted=())
+    assert payload["links"] == [] and payload["counts"]["total"] == 0
+    assert len(payload["excluded_kinds"]) == len(LINKED_KINDS)
+
+
+def test_a_remote_read_asks_the_repository_to_withhold() -> None:
+    links = _Links(list(ROWS))
+    _read(links, remote=True)
+    assert links.count_calls[0]["withhold_remote"] is True
+    assert links.page_calls[0]["withhold_remote"] is True
+    local = _Links(list(ROWS))
+    _read(local)
+    assert local.count_calls[0]["withhold_remote"] is False
 
 
 def test_pages_follow_the_cursor_to_the_end() -> None:

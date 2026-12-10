@@ -11882,23 +11882,25 @@ class _EntityLinks(EntityLinkReadRepository):
     def subject(self, principal_id: str, entity_id: str) -> None:
         return None
 
-    def counts(
+    def link_counts(
         self,
         principal_id: str,
         entity_id: str,
         *,
-        source_kind: str | None,
+        kinds: Sequence[str],
         roles: Sequence[str],
+        withhold_remote: bool,
     ) -> tuple[tuple[str, str, int], ...]:
         return ()
 
-    def page(
+    def link_page(
         self,
         principal_id: str,
         entity_id: str,
         *,
-        source_kind: str | None,
+        kinds: Sequence[str],
         roles: Sequence[str],
+        withhold_remote: bool,
         after: object,
         limit: int,
         label_kinds: frozenset[str],

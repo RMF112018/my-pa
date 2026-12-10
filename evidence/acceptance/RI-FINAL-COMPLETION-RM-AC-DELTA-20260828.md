@@ -110,3 +110,11 @@ that version's `classification`. Its families are an Issue member's (Task, Commi
 Constraint, Meeting, Capture) and never `relationship_memory`, so the term matches no event.
 No memory column enters the answer, and no statement, structured value or evidence payload is
 read.
+
+**WP-ELR-2a (`knowledge.entity_links.read`, 2026-12-10):**
+`knowledge.entity_links.read` reads one of the eight (`relationship_memory_versions`) and
+writes none of the eight. The reach exists only for a remote caller: its link count and link
+page apply the R6 section 5.2 `withheld_remote` `EXISTS` to every link whose source is a
+Knowledge Assertion, comparing the `classification` of every version of a cited memory under
+the Principal partition. No memory column enters the answer, and no statement, structured
+value or evidence payload is read.

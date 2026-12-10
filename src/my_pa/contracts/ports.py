@@ -6739,7 +6739,11 @@ class PrepLessonEventRecord:
 class EntityLinkReadRepository(ABC):
     """WP-ELR-2a: the derived source entity links of one entity, read only.
 
-    Every statement is constrained to the named Principal's partition.
+    Every statement is constrained to the named Principal's partition and to
+    `kinds`, the source kinds the caller is admitted to (an empty `kinds` reads
+    nothing). `withhold_remote` leaves out every link to a Knowledge Assertion
+    that is `withheld_remote` (R6 section 5.2), as the semantic search does for
+    a remote caller.
     """
 
     @abstractmethod
@@ -6748,25 +6752,27 @@ class EntityLinkReadRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def counts(
+    def link_counts(
         self,
         principal_id: str,
         entity_id: str,
         *,
-        source_kind: str | None,
+        kinds: Sequence[str],
         roles: Sequence[str],
+        withhold_remote: bool,
     ) -> tuple[tuple[str, str, int], ...]:
         """`(source_kind, role, links)` for every pair with at least one link."""
         raise NotImplementedError
 
     @abstractmethod
-    def page(
+    def link_page(
         self,
         principal_id: str,
         entity_id: str,
         *,
-        source_kind: str | None,
+        kinds: Sequence[str],
         roles: Sequence[str],
+        withhold_remote: bool,
         after: LinkPosition | None,
         limit: int,
         label_kinds: frozenset[str],

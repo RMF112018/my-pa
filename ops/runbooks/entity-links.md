@@ -343,22 +343,39 @@ Answer:
   `not_found`;
 * `filter`: the `source_kind` and the `roles` applied;
 * `counts`: `total`, `by_role` and `by_source_kind` of the links the read pages
-  through (after both filters);
+  through (after the admission and both filters). A point-in-time count: it is a
+  separate statement from each page, so while the link pass writes (a sweep
+  re-deriving this entity's links), `total` can differ from the rows a walk of
+  every page returns. Treat it as a size hint, not a checksum;
 * `links`: `source_kind`, `source_id`, `role`, `method`, `item_time` (the
   source's newest indexed item time), and `label` (a mail subject, or the
   Meeting title for a Meeting, its note, prep or transcript; whitespace
-  collapsed, at most 120 characters) **only** where the caller may read that
-  kind (the same per-kind admission as the semantic search: a remote client
-  without `communications.read` sees no subjects). No label: the key is absent.
-  Order: newest source first, sources with no item time last, then
-  `source_kind`, `source_id`, `role`;
+  collapsed, at most 120 characters). No label: the key is absent. Order:
+  newest source first, sources with no item time last, then `source_kind`,
+  `source_id`, `role`;
+* `excluded_kinds`: each linked kind left out, with the semantic search's reason
+  (`not_served`, `not_granted`);
 * `next_cursor`: a keyset cursor bound to the Principal, the entity, the kind
   filter and the roles; any other filter's cursor is `invalid_request`
   (`cursor`). Pages stay stable while other links change.
 
+**Admission.** A link says that a source of its kind names the entity, so the
+read applies the semantic search's per-kind admission to everything it returns:
+a kind is read only when this build serves the kind's read capability and, for
+a remote client, the client holds a grant on it (`communications.read` for mail,
+`meetings.read` for Meetings, notes and preps, `constraints.read`, and so on).
+Rows, counts and labels come from admitted kinds alone; a client without
+`communications.read` sees no mail link, not even counted. For a remote client a
+link to a Knowledge Assertion that is `withheld_remote` (R6 section 5.2) is left
+out of rows and counts, as the semantic search leaves out its chunks.
+
 No index was added: the read selects by `(principal_id, entity_id)`
 (`source_entity_links_by_entity`), and each row's item time is a primary-key
-prefix probe of `embedding_chunks`.
+prefix probe of `embedding_chunks`. The order is by that time, so it is computed
+for every link the filters admit before the page is cut: a page costs one probe
+per admitted link of the entity, not per row returned. That is linear in the
+entity's link count; if one entity ever carries too many for that, denormalising `item_time` onto the link row is the
+fix, not a change to this read's contract.
 
 ### Grants (`chatllm-data-v31`)
 

@@ -83,6 +83,7 @@ from my_pa.domain.search.entity_links import (
 )
 from my_pa.domain.search.semantic_sources import SemanticSourceKind, document_chunks
 from my_pa.infrastructure.persistence.embedding_chunks import SqlChunkRepository
+from my_pa.infrastructure.persistence.knowledge_assertions import assertion_withheld_remote
 from my_pa.infrastructure.persistence.principal_scope import (
     PrincipalContext,
     capture_context,
@@ -100,6 +101,7 @@ from my_pa.infrastructure.persistence.tables import (
     entity_communication_methods,
     entity_names,
     entity_person_organization_affiliations,
+    knowledge_assertions,
     meeting_attendees,
     meeting_note_versions,
     meeting_transcripts,
@@ -967,33 +969,42 @@ class SqlEntityLinkReads(EntityLinkReadRepository):
         self,
         principal_id: str,
         entity_id: str,
-        source_kind: str | None,
+        kinds: Sequence[str],
         roles: Sequence[str],
+        withhold_remote: bool,
         *columns: ColumnElement[Any],
     ) -> Select[Any]:
+        """The entity's links in `roles` and the admitted `kinds`, the remote
+        withholding applied: counts and page read the same set."""
         statement = principal_scoped(
             select(*columns), links_table, capture_context(principal_id)
-        ).where(links_table.c.entity_id == entity_id, links_table.c.role.in_(list(roles)))
-        if source_kind is not None:
-            statement = statement.where(links_table.c.source_kind == source_kind)
+        ).where(
+            links_table.c.entity_id == entity_id,
+            links_table.c.role.in_(list(roles)),
+            links_table.c.source_kind.in_(list(kinds)),
+        )
+        if withhold_remote:
+            statement = statement.where(_not_withheld_remote(principal_id))
         return statement
 
-    def counts(
+    def link_counts(
         self,
         principal_id: str,
         entity_id: str,
         *,
-        source_kind: str | None,
+        kinds: Sequence[str],
         roles: Sequence[str],
+        withhold_remote: bool,
     ) -> tuple[tuple[str, str, int], ...]:
-        if not roles:
+        if not roles or not kinds:
             return ()
         statement = (
             self._filtered(
                 principal_id,
                 entity_id,
-                source_kind,
+                kinds,
                 roles,
+                withhold_remote,
                 links_table.c.source_kind,
                 links_table.c.role,
                 func.count().label("links"),
@@ -1006,21 +1017,27 @@ class SqlEntityLinkReads(EntityLinkReadRepository):
             for row in self._connection.execute(statement)
         )
 
-    def page(
+    def link_page(
         self,
         principal_id: str,
         entity_id: str,
         *,
-        source_kind: str | None,
+        kinds: Sequence[str],
         roles: Sequence[str],
+        withhold_remote: bool,
         after: LinkPosition | None,
         limit: int,
         label_kinds: frozenset[str],
         label_chars: int,
     ) -> tuple[EntityLinkRow, ...]:
-        if not roles or limit < 1:
+        if not roles or not kinds or limit < 1:
             return ()
-        # The source's newest indexed item time: one primary-key prefix probe each.
+        # The source's newest indexed item time: one primary-key prefix probe per
+        # link of the filtered set. The order (and so the keyset) is by this time,
+        # so it is computed for every link the filters admit before the window is
+        # cut; it cannot move after the cut without changing the order. Cheap per
+        # link (an index prefix of `embedding_chunks`), linear in the entity's
+        # filtered link count (ops/runbooks/entity-links.md, "Consumers").
         item_time = (
             select(func.max(chunks.c.item_time))
             .where(
@@ -1033,8 +1050,9 @@ class SqlEntityLinkReads(EntityLinkReadRepository):
         linked = self._filtered(
             principal_id,
             entity_id,
-            source_kind,
+            kinds,
             roles,
+            withhold_remote,
             links_table.c.source_kind,
             links_table.c.source_id,
             links_table.c.role,
@@ -1141,3 +1159,20 @@ class SqlEntityLinkReads(EntityLinkReadRepository):
             ):
                 found[(_TRANSCRIPT, row.transcript_id)] = row.title
         return found
+
+
+def _not_withheld_remote(principal_id: str) -> ColumnElement[bool]:
+    """A link that is not to a Knowledge Assertion withheld from remote callers
+    (R6 section 5.2), the link-table twin of the semantic search's filter."""
+    assertion = cast(Table, knowledge_assertions.alias("withheld_assertion"))
+    withheld = (
+        select(literal(1))
+        .select_from(assertion)
+        .where(
+            matching_partition_criterion(assertion, links_table),
+            assertion.c.assertion_id == links_table.c.source_id,
+            assertion_withheld_remote(assertion, principal_id),
+        )
+        .exists()
+    )
+    return or_(links_table.c.source_kind != SemanticSourceKind.KNOWLEDGE_ASSERTION.value, ~withheld)

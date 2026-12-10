@@ -21,8 +21,8 @@ plans link here instead of restating them.
 
 | Figure | Current |
 |---|---|
-| Alembic head | `e9c043e18778` |
-| Alembic revisions | 159 |
+| Alembic head | `b5d9f3a7c218` |
+| Alembic revisions | 160 |
 
 ## Vocabulary
 
@@ -57,10 +57,10 @@ measurable at collection and is carried (`regen --measure --fast-skipped N`).
 
 | Tier or corpus | Selection | Collected | A green execution requires |
 | --- | --- | --- | --- |
-| FAST | `pytest -m "not slow and not database and not network and not connector and not evaluation and not e2e and not recovery"` | 65,728 | 65,590 passed, 138 skipped |
-| Architecture | `pytest tests/architecture` | 11,350 | 11,350 passed, 0 skipped |
-| Database | `pytest -m "database or recovery or e2e"` | 8,333 | 8,333 passed, 0 skipped |
+| FAST | `pytest -m "not slow and not database and not network and not connector and not evaluation and not e2e and not recovery"` | 65,808 | 65,670 passed, 138 skipped |
+| Architecture | `pytest tests/architecture` | 11,392 | 11,392 passed, 0 skipped |
+| Database | `pytest -m "database or recovery or e2e"` | 8,374 | 8,374 passed, 0 skipped |
 | Evaluation | `pytest -m "evaluation"` | 2 | 2 passed |
-| mypy corpus | `mypy` (`[tool.mypy] files`) | 905 files | no issues found |
-| Source modules | `find src/my_pa -name "*.py"` | 680 |  |
-| Test modules | `find tests -name "test_*.py"` | 1,228 |  |
+| mypy corpus | `mypy` (`[tool.mypy] files`) | 910 files | no issues found |
+| Source modules | `find src/my_pa -name "*.py"` | 684 |  |
+| Test modules | `find tests -name "test_*.py"` | 1,232 |  |

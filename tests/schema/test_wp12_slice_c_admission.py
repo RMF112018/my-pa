@@ -1260,7 +1260,7 @@ def test_wp12e_cutoff_run_job_and_checkpoint_are_exact_durable_and_fail_closed(
         ("forged-count", job.job_id, "page-2", sha256(b"page-2").hexdigest(), False, 2),
     )
     with c_engine.begin() as connection:
-        for ordinal, (_name, planted_job, cursor, digest, terminal, count) in enumerate(
+        for ordinal, (_name, planted_job, cursor, digest, terminal, item_count) in enumerate(
             plants, start=1
         ):
             savepoint = connection.begin_nested()
@@ -1275,7 +1275,7 @@ def test_wp12e_cutoff_run_job_and_checkpoint_are_exact_durable_and_fail_closed(
                         "cursor": cursor,
                         "digest": digest,
                         "terminal": terminal,
-                        "item_count": count,
+                        "item_count": item_count,
                         "recorded_at": WHEN,
                         "principal_id": CONTEXT.capture_principal_id,
                     },

@@ -12017,21 +12017,21 @@ class ResolveConstraintSyncConflict:
                 raise InvalidRequestError(SafeDetail.SELECTOR)
             if len(json.dumps(self.manual_patch, default=str).encode()) > MAX_CANDIDATE_BYTES:
                 raise InvalidRequestError(SafeDetail.SELECTOR)
-            for field in ("date_identified", "due_date"):
-                if field in self.manual_patch:
-                    _constraint_date(self.manual_patch[field], SafeDetail.SELECTOR)
-            for field in ("description", "current_update"):
-                if field in self.manual_patch:
+            for patch_field in ("date_identified", "due_date"):
+                if patch_field in self.manual_patch:
+                    _constraint_date(self.manual_patch[patch_field], SafeDetail.SELECTOR)
+            for patch_field in ("description", "current_update"):
+                if patch_field in self.manual_patch:
                     _sync_optional_bounded_text(
-                        self.manual_patch[field], MAX_NARRATIVE, SafeDetail.TEXT
+                        self.manual_patch[patch_field], MAX_NARRATIVE, SafeDetail.TEXT
                     )
             if "reference" in self.manual_patch:
                 _sync_optional_bounded_text(
                     self.manual_patch["reference"], MAX_REFERENCE, SafeDetail.SELECTOR
                 )
-            for field in ("bic", "responsible"):
-                if field in self.manual_patch:
-                    _sync_parties(self.manual_patch[field])
+            for patch_field in ("bic", "responsible"):
+                if patch_field in self.manual_patch:
+                    _sync_parties(self.manual_patch[patch_field])
             if "project_id" in self.manual_patch:
                 _constraint_optional_identifier(
                     self.manual_patch["project_id"], IdKind.PROJECT, SafeDetail.PROJECT_ID

@@ -15,6 +15,7 @@ from my_pa.domain.meeting.notebook_reads import (
     heading_of,
     ink_set,
     ink_set_digest,
+    transcription_markdown,
     validate_transcription,
 )
 from tests.notebook_reads_fixtures import DOCUMENT_ID, PAGE_IDS, rmdoc, transcription
@@ -155,6 +156,52 @@ def test_a_malformed_transcription_is_refused(mutate: object) -> None:
     mutate(document)  # type: ignore[operator]
     with pytest.raises(TranscriptionError):
         validate_transcription(document, ink_pages=(2, 4))
+
+
+def _tick(**fields: object) -> dict[str, object]:
+    """A one-entry transcription whose entry is `fields` over a textless tick on row 3."""
+    document = transcription((2,))
+    entry = document["pages"][0]["entries"][0]  # type: ignore[index]
+    del entry["text"]
+    entry.update(row="3", done=True)
+    entry.update(fields)
+    return document
+
+
+def test_a_tick_with_no_writing_is_a_whole_entry() -> None:
+    """A ticked box on a printed row needs no text; blank text is the same entry."""
+    valid = validate_transcription(_tick(), ink_pages=(2,))
+    entry = valid.document["pages"][0]["entries"][0]  # type: ignore[index]
+    assert entry["text"] is None
+    assert entry["done"] is True
+    for blank in ("", "  "):
+        same = validate_transcription(_tick(text=blank), ink_pages=(2,))
+        assert same.sha256 == valid.sha256
+    on_item = validate_transcription(
+        _tick(row=None, item_id="TBR-12", done=False, cancel=True), ink_pages=(2,)
+    )
+    assert on_item.entry_count == 1
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"done": False},  # anchored, but nothing marked
+        {"row": None},  # marked, but on nothing
+        {"done": False, "row": None},
+    ],
+)
+def test_a_textless_entry_needs_a_mark_and_an_anchor(fields: dict[str, object]) -> None:
+    with pytest.raises(TranscriptionError) as raised:
+        validate_transcription(_tick(**fields), ink_pages=(2,))
+    assert raised.value.field == "text"
+
+
+def test_the_markdown_of_a_tick_has_no_text_placeholder() -> None:
+    valid = validate_transcription(_tick(), ink_pages=(2,))
+    rendered = transcription_markdown(valid.document, title="t", version=1, client="c")
+    assert "- [notes] 3 DONE" in rendered
+    assert "None" not in rendered
 
 
 def test_an_oversize_transcription_is_refused() -> None:

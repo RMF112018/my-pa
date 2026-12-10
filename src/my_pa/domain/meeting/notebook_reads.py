@@ -434,13 +434,6 @@ def _optional_text(value: object, limit: int, field: str) -> str | None:
     return value
 
 
-def _required_text(value: object, limit: int, field: str) -> str:
-    text = _optional_text(value, limit, field)
-    if text is None or not text.strip():
-        raise TranscriptionError("invalid_field", field)
-    return text
-
-
 def _flag(value: object, field: str) -> bool:
     if value is None:
         return False
@@ -466,15 +459,27 @@ def _entry(raw: object) -> dict[str, object]:
     confidence = raw.get("confidence")
     if confidence not in CONFIDENCES:
         raise TranscriptionError("invalid_field", "confidence")
+    row = _optional_text(raw.get("row"), _MAX_ROW, "row")
+    item_id = _optional_text(raw.get("item_id"), _MAX_ITEM_ID, "item_id")
+    blocked = _flag(raw.get("blocked"), "blocked")
+    done = _flag(raw.get("done"), "done")
+    cancel = _flag(raw.get("cancel"), "cancel")
+    text = _optional_text(raw.get("text"), _MAX_TEXT, "text")
+    if text is not None and not text.strip():
+        text = None
+    # A tick with no writing beside it is a whole entry: the mark says what
+    # happened and the row or item says to what. Anything else needs text.
+    if text is None and not ((blocked or done or cancel) and (row or item_id)):
+        raise TranscriptionError("invalid_field", "text")
     return {
         "section": section,
-        "row": _optional_text(raw.get("row"), _MAX_ROW, "row"),
-        "item_id": _optional_text(raw.get("item_id"), _MAX_ITEM_ID, "item_id"),
-        "text": _required_text(raw.get("text"), _MAX_TEXT, "text"),
+        "row": row,
+        "item_id": item_id,
+        "text": text,
         "project": _optional_text(raw.get("project"), _MAX_PROJECT, "project"),
-        "blocked": _flag(raw.get("blocked"), "blocked"),
-        "done": _flag(raw.get("done"), "done"),
-        "cancel": _flag(raw.get("cancel"), "cancel"),
+        "blocked": blocked,
+        "done": done,
+        "cancel": cancel,
         "confidence": confidence,
     }
 
@@ -592,7 +597,8 @@ def transcription_markdown(
                 parts.append(str(entry.get("row")))
             if entry.get("item_id"):
                 parts.append(str(entry.get("item_id")))
-            parts.append(str(entry.get("text")))
+            if entry.get("text"):
+                parts.append(str(entry.get("text")))
             if entry.get("project"):
                 parts.append(f"({entry.get('project')})")
             if marks:

@@ -8,7 +8,7 @@ import zipfile
 
 import pytest
 
-from my_pa.domain.meeting.notebook_reads import SECTIONS, ink_set
+from my_pa.domain.meeting.notebook_reads import SECTIONS, ink_set, validate_transcription
 from my_pa.domain.meeting.notebook_writes import (
     SECTION_LABELS,
     SUMMARY_MARKER,
@@ -219,6 +219,18 @@ def test_transcription_items_carry_titles_marks_and_uncertainty() -> None:
         "  [DONE]  (low confidence)"
     )
     assert items[-1] == LayoutItem("entry", "Page 4: margin")
+
+
+def test_a_tick_with_no_writing_prints_the_row_title_and_mark_only() -> None:
+    """A validated textless tick prints as its row, printed title and mark, no text."""
+    typed = "Synthetic Person\nOPEN ACTION ITEMS\n03  Synthetic printed title  owner\n"
+    document = transcription((2,))
+    entry = document["pages"][0]["entries"][0]  # type: ignore[index]
+    del entry["text"]
+    entry.update({"section": "open_action_items", "row": "03", "done": True, "confidence": "high"})
+    valid = validate_transcription(document, ink_pages=(2,))
+    items = transcription_items(valid.document, tablet_pages={2: 4}, typed_texts={2: typed})
+    assert items[-1].text == "03 — Synthetic printed title  [DONE]"
 
 
 def test_trailing_typed_pages_are_found_by_their_marker() -> None:

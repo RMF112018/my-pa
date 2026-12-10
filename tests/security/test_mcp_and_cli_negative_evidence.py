@@ -96,6 +96,7 @@ from tests.meeting_context_samples import (
     MEETING_CONTEXT_CAPABILITIES,
 )
 from tests.meeting_record_samples import MEETING_RECORD_CAPABILITIES
+from tests.notebook_reads_samples import NOTEBOOK_READS_UNAVAILABLE_ON_EMPTY_WORLD
 from tests.prep_samples import PREP_CAPABILITIES
 from tests.project_reports_reads_samples import (
     PROJECT_REPORTS_READ_CAPABILITIES,
@@ -680,6 +681,8 @@ SCOPED_CAPABILITIES = [
         *SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD,
         # WP-SUS-2: standup signals (scopeless; the caller's own standups).
         *STANDUP_SIGNALS_UNAVAILABLE_ON_EMPTY_WORLD,
+        # WP-RMNT-1: notebook reads (scopeless; the caller's own notebooks).
+        *NOTEBOOK_READS_UNAVAILABLE_ON_EMPTY_WORLD,
         # PREPLOOP WP2/WP3: prep runs and the planner (scopeless; the caller's own Meetings).
         *PREP_CAPABILITIES,
     }

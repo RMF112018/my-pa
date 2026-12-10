@@ -16232,6 +16232,226 @@ meeting_notebook_deliveries = Table(
     ),
 )
 
+#: WP-RMNT-1: one ink-set version of a delivered reMarkable notebook pulled for
+#: a client to transcribe. One non-stale read per notebook (partial UNIQUE); a
+#: new ink set makes the next version and the older read `stale`. Mutable: the
+#: status moves as a client submits and (RMNT-2) the append step runs.
+NOTEBOOK_READ_STATUSES: Final = frozenset({"pending", "transcribed", "appended", "stale", "failed"})
+
+meeting_notebook_reads = Table(
+    "meeting_notebook_reads",
+    METADATA,
+    Column("read_id", Text, nullable=False),
+    Column("principal_id", Text, nullable=False),
+    Column("meeting_id", Text, nullable=False),
+    Column("remote_path", Text, nullable=False),
+    Column("notebook_name", Text, nullable=False),
+    Column("version", Integer, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("reason_code", Text),
+    Column("ink_set_sha256", Text, nullable=False),
+    Column("ink_pages", ARRAY(Integer), nullable=False),
+    Column("page_count", Integer, nullable=False),
+    Column("document_id", Text, nullable=False),
+    Column("remote_modified_client", Text),
+    Column("annotations_sha256", Text, nullable=False),
+    Column("nas_folder", Text),
+    Column("exported_transcription_id", Text),
+    #: A permanent refusal of the read's page copy (a closed `nas_*` token): the
+    #: export pass stops retrying the pages, and still exports transcriptions.
+    Column("nas_refusal", Text),
+    #: When the export pass last tried this read; it takes the least recently
+    #: tried first, so one failing read never starves the others.
+    Column("export_attempted_at", DateTime(timezone=True)),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint("read_id", name="meeting_notebook_reads_pkey"),
+    _is_identifier("read_id", IdKind.NOTEBOOK_READ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("meeting_id", IdKind.MEETING),
+    CheckConstraint(
+        "length(remote_path) BETWEEN 2 AND 1024 AND remote_path LIKE '/%'",
+        name="a_notebook_read_remote_path_is_bounded",
+    ),
+    CheckConstraint(
+        "length(notebook_name) BETWEEN 1 AND 255", name="a_notebook_read_name_is_bounded"
+    ),
+    CheckConstraint("version >= 1", name="a_notebook_read_version_is_positive"),
+    _one_of("status", NOTEBOOK_READ_STATUSES, name="a_notebook_read_status_is_known"),
+    CheckConstraint(
+        "reason_code IS NULL OR reason_code ~ '^[a-z][a-z0-9_]{0,63}$'",
+        name="a_notebook_read_reason_is_a_token",
+    ),
+    CheckConstraint(
+        f"ink_set_sha256 ~ '{_MEETING_DIGEST}'", name="a_notebook_read_ink_digest_is_sha256"
+    ),
+    CheckConstraint(
+        f"annotations_sha256 ~ '{_MEETING_DIGEST}'",
+        name="a_notebook_read_annotations_digest_is_sha256",
+    ),
+    CheckConstraint(
+        "cardinality(ink_pages) BETWEEN 1 AND 200 AND array_position(ink_pages, NULL) IS NULL",
+        name="a_notebook_read_has_bounded_ink_pages",
+    ),
+    CheckConstraint("page_count BETWEEN 1 AND 1000", name="a_notebook_read_page_count_is_bounded"),
+    CheckConstraint(
+        "length(document_id) BETWEEN 1 AND 128", name="a_notebook_read_document_id_is_bounded"
+    ),
+    CheckConstraint(
+        "remote_modified_client IS NULL OR length(remote_modified_client) BETWEEN 1 AND 64",
+        name="a_notebook_read_mtime_is_bounded",
+    ),
+    CheckConstraint(
+        "nas_folder IS NULL OR length(nas_folder) BETWEEN 1 AND 1024",
+        name="a_notebook_read_nas_folder_is_bounded",
+    ),
+    CheckConstraint(
+        "exported_transcription_id IS NULL OR exported_transcription_id ~ "
+        f"'^{IdKind.NOTEBOOK_TRANSCRIPTION.value}_{_IDENTIFIER_SUFFIX}$'",
+        name="a_notebook_read_export_is_an_identifier",
+    ),
+    CheckConstraint(
+        "nas_refusal IS NULL OR nas_refusal ~ '^nas_[a-z0-9_]{1,60}$'",
+        name="a_notebook_read_nas_refusal_is_a_token",
+    ),
+    CheckConstraint("updated_at >= created_at", name="a_notebook_read_updates_after_it_is_made"),
+    UniqueConstraint(
+        "principal_id", "read_id", name="meeting_notebook_reads_principal_read_is_unique"
+    ),
+    UniqueConstraint(
+        "principal_id", "remote_path", "version", name="one_notebook_read_per_path_and_version"
+    ),
+    ForeignKeyConstraint(
+        ["meeting_id", "principal_id"],
+        [f"{SCHEMA}.meetings.meeting_id", f"{SCHEMA}.meetings.principal_id"],
+        ondelete="RESTRICT",
+        name="a_notebook_read_belongs_to_a_meeting_of_its_principal",
+    ),
+    Index(
+        "one_live_notebook_read_per_path",
+        "principal_id",
+        "remote_path",
+        unique=True,
+        postgresql_where=text("status <> 'stale'"),
+    ),
+    Index("meeting_notebook_reads_by_status", "principal_id", "status", "created_at"),
+)
+
+#: WP-RMNT-1: the PNG of each ink page of a read (the `goodnotes_page_rasters`
+#: precedent: a served raster lives in the database, capped) with the page's
+#: typed context text. Insert-only (trigger).
+meeting_notebook_read_pages = Table(
+    "meeting_notebook_read_pages",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("read_id", Text, nullable=False),
+    Column("page", Integer, nullable=False),
+    Column("png_bytes", LargeBinary, nullable=False),
+    Column("png_sha256", Text, nullable=False),
+    Column("byte_length", Integer, nullable=False),
+    Column("width", Integer, nullable=False),
+    Column("height", Integer, nullable=False),
+    Column("typed_text", Text, nullable=False),
+    Column("heading", Text),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id", "read_id", "page", name="meeting_notebook_read_pages_pkey"
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    CheckConstraint("page BETWEEN 1 AND 1000", name="a_notebook_read_page_is_positive"),
+    CheckConstraint(
+        f"png_sha256 ~ '{_MEETING_DIGEST}'", name="a_notebook_read_page_digest_is_sha256"
+    ),
+    CheckConstraint("byte_length BETWEEN 1 AND 1500000", name="a_notebook_read_page_png_is_capped"),
+    CheckConstraint(
+        "octet_length(png_bytes) = byte_length", name="a_notebook_read_page_bytes_match_length"
+    ),
+    CheckConstraint(
+        "width BETWEEN 1 AND 4096 AND height BETWEEN 1 AND 4096",
+        name="a_notebook_read_page_size_is_bounded",
+    ),
+    CheckConstraint("length(typed_text) <= 8000", name="a_notebook_read_page_text_is_bounded"),
+    CheckConstraint(
+        "heading IS NULL OR length(heading) BETWEEN 1 AND 120",
+        name="a_notebook_read_page_heading_is_bounded",
+    ),
+    ForeignKeyConstraint(
+        ["principal_id", "read_id"],
+        [
+            f"{SCHEMA}.meeting_notebook_reads.principal_id",
+            f"{SCHEMA}.meeting_notebook_reads.read_id",
+        ],
+        ondelete="RESTRICT",
+        name="a_notebook_read_page_belongs_to_a_read_of_its_principal",
+    ),
+)
+
+#: WP-RMNT-1: each client submission of a read's transcription: the client id is
+#: the token's, never the payload's; the document is the canonical
+#: `notebook_transcription_v1` JSON, UNIQUE per read by its digest (a submit is
+#: idempotent by content). Insert-only (trigger).
+meeting_notebook_transcriptions = Table(
+    "meeting_notebook_transcriptions",
+    METADATA,
+    Column("transcription_id", Text, nullable=False),
+    Column("principal_id", Text, nullable=False),
+    Column("read_id", Text, nullable=False),
+    Column("version", Integer, nullable=False),
+    Column("ink_set_sha256", Text, nullable=False),
+    Column("client_id", Text, nullable=False),
+    Column("schema_version", Text, nullable=False),
+    Column("document", JSONB, nullable=False),
+    Column("document_sha256", Text, nullable=False),
+    Column("entry_count", Integer, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint("transcription_id", name="meeting_notebook_transcriptions_pkey"),
+    _is_identifier("transcription_id", IdKind.NOTEBOOK_TRANSCRIPTION),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    CheckConstraint("version >= 1", name="a_notebook_transcription_version_is_positive"),
+    CheckConstraint(
+        f"ink_set_sha256 ~ '{_MEETING_DIGEST}'",
+        name="a_notebook_transcription_ink_digest_is_sha256",
+    ),
+    CheckConstraint(
+        "length(client_id) BETWEEN 1 AND 200", name="a_notebook_transcription_client_is_bounded"
+    ),
+    CheckConstraint(
+        "schema_version = 'notebook_transcription_v1'",
+        name="a_notebook_transcription_schema_is_known",
+    ),
+    CheckConstraint(
+        "jsonb_typeof(document) = 'object' AND octet_length(document::text) <= 400000",
+        name="a_notebook_transcription_is_a_bounded_object",
+    ),
+    CheckConstraint(
+        f"document_sha256 ~ '{_MEETING_DIGEST}'",
+        name="a_notebook_transcription_digest_is_sha256",
+    ),
+    CheckConstraint(
+        "entry_count BETWEEN 0 AND 2000", name="a_notebook_transcription_entry_count_is_bounded"
+    ),
+    UniqueConstraint(
+        "principal_id",
+        "transcription_id",
+        name="meeting_notebook_transcriptions_principal_id_is_unique",
+    ),
+    UniqueConstraint(
+        "principal_id",
+        "read_id",
+        "document_sha256",
+        name="one_notebook_transcription_per_read_and_content",
+    ),
+    ForeignKeyConstraint(
+        ["principal_id", "read_id"],
+        [
+            f"{SCHEMA}.meeting_notebook_reads.principal_id",
+            f"{SCHEMA}.meeting_notebook_reads.read_id",
+        ],
+        ondelete="RESTRICT",
+        name="a_notebook_transcription_belongs_to_a_read_of_its_principal",
+    ),
+)
+
 #: WP-SUS-1: how an ingested standup export found its Meeting.
 STANDUP_MEETING_LINKS: Final = frozenset({"transcript_folder", "folder_match"})
 

@@ -238,7 +238,7 @@ def test_compact_read_forwards_nested_arguments_through_normalize_to_invoke(
         canonical_targets=frozenset({Capability.CAPABILITIES_GET.value}),
     )
     assert is_error
-    assert image is None
+    assert image == ()
     assert body
     assert seen["capability"] == Capability.CAPABILITIES_GET.value
     assert seen["arguments"] is nested

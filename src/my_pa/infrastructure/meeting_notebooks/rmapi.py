@@ -7,7 +7,9 @@ nothing else:
 
 * **Fixed program, fixed verbs.** The binary path is a constant of the
   composition (tests pass a fake script); the only verbs are `stat`, `mkdir`
-  `get` and `put --force`. Their arguments are a cloud folder and a document name,
+  `get` and `put --force`, and for the notebook reads (WP-RMNT-1) `geta`,
+  which writes `<name>-annotations.pdf`: the document with its handwriting
+  drawn by rmapi. Their arguments are a cloud folder and a document name,
   both validated here (absolute, no control character, no `..`, never starting
   with `-`). No URL or host is passed or configurable: the subprocess
   environment is built from scratch, so `RMAPI_HOST`, `RMAPI_AUTH`,
@@ -57,7 +59,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-from my_pa.contracts.ports import NotebookDeliveryError, NotebookDeliveryPort, RemoteDocument
+from my_pa.contracts.ports import (
+    NotebookDeliveryError,
+    NotebookDeliveryPort,
+    NotebookPullPort,
+    RemoteDocument,
+)
 
 __all__ = [
     "DEFAULT_TIMEOUT_SECONDS",
@@ -164,7 +171,15 @@ def _checked_name(name: str) -> str:
     return name
 
 
-class RmapiDelivery(NotebookDeliveryPort):
+def _only_file(work: Path, suffixes: tuple[str, ...], code: str) -> bytes:
+    """The one file with one of `suffixes` rmapi wrote into `work`, bounded; else `code`."""
+    found = [entry for entry in work.iterdir() if entry.is_file() and entry.suffix in suffixes]
+    if len(found) != 1 or found[0].stat().st_size > MAX_DOCUMENT_BYTES:
+        raise NotebookDeliveryError(code)
+    return found[0].read_bytes()
+
+
+class RmapiDelivery(NotebookDeliveryPort, NotebookPullPort):
     """The reMarkable cloud through rmapi (module docstring)."""
 
     def __init__(
@@ -247,6 +262,20 @@ class RmapiDelivery(NotebookDeliveryPort):
             except (zipfile.BadZipFile, OSError):
                 raise NotebookDeliveryError("ink_unknown") from None
         return any(member.endswith(".rm") for member in names)
+
+    def download(self, path: str) -> bytes:
+        """WP-RMNT-1: `get` into a private directory; the one `.rmdoc` it wrote."""
+        _checked_name(_checked_folder(path).rpartition("/")[2])
+        with tempfile.TemporaryDirectory(prefix="my-pa-rmapi-get-") as work:
+            self._checked_call(("get", path), cwd=Path(work))
+            return _only_file(Path(work), (".rmdoc", ".zip"), "download_unreadable")
+
+    def annotations(self, path: str) -> bytes:
+        """WP-RMNT-1: `geta` into a private directory; the one PDF it wrote."""
+        _checked_name(_checked_folder(path).rpartition("/")[2])
+        with tempfile.TemporaryDirectory(prefix="my-pa-rmapi-geta-") as work:
+            self._checked_call(("geta", path), cwd=Path(work))
+            return _only_file(Path(work), (".pdf",), "annotations_unreadable")
 
     def put(self, folder: str, name: str, pdf: bytes) -> str:
         folder = _checked_folder(folder)

@@ -211,6 +211,9 @@ classifiers = [
 #                     meeting notebooks (`infrastructure/meeting_notebooks`):
 #                     page import of the standup Field Notes, text extraction
 #                     with coordinates, and the embedded-font check.
+#                     WP-RMNT-1 use: render the ink pages of rmapi's
+#                     annotations PDF to bounded grayscale PNGs and read each
+#                     page's typed text (`infrastructure/meeting_notebooks/pages.py`).
 #   reportlab         WP-RMNB (operator-approved, BSD): writes the meeting
 #                     notebook PDFs -- vector text, lines and rectangles with
 #                     embedded DejaVu Sans subsets -- because pdfium cannot

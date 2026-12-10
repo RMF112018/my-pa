@@ -542,7 +542,7 @@ def test_a_compact_call_to_a_canonical_name_outside_its_set_never_reaches_invoke
         canonical_targets=frozenset({Capability.FILES_LIST.value}),
         authenticated_client_id="synthetic-client",
     )
-    assert failed is True and extra is None
+    assert failed is True and extra == ()
     assert json.loads(text)["code"] == "unsupported"
 
 
@@ -681,7 +681,7 @@ def test_a_quoted_call_is_never_executed_and_answers_one_problem(
         canonical_targets=_ELIGIBLE,
         authenticated_client_id="synthetic-client",
     )
-    assert failed is True and extra is None
+    assert failed is True and extra == ()
     hinted, bare = json.loads(hinted_text), json.loads(bare_text)
     assert hinted["code"] == bare["code"] == "unsupported"
     assert hinted["safe_details"] == ["capability_name_has_quotes"]

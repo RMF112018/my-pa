@@ -17,8 +17,10 @@ from my_pa.domain.identity.operation import Capability
 
 #: v27 is WP-SUS-2's standup signals; v28 is PREPLOOP WP2/WP3's four prep names;
 #: v29 is PREPLOOP WP4's six review names; v30 is PREPLOOP WP5/WP6's five gap,
-#: lesson and trend names (the lesson veto is control-plane excluded).
-CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v30"
+#: lesson and trend names (the lesson veto is control-plane excluded); v31 and
+#: v32 are reserved for WP-ELR-2 and WP-ELR-3 (not on main at this writing);
+#: v33 is WP-RMNT-1's three notebook transcription names.
+CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v33"
 
 
 class ChatLLMCapabilityClass(StrEnum):
@@ -186,6 +188,13 @@ _DATA_REQUIRED: Final[frozenset[Capability]] = frozenset(
         Capability.PREP_GAPS_REPORT,
         Capability.PREP_LESSONS_LIST,
         Capability.PREP_TRENDS_READ,
+        # chatllm-data-v33 (WP-RMNT-1): the reMarkable notebook transcription
+        # names (the pending list, the inline ink pages, the submit) --
+        # identical for all four clients (grant parity). No switch: the pull
+        # step's switch only decides whether anything is pending.
+        Capability.NOTEBOOKS_TRANSCRIPTION_PENDING,
+        Capability.NOTEBOOKS_TRANSCRIPTION_PAGES,
+        Capability.NOTEBOOKS_TRANSCRIPTION_SUBMIT,
         Capability.REPORTS_BEGIN_CYCLE,
         Capability.REPORTS_COMMIT,
         Capability.REPORTS_LATEST,

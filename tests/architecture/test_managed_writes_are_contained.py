@@ -224,10 +224,16 @@ REGISTERED_WRITERS: Final[dict[str, str]] = {
         "(mkdir, begin/append/publish upload) under its containment, and records the "
         "preimage version; no direct filesystem write."
     ),
+    "src/my_pa/application/meeting_notebook_reads.py": (
+        "WP-RMNT-1: writes the notebook read's page PNGs, annotations PDF and transcription "
+        "exports only through the files workspace store (mkdir, begin/append/publish "
+        "upload, create-only) under its containment; no direct filesystem write."
+    ),
     "src/my_pa/infrastructure/meeting_notebooks/rmapi.py": (
         "WP-RMNB rmapi adapter: writes the PDF to upload (0600) and lets rmapi download "
-        "a notebook to check it for ink, both inside a private TemporaryDirectory that "
-        "is removed after the call; plus its own cache directory. No workspace, managed "
+        "a notebook to check it for ink or to read it (WP-RMNT-1 `get` and `geta`), all "
+        "inside a private TemporaryDirectory that is removed after the call; plus its own "
+        "cache directory. No workspace, managed "
         "or source bytes."
     ),
     "ops/nas/write-candidate-manifest.py": (

@@ -414,9 +414,19 @@
         "prep.trends.read"
       ],
       "section": "tools"
+    },
+    {
+      "date": "2026-12-09",
+      "kind": "added",
+      "names": [
+        "notebooks.transcription.pages",
+        "notebooks.transcription.pending",
+        "notebooks.transcription.submit"
+      ],
+      "section": "tools"
     }
   ],
-  "seal": "8a01b2c30399b9dab2b409e9f155b07995bdbf8ea9f226086ef8b659633b9591",
+  "seal": "b5c0f14da944ffed26dbaf7496a40b2bff93344d93062767e4d5b22f9c5731a1",
   "tools": {
     "canvas.workspace.get": "65876ad8f7197a4e8465b3a9019dd234b782f605dfda37d10c1026b660941fb3",
     "canvas.workspace.put": "985bbd6cd28bbaffe0520daa1883b0503a592f4369171a366ca14de8b43a5a8b",
@@ -631,6 +641,9 @@
     "meetings.series.update": "b91375d183fbb97d4fd8c5869b44c8fd3f0ae92d5de8d532e6ed8f381a342e4d",
     "meetings.transcript.attach": "a4fa7d277f7c8bfd0132e9adddcf13db511632dc63b5d9a25639fa2639fef666",
     "meetings.update": "aff9e97c5c3cd80a512e53bb91ec30b9dba8582099489df1b231c3db3af462b2",
+    "notebooks.transcription.pages": "799b4d736eb8f8fd01b8ebff9fe8172d8706e0db1d286b85c7b7164316548a6a",
+    "notebooks.transcription.pending": "2d5e73093a4bd971c2322b14ba1e013a14b61e44b5b58f1a1fafe36bde59ee84",
+    "notebooks.transcription.submit": "4a5db32c84d2cfb495e9851b9ee56e2d6bf13559a63563ba342796b8a79b1d5a",
     "prep.gaps.due": "d746974fa9afd5e951f76f9af38954b0ad7f436f2120dc974da65e5ee39f856f",
     "prep.gaps.report": "63e4ebaada9180b7822dddc1b60961c395507128187c0b85566d3a2c4f1b18e5",
     "prep.gaps.search": "3cddac0f31c4b1f3192126080a78c5130843f6daa271f1d2bc637ef7a434c689",

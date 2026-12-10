@@ -273,6 +273,7 @@ from my_pa.application.commands import (
     ListManagedDocumentsCommand,
     ListMeetingNoteVersions,
     ListMeetings,
+    ListPendingNotebookTranscriptions,
     ListPortfolioConstraints,
     ListPrepGapsDue,
     ListPrepLessons,
@@ -349,6 +350,7 @@ from my_pa.application.commands import (
     ReadMeetingContext,
     ReadMeetingNoteVersion,
     ReadMeetingRecords,
+    ReadNotebookTranscriptionPages,
     ReadPortfolioConstraintOverview,
     ReadPrepPlan,
     ReadPrepReview,
@@ -446,6 +448,7 @@ from my_pa.application.commands import (
     StartGsqsB0,
     SubmitGoodNotesProposal,
     SubmitKnowledgeAssertion,
+    SubmitNotebookTranscription,
     SubmitPrepReview,
     SubmitPrepRun,
     SupersedeEntityAlias,
@@ -709,6 +712,11 @@ from my_pa.application.lineage_visibility import (
 from my_pa.application.managed_documents import ManagedDocumentService
 from my_pa.application.meeting_context import MeetingContextReads
 from my_pa.application.meeting_context import context_payload as meeting_context_payload
+from my_pa.application.meeting_notebook_reads import LOCAL_OPERATOR_CLIENT as NOTEBOOK_LOCAL_CLIENT
+from my_pa.application.meeting_notebook_reads import NotebookReadStore
+from my_pa.application.meeting_notebook_reads import pages_payload as notebook_pages_payload
+from my_pa.application.meeting_notebook_reads import pending_payload as notebook_pending_payload
+from my_pa.application.meeting_notebook_reads import submit_payload as notebook_submit_payload
 from my_pa.application.meeting_prep import (
     KeywordSearch,
     PrepPlanner,
@@ -5261,6 +5269,7 @@ class ApplicationService:
         local_model_embed_model: str = "",
         semantic_index: Callable[[], AbstractContextManager[SemanticIndex]] | None = None,
         standup_signals: Callable[[], AbstractContextManager[StandupSignalStore]] | None = None,
+        notebook_reads: Callable[[], AbstractContextManager[NotebookReadStore]] | None = None,
         local_model_judge_model: str = "",
         prep_client_platforms: Mapping[str, PrepPlatform] | None = None,
         prep_extraction_enabled: bool = False,
@@ -5301,6 +5310,10 @@ class ApplicationService:
         #: always in a restricted composition -- makes the three
         #: `standup_signals.*` names answer `unavailable`).
         self._standup_signals = standup_signals
+        #: WP-RMNT-1: the notebook read store factory (`None` -- the default, and
+        #: always in a restricted composition -- makes the three
+        #: `notebooks.transcription.*` names answer `unavailable`).
+        self._notebook_reads = notebook_reads
         #: PREPLOOP WP1: `MY_PA_MEETING_TRANSCRIPTS_WORKSPACE_ID` and
         #: `MY_PA_MEETING_TRANSCRIPTS_PREFIX`. `None` -- the default -- is the
         #: attach off: `meetings.transcript.attach` answers `unavailable`, and so
@@ -18822,6 +18835,75 @@ class ApplicationService:
         )
         return _Result(payload=payload, disclosure=unenrolled_disclosure(authorization.at))
 
+    # ---- reMarkable notebook transcription (WP-RMNT-1) ---------------------------------
+
+    def _notebook_store(self) -> Callable[[], AbstractContextManager[NotebookReadStore]]:
+        if self._notebook_reads is None:
+            raise UnavailableError(SafeDetail.READ_ID)
+        return self._notebook_reads
+
+    def _notebooks_transcription_pending(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        command: ListPendingNotebookTranscriptions,
+    ) -> _Result:
+        """`notebooks.transcription.pending`: the reads waiting for a transcription."""
+        del unit_of_work
+        require_read_grant(authorization.capability_grants, command.capability)
+        payload = notebook_pending_payload(
+            self._notebook_store(),
+            authorization.principal.principal_id,
+            limit=command.limit,
+            cursor=command.cursor,
+        )
+        return _Result(
+            payload=payload,
+            disclosure=unenrolled_disclosure(authorization.at, trust_basis=_MEETING_TRUST_BASIS),
+        )
+
+    def _notebooks_transcription_pages(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        command: ReadNotebookTranscriptionPages,
+    ) -> _Result:
+        """`notebooks.transcription.pages`: up to 4 ink pages with their PNGs."""
+        del unit_of_work
+        require_read_grant(authorization.capability_grants, command.capability)
+        payload = notebook_pages_payload(
+            self._notebook_store(),
+            authorization.principal.principal_id,
+            read_id=command.read_id,
+            version=command.version,
+            pages=command.pages,
+        )
+        return _Result(
+            payload=payload,
+            disclosure=unenrolled_disclosure(authorization.at, trust_basis=_MEETING_TRUST_BASIS),
+        )
+
+    def _notebooks_transcription_submit(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        command: SubmitNotebookTranscription,
+    ) -> _Result:
+        """`notebooks.transcription.submit`: one transcription; the writer is the token's."""
+        del unit_of_work
+        require_write_grant(authorization.capability_grants, command.capability)
+        payload = notebook_submit_payload(
+            self._notebook_store(),
+            authorization.principal.principal_id,
+            client_id=authorization.authenticated_client_id or NOTEBOOK_LOCAL_CLIENT,
+            read_id=command.read_id,
+            version=command.version,
+            ink_set_sha256=command.ink_set_sha256,
+            transcription=command.transcription,
+            at=authorization.at,
+        )
+        return _Result(payload=payload, disclosure=unenrolled_disclosure(authorization.at))
+
     # ---- prep runs and plans (PREPLOOP WP2/WP3) ---------------------------------
 
     @contextmanager
@@ -21399,6 +21481,13 @@ _HANDLERS: Final[Mapping[Capability, Callable[..., _Result]]] = MappingProxyType
         Capability.STANDUP_SIGNALS_PACK: ApplicationService._standup_signals_pack,
         Capability.STANDUP_SIGNALS_LIST: ApplicationService._standup_signals_list,
         Capability.STANDUP_SIGNALS_REVIEW: ApplicationService._standup_signals_review,
+        Capability.NOTEBOOKS_TRANSCRIPTION_PENDING: (
+            ApplicationService._notebooks_transcription_pending
+        ),
+        Capability.NOTEBOOKS_TRANSCRIPTION_PAGES: ApplicationService._notebooks_transcription_pages,
+        Capability.NOTEBOOKS_TRANSCRIPTION_SUBMIT: (
+            ApplicationService._notebooks_transcription_submit
+        ),
         Capability.PREP_PLAN_READ: ApplicationService._prep_plan_read,
         Capability.PREP_PLAN_REFINE: ApplicationService._prep_plan_refine,
         Capability.PREP_RUN_SUBMIT: ApplicationService._prep_run_submit,

@@ -285,16 +285,17 @@ def test_v10_full_plane_targets_with_lineage_and_program_reporting() -> None:
     # chatllm-data-v16 (WP3b-S4) the review and the reconcile add 2.
     # PREPLOOP WP4 (chatllm-data-v29): +6 everywhere (`prep.review.rule` is excluded).
     # PREPLOOP WP5/WP6 (chatllm-data-v30): +5 everywhere (`prep.lesson.veto` is excluded).
-    # WP1 +2, LMR-2 +1, SUS-2 +3, WP2/3 +4, WP4 +6, WP5/6 +5
-    assert len(_desired(_planes(**_FULL))) == 205
-    assert len(_desired(_planes(**_FULL, lineage=True))) == 232  # same additions
+    # WP-RMNT-1 (chatllm-data-v33): +3 everywhere (the notebook transcription names).
+    # WP1 +2, LMR-2 +1, SUS-2 +3, WP2/3 +4, WP4 +6, WP5/6 +5, RMNT-1 +3
+    assert len(_desired(_planes(**_FULL))) == 208
+    assert len(_desired(_planes(**_FULL, lineage=True))) == 235  # same additions
     both = _desired(_planes(**_FULL, lineage=True, program_reporting=True))
-    assert len(both) == 239
+    assert len(both) == 242
     assert both - _desired(_planes(**_FULL)) == EXPOSED
     # Relationship intelligence off (the default planes): the 2 Program reads
     # need the entity plane.
     default = _desired(_planes(constraints=True, lineage=True, program_reporting=True))
-    assert len(default) == 171
+    assert len(default) == 174
     assert default & EXPOSED == EXPOSED - PROGRAM_READS
 
 

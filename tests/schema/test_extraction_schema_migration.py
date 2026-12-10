@@ -711,6 +711,14 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
     "5c1e7a9d3b42": frozenset(
         {"prep_gap_searches", "prep_gap_reports", "prep_lessons", "prep_lesson_events"}
     ),
+    # WP-RMNT-1: the notebook reads, their pages and transcriptions.
+    "e3b7a1c95d20": frozenset(
+        {
+            "meeting_notebook_reads",
+            "meeting_notebook_read_pages",
+            "meeting_notebook_transcriptions",
+        }
+    ),
 }
 
 #: The union of the two lists above. Stated as a name because two tests compare

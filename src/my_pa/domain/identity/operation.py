@@ -1430,6 +1430,21 @@ class Capability(StrEnum):
     #: and globally over a window, with counts (sealed runs counted, never
     #: measured). A read under `Purpose.MEETING_PREP_REVIEW`; scopeless.
     PREP_TRENDS_READ = "prep.trends.read"
+    #: WP-RMNT-1: the reMarkable notebook reads waiting for a transcription
+    #: (`pending`), oldest first: read id, Meeting, notebook, ink pages, version
+    #: and ink set digest. A read under `Purpose.MEETING_RECORD_READ` (the
+    #: Principal's own handwritten meeting notes are meeting record text);
+    #: scopeless; not operator-only.
+    NOTEBOOKS_TRANSCRIPTION_PENDING = "notebooks.transcription.pending"
+    #: WP-RMNT-1: up to 4 ink pages of one read, each as a PNG (an MCP image
+    #: content block on the MCP transports) with the page's typed text. A read
+    #: under `Purpose.MEETING_RECORD_READ`; scopeless; not operator-only.
+    NOTEBOOKS_TRANSCRIPTION_PAGES = "notebooks.transcription.pages"
+    #: WP-RMNT-1: a client's `notebook_transcription_v1` of the current version of
+    #: one read (writer from auth; idempotent by content). A write under
+    #: `Purpose.MEETING_AUTHORING`, as `meetings.transcript.attach`; not additive
+    #: (it moves the read to `transcribed`).
+    NOTEBOOKS_TRANSCRIPTION_SUBMIT = "notebooks.transcription.submit"
 
 
 class NativeSourceCapability(StrEnum):
@@ -2241,6 +2256,13 @@ _PERMITTED_PURPOSES: Mapping[AuthorizedCapability, frozenset[Purpose]] = Mapping
         Capability.PREP_LESSONS_LIST: frozenset({Purpose.MEETING_PREP_REVIEW}),
         Capability.PREP_LESSON_VETO: frozenset({Purpose.MEETING_PREP_REVIEW_AUTHORING}),
         Capability.PREP_TRENDS_READ: frozenset({Purpose.MEETING_PREP_REVIEW}),
+        # WP-RMNT-1: no new purpose. The two reads disclose the Principal's own
+        # handwritten meeting notes, which is what `meeting_record_read` already
+        # discloses (note and transcript text); the submit records meeting
+        # notes, as `meetings.transcript.attach` does under `meeting_authoring`.
+        Capability.NOTEBOOKS_TRANSCRIPTION_PENDING: frozenset({Purpose.MEETING_RECORD_READ}),
+        Capability.NOTEBOOKS_TRANSCRIPTION_PAGES: frozenset({Purpose.MEETING_RECORD_READ}),
+        Capability.NOTEBOOKS_TRANSCRIPTION_SUBMIT: frozenset({Purpose.MEETING_AUTHORING}),
         NativeSourceCapability.DISCOVER: frozenset({Purpose.SOURCE_INSPECTION}),
         NativeSourceCapability.CONFIGURE: frozenset({Purpose.BOUNDED_ENROLLMENT}),
         NativeSourceCapability.PREFLIGHT: frozenset({Purpose.SECURITY_VALIDATION}),
@@ -2418,6 +2440,8 @@ _WRITE_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
         # PREPLOOP WP5: a gap report and a lesson veto persist review state.
         Capability.PREP_GAPS_REPORT,
         Capability.PREP_LESSON_VETO,
+        # WP-RMNT-1: a transcription submit stores a row and moves the read.
+        Capability.NOTEBOOKS_TRANSCRIPTION_SUBMIT,
         # WP-CEREF: both pairing writes change product-owned state.
         Capability.CONSTRAINT_EXTERNAL_REFS_BIND,
         Capability.CONSTRAINT_EXTERNAL_REFS_UNBIND,

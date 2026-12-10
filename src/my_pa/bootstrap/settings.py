@@ -1025,6 +1025,21 @@ class Settings(StrictModel):
     #: Finding 4: no replace of a delivered notebook this close to the start, in minutes
     #: (a first delivery is still made up to the start).
     meeting_notebooks_replace_cutoff_minutes: int = Field(default=15, ge=0, le=120)
+    #: WP-RMNT-1: the notebook reads step, env `MY_PA_NOTEBOOK_READS_ENABLED`.
+    #: Default off. On, the `cycles` plane pulls each notebook WP-RMNB delivered
+    #: (15 minutes to 7 days after its Meeting ended) through rmapi, and stores a
+    #: new `pending` read with its ink pages as PNGs whenever the handwriting
+    #: changed, copying them to the files workspace. It uses the delivery step's
+    #: rmapi credential (`MY_PA_MEETING_NOTEBOOKS_RMAPI_CONFIG`), workspace,
+    #: per-call timeout and lock, and writes only the three notebook read tables
+    #: and the copies. It withholds no capability: off, nothing new is pending.
+    notebook_reads_enabled: bool = False
+    #: `MY_PA_NOTEBOOK_READS_INTERVAL_SECONDS`: how often the pull runs (design:
+    #: about hourly).
+    notebook_reads_interval_seconds: int = Field(default=3_600, ge=300, le=86_400)
+    #: `MY_PA_NOTEBOOK_READS_RUN_BUDGET_S`: one pull run's wall-clock budget, so
+    #: it never holds the notebook lock long enough to starve the delivery step.
+    notebook_reads_run_budget_s: int = Field(default=60, ge=10, le=600)
     #: WP-SUS-1: the standup snapshot step, env `MY_PA_STANDUP_SNAPSHOTS_ENABLED`.
     #: Default off. On, the `cycles` plane looks in the files workspace's meeting
     #: folders for standup tracking list exports (`*standup*tracking*.csv`) and
@@ -1443,6 +1458,23 @@ class Settings(StrictModel):
                 "MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID names no configured files workspace"
             )
 
+    def _check_notebook_reads(self) -> None:
+        """WP-RMNT-1: the delivery step's credential and workspace when the pull is on."""
+        if not self.notebook_reads_enabled:
+            return
+        config = self.meeting_notebooks_rmapi_config
+        if not config or not config.startswith("/") or "\x00" in config:
+            raise SettingsError(
+                "MY_PA_NOTEBOOK_READS_ENABLED needs MY_PA_MEETING_NOTEBOOKS_RMAPI_CONFIG "
+                "as an absolute path"
+            )
+        if self.meeting_notebooks_workspace_id not in {
+            workspace.workspace_id for workspace in self.files_workspace_configs()
+        }:
+            raise SettingsError(
+                "MY_PA_MEETING_NOTEBOOKS_WORKSPACE_ID names no configured files workspace"
+            )
+
     def _check_standup_snapshots(self) -> None:
         """WP-SUS-1: a well-formed prefix always; a configured workspace when the step is on."""
         try:
@@ -1685,6 +1717,7 @@ class Settings(StrictModel):
         self._check_files_workspaces()
         self._check_meeting_transcripts()
         self._check_meeting_notebooks()
+        self._check_notebook_reads()
         self._check_standup_snapshots()
         self._check_standup_signals()
         if self.remote_mcp_enabled and not all(

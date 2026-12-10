@@ -69,6 +69,8 @@ _FEATURE_BY_FAMILY: Final[Mapping[str, str]] = {
     "constraint_signals": "constraints",
     "project_controls": "constraints",
     "meetings": "meetings",
+    # WP-RMNT-1: the reMarkable notebook transcription names.
+    "notebooks": "meetings",
     # WP-SUS-2: the standup update pack, its signals and their review.
     "standup_signals": "meetings",
     "record_events": "record_events",

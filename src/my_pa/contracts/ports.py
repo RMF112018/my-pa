@@ -645,6 +645,7 @@ __all__ = [
     "NotebookDeliveryRecord",
     "NotebookDeliveryStatus",
     "NotebookMeetingInput",
+    "NotebookPullPort",
     "Operation",
     "OperationQueue",
     "PortError",
@@ -18005,3 +18006,28 @@ class NotebookDeliveryPort(ABC):
         the caller asks this before every upload and never replaces an inked
         notebook. A failure to tell raises `NotebookDeliveryError`.
         """
+
+
+class NotebookPullPort(ABC):
+    """Where an annotated notebook comes back from (WP-RMNT-1 T1): rmapi, read-only.
+
+    Three verbs and no write: `stat`, `download` (rmapi `get`: the `.rmdoc`
+    archive) and `annotations` (rmapi `geta`: a PDF of every page with its ink
+    drawn by rmapi). Every failure is `NotebookDeliveryError` with a closed code.
+    """
+
+    @abstractmethod
+    def stat(self, path: str) -> RemoteDocument | None:
+        """The entry at `path`, or `None` only when the cloud says it does not exist."""
+
+    @abstractmethod
+    def with_time_left(self, seconds: float) -> NotebookPullPort:
+        """This reader with every call capped at what is left of `seconds` from now."""
+
+    @abstractmethod
+    def download(self, path: str) -> bytes:
+        """The document's `.rmdoc` archive, bounded in size."""
+
+    @abstractmethod
+    def annotations(self, path: str) -> bytes:
+        """The document as a PDF with its handwriting drawn, one page per document page."""

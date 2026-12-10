@@ -163,6 +163,18 @@ CAPABILITY_ADMISSIONS: Final[Mapping[str, tuple[str, frozenset[str]]]] = Mapping
                 }
             ),
         ),
+        # WP-RMNT-1: the notebook reads revision. The domain declares the names in
+        # the same change.
+        "notebook_transcription": (
+            "e3b7a1c95d20",
+            frozenset(
+                {
+                    "notebooks.transcription.pending",
+                    "notebooks.transcription.pages",
+                    "notebooks.transcription.submit",
+                }
+            ),
+        ),
     }
 )
 

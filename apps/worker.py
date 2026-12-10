@@ -155,6 +155,14 @@ accept.
     notebook workspace disable this step only, with one
     `meeting_notebooks.disabled` line (reason `fonts_missing` or
     `workspace_misconfigured`), and the rest of the plane runs;
+  - the notebook reads step (`MY_PA_NOTEBOOK_READS_ENABLED`, WP-RMNT-1): every
+    `MY_PA_NOTEBOOK_READS_INTERVAL_SECONDS` (default 3600, and at once on
+    start), under the notebook lock (`MEETING_NOTEBOOKS_LOCK_KEY`), within
+    `MY_PA_NOTEBOOK_READS_RUN_BUDGET_S`, it pulls the delivered notebooks of
+    Meetings that ended 15 minutes to 7 days ago and stores a `pending` read
+    for each new ink set (`application.meeting_notebook_reads`), with one
+    counts-only `notebook_reads.run` line; a misconfigured workspace disables
+    this step only (`notebook_reads.disabled`);
   - the standup snapshot step (`MY_PA_STANDUP_SNAPSHOTS_ENABLED`, WP-SUS-1):
     every `MY_PA_STANDUP_SNAPSHOTS_INTERVAL_SECONDS` (default 900, and at once
     on start), under its own lock (`STANDUP_SNAPSHOTS_LOCK_KEY`, the one
@@ -251,6 +259,7 @@ from my_pa.application.meeting_notebook_delivery import (
     MeetingNotebookDelivery,
     NotebookRunReport,
 )
+from my_pa.application.meeting_notebook_reads import NotebookReadsPull, PullReport
 from my_pa.application.meeting_sync_apply import MeetingSyncApplier, MeetingSyncApplyReport
 from my_pa.application.prep_extraction import PrepExtractionReport, PrepExtractionSweep
 from my_pa.application.prep_grading import PrepGradingReport, PrepGradingSweep
@@ -275,6 +284,7 @@ from my_pa.bootstrap.local_model import (
     prep_lessons_sweep,
     semantic_signal_sweep,
 )
+from my_pa.bootstrap.meeting_notebook_reads import notebook_reads_pull
 from my_pa.bootstrap.meeting_notebooks import (
     MEETING_NOTEBOOKS_LOCK_KEY,
     NotebookCompositionError,
@@ -1049,6 +1059,45 @@ def _meeting_notebooks_step(service: MeetingNotebookDelivery, principal_id: str)
     )
 
 
+def notebook_reads_log_fields(report: PullReport) -> dict[str, object]:
+    """The pull's one line per run with anything due: due count and outcome counts."""
+    return {
+        "event": "notebook_reads.run",
+        "due": report.due,
+        "counts": dict(sorted(report.counts.items())),
+    }
+
+
+def notebook_reads_step(
+    service: NotebookReadsPull, principal_id: str, seconds: int
+) -> IntervalStep:
+    """WP-RMNT-1: one bounded pull per interval under the notebook lock; never fails the plane.
+
+    The lock is the delivery step's (`MEETING_NOTEBOOKS_LOCK_KEY`): one rmapi
+    process at a time on the shared credential file, and a pull never overlaps
+    a delivery. An unexpected error is one closed line (`notebook_reads.run`
+    with `run_failed`) and the step reports failed.
+    """
+
+    def run_once() -> bool:
+        try:
+            report = service.run_due(principal_id)
+        except Exception:
+            _log_line({"event": "notebook_reads.run", "counts": {"run_failed": 1}})
+            return False
+        if report.due or report.counts:
+            _log_line(notebook_reads_log_fields(report))
+        return True
+
+    return IntervalStep(
+        name="notebook_reads",
+        event="notebook_reads",
+        lock_key=MEETING_NOTEBOOKS_LOCK_KEY,
+        interval_seconds=seconds,
+        run_once=run_once,
+    )
+
+
 def standup_snapshots_step(
     service: StandupSnapshotIngest, principal_id: str, seconds: int
 ) -> IntervalStep:
@@ -1110,6 +1159,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
     Refused before an engine is built unless `MY_PA_CYCLE_SCHEDULER_ENABLED`,
     `MY_PA_COMMUNICATIONS_INGEST_ENABLED`, `MY_PA_PROJECT_REPORTS_INGEST_ENABLED`,
     `MY_PA_LOCAL_MODEL_ENABLED`, `MY_PA_MEETING_NOTEBOOKS_ENABLED`,
+    `MY_PA_NOTEBOOK_READS_ENABLED`,
     `MY_PA_STANDUP_SNAPSHOTS_ENABLED` or `MY_PA_ENTITY_LINKS_ENABLED` is on. The
     Principal is the fixed local operator (`local_principal`): every remote OAuth client row is
     constrained to it, so it owns ChatLLM's cycles and the ingested
@@ -1126,6 +1176,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
         or settings.project_reports_ingest_enabled
         or settings.local_model_enabled
         or settings.meeting_notebooks_enabled
+        or settings.notebook_reads_enabled
         or settings.standup_snapshots_enabled
         or settings.entity_links_enabled
     ):
@@ -1225,6 +1276,21 @@ def _run_cycles(args: argparse.Namespace) -> int:
                 _log_line({"event": "meeting_notebooks.disabled", "reason": error.code})
             if notebooks is not None:
                 steps.append(_meeting_notebooks_step(notebooks, local_principal().principal_id))
+        if settings.notebook_reads_enabled:
+            # WP-RMNT-1: after the delivery step, so a due delivery goes first in
+            # a tick; a composition failure disables this step only.
+            try:
+                pull = notebook_reads_pull(settings, engine, log=_log_line, eager=True)
+            except FileWorkspaceRootError:
+                _log_line({"event": "notebook_reads.disabled", "reason": "workspace_misconfigured"})
+            else:
+                steps.append(
+                    notebook_reads_step(
+                        pull,
+                        local_principal().principal_id,
+                        settings.notebook_reads_interval_seconds,
+                    )
+                )
         if settings.standup_snapshots_enabled:
             try:
                 standup = standup_snapshot_ingest(settings, engine, eager=True)

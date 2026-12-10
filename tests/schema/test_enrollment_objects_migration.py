@@ -503,6 +503,10 @@ TABLES_ABOVE: Final[frozenset[str]] = frozenset(
         "prep_gap_reports",
         "prep_lessons",
         "prep_lesson_events",
+        # WP-RMNT-1 stacks the notebook reads, their pages and transcriptions.
+        "meeting_notebook_reads",
+        "meeting_notebook_read_pages",
+        "meeting_notebook_transcriptions",
     }
 )
 

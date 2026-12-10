@@ -750,7 +750,8 @@ def test_readiness_stops_reporting_contracts_only_because_the_manifest_is_derive
     # PREPLOOP WP1: +2, WP-LMR-2: +1, WP-SUS-2: +3, PREPLOOP WP2/WP3: +4 (no switch).
     # PREPLOOP WP4: the 7 `prep.review*` names (no switch).
     # PREPLOOP WP5/WP6: the 6 gap, lesson and trend names (no switch).
-    assert len(expected_available) == 223
+    # WP-RMNT-1: the 3 notebook transcription names (no switch).
+    assert len(expected_available) == 226
     assert readiness["implemented_capabilities"] == len(expected_available)
     assert readiness["limitations"]
     assert "Worker-plane health" in readiness["limitations"][-1]

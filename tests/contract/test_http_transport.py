@@ -107,6 +107,11 @@ from tests.meeting_record_samples import (
     meeting_record_commands,
     meeting_record_payloads,
 )
+from tests.notebook_reads_samples import (
+    NOTEBOOK_READS_UNAVAILABLE_ON_EMPTY_WORLD,
+    notebook_reads_commands,
+    notebook_reads_payloads,
+)
 from tests.prep_samples import (
     PREP_LESSON_NOT_FOUND_ON_EMPTY_WORLD,
     PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD,
@@ -2156,6 +2161,7 @@ def payloads_for(scene: Scene, record: KnowledgeRecord) -> dict[Capability, dict
         **meeting_record_payloads("http"),
         **semantic_search_payloads("http"),
         **standup_signals_payloads("http"),
+        **notebook_reads_payloads("http"),
         # PREPLOOP WP2/WP3: the staged Meeting, and a staged plan to refine.
         **prep_payloads(
             scene.meeting_id,
@@ -3588,6 +3594,7 @@ def commands_for(
         **meeting_record_commands("http"),
         **semantic_search_commands("http"),
         **standup_signals_commands("http"),
+        **notebook_reads_commands("http"),
         **prep_commands(scene.meeting_id, prep_plan_id("http")),
     }
 
@@ -3711,7 +3718,9 @@ def test_every_capability_is_reachable_over_http(
         assert envelope["error"]["code"] == "not_found"
         return
     if capability in MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD | (
-        SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD | STANDUP_SIGNALS_UNAVAILABLE_ON_EMPTY_WORLD
+        SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD
+        | STANDUP_SIGNALS_UNAVAILABLE_ON_EMPTY_WORLD
+        | NOTEBOOK_READS_UNAVAILABLE_ON_EMPTY_WORLD
     ):
         # PREPLOOP WP1: no transcript folder is composed here; WP-LMR-2: no local
         # model either.
@@ -4646,7 +4655,9 @@ def test_the_body_is_the_envelope_the_application_produced(
     elif capability in _UNSUPPORTED_CAPABILITIES:
         expected_status = 501
     elif capability in MEETING_RECORD_UNAVAILABLE_ON_EMPTY_WORLD | (
-        SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD | STANDUP_SIGNALS_UNAVAILABLE_ON_EMPTY_WORLD
+        SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD
+        | STANDUP_SIGNALS_UNAVAILABLE_ON_EMPTY_WORLD
+        | NOTEBOOK_READS_UNAVAILABLE_ON_EMPTY_WORLD
     ):
         expected_status = 503
     else:

@@ -111,6 +111,9 @@ MODULES: Final[frozenset[str]] = frozenset(
 #:   top-level tools (files-workspace contract section 17.4). Intersected with
 #:   the request's already-granted set; it grants nothing.
 #: * `domain.identity.principal` — the `Principal` type it is handed.
+#: * `domain.meeting.notebook_reads` — presentation data only (WP-RMNT-1): the
+#:   `notebooks.transcription.pages` result schema name and its page cap, which
+#:   the projection matches to answer each page as an MCP image block.
 #: * `my_pa` — `__version__`, published in `initialize`.
 ADMISSIBLE_IMPORTS: Final[frozenset[str]] = frozenset(
     {
@@ -136,6 +139,7 @@ ADMISSIBLE_IMPORTS: Final[frozenset[str]] = frozenset(
         "my_pa.domain.identity.purpose",
         "my_pa.domain.capture.submission",
         "my_pa.domain.documents.managed",
+        "my_pa.domain.meeting.notebook_reads",
         "my_pa.domain.source.registry",
     }
 )
@@ -154,6 +158,10 @@ ADMISSIBLE_FOREIGN_IMPORTS: Final[frozenset[str]] = frozenset(
         # (`mcp.shared.exceptions.MCPError`, the SDK's error type, not a server).
         "base64",
         "secrets",
+        # WP-RMNT-1 corrective cycle 1: a notebook page image is checked against
+        # its declared SHA-256 before it is answered as an image block.
+        "binascii",
+        "hashlib",
         "mcp.shared.exceptions",
         "collections.abc",
         "contextlib",

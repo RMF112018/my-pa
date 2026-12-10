@@ -444,6 +444,11 @@ PERMITTED_PAIRS: frozenset[tuple[Capability, Purpose]] = frozenset(
         (Capability.PREP_LESSONS_LIST, Purpose.MEETING_PREP_REVIEW),
         (Capability.PREP_LESSON_VETO, Purpose.MEETING_PREP_REVIEW_AUTHORING),
         (Capability.PREP_TRENDS_READ, Purpose.MEETING_PREP_REVIEW),
+        # WP-RMNT-1: the notebook reads under the Meeting record read purpose, the
+        # transcription submit under Meeting authoring.
+        (Capability.NOTEBOOKS_TRANSCRIPTION_PENDING, Purpose.MEETING_RECORD_READ),
+        (Capability.NOTEBOOKS_TRANSCRIPTION_PAGES, Purpose.MEETING_RECORD_READ),
+        (Capability.NOTEBOOKS_TRANSCRIPTION_SUBMIT, Purpose.MEETING_AUTHORING),
         (Capability.CONSTRAINT_SYNC_STATE, Purpose.CONSTRAINT_SYNC_READ),
         (Capability.CONSTRAINT_SYNC_DELTA, Purpose.CONSTRAINT_SYNC_READ),
         (Capability.CONSTRAINT_SYNC_CONFLICTS, Purpose.CONSTRAINT_SYNC_READ),

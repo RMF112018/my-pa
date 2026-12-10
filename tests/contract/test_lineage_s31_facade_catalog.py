@@ -232,6 +232,8 @@ def test_non_lineage_tool_annotations_are_unchanged() -> None:
         - {name for name in _tools() if name.startswith("standup_signals.")}
         # PREPLOOP WP2/WP3: the four `prep.*` names are new.
         - {name for name in _tools() if name.startswith("prep.")}
+        # WP-RMNT-1: the three `notebooks.transcription.*` names are new.
+        - {name for name in _tools() if name.startswith("notebooks.")}
     )
     assert len(others) == 192
     for name in sorted(others):

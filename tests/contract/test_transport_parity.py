@@ -123,6 +123,7 @@ from tests.schedule_p6_samples import (
 )
 from tests.schedule_scenario_samples import SCHEDULE_SCENARIO_CAPABILITIES, scenario_payloads
 from tests.semantic_search_samples import (
+    ENTITY_LINKS_NOT_FOUND_ON_EMPTY_WORLD,
     SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD,
     semantic_search_payloads,
 )
@@ -3032,6 +3033,7 @@ ATTESTED_LOCAL_HERE: frozenset[Capability] = frozenset(
         and c not in PREP_REVIEW_NOT_FOUND_ON_EMPTY_WORLD
         and c not in PREP_REVIEW_UNMAPPED_ON_EMPTY_WORLD
         and c not in PREP_LESSON_NOT_FOUND_ON_EMPTY_WORLD
+        and c not in ENTITY_LINKS_NOT_FOUND_ON_EMPTY_WORLD
     ],
     ids=lambda c: c.value,
 )
@@ -3191,6 +3193,24 @@ def test_a_prep_gap_of_nothing_refuses_identically_over_all_three_transports(
         assert answer.document["error"] is not None, f"{name} answered {capability.value}"
         assert answer.document["error"]["code"] == "not_found", name
         assert answer.document["request_id"] == request["request_id"]
+    assert_same_answer(answers, request, capability.value)
+
+
+@pytest.mark.parametrize(
+    "capability", sorted(ENTITY_LINKS_NOT_FOUND_ON_EMPTY_WORLD), ids=lambda c: c.value
+)
+def test_an_entity_link_read_of_nothing_refuses_identically_over_all_three_transports(
+    capability: Capability, staged: tuple[Scene, KnowledgeRecord]
+) -> None:
+    """WP-ELR-2a: no entity here, so `not_found` everywhere."""
+    scene, record = staged
+    request = document(
+        capability, scene.principal.principal_id, payloads_for(scene, record)[capability]
+    )
+    answers = answers_for(scene, capability.value, request)
+    for name, answer in answers.items():
+        assert answer.document["error"] is not None, f"{name} answered {capability.value}"
+        assert answer.document["error"]["code"] == "not_found", name
     assert_same_answer(answers, request, capability.value)
 
 

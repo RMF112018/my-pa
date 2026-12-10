@@ -101,6 +101,7 @@ from my_pa.contracts.ports import (
     EntitiesRepository,
     EntityChildPage,
     EntityGraphPage,
+    EntityLinkReadRepository,
     EntityMutationAdmission,
     EntityMutationReceipt,
     EntitySummary,
@@ -11867,6 +11868,45 @@ class _PrepReviews(PrepReviewRepository):
         raise NotImplementedError("the FAST world does not sweep prep grading")
 
 
+class _EntityLinks(EntityLinkReadRepository):
+    """WP-ELR-2a entity link reads over a `World` (FAST tier only).
+
+    A FAST world holds no entity directory and no derived link, so every entity
+    is `not_found` and every count and page is empty. The SQL repository is
+    proved in `tests/database/test_entity_link_consumers.py`.
+    """
+
+    def __init__(self, world: World) -> None:
+        self._world = world
+
+    def subject(self, principal_id: str, entity_id: str) -> None:
+        return None
+
+    def counts(
+        self,
+        principal_id: str,
+        entity_id: str,
+        *,
+        source_kind: str | None,
+        roles: Sequence[str],
+    ) -> tuple[tuple[str, str, int], ...]:
+        return ()
+
+    def page(
+        self,
+        principal_id: str,
+        entity_id: str,
+        *,
+        source_kind: str | None,
+        roles: Sequence[str],
+        after: object,
+        limit: int,
+        label_kinds: frozenset[str],
+        label_chars: int,
+    ) -> tuple[()]:
+        return ()
+
+
 class _PrepLessons(PrepLessonRepository):
     """PREPLOOP WP5/WP6 gaps and lessons over a `World` (FAST tier only).
 
@@ -13608,6 +13648,11 @@ class FakeUnitOfWork(UnitOfWork):
     def prep_lessons(self) -> PrepLessonRepository:
         """PREPLOOP WP5/WP6 gaps and lessons over this `World` (always empty)."""
         return _PrepLessons(self._world)
+
+    @property
+    def entity_links(self) -> EntityLinkReadRepository:
+        """WP-ELR-2a entity link reads over this `World` (always empty)."""
+        return _EntityLinks(self._world)
 
     @property
     def meeting_sync(self) -> MeetingSyncRepository:

@@ -166,6 +166,9 @@ def test_the_family_this_guard_covers_is_the_domains_own() -> None:
         # plane; its envelope states `source_bound_derived` and each hit its own
         # `derived` flag (tests/database/test_semantic_search.py).
         and capability is not Capability.KNOWLEDGE_SEMANTIC_SEARCH
+        # WP-ELR-2a: the entity link read returns link rows (a source reference,
+        # its role and method), never an extracted record.
+        and capability is not Capability.KNOWLEDGE_ENTITY_LINKS_READ
     }
     assert set(EXPECTED_TRUST) == family
     assert set(PURPOSES) == family

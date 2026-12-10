@@ -2337,6 +2337,8 @@ def test_the_omitted_capabilities_are_exactly_the_content_bearing_ones() -> None
                 # carry the page images and their typed text.
                 "notebooks.transcription.pending",
                 "notebooks.transcription.pages",
+                # WP-ELR-2a: link labels are mail subjects and Meeting titles.
+                "knowledge.entity_links.read",
             }
         )
         == capture._TEXT_OMITTED_RESPONSES
@@ -2360,10 +2362,28 @@ def test_the_omitted_capabilities_are_exactly_the_content_bearing_ones() -> None
                 "notebook_name",
                 "note",
                 "person",
+                "label",
             }
         )
         == capture._OMITTED_KEYS
     )
+
+
+def test_the_entity_link_labels_are_omitted_from_the_stored_response() -> None:
+    """WP-ELR-2a: a link's label (a mail subject or Meeting title) is never stored."""
+    label = "Synthetic subject label 5521"
+    request = _files_call("knowledge.entity_links.read", {"payload": {"entity_id": "ent_x"}})
+    envelope = {
+        "result": {
+            "entity": {"entity_id": "ent_x"},
+            "links": [{"source_kind": "communication_message", "role": "sender", "label": label}],
+        }
+    }
+    row = _row(_exchange(request, _files_result(envelope)))
+    assert row["capability"] == "knowledge.entity_links.read"
+    stored = _serialized(row)
+    assert label not in stored
+    assert OMITTED in stored
 
 
 @pytest.mark.parametrize("capability", ["prep.gaps.due", "prep.gaps.search", "prep.lessons.list"])

@@ -285,6 +285,7 @@ def test_capability_names_match_the_published_contract() -> None:
         "notebooks.transcription.pending",
         "notebooks.transcription.pages",
         "notebooks.transcription.submit",
+        "knowledge.entity_links.read",
         "meetings.create",
         "meetings.read",
         "meetings.list",

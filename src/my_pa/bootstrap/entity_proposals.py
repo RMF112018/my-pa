@@ -3,6 +3,7 @@
 ```text
 PYTHONPATH=src python -m my_pa.bootstrap.entity_proposals run
 PYTHONPATH=src python -m my_pa.bootstrap.entity_proposals coverage
+PYTHONPATH=src python -m my_pa.bootstrap.entity_proposals apply
 ```
 
 An operator command, not a capability: no MCP client can reach it. The cycles
@@ -19,7 +20,16 @@ plane composes the same `EntityProposalPass` (`apps/worker.py`) when
   enabled (per kind: seen, candidates, ambiguous, no_match, excluded, how many
   candidates are already raised, whether the kind is enabled, and for attendees
   the rows the collapsed candidates cover), and the source-binding proposals per
-  kind and state. Counts only: no label, no address, no id.
+  kind and state, and (WP-ELR-3c) whether the apply step is enabled and how
+  many accepted party proposals are still unapplied. Counts only: no label, no
+  address, no id.
+* `apply` (WP-ELR-3c) is one apply pass now
+  (`application.entity_proposal_apply`): every accepted-but-unapplied
+  `bind_constraint_party` proposal, up to `MY_PA_ENTITY_PROPOSALS_MAX_PER_PASS`,
+  bound through Constraint Management or closed `invalidated` as stale, under
+  the apply step's lock. It refuses (`{"refused": "apply_disabled"}`, exit `1`)
+  unless `MY_PA_ENTITY_PROPOSALS_APPLY_ENABLED` is on: while the switch is off,
+  accepting stays intent only, for the step and the operator alike.
 
 The Principal is the local operator (`local_principal`). Exit `0` done, `1`
 refused, `2` usage (including `{"refused": "kinds_invalid"}`: an unknown name
@@ -39,6 +49,7 @@ from typing import Final
 from sqlalchemy import Engine, text
 from sqlalchemy.exc import SQLAlchemyError
 
+from my_pa.application.entity_proposal_apply import ApplyWork, ConstraintPartyApplyPass
 from my_pa.application.entity_proposals import (
     ALL_PROPOSAL_KINDS,
     EntityProposalPass,
@@ -53,17 +64,24 @@ from my_pa.domain.relationship.proposal_payload import EntityProposalKind
 from my_pa.domain.search.entity_proposals import parse_proposal_kinds
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.jobs.cycle_scheduler import advisory_lock_key, single_flight
-from my_pa.infrastructure.persistence.entity_proposals import SqlEntityProposalStore
+from my_pa.infrastructure.persistence.entity_proposals import (
+    SqlEntityProposalApplyUnitOfWork,
+    SqlEntityProposalStore,
+)
 
 __all__ = [
     "ENTITY_PROPOSALS_LOCK_KEY",
+    "ENTITY_PROPOSAL_APPLY_LOCK_KEY",
     "EntityProposalStoreError",
+    "entity_proposal_apply_pass",
     "entity_proposal_pass",
     "main",
 ]
 
 #: The session advisory-lock key the cycle step and `run` contend for.
 ENTITY_PROPOSALS_LOCK_KEY: Final = advisory_lock_key(b"my-pa-entity-proposals")
+#: WP-ELR-3c: the key the apply step and `apply` contend for.
+ENTITY_PROPOSAL_APPLY_LOCK_KEY: Final = advisory_lock_key(b"my-pa-entity-proposal-apply")
 
 
 class EntityProposalStoreError(Exception):
@@ -112,6 +130,34 @@ def entity_proposal_pass(
     )
 
 
+def entity_proposal_apply_sessions(
+    engine: Engine,
+) -> Callable[[], AbstractContextManager[ApplyWork]]:
+    """One Constraint Management transaction per session, with the binding store on it."""
+
+    @contextmanager
+    def session() -> Iterator[ApplyWork]:
+        work = SqlEntityProposalApplyUnitOfWork(engine)
+        try:
+            with work:
+                yield work
+        except SQLAlchemyError:
+            raise EntityProposalStoreError("store_failed") from None
+
+    return session
+
+
+def entity_proposal_apply_pass(
+    settings: Settings, engine: Engine, *, clock: Callable[[], datetime] = utc_now
+) -> ConstraintPartyApplyPass:
+    """The WP-ELR-3c apply pass, bounded by `MY_PA_ENTITY_PROPOSALS_MAX_PER_PASS`."""
+    return ConstraintPartyApplyPass(
+        sessions=entity_proposal_apply_sessions(engine),
+        max_per_pass=settings.entity_proposals_max_per_pass,
+        clock=clock,
+    )
+
+
 def _print(document: Mapping[str, object]) -> None:
     print(json.dumps(document, sort_keys=True, default=str), flush=True)
 
@@ -121,6 +167,7 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("run", help="one proposal pass now")
     commands.add_parser("coverage", help="row totals, a read-only dry run, proposals by state")
+    commands.add_parser("apply", help="one apply pass of accepted constraint-party bindings")
     return parser
 
 
@@ -144,6 +191,7 @@ def coverage_lines(
     exclude: frozenset[str],
     now: datetime,
     enabled: frozenset[EntityProposalKind] = frozenset(ALL_PROPOSAL_KINDS),
+    apply_enabled: bool = False,
 ) -> list[dict[str, object]]:
     """The `coverage` lines (module docstring). Counts only.
 
@@ -165,6 +213,12 @@ def coverage_lines(
         {"enabled_kinds": sorted(kind.value for kind in enabled)},
         {"dry_run": dry_run},
         {"proposals": store.proposal_states(principal)},
+        {
+            "apply": {
+                "enabled": apply_enabled,
+                "accepted_unapplied": store.accepted_unapplied_count(principal),
+            }
+        },
     ]
 
 
@@ -188,6 +242,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 report = entity_proposal_pass(settings, engine, kinds=kinds).run(principal)
             _print({"counts": dict(report.counts)})
             return 0
+        if args.command == "apply":
+            if not settings.entity_proposals_apply_enabled:
+                _print({"refused": "apply_disabled"})
+                return 1
+            with single_flight(engine, key=ENTITY_PROPOSAL_APPLY_LOCK_KEY) as held:
+                if not held:
+                    _print({"refused": "lock_held"})
+                    return 1
+                applied = entity_proposal_apply_pass(settings, engine).apply_accepted(principal)
+            _print({"counts": dict(applied.counts)})
+            return 0
         with _read_only(engine) as reader:
             lines = coverage_lines(
                 reader,
@@ -195,6 +260,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 settings.entity_proposals_exclude_ids,
                 utc_now(),
                 kinds,
+                settings.entity_proposals_apply_enabled,
             )
         for line in lines:
             _print(line)

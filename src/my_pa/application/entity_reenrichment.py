@@ -129,7 +129,8 @@ _ACCEPTED_PROPOSAL_STATES: Final = (ProposalState.ACCEPTED, ProposalState.CORREC
 #:
 #: `BIND_CONSTRAINT_PARTY` and `BIND_MEETING_ATTENDEE` (WP-ELR-3a) execute
 #: nothing at review time: acceptance records intent for the source row's own
-#: plane to apply, and nothing has been applied when the decision commits.
+#: plane to apply, and nothing has been applied when the decision commits
+#: (WP-ELR-3c applies an accepted party later, through Constraint Management).
 TRIGGERS_BY_ACCEPTED_PROPOSAL_KIND: Mapping[EntityProposalKind, ReenrichmentTrigger] = {
     EntityProposalKind.RESOLVE_MENTION: ReenrichmentTrigger.CONTRADICTION_RESOLUTION,
     EntityProposalKind.RECORD_ALIAS: ReenrichmentTrigger.NEW_ALIAS,

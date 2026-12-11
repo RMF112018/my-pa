@@ -73,6 +73,7 @@ __all__ = [
     "evidence_digest",
     "parse_proposal_kinds",
     "party_candidates",
+    "party_evidence",
     "proposal_kinds_named",
 ]
 
@@ -183,6 +184,15 @@ def evidence_digest(kind: EntityProposalKind, rule: str, key: str) -> str:
     return hashlib.sha256(material.encode()).hexdigest()
 
 
+def party_evidence(label: str) -> str:
+    """The `evidence_sha256` a `bind_constraint_party` proposal carries for `label`.
+
+    WP-ELR-3c re-derives it at apply time: a party whose wording no longer hashes
+    to its proposal's evidence is not the party the reviewer accepted.
+    """
+    return evidence_digest(EntityProposalKind.BIND_CONSTRAINT_PARTY, _PARTY_RULE, phrase_key(label))
+
+
 def party_candidates(
     rows: Iterable[PartyRow], directory: EntityDirectory, exclude: frozenset[str] = frozenset()
 ) -> tuple[list[Candidate], Counter[str]]:
@@ -209,9 +219,7 @@ def party_candidates(
                         "constraint_id": row.constraint_id,
                         "party_assignment_id": row.party_assignment_id,
                         "entity_id": entity_id,
-                        "evidence_sha256": evidence_digest(
-                            kind, _PARTY_RULE, phrase_key(row.label)
-                        ),
+                        "evidence_sha256": party_evidence(row.label),
                     },
                 )
             )

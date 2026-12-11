@@ -40,13 +40,14 @@ class PairBlocker(StrEnum):
     NO_CURRENT_CORRESPONDENCE_GRANT = "no_current_correspondence_grant"
     NON_DISTINCT_GRANTS = "non_distinct_grants"
     FAMILY_CROSSES_CUTOFF = "family_crosses_cutoff"
+    FAMILY_CUTOFF_UNKNOWN = "family_cutoff_unknown"
 
 
 @dataclass(frozen=True, slots=True)
 class PairEndpoint:
     evidence: SourceEvidence
     family_ref: str
-    source_date: date
+    source_date: date | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,7 +97,6 @@ def _endpoint_valid(endpoint: PairEndpoint, role: SourceKind) -> bool:
         type(endpoint) is not PairEndpoint
         or type(endpoint.evidence) is not SourceEvidence
         or endpoint.evidence.kind is not role
-        or type(endpoint.source_date) is not date
     ):
         return False
     try:
@@ -112,6 +112,8 @@ def pair_id(constraint: PairEndpoint, correspondence: PairEndpoint) -> str:
     if not (
         _endpoint_valid(constraint, SourceKind.CONSTRAINT)
         and _endpoint_valid(correspondence, SourceKind.COMMUNICATION)
+        and type(constraint.source_date) is date
+        and type(correspondence.source_date) is date
     ):
         raise ValueError("Both exact source roles are required")
     return _digest(
@@ -127,6 +129,35 @@ def _anchor(endpoint: PairEndpoint) -> str:
     return _digest(
         {"lineage_kind": endpoint.evidence.kind.value, "family_ref": endpoint.family_ref}
     )
+
+
+def _relations(evidence: SourceEvidence, families: tuple[str, ...]) -> set[tuple[str, ...]]:
+    # Match R02's grouping relations. Only used to attach undated observations.
+    return {
+        ("source", evidence.kind.value, evidence.source_ref),
+        ("content", evidence.content_sha256),
+        *(("family", family) for family in families),
+    }
+
+
+def _topology_only(
+    known: tuple[PairEndpoint, ...],
+    dated: dict[str, CandidateCase],
+    unknown: set[tuple[str, ...]],
+    undated_digests: set[str],
+) -> None:
+    unresolved = any(type(endpoint.source_date) is not date for endpoint in known)
+    for endpoint in known:
+        family = (_anchor(endpoint),)
+        if unresolved:
+            # An undated endpoint leaves the cutoff unresolved for its identifiable pair.
+            unknown.update(_relations(endpoint.evidence, family))
+        source_date = endpoint.source_date
+        if type(source_date) is date:
+            key = _digest(asdict(endpoint)) + ":known-endpoint"
+            dated[key] = CandidateCase(key, endpoint.evidence, family, source_date)
+        else:
+            undated_digests.add(_digest({"evidence": asdict(endpoint.evidence), "family": family}))
 
 
 def _verified(
@@ -176,9 +207,9 @@ def select_constraint_corpus(
 ) -> PairedSelection:
     """Require current processing rights for each exact source under this task.
 
-    Both real endpoints contribute topology and dates before eligibility
-    filtering. A denied pair can therefore link otherwise separate families.
-    Unknown endpoint identity is counted without inventing a case identifier.
+    Known endpoints contribute lineage and dates before eligibility filtering.
+    Identifiable but undated endpoints hold their connected families. Unknown
+    identities add no link, and incomplete pairs never become eligible.
     One pair can have multiple blockers, each counted once.
     """
     authorized: dict[SourceEvidence, VerifiedProcessingGrant] = {}
@@ -195,14 +226,23 @@ def select_constraint_corpus(
 
     eligible_shapes: dict[str, tuple[ConstraintPair, PairEndpoint, PairEndpoint]] = {}
     endpoints: list[CandidateCase] = []
+    dated: dict[str, CandidateCase] = {}
+    unknown: set[tuple[str, ...]] = set()
+    undated_digests: set[str] = set()
     blockers: Counter[PairBlocker] = Counter()
     for candidate in candidates:
         constraint, correspondence = candidate.constraint, candidate.correspondence
+        if constraint is not None and not _endpoint_valid(constraint, SourceKind.CONSTRAINT):
+            constraint = None
+        if correspondence is not None and not _endpoint_valid(
+            correspondence, SourceKind.COMMUNICATION
+        ):
+            correspondence = None
         if (
             constraint is None
             or correspondence is None
-            or not _endpoint_valid(constraint, SourceKind.CONSTRAINT)
-            or not _endpoint_valid(correspondence, SourceKind.COMMUNICATION)
+            or type(constraint.source_date) is not date
+            or type(correspondence.source_date) is not date
             or (constraint.evidence.classification is Classification.SYNTHETIC_TEST)
             != (correspondence.evidence.classification is Classification.SYNTHETIC_TEST)
             or any(
@@ -211,6 +251,10 @@ def select_constraint_corpus(
             )
         ):
             blockers[PairBlocker.INCOMPLETE_OR_INVALID] += 1
+            known = tuple(
+                endpoint for endpoint in (constraint, correspondence) if endpoint is not None
+            )
+            _topology_only(known, dated, unknown, undated_digests)
             continue
         case_id = pair_id(constraint, correspondence)
         if case_id in eligible_shapes:
@@ -231,14 +275,16 @@ def select_constraint_corpus(
             )
         )
 
-    topology = select_corpus(rules, tuple(endpoints), verified_grants=tuple(authorized.values()))
+    all_dated = (*endpoints, *dated.values())
+    topology = select_corpus(rules, all_dated, verified_grants=tuple(authorized.values()))
     included = {item.candidate.case_id: item for item in topology.cases}
-    crossed = {
-        endpoint.case_id
-        for family in _grouped(tuple(endpoints))
-        if len({item.source_date < rules.held_out_start for item in family}) > 1
-        for endpoint in family
-    }
+    crossed: set[str] = set()
+    unresolved: set[str] = set()
+    for group in _grouped(all_dated):
+        if len({item.source_date < rules.held_out_start for item in group}) > 1:
+            crossed.update(item.case_id for item in group)
+        if any(unknown & _relations(item.evidence, item.family_refs) for item in group):
+            unresolved.update(item.case_id for item in group)
     pairs: list[SelectedPair] = []
     for case_id, (candidate, constraint, correspondence) in sorted(eligible_shapes.items()):
         constraint_grant = authorized.get(constraint.evidence)
@@ -251,6 +297,9 @@ def select_constraint_corpus(
         correspondence_row = case_id + ":correspondence"
         if constraint_row in crossed or correspondence_row in crossed:
             blockers[PairBlocker.FAMILY_CROSSES_CUTOFF] += 1
+        cutoff_unknown = constraint_row in unresolved or correspondence_row in unresolved
+        if cutoff_unknown:
+            blockers[PairBlocker.FAMILY_CUTOFF_UNKNOWN] += 1
         if constraint_grant is None or correspondence_grant is None:
             continue
         if (
@@ -259,7 +308,7 @@ def select_constraint_corpus(
         ):
             blockers[PairBlocker.NON_DISTINCT_GRANTS] += 1
             continue
-        if constraint_row not in included or correspondence_row not in included:
+        if cutoff_unknown or constraint_row not in included or correspondence_row not in included:
             continue
         selected = included[correspondence_row]
         case = replace(
@@ -282,6 +331,14 @@ def select_constraint_corpus(
         {
             "topology": topology.digest,
             "submitted_pairs": len(candidates),
+            **(
+                {
+                    "undated_endpoints": sorted(undated_digests),
+                    "unknown_relations": sorted(_digest(relation) for relation in unknown),
+                }
+                if undated_digests
+                else {}
+            ),
             "valid_pair_attributes": [
                 (key, candidate.high_risk_or_negative, candidate.adversarial)
                 for key, (candidate, _, _) in sorted(eligible_shapes.items())

@@ -344,3 +344,140 @@ def test_grant_verifier_checks_task_and_unverified_labels_do_not_freeze() -> Non
             verify_grant=_verify,
             verify_review=lambda *_: False,
         )
+
+
+@pytest.mark.parametrize("keep", ["constraint", "correspondence"])
+@pytest.mark.parametrize("missing", ["absent", "invalid"])
+def test_valid_endpoint_from_incomplete_pair_still_holds_cutoff(keep: str, missing: str) -> None:
+    complete = _pair("held", constraint="lineage:joined", thread="thread:joined")
+    tuning = _pair("tune", when=_TUNE, constraint="lineage:joined", thread="thread:joined")
+    assert tuning.constraint is not None and tuning.correspondence is not None
+    if keep == "constraint":
+        source = tuning.correspondence
+        invalid = replace(source, evidence=replace(source.evidence, locator="do not expose me"))
+        partial = replace(tuning, correspondence=None if missing == "absent" else invalid)
+    else:
+        source = tuning.constraint
+        invalid = replace(source, evidence=replace(source.evidence, locator="do not expose me"))
+        partial = replace(tuning, constraint=None if missing == "absent" else invalid)
+    chosen = select_constraint_corpus(
+        _RULES,
+        (complete, partial),
+        owner_grants=_grants(complete),
+        verify_grant=_verify,
+    )
+    assert chosen.pairs == ()
+    assert chosen.selection.cases == ()
+    assert "do not expose me" not in repr(chosen)
+    assert chosen.blocked_pairs == 2
+    assert dict(chosen.blocker_counts) == {
+        PairBlocker.INCOMPLETE_OR_INVALID: 1,
+        PairBlocker.FAMILY_CROSSES_CUTOFF: 1,
+    }
+
+
+def test_multiple_partial_endpoints_preserve_transitive_source_lineage() -> None:
+    tuning = _pair("tune", when=_TUNE, constraint="lineage:early")
+    early = _pair("early-hop", constraint="lineage:early")
+    late = _pair("late-hop", constraint="lineage:late")
+    held = _pair("held", constraint="lineage:late")
+    unrelated = _pair("unrelated")
+    assert early.constraint is not None and late.constraint is not None
+    # Two isolated partial rows share an exact source across different owner
+    # lineage identifiers; neither row has a grant or correspondence.
+    late_constraint = replace(
+        late.constraint,
+        evidence=replace(late.constraint.evidence, source_ref=early.constraint.evidence.source_ref),
+    )
+    rows = (
+        replace(tuning, correspondence=None),
+        replace(early, correspondence=None),
+        replace(late, constraint=late_constraint, correspondence=None),
+        held,
+        unrelated,
+    )
+    grants = _grants(held, unrelated)
+    selected = select_constraint_corpus(_RULES, rows, owner_grants=grants, verify_grant=_verify)
+    reversed_input = select_constraint_corpus(
+        _RULES,
+        rows[::-1],
+        owner_grants=grants[::-1],
+        verify_grant=_verify,
+    )
+    assert selected == reversed_input
+    assert tuple(item.constraint for item in selected.pairs) == (unrelated.constraint,)
+    assert selected.blocked_pairs == 4
+    assert dict(selected.blocker_counts) == {
+        PairBlocker.INCOMPLETE_OR_INVALID: 3,
+        PairBlocker.FAMILY_CROSSES_CUTOFF: 1,
+    }
+
+
+@pytest.mark.parametrize("relation", ["lineage", "source", "content"])
+def test_identifiable_undated_partial_holds_only_its_connected_family(relation: str) -> None:
+    at_risk = _pair("at-risk")
+    related = _pair("related", constraint="lineage:at-risk")
+    safe = _pair("safe")
+    known_same_side = replace(_pair("same-side", thread="thread:safe"), constraint=None)
+    missing_identity = replace(_pair("missing-identity"), constraint=None, correspondence=None)
+    unknown = _pair("unknown")
+    assert at_risk.correspondence is not None and unknown.correspondence is not None
+    endpoint = replace(unknown.correspondence, source_date=None)
+    match relation:
+        case "lineage":
+            endpoint = replace(endpoint, family_ref=at_risk.correspondence.family_ref)
+        case "source":
+            endpoint = replace(
+                endpoint,
+                evidence=replace(
+                    endpoint.evidence, source_ref=at_risk.correspondence.evidence.source_ref
+                ),
+            )
+        case _:
+            endpoint = replace(
+                endpoint,
+                evidence=replace(
+                    endpoint.evidence, content_sha256=at_risk.correspondence.evidence.content_sha256
+                ),
+            )
+    rows = (
+        at_risk,
+        related,
+        safe,
+        known_same_side,
+        missing_identity,
+        replace(unknown, constraint=None, correspondence=endpoint),
+    )
+    selected = select_constraint_corpus(
+        _RULES,
+        rows,
+        owner_grants=_grants(at_risk, related, safe),
+        verify_grant=_verify,
+    )
+    assert tuple(item.correspondence for item in selected.pairs) == (safe.correspondence,)
+    assert selected.blocked_pairs == 5
+    assert dict(selected.blocker_counts) == {
+        PairBlocker.INCOMPLETE_OR_INVALID: 3,
+        PairBlocker.FAMILY_CUTOFF_UNKNOWN: 2,
+    }
+
+
+def test_known_pairing_with_one_undated_role_holds_both_connected_families() -> None:
+    linked_by_constraint = _pair("linked-constraint", constraint="lineage:undated")
+    linked_by_thread = _pair("linked-thread", thread="thread:undated")
+    incomplete = _pair("undated")
+    assert incomplete.constraint is not None
+    incomplete = replace(incomplete, constraint=replace(incomplete.constraint, source_date=None))
+    grants = _grants(linked_by_constraint, linked_by_thread, incomplete)
+    result = select_constraint_corpus(
+        _RULES,
+        (linked_by_constraint, linked_by_thread, incomplete),
+        owner_grants=grants,
+        verify_grant=_verify,
+    )
+    assert result.pairs == ()
+    assert result.blocked_pairs == 3
+    assert dict(result.blocker_counts) == {
+        PairBlocker.INCOMPLETE_OR_INVALID: 1,
+        PairBlocker.FAMILY_CUTOFF_UNKNOWN: 2,
+    }

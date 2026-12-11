@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
-from typing import Final, cast
+from time import monotonic
+from typing import Final, Protocol, TypeGuard, cast
 from uuid import uuid4
 
 from sqlalchemy import (
@@ -39,6 +41,7 @@ from sqlalchemy import (
     select,
     update,
 )
+from sqlalchemy.exc import DBAPIError
 
 from my_pa.domain.modeling.local_model_admission import (
     AdmissionPolicy,
@@ -56,6 +59,8 @@ from my_pa.domain.modeling.local_model_admission import (
 _ID: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 _DIGEST: Final = re.compile(r"[0-9a-f]{64}")
 _MAX_BIGINT: Final = 2**63 - 1
+_MAX_POSTGRES_TIMEOUT_MS: Final = 2**31 - 1
+_RECOVERY_TRANSACTION_GUARD: Final = "my_pa.lmo_recovery_guard"
 
 
 class _State(StrEnum):
@@ -92,6 +97,11 @@ _REQUESTS: Final = Table(
     Column("expires_at_ms", BigInteger),
     Column("drained_at_ms", BigInteger),
     Column("publication_completed", Boolean, nullable=False, server_default=false()),
+    Column("runtime_incarnation_sha256", String(64)),
+    Column("recovery_id", String(128)),
+    Column("recovery_operator_id", String(128)),
+    Column("recovery_evidence_sha256", String(64)),
+    Column("recovery_kind", String(24)),
     CheckConstraint(
         "window_ms > 0 AND queued_at_ms >= 0 AND deadline_ms > queued_at_ms AND "
         "attempt_ms > 0 AND max_attempts > 0 AND setup_ms >= 0 AND "
@@ -118,7 +128,24 @@ _REQUESTS: Final = Table(
         "NOT publication_completed OR state = 'drained'",
         name="local_model_admission_publication_shape",
     ),
+    CheckConstraint(
+        "runtime_incarnation_sha256 IS NULL OR "
+        "(state <> 'queued' AND runtime_incarnation_sha256 ~ '^[0-9a-f]{64}$')",
+        name="local_model_admission_runtime_shape",
+    ),
+    CheckConstraint(
+        "(recovery_id IS NULL AND recovery_operator_id IS NULL AND "
+        "recovery_evidence_sha256 IS NULL AND recovery_kind IS NULL) OR "
+        "(recovery_id IS NOT NULL AND recovery_operator_id IS NOT NULL AND "
+        "recovery_evidence_sha256 IS NOT NULL AND recovery_kind IS NOT NULL AND "
+        "recovery_evidence_sha256 ~ '^[0-9a-f]{64}$' AND "
+        "recovery_kind IN ('runtime_finished', 'runtime_cancelled', 'fenced_absence') AND "
+        "state = 'drained' AND NOT publication_completed AND "
+        "runtime_incarnation_sha256 IS NOT NULL)",
+        name="local_model_admission_recovery_shape",
+    ),
     UniqueConstraint("host_id", "grant_order", name="local_model_admission_grant_order"),
+    UniqueConstraint("host_id", "recovery_id", name="local_model_admission_recovery_unique"),
     Index("local_model_admission_state_idx", "host_id", "state", "deadline_ms"),
     Index("local_model_admission_window_idx", "host_id", "drained_at_ms"),
 )
@@ -133,6 +160,10 @@ class BrokerStatus(StrEnum):
     WAIT_TURN = "wait_turn"
     DRAINED = "drained"
     NOT_PUBLISHED = "not_published"
+    RECOVERY_UNVERIFIED = "recovery_unverified"
+    RECOVERY_NOT_REQUIRED = "recovery_not_required"
+    RECOVERY_REPLAYED = "recovery_replayed"
+    RECOVERED = "recovered"
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,6 +177,47 @@ class AdmissionLease:
     capacity: Capacity
 
 
+class RuntimeDrainKind(StrEnum):
+    RUNTIME_FINISHED = "runtime_finished"
+    RUNTIME_CANCELLED = "runtime_cancelled"
+    FENCED_ABSENCE = "fenced_absence"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class DrainRecoveryTarget:
+    lease: AdmissionLease
+    intent_sha256: str
+    runtime_incarnation_sha256: str
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class VerifiedDrainRecovery:
+    target: DrainRecoveryTarget
+    recovery_id: str
+    operator_id: str
+    evidence_sha256: str
+    kind: RuntimeDrainKind
+    verified_at: float
+
+
+class VerifyDrainRecovery(Protocol):
+    """Trusted proof boundary. No production verifier is configured by default.
+
+    Independently resolve the current caller and authenticate the operator's
+    authority for this invocation. Verify immutable, runtime-supported evidence
+    for the exact original attempt and incarnation. Do not pass authentication
+    material to the broker or include it in the proof.
+    Yield proof only after that attempt is drained and irrevocably prevented
+    from submitting late. Keep the guarantee through context exit, enforce the
+    absolute monotonic deadline, and stamp proof with the same local clock.
+    Opaque identifiers and evidence digests alone do not grant authority.
+    """
+
+    def __call__(
+        self, *, target: DrainRecoveryTarget, recovery_id: str, deadline: float
+    ) -> AbstractContextManager[VerifiedDrainRecovery | None]: ...
+
+
 @dataclass(frozen=True, slots=True)
 class ReservationResult:
     status: Reason | BrokerStatus
@@ -154,6 +226,48 @@ class ReservationResult:
 
 def _bounded(value: object, minimum: int) -> bool:
     return type(value) is int and minimum <= value <= _MAX_BIGINT
+
+
+def _matches_id(value: object) -> bool:
+    return type(value) is str and _ID.fullmatch(value) is not None
+
+
+def _matches_digest(value: object) -> bool:
+    return type(value) is str and _DIGEST.fullmatch(value) is not None
+
+
+def _finite_time(value: object) -> bool:
+    return _bounded(value, 0) or (type(value) is float and math.isfinite(value))
+
+
+def _valid_recovery_lease(value: object) -> bool:
+    return (
+        type(value) is AdmissionLease
+        and _matches_id(value.host_id)
+        and _matches_id(value.request_id)
+        and _matches_id(value.consumer_id)
+        and type(value.fence) is str
+        and len(value.fence) == 32
+        and all(character in "0123456789abcdef" for character in value.fence)
+        and _bounded(value.expires_at_ms, 1)
+        and _bounded(value.deadline_ms, 1)
+        and type(value.capacity) is Capacity
+    )
+
+
+def _valid_recovery_proof(
+    proof: object, target: DrainRecoveryTarget, recovery_id: str, started: float, now: float
+) -> TypeGuard[VerifiedDrainRecovery]:
+    return (
+        type(proof) is VerifiedDrainRecovery
+        and proof.target == target
+        and proof.recovery_id == recovery_id
+        and _matches_id(proof.operator_id)
+        and _matches_digest(proof.evidence_sha256)
+        and type(proof.kind) is RuntimeDrainKind
+        and _finite_time(proof.verified_at)
+        and started <= proof.verified_at <= now
+    )
 
 
 def _lock_key(host_id: str) -> int:
@@ -176,6 +290,50 @@ def _now_ms(connection: Connection) -> int:
 
 class _CompletionFenceExpiredError(Exception):
     pass
+
+
+class _RecoveryDeadlineExpiredError(Exception):
+    pass
+
+
+def _bound_recovery_statements(connection: Connection, deadline: float) -> None:
+    remaining = min(deadline - monotonic(), _MAX_POSTGRES_TIMEOUT_MS / 1000)
+    timeout_ms = math.floor(remaining * 1000)
+    if timeout_ms < 1:
+        raise _RecoveryDeadlineExpiredError
+    timeout = f"{timeout_ms}ms"
+    connection.execute(
+        select(
+            func.set_config("statement_timeout", timeout, True),
+            func.set_config("lock_timeout", timeout, True),
+        )
+    )
+
+
+def _recovery_read_committed(connection: Connection, deadline: float) -> bool:
+    _bound_recovery_statements(connection, deadline)
+    # Prove the settings survive into a second statement in the same server
+    # transaction, including when a connection was inherited from a pool.
+    guard = uuid4().hex
+    connection.scalar(select(func.set_config(_RECOVERY_TRANSACTION_GUARD, guard, True)))
+    isolation, active_guard = connection.execute(
+        select(
+            func.current_setting("transaction_isolation"),
+            func.current_setting(_RECOVERY_TRANSACTION_GUARD, True),
+        )
+    ).one()
+    return bool(isolation == "read committed" and active_guard == guard)
+
+
+def _recovery_failure(error: Exception, deadline: float) -> Reason | BrokerStatus:
+    sqlstate = getattr(error.orig, "sqlstate", None) if isinstance(error, DBAPIError) else None
+    if isinstance(error, _RecoveryDeadlineExpiredError) or monotonic() >= deadline:
+        return Reason.DEADLINE
+    if sqlstate == "57014":  # The bounded PostgreSQL statement was interrupted.
+        return Reason.DEADLINE
+    if sqlstate == "55P03":  # NOWAIT or a transaction-local lock timeout.
+        return BrokerStatus.BUSY
+    return BrokerStatus.RECOVERY_UNVERIFIED
 
 
 def _pending(row: RowMapping) -> PendingRequest:
@@ -213,13 +371,21 @@ class SqlLocalModelAdmissionBroker:
     cannot confirm drain; that case requires a separate recovery authority.
     """
 
-    def __init__(self, engine: Engine, *, host_id: str, window_ms: int) -> None:
+    def __init__(
+        self,
+        engine: Engine,
+        *,
+        host_id: str,
+        window_ms: int,
+        verify_recovery: VerifyDrainRecovery | None = None,
+    ) -> None:
         if not _ID.fullmatch(host_id) or not _bounded(window_ms, 1):
             raise ValueError("local model admission host or window is invalid")
         self._engine = engine
         self._host_id = host_id
         self._window_ms = window_ms
         self._lock_key = _lock_key(host_id)
+        self._verify_recovery = verify_recovery
 
     @contextmanager
     def _transaction(self) -> Iterator[Connection]:
@@ -414,11 +580,14 @@ class SqlLocalModelAdmissionBroker:
         state: HostState,
         available_memory_bytes: int,
         lease_ms: int,
+        runtime_incarnation_sha256: str | None = None,
     ) -> ReservationResult:
         """Acquire a dispatch fence only when this exact caller request wins.
 
         The winner is calculated globally, while dispatch ownership remains
         with the caller holding the exact opaque request and intent digest.
+        Trusted composition can bind the dispatch to its original runtime
+        incarnation here. An unbound lease cannot use operator recovery.
         """
         if (
             not _ID.fullmatch(request_id)
@@ -426,6 +595,10 @@ class SqlLocalModelAdmissionBroker:
             or not _bounded(lease_ms, 1)
             or not _bounded(policy.queue_limit, 0)
             or not _bounded(policy.total.slots, 0)
+            or (
+                runtime_incarnation_sha256 is not None
+                and not _matches_digest(runtime_incarnation_sha256)
+            )
         ):
             return ReservationResult(Reason.INVALID_SNAPSHOT)
         columns = _REQUESTS.c
@@ -484,6 +657,7 @@ class SqlLocalModelAdmissionBroker:
                     granted_lane=lane,
                     fence=fence,
                     expires_at_ms=expires,
+                    runtime_incarnation_sha256=runtime_incarnation_sha256,
                 )
                 .returning(columns.request_id)
             ).scalar_one_or_none()
@@ -512,6 +686,151 @@ class SqlLocalModelAdmissionBroker:
             columns.expires_at_ms == lease.expires_at_ms,
             columns.deadline_ms == lease.deadline_ms,
         )
+
+    def recover_uncertain(
+        self, lease: AdmissionLease, *, recovery_id: str, deadline: float
+    ) -> Reason | BrokerStatus:
+        """Release a verified, fenced drain without publishing or redispatching.
+
+        This is a trusted operator path, not a second way to settle a live
+        submission. No broker transaction or advisory lock spans verification.
+        Recovery retains the original grant, fence and charges for accounting.
+        The deadline gates verification and bounds SQL statement/lock waits.
+        Pool checkout, drivers, commit, rollback or verifier cleanup can still
+        take longer to return. A timeout alone never authorizes release.
+        Recheck ambiguous outcomes by replaying the exact authorized proof.
+        """
+        verify = self._verify_recovery
+        if not _valid_recovery_lease(lease) or lease.host_id != self._host_id:
+            return BrokerStatus.FENCE_LOST
+        if verify is None or not _matches_id(recovery_id):
+            return BrokerStatus.RECOVERY_UNVERIFIED
+        if not _finite_time(deadline) or monotonic() >= deadline:
+            return Reason.DEADLINE
+        try:
+            target = self._recovery_target(lease, deadline)
+        except (_RecoveryDeadlineExpiredError, DBAPIError) as error:
+            return _recovery_failure(error, deadline)
+        if not isinstance(target, DrainRecoveryTarget):
+            return target
+
+        started = monotonic()
+        if started >= deadline:
+            return Reason.DEADLINE
+        outcome: Reason | BrokerStatus = BrokerStatus.RECOVERY_UNVERIFIED
+        try:
+            with verify(target=target, recovery_id=recovery_id, deadline=deadline) as proof:
+                now = monotonic()
+                if now >= deadline:
+                    return Reason.DEADLINE
+                if not _valid_recovery_proof(proof, target, recovery_id, started, now):
+                    return BrokerStatus.RECOVERY_UNVERIFIED
+                outcome = self._commit_recovery(target, proof, deadline)
+        except Exception as error:
+            # Never expose provider exceptions. If only its context cleanup
+            # failed after commit, retain the outcome of the durable operation.
+            if outcome in (BrokerStatus.RECOVERED, BrokerStatus.RECOVERY_REPLAYED):
+                return outcome
+            return _recovery_failure(error, deadline)
+        return outcome
+
+    def _recovery_target(
+        self, lease: AdmissionLease, deadline: float
+    ) -> DrainRecoveryTarget | Reason | BrokerStatus:
+        with self._transaction() as connection:
+            if not _recovery_read_committed(connection, deadline):
+                return Reason.INVALID_SNAPSHOT
+            _bound_recovery_statements(connection, deadline)
+            row = (
+                connection.execute(select(_REQUESTS).where(self._owned(lease)))
+                .mappings()
+                .one_or_none()
+            )
+            if row is None or _pending(row).required != lease.capacity:
+                return BrokerStatus.FENCE_LOST
+            if row["state"] == _State.DRAINED:
+                if row["recovery_id"] is None:
+                    return BrokerStatus.RECOVERY_NOT_REQUIRED
+            elif row["state"] != _State.UNCERTAIN and lease.expires_at_ms > _now_ms(connection):
+                return BrokerStatus.RECOVERY_NOT_REQUIRED
+            runtime_incarnation = row["runtime_incarnation_sha256"]
+            if not _matches_digest(runtime_incarnation):
+                return BrokerStatus.RECOVERY_UNVERIFIED
+            return DrainRecoveryTarget(lease, row["intent_sha256"], runtime_incarnation)
+
+    def _commit_recovery(
+        self, target: DrainRecoveryTarget, proof: VerifiedDrainRecovery, deadline: float
+    ) -> Reason | BrokerStatus:
+        columns = _REQUESTS.c
+        exact = and_(
+            self._owned(target.lease),
+            columns.intent_sha256 == target.intent_sha256,
+            columns.runtime_incarnation_sha256 == target.runtime_incarnation_sha256,
+        )
+        audit = {
+            "recovery_id": proof.recovery_id,
+            "recovery_operator_id": proof.operator_id,
+            "recovery_evidence_sha256": proof.evidence_sha256,
+            "recovery_kind": proof.kind.value,
+        }
+        with self._transaction() as connection:
+            if not _recovery_read_committed(connection, deadline):
+                return Reason.INVALID_SNAPSHOT
+            _bound_recovery_statements(connection, deadline)
+            if not self._lock(connection):
+                return BrokerStatus.BUSY
+            _bound_recovery_statements(connection, deadline)
+            if not self._configuration_matches(connection):
+                return Reason.POLICY_CHANGED
+            _bound_recovery_statements(connection, deadline)
+            prior = (
+                connection.execute(select(_REQUESTS).where(exact).with_for_update(nowait=True))
+                .mappings()
+                .one_or_none()
+            )
+            if prior is None or _pending(prior).required != target.lease.capacity:
+                return BrokerStatus.FENCE_LOST
+            if prior["state"] == _State.DRAINED:
+                if prior["recovery_id"] is None:
+                    return BrokerStatus.RECOVERY_NOT_REQUIRED
+                if monotonic() >= deadline:
+                    return Reason.DEADLINE
+                return (
+                    BrokerStatus.RECOVERY_REPLAYED
+                    if all(prior[key] == value for key, value in audit.items())
+                    else BrokerStatus.CONFLICT
+                )
+            _bound_recovery_statements(connection, deadline)
+            prior_operation = connection.scalar(
+                select(columns.request_id).where(
+                    columns.host_id == target.lease.host_id,
+                    columns.recovery_id == proof.recovery_id,
+                )
+            )
+            if prior_operation is not None:
+                return BrokerStatus.CONFLICT
+            _bound_recovery_statements(connection, deadline)
+            now = _now_ms(connection)
+            _bound_recovery_statements(connection, deadline)
+            settled = connection.execute(
+                update(_REQUESTS)
+                .where(
+                    exact,
+                    or_(
+                        columns.state == _State.UNCERTAIN,
+                        and_(columns.state == _State.RESERVED, columns.expires_at_ms <= now),
+                    ),
+                )
+                .values(state=_State.DRAINED, drained_at_ms=now, **audit)
+                .returning(columns.request_id)
+            ).scalar_one_or_none()
+            if monotonic() >= deadline:
+                raise _RecoveryDeadlineExpiredError
+            return (
+                BrokerStatus.RECOVERED
+                if settled is not None
+                else BrokerStatus.RECOVERY_NOT_REQUIRED
+            )
 
     def settle_completed(
         self,
@@ -582,10 +901,14 @@ class SqlLocalModelAdmissionBroker:
             if not self._configuration_matches(connection):
                 return Reason.POLICY_CHANGED
             owned = self._owned(lease)
-            prior = connection.scalar(select(columns.state).where(owned))
-            if prior == _State.DRAINED and confirmed_drained:
-                return BrokerStatus.REPLAYED
-            if prior not in _ACTIVE or lease.expires_at_ms <= now:
+            prior = connection.execute(
+                select(columns.state, columns.recovery_id).where(owned)
+            ).one_or_none()
+            if prior is not None and prior.state == _State.DRAINED and confirmed_drained:
+                return (
+                    BrokerStatus.REPLAYED if prior.recovery_id is None else BrokerStatus.FENCE_LOST
+                )
+            if prior is None or prior.state not in _ACTIVE or lease.expires_at_ms <= now:
                 return BrokerStatus.FENCE_LOST
             next_state = _State.DRAINED if confirmed_drained else _State.UNCERTAIN
             settled = connection.execute(

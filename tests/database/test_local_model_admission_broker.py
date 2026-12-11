@@ -6,13 +6,26 @@ import os
 import subprocess
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
+from time import monotonic
 
 import pytest
-from sqlalchemy import URL, Engine, create_engine, func, select, update
+from sqlalchemy import (
+    URL,
+    Connection,
+    Engine,
+    RowMapping,
+    create_engine,
+    event,
+    func,
+    select,
+    update,
+)
+from sqlalchemy.exc import DBAPIError
 
 from my_pa.domain.modeling.local_model_admission import (
     AdmissionPolicy,
@@ -23,12 +36,17 @@ from my_pa.domain.modeling.local_model_admission import (
     PendingRequest,
     Reason,
 )
+from my_pa.infrastructure.persistence import local_model_admission
 from my_pa.infrastructure.persistence.local_model_admission import (
     _REQUESTS,
     AdmissionLease,
     BrokerStatus,
+    DrainRecoveryTarget,
     ReservationResult,
+    RuntimeDrainKind,
     SqlLocalModelAdmissionBroker,
+    VerifiedDrainRecovery,
+    VerifyDrainRecovery,
     _lock_key,
     _now_ms,
 )
@@ -38,6 +56,8 @@ _BIN = Path("/opt/homebrew/Cellar/postgresql@15/15.15_1/bin")
 _WINDOW = 86_400_000
 _HOST = "isolated-fixture-host"
 _INTENT = "a" * 64
+_RUNTIME = "b" * 64
+_EVIDENCE = "c" * 64
 
 
 @pytest.fixture(scope="module")
@@ -163,6 +183,7 @@ def _reserve(
     *,
     lease_ms: int = 30_000,
     intent_sha256: str = _INTENT,
+    runtime_incarnation_sha256: str | None = None,
 ) -> ReservationResult:
     return broker.reserve(
         policy,
@@ -171,6 +192,7 @@ def _reserve(
         state=HostState.READY,
         available_memory_bytes=400,
         lease_ms=lease_ms,
+        runtime_incarnation_sha256=runtime_incarnation_sha256,
     )
 
 
@@ -409,3 +431,532 @@ def test_verified_drain_before_expiry_can_clear_uncertainty(broker_engine: Engin
     assert _reserve(broker, policy, waiting.request_id).status is Reason.DRAIN_UNCERTAIN
     assert broker.settle(lease, confirmed_drained=True) is BrokerStatus.DRAINED
     assert _admit(broker, policy, waiting.request_id).request_id == waiting.request_id
+
+
+def _recovery_case(
+    engine: Engine,
+    suffix: str,
+    verify: VerifyDrainRecovery | None,
+    *,
+    runtime: str | None = _RUNTIME,
+    uncertain: bool = True,
+) -> tuple[SqlLocalModelAdmissionBroker, AdmissionPolicy, AdmissionLease]:
+    broker = SqlLocalModelAdmissionBroker(
+        engine, host_id=f"{_HOST}-recovery-{suffix}", window_ms=_WINDOW, verify_recovery=verify
+    )
+    policy = _policy(slots=2, compute=40, attempts=4)
+    first = _request(engine, "original")
+    waiting = _request(engine, "waiting", consumer="embedding")
+    assert broker.enqueue(policy, first, intent_sha256=_INTENT) is BrokerStatus.ENQUEUED
+    lease = _reserve(broker, policy, first.request_id, runtime_incarnation_sha256=runtime).lease
+    assert lease is not None
+    assert broker.enqueue(policy, waiting, intent_sha256=_INTENT) is BrokerStatus.ENQUEUED
+    if uncertain:
+        assert broker.settle(lease, confirmed_drained=False) is Reason.DRAIN_UNCERTAIN
+    return broker, policy, lease
+
+
+def _proof(target: DrainRecoveryTarget, recovery_id: str) -> VerifiedDrainRecovery:
+    return VerifiedDrainRecovery(
+        target,
+        recovery_id,
+        "operator-fixture",
+        _EVIDENCE,
+        RuntimeDrainKind.FENCED_ABSENCE,
+        monotonic(),
+    )
+
+
+def _broker_row(engine: Engine, lease: AdmissionLease) -> RowMapping:
+    with engine.connect() as connection:
+        return (
+            connection.execute(
+                select(_REQUESTS).where(
+                    _REQUESTS.c.host_id == lease.host_id,
+                    _REQUESTS.c.request_id == lease.request_id,
+                )
+            )
+            .mappings()
+            .one()
+        )
+
+
+def _expire_lease(
+    engine: Engine, lease: AdmissionLease, *, crossing_window: bool
+) -> AdmissionLease:
+    with engine.begin() as connection:
+        now = _now_ms(connection)
+        prior = now - now % _WINDOW if crossing_window else now
+        connection.execute(
+            update(_REQUESTS)
+            .where(_REQUESTS.c.host_id == lease.host_id, _REQUESTS.c.request_id == lease.request_id)
+            .values(queued_at_ms=prior - 11, granted_at_ms=prior - 10, expires_at_ms=prior - 1)
+        )
+    return replace(lease, expires_at_ms=prior - 1)
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_authorized_recovery_holds_proof_through_cas_and_cannot_publish(
+    broker_engine: Engine,
+    expired: bool,
+) -> None:
+    verified: list[DrainRecoveryTarget] = []
+
+    @contextmanager
+    def verify(
+        *,
+        target: DrainRecoveryTarget,
+        recovery_id: str,
+        deadline: float,
+    ) -> Iterator[VerifiedDrainRecovery]:
+        assert monotonic() < deadline
+        # External verification is outside any transaction holding the host lock.
+        with broker_engine.begin() as connection:
+            assert (
+                connection.scalar(
+                    select(func.pg_try_advisory_xact_lock(_lock_key(target.lease.host_id)))
+                )
+                is True
+            )
+        assert target.intent_sha256 == _INTENT and target.runtime_incarnation_sha256 == _RUNTIME
+        verified.append(target)
+        yield _proof(target, recovery_id)
+        assert _broker_row(broker_engine, target.lease)["recovery_id"] == recovery_id
+
+    broker, policy, lease = _recovery_case(
+        broker_engine,
+        f"valid-{expired}",
+        verify,
+        uncertain=not expired,
+    )
+    if expired:
+        lease = _expire_lease(broker_engine, lease, crossing_window=True)
+    assert _reserve(broker, policy, "waiting").status is Reason.DRAIN_UNCERTAIN
+    assert (
+        broker.recover_uncertain(
+            lease,
+            recovery_id="proof-1",
+            deadline=monotonic() + 10,
+        )
+        is BrokerStatus.RECOVERED
+    )
+    original = _broker_row(broker_engine, lease)
+    assert original["state"] == "drained" and not original["publication_completed"]
+    assert original["recovery_operator_id"] == "operator-fixture"
+    assert original["recovery_evidence_sha256"] == _EVIDENCE
+    assert original["recovery_kind"] == RuntimeDrainKind.FENCED_ABSENCE
+    assert original["compute_ms"] == 20 and original["max_attempts"] == 2
+
+    assert (
+        broker.recover_uncertain(
+            lease,
+            recovery_id="proof-1",
+            deadline=monotonic() + 10,
+        )
+        is BrokerStatus.RECOVERY_REPLAYED
+    )
+    assert len(verified) == 2  # Replays still need a current operator and proof.
+    assert _broker_row(broker_engine, lease) == original
+    assert broker.settle(lease, confirmed_drained=True) is BrokerStatus.FENCE_LOST
+    assert (
+        broker.settle_completed(
+            lease,
+            intent_sha256=_INTENT,
+            publish=lambda _: pytest.fail("recovered fence published"),
+        )
+        is BrokerStatus.NOT_PUBLISHED
+    )
+    assert _reserve(broker, policy, "original").status is BrokerStatus.WAIT_TURN
+    _admit(broker, policy, "waiting")
+    next_work = _request(broker_engine, "next")
+    assert broker.enqueue(policy, next_work, intent_sha256=_INTENT) is BrokerStatus.ENQUEUED
+    assert _reserve(broker, policy, "next").status is Reason.NO_ELIGIBLE_REQUEST
+
+
+def test_recovery_rejects_live_bound_and_held_unbound_leases(broker_engine: Engine) -> None:
+    calls: list[DrainRecoveryTarget] = []
+
+    @contextmanager
+    def verify(
+        *,
+        target: DrainRecoveryTarget,
+        recovery_id: str,
+        deadline: float,
+    ) -> Iterator[VerifiedDrainRecovery]:
+        calls.append(target)
+        yield _proof(target, recovery_id)
+
+    live, _, active = _recovery_case(broker_engine, "live", verify, uncertain=False)
+    assert (
+        live.recover_uncertain(
+            active,
+            recovery_id="proof-1",
+            deadline=monotonic() + 10,
+        )
+        is BrokerStatus.RECOVERY_NOT_REQUIRED
+    )
+    assert live.settle(active, confirmed_drained=True) is BrokerStatus.DRAINED
+    assert (
+        live.recover_uncertain(
+            active,
+            recovery_id="proof-1",
+            deadline=monotonic() + 10,
+        )
+        is BrokerStatus.RECOVERY_NOT_REQUIRED
+    )
+
+    unbound, policy, held = _recovery_case(broker_engine, "unbound", verify, runtime=None)
+    assert (
+        unbound.recover_uncertain(
+            held,
+            recovery_id="proof-1",
+            deadline=monotonic() + 10,
+        )
+        is BrokerStatus.RECOVERY_UNVERIFIED
+    )
+    assert _reserve(unbound, policy, "waiting").status is Reason.DRAIN_UNCERTAIN
+    absent, policy, held = _recovery_case(broker_engine, "no-verifier", None)
+    assert (
+        absent.recover_uncertain(
+            held,
+            recovery_id="proof-1",
+            deadline=monotonic() + 10,
+        )
+        is BrokerStatus.RECOVERY_UNVERIFIED
+    )
+    assert _reserve(absent, policy, "waiting").status is Reason.DRAIN_UNCERTAIN
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "unauthorized",
+        "stale",
+        "wrong-intent",
+        "wrong-runtime",
+        "wrong-fence",
+        "invalid-audit",
+        "late",
+    ],
+)
+def test_recovery_requires_current_proof_for_exact_original_lease(
+    broker_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+) -> None:
+    @contextmanager
+    def verify(
+        *,
+        target: DrainRecoveryTarget,
+        recovery_id: str,
+        deadline: float,
+    ) -> Iterator[VerifiedDrainRecovery | None]:
+        proof = _proof(target, recovery_id)
+        invalid_targets = {
+            "wrong-intent": replace(target, intent_sha256="0" * 64),
+            "wrong-runtime": replace(target, runtime_incarnation_sha256="0" * 64),
+            "wrong-fence": replace(target, lease=replace(target.lease, fence="0" * 32)),
+        }
+        if fault in invalid_targets:
+            proof = replace(proof, target=invalid_targets[fault])
+        if fault == "stale":
+            proof = replace(proof, verified_at=proof.verified_at - 1)
+        if fault == "invalid-audit":
+            proof = replace(proof, operator_id="", evidence_sha256="invalid")
+        if fault == "late":
+            monkeypatch.setattr(local_model_admission, "monotonic", lambda: deadline)
+        yield None if fault == "unauthorized" else proof
+
+    broker, policy, lease = _recovery_case(broker_engine, fault, verify)
+    expected = Reason.DEADLINE if fault == "late" else BrokerStatus.RECOVERY_UNVERIFIED
+    assert (
+        broker.recover_uncertain(
+            lease,
+            recovery_id="proof-1",
+            deadline=monotonic() + 10,
+        )
+        is expected
+    )
+    assert _broker_row(broker_engine, lease)["recovery_id"] is None
+    assert _reserve(broker, policy, "waiting").status is Reason.DRAIN_UNCERTAIN
+
+
+def test_recovery_deadline_after_write_rolls_back(
+    broker_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    monkeypatch.setattr(local_model_admission, "monotonic", lambda: clock[0])
+
+    @contextmanager
+    def verify(
+        *,
+        target: DrainRecoveryTarget,
+        recovery_id: str,
+        deadline: float,
+    ) -> Iterator[VerifiedDrainRecovery]:
+        yield replace(_proof(target, recovery_id), verified_at=clock[0])
+
+    def expire_after_update(
+        _connection: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        if statement.startswith("UPDATE") and "recovery_evidence_sha256=" in statement:
+            clock[0] = 110.0
+
+    broker, policy, lease = _recovery_case(broker_engine, "commit-expired", verify)
+    event.listen(broker_engine, "after_cursor_execute", expire_after_update)
+    try:
+        assert (
+            broker.recover_uncertain(
+                lease,
+                recovery_id="proof-1",
+                deadline=110.0,
+            )
+            is Reason.DEADLINE
+        )
+    finally:
+        event.remove(broker_engine, "after_cursor_execute", expire_after_update)
+    assert clock[0] == 110.0
+    assert _broker_row(broker_engine, lease)["recovery_id"] is None
+    assert _reserve(broker, policy, "waiting").status is Reason.DRAIN_UNCERTAIN
+
+
+def test_recovery_row_contention_does_not_hold_the_host_lock(broker_engine: Engine) -> None:
+    @contextmanager
+    def verify(
+        *,
+        target: DrainRecoveryTarget,
+        recovery_id: str,
+        deadline: float,
+    ) -> Iterator[VerifiedDrainRecovery]:
+        yield _proof(target, recovery_id)
+
+    broker, policy, lease = _recovery_case(broker_engine, "row-contention", verify)
+    with ThreadPoolExecutor(max_workers=1) as executor, broker_engine.begin() as blocker:
+        blocker.execute(
+            select(_REQUESTS.c.request_id)
+            .where(
+                _REQUESTS.c.host_id == lease.host_id,
+                _REQUESTS.c.request_id == lease.request_id,
+            )
+            .with_for_update()
+        ).scalar_one()
+        recovering = executor.submit(
+            broker.recover_uncertain,
+            lease,
+            recovery_id="proof-1",
+            deadline=monotonic() + 10,
+        )
+        assert recovering.result(timeout=3) is BrokerStatus.BUSY
+        # The external row remains locked, but the host must not stay busy.
+        assert _reserve(broker, policy, "waiting").status is Reason.DRAIN_UNCERTAIN
+        assert _broker_row(broker_engine, lease)["recovery_id"] is None
+    with broker_engine.connect() as connection:
+        assert connection.exec_driver_sql("SHOW statement_timeout").scalar_one() == "0"
+        assert connection.exec_driver_sql("SHOW lock_timeout").scalar_one() == "0"
+    assert (
+        broker.recover_uncertain(
+            lease,
+            recovery_id="proof-1",
+            deadline=monotonic() + 10,
+        )
+        is BrokerStatus.RECOVERED
+    )
+
+
+@pytest.mark.parametrize("phase", ["target", "write"])
+def test_recovery_rejects_unexpected_transaction_isolation(
+    broker_engine: Engine, phase: str
+) -> None:
+    verifying = False
+    observed: list[str] = []
+
+    @contextmanager
+    def verify(
+        *,
+        target: DrainRecoveryTarget,
+        recovery_id: str,
+        deadline: float,
+    ) -> Iterator[VerifiedDrainRecovery]:
+        nonlocal verifying
+        assert phase == "write"
+        verifying = True
+        try:
+            yield _proof(target, recovery_id)
+        finally:
+            verifying = False
+
+    def change_isolation(connection: Connection) -> None:
+        if (phase == "write") == verifying:
+            connection.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            observed.append(connection.exec_driver_sql("SHOW transaction_isolation").scalar_one())
+
+    broker, policy, lease = _recovery_case(broker_engine, f"isolation-{phase}", verify)
+    event.listen(broker_engine, "begin", change_isolation)
+    try:
+        assert (
+            broker.recover_uncertain(
+                lease,
+                recovery_id="proof-1",
+                deadline=monotonic() + 10,
+            )
+            is Reason.INVALID_SNAPSHOT
+        )
+    finally:
+        event.remove(broker_engine, "begin", change_isolation)
+    assert observed == ["repeatable read"]
+    assert _broker_row(broker_engine, lease)["recovery_id"] is None
+    assert _reserve(broker, policy, "waiting").status is Reason.DRAIN_UNCERTAIN
+
+
+def test_recovery_bounds_postgresql_statement_wait_to_deadline(broker_engine: Engine) -> None:
+    cancelled: list[str] = []
+
+    @contextmanager
+    def verify(
+        *,
+        target: DrainRecoveryTarget,
+        recovery_id: str,
+        deadline: float,
+    ) -> Iterator[VerifiedDrainRecovery]:
+        yield _proof(target, recovery_id)
+
+    def delay_target_query(
+        connection: Connection,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        if (
+            not statement.startswith("SELECT")
+            or "FROM local_model_admission_requests" not in statement
+        ):
+            return
+        try:
+            connection.execute(select(func.pg_sleep(5)))
+        except DBAPIError as error:
+            assert getattr(error.orig, "sqlstate", None) == "57014"
+            cancelled.append("target")
+            raise
+
+    broker, policy, lease = _recovery_case(broker_engine, "statement-timeout", verify)
+    event.listen(broker_engine, "before_cursor_execute", delay_target_query)
+    try:
+        assert (
+            broker.recover_uncertain(lease, recovery_id="proof-1", deadline=monotonic() + 1)
+            is Reason.DEADLINE
+        )
+    finally:
+        event.remove(broker_engine, "before_cursor_execute", delay_target_query)
+    assert cancelled == ["target"]
+    assert _broker_row(broker_engine, lease)["recovery_id"] is None
+    assert _reserve(broker, policy, "waiting").status is Reason.DRAIN_UNCERTAIN
+
+
+def test_recovery_operation_cannot_release_another_request(broker_engine: Engine) -> None:
+    @contextmanager
+    def verify(
+        *,
+        target: DrainRecoveryTarget,
+        recovery_id: str,
+        deadline: float,
+    ) -> Iterator[VerifiedDrainRecovery]:
+        yield _proof(target, recovery_id)
+
+    broker, policy, original = _recovery_case(broker_engine, "operation-scope", verify)
+    assert (
+        broker.recover_uncertain(
+            original,
+            recovery_id="proof-1",
+            deadline=monotonic() + 10,
+        )
+        is BrokerStatus.RECOVERED
+    )
+    second = _reserve(broker, policy, "waiting", runtime_incarnation_sha256=_RUNTIME).lease
+    assert second is not None
+    assert broker.settle(second, confirmed_drained=False) is Reason.DRAIN_UNCERTAIN
+    assert (
+        broker.recover_uncertain(
+            second,
+            recovery_id="proof-1",
+            deadline=monotonic() + 10,
+        )
+        is BrokerStatus.CONFLICT
+    )
+    assert _broker_row(broker_engine, second)["recovery_id"] is None
+
+
+def test_recovery_cas_loses_to_a_concurrently_settled_lease(broker_engine: Engine) -> None:
+    @contextmanager
+    def verify(
+        *,
+        target: DrainRecoveryTarget,
+        recovery_id: str,
+        deadline: float,
+    ) -> Iterator[VerifiedDrainRecovery]:
+        assert broker.settle(target.lease, confirmed_drained=True) is BrokerStatus.DRAINED
+        yield _proof(target, recovery_id)
+
+    broker, _, lease = _recovery_case(broker_engine, "settled-first", verify)
+    assert (
+        broker.recover_uncertain(
+            lease,
+            recovery_id="proof-1",
+            deadline=monotonic() + 10,
+        )
+        is BrokerStatus.RECOVERY_NOT_REQUIRED
+    )
+    assert _broker_row(broker_engine, lease)["recovery_id"] is None
+
+
+def test_competing_recoveries_do_not_overwrite_audit(broker_engine: Engine) -> None:
+    verifying = Barrier(2)
+
+    @contextmanager
+    def verify(
+        *,
+        target: DrainRecoveryTarget,
+        recovery_id: str,
+        deadline: float,
+    ) -> Iterator[VerifiedDrainRecovery]:
+        if recovery_id != "conflict":
+            verifying.wait(timeout=5)
+        yield _proof(target, recovery_id)
+
+    broker, _, lease = _recovery_case(broker_engine, "competing", verify)
+
+    def recover() -> BrokerStatus | Reason:
+        return broker.recover_uncertain(
+            lease,
+            recovery_id="proof-1",
+            deadline=monotonic() + 10,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(recover)
+        second = pool.submit(recover)
+        outcomes = (first.result(timeout=8), second.result(timeout=8))
+    assert outcomes.count(BrokerStatus.RECOVERED) == 1
+    assert set(outcomes) <= {
+        BrokerStatus.RECOVERED,
+        BrokerStatus.RECOVERY_REPLAYED,
+        BrokerStatus.BUSY,
+    }
+    original = _broker_row(broker_engine, lease)
+    assert (
+        broker.recover_uncertain(
+            lease,
+            recovery_id="conflict",
+            deadline=monotonic() + 10,
+        )
+        is BrokerStatus.CONFLICT
+    )
+    assert _broker_row(broker_engine, lease) == original

@@ -10,7 +10,7 @@ from contextlib import AbstractContextManager, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -166,13 +166,20 @@ def test_non_submission_releases_but_submitted_exit_persists_across_new_instance
         pytest.fail("a context exit released possible POST")
 
 
-def test_crash_before_exit_keeps_the_prearmed_hold(owner_fixture: _Fixture) -> None:
-    def _crash() -> None:
-        with _acquire(owner_fixture.control, False):
-            os._exit(17)
+def _crash_while_interlock_held(directory: Path, host: ServingHost) -> None:
+    control = _Fixture(directory, host).control
+    with (
+        patch.object(os, "fstatvfs", return_value=SimpleNamespace(f_flag=os.ST_RDONLY)),
+        _acquire(control, False),
+    ):
+        os._exit(17)
 
-    # The child never communicates with a runtime and only writes fixture files.
-    child = multiprocessing.get_context("fork").Process(target=_crash)
+
+def test_crash_before_exit_keeps_the_prearmed_hold(owner_fixture: _Fixture) -> None:
+    # A fresh child inherits no lock or open descriptor and only writes fixture files.
+    child = multiprocessing.get_context("spawn").Process(
+        target=_crash_while_interlock_held, args=(owner_fixture.directory, owner_fixture.host)
+    )
     child.start()
     try:
         child.join(timeout=10)
@@ -208,6 +215,30 @@ def test_owner_path_and_state_tamper_denied(owner_fixture: _Fixture, tamper: str
     with pytest.raises(OllamaControlError), _acquire(owner_fixture.control, False):
         pytest.fail("tampered guard permitted serving")
     assert not owner_fixture.protection_exits
+
+
+def test_directory_under_unrelated_uid_is_untrusted(
+    owner_fixture: _Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent = owner_fixture.directory.parent.stat()
+    actual_fstat = os.fstat
+    unrelated_uid = os.geteuid() + 1
+
+    def spoof_parent_owner(fd: int) -> os.stat_result:
+        descriptor_stat = actual_fstat(fd)
+        if (descriptor_stat.st_dev, descriptor_stat.st_ino) != (parent.st_dev, parent.st_ino):
+            return descriptor_stat
+        fields = list(descriptor_stat)
+        fields[0] = 0o40755
+        fields[4] = unrelated_uid
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(os, "fstat", spoof_parent_owner)
+    with (
+        pytest.raises(OllamaControlError, match="ollama_owner_path_untrusted"),
+        _acquire(owner_fixture.control, False),
+    ):
+        pytest.fail("an unrelated owner could replace a trusted directory path")
 
 
 @pytest.mark.parametrize(
@@ -287,7 +318,12 @@ def test_verified_owner_drain_does_not_clear_failed_or_wrong_settlement(
     )
     assert result is BrokerStatus.DRAINED
     publisher.assert_called_with(_TARGET)
-    assert (owner_fixture.directory / "dispatch.state").read_bytes() == b"-\n"
+    assert (owner_fixture.directory / "dispatch.state").read_bytes().endswith(b":r\n")
+    with (
+        pytest.raises(OllamaControlError, match="ollama_owner_attempt_settled"),
+        _acquire(owner_fixture.new_control(), False),
+    ):
+        pytest.fail("a settled completion reached the matching owner protector again")
 
 
 def test_recovery_requires_verified_exact_replay_and_durable_broker_success(
@@ -339,6 +375,11 @@ def test_recovery_requires_verified_exact_replay_and_durable_broker_success(
         control.recover_uncertain(broker, _TARGET, recovery_id="recover-a", deadline=deadline)
         is BrokerStatus.RECOVERY_REPLAYED
     )
+    with (
+        pytest.raises(OllamaControlError, match="ollama_owner_attempt_settled"),
+        _acquire(owner_fixture.new_control(), False),
+    ):
+        pytest.fail("a recovered attempt reached the matching owner protector again")
 
 
 @pytest.mark.usefixtures("simulated_read_only")

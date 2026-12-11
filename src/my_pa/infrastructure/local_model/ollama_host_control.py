@@ -17,6 +17,7 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 from my_pa.domain.modeling.local_model_admission import Reason
@@ -39,7 +40,7 @@ from my_pa.infrastructure.persistence.local_model_admission import (
 _NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}")
 _HASH = re.compile(r"[a-f0-9]{64}")
 _FENCE = re.compile(r"[a-f0-9]{32}")
-_RECORD = re.compile(rb"[a-f0-9]{64}:(?:-|[a-f0-9]{64}:[a-f0-9]{64}:[pcr])\n")
+_RECORD = re.compile(rb"[a-f0-9]{64}:(?:-|[cr]:[a-f0-9]{64}:[a-f0-9]{64}:[pcr])\n")
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 _CREATE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -74,9 +75,10 @@ def _sealed_directory(path: Path) -> int:
     try:
         for name in path.parts[1:]:
             ancestor = os.fstat(fd)
-            world_writable = ancestor.st_mode & 0o022
+            trusted_owner = ancestor.st_uid in (0, os.geteuid())
+            writable_by_others = ancestor.st_mode & 0o022
             sticky_root = ancestor.st_uid == 0 and ancestor.st_mode & stat.S_ISVTX
-            if world_writable and not sticky_root:
+            if not trusted_owner or (writable_by_others and not sticky_root):
                 raise OllamaControlError("ollama_owner_path_untrusted")
             child = os.open(name, _DIRECTORY, dir_fd=fd)
             os.close(fd)
@@ -102,7 +104,7 @@ def _load(directory: int) -> bytes:
     fd = os.open(_STATE, _READ, dir_fd=directory)
     try:
         _owner_file(fd)
-        record = os.read(fd, 198)
+        record = os.read(fd, 200)
         if record != _IDLE and not _RECORD.fullmatch(record):
             raise OllamaControlError("ollama_owner_state_invalid")
         return record
@@ -135,6 +137,13 @@ def _fingerprint(target: DrainRecoveryTarget) -> bytes:
 
 def _operation_key(recovery_id: str) -> bytes:
     return hashlib.sha256(recovery_id.encode("ascii")).hexdigest().encode("ascii")
+
+
+def _operation_prefix(
+    fingerprint: bytes, purpose: Literal["completion", "recovery"], operation_id: str
+) -> bytes:
+    tag = b"c" if purpose == "completion" else b"r"
+    return fingerprint + b":" + tag + b":" + _operation_key(operation_id) + b":"
 
 
 def _proof_key(proof: VerifiedDrainRecovery) -> bytes:
@@ -241,6 +250,8 @@ class OllamaOwnerControl:
                 state = _load(directory)
                 if state != _IDLE and not state.endswith(b":r\n"):
                     raise OllamaControlError("ollama_owner_runtime_held")
+                if state.startswith(fingerprint + b":"):
+                    raise OllamaControlError("ollama_owner_attempt_settled")
                 if (
                     not expected.local
                     or expected.runtime != "0.24.0"
@@ -307,7 +318,7 @@ class OllamaOwnerControl:
         recovery_id: str,
         deadline: float,
         *,
-        record_recovery: bool,
+        purpose: Literal["completion", "recovery"],
     ) -> Iterator[VerifiedDrainRecovery | None]:
         fingerprint = self._match_target(target)
         prior = _load(directory)
@@ -316,6 +327,11 @@ class OllamaOwnerControl:
             or not _NAME.fullmatch(recovery_id)
             or not prior.startswith(fingerprint + b":")
         ):
+            yield None
+            return
+        operation = _operation_prefix(fingerprint, purpose, recovery_id)
+        prearmed = fingerprint + b":-\n"
+        if prior != prearmed and not prior.startswith(operation):
             yield None
             return
         remaining(deadline)
@@ -333,12 +349,11 @@ class OllamaOwnerControl:
             ):
                 yield None
                 return
-            proved = fingerprint + b":" + _operation_key(recovery_id) + b":" + _proof_key(proof)
-            resolving = record_recovery and prior != proved + b":r\n"
-            pending = (fingerprint + b":-\n", proved + b":p\n", proved + b":c\n")
-            if prior not in pending and (not record_recovery or prior != proved + b":r\n"):
+            proved = operation + _proof_key(proof)
+            if prior not in (prearmed, proved + b":p\n", proved + b":c\n", proved + b":r\n"):
                 yield None
                 return
+            resolving = prior != proved + b":r\n"
             if resolving:
                 _store(directory, proved + b":p\n")
             remaining(deadline)
@@ -356,7 +371,7 @@ class OllamaOwnerControl:
         """Broker verifier. A durable proof marker remains if commit is ambiguous."""
         with (
             self._locked() as directory,
-            self._verified(directory, target, recovery_id, deadline, record_recovery=True) as proof,
+            self._verified(directory, target, recovery_id, deadline, purpose="recovery") as proof,
         ):
             yield proof
 
@@ -376,7 +391,7 @@ class OllamaOwnerControl:
         if result is BrokerStatus.RECOVERED or result is BrokerStatus.RECOVERY_REPLAYED:
             with self._locked() as directory:
                 state = _load(directory)
-                operation = fingerprint + b":" + _operation_key(recovery_id) + b":"
+                operation = _operation_prefix(fingerprint, "recovery", recovery_id)
                 if state.startswith(operation):
                     if state.endswith(b":c\n"):
                         # Permit exact response-loss replay without retaining
@@ -399,16 +414,27 @@ class OllamaOwnerControl:
         """Settle the exact attempt via the trusted, already-wired broker callback.
 
         The callback publishes only through the existing fenced receipt path
-        and returns success after that transaction commits. This method never
-        creates or publishes a result.
+        and returns success after that transaction commits. The authenticated
+        completion identity stays committed across both rollover and cleanup
+        error. An exact replay can recheck the commitment but cannot publish
+        a second result.
         """
         with self._locked() as directory:
             with self._verified(
-                directory, target, completion_id, deadline, record_recovery=False
+                directory, target, completion_id, deadline, purpose="completion"
             ) as proof:
                 if proof is None:
                     return BrokerStatus.RECOVERY_UNVERIFIED
                 result = settle(target)
             if result is BrokerStatus.DRAINED or result is BrokerStatus.REPLAYED:
-                _store(directory, _IDLE)
+                state = _load(directory)
+                operation = _operation_prefix(
+                    self._match_target(target), "completion", completion_id
+                )
+                if not state.startswith(operation):
+                    raise OllamaControlError("ollama_owner_completion_host_held")
+                if state.endswith(b":c\n"):
+                    _store(directory, state[:-2] + b"r\n")
+                elif not state.endswith(b":r\n"):
+                    raise OllamaControlError("ollama_owner_completion_host_held")
             return result

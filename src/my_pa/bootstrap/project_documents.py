@@ -134,6 +134,7 @@ def status_payload(status: ProjectStatus) -> dict[str, object]:
         "current_join": coverage(status.current_join),
         "current_files": status.current_files,
         "presence": dict(sorted(status.presence.items())),
+        "content": coverage(status.content),
     }
 
 

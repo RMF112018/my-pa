@@ -1,12 +1,14 @@
-"""WP-PDI-1: native admission of Project Document Intelligence publications (PDI-PLAT-01-06).
+"""WP-PDI-1/2: native admission of Project Document Intelligence publications (PDI-PLAT-01-08).
 
-The producer publishes immutable INDEX and ENRICHMENT generations into the files
-workspace under a registered project root and commits one small current pointer
-per kind (PDI-PUB v1.0.0). This service observes those pointers, validates the
-exact bytes they name, and admits them into the `knowledge.project_document_*`
-catalog. It reads through the composed `FileWorkspaceStore` (the same contained,
-version-pinned store the other cycles steps read), never a host path, and it
-never writes the workspace. It calls no model.
+The producer publishes immutable INDEX, ENRICHMENT and CONTENT generations into
+the files workspace under a registered project root and commits one small current
+pointer per kind (PDI-PUB v1.0.0): `INDEX/CURRENT/publication.json`,
+`ENRICHMENT/CURRENT/publication.json` and `CONTENT/manifest.json`. This
+service observes those pointers, validates the exact bytes they name, and admits
+them into the `knowledge.project_document_*` catalog. It reads through the
+composed `FileWorkspaceStore` (the same contained, version-pinned store the other
+cycles steps read), never a host path, and it never writes the workspace. It
+calls no model.
 
 **Registration** (`register`, PLAT-01). A (Principal, project) registration
 names the workspace and project root; the root's `registry.json` must validate,
@@ -56,9 +58,28 @@ goes on. Per unit:
 The admission of a generation already stored (a dependency becoming current)
 re-reads no payload: its stored envelope digest must equal the pointer's.
 
+**CONTENT** (WP-PDI-2, PLAT-07/08) uses the same unit, lock, backoff and
+failure isolation, after ENRICHMENT in the pass. A CONTENT generation names its
+capture INDEX (admitted `dependency_only` when absent, never activated) and its
+predecessor content generation (none for the first). Validation walks the
+predecessors back to the active CONTENT head (`content.resolve_chain`: a fork,
+a cycle, a gap or more than `max_chain_depth` unadmitted generations fails the
+unit and keeps the good head), then validates each generation oldest first:
+the delta rows, every newly referenced object (metadata, version key, payload
+digest, bounded gzip passages, classification), every existing object a row
+binds by its stored metadata digest, that each new object's exact source
+version was observed in the capture INDEX, and that no source version carries
+two source hashes. One transaction stores the new generations and applies their
+deltas in chain order (`SqlProjectDocumentStore.activate` with `chain`). Only
+the objects the deltas name are read or touched: nothing rescans prior content.
+The CONTENT head never moves the INDEX or ENRICHMENT heads.
+
 **Status** (`status`) answers, per kind, the observed pointer, the active and
-dependency ids, the readiness and the durable attempt state, and the coverage of
-the dependency join and the active-index rejoin.
+dependency ids, the readiness and the durable attempt state, the coverage of
+the dependency join and the active-index rejoin, and the CONTENT head, chain
+depth, object, current and coverage figures. `current_passages` and
+`historical_passages` are the internal evidence reads WP-PDI-3 exposes;
+`withhold` is the operator's sticky `access_revoked` / `out_of_scope`.
 
 Counts and codes only leave this module; never a path, a name or a row.
 """
@@ -67,7 +88,7 @@ from __future__ import annotations
 
 import hashlib
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -81,18 +102,24 @@ from my_pa.contracts.ports import (
 from my_pa.domain.files.errors import FilesDomainError, FilesRefusal
 from my_pa.domain.files.versions import EntryKind
 from my_pa.domain.files.vocabulary import FilesReason
-from my_pa.domain.project_documents import contract
+from my_pa.domain.project_documents import content, contract
 from my_pa.domain.project_documents.catalog import (
     ActivationOutcome,
     AdmissionRecord,
+    ContentGeneration,
+    ContentObject,
+    ContentStatus,
     CoverageCounts,
     Head,
     KindState,
+    KnownObject,
+    PassageEvidence,
     PointerRef,
     PointerState,
     Registration,
     ValidatedGeneration,
 )
+from my_pa.domain.project_documents.content import ContentLimits, ObjectIdentity
 from my_pa.domain.project_documents.contract import (
     ContractError,
     ContractFailure,
@@ -123,10 +150,18 @@ DEFAULT_MAX_UNIT_BYTES: Final = 512 * 1024 * 1024
 DEFAULT_MAX_UNITS: Final = 20
 #: A pointer is a few hundred bytes; anything past this is not one.
 MAX_POINTER_BYTES: Final = 64 * 1024
-#: Kinds in pass order: an INDEX goes first so a same-pass ENRICHMENT rejoins it.
-KIND_ORDER: Final = (PublicationKind.INDEX, PublicationKind.ENRICHMENT)
+#: Kinds in pass order: an INDEX goes first so a same-pass ENRICHMENT rejoins it
+#: and a same-pass CONTENT finds its capture INDEX already admitted.
+KIND_ORDER: Final = (PublicationKind.INDEX, PublicationKind.ENRICHMENT, PublicationKind.CONTENT)
 
-_KIND_DIR: Final = {PublicationKind.INDEX: "INDEX", PublicationKind.ENRICHMENT: "ENRICHMENT"}
+#: Each kind's current pointer, relative to the project root (PDI-PUB section 3).
+POINTER_PATHS: Final = {
+    PublicationKind.INDEX: "INDEX/CURRENT/publication.json",
+    PublicationKind.ENRICHMENT: "ENRICHMENT/CURRENT/publication.json",
+    PublicationKind.CONTENT: "CONTENT/manifest.json",
+}
+#: Operator withholding states (`withhold`).
+WITHHOLD_STATES: Final = frozenset({"access_revoked", "out_of_scope"})
 #: A pointer the workspace refuses to address as a plain file (a symlink or other
 #: non-regular entry on its path): a durable `pointer_unsafe` failure.
 _UNSAFE_POINTER_REASONS: Final = frozenset(
@@ -238,7 +273,57 @@ class ProjectDocumentStore(Protocol):
         pointer: PointerRef,
         recheck: Callable[[], bool],
         now: datetime,
+        chain: Sequence[str] = (),
     ) -> ActivationOutcome: ...
+
+    def content_objects(
+        self, principal_id: str, project_id: str, version_keys: Iterable[str]
+    ) -> dict[str, KnownObject]: ...
+
+    def content_source_hashes(
+        self, principal_id: str, project_id: str, identities: Iterable[ObjectIdentity]
+    ) -> dict[ObjectIdentity, set[str]]: ...
+
+    def observed_files(
+        self,
+        principal_id: str,
+        project_id: str,
+        admission_id: str,
+        identities: Iterable[ObjectIdentity],
+    ) -> set[ObjectIdentity]: ...
+
+    def withhold(
+        self,
+        principal_id: str,
+        project_id: str,
+        drive_id: str,
+        item_id: str,
+        presence: str,
+        now: datetime,
+    ) -> bool: ...
+
+    def current_passages(
+        self,
+        principal_id: str,
+        project_id: str,
+        *,
+        drive_id: str | None = None,
+        item_id: str | None = None,
+        selected_only: bool = True,
+        limit: int = 100,
+    ) -> list[PassageEvidence]: ...
+
+    def historical_passages(
+        self, principal_id: str, project_id: str, version_key: str, *, limit: int = 100
+    ) -> list[PassageEvidence]: ...
+
+    def content_status(self, principal_id: str, project_id: str) -> ContentStatus: ...
+
+    def checkpoint(self, principal_id: str, project_id: str, now: datetime) -> str | None: ...
+
+    def rebuild_content(
+        self, principal_id: str, project_id: str, *, from_checkpoint: bool, now: datetime
+    ) -> int: ...
 
     def coverage(
         self,
@@ -301,6 +386,8 @@ class AdmissionSettings:
     max_units: int = DEFAULT_MAX_UNITS
     retry_base_seconds: int = 900
     retry_max_seconds: int = 86_400
+    #: CONTENT bounds: decompression, rows, ratio, delta rows and chain walk.
+    content: ContentLimits = field(default_factory=ContentLimits)
 
 
 @dataclass(frozen=True, slots=True)
@@ -346,6 +433,7 @@ class ProjectStatus:
     current_join: CoverageCounts | None
     current_files: int
     presence: Mapping[str, int] = field(default_factory=dict)
+    content: ContentStatus | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -375,7 +463,7 @@ class _Unit:
 
     @property
     def pointer_path(self) -> str:
-        return self.path(f"{_KIND_DIR[self.kind]}/CURRENT/publication.json")
+        return self.path(POINTER_PATHS[self.kind])
 
 
 def _readiness(state: KindState, head: Head | None) -> str:
@@ -684,26 +772,25 @@ class ProjectDocumentAdmission:
             with self._sessions() as session:
                 session.record_success(unit.principal, unit.project_id, unit.kind, unit.now)
             return "unchanged"
-        generation: ValidatedGeneration | None = None
-        dependency_id: str | None = None
+        generations: list[tuple[ValidatedGeneration, str | None]] = []
         if existing is None:
             try:
-                generation, dependency_id = self._validate(unit, registry, registry_bytes, pointer)
+                generations = self._validate(unit, registry, registry_bytes, pointer, active)
             except _UnitFailureError as failure:
                 raise _UnitFailureError(failure.code, pointer.publication_id) from None
         try:
             with self._sessions() as session:
-                admission_id = (
-                    existing.admission_id
-                    if existing is not None
-                    else session.insert_admission(
+                stored = [
+                    session.insert_admission(
                         unit.principal,
                         unit.project_id,
-                        generation,  # type: ignore[arg-type]
+                        generation,
                         dependency_admission_id=dependency_id,
                         now=unit.now,
                     )
-                )
+                    for generation, dependency_id in generations
+                ]
+                admission_id = existing.admission_id if existing is not None else stored[-1]
                 outcome = session.activate(
                     unit.principal,
                     unit.project_id,
@@ -713,6 +800,7 @@ class ProjectDocumentAdmission:
                     pointer=ref,
                     recheck=lambda: self._unmoved(unit, entry),
                     now=unit.now,
+                    chain=tuple(stored) if unit.kind is PublicationKind.CONTENT else (),
                 )
                 if outcome is ActivationOutcome.OLDER_THAN_ACTIVE:
                     # History only (PDI-PUB section 9): the generation stays stored
@@ -882,8 +970,14 @@ class ProjectDocumentAdmission:
     # --- validation ---------------------------------------------------------------
 
     def _validate(
-        self, unit: _Unit, registry: Registry, registry_bytes: bytes, pointer: contract.Pointer
-    ) -> tuple[ValidatedGeneration, str | None]:
+        self,
+        unit: _Unit,
+        registry: Registry,
+        registry_bytes: bytes,
+        pointer: contract.Pointer,
+        active: str | None,
+    ) -> list[tuple[ValidatedGeneration, str | None]]:
+        """Every generation to store, oldest first, each with its dependency admission."""
         with _contract():
             envelope, path, data = self._envelope(
                 unit,
@@ -894,8 +988,10 @@ class ProjectDocumentAdmission:
                 pointer.publication_sha256,
             )
             if unit.kind is PublicationKind.INDEX:
-                return self._index(unit, registry, envelope, path, data), None
-        return self._enrichment(unit, registry, registry_bytes, envelope, path, data)
+                return [(self._index(unit, registry, envelope, path, data), None)]
+        if unit.kind is PublicationKind.CONTENT:
+            return self._content(unit, registry, registry_bytes, (envelope, path, data), active)
+        return [self._enrichment(unit, registry, registry_bytes, envelope, path, data)]
 
     def _index(
         self,
@@ -1091,6 +1187,352 @@ class ProjectDocumentAdmission:
         if not ok:
             raise ContractError(ContractFailure.ARTIFACT_MALFORMED)
 
+    # --- CONTENT (WP-PDI-2) -------------------------------------------------------
+
+    def _content(
+        self,
+        unit: _Unit,
+        registry: Registry,
+        registry_bytes: bytes,
+        target: tuple[contract.Envelope, str, bytes],
+        active: str | None,
+    ) -> list[tuple[ValidatedGeneration, str | None]]:
+        """Resolve the chain from the active head to `target`, then validate it oldest first."""
+        limits = self._settings.content
+        envelopes: dict[str, tuple[contract.Envelope, str, bytes]] = {
+            target[0].publication_id: target
+        }
+
+        def predecessor_of(publication: str) -> str | None:
+            if publication not in envelopes:
+                try:
+                    with _contract("dependency_"):
+                        envelopes[publication] = self._envelope(
+                            unit,
+                            PublicationKind.CONTENT,
+                            registry,
+                            registry_bytes,
+                            publication,
+                            None,
+                        )
+                except _UnitFailureError as failure:
+                    # A predecessor that is not there is a gap in the chain.
+                    gap = failure.code == "dependency_artifact_absent"
+                    raise _UnitFailureError("chain_gap" if gap else failure.code) from None
+            dependencies = envelopes[publication][0].dependencies
+            return next((d for d in dependencies if d.startswith("cnt_")), None)
+
+        def admitted(publication: str) -> bool:
+            with self._sessions() as session:
+                found = session.admission(
+                    unit.principal, unit.project_id, PublicationKind.CONTENT, publication
+                )
+            return found is not None
+
+        with _contract():
+            order = content.resolve_chain(
+                target[0].publication_id,
+                predecessor_of,
+                head=active,
+                admitted=admitted,
+                max_depth=limits.max_chain_depth,
+            )
+        known: dict[str, KnownObject] = {}
+        validated: list[tuple[ValidatedGeneration, str | None]] = []
+        for publication in order:
+            envelope, path, data = envelopes[publication]
+            generation, dependency = self._content_generation(
+                unit, registry, registry_bytes, envelope, path, data, known
+            )
+            validated.append((generation, dependency))
+        return validated
+
+    def _content_generation(
+        self,
+        unit: _Unit,
+        registry: Registry,
+        registry_bytes: bytes,
+        envelope: contract.Envelope,
+        path: str,
+        data: bytes,
+        known: dict[str, KnownObject],
+    ) -> tuple[ValidatedGeneration, str]:
+        """One CONTENT generation: delta, new objects, bindings to existing ones, sources.
+
+        `known` carries the objects earlier generations of the same walk
+        introduced; it is extended with this generation's.
+        """
+        limits = self._settings.content
+        failure = ContractFailure
+        with _contract():
+            delta_ref = envelope.artifact(contract.CONTENT_DELTA)
+            if delta_ref is None:  # the allowlist requires it; never reached
+                raise ContractError(failure.ARTIFACT_MISSING_REQUIRED)
+            rows = content.delta_rows(self._artifact(unit, delta_ref), registry, limits)
+            if delta_ref.rows != len(rows):
+                raise ContractError(failure.COUNT_MISMATCH)
+            per_library: dict[str, Counter[str]] = {}
+            for row in rows:
+                per_library.setdefault(row.library, Counter())[row.operation] += 1
+            if set(per_library) - set(envelope.libraries):
+                raise ContractError(failure.LIBRARY_SCOPE_MISMATCH)
+            for side, declared in envelope.libraries.items():
+                counts = declared["counts"]
+                declared_rows = counts.get("rows") if isinstance(counts, dict) else None
+                if declared_rows is not None and declared_rows != sum(
+                    per_library.get(side, Counter()).values()
+                ):
+                    raise ContractError(failure.COUNT_MISMATCH)
+        index_publication = next(d for d in envelope.dependencies if d.startswith("idx_"))
+        predecessor = next((d for d in envelope.dependencies if d.startswith("cnt_")), None)
+        dependency = self._dependency(unit, registry, registry_bytes, index_publication)
+        with _contract():
+            for side, declared in envelope.libraries.items():
+                digest = declared["item_index_sha256"]
+                if digest is not None and digest != dependency.libraries.get(side, {}).get(
+                    "item_index_sha256"
+                ):
+                    raise ContractError(failure.DEPENDENCY_INVALID)
+            if (
+                envelope.source_manifest_sha256 is not None
+                and envelope.source_manifest_sha256 != dependency.source_manifest_sha256
+            ):
+                raise ContractError(failure.DEPENDENCY_INVALID)
+            objects = self._content_objects(unit, registry, envelope, index_publication)
+            new = {found.metadata.version_key: found for found in objects}
+            if set(new) & set(known):
+                raise ContractError(failure.OBJECT_MISMATCH)
+            referenced = {
+                parsed[2]
+                for row in rows
+                if row.metadata_path is not None
+                and (parsed := contract.content_object_name(row.metadata_path[8:])) is not None
+            }
+            with self._sessions() as session:
+                stored = session.content_objects(
+                    unit.principal, unit.project_id, (referenced | set(new)) - set(known)
+                )
+            # Re-published payloads of a stored object must be that object, byte for byte.
+            if any(
+                key in stored and stored[key].metadata_sha256 != found.metadata_sha256
+                for key, found in new.items()
+            ):
+                raise ContractError(failure.OBJECT_MISMATCH)
+            version_keys: list[str | None] = []
+            upserted: set[str] = set()
+            for row in rows:
+                if row.metadata_path is None:
+                    version_keys.append(None)
+                    continue
+                parsed = contract.content_object_name(row.metadata_path[8:])
+                if parsed is None:  # `delta_rows` checked the shape; never reached
+                    raise ContractError(failure.DELTA_INVALID)
+                key = parsed[2]
+                if key in new:
+                    found = new[key]
+                    bound = (found.metadata_path, found.metadata_sha256, found.metadata.identity)
+                elif key in known or key in stored:
+                    other = known.get(key) or stored[key]
+                    bound = (other.metadata_path, other.metadata_sha256, other.identity)
+                else:
+                    raise ContractError(failure.OBJECT_UNKNOWN)
+                if bound != (row.metadata_path, row.metadata_sha256, row.identity):
+                    raise ContractError(failure.OBJECT_MISMATCH)
+                if row.operation == "upsert":
+                    upserted.add(key)
+                version_keys.append(key)
+            if set(new) - upserted:
+                raise ContractError(failure.ARTIFACT_UNREFERENCED)
+            identities = {found.metadata.identity for found in objects}
+            with self._sessions() as session:
+                observed = session.observed_files(
+                    unit.principal, unit.project_id, dependency.admission_id, identities
+                )
+                hashes = session.content_source_hashes(unit.principal, unit.project_id, identities)
+            if identities - observed:
+                raise ContractError(failure.SOURCE_VERSION_UNKNOWN)
+            for other in known.values():
+                hashes.setdefault(other.identity, set()).add(other.source_sha256)
+            for found in objects:
+                hashes.setdefault(found.metadata.identity, set()).add(found.metadata.source_sha256)
+            if any(len(values) > 1 for values in hashes.values()):
+                raise ContractError(failure.SOURCE_VERSION_CONFLICT)
+        for found in objects:
+            known[found.metadata.version_key] = KnownObject(
+                version_key=found.metadata.version_key,
+                metadata_path=found.metadata_path,
+                metadata_sha256=found.metadata_sha256,
+                identity=found.metadata.identity,
+                source_sha256=found.metadata.source_sha256,
+            )
+        library_counts = {
+            side: {
+                "rows": sum(counter.values()),
+                "upserts": counter["upsert"],
+                "invalidations": counter["invalidate"],
+            }
+            for side, counter in sorted(per_library.items())
+        }
+        return (
+            ValidatedGeneration(
+                kind=PublicationKind.CONTENT,
+                envelope=envelope,
+                envelope_path=path,
+                envelope_sha256=contract.sha256_hex(data),
+                envelope_bytes=len(data),
+                counts={
+                    "libraries": library_counts,
+                    "objects": len(objects),
+                    "passages": sum(len(found.passages) for found in objects),
+                },
+                totals={"rows": len(rows), "items": len(objects)},
+                content=ContentGeneration(
+                    rows=rows,
+                    version_keys=tuple(version_keys),
+                    objects=tuple(objects),
+                    index_publication_id=index_publication,
+                    predecessor_publication_id=predecessor,
+                ),
+            ),
+            dependency.admission_id,
+        )
+
+    def _content_objects(
+        self,
+        unit: _Unit,
+        registry: Registry,
+        envelope: contract.Envelope,
+        index_publication: str,
+    ) -> list[ContentObject]:
+        """Every object folder the envelope's artifacts introduce, read and validated."""
+        limits = self._settings.content
+        failure = ContractFailure
+        folders: dict[str, dict[str, contract.ArtifactRef]] = {}
+        for ref in envelope.artifacts:
+            if ref.name == contract.CONTENT_DELTA:
+                continue
+            parsed = contract.content_object_name(ref.name)
+            if parsed is None:  # the envelope parser checked the shape; never reached
+                raise ContractError(failure.ARTIFACT_UNSAFE)
+            side, segment, key, file = parsed
+            folders.setdefault(f"LIBRARIES/{side}/{segment}/{key}", {})[file] = ref
+        objects: list[ContentObject] = []
+        for directory, files in sorted(folders.items()):
+            metadata_ref = files.get(content.METADATA)
+            if metadata_ref is None:
+                raise ContractError(failure.ARTIFACT_MISSING_REQUIRED)
+            if metadata_ref.bytes > contract.MAX_JSON_BYTES:
+                raise ContractError(failure.ARTIFACT_TOO_LARGE)
+            metadata_bytes = self._artifact(unit, metadata_ref)
+            meta = content.metadata(metadata_bytes, registry, directory=directory)
+            if set(files) != {content.METADATA} | {a.name for a in meta.artifacts}:
+                raise ContractError(failure.OBJECT_MISMATCH)
+            for artifact in meta.artifacts:
+                ref = files[artifact.name]
+                if (ref.bytes, ref.sha256) != (artifact.bytes, artifact.sha256):
+                    raise ContractError(failure.OBJECT_MISMATCH)
+            passages_ref = files[content.PASSAGES]
+            raw = content.gunzip_bounded(self._artifact(unit, passages_ref), limits)
+            unit.charge(len(raw), self._settings.max_unit_bytes)
+            found = content.passages_from_jsonl(raw, meta, limits)
+            declared = meta.artifact(content.PASSAGES)
+            if any(
+                rows is not None and rows != len(found)
+                for rows in (passages_ref.rows, None if declared is None else declared.rows)
+            ):
+                raise ContractError(failure.COUNT_MISMATCH)
+            labelled = None
+            labelled_sha = None
+            classification_ref = files.get(content.CLASSIFICATION)
+            if classification_ref is not None:
+                if classification_ref.bytes > contract.MAX_JSON_BYTES * 16:
+                    raise ContractError(failure.ARTIFACT_TOO_LARGE)
+                labelled = content.classification(
+                    self._artifact(unit, classification_ref), meta, found
+                )
+                labelled_sha = classification_ref.sha256
+            objects.append(
+                ContentObject(
+                    metadata=meta,
+                    metadata_path=metadata_ref.path,
+                    metadata_sha256=metadata_ref.sha256,
+                    metadata_bytes=metadata_ref.bytes,
+                    passages=found,
+                    classification=labelled,
+                    classification_sha256=labelled_sha,
+                    capture_index_publication_id=index_publication,
+                )
+            )
+        return objects
+
+    # --- CONTENT reads and operator actions (internal; WP-PDI-3 exposes the reads) ----
+
+    def withhold(
+        self, principal_id: str, project_id: str, drive_id: str, item_id: str, presence: str
+    ) -> None:
+        """Withhold one item (`access_revoked` / `out_of_scope`): sticky, current and history."""
+        if presence not in WITHHOLD_STATES:
+            raise RegistrationRefusedError("invalid_presence")
+        with self._sessions() as session:
+            if session.registration(principal_id, project_id) is None:
+                raise RegistrationRefusedError("not_found")
+            if not session.withhold(
+                principal_id, project_id, drive_id, item_id, presence, self._clock()
+            ):
+                raise RegistrationRefusedError("not_found")
+
+    def current_passages(
+        self,
+        principal_id: str,
+        project_id: str,
+        *,
+        drive_id: str | None = None,
+        item_id: str | None = None,
+        selected_only: bool = True,
+        limit: int = 100,
+    ) -> list[PassageEvidence]:
+        """Current captured passages (`source_passage_as_captured`), query-guarded."""
+        with self._sessions() as session:
+            if session.registration(principal_id, project_id) is None:
+                raise RegistrationRefusedError("not_found")
+            return session.current_passages(
+                principal_id,
+                project_id,
+                drive_id=drive_id,
+                item_id=item_id,
+                selected_only=selected_only,
+                limit=max(1, min(limit, 1000)),
+            )
+
+    def historical_passages(
+        self, principal_id: str, project_id: str, version_key: str, *, limit: int = 100
+    ) -> list[PassageEvidence]:
+        """One object's passages by explicit request, labelled `historical`."""
+        with self._sessions() as session:
+            if session.registration(principal_id, project_id) is None:
+                raise RegistrationRefusedError("not_found")
+            return session.historical_passages(
+                principal_id, project_id, version_key, limit=max(1, min(limit, 1000))
+            )
+
+    def checkpoint(self, principal_id: str, project_id: str) -> str | None:
+        """Write a native CONTENT checkpoint at the head now (operator / maintenance)."""
+        with self._sessions() as session:
+            if session.registration(principal_id, project_id) is None:
+                raise RegistrationRefusedError("not_found")
+            return session.checkpoint(principal_id, project_id, self._clock())
+
+    def rebuild_content(
+        self, principal_id: str, project_id: str, *, from_checkpoint: bool = True
+    ) -> int:
+        """Recovery: replay the stored chain into the states and rebuild current content."""
+        with self._sessions() as session:
+            if session.registration(principal_id, project_id) is None:
+                raise RegistrationRefusedError("not_found")
+            return session.rebuild_content(
+                principal_id, project_id, from_checkpoint=from_checkpoint, now=self._clock()
+            )
+
     # --- status -------------------------------------------------------------------
 
     def status(self, principal_id: str, project_id: str) -> ProjectStatus:
@@ -1170,4 +1612,9 @@ class ProjectDocumentAdmission:
                 current_join=current_join,
                 current_files=session.current_count(principal_id, project_id),
                 presence=session.presence_counts(principal_id, project_id),
+                content=(
+                    session.content_status(principal_id, project_id)
+                    if PublicationKind.CONTENT in states
+                    else None
+                ),
             )

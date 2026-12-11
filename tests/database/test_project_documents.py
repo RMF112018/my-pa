@@ -247,6 +247,7 @@ def test_registration_validates_the_registry_and_starts_every_kind_disabled(scen
     assert {kind: value.enabled for kind, value in status.kinds.items()} == {
         INDEX: False,
         ENRICHMENT: False,
+        PublicationKind.CONTENT: False,
     }
     _publish_base(scene)
     assert scene.settle() == Counter()  # nothing enabled: no unit visited

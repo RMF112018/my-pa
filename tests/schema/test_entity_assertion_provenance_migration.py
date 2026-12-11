@@ -444,6 +444,15 @@ def test_downgrading_one_step_removes_exactly_these_two_tables(migrated_engine: 
         "project_document_items",
         "project_document_enrichment_rows",
         "project_document_current",
+        "project_document_content_objects",
+        "project_document_content_passages",
+        "project_document_content_observations",
+        "project_document_content_deltas",
+        "project_document_content_chain",
+        "project_document_content_states",
+        "project_document_content_checkpoints",
+        "project_document_content_checkpoint_states",
+        "project_document_content_current",
     }
     assert {
         "entities",

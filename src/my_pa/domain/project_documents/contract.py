@@ -47,6 +47,7 @@ from typing import Any, Final
 
 __all__ = [
     "CONTENT_CATEGORIES",
+    "CONTENT_DELTA",
     "COUNT_KEYS",
     "ENRICHMENT_CATEGORIES",
     "ENRICHMENT_HEADER",
@@ -65,11 +66,14 @@ __all__ = [
     "Registry",
     "canonical_json",
     "classify_enrichment",
+    "content_object_dir",
+    "content_object_name",
     "enrichment_counts",
     "enrichment_rows",
     "envelope",
     "expected_artifacts",
     "index_rows",
+    "item_segment",
     "load_json",
     "parse_utc",
     "pointer",
@@ -222,6 +226,25 @@ class ContractFailure(StrEnum):
     DEPENDENCY_ABSENT = "dependency_absent"
     FIELD_TOO_LONG = "field_too_long"
     INVALID_FIELD = "invalid_field"
+    # CONTENT (WP-PDI-2).
+    DELTA_INVALID = "delta_invalid"
+    METADATA_INVALID = "metadata_invalid"
+    PASSAGE_INVALID = "passage_invalid"
+    CLASSIFICATION_INVALID = "classification_invalid"
+    VERSION_KEY_MISMATCH = "version_key_mismatch"
+    PAYLOAD_MISMATCH = "payload_mismatch"
+    OBJECT_MISMATCH = "object_mismatch"
+    OBJECT_UNKNOWN = "object_unknown"
+    ARTIFACT_UNREFERENCED = "artifact_unreferenced"
+    GZIP_INVALID = "gzip_invalid"
+    CONTENT_TOO_LARGE = "content_too_large"
+    DUPLICATE_LOCATOR = "duplicate_locator"
+    EVIDENCE_UNLOCATED = "evidence_unlocated"
+    SOURCE_VERSION_UNKNOWN = "source_version_unknown"
+    SOURCE_VERSION_CONFLICT = "source_version_conflict"
+    CHAIN_FORK = "chain_fork"
+    CHAIN_CYCLE = "chain_cycle"
+    CHAIN_TOO_DEEP = "chain_too_deep"
 
 
 class ContractError(ValueError):
@@ -238,13 +261,18 @@ def _require(condition: bool, code: ContractFailure) -> None:
 
 
 class PublicationKind(StrEnum):
-    """The publication kinds this consumer admits. CONTENT joins in WP-PDI-2."""
+    """The publication kinds this consumer admits (CONTENT since WP-PDI-2)."""
 
     INDEX = "index"
     ENRICHMENT = "enrichment"
+    CONTENT = "content"
 
 
-_PREFIX: Final = {PublicationKind.INDEX: "idx", PublicationKind.ENRICHMENT: "enr"}
+_PREFIX: Final = {
+    PublicationKind.INDEX: "idx",
+    PublicationKind.ENRICHMENT: "enr",
+    PublicationKind.CONTENT: "cnt",
+}
 
 
 def sha256_hex(data: bytes) -> str:
@@ -600,6 +628,96 @@ def pointer(data: bytes, kind: PublicationKind, reg: Registry) -> Pointer:
     )
 
 
+# --- CONTENT object names (PDI-PUB section 4 and 5.3) ------------------------------
+
+#: The delta's logical name; it lives in its publication folder.
+CONTENT_DELTA: Final = "content-delta.jsonl"
+#: The files one content object folder may hold.
+CONTENT_OBJECT_FILES: Final = frozenset(
+    {"metadata.json", "passages.jsonl.gz", "classification.json"}
+)
+_CONTENT_LIBRARIES: Final = "LIBRARIES/"
+#: An item id used verbatim as its path segment: a safe ASCII identifier that
+#: cannot be mistaken for the escaped form (`i_` + SHA-256).
+_SAFE_SEGMENT: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+_VERSION_KEY: Final = re.compile(r"v_[0-9a-f]{64}")
+_OBJECT_NAME: Final = re.compile(
+    r"LIBRARIES/(Team|Shared|Precon)/(i_[0-9a-f]{64}|[A-Za-z0-9][A-Za-z0-9_-]{0,127})/"
+    r"(v_[0-9a-f]{64})/(metadata\.json|passages\.jsonl\.gz|classification\.json)"
+)
+
+
+def item_segment(item_id: str) -> str:
+    """The item's path segment: the id itself when a safe ASCII identifier, else `i_`+SHA-256.
+
+    An id that already starts `i_` is always escaped, so the two forms never collide.
+    """
+    if _SAFE_SEGMENT.fullmatch(item_id) and not item_id.startswith("i_"):
+        return item_id
+    return "i_" + sha256_hex(item_id.encode("utf-8"))
+
+
+def content_object_dir(side: str, item_id: str, version_key: str) -> str:
+    """The logical folder of one content object: `LIBRARIES/<side>/<item-segment>/<version_key>`."""
+    return f"LIBRARIES/{side}/{item_segment(item_id)}/{version_key}"
+
+
+def content_object_name(name: str) -> tuple[str, str, str, str] | None:
+    """`(side, segment, version_key, file)` of a well-formed object logical name, else `None`."""
+    match = _OBJECT_NAME.fullmatch(name)
+    if match is None:
+        return None
+    side, segment, version_key, file = match.groups()
+    return side, segment, version_key, file
+
+
+def _content_artifacts(
+    value: object, prefix: str, reg: Registry, code: ContractFailure
+) -> tuple[ArtifactRef, ...]:
+    """A CONTENT envelope's artifacts: the delta in its folder, objects under `CONTENT/`.
+
+    Logical names are exact: `content-delta.jsonl`, or
+    `LIBRARIES/<side>/<item-segment>/<version_key>/<file>` of a registered side;
+    `path` is the publication folder plus the delta's name, or `CONTENT/` plus an
+    object's name. Anything else is `artifact_unknown` or `artifact_unsafe`.
+    """
+    if not isinstance(value, list) or not value:
+        raise ContractError(code)
+    keys = frozenset({"name", "path", "bytes", "sha256", "rows"})
+    refs: list[ArtifactRef] = []
+    names: set[str] = set()
+    for item in value:
+        raw = _obj(item, keys, frozenset(), code)
+        name = _str(raw["name"], code)
+        path = _str(raw["path"], code)
+        _require(len(name) >= 1 and len(path) >= 1, code)
+        ref = ArtifactRef(
+            name=name,
+            path=path,
+            bytes=_int(raw["bytes"], code),
+            sha256=_str(raw["sha256"], code, _HEX64),
+            rows=None if raw["rows"] is None else _int(raw["rows"], code),
+        )
+        _require(name not in names, ContractFailure.ARTIFACT_UNSAFE)
+        names.add(name)
+        if name == CONTENT_DELTA:
+            _require(path == f"{prefix}/{name}", ContractFailure.ARTIFACT_UNSAFE)
+        elif name.startswith(_CONTENT_LIBRARIES):
+            parsed = content_object_name(name)
+            if parsed is None:
+                raise ContractError(ContractFailure.ARTIFACT_UNSAFE)
+            _require(parsed[0] in reg.libraries, ContractFailure.LIBRARY_SCOPE_MISMATCH)
+            _require(path == f"CONTENT/{name}", ContractFailure.ARTIFACT_UNSAFE)
+        else:
+            _require(
+                "/" not in name and "\\" not in name and name not in (".", ".."),
+                ContractFailure.ARTIFACT_UNSAFE,
+            )
+            _require(path == f"{prefix}/{name}", ContractFailure.ARTIFACT_UNSAFE)
+        refs.append(ref)
+    return tuple(refs)
+
+
 # --- envelope ------------------------------------------------------------------------
 
 
@@ -689,7 +807,13 @@ _ENRICHMENT_OPTIONAL: Final = frozenset({"enrichment-manifest.json"})
 def expected_artifacts(
     kind: PublicationKind, reg: Registry
 ) -> tuple[frozenset[str], frozenset[str]]:
-    """The (required, optional) artifact names of a generation of `kind` (allowlist)."""
+    """The (required, optional) artifact names of a generation of `kind` (allowlist).
+
+    For CONTENT the fixed names are only the delta; every object payload name is
+    checked by shape (`content_object_name`) when the envelope is parsed.
+    """
+    if kind is PublicationKind.CONTENT:
+        return frozenset({CONTENT_DELTA}), frozenset()
     if kind is PublicationKind.INDEX:
         required = {lib.tsv_filename for lib in reg.libraries.values()} | _INDEX_EXTRA_REQUIRED
         return frozenset(required), _INDEX_OPTIONAL
@@ -790,7 +914,10 @@ def envelope(
         for count in counts.values():
             _int(count, code)
     prefix = publication_prefix(kind, publication)
-    artifacts = _artifacts(raw["artifacts"], prefix, code)
+    if kind is PublicationKind.CONTENT:
+        artifacts = _content_artifacts(raw["artifacts"], prefix, reg, code)
+    else:
+        artifacts = _artifacts(raw["artifacts"], prefix, code)
     dependencies = _str_list(raw["dependencies"], code, unique=True)
     for dependency in dependencies:
         _str(dependency, code, _PUBLICATION_ID)
@@ -799,11 +926,17 @@ def envelope(
     created = _utc(raw["created_utc"], code)
     observed = _utc(raw["source_observed_utc"], code)
 
-    # Reference `verify_generation`, in its order.
+    # Reference `verify_generation`, in its order. A CONTENT generation is an
+    # incremental delta over the libraries it touches (PDI-PUB section 5.3).
     _require(source_state in ELIGIBLE_SOURCE_STATES, ContractFailure.SOURCE_STATE_INELIGIBLE)
-    _require(coverage == "complete_snapshot", ContractFailure.COVERAGE_UNSUPPORTED)
-    _require(set(libraries) == set(reg.libraries), ContractFailure.LIBRARY_SCOPE_MISMATCH)
-    for side, scope in reg.libraries.items():
+    if kind is PublicationKind.CONTENT:
+        _require(coverage == "incremental_delta", ContractFailure.COVERAGE_UNSUPPORTED)
+        _require(set(libraries) <= set(reg.libraries), ContractFailure.LIBRARY_SCOPE_MISMATCH)
+    else:
+        _require(coverage == "complete_snapshot", ContractFailure.COVERAGE_UNSUPPORTED)
+        _require(set(libraries) == set(reg.libraries), ContractFailure.LIBRARY_SCOPE_MISMATCH)
+    for side in libraries:
+        scope = reg.libraries[side]
         declared = libraries[side]
         _require(
             declared["drive_id"] == scope.drive_id and declared["delta_scope"] == scope.delta_scope,
@@ -819,10 +952,20 @@ def envelope(
     _require(recomputed == publication, ContractFailure.PUBLICATION_ID_MISMATCH)
     required, optional = expected_artifacts(kind, reg)
     names = {artifact.name for artifact in artifacts}
+    if kind is PublicationKind.CONTENT:
+        names = {name for name in names if not name.startswith(_CONTENT_LIBRARIES)}
     _require(names <= required | optional, ContractFailure.ARTIFACT_UNKNOWN)
     _require(required <= names, ContractFailure.ARTIFACT_MISSING_REQUIRED)
     if kind is PublicationKind.INDEX:
         _require(not dependencies, ContractFailure.DEPENDENCY_INVALID)
+    elif kind is PublicationKind.CONTENT:
+        # Exactly the capture INDEX, plus the prior content head (none for the first).
+        indexes = [d for d in dependencies if d.startswith("idx_")]
+        contents = [d for d in dependencies if d.startswith("cnt_")]
+        _require(
+            len(indexes) == 1 and len(contents) <= 1 and len(dependencies) == 1 + len(contents),
+            ContractFailure.DEPENDENCY_INVALID,
+        )
     else:
         _require(
             len(dependencies) == 1 and dependencies[0].startswith("idx_"),

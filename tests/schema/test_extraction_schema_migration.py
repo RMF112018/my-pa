@@ -734,6 +734,20 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
             "project_document_current",
         }
     ),
+    # WP-PDI-2: the CONTENT evidence catalog.
+    "b6f5f28938dd": frozenset(
+        {
+            "project_document_content_objects",
+            "project_document_content_passages",
+            "project_document_content_observations",
+            "project_document_content_deltas",
+            "project_document_content_chain",
+            "project_document_content_states",
+            "project_document_content_checkpoints",
+            "project_document_content_checkpoint_states",
+            "project_document_content_current",
+        }
+    ),
 }
 
 #: The union of the two lists above. Stated as a name because two tests compare

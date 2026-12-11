@@ -27828,3 +27828,238 @@ project_document_current = Table(
     ),
     _is_identifier("principal_id", IdKind.PRINCIPAL),
 )
+
+
+# --- WP-PDI-2: Project Document Intelligence CONTENT (revision b6f5f28938dd) ---
+#
+# Declared for runtime access; the revision's frozen DDL carries every CHECK and
+# composite foreign key. Captured text is stored exactly as published.
+
+#: One immutable content object per (Principal, project, version_key).
+project_document_content_objects = Table(
+    "project_document_content_objects",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("version_key", Text, nullable=False),
+    Column("admission_id", Text, nullable=False),
+    Column("capture_index_admission_id", Text, nullable=False),
+    Column("library_side", Text, nullable=False),
+    Column("drive_id", Text, nullable=False),
+    Column("item_id", Text, nullable=False),
+    Column("source_etag", Text, nullable=False),
+    Column("source_sha256", Text, nullable=False),
+    Column("metadata_path", Text, nullable=False),
+    Column("metadata_sha256", Text, nullable=False),
+    Column("metadata_bytes", Integer, nullable=False),
+    Column("payload_sha256", Text, nullable=False),
+    Column("passages_sha256", Text, nullable=False),
+    Column("passages_bytes", BigInteger, nullable=False),
+    Column("passage_count", Integer, nullable=False),
+    Column("classification_sha256", Text),
+    Column("classification_bytes", Integer),
+    Column("classification_method", Text),
+    Column("classification_confidence", Text),
+    Column("classification_summary", Text),
+    Column("extraction_profile", Text, nullable=False),
+    Column("extractor_version", Text, nullable=False),
+    Column("modalities", JSONB, nullable=False),
+    Column("coverage", Text, nullable=False),
+    Column("inspected_units", Integer),
+    Column("total_units", Integer),
+    Column("gaps", JSONB, nullable=False),
+    Column("source_verified_utc", DateTime(timezone=True), nullable=False),
+    Column("source_web_url", Text),
+    Column("model_version", Text),
+    Column("prompt_version", Text),
+    Column("admitted_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id", "project_id", "version_key", name="project_document_content_objects_pkey"
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+#: Each captured passage as published; the locator is unique per object.
+project_document_content_passages = Table(
+    "project_document_content_passages",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("version_key", Text, nullable=False),
+    Column("ordinal", Integer, nullable=False),
+    Column("locator", Text, nullable=False),
+    Column("text", Text, nullable=False),
+    Column("extraction_method", Text, nullable=False),
+    Column("coverage", Text, nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id",
+        "project_id",
+        "version_key",
+        "ordinal",
+        name="project_document_content_passages_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+#: Optional structured classification rows, each tied to its exact passage.
+project_document_content_observations = Table(
+    "project_document_content_observations",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("version_key", Text, nullable=False),
+    Column("row_no", Integer, nullable=False),
+    Column("kind", Text, nullable=False),
+    Column("field", Text, nullable=False),
+    Column("value", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("evidence_label", Text, nullable=False),
+    Column("locator", Text),
+    Column("quote", Text),
+    Column("passage_ordinal", Integer),
+    Column("quote_in_passage", Boolean),
+    Column("classification_sha256", Text, nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id",
+        "project_id",
+        "version_key",
+        "row_no",
+        name="project_document_content_observations_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+#: Every content delta row exactly as published, with its resolved object.
+project_document_content_deltas = Table(
+    "project_document_content_deltas",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("admission_id", Text, nullable=False),
+    Column("row_no", Integer, nullable=False),
+    Column("operation", Text, nullable=False),
+    Column("library_side", Text, nullable=False),
+    Column("drive_id", Text, nullable=False),
+    Column("item_id", Text, nullable=False),
+    Column("source_etag", Text, nullable=False),
+    Column("metadata_path", Text),
+    Column("metadata_sha256", Text),
+    Column("reason", Text),
+    Column("version_key", Text),
+    PrimaryKeyConstraint(
+        "principal_id",
+        "project_id",
+        "admission_id",
+        "row_no",
+        name="project_document_content_deltas_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+#: The applied linear CONTENT chain: one position per admitted generation.
+project_document_content_chain = Table(
+    "project_document_content_chain",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("admission_id", Text, nullable=False),
+    Column("publication_id", Text, nullable=False),
+    Column("position", Integer, nullable=False),
+    Column("predecessor_admission_id", Text),
+    Column("applied_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id", "project_id", "admission_id", name="project_document_content_chain_pkey"
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+#: The latest record per object, each naming the exact delta row that set it.
+project_document_content_states = Table(
+    "project_document_content_states",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("version_key", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("admission_id", Text, nullable=False),
+    Column("row_no", Integer, nullable=False),
+    Column("reason", Text),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id", "project_id", "version_key", name="project_document_content_states_pkey"
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+#: A compact native replay checkpoint of the fold at one chain position.
+project_document_content_checkpoints = Table(
+    "project_document_content_checkpoints",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("admission_id", Text, nullable=False),
+    Column("position", Integer, nullable=False),
+    Column("object_count", Integer, nullable=False),
+    Column("state_sha256", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id",
+        "project_id",
+        "admission_id",
+        name="project_document_content_checkpoints_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+project_document_content_checkpoint_states = Table(
+    "project_document_content_checkpoint_states",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("checkpoint_admission_id", Text, nullable=False),
+    Column("version_key", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("admission_id", Text, nullable=False),
+    Column("row_no", Integer, nullable=False),
+    Column("reason", Text),
+    PrimaryKeyConstraint(
+        "principal_id",
+        "project_id",
+        "checkpoint_admission_id",
+        "version_key",
+        name="project_document_content_checkpoint_states_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+#: The current content projection: valid objects of the active INDEX's exact
+#: source versions of current live files, every variant, one `selected` per item.
+project_document_content_current = Table(
+    "project_document_content_current",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("drive_id", Text, nullable=False),
+    Column("item_id", Text, nullable=False),
+    Column("version_key", Text, nullable=False),
+    Column("library_side", Text, nullable=False),
+    Column("source_etag", Text, nullable=False),
+    Column("extraction_profile", Text, nullable=False),
+    Column("extractor_version", Text, nullable=False),
+    Column("coverage", Text, nullable=False),
+    Column("variant_rank", Integer, nullable=False),
+    Column("selected", Boolean, nullable=False),
+    Column("index_admission_id", Text, nullable=False),
+    Column("index_publication_id", Text, nullable=False),
+    Column("content_admission_id", Text, nullable=False),
+    Column("content_publication_id", Text, nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id",
+        "project_id",
+        "drive_id",
+        "item_id",
+        "version_key",
+        name="project_document_content_current_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)

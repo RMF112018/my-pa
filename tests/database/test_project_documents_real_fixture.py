@@ -1,4 +1,4 @@
-"""WP-PDI-1: admission of the operator's staged real publication (opt-in).
+"""WP-PDI-1/2: admission of the operator's staged real publication (opt-in).
 
 Runs only when `MY_PA_PDI_FIXTURE_ROOT` names a local staged copy of a
 project's `DOCUMENT_INTELLIGENCE` folder (its `registry.json`, `INDEX/` and
@@ -10,6 +10,13 @@ ENRICHMENT's exact historical INDEX dependency is admitted `dependency_only`.
 
 No fixture byte is committed: only the aggregate counts below, which the Step 4
 fixture verification recorded. Every number asserted is a count.
+
+WP-PDI-2 chains SYNTHETIC CONTENT onto the real admission: after the real
+INDEX/ENRICHMENT admit (the pinned targets above, unchanged), the second test
+writes synthetic content objects -- invented passages and source hashes -- for
+real current files of the *temporary copy* (ids and eTags read from the catalog
+at run time, never written to source or output), and admits a two-generation
+CONTENT chain. The staged source folder is only ever read.
 """
 
 from __future__ import annotations
@@ -32,6 +39,7 @@ from my_pa.domain.project_documents.inventory import ItemVersion, diff_generatio
 from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceStore
 from my_pa.infrastructure.persistence.project_documents import SqlProjectDocumentStore
 from my_pa.infrastructure.persistence.tables import projects
+from tests.pdi_publication_samples import StagedProject
 
 #: Read once, at import, and removed from the environment: the settings loader
 #: refuses an unknown `MY_PA_` variable, and the database fixtures load settings
@@ -166,3 +174,111 @@ def test_the_staged_publication_admits_with_the_verified_counts(
         )
     assert diff.counts(item_kind="file") == FILE_DELTAS
     assert diff.counts(item_kind="folder") == FOLDER_DELTAS
+
+
+def test_synthetic_content_chains_onto_the_staged_publication(
+    migrated_engine: Engine, tmp_path: Path
+) -> None:
+    """Synthetic CONTENT over the real current and historical INDEX (counts only)."""
+    source = Path(FIXTURE_ROOT)
+    registry = json.loads((source / "registry.json").read_bytes())
+    root: str = registry["project_root"]
+    project_id: str = registry["my_pa_project_id"]
+    workspace = tmp_path / "workspace"
+    shutil.copytree(source, workspace / root)
+    with migrated_engine.begin() as connection:
+        connection.execute(
+            insert(projects).values(
+                project_id=project_id,
+                principal_id=PRINCIPAL,
+                name="Fixture Project",
+                state="active",
+                participants=[],
+                opened_at=T0,
+                created_at=T0,
+                updated_at=T0,
+            )
+        )
+    store = FilesystemFileWorkspaceStore(workspace, disk_reserve_bytes=0)
+    times = iter(T0 + timedelta(minutes=15 * n) for n in range(100))
+    service = ProjectDocumentAdmission(
+        stores=lambda _: store,
+        sessions=project_document_sessions(migrated_engine),
+        settings=AdmissionSettings(),
+        clock=lambda: next(times),
+    )
+    service.register(PRINCIPAL, project_id, workspace_id="mcp", project_root=root)
+    for kind in PublicationKind:
+        service.set_enabled(PRINCIPAL, project_id, kind, enabled=True)
+    service.run(PRINCIPAL)
+    service.run(PRINCIPAL)
+    status = service.status(PRINCIPAL, project_id)
+    index = status.kinds[PublicationKind.INDEX]
+    enrichment = status.kinds[PublicationKind.ENRICHMENT]
+    assert status.kinds[PublicationKind.CONTENT].pointer_state.value == "not_published"
+    active, historical = index.active_admission_id, enrichment.dependency_publication_id
+    assert active is not None and historical is not None
+
+    with migrated_engine.connect() as connection:
+        catalog = SqlProjectDocumentStore(connection)
+        dependency = catalog.admission(PRINCIPAL, project_id, PublicationKind.INDEX, historical)
+        assert dependency is not None
+        sides = {lib["drive_id"]: side for side, lib in registry["libraries"].items()}
+
+        def files(admission_id: str) -> dict[tuple[str, str], str]:
+            return {
+                (row.drive_id, row.item_id): row.source_etag
+                for row in catalog.observations_of(PRINCIPAL, project_id, admission_id)
+                if row.item_kind == "file" and row.match_status == "LIVE" and row.source_etag
+            }
+
+        now, then = files(active), files(dependency.admission_id)
+    current = sorted(now)[:3]
+    changed = sorted(key for key in then if key in now and then[key] != now[key])[:1]
+    assert len(current) == 3 and len(changed) == 1
+
+    staged = StagedProject(workspace / root)
+    staged.read_index(index.active_publication_id or "")
+    staged.read_index(historical)
+    fresh = [
+        staged.content_object(
+            sides[drive], item, now[(drive, item)], (("page:1", "Synthetic passage."),)
+        )
+        for drive, item in current
+    ]
+    stale_drive, stale_item = changed[0]
+    stale = staged.content_object(
+        sides[stale_drive], stale_item, then[(stale_drive, stale_item)], (("p", "Old text."),)
+    )
+    c1 = staged.content([o.upsert() for o in fresh], fresh, index=index.active_publication_id or "")
+    c2 = staged.content(
+        [stale.upsert(), fresh[0].invalidate("synthetic")],
+        [stale],
+        index=historical,
+        predecessor=c1,
+    )
+    staged.point(PublicationKind.CONTENT, c2, previous=c1)
+    service.run(PRINCIPAL)
+    report = service.run(PRINCIPAL).counts
+    assert report["content_admitted"] == 1
+
+    after = service.status(PRINCIPAL, project_id)
+    content = after.content
+    assert content is not None
+    assert (
+        content.chain_depth,
+        content.objects,
+        content.objects_valid,
+        content.objects_invalidated,
+        content.current_items,
+        content.current_passages,
+        content.stale_objects,
+    ) == (2, 4, 3, 1, 2, 2, 1)
+    # The CONTENT head moved nothing else: the pinned INDEX/ENRICHMENT state stands.
+    assert after.kinds[PublicationKind.INDEX].active_publication_id == index.active_publication_id
+    assert (
+        after.kinds[PublicationKind.ENRICHMENT].active_publication_id
+        == enrichment.active_publication_id
+    )
+    assert dict(after.current_join.categories) == CURRENT_JOIN  # type: ignore[union-attr]
+    assert after.current_files == 12436

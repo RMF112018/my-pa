@@ -550,6 +550,15 @@ STACKED_ABOVE: Final[frozenset[str]] = frozenset(
         "project_document_items",
         "project_document_enrichment_rows",
         "project_document_current",
+        "project_document_content_objects",
+        "project_document_content_passages",
+        "project_document_content_observations",
+        "project_document_content_deltas",
+        "project_document_content_chain",
+        "project_document_content_states",
+        "project_document_content_checkpoints",
+        "project_document_content_checkpoint_states",
+        "project_document_content_current",
     }
 )
 

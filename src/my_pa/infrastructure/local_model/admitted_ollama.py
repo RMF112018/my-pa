@@ -1,4 +1,4 @@
-"""Manually execute one owner-authorized, already admitted typed judgment."""
+"""Execute one owner-authorized, already admitted typed Ollama request."""
 
 from __future__ import annotations
 
@@ -17,6 +17,8 @@ from sqlalchemy import Connection, select
 from my_pa.contracts.local_model import (
     LocalModelError,
     LocalModelUnavailable,
+    RoutedEmbedRequest,
+    RoutedEmbedResult,
     RoutedJudgeRequest,
     RoutedJudgeResult,
     RoutedOutputContract,
@@ -36,12 +38,16 @@ from my_pa.domain.modeling.local_model_policy import (
     Task,
 )
 from my_pa.infrastructure.local_model.ollama import (
+    _ROUTED_MAX_BATCH,
     _ROUTED_MAX_TEXT_BYTES,
+    _ROUTED_MAX_VECTOR_DIMENSIONS,
+    DEFAULT_MAX_EMBED_CHARS,
     OllamaLocalModel,
     OllamaServingIdentity,
     PinnedOllamaResponse,
     PinOllamaModel,
     _bounded_text_bytes,
+    _bounded_tuple,
     _encode_output_schema,
     _strict_object,
 )
@@ -76,6 +82,11 @@ from my_pa.infrastructure.persistence.local_model_execution_receipts import (
 ReadOwnerScope = Callable[
     [Connection, ExecutionIdentity, RoutedJudgeRequest], CurrentExecutionScope | None
 ]
+ReadEmbeddingOwnerScope = Callable[
+    [Connection, ExecutionIdentity, RoutedEmbedRequest], CurrentExecutionScope | None
+]
+_ScopeReader = Callable[[Connection], CurrentExecutionScope | None]
+_Settle = Callable[[Callable[[Connection], DomainResultReference]], Reason | BrokerStatus]
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,9 +94,24 @@ class AdmittedJudgment:
     """The actual routed result and its one-shot, in-scope settlement capability."""
 
     output: RoutedJudgeResult = field(repr=False)
-    settle: Callable[[Callable[[Connection], DomainResultReference]], Reason | BrokerStatus] = (
-        field(repr=False)
-    )
+    settle: _Settle = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class AdmittedEmbedding:
+    """The incumbent's output and its one-shot, in-scope settlement capability."""
+
+    output: RoutedEmbedResult = field(repr=False)
+    settle: _Settle = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class EmbeddingExecutionDigests:
+    """The three input/output contract digests carried by ExecutionIdentity."""
+
+    payload_sha256: str
+    prompt_sha256: str
+    schema_sha256: str
 
 
 def _canonical_digest(value: object) -> str:
@@ -93,6 +119,37 @@ def _canonical_digest(value: object) -> str:
         value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
     ).encode("ascii")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _check_embedding_texts(texts: tuple[str, ...], bound: int) -> None:
+    if not _bounded_tuple(texts, _ROUTED_MAX_BATCH) or (
+        sum(_bounded_text_bytes(text, bound) for text in texts) > _ROUTED_MAX_TEXT_BYTES
+    ):
+        raise LocalModelUnavailable("admitted_ollama_input_bound")
+
+
+def _embedding_digests(texts: tuple[str, ...], dimensions: int) -> EmbeddingExecutionDigests:
+    return EmbeddingExecutionDigests(
+        _canonical_digest(texts),
+        _canonical_digest({"operation": "ollama-embedding-v1", "prompt": None}),
+        _canonical_digest(
+            {"dimensions": dimensions, "normalization": "l2", "order": "input", "truncate": False}
+        ),
+    )
+
+
+def _valid_dimensions(value: object) -> bool:
+    return type(value) is int and 0 < value <= _ROUTED_MAX_VECTOR_DIMENSIONS
+
+
+def embedding_execution_digests(
+    texts: tuple[str, ...], *, dimensions: int
+) -> EmbeddingExecutionDigests:
+    """Bind ordered bounded inputs and the incumbent embedding space contract."""
+    if not _valid_dimensions(dimensions):
+        raise ValueError("admitted_ollama_embedding_dimensions_invalid")
+    _check_embedding_texts(texts, DEFAULT_MAX_EMBED_CHARS)
+    return _embedding_digests(texts, dimensions)
 
 
 class AdmittedOllama:
@@ -119,7 +176,12 @@ class AdmittedOllama:
         policy: RoutePolicy,
         outputs: Mapping[ProfileKey, RoutedOutputContract],
         timeout_s: float,
+        incumbent_embedding_dimensions: int | None = None,
     ) -> None:
+        if incumbent_embedding_dimensions is not None and not _valid_dimensions(
+            incumbent_embedding_dimensions
+        ):
+            raise ValueError("admitted_ollama_embedding_dimensions_invalid")
         if broker._host_id != host.host_id:
             raise ValueError("admitted_ollama_host_mismatch")
         self._broker = broker
@@ -134,6 +196,7 @@ class AdmittedOllama:
             for profile, contract in outputs.items()
         }
         self._timeout_s = timeout_s
+        self._embedding_dimensions = incumbent_embedding_dimensions
         self._preparation_target: ContextVar[DrainRecoveryTarget | None] = ContextVar(
             "admitted_ollama_preparation", default=None
         )
@@ -180,7 +243,7 @@ class AdmittedOllama:
                 self._preparation_target.reset(token)
             yield prepared
 
-    def _validate(
+    def _validate_judgment(
         self, identity: ExecutionIdentity, request: RoutedJudgeRequest, attempt_id: str
     ) -> str:
         remaining(request.deadline)
@@ -217,6 +280,43 @@ class AdmittedOllama:
             attempt_id=attempt_id,
         ).attempt_key
 
+    def _validate_embedding(
+        self, identity: ExecutionIdentity, request: RoutedEmbedRequest, attempt_id: str
+    ) -> str:
+        remaining(request.deadline)
+        dims = self._embedding_dimensions
+        profile = self._policy.profiles.get(Task.EMBEDDING)
+        if dims is None or profile is None:
+            raise LocalModelUnavailable("admitted_ollama_embedding_unconfigured")
+        _check_embedding_texts(
+            request.texts,
+            min(DEFAULT_MAX_EMBED_CHARS, profile.context_tokens, _ROUTED_MAX_TEXT_BYTES),
+        )
+        expected = _embedding_digests(request.texts, dims)
+        route = self._policy.decide(request.route)
+        tag = self._policy.incumbent_embedding_tag
+        if (
+            identity.mode is not Mode.ACTIVE
+            or request.route.profile.task is not Task.EMBEDDING
+            or identity.request != request.route
+            or identity.role is not Role.EMBEDDING
+            or request.authorization_sha256 != identity.authorization_sha256
+            or route.status is not Status.ROUTED
+            or route.selected != identity.qualified
+            or identity.qualified.model.tag != tag
+            or identity.qualified.model.digest != self._policy.incumbent_embedding_digest
+            or self._policy.observed.get(tag) != identity.observed
+            or identity.prompt_sha256 != expected.prompt_sha256
+            or identity.schema_sha256 != expected.schema_sha256
+            or identity.payload_sha256 != expected.payload_sha256
+        ):
+            raise LocalModelUnavailable("admitted_ollama_identity_mismatch")
+        return derive_execution_keys(
+            identity,
+            current_authorization_sha256=request.authorization_sha256,
+            attempt_id=attempt_id,
+        ).attempt_key
+
     def _owned_deadline(self, connection: Connection, target: DrainRecoveryTarget) -> float:
         lease = target.lease
         columns = _REQUESTS.c
@@ -244,8 +344,7 @@ class AdmittedOllama:
         self,
         target: DrainRecoveryTarget,
         identity: ExecutionIdentity,
-        request: RoutedJudgeRequest,
-        read_owner_scope: ReadOwnerScope,
+        read_scope: _ScopeReader,
         verify_domain_result: Callable[[Connection, DomainResultReference], bool],
         deadline: float,
     ) -> tuple[float, bool]:
@@ -258,7 +357,7 @@ class AdmittedOllama:
                 connection,
                 identity,
                 attempt_id=target.lease.request_id,
-                read_current_scope=lambda active: read_owner_scope(active, identity, request),
+                read_current_scope=read_scope,
                 verify_domain_result=verify_domain_result,
             )
             owned_deadline = min(owned_deadline, self._owned_deadline(connection, target))
@@ -288,6 +387,92 @@ class AdmittedOllama:
         without creating or releasing a reservation. Visual inputs have a
         separate owner binding and are outside this text composition.
         """
+
+        def execute(adapter: OllamaLocalModel, deadline: float) -> RoutedJudgeResult:
+            return adapter.judge_routed(
+                replace(request, deadline=deadline),
+                current_authorization_sha256=identity.authorization_sha256,
+            )
+
+        with self._invoke(
+            lease,
+            identity,
+            attempt_id=attempt_id,
+            runtime_incarnation_sha256=runtime_incarnation_sha256,
+            completion_id=completion_id,
+            caller_deadline=request.deadline,
+            verify_intent=lambda: self._validate_judgment(identity, request, attempt_id),
+            read_scope=lambda connection: read_owner_scope(connection, identity, request),
+            verify_domain_result=verify_domain_result,
+            execute=execute,
+        ) as (output, settle):
+            yield AdmittedJudgment(output, settle)
+
+    @contextmanager
+    def invoke_admitted_embedding(
+        self,
+        lease: AdmissionLease,
+        identity: ExecutionIdentity,
+        request: RoutedEmbedRequest,
+        *,
+        attempt_id: str,
+        runtime_incarnation_sha256: str,
+        completion_id: str,
+        read_owner_scope: ReadEmbeddingOwnerScope,
+        verify_domain_result: Callable[[Connection, DomainResultReference], bool],
+    ) -> Iterator[AdmittedEmbedding]:
+        """Yield the exact incumbent's ordered vectors, with no index side effect.
+
+        Settlement requires the same independently verified drain and current
+        owner-domain receipt as an admitted judgment. The configured dimension
+        must come from the established incumbent embedding space.
+        """
+
+        def execute(adapter: OllamaLocalModel, deadline: float) -> RoutedEmbedResult:
+            typed = adapter.embed_routed(
+                replace(request, deadline=deadline),
+                current_authorization_sha256=identity.authorization_sha256,
+            )
+            result = typed.result
+            if (
+                result.dims != self._embedding_dimensions
+                or result.model != identity.qualified.model.tag
+                or result.runtime_version != identity.observed.runtime
+                or typed.qualification != identity.qualified.qualification
+                or result.truncated != (False,) * len(request.texts)
+            ):
+                raise LocalModelUnavailable("admitted_ollama_embedding_space_mismatch")
+            return typed
+
+        with self._invoke(
+            lease,
+            identity,
+            attempt_id=attempt_id,
+            runtime_incarnation_sha256=runtime_incarnation_sha256,
+            completion_id=completion_id,
+            caller_deadline=request.deadline,
+            verify_intent=lambda: self._validate_embedding(identity, request, attempt_id),
+            read_scope=lambda connection: read_owner_scope(connection, identity, request),
+            verify_domain_result=verify_domain_result,
+            execute=execute,
+        ) as (output, settle):
+            yield AdmittedEmbedding(output, settle)
+
+    @contextmanager
+    def _invoke[Output](
+        self,
+        lease: AdmissionLease,
+        identity: ExecutionIdentity,
+        *,
+        attempt_id: str,
+        runtime_incarnation_sha256: str,
+        completion_id: str,
+        caller_deadline: float,
+        verify_intent: Callable[[], str],
+        read_scope: _ScopeReader,
+        verify_domain_result: Callable[[Connection, DomainResultReference], bool],
+        execute: Callable[[OllamaLocalModel, float], Output],
+    ) -> Iterator[tuple[Output, _Settle]]:
         if lease.request_id != attempt_id or lease.host_id != self._host.host_id:
             raise LocalModelUnavailable("admitted_ollama_lease_mismatch")
         if not _NAME.fullmatch(completion_id):
@@ -299,10 +484,10 @@ class AdmittedOllama:
         settlement_attempted = False
         thread = current_thread()
         try:
-            intent = self._validate(identity, request, attempt_id)
+            intent = verify_intent()
             target = DrainRecoveryTarget(lease, intent, runtime_incarnation_sha256)
             deadline, reused = self._current_deadline(
-                target, identity, request, read_owner_scope, verify_domain_result, request.deadline
+                target, identity, read_scope, verify_domain_result, caller_deadline
             )
             if reused:
                 raise LocalModelUnavailable("admitted_ollama_result_reused")
@@ -323,8 +508,7 @@ class AdmittedOllama:
                         current_deadline, reused = self._current_deadline(
                             target,
                             identity,
-                            request,
-                            read_owner_scope,
+                            read_scope,
                             verify_domain_result,
                             deadline,
                         )
@@ -355,10 +539,7 @@ class AdmittedOllama:
                     pin_model=pin,
                 )
                 try:
-                    output = adapter.judge_routed(
-                        replace(request, deadline=deadline),
-                        current_authorization_sha256=identity.authorization_sha256,
-                    )
+                    output = execute(adapter, deadline)
                 except LocalModelError:
                     output = None
             if reused:
@@ -384,7 +565,7 @@ class AdmittedOllama:
                         nonlocal scope_denial
                         if not _recovery_read_committed(connection, deadline):
                             raise LocalModelUnavailable("admitted_ollama_broker_isolation")
-                        scope = read_owner_scope(connection, identity, request)
+                        scope = read_scope(connection)
                         if not connection.in_transaction():
                             raise LocalModelUnavailable("admitted_ollama_transaction_closed")
                         try:
@@ -430,7 +611,7 @@ class AdmittedOllama:
                 return result
 
             settlement_open = True
-            yield AdmittedJudgment(output, settle)
+            yield output, settle
         except Exception:
             reason = "admitted_ollama_result_reused" if reused else "admitted_ollama_unavailable"
             raise LocalModelUnavailable(reason) from None

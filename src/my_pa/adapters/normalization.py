@@ -100,6 +100,7 @@ from my_pa.application.commands import (
     BulkConfirmTasks,
     BulkPreviewTasks,
     CheckpointKnowledgeDiscovery,
+    CiteRecords,
     ClearCommunicationStatusOverride,
     CloseCommitment,
     CloseConstraint,
@@ -3544,6 +3545,8 @@ _BUILDERS: Mapping[Capability, Callable[[Mapping[str, Any]], Command]] = Mapping
             **payload
         ),
         Capability.PROJECT_DOCUMENTS_STATUS: lambda payload: ReadProjectDocumentStatus(**payload),
+        # WP-CITE: record citations; the ids array becomes a tuple.
+        Capability.RECORDS_CITE: lambda payload: CiteRecords(**_tupled(payload, "record_ids")),
         Capability.STANDUP_SIGNALS_PACK: lambda payload: PackStandupSignals(**payload),
         Capability.STANDUP_SIGNALS_LIST: lambda payload: ListStandupSignals(**payload),
         Capability.STANDUP_SIGNALS_REVIEW: _review_standup_signals,

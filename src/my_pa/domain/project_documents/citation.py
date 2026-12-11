@@ -19,13 +19,13 @@ No citation carries a date. (The ruling's America/New_York ``mm/dd/yy_hh:mm``
 format applies to dated human-readable labels; no WP-PDI-3 payload shows one,
 so no formatter is kept here.)
 
-Pure and dependency-free so the later platform-wide citation work package can
-reuse or replace it wholesale.
+WP-CITE: the escaping is the platform rule's own (`domain.common.citation`);
+this module keeps only the file forms.
 """
 
 from __future__ import annotations
 
-from typing import Final
+from my_pa.domain.common.citation import escape_field
 
 __all__ = [
     "document_citation",
@@ -33,18 +33,10 @@ __all__ = [
     "passage_citation",
 ]
 
-_ESCAPES: Final = {"\\": "\\\\", "|": "\\|", "[": "\\[", "]": "\\]"}
-
 
 def escape_citation_text(value: str) -> str:
-    """`value` with ``\\``, ``|``, ``[`` and ``]`` escaped and control characters as spaces."""
-    out: list[str] = []
-    for character in value:
-        if ord(character) < 0x20 or ord(character) == 0x7F:
-            out.append(" ")
-        else:
-            out.append(_ESCAPES.get(character, character))
-    return "".join(out)
+    """`value` escaped for a citation: the platform rule (`domain.common.citation`)."""
+    return escape_field(value)
 
 
 def _file_part(

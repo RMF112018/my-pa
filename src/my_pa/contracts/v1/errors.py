@@ -17,12 +17,20 @@ from typing import Any, Final
 from pydantic import Field, SerializerFunctionWrapHandler, model_serializer, model_validator
 
 from my_pa.contracts.v1.base import StrictModel
-from my_pa.domain.common.identifiers import IdKind, validate_identifier
+from my_pa.domain.common.identifiers import (
+    IdKind,
+    InvalidIdentifierError,
+    parse_identifier,
+    validate_identifier,
+)
 
 __all__ = [
+    "BARE_RECORD_ID_DETAIL",
     "MAX_ALLOWED_VALUES",
     "MAX_ALLOWED_VALUE_ENTRIES",
+    "MAX_BARE_RECORD_IDS",
     "AllowedValues",
+    "BareRecordId",
     "ErrorCode",
     "ProblemDetail",
     "RetryGuidance",
@@ -153,6 +161,45 @@ class AllowedValues(StrictModel):
         )
 
 
+#: The `safe_details` token of a WP-CITE refusal (`MY_PA_CITATION_ENFORCEMENT=refuse`).
+BARE_RECORD_ID_DETAIL: Final = "bare_record_id"
+#: Most offending ids one `bare_record_id` refusal lists.
+MAX_BARE_RECORD_IDS: Final = 10
+
+
+class BareRecordId(StrictModel):
+    """One bare record id a refused submission held, and the citation it should be.
+
+    `citation` is the id's citation resolved under the submitting caller's own
+    grants (the label a `records.cite` call would answer it), or `None` when
+    the id cannot be cited to that caller. Never another Principal's label.
+    """
+
+    record_id: str = Field(min_length=1, max_length=128)
+    citation: str | None = Field(default=None, max_length=512)
+
+    @model_validator(mode="after")
+    def _check(self) -> BareRecordId:
+        """Bounded in shape, not only length: an issued id and its own citation.
+
+        `record_id` must parse as a my-pa identifier, and `citation` must be
+        the one-line ``[{record_id} | ...]`` the citation core builds for that
+        same id -- never a free-form message.
+        """
+        try:
+            parse_identifier(self.record_id)
+        except (InvalidIdentifierError, ValueError):
+            raise ValueError("record_id must be a my-pa identifier") from None
+        cited = self.citation
+        if cited is not None and (
+            not cited.startswith(f"[{self.record_id} | ")
+            or not cited.endswith("]")
+            or any(ord(character) < 0x20 or ord(character) == 0x7F for character in cited)
+        ):
+            raise ValueError("citation must be the record's own one-line citation")
+        return self
+
+
 class ProblemDetail(StrictModel):
     """One typed public error.
 
@@ -173,6 +220,12 @@ class ProblemDetail(StrictModel):
     on any other code. When empty it is omitted from the serialized form, so a
     problem without it encodes exactly as it did before the field existed, and
     a problem received without it validates unchanged.
+
+    `bare_record_ids` (WP-CITE corrective cycle 1, M3) is the same kind of
+    additive extension: set only on an `invalid_request` whose `safe_details`
+    names `bare_record_id`, it lists the first `MAX_BARE_RECORD_IDS` record ids
+    a refused submission held bare, each with its caller-resolved citation.
+    Absent (not serialized) everywhere else.
     """
 
     code: ErrorCode
@@ -182,6 +235,9 @@ class ProblemDetail(StrictModel):
     safe_details: tuple[str, ...] = Field(default=(), max_length=_MAX_SAFE_DETAILS)
     allowed_values: tuple[AllowedValues, ...] = Field(
         default=(), max_length=MAX_ALLOWED_VALUE_ENTRIES
+    )
+    bare_record_ids: tuple[BareRecordId, ...] | None = Field(
+        default=None, max_length=MAX_BARE_RECORD_IDS
     )
 
     @model_validator(mode="after")
@@ -203,11 +259,19 @@ class ProblemDetail(StrictModel):
                 raise ValueError("allowed_values lists each detail at most once")
             if not set(listed) <= set(self.safe_details):
                 raise ValueError("allowed_values may only describe a detail in safe_details")
+        if self.bare_record_ids is not None and (
+            self.code is not ErrorCode.INVALID_REQUEST
+            or BARE_RECORD_ID_DETAIL not in self.safe_details
+        ):
+            raise ValueError("only a bare_record_id invalid_request may list bare record ids")
         return self
 
     @model_serializer(mode="wrap")
     def _omit_empty_allowed_values(self, handler: SerializerFunctionWrapHandler) -> Any:  # noqa: ANN401 - pydantic's serialized form
         serialized = handler(self)
-        if not self.allowed_values and isinstance(serialized, dict):
-            serialized.pop("allowed_values", None)
+        if isinstance(serialized, dict):
+            if not self.allowed_values:
+                serialized.pop("allowed_values", None)
+            if self.bare_record_ids is None:
+                serialized.pop("bare_record_ids", None)
         return serialized

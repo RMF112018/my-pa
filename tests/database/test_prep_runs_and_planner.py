@@ -75,6 +75,7 @@ from my_pa.infrastructure.persistence.unit_of_work import SqlAlchemyUnitOfWork
 from tests.conftest import DEFAULT_LIMITS
 from tests.contract.test_meeting_mcp import _insert_partition
 from tests.contract.test_transport_parity import document
+from tests.database.communications_search_world import World as MailWorld
 from tests.database.test_embedding_chunks import MODEL, FakeModel, seed_task, sweeper
 
 pytestmark = pytest.mark.database
@@ -666,6 +667,8 @@ def test_a_record_that_keeps_timing_out_no_longer_blocks_the_queue(world: World)
             "state": "gave_up",
             "attempts": 3,
             "reason": "model_call_failed",
+            # WP-CITE: a read answer cites each record it names.
+            "citation": f"[{prior[3]} | notes_{SERIES_TITLE}_11/26/26_10:00]",
         }
     ]
     assert len(carry["extracted"]) >= 1
@@ -1071,7 +1074,7 @@ def test_a_submitted_run_is_stored_rendered_and_becomes_the_prep(world: World) -
         derive_creator(CreatorKind.REMOTE_CLIENT, CLAUDE_CLIENT)
     )
     assert (run["plan_id"], run["plan_version"]) == (plan["plan_id"], 1)
-    assert run["rules"] == {"item_rule": "prep_items_v1", "render_rule": "prep_render_v2"}
+    assert run["rules"] == {"item_rule": "prep_items_v1", "render_rule": "prep_render_v3"}
     assert run["brief_sha256"] is None
     assert [item["kind"] for item in run["items"]] == ["rfi", "decision_pending"]
     sharepoint = run["items"][0]["evidence"][1]
@@ -1083,13 +1086,43 @@ def test_a_submitted_run_is_stored_rendered_and_becomes_the_prep(world: World) -
             plan_version=1,
             items=payload["items"],
         ),
-        run_id=run["run_id"],
+        # WP-CITE (v3): each evidence record is rendered as its citation, the
+        # same one `records.cite` answers for it.
+        citations=_cited(world, payload["items"]),
     )
     assert world.prep_digest(upcoming) == hashlib.sha256(expected.encode()).hexdigest()
+    assert run["run_id"] not in expected and plan["plan_id"] not in expected
     read = world.ok("prep.run.read", {"meeting_id": upcoming})
     assert read["current_prep"]["gradability"] == "gradable"
     assert read["current_prep"]["run_id"] == run["run_id"]
     assert read["runs"][0]["run_id"] == run["run_id"]
+
+
+def _uncited(value: Any) -> Any:  # noqa: ANN401 - a JSON value
+    """`value` without the `citation` keys a read answer adds."""
+    if isinstance(value, dict):
+        return {key: _uncited(child) for key, child in value.items() if key != "citation"}
+    if isinstance(value, list):
+        return [_uncited(child) for child in value]
+    return value
+
+
+def _cited(world: World, items: list[dict[str, Any]]) -> dict[str, str]:
+    """Each evidence record's citation, as `records.cite` answers it."""
+    record_ids = sorted(
+        {
+            str(evidence["record_id"])
+            for item in items
+            for evidence in item.get("evidence", ())
+            if "record_id" in evidence
+        }
+    )
+    answer = world.ok("records.cite", {"record_ids": record_ids})
+    return {
+        entry["record_id"]: entry["citation"]
+        for entry in answer["citations"]
+        if entry["status"] == "cited"
+    }
 
 
 def test_a_payload_platform_is_ignored_and_unmapped_or_local_callers_are_named(
@@ -1138,7 +1171,7 @@ BRIEF = (
 def test_a_brief_is_the_prep_verbatim_with_its_footer_and_the_items_stay_on_the_run(
     world: World,
 ) -> None:
-    """`prep_render_v2`: the stored prep is the brief and one footer line; still gradable."""
+    """`prep_render_v3`: the stored prep is the brief and one footer line; still gradable."""
     upcoming, prior = world.series()
     answer = world.ok("prep.run.submit", _submission(upcoming, prior, brief_markdown=BRIEF))
 
@@ -1146,17 +1179,15 @@ def test_a_brief_is_the_prep_verbatim_with_its_footer_and_the_items_stay_on_the_
     assert answer["outcome"] == "created"
     assert run["brief_sha256"] == hashlib.sha256(BRIEF.encode()).hexdigest()
     assert [item["title"] for item in run["items"]] == ["RFI 174 answer due Friday", "Crane pad"]
-    stored = (
-        f"{BRIEF}\n\n_Prep run {run['run_id']}: 2 items, 1 expected to be discussed "
-        "(prep_render_v2)._"
-    )
+    stored = f"{BRIEF}\n\n_Prep run: 2 items, 1 expected to be discussed (prep_render_v3)._"
     assert world.prep_digest(upcoming) == hashlib.sha256(stored.encode()).hexdigest()
     with world.engine.connect() as connection:
         held = connection.execute(select(prep_runs.c.brief_sha256)).scalar_one()
     assert held == run["brief_sha256"]
     read = world.ok("prep.run.read", {"meeting_id": upcoming})
     assert read["current_prep"]["gradability"] == "gradable"
-    assert read["runs"][0]["items"] == run["items"]
+    # WP-CITE: the read cites each evidence record; the write's answer does not.
+    assert _uncited(read["runs"][0]["items"]) == run["items"]
 
 
 def test_the_same_items_with_another_brief_are_a_new_run_and_the_same_pair_replays(
@@ -1302,3 +1333,58 @@ def test_runs_plans_and_items_are_append_only(world: World) -> None:
                 statement = statement.replace("created_at = created_at", "ordinal = ordinal")
             with pytest.raises(DBAPIError, match="refuses"), world.engine.begin() as connection:
                 connection.execute(text(statement))
+
+
+def _prep_markdown(world: World, meeting_id: str) -> str:
+    with world.engine.connect() as connection:
+        return str(
+            connection.execute(
+                select(meeting_prep_versions.c.content_markdown)
+                .where(meeting_prep_versions.c.meeting_id == meeting_id)
+                .order_by(meeting_prep_versions.c.version_number.desc())
+                .limit(1)
+            ).scalar_one()
+        )
+
+
+def test_evidence_is_cited_only_under_the_submitters_own_grants(world: World) -> None:
+    """WP-CITE corrective cycle 1 (M2): an email the client may not read stays uncited.
+
+    Its subject and sender reach the prep only when the submitting client holds
+    `communications.read`; without it the message is named by its kind alone.
+    """
+    upcoming, _prior = world.series()
+    other = str(world.meeting("2026-12-11T15:00:00Z", title="Synthetic other")["meeting_id"])
+    subject = "Synthetic curtain wall submittal"
+    mail = MailWorld(world.engine, principal_id=world.mine, tag="prepcite").message(
+        1,
+        subject=subject,
+        text="Synthetic body.",
+        when=datetime(2026, 12, 3, 15, 45, tzinfo=UTC),
+        participants=(("from", "sender@example.invalid"),),
+    )
+
+    def submission(meeting_id: str) -> dict[str, Any]:
+        return {
+            "meeting_id": meeting_id,
+            "items": [
+                {
+                    "kind": "rfi",
+                    "title": "Submittal review",
+                    "expected_discussion": True,
+                    "evidence": [{"kind": "communication_message", "record_id": mail}],
+                }
+            ],
+        }
+
+    world.ok(
+        "prep.run.submit",
+        submission(upcoming),
+        client=CLAUDE_CLIENT,
+        withhold=("communications.read", "communications.search"),
+    )
+    restricted = _prep_markdown(world, upcoming)
+    assert subject not in restricted and mail not in restricted
+
+    world.ok("prep.run.submit", submission(other), client=CLAUDE_CLIENT)
+    assert f"[{mail} | email_{subject}_" in _prep_markdown(world, other)

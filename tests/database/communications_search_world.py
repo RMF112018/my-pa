@@ -32,6 +32,7 @@ from my_pa.contracts.ports import (
     UnitOfWork,
 )
 from my_pa.domain.communications.identifiers import IDENTIFIER_VERSION, extract_identifiers
+from my_pa.domain.communications.model import MessageTimeBasis
 from my_pa.infrastructure.persistence.audit import SqlAlchemyAuditSink
 from my_pa.infrastructure.persistence.tables import communication_messages
 from my_pa.infrastructure.persistence.unit_of_work import SqlAlchemyUnitOfWork
@@ -206,6 +207,7 @@ class World:
         extra_identifiers: Sequence[tuple[str, str, str]] = (),
         provider_id: str | None = None,
         with_item: bool = True,
+        time_basis: str = "sent",
     ) -> str:
         """One message with its item, observations, participants and current identifiers.
 
@@ -228,7 +230,7 @@ class World:
             subject=subject,
             sender_address=participants[0][1] if participants else None,
             message_time=when,
-            message_time_basis="sent",
+            message_time_basis=MessageTimeBasis(time_basis),
             has_attachments=False,
             projection=CommunicationProjection(
                 body_state=body_state,

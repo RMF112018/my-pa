@@ -78,6 +78,7 @@ from my_pa.application.commands import (
     BulkConfirmTasks,
     BulkPreviewTasks,
     CheckpointKnowledgeDiscovery,
+    CiteRecords,
     ClearCommunicationStatusOverride,
     CloseCommitment,
     CloseConstraint,
@@ -937,6 +938,8 @@ def _requested_scope(
             | ReadProjectDocumentChanges()
             | ReadProjectDocumentCoverage()
             | ReadProjectDocumentStatus()
+            # WP-CITE: a citation names the caller's own records.
+            | CiteRecords()
             # WP-MS3: the override writes name the caller's own message or
             # conversation, never a configured source.
             | SetCommunicationStatusOverride()

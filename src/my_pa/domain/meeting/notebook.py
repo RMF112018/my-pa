@@ -41,6 +41,9 @@ from enum import StrEnum
 from typing import Final
 from zoneinfo import ZoneInfo
 
+from my_pa.domain.common.citation import citation
+from my_pa.domain.common.identifiers import IdKind
+
 __all__ = [
     "AUTHOR",
     "BAR",
@@ -220,8 +223,12 @@ def standup_file_name(meeting: NotebookMeeting) -> str:
 
 
 def _subject(meeting: NotebookMeeting) -> str:
+    """The document subject; WP-CITE: the Meeting as its citation, never a bare id."""
     start = _local(meeting.start_at, meeting.timezone_name)
-    return f"Meeting notebook {start.isoformat()} ({meeting.meeting_id})"
+    cited = citation(
+        IdKind.MEETING, meeting.meeting_id, {"title": meeting.title, "start_at": meeting.start_at}
+    )
+    return f"Meeting notebook {start.isoformat()} {cited}"
 
 
 _ZONE_LABELS: Final = {

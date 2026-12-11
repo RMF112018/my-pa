@@ -69,6 +69,7 @@ from my_pa.contracts.mcp_database_profiles import (
 from my_pa.contracts.oauth import valid_operator_secret
 from my_pa.contracts.v1.base import StrictModel
 from my_pa.contracts.v1.capabilities import EffectiveLimits
+from my_pa.domain.common.citation import CitationEnforcement
 from my_pa.domain.extraction.text import MAX_EXTRACTED_CHARACTERS
 from my_pa.domain.files.errors import FilesDomainError
 from my_pa.domain.files.paths import parse_path
@@ -958,6 +959,13 @@ class Settings(StrictModel):
     #: WP6: apply the active lessons to `prep.plan.read`, env
     #: `MY_PA_PREP_LESSONS_APPLY`. Default off: the plan is the WP5 plan exactly.
     prep_lessons_apply: bool = False
+    #: WP-CITE: what a bare my-pa record id in a connected client's submitted
+    #: user-facing content does, env `MY_PA_CITATION_ENFORCEMENT`: `refuse`
+    #: (nothing written; an `invalid_request` problem naming `bare_record_id`
+    #: lists the ids and their citations), `warn` (written, with a
+    #: `citation_warning`) or `off`. Default `warn`; the operator moves it to
+    #: `refuse` after a clean week.
+    citation_enforcement: CitationEnforcement = CitationEnforcement.WARN
     #: Seconds between passes, env `MY_PA_PREP_LESSONS_INTERVAL_SECONDS`,
     #: 60..86,400, default 1,800.
     prep_lessons_interval_seconds: int = Field(default=1800, ge=60, le=86_400)

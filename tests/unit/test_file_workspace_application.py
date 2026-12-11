@@ -40,6 +40,7 @@ from my_pa.application.commands import (
 )
 from my_pa.application.errors import (
     ApplicationError,
+    BareRecordIdError,
     ConflictError,
     DeniedError,
     InvalidRequestError,
@@ -748,3 +749,50 @@ def test_a_download_ticket_binds_the_current_version(world: _World) -> None:
     assert ticket.kind is FileTransferKind.DOWNLOAD and ticket.expected_version == version
     assert ticket.expires_at == NOW + timedelta(seconds=3600)
     assert not any(key[2] == "files.download.begin" for key in world.rows.receipts)
+
+
+# ---- WP-CITE corrective cycle 1 (M1): a text-kind upload is scanned once assembled ----
+
+
+def _finalize_checked(
+    world: _World,
+    command: FinalizeFileUpload,
+    check: Any,  # noqa: ANN401
+) -> dict[str, Any]:
+    return world.files.handle(
+        SimpleNamespace(file_workspace=world.rows),  # type: ignore[arg-type]
+        world.authorization(),  # type: ignore[arg-type]
+        command,
+        content_check=check,
+    )
+
+
+def test_a_text_upload_is_scanned_and_a_binary_one_is_not(world: _World) -> None:
+    task = "tsk_" + "b" * 32
+    seen: list[tuple[Capability, tuple[str, ...]]] = []
+
+    def check(capability: Capability, texts: tuple[str, ...]) -> dict[str, Any]:
+        seen.append((capability, texts))
+        return {"code": "bare_record_id"}
+
+    note = f"See {task}.".encode()
+    upload = _staged_upload(world, "notes.md", "k-cite-1", note)
+    answer = _finalize_checked(world, _finalize(upload, note, "k-cite-2"), check)
+    assert answer["citation_warning"] == {"code": "bare_record_id"}
+    assert seen == [(Capability.FILES_UPLOAD_FINALIZE, (note.decode(),))]
+    binary = _staged_upload(world, "blob.bin", "k-cite-3", note)
+    plain = _finalize_checked(world, _finalize(binary, note, "k-cite-4"), check)
+    assert "citation_warning" not in plain and len(seen) == 1
+
+
+def test_a_refused_text_upload_is_not_published(world: _World) -> None:
+    note = b"See tsk_" + b"b" * 32
+    upload = _staged_upload(world, "refused.md", "k-cite-5", note)
+
+    def refuse(capability: Capability, texts: tuple[str, ...]) -> None:
+        raise BareRecordIdError([("tsk_" + "b" * 32, None)])
+
+    with pytest.raises(BareRecordIdError):
+        _finalize_checked(world, _finalize(upload, note, "k-cite-6"), refuse)
+    assert not (world.root / "refused.md").exists()
+    assert world.rows.transfers[upload].state is FileTransferState.OPEN

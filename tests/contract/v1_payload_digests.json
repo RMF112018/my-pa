@@ -465,9 +465,17 @@
         "project_documents.status"
       ],
       "section": "tools"
+    },
+    {
+      "date": "2026-12-11",
+      "kind": "added",
+      "names": [
+        "records.cite"
+      ],
+      "section": "tools"
     }
   ],
-  "seal": "4ab9c8dca0183e06dcb79285486551d25de1d6df7204f6c446fc246caecf4533",
+  "seal": "f9d664e7c77cbbf951c3ff8e36f0953e9621e260f4ddb790321ac157e497b6e2",
   "tools": {
     "canvas.workspace.get": "65876ad8f7197a4e8465b3a9019dd234b782f605dfda37d10c1026b660941fb3",
     "canvas.workspace.put": "985bbd6cd28bbaffe0520daa1883b0503a592f4369171a366ca14de8b43a5a8b",
@@ -731,6 +739,7 @@
     "records.associations.reinstate": "ef6d37776394c3eb9fc0e6b656ad164e5ab4379b8ca38d3fd2af8de754fc0c7e",
     "records.backfill.plan": "a4f9ff80e456a06b3459dc1be0225b2f062f7d59a976c44e3b7c9fc17229103c",
     "records.backfill.report": "f750c6d0175bbdcc5b0fbf85465ea10453bd171f7673539b102bd7ca33a56270",
+    "records.cite": "cc39ef681735b2a779dce8f25ad495cba75461aa3a1b88cd88cd7d46bbd1344a",
     "records.lineage": "155cdb92895424c5819284134910427e9ba1ec33703a26319f1ae278b623fb64",
     "records.lineage.related": "bdc73e76888a4b26c9d773e9471d7fd3b45866c4c2dce14cc11417a58a1d2f66",
     "relationship_memory.archive": "bdb79f26fb568db1cd575148b60e80d6181256e53e6561ea997fc4f3bc7528d0",

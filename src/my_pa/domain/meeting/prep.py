@@ -15,10 +15,11 @@ caller's own partition before anything is stored (AC2.1). A SharePoint ref is
 stored exactly as reported (an `https` URL, the drive item id, title, last
 modified instant and the plan query that found it) and never fetched (D-4).
 
-**The brief (`prep_render_v2`).** A client may also send `brief_markdown`, the
-formatted, cited brief it wrote (1..300,000 code points, nonblank). With one,
-the Meeting's prep is that brief verbatim plus one deterministic footer line
-naming the run (`render_prep_markdown`); the items stay on the run, the
+**The brief (`prep_render_v2`, cited in `prep_render_v3`).** A client may also
+send `brief_markdown`, the formatted, cited brief it wrote (1..300,000 code
+points, nonblank). With one, the Meeting's prep is that brief verbatim plus one
+deterministic footer line
+(`render_prep_markdown`; WP-CITE's v3 names no id in it); the items stay on the run, the
 machine-readable manifest of what the brief expects to come up, readable
 through `prep.run.read`. Without one, the prep is the item list, as before.
 
@@ -76,7 +77,9 @@ __all__ = [
 
 #: The rule the rendering follows; stored on every run. `prep_render_v2`: a
 #: brief, when sent, verbatim with a footer line; otherwise the item list.
-PREP_RENDER_RULE: Final = "prep_render_v2"
+#: `prep_render_v3` (WP-CITE): the same, with every evidence record shown as its
+#: citation and no my-pa id shown bare.
+PREP_RENDER_RULE: Final = "prep_render_v3"
 #: The longest `brief_markdown`, in code points.
 MAX_BRIEF_CHARACTERS: Final = 300_000
 #: The item and evidence validation rule; stored on every run.
@@ -493,38 +496,46 @@ def _flat(text: str) -> str:
     return _WHITESPACE.sub(" ", text).strip()
 
 
-def _evidence_line(ref: EvidenceRef) -> str:
+def _evidence_line(ref: EvidenceRef, citations: Mapping[str, str]) -> str:
     if ref.kind is not EvidenceKind.SHAREPOINT:
-        return f"{ref.kind.value} `{ref.record_id}`"
+        # WP-CITE: a record is shown by its citation, never its bare id; one the
+        # caller could not resolve is named by its kind alone.
+        cited = citations.get(ref.record_id or "")
+        return f"{ref.kind.value} {cited}" if cited else f"{ref.kind.value} record"
     label = _flat(ref.title) if ref.title is not None else "SharePoint document"
     parts = [f"SharePoint: {label} <{ref.url}>"]
     if ref.last_modified is not None:
         parts.append(f"modified {format_rfc3339(ref.last_modified)}")
     if ref.query_id is not None:
+        # A plan query id, not a my-pa record id: kept as before.
         parts.append(f"query `{ref.query_id}`")
     return ", ".join(parts)
 
 
-def render_prep_markdown(request: PrepRunRequest, *, run_id: str) -> str:
-    """The prep text of a run (`prep_render_v2`): the same input, the same bytes.
+def render_prep_markdown(
+    request: PrepRunRequest, *, citations: Mapping[str, str] | None = None
+) -> str:
+    """The prep text of a run (`prep_render_v3`): the same input, the same bytes.
 
     With `brief_markdown`, the brief byte for byte, then one footer line:
-    `\n\n_Prep run <run_id>: <n> items, <k> expected to be discussed
-    (prep_render_v2)._` -- the items are not appended. Without one, the item
-    list: items in submitted order, whitespace inside a rationale or a title
-    collapsed to single spaces, nothing else rewritten, and `run_id` unused, so
-    the bytes name nothing minted at submit time. The caller checks the result
-    against the 400,000 code point prep limit.
+    `\n\n_Prep run: <n> items, <k> expected to be discussed (prep_render_v3)._`
+    -- the items are not appended. Without one, the item list: items in
+    submitted order, whitespace inside a rationale or a title collapsed to
+    single spaces, nothing else rewritten. WP-CITE (v3): no my-pa id is shown
+    bare -- each evidence record is its citation from `citations` (record id to
+    ``[id | human]``) and the run and plan are not named by id. The caller
+    checks the result against the 400,000 code point prep limit.
     """
+    cited: Mapping[str, str] = citations or {}
     if request.brief_markdown is not None:
         footer = (
-            f"_Prep run {run_id}: {len(request.items)} items, {request.expected_count} "
+            f"_Prep run: {len(request.items)} items, {request.expected_count} "
             f"expected to be discussed ({PREP_RENDER_RULE})._"
         )
         return f"{request.brief_markdown}\n\n{footer}"
     lines = ["# Meeting prep", ""]
     if request.plan_id is not None:
-        lines.append(f"Plan `{request.plan_id}` version {request.plan_version}.")
+        lines.append(f"From the prep plan, version {request.plan_version}.")
     else:
         lines.append("No plan cited.")
     lines.append(f"{len(request.items)} items, {request.expected_count} expected to be discussed.")
@@ -536,6 +547,6 @@ def render_prep_markdown(request: PrepRunRequest, *, run_id: str) -> str:
             lines.append(f"- Why: {_flat(item.rationale)}")
         if item.evidence:
             lines.append("- Evidence:")
-            lines.extend(f"  - {_evidence_line(ref)}" for ref in item.evidence)
+            lines.extend(f"  - {_evidence_line(ref, cited)}" for ref in item.evidence)
     lines.extend(("", f"_Rendered by {PREP_RENDER_RULE}._", ""))
     return "\n".join(lines)

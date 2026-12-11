@@ -176,8 +176,8 @@ def test_tools_list_publishes_exactly_the_local_capability_set(
     # WP5: the 17 `files.*` names need a workspace root this world lacks.
     # Communications intelligence WP3b-S4 adds the review and the reconcile.
     # WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +7, WP5/WP6 +6, RMNT-1 +3, ELR-2a +1,
-    # PDI-3 +8
-    assert len(listed.tools) == 290
+    # PDI-3 +8, CITE +1
+    assert len(listed.tools) == 291
     assert all(tool.description for tool in listed.tools), "a tool has no description"
 
 
@@ -631,6 +631,8 @@ _COMPOSED_CAPABILITIES: Final = (
         capability
         for capability in Capability
         if capability.value.startswith(("issues.", "records.", "meetings.notes."))
+        # WP-CITE: `records.cite` is not on the lineage plane; it is always served.
+        and capability is not Capability.RECORDS_CITE
     )
     # Record lineage S4: the Program-reporting names, on their own default-off
     # sub-switch beside the lineage one.

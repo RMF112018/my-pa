@@ -214,6 +214,8 @@ def test_the_audit_sets_are_the_previous_sets_plus_exactly_the_new_names() -> No
         | {c.value for c in Capability if c.value.startswith("notebooks.")}
         # WP-PDI-3's eight project-document reads, admitted by `f7c3a9d1e2b4`.
         | {c.value for c in Capability if c.value.startswith("project_documents.")}
+        # WP-CITE's `records.cite`, admitted by `8775d17c3ec0`.
+        | {"records.cite"}
     )
     assert after == ({c.value for c in Capability} - later) | {
         c.value for c in NativeSourceCapability

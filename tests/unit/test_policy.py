@@ -459,6 +459,8 @@ PERMITTED_PAIRS: frozenset[tuple[Capability, Purpose]] = frozenset(
         (Capability.PROJECT_DOCUMENTS_CHANGES, Purpose.PROJECT_DOCUMENTS_READ),
         (Capability.PROJECT_DOCUMENTS_COVERAGE, Purpose.PROJECT_DOCUMENTS_READ),
         (Capability.PROJECT_DOCUMENTS_STATUS, Purpose.PROJECT_DOCUMENTS_READ),
+        # WP-CITE: record citations, under the `records.*` read purpose.
+        (Capability.RECORDS_CITE, Purpose.RECORD_LINEAGE_READ),
         (Capability.CONSTRAINT_SYNC_STATE, Purpose.CONSTRAINT_SYNC_READ),
         (Capability.CONSTRAINT_SYNC_DELTA, Purpose.CONSTRAINT_SYNC_READ),
         (Capability.CONSTRAINT_SYNC_CONFLICTS, Purpose.CONSTRAINT_SYNC_READ),

@@ -503,6 +503,7 @@ __all__ = [
     "CaptureSearchOutcome",
     "CaptureSearchRequest",
     "CaptureSummary",
+    "CitationLookupRepository",
     "CommitmentManagementRepository",
     "CommitmentManagementUnitOfWork",
     "CommitmentReferenceOwners",
@@ -6793,6 +6794,20 @@ class ProjectDocumentMirrorRepository(ABC):
         """Counts by binding status and the last sync observation, if registered."""
 
 
+class CitationLookupRepository(ABC):
+    """The values one record kind's citation shows, read in bulk (WP-CITE).
+
+    Read only, in the caller's own partition. An id that is not the caller's or
+    does not exist is absent from the answer; nothing distinguishes the two.
+    """
+
+    @abstractmethod
+    def values(
+        self, principal_id: str, kind: IdKind, record_ids: Sequence[str]
+    ) -> Mapping[str, Mapping[str, object]]:
+        """Each found id of `kind` and the citation format's field values."""
+
+
 class ProjectDocumentReadRepository(ABC):
     """WP-PDI-3: the admitted Project Document Intelligence catalog, read only.
 
@@ -7260,6 +7275,15 @@ class UnitOfWork(ABC):
 
         A refusing default, on the `prep_lessons` precedent; every SQL unit of
         work overrides it.
+        """
+        raise NotImplementedError
+
+    @property
+    def citations(self) -> CitationLookupRepository:
+        """The values record citations show, read only (WP-CITE).
+
+        A refusing default, on the `project_documents` precedent; every SQL unit
+        of work overrides it. A double without it serves responses uncited.
         """
         raise NotImplementedError
 

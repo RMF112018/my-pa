@@ -1143,6 +1143,8 @@ def commands_for(scene: Scene) -> dict[Capability, Command]:
             capability: command
             for capability, command in semantic_search_commands("authorization").items()
             if capability in PROJECT_DOCUMENTS_NOT_FOUND_ON_EMPTY_WORLD
+            # WP-CITE: `records.cite`, on its one synthetic id.
+            or capability is Capability.RECORDS_CITE
         },
         # PC-CM-IMP-WP07's handler-backed Constraint Management mutations, on the same
         # terms: minted identifiers and a version of 1, so a denial test fails on
@@ -2418,6 +2420,8 @@ SCOPED_CAPABILITIES = [
         # WP-PDI-3: the eight project-document reads (scopeless; the caller's own
         # project, resolved natively inside the read).
         *PROJECT_DOCUMENTS_NOT_FOUND_ON_EMPTY_WORLD,
+        # WP-CITE: record citations (scopeless; the caller's own records).
+        Capability.RECORDS_CITE,
     }
 ]
 
@@ -2838,6 +2842,8 @@ def test_the_capabilities_outside_the_scope_matrix_are_the_domains_own() -> None
         # WP-PDI-3: the eight project-document reads (scopeless; the caller's own
         # project, resolved natively inside the read).
         *PROJECT_DOCUMENTS_NOT_FOUND_ON_EMPTY_WORLD,
+        # WP-CITE: record citations (scopeless; the caller's own records).
+        Capability.RECORDS_CITE,
     }
     excluded = set(Capability) - set(SCOPED_CAPABILITIES)
     assert excluded == {Capability.SOURCES_ENROLL, *scopeless_capabilities}

@@ -9,7 +9,8 @@ local caller (every source kind admitted) reaches the model and
 could name, so it answers `not_found` (`ENTITY_LINKS_NOT_FOUND_ON_EMPTY_WORLD`).
 WP-PDI-3's eight `project_documents.*` reads ride along too: a synthetic world
 registers no project-document catalog, so each answers `not_found`
-(`PROJECT_DOCUMENTS_NOT_FOUND_ON_EMPTY_WORLD`).
+(`PROJECT_DOCUMENTS_NOT_FOUND_ON_EMPTY_WORLD`). WP-CITE's `records.cite` too: it
+answers its one synthetic id `unavailable`.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from __future__ import annotations
 from typing import Any, Final
 
 from my_pa.application.commands import (
+    CiteRecords,
     ReadEntityLinks,
     ReadProjectDocument,
     ReadProjectDocumentChanges,
@@ -64,6 +66,8 @@ PROJECT_DOCUMENTS_NOT_FOUND_ON_EMPTY_WORLD: Final[frozenset[Capability]] = froze
 
 _QUERY: Final = "synthetic slab pour delayed by rain"
 _PROJECT: Final = "prj_" + "d0c5" * 8
+#: WP-CITE: the synthetic id `records.cite` samples ask for.
+_CITED: Final = "tsk_" + "c17e" * 8
 _DRIVE: Final = "b!synthetic-team-drive"
 _ITEM: Final = "SYN-ITEM-1"
 _ENTITY: Final = "ent_synthetic0entitylinks"
@@ -80,6 +84,8 @@ def semantic_search_payloads(tag: str) -> dict[Capability, dict[str, Any]]:
         },
         Capability.KNOWLEDGE_ENTITY_LINKS_READ: {"entity_id": _ENTITY, "limit": 5},
         **_project_document_payloads(),
+        # WP-CITE: one synthetic id; an empty world cites it `unavailable`.
+        Capability.RECORDS_CITE: {"record_ids": [_CITED]},
     }
 
 
@@ -133,4 +139,5 @@ def semantic_search_commands(tag: str) -> dict[Capability, Any]:
         ),
         Capability.PROJECT_DOCUMENTS_COVERAGE: ReadProjectDocumentCoverage(project_id=_PROJECT),
         Capability.PROJECT_DOCUMENTS_STATUS: ReadProjectDocumentStatus(project_id=_PROJECT),
+        Capability.RECORDS_CITE: CiteRecords(record_ids=(_CITED,)),
     }

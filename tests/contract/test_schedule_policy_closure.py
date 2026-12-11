@@ -535,17 +535,17 @@ def test_v11_targets() -> None:
     full = _desired(_planes(**_FULL))
     # PREPLOOP WP4: +6 everywhere; WP5/WP6: +5 everywhere.
     # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6, WP5/WP6 +5, RMNT-1 +3, ELR-2a +1,
-    # PDI-3 +8
-    assert len(full) == 217
-    assert len(_desired(_planes(constraints=True))) == 151
+    # PDI-3 +8, CITE +1
+    assert len(full) == 218
+    assert len(_desired(_planes(constraints=True))) == 152
     with_schedule = _desired(_planes(**_FULL, schedule=True))
-    assert len(with_schedule) == 223
+    assert len(with_schedule) == 224
     assert with_schedule - full == READS
     assert len(_desired(_planes(**_FULL, lineage=True, program_reporting=True, schedule=True))) == (
-        257
+        258
     )
     default_all = _planes(constraints=True, lineage=True, program_reporting=True, schedule=True)
-    assert len(_desired(default_all)) == 189
+    assert len(_desired(default_all)) == 190
     # The `schedule_scenarios` flag doubles the compositions, 512 -> 1,024, and
     # the files workspace's `files_workspace` flag again, 1,024 -> 2,048, and
     # communications WP4-S5's `communications` flag again, 2,048 -> 4,096.

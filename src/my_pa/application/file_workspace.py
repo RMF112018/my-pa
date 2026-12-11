@@ -60,6 +60,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
 from my_pa.application.authorization import Authorization
+from my_pa.application.citations import PROSE_SUFFIXES
 from my_pa.application.commands import (
     AbortFileUpload,
     BeginFileDownload,
@@ -449,9 +450,19 @@ class FileWorkspaceApplication:
     # ---- the one entry point ------------------------------------------------------
 
     def handle(
-        self, unit_of_work: UnitOfWork, authorization: Authorization, command: Command
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        command: Command,
+        *,
+        content_check: ContentCheck | None = None,
     ) -> dict[str, Any]:
-        """Serve one `files.*` command: the grant re-check, the alias, then the handler."""
+        """Serve one `files.*` command: the grant re-check, the alias, then the handler.
+
+        `content_check` is the service's WP-CITE enforcement over a text-kind
+        upload's assembled text (corrective cycle 1, M1): it raises to refuse,
+        or answers the `citation_warning` the finalize answer carries.
+        """
         capability = command.capability
         handler = self._handlers.get(capability)
         if handler is None:
@@ -469,7 +480,7 @@ class FileWorkspaceApplication:
         writes = is_write_capability(capability)
         if writes and space.write_mode is WriteMode.READ_ONLY:
             raise UnsupportedError(SafeDetail.WORKSPACE_READ_ONLY)
-        context = _Call(unit_of_work.file_workspace, authorization, space)
+        context = _Call(unit_of_work.file_workspace, authorization, space, content_check)
         with _translated():
             if writes and space.write_mode is WriteMode.APPROVAL:
                 proposed = self._approvals.propose(context, command)
@@ -1131,6 +1142,7 @@ class FileWorkspaceApplication:
             staged_length=staged_length,
             staged_sha256=staged_sha256,
         )
+        warning = _check_staged_text(call, ticket, operation, staged_length)
         # The verified staged bytes are the upload's truth; the row's offset
         # (moved by the byte routes) is brought to them, forward only, before
         # the `finalized` state demands they agree.
@@ -1148,9 +1160,12 @@ class FileWorkspaceApplication:
             raise _refusal(FilesReason.OFFSET_MISMATCH)
         if call.space.write_mode is WriteMode.APPROVAL:
             # Section 18.3: the verified staged bytes become a pending change.
-            return self._approvals.pend_upload(
+            pending = self._approvals.pend_upload(
                 call, ticket, length=length, sha256=sha256, operation=operation
             )
+            if warning is not None:
+                pending["citation_warning"] = warning
+            return pending
         if ticket.expected_version is None:
             published = call.store.publish_upload(
                 upload_id,
@@ -1186,7 +1201,10 @@ class FileWorkspaceApplication:
             is None
         ):  # pragma: no cover - the ticket was locked open above
             raise InternalError()
-        return self._published(call, published.entry, published.preimage_version_id)
+        answer = self._published(call, published.entry, published.preimage_version_id)
+        if warning is not None:
+            answer["citation_warning"] = warning
+        return answer
 
     # ---- native file handles (section 17.2) --------------------------------------------
 
@@ -1716,6 +1734,42 @@ def expire_change(
     )
 
 
+#: The service's WP-CITE enforcement over assembled text: `(capability, texts)`
+#: to the warning, or `None`; raises `BareRecordIdError` to refuse.
+type ContentCheck = Callable[[Capability, tuple[str, ...]], dict[str, Any] | None]
+
+#: The largest text-kind upload whose staged bytes are scanned (corrective
+#: cycle 1, M1): 4 MiB. A larger one is not scanned (runbook: a known gap).
+MAX_SCANNED_UPLOAD_BYTES: Final = 4 * 1024 * 1024
+
+
+def _check_staged_text(
+    call: _Call, ticket: FileTransferRecord, operation: Capability, length: int
+) -> dict[str, Any] | None:
+    """WP-CITE over a text-kind upload's verified staged bytes, before it is published.
+
+    Only a prose path (`PROSE_SUFFIXES`) of at most `MAX_SCANNED_UPLOAD_BYTES`
+    that decodes as UTF-8; anything else is not prose to scan.
+    """
+    check = call.content_check
+    if (
+        check is None
+        or not ticket.path.lower().endswith(PROSE_SUFFIXES)
+        or length > MAX_SCANNED_UPLOAD_BYTES
+    ):
+        return None
+    reader = call.staging.open_staged_upload(ticket.transfer_id)
+    try:
+        staged = b"".join(reader.read_range(0, length))
+    finally:
+        reader.close()
+    try:
+        text = staged.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return check(operation, (text,))
+
+
 class _Call:
     """One request's rows, workspace, Principal, client reference and time.
 
@@ -1729,6 +1783,7 @@ class _Call:
         "at",
         "authorization",
         "client_ref",
+        "content_check",
         "owner",
         "rows",
         "space",
@@ -1746,14 +1801,17 @@ class _Call:
     owner: str
     client_ref: str
     at: datetime
+    content_check: ContentCheck | None
 
     def __init__(
         self,
         rows: FileWorkspaceRepository,
         authorization: Authorization,
         space: ComposedFileWorkspace,
+        content_check: ContentCheck | None = None,
     ) -> None:
         self.rows = rows
+        self.content_check = content_check
         self.space = space
         self.store = space.store
         self.staging = space.staging_store

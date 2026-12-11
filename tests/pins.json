@@ -164,42 +164,43 @@
       "02b6d8252972",
       "c4e8a2f61b93",
       "b6f5f28938dd",
-      "f7c3a9d1e2b4"
+      "f7c3a9d1e2b4",
+      "8775d17c3ec0"
     ],
     "heads": [
-      "f7c3a9d1e2b4"
+      "8775d17c3ec0"
     ],
-    "revision_files": 164
+    "revision_files": 165
   },
   "census": {
-    "architecture": 11642,
-    "database": 8588,
+    "architecture": 11684,
+    "database": 8603,
     "evaluation": 2,
-    "fast_collected": 67675,
+    "fast_collected": 67893,
     "fast_skipped": 138,
-    "mypy_files": 936,
-    "src_modules": 706,
-    "test_modules": 1253
+    "mypy_files": 940,
+    "src_modules": 709,
+    "test_modules": 1258
   },
   "chatllm": {
     "classes": {
       "CHATLLM_COMPATIBILITY_ONLY": 2,
       "CHATLLM_CONTROL_PLANE_EXCLUDED": 35,
       "CHATLLM_DATA_CONDITIONAL": 200,
-      "CHATLLM_DATA_REQUIRED": 121,
+      "CHATLLM_DATA_REQUIRED": 122,
       "CHATLLM_OPERATOR_DECISION_REQUIRED": 2,
       "CHATLLM_RETIRED": 0
     },
-    "policy_sha256": "ddb62dd91a7a56f4fe86f1e4c60bd4ac99e22cc5c7fd2d931b4d65184f2d01fb",
-    "version": "chatllm-data-v35"
+    "policy_sha256": "b71f6e504db96923e580f86700e6c0f8f11e4acaf821e5908996bfb7182cff2c",
+    "version": "chatllm-data-v36"
   },
   "counts": {
-    "alembic_revisions": 164,
-    "capability": 360,
-    "chatllm_policy_entries": 360,
+    "alembic_revisions": 165,
+    "capability": 361,
+    "chatllm_policy_entries": 361,
     "id_kind": 219,
     "purpose": 83,
-    "safe_detail": 568
+    "safe_detail": 569
   },
   "vocabulary": {
     "capability": [
@@ -465,6 +466,7 @@
       "records.associations.reinstate",
       "records.backfill.plan",
       "records.backfill.report",
+      "records.cite",
       "records.lineage",
       "records.lineage.related",
       "relationship_memory.archive",
@@ -905,6 +907,7 @@
       "attendee_id",
       "attendees",
       "authorization_id",
+      "bare_record_id",
       "baseline_id",
       "baseline_kind",
       "baseline_type",

@@ -8,8 +8,11 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from time import monotonic
+from types import SimpleNamespace
+from typing import cast
 
 import pytest
+from sqlalchemy import Engine
 from tests.contract.test_local_model_execution import (
     _GRANT,
     _SOURCE,
@@ -45,6 +48,8 @@ from my_pa.application.local_model_execution import (
     ReviewExecution,
     SealedReviewResult,
 )
+from my_pa.bootstrap import local_model as local_model_bootstrap
+from my_pa.bootstrap.settings import Settings
 from my_pa.contracts.local_model import RoutedJudgeRequest, RoutedJudgeResult
 from my_pa.domain.modeling.local_model_evidence import (
     AuthorizedEvidenceUnit,
@@ -252,6 +257,44 @@ class _Review:
         return CitedVerdict(
             "claim", verdict, (EvidenceCitation("context", message.identity, 0, 5, "Owner"),)
         )
+
+
+def test_bootstrap_uses_owner_review_only_when_explicitly_supplied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        database_url="postgresql+psycopg://fixture@db.invalid/my_pa",
+        local_model_embed_model="vec:1",
+        local_model_judge_model="judge:1",
+        constraint_semantic_signals_max_seconds=10,
+    )
+
+    def run(legacy: _Legacy, resolver: _Resolve | None = None) -> SemanticSignalReport:
+        engine = cast(Engine, SimpleNamespace(begin=legacy.session))
+        monkeypatch.setattr(local_model_bootstrap, "local_model", lambda _settings: legacy.model)
+        monkeypatch.setattr(local_model_bootstrap, "_SemanticSession", lambda session: session)
+        if resolver is None:
+            sweep = local_model_bootstrap.semantic_signal_sweep(settings, engine)
+        else:
+            sweep = local_model_bootstrap.semantic_signal_sweep(
+                settings, engine, resolve_constraint_review=resolver
+            )
+        monkeypatch.setattr(sweep, "_clock", lambda: NOW)
+        monkeypatch.setattr(sweep, "_monotonic", lambda: legacy.start)
+        return sweep.sweep(PRINCIPAL)
+
+    baseline = _Legacy()
+    baseline_report = run(baseline)
+
+    legacy = _Legacy()
+    review = _Review(legacy)
+    report = run(legacy, review.resolve)
+
+    assert legacy.parity(report) == baseline.parity(baseline_report)
+    assert report.prompt_version == "csig-judge-v2.1"
+    assert review.calls == [(_SEED, legacy.start + 10.0)]
+    assert review.owner.seal_calls == [Role.PRIMARY, Role.INDEPENDENT]
+    assert all(request.deadline == legacy.start + 10.0 for request in review.owner.seen)
 
 
 def test_default_parity_and_owner_advisory_on_one_pair_after_all_legacy_writes() -> None:

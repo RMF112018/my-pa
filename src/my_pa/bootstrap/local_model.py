@@ -19,6 +19,8 @@ from sqlalchemy import Engine
 from sqlalchemy.engine import Connection
 
 from my_pa.application.constraint_semantic_signals import (
+    ConstraintReviewPlan,
+    ConstraintReviewSeed,
     SemanticSignalBudget,
     SemanticSignalSweep,
 )
@@ -128,11 +130,19 @@ class _SemanticSession:
         self.index = SqlChunkRepository(connection)
 
 
-def semantic_signal_sweep(settings: Settings, engine: Engine) -> SemanticSignalSweep:
+def semantic_signal_sweep(
+    settings: Settings,
+    engine: Engine,
+    *,
+    resolve_constraint_review: (
+        Callable[[ConstraintReviewSeed, float], ConstraintReviewPlan | None] | None
+    ) = None,
+) -> SemanticSignalSweep:
     """WP-LMR-3: the semantic constraint signals pass, bounded by its own budget.
 
     Like the index sweep, it writes no audit row: its signals are pointers a person
-    reviews through `constraint_signals.review`, which is audited.
+    reviews through `constraint_signals.review`, which is audited. The optional
+    owner-approved resolver is supplied explicitly by the caller.
     """
 
     @contextmanager
@@ -151,6 +161,7 @@ def semantic_signal_sweep(settings: Settings, engine: Engine) -> SemanticSignalS
         ),
         max_projects=settings.constraint_semantic_signals_max_projects,
         min_score=settings.constraint_semantic_signals_min_score,
+        resolve_constraint_review=resolve_constraint_review,
     )
 
 

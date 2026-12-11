@@ -1,15 +1,15 @@
 """Project Document Intelligence: native CONTENT admission and source-located evidence (WP-PDI-2).
 
 Revision ID: b6f5f28938dd
-Revises: 02b6d8252972
+Revises: c4e8a2f61b93
 Create Date: 2026-12-10
 
 The one additive revision of WP-PDI-2 (PDI-PLAT-07, 08), on the sole head
-`02b6d8252972` (WP-PDI-1). In order it:
+`c4e8a2f61b93` (WP-ELR-3a). In order it:
 
 1. sets `lock_timeout` to 10 s for this revision's transaction only (`SET
    LOCAL`), so a lock that cannot be taken aborts the whole revision and leaves
-   the database at `02b6d8252972`;
+   the database at `c4e8a2f61b93`;
 2. widens the WP-PDI-1 kind and publication-id CHECKs to admit `content` and
    `cnt_` ids, by restating each named constraint (drop, then add with the new
    frozen literal): a CONTENT admission, like an ENRICHMENT one, names its exact
@@ -66,7 +66,7 @@ from typing import Final
 from alembic import op
 
 revision: str = "b6f5f28938dd"
-down_revision: str | None = "02b6d8252972"
+down_revision: str | None = "c4e8a2f61b93"
 branch_labels: str | None = None
 depends_on: str | None = None
 

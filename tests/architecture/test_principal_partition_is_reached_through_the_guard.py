@@ -158,7 +158,9 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # WP-ELR-3a's proposal pass reads: every SELECT through `principal_scoped`
         # (both sides of the party/constraint and attendee/meeting joins, each
         # join also `matching_partition_criterion`); it inserts nothing itself
-        # (its one write is `SqlEntityRepository.record_proposal`).
+        # (its one write is `SqlEntityRepository.record_proposal`). WP-ELR-3c's
+        # apply store: reads `principal_scoped`, correlated subqueries and its one
+        # UPDATE (a stale accepted proposal) `partition_criterion`.
         "infrastructure/persistence/entity_proposals.py",
         "infrastructure/persistence/capture.py",
         # CRL-WP-03's Capture root lifecycle repository. Every statement it
@@ -604,8 +606,11 @@ PER_MODULE_ONLY: Final = {
         "WP-ELR-3a: every SELECT composes `principal_scoped` over each table it reads "
         "(constraint parties and constraints, attendees and meetings, entity proposals), "
         "each join also `matching_partition_criterion`; the directory is `entity_links`' "
-        "own partitioned read. It builds no INSERT, UPDATE or DELETE: the pass's one write "
-        "is `SqlEntityRepository.record_proposal`."
+        "own partitioned read. It builds no INSERT or DELETE: the pass's one write "
+        "is `SqlEntityRepository.record_proposal`. WP-ELR-3c's apply store adds reads "
+        "through `principal_scoped` (its correlated subqueries over the Constraint history "
+        "and the review ledger through `partition_criterion`) and one UPDATE, closing a "
+        "stale accepted proposal, through `partition_criterion`."
     ),
     "infrastructure/persistence/embedding_chunks.py": (
         "WP-LMR-1: each source reader composes `principal_scoped` over the source table it "

@@ -78,9 +78,21 @@ def test_an_available_original_resolves_through_the_existing_file_path() -> None
         ({"withheld": True}, MirrorStatus.REVOKED),
         ({"withheld": True, "registered": False}, MirrorStatus.REVOKED),
         ({"binding": None}, MirrorStatus.UNBOUND),
-        ({"binding": replace(BOUND, status=BindingStatus.UNBOUND)}, MirrorStatus.UNBOUND),
-        ({"binding": replace(BOUND, status=BindingStatus.CONFLICTING)}, MirrorStatus.UNBOUND),
-        ({"binding": replace(BOUND, status=BindingStatus.MISSING)}, MirrorStatus.MISSING),
+        ({"binding": replace(BOUND, status=BindingStatus.MISSING_LOCAL)}, MirrorStatus.MISSING),
+        ({"binding": replace(BOUND, status=BindingStatus.SOURCE_AHEAD)}, MirrorStatus.CHANGED),
+        ({"binding": replace(BOUND, status=BindingStatus.REVOKED)}, MirrorStatus.REVOKED),
+        # WP-PDI-9: every other non-verified status is unbound, never available.
+        *[
+            ({"binding": replace(BOUND, status=status)}, MirrorStatus.UNBOUND)
+            for status in BindingStatus
+            if status
+            not in (
+                BindingStatus.VERIFIED,
+                BindingStatus.MISSING_LOCAL,
+                BindingStatus.SOURCE_AHEAD,
+                BindingStatus.REVOKED,
+            )
+        ],
         # The current eTag moved on since the mirror bound its bytes.
         ({"current_etag": "etag-e1b"}, MirrorStatus.CHANGED),
         # The mirrored file changed on disk since binding.
@@ -105,8 +117,8 @@ def test_every_unavailable_original_has_an_explicit_status_and_no_locator(
 def test_a_withheld_restricted_or_unregistered_block_discloses_no_binding() -> None:
     for overrides in ({"withheld": True}, {"file_read_granted": False}, {"registered": False}):
         assert _block(**overrides)["binding_status"] is None
-    assert _block(binding=replace(BOUND, status=BindingStatus.CONFLICTING))["binding_status"] == (
-        "conflicting"
+    assert _block(binding=replace(BOUND, status=BindingStatus.CONFLICT))["binding_status"] == (
+        "conflict"
     )
 
 
@@ -128,6 +140,10 @@ def test_coverage_reports_counts_sync_and_freshness_only_when_registered() -> No
         "unbound": 1,
         "conflicting": 1,
         "missing": 2,
+        "by_status": {},
+        "libraries": [],
+        "missing_coverage": [],
+        "evidence_basis": "sync_receipt_etag_and_quickxorhash",
         "last_sync_observed_utc": (NOW - timedelta(minutes=5)).isoformat(),
         "sync_age_seconds": 300,
         "is_live_source_read": False,
@@ -143,8 +159,8 @@ def test_coverage_reports_counts_sync_and_freshness_only_when_registered() -> No
     "overrides",
     [
         {"binding": None},
-        {"binding": replace(BOUND, status=BindingStatus.MISSING)},
-        {"binding": replace(BOUND, status=BindingStatus.CONFLICTING)},
+        {"binding": replace(BOUND, status=BindingStatus.MISSING_LOCAL)},
+        {"binding": replace(BOUND, status=BindingStatus.CONFLICT)},
         {"current_etag": "etag-e1b"},
         {"current_etag": "etag-e1", "requested_etag": "etag-e0"},
         {},

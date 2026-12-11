@@ -748,6 +748,15 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
             "project_document_content_withheld",
             "project_document_content_current",
         }
+    ),  # WP-PDI-9: the NAS mirror registration, observations and bindings.
+    "2f7152aa90da": frozenset(
+        {
+            "project_document_mirror_roots",
+            "project_document_mirror_root_states",
+            "project_document_mirror_receipt_rows",
+            "project_document_mirror_observations",
+            "project_document_mirror_bindings",
+        }
     ),
 }
 

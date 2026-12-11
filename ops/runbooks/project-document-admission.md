@@ -234,12 +234,14 @@ tokens and temporary parameters never survive. Anything else is `null`.
 **Mirrored originals** (PDI-PLAT-24). `read` (the item and each named passage),
 `search` and `content_search` hits carry an `original_mirror` block, and
 `coverage`, `status` and `changes` an `original_mirror_coverage` section
-(counts by binding status `verified`/`unbound`/`conflicting`/`missing`, the
-last sync observation and its age). This is the NAS mirror of the source
-library, distinct from `mirror_committed_utc` in `status`, which is when the
-producer committed the publication pointer. Until WP-PDI-9 registers the
-NAS mirror every block is `status: mirror_not_registered` and every count is
-`null` (never inferred from a directory listing). Once registered: `available`
+(summary counts `verified`/`unbound`/`conflicting`/`missing`, `by_status` over
+the eleven binding statuses, `libraries` and `missing_coverage` per library,
+`evidence_basis`, the last sync observation and its age; section 7). This is
+the NAS mirror of the source library, distinct from `mirror_committed_utc` in
+`status`, which is when the producer committed the publication pointer.
+Without an enabled mirror root (section 7) every block is
+`status: mirror_not_registered` and every count is `null` (never inferred from
+a directory listing). Once registered, only a `verified` binding is ever `available`: `available`
 (with the workspace-relative `path`, `local_version`, `sha256`, the bound
 `source_etag`, and `resolve_with` naming `files.download.begin` with
 `expected_version`, which re-checks access and the pinned version when called),
@@ -308,3 +310,130 @@ python apps/cli/remote_mcp.py profile-diff --oauth-client-id "$CLIENT" --scope m
 The reads write nothing but audit rows. Revoke the eight grants to withdraw
 them from a client. The migration downgrade refuses (`restrict_violation`)
 while any audit event names one of the eight or the purpose.
+
+## 7. NAS mirror registration and reconciliation (WP-PDI-9)
+
+PDI-PLAT-19/20, migration `2f7152aa90da` (five `knowledge.project_document_mirror_*`
+tables). The existing Mac sync (`mypa-library-sync.py`, outside the product)
+copies each SharePoint library to the NAS `work` workspace and, after each
+successful library run, writes a `mypa-onedrive-sync-receipt-v1` receipt
+(`<project mirror>/_mypa_sync_receipts/<library dir>/latest.jsonl`). The
+reconciliation reads both **read only** through the composed files workspace
+store (the same `MY_PA_FILES_WORKSPACES` composition the admission step uses to
+read `mcp`); `work` must therefore be in the cycles plane's
+`MY_PA_FILES_WORKSPACES`. It never writes the workspace, never copies an
+original and never calls a model.
+
+**Verified binding.** INDEX `etag_or_version` == receipt `etag` for the mapped
+path, **and** QuickXorHash of the stable NAS bytes == receipt `local_hash`
+(algorithm 5). The receipt's `resource_id` is a OneDrive client id and is not
+used; a local `fv1_` token is never compared with an eTag.
+
+### Settings (all default off or safe)
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `MY_PA_PDI_MIRROR_RECONCILE_ENABLED` | `false` | The cycles-plane step `pdi_mirror` (own lock, never blocks other steps) |
+| `MY_PA_PDI_MIRROR_RECONCILE_SECONDS` | `900` | Interval (60..86400), and once at start |
+| `MY_PA_PDI_MIRROR_MAX_FILES_HASHED` | `200` | Files hashed per pass |
+| `MY_PA_PDI_MIRROR_MAX_BYTES_HASHED` | `2147483648` | Bytes read to hash per pass (a file larger than what is left waits) |
+| `MY_PA_PDI_MIRROR_MAX_SECONDS` | `120` | Wall clock per pass: listing stops (no binding decided that pass), a hash in progress is abandoned unrecorded |
+| `MY_PA_PDI_MIRROR_MAX_FILE_BYTES` | `4294967296` | Larger files are `unsupported` (`too_large`) |
+| `MY_PA_PDI_MIRROR_SETTLE_SECONDS` | `300` | Hash a file only once its mtime, or its first sighting at its current version, is this old |
+
+A file unchanged since its last observation (same files-plane version token,
+which covers device, inode, size, mtime and ctime) is never hashed again. A
+file that changes while it is read (per-chunk version check, then a re-stat)
+is `unstable` and retried next pass; nothing partial is promoted.
+
+### Operator CLI
+
+```sh
+M="PYTHONPATH=src python -m my_pa.bootstrap.project_document_mirror"
+# Prerequisite: the project has a WP-PDI-1 registration (section 3); the drive id
+# must be the registry's drive for that side (re-read and digest-checked).
+$M register --project-id prj_19b524beb0b392df55289740a148e5e6 \
+  --drive-id "<Team drive_id from the registry>" --side Team --workspace work \
+  --mirror-root "Moss/Boca Resort/Residences/SharePoint" \
+  --library-subroot "P250357 - TBR Residential Condominium - Team Documents" \
+  --receipt-dir "_mypa_sync_receipts/P250357 - TBR Residential Condominium - Team Documents" \
+  --source-prefix "" --expected-database my_pa
+$M register ... --side Shared \
+  --library-subroot "P250357 - TBR Residential Condominium - Shared Documents" \
+  --receipt-dir "_mypa_sync_receipts/P250357 - TBR Residential Condominium - Shared Documents" ...
+$M register ... --side Precon --library-subroot "South Florida - TBR_Residences" \
+  --receipt-dir "_mypa_sync_receipts/South Florida - TBR_Residences" \
+  --source-prefix "<INDEX folder_path prefix, e.g. the registry's Precon folder_path>" ...
+$M reconcile --dry-run              # writes nothing, hashes nothing: per-root coverage + prefix evidence
+$M enable  --project-id PRJ --drive-id DRIVE --expected-database my_pa
+$M reconcile --expected-database my_pa   # one pass now, under the step lock (lock_held otherwise)
+$M list [--project-id PRJ]
+$M disable --project-id PRJ --drive-id DRIVE --expected-database my_pa   # revokes its bindings
+```
+
+* A root is registered **disabled**; re-running `register` refreshes it and
+  keeps its switch. `--exclude PATTERN` (repeatable) replaces the default
+  exclusions: `_MossAIc`, `_mypa_sync_receipts`, `_mypa_deleted`, `~$*`,
+  `.~lock*`, `*.tmp`, `*.partial`, `.DS_Store`, `._*`, `Icon\r`, `desktop.ini`,
+  `Thumbs.db` (any path component). The files store also omits `.my-pa`,
+  `@eaDir`, `#recycle`, `#snapshot`.
+* Nested roots: a registered root inside another (same workspace) is skipped by
+  the outer root's listing. A folder that merely *looks* like another library
+  (the Team library's own `... Shared Documents` folder) is not a root and stays
+  in the Team listing: identity is the registration, never a directory name.
+* **Precon prefix.** The OneDrive client syncs a subfolder of the Precon library,
+  so INDEX `tree_path` = `<prefix>/<mirror path>`. Discover it from data: register
+  with your best prefix, run `reconcile --dry-run` and read each root's
+  `prefix_evidence`: `receipt_prefix_dropped` (the receipt header's
+  `path_prefix_dropped`), `suggested_prefix_segments` (from receipt rows joined to
+  INDEX items by exact eTag), `agreeing`/`disagreeing` for the registered prefix.
+  Re-register until `disagreeing` is 0 and the segment counts agree.
+* Do **not** register a library outside the PDI registry (for example the Golf
+  Maintenance mirror): `register` refuses `drive_not_in_registry` /
+  `not_found`.
+* A project registered in WP-PDI-1 but without an admitted INDEX (TBRF today)
+  can be registered; its coverage reports `missing_coverage:
+  [{"reason": "index_not_admitted"}]` and zero bindings.
+
+Refusal codes: `target_mismatch`, `not_found`, `invalid_path`,
+`invalid_exclusions`, `library_root_taken`, `workspace_unavailable`,
+`library_root_missing`, `registry_unreadable`, `registry_changed` (re-run the
+WP-PDI-1 `register` first), `drive_not_in_registry`, `lock_held`, `run_failed`.
+
+### Reading binding statuses
+
+| Status | Meaning | Original available? |
+|---|---|---|
+| `verified` | Same eTag and same QuickXorHash as the receipt | yes (`available`, via `files.download.begin` + `expected_version`) |
+| `candidate` | A local file maps to the item, no version evidence (no receipt, no row, row `ambiguous`/`unmatched`) | no (`unbound`) |
+| `pending_sync` | Not on the mirror yet and not yet synced, or not yet stably hashed | no (`unbound`) |
+| `source_ahead` | Same item, the mirror holds an older version than the INDEX | no (`changed`) |
+| `mirror_ahead` | Same item, the mirror holds a newer version than the INDEX | no (`unbound`) |
+| `missing_local` | The sync says it was synced (or the receipt is newer than the change) but the mirror has no file | no (`missing`) |
+| `ambiguous` | Two items or two local files map to one normalized path (NFC, rclone full-width map, case fold) | no (`unbound`) |
+| `conflict` | Same eTag with other bytes, or another item's eTag at the path | no (`unbound`) |
+| `revoked` | Root disabled, or the item left the active INDEX | no (`revoked`) |
+| `unsupported` | Not a regular file, hard-linked, too large, outside the registered prefix, or a non-QuickXor receipt hash | no (`unbound`) |
+| `stale` | The receipt describes other bytes than the mirror holds now | no (`unbound`) |
+
+Coverage (`project_documents.coverage`/`status`/`changes` →
+`original_mirror_coverage`) adds per library: `by_status`, `receipt` (`state`
+`accepted`/`absent`/`invalid`/`unavailable`, `code`, `generated_utc`,
+`listed_files`, `matched_files`, `path_prefix_dropped`), `local`
+(`observation_complete`, `files`, `unmapped`, `pending_hash`),
+`prefix_evidence`, the reconciled INDEX admission, last pass/reconcile times and
+`failure_code`; and `missing_coverage` for every active-INDEX library without an
+enabled root. A newer receipt that is incomplete or invalid is recorded with its
+code and the last accepted receipt stays the evidence.
+
+### Enable and rollback
+
+1. Apply `2f7152aa90da` (operator authority). 2. Add `work` to the cycles
+plane's `MY_PA_FILES_WORKSPACES` if absent. 3. `register` each library, then
+`reconcile --dry-run`, then `enable`. 4. Set
+`MY_PA_PDI_MIRROR_RECONCILE_ENABLED=true` and restart the cycles plane; watch
+`pdi_mirror.run` counts. Rollback: set the switch off (no pass runs), or
+`disable` a root (its bindings become `revoked`, reads say
+`mirror_not_registered` once no root is enabled). The downgrade refuses
+(`restrict_violation`) while any mirror root exists. No profile change: the
+mirror data rides on the existing eight reads (`chatllm-data-v35`).

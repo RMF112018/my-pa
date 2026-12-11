@@ -1453,6 +1453,28 @@ class Capability(StrEnum):
     #: `Purpose.ENTITY_READ` (no new purpose); scopeless; not operator-only; no
     #: switch.
     KNOWLEDGE_ENTITY_LINKS_READ = "knowledge.entity_links.read"
+    #: WP-PDI-3 (PDI-PLAT-12-14, 17): the eight Project Document Intelligence
+    #: reads over the admitted catalog of one owned, registered project. Each is
+    #: a read under `Purpose.PROJECT_DOCUMENTS_READ` only; scopeless (the project
+    #: and its drives are the caller's own catalog rows, never a configured
+    #: source); not operator-only; no switch (an unregistered project is
+    #: `not_found`). Bounded, cursor-paged and cited (PLAT-14).
+    #: Ranked inventory and enrichment discovery, independent of content.
+    PROJECT_DOCUMENTS_SEARCH = "project_documents.search"
+    #: One item's exact metadata, history and selected captured passages.
+    PROJECT_DOCUMENTS_READ = "project_documents.read"
+    #: Lexical passage search; `semantic` / `hybrid` report `semantic_unavailable`.
+    PROJECT_DOCUMENTS_CONTENT_SEARCH = "project_documents.content_search"
+    #: Document families (`relations_not_built` until WP-PDI-5).
+    PROJECT_DOCUMENTS_FAMILY = "project_documents.family"
+    #: Related documents and records (`relations_not_built` until WP-PDI-5).
+    PROJECT_DOCUMENTS_RELATED = "project_documents.related"
+    #: Observed diffs between admitted INDEX generations.
+    PROJECT_DOCUMENTS_CHANGES = "project_documents.changes"
+    #: Per-library and total inventory, enrichment, content and passage coverage.
+    PROJECT_DOCUMENTS_COVERAGE = "project_documents.coverage"
+    #: Per-kind publication, admission and downstream readiness.
+    PROJECT_DOCUMENTS_STATUS = "project_documents.status"
 
 
 class NativeSourceCapability(StrEnum):
@@ -2273,6 +2295,15 @@ _PERMITTED_PURPOSES: Mapping[AuthorizedCapability, frozenset[Purpose]] = Mapping
         Capability.NOTEBOOKS_TRANSCRIPTION_SUBMIT: frozenset({Purpose.MEETING_AUTHORING}),
         # WP-ELR-2a: an entity's links are read under the entity read purpose.
         Capability.KNOWLEDGE_ENTITY_LINKS_READ: frozenset({Purpose.ENTITY_READ}),
+        # WP-PDI-3: the eight project-document reads, under their own purpose.
+        Capability.PROJECT_DOCUMENTS_SEARCH: frozenset({Purpose.PROJECT_DOCUMENTS_READ}),
+        Capability.PROJECT_DOCUMENTS_READ: frozenset({Purpose.PROJECT_DOCUMENTS_READ}),
+        Capability.PROJECT_DOCUMENTS_CONTENT_SEARCH: frozenset({Purpose.PROJECT_DOCUMENTS_READ}),
+        Capability.PROJECT_DOCUMENTS_FAMILY: frozenset({Purpose.PROJECT_DOCUMENTS_READ}),
+        Capability.PROJECT_DOCUMENTS_RELATED: frozenset({Purpose.PROJECT_DOCUMENTS_READ}),
+        Capability.PROJECT_DOCUMENTS_CHANGES: frozenset({Purpose.PROJECT_DOCUMENTS_READ}),
+        Capability.PROJECT_DOCUMENTS_COVERAGE: frozenset({Purpose.PROJECT_DOCUMENTS_READ}),
+        Capability.PROJECT_DOCUMENTS_STATUS: frozenset({Purpose.PROJECT_DOCUMENTS_READ}),
         NativeSourceCapability.DISCOVER: frozenset({Purpose.SOURCE_INSPECTION}),
         NativeSourceCapability.CONFIGURE: frozenset({Purpose.BOUNDED_ENROLLMENT}),
         NativeSourceCapability.PREFLIGHT: frozenset({Purpose.SECURITY_VALIDATION}),

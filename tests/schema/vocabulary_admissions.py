@@ -178,6 +178,23 @@ CAPABILITY_ADMISSIONS: Final[Mapping[str, tuple[str, frozenset[str]]]] = Mapping
         # WP-ELR-2a: the entity link read revision. The domain declares the name
         # in the same change.
         "entity_links_read": ("e9c043e18778", frozenset({"knowledge.entity_links.read"})),
+        # WP-PDI-3: the project-document reads revision. The domain declares the
+        # names in the same change.
+        "project_documents_reads": (
+            "f7c3a9d1e2b4",
+            frozenset(
+                {
+                    "project_documents.search",
+                    "project_documents.read",
+                    "project_documents.content_search",
+                    "project_documents.family",
+                    "project_documents.related",
+                    "project_documents.changes",
+                    "project_documents.coverage",
+                    "project_documents.status",
+                }
+            ),
+        ),
     }
 )
 
@@ -216,6 +233,8 @@ PURPOSE_ADMISSIONS: Final[Mapping[str, tuple[str, frozenset[str]]]] = MappingPro
             "4b8e1d6c2f90",
             frozenset({"meeting_prep_review", "meeting_prep_review_authoring"}),
         ),
+        # WP-PDI-3: the project-document reads revision.
+        "project_documents_read": ("f7c3a9d1e2b4", frozenset({"project_documents_read"})),
     }
 )
 

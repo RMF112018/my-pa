@@ -7,17 +7,32 @@ local caller (every source kind admitted) reaches the model and
 (`SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD`). WP-ELR-2a's
 `knowledge.entity_links.read` rides along: a synthetic world holds no entity it
 could name, so it answers `not_found` (`ENTITY_LINKS_NOT_FOUND_ON_EMPTY_WORLD`).
+WP-PDI-3's eight `project_documents.*` reads ride along too: a synthetic world
+registers no project-document catalog, so each answers `not_found`
+(`PROJECT_DOCUMENTS_NOT_FOUND_ON_EMPTY_WORLD`).
 """
 
 from __future__ import annotations
 
 from typing import Any, Final
 
-from my_pa.application.commands import ReadEntityLinks, SemanticSearch
+from my_pa.application.commands import (
+    ReadEntityLinks,
+    ReadProjectDocument,
+    ReadProjectDocumentChanges,
+    ReadProjectDocumentCoverage,
+    ReadProjectDocumentFamily,
+    ReadProjectDocumentStatus,
+    ReadRelatedProjectDocuments,
+    SearchProjectDocumentContent,
+    SearchProjectDocuments,
+    SemanticSearch,
+)
 from my_pa.domain.identity.operation import Capability
 
 __all__ = [
     "ENTITY_LINKS_NOT_FOUND_ON_EMPTY_WORLD",
+    "PROJECT_DOCUMENTS_NOT_FOUND_ON_EMPTY_WORLD",
     "SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD",
     "semantic_search_commands",
     "semantic_search_payloads",
@@ -33,7 +48,24 @@ ENTITY_LINKS_NOT_FOUND_ON_EMPTY_WORLD: Final[frozenset[Capability]] = frozenset(
     {Capability.KNOWLEDGE_ENTITY_LINKS_READ}
 )
 
+#: WP-PDI-3: no project-document registration exists in a synthetic world.
+PROJECT_DOCUMENTS_NOT_FOUND_ON_EMPTY_WORLD: Final[frozenset[Capability]] = frozenset(
+    {
+        Capability.PROJECT_DOCUMENTS_SEARCH,
+        Capability.PROJECT_DOCUMENTS_READ,
+        Capability.PROJECT_DOCUMENTS_CONTENT_SEARCH,
+        Capability.PROJECT_DOCUMENTS_FAMILY,
+        Capability.PROJECT_DOCUMENTS_RELATED,
+        Capability.PROJECT_DOCUMENTS_CHANGES,
+        Capability.PROJECT_DOCUMENTS_COVERAGE,
+        Capability.PROJECT_DOCUMENTS_STATUS,
+    }
+)
+
 _QUERY: Final = "synthetic slab pour delayed by rain"
+_PROJECT: Final = "prj_" + "d0c5" * 8
+_DRIVE: Final = "b!synthetic-team-drive"
+_ITEM: Final = "SYN-ITEM-1"
 _ENTITY: Final = "ent_synthetic0entitylinks"
 
 
@@ -47,6 +79,29 @@ def semantic_search_payloads(tag: str) -> dict[Capability, dict[str, Any]]:
             "limit": 5,
         },
         Capability.KNOWLEDGE_ENTITY_LINKS_READ: {"entity_id": _ENTITY, "limit": 5},
+        **_project_document_payloads(),
+    }
+
+
+def _project_document_payloads() -> dict[Capability, dict[str, Any]]:
+    item = {"project_id": _PROJECT, "drive_id": _DRIVE, "item_id": _ITEM}
+    return {
+        Capability.PROJECT_DOCUMENTS_SEARCH: {
+            "project_id": _PROJECT,
+            "query": "synthetic bid leveling",
+            "limit": 5,
+        },
+        Capability.PROJECT_DOCUMENTS_READ: {**item, "locators": ["page:1"]},
+        Capability.PROJECT_DOCUMENTS_CONTENT_SEARCH: {
+            "project_id": _PROJECT,
+            "query": "synthetic switchgear",
+            "limit": 5,
+        },
+        Capability.PROJECT_DOCUMENTS_FAMILY: dict(item),
+        Capability.PROJECT_DOCUMENTS_RELATED: dict(item),
+        Capability.PROJECT_DOCUMENTS_CHANGES: {"project_id": _PROJECT, "limit": 5},
+        Capability.PROJECT_DOCUMENTS_COVERAGE: {"project_id": _PROJECT},
+        Capability.PROJECT_DOCUMENTS_STATUS: {"project_id": _PROJECT},
     }
 
 
@@ -58,4 +113,24 @@ def semantic_search_commands(tag: str) -> dict[Capability, Any]:
             query=_QUERY, source_kinds=("task", "constraint"), limit=5
         ),
         Capability.KNOWLEDGE_ENTITY_LINKS_READ: ReadEntityLinks(entity_id=_ENTITY, limit=5),
+        Capability.PROJECT_DOCUMENTS_SEARCH: SearchProjectDocuments(
+            project_id=_PROJECT, query="synthetic bid leveling", limit=5
+        ),
+        Capability.PROJECT_DOCUMENTS_READ: ReadProjectDocument(
+            project_id=_PROJECT, drive_id=_DRIVE, item_id=_ITEM, locators=("page:1",)
+        ),
+        Capability.PROJECT_DOCUMENTS_CONTENT_SEARCH: SearchProjectDocumentContent(
+            project_id=_PROJECT, query="synthetic switchgear", limit=5
+        ),
+        Capability.PROJECT_DOCUMENTS_FAMILY: ReadProjectDocumentFamily(
+            project_id=_PROJECT, drive_id=_DRIVE, item_id=_ITEM
+        ),
+        Capability.PROJECT_DOCUMENTS_RELATED: ReadRelatedProjectDocuments(
+            project_id=_PROJECT, drive_id=_DRIVE, item_id=_ITEM
+        ),
+        Capability.PROJECT_DOCUMENTS_CHANGES: ReadProjectDocumentChanges(
+            project_id=_PROJECT, limit=5
+        ),
+        Capability.PROJECT_DOCUMENTS_COVERAGE: ReadProjectDocumentCoverage(project_id=_PROJECT),
+        Capability.PROJECT_DOCUMENTS_STATUS: ReadProjectDocumentStatus(project_id=_PROJECT),
     }

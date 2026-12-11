@@ -121,6 +121,7 @@ from tests.schedule_p6_samples import (
 from tests.schedule_scenario_samples import SCHEDULE_SCENARIO_CAPABILITIES, scenario_payloads
 from tests.semantic_search_samples import (
     ENTITY_LINKS_NOT_FOUND_ON_EMPTY_WORLD,
+    PROJECT_DOCUMENTS_NOT_FOUND_ON_EMPTY_WORLD,
     SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD,
     semantic_search_payloads,
 )
@@ -218,6 +219,7 @@ _NOT_FOUND_HERE = (
     | PREP_REVIEW_UNMAPPED_ON_EMPTY_WORLD
     | PREP_LESSON_NOT_FOUND_ON_EMPTY_WORLD
     | ENTITY_LINKS_NOT_FOUND_ON_EMPTY_WORLD
+    | PROJECT_DOCUMENTS_NOT_FOUND_ON_EMPTY_WORLD
 )
 
 
@@ -2680,6 +2682,8 @@ SCOPED_CAPABILITIES = [
         *SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD,
         # WP-ELR-2a: entity link read (scopeless; the caller's own entity).
         *ENTITY_LINKS_NOT_FOUND_ON_EMPTY_WORLD,
+        # WP-PDI-3: the eight project-document reads (scopeless; own project).
+        *PROJECT_DOCUMENTS_NOT_FOUND_ON_EMPTY_WORLD,
         # WP-SUS-2: standup signals (scopeless; the caller's own standups).
         *STANDUP_SIGNALS_UNAVAILABLE_ON_EMPTY_WORLD,
         # WP-RMNT-1: notebook reads (scopeless; the caller's own notebooks).

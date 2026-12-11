@@ -73,6 +73,10 @@ from tests.schedule_p6_samples import (
     schedule_p6_commands,
 )
 from tests.schedule_scenario_samples import SCHEDULE_SCENARIO_CAPABILITIES, scenario_commands
+from tests.semantic_search_samples import (
+    PROJECT_DOCUMENTS_NOT_FOUND_ON_EMPTY_WORLD,
+    semantic_search_commands,
+)
 
 from my_pa.application.commands import (
     AbortReportTransfer,
@@ -1134,6 +1138,12 @@ def commands_for(scene: Scene) -> dict[Capability, Command]:
         Capability.KNOWLEDGE_ENTITY_LINKS_READ: ReadEntityLinks(
             entity_id=issue_identifier(IdKind.ENTITY)
         ),
+        # WP-PDI-3: the eight project-document reads, on the empty-world samples.
+        **{
+            capability: command
+            for capability, command in semantic_search_commands("authorization").items()
+            if capability in PROJECT_DOCUMENTS_NOT_FOUND_ON_EMPTY_WORLD
+        },
         # PC-CM-IMP-WP07's handler-backed Constraint Management mutations, on the same
         # terms: minted identifiers and a version of 1, so a denial test fails on
         # the authority and never on the shape.
@@ -2405,6 +2415,9 @@ SCOPED_CAPABILITIES = [
         Capability.NOTEBOOKS_TRANSCRIPTION_SUBMIT,
         # WP-ELR-2a: an entity's links (scopeless; the caller's own entity).
         Capability.KNOWLEDGE_ENTITY_LINKS_READ,
+        # WP-PDI-3: the eight project-document reads (scopeless; the caller's own
+        # project, resolved natively inside the read).
+        *PROJECT_DOCUMENTS_NOT_FOUND_ON_EMPTY_WORLD,
     }
 ]
 
@@ -2822,6 +2835,9 @@ def test_the_capabilities_outside_the_scope_matrix_are_the_domains_own() -> None
         Capability.NOTEBOOKS_TRANSCRIPTION_SUBMIT,
         # WP-ELR-2a: an entity's links (scopeless; the caller's own entity).
         Capability.KNOWLEDGE_ENTITY_LINKS_READ,
+        # WP-PDI-3: the eight project-document reads (scopeless; the caller's own
+        # project, resolved natively inside the read).
+        *PROJECT_DOCUMENTS_NOT_FOUND_ON_EMPTY_WORLD,
     }
     excluded = set(Capability) - set(SCOPED_CAPABILITIES)
     assert excluded == {Capability.SOURCES_ENROLL, *scopeless_capabilities}

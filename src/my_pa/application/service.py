@@ -361,8 +361,14 @@ from my_pa.application.commands import (
     ReadProgramOverview,
     ReadProject,
     ReadProjectControlsStatus,
+    ReadProjectDocument,
+    ReadProjectDocumentChanges,
+    ReadProjectDocumentCoverage,
+    ReadProjectDocumentFamily,
+    ReadProjectDocumentStatus,
     ReadRecordAssociationHistory,
     ReadRecordLineage,
+    ReadRelatedProjectDocuments,
     ReadRelatedRecords,
     ReadReportManifest,
     ReadReportTransferChunk,
@@ -438,6 +444,8 @@ from my_pa.application.commands import (
     SearchMeetings,
     SearchPortfolioConstraints,
     SearchPrepGaps,
+    SearchProjectDocumentContent,
+    SearchProjectDocuments,
     SearchRelationshipMemories,
     SearchTasks,
     SemanticSearch,
@@ -753,6 +761,7 @@ from my_pa.application.program_membership import (
     resolve_program_members,
 )
 from my_pa.application.program_work import read_program_overview, recompute_program_reference
+from my_pa.application.project_document_reads import ProjectDocumentReads
 from my_pa.application.project_reports_reads import (
     ProjectReportReads,
     catalog_payload,
@@ -3665,6 +3674,8 @@ _COMMUNICATIONS_TRUST_BASIS: Final = ("principal_partition",)
 #: Project-report reads WP4P-S4: the reads answer derived rows of the acting
 #: Principal's own partition.
 _PROJECT_REPORTS_TRUST_BASIS: Final = ("principal_partition",)
+#: WP-PDI-3: the admitted project-document catalog of the caller's own project.
+_PROJECT_DOCUMENTS_TRUST_BASIS: Final = ("principal_partition", "admitted_publication")
 #: WP-SUS-2: standup signals are drafts the local model and the notebook rules
 #: derived from the Principal's own records.
 _STANDUP_SIGNALS_TRUST_BASIS: Final = ("local_model_draft", "principal_partition")
@@ -18811,6 +18822,66 @@ class ApplicationService:
         disclosure = unenrolled_disclosure(authorization.at)
         return _Result(payload=payload, disclosure=disclosure)
 
+    # ---- project document reads (WP-PDI-3) -----------------------------------------
+
+    def _project_documents(
+        self, unit_of_work: UnitOfWork, authorization: Authorization, command: Command
+    ) -> _Result:
+        """The eight `project_documents.*` reads (PDI-PLAT-12-14, 17).
+
+        The grant re-check first (defence in depth: `invoke` admitted the
+        capability), then one read in the caller's own partition and this
+        invocation's unit of work. The Principal is the session's; the project
+        is resolved natively inside the read (owned and registered, else
+        `not_found`). Source passages are `private_local`, never cloud eligible.
+        """
+        grants = authorization.capability_grants
+        require_read_grant(grants, command.capability)
+        reads = ProjectDocumentReads(
+            unit_of_work.project_documents,
+            principal_id=authorization.principal.principal_id,
+            grants=None
+            if grants is None
+            else tuple(
+                (granted.value, None if purpose is None else purpose.value)
+                for granted, purpose in grants
+            ),
+            now=authorization.at,
+            mirror=unit_of_work.project_document_mirror,
+        )
+        if isinstance(command, SearchProjectDocuments):
+            payload = reads.search(command.read_request())
+        elif isinstance(command, ReadProjectDocument):
+            payload = reads.read(command.read_request())
+        elif isinstance(command, SearchProjectDocumentContent):
+            payload = reads.content_search(command.read_request())
+        elif isinstance(command, ReadProjectDocumentFamily):
+            payload = reads.family(command.read_request())
+        elif isinstance(command, ReadRelatedProjectDocuments):
+            payload = reads.related(command.read_request())
+        elif isinstance(command, ReadProjectDocumentChanges):
+            payload = reads.changes(command.read_request())
+        elif isinstance(command, ReadProjectDocumentCoverage):
+            payload = reads.coverage(command.read_request())
+        elif isinstance(command, ReadProjectDocumentStatus):
+            payload = reads.status(command.read_request())
+        else:  # pragma: no cover - bound to exactly the 8 names below
+            raise UnsupportedError()
+        next_cursor = payload.get("next_cursor")
+        cursor = next_cursor if isinstance(next_cursor, str) else None
+        return _Result(
+            payload=payload,
+            disclosure=unenrolled_disclosure(
+                authorization.at,
+                trust_basis=_PROJECT_DOCUMENTS_TRUST_BASIS,
+                truncation=Truncation(
+                    is_truncated=cursor is not None,
+                    reason="page_size_reached" if cursor is not None else None,
+                    next_cursor=cursor,
+                ),
+            ),
+        )
+
     # ---- standup update signals (WP-SUS-2) -----------------------------------------
 
     def _standup_store(self) -> Callable[[], AbstractContextManager[StandupSignalStore]]:
@@ -21530,6 +21601,14 @@ _HANDLERS: Final[Mapping[Capability, Callable[..., _Result]]] = MappingProxyType
         # WP-LMR-2: no switch; the local model absent or asleep is `unavailable`.
         Capability.KNOWLEDGE_SEMANTIC_SEARCH: ApplicationService._knowledge_semantic_search,
         Capability.KNOWLEDGE_ENTITY_LINKS_READ: ApplicationService._knowledge_entity_links_read,
+        Capability.PROJECT_DOCUMENTS_SEARCH: ApplicationService._project_documents,
+        Capability.PROJECT_DOCUMENTS_READ: ApplicationService._project_documents,
+        Capability.PROJECT_DOCUMENTS_CONTENT_SEARCH: ApplicationService._project_documents,
+        Capability.PROJECT_DOCUMENTS_FAMILY: ApplicationService._project_documents,
+        Capability.PROJECT_DOCUMENTS_RELATED: ApplicationService._project_documents,
+        Capability.PROJECT_DOCUMENTS_CHANGES: ApplicationService._project_documents,
+        Capability.PROJECT_DOCUMENTS_COVERAGE: ApplicationService._project_documents,
+        Capability.PROJECT_DOCUMENTS_STATUS: ApplicationService._project_documents,
         Capability.STANDUP_SIGNALS_PACK: ApplicationService._standup_signals_pack,
         Capability.STANDUP_SIGNALS_LIST: ApplicationService._standup_signals_list,
         Capability.STANDUP_SIGNALS_REVIEW: ApplicationService._standup_signals_review,

@@ -173,8 +173,9 @@ async def test_full_inventory_catalog_without_execution(scene: Scene) -> None:
         and c.value != "prep.review.rule"
         and c.value != "prep.lesson.veto"
     }
-    # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6, WP5/WP6 +5, RMNT-1 +3, ELR-2a +1
-    assert len(deployed) == 222
+    # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6, WP5/WP6 +5, RMNT-1 +3, ELR-2a +1,
+    # PDI-3 +8
+    assert len(deployed) == 230
     assert deployed <= names
 
 

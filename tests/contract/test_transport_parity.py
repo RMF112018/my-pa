@@ -124,6 +124,7 @@ from tests.schedule_p6_samples import (
 from tests.schedule_scenario_samples import SCHEDULE_SCENARIO_CAPABILITIES, scenario_payloads
 from tests.semantic_search_samples import (
     ENTITY_LINKS_NOT_FOUND_ON_EMPTY_WORLD,
+    PROJECT_DOCUMENTS_NOT_FOUND_ON_EMPTY_WORLD,
     SEMANTIC_SEARCH_UNAVAILABLE_ON_EMPTY_WORLD,
     semantic_search_payloads,
 )
@@ -3034,6 +3035,7 @@ ATTESTED_LOCAL_HERE: frozenset[Capability] = frozenset(
         and c not in PREP_REVIEW_UNMAPPED_ON_EMPTY_WORLD
         and c not in PREP_LESSON_NOT_FOUND_ON_EMPTY_WORLD
         and c not in ENTITY_LINKS_NOT_FOUND_ON_EMPTY_WORLD
+        and c not in PROJECT_DOCUMENTS_NOT_FOUND_ON_EMPTY_WORLD
     ],
     ids=lambda c: c.value,
 )
@@ -3197,12 +3199,17 @@ def test_a_prep_gap_of_nothing_refuses_identically_over_all_three_transports(
 
 
 @pytest.mark.parametrize(
-    "capability", sorted(ENTITY_LINKS_NOT_FOUND_ON_EMPTY_WORLD), ids=lambda c: c.value
+    "capability",
+    sorted(ENTITY_LINKS_NOT_FOUND_ON_EMPTY_WORLD | PROJECT_DOCUMENTS_NOT_FOUND_ON_EMPTY_WORLD),
+    ids=lambda c: c.value,
 )
 def test_an_entity_link_read_of_nothing_refuses_identically_over_all_three_transports(
     capability: Capability, staged: tuple[Scene, KnowledgeRecord]
 ) -> None:
-    """WP-ELR-2a: no entity here, so `not_found` everywhere."""
+    """WP-ELR-2a: no entity here, so `not_found` everywhere.
+
+    WP-PDI-3: no project-document registration either, so the eight reads too.
+    """
     scene, record = staged
     request = document(
         capability, scene.principal.principal_id, payloads_for(scene, record)[capability]

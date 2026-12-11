@@ -176,6 +176,8 @@ from my_pa.contracts.ports import (
     PrepReviewRulingRecord,
     PrepRunRecord,
     ProgramReadUnitOfWork,
+    ProjectDocumentMirrorRepository,
+    ProjectDocumentReadRepository,
     ProjectReportBindingRecord,
     ProjectReportBindingRevisionRecord,
     ProjectReportCrossCheckRecord,
@@ -681,6 +683,9 @@ from my_pa.domain.task.lifecycle import (
 )
 from my_pa.domain.task.role import TaskRole
 from my_pa.domain.task.task import Task as TaskV2
+from my_pa.infrastructure.persistence.project_document_mirror import (
+    UnregisteredProjectDocumentMirror,
+)
 from my_pa.infrastructure.persistence.report_custody import (
     PreservationSource,
     preservation_source,
@@ -13469,6 +13474,88 @@ class _GeneralReports(GeneralReportRepository):
         return frozenset(self._managed())
 
 
+class _ProjectDocuments(ProjectDocumentReadRepository):
+    """WP-PDI-3 project-document reads over a `World` (FAST tier only).
+
+    A FAST world registers no project-document catalog, so no project is the
+    caller's registered project and every read is `not_found`; the rest answer
+    nothing. The SQL repository is proved in
+    `tests/database/test_project_document_reads.py`.
+    """
+
+    def owns_project(self, *args: object, **kwargs: object) -> bool:
+        return False
+
+    def registration(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    def kind_states(self, *args: object, **kwargs: object) -> dict[str, object]:
+        return {}
+
+    def head(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    def admission_by_id(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    def coverage(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    def current_count(self, *args: object, **kwargs: object) -> int:
+        return 0
+
+    def presence_counts(self, *args: object, **kwargs: object) -> dict[str, int]:
+        return {}
+
+    def content_status(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    def admission_of_publication(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    def previous_admission_id(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    def ranked_items(self, *args: object, **kwargs: object) -> list[object]:
+        return []
+
+    def ranked_passages(self, *args: object, **kwargs: object) -> list[object]:
+        return []
+
+    def item_record(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    def current_item(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    def item_history(self, *args: object, **kwargs: object) -> list[object]:
+        return []
+
+    def item_variants(self, *args: object, **kwargs: object) -> list[object]:
+        return []
+
+    def located_passages(self, *args: object, **kwargs: object) -> list[object]:
+        return []
+
+    def generation_items(self, *args: object, **kwargs: object) -> list[object]:
+        return []
+
+    def library_coverage(self, *args: object, **kwargs: object) -> list[object]:
+        return []
+
+    def item_version(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    def admission_before(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    def changed_item_keys(self, *args: object, **kwargs: object) -> list[tuple[str, str]]:
+        return []
+
+    def change_counts(self, *args: object, **kwargs: object) -> dict[str, int]:
+        return {}
+
+
 class FakeUnitOfWork(UnitOfWork):
     """One transaction over a `World`, counting how it ended."""
 
@@ -13655,6 +13742,16 @@ class FakeUnitOfWork(UnitOfWork):
     def entity_links(self) -> EntityLinkReadRepository:
         """WP-ELR-2a entity link reads over this `World` (always empty)."""
         return _EntityLinks(self._world)
+
+    @property
+    def project_documents(self) -> ProjectDocumentReadRepository:
+        """WP-PDI-3 project-document reads over this `World` (no registration)."""
+        return _ProjectDocuments()
+
+    @property
+    def project_document_mirror(self) -> ProjectDocumentMirrorRepository:
+        """WP-PDI-3 mirror lookup: nothing is mirrored in a FAST world."""
+        return UnregisteredProjectDocumentMirror()
 
     @property
     def meeting_sync(self) -> MeetingSyncRepository:

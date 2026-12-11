@@ -287,8 +287,14 @@ from my_pa.application.commands import (
     ReadProgramOverview,
     ReadProject,
     ReadProjectControlsStatus,
+    ReadProjectDocument,
+    ReadProjectDocumentChanges,
+    ReadProjectDocumentCoverage,
+    ReadProjectDocumentFamily,
+    ReadProjectDocumentStatus,
     ReadRecordAssociationHistory,
     ReadRecordLineage,
+    ReadRelatedProjectDocuments,
     ReadRelatedRecords,
     ReadReportManifest,
     ReadReportTransferChunk,
@@ -364,6 +370,8 @@ from my_pa.application.commands import (
     SearchMeetings,
     SearchPortfolioConstraints,
     SearchPrepGaps,
+    SearchProjectDocumentContent,
+    SearchProjectDocuments,
     SearchRelationshipMemories,
     SearchTasks,
     SemanticSearch,
@@ -920,6 +928,15 @@ def _requested_scope(
             | SubmitNotebookTranscription()
             # WP-ELR-2a: an entity's derived links name the caller's own entity.
             | ReadEntityLinks()
+            # WP-PDI-3: the project-document reads name the caller's own project.
+            | SearchProjectDocuments()
+            | ReadProjectDocument()
+            | SearchProjectDocumentContent()
+            | ReadProjectDocumentFamily()
+            | ReadRelatedProjectDocuments()
+            | ReadProjectDocumentChanges()
+            | ReadProjectDocumentCoverage()
+            | ReadProjectDocumentStatus()
             # WP-MS3: the override writes name the caller's own message or
             # conversation, never a configured source.
             | SetCommunicationStatusOverride()

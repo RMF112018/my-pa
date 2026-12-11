@@ -118,3 +118,193 @@ PYTHONPATH=src python -m my_pa.bootstrap.project_documents disable --project-id 
 * Migration downgrade refuses (`restrict_violation`) while any registration
   exists. Deleting the registrations is an explicit operator decision that
   discards the catalog.
+
+## 6. Reads (WP-PDI-3)
+
+**UNEXECUTED / OPERATOR-GATED.** Migration `f7c3a9d1e2b4` (on `b6f5f28938dd`)
+admits the eight names and the purpose to the audit vocabulary and adds the GIN
+index `project_document_content_passages_search`. Applying it, and granting
+`chatllm-data-v35`, are operator steps.
+
+Eight read-only, scopeless, `private_local` capabilities, all under the one
+purpose `project_documents_read` (a narrower purpose than any existing one: the
+reads disclose captured source passages and producer model summaries that no
+other purpose covers, and `project_reports_read` is the precedent for a
+plane-own read purpose). No switch: with nothing registered every read answers
+`not_found`. The Principal is the session's; `project_id` is resolved natively
+(owned **and** registered, else `not_found`, identical for another Principal's
+project and an unknown one). `drive_id` and `item_id` are opaque Graph ids,
+compared only by equality inside the caller's project.
+
+| Capability | Answers | Bounds |
+|---|---|---|
+| `project_documents.search` | Ranked current items by name, path and enrichment (works for unenriched files) | `limit` 25, max 50 |
+| `project_documents.read` | One item: current metadata, enrichment, variants, named passages, optional history, mirror availability | `locators` max 20, `excerpt_chars` 80..1200, history max 20 |
+| `project_documents.content_search` | Lexical passage hits with exact excerpts and locators | `limit` 10, max 30, `excerpt_chars` 80..1200 |
+| `project_documents.family` | `readiness: relations_not_built`, an empty page (WP-PDI-5) | `limit` 25, max 50 |
+| `project_documents.related` | `readiness: relations_not_built`, an empty page (WP-PDI-5) | `limit` 25, max 50 |
+| `project_documents.changes` | INDEX diff of two admitted generations (default: previous to active; `to` alone: the admission before `to`) | `limit` 25, max 50; at most 2,000 candidate keys scanned per call |
+| `project_documents.coverage` | Per library: inventory, enrichment, content and mirror coverage | none |
+| `project_documents.status` | Per kind: readiness, source observation, mirror commit and admission age (kept distinct); downstream readiness | none |
+
+The machine-readable input schemas are the published tool schemas
+(`tools/list`, or `my_pa_describe` with `capability` on the remote facade); the
+contract digests in `tests/contract/v1_payload_digests.json` pin them.
+
+**Query** (`search`, `content_search`). Words are AND-ed. Document-role words
+(`bid`, `leveling`, `scope`, `comparison`, `proposal`, ...) only rank when the
+query also names a subject, so `electrical bid leveling scope comparison`
+requires `electrical` and ranks the files that also say leveling first;
+`match: "all"` requires every word. Codes stay phrases (`E-101`, `RFI-012`), a
+plural also matches its singular, and `leveling`/`levelling` match each other.
+There is no OR, quote, negation or wildcard syntax. `query.required` and
+`query.ranking_only` in the answer say exactly how a query was read.
+
+**Modes** (`content_search`). Only `lexical` is built. `semantic` answers no
+hits with `explanation: semantic_unavailable`; `hybrid` answers the lexical hits
+labelled `retrieval: lexical` and warns `semantic_unavailable_lexical_fallback`
+(semantic indexing is WP-PDI-4). Historical passages appear only with
+`versions: "historical"` and are labelled `evidence_kind: historical`,
+`current_eligibility: historical`. A version is historical when its eTag is no
+longer the item's current INDEX eTag; each historical hit is named and cited by
+its own version's newest observation.
+
+**CONTENT disabled.** A disabled CONTENT kind serves no captured text and no
+variant, current or historical: `content_search` (either `versions`) answers no
+hits with `permission_unavailable`, and `read` answers `content.variants: []`,
+`content.availability: permission_unavailable`, no passages and
+`explanation: permission_unavailable` whenever passages or a `version_key` are
+asked for. Metadata reads are unaffected.
+
+**Filters.** `library`, `doc_type`, `vendor` and `csi_division` compare
+case-insensitively. `modified_from` / `modified_to` compare UTC instants, never
+strings: a bound without a zone is UTC, a date-only `modified_from` starts that
+UTC day and a date-only `modified_to` includes the whole UTC day. A stored
+modified time that is not an ISO-8601 date-time never matches a bounded filter.
+A phrase (`E-101`, `bid-leveling`) matches inside one field, never across the
+name/path boundary.
+
+**History.** `read` with `include_history` lists the newest 20 distinct versions
+(change points: a new eTag, path, name or match status), newest first; unchanged
+generations are collapsed first. `source_etag` looks a version up directly, so
+any admitted version stays reachable.
+
+**Changes.** Candidate keys are keyset paged in the database and only those
+keys' rows are diffed (the PDI-1 diff), so a page never loads whole
+generations. `counts` (per kind, under the same filters) is on the first page
+only; continuations carry `null`. A call that reaches the scan bound before
+filling its page returns what it found, `next_cursor` to resume, and warning
+`changes_scan_bounded` (`explanation: partial_coverage` when it found nothing).
+Withheld items are excluded from events and counts. `stale` and the
+availability explanations apply as for the other lists.
+
+**Explanations** (every list read): `matched`, `no_match`, `publication_absent`
+(no pointer was ever admitted), `not_admitted` (a pointer exists, nothing is
+admitted yet), `stale` (the active generation is behind a newer pointer that
+failed or waits), `partial_coverage` (content covers fewer files than INDEX
+lists), `permission_unavailable` (the kind is disabled, or the item is withheld),
+`semantic_unavailable`, `stale_cursor`.
+
+**Cursors** are opaque, at most 2,048 characters, bound to the Principal,
+project, capability and normalized request, and scoped to the active
+publication ids, the ranking version and the caller's grants. A changed token
+is `invalid_request` (`cursor`); another request's token is `conflict`
+(`cursor`); a head that moved answers an empty page with
+`explanation`/`cursor_state: stale_cursor` (start again). The project is
+resolved again on every continuation. The token's check field is an integrity
+check (an unkeyed SHA-256), not a tamper-proof signature: the token carries no
+authority, and the binding and scope are re-derived from the session and the
+grants on every page, so an edited token can at most name a position inside
+the caller's own scope.
+
+**Citations.** Every hit and record carries native ids and the PDI-PLAT-14
+fields (`evidence_kind`, `index_publication_id`, `enrichment_publication_id`,
+`content_publication_id`, `source_etag`, `version_key`, `locator`, the variant,
+`coverage`, `current_eligibility`, a safe `web_url`) and a user-facing
+`citation` (operator ruling 2026-12-11): `[file: {webUrl}]`, or
+`[{drive_id}/{item_id} | file_{name}]` without a safe webUrl; a passage adds
+` | {locator}`. `\`, `|`, `[` and `]` are escaped with `\`
+(`domain.project_documents.citation`). No citation or label carries a date, so
+the ruling's America/New_York `mm/dd/yy_hh:mm` format has no current use. The
+safe `web_url` is `https` with no credentials; its fragment is dropped, and so
+is every query parameter except the standard SharePoint `Doc.aspx` viewer
+parameters (`sourcedoc`, `file`, `action`, `mobileredirect`, copied exactly);
+tokens and temporary parameters never survive. Anything else is `null`.
+
+**Mirrored originals** (PDI-PLAT-24). `read` (the item and each named passage),
+`search` and `content_search` hits carry an `original_mirror` block, and
+`coverage`, `status` and `changes` an `original_mirror_coverage` section
+(counts by binding status `verified`/`unbound`/`conflicting`/`missing`, the
+last sync observation and its age). This is the NAS mirror of the source
+library, distinct from `mirror_committed_utc` in `status`, which is when the
+producer committed the publication pointer. Until WP-PDI-9 registers the
+NAS mirror every block is `status: mirror_not_registered` and every count is
+`null` (never inferred from a directory listing). Once registered: `available`
+(with the workspace-relative `path`, `local_version`, `sha256`, the bound
+`source_etag`, and `resolve_with` naming `files.download.begin` with
+`expected_version`, which re-checks access and the pinned version when called),
+`changed`, `missing`, `unbound`, `revoked`, `historical_original_unavailable`,
+`restricted` (the caller holds no files read: decided right after the withheld
+and registration checks, so nothing about the binding, file or version is
+disclosed, not even `unbound` or `binding_status`). `is_live_source_read` is always `false`. No ticket, host path or
+bytes are ever returned.
+
+**Withheld and revoked items** are excluded from every read, current and
+history, including counts and changes; `read` of one answers `item: null`,
+`explanation: permission_unavailable`.
+
+**Capture.** The MCP interaction capture omits `excerpt` (`read`,
+`content_search`) and `summary` (`search`, `read`) values.
+
+### Synthetic examples
+
+```json
+{"capability": "project_documents.search",
+ "arguments": {"project_id": "prj_d0c5d0c5d0c5d0c5d0c5d0c5d0c5d0c5",
+               "query": "electrical bid leveling scope comparison", "limit": 5}}
+```
+
+```json
+{"project_id": "prj_d0c5d0c5d0c5d0c5d0c5d0c5d0c5d0c5", "project_number": "T000001",
+ "query": {"required": ["electrical"],
+           "ranking_only": ["bid", "leveling", "scope", "comparison"], "match": "auto"},
+ "hits": [{"drive_id": "b!synthetic-team-drive", "item_id": "E-1",
+           "name": "Electrical bid leveling.pdf", "path": "Team/Bids/Electrical bid leveling.pdf",
+           "web_url": null, "source_etag": "etag-e1",
+           "evidence_kind": "indexed_metadata", "current_eligibility": "current_exact_version",
+           "index_publication_id": "idx_...", "enrichment_publication_id": "enr_...",
+           "content_publication_id": "cnt_...",
+           "coverage": {"enrichment": "current_content", "content": "complete_for_profile"},
+           "citation": "[b!synthetic-team-drive/E-1 | file_Electrical bid leveling.pdf]",
+           "original_mirror": {"status": "mirror_not_registered", "binding_status": null,
+                               "is_live_source_read": false},
+           "authority": "not_an_approval"}],
+ "explanation": "matched", "next_cursor": null}
+```
+
+```json
+{"capability": "project_documents.content_search",
+ "arguments": {"project_id": "prj_d0c5d0c5d0c5d0c5d0c5d0c5d0c5d0c5",
+               "query": "switchgear", "mode": "hybrid", "excerpt_chars": 200}}
+```
+
+A hit carries `excerpt` (an exact substring, `excerpt_start`/`excerpt_end` in
+the stored passage), `locator` (`page:1`), `version_key`, `retrieval: lexical`
+and `citation: "[b!synthetic-team-drive/E-1 | file_Electrical bid leveling.pdf | page:1]"`.
+
+### Grants (`chatllm-data-v35`)
+
+`chatllm-data-v35` = v34 + the eight reads, `DATA_REQUIRED`, no switch, reads
+under `project_documents_read`, identical for ChatLLM, ChatGPT, Grok and Claude.
+A v34-converged client plans exactly eight adds. Defined, not applied:
+
+```sh
+python apps/cli/remote_mcp.py profile-diff --oauth-client-id "$CLIENT" --scope my-pa.read \
+  --resource "$OAUTH_AUDIENCE" --profile-version chatllm-data-v35
+```
+
+### Rollback
+
+The reads write nothing but audit rows. Revoke the eight grants to withdraw
+them from a client. The migration downgrade refuses (`restrict_violation`)
+while any audit event names one of the eight or the purpose.

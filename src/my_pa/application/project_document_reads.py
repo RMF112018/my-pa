@@ -1,0 +1,1831 @@
+"""WP-PDI-3: the eight `project_documents.*` reads (PDI-PLAT-12, 13, 14, 17).
+
+Read-only, bounded and scoped. The handler (`ApplicationService`) re-checks the
+caller's grant, then calls one method of `ProjectDocumentReads` in the
+invocation's own unit of work with the server-resolved Principal; a request
+never names a Principal.
+
+**Scope (PLAT-17).** Every read first resolves the project natively: the
+Principal must own the project and hold a PDI registration for it, else
+`not_found` -- the same answer for an unknown project, another Principal's
+project and an unregistered one. Every catalog statement is then partitioned by
+(Principal, project), so a drive or item id of another project or drive never
+matches (`not_found`, never a count). An item withheld by an operator
+(`access_revoked` / `out_of_scope`) or a producer withholding is excluded from
+search, passages, history and changes; `read` answers `permission_unavailable`
+for it without any metadata. Cursors bind to the Principal, project, request,
+active generations, ranking version and grants, and every continuation re-runs
+the whole scope resolution.
+
+**Readiness and explanations (PLAT-13).** Each answer carries the active
+publication ids per kind and an `explanation` that keeps "nothing matched"
+apart from "nothing published", "not admitted", "stale" (the admission is
+behind or failed), "partial coverage", "permission unavailable" and "semantic
+unavailable" (`domain.project_documents.reads.Explanation`).
+
+**Semantic (PDI-4).** `content_search` accepts `mode` `lexical`, `semantic` and
+`hybrid`. Only lexical retrieval exists in this build: `semantic` answers no
+hits with `semantic_unavailable`; `hybrid` answers lexical hits labelled
+`mode_applied = lexical` with the warning `semantic_unavailable_lexical_fallback`.
+No semantic success is ever reported.
+
+**Family and related (PDI-5).** Full contract, validation and scope; until
+relations are built they answer `readiness = relations_not_built` with an
+empty page. A status, not an error.
+
+Source text is untrusted: it is returned as bounded exact excerpts, never
+interpreted.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Final
+
+from my_pa.application.errors import (
+    ConflictError,
+    InvalidRequestError,
+    NotFoundError,
+    SafeDetail,
+)
+from my_pa.application.project_documents import (
+    KindStatus,
+    ProjectStatus,
+    RegistrationRefusedError,
+    project_status,
+)
+from my_pa.contracts.ports import ProjectDocumentMirrorRepository, ProjectDocumentReadRepository
+from my_pa.domain.common.identifiers import IdKind, InvalidIdentifierError, validate_identifier
+from my_pa.domain.project_documents.catalog import CoverageCounts, PassageEvidence, PointerState
+from my_pa.domain.project_documents.citation import document_citation, passage_citation
+from my_pa.domain.project_documents.content import HISTORICAL
+from my_pa.domain.project_documents.contract import PublicationKind
+from my_pa.domain.project_documents.inventory import (
+    Change,
+    ChangeKind,
+    ItemVersion,
+    diff_generations,
+)
+from my_pa.domain.project_documents.mirror import (
+    FILE_RESOLUTION_CAPABILITY,
+    mirror_block,
+    mirror_coverage_block,
+)
+from my_pa.domain.project_documents.reads import (
+    DEFAULT_CONTENT_LIMIT,
+    DEFAULT_PAGE_LIMIT,
+    DEFAULT_SEARCH_LIMIT,
+    MAX_CONTENT_LIMIT,
+    MAX_CURSOR_CHARACTERS,
+    MAX_EXCERPT_CHARS,
+    MAX_HISTORY_ROWS,
+    MAX_PAGE_LIMIT,
+    MAX_QUERY_CHARACTERS,
+    MAX_READ_LOCATORS,
+    MAX_SEARCH_LIMIT,
+    MIN_EXCERPT_CHARS,
+    RANKING_VERSION,
+    CursorMalformedError,
+    Eligibility,
+    EvidenceKind,
+    Explanation,
+    ItemFilters,
+    ItemHit,
+    MatchMode,
+    ObservedItem,
+    ParsedQuery,
+    PassageHit,
+    QueryRefusedError,
+    ReadCursor,
+    SearchMode,
+    cursor_binding,
+    cursor_scope,
+    decode_cursor,
+    encode_cursor,
+    excerpt,
+    grant_digest,
+    parse_query,
+    safe_web_url,
+)
+
+__all__ = [
+    "CHANGE_KINDS",
+    "ENRICHMENT_FILTERS",
+    "RELATION_DIRECTIONS",
+    "RELATION_STATUSES",
+    "ChangesRequest",
+    "ContentSearchRequest",
+    "CoverageRequest",
+    "FamilyRequest",
+    "ProjectDocumentReads",
+    "ReadRequest",
+    "RelatedRequest",
+    "SearchRequest",
+    "StatusRequest",
+]
+
+SEARCH: Final = "project_documents.search"
+READ: Final = "project_documents.read"
+CONTENT_SEARCH: Final = "project_documents.content_search"
+FAMILY: Final = "project_documents.family"
+RELATED: Final = "project_documents.related"
+CHANGES: Final = "project_documents.changes"
+COVERAGE: Final = "project_documents.coverage"
+STATUS: Final = "project_documents.status"
+
+CHANGE_KINDS: Final = tuple(kind.value for kind in ChangeKind)
+ENRICHMENT_FILTERS: Final = ("any", "enriched", "unenriched")
+RELATION_DIRECTIONS: Final = ("outgoing", "incoming", "both")
+RELATION_STATUSES: Final = ("candidate", "verified", "rejected", "stale")
+#: The relation vocabulary PDI-5 will serve (PLAT-10); accepted as filters now.
+RELATION_TYPES: Final = (
+    "possible_same_family",
+    "revision_of",
+    "supersedes",
+    "duplicate_bytes",
+    "alternate_representation",
+    "package_contains_role",
+    "references_document",
+    "response_to",
+    "related_scope",
+)
+RELATIONS_NOT_BUILT: Final = "relations_not_built"
+SEMANTIC_NOT_BUILT: Final = "not_built"
+#: A captured document never states an approval, commitment or decision.
+AUTHORITY: Final = "not_an_approval"
+MAX_SUMMARY_CHARS: Final = 500
+MAX_FILTER_CHARS: Final = 256
+_RELATIONS_OWNER: Final = "WP-PDI-5"
+
+_SOURCE_ID: Final = re.compile(r"\A[^\x00-\x1f\x7f]{1,512}\Z")
+_FAMILY_ID: Final = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
+_VERSION_KEY: Final = re.compile(r"\Av_[0-9a-f]{64}\Z")
+_INDEX_PUBLICATION: Final = re.compile(r"\Aidx_[0-9a-f]{64}\Z")
+_EXTENSION: Final = re.compile(r"\A[a-z0-9]{1,10}\Z")
+#: `changes`: candidate keys fetched per store round trip, and at most this many
+#: keys scanned per call; a page that reaches the bound resumes by cursor.
+CHANGES_KEY_BATCH: Final = 200
+CHANGES_SCAN_KEYS: Final = 2000
+
+_INSTANT: Final = re.compile(
+    r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]{1,6})?)?Z?)?\Z"
+)
+
+
+def _has_control(value: str) -> bool:
+    """Whether `value` holds a C0 control character or DEL.
+
+    A plain scan rather than a compiled pattern's `.search`: the memory-row walk
+    (`test_every_capability_reaching_a_memory_row_is_declared`) cannot type a
+    module-level pattern receiver, and `search` is also a port method name.
+    """
+    return any(ord(character) < 0x20 or ord(character) == 0x7F for character in value)
+
+
+# --- validation ------------------------------------------------------------------
+
+
+def _project(value: object) -> str:
+    if not isinstance(value, str):
+        raise InvalidRequestError(SafeDetail.PROJECT_ID)
+    try:
+        return validate_identifier(value, IdKind.PROJECT)
+    except InvalidIdentifierError:
+        raise InvalidRequestError(SafeDetail.PROJECT_ID) from None
+
+
+def _source_id(value: object, detail: SafeDetail, *, required: bool) -> str | None:
+    if value is None and not required:
+        return None
+    if not isinstance(value, str) or _SOURCE_ID.fullmatch(value) is None:
+        raise InvalidRequestError(detail)
+    return value
+
+
+def _limit(value: object, high: int) -> int:
+    if type(value) is not int or not 1 <= value <= high:
+        raise InvalidRequestError(SafeDetail.LIMIT)
+    return value
+
+
+def _cursor(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not 1 <= len(value) <= MAX_CURSOR_CHARACTERS:
+        raise InvalidRequestError(SafeDetail.CURSOR)
+    return value
+
+
+def _flag(value: object, detail: SafeDetail) -> bool:
+    if type(value) is not bool:
+        raise InvalidRequestError(detail)
+    return value
+
+
+def _choice(value: object, choices: Sequence[str], detail: SafeDetail) -> str:
+    if not isinstance(value, str) or value not in choices:
+        raise InvalidRequestError(detail, allowed_values={detail: tuple(choices)})
+    return value
+
+
+def _text(value: object, detail: SafeDetail) -> str | None:
+    if value is None:
+        return None
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or len(value) > MAX_FILTER_CHARS
+        or _has_control(value)
+    ):
+        raise InvalidRequestError(detail)
+    return value.strip()
+
+
+def _instant(value: object, detail: SafeDetail) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or _INSTANT.fullmatch(value) is None:
+        raise InvalidRequestError(detail)
+    return value
+
+
+def _choices(value: object, choices: Sequence[str], detail: SafeDetail) -> tuple[str, ...] | None:
+    if value is None:
+        return None
+    if (
+        isinstance(value, str)
+        or not isinstance(value, Sequence)
+        or not 1 <= len(value) <= len(choices)
+    ):
+        raise InvalidRequestError(detail)
+    found = tuple(_choice(item, choices, detail) for item in value)
+    if len(set(found)) != len(found):
+        raise InvalidRequestError(detail)
+    return tuple(sorted(found))
+
+
+def _query(value: object, match: MatchMode) -> ParsedQuery:
+    if not isinstance(value, str) or len(value) > MAX_QUERY_CHARACTERS:
+        raise InvalidRequestError(SafeDetail.QUERY)
+    try:
+        return parse_query(value, match)
+    except QueryRefusedError:
+        raise InvalidRequestError(SafeDetail.QUERY) from None
+
+
+# --- requests --------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class SearchRequest:
+    project_id: str
+    query: ParsedQuery
+    match: MatchMode
+    filters: ItemFilters
+    limit: int
+    cursor: str | None
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        project_id: object,
+        query: object,
+        match: object = "auto",
+        drive_id: object = None,
+        library: object = None,
+        doc_type: object = None,
+        vendor: object = None,
+        csi_division: object = None,
+        extension: object = None,
+        enrichment: object = "any",
+        modified_from: object = None,
+        modified_to: object = None,
+        limit: object = DEFAULT_SEARCH_LIMIT,
+        cursor: object = None,
+    ) -> SearchRequest:
+        mode = MatchMode(_choice(match, tuple(MatchMode), SafeDetail.MATCH))
+        ext = _text(extension, SafeDetail.EXTENSION)
+        if ext is not None:
+            ext = ext.lower().lstrip(".")
+            if _EXTENSION.fullmatch(ext) is None:
+                raise InvalidRequestError(SafeDetail.EXTENSION)
+        return cls(
+            project_id=_project(project_id),
+            query=_query(query, mode),
+            match=mode,
+            filters=ItemFilters(
+                drive_id=_source_id(drive_id, SafeDetail.DRIVE_ID, required=False),
+                library=_text(library, SafeDetail.LIBRARY),
+                doc_type=_text(doc_type, SafeDetail.DOC_TYPE),
+                vendor=_text(vendor, SafeDetail.VENDOR),
+                csi_division=_text(csi_division, SafeDetail.CSI_DIVISION),
+                extension=ext,
+                enrichment=_choice(enrichment, ENRICHMENT_FILTERS, SafeDetail.ENRICHMENT),
+                modified_from=_instant(modified_from, SafeDetail.MODIFIED_FROM),
+                modified_to=_instant(modified_to, SafeDetail.MODIFIED_TO),
+            ),
+            limit=_limit(limit, MAX_SEARCH_LIMIT),
+            cursor=_cursor(cursor),
+        )
+
+    def binding(self) -> dict[str, object]:
+        f = self.filters
+        return {
+            "query": self.query.text,
+            "match": self.match.value,
+            "filters": [
+                f.drive_id,
+                f.library,
+                f.doc_type,
+                f.vendor,
+                f.csi_division,
+                f.extension,
+                f.enrichment,
+                f.modified_from,
+                f.modified_to,
+            ],
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ReadRequest:
+    project_id: str
+    drive_id: str
+    item_id: str
+    source_etag: str | None
+    version_key: str | None
+    locators: tuple[str, ...]
+    include_history: bool
+    excerpt_chars: int
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        project_id: object,
+        drive_id: object,
+        item_id: object,
+        source_etag: object = None,
+        version_key: object = None,
+        locators: object = None,
+        include_history: object = False,
+        excerpt_chars: object = MAX_EXCERPT_CHARS,
+    ) -> ReadRequest:
+        if version_key is not None and (
+            not isinstance(version_key, str) or _VERSION_KEY.fullmatch(version_key) is None
+        ):
+            raise InvalidRequestError(SafeDetail.VERSION_KEY)
+        found: tuple[str, ...] = ()
+        if locators is not None:
+            if (
+                isinstance(locators, str)
+                or not isinstance(locators, Sequence)
+                or not 1 <= len(locators) <= MAX_READ_LOCATORS
+            ):
+                raise InvalidRequestError(SafeDetail.LOCATORS)
+            for locator in locators:
+                if (
+                    not isinstance(locator, str)
+                    or not 1 <= len(locator) <= 300
+                    or _has_control(locator)
+                ):
+                    raise InvalidRequestError(SafeDetail.LOCATORS)
+            found = tuple(dict.fromkeys(locators))
+        if version_key is not None and not found:
+            raise InvalidRequestError(SafeDetail.LOCATORS)
+        return cls(
+            project_id=_project(project_id),
+            drive_id=str(_source_id(drive_id, SafeDetail.DRIVE_ID, required=True)),
+            item_id=str(_source_id(item_id, SafeDetail.ITEM_ID, required=True)),
+            source_etag=_source_id(source_etag, SafeDetail.SOURCE_ETAG, required=False),
+            version_key=version_key if isinstance(version_key, str) else None,
+            locators=found,
+            include_history=_flag(include_history, SafeDetail.INCLUDE_HISTORY),
+            excerpt_chars=_excerpt_chars(excerpt_chars),
+        )
+
+
+def _excerpt_chars(value: object) -> int:
+    if type(value) is not int or not MIN_EXCERPT_CHARS <= value <= MAX_EXCERPT_CHARS:
+        raise InvalidRequestError(SafeDetail.EXCERPT_CHARS)
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class ContentSearchRequest:
+    project_id: str
+    query: ParsedQuery
+    match: MatchMode
+    mode: SearchMode
+    drive_id: str | None
+    item_id: str | None
+    versions: str
+    excerpt_chars: int
+    limit: int
+    cursor: str | None
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        project_id: object,
+        query: object,
+        mode: object = "lexical",
+        match: object = "auto",
+        drive_id: object = None,
+        item_id: object = None,
+        versions: object = "current",
+        excerpt_chars: object = MAX_EXCERPT_CHARS,
+        limit: object = DEFAULT_CONTENT_LIMIT,
+        cursor: object = None,
+    ) -> ContentSearchRequest:
+        matching = MatchMode(_choice(match, tuple(MatchMode), SafeDetail.MATCH))
+        drive = _source_id(drive_id, SafeDetail.DRIVE_ID, required=False)
+        item = _source_id(item_id, SafeDetail.ITEM_ID, required=False)
+        if item is not None and drive is None:
+            # An item id is only meaningful with its drive (no bare-id resolution).
+            raise InvalidRequestError(SafeDetail.DRIVE_ID)
+        return cls(
+            project_id=_project(project_id),
+            query=_query(query, matching),
+            match=matching,
+            mode=SearchMode(_choice(mode, tuple(SearchMode), SafeDetail.MODE)),
+            drive_id=drive,
+            item_id=item,
+            versions=_choice(versions, ("current", "historical"), SafeDetail.VERSIONS),
+            excerpt_chars=_excerpt_chars(excerpt_chars),
+            limit=_limit(limit, MAX_CONTENT_LIMIT),
+            cursor=_cursor(cursor),
+        )
+
+    def binding(self) -> dict[str, object]:
+        return {
+            "query": self.query.text,
+            "match": self.match.value,
+            "mode": self.mode.value,
+            "filters": [self.drive_id, self.item_id, self.versions],
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class FamilyRequest:
+    project_id: str
+    family_id: str | None
+    drive_id: str | None
+    item_id: str | None
+    include_history: bool
+    limit: int
+    cursor: str | None
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        project_id: object,
+        family_id: object = None,
+        drive_id: object = None,
+        item_id: object = None,
+        include_history: object = False,
+        limit: object = DEFAULT_PAGE_LIMIT,
+        cursor: object = None,
+    ) -> FamilyRequest:
+        if family_id is not None and (
+            not isinstance(family_id, str) or _FAMILY_ID.fullmatch(family_id) is None
+        ):
+            raise InvalidRequestError(SafeDetail.FAMILY_ID)
+        drive = _source_id(drive_id, SafeDetail.DRIVE_ID, required=False)
+        item = _source_id(item_id, SafeDetail.ITEM_ID, required=False)
+        by_item = drive is not None or item is not None
+        if (family_id is None) == (not by_item) or (by_item and (drive is None or item is None)):
+            # Exactly one subject: a family id, or a drive and item pair.
+            raise InvalidRequestError(SafeDetail.FAMILY_ID)
+        return cls(
+            project_id=_project(project_id),
+            family_id=family_id if isinstance(family_id, str) else None,
+            drive_id=drive,
+            item_id=item,
+            include_history=_flag(include_history, SafeDetail.INCLUDE_HISTORY),
+            limit=_limit(limit, MAX_PAGE_LIMIT),
+            cursor=_cursor(cursor),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class RelatedRequest:
+    project_id: str
+    drive_id: str
+    item_id: str
+    direction: str
+    relation_types: tuple[str, ...] | None
+    statuses: tuple[str, ...] | None
+    current_only: bool
+    limit: int
+    cursor: str | None
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        project_id: object,
+        drive_id: object,
+        item_id: object,
+        direction: object = "both",
+        relation_types: object = None,
+        statuses: object = None,
+        current_only: object = True,
+        limit: object = DEFAULT_PAGE_LIMIT,
+        cursor: object = None,
+    ) -> RelatedRequest:
+        return cls(
+            project_id=_project(project_id),
+            drive_id=str(_source_id(drive_id, SafeDetail.DRIVE_ID, required=True)),
+            item_id=str(_source_id(item_id, SafeDetail.ITEM_ID, required=True)),
+            direction=_choice(direction, RELATION_DIRECTIONS, SafeDetail.DIRECTION),
+            relation_types=_choices(relation_types, RELATION_TYPES, SafeDetail.RELATION_TYPES),
+            statuses=_choices(statuses, RELATION_STATUSES, SafeDetail.STATUSES),
+            current_only=_flag(current_only, SafeDetail.CURRENT_ONLY),
+            limit=_limit(limit, MAX_PAGE_LIMIT),
+            cursor=_cursor(cursor),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ChangesRequest:
+    project_id: str
+    from_publication_id: str | None
+    to_publication_id: str | None
+    drive_id: str | None
+    library: str | None
+    kinds: tuple[str, ...] | None
+    modified_from: str | None
+    modified_to: str | None
+    limit: int
+    cursor: str | None
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        project_id: object,
+        from_publication_id: object = None,
+        to_publication_id: object = None,
+        drive_id: object = None,
+        library: object = None,
+        kinds: object = None,
+        modified_from: object = None,
+        modified_to: object = None,
+        limit: object = DEFAULT_PAGE_LIMIT,
+        cursor: object = None,
+    ) -> ChangesRequest:
+        for value, detail in (
+            (from_publication_id, SafeDetail.FROM_PUBLICATION_ID),
+            (to_publication_id, SafeDetail.TO_PUBLICATION_ID),
+        ):
+            if value is not None and (
+                not isinstance(value, str) or _INDEX_PUBLICATION.fullmatch(value) is None
+            ):
+                raise InvalidRequestError(detail)
+        return cls(
+            project_id=_project(project_id),
+            from_publication_id=from_publication_id
+            if isinstance(from_publication_id, str)
+            else None,
+            to_publication_id=to_publication_id if isinstance(to_publication_id, str) else None,
+            drive_id=_source_id(drive_id, SafeDetail.DRIVE_ID, required=False),
+            library=_text(library, SafeDetail.LIBRARY),
+            kinds=_choices(kinds, CHANGE_KINDS, SafeDetail.KINDS),
+            modified_from=_instant(modified_from, SafeDetail.MODIFIED_FROM),
+            modified_to=_instant(modified_to, SafeDetail.MODIFIED_TO),
+            limit=_limit(limit, MAX_PAGE_LIMIT),
+            cursor=_cursor(cursor),
+        )
+
+    def binding(self) -> dict[str, object]:
+        return {
+            "from": self.from_publication_id,
+            "to": self.to_publication_id,
+            "filters": [
+                self.drive_id,
+                self.library,
+                list(self.kinds or ()),
+                self.modified_from,
+                self.modified_to,
+            ],
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CoverageRequest:
+    project_id: str
+    library: str | None
+
+    @classmethod
+    def build(cls, *, project_id: object, library: object = None) -> CoverageRequest:
+        return cls(project_id=_project(project_id), library=_text(library, SafeDetail.LIBRARY))
+
+
+@dataclass(frozen=True, slots=True)
+class StatusRequest:
+    project_id: str
+
+    @classmethod
+    def build(cls, *, project_id: object) -> StatusRequest:
+        return cls(project_id=_project(project_id))
+
+
+# --- payload helpers -------------------------------------------------------------
+
+
+def _iso(value: datetime | None) -> str | None:
+    return None if value is None else value.isoformat()
+
+
+def _age(now: datetime, value: datetime | None) -> int | None:
+    return None if value is None else max(0, int((now - value).total_seconds()))
+
+
+def _active(status: ProjectStatus, kind: PublicationKind) -> KindStatus | None:
+    return status.kinds.get(kind)
+
+
+def _publication(status: ProjectStatus, kind: PublicationKind) -> str | None:
+    found = _active(status, kind)
+    return None if found is None else found.active_publication_id
+
+
+def _availability(status: ProjectStatus, kind: PublicationKind) -> Explanation | None:
+    """Why `kind` cannot serve at all, or `None` when it can."""
+    found = _active(status, kind)
+    if found is None:
+        return Explanation.PUBLICATION_ABSENT
+    if kind is PublicationKind.CONTENT and not found.enabled:
+        return Explanation.PERMISSION_UNAVAILABLE
+    if found.active_publication_id is None:
+        never = found.pointer_state in (PointerState.UNOBSERVED, PointerState.NOT_PUBLISHED)
+        if never and found.observed_publication_id is None and not found.failure_code:
+            return Explanation.PUBLICATION_ABSENT
+        return Explanation.NOT_ADMITTED
+    return None
+
+
+def _stale(status: ProjectStatus, kind: PublicationKind) -> bool:
+    found = _active(status, kind)
+    return found is not None and found.readiness in ("stale", "failed")
+
+
+def _content_partial(status: ProjectStatus) -> bool:
+    content = status.content
+    return content is None or content.current_items < status.current_files
+
+
+def _explain(
+    hits: int, status: ProjectStatus, kinds: Iterable[PublicationKind], *, content: bool
+) -> tuple[Explanation, list[str]]:
+    warnings: list[str] = []
+    needed = tuple(kinds)
+    for kind in needed:
+        if _stale(status, kind):
+            warnings.append(f"{kind.value}_stale")
+    if content and _content_partial(status):
+        warnings.append("content_partial_coverage")
+    if hits:
+        return Explanation.MATCHED, warnings
+    for kind in needed:
+        unavailable = _availability(status, kind)
+        if unavailable is not None:
+            return unavailable, warnings
+    if any(_stale(status, kind) for kind in needed):
+        return Explanation.STALE, warnings
+    if content and _content_partial(status):
+        return Explanation.PARTIAL_COVERAGE, warnings
+    return Explanation.NO_MATCH, warnings
+
+
+def _publications(status: ProjectStatus) -> dict[str, object]:
+    return {
+        "index_publication_id": _publication(status, PublicationKind.INDEX),
+        "enrichment_publication_id": _publication(status, PublicationKind.ENRICHMENT),
+        "content_publication_id": _publication(status, PublicationKind.CONTENT),
+    }
+
+
+def _generations(status: ProjectStatus) -> dict[str, str | None]:
+    return {
+        kind.value: (None if found is None else found.active_admission_id)
+        for kind in PublicationKind
+        for found in (_active(status, kind),)
+    }
+
+
+def _document_citation(web_url: str | None, drive_id: str, item_id: str, name: str | None) -> str:
+    """The user-facing document citation (operator ruling 2026-12-11)."""
+    return document_citation(
+        web_url=safe_web_url(web_url), drive_id=drive_id, item_id=item_id, name=name
+    )
+
+
+def _passage_citation(
+    web_url: str | None, drive_id: str, item_id: str, name: str | None, locator: str
+) -> str:
+    """The user-facing passage citation: the document citation plus its locator."""
+    return passage_citation(
+        web_url=safe_web_url(web_url),
+        drive_id=drive_id,
+        item_id=item_id,
+        name=name,
+        locator=locator,
+    )
+
+
+def _enrichment(hit: ItemHit) -> dict[str, object] | None:
+    if hit.enrichment_join is None:
+        return None
+    summary = hit.summary or None
+    return {
+        "evidence_kind": EvidenceKind.METADATA_CLASSIFICATION.value,
+        "advisory": True,
+        "join": hit.enrichment_join,
+        "status": hit.enrichment_status,
+        "method": hit.classification_method,
+        "confidence": hit.confidence,
+        "version": hit.enrichment_version,
+        "enriched_utc": hit.enriched_utc,
+        "doc_type": hit.doc_type or None,
+        "csi_division": hit.csi_division or None,
+        "vendor": hit.vendor or None,
+        "keywords": hit.keywords or None,
+        "summary": None
+        if summary is None
+        else {
+            "evidence_kind": EvidenceKind.MODEL_SUMMARY.value,
+            "text": summary[:MAX_SUMMARY_CHARS],
+        },
+    }
+
+
+def _item_payload(hit: ItemHit, content_publication_id: str | None) -> dict[str, object]:
+    return {
+        "drive_id": hit.drive_id,
+        "item_id": hit.item_id,
+        "library": hit.library_side,
+        "name": hit.item_name,
+        "path": hit.tree_path,
+        "web_url": safe_web_url(hit.web_url),
+        "source_etag": hit.source_etag,
+        "size_bytes": hit.size_bytes,
+        "observed_modified_utc": hit.last_modified_utc or None,
+        "evidence_kind": EvidenceKind.INDEXED_METADATA.value,
+        "current_eligibility": Eligibility.CURRENT_EXACT_VERSION.value,
+        "index_publication_id": hit.index_publication_id,
+        "enrichment_publication_id": hit.enrichment_publication_id,
+        "content_publication_id": None if hit.content_coverage is None else content_publication_id,
+        "coverage": {
+            "enrichment": hit.enrichment_join or "none",
+            "content": hit.content_coverage or "none",
+        },
+        "enrichment": _enrichment(hit),
+        "authority": AUTHORITY,
+        "citation": _document_citation(hit.web_url, hit.drive_id, hit.item_id, hit.item_name),
+    }
+
+
+def _passage_payload(
+    hit: PassageHit, terms: Sequence[str], chars: int, enrichment_publication_id: str | None
+) -> dict[str, object]:
+    quoted = excerpt(hit.text, terms, chars)
+    return {
+        "drive_id": hit.drive_id,
+        "item_id": hit.item_id,
+        "library": hit.library_side,
+        "name": hit.item_name,
+        "web_url": safe_web_url(hit.web_url),
+        "source_etag": hit.source_etag,
+        "source_sha256": hit.source_sha256,
+        "version_key": hit.version_key,
+        "variant": {
+            "extraction_profile": hit.extraction_profile,
+            "extractor_version": hit.extractor_version,
+            "selected": hit.selected_variant,
+        },
+        "locator": hit.locator,
+        "ordinal": hit.ordinal,
+        "excerpt": quoted.text,
+        "excerpt_start": quoted.start,
+        "excerpt_end": quoted.end,
+        "excerpt_truncated": quoted.truncated,
+        "passage_chars": len(hit.text),
+        "evidence_kind": (
+            EvidenceKind.HISTORICAL if hit.historical else EvidenceKind.SOURCE_PASSAGE_AS_CAPTURED
+        ).value,
+        "current_eligibility": (
+            Eligibility.HISTORICAL if hit.historical else Eligibility.CURRENT_EXACT_VERSION
+        ).value,
+        "coverage": hit.object_coverage,
+        "passage_coverage": hit.passage_coverage,
+        "inspected_units": hit.inspected_units,
+        "total_units": hit.total_units,
+        "extraction_method": hit.extraction_method,
+        "source_verified_utc": hit.source_verified_utc,
+        "index_publication_id": hit.index_publication_id,
+        "enrichment_publication_id": None if hit.historical else enrichment_publication_id,
+        "content_publication_id": hit.content_publication_id,
+        "retrieval": SearchMode.LEXICAL.value,
+        "score": hit.score,
+        "authority": AUTHORITY,
+        "citation": _passage_citation(
+            hit.web_url, hit.drive_id, hit.item_id, hit.item_name, hit.locator
+        ),
+    }
+
+
+def _evidence_payload(
+    passage: PassageEvidence, chars: int, *, web_url: str | None, name: str | None
+) -> dict[str, object]:
+    quoted = excerpt(passage.text, (), chars)
+    historical = HISTORICAL in passage.labels
+    return {
+        "version_key": passage.version_key,
+        "source_etag": passage.source_etag,
+        "source_sha256": passage.source_sha256,
+        "locator": passage.locator,
+        "ordinal": passage.ordinal,
+        "excerpt": quoted.text,
+        "excerpt_start": quoted.start,
+        "excerpt_end": quoted.end,
+        "excerpt_truncated": quoted.truncated,
+        "passage_chars": len(passage.text),
+        "evidence_kind": (
+            EvidenceKind.HISTORICAL if historical else EvidenceKind.SOURCE_PASSAGE_AS_CAPTURED
+        ).value,
+        "current_eligibility": (
+            Eligibility.HISTORICAL if historical else Eligibility.CURRENT_EXACT_VERSION
+        ).value,
+        "coverage": passage.object_coverage,
+        "passage_coverage": passage.passage_coverage,
+        "extraction_method": passage.extraction_method,
+        "variant": {
+            "extraction_profile": passage.extraction_profile,
+            "extractor_version": passage.extractor_version,
+            "selected": passage.selected_variant,
+        },
+        "content_publication_id": passage.content_publication_id,
+        "index_publication_id": passage.index_publication_id,
+        "authority": AUTHORITY,
+        "citation": _passage_citation(
+            web_url, passage.drive_id, passage.item_id, name, passage.locator
+        ),
+    }
+
+
+def _change_citation(
+    drive_id: str, item_id: str, before: ObservedItem | None, after: ObservedItem | None
+) -> str:
+    """A change event's citation: the newer observation's file (the older if removed)."""
+    shown = after if after is not None else before
+    if shown is None:
+        return _document_citation(None, drive_id, item_id, None)
+    return _document_citation(shown.web_url or None, drive_id, item_id, shown.item_name)
+
+
+def _version(observed: ObservedItem | None) -> dict[str, object] | None:
+    if observed is None:
+        return None
+    return {
+        "source_etag": observed.source_etag,
+        "name": observed.item_name,
+        "path": observed.tree_path,
+        "observed_modified_utc": observed.last_modified_utc or None,
+        "size_bytes": observed.size_bytes,
+    }
+
+
+# --- the reads -------------------------------------------------------------------
+
+
+class ProjectDocumentReads:
+    """The eight reads for one invocation: one Principal, one unit of work, one instant."""
+
+    def __init__(
+        self,
+        repository: ProjectDocumentReadRepository,
+        *,
+        principal_id: str,
+        grants: Iterable[tuple[str, str | None]] | None,
+        now: datetime,
+        mirror: ProjectDocumentMirrorRepository,
+    ) -> None:
+        held = None if grants is None else tuple(grants)
+        self._repository = repository
+        self._principal = principal_id
+        self._grants = grant_digest(held)
+        self._now = now
+        self._mirror = mirror
+        self._mirrored: dict[str, bool] = {}
+        # PDI-PLAT-24: file access is a separate permission from these reads. A
+        # caller without a grant list (local, operator) is not narrowed by one;
+        # a granted caller must hold the files read the reference resolves with.
+        self._file_read = held is None or any(
+            capability == FILE_RESOLUTION_CAPABILITY for capability, _ in held
+        )
+
+    # --- mirrored originals (PDI-PLAT-24) ---------------------------------------
+
+    def _mirror_registered(self, project_id: str) -> bool:
+        if project_id not in self._mirrored:
+            self._mirrored[project_id] = self._mirror.mirror_registered(self._principal, project_id)
+        return self._mirrored[project_id]
+
+    def _original(
+        self,
+        project_id: str,
+        drive_id: str,
+        item_id: str,
+        *,
+        withheld: bool = False,
+        current_etag: str | None,
+        requested_etag: str | None,
+    ) -> dict[str, object]:
+        """The `original_mirror` block of one item or evidence ref."""
+        registered = not withheld and self._mirror_registered(project_id)
+        binding = (
+            self._mirror.mirror_binding(self._principal, project_id, drive_id, item_id)
+            if registered and self._file_read
+            else None
+        )
+        return mirror_block(
+            registered=registered,
+            binding=binding,
+            withheld=withheld,
+            current_etag=current_etag,
+            requested_etag=requested_etag,
+            file_read_granted=self._file_read,
+        )
+
+    def _mirror_coverage(self, project_id: str) -> dict[str, object]:
+        registered = self._mirror_registered(project_id)
+        return mirror_coverage_block(
+            registered=registered,
+            coverage=(
+                self._mirror.mirror_coverage(self._principal, project_id) if registered else None
+            ),
+            now=self._now,
+        )
+
+    # --- scope ------------------------------------------------------------------
+
+    def _status(self, project_id: str) -> ProjectStatus:
+        """The project resolved natively: owned and registered, else `not_found`."""
+        repository = self._repository
+        if not repository.owns_project(self._principal, project_id):
+            raise NotFoundError(SafeDetail.PROJECT_ID)
+        try:
+            return project_status(repository, self._principal, project_id)
+        except RegistrationRefusedError:
+            raise NotFoundError(SafeDetail.PROJECT_ID) from None
+
+    def _envelope(self, status: ProjectStatus) -> dict[str, object]:
+        registration = self._repository.registration(self._principal, status.project_id)
+        return {
+            "project_id": status.project_id,
+            "project_number": None if registration is None else registration.project_number,
+            **_publications(status),
+        }
+
+    def _continue(
+        self,
+        capability: str,
+        project_id: str,
+        token: str | None,
+        request: Mapping[str, object],
+        generations: Mapping[str, str | None],
+        shape: int,
+    ) -> tuple[str, str, ReadCursor | None, bool]:
+        """`(binding, scope, cursor, stale)` for one page; refusals as errors."""
+        binding = cursor_binding(
+            capability=capability,
+            principal_id=self._principal,
+            project_id=project_id,
+            request=request,
+        )
+        scope = cursor_scope(generations=generations, grants=self._grants)
+        if token is None:
+            return binding, scope, None, False
+        try:
+            cursor = decode_cursor(token, lambda position: len(position) == shape)
+        except CursorMalformedError:
+            raise InvalidRequestError(SafeDetail.CURSOR) from None
+        if cursor.binding != binding:
+            raise ConflictError(SafeDetail.CURSOR)
+        return binding, scope, cursor, cursor.scope != scope
+
+    @staticmethod
+    def _stale_page(envelope: dict[str, object], key: str) -> dict[str, object]:
+        return {
+            **envelope,
+            key: [],
+            "explanation": Explanation.STALE_CURSOR.value,
+            "cursor_state": Explanation.STALE_CURSOR.value,
+            "next_cursor": None,
+            "warnings": [],
+        }
+
+    # --- search -------------------------------------------------------------------
+
+    def search(self, request: SearchRequest) -> dict[str, object]:
+        status = self._status(request.project_id)
+        envelope = self._envelope(status)
+        envelope["ranking_version"] = RANKING_VERSION
+        binding, scope, cursor, stale = self._continue(
+            SEARCH,
+            request.project_id,
+            request.cursor,
+            request.binding(),
+            _generations(status),
+            3,
+        )
+        if stale:
+            return self._stale_page(envelope, "hits")
+        after = None
+        if cursor is not None:
+            score, drive, item = cursor.position
+            if not (isinstance(score, int) and isinstance(drive, str) and isinstance(item, str)):
+                raise InvalidRequestError(SafeDetail.CURSOR)
+            after = (score, drive, item)
+        rows = self._repository.ranked_items(
+            self._principal,
+            request.project_id,
+            query=request.query,
+            filters=request.filters,
+            after=after,
+            limit=request.limit + 1,
+        )
+        page = rows[: request.limit]
+        next_cursor = None
+        if len(rows) > request.limit:
+            last = page[-1]
+            next_cursor = encode_cursor(
+                ReadCursor(binding, scope, (last.score, last.drive_id, last.item_id))
+            )
+        content_id = _publication(status, PublicationKind.CONTENT)
+        explanation, warnings = _explain(len(page), status, (PublicationKind.INDEX,), content=False)
+        return {
+            **envelope,
+            "query": {
+                "required": [group.phrase for group in request.query.required],
+                "ranking_only": [group.phrase for group in request.query.ranking_only],
+                "match": request.match.value,
+            },
+            "hits": [
+                {
+                    **_item_payload(hit, content_id),
+                    "score": hit.score,
+                    "exact_match": hit.exact,
+                    "original_mirror": self._original(
+                        request.project_id,
+                        hit.drive_id,
+                        hit.item_id,
+                        current_etag=hit.source_etag,
+                        requested_etag=None,
+                    ),
+                }
+                for hit in page
+            ],
+            "explanation": explanation.value,
+            "warnings": warnings,
+            "cursor_state": None,
+            "next_cursor": next_cursor,
+        }
+
+    # --- read ---------------------------------------------------------------------
+
+    def read(self, request: ReadRequest) -> dict[str, object]:
+        status = self._status(request.project_id)
+        envelope = self._envelope(status)
+        repository = self._repository
+        record = repository.item_record(
+            self._principal, request.project_id, request.drive_id, request.item_id
+        )
+        if record is None:
+            raise NotFoundError(SafeDetail.ITEM_ID)
+        if record.withheld:
+            return {
+                **envelope,
+                "item": None,
+                "original_mirror": self._original(
+                    request.project_id,
+                    request.drive_id,
+                    request.item_id,
+                    withheld=True,
+                    current_etag=None,
+                    requested_etag=None,
+                ),
+                "explanation": Explanation.PERMISSION_UNAVAILABLE.value,
+            }
+        current = repository.current_item(
+            self._principal, request.project_id, request.drive_id, request.item_id
+        )
+        content_id = _publication(status, PublicationKind.CONTENT)
+        history = repository.item_history(
+            self._principal,
+            request.project_id,
+            request.drive_id,
+            request.item_id,
+            limit=MAX_HISTORY_ROWS,
+        )
+        current_etag = None if current is None else current.source_etag
+        # The newest observation of the item (current first): what cites it.
+        latest: tuple[str | None, str | None] = (
+            (current.web_url, current.item_name)
+            if current is not None
+            else next(((row.web_url, row.item_name) for row in history), (None, None))
+        )
+        version: dict[str, object] | None = None
+        if request.source_etag is not None:
+            if current is not None and current.source_etag == request.source_etag:
+                version = {
+                    "source_etag": request.source_etag,
+                    "current_eligibility": Eligibility.CURRENT_EXACT_VERSION.value,
+                }
+            else:
+                # Its own scoped lookup: never limited to the history window.
+                seen = repository.item_version(
+                    self._principal,
+                    request.project_id,
+                    request.drive_id,
+                    request.item_id,
+                    request.source_etag,
+                )
+                if seen is None:
+                    raise NotFoundError(SafeDetail.SOURCE_ETAG)
+                version = {
+                    "source_etag": seen.source_etag,
+                    "current_eligibility": Eligibility.HISTORICAL.value,
+                    "evidence_kind": EvidenceKind.HISTORICAL.value,
+                    "publication_id": seen.publication_id,
+                    "name": seen.item_name,
+                    "path": seen.tree_path,
+                    "web_url": safe_web_url(seen.web_url),
+                    "citation": _document_citation(
+                        seen.web_url, request.drive_id, request.item_id, seen.item_name
+                    ),
+                    "observed_modified_utc": seen.last_modified_utc or None,
+                    "source_observed_utc": seen.source_observed_utc,
+                }
+        # A disabled CONTENT kind serves no captured text and no variant, current
+        # or historical: a request for passages or a version says so explicitly.
+        content_blocked = (
+            _availability(status, PublicationKind.CONTENT) is Explanation.PERMISSION_UNAVAILABLE
+        )
+        variants = repository.item_variants(
+            self._principal, request.project_id, request.drive_id, request.item_id
+        )
+        passages: list[dict[str, object]] = []
+        if request.locators and not content_blocked:
+            if request.version_key is not None and request.version_key not in {
+                variant.version_key for variant in variants
+            }:
+                raise NotFoundError(SafeDetail.VERSION_KEY)
+            located = repository.located_passages(
+                self._principal,
+                request.project_id,
+                request.drive_id,
+                request.item_id,
+                version_key=request.version_key,
+                locators=request.locators,
+            )
+            # Each passage is cited by the version it was captured from: the
+            # current observation, else that eTag's own newest admitted one.
+            observed: dict[str, tuple[str | None, str | None]] = {}
+            if current is not None:
+                observed[current.source_etag] = (current.web_url, current.item_name)
+            passages = []
+            for passage in located:
+                if passage.source_etag not in observed:
+                    own = repository.item_version(
+                        self._principal,
+                        request.project_id,
+                        request.drive_id,
+                        request.item_id,
+                        passage.source_etag,
+                    )
+                    observed[passage.source_etag] = (
+                        (own.web_url, own.item_name) if own is not None else latest
+                    )
+                url, name = observed[passage.source_etag]
+                passages.append(
+                    {
+                        **_evidence_payload(passage, request.excerpt_chars, web_url=url, name=name),
+                        "original_mirror": self._original(
+                            request.project_id,
+                            request.drive_id,
+                            request.item_id,
+                            current_etag=current_etag,
+                            requested_etag=passage.source_etag,
+                        ),
+                    }
+                )
+        found_locators = {str(passage["locator"]) for passage in passages}
+        return {
+            **envelope,
+            "item": {
+                "drive_id": record.drive_id,
+                "item_id": record.item_id,
+                "library": record.library_side,
+                "item_kind": record.item_kind,
+                "presence": record.presence,
+                "citation": _document_citation(
+                    latest[0], record.drive_id, record.item_id, latest[1]
+                ),
+            },
+            "current": None if current is None else _item_payload(current, content_id),
+            "version": version,
+            "original_mirror": self._original(
+                request.project_id,
+                request.drive_id,
+                request.item_id,
+                current_etag=current_etag,
+                requested_etag=request.source_etag,
+            ),
+            "content": {
+                "availability": (
+                    Explanation.PERMISSION_UNAVAILABLE.value if content_blocked else "available"
+                ),
+                "variants": [
+                    {
+                        "version_key": variant.version_key,
+                        "source_etag": variant.source_etag,
+                        "source_sha256": variant.source_sha256,
+                        "extraction_profile": variant.extraction_profile,
+                        "extractor_version": variant.extractor_version,
+                        "coverage": variant.coverage,
+                        "inspected_units": variant.inspected_units,
+                        "total_units": variant.total_units,
+                        "gaps": list(variant.gaps),
+                        "passage_count": variant.passage_count,
+                        "content_publication_id": variant.content_publication_id,
+                        "source_verified_utc": variant.source_verified_utc,
+                        "current_eligibility": (
+                            Eligibility.CURRENT_EXACT_VERSION
+                            if variant.current
+                            else Eligibility.HISTORICAL
+                        ).value,
+                        "selected": variant.selected,
+                    }
+                    for variant in variants
+                ],
+            },
+            "passages": passages,
+            "missing_locators": [
+                locator for locator in request.locators if locator not in found_locators
+            ],
+            "history": (
+                [
+                    {
+                        "publication_id": row.publication_id,
+                        "admission_state": row.admission_state,
+                        "source_observed_utc": row.source_observed_utc,
+                        "source_etag": row.source_etag,
+                        "name": row.item_name,
+                        "path": row.tree_path,
+                        "web_url": safe_web_url(row.web_url),
+                        "citation": _document_citation(
+                            row.web_url, request.drive_id, request.item_id, row.item_name
+                        ),
+                        "size_bytes": row.size_bytes,
+                        "observed_modified_utc": row.last_modified_utc or None,
+                        "match_status": row.match_status,
+                        "etag_conflict": row.etag_conflict,
+                        "evidence_kind": EvidenceKind.HISTORICAL.value,
+                    }
+                    for row in history
+                ]
+                if request.include_history
+                else None
+            ),
+            "explanation": (
+                Explanation.PERMISSION_UNAVAILABLE
+                if content_blocked and (request.locators or request.version_key is not None)
+                else Explanation.MATCHED
+                if current is not None
+                else Explanation.NO_MATCH
+            ).value,
+        }
+
+    # --- content search -------------------------------------------------------------
+
+    def content_search(self, request: ContentSearchRequest) -> dict[str, object]:
+        status = self._status(request.project_id)
+        envelope = self._envelope(status)
+        envelope.update(
+            {
+                "ranking_version": RANKING_VERSION,
+                "mode_requested": request.mode.value,
+                "semantic_readiness": SEMANTIC_NOT_BUILT,
+                "versions": request.versions,
+            }
+        )
+        if request.mode is SearchMode.SEMANTIC:
+            return {
+                **envelope,
+                "mode_applied": None,
+                "hits": [],
+                "explanation": Explanation.SEMANTIC_UNAVAILABLE.value,
+                "warnings": ["semantic_unavailable"],
+                "cursor_state": None,
+                "next_cursor": None,
+            }
+        generations = _generations(status)
+        binding, scope, cursor, stale = self._continue(
+            CONTENT_SEARCH,
+            request.project_id,
+            request.cursor,
+            request.binding(),
+            {
+                "index": generations["index"],
+                "content": generations["content"],
+                "enrichment": generations["enrichment"],
+            },
+            5,
+        )
+        envelope["mode_applied"] = SearchMode.LEXICAL.value
+        if stale:
+            return self._stale_page(envelope, "hits")
+        if request.drive_id is not None and request.item_id is not None:
+            record = self._repository.item_record(
+                self._principal, request.project_id, request.drive_id, request.item_id
+            )
+            if record is None:
+                raise NotFoundError(SafeDetail.ITEM_ID)
+        after = None
+        if cursor is not None:
+            s, d, i, v, o = cursor.position
+            if not (
+                isinstance(s, int)
+                and isinstance(d, str)
+                and isinstance(i, str)
+                and isinstance(v, str)
+                and isinstance(o, int)
+            ):
+                raise InvalidRequestError(SafeDetail.CURSOR)
+            after = (s, d, i, v, o)
+        rows = self._repository.ranked_passages(
+            self._principal,
+            request.project_id,
+            query=request.query,
+            drive_id=request.drive_id,
+            item_id=request.item_id,
+            historical=request.versions == "historical",
+            after=after,
+            limit=request.limit + 1,
+        )
+        page = rows[: request.limit]
+        next_cursor = None
+        if len(rows) > request.limit:
+            last = page[-1]
+            next_cursor = encode_cursor(
+                ReadCursor(
+                    binding,
+                    scope,
+                    (last.score, last.drive_id, last.item_id, last.version_key, last.ordinal),
+                )
+            )
+        explanation, warnings = _explain(
+            len(page),
+            status,
+            (PublicationKind.INDEX, PublicationKind.CONTENT),
+            content=True,
+        )
+        if request.mode is SearchMode.HYBRID:
+            warnings.insert(0, "semantic_unavailable_lexical_fallback")
+            if not page and explanation is Explanation.NO_MATCH:
+                explanation = Explanation.SEMANTIC_UNAVAILABLE
+        terms = request.query.terms
+        enrichment_id = _publication(status, PublicationKind.ENRICHMENT)
+        return {
+            **envelope,
+            "hits": [
+                {
+                    **_passage_payload(hit, terms, request.excerpt_chars, enrichment_id),
+                    "original_mirror": self._original(
+                        request.project_id,
+                        hit.drive_id,
+                        hit.item_id,
+                        current_etag=None if hit.historical else hit.source_etag,
+                        requested_etag=hit.source_etag,
+                    ),
+                }
+                for hit in page
+            ],
+            "explanation": explanation.value,
+            "warnings": warnings,
+            "cursor_state": None,
+            "next_cursor": next_cursor,
+        }
+
+    # --- family and related ---------------------------------------------------------
+
+    def _require_item(self, project_id: str, drive_id: str, item_id: str) -> None:
+        record = self._repository.item_record(self._principal, project_id, drive_id, item_id)
+        if record is None or record.withheld:
+            raise NotFoundError(SafeDetail.ITEM_ID)
+
+    def family(self, request: FamilyRequest) -> dict[str, object]:
+        status = self._status(request.project_id)
+        if request.drive_id is not None and request.item_id is not None:
+            self._require_item(request.project_id, request.drive_id, request.item_id)
+        if request.cursor is not None:
+            # No page was ever issued for an unbuilt relation set.
+            raise ConflictError(SafeDetail.CURSOR)
+        return {
+            **self._envelope(status),
+            "family_id": request.family_id,
+            "drive_id": request.drive_id,
+            "item_id": request.item_id,
+            "readiness": RELATIONS_NOT_BUILT,
+            "readiness_owner": _RELATIONS_OWNER,
+            "members": [],
+            "explanation": RELATIONS_NOT_BUILT,
+            "next_cursor": None,
+        }
+
+    def related(self, request: RelatedRequest) -> dict[str, object]:
+        status = self._status(request.project_id)
+        self._require_item(request.project_id, request.drive_id, request.item_id)
+        if request.cursor is not None:
+            raise ConflictError(SafeDetail.CURSOR)
+        return {
+            **self._envelope(status),
+            "drive_id": request.drive_id,
+            "item_id": request.item_id,
+            "direction": request.direction,
+            "readiness": RELATIONS_NOT_BUILT,
+            "readiness_owner": _RELATIONS_OWNER,
+            "related": [],
+            "explanation": RELATIONS_NOT_BUILT,
+            "next_cursor": None,
+        }
+
+    # --- changes ------------------------------------------------------------------
+
+    def _index_admission(self, project_id: str, publication_id: str, detail: SafeDetail) -> str:
+        record = self._repository.admission_of_publication(
+            self._principal, project_id, PublicationKind.INDEX, publication_id
+        )
+        if record is None:
+            raise NotFoundError(detail)
+        return record.admission_id
+
+    def changes(self, request: ChangesRequest) -> dict[str, object]:
+        status = self._status(request.project_id)
+        envelope = self._envelope(status)
+        repository = self._repository
+        index = _active(status, PublicationKind.INDEX)
+        to_id = (
+            self._index_admission(
+                request.project_id, request.to_publication_id, SafeDetail.TO_PUBLICATION_ID
+            )
+            if request.to_publication_id is not None
+            else (None if index is None else index.active_admission_id)
+        )
+        if request.from_publication_id is not None:
+            from_id: str | None = self._index_admission(
+                request.project_id, request.from_publication_id, SafeDetail.FROM_PUBLICATION_ID
+            )
+        elif request.to_publication_id is None:
+            from_id = repository.previous_admission_id(
+                self._principal, request.project_id, PublicationKind.INDEX
+            )
+        else:
+            # Only `to`: the diff into it, from the admission immediately before it.
+            from_id = (
+                None
+                if to_id is None
+                else repository.admission_before(
+                    self._principal, request.project_id, PublicationKind.INDEX, to_id
+                )
+            )
+        limitations = [
+            "observed_generation_diff_not_exhaustive_audit",
+            "not_observed_is_not_deletion",
+        ]
+        base: dict[str, object] = {
+            **envelope,
+            "limitations": limitations,
+            "original_mirror_coverage": self._mirror_coverage(request.project_id),
+        }
+        if to_id is None:
+            explanation = _availability(status, PublicationKind.INDEX) or Explanation.NOT_ADMITTED
+            return {
+                **base,
+                "from_publication_id": None,
+                "to_publication_id": None,
+                "baseline_only": True,
+                "events": [],
+                "counts": {},
+                "explanation": explanation.value,
+                "warnings": [],
+                "cursor_state": None,
+                "next_cursor": None,
+            }
+        to_record = repository.admission_by_id(self._principal, request.project_id, to_id)
+        from_record = (
+            None
+            if from_id is None
+            else repository.admission_by_id(self._principal, request.project_id, from_id)
+        )
+        binding, scope, cursor, stale = self._continue(
+            CHANGES,
+            request.project_id,
+            request.cursor,
+            request.binding(),
+            {"from": from_id, "to": to_id, "index": _generations(status)["index"]},
+            3,
+        )
+        lineage = {
+            "from_publication_id": None if from_record is None else from_record.publication_id,
+            "to_publication_id": None if to_record is None else to_record.publication_id,
+        }
+        if stale:
+            return {**self._stale_page({**base, **lineage}, "events"), "counts": {}}
+        explanation, warnings = _explain(0, status, (PublicationKind.INDEX,), content=False)
+        if from_id is None:
+            # A first generation has no baseline: nothing is reported as changed.
+            return {
+                **base,
+                **lineage,
+                "baseline_only": True,
+                "events": [],
+                "counts": {},
+                "explanation": explanation.value,
+                "warnings": warnings,
+                "cursor_state": None,
+                "next_cursor": None,
+            }
+        rank = {kind: position for position, kind in enumerate(ChangeKind)}
+        resume: tuple[str, str, int] | None = None
+        if cursor is not None:
+            drive, item, position = cursor.position
+            if not (isinstance(drive, str) and isinstance(item, str) and isinstance(position, int)):
+                raise InvalidRequestError(SafeDetail.CURSOR)
+            resume = (drive, item, position)
+        filters = {
+            "drive_id": request.drive_id,
+            "library": request.library,
+            "modified_from": request.modified_from,
+            "modified_to": request.modified_to,
+        }
+
+        def versions(
+            observed: Mapping[tuple[str, str], ObservedItem],
+        ) -> dict[tuple[str, str], ItemVersion]:
+            return {
+                key: ItemVersion(
+                    side=row.side,
+                    item_kind=row.item_kind,
+                    live=row.live,
+                    source_etag=row.source_etag,
+                    size_bytes=row.size_bytes,
+                    tree_path=row.tree_path,
+                )
+                for key, row in observed.items()
+            }
+
+        # Bounded work per page: candidate keys are keyset paged in the store
+        # (at most CHANGES_SCAN_KEYS per call); only those keys' rows are loaded
+        # and run through the PDI-1 diff.
+        events: list[tuple[Change, ObservedItem | None, ObservedItem | None]] = []
+        at_or_after = None if resume is None else (resume[0], resume[1])
+        # A key already fully emitted (or scanned) is skipped, never re-counted;
+        # a cursor that stopped inside a key's events re-reads that key.
+        previous_last: tuple[str, str] | None = (
+            None if resume is None or resume[2] < len(rank) else (resume[0], resume[1])
+        )
+        scanned = 0
+        exhausted = False
+        while len(events) <= request.limit and scanned < CHANGES_SCAN_KEYS:
+            wanted = CHANGES_KEY_BATCH + (0 if previous_last is None else 1)
+            batch = repository.changed_item_keys(
+                self._principal,
+                request.project_id,
+                from_id,
+                to_id,
+                **filters,
+                at_or_after=at_or_after,
+                limit=wanted,
+            )
+            fresh = [key for key in batch if key != previous_last]
+            if not fresh:
+                exhausted = True
+                break
+            scanned += len(fresh)
+            baseline = repository.generation_items(
+                self._principal, request.project_id, from_id, fresh
+            )
+            target = repository.generation_items(self._principal, request.project_id, to_id, fresh)
+            diff = diff_generations(versions(baseline), versions(target))
+            for change in sorted(
+                diff.changes, key=lambda found: (found.drive_id, found.item_id, rank[found.kind])
+            ):
+                spot = (change.drive_id, change.item_id, rank[change.kind])
+                if resume is not None and spot <= resume:
+                    continue
+                if request.kinds is not None and change.kind.value not in request.kinds:
+                    continue
+                key = (change.drive_id, change.item_id)
+                events.append((change, baseline.get(key), target.get(key)))
+            previous_last = fresh[-1]
+            at_or_after = previous_last
+            if len(batch) < wanted:
+                exhausted = True
+                break
+        page = events[: request.limit]
+        next_cursor = None
+        if len(events) > request.limit:
+            last = page[-1][0]
+            next_cursor = encode_cursor(
+                ReadCursor(binding, scope, (last.drive_id, last.item_id, rank[last.kind]))
+            )
+        elif not exhausted and previous_last is not None:
+            # The scan bound was reached first: resume after the last scanned key.
+            next_cursor = encode_cursor(
+                ReadCursor(binding, scope, (previous_last[0], previous_last[1], len(rank)))
+            )
+            warnings.append("changes_scan_bounded")
+        counts: dict[str, int] | None = None
+        if cursor is None:
+            counts = {
+                kind: count
+                for kind, count in repository.change_counts(
+                    self._principal, request.project_id, from_id, to_id, **filters
+                ).items()
+                if request.kinds is None or kind in request.kinds
+            }
+        if page:
+            explanation = Explanation.MATCHED
+        elif next_cursor is not None:
+            explanation = Explanation.PARTIAL_COVERAGE
+        return {
+            **base,
+            **lineage,
+            "baseline_only": False,
+            "events": [
+                {
+                    "kind": change.kind.value,
+                    "drive_id": change.drive_id,
+                    "item_id": change.item_id,
+                    "library": change.side,
+                    "item_kind": change.item_kind,
+                    "before": _version(before),
+                    "after": _version(after),
+                    "evidence_kind": EvidenceKind.INDEXED_METADATA.value,
+                    "citation": _change_citation(change.drive_id, change.item_id, before, after),
+                    **lineage,
+                }
+                for change, before, after in page
+            ],
+            # Counted once, on the first page (continuations carry `null`).
+            "counts": None if counts is None else dict(sorted(counts.items())),
+            "explanation": explanation.value,
+            "warnings": warnings,
+            "cursor_state": None,
+            "next_cursor": next_cursor,
+        }
+
+    # --- coverage and status ----------------------------------------------------------
+
+    def coverage(self, request: CoverageRequest) -> dict[str, object]:
+        status = self._status(request.project_id)
+        libraries = self._repository.library_coverage(self._principal, request.project_id)
+        if request.library is not None:
+            libraries = [row for row in libraries if row.library_side == request.library]
+        content = status.content
+        index = _active(status, PublicationKind.INDEX)
+        enrichment = _active(status, PublicationKind.ENRICHMENT)
+
+        def join(counts: CoverageCounts | None) -> dict[str, object] | None:
+            if counts is None:
+                return None
+            return {
+                "categories": dict(sorted(counts.categories.items())),
+                "live_files": counts.live_files,
+                "files_without_row": counts.files_without_row,
+            }
+
+        return {
+            **self._envelope(status),
+            "original_mirror_coverage": self._mirror_coverage(request.project_id),
+            "libraries": [
+                {
+                    "library": row.library_side,
+                    "drive_id": row.drive_id,
+                    "inventory": {"current_files": row.current_files},
+                    "enrichment": {
+                        "enriched_files": row.enriched_files,
+                        "unenriched_files": row.current_files - row.enriched_files,
+                        "joins": dict(row.enrichment_joins),
+                    },
+                    "content": {
+                        "items": row.content_items,
+                        "coverage": dict(row.content_coverage),
+                        "current_passages": row.current_passages,
+                    },
+                }
+                for row in libraries
+            ],
+            "totals": {
+                "current_files": sum(row.current_files for row in libraries),
+                "enriched_files": sum(row.enriched_files for row in libraries),
+                "content_items": sum(row.content_items for row in libraries),
+                "current_passages": sum(row.current_passages for row in libraries),
+            },
+            "inventory": {
+                "current_files": status.current_files,
+                "presence": dict(sorted(status.presence.items())),
+                "active_admission_publication_id": None
+                if index is None
+                else index.active_publication_id,
+            },
+            "enrichment": {
+                "active_publication_id": None
+                if enrichment is None
+                else enrichment.active_publication_id,
+                "dependency_publication_id": None
+                if enrichment is None
+                else enrichment.dependency_publication_id,
+                "dependency_join": join(status.dependency_join),
+                "current_join": join(status.current_join),
+            },
+            "content": None
+            if content is None
+            else {
+                "head_publication_id": content.head_publication_id,
+                "chain_depth": content.chain_depth,
+                "objects": content.objects,
+                "objects_valid": content.objects_valid,
+                "objects_invalidated": content.objects_invalidated,
+                "stale_objects": content.stale_objects,
+                "current_items": content.current_items,
+                "current_variants": content.current_variants,
+                "current_passages": content.current_passages,
+                "coverage": dict(sorted(content.coverage.items())),
+            },
+            "lexical_readiness": "ready" if content and content.current_passages else "empty",
+            "semantic_readiness": SEMANTIC_NOT_BUILT,
+            "relation_readiness": RELATIONS_NOT_BUILT,
+        }
+
+    def status(self, request: StatusRequest) -> dict[str, object]:
+        status = self._status(request.project_id)
+        now = self._now
+        kinds: dict[str, object] = {}
+        for kind, found in status.kinds.items():
+            kinds[kind.value] = {
+                "enabled": found.enabled,
+                "readiness": found.readiness,
+                "availability": (_availability(status, kind) or Explanation.MATCHED).value.replace(
+                    "matched", "available"
+                ),
+                "pointer_state": found.pointer_state.value,
+                "observed_publication_id": found.observed_publication_id,
+                "pending_reason": found.pending_reason,
+                "active_publication_id": found.active_publication_id,
+                "dependency_publication_id": found.dependency_publication_id,
+                "dependency_state": found.dependency_state,
+                "source_observed_utc": _iso(found.source_observed_utc),
+                "source_sync_age_seconds": _age(now, found.source_observed_utc),
+                "mirror_committed_utc": _iso(found.committed_utc),
+                "mirror_age_seconds": _age(now, found.committed_utc),
+                "pointer_observed_utc": _iso(found.observed_at),
+                "admitted_utc": _iso(found.admitted_at),
+                "activated_utc": _iso(found.activated_at),
+                "admission_age_seconds": _age(now, found.activated_at),
+                "attempts": found.attempts,
+                "last_attempt_utc": _iso(found.last_attempt_at),
+                "last_success_utc": _iso(found.last_success_at),
+                "last_failure_utc": _iso(found.last_failure_at),
+                "failure_code": found.failure_code,
+                "next_attempt_utc": _iso(found.next_attempt_at),
+            }
+        content = status.content
+        return {
+            **self._envelope(status),
+            "registry_revision": status.registry_revision,
+            "observed_utc": now.isoformat(),
+            "kinds": kinds,
+            "current_files": status.current_files,
+            "original_mirror_coverage": self._mirror_coverage(request.project_id),
+            "downstream": {
+                "lexical_metadata": "ready"
+                if _publication(status, PublicationKind.INDEX)
+                else "not_ready",
+                "lexical_passages": "ready"
+                if content is not None and content.current_passages
+                else "not_ready",
+                "semantic": SEMANTIC_NOT_BUILT,
+                "relations": RELATIONS_NOT_BUILT,
+            },
+        }

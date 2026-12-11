@@ -145,6 +145,8 @@ class AdmissionRecord:
     counts: Mapping[str, object]
     libraries: Mapping[str, Mapping[str, object]]
     source_manifest_sha256: str | None
+    #: WP-PDI-3: when the producer committed the pointer that named it (mirror age).
+    committed_utc: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)

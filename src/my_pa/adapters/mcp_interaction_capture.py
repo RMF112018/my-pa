@@ -780,6 +780,8 @@ class _Body:
 #: WP-ELR-2a: `knowledge.entity_links.read` answers mail subjects and Meeting
 #: titles as each link's `label` (a key no earlier omitting response answers, so
 #: their stored bodies are unchanged).
+#: WP-PDI-3: the three project-document reads that answer captured passage text
+#: (`excerpt`) or the producer's model summary (`summary`) omit those keys alone.
 _TEXT_OMITTED_REQUESTS: Final = frozenset(
     {
         "files.write_text",
@@ -806,6 +808,10 @@ _TEXT_OMITTED_RESPONSES: Final = frozenset(
         "notebooks.transcription.pending",
         "notebooks.transcription.pages",
         "knowledge.entity_links.read",
+        # WP-PDI-3: passage excerpts and the producer's model summaries.
+        "project_documents.search",
+        "project_documents.read",
+        "project_documents.content_search",
     }
 )
 #: The keys whose values an omitting capability never stores.
@@ -832,7 +838,14 @@ _OMITTED_KEYS: Final = frozenset(
 #: `label` is a mail subject or Meeting title there; elsewhere `label` is not
 #: source text). A response whose capability is unresolved omits them all.
 _CAPABILITY_OMITTED_KEYS: Final = MappingProxyType(
-    {"knowledge.entity_links.read": frozenset({"label"})}
+    {
+        "knowledge.entity_links.read": frozenset({"label"}),
+        # WP-PDI-3: a passage `excerpt` is captured source text and `summary` is
+        # the producer's model summary; elsewhere neither key carries either.
+        "project_documents.search": frozenset({"summary"}),
+        "project_documents.read": frozenset({"excerpt", "summary"}),
+        "project_documents.content_search": frozenset({"excerpt"}),
+    }
 )
 #: What an omitted file text becomes.
 OMITTED: Final = "[OMITTED]"

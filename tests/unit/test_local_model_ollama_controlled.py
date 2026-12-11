@@ -7,7 +7,8 @@ import hashlib
 import json
 import ssl
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -15,9 +16,32 @@ from typing import Literal, cast
 
 import pytest
 
-from my_pa.domain.modeling.local_model_policy import ObservedModel
-from my_pa.infrastructure.local_model import ollama_artifacts
-from my_pa.infrastructure.local_model.ollama import OllamaServingIdentity, PinOllamaModel
+from my_pa.contracts.local_model import RoutedJudgeRequest, RoutedOutputContract
+from my_pa.domain.common.classification import Classification
+from my_pa.domain.modeling.local_model_policy import (
+    Authority,
+    Modality,
+    Mode,
+    Model,
+    ModelState,
+    ObservedModel,
+    ProfileKey,
+    Qualification,
+    Role,
+    RoutePolicy,
+    RouteRequest,
+    SourceKind,
+    SourceScope,
+    Task,
+    TaskProfile,
+    Think,
+)
+from my_pa.infrastructure.local_model import ollama_artifacts, ollama_controlled
+from my_pa.infrastructure.local_model.ollama import (
+    OllamaLocalModel,
+    OllamaServingIdentity,
+    PinOllamaModel,
+)
 from my_pa.infrastructure.local_model.ollama_artifacts import OllamaControlError
 from my_pa.infrastructure.local_model.ollama_controlled import ControlledOllama, OllamaHostLease
 
@@ -210,7 +234,9 @@ class _Case:
         self.held = False
         self.released = 0
         self.prepared: dict[str, object] | None = None
-        self.provider: PinOllamaModel = ControlledOllama(
+        self.enter_control: Callable[[], None] | None = None
+        self.exit_control: Callable[[], None] | None = None
+        self.provider = ControlledOllama(
             origin=_ORIGIN,
             address=_ADDRESS,
             certificate_sha256=_FINGERPRINT,
@@ -228,11 +254,19 @@ class _Case:
     ) -> Iterator[OllamaHostLease]:
         assert (origin, tag, model.digest) == (_ORIGIN, _TAG, self.fixture.lease.model_digest)
         assert deadline > time.monotonic()
+        if self.enter_control is not None:
+            self.enter_control()
         self.held = True
         try:
             yield self.fixture.lease
         finally:
+            if self.exit_control is not None:
+                self.exit_control()
             self.held = False
+
+    @property
+    def model(self) -> ObservedModel:
+        return ObservedModel(self.fixture.lease.model_digest, "0.24.0", True)
 
     def run(
         self,
@@ -241,25 +275,44 @@ class _Case:
         limit: int = 2048,
         duration: float = 4,
     ) -> bytes:
-        expected = ObservedModel(self.fixture.lease.model_digest, "0.24.0", True)
+        with self.provider.prepare(
+            tag=_TAG, expected=self.model, valid_until=time.monotonic() + 10
+        ) as prepared:
+            return self.serve(prepared, endpoint, limit=limit, duration=duration)
 
-        def prepare(serving: OllamaServingIdentity) -> bytes:
+    def serve(
+        self,
+        prepared: PinOllamaModel,
+        endpoint: Literal["/api/chat", "/api/embed"] = "/api/chat",
+        *,
+        limit: int = 2048,
+        duration: float = 4,
+        before_release: Callable[[], None] | None = None,
+    ) -> bytes:
+        expected = self.model
+
+        def release(serving: OllamaServingIdentity) -> bytes:
             assert self.held
             assert serving == OllamaServingIdentity(_ORIGIN, expected, True)
+            if before_release is not None:
+                before_release()
             self.released += 1
             return _wire(self.prepared or _prepared(endpoint))
 
-        reply = self.provider(
+        reply = prepared(
             origin=_ORIGIN,
             endpoint=endpoint,
             tag=_TAG,
             expected=expected,
             deadline=time.monotonic() + duration,
             response_limit=limit,
-            request_bytes=prepare,
+            request_bytes=release,
         )
         assert reply.serving.model == expected and reply.input_complete
         return reply.raw
+
+    def chat_ready(self) -> None:
+        self.peer.replies = [*_inventories(self.model.digest), _Reply(_wire(_chat_answer()))]
 
 
 @pytest.mark.usefixtures("simulated_read_only")
@@ -530,3 +583,294 @@ def test_catalog_digest_mismatch_prevents_inference(
     with pytest.raises(OllamaControlError, match="catalog"):
         case.run()
     assert case.released == 0 and len(case.peer.requests) == 3
+
+
+@pytest.mark.usefixtures("simulated_read_only")
+def test_lease_artifact_and_tls_preparation_and_cleanup_stay_outside_serving(
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_store: _Fixture,
+) -> None:
+    case = _Case(monkeypatch, fixture_store)
+    case.chat_ready()
+    phases: list[str] = []
+
+    def stall(phase: str) -> None:
+        phases.append(phase)
+        time.sleep(0.15)
+
+    verify = ollama_artifacts.verify_model_artifact
+    load = ssl.SSLContext.load_default_certs
+
+    def slow_verify(root: Path, tag: str, digest: str, deadline: float) -> None:
+        stall("filesystem")
+        verify(root, tag, digest, deadline)
+
+    def slow_tls(context: ssl.SSLContext, purpose: ssl.Purpose) -> None:
+        stall("tls")
+        load(context, purpose)
+
+    case.enter_control = lambda: stall("entry")
+    case.exit_control = lambda: stall("exit")
+    monkeypatch.setattr(ollama_controlled, "verify_model_artifact", slow_verify)
+    monkeypatch.setattr(ssl.SSLContext, "load_default_certs", slow_tls)
+    with case.provider.prepare(
+        tag=_TAG, expected=case.model, valid_until=time.monotonic() + 5
+    ) as pin:
+        assert phases == ["entry", "filesystem", "tls"]
+        assert json.loads(case.serve(pin, duration=0.1))["model"] == _TAG
+        assert "exit" not in phases and case.held
+    assert phases == ["entry", "filesystem", "tls", "exit"] and not case.held
+
+
+@pytest.mark.usefixtures("simulated_read_only")
+def test_prepared_provider_is_one_shot_and_an_unused_scope_expires_on_exit(
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_store: _Fixture,
+) -> None:
+    case = _Case(monkeypatch, fixture_store)
+    case.chat_ready()
+    expires = time.monotonic() + 10
+    with case.provider.prepare(tag=_TAG, expected=case.model, valid_until=expires) as pin:
+        case.serve(pin)
+        with pytest.raises(OllamaControlError, match="prepared_scope"):
+            case.serve(pin)
+    with case.provider.prepare(tag=_TAG, expected=case.model, valid_until=expires) as unused:
+        assert case.held
+    with pytest.raises(OllamaControlError, match="prepared_scope"):
+        case.serve(unused)
+    assert case.released == 1 and case.peer.opened == 4
+
+
+@pytest.mark.usefixtures("simulated_read_only")
+@pytest.mark.parametrize("mismatch", ["origin", "tag", "digest", "runtime", "deadline"])
+def test_prepared_provider_checks_exact_scope_before_transport(
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_store: _Fixture,
+    mismatch: str,
+) -> None:
+    case = _Case(monkeypatch, fixture_store)
+    expires = time.monotonic() + 10
+
+    def blocked(_: OllamaServingIdentity) -> bytes:
+        pytest.fail("payload must remain withheld")
+
+    with (
+        case.provider.prepare(tag=_TAG, expected=case.model, valid_until=expires) as pin,
+        pytest.raises(OllamaControlError, match="request_scope"),
+    ):
+        expected = case.model
+        if mismatch == "digest":
+            expected = replace(expected, digest="0" * 64)
+        elif mismatch == "runtime":
+            expected = replace(expected, runtime="0.25.0")
+        pin(
+            origin="https://else.invalid" if mismatch == "origin" else _ORIGIN,
+            endpoint="/api/chat",
+            tag="other:1b" if mismatch == "tag" else _TAG,
+            expected=expected,
+            deadline=expires + 1 if mismatch == "deadline" else expires,
+            response_limit=2048,
+            request_bytes=blocked,
+        )
+    assert case.peer.opened == 0
+
+
+@pytest.mark.usefixtures("simulated_read_only")
+def test_prepared_provider_keeps_thread_ownership_and_refuses_expired_call(
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_store: _Fixture,
+) -> None:
+    case = _Case(monkeypatch, fixture_store)
+    with (
+        ThreadPoolExecutor(max_workers=1) as test_thread,
+        case.provider.prepare(
+            tag=_TAG, expected=case.model, valid_until=time.monotonic() + 10
+        ) as pin,
+    ):
+        attempted = test_thread.submit(case.serve, pin)
+        with pytest.raises(OllamaControlError, match="prepared_scope"):
+            attempted.result(timeout=3)
+        with pytest.raises(OllamaControlError, match="deadline"):
+            case.serve(pin, duration=-1)
+    assert case.released == case.peer.opened == 0
+
+
+@pytest.mark.usefixtures("simulated_read_only")
+def test_scope_closed_during_release_withholds_inference_write(
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_store: _Fixture,
+) -> None:
+    case = _Case(monkeypatch, fixture_store)
+    case.chat_ready()
+    context = case.provider.prepare(
+        tag=_TAG, expected=case.model, valid_until=time.monotonic() + 10
+    )
+    pin = context.__enter__()
+    with ThreadPoolExecutor(max_workers=1) as test_thread:
+
+        def abandon() -> None:
+            test_thread.submit(context.__exit__, None, None, None).result(timeout=3)
+
+        with pytest.raises(OllamaControlError, match="prepared_scope"):
+            case.serve(pin, before_release=abandon)
+    assert not case.held
+    assert len(case.peer.requests) == 3
+    assert all(request.startswith(b"GET ") for request in case.peer.requests)
+
+
+@pytest.mark.usefixtures("simulated_read_only")
+def test_scope_closed_after_post_discards_response_and_leaves_drain_to_owner(
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_store: _Fixture,
+) -> None:
+    case = _Case(monkeypatch, fixture_store)
+    case.chat_ready()
+    context = case.provider.prepare(
+        tag=_TAG, expected=case.model, valid_until=time.monotonic() + 10
+    )
+    pin = context.__enter__()
+    exited_after_post: list[bool] = []
+    case.exit_control = lambda: exited_after_post.append(
+        case.peer.requests[-1].startswith(b"POST ")
+    )
+    old_drain = _Writer.drain
+
+    with ThreadPoolExecutor(max_workers=1) as test_thread:
+
+        async def drain_and_abandon(writer: _Writer) -> None:
+            await old_drain(writer)
+            if writer.contents.startswith(b"POST "):
+                closing = test_thread.submit(context.__exit__, None, None, None)
+                await asyncio.wait_for(asyncio.wrap_future(closing), timeout=3)
+
+        monkeypatch.setattr(_Writer, "drain", drain_and_abandon)
+        with pytest.raises(OllamaControlError, match="prepared_scope"):
+            case.serve(pin)
+    assert case.released == 1 and exited_after_post == [True]
+    assert not case.held
+
+
+@pytest.mark.usefixtures("simulated_read_only")
+def test_elapsed_deadline_after_sync_validation_rejects_terminal_response(
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_store: _Fixture,
+) -> None:
+    case = _Case(monkeypatch, fixture_store)
+    case.chat_ready()
+    terminal = ollama_controlled._terminal_response
+
+    def delayed_terminal(
+        answer: dict[str, object],
+        endpoint: Literal["/api/chat", "/api/embed"],
+        alias: str,
+        tag: str,
+    ) -> bytes:
+        time.sleep(0.15)
+        return terminal(answer, endpoint, alias, tag)
+
+    monkeypatch.setattr(ollama_controlled, "_terminal_response", delayed_terminal)
+    with pytest.raises(OllamaControlError, match="deadline"):
+        case.run(duration=0.1)
+    assert case.released == 1 and not case.held
+
+
+@pytest.mark.usefixtures("simulated_read_only")
+def test_real_typed_judge_uses_prepared_provider_and_reports_exact_provenance(
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_store: _Fixture,
+) -> None:
+    case = _Case(monkeypatch, fixture_store)
+    judgment = {"status": "observed", "ref": "ref:bound"}
+    raw = {**_chat_answer(), "message": {"role": "assistant", "content": _wire(judgment).decode()}}
+    case.peer.replies = [*_inventories(case.model.digest), _Reply(_wire(raw))]
+    model = Model(
+        _TAG,
+        case.model.digest,
+        "fixture",
+        "q4",
+        1_000,
+        frozenset({Modality.TEXT}),
+        True,
+        frozenset({Think.OFF}),
+        512,
+        64,
+        frozenset({case.model.runtime}),
+        2_000,
+        40,
+        ModelState.ENABLED,
+    )
+    task = Task.ROUTINE_EXTRACTION
+    key = ProfileKey(task, "profile-v1", "policy-v1")
+    scope = SourceScope(SourceKind.MEETING, Classification.SYNTHETIC_TEST)
+    profile = TaskProfile(
+        key,
+        frozenset({scope}),
+        "wire-v1",
+        "validator-v1",
+        256,
+        32,
+        1,
+        1_000,
+        2_000,
+        1,
+        mode=Mode.ACTIVE,
+        primary=_TAG,
+    )
+    qualification = Qualification(
+        key, scope, Role.PRIMARY, case.model.digest, case.model.runtime, "a" * 64
+    )
+    policy = RoutePolicy(
+        {task: profile},
+        {_TAG: model},
+        {_TAG: case.model},
+        (qualification,),
+        "embed:1",
+        "d" * 64,
+        _TAG,
+        case.model.digest,
+    )
+    binding = "1" * 64
+    route = RouteRequest(key, scope, Authority.PERMITTED, binding, 1, 800)
+    authorization = "e" * 64
+    output = RoutedOutputContract(
+        "wire-v1",
+        "validator-v1",
+        {
+            "type": "object",
+            "required": ["status", "ref"],
+            "properties": {"status": {"const": "observed"}, "ref": {"const": "ref:bound"}},
+            "additionalProperties": False,
+        },
+        lambda request, answer: request.route.evidence_digest == binding and answer == judgment,
+    )
+    with case.provider.prepare(
+        tag=_TAG, expected=case.model, valid_until=time.monotonic() + 5
+    ) as pin:
+        adapter = OllamaLocalModel(
+            base_url=_ORIGIN,
+            embed_model="embed:1",
+            judge_model=_TAG,
+            timeout_s=2,
+            routed_policy=policy,
+            routed_outputs={key: output},
+            pin_model=pin,
+        )
+        request = RoutedJudgeRequest(
+            route,
+            authorization,
+            time.monotonic() + 1,
+            Role.PRIMARY,
+            "prompt-v1",
+            "synthetic fixture",
+            "bound synthetic input",
+        )
+        result = adapter.judge_routed(request, current_authorization_sha256=authorization)
+    assert result.result.output == judgment
+    assert result.result.model == _TAG
+    assert result.result.runtime_version == case.model.runtime
+    assert result.result.prompt_version == "prompt-v1"
+    assert result.result.input_truncated is False
+    assert result.qualification == qualification
+    post = [request for request in case.peer.requests if request.startswith(b"POST ")]
+    assert len(post) == 1
+    assert json.loads(post[0].split(b"\r\n\r\n", 1)[1])["model"] == _ALIAS

@@ -8,15 +8,20 @@ import ipaddress
 import json
 import re
 import ssl
-from collections.abc import Callable
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock, current_thread
 from typing import Literal
 from urllib.parse import urlsplit
 
 from my_pa.domain.modeling.local_model_policy import ObservedModel
-from my_pa.infrastructure.local_model.ollama import OllamaServingIdentity, PinnedOllamaResponse
+from my_pa.infrastructure.local_model.ollama import (
+    OllamaServingIdentity,
+    PinnedOllamaResponse,
+    PinOllamaModel,
+)
 from my_pa.infrastructure.local_model.ollama_artifacts import (
     OllamaControlError,
     json_object,
@@ -65,11 +70,12 @@ _AcquireHostControl = Callable[
 class ControlledOllama:
     """Use a fixed owner endpoint, with an owner control lease required on every call.
 
-    The configured controller is a trusted composition dependency. It must acquire
-    and release within the caller's deadline and keep the controls active for its
-    complete context. After an interrupted exchange the controller must retain
-    the effective protections until a separately verified runtime drain. HTTP
-    inventory and transport timeout cannot issue a lease or prove drain.
+    The trusted controller protects the listener throughout the prepared scope.
+    Synchronous setup must complete before the preparation expiry to yield a
+    callable. Context entry and cleanup run outside the serving deadline. After
+    interruption the controller must retain effective protections until an
+    independently verified runtime drain. HTTP inventory and transport timeout
+    cannot issue a lease or prove drain.
     """
 
     def __init__(
@@ -110,47 +116,80 @@ class ControlledOllama:
         self._model_root = model_root
         self._acquire = acquire_host_control
 
-    def __call__(
-        self,
-        *,
-        origin: str,
-        endpoint: _Endpoint,
-        tag: str,
-        expected: ObservedModel,
-        deadline: float,
-        response_limit: int,
-        request_bytes: Callable[[OllamaServingIdentity], bytes],
-    ) -> PinnedOllamaResponse:
+    @contextmanager
+    def prepare(
+        self, *, tag: str, expected: ObservedModel, valid_until: float
+    ) -> Iterator[PinOllamaModel]:
+        """Prepare one serving exchange before the caller starts its request budget.
+
+        The fresh request deadline can be earlier than the prepared scope expiry.
+        Enter, invoke and exit on the same thread. No serving operation owns
+        preparation, cleanup or cancellation/drain of a possible runtime POST.
+        """
         if (
-            origin != self._origin
-            or endpoint not in ("/api/chat", "/api/embed")
-            or type(expected) is not ObservedModel
+            type(expected) is not ObservedModel
             or expected.runtime != _VERSION
             or expected.local is not True
             or not valid_model(tag, expected.digest)
-            or type(response_limit) is not int
-            or not 0 < response_limit <= _INVENTORY_LIMIT
         ):
             raise OllamaControlError("ollama_controlled_request_scope")
-        remaining(deadline)
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            pass
-        else:
-            raise OllamaControlError("ollama_controlled_sync_entry_required")
-
-        with self._acquire(self._origin, tag, expected, deadline) as control:
-            self._check_control(control, tag, expected, deadline)
-            verify_model_artifact(self._model_root, tag, expected.digest, deadline)
+        remaining(valid_until)
+        with self._acquire(self._origin, tag, expected, valid_until) as lease:
+            self._check_control(lease, tag, expected, valid_until)
+            verify_model_artifact(self._model_root, tag, expected.digest, valid_until)
+            try:
+                # Avoid enabling TLS key logging via the environment.
+                tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                tls.load_default_certs(ssl.Purpose.SERVER_AUTH)
+            except OSError:
+                raise OllamaControlError("ollama_tls_trust_unavailable") from None
+            self._check_control(lease, tag, expected, valid_until)
+            scope = _PreparedScope()
             serving = OllamaServingIdentity(self._origin, expected, cloud_disabled=True)
-            raw = asyncio.run(
-                self._exchange(endpoint, tag, serving, deadline, response_limit, request_bytes),
-                debug=False,
-            )
-            self._check_control(control, tag, expected, deadline)
-        remaining(deadline)
-        return PinnedOllamaResponse(serving, input_complete=True, raw=raw)
+
+            def serve(
+                *,
+                origin: str,
+                endpoint: _Endpoint,
+                tag: str,
+                expected: ObservedModel,
+                deadline: float,
+                response_limit: int,
+                request_bytes: Callable[[OllamaServingIdentity], bytes],
+            ) -> PinnedOllamaResponse:
+                scope.claim()
+                if (
+                    origin != serving.origin
+                    or endpoint not in ("/api/chat", "/api/embed")
+                    or tag != lease.tag
+                    or type(expected) is not ObservedModel
+                    or expected != serving.model
+                    or not deadline <= valid_until
+                    or type(response_limit) is not int
+                    or not 0 < response_limit <= _INVENTORY_LIMIT
+                ):
+                    raise OllamaControlError("ollama_controlled_request_scope")
+                remaining(deadline)
+                try:
+                    asyncio.get_running_loop()
+                except RuntimeError:
+                    pass
+                else:
+                    raise OllamaControlError("ollama_controlled_sync_entry_required")
+
+                raw = asyncio.run(
+                    self._exchange(
+                        tls, scope, endpoint, tag, serving, deadline, response_limit, request_bytes
+                    ),
+                    debug=False,
+                )
+                scope.check(deadline)
+                return PinnedOllamaResponse(serving, input_complete=True, raw=raw)
+
+            try:
+                yield serve
+            finally:
+                scope.close()
 
     def _check_control(
         self, lease: OllamaHostLease, tag: str, expected: ObservedModel, deadline: float
@@ -174,6 +213,8 @@ class ControlledOllama:
 
     async def _exchange(
         self,
+        tls: ssl.SSLContext,
+        scope: _PreparedScope,
         endpoint: _Endpoint,
         tag: str,
         serving: OllamaServingIdentity,
@@ -182,20 +223,21 @@ class ControlledOllama:
         request_bytes: Callable[[OllamaServingIdentity], bytes],
     ) -> bytes:
         try:
-            # Construct directly so the environment cannot enable TLS key logging.
-            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            tls.load_default_certs(ssl.Purpose.SERVER_AUTH)
             async with asyncio.timeout(remaining(deadline)):
-                status = await self._request(tls, "/api/status", deadline, _INVENTORY_LIMIT)
-                version = await self._request(tls, "/api/version", deadline, _INVENTORY_LIMIT)
-                catalog = await self._request(tls, "/api/tags", deadline, _INVENTORY_LIMIT)
+                status = await self._request(tls, scope, "/api/status", deadline, _INVENTORY_LIMIT)
+                version = await self._request(
+                    tls, scope, "/api/version", deadline, _INVENTORY_LIMIT
+                )
+                catalog = await self._request(tls, scope, "/api/tags", deadline, _INVENTORY_LIMIT)
                 _check_inventory(status, version, catalog, tag, serving.model.digest)
                 alias = tag + ":local"
 
                 def prepare() -> bytes:
                     return _local_request(request_bytes(serving), endpoint, tag, alias)
 
-                answer = await self._request(tls, endpoint, deadline, response_limit, prepare)
+                answer = await self._request(
+                    tls, scope, endpoint, deadline, response_limit, prepare
+                )
                 raw = _terminal_response(answer, endpoint, alias, tag)
                 if len(raw) > response_limit:
                     raise OllamaControlError("ollama_response_limit")
@@ -207,11 +249,13 @@ class ControlledOllama:
     async def _request(
         self,
         tls: ssl.SSLContext,
+        scope: _PreparedScope,
         endpoint: str,
         deadline: float,
         limit: int,
         prepare: Callable[[], bytes] | None = None,
     ) -> dict[str, object]:
+        scope.check(deadline)
         reader, writer = await asyncio.open_connection(
             self._address,
             self._port,
@@ -225,7 +269,7 @@ class ControlledOllama:
             der = peer.getpeercert(binary_form=True) if peer is not None else None
             if not der or hashlib.sha256(der).hexdigest() != self._certificate:
                 raise OllamaControlError("ollama_tls_peer_mismatch")
-            remaining(deadline)
+            scope.check(deadline)
             host = self._origin.removeprefix("https://")
             headers = f"Host: {host}\r\nConnection: close\r\nAccept: application/json\r\n"
             if prepare is None:
@@ -235,15 +279,48 @@ class ControlledOllama:
                 body = prepare()
                 headers += f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
                 request = f"POST {endpoint} HTTP/1.1\r\n{headers}\r\n".encode("ascii")
-            remaining(deadline)
-            writer.write(request)
-            if body:
-                writer.write(body)
+            scope.write(writer, request, body, deadline)
             await writer.drain()
             return json_object(await _response(reader, limit))
         finally:
             # No wait for a peer TLS close alert outside the caller's deadline.
             writer.transport.abort()
+
+
+class _PreparedScope:
+    def __init__(self) -> None:
+        self._owner = current_thread()
+        self._open = True
+        self._used = False
+        self._write_gate = Lock()
+
+    def claim(self) -> None:
+        if current_thread() is not self._owner or not self._open or self._used:
+            raise OllamaControlError("ollama_prepared_scope_unavailable")
+        self._used = True
+
+    def check(self, deadline: float) -> None:
+        if not self._open:
+            raise OllamaControlError("ollama_prepared_scope_unavailable")
+        remaining(deadline)
+
+    def close(self) -> None:
+        with self._write_gate:
+            self._open = False
+
+    def write(
+        self, writer: asyncio.StreamWriter, request: bytes, body: bytes, deadline: float
+    ) -> None:
+        # Serialize the nonblocking enqueue with a concurrent scope exit.
+        if not self._write_gate.acquire(blocking=False):
+            raise OllamaControlError("ollama_prepared_scope_unavailable")
+        try:
+            self.check(deadline)
+            writer.write(request)
+            if body:
+                writer.write(body)
+        finally:
+            self._write_gate.release()
 
 
 async def _response(reader: asyncio.StreamReader, limit: int) -> bytes:

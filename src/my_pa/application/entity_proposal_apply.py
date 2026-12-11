@@ -37,6 +37,19 @@ Off unless `MY_PA_ENTITY_PROPOSALS_APPLY_ENABLED` is on. One pass
      as any other Constraint update. Constraint Management re-checks that the
      entity is in this Principal's partition.
 
+**Failures never block the queue.** The entity row is read `FOR SHARE`, so a
+merge or archive cannot land between the check and the write. A deterministic
+refusal from Constraint Management (`ConstraintOperationError`,
+`ConstraintPartyError`, a domain invariant, an idempotency conflict) closes the
+proposal `invalidated` with `apply_refused:<stable code>` and is never retried
+(`apply_refused`). Any other failure rolls its transaction back
+(`apply_failed`); the proposal is then attempted after every proposal that has
+not failed, and after `TRANSIENT_ATTEMPT_CAP` failures in this process it is set
+aside (`quarantined`, no budget spent) until the process restarts. A
+`corrected_accepted` proposal whose correction is missing or malformed is never
+applied from its original payload (`corrected_payload_missing`); a malformed
+original payload is `payload_invalid`. Neither is attempted.
+
 Idempotent: the apply key is the marker (`project_constraint_history`), so an
 applied proposal is not listed again and an apply in flight twice finds the
 receipt under the Constraint row lock. A rejected, deferred or open proposal is
@@ -57,8 +70,11 @@ from datetime import datetime
 from typing import Final, NoReturn, Protocol
 
 from my_pa.application.constraint_management import (
+    ConstraintIdempotencyConflictError,
     ConstraintManagementService,
     ConstraintMutationDisposition,
+    ConstraintOperationError,
+    ConstraintPartyError,
     RecordEventOrigin,
 )
 from my_pa.contracts.ports import (
@@ -68,14 +84,18 @@ from my_pa.contracts.ports import (
     RecordEventStager,
 )
 from my_pa.domain.common.time import utc_now
+from my_pa.domain.project_controls.constraint import ConstraintInvariantError
 from my_pa.domain.project_controls.history import ConstraintMutationActor
-from my_pa.domain.project_controls.party import PartyKind, PartyRef
+from my_pa.domain.project_controls.party import PartyKind, PartyRef, PartyRefError
 from my_pa.domain.search.entity_proposal_apply import (
     APPLY_COUNTS,
+    TRANSIENT_ATTEMPT_CAP,
     AcceptedBinding,
     PartySlot,
+    PendingBindings,
     apply_key,
     binding_check,
+    refused_reason_text,
     stale_reason_text,
 )
 
@@ -97,7 +117,7 @@ DEFAULT_MAX_PER_PASS: Final = 50
 class ConstraintPartyBindingStore(Protocol):
     """The proposal-side reads and the one proposal write, on the apply transaction."""
 
-    def accepted_unapplied(self, principal_id: str) -> list[AcceptedBinding]: ...
+    def accepted_unapplied(self, principal_id: str) -> PendingBindings: ...
 
     def lock_accepted(self, principal_id: str, proposal_id: str) -> bool: ...
 
@@ -134,6 +154,19 @@ class ApplyReport:
     counts: Mapping[str, int]
 
 
+#: Constraint Management's deterministic refusals: raised before it writes
+#: anything, and raised again on every retry. Each closes the proposal
+#: `apply_refused:<code>` instead of being retried. An idempotency conflict
+#: (the apply key bound to other content) is deterministic too.
+_DETERMINISTIC: Final = (
+    ConstraintOperationError,
+    ConstraintPartyError,
+    ConstraintInvariantError,
+    PartyRefError,
+    ConstraintIdempotencyConflictError,
+)
+
+
 def _no_own_transaction() -> NoReturn:
     """The apply always joins its own transaction (`active_uow`); it never opens one."""
     raise RuntimeError("the entity proposal apply joins the apply transaction")
@@ -155,6 +188,10 @@ class ConstraintPartyApplyPass:
     ) -> None:
         self._sessions = sessions
         self._max_per_pass = max_per_pass
+        #: Transient failures per proposal in this process: a failed proposal is
+        #: attempted after every unattempted one, and not at all once it reaches
+        #: `TRANSIENT_ATTEMPT_CAP` (`quarantined`, until the process restarts).
+        self._failures: Counter[str] = Counter()
         self._service = ConstraintManagementService(unit_of_work=_service_unit_of_work, clock=clock)
 
     def apply_accepted(self, principal_id: str) -> ApplyReport:
@@ -165,12 +202,28 @@ class ConstraintPartyApplyPass:
         except Exception:
             counts["lookup_failed"] += 1
             return ApplyReport(dict(sorted(counts.items())))
-        counts["accepted_unapplied"] = len(pending)
-        for done, binding in enumerate(pending):
-            if done >= self._max_per_pass:
-                counts["deferred"] += len(pending) - done
-                break
-            counts[self._apply(principal_id, binding)] += 1
+        counts["corrected_payload_missing"] = pending.corrected_payload_missing
+        counts["payload_invalid"] = pending.payload_invalid
+        counts["accepted_unapplied"] = len(pending.bindings)
+        # Oldest decision first, but a proposal that failed before goes behind
+        # every one that has not, and one that keeps failing is set aside, so no
+        # failing row can hold the budget against the rows behind it.
+        ordered = sorted(pending.bindings, key=lambda b: self._failures[b.proposal_id])
+        attempted = 0
+        for binding in ordered:
+            if self._failures[binding.proposal_id] >= TRANSIENT_ATTEMPT_CAP:
+                counts["quarantined"] += 1
+                continue
+            if attempted >= self._max_per_pass:
+                counts["deferred"] += 1
+                continue
+            attempted += 1
+            outcome = self._apply(principal_id, binding)
+            if outcome == "apply_failed":
+                self._failures[binding.proposal_id] += 1
+            else:
+                self._failures.pop(binding.proposal_id, None)
+            counts[outcome] += 1
         return ApplyReport(dict(sorted(counts.items())))
 
     def _apply(self, principal_id: str, binding: AcceptedBinding) -> str:
@@ -201,18 +254,45 @@ class ConstraintPartyApplyPass:
                 parties[check.index] = PartyRef(
                     kind=PartyKind.ENTITY, entity_id=binding.entity_id, label=check.party.label
                 )
-                result = self._service.update(
-                    principal_id=principal_id,
-                    constraint_id=binding.constraint_id,
-                    expected_version=current.version,
-                    actor=ConstraintMutationActor.SYSTEM,
-                    values={check.role: tuple(parties)},
-                    idempotency_key=key,
-                    event_origin=APPLY_SOURCE,
-                    active_uow=work,
-                )
+                try:
+                    result = self._service.update(
+                        principal_id=principal_id,
+                        constraint_id=binding.constraint_id,
+                        expected_version=current.version,
+                        actor=ConstraintMutationActor.SYSTEM,
+                        values={check.role: tuple(parties)},
+                        idempotency_key=key,
+                        event_origin=APPLY_SOURCE,
+                        active_uow=work,
+                    )
+                except _DETERMINISTIC as refusal:
+                    # Raised before Constraint Management wrote anything, so the
+                    # transaction is clean: close the proposal so it is never
+                    # retried. The code is stable and carries no value.
+                    reason = refused_reason_text(getattr(refusal, "code", None))
+                    if not work.bindings.invalidate_accepted(
+                        principal_id, binding.proposal_id, reason=reason
+                    ):
+                        return "not_accepted"
+                    return "apply_refused"
+        except _DETERMINISTIC as refusal:
+            # A refusal raised outside the update (e.g. building the party):
+            # its transaction rolled back; close the proposal in a fresh one.
+            return self._refuse(principal_id, binding, getattr(refusal, "code", None))
         except Exception:
             return "apply_failed"
         if result.disposition is ConstraintMutationDisposition.APPLIED:
             return "applied"
         return "already_applied"
+
+    def _refuse(self, principal_id: str, binding: AcceptedBinding, code: object) -> str:
+        """Close a deterministically refused proposal in its own transaction."""
+        try:
+            with self._sessions() as work:
+                if not work.bindings.invalidate_accepted(
+                    principal_id, binding.proposal_id, reason=refused_reason_text(code)
+                ):
+                    return "not_accepted"
+        except Exception:
+            return "apply_failed"
+        return "apply_refused"

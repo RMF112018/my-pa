@@ -21,7 +21,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Final
 
 import pytest
-from sqlalchemy import Connection, Engine, insert, select, update
+from sqlalchemy import Connection, Engine, insert, select, text, update
+from sqlalchemy.exc import OperationalError
 
 from my_pa.application.entity_governance import EntityProposalReviewService
 from my_pa.application.entity_proposal_apply import ConstraintPartyApplyPass
@@ -32,7 +33,7 @@ from my_pa.bootstrap.entity_proposals import (
     entity_proposal_sessions,
 )
 from my_pa.contracts.ports import ReviewDecisionRequest
-from my_pa.domain.capture.review import Disposition
+from my_pa.domain.capture.review import CorrectionPatch, Disposition
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.project_controls.constraint import (
     ConstraintLifecycleState,
@@ -43,9 +44,13 @@ from my_pa.domain.search.entity_proposal_apply import apply_key
 from my_pa.domain.source.registry import issue_identifier
 from my_pa.infrastructure.persistence.constraints import _party_assignment_id
 from my_pa.infrastructure.persistence.entity import SqlEntityRepository
-from my_pa.infrastructure.persistence.entity_proposals import SqlEntityProposalStore
+from my_pa.infrastructure.persistence.entity_proposals import (
+    SqlConstraintPartyBindingStore,
+    SqlEntityProposalStore,
+)
 from my_pa.infrastructure.persistence.tables import (
     entities,
+    entity_proposal_review_decisions,
     entity_proposals,
     project_constraint_history,
     project_constraint_parties,
@@ -175,7 +180,13 @@ def _proposal(engine: Engine, entity_id: str) -> dict[str, object]:
     return row
 
 
-def _decide(engine: Engine, entity_id: str, disposition: Disposition, principal: str = P) -> None:
+def _decide(
+    engine: Engine,
+    entity_id: str,
+    disposition: Disposition,
+    principal: str = P,
+    correction: dict[str, str] | None = None,
+) -> None:
     case = str(_proposal(engine, entity_id)["review_case_id"])
     with engine.begin() as connection:
         EntityProposalReviewService(SqlEntityRepository(connection), _reviews(connection)).decide(
@@ -189,6 +200,7 @@ def _decide(engine: Engine, entity_id: str, disposition: Disposition, principal:
                 policy_version="policy-v1",
                 decided_at=NOW + timedelta(hours=1),
                 reason="not this one" if disposition is Disposition.REJECT else None,
+                correction_patch=None if correction is None else CorrectionPatch.of(correction),
             ),
             decided_by="me",
         )
@@ -427,3 +439,86 @@ def test_one_principals_pass_never_reaches_anothers(
     assert _parties(engine, theirs)[0][3:] == ("entity", other_jo, "Jo Sample")
     assert _apply(engine) == {"accepted_unapplied": 1, "applied": 1}
     assert _parties(engine, w["live"])[2][3:] == ("entity", w["jo"], "Jo Sample")
+
+
+# --- review findings: corrections, and the entity lock ---------------------------
+
+
+def _correct_to(engine: Engine, w: dict[str, str], name: str) -> str:
+    """Correct-and-accept Jo's proposal onto another entity; that entity's id."""
+    other = _entity(engine, name)
+    payload = _proposal(engine, w["jo"])["payload"]
+    assert isinstance(payload, dict)
+    corrected = {str(k): str(v) for k, v in payload.items()} | {"entity_id": other}
+    _decide(engine, w["jo"], Disposition.CORRECT_AND_ACCEPT, correction=corrected)
+    return other
+
+
+def test_a_corrected_acceptance_binds_the_corrected_entity(
+    migrated_engine: Engine, world: dict[str, str]
+) -> None:
+    engine, w = migrated_engine, world
+    other = _correct_to(engine, w, "Joanne Sample")
+    assert _proposal(engine, w["jo"])["state"] == "corrected_accepted"
+    assert _apply(engine) == {"accepted_unapplied": 1, "applied": 1}
+    assert _parties(engine, w["live"])[2][3:] == ("entity", other, "Jo Sample")
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [None, {"entity_id": 7}, "not a payload", {}],
+    ids=["missing", "entity-not-text", "not-an-object", "empty"],
+)
+def test_a_missing_or_malformed_correction_never_falls_back_to_the_original(
+    migrated_engine: Engine, world: dict[str, str], broken: object
+) -> None:
+    """The ledger is append only, so a bad correction cannot be produced by an edit;
+    the state is forced to `corrected_accepted` over a plain acceptance (no
+    correction at all), plus, for the malformed cases, an appended correction row
+    carrying the bad payload."""
+    engine, w = migrated_engine, world
+    _decide(engine, w["jo"], Disposition.ACCEPT)
+    proposal = _proposal(engine, w["jo"])
+    with engine.begin() as connection:
+        connection.execute(
+            update(entity_proposals)
+            .where(entity_proposals.c.proposal_id == proposal["proposal_id"])
+            .values(state="corrected_accepted")
+        )
+        if broken is not None:
+            connection.execute(
+                insert(entity_proposal_review_decisions).values(
+                    decision_id=issue_identifier(IdKind.REVIEW_DECISION),
+                    proposal_id=proposal["proposal_id"],
+                    review_case_id=proposal["review_case_id"],
+                    principal_id=P,
+                    sequence=2,
+                    disposition="correct_and_accept",
+                    corrected_payload=broken,
+                    correlation_id=issue_identifier(IdKind.CORRELATION),
+                    audit_id=issue_identifier(IdKind.AUDIT),
+                    decided_at=NOW + timedelta(hours=2),
+                )
+            )
+    before = _snapshot(engine)
+    assert _apply(engine) == {"corrected_payload_missing": 1}
+    assert _snapshot(engine) == before
+    assert _parties(engine, w["live"])[2][3] == "unresolved"
+
+
+def test_the_entity_row_is_locked_from_check_to_commit(
+    migrated_engine: Engine, world: dict[str, str]
+) -> None:
+    """A concurrent archive or merge (an UPDATE of the entity) waits for the apply."""
+    engine, w = migrated_engine, world
+    with engine.begin() as holding:
+        assert SqlConstraintPartyBindingStore(holding).entity_active(P, w["jo"]) is True
+        with engine.connect() as other:
+            other.execute(text("SET lock_timeout = '200ms'"))
+            with pytest.raises(OperationalError):
+                other.execute(
+                    update(entities)
+                    .where(entities.c.entity_id == w["jo"])
+                    .values(status="inactive")
+                )
+            other.rollback()

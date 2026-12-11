@@ -111,7 +111,7 @@ _ACCEPTED_PROPOSAL_STATES: Final = (ProposalState.ACCEPTED, ProposalState.CORREC
 #: and `entities.update` reaches `ROLE_OR_ORGANIZATION_CHANGE`. Accepting a
 #: proposal executes that same mutation, so it registers that same trigger.
 #:
-#: **The seven absent kinds are absent because accepting them registers
+#: **The nine absent kinds are absent because accepting them registers
 #: nothing, and each absence has its own reason.**
 #:
 #: `MERGE_ENTITIES` and `SPLIT_IDENTITY` execute nothing at review time: an
@@ -126,6 +126,10 @@ _ACCEPTED_PROPOSAL_STATES: Final = (ProposalState.ACCEPTED, ProposalState.CORREC
 #: either: their direct `entities.*` capabilities register no re-enrichment, so
 #: naming a trigger for the reviewed form would make the reviewed path claim an
 #: invalidation the direct path does not.
+#:
+#: `BIND_CONSTRAINT_PARTY` and `BIND_MEETING_ATTENDEE` (WP-ELR-3a) execute
+#: nothing at review time: acceptance records intent for the source row's own
+#: plane to apply, and nothing has been applied when the decision commits.
 TRIGGERS_BY_ACCEPTED_PROPOSAL_KIND: Mapping[EntityProposalKind, ReenrichmentTrigger] = {
     EntityProposalKind.RESOLVE_MENTION: ReenrichmentTrigger.CONTRADICTION_RESOLUTION,
     EntityProposalKind.RECORD_ALIAS: ReenrichmentTrigger.NEW_ALIAS,

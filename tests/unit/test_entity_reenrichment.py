@@ -927,12 +927,14 @@ _EXPECTED_ACCEPTED_TRIGGER: dict[EntityProposalKind, ReenrichmentTrigger | None]
     EntityProposalKind.RESOLVE_MENTION: ReenrichmentTrigger.CONTRADICTION_RESOLUTION,
     EntityProposalKind.MERGE_ENTITIES: None,
     EntityProposalKind.SPLIT_IDENTITY: None,
+    EntityProposalKind.BIND_CONSTRAINT_PARTY: None,
+    EntityProposalKind.BIND_MEETING_ATTENDEE: None,
 }
 
 
 def test_the_expected_matrix_covers_every_proposal_kind_and_disposition() -> None:
     assert set(_EXPECTED_ACCEPTED_TRIGGER) == set(EntityProposalKind)
-    assert len(EntityProposalKind) == 17
+    assert len(EntityProposalKind) == 19
     assert set(_SETTLED_STATE) == set(Disposition)
     assert len(Disposition) == 8
 

@@ -155,6 +155,11 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # module's `_mine` helper (`partition_criterion`), a `principal_scoped`
         # read, a `matching_partition_criterion` join or `principal_bound_values`.
         "infrastructure/persistence/project_documents.py",
+        # WP-ELR-3a's proposal pass reads: every SELECT through `principal_scoped`
+        # (both sides of the party/constraint and attendee/meeting joins, each
+        # join also `matching_partition_criterion`); it inserts nothing itself
+        # (its one write is `SqlEntityRepository.record_proposal`).
+        "infrastructure/persistence/entity_proposals.py",
         "infrastructure/persistence/capture.py",
         # CRL-WP-03's Capture root lifecycle repository. Every statement it
         # builds reaches the partition: the root lock, the latest-event and
@@ -594,6 +599,13 @@ PER_MODULE_ONLY: Final = {
         "`principal_id`) is stamped through `principal_bound_values`. The upserts' "
         "`ON CONFLICT` targets are keys that include `principal_id`. Per module because "
         "the predicate is composed by that one local helper."
+    ),
+    "infrastructure/persistence/entity_proposals.py": (
+        "WP-ELR-3a: every SELECT composes `principal_scoped` over each table it reads "
+        "(constraint parties and constraints, attendees and meetings, entity proposals), "
+        "each join also `matching_partition_criterion`; the directory is `entity_links`' "
+        "own partitioned read. It builds no INSERT, UPDATE or DELETE: the pass's one write "
+        "is `SqlEntityRepository.record_proposal`."
     ),
     "infrastructure/persistence/embedding_chunks.py": (
         "WP-LMR-1: each source reader composes `principal_scoped` over the source table it "

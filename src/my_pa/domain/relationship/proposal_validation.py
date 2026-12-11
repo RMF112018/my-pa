@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from datetime import datetime
 from enum import StrEnum
@@ -53,7 +54,15 @@ _IDS: Final = {
     # the preview would refuse, rather than storing reviewed intent that cannot
     # survive the one command it exists to reach.
     "source_identity_operation_id": IdKind.ENTITY_IDENTITY_OPERATION,
+    # WP-ELR-3a: the source rows a binding proposal names.
+    "constraint_id": IdKind.PROJECT_CONSTRAINT,
+    "party_assignment_id": IdKind.CONSTRAINT_PARTY_ASSIGNMENT,
+    "meeting_id": IdKind.MEETING,
+    "attendee_id": IdKind.MEETING_ATTENDEE,
 }
+
+
+_SHA256: Final = re.compile(r"[0-9a-f]{64}")
 
 
 def _text(values: Mapping[str, str | bool], name: str) -> str | None:
@@ -106,6 +115,9 @@ def validate_proposal_target(kind: str, values: Mapping[str, str | bool]) -> Non
         ("role", "discipline", "responsibility_class"),
         MAX_DIRECTED_TEXT_CHARACTERS,
     )
+    evidence = _text(values, "evidence_sha256")
+    if evidence is not None and _SHA256.fullmatch(evidence) is None:
+        raise ValueError("a payload's evidence digest is a SHA-256 digest")
     _member(values, "entity_type", EntityType)
     _member(values, "namespace", CallerNamespace)
     _member(values, "alias_type", AliasType)

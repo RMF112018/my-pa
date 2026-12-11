@@ -259,6 +259,8 @@ VERIFIED_CALLER_STATEMENTS: Final = {
     "bootstrap/entity_links.py": (("local_principal", "principal_id"),),
     # WP-PDI-1's operator CLI, in the same shape: the fixed local operator.
     "bootstrap/project_documents.py": (("local_principal", "principal_id"),),
+    # WP-ELR-3a's operator CLI, in the same shape: the fixed local operator.
+    "bootstrap/entity_proposals.py": (("local_principal", "principal_id"),),
     # WP-SUS-2's operator CLI, in the same shape: the fixed local operator.
     "bootstrap/standup_signals.py": (("local_principal", "principal_id"),),
     # PREPLOOP WP5/WP6's operator CLI (backtest, run), in the same shape.

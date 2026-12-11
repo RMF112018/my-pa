@@ -35,8 +35,10 @@ from my_pa.domain.relationship.governance import (
     requirement_for,
 )
 from my_pa.domain.relationship.proposal_payload import (
+    CLIENT_PROPOSABLE_KINDS,
     FORBIDDEN_PAYLOAD_FIELDS,
     PROPOSAL_PAYLOAD_VALUE_LIMIT,
+    SERVER_PRODUCED_KINDS,
     EntityProposalKind,
     EntityProposalPayload,
     ProposalPayloadError,
@@ -135,6 +137,18 @@ VALID: Final[dict[EntityProposalKind, dict[str, str | bool]]] = {
         "entity_id": ALICE,
         "source_identity_operation_id": SOURCE_OPERATION,
     },
+    EntityProposalKind.BIND_CONSTRAINT_PARTY: {
+        "constraint_id": "cst_aaaa0001aaaa0001",
+        "party_assignment_id": "cpty_aaaa0001aaaa0001",
+        "entity_id": ALICE,
+        "evidence_sha256": "c" * 64,
+    },
+    EntityProposalKind.BIND_MEETING_ATTENDEE: {
+        "meeting_id": "mtg_aaaa0001aaaa0001",
+        "attendee_id": "matt_aaaa0001aaaa0001",
+        "entity_id": ALICE,
+        "evidence_sha256": "c" * 64,
+    },
 }
 
 
@@ -145,8 +159,9 @@ def a_payload(kind: EntityProposalKind) -> EntityProposalPayload:
 # --- the closed vocabularies -------------------------------------------------
 
 
-def test_the_seventeen_kinds_are_exactly_the_frozen_set() -> None:
-    """`MYPA-RI-COMP-03`'s list, and nothing a producer invented beside it."""
+def test_the_nineteen_kinds_are_exactly_the_frozen_set() -> None:
+    """`MYPA-RI-COMP-03`'s list plus WP-ELR-3a's two source bindings, and nothing a
+    producer invented beside them."""
     assert {kind.value for kind in EntityProposalKind} == {
         "create_entity",
         "update_entity",
@@ -165,6 +180,8 @@ def test_the_seventeen_kinds_are_exactly_the_frozen_set() -> None:
         "resolve_mention",
         "merge_entities",
         "split_identity",
+        "bind_constraint_party",
+        "bind_meeting_attendee",
     }
 
 
@@ -296,17 +313,35 @@ def test_every_kind_accepts_its_own_valid_payload(kind: EntityProposalKind) -> N
 
 def test_the_discovery_branches_are_generated_from_every_kind_schema() -> None:
     branches = discriminated_payload_branches()
-    assert len(branches) == len(EntityProposalKind)
+    assert len(branches) == len(CLIENT_PROPOSABLE_KINDS)
     by_kind = {
         branch["properties"]["kind"]["const"]: branch  # type: ignore[index]
         for branch in branches
     }
-    assert set(by_kind) == {kind.value for kind in EntityProposalKind}
-    for kind in EntityProposalKind:
+    assert set(by_kind) == {kind.value for kind in CLIENT_PROPOSABLE_KINDS}
+    for kind in CLIENT_PROPOSABLE_KINDS:
         payload = by_kind[kind.value]["properties"]["payload"]  # type: ignore[index]
         assert payload["additionalProperties"] is False  # type: ignore[index]
         assert set(payload["properties"]) == schema_for(kind).admitted  # type: ignore[index]
         assert set(payload["required"]) == schema_for(kind).required  # type: ignore[index]
+
+
+def test_server_produced_kinds_are_absent_from_client_discovery() -> None:
+    """WP-ELR-3a: the source bindings are the server's; no client schema names them."""
+    published = {
+        branch["properties"]["kind"]["const"]  # type: ignore[index]
+        for branch in discriminated_payload_branches()
+    }
+    assert SERVER_PRODUCED_KINDS
+    assert not published & {kind.value for kind in SERVER_PRODUCED_KINDS}
+
+
+@pytest.mark.parametrize("kind", sorted(SERVER_PRODUCED_KINDS), ids=lambda kind: kind.value)
+def test_a_source_binding_evidence_digest_is_a_sha256(kind: EntityProposalKind) -> None:
+    values = dict(VALID[kind])
+    values["evidence_sha256"] = "not-a-digest"
+    with pytest.raises(ProposalPayloadError, match="evidence digest"):
+        EntityProposalPayload.of(kind, values)
 
 
 def test_identity_correction_discovery_is_closed_and_self_describing() -> None:

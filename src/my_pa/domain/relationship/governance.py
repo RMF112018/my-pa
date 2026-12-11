@@ -62,12 +62,14 @@ __all__ = [
     "EDGE_WHITESPACE",
     "ENTITY_CHANGE_REASON_LIMIT",
     "IDENTITY_CORRECTION_PROPOSAL_KINDS",
+    "INTENT_ONLY_PROPOSAL_KINDS",
     "MENTION_DISPLAY_NAME_LIMIT",
     "NEGATIVE_IDENTITY_EVIDENCE_ROLE",
     "OBSERVED_VALUE_LIMIT",
     "OPEN_EQUIVALENT_PROPOSAL_STATES",
     "PRODUCT_OWNED_CAPTURE_SOURCE_ID",
     "PROPOSAL_METHOD_VERSION_LIMIT",
+    "SOURCE_BINDING_PROPOSAL_KINDS",
     "UNDECIDED_PROPOSAL_STATES",
     "ActorClass",
     "AssertionStatus",
@@ -619,6 +621,22 @@ IDENTITY_CORRECTION_PROPOSAL_KINDS: Final[frozenset[EntityProposalKind]] = froze
     {EntityProposalKind.MERGE_ENTITIES, EntityProposalKind.SPLIT_IDENTITY}
 )
 
+#: WP-ELR-3a: the kinds that bind a source row (a constraint party, a meeting
+#: attendee) to an entity. Accepting one records reviewed intent and writes no
+#: record here: the row belongs to another plane (Constraint Management, the
+#: meeting plane), and applying an accepted binding is that plane's write. The
+#: apply path is not built in ELR-3a. No operator handoff either: this is not
+#: an identity correction.
+SOURCE_BINDING_PROPOSAL_KINDS: Final[frozenset[EntityProposalKind]] = frozenset(
+    {EntityProposalKind.BIND_CONSTRAINT_PARTY, EntityProposalKind.BIND_MEETING_ATTENDEE}
+)
+
+#: Every kind whose acceptance promotes nothing: the identity corrections and
+#: the source bindings.
+INTENT_ONLY_PROPOSAL_KINDS: Final[frozenset[EntityProposalKind]] = (
+    IDENTITY_CORRECTION_PROPOSAL_KINDS | SOURCE_BINDING_PROPOSAL_KINDS
+)
+
 
 class EntityProposalMethod(StrEnum):
     """How a proposal was produced.
@@ -720,6 +738,9 @@ _REQUIREMENT_BY_KIND: dict[EntityProposalKind, ReviewRequirement] = {
     EntityProposalKind.RESOLVE_MENTION: ReviewRequirement.REQUIRES_REVIEW,
     EntityProposalKind.MERGE_ENTITIES: ReviewRequirement.REQUIRES_OPERATOR,
     EntityProposalKind.SPLIT_IDENTITY: ReviewRequirement.REQUIRES_OPERATOR,
+    # WP-ELR-3a: which entity a source row means is an identity claim.
+    EntityProposalKind.BIND_CONSTRAINT_PARTY: ReviewRequirement.REQUIRES_REVIEW,
+    EntityProposalKind.BIND_MEETING_ATTENDEE: ReviewRequirement.REQUIRES_REVIEW,
 }
 
 
@@ -1059,7 +1080,7 @@ class EntityProposal:
         # no acceptance behind it.
         if self.accepted_record_id is not None and self.state not in ACCEPTED_PROPOSAL_STATES:
             raise ValueError("a proposal names the record it became only when it was accepted")
-        if self.accepted_record_id is not None and self.kind in IDENTITY_CORRECTION_PROPOSAL_KINDS:
+        if self.accepted_record_id is not None and self.kind in INTENT_ONLY_PROPOSAL_KINDS:
             raise ValueError("an accepted identity correction records intent, not a record")
         named = (
             self.accepted_record_type is not None,

@@ -83,6 +83,7 @@ from my_pa.domain.relationship.entity import (
 from my_pa.domain.relationship.governance import (
     ACCEPTED_PROPOSAL_STATES,
     IDENTITY_CORRECTION_PROPOSAL_KINDS,
+    SOURCE_BINDING_PROPOSAL_KINDS,
     EntityFactEvidenceLink,
     EntityGovernanceError,
     EntityProposal,
@@ -328,6 +329,8 @@ def promotion_for(proposal: EntityProposal) -> PromotionCall:
         raise UnpromotableProposalError("a proposal is promoted when it has been accepted")
     if proposal.kind in IDENTITY_CORRECTION_PROPOSAL_KINDS:
         raise UnpromotableProposalError("an accepted identity correction promotes nothing")
+    if proposal.kind in SOURCE_BINDING_PROPOSAL_KINDS:
+        raise UnpromotableProposalError("an accepted source binding promotes nothing here")
     command, family = _PROMOTION_BY_KIND[proposal.kind]
     fields = {
         name: _CONVERSION_BY_FIELD.get(name, _verbatim)(value)

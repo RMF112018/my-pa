@@ -1,0 +1,519 @@
+"""WP-ELR-3a: the deterministic entity proposal pass against a live server.
+
+The `database` tier, on a disposable head-migrated clone. What only a database can
+show: that one pass files exactly the unambiguous constraint-party and attendee
+bindings as `needs_review` proposals with review cases on the canonical Review
+surface (`_Reviews.cases`, the router `review.list` runs); that it writes no
+identity row (entities, communication methods, constraint parties, attendees are
+byte-for-byte unchanged); that a second pass files nothing; that a rejected
+proposal is not raised again until its evidence moves; that an accepted binding
+promotes nothing; and that the per-pass bound defers the rest.
+
+Every name, address and label here is invented.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from typing import Final
+
+import pytest
+from sqlalchemy import Connection, Engine, func, insert, select, update
+
+from my_pa.application.entity_governance import EntityProposalReviewService
+from my_pa.application.entity_proposals import (
+    EntityProposalPass,
+    EntityProposalSettings,
+    EntityProposalStore,
+)
+from my_pa.bootstrap.entity_proposals import coverage_lines, entity_proposal_sessions
+from my_pa.contracts.ports import ReviewDecisionRequest
+from my_pa.domain.capture.proposal import ProposalState
+from my_pa.domain.capture.review import Disposition, EntityProposalReviewCase
+from my_pa.domain.common.identifiers import IdKind
+from my_pa.domain.project_controls.constraint import (
+    ConstraintLifecycleState,
+    ConstraintOrigin,
+    ConstraintRecordQuality,
+)
+from my_pa.domain.source.registry import issue_identifier
+from my_pa.infrastructure.persistence.entity import SqlEntityRepository
+from my_pa.infrastructure.persistence.entity_proposals import SqlEntityProposalStore
+from my_pa.infrastructure.persistence.tables import (
+    entities,
+    entity_aliases,
+    entity_communication_methods,
+    entity_proposals,
+    meeting_attendees,
+    meetings,
+    project_constraint_parties,
+    project_constraints,
+    projects,
+)
+from my_pa.infrastructure.persistence.unit_of_work import _Reviews
+
+pytestmark = pytest.mark.database
+
+P: Final = "prn_entityproposals01"
+OTHER: Final = "prn_entityproposals02"
+PROJECT: Final = "prj_entityproposals1"
+T0: Final = datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
+NOW: Final = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+
+
+def _pass(
+    engine: Engine, *, max_proposals: int = 50, exclude: frozenset[str] = frozenset()
+) -> EntityProposalPass:
+    return EntityProposalPass(
+        sessions=entity_proposal_sessions(engine),
+        settings=EntityProposalSettings(max_proposals=max_proposals, exclude=exclude),
+        clock=lambda: NOW,
+    )
+
+
+def _entity(engine: Engine, name: str, *, kind: str = "person", principal: str = P) -> str:
+    entity_id = issue_identifier(IdKind.ENTITY)
+    with engine.begin() as connection:
+        connection.execute(
+            insert(entities).values(
+                entity_id=entity_id,
+                principal_id=principal,
+                entity_type=kind,
+                canonical_name=name.lower(),
+                display_name=name,
+            )
+        )
+    return entity_id
+
+
+def _email(engine: Engine, entity_id: str, address: str, *, principal: str = P) -> None:
+    with engine.begin() as connection:
+        connection.execute(
+            insert(entity_communication_methods).values(
+                communication_method_id=issue_identifier(IdKind.ENTITY_COMMUNICATION_METHOD),
+                entity_id=entity_id,
+                principal_id=principal,
+                method_type_code="email",
+                usage_context_code="corporate",
+                normalized_value=address,
+                display_value=address,
+            )
+        )
+
+
+def _alias(engine: Engine, entity_id: str, value: str) -> None:
+    with engine.begin() as connection:
+        connection.execute(
+            insert(entity_aliases).values(
+                alias_id=issue_identifier(IdKind.ENTITY_ALIAS),
+                entity_id=entity_id,
+                principal_id=P,
+                alias_type="preferred_name",
+                normalized_value=value.lower(),
+                display_value=value,
+            )
+        )
+
+
+def _constraint(engine: Engine, state: ConstraintLifecycleState) -> str:
+    constraint_id = issue_identifier(IdKind.PROJECT_CONSTRAINT)
+    with engine.begin() as connection:
+        if not connection.execute(
+            select(func.count()).where(projects.c.project_id == PROJECT)
+        ).scalar_one():
+            connection.execute(
+                insert(projects).values(
+                    project_id=PROJECT,
+                    principal_id=P,
+                    name="Synthetic project",
+                    state="active",
+                    participants=[],
+                    opened_at=T0,
+                    created_at=T0,
+                    updated_at=T0,
+                )
+            )
+        connection.execute(
+            insert(project_constraints).values(
+                constraint_id=constraint_id,
+                principal_id=P,
+                project_id=PROJECT,
+                constraint_code=f"9.{state.value}",
+                description="Synthetic constraint",
+                lifecycle_state=state.value,
+                origin=ConstraintOrigin.LEGACY_WORKBOOK_IMPORT.value,
+                record_quality=ConstraintRecordQuality.LEGACY_INCOMPLETE.value,
+                version=1,
+                created_at=T0,
+                updated_at=T0,
+            )
+        )
+    return constraint_id
+
+
+def _party(engine: Engine, constraint_id: str, role: str, ordinal: int, label: str) -> str:
+    party_id = issue_identifier(IdKind.CONSTRAINT_PARTY_ASSIGNMENT)
+    with engine.begin() as connection:
+        connection.execute(
+            insert(project_constraint_parties).values(
+                party_assignment_id=party_id,
+                principal_id=P,
+                constraint_id=constraint_id,
+                role=role,
+                ordinal=ordinal,
+                party_kind="unresolved",
+                entity_id=None,
+                display_label=label,
+                original_label=label,
+                resolved_at=None,
+                created_at=T0,
+                updated_at=T0,
+            )
+        )
+    return party_id
+
+
+def _meeting(engine: Engine, attendees: list[tuple[str, bool]], start: datetime) -> list[str]:
+    """A meeting; `(address, removed)` per attendee. Returns the attendee ids."""
+    meeting_id = issue_identifier(IdKind.MEETING)
+    ids: list[str] = []
+    with engine.begin() as connection:
+        connection.execute(
+            insert(meetings).values(
+                meeting_id=meeting_id,
+                principal_id=P,
+                title="Synthetic sync",
+                start_at=start,
+                timezone_name="UTC",
+                status="scheduled",
+                version=1,
+                created_at=T0,
+                updated_at=T0,
+            )
+        )
+        for address, removed in attendees:
+            attendee_id = issue_identifier(IdKind.MEETING_ATTENDEE)
+            ids.append(attendee_id)
+            connection.execute(
+                insert(meeting_attendees).values(
+                    attendee_id=attendee_id,
+                    principal_id=P,
+                    meeting_id=meeting_id,
+                    display_name="Someone",
+                    email_normalized=address,
+                    is_organizer=False,
+                    added_at=T0,
+                    removed_at=T0 + timedelta(days=1) if removed else None,
+                )
+            )
+    return ids
+
+
+def _identity_snapshot(engine: Engine) -> tuple[object, ...]:
+    with engine.connect() as connection:
+        return tuple(
+            tuple(sorted(tuple(row) for row in connection.execute(select(table))))
+            for table in (
+                entities,
+                entity_aliases,
+                entity_communication_methods,
+                project_constraint_parties,
+                meeting_attendees,
+            )
+        )
+
+
+def _proposals(engine: Engine) -> list[dict[str, object]]:
+    with engine.connect() as connection:
+        rows = connection.execute(select(entity_proposals).order_by(entity_proposals.c.proposal_id))
+        return [dict(row._mapping) for row in rows]
+
+
+def _reviews(connection: Connection) -> _Reviews:
+    return _Reviews(
+        connection, relationship_memory_enabled=False, relationship_intelligence_enabled=True
+    )
+
+
+@contextmanager
+def _store(engine: Engine) -> Iterator[EntityProposalStore]:
+    with engine.begin() as connection:
+        yield SqlEntityProposalStore(connection)
+
+
+@pytest.fixture
+def world(migrated_engine: Engine) -> dict[str, str]:
+    """Jo (person, address), Example Glazing Co. (organization), two Pat Twins, an
+    address two entities share, the owner (excluded), a live and a void constraint,
+    and two meetings."""
+    engine = migrated_engine
+    jo = _entity(engine, "Jo Sample")
+    _email(engine, jo, "jo@example.test")
+    glazing = _entity(engine, "Example Glazing Co.", kind="organization")
+    _entity(engine, "Pat Twin")
+    _entity(engine, "Pat Twin")
+    shared_a = _entity(engine, "Sam Shared")
+    shared_b = _entity(engine, "Sam Other")
+    _email(engine, shared_a, "shared@example.test")
+    _email(engine, shared_b, "shared@example.test")
+    owner = _entity(engine, "Owner Person")
+    _email(engine, owner, "owner@example.test")
+    # Another Principal's Jo: never a holder for this Principal.
+    other_jo = _entity(engine, "Jo Sample", principal=OTHER)
+    _email(engine, other_jo, "jo@example.test", principal=OTHER)
+
+    live = _constraint(engine, ConstraintLifecycleState.IN_PROGRESS)
+    bic = _party(engine, live, "bic", 0, "Example Glazing Co")
+    jo_party = _party(engine, live, "responsible", 0, "Jo Sample")
+    _party(engine, live, "responsible", 1, "Pat Twin")
+    _party(engine, live, "responsible", 2, "Somebody Unknown")
+    void = _constraint(engine, ConstraintLifecycleState.VOID)
+    _party(engine, void, "responsible", 0, "Jo Sample")
+
+    older = _meeting(
+        engine,
+        [("jo@example.test", False), ("shared@example.test", False)],
+        datetime(2026, 12, 1, 13, tzinfo=UTC),
+    )
+    newer = _meeting(
+        engine,
+        [
+            ("jo@example.test", False),
+            ("owner@example.test", False),
+            ("nobody@example.test", False),
+            ("jo@example.test", True),
+        ],
+        datetime(2026, 12, 8, 13, tzinfo=UTC),
+    )
+    return {
+        "jo": jo,
+        "glazing": glazing,
+        "owner": owner,
+        "live": live,
+        "bic": bic,
+        "jo_party": jo_party,
+        "older_jo": older[0],
+        "newer_jo": newer[0],
+    }
+
+
+def test_one_pass_files_exactly_the_unambiguous_bindings_and_writes_no_identity_row(
+    migrated_engine: Engine, world: dict[str, str]
+) -> None:
+    w = world
+    before = _identity_snapshot(migrated_engine)
+    report = _pass(migrated_engine, exclude=frozenset({w["owner"]})).run(P)
+
+    assert _identity_snapshot(migrated_engine) == before
+    rows = _proposals(migrated_engine)
+    filed = {
+        (row["kind"], row["payload"]["entity_id"], row["payload"].get("party_assignment_id"))  # type: ignore[index, union-attr]
+        for row in rows
+    }
+    assert filed == {
+        ("bind_constraint_party", w["glazing"], w["bic"]),
+        ("bind_constraint_party", w["jo"], w["jo_party"]),
+        ("bind_meeting_attendee", w["jo"], None),
+    }
+    attendees = {
+        row["payload"]["attendee_id"] for row in rows if row["kind"] == "bind_meeting_attendee"
+    }  # type: ignore[index]
+    assert attendees == {w["older_jo"], w["newer_jo"]}
+    for row in rows:
+        assert row["principal_id"] == P
+        assert row["state"] == "needs_review"
+        assert row["method"] == "deterministic"
+        assert row["method_version"] == "elr-3a.1"
+        assert row["proposed_by"] == "entity_proposals"
+        assert row["review_case_id"] is not None
+    counts = report.counts
+    assert counts["parties_seen"] == 4
+    assert counts["attendees_seen"] == 5  # the removed attendee is never read
+    assert counts["candidates"] == 4
+    assert counts["proposed"] == 4
+    assert counts["ambiguous"] == 2  # Pat Twin, the shared address
+    assert counts["no_match"] == 2  # Somebody Unknown, nobody@
+    assert counts["excluded"] == 1  # the owner
+    assert counts["propose_failed"] == counts["lookup_failed"] == 0
+
+    # The canonical Review surface lists them, about the entity they would bind.
+    with migrated_engine.connect() as connection:
+        cases = _reviews(connection).cases(limit=50, principal_id=P)
+    entity_cases = [case for case in cases if isinstance(case, EntityProposalReviewCase)]
+    assert len(entity_cases) == 4
+    assert {case.proposed_kind.value for case in entity_cases} == {
+        "bind_constraint_party",
+        "bind_meeting_attendee",
+    }
+    assert {case.target_entity_id for case in entity_cases} == {w["jo"], w["glazing"]}
+    assert all(case.proposal_state is ProposalState.NEEDS_REVIEW for case in entity_cases)
+
+
+def test_a_second_pass_files_nothing(migrated_engine: Engine, world: dict[str, str]) -> None:
+    _pass(migrated_engine).run(P)
+    first = _proposals(migrated_engine)
+    second = _pass(migrated_engine).run(P)
+    assert second.counts["proposed"] == 0
+    assert second.counts["already_raised"] == second.counts["candidates"]
+    assert _proposals(migrated_engine) == first
+
+
+def test_a_rejected_proposal_returns_only_on_new_evidence(
+    migrated_engine: Engine, world: dict[str, str]
+) -> None:
+    w = world
+    _pass(migrated_engine).run(P)
+    jo_party = next(
+        row
+        for row in _proposals(migrated_engine)
+        if row["payload"].get("party_assignment_id") == w["jo_party"]  # type: ignore[union-attr]
+    )
+    with migrated_engine.begin() as connection:
+        decision = EntityProposalReviewService(
+            SqlEntityRepository(connection), _reviews(connection)
+        ).decide(_request(str(jo_party["review_case_id"]), Disposition.REJECT), decided_by="me")
+    assert decision.disposition is Disposition.REJECT
+
+    again = _pass(migrated_engine).run(P)
+    assert again.counts["proposed"] == 0
+    # A label that normalizes to the same key is the same evidence.
+    with migrated_engine.begin() as connection:
+        connection.execute(
+            update(project_constraint_parties)
+            .where(project_constraint_parties.c.party_assignment_id == w["jo_party"])
+            .values(display_label="  jo   SAMPLE ")
+        )
+    assert _pass(migrated_engine).run(P).counts["proposed"] == 0
+    # A label naming Jo by an alias is new evidence: raised again, once.
+    _alias(migrated_engine, w["jo"], "Joanna Sample")
+    with migrated_engine.begin() as connection:
+        connection.execute(
+            update(project_constraint_parties)
+            .where(project_constraint_parties.c.party_assignment_id == w["jo_party"])
+            .values(display_label="Joanna Sample")
+        )
+    renewed = _pass(migrated_engine).run(P)
+    assert renewed.counts["proposed"] == 1
+    states = sorted(
+        str(row["state"])
+        for row in _proposals(migrated_engine)
+        if row["payload"].get("party_assignment_id") == w["jo_party"]  # type: ignore[union-attr]
+    )
+    assert states == ["needs_review", "rejected"]
+
+
+def test_an_accepted_binding_promotes_nothing_and_binds_no_row(
+    migrated_engine: Engine, world: dict[str, str]
+) -> None:
+    w = world
+    _pass(migrated_engine).run(P)
+    before = _identity_snapshot(migrated_engine)
+    bic = next(
+        row
+        for row in _proposals(migrated_engine)
+        if row["payload"].get("party_assignment_id") == w["bic"]  # type: ignore[union-attr]
+    )
+    with migrated_engine.begin() as connection:
+        decision = EntityProposalReviewService(
+            SqlEntityRepository(connection), _reviews(connection)
+        ).decide(_request(str(bic["review_case_id"]), Disposition.ACCEPT), decided_by="me")
+    assert decision.disposition is Disposition.ACCEPT
+    accepted = next(
+        row for row in _proposals(migrated_engine) if row["proposal_id"] == bic["proposal_id"]
+    )
+    assert accepted["state"] == "accepted"
+    assert accepted["accepted_record_id"] is None
+    assert _identity_snapshot(migrated_engine) == before
+    # Accepted is raised: the pass never files it again.
+    assert _pass(migrated_engine).run(P).counts["proposed"] == 0
+
+
+def test_the_bound_defers_the_rest_to_later_passes(
+    migrated_engine: Engine, world: dict[str, str]
+) -> None:
+    exclude = frozenset({world["owner"]})
+    first = _pass(migrated_engine, max_proposals=2, exclude=exclude).run(P)
+    assert first.counts["proposed"] == 2
+    assert first.counts["deferred"] == 2
+    # Parties first.
+    assert {row["kind"] for row in _proposals(migrated_engine)} == {"bind_constraint_party"}
+    second = _pass(migrated_engine, max_proposals=2, exclude=exclude).run(P)
+    assert second.counts["proposed"] == 2
+    assert second.counts["already_raised"] == 2
+    assert second.counts["deferred"] == 0
+
+
+def test_a_bound_party_or_attendee_is_never_proposed(
+    migrated_engine: Engine, world: dict[str, str]
+) -> None:
+    w = world
+    with migrated_engine.begin() as connection:
+        connection.execute(
+            update(project_constraint_parties)
+            .where(project_constraint_parties.c.party_assignment_id == w["bic"])
+            .values(party_kind="entity", entity_id=w["glazing"], resolved_at=T0)
+        )
+        connection.execute(
+            update(meeting_attendees)
+            .where(meeting_attendees.c.attendee_id == w["newer_jo"])
+            .values(entity_id=w["jo"])
+        )
+    report = _pass(migrated_engine).run(P)
+    assert report.counts["parties_seen"] == 3
+    assert report.counts["attendees_seen"] == 4
+    named = {
+        row["payload"].get("party_assignment_id") or row["payload"].get("attendee_id")  # type: ignore[union-attr]
+        for row in _proposals(migrated_engine)
+    }
+    assert w["bic"] not in named
+    assert w["newer_jo"] not in named
+
+
+def test_coverage_is_counts_only_and_writes_nothing(
+    migrated_engine: Engine, world: dict[str, str]
+) -> None:
+    w = world
+    _pass(migrated_engine, max_proposals=1).run(P)
+    before = _proposals(migrated_engine)
+    with _store(migrated_engine) as store:
+        assert isinstance(store, SqlEntityProposalStore)
+        lines = coverage_lines(store, P, frozenset({w["owner"]}), NOW)
+    assert _proposals(migrated_engine) == before
+    rows, dry, proposals = lines
+    assert rows["rows"] == {
+        "attendee_bound": 0,
+        "attendee_current": 5,
+        "attendee_rows": 6,
+        "party_bound": 0,
+        "party_rows": 5,
+        "party_unresolved": 5,
+    }
+    assert dry["dry_run"]["candidates"] == 4  # type: ignore[index]
+    assert dry["dry_run"]["already_raised"] == 1  # type: ignore[index]
+    assert dry["dry_run"]["candidates_by_kind"] == {  # type: ignore[index]
+        "bind_constraint_party": 2,
+        "bind_meeting_attendee": 2,
+    }
+    assert proposals["proposals"] == {
+        "bind_constraint_party": {"needs_review": 1},
+        "bind_meeting_attendee": {},
+    }
+    text = repr(lines)
+    for secret in ("Jo Sample", "example.test", "Glazing", w["jo"], w["live"]):
+        assert secret not in text
+
+
+def _request(review_case_id: str, disposition: Disposition) -> ReviewDecisionRequest:
+    return ReviewDecisionRequest(
+        review_case_id=review_case_id,
+        expected_review_version=0,
+        disposition=disposition,
+        principal_id=P,
+        correlation_id=issue_identifier(IdKind.CORRELATION),
+        audit_id=issue_identifier(IdKind.AUDIT),
+        policy_version="policy-v1",
+        decided_at=NOW + timedelta(hours=1),
+        reason="not this one" if disposition is Disposition.REJECT else None,
+    )

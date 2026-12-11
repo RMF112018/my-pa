@@ -64,6 +64,7 @@ from my_pa.infrastructure.local_model.admitted_ollama import (
     AdmittedOllama,
     _canonical_digest,
 )
+from my_pa.infrastructure.local_model.ollama_artifacts import OllamaControlError
 from my_pa.infrastructure.local_model.ollama_controlled import OllamaHostLease
 from my_pa.infrastructure.local_model.ollama_host_control import OllamaOwnerControl, ServingHost
 from my_pa.infrastructure.persistence.local_model_admission import (
@@ -76,8 +77,13 @@ from my_pa.infrastructure.persistence.local_model_admission import (
     _lock_key,
 )
 from my_pa.infrastructure.persistence.local_model_execution_receipts import (
+    _RECEIPTS,
     CurrentExecutionScope,
     DomainResultReference,
+    ExecutionReceiptError,
+    ReceiptRejection,
+    find_completed_local_model_result,
+    settle_local_model_result,
 )
 from tests.contract.test_local_model_execution import _unit
 from tests.database.test_local_model_admission_broker import (
@@ -128,6 +134,7 @@ def source_engine(receipt_engine: Engine) -> Engine:
     "scenario",
     [
         "success",
+        "receipt-race",
         "wrong-fence",
         "wrong-intent",
         "expired-lease",
@@ -140,6 +147,10 @@ def source_engine(receipt_engine: Engine) -> Engine:
         "abandoned",
         "uncertain",
         "revoked-before-publish",
+        "revoked-after-write",
+        "revoked-cleanup-uncertain",
+        "typed-writer-error",
+        "unknown-writer-error",
     ],
 )
 def test_admitted_typed_judgment_keeps_rights_lease_and_publication_fenced(
@@ -171,7 +182,8 @@ def test_admitted_typed_judgment_keeps_rights_lease_and_publication_fenced(
             )
         await old_drain(writer)
         if (scenario == "revoked-at-release" and writer.contents.startswith(b"GET /api/tags ")) or (
-            scenario == "revoked-before-publish" and writer.contents.startswith(b"POST ")
+            scenario in ("revoked-before-publish", "revoked-cleanup-uncertain")
+            and writer.contents.startswith(b"POST ")
         ):
             with source_engine.begin() as connection:
                 connection.execute(
@@ -269,7 +281,8 @@ def test_admitted_typed_judgment_keeps_rights_lease_and_publication_fenced(
         *, target: DrainRecoveryTarget, recovery_id: str, deadline: float
     ) -> Iterator[VerifiedDrainRecovery | None]:
         assert cast(QueuePool, source_engine.pool).checkedout() == 0
-        assert fake.drain_pending and monotonic() < deadline
+        assert monotonic() < deadline
+        assert fake.drain_pending or recovery_id == "owner-recovery"
         if scenario == "missing-drain":
             yield None
             return
@@ -281,7 +294,10 @@ def test_admitted_typed_judgment_keeps_rights_lease_and_publication_fenced(
             RuntimeDrainKind.FENCED_ABSENCE,
             monotonic(),
         )
-        fake.confirm_synthetic_drain()
+        if scenario == "revoked-cleanup-uncertain" and recovery_id == "fixture-completion":
+            raise OllamaControlError("fixture_verifier_cleanup_uncertain")
+        if fake.drain_pending:
+            fake.confirm_synthetic_drain()
 
     owner = OllamaOwnerControl(
         directory,
@@ -366,7 +382,18 @@ def test_admitted_typed_judgment_keeps_rights_lease_and_publication_fenced(
         assert result.result.runtime_version == fake.model.runtime
         assert result.result.input_truncated is False
         publications += 1
-        return _store(connection, identity, f"once-{scenario}")
+        stored = _store(connection, identity, f"once-{scenario}")
+        if scenario == "revoked-after-write":
+            connection.execute(
+                update(_SOURCE)
+                .where(_SOURCE.c.principal == identity.principal_id)
+                .values(current_authorization="0" * 64)
+            )
+        elif scenario == "typed-writer-error":
+            raise ExecutionReceiptError(ReceiptRejection.SCOPE_CHANGED)
+        elif scenario == "unknown-writer-error":
+            raise RuntimeError("fixture_writer_outcome_unknown")
+        return stored
 
     def execute(active: AdmissionLease) -> Reason | BrokerStatus:
         with runner.invoke_admitted(
@@ -390,8 +417,13 @@ def test_admitted_typed_judgment_keeps_rights_lease_and_publication_fenced(
             admitted.settle(lambda connection: publish(connection, admitted.output))
         return written
 
-    if scenario == "success":
+    if scenario in ("success", "receipt-race"):
         active: AdmittedJudgment | None = None
+        winning_id = "receipt-race-winner"
+        winning_keys = derive_execution_keys(
+            identity, current_authorization_sha256=_AUTH, attempt_id=winning_id
+        )
+        settlement_result: Reason | BrokerStatus | None = None
 
         @contextmanager
         def invoke(
@@ -416,16 +448,51 @@ def test_admitted_typed_judgment_keeps_rights_lease_and_publication_fenced(
                     active = None
 
         def seal(execution: ReviewExecution, result: SealedReviewResult) -> bool:
+            nonlocal settlement_result
             assert execution.keys == keys and result.result_key == keys.result_key
             assert result.attempt.model_digest == identity.observed.digest
             assert len(result.citation_proofs) == 1
             assert result.citation_proofs[0].identity == unit.identity
             assert active is not None
+            if scenario == "receipt-race":
+                assert any(raw.startswith(b"POST ") for raw in fake.peer.requests)
+                winner = SqlLocalModelAdmissionBroker(
+                    source_engine, host_id="admitted-receipt-race-other-host", window_ms=_WINDOW
+                )
+                assert (
+                    winner.enqueue(
+                        admission_policy,
+                        _request(source_engine, winning_id),
+                        intent_sha256=winning_keys.attempt_key,
+                    )
+                    is BrokerStatus.ENQUEUED
+                )
+                grant = _reserve(
+                    winner,
+                    admission_policy,
+                    winning_id,
+                    intent_sha256=winning_keys.attempt_key,
+                    runtime_incarnation_sha256=installed.incarnation_sha256,
+                )
+                assert grant.lease is not None
+                assert (
+                    settle_local_model_result(
+                        winner,
+                        grant.lease,
+                        identity,
+                        read_current_scope=lambda connection: read_current(
+                            connection, identity, wire
+                        ),
+                        write_domain_result=lambda connection: _store(
+                            connection, identity, "prior-winner"
+                        ),
+                        verify_domain_result=_owns(identity),
+                    )
+                    is BrokerStatus.DRAINED
+                )
             output = active.output
-            return (
-                active.settle(lambda connection: publish(connection, output))
-                is BrokerStatus.DRAINED
-            )
+            settlement_result = active.settle(lambda connection: publish(connection, output))
+            return settlement_result is BrokerStatus.DRAINED
 
         prompt = ReviewPrompt(wire.prompt_version, wire.system, attempt_id)
         plan = LocalReviewRequest(
@@ -477,8 +544,27 @@ def test_admitted_typed_judgment_keeps_rights_lease_and_publication_fenced(
             ),
         )
         result = execute_local_review(plan, policy, effects)
-        assert result.disposition is Disposition.UNSUPPORTED
         assert _broker_row(source_engine, lease)["publication_completed"]
+        if scenario == "receipt-race":
+            assert result.disposition is Disposition.ONE_SIDED
+            assert publications == 0
+            assert result.primary_attempt_id is None
+            assert settlement_result is BrokerStatus.REPLAYED
+            with source_engine.begin() as connection:
+                assert connection.scalars(
+                    select(_RECEIPTS.c.attempt_key).where(_RECEIPTS.c.result_key == keys.result_key)
+                ).all() == [winning_keys.attempt_key]
+                assert find_completed_local_model_result(
+                    connection,
+                    identity,
+                    attempt_id=attempt_id,
+                    read_current_scope=lambda active: read_current(active, identity, wire),
+                    verify_domain_result=_owns(identity),
+                ) == DomainResultReference("domain:prior-winner", "a" * 64)
+            assert len([raw for raw in fake.peer.requests if raw.startswith(b"POST ")]) == 1
+            assert _broker_row(source_engine, lease)["state"] == "drained"
+            return
+        assert result.disposition is Disposition.UNSUPPORTED
         with pytest.raises(LocalModelUnavailable):
             execute(lease)
         alternate = "admitted-attempt-2"
@@ -494,11 +580,26 @@ def test_admitted_typed_judgment_keeps_rights_lease_and_publication_fenced(
             == publications
             == 1
         )
-    elif scenario in ("missing-drain", "abandoned", "uncertain", "revoked-before-publish"):
+    elif scenario in (
+        "missing-drain",
+        "abandoned",
+        "uncertain",
+        "revoked-before-publish",
+        "revoked-after-write",
+        "revoked-cleanup-uncertain",
+        "typed-writer-error",
+        "unknown-writer-error",
+    ):
+        known_denial = scenario in ("revoked-before-publish", "revoked-after-write")
         if scenario == "missing-drain":
             assert execute(lease) is BrokerStatus.RECOVERY_UNVERIFIED
         elif scenario == "abandoned":
             assert execute(lease) is BrokerStatus.NOT_PUBLISHED
+        elif known_denial:
+            try:
+                denied = execute(lease)
+            except LocalModelUnavailable:
+                denied = None
         else:
             with pytest.raises(LocalModelUnavailable):
                 execute(lease)
@@ -507,7 +608,37 @@ def test_admitted_typed_judgment_keeps_rights_lease_and_publication_fenced(
         assert (directory / "dispatch.state").read_bytes() != b"-\n"
         with pytest.raises(LocalModelUnavailable):
             execute(lease)
-        assert not publications
+        assert publications == int(
+            scenario in ("revoked-after-write", "typed-writer-error", "unknown-writer-error")
+        )
+        with source_engine.begin() as connection:
+            assert (
+                connection.scalar(
+                    select(_RECEIPTS.c.result_key).where(_RECEIPTS.c.result_key == keys.result_key)
+                )
+                is None
+            )
+            assert not _owns(identity)(
+                connection, DomainResultReference(f"domain:once-{scenario}", "a" * 64)
+            )
+        if known_denial or scenario in (
+            "revoked-cleanup-uncertain",
+            "typed-writer-error",
+            "unknown-writer-error",
+        ):
+            held = DrainRecoveryTarget(lease, keys.attempt_key, installed.incarnation_sha256)
+            recovered = owner.recover_uncertain(
+                broker, held, recovery_id="owner-recovery", deadline=monotonic() + 3
+            )
+            if known_denial:
+                assert recovered is BrokerStatus.RECOVERED
+                assert denied is BrokerStatus.FENCE_LOST
+                assert _broker_row(source_engine, lease)["state"] == "drained"
+                assert not _broker_row(source_engine, lease)["publication_completed"]
+            else:
+                assert recovered is BrokerStatus.RECOVERY_UNVERIFIED
+                assert _broker_row(source_engine, lease)["state"] == "uncertain"
+                assert (directory / "dispatch.state").read_bytes().endswith(b":p\n")
     else:
         with pytest.raises(LocalModelUnavailable):
             execute(lease)

@@ -66,6 +66,9 @@ from my_pa.infrastructure.persistence.local_model_admission import (
 from my_pa.infrastructure.persistence.local_model_execution_receipts import (
     CurrentExecutionScope,
     DomainResultReference,
+    ExecutionReceiptError,
+    ReceiptRejection,
+    _verify_current,
     find_completed_local_model_result,
     settle_local_model_result,
 )
@@ -364,11 +367,6 @@ class AdmittedOllama:
                 raise LocalModelUnavailable("admitted_ollama_result_unavailable")
             remaining(deadline)
 
-            def current_scope(connection: Connection) -> CurrentExecutionScope | None:
-                if not _recovery_read_committed(connection, deadline):
-                    return None
-                return read_owner_scope(connection, identity, request)
-
             def settle(
                 write_domain_result: Callable[[Connection], DomainResultReference],
             ) -> Reason | BrokerStatus:
@@ -376,17 +374,47 @@ class AdmittedOllama:
                 if not settlement_open or settlement_attempted or current_thread() is not thread:
                     raise LocalModelUnavailable("admitted_ollama_settlement_closed")
                 settlement_attempted = True
+                wrote_result = False
 
                 def publish(current: DrainRecoveryTarget) -> Reason | BrokerStatus:
                     remaining(deadline)
-                    return settle_local_model_result(
-                        self._broker,
-                        current.lease,
-                        identity,
-                        read_current_scope=current_scope,
-                        write_domain_result=write_domain_result,
-                        verify_domain_result=verify_domain_result,
-                    )
+                    scope_denial: ExecutionReceiptError | None = None
+
+                    def current_scope(connection: Connection) -> CurrentExecutionScope | None:
+                        nonlocal scope_denial
+                        if not _recovery_read_committed(connection, deadline):
+                            raise LocalModelUnavailable("admitted_ollama_broker_isolation")
+                        scope = read_owner_scope(connection, identity, request)
+                        if not connection.in_transaction():
+                            raise LocalModelUnavailable("admitted_ollama_transaction_closed")
+                        try:
+                            _verify_current(identity, scope)
+                        except ExecutionReceiptError as error:
+                            scope_denial = error
+                            raise
+                        return scope
+
+                    def write(connection: Connection) -> DomainResultReference:
+                        nonlocal wrote_result
+                        reference = write_domain_result(connection)
+                        wrote_result = True
+                        return reference
+
+                    try:
+                        return settle_local_model_result(
+                            self._broker,
+                            current.lease,
+                            identity,
+                            read_current_scope=current_scope,
+                            write_domain_result=write,
+                            verify_domain_result=verify_domain_result,
+                        )
+                    except ExecutionReceiptError as error:
+                        if error is scope_denial and error.reason is ReceiptRejection.SCOPE_CHANGED:
+                            # The exact owner-scope denial escaped the broker's
+                            # transaction. Nothing from this settlement committed.
+                            return BrokerStatus.FENCE_LOST
+                        raise
 
                 try:
                     result = self._owner.settle_drained(
@@ -395,6 +423,10 @@ class AdmittedOllama:
                 except Exception:
                     raise LocalModelUnavailable("admitted_ollama_settlement_unavailable") from None
                 acknowledged = result is BrokerStatus.DRAINED or result is BrokerStatus.REPLAYED
+                if result is BrokerStatus.DRAINED and not wrote_result:
+                    # The broker settled this lease against a current prior
+                    # receipt. Its output cannot stand for the sealed winner.
+                    return BrokerStatus.REPLAYED
                 return result
 
             settlement_open = True

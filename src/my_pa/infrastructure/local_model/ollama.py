@@ -28,13 +28,16 @@ answers by skipping. A 2xx answer that is not the shape asked for is
 
 from __future__ import annotations
 
+import base64
 import json
 import math
+import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from http.client import HTTPException
-from typing import Any, Final
+from typing import Any, Final, Literal, Protocol, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, OpenerDirector, Request, build_opener
@@ -45,13 +48,43 @@ from my_pa.contracts.local_model import (
     JudgeRequest,
     JudgeResult,
     LocalModelBadOutput,
+    LocalModelError,
     LocalModelUnavailable,
+    RoutedEmbedRequest,
+    RoutedEmbedResult,
+    RoutedJudgeRequest,
+    RoutedJudgeResult,
+    RoutedOutputContract,
+)
+from my_pa.domain.modeling.local_model_policy import (
+    Authority,
+    Mode,
+    ObservedModel,
+    ProfileKey,
+    QualifiedModel,
+    Role,
+    RoutePolicy,
+    RouteRequest,
+    SourceKind,
+    Status,
+    Task,
+    TaskProfile,
+    Think,
+)
+from my_pa.domain.modeling.local_model_visual import (
+    VisualBinding,
+    VisualSource,
+    VisualValidationError,
+    validate_local_model_visual,
 )
 
 __all__ = [
     "DEFAULT_MAX_EMBED_CHARS",
     "DEFAULT_PROBE_TTL_S",
     "OllamaLocalModel",
+    "OllamaServingIdentity",
+    "PinOllamaModel",
+    "PinnedOllamaResponse",
 ]
 
 #: The longest text sent for one vector, in code points (well inside the model's window).
@@ -64,6 +97,58 @@ _PROBE_TIMEOUT_S: Final = 3.0
 _THINK_LEVELS: Final = ("off", "low", "medium", "high")
 #: The largest response body read.
 _MAX_RESPONSE_BYTES: Final = 64 * 1024 * 1024
+_ROUTED_MAX_RESPONSE_BYTES: Final = 1024 * 1024
+_ROUTED_MAX_REQUEST_BYTES: Final = 2_300_000
+_ROUTED_MAX_TEXT_BYTES: Final = 128 * 1024
+_ROUTED_MAX_SCHEMA_BYTES: Final = 64 * 1024
+_ROUTED_MAX_OUTPUT_BYTES: Final = 128 * 1024
+_ROUTED_MAX_BATCH: Final = 64
+_ROUTED_MAX_VECTOR_DIMENSIONS: Final = 16_384
+_SHA256: Final = re.compile(r"[a-f0-9]{64}")
+_REVISION: Final = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:+-]{0,127}")
+
+
+@dataclass(frozen=True, slots=True)
+class OllamaServingIdentity:
+    """Verified by a trusted local provider, never derived from inference JSON."""
+
+    origin: str
+    model: ObservedModel
+    cloud_disabled: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PinnedOllamaResponse:
+    """Response and metadata from one bound exchange; input completeness must be verified."""
+
+    serving: OllamaServingIdentity
+    input_complete: bool
+    raw: bytes = field(repr=False)
+
+
+class PinOllamaModel(Protocol):
+    """Trusted request-bound exchange for the exact configured origin.
+
+    The provider must pin the local artifact and establish that cloud execution
+    is disabled before requesting bytes. It keeps that binding through the
+    reply, uses the fixed origin and endpoint with redirects and environment
+    proxies disabled, enforces the absolute monotonic deadline and response
+    byte cap, and verifies that all supplied text/image input was processed
+    without truncation. Neither mutable inventory nor stock inference response
+    fields attest those properties. There is no default provider.
+    """
+
+    def __call__(
+        self,
+        *,
+        origin: str,
+        endpoint: Literal["/api/chat", "/api/embed"],
+        tag: str,
+        expected: ObservedModel,
+        deadline: float,
+        response_limit: int,
+        request_bytes: Callable[[OllamaServingIdentity], bytes],
+    ) -> PinnedOllamaResponse: ...
 
 
 class _RefuseRedirect(HTTPRedirectHandler):
@@ -93,6 +178,9 @@ class OllamaLocalModel:
         probe_ttl_s: float = DEFAULT_PROBE_TTL_S,
         opener: OpenerDirector | None = None,
         clock: Callable[[], float] = time.monotonic,
+        routed_policy: RoutePolicy | None = None,
+        routed_outputs: Mapping[ProfileKey, RoutedOutputContract] | None = None,
+        pin_model: PinOllamaModel | None = None,
     ) -> None:
         if timeout_s <= 0 or max_embed_chars < 1 or probe_ttl_s < 0:
             raise ValueError("timeouts and bounds must be positive")
@@ -113,6 +201,14 @@ class OllamaLocalModel:
         self._lock = threading.Lock()
         self._probe: tuple[float, bool] | None = None
         self._runtime_version = ""
+        self._routed_policy = routed_policy
+        self._pin_model = pin_model
+        if pin_model is not None:
+            _check_routed_origin(base_url)
+        self._routed_outputs = {
+            profile: (contract, _encode_output_schema(contract))
+            for profile, contract in (routed_outputs or {}).items()
+        }
 
     # --- the port ----------------------------------------------------------------------
 
@@ -183,6 +279,249 @@ class OllamaLocalModel:
             latency_ms=int((self._clock() - started) * 1000),
             input_truncated=len(request.user) > request.max_input_chars,
         )
+
+    def _select_route(
+        self,
+        route: RouteRequest,
+        role: Role,
+        authorization_sha256: str,
+        current_authorization_sha256: str | None,
+        caller_deadline: float,
+        started: float,
+    ) -> tuple[TaskProfile, QualifiedModel, float]:
+        # No stock endpoint can provide this lease. Check the capability before
+        # touching or serializing any caller payload.
+        if self._pin_model is None:
+            raise LocalModelUnavailable("routed_serving_identity_unavailable")
+        policy = self._routed_policy
+        if policy is None:
+            raise LocalModelUnavailable("routed_policy_unavailable")
+        if (
+            route.authority is not Authority.PERMITTED
+            or not _matches(authorization_sha256, _SHA256)
+            or not _matches(current_authorization_sha256, _SHA256)
+            or authorization_sha256 != current_authorization_sha256
+        ):
+            raise LocalModelUnavailable("routed_authority_unverified")
+        if (
+            type(route.remaining_ms) is not int
+            or not 0 < route.remaining_ms <= 2**53
+            or not _finite_seconds(caller_deadline)
+            or not _finite_seconds(self._timeout)
+            or caller_deadline <= started
+        ):
+            raise LocalModelUnavailable("routed_deadline")
+        profile = policy.profiles.get(route.profile.task)
+        if profile is None or profile.mode is not Mode.ACTIVE:
+            raise LocalModelUnavailable("routed_profile_unavailable")
+        decision = policy.decide(route)
+        selected = decision.reviewer if role is Role.INDEPENDENT else decision.selected
+        if (
+            decision.status is not Status.ROUTED
+            or selected is None
+            or selected.qualification.role is not role
+        ):
+            raise LocalModelUnavailable("routed_role_unavailable")
+        deadline = min(
+            caller_deadline,
+            started + min(self._timeout, profile.max_latency_ms / 1000, route.remaining_ms / 1000),
+        )
+        self._remaining(deadline)
+        return profile, selected, deadline
+
+    def _remaining(self, deadline: float) -> float:
+        seconds = deadline - self._clock()
+        if not math.isfinite(seconds) or seconds <= 0:
+            raise LocalModelUnavailable("routed_deadline")
+        return seconds
+
+    def embed_routed(
+        self, request: RoutedEmbedRequest, *, current_authorization_sha256: str | None
+    ) -> RoutedEmbedResult:
+        profile, selected, deadline = self._select_route(
+            request.route,
+            Role.EMBEDDING,
+            request.authorization_sha256,
+            current_authorization_sha256,
+            request.deadline,
+            self._clock(),
+        )
+        if selected.model.tag != self.embed_model:
+            raise LocalModelUnavailable("routed_embedding_space_mismatch")
+        if not _bounded_tuple(request.texts, _ROUTED_MAX_BATCH):
+            raise LocalModelBadOutput("routed_input_bound")
+        text_bound = min(self._max_embed_chars, profile.context_tokens, _ROUTED_MAX_TEXT_BYTES)
+        if (
+            sum(_bounded_text_bytes(item, text_bound) for item in request.texts)
+            > _ROUTED_MAX_TEXT_BYTES
+        ):
+            raise LocalModelBadOutput("routed_input_bound")
+        answer = self._post_routed(
+            "/api/embed",
+            {
+                "model": selected.model.tag,
+                "input": request.texts,
+                "truncate": False,
+                "options": {"num_ctx": profile.context_tokens},
+            },
+            selected,
+            deadline,
+        )
+        vectors = _routed_vectors(answer.get("embeddings"), count=len(request.texts))
+        self._remaining(deadline)
+        return RoutedEmbedResult(
+            EmbedResult(
+                vectors,
+                selected.model.tag,
+                len(vectors[0]),
+                (False,) * len(vectors),
+                selected.qualification.runtime,
+            ),
+            selected.qualification,
+        )
+
+    def judge_routed(
+        self,
+        request: RoutedJudgeRequest,
+        *,
+        current_authorization_sha256: str | None,
+        current_visual_binding: VisualBinding | None = None,
+    ) -> RoutedJudgeResult:
+        started = self._clock()
+        profile, selected, deadline = self._select_route(
+            request.route,
+            request.role,
+            request.authorization_sha256,
+            current_authorization_sha256,
+            request.deadline,
+            started,
+        )
+        if request.role is Role.EMBEDDING or not _matches(request.prompt_version, _REVISION):
+            raise LocalModelBadOutput("routed_judge_request_invalid")
+        configured = self._routed_outputs.get(profile.key)
+        if (
+            configured is None
+            or configured[0].output_contract != profile.output_contract
+            or configured[0].validator != profile.validator
+        ):
+            raise LocalModelUnavailable("routed_validator_unavailable")
+        contract, schema_json = configured
+        # Also reserve space for model output. The runtime applies the model's
+        # actual tokenizer and configured context limit.
+        text_bound = min(profile.context_tokens - profile.output_tokens, _ROUTED_MAX_TEXT_BYTES)
+        text_bytes = _bounded_text_bytes(request.system, text_bound)
+        text_bytes += _bounded_text_bytes(request.user, text_bound)
+        if text_bytes > text_bound or profile.output_tokens <= 0:
+            raise LocalModelBadOutput("routed_input_bound")
+        user_message: dict[str, object] = {"role": "user", "content": request.user}
+        if request.route.profile.task is Task.VISUAL_OBSERVATION:
+            user_message["images"] = [_validated_png(request, current_visual_binding)]
+        elif request.image is not None or current_visual_binding is not None:
+            raise LocalModelBadOutput("routed_unexpected_image")
+        answer = self._post_routed(
+            "/api/chat",
+            {
+                "model": selected.model.tag,
+                "messages": [{"role": "system", "content": request.system}, user_message],
+                "format": _strict_object(schema_json, "routed_schema_invalid"),
+                "think": _routed_think(profile.think),
+                "stream": False,
+                "options": {
+                    "temperature": 0,
+                    "num_ctx": profile.context_tokens,
+                    "num_predict": profile.output_tokens,
+                },
+            },
+            selected,
+            deadline,
+        )
+        output = _routed_judgment(answer)
+        try:
+            accepted = contract.accepts(request, output)
+        except Exception:
+            raise LocalModelBadOutput("routed_output_rejected") from None
+        if accepted is not True:
+            raise LocalModelBadOutput("routed_output_rejected")
+        self._remaining(deadline)
+        return RoutedJudgeResult(
+            JudgeResult(
+                output,
+                selected.model.tag,
+                request.prompt_version,
+                selected.qualification.runtime,
+                int((self._clock() - started) * 1000),
+                False,
+            ),
+            selected.qualification,
+        )
+
+    def _post_routed(
+        self,
+        endpoint: Literal["/api/chat", "/api/embed"],
+        payload: dict[str, object],
+        selected: QualifiedModel,
+        deadline: float,
+    ) -> dict[str, object]:
+        pin_model = self._pin_model
+        if pin_model is None:
+            raise LocalModelUnavailable("routed_serving_identity_unavailable")
+        expected = ObservedModel(selected.model.digest, selected.qualification.runtime, local=True)
+        calls = 0
+        submitted = False
+        exchange_open = True
+        release_error: LocalModelError | None = None
+
+        def request_bytes(serving: OllamaServingIdentity) -> bytes:
+            nonlocal calls, submitted, release_error
+            calls += 1
+            try:
+                if (
+                    not exchange_open
+                    or calls != 1
+                    or not _verified_serving(serving, self._base, expected)
+                ):
+                    raise LocalModelUnavailable("routed_serving_identity_mismatch")
+                self._remaining(deadline)
+                data = _json_wire_bytes(payload, "routed_request_invalid")
+                if len(data) > _ROUTED_MAX_REQUEST_BYTES:
+                    raise LocalModelBadOutput("routed_input_bound")
+                self._remaining(deadline)
+            except LocalModelError as error:
+                release_error = error
+                raise
+            submitted = True
+            return data
+
+        self._remaining(deadline)
+        try:
+            response = pin_model(
+                origin=self._base,
+                endpoint=endpoint,
+                tag=selected.model.tag,
+                expected=expected,
+                deadline=deadline,
+                response_limit=_ROUTED_MAX_RESPONSE_BYTES,
+                request_bytes=request_bytes,
+            )
+        except Exception as error:
+            self._remaining(deadline)
+            if error is release_error:
+                raise
+            raise LocalModelUnavailable("routed_transport_unavailable") from None
+        finally:
+            exchange_open = False
+        self._remaining(deadline)
+        if calls != 1 or not submitted or not _verified_response(response, self._base, expected):
+            raise LocalModelUnavailable("routed_serving_identity_mismatch")
+        if response.input_complete is not True:
+            raise LocalModelUnavailable("routed_input_completeness_unverified")
+        if len(response.raw) > _ROUTED_MAX_RESPONSE_BYTES:
+            raise LocalModelBadOutput("routed_response_bound")
+        answer = _strict_object(response.raw, "routed_response_invalid")
+        if answer.get("model") != selected.model.tag:
+            raise LocalModelUnavailable("routed_serving_identity_mismatch")
+        self._remaining(deadline)
+        return answer
 
     # --- HTTP --------------------------------------------------------------------------
 
@@ -263,3 +602,194 @@ def _json_object(answer: Mapping[str, Any]) -> Mapping[str, object] | None:
     except ValueError:
         return None
     return parsed if isinstance(parsed, dict) else None
+
+
+def _matches(value: object, pattern: re.Pattern[str]) -> bool:
+    return type(value) is str and pattern.fullmatch(value) is not None
+
+
+def _finite_seconds(value: object) -> bool:
+    if type(value) is int:
+        return -(2**53) <= value <= 2**53
+    return type(value) is float and math.isfinite(value)
+
+
+def _bounded_tuple(value: object, limit: int) -> bool:
+    return type(value) is tuple and 0 < len(value) <= limit
+
+
+def _verified_serving(serving: object, origin: str, expected: ObservedModel) -> bool:
+    return (
+        type(serving) is OllamaServingIdentity
+        and serving.origin == origin
+        and type(serving.model) is ObservedModel
+        and serving.cloud_disabled is True
+        and serving.model.local is True
+        and serving.model == expected
+    )
+
+
+def _verified_response(response: object, origin: str, expected: ObservedModel) -> bool:
+    return (
+        type(response) is PinnedOllamaResponse
+        and type(response.raw) is bytes
+        and _verified_serving(response.serving, origin, expected)
+    )
+
+
+def _check_routed_origin(url: str) -> None:
+    try:
+        parsed = urlsplit(url)
+        port_ok = parsed.port is None or parsed.port > 0
+    except ValueError:
+        raise ValueError("invalid routed Ollama origin") from None
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or not port_ok
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+        or parsed.username is not None
+        or parsed.password is not None
+        or any(char.isspace() or ord(char) < 32 for char in url)
+    ):
+        raise ValueError("invalid routed Ollama origin")
+
+
+def _json_wire_bytes(value: object, reason: str) -> bytes:
+    try:
+        return json.dumps(value, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError, RecursionError):
+        raise LocalModelBadOutput(reason) from None
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON member")
+        result[key] = value
+    return result
+
+
+def _strict_float(value: str) -> float:
+    found = float(value)
+    if not math.isfinite(found):
+        raise ValueError("non-finite JSON number")
+    return found
+
+
+def _strict_object(raw: bytes, reason: str) -> dict[str, object]:
+    try:
+        parsed = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_no_duplicate_keys,
+            parse_float=_strict_float,
+            parse_constant=_strict_float,
+        )
+        json.dumps(parsed, ensure_ascii=False).encode("utf-8")
+    except (ValueError, RecursionError, OverflowError):
+        raise LocalModelBadOutput(reason) from None
+    if not isinstance(parsed, dict):
+        raise LocalModelBadOutput(reason)
+    return parsed
+
+
+def _encode_output_schema(contract: RoutedOutputContract) -> bytes:
+    if (
+        contract.schema.get("type") != "object"
+        or contract.schema.get("additionalProperties") is not False
+    ):
+        raise ValueError("routed output schema must describe a closed object")
+    encoded = _json_wire_bytes(dict(contract.schema), "routed_schema_invalid")
+    if len(encoded) > _ROUTED_MAX_SCHEMA_BYTES:
+        raise ValueError("routed output schema exceeds its byte limit")
+    pending: list[object] = [_strict_object(encoded, "routed_schema_invalid")]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            if any(key in node for key in ("$schema", "$ref", "$dynamicRef", "$recursiveRef")):
+                raise ValueError("routed output schema must be self-contained")
+            pending.extend(node.values())
+        elif isinstance(node, list):
+            pending.extend(node)
+    return encoded
+
+
+def _bounded_text_bytes(text: object, limit: int) -> int:
+    if type(text) is not str or not 0 < len(text) <= limit:
+        raise LocalModelBadOutput("routed_input_bound")
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise LocalModelBadOutput("routed_input_invalid_utf8") from None
+    if size > limit:
+        raise LocalModelBadOutput("routed_input_bound")
+    return size
+
+
+def _validated_png(request: RoutedJudgeRequest, current: VisualBinding | None) -> str:
+    image = request.image
+    if (
+        image is None
+        or current is None
+        or current.authorization_sha256 != request.authorization_sha256
+        or image.binding.authorization_sha256 != request.authorization_sha256
+    ):
+        raise LocalModelBadOutput("routed_image_unverified")
+    source_map = {
+        SourceKind.NOTEBOOK: VisualSource.NOTEBOOK,
+        SourceKind.PROJECT_DOCUMENT: VisualSource.PROJECT_DOCUMENT,
+    }
+    if image.binding.source_kind is not source_map.get(request.route.source.kind):
+        raise LocalModelBadOutput("routed_image_unverified")
+    try:
+        checked = validate_local_model_visual(
+            image.image, mime=image.mime, presented=image.binding, current=current
+        )
+    except VisualValidationError:
+        raise LocalModelBadOutput("routed_image_unverified") from None
+    return base64.b64encode(checked.image).decode("ascii")
+
+
+def _routed_think(option: Think) -> bool | str:
+    if option is Think.OFF:
+        return False
+    if option is Think.ON:
+        return True
+    return option.value
+
+
+def _routed_judgment(answer: Mapping[str, object]) -> dict[str, object]:
+    message = answer.get("message")
+    if (
+        answer.get("done") is not True
+        or answer.get("done_reason") != "stop"
+        or not isinstance(message, dict)
+        or message.get("role") != "assistant"
+        or message.get("tool_calls") not in (None, [])
+    ):
+        raise LocalModelBadOutput("routed_judge_incomplete")
+    content = message.get("content")
+    _bounded_text_bytes(content, _ROUTED_MAX_OUTPUT_BYTES)
+    return _strict_object(cast(str, content).encode("utf-8"), "routed_judge_invalid_json")
+
+
+def _routed_vectors(raw: object, *, count: int) -> tuple[tuple[float, ...], ...]:
+    if not isinstance(raw, list) or len(raw) != count:
+        raise LocalModelBadOutput("routed_embed_count_mismatch")
+    if any(
+        not isinstance(vector, list)
+        or not 0 < len(vector) <= _ROUTED_MAX_VECTOR_DIMENSIONS
+        or any(type(value) not in (int, float) for value in vector)
+        for vector in raw
+    ):
+        raise LocalModelBadOutput("routed_embed_invalid_vector")
+    try:
+        vectors = _vectors(raw, expected=count)
+    except OverflowError:
+        raise LocalModelBadOutput("routed_embed_invalid_vector") from None
+    if any(not math.isclose(math.hypot(*vector), 1.0, rel_tol=1e-9) for vector in vectors):
+        raise LocalModelBadOutput("routed_embed_invalid_vector")
+    return vectors

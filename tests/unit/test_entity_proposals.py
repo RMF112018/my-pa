@@ -7,7 +7,10 @@ first, never a digest already raised (whatever its state), at most
 `max_proposals` written with the rest deferred (only a written row spends the
 budget), a failing filing counted and the pass going on, a failing lookup one
 count, and closed counts only. The step: composed only with its own switch, on
-its own lock and interval, never failing.
+its own lock and interval, never failing. WP-ELR-3b: attendee rows collapse to
+one candidate per (entity, address) whose digest ignores the drifting
+representative and counts, and `MY_PA_ENTITY_PROPOSALS_KINDS` (default parties
+only) chooses which kinds a pass files.
 
 Every name and address here is invented.
 """
@@ -27,7 +30,9 @@ from pydantic import ValidationError
 import my_pa.application.entity_proposals as module
 from my_pa.application.entity_governance import ProposalSuppressedError
 from my_pa.application.entity_proposals import (
+    ALL_PROPOSAL_KINDS,
     DEFAULT_MAX_PROPOSALS,
+    DEFAULT_PROPOSAL_KINDS,
     EntityProposalPass,
     EntityProposalReport,
     EntityProposalSettings,
@@ -46,6 +51,7 @@ from my_pa.domain.search.entity_proposals import (
     PartyRow,
     attendee_candidates,
     party_candidates,
+    proposal_kinds_named,
 )
 
 PRINCIPAL: Final = "prn_proposalsunit001"
@@ -149,7 +155,74 @@ def test_an_attendee_address_of_one_active_entity_is_one_candidate() -> None:
     assert found[0].payload.as_mapping()["entity_id"] == JO
     assert found[0].payload.as_mapping()["attendee_id"] == "matt_attendee0000001"
     assert found[0].payload.as_mapping()["meeting_id"] == MEETING
-    assert counts == {"attendees_seen": 4, "candidates": 1, "ambiguous": 1, "no_match": 2}
+    assert found[0].payload.as_mapping()["attendee_count"] == "1"
+    assert found[0].payload.as_mapping()["meeting_count"] == "1"
+    assert counts == {
+        "attendees_seen": 4,
+        "attendee_rows_matched": 1,
+        "candidates": 1,
+        "ambiguous": 1,
+        "no_match": 2,
+    }
+
+
+def _row(email: str, meeting: int, attendee: int) -> AttendeeRow:
+    return AttendeeRow(f"matt_attendee{attendee:07d}", f"mtg_meeting{meeting:07d}", email)
+
+
+def test_many_rows_of_one_address_collapse_to_one_candidate() -> None:
+    """WP-ELR-3b: one proposal per (entity, address), however many rows carry it."""
+    rows = [_row("jo@example.test" if n % 2 else "JO@example.TEST ", n // 2, n) for n in range(40)]
+    found, counts = attendee_candidates(rows, _directory())
+    [candidate] = found
+    payload = candidate.payload.as_mapping()
+    assert payload["entity_id"] == JO
+    # The representative is the first row read (the newest meeting's).
+    assert payload["attendee_id"] == "matt_attendee0000000"
+    assert payload["meeting_id"] == "mtg_meeting0000000"
+    assert payload["attendee_count"] == "40"
+    assert payload["meeting_count"] == "20"
+    assert counts["attendees_seen"] == counts["attendee_rows_matched"] == 40
+    assert counts["candidates"] == 1
+
+
+def test_two_addresses_of_one_entity_are_two_candidates() -> None:
+    directory = EntityDirectory.build([*ENTRIES, _entry(JO, KeyKind.EMAIL, "jo@other.test")], NOW)
+    rows = [
+        _row("jo@example.test", 1, 1),
+        _row("jo@other.test", 1, 2),
+        _row("jo@example.test", 2, 3),
+    ]
+    found, counts = attendee_candidates(rows, directory)
+    assert [c.payload.as_mapping()["entity_id"] for c in found] == [JO, JO]
+    assert [c.payload.as_mapping()["attendee_count"] for c in found] == ["2", "1"]
+    assert len({c.digest for c in found}) == 2
+    assert counts["candidates"] == 2
+
+
+def test_the_attendee_digest_ignores_the_representative_and_the_counts() -> None:
+    """Counts drift as meetings sync; the digest does not, so a rejection holds."""
+    [few], _ = attendee_candidates([_row("jo@example.test", 1, 1)], _directory())
+    [many], _ = attendee_candidates(
+        [_row("jo@example.test", 9, 9), *[_row("jo@example.test", n, n + 10) for n in range(5)]],
+        _directory(),
+    )
+    assert few.payload != many.payload
+    assert few.digest == many.digest
+    other = EntityDirectory.build(
+        [entry for entry in ENTRIES if entry.entity_id != JO]
+        + [_entry(GLAZING, KeyKind.EMAIL, "jo@example.test", entity_type="organization")],
+        NOW,
+    )
+    [moved], _ = attendee_candidates([_row("jo@example.test", 1, 1)], other)
+    assert moved.digest != few.digest  # a different entity is a different request
+
+
+def test_an_excluded_owner_address_raises_nothing_however_many_rows() -> None:
+    rows = [_row("owner@example.test", n, n) for n in range(10)]
+    found, counts = attendee_candidates(rows, _directory(), frozenset({OWNER}))
+    assert found == []
+    assert counts["excluded"] == 10
 
 
 def test_the_evidence_digest_moves_with_the_matched_key_and_only_with_it() -> None:
@@ -240,14 +313,21 @@ def governance(monkeypatch: pytest.MonkeyPatch) -> type[_Governance]:
     return _Governance
 
 
-def _pass(store: _Store, max_proposals: int = DEFAULT_MAX_PROPOSALS) -> EntityProposalPass:
+BOTH: Final = frozenset(ALL_PROPOSAL_KINDS)
+
+
+def _pass(
+    store: _Store,
+    max_proposals: int = DEFAULT_MAX_PROPOSALS,
+    kinds: frozenset[EntityProposalKind] = BOTH,
+) -> EntityProposalPass:
     @contextmanager
     def session() -> Iterator[_Store]:
         yield store
 
     return EntityProposalPass(
         sessions=session,  # type: ignore[arg-type]
-        settings=EntityProposalSettings(max_proposals=max_proposals),
+        settings=EntityProposalSettings(max_proposals=max_proposals, kinds=kinds),
         clock=lambda: NOW,
     )
 
@@ -286,7 +366,7 @@ def test_a_raised_digest_is_never_filed_again(governance: type[_Governance]) -> 
     first = list(governance.filed)
     governance.filed = []
     raised = frozenset(
-        module.candidates_for(_Store(*WORLD), PRINCIPAL, NOW, frozenset())[0][i].digest
+        module.candidates_for(_Store(*WORLD), PRINCIPAL, NOW, frozenset(), BOTH)[0][i].digest
         for i in range(3)
     )
     report = _pass(_Store(*WORLD, raised=raised)).run(PRINCIPAL)
@@ -325,6 +405,55 @@ def test_only_a_written_proposal_spends_the_budget(governance: type[_Governance]
     assert report.counts["suppressed"] == 1
     assert report.counts["proposed"] == 1
     assert report.counts["deferred"] == 0
+
+
+class _CountingStore(_Store):
+    attendee_reads = 0
+
+    def unbound_attendees(self, principal_id: str) -> list[AttendeeRow]:
+        self.attendee_reads += 1
+        return super().unbound_attendees(principal_id)
+
+
+def test_the_default_kinds_file_parties_only_and_never_read_attendees(
+    governance: type[_Governance],
+) -> None:
+    """WP-ELR-3b: parties can be enabled alone, and are by default."""
+    assert {EntityProposalKind.BIND_CONSTRAINT_PARTY} == DEFAULT_PROPOSAL_KINDS
+    assert EntityProposalSettings().kinds == DEFAULT_PROPOSAL_KINDS
+    store = _CountingStore(*WORLD)
+    report = _pass(store, kinds=DEFAULT_PROPOSAL_KINDS).run(PRINCIPAL)
+    assert {call["kind"] for call in governance.filed} == {EntityProposalKind.BIND_CONSTRAINT_PARTY}
+    assert report.counts["proposed"] == 2
+    assert report.counts["attendees_seen"] == 0
+    assert store.attendee_reads == 0
+
+
+def test_attendees_alone_file_no_party(governance: type[_Governance]) -> None:
+    only = frozenset({EntityProposalKind.BIND_MEETING_ATTENDEE})
+    report = _pass(_Store(*WORLD), kinds=only).run(PRINCIPAL)
+    assert [call["kind"] for call in governance.filed] == [EntityProposalKind.BIND_MEETING_ATTENDEE]
+    assert report.counts["parties_seen"] == 0
+    assert report.counts["proposed"] == 1
+
+
+def test_a_collapsed_attendee_is_filed_once_and_not_again_as_counts_drift(
+    governance: type[_Governance],
+) -> None:
+    attendees = [_row("jo@example.test", n, n) for n in range(30)]
+    first = _pass(_Store([], attendees)).run(PRINCIPAL)
+    assert first.counts["proposed"] == 1
+    assert first.counts["attendee_rows_matched"] == 30
+    [filed] = governance.filed
+    payload = cast("Mapping[str, str]", filed["payload"])
+    assert payload["attendee_count"] == "30"
+    [candidate], _ = module.candidates_for(_Store([], attendees), PRINCIPAL, NOW, frozenset(), BOTH)
+    governance.filed = []
+    grown = [_row("jo@example.test", 99, 99), *attendees]
+    again = _pass(_Store([], grown, raised=frozenset({candidate.digest}))).run(PRINCIPAL)
+    assert governance.filed == []
+    assert again.counts["already_raised"] == 1
+    assert again.counts["proposed"] == 0
 
 
 def test_a_failing_lookup_is_one_count_and_never_raises(governance: type[_Governance]) -> None:
@@ -391,6 +520,10 @@ def test_the_settings_default_off_with_the_documented_budget() -> None:
     assert fields["entity_proposals_enabled"].default is False
     assert fields["entity_proposals_interval_seconds"].default == 3600
     assert fields["entity_proposals_max_per_pass"].default == DEFAULT_MAX_PROPOSALS == 50
+    assert _settings().entity_proposals_kind_names == {"constraint_party"}
+    assert proposal_kinds_named(_settings().entity_proposals_kind_names) == DEFAULT_PROPOSAL_KINDS
+    both = _settings(entity_proposals_kinds="constraint_party,meeting_attendee")
+    assert proposal_kinds_named(both.entity_proposals_kind_names) == set(ALL_PROPOSAL_KINDS)
     assert _settings().entity_proposals_exclude_ids == frozenset()
     assert _settings(entity_proposals_exclude=f"{OWNER},{JO}").entity_proposals_exclude_ids == {
         OWNER,
@@ -404,6 +537,9 @@ def test_the_settings_default_off_with_the_documented_budget() -> None:
         {"entity_proposals_interval_seconds": 10},
         {"entity_proposals_max_per_pass": 0},
         {"entity_proposals_exclude": "not-an-entity"},
+        {"entity_proposals_kinds": ""},
+        {"entity_proposals_kinds": "constraint_party,everything"},
+        {"entity_proposals_kinds": "bind_meeting_attendee"},
     ],
 )
 def test_bad_settings_are_refused(values: Mapping[str, object]) -> None:

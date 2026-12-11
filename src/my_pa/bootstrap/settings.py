@@ -1181,7 +1181,9 @@ class Settings(StrictModel):
     #: Default off; needs no local model. On, the `cycles` plane files, by exact
     #: rules only, a `bind_constraint_party` proposal for each unresolved constraint
     #: party whose label names exactly one entity and a `bind_meeting_attendee`
-    #: proposal for each unbound attendee whose address is exactly one entity's,
+    #: proposal for each address of unbound attendees that is exactly one entity's
+    #: (one per entity and address, WP-ELR-3b; only the kinds
+    #: `MY_PA_ENTITY_PROPOSALS_KINDS` enables),
     #: onto the canonical Review surface. It writes only `entity_proposals`, never
     #: an entity, a party or an attendee; a person accepts or rejects each.
     entity_proposals_enabled: bool = False
@@ -1199,6 +1201,20 @@ class Settings(StrictModel):
     def entity_proposals_exclude_ids(self) -> frozenset[str]:
         """`entity_proposals_exclude` as a set of entity ids (empty when unset)."""
         return frozenset(item for item in self.entity_proposals_exclude.split(",") if item)
+
+    #: `MY_PA_ENTITY_PROPOSALS_KINDS` (WP-ELR-3b): comma-separated kinds the pass
+    #: files, of `constraint_party` and `meeting_attendee`. Default parties only,
+    #: so turning the step on enables parties alone; attendees are added
+    #: deliberately. `coverage` reports both kinds whatever this says.
+    entity_proposals_kinds: str = Field(
+        default="constraint_party",
+        pattern=r"^(constraint_party|meeting_attendee)(,(constraint_party|meeting_attendee))*$",
+    )
+
+    @property
+    def entity_proposals_kind_names(self) -> frozenset[str]:
+        """`entity_proposals_kinds` as a set of switch names."""
+        return frozenset(self.entity_proposals_kinds.split(","))
 
     #: The poll step's interval in seconds, env
     #: `MY_PA_COMMUNICATIONS_INGEST_POLL_SECONDS` (contract section 19: 15

@@ -9,8 +9,10 @@ Model-free. One pass (`EntityProposalPass.run`):
    entity) and the unbound meeting attendees (read only), and the
    dedupe digests every `bind_constraint_party` / `bind_meeting_attendee`
    proposal already carries, in any state;
-2. derives the candidates (`domain.search.entity_proposals`): exactly one holder,
-   not excluded;
+2. derives the candidates of the enabled kinds (`domain.search.entity_proposals`;
+   `MY_PA_ENTITY_PROPOSALS_KINDS`, WP-ELR-3b, default constraint parties only;
+   a disabled kind's rows are not even read): exactly one holder, not excluded,
+   attendees collapsed to one candidate per (entity, normalized address);
 3. files, constraint parties first, then attendees newest meeting first, each
    candidate whose digest no proposal carries yet through
    `EntityGovernanceService.propose` (the one proposal write: `needs_review`, a
@@ -47,6 +49,7 @@ from my_pa.application.entity_governance import EntityGovernanceService, Proposa
 from my_pa.contracts.ports import EntitiesRepository
 from my_pa.domain.common.time import utc_now
 from my_pa.domain.relationship.governance import EntityProposalMethod
+from my_pa.domain.relationship.proposal_payload import EntityProposalKind
 from my_pa.domain.search.entity_links import DirectoryEntry, EntityDirectory
 from my_pa.domain.search.entity_proposals import (
     PROPOSAL_COUNTS,
@@ -60,16 +63,27 @@ from my_pa.domain.search.entity_proposals import (
 )
 
 __all__ = [
+    "ALL_PROPOSAL_KINDS",
     "DEFAULT_MAX_PROPOSALS",
+    "DEFAULT_PROPOSAL_KINDS",
     "EntityProposalPass",
     "EntityProposalReport",
     "EntityProposalSettings",
     "EntityProposalStore",
+    "candidates_by_kind",
     "candidates_for",
 ]
 
 #: The most proposals one pass files.
 DEFAULT_MAX_PROPOSALS: Final = 50
+#: WP-ELR-3b: the kinds a pass files unless configured otherwise. Constraint
+#: parties only: attendee proposals are enabled deliberately, after the parties.
+DEFAULT_PROPOSAL_KINDS: Final = frozenset({EntityProposalKind.BIND_CONSTRAINT_PARTY})
+#: Every source-binding kind, in filing order (parties first).
+ALL_PROPOSAL_KINDS: Final = (
+    EntityProposalKind.BIND_CONSTRAINT_PARTY,
+    EntityProposalKind.BIND_MEETING_ATTENDEE,
+)
 
 
 class EntityProposalStore(Protocol):
@@ -97,6 +111,8 @@ class EntityProposalSettings:
     max_proposals: int = DEFAULT_MAX_PROPOSALS
     #: Entities no proposal binds (`MY_PA_ENTITY_PROPOSALS_EXCLUDE`).
     exclude: frozenset[str] = frozenset()
+    #: The kinds this pass files (`MY_PA_ENTITY_PROPOSALS_KINDS`, WP-ELR-3b).
+    kinds: frozenset[EntityProposalKind] = DEFAULT_PROPOSAL_KINDS
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,17 +122,46 @@ class EntityProposalReport:
     counts: Mapping[str, int]
 
 
-def candidates_for(
-    store: EntityProposalStore, principal_id: str, now: datetime, exclude: frozenset[str]
-) -> tuple[list[Candidate], Counter[str]]:
-    """Every candidate, parties first, with the derivation counts (reads only)."""
+def candidates_by_kind(
+    store: EntityProposalStore,
+    principal_id: str,
+    now: datetime,
+    exclude: frozenset[str],
+    kinds: frozenset[EntityProposalKind],
+) -> dict[EntityProposalKind, tuple[list[Candidate], Counter[str]]]:
+    """Each enabled kind's candidates and derivation counts, parties first (reads only).
+
+    A kind not in `kinds` is absent and its source rows are not read.
+    """
     directory = EntityDirectory.build(store.directory(principal_id), now)
-    parties, counts = party_candidates(store.unresolved_parties(principal_id), directory, exclude)
-    attendees, attendee_counts = attendee_candidates(
-        store.unbound_attendees(principal_id), directory, exclude
-    )
-    counts.update(attendee_counts)
-    return [*parties, *attendees], counts
+    derived: dict[EntityProposalKind, tuple[list[Candidate], Counter[str]]] = {}
+    if EntityProposalKind.BIND_CONSTRAINT_PARTY in kinds:
+        derived[EntityProposalKind.BIND_CONSTRAINT_PARTY] = party_candidates(
+            store.unresolved_parties(principal_id), directory, exclude
+        )
+    if EntityProposalKind.BIND_MEETING_ATTENDEE in kinds:
+        derived[EntityProposalKind.BIND_MEETING_ATTENDEE] = attendee_candidates(
+            store.unbound_attendees(principal_id), directory, exclude
+        )
+    return derived
+
+
+def candidates_for(
+    store: EntityProposalStore,
+    principal_id: str,
+    now: datetime,
+    exclude: frozenset[str],
+    kinds: frozenset[EntityProposalKind] = DEFAULT_PROPOSAL_KINDS,
+) -> tuple[list[Candidate], Counter[str]]:
+    """Every enabled candidate, parties first, with the summed derivation counts."""
+    found: list[Candidate] = []
+    counts: Counter[str] = Counter()
+    for candidates, derived in candidates_by_kind(
+        store, principal_id, now, exclude, kinds
+    ).values():
+        found.extend(candidates)
+        counts.update(derived)
+    return found, counts
 
 
 class EntityProposalPass:
@@ -139,7 +184,7 @@ class EntityProposalPass:
             with self._sessions() as store:
                 now = self._clock()
                 candidates, derived = candidates_for(
-                    store, principal_id, now, self._settings.exclude
+                    store, principal_id, now, self._settings.exclude, self._settings.kinds
                 )
                 raised = store.raised_digests(principal_id)
         except Exception:

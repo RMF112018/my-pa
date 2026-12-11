@@ -585,6 +585,51 @@ def test_a_different_request_digests_differently() -> None:
     assert dedupe_digest(first) != dedupe_digest(second)
 
 
+def _attendee(**extra: str) -> EntityProposalPayload:
+    return EntityProposalPayload.of(
+        EntityProposalKind.BIND_MEETING_ATTENDEE,
+        {**VALID[EntityProposalKind.BIND_MEETING_ATTENDEE], **extra},
+    )
+
+
+def test_a_collapsed_attendee_payload_is_an_additive_shape() -> None:
+    """WP-ELR-3b: the ELR-3a shape stays valid; the counts are optional additions."""
+    assert _attendee().as_mapping().keys() == VALID[EntityProposalKind.BIND_MEETING_ATTENDEE].keys()
+    collapsed = _attendee(attendee_count="1200", meeting_count="900").as_mapping()
+    assert collapsed["attendee_count"] == "1200"
+    assert collapsed["meeting_count"] == "900"
+
+
+@pytest.mark.parametrize("count", ["0", "-1", "01", "1.5", "many", "1" * 10])
+@pytest.mark.parametrize("name", ["attendee_count", "meeting_count"])
+def test_a_collapsed_attendee_count_is_a_positive_decimal(name: str, count: str) -> None:
+    with pytest.raises(ProposalPayloadError, match="positive decimal count"):
+        _attendee(**{name: count})
+
+
+def test_an_attendee_digest_leaves_out_the_representative_and_the_counts() -> None:
+    """The request is the entity and the evidence; its current reach drifts."""
+    base = _attendee(attendee_count="3", meeting_count="2")
+    drifted = _attendee(
+        meeting_id="mtg_bbbb0002bbbb0002",
+        attendee_id="matt_bbbb0002bbbb0002",
+        attendee_count="4000",
+        meeting_count="3500",
+    )
+    assert dedupe_digest(base) == dedupe_digest(drifted) == dedupe_digest(_attendee())
+    assert dedupe_digest(base) != dedupe_digest(_attendee(evidence_sha256="d" * 64))
+    assert dedupe_digest(base) != dedupe_digest(_attendee(entity_id=ALICE_TWO))
+
+
+def test_a_party_digest_still_covers_its_source_row() -> None:
+    """Only the collapsed attendee kind leaves fields out of its digest."""
+    values = dict(VALID[EntityProposalKind.BIND_CONSTRAINT_PARTY])
+    first = EntityProposalPayload.of(EntityProposalKind.BIND_CONSTRAINT_PARTY, values)
+    values["party_assignment_id"] = "cpty_bbbb0002bbbb0002"
+    second = EntityProposalPayload.of(EntityProposalKind.BIND_CONSTRAINT_PARTY, values)
+    assert dedupe_digest(first) != dedupe_digest(second)
+
+
 def test_the_digest_is_a_sha256_digest() -> None:
     digest = dedupe_digest(a_payload(EntityProposalKind.RECORD_ALIAS))
     assert len(digest) == 64

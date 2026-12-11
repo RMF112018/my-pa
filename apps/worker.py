@@ -202,7 +202,8 @@ accept.
     3600, and at once on start), under its own lock (`ENTITY_PROPOSALS_LOCK_KEY`,
     the one `entity_proposals run` takes), one bounded, model-free pass that files
     `bind_constraint_party` / `bind_meeting_attendee` proposals for a person to
-    review (`application.entity_proposals`), with one counts-only
+    review (`application.entity_proposals`; only the kinds
+    `MY_PA_ENTITY_PROPOSALS_KINDS` enables, default parties), with one counts-only
     `entity_proposals.run` line. It writes no identity record and never fails the
     step.
 

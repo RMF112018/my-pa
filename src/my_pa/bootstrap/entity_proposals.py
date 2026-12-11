@@ -10,13 +10,15 @@ plane composes the same `EntityProposalPass` (`apps/worker.py`) when
 `MY_PA_ENTITY_PROPOSALS_ENABLED` is on.
 
 * `run` is one proposal pass now, under the step's lock (`lock_held` while the
-  cycle step holds it), with the configured budget and exclusions; it prints the
-  pass's counts. It does not need the switch (an operator may run one pass with
-  the step off).
+  cycle step holds it), with the configured budget, exclusions and kinds
+  (`MY_PA_ENTITY_PROPOSALS_KINDS`, WP-ELR-3b); it prints the pass's counts. It
+  does not need the switch (an operator may run one pass with the step off).
 * `coverage` prints, from one read-only transaction that writes nothing: the
-  party and attendee row totals (rows, unresolved/current, bound), a dry run of
-  the candidate derivation (seen, candidates, ambiguous, no_match, excluded, and
-  how many candidates are already raised), and the source-binding proposals per
+  party and attendee row totals (rows, unresolved/current, bound), the enabled
+  kinds, a dry run of the candidate derivation for **both** kinds whatever is
+  enabled (per kind: seen, candidates, ambiguous, no_match, excluded, how many
+  candidates are already raised, whether the kind is enabled, and for attendees
+  the rows the collapsed candidates cover), and the source-binding proposals per
   kind and state. Counts only: no label, no address, no id.
 
 The Principal is the local operator (`local_principal`). Exit `0` done, `1`
@@ -37,14 +39,17 @@ from sqlalchemy import Engine, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from my_pa.application.entity_proposals import (
+    ALL_PROPOSAL_KINDS,
     EntityProposalPass,
     EntityProposalSettings,
     EntityProposalStore,
-    candidates_for,
+    candidates_by_kind,
 )
 from my_pa.bootstrap.gateway import local_principal
 from my_pa.bootstrap.settings import Settings, load_settings
 from my_pa.domain.common.time import utc_now
+from my_pa.domain.relationship.proposal_payload import EntityProposalKind
+from my_pa.domain.search.entity_proposals import proposal_kinds_named
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.jobs.cycle_scheduler import advisory_lock_key, single_flight
 from my_pa.infrastructure.persistence.entity_proposals import SqlEntityProposalStore
@@ -90,6 +95,7 @@ def entity_proposal_pass(
         settings=EntityProposalSettings(
             max_proposals=settings.entity_proposals_max_per_pass,
             exclude=settings.entity_proposals_exclude_ids,
+            kinds=proposal_kinds_named(settings.entity_proposals_kind_names),
         ),
         clock=clock,
     )
@@ -122,24 +128,31 @@ def _read_only(engine: Engine) -> Iterator[SqlEntityProposalStore]:
 
 
 def coverage_lines(
-    store: SqlEntityProposalStore, principal: str, exclude: frozenset[str], now: datetime
+    store: SqlEntityProposalStore,
+    principal: str,
+    exclude: frozenset[str],
+    now: datetime,
+    enabled: frozenset[EntityProposalKind] = frozenset(ALL_PROPOSAL_KINDS),
 ) -> list[dict[str, object]]:
-    """The `coverage` lines (module docstring). Counts only."""
-    candidates, derived = candidates_for(store, principal, now, exclude)
+    """The `coverage` lines (module docstring). Counts only.
+
+    The dry run derives both kinds whatever `enabled` says, so an operator sees
+    what enabling attendees would raise before enabling it.
+    """
+    derived = candidates_by_kind(store, principal, now, exclude, frozenset(ALL_PROPOSAL_KINDS))
     raised = store.raised_digests(principal)
-    already = sum(1 for candidate in candidates if candidate.digest in raised)
-    by_kind: dict[str, int] = {}
-    for candidate in candidates:
-        by_kind[candidate.kind.value] = by_kind.get(candidate.kind.value, 0) + 1
+    dry_run: dict[str, dict[str, object]] = {}
+    for kind, (candidates, counts) in derived.items():
+        dry_run[kind.value] = {
+            **{name: int(counts.get(name, 0)) for name in sorted(counts)},
+            "candidates": len(candidates),
+            "already_raised": sum(1 for candidate in candidates if candidate.digest in raised),
+            "enabled": kind in enabled,
+        }
     return [
         {"rows": dict(sorted(store.row_totals(principal).items()))},
-        {
-            "dry_run": {
-                **{name: int(derived.get(name, 0)) for name in sorted(derived)},
-                "candidates_by_kind": dict(sorted(by_kind.items())),
-                "already_raised": already,
-            }
-        },
+        {"enabled_kinds": sorted(kind.value for kind in enabled)},
+        {"dry_run": dry_run},
         {"proposals": store.proposal_states(principal)},
     ]
 
@@ -160,7 +173,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         with _read_only(engine) as reader:
             lines = coverage_lines(
-                reader, principal, settings.entity_proposals_exclude_ids, utc_now()
+                reader,
+                principal,
+                settings.entity_proposals_exclude_ids,
+                utc_now(),
+                proposal_kinds_named(settings.entity_proposals_kind_names),
             )
         for line in lines:
             _print(line)

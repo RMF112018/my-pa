@@ -61,22 +61,39 @@ Counts are closed names and integers; nothing here logs, and no text is stored.
 
 from __future__ import annotations
 
+import math
+import re
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Final, Protocol
 
 from my_pa.application.constraint_signals import WINDOW_DAYS
+from my_pa.application.local_model_execution import (
+    CurrentReviewSource,
+    LocalReviewEffects,
+    LocalReviewRequest,
+    execute_local_review,
+)
 from my_pa.contracts.local_model import (
     JudgeRequest,
     LocalModelBadOutput,
     LocalModelPort,
     LocalModelUnavailable,
 )
+from my_pa.domain.common.identifiers import IdKind, validate_identifier
 from my_pa.domain.common.time import utc_now
+from my_pa.domain.modeling.local_model_evidence import AuthorizedEvidenceUnit, EvidenceUnitIdentity
+from my_pa.domain.modeling.local_model_policy import (
+    Authority,
+    RoutePolicy,
+    SourceKind,
+    SourceScope,
+    Trigger,
+)
 from my_pa.domain.project_controls.semantic_signals import (
     JUDGE_TASK,
     MAX_BAD_OUTPUT_ATTEMPTS,
@@ -101,6 +118,9 @@ from my_pa.domain.search.semantic_sources import SemanticSourceKind
 __all__ = [
     "DEFAULT_MAX_PROJECTS",
     "DEFAULT_MIN_SCORE",
+    "ConstraintReviewBinding",
+    "ConstraintReviewPlan",
+    "ConstraintReviewSeed",
     "SemanticSignalBudget",
     "SemanticSignalReport",
     "SemanticSignalSweep",
@@ -110,6 +130,7 @@ __all__ = [
 DEFAULT_MAX_PROJECTS: Final = 8
 #: The default least cosine a participant-only message's nearest Constraint needs.
 DEFAULT_MIN_SCORE: Final = 0.30
+_SHA256: Final = re.compile(r"[0-9a-f]{64}")
 
 
 class _Candidate(Protocol):
@@ -276,6 +297,44 @@ class SemanticSignalReport:
     counts: Mapping[str, int]
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class ConstraintReviewSeed:
+    """The directly linked message and candidate identities from the completed scan."""
+
+    principal_id: str
+    project_id: str
+    message_id: str
+    scan_digest: str
+    constraint_id: str
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class ConstraintReviewBinding:
+    """Owner-verified pair; the scan digest is separate from exact unit content hashes."""
+
+    seed: ConstraintReviewSeed
+    message: EvidenceUnitIdentity
+    constraint: EvidenceUnitIdentity
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class ConstraintReviewPlan:
+    """Owner authorization and effects for one material relevance pair.
+
+    The resolver confirms this current project linkage, original scan digest,
+    current open constraint, materiality and exact owner-authorized source
+    versions, hashes and locators. The binding reader refreshes the same facts
+    before and after each owner read. The effects independently fence payload
+    rights, broker admission and advisory receipt settlement.
+    """
+
+    binding: ConstraintReviewBinding
+    request: LocalReviewRequest
+    policy: RoutePolicy
+    effects: LocalReviewEffects
+    read_current_binding: Callable[[], ConstraintReviewBinding | None] = field(repr=False)
+
+
 class _PassEnded(Exception):  # noqa: N818 - control flow, never raised out of the pass
     """The model went away mid-pass: stop, mark nothing more."""
 
@@ -322,6 +381,10 @@ class SemanticSignalSweep:
         min_score: float = DEFAULT_MIN_SCORE,
         clock: Callable[[], datetime] = utc_now,
         monotonic: Callable[[], float] = time.monotonic,
+        resolve_constraint_review: Callable[
+            [ConstraintReviewSeed, float], ConstraintReviewPlan | None
+        ]
+        | None = None,
     ) -> None:
         if max_projects < 1 or not 0.0 <= min_score <= 1.0:
             raise ValueError("a project cap is positive and a minimum score is in 0..1")
@@ -334,6 +397,7 @@ class SemanticSignalSweep:
         self._budget = budget or SemanticSignalBudget()
         self._clock = clock
         self._monotonic = monotonic
+        self._resolve_constraint_review = resolve_constraint_review
 
     def sweep(self, principal_id: str) -> SemanticSignalReport:
         counts: Counter[str] = Counter()
@@ -385,15 +449,21 @@ class SemanticSignalSweep:
         shared = _Pass(constraints=constraints, labels=labels, self_addresses=own, at=at)
         deadline = self._monotonic() + self._budget.max_seconds
         judged = 0
+        review_seeds: list[ConstraintReviewSeed] | None = (
+            [] if self._resolve_constraint_review is not None else None
+        )
         try:
             for row in todo:
                 if judged >= self._budget.max_messages or self._monotonic() >= deadline:
                     counts["budget_exhausted"] += 1
                     break
-                if self._message(principal_id, row, shared, counts):
+                if self._message(principal_id, row, shared, counts, review_seeds):
                     judged += 1
         except _PassEnded:
             counts["model_unavailable"] += 1
+            return self._report(counts)
+        if review_seeds:
+            self._review(review_seeds[0], deadline)
         return self._report(counts)
 
     def _report(self, counts: Counter[str]) -> SemanticSignalReport:
@@ -435,6 +505,7 @@ class SemanticSignalSweep:
         row: _Candidate,
         shared: _Pass,
         counts: Counter[str],
+        review_seeds: list[ConstraintReviewSeed] | None,
     ) -> bool:
         """Judge one message; `True` when it spent a judgement of the budget."""
         at = shared.at
@@ -499,7 +570,70 @@ class SemanticSignalSweep:
         self._judge(projects, shown, subject, body, shared.labels, outcome, counts)
         counts["messages_judged"] += 1
         self._write(principal_id, row, outcome, at, counts)
+        if review_seeds is not None and not review_seeds:
+            candidate = next((entry for entry in shown if entry.project in conversation), None)
+            if candidate is not None:
+                review_seeds.append(
+                    ConstraintReviewSeed(
+                        principal_id,
+                        candidate.project,
+                        row.message_id,
+                        row.digest,
+                        candidate.candidate.constraint_id,
+                    )
+                )
         return True
+
+    def _review(self, seed: ConstraintReviewSeed, deadline: float) -> None:
+        """Run one advisory review after the legacy writes, within the sweep deadline."""
+        resolver = self._resolve_constraint_review
+        if resolver is None:
+            return
+        try:
+            if self._monotonic() >= deadline:
+                return
+            validate_identifier(seed.principal_id, IdKind.PRINCIPAL)
+            validate_identifier(seed.project_id, IdKind.PROJECT)
+            validate_identifier(seed.message_id, IdKind.COMMUNICATION_MESSAGE)
+            validate_identifier(seed.constraint_id, IdKind.PROJECT_CONSTRAINT)
+            if not _SHA256.fullmatch(seed.scan_digest):
+                return
+            approved = resolver(seed, deadline)
+            if type(approved) is not ConstraintReviewPlan or not _valid_review(approved, seed):
+                return
+            end = min(approved.request.deadline, deadline)
+            now = self._monotonic()
+            if end <= now:
+                return
+            request = replace(
+                approved.request,
+                deadline=end,
+                route=replace(
+                    approved.request.route,
+                    remaining_ms=min(approved.request.route.remaining_ms, int((end - now) * 1000)),
+                ),
+            )
+
+            def read_current_source(
+                principal_id: str, source: SourceScope
+            ) -> CurrentReviewSource | None:
+                if not _current_review_binding(approved) or self._monotonic() >= end:
+                    return None
+                current = approved.effects.read_current_source(principal_id, source)
+                if not _matches_review_source(current, approved):
+                    return None
+                if not _current_review_binding(approved) or self._monotonic() >= end:
+                    return None
+                return current
+
+            execute_local_review(
+                request,
+                approved.policy,
+                replace(approved.effects, read_current_source=read_current_source),
+            )
+        except Exception:
+            # Optional owner/transport failures cannot change the committed legacy scan.
+            return
 
     def _nearest(
         self,
@@ -641,6 +775,52 @@ class SemanticSignalSweep:
                 prompt_version=PROMPT_VERSION,
                 judge_model=self._judge_model,
             )
+
+
+def _valid_review(approved: ConstraintReviewPlan, seed: ConstraintReviewSeed) -> bool:
+    binding, request = approved.binding, approved.request
+    return (
+        type(binding) is ConstraintReviewBinding
+        and binding.seed == seed
+        and type(binding.message) is EvidenceUnitIdentity
+        and type(binding.constraint) is EvidenceUnitIdentity
+        and binding.message.source_id == seed.message_id
+        and binding.constraint.source_id == seed.constraint_id
+        and type(request) is LocalReviewRequest
+        and request.principal_id == seed.principal_id
+        and request.route.source.kind is SourceKind.CONSTRAINT
+        and request.route.authority is Authority.PERMITTED
+        and Trigger.MATERIAL in request.route.triggers
+        and request.route.evidence_count == 2
+        and type(request.deadline) is float
+        and math.isfinite(request.deadline)
+        and type(approved.policy) is RoutePolicy
+        and type(approved.effects) is LocalReviewEffects
+    )
+
+
+def _current_review_binding(approved: ConstraintReviewPlan) -> bool:
+    current = approved.read_current_binding()
+    return type(current) is ConstraintReviewBinding and current == approved.binding
+
+
+def _matches_review_source(
+    current: CurrentReviewSource | None, approved: ConstraintReviewPlan
+) -> bool:
+    if type(current) is not CurrentReviewSource or type(current.units) is not tuple:
+        return False
+    if len(current.units) != 2 or any(
+        type(unit) is not AuthorizedEvidenceUnit for unit in current.units
+    ):
+        return False
+    expected = {approved.binding.message, approved.binding.constraint}
+    if {unit.identity for unit in current.units} != expected:
+        return False
+    return any(
+        unit.identity == approved.binding.constraint
+        and unit.reference_id == approved.request.claim_reference
+        for unit in current.units
+    )
 
 
 def _label(project: str, labels: Mapping[str, tuple[str, str | None]]) -> ProjectLabel:

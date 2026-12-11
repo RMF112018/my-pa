@@ -1,0 +1,463 @@
+"""Request-bound transport for an independently controlled Ollama v0.24.0 host."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import ipaddress
+import json
+import re
+import ssl
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
+
+from my_pa.domain.modeling.local_model_policy import ObservedModel
+from my_pa.infrastructure.local_model.ollama import OllamaServingIdentity, PinnedOllamaResponse
+from my_pa.infrastructure.local_model.ollama_artifacts import (
+    OllamaControlError,
+    json_object,
+    remaining,
+    valid_model,
+    verify_model_artifact,
+)
+
+_Endpoint = Literal["/api/chat", "/api/embed"]
+_VERSION = "0.24.0"
+_HEADER_LIMIT = 8192
+_INVENTORY_LIMIT = 1024**2
+_REQUEST_LIMIT = 2_300_000
+_HEX = re.compile(r"[a-f0-9]{64}")
+_HOST = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
+_HEADER = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+
+
+@dataclass(frozen=True, slots=True)
+class OllamaHostLease:
+    """Evidence from the trusted controller, independent of daemon HTTP metadata.
+
+    Controls must hold for the whole context, including any already resident runner.
+    The evidence identity binds the request to the controlled listener incarnation.
+    """
+
+    origin: str
+    address: str
+    certificate_sha256: str
+    model_root: Path
+    tag: str
+    model_digest: str
+    incarnation_sha256: str
+    valid_until: float
+    local_egress_enforced: bool
+    backing_store_immutable: bool
+    listener_and_runners_bound: bool
+
+
+_AcquireHostControl = Callable[
+    [str, str, ObservedModel, float],
+    AbstractContextManager[OllamaHostLease],
+]
+
+
+class ControlledOllama:
+    """Use a fixed owner endpoint, with an owner control lease required on every call.
+
+    The configured controller is a trusted composition dependency. It must acquire
+    and release within the caller's deadline and keep the controls active for its
+    complete context. After an interrupted exchange the controller must retain
+    the effective protections until a separately verified runtime drain. HTTP
+    inventory and transport timeout cannot issue a lease or prove drain.
+    """
+
+    def __init__(
+        self,
+        *,
+        origin: str,
+        address: str,
+        certificate_sha256: str,
+        model_root: Path,
+        acquire_host_control: _AcquireHostControl,
+    ) -> None:
+        try:
+            parsed = urlsplit(origin)
+            host, port = parsed.hostname, parsed.port
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            raise ValueError("ollama_controlled_endpoint_invalid") from None
+        if (
+            host is None
+            or not _HOST.fullmatch(host)
+            or ".." in host
+            or origin != f"https://{host}" + (f":{port}" if port is not None else "")
+            or port == 0
+            or "%" in address
+            or ip.is_unspecified
+            or ip.is_multicast
+            or ip.is_link_local
+            or (not ip.is_private and ip not in ipaddress.ip_network("100.64.0.0/10"))
+            or not _HEX.fullmatch(certificate_sha256)
+            or not model_root.is_absolute()
+        ):
+            raise ValueError("ollama_controlled_endpoint_invalid")
+        self._origin = origin
+        self._host = host
+        self._port = 443 if port is None else port
+        self._address = str(ip)
+        self._certificate = certificate_sha256
+        self._model_root = model_root
+        self._acquire = acquire_host_control
+
+    def __call__(
+        self,
+        *,
+        origin: str,
+        endpoint: _Endpoint,
+        tag: str,
+        expected: ObservedModel,
+        deadline: float,
+        response_limit: int,
+        request_bytes: Callable[[OllamaServingIdentity], bytes],
+    ) -> PinnedOllamaResponse:
+        if (
+            origin != self._origin
+            or endpoint not in ("/api/chat", "/api/embed")
+            or type(expected) is not ObservedModel
+            or expected.runtime != _VERSION
+            or expected.local is not True
+            or not valid_model(tag, expected.digest)
+            or type(response_limit) is not int
+            or not 0 < response_limit <= _INVENTORY_LIMIT
+        ):
+            raise OllamaControlError("ollama_controlled_request_scope")
+        remaining(deadline)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise OllamaControlError("ollama_controlled_sync_entry_required")
+
+        with self._acquire(self._origin, tag, expected, deadline) as control:
+            self._check_control(control, tag, expected, deadline)
+            verify_model_artifact(self._model_root, tag, expected.digest, deadline)
+            serving = OllamaServingIdentity(self._origin, expected, cloud_disabled=True)
+            raw = asyncio.run(
+                self._exchange(endpoint, tag, serving, deadline, response_limit, request_bytes),
+                debug=False,
+            )
+            self._check_control(control, tag, expected, deadline)
+        remaining(deadline)
+        return PinnedOllamaResponse(serving, input_complete=True, raw=raw)
+
+    def _check_control(
+        self, lease: OllamaHostLease, tag: str, expected: ObservedModel, deadline: float
+    ) -> None:
+        remaining(deadline)
+        if (
+            type(lease) is not OllamaHostLease
+            or lease.origin != self._origin
+            or lease.address != self._address
+            or lease.certificate_sha256 != self._certificate
+            or lease.model_root != self._model_root
+            or lease.tag != tag
+            or lease.model_digest != expected.digest
+            or not _HEX.fullmatch(lease.incarnation_sha256)
+            or not deadline <= lease.valid_until < float("inf")
+            or lease.local_egress_enforced is not True
+            or lease.backing_store_immutable is not True
+            or lease.listener_and_runners_bound is not True
+        ):
+            raise OllamaControlError("ollama_host_control_unverified")
+
+    async def _exchange(
+        self,
+        endpoint: _Endpoint,
+        tag: str,
+        serving: OllamaServingIdentity,
+        deadline: float,
+        response_limit: int,
+        request_bytes: Callable[[OllamaServingIdentity], bytes],
+    ) -> bytes:
+        try:
+            # Construct directly so the environment cannot enable TLS key logging.
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            tls.load_default_certs(ssl.Purpose.SERVER_AUTH)
+            async with asyncio.timeout(remaining(deadline)):
+                status = await self._request(tls, "/api/status", deadline, _INVENTORY_LIMIT)
+                version = await self._request(tls, "/api/version", deadline, _INVENTORY_LIMIT)
+                catalog = await self._request(tls, "/api/tags", deadline, _INVENTORY_LIMIT)
+                _check_inventory(status, version, catalog, tag, serving.model.digest)
+                alias = tag + ":local"
+
+                def prepare() -> bytes:
+                    return _local_request(request_bytes(serving), endpoint, tag, alias)
+
+                answer = await self._request(tls, endpoint, deadline, response_limit, prepare)
+                raw = _terminal_response(answer, endpoint, alias, tag)
+                if len(raw) > response_limit:
+                    raise OllamaControlError("ollama_response_limit")
+                remaining(deadline)
+                return raw
+        except (OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+            raise OllamaControlError("ollama_transport_unavailable") from None
+
+    async def _request(
+        self,
+        tls: ssl.SSLContext,
+        endpoint: str,
+        deadline: float,
+        limit: int,
+        prepare: Callable[[], bytes] | None = None,
+    ) -> dict[str, object]:
+        reader, writer = await asyncio.open_connection(
+            self._address,
+            self._port,
+            ssl=tls,
+            server_hostname=self._host,
+            ssl_handshake_timeout=remaining(deadline),
+            limit=_HEADER_LIMIT,
+        )
+        try:
+            peer = writer.get_extra_info("ssl_object")
+            der = peer.getpeercert(binary_form=True) if peer is not None else None
+            if not der or hashlib.sha256(der).hexdigest() != self._certificate:
+                raise OllamaControlError("ollama_tls_peer_mismatch")
+            remaining(deadline)
+            host = self._origin.removeprefix("https://")
+            headers = f"Host: {host}\r\nConnection: close\r\nAccept: application/json\r\n"
+            if prepare is None:
+                request = f"GET {endpoint} HTTP/1.1\r\n{headers}\r\n".encode("ascii")
+                body = b""
+            else:
+                body = prepare()
+                headers += f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+                request = f"POST {endpoint} HTTP/1.1\r\n{headers}\r\n".encode("ascii")
+            remaining(deadline)
+            writer.write(request)
+            if body:
+                writer.write(body)
+            await writer.drain()
+            return json_object(await _response(reader, limit))
+        finally:
+            # No wait for a peer TLS close alert outside the caller's deadline.
+            writer.transport.abort()
+
+
+async def _response(reader: asyncio.StreamReader, limit: int) -> bytes:
+    raw = await reader.readuntil(b"\r\n\r\n")
+    status, *lines = raw[:-4].split(b"\r\n")
+    if (
+        len(raw) > _HEADER_LIMIT
+        or len(lines) > 40
+        or not re.fullmatch(rb"HTTP/1\.1 200(?: [ -~]*)?", status)
+    ):
+        raise OllamaControlError("ollama_http_response")
+    headers: dict[bytes, bytes] = {}
+    for line in lines:
+        key, sep, value = line.partition(b":")
+        key = key.lower()
+        if (
+            not sep
+            or not _HEADER.fullmatch(key)
+            or key in headers
+            or not re.fullmatch(rb"[\t -~]*", value)
+        ):
+            raise OllamaControlError("ollama_http_header")
+        headers[key] = value.strip()
+    content_type = headers.get(b"content-type", b"").split(b";", 1)[0].lower()
+    if content_type != b"application/json" or b"content-encoding" in headers:
+        raise OllamaControlError("ollama_http_content_type")
+    length = headers.get(b"content-length")
+    transfer = headers.get(b"transfer-encoding")
+    if transfer == b"chunked" and length is None:
+        return await _chunks(reader, limit)
+    if transfer is not None or length is None or not re.fullmatch(rb"[0-9]{1,9}", length):
+        raise OllamaControlError("ollama_http_framing")
+    size = int(length)
+    if not 0 < size <= limit:
+        raise OllamaControlError("ollama_response_limit")
+    return await reader.readexactly(size)
+
+
+async def _chunks(reader: asyncio.StreamReader, limit: int) -> bytes:
+    body = bytearray()
+    for _ in range(4096):
+        line = await reader.readuntil(b"\r\n")
+        if not re.fullmatch(rb"[0-9a-fA-F]{1,8}\r\n", line):
+            raise OllamaControlError("ollama_http_framing")
+        size = int(line, 16)
+        if len(body) + size > limit:
+            raise OllamaControlError("ollama_response_limit")
+        body.extend(await reader.readexactly(size))
+        if await reader.readexactly(2) != b"\r\n":
+            raise OllamaControlError("ollama_http_framing")
+        if size == 0:
+            return bytes(body)
+    raise OllamaControlError("ollama_http_chunk_limit")
+
+
+def _check_inventory(
+    status: dict[str, object],
+    version: dict[str, object],
+    catalog: dict[str, object],
+    tag: str,
+    digest: str,
+) -> None:
+    cloud = status.get("cloud")
+    if (
+        not isinstance(cloud, dict)
+        or cloud.keys() != {"disabled", "source"}
+        or cloud.get("disabled") is not True
+        or cloud.get("source") not in ("env", "config", "both")
+        or version != {"version": _VERSION}
+    ):
+        raise OllamaControlError("ollama_controlled_status")
+    models = catalog.get("models")
+    if not isinstance(models, list):
+        raise OllamaControlError("ollama_controlled_catalog")
+    matching = [
+        model
+        for model in models
+        if isinstance(model, dict) and (model.get("model") == tag or model.get("name") == tag)
+    ]
+    if len(matching) != 1:
+        raise OllamaControlError("ollama_controlled_catalog")
+    model = matching[0]
+    if (
+        model.get("model") != tag
+        or model.get("name") != tag
+        or model.get("digest") != digest
+        or "remote_model" in model
+        or "remote_host" in model
+    ):
+        raise OllamaControlError("ollama_controlled_catalog")
+
+
+def _local_request(raw: bytes, endpoint: _Endpoint, tag: str, alias: str) -> bytes:
+    if len(raw) > _REQUEST_LIMIT:
+        raise OllamaControlError("ollama_request_limit")
+    request = json_object(raw)
+    options = request.get("options")
+    if request.get("model") != tag or not isinstance(options, dict):
+        raise OllamaControlError("ollama_controlled_payload")
+    if endpoint == "/api/chat":
+        _check_chat(request, options)
+        request["truncate"] = False
+        request["shift"] = False
+    else:
+        texts = request.get("input")
+        if (
+            request.keys() != {"model", "input", "truncate", "options"}
+            or request["truncate"] is not False
+            or options.keys() != {"num_ctx"}
+            or not isinstance(texts, list)
+            or not texts
+            or not all(isinstance(text, str) and text for text in texts)
+        ):
+            raise OllamaControlError("ollama_controlled_payload")
+    if type(options["num_ctx"]) is not int or options["num_ctx"] <= 0:
+        raise OllamaControlError("ollama_controlled_payload")
+    request["model"] = alias
+    result = _json_bytes(request)
+    if len(result) > _REQUEST_LIMIT:
+        raise OllamaControlError("ollama_request_limit")
+    return result
+
+
+def _check_chat(request: dict[str, object], options: dict[str, object]) -> None:
+    messages = request.get("messages")
+    think = request.get("think")
+    if (
+        request.keys() != {"model", "messages", "format", "think", "stream", "options"}
+        or request["stream"] is not False
+        or not isinstance(request["format"], dict)
+        or (type(think) is not bool and think not in ("low", "medium", "high"))
+        or options.keys() != {"num_ctx", "num_predict", "temperature"}
+        or type(options["num_predict"]) is not int
+        or options["num_predict"] <= 0
+        or type(options["temperature"]) is not int
+        or options["temperature"] != 0
+        or not isinstance(messages, list)
+        or len(messages) != 2
+    ):
+        raise OllamaControlError("ollama_controlled_payload")
+    system, user = messages
+    if (
+        not isinstance(system, dict)
+        or system.keys() != {"role", "content"}
+        or system["role"] != "system"
+        or not isinstance(system["content"], str)
+        or not isinstance(user, dict)
+        or user.keys() not in ({"role", "content"}, {"role", "content", "images"})
+        or user["role"] != "user"
+        or not isinstance(user["content"], str)
+    ):
+        raise OllamaControlError("ollama_controlled_payload")
+    images = user.get("images")
+    if "images" in user and (
+        not isinstance(images, list)
+        or len(images) != 1
+        or not isinstance(images[0], str)
+        or not images[0]
+    ):
+        raise OllamaControlError("ollama_controlled_payload")
+
+
+_DURATION_FIELDS = {"total_duration", "load_duration", "prompt_eval_count"}
+_CHAT_METRICS = _DURATION_FIELDS | {"prompt_eval_duration", "eval_count", "eval_duration"}
+
+
+def _terminal_response(
+    answer: dict[str, object], endpoint: _Endpoint, alias: str, tag: str
+) -> bytes:
+    if answer.get("model") != alias:
+        raise OllamaControlError("ollama_response_identity")
+    metrics = _CHAT_METRICS if endpoint == "/api/chat" else _DURATION_FIELDS
+    for key in metrics & answer.keys():
+        value = answer[key]
+        if type(value) is not int or value < 0:
+            raise OllamaControlError("ollama_response_metrics")
+    if endpoint == "/api/chat":
+        message = answer.get("message")
+        if (
+            answer.keys() - (metrics | {"model", "created_at", "message", "done", "done_reason"})
+            or ("created_at" in answer and not isinstance(answer["created_at"], str))
+            or answer.get("done") is not True
+            or answer.get("done_reason") != "stop"
+            or not isinstance(message, dict)
+            or message.keys() - {"role", "content", "thinking", "tool_calls"}
+            or message.get("role") != "assistant"
+            or not isinstance(message.get("content"), str)
+            or message.get("tool_calls") not in (None, [])
+            or ("thinking" in message and not isinstance(message["thinking"], str))
+        ):
+            raise OllamaControlError("ollama_chat_incomplete")
+        message.pop("thinking", None)
+    else:
+        vectors = answer.get("embeddings")
+        if (
+            answer.keys() - (metrics | {"model", "embeddings"})
+            or not isinstance(vectors, list)
+            or not vectors
+            or not all(
+                isinstance(vector, list)
+                and vector
+                and all(type(value) in (int, float) for value in vector)
+                for vector in vectors
+            )
+        ):
+            raise OllamaControlError("ollama_embedding_incomplete")
+    answer["model"] = tag
+    return _json_bytes(answer)
+
+
+def _json_bytes(value: dict[str, object]) -> bytes:
+    try:
+        return json.dumps(value, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode(
+            "ascii"
+        )
+    except (ValueError, RecursionError):
+        raise OllamaControlError("ollama_json_invalid") from None

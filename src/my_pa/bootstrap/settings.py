@@ -1134,10 +1134,10 @@ class Settings(StrictModel):
     entity_links_max_sources: int = Field(default=2000, ge=1, le=100_000)
     #: `MY_PA_ENTITY_LINKS_MAX_SECONDS`: the longest one pass resolves sources.
     entity_links_max_seconds: int = Field(default=120, ge=5, le=3600)
-    #: WP-PDI-1: the Project Document Intelligence admission step, env
+    #: WP-PDI-1/2: the Project Document Intelligence admission step, env
     #: `MY_PA_PDI_ADMISSION_ENABLED`. Default off; needs no local model. On, the
-    #: `cycles` plane polls each enabled registration's INDEX and ENRICHMENT
-    #: current pointers in the files workspace and admits validated generations
+    #: `cycles` plane polls each enabled registration's INDEX, ENRICHMENT and
+    #: CONTENT current pointers in the files workspace and admits validated generations
     #: into the `knowledge.project_document_*` catalog. It never writes the
     #: workspace and never calls a model.
     pdi_admission_enabled: bool = False
@@ -1150,6 +1150,17 @@ class Settings(StrictModel):
     pdi_admission_max_artifact_bytes: int = Field(
         default=128 * 1024 * 1024, ge=1024 * 1024, le=1024 * 1024 * 1024
     )
+    #: `MY_PA_PDI_ADMISSION_MAX_UNIT_BYTES`: the most bytes one unit reads in a
+    #: pass; a CONTENT chain over it is admitted as its oldest prefix that fits.
+    pdi_admission_max_unit_bytes: int = Field(
+        default=512 * 1024 * 1024, ge=1024 * 1024, le=8 * 1024 * 1024 * 1024
+    )
+    #: `MY_PA_PDI_ADMISSION_MAX_CHAIN_DEPTH`: the most unadmitted CONTENT
+    #: generations one chain walk resolves (envelopes only).
+    pdi_admission_max_chain_depth: int = Field(default=1024, ge=1, le=100_000)
+    #: `MY_PA_PDI_ADMISSION_CONTENT_GENERATIONS_PER_PASS`: the most CONTENT
+    #: generations one pass admits (the oldest pending prefix).
+    pdi_admission_content_generations_per_pass: int = Field(default=16, ge=1, le=1000)
     #: `MY_PA_ENTITY_LINKS_CROWDED_ORGANIZATION_PERSONS`: an organization with at
     #: least this many affiliated persons is never mentioned by name (its people
     #: link by email and name); 0 turns the rule off.

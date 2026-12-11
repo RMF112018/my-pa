@@ -33,7 +33,18 @@ from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime
 from typing import Any, Final
 
-from sqlalchemy import ColumnElement, Table, and_, bindparam, case, func, literal, select, update
+from sqlalchemy import (
+    ColumnElement,
+    Table,
+    and_,
+    bindparam,
+    case,
+    func,
+    literal,
+    select,
+    tuple_,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection, Row
 
@@ -42,13 +53,30 @@ from my_pa.domain.project_documents.catalog import (
     ActivationOutcome,
     AdmissionRecord,
     AdmissionState,
+    ContentObject,
+    ContentStatus,
     CoverageCounts,
     Head,
     KindState,
+    KnownObject,
+    PassageEvidence,
     PointerRef,
     PointerState,
     Registration,
     ValidatedGeneration,
+)
+from my_pa.domain.project_documents.content import (
+    COVERAGE_RANK,
+    HISTORICAL,
+    SOURCE_PASSAGE_AS_CAPTURED,
+    DeltaRow,
+    ObjectIdentity,
+    ObjectState,
+    ObjectStatus,
+    ResolvedRow,
+    apply_delta,
+    state_digest,
+    withholding,
 )
 from my_pa.domain.project_documents.contract import (
     CONTENT_CATEGORIES,
@@ -75,6 +103,16 @@ from my_pa.infrastructure.persistence.principal_scope import (
 )
 from my_pa.infrastructure.persistence.tables import (
     project_document_admissions,
+    project_document_content_chain,
+    project_document_content_checkpoint_states,
+    project_document_content_checkpoints,
+    project_document_content_current,
+    project_document_content_deltas,
+    project_document_content_objects,
+    project_document_content_observations,
+    project_document_content_passages,
+    project_document_content_states,
+    project_document_content_withheld,
     project_document_current,
     project_document_enrichment_rows,
     project_document_heads,
@@ -85,7 +123,12 @@ from my_pa.infrastructure.persistence.tables import (
     projects,
 )
 
-__all__ = ["SqlProjectDocumentStore"]
+__all__ = ["CHECKPOINT_INTERVAL", "CheckpointCorruptError", "SqlProjectDocumentStore"]
+
+
+class CheckpointCorruptError(Exception):
+    """A stored checkpoint's states do not match its recorded digest."""
+
 
 registrations = project_document_registrations
 kind_states = project_document_kind_states
@@ -95,9 +138,27 @@ observations = project_document_observations
 items = project_document_items
 enrichment = project_document_enrichment_rows
 current = project_document_current
+content_objects = project_document_content_objects
+passages = project_document_content_passages
+content_observations = project_document_content_observations
+deltas = project_document_content_deltas
+chain = project_document_content_chain
+states = project_document_content_states
+checkpoints = project_document_content_checkpoints
+checkpoint_states = project_document_content_checkpoint_states
+content_current = project_document_content_current
+content_withheld = project_document_content_withheld
 
 #: Rows per insert statement.
 _BATCH: Final = 1000
+#: A native replay checkpoint is written every this many chain positions.
+CHECKPOINT_INTERVAL: Final = 50
+#: Every this-many-th automatic checkpoint is verified against a full replay before
+#: it is written (an operator `checkpoint` always is): verification costs a whole
+#: chain replay, so it is amortised over 200 positions by default.
+CHECKPOINT_VERIFY_EVERY: Final = 4
+#: Withholding states an operator may set on one item (sticky presence).
+WITHHOLD_PRESENCE: Final = frozenset({p.value for p in STICKY_PRESENCE})
 
 
 def _project_lock_key(principal_id: str, project_id: str) -> int:
@@ -237,35 +298,7 @@ class SqlProjectDocumentStore:
             )
         )
         for kind in kinds:
-            self._connection.execute(
-                pg_insert(kind_states)
-                .values(
-                    principal_bound_values(
-                        {
-                            "project_id": registration.project_id,
-                            "kind": kind.value,
-                            "enabled": False,
-                            "pointer_state": PointerState.UNOBSERVED.value,
-                            "attempts": 0,
-                            "updated_at": now,
-                        },
-                        kind_states,
-                        context,
-                    )
-                )
-                .on_conflict_do_nothing(constraint="project_document_kind_states_pkey")
-            )
-            self._connection.execute(
-                pg_insert(heads)
-                .values(
-                    principal_bound_values(
-                        {"project_id": registration.project_id, "kind": kind.value},
-                        heads,
-                        context,
-                    )
-                )
-                .on_conflict_do_nothing(constraint="project_document_heads_pkey")
-            )
+            self._ensure_kind(principal_id, registration.project_id, kind, now)
 
     def set_enabled(
         self,
@@ -275,6 +308,16 @@ class SqlProjectDocumentStore:
         enabled: bool,
         now: datetime,
     ) -> bool:
+        """Switch one kind; a kind added after registration (CONTENT) gets its rows first.
+
+        Switching CONTENT rebuilds the current content projection in the same
+        transaction: disabled serves nothing, re-enabled serves it again.
+        """
+        if self.registration(principal_id, project_id) is None:
+            return False
+        if kind is PublicationKind.CONTENT:
+            self._lock(principal_id, project_id)
+        self._ensure_kind(principal_id, project_id, kind, now)
         result = self._connection.execute(
             update(kind_states)
             .where(
@@ -282,7 +325,41 @@ class SqlProjectDocumentStore:
             )
             .values(enabled=enabled, updated_at=now)
         )
+        if kind is PublicationKind.CONTENT:
+            self._rebuild_content_current(principal_id, project_id)
         return result.rowcount == 1
+
+    def _ensure_kind(
+        self, principal_id: str, project_id: str, kind: PublicationKind, now: datetime
+    ) -> None:
+        context = capture_context(principal_id)
+        self._connection.execute(
+            pg_insert(kind_states)
+            .values(
+                principal_bound_values(
+                    {
+                        "project_id": project_id,
+                        "kind": kind.value,
+                        "enabled": False,
+                        "pointer_state": PointerState.UNOBSERVED.value,
+                        "attempts": 0,
+                        "updated_at": now,
+                    },
+                    kind_states,
+                    context,
+                )
+            )
+            .on_conflict_do_nothing(constraint="project_document_kind_states_pkey")
+        )
+        self._connection.execute(
+            pg_insert(heads)
+            .values(
+                principal_bound_values(
+                    {"project_id": project_id, "kind": kind.value}, heads, context
+                )
+            )
+            .on_conflict_do_nothing(constraint="project_document_heads_pkey")
+        )
 
     def clear_retry(
         self, principal_id: str, project_id: str, kind: PublicationKind, now: datetime
@@ -513,8 +590,8 @@ class SqlProjectDocumentStore:
                         "envelope_bytes": generation.envelope_bytes,
                         "registry_revision": envelope.registry_revision,
                         "registry_sha256": envelope.registry_sha256,
-                        "dependency_publication_id": (
-                            envelope.dependencies[0] if envelope.dependencies else None
+                        "dependency_publication_id": next(
+                            (d for d in envelope.dependencies if d.startswith("idx_")), None
                         ),
                         "dependency_admission_id": dependency_admission_id,
                         "source_state": envelope.source_state,
@@ -550,6 +627,11 @@ class SqlProjectDocumentStore:
         )
         if generation.kind is PublicationKind.INDEX:
             self._insert_observations(principal_id, project_id, admission_id, generation, now)
+        elif generation.kind is PublicationKind.CONTENT:
+            # Objects and delta rows follow, streamed (`insert_content_object`,
+            # `insert_content_deltas`), in the caller's same transaction.
+            if dependency_admission_id is None:
+                raise ValueError("a CONTENT generation names its capture INDEX admission")
         else:
             self._insert_enrichment(principal_id, project_id, admission_id, generation)
         return admission_id
@@ -682,6 +764,7 @@ class SqlProjectDocumentStore:
             self._connection.execute(statement, list(chunk))
         self._rejoin(principal_id, project_id)
         self._rebuild_current(principal_id, project_id)
+        self._rebuild_content_current(principal_id, project_id, keys)
 
     def _insert_enrichment(
         self, principal_id: str, project_id: str, admission_id: str, generation: ValidatedGeneration
@@ -732,8 +815,16 @@ class SqlProjectDocumentStore:
         pointer: PointerRef,
         recheck: Callable[[], bool],
         now: datetime,
+        chain: Sequence[str] = (),
+        partial: bool = False,
     ) -> ActivationOutcome:
-        """Promote one admission to the head of its kind (module docstring)."""
+        """Promote one admission to the head of its kind (module docstring).
+
+        For CONTENT, `chain` is every newly stored generation from the head's
+        successor to `admission_id`, oldest first; each delta is applied in order.
+        `partial`: `admission_id` is not the pointer's generation but the last of
+        the oldest prefix admitted this pass (`_activate_content`).
+        """
         self._lock(principal_id, project_id)
         head = self._connection.execute(
             select(heads)
@@ -752,6 +843,19 @@ class SqlProjectDocumentStore:
             if head.active_admission_id is None
             else self.admission_by_id(principal_id, project_id, head.active_admission_id)
         )
+        if kind is PublicationKind.CONTENT:
+            return self._activate_content(
+                principal_id,
+                project_id,
+                head.active_admission_id,
+                expected_previous,
+                tuple(chain) or (admission_id,),
+                admission_id,
+                pointer=pointer,
+                recheck=recheck,
+                now=now,
+                partial=partial,
+            )
         if previous is not None and candidate.source_observed_utc < previous.source_observed_utc:
             return ActivationOutcome.OLDER_THAN_ACTIVE
         if not recheck():
@@ -812,6 +916,9 @@ class SqlProjectDocumentStore:
             )
         self._rejoin(principal_id, project_id)
         self._rebuild_current(principal_id, project_id)
+        if kind is PublicationKind.INDEX:
+            # Stale passage eligibility leaves current in this same transaction.
+            self._rebuild_content_current(principal_id, project_id)
         return ActivationOutcome.ACTIVATED
 
     def _lock(self, principal_id: str, project_id: str) -> None:
@@ -1065,6 +1172,1279 @@ class SqlProjectDocumentStore:
             "enrichment_version",
         ]
         self._connection.execute(current.insert().from_select(columns, source))
+
+    # --- CONTENT (WP-PDI-2) ---------------------------------------------------
+
+    def insert_content_object(
+        self,
+        principal_id: str,
+        project_id: str,
+        admission_id: str,
+        capture_index_admission_id: str,
+        found: ContentObject,
+        now: datetime,
+    ) -> None:
+        """Store one validated object, its passages and claims (idempotent by version key).
+
+        Called once per object as it is read, so a generation is never held in
+        memory whole; the caller's transaction makes the generation atomic.
+        """
+        context = capture_context(principal_id)
+        object_values: list[dict[str, object]] = []
+        passage_values: list[dict[str, object]] = []
+        claim_values: list[dict[str, object]] = []
+        meta = found.metadata
+        passages_ref = meta.artifact("passages.jsonl.gz")
+        classification_ref = meta.artifact("classification.json")
+        if passages_ref is None:
+            raise ValueError("an object has passages")
+        labelled = found.classification
+        object_values.append(
+            principal_bound_values(
+                {
+                    "project_id": project_id,
+                    "version_key": meta.version_key,
+                    "admission_id": admission_id,
+                    "capture_index_admission_id": capture_index_admission_id,
+                    "library_side": meta.library,
+                    "drive_id": meta.drive_id,
+                    "item_id": meta.item_id,
+                    "source_etag": meta.source_etag,
+                    "source_sha256": meta.source_sha256,
+                    "metadata_path": found.metadata_path,
+                    "metadata_sha256": found.metadata_sha256,
+                    "metadata_bytes": found.metadata_bytes,
+                    "payload_sha256": meta.payload_sha256,
+                    "passages_sha256": passages_ref.sha256,
+                    "passages_bytes": passages_ref.bytes,
+                    "passage_count": len(found.passages),
+                    "classification_sha256": (
+                        None if classification_ref is None else classification_ref.sha256
+                    ),
+                    "classification_bytes": (
+                        None if classification_ref is None else classification_ref.bytes
+                    ),
+                    "classification_method": None if labelled is None else labelled.method,
+                    "classification_confidence": (
+                        None if labelled is None else labelled.confidence
+                    ),
+                    "classification_summary": None if labelled is None else labelled.summary,
+                    "extraction_profile": meta.extraction_profile,
+                    "extractor_version": meta.extractor_version,
+                    "modalities": list(found.modalities),
+                    "coverage": meta.coverage,
+                    "inspected_units": meta.inspected_units,
+                    "total_units": meta.total_units,
+                    "gaps": list(meta.gaps),
+                    "source_verified_utc": meta.source_verified_utc,
+                    "source_web_url": meta.source_web_url,
+                    "model_version": meta.model_version,
+                    "prompt_version": meta.prompt_version,
+                    "admitted_at": now,
+                },
+                content_objects,
+                context,
+            )
+        )
+        passage_values.extend(
+            principal_bound_values(
+                {
+                    "project_id": project_id,
+                    "version_key": meta.version_key,
+                    "ordinal": passage.ordinal,
+                    "locator": passage.locator,
+                    "text": passage.text,
+                    "extraction_method": passage.extraction_method,
+                    "coverage": passage.coverage,
+                },
+                passages,
+                context,
+            )
+            for passage in found.passages
+        )
+        if labelled is not None and found.classification_sha256 is not None:
+            claim_values.extend(
+                principal_bound_values(
+                    {
+                        "project_id": project_id,
+                        "version_key": meta.version_key,
+                        "row_no": number,
+                        "kind": row.kind,
+                        "field": row.field,
+                        "value": row.value,
+                        "status": row.status,
+                        "evidence_label": row.label,
+                        "locator": row.locator,
+                        "quote": row.quote,
+                        "passage_ordinal": row.passage_ordinal,
+                        "quote_in_passage": row.quote_in_passage,
+                        "classification_sha256": found.classification_sha256,
+                    },
+                    content_observations,
+                    context,
+                )
+                for number, row in enumerate(labelled.rows, start=1)
+            )
+        for batch in _batches(object_values):
+            statement = pg_insert(content_objects).values(list(batch))
+            self._connection.execute(
+                statement.on_conflict_do_nothing(constraint="project_document_content_objects_pkey")
+            )
+        for batch in _batches(passage_values):
+            statement = pg_insert(passages).values(list(batch))
+            self._connection.execute(
+                statement.on_conflict_do_nothing(
+                    constraint="project_document_content_passages_pkey"
+                )
+            )
+        for batch in _batches(claim_values):
+            statement = pg_insert(content_observations).values(list(batch))
+            self._connection.execute(
+                statement.on_conflict_do_nothing(
+                    constraint="project_document_content_observations_pkey"
+                )
+            )
+
+    def insert_content_deltas(
+        self,
+        principal_id: str,
+        project_id: str,
+        admission_id: str,
+        rows: Sequence[DeltaRow],
+        version_keys: Sequence[str | None],
+    ) -> None:
+        """Store a generation's delta rows exactly as published, with their objects."""
+        context = capture_context(principal_id)
+        delta_values = [
+            principal_bound_values(
+                {
+                    "project_id": project_id,
+                    "admission_id": admission_id,
+                    "row_no": row.row_no,
+                    "operation": row.operation,
+                    "library_side": row.library,
+                    "drive_id": row.drive_id,
+                    "item_id": row.item_id,
+                    "source_etag": row.source_etag,
+                    "metadata_path": row.metadata_path,
+                    "metadata_sha256": row.metadata_sha256,
+                    "reason": row.reason,
+                    "version_key": key,
+                },
+                deltas,
+                context,
+            )
+            for row, key in zip(rows, version_keys, strict=True)
+        ]
+        for batch in _batches(delta_values):
+            self._connection.execute(deltas.insert(), list(batch))
+
+    def content_objects(
+        self, principal_id: str, project_id: str, version_keys: Iterable[str]
+    ) -> dict[str, KnownObject]:
+        """Stored objects by version key (the existing objects a delta binds by digest)."""
+        wanted = sorted(set(version_keys))
+        found: dict[str, KnownObject] = {}
+        for batch in _batches(wanted):
+            for row in self._connection.execute(
+                select(content_objects).where(
+                    self._mine(content_objects, principal_id, project_id),
+                    content_objects.c.version_key.in_(list(batch)),
+                )
+            ):
+                found[row.version_key] = KnownObject(
+                    version_key=row.version_key,
+                    metadata_path=row.metadata_path,
+                    metadata_sha256=row.metadata_sha256,
+                    identity=ObjectIdentity(row.drive_id, row.item_id, row.source_etag),
+                    source_sha256=row.source_sha256,
+                )
+        return found
+
+    def content_source_hashes(
+        self, principal_id: str, project_id: str, identities: Iterable[ObjectIdentity]
+    ) -> dict[ObjectIdentity, set[str]]:
+        """The source SHA-256 values stored objects record for each exact source version."""
+        wanted = sorted({(i.drive_id, i.item_id, i.source_etag) for i in identities})
+        found: dict[ObjectIdentity, set[str]] = {}
+        o = content_objects
+        for batch in _batches(wanted):
+            for row in self._connection.execute(
+                select(o.c.drive_id, o.c.item_id, o.c.source_etag, o.c.source_sha256).where(
+                    self._mine(o, principal_id, project_id),
+                    tuple_(o.c.drive_id, o.c.item_id, o.c.source_etag).in_(list(batch)),
+                )
+            ):
+                key = ObjectIdentity(row.drive_id, row.item_id, row.source_etag)
+                found.setdefault(key, set()).add(row.source_sha256)
+        return found
+
+    def observed_files(
+        self,
+        principal_id: str,
+        project_id: str,
+        admission_id: str,
+        identities: Iterable[ObjectIdentity],
+    ) -> set[ObjectIdentity]:
+        """Which exact source versions an INDEX admission observed as files."""
+        wanted = sorted({(i.drive_id, i.item_id, i.source_etag) for i in identities})
+        found: set[ObjectIdentity] = set()
+        o = observations
+        for batch in _batches(wanted):
+            for row in self._connection.execute(
+                select(o.c.drive_id, o.c.item_id, o.c.source_etag).where(
+                    self._mine(o, principal_id, project_id),
+                    o.c.admission_id == admission_id,
+                    o.c.item_kind == "file",
+                    tuple_(o.c.drive_id, o.c.item_id, o.c.source_etag).in_(list(batch)),
+                )
+            ):
+                found.add(ObjectIdentity(row.drive_id, row.item_id, row.source_etag))
+        return found
+
+    def _chain_position(self, principal_id: str, project_id: str, admission_id: str) -> int | None:
+        return self._connection.execute(
+            select(chain.c.position).where(
+                self._mine(chain, principal_id, project_id),
+                chain.c.admission_id == admission_id,
+            )
+        ).scalar_one_or_none()
+
+    def _activate_content(
+        self,
+        principal_id: str,
+        project_id: str,
+        head_admission_id: str | None,
+        expected_previous: str | None,
+        members: Sequence[str],
+        admission_id: str,
+        *,
+        pointer: PointerRef,
+        recheck: Callable[[], bool],
+        now: datetime,
+        partial: bool = False,
+    ) -> ActivationOutcome:
+        """Apply a validated chain of CONTENT generations and flip the CONTENT head.
+
+        `partial`: the members are the oldest prefix of a longer pending chain;
+        the head moves to the prefix's last generation (a valid historical state)
+        and no pointer is recorded on it, since the pointer names a later one.
+
+        Under the caller's lock and `FOR UPDATE` head row. A generation already
+        applied to the chain is older than the head (history only). Every member
+        must be newly stored (`dependency_only`) and the target must be the last.
+        The deltas are folded in chain order; the touched items' current content
+        projection is rebuilt in the same transaction. INDEX and ENRICHMENT heads
+        are never read for writing here.
+        """
+        if self._chain_position(principal_id, project_id, admission_id) is not None:
+            return ActivationOutcome.OLDER_THAN_ACTIVE
+        found = [self.admission_by_id(principal_id, project_id, m) for m in members]
+        records = [
+            r
+            for r in found
+            if r is not None
+            and r.kind is PublicationKind.CONTENT
+            and r.state is AdmissionState.DEPENDENCY_ONLY
+        ]
+        if (
+            members[-1] != admission_id
+            or len(set(members)) != len(members)
+            or len(records) != len(members)
+        ):
+            return ActivationOutcome.HEAD_CONFLICT
+        if not recheck():
+            return ActivationOutcome.POINTER_MOVED
+        target = records[-1]
+        flipped = self._connection.execute(
+            update(heads)
+            .where(
+                self._mine(heads, principal_id, project_id),
+                heads.c.kind == PublicationKind.CONTENT.value,
+                heads.c.active_publication_id.is_not_distinct_from(expected_previous),
+            )
+            .values(
+                active_admission_id=admission_id,
+                active_publication_id=target.publication_id,
+                previous_admission_id=head_admission_id,
+                activated_at=now,
+            )
+        )
+        if flipped.rowcount != 1:
+            return ActivationOutcome.HEAD_CONFLICT
+        position = 0
+        if head_admission_id is not None:
+            position = self._chain_position(principal_id, project_id, head_admission_id) or 0
+            self._connection.execute(
+                update(admissions)
+                .where(
+                    self._mine(admissions, principal_id, project_id),
+                    admissions.c.admission_id == head_admission_id,
+                )
+                .values(state=AdmissionState.HISTORICAL.value, retired_at=now)
+            )
+        context = capture_context(principal_id)
+        predecessor = head_admission_id
+        touched: set[str] = set()
+        withheld: set[tuple[str, str]] = set()
+        for record in records:
+            position += 1
+            self._connection.execute(
+                chain.insert().values(
+                    principal_bound_values(
+                        {
+                            "project_id": project_id,
+                            "admission_id": record.admission_id,
+                            "publication_id": record.publication_id,
+                            "position": position,
+                            "predecessor_admission_id": predecessor,
+                            "applied_at": now,
+                        },
+                        chain,
+                        context,
+                    )
+                )
+            )
+            folded, items_withheld = self._fold(principal_id, project_id, record.admission_id, now)
+            touched |= folded
+            withheld |= items_withheld
+            last = record.admission_id == admission_id
+            values: dict[str, object] = {
+                "state": (AdmissionState.ACTIVE if last else AdmissionState.HISTORICAL).value,
+                "activated_at": now,
+                "retired_at": None if last else now,
+                "predecessor_admission_id": predecessor,
+            }
+            if last and not partial:
+                values.update(
+                    pointer_path=pointer.path,
+                    pointer_version=pointer.version,
+                    pointer_sha256=pointer.sha256,
+                    committed_utc=pointer.committed_utc,
+                    previous_publication_id=pointer.previous_publication_id,
+                )
+            self._connection.execute(
+                update(admissions)
+                .where(
+                    self._mine(admissions, principal_id, project_id),
+                    admissions.c.admission_id == record.admission_id,
+                )
+                .values(**values)
+            )
+            if position % CHECKPOINT_INTERVAL == 0:
+                self._write_checkpoint(
+                    principal_id,
+                    project_id,
+                    record.admission_id,
+                    position,
+                    now,
+                    verify=position % (CHECKPOINT_INTERVAL * CHECKPOINT_VERIFY_EVERY) == 0,
+                )
+            predecessor = record.admission_id
+        if withheld:
+            # A producer withholding moves the item out of the INDEX projections too.
+            self._rejoin(principal_id, project_id)
+            self._rebuild_current(principal_id, project_id)
+        keys = withheld | {
+            (row.drive_id, row.item_id)
+            for batch in _batches(sorted(touched))
+            for row in self._connection.execute(
+                select(content_objects.c.drive_id, content_objects.c.item_id).where(
+                    self._mine(content_objects, principal_id, project_id),
+                    content_objects.c.version_key.in_(list(batch)),
+                )
+            )
+        }
+        self._rebuild_content_current(principal_id, project_id, keys)
+        return ActivationOutcome.ACTIVATED
+
+    def _resolved_rows(
+        self, principal_id: str, project_id: str, admission_id: str
+    ) -> list[ResolvedRow]:
+        return [
+            ResolvedRow(
+                row_no=row.row_no,
+                operation=row.operation,
+                identity=ObjectIdentity(row.drive_id, row.item_id, row.source_etag),
+                version_key=row.version_key,
+                reason=row.reason,
+            )
+            for row in self._connection.execute(
+                select(deltas)
+                .where(
+                    self._mine(deltas, principal_id, project_id),
+                    deltas.c.admission_id == admission_id,
+                )
+                .order_by(deltas.c.row_no)
+            )
+        ]
+
+    def _identities(
+        self, principal_id: str, project_id: str, rows: Sequence[ResolvedRow]
+    ) -> dict[str, ObjectIdentity]:
+        """Every stored object a delta's rows can reach: named, or of a named source version."""
+        named = sorted({row.version_key for row in rows if row.version_key is not None})
+        versions = sorted(
+            {
+                (row.identity.drive_id, row.identity.item_id, row.identity.source_etag)
+                for row in rows
+                if row.version_key is None
+            }
+        )
+        o = content_objects
+        found: dict[str, ObjectIdentity] = {}
+        for batch in _batches(named):
+            for row in self._connection.execute(
+                select(o.c.version_key, o.c.drive_id, o.c.item_id, o.c.source_etag).where(
+                    self._mine(o, principal_id, project_id), o.c.version_key.in_(list(batch))
+                )
+            ):
+                found[row.version_key] = ObjectIdentity(row.drive_id, row.item_id, row.source_etag)
+        for version_batch in _batches(versions):
+            for row in self._connection.execute(
+                select(o.c.version_key, o.c.drive_id, o.c.item_id, o.c.source_etag).where(
+                    self._mine(o, principal_id, project_id),
+                    tuple_(o.c.drive_id, o.c.item_id, o.c.source_etag).in_(list(version_batch)),
+                )
+            ):
+                found[row.version_key] = ObjectIdentity(row.drive_id, row.item_id, row.source_etag)
+        return found
+
+    def _states(
+        self, principal_id: str, project_id: str, version_keys: Iterable[str] | None = None
+    ) -> dict[str, ObjectState]:
+        statement = select(states).where(self._mine(states, principal_id, project_id))
+        rows: list[Row[Any]] = []
+        if version_keys is None:
+            rows = list(self._connection.execute(statement))
+        else:
+            for batch in _batches(sorted(set(version_keys))):
+                rows.extend(
+                    self._connection.execute(statement.where(states.c.version_key.in_(list(batch))))
+                )
+        return {
+            row.version_key: ObjectState(
+                ObjectStatus(row.status), row.admission_id, row.row_no, row.reason
+            )
+            for row in rows
+        }
+
+    def _fold(
+        self, principal_id: str, project_id: str, admission_id: str, now: datetime
+    ) -> tuple[set[str], set[tuple[str, str]]]:
+        """Apply one stored delta to the stored states (bounded to the objects it reaches).
+
+        Returns the objects whose record changed and the items an invalidation
+        `reason` withheld (`content.withholding`): those are recorded sticky in
+        `project_document_content_withheld`; `access_revoked` / `out_of_scope`
+        also set the item's sticky presence, exactly as an operator `withhold`.
+        """
+        rows = self._resolved_rows(principal_id, project_id, admission_id)
+        identities = self._identities(principal_id, project_id, rows)
+        state = self._states(principal_id, project_id, identities)
+        touched = apply_delta(state, identities, rows, admission_id)
+        self._write_states(principal_id, project_id, {k: state[k] for k in touched}, now)
+        withheld: set[tuple[str, str]] = set()
+        context = capture_context(principal_id)
+        for row in rows:
+            kind = withholding(row.reason) if row.operation == "invalidate" else None
+            if kind is None:
+                continue
+            key = (row.identity.drive_id, row.identity.item_id)
+            withheld.add(key)
+            self._connection.execute(
+                pg_insert(content_withheld)
+                .values(
+                    principal_bound_values(
+                        {
+                            "project_id": project_id,
+                            "drive_id": key[0],
+                            "item_id": key[1],
+                            "withholding": kind,
+                            "admission_id": admission_id,
+                            "row_no": row.row_no,
+                            "withheld_at": now,
+                        },
+                        content_withheld,
+                        context,
+                    )
+                )
+                .on_conflict_do_nothing(constraint="project_document_content_withheld_pkey")
+            )
+            if kind in WITHHOLD_PRESENCE:
+                self._connection.execute(
+                    update(items)
+                    .where(
+                        self._mine(items, principal_id, project_id),
+                        items.c.drive_id == key[0],
+                        items.c.item_id == key[1],
+                    )
+                    .values(presence=kind, presence_changed_at=now, updated_at=now)
+                )
+        return touched, withheld
+
+    def _write_states(
+        self,
+        principal_id: str,
+        project_id: str,
+        records: dict[str, ObjectState],
+        now: datetime,
+    ) -> None:
+        context = capture_context(principal_id)
+        values = [
+            principal_bound_values(
+                {
+                    "project_id": project_id,
+                    "version_key": key,
+                    "status": value.status.value,
+                    "admission_id": value.admission_id,
+                    "row_no": value.row_no,
+                    "reason": value.reason,
+                    "updated_at": now,
+                },
+                states,
+                context,
+            )
+            for key, value in sorted(records.items())
+        ]
+        for batch in _batches(values):
+            statement = pg_insert(states).values(list(batch))
+            self._connection.execute(
+                statement.on_conflict_do_update(
+                    constraint="project_document_content_states_pkey",
+                    set_={
+                        "status": statement.excluded.status,
+                        "admission_id": statement.excluded.admission_id,
+                        "row_no": statement.excluded.row_no,
+                        "reason": statement.excluded.reason,
+                        "updated_at": statement.excluded.updated_at,
+                    },
+                )
+            )
+
+    def _rebuild_content_current(
+        self,
+        principal_id: str,
+        project_id: str,
+        keys: set[tuple[str, str]] | None = None,
+    ) -> None:
+        """Rebuild the current content projection (all of it, or the items in `keys`).
+
+        Eligible: a `valid` object whose exact source version is the active
+        INDEX's observation of a live, unconflicted file whose item is `current`
+        and was last seen in that INDEX. Every eligible variant is kept; per item
+        they rank by coverage (best first), then the most recent chain record,
+        then version key, and rank 1 is `selected`. Nothing is eligible while the
+        CONTENT kind is disabled, or for an item a producer invalidation withheld.
+        """
+        if keys is not None and not keys:
+            return
+        scope = self._mine(content_current, principal_id, project_id)
+        key_batches: list[list[tuple[str, str]] | None] = (
+            [None] if keys is None else [list(b) for b in _batches(sorted(keys))]
+        )
+        for batch in key_batches:
+            where = (
+                scope
+                if batch is None
+                else and_(
+                    scope,
+                    tuple_(content_current.c.drive_id, content_current.c.item_id).in_(batch),
+                )
+            )
+            self._connection.execute(content_current.delete().where(where))
+        index_head = self.head(principal_id, project_id, PublicationKind.INDEX)
+        if index_head is None or index_head.active_admission_id is None:
+            return
+        if not self._content_enabled(principal_id, project_id):
+            return
+        s, ob, o, i, a, c = states, content_objects, observations, items, admissions, chain
+        rank = (
+            func.row_number()
+            .over(
+                partition_by=(ob.c.drive_id, ob.c.item_id),
+                order_by=(
+                    case(
+                        *((ob.c.coverage == name, rank) for name, rank in COVERAGE_RANK.items()),
+                        else_=len(COVERAGE_RANK),
+                    ),
+                    c.c.position.desc(),
+                    s.c.row_no.desc(),
+                    ob.c.version_key,
+                ),
+            )
+            .label("variant_rank")
+        )
+        for batch in key_batches:
+            conditions = [
+                self._mine(s, principal_id, project_id),
+                s.c.status == ObjectStatus.VALID.value,
+                o.c.admission_id == index_head.active_admission_id,
+                o.c.item_kind == "file",
+                o.c.match_status == LIVE,
+                o.c.etag_conflict.is_(False),
+                i.c.presence == Presence.CURRENT.value,
+                i.c.last_seen_admission_id == o.c.admission_id,
+                ~self._withheld(ob),
+            ]
+            if batch is not None:
+                conditions.append(tuple_(ob.c.drive_id, ob.c.item_id).in_(batch))
+            ranked = (
+                select(
+                    s.c.principal_id,
+                    s.c.project_id,
+                    ob.c.drive_id,
+                    ob.c.item_id,
+                    ob.c.version_key,
+                    ob.c.library_side,
+                    ob.c.source_etag,
+                    ob.c.extraction_profile,
+                    ob.c.extractor_version,
+                    ob.c.coverage,
+                    rank,
+                    o.c.admission_id.label("index_admission_id"),
+                    literal(index_head.active_publication_id).label("index_publication_id"),
+                    s.c.admission_id.label("content_admission_id"),
+                    a.c.publication_id.label("content_publication_id"),
+                )
+                .select_from(
+                    s.join(
+                        ob,
+                        and_(
+                            matching_partition_criterion(s, ob),
+                            ob.c.project_id == s.c.project_id,
+                            ob.c.version_key == s.c.version_key,
+                        ),
+                    )
+                    .join(
+                        o,
+                        and_(
+                            matching_partition_criterion(ob, o),
+                            o.c.project_id == ob.c.project_id,
+                            o.c.drive_id == ob.c.drive_id,
+                            o.c.item_id == ob.c.item_id,
+                            o.c.source_etag == ob.c.source_etag,
+                        ),
+                    )
+                    .join(
+                        i,
+                        and_(
+                            matching_partition_criterion(o, i),
+                            i.c.project_id == o.c.project_id,
+                            i.c.drive_id == o.c.drive_id,
+                            i.c.item_id == o.c.item_id,
+                        ),
+                    )
+                    .join(
+                        a,
+                        and_(
+                            matching_partition_criterion(s, a),
+                            a.c.project_id == s.c.project_id,
+                            a.c.admission_id == s.c.admission_id,
+                        ),
+                    )
+                    .join(
+                        c,
+                        and_(
+                            matching_partition_criterion(s, c),
+                            c.c.project_id == s.c.project_id,
+                            c.c.admission_id == s.c.admission_id,
+                        ),
+                    )
+                )
+                .where(*conditions)
+                .subquery()
+            )
+            columns = [
+                "principal_id",
+                "project_id",
+                "drive_id",
+                "item_id",
+                "version_key",
+                "library_side",
+                "source_etag",
+                "extraction_profile",
+                "extractor_version",
+                "coverage",
+                "variant_rank",
+                "selected",
+                "index_admission_id",
+                "index_publication_id",
+                "content_admission_id",
+                "content_publication_id",
+            ]
+            source = select(
+                ranked.c.principal_id,
+                ranked.c.project_id,
+                ranked.c.drive_id,
+                ranked.c.item_id,
+                ranked.c.version_key,
+                ranked.c.library_side,
+                ranked.c.source_etag,
+                ranked.c.extraction_profile,
+                ranked.c.extractor_version,
+                ranked.c.coverage,
+                ranked.c.variant_rank,
+                ranked.c.variant_rank == 1,
+                ranked.c.index_admission_id,
+                ranked.c.index_publication_id,
+                ranked.c.content_admission_id,
+                ranked.c.content_publication_id,
+            )
+            self._connection.execute(content_current.insert().from_select(columns, source))
+
+    def _content_enabled(self, principal_id: str, project_id: str) -> bool:
+        return bool(
+            self._connection.execute(
+                select(kind_states.c.enabled).where(
+                    self._mine(kind_states, principal_id, project_id),
+                    kind_states.c.kind == PublicationKind.CONTENT.value,
+                )
+            ).scalar_one_or_none()
+        )
+
+    def _withheld(self, objects: Table) -> ColumnElement[bool]:
+        """EXISTS a producer withholding of `objects`' item (correlated)."""
+        w = content_withheld
+        return (
+            select(w.c.item_id)
+            .where(
+                matching_partition_criterion(w, objects),
+                w.c.project_id == objects.c.project_id,
+                w.c.drive_id == objects.c.drive_id,
+                w.c.item_id == objects.c.item_id,
+            )
+            .exists()
+        )
+
+    def withhold(
+        self,
+        principal_id: str,
+        project_id: str,
+        drive_id: str,
+        item_id: str,
+        presence: str,
+        now: datetime,
+    ) -> bool:
+        """An operator withholding (`access_revoked` / `out_of_scope`) of one item.
+
+        Sticky: no later observation makes the item current again. In the same
+        transaction the item leaves the current projection and the current
+        content projection, and the active enrichment is rejoined.
+        """
+        if presence not in WITHHOLD_PRESENCE:
+            raise ValueError("not a withholding presence")
+        self._lock(principal_id, project_id)
+        result = self._connection.execute(
+            update(items)
+            .where(
+                self._mine(items, principal_id, project_id),
+                items.c.drive_id == drive_id,
+                items.c.item_id == item_id,
+            )
+            .values(presence=presence, presence_changed_at=now, updated_at=now)
+        )
+        if result.rowcount != 1:
+            return False
+        self._rejoin(principal_id, project_id)
+        self._rebuild_current(principal_id, project_id)
+        self._rebuild_content_current(principal_id, project_id, {(drive_id, item_id)})
+        return True
+
+    # --- CONTENT checkpoints and replay ---------------------------------------
+
+    def _write_checkpoint(
+        self,
+        principal_id: str,
+        project_id: str,
+        admission_id: str,
+        position: int,
+        now: datetime,
+        *,
+        verify: bool,
+    ) -> None:
+        """Snapshot the incremental states at `position`.
+
+        `verify`: the snapshot must first equal a full replay of the chain up to
+        here (independence: a checkpoint never launders a drifted incremental
+        state); a mismatch raises `CheckpointCorruptError` and writes nothing.
+        """
+        context = capture_context(principal_id)
+        state = self._states(principal_id, project_id)
+        if verify and state != self.replay_content(principal_id, project_id, from_checkpoint=False):
+            raise CheckpointCorruptError("checkpoint_replay_mismatch")
+        self._connection.execute(
+            checkpoints.insert().values(
+                principal_bound_values(
+                    {
+                        "project_id": project_id,
+                        "admission_id": admission_id,
+                        "position": position,
+                        "object_count": len(state),
+                        "state_sha256": state_digest(state),
+                        "created_at": now,
+                    },
+                    checkpoints,
+                    context,
+                )
+            )
+        )
+        values = [
+            principal_bound_values(
+                {
+                    "project_id": project_id,
+                    "checkpoint_admission_id": admission_id,
+                    "version_key": key,
+                    "status": value.status.value,
+                    "admission_id": value.admission_id,
+                    "row_no": value.row_no,
+                    "reason": value.reason,
+                },
+                checkpoint_states,
+                context,
+            )
+            for key, value in sorted(state.items())
+        ]
+        for batch in _batches(values):
+            self._connection.execute(checkpoint_states.insert(), list(batch))
+
+    def checkpoint(self, principal_id: str, project_id: str, now: datetime) -> str | None:
+        """Write a native checkpoint at the CONTENT head now (idempotent); its admission id."""
+        self._lock(principal_id, project_id)
+        head = self._active(principal_id, project_id, PublicationKind.CONTENT)
+        if head is None:
+            return None
+        position = self._chain_position(principal_id, project_id, head)
+        exists = self._connection.execute(
+            select(checkpoints.c.admission_id).where(
+                self._mine(checkpoints, principal_id, project_id),
+                checkpoints.c.admission_id == head,
+            )
+        ).first()
+        if exists is None and position is not None:
+            self._write_checkpoint(principal_id, project_id, head, position, now, verify=True)
+        return head
+
+    def _chain(self, principal_id: str, project_id: str) -> list[Row[Any]]:
+        return list(
+            self._connection.execute(
+                select(chain)
+                .where(self._mine(chain, principal_id, project_id))
+                .order_by(chain.c.position)
+            )
+        )
+
+    def replay_content(
+        self, principal_id: str, project_id: str, *, from_checkpoint: bool
+    ) -> dict[str, ObjectState]:
+        """The fold of the stored chain: from the first link, or the latest verified checkpoint.
+
+        A checkpoint whose states do not hash to its recorded digest is refused
+        (`CheckpointCorruptError`), never silently used.
+        """
+        links = self._chain(principal_id, project_id)
+        state: dict[str, ObjectState] = {}
+        start = 0
+        if from_checkpoint:
+            latest = self._connection.execute(
+                select(checkpoints)
+                .where(self._mine(checkpoints, principal_id, project_id))
+                .order_by(checkpoints.c.position.desc())
+                .limit(1)
+            ).first()
+            if latest is not None:
+                for row in self._connection.execute(
+                    select(checkpoint_states).where(
+                        self._mine(checkpoint_states, principal_id, project_id),
+                        checkpoint_states.c.checkpoint_admission_id == latest.admission_id,
+                    )
+                ):
+                    state[row.version_key] = ObjectState(
+                        ObjectStatus(row.status), row.admission_id, row.row_no, row.reason
+                    )
+                if state_digest(state) != latest.state_sha256 or len(state) != latest.object_count:
+                    raise CheckpointCorruptError("checkpoint_corrupt")
+                start = latest.position
+        for link in links:
+            if link.position <= start:
+                continue
+            rows = self._resolved_rows(principal_id, project_id, link.admission_id)
+            identities = self._identities(principal_id, project_id, rows)
+            apply_delta(state, identities, rows, link.admission_id)
+        return state
+
+    def content_state(self, principal_id: str, project_id: str) -> dict[str, ObjectState]:
+        """The incrementally maintained latest record per object."""
+        return self._states(principal_id, project_id)
+
+    def rebuild_content(
+        self, principal_id: str, project_id: str, *, from_checkpoint: bool, now: datetime
+    ) -> int:
+        """Recovery: replace the stored states with a replay and rebuild current content."""
+        self._lock(principal_id, project_id)
+        replayed = self.replay_content(principal_id, project_id, from_checkpoint=from_checkpoint)
+        self._connection.execute(
+            states.delete().where(self._mine(states, principal_id, project_id))
+        )
+        self._write_states(principal_id, project_id, replayed, now)
+        self._rebuild_content_current(principal_id, project_id)
+        return len(replayed)
+
+    # --- CONTENT reads (internal; WP-PDI-3 exposes them) -----------------------
+
+    def current_passages(
+        self,
+        principal_id: str,
+        project_id: str,
+        *,
+        drive_id: str | None = None,
+        item_id: str | None = None,
+        selected_only: bool = True,
+        limit: int = 100,
+    ) -> list[PassageEvidence]:
+        """Current passages, guarded at query time independently of the projection.
+
+        Besides the projection row, the query re-requires the object's `valid`
+        record, the active INDEX head's live unconflicted observation of the exact
+        source eTag, the item's `current` presence and no producer withholding,
+        and an enabled CONTENT kind: a stale or withheld row left in the
+        projection still cannot be served.
+        """
+        if not self._content_enabled(principal_id, project_id):
+            return []
+        cc, ob, p, s, o, i, h = (
+            content_current,
+            content_objects,
+            passages,
+            states,
+            observations,
+            items,
+            heads,
+        )
+        conditions: list[ColumnElement[bool]] = [
+            self._mine(cc, principal_id, project_id),
+            s.c.status == ObjectStatus.VALID.value,
+            h.c.kind == PublicationKind.INDEX.value,
+            o.c.item_kind == "file",
+            o.c.match_status == LIVE,
+            o.c.etag_conflict.is_(False),
+            i.c.presence == Presence.CURRENT.value,
+            i.c.last_seen_admission_id == o.c.admission_id,
+            ~self._withheld(ob),
+        ]
+        if selected_only:
+            conditions.append(cc.c.selected.is_(True))
+        if drive_id is not None:
+            conditions.append(cc.c.drive_id == drive_id)
+        if item_id is not None:
+            conditions.append(cc.c.item_id == item_id)
+        statement = (
+            select(
+                cc.c.drive_id,
+                cc.c.item_id,
+                cc.c.library_side,
+                cc.c.source_etag,
+                cc.c.version_key,
+                cc.c.extraction_profile,
+                cc.c.extractor_version,
+                cc.c.coverage,
+                cc.c.selected,
+                cc.c.content_publication_id,
+                ob.c.source_sha256,
+                p.c.ordinal,
+                p.c.locator,
+                p.c.text,
+                p.c.extraction_method,
+                p.c.coverage.label("passage_coverage"),
+                h.c.active_publication_id.label("index_head"),
+            )
+            .select_from(
+                cc.join(
+                    ob,
+                    and_(
+                        matching_partition_criterion(cc, ob),
+                        ob.c.project_id == cc.c.project_id,
+                        ob.c.version_key == cc.c.version_key,
+                    ),
+                )
+                .join(
+                    p,
+                    and_(
+                        matching_partition_criterion(ob, p),
+                        p.c.project_id == ob.c.project_id,
+                        p.c.version_key == ob.c.version_key,
+                    ),
+                )
+                .join(
+                    s,
+                    and_(
+                        matching_partition_criterion(ob, s),
+                        s.c.project_id == ob.c.project_id,
+                        s.c.version_key == ob.c.version_key,
+                    ),
+                )
+                .join(
+                    h,
+                    and_(
+                        matching_partition_criterion(cc, h),
+                        h.c.project_id == cc.c.project_id,
+                    ),
+                )
+                .join(
+                    o,
+                    and_(
+                        matching_partition_criterion(cc, o),
+                        o.c.project_id == cc.c.project_id,
+                        o.c.admission_id == h.c.active_admission_id,
+                        o.c.drive_id == ob.c.drive_id,
+                        o.c.item_id == ob.c.item_id,
+                        o.c.source_etag == ob.c.source_etag,
+                    ),
+                )
+                .join(
+                    i,
+                    and_(
+                        matching_partition_criterion(o, i),
+                        i.c.project_id == o.c.project_id,
+                        i.c.drive_id == o.c.drive_id,
+                        i.c.item_id == o.c.item_id,
+                    ),
+                )
+            )
+            .where(*conditions)
+            .order_by(cc.c.drive_id, cc.c.item_id, cc.c.variant_rank, p.c.ordinal)
+            .limit(limit)
+        )
+        return [
+            PassageEvidence(
+                drive_id=row.drive_id,
+                item_id=row.item_id,
+                library_side=row.library_side,
+                source_etag=row.source_etag,
+                source_sha256=row.source_sha256,
+                version_key=row.version_key,
+                extraction_profile=row.extraction_profile,
+                extractor_version=row.extractor_version,
+                object_coverage=row.coverage,
+                ordinal=row.ordinal,
+                locator=row.locator,
+                text=row.text,
+                extraction_method=row.extraction_method,
+                passage_coverage=row.passage_coverage,
+                labels=(SOURCE_PASSAGE_AS_CAPTURED,),
+                selected_variant=row.selected,
+                content_publication_id=row.content_publication_id,
+                index_publication_id=row.index_head,
+            )
+            for row in self._connection.execute(statement)
+        ]
+
+    def historical_passages(
+        self, principal_id: str, project_id: str, version_key: str, *, limit: int = 100
+    ) -> list[PassageEvidence]:
+        """One object's passages by explicit request, labelled `historical`.
+
+        Still bound to current permission: an item an operator withheld
+        (`access_revoked` / `out_of_scope`) or a producer invalidation withheld
+        (`content.withholding`) answers nothing, and an object the producer
+        invalidated is not history either (ruling, corrective cycle 1). History
+        is a valid object that is no longer current (its source version moved on).
+        """
+        ob, p, i, a = content_objects, passages, items, admissions
+        invalidated = (
+            select(states.c.version_key)
+            .where(
+                matching_partition_criterion(states, ob),
+                states.c.project_id == ob.c.project_id,
+                states.c.version_key == ob.c.version_key,
+                states.c.status == ObjectStatus.INVALIDATED.value,
+            )
+            .exists()
+        )
+        statement = (
+            select(
+                ob.c.drive_id,
+                ob.c.item_id,
+                ob.c.library_side,
+                ob.c.source_etag,
+                ob.c.source_sha256,
+                ob.c.version_key,
+                ob.c.extraction_profile,
+                ob.c.extractor_version,
+                ob.c.coverage,
+                p.c.ordinal,
+                p.c.locator,
+                p.c.text,
+                p.c.extraction_method,
+                p.c.coverage.label("passage_coverage"),
+                a.c.publication_id.label("content_publication_id"),
+            )
+            .select_from(
+                ob.join(
+                    p,
+                    and_(
+                        matching_partition_criterion(ob, p),
+                        p.c.project_id == ob.c.project_id,
+                        p.c.version_key == ob.c.version_key,
+                    ),
+                )
+                .join(
+                    i,
+                    and_(
+                        matching_partition_criterion(ob, i),
+                        i.c.project_id == ob.c.project_id,
+                        i.c.drive_id == ob.c.drive_id,
+                        i.c.item_id == ob.c.item_id,
+                    ),
+                )
+                .join(
+                    a,
+                    and_(
+                        matching_partition_criterion(ob, a),
+                        a.c.project_id == ob.c.project_id,
+                        a.c.admission_id == ob.c.admission_id,
+                    ),
+                )
+            )
+            .where(
+                self._mine(ob, principal_id, project_id),
+                ob.c.version_key == version_key,
+                i.c.presence.not_in(sorted(WITHHOLD_PRESENCE)),
+                ~invalidated,
+                ~self._withheld(ob),
+            )
+            .order_by(p.c.ordinal)
+            .limit(limit)
+        )
+        return [
+            PassageEvidence(
+                drive_id=row.drive_id,
+                item_id=row.item_id,
+                library_side=row.library_side,
+                source_etag=row.source_etag,
+                source_sha256=row.source_sha256,
+                version_key=row.version_key,
+                extraction_profile=row.extraction_profile,
+                extractor_version=row.extractor_version,
+                object_coverage=row.coverage,
+                ordinal=row.ordinal,
+                locator=row.locator,
+                text=row.text,
+                extraction_method=row.extraction_method,
+                passage_coverage=row.passage_coverage,
+                labels=(SOURCE_PASSAGE_AS_CAPTURED, HISTORICAL),
+                selected_variant=False,
+                content_publication_id=row.content_publication_id,
+                index_publication_id=None,
+            )
+            for row in self._connection.execute(statement)
+        ]
+
+    def content_status(self, principal_id: str, project_id: str) -> ContentStatus:
+        """CONTENT head, chain depth, object, current and coverage figures (counts only)."""
+        head = self.head(principal_id, project_id, PublicationKind.CONTENT)
+        head_id = None if head is None else head.active_admission_id
+        depth = (
+            0 if head_id is None else self._chain_position(principal_id, project_id, head_id) or 0
+        )
+        checkpoint_depth = self._connection.execute(
+            select(func.max(checkpoints.c.position)).where(
+                self._mine(checkpoints, principal_id, project_id)
+            )
+        ).scalar_one()
+        by_status: dict[str, int] = {
+            row[0]: int(row[1])
+            for row in self._connection.execute(
+                select(states.c.status, func.count())
+                .where(self._mine(states, principal_id, project_id))
+                .group_by(states.c.status)
+            )
+        }
+        objects_total = int(
+            self._connection.execute(
+                select(func.count())
+                .select_from(content_objects)
+                .where(self._mine(content_objects, principal_id, project_id))
+            ).scalar_one()
+        )
+        cc = content_current
+        current_rows = self._connection.execute(
+            select(
+                func.count(),
+                func.count(func.distinct(tuple_(cc.c.drive_id, cc.c.item_id))),
+            ).where(self._mine(cc, principal_id, project_id))
+        ).one()
+        coverage = {
+            name: int(count)
+            for name, count in self._connection.execute(
+                select(cc.c.coverage, func.count())
+                .where(self._mine(cc, principal_id, project_id), cc.c.selected.is_(True))
+                .group_by(cc.c.coverage)
+            )
+        }
+        current_passages = int(
+            self._connection.execute(
+                select(func.count())
+                .select_from(
+                    cc.join(
+                        passages,
+                        and_(
+                            matching_partition_criterion(cc, passages),
+                            passages.c.project_id == cc.c.project_id,
+                            passages.c.version_key == cc.c.version_key,
+                        ),
+                    )
+                )
+                .where(self._mine(cc, principal_id, project_id), cc.c.selected.is_(True))
+            ).scalar_one()
+        )
+        index_id = self._active(principal_id, project_id, PublicationKind.INDEX)
+        s, ob, o = states, content_objects, observations
+        current_version = (
+            select(o.c.drive_id)
+            .where(
+                matching_partition_criterion(o, ob),
+                o.c.project_id == ob.c.project_id,
+                o.c.admission_id == literal(index_id),
+                o.c.drive_id == ob.c.drive_id,
+                o.c.item_id == ob.c.item_id,
+                o.c.source_etag == ob.c.source_etag,
+            )
+            .exists()
+        )
+        stale = int(
+            self._connection.execute(
+                select(func.count())
+                .select_from(
+                    s.join(
+                        ob,
+                        and_(
+                            matching_partition_criterion(s, ob),
+                            ob.c.project_id == s.c.project_id,
+                            ob.c.version_key == s.c.version_key,
+                        ),
+                    )
+                )
+                .where(
+                    self._mine(s, principal_id, project_id),
+                    s.c.status == ObjectStatus.VALID.value,
+                    ~current_version,
+                )
+            ).scalar_one()
+        )
+        return ContentStatus(
+            head_publication_id=None if head is None else head.active_publication_id,
+            chain_depth=depth,
+            checkpoint_depth=checkpoint_depth,
+            objects=objects_total,
+            objects_valid=int(by_status.get(ObjectStatus.VALID.value, 0)),
+            objects_invalidated=int(by_status.get(ObjectStatus.INVALIDATED.value, 0)),
+            current_items=int(current_rows[1]),
+            current_variants=int(current_rows[0]),
+            current_passages=current_passages,
+            stale_objects=stale,
+            coverage=coverage,
+        )
 
     # --- reads ----------------------------------------------------------------
 

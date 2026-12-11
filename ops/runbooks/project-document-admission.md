@@ -64,6 +64,9 @@ Only `current_content` and `current_path_fallback` enrichment rows reach
 | `MY_PA_PDI_ADMISSION_POLL_SECONDS` | `900` | poll interval (60..86400); also the backoff base |
 | `MY_PA_PDI_ADMISSION_MAX_UNITS` | `20` | (project, kind) units per pass |
 | `MY_PA_PDI_ADMISSION_MAX_ARTIFACT_BYTES` | `134217728` | the largest single artifact read |
+| `MY_PA_PDI_ADMISSION_MAX_UNIT_BYTES` | `536870912` | bytes one unit reads per pass (1 MiB..8 GiB); a CONTENT chain over it is admitted as its oldest prefix that fits |
+| `MY_PA_PDI_ADMISSION_MAX_CHAIN_DEPTH` | `1024` | unadmitted CONTENT generations one chain walk resolves (1..100000) |
+| `MY_PA_PDI_ADMISSION_CONTENT_GENERATIONS_PER_PASS` | `16` | CONTENT generations one pass admits (1..1000); a longer pending chain converges over several passes (`content_advanced`) |
 
 The step uses the same files workspace settings as the other cycles steps. A
 misconfigured root disables only this step and logs `pdi_admission.disabled`.

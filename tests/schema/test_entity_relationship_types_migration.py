@@ -512,6 +512,16 @@ def test_downgrading_one_step_removes_exactly_this_table_and_restores_the_origin
         "project_document_items",
         "project_document_enrichment_rows",
         "project_document_current",
+        "project_document_content_objects",
+        "project_document_content_passages",
+        "project_document_content_observations",
+        "project_document_content_deltas",
+        "project_document_content_chain",
+        "project_document_content_states",
+        "project_document_content_checkpoints",
+        "project_document_content_checkpoint_states",
+        "project_document_content_withheld",
+        "project_document_content_current",
     }
     # The rest of the entity plane survives the downgrade of this revision alone.
     assert {

@@ -55,6 +55,7 @@ from my_pa.bootstrap.communications_ingest import ingest_workspace_stores
 from my_pa.bootstrap.gateway import local_principal
 from my_pa.bootstrap.settings import Settings, load_settings
 from my_pa.domain.common.time import utc_now
+from my_pa.domain.project_documents.content import ContentLimits
 from my_pa.domain.project_documents.contract import PublicationKind
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.jobs.cycle_scheduler import advisory_lock_key, single_flight
@@ -63,6 +64,7 @@ from my_pa.infrastructure.persistence.project_documents import SqlProjectDocumen
 __all__ = [
     "PDI_ADMISSION_LOCK_KEY",
     "ProjectDocumentStoreError",
+    "admission_settings",
     "main",
     "project_document_admission",
     "project_document_sessions",
@@ -105,12 +107,22 @@ def project_document_admission(
     return ProjectDocumentAdmission(
         stores=ingest_workspace_stores(settings, engine, eager=eager),
         sessions=project_document_sessions(engine),
-        settings=AdmissionSettings(
-            max_artifact_bytes=settings.pdi_admission_max_artifact_bytes,
-            max_units=settings.pdi_admission_max_units,
-            retry_base_seconds=settings.pdi_admission_poll_seconds,
-        ),
+        settings=admission_settings(settings),
         clock=clock,
+    )
+
+
+def admission_settings(settings: Settings) -> AdmissionSettings:
+    """The admission bounds from the `MY_PA_PDI_ADMISSION_*` settings."""
+    return AdmissionSettings(
+        max_artifact_bytes=settings.pdi_admission_max_artifact_bytes,
+        max_unit_bytes=settings.pdi_admission_max_unit_bytes,
+        max_units=settings.pdi_admission_max_units,
+        retry_base_seconds=settings.pdi_admission_poll_seconds,
+        content=ContentLimits(
+            max_chain_depth=settings.pdi_admission_max_chain_depth,
+            generations_per_pass=settings.pdi_admission_content_generations_per_pass,
+        ),
     )
 
 
@@ -134,6 +146,7 @@ def status_payload(status: ProjectStatus) -> dict[str, object]:
         "current_join": coverage(status.current_join),
         "current_files": status.current_files,
         "presence": dict(sorted(status.presence.items())),
+        "content": coverage(status.content),
     }
 
 

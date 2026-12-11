@@ -1,9 +1,10 @@
 """The values the admission service hands the catalog store, and what it reads back.
 
 Kind-generic on purpose: a validated generation is a kind, its envelope
-references, its counts and the parsed rows of that kind. WP-PDI-2 adds a CONTENT
-payload beside `index_rows` and `enrichment_rows` without changing the shape of
-the rest.
+references, its counts and the parsed rows of that kind. A CONTENT generation
+(WP-PDI-2) carries its `content` payload beside `index_rows` and
+`enrichment_rows`: the validated delta rows, the objects it newly introduces and
+its chain predecessor.
 
 **State vocabulary** (PDI-PLAT-03, kept distinct):
 
@@ -24,6 +25,12 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 
+from my_pa.domain.project_documents.content import (
+    Classification,
+    ContentMetadata,
+    ObjectIdentity,
+    Passage,
+)
 from my_pa.domain.project_documents.contract import (
     EnrichmentCategory,
     EnrichmentRow,
@@ -36,9 +43,13 @@ __all__ = [
     "ActivationOutcome",
     "AdmissionRecord",
     "AdmissionState",
+    "ContentObject",
+    "ContentStatus",
     "CoverageCounts",
     "Head",
     "KindState",
+    "KnownObject",
+    "PassageEvidence",
     "PointerRef",
     "PointerState",
     "Registration",
@@ -146,6 +157,80 @@ class PointerRef:
     committed_utc: datetime
     #: The producer's declared predecessor (recorded, not trusted as a chain).
     previous_publication_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ContentObject:
+    """One content object a CONTENT generation newly introduces, every byte validated."""
+
+    metadata: ContentMetadata
+    metadata_path: str
+    metadata_sha256: str
+    metadata_bytes: int
+    passages: tuple[Passage, ...]
+    classification: Classification | None
+    classification_sha256: str | None
+    #: The INDEX admission the generation was captured against (provenance FK).
+    capture_index_publication_id: str
+
+    @property
+    def modalities(self) -> tuple[str, ...]:
+        return tuple(sorted({passage.extraction_method for passage in self.passages}))
+
+
+@dataclass(frozen=True, slots=True)
+class KnownObject:
+    """An object already stored (or introduced earlier in the same chain walk)."""
+
+    version_key: str
+    metadata_path: str
+    metadata_sha256: str
+    identity: ObjectIdentity
+    source_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class PassageEvidence:
+    """One passage served from the catalog, with its exact provenance and labels."""
+
+    drive_id: str
+    item_id: str
+    library_side: str
+    source_etag: str
+    source_sha256: str
+    version_key: str
+    extraction_profile: str
+    extractor_version: str
+    object_coverage: str
+    ordinal: int
+    locator: str
+    text: str
+    extraction_method: str
+    passage_coverage: str
+    #: `source_passage_as_captured`, and `historical` for an explicit historical read.
+    labels: tuple[str, ...]
+    selected_variant: bool
+    content_publication_id: str
+    index_publication_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ContentStatus:
+    """CONTENT head, chain, coverage and current-eligibility figures (WP-PDI-3 exposes it)."""
+
+    head_publication_id: str | None
+    chain_depth: int
+    checkpoint_depth: int | None
+    objects: int
+    objects_valid: int
+    objects_invalidated: int
+    current_items: int
+    current_variants: int
+    current_passages: int
+    #: Valid objects whose source version is not the active INDEX's (never current).
+    stale_objects: int
+    #: Selected current variants per coverage state.
+    coverage: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

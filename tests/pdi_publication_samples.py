@@ -1,4 +1,4 @@
-"""SYNTHETIC PDI-PUB v1.0.0 publication trees for the WP-PDI-1 tests.
+"""SYNTHETIC PDI-PUB v1.0.0 publication trees for the WP-PDI-1 and WP-PDI-2 tests.
 
 Every value written here is synthetic: invented drives, ids, paths, names and
 eTags under a made-up project. No byte comes from a real producer publication
@@ -12,11 +12,21 @@ way the producer's publisher lays them out: immutable
 its artifacts, and a small `<KIND>/CURRENT/publication.json` pointer committed
 last. Envelope counts are computed with the domain's own count functions, so a
 test that wants a *wrong* count edits the bytes after the fact.
+
+CONTENT (WP-PDI-2): `content_object` writes one immutable object folder
+(`CONTENT/LIBRARIES/<side>/<item-segment>/<version_key>/`) with its metadata,
+a deterministic gzip of its passages and an optional classification, keyed by
+the domain's `content.version_key` / `content.payload_sha256` (themselves
+proven equal to the PDI-PUB package formulas by the unit tests); `content`
+writes one `CONTENT/PUBLICATIONS/<cnt_>/` generation (delta, envelope, registry
+copy) and `point(CONTENT, ...)` commits `CONTENT/manifest.json`. Every passage
+text, item id, eTag and hash is synthetic.
 """
 
 from __future__ import annotations
 
 import csv
+import gzip
 import hashlib
 import io
 import json
@@ -25,6 +35,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
+from my_pa.domain.project_documents import content as content_domain
+from my_pa.domain.project_documents.consumer_interpretation import content_object_dir
 from my_pa.domain.project_documents.contract import (
     ENRICHMENT_HEADER,
     INDEX_HEADER,
@@ -43,7 +55,17 @@ SITE_URL: Final = "https://mosscm.sharepoint.com/sites/SyntheticProject"
 DRIVES: Final = {"Team": "b!synthetic-team-drive", "Shared": "b!synthetic-shared-drive"}
 LIBRARY: Final = {"Team": "Synthetic Team Library", "Shared": "Synthetic Shared Library"}
 PREFIX: Final = {"Team": "TST_Team", "Shared": "TST_Shared"}
-KIND_DIR: Final = {PublicationKind.INDEX: "INDEX", PublicationKind.ENRICHMENT: "ENRICHMENT"}
+KIND_DIR: Final = {
+    PublicationKind.INDEX: "INDEX",
+    PublicationKind.ENRICHMENT: "ENRICHMENT",
+    PublicationKind.CONTENT: "CONTENT",
+}
+#: Each kind's current pointer, relative to the project root.
+POINTER: Final = {
+    PublicationKind.INDEX: "INDEX/CURRENT/publication.json",
+    PublicationKind.ENRICHMENT: "ENRICHMENT/CURRENT/publication.json",
+    PublicationKind.CONTENT: "CONTENT/manifest.json",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +94,69 @@ class Enrichment:
     keywords: str = "synthetic keyword"
 
 
+@dataclass(frozen=True, slots=True)
+class ContentObject:
+    """One synthetic content object as written: what a delta row and an envelope need."""
+
+    side: str
+    item_id: str
+    etag: str
+    source_sha256: str
+    version_key: str
+    drive_id: str
+    directory: str
+    #: logical name -> (bytes, sha256, rows)
+    files: Mapping[str, tuple[int, str, int | None]]
+
+    @property
+    def metadata_path(self) -> str:
+        return f"CONTENT/{self.directory}/metadata.json"
+
+    @property
+    def metadata_sha256(self) -> str:
+        return self.files[f"{self.directory}/metadata.json"][1]
+
+    def upsert(self) -> dict[str, object]:
+        return {
+            "operation": "upsert",
+            "library": self.side,
+            "drive_id": self.drive_id,
+            "item_id": self.item_id,
+            "source_etag": self.etag,
+            "metadata_path": self.metadata_path,
+            "metadata_sha256": self.metadata_sha256,
+            "reason": None,
+        }
+
+    def invalidate(self, reason: str = "synthetic re-extraction") -> dict[str, object]:
+        return {**self.upsert(), "operation": "invalidate", "reason": reason}
+
+
+def invalidate_version(side: str, item_id: str, etag: str, reason: str) -> dict[str, object]:
+    """A whole-source-version invalidation row (no object named)."""
+    return {
+        "operation": "invalidate",
+        "library": side,
+        "drive_id": DRIVES[side],
+        "item_id": item_id,
+        "source_etag": etag,
+        "metadata_path": None,
+        "metadata_sha256": None,
+        "reason": reason,
+    }
+
+
+def deterministic_gzip(data: bytes) -> bytes:
+    """A single-member gzip with `mtime` 0 (what the producer writes)."""
+    return gzip.compress(data, compresslevel=9, mtime=0)
+
+
+def jsonl(records: Sequence[object]) -> bytes:
+    return b"".join(
+        json.dumps(r, sort_keys=True, ensure_ascii=False).encode() + b"\n" for r in records
+    )
+
+
 def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -90,6 +175,10 @@ def _json(document: object) -> bytes:
 
 class SyntheticProject:
     """A synthetic project root inside `workspace` (module docstring)."""
+
+    project_number: str = PROJECT_NUMBER
+    folder_code: str = FOLDER_CODE
+    drives: Mapping[str, str] = DRIVES
 
     def __init__(self, workspace: Path, project_id: str, *, revision: str = "1.0.0") -> None:
         self.workspace = workspace
@@ -381,6 +470,240 @@ class SyntheticProject:
             manifest_sha256=facts["manifest"],  # type: ignore[arg-type]
         )
 
+    # --- content -------------------------------------------------------------------
+
+    def source_sha(self, item_id: str, etag: str) -> str:
+        """A synthetic, deterministic source SHA-256 for one exact source version."""
+        return _sha(f"synthetic-source:{item_id}:{etag}".encode())
+
+    def content_object(
+        self,
+        side: str,
+        item_id: str,
+        etag: str,
+        passages: Sequence[tuple[str, str]] = (("p1", "Synthetic passage one."),),
+        *,
+        source_sha256: str | None = None,
+        profile: str = "synthetic-profile",
+        extractor: str = "synthetic-extractor-1",
+        coverage: str = "complete_for_profile",
+        method: str = "text_layer",
+        classification: Mapping[str, object] | None = None,
+        passages_bytes: bytes | None = None,
+        passage_records: Sequence[Mapping[str, object]] | None = None,
+        metadata_override: Mapping[str, object] | None = None,
+    ) -> ContentObject:
+        """Write one immutable object folder; returns what rows and envelopes need.
+
+        `passages_bytes` replaces the gzip stream as written (a bad-gzip test);
+        `passage_records` replaces the JSONL records; `metadata_override` edits
+        metadata fields *after* the identity is computed (a mismatch test).
+        """
+        source = source_sha256 or self.source_sha(item_id, etag)
+        records = (
+            list(passage_records)
+            if passage_records is not None
+            else [
+                {
+                    "drive_id": self.drives[side],
+                    "item_id": item_id,
+                    "source_etag": etag,
+                    "source_sha256": source,
+                    "locator": locator,
+                    "text": text,
+                    "extractor_version": extractor,
+                    "extraction_method": method,
+                    "coverage": coverage,
+                }
+                for locator, text in passages
+            ]
+        )
+        stream = (
+            passages_bytes if passages_bytes is not None else deterministic_gzip(jsonl(records))
+        )
+        payload: dict[str, tuple[bytes, int | None]] = {
+            content_domain.PASSAGES: (stream, len(records))
+        }
+        if classification is not None:
+            document = {
+                "contract": "pdi-classification-v1",
+                "drive_id": self.drives[side],
+                "item_id": item_id,
+                "source_etag": etag,
+                "source_sha256": source,
+                "primary_role": "Submittal",
+                "secondary_roles": [],
+                "primary_evidence": [],
+                "classification_method": "path_fallback",
+                "confidence": None,
+                "summary": "A synthetic classification.",
+                "observations": [],
+                "model_version": None,
+                "prompt_version": None,
+                **classification,
+            }
+            payload[content_domain.CLASSIFICATION] = (_json(document), None)
+        payload_sha = content_domain.payload_sha256(
+            [
+                {"name": name, "sha256": _sha(data), "bytes": len(data)}
+                for name, (data, _) in payload.items()
+            ]
+        )
+        key = content_domain.version_key(
+            project_number=self.project_number,
+            drive_id=self.drives[side],
+            item_id=item_id,
+            source_etag=etag,
+            source_sha256=source,
+            extraction_profile=profile,
+            extractor_version=extractor,
+            payload_sha256=payload_sha,
+        )
+        directory = content_object_dir(side, item_id, key)
+        metadata = {
+            "contract": "pdi-content-object-v1",
+            "project_number": self.project_number,
+            "folder_code": self.folder_code,
+            "my_pa_project_id": self.project_id,
+            "library": side,
+            "drive_id": self.drives[side],
+            "item_id": item_id,
+            "source_etag": etag,
+            "source_sha256": source,
+            "version_key": key,
+            "source_verified_utc": "2026-12-01T00:00:00Z",
+            "source_web_url": None,
+            "extraction_profile": profile,
+            "extractor_version": extractor,
+            "coverage": coverage,
+            "inspected_units": len(records),
+            "total_units": len(records),
+            "gaps": [],
+            "payload_sha256": payload_sha,
+            "artifacts": [
+                {
+                    "name": name,
+                    "path": f"CONTENT/{directory}/{name}",
+                    "bytes": len(data),
+                    "sha256": _sha(data),
+                    "rows": rows,
+                }
+                for name, (data, rows) in sorted(payload.items())
+            ],
+            "model_version": None,
+            "prompt_version": None,
+            **(metadata_override or {}),
+        }
+        payload[content_domain.METADATA] = (_json(metadata), None)
+        files: dict[str, tuple[int, str, int | None]] = {}
+        for name, (data, rows) in payload.items():
+            self.write(f"CONTENT/{directory}/{name}", data)
+            files[f"{directory}/{name}"] = (len(data), _sha(data), rows)
+        return ContentObject(side, item_id, etag, source, key, self.drives[side], directory, files)
+
+    def content(
+        self,
+        rows: Sequence[Mapping[str, object]],
+        objects: Sequence[ContentObject] = (),
+        *,
+        index: str,
+        predecessor: str | None = None,
+        observed: str = "2026-12-03T00:00:00Z",
+        delta_bytes: bytes | None = None,
+        extra_artifacts: Sequence[Mapping[str, object]] = (),
+        libraries: Sequence[str] | None = None,
+    ) -> str:
+        """Write one CONTENT generation over capture INDEX `index`; returns its id.
+
+        `libraries` replaces the envelope's library sides (a scope-mismatch test).
+
+        `objects` are the object folders this generation introduces (their
+        artifacts are bound by the envelope); a row may also name an object an
+        earlier generation introduced.
+        """
+        delta = delta_bytes if delta_bytes is not None else jsonl(list(rows))
+        facts = self.index_facts[index]
+        tsv_shas: Mapping[str, str] = facts["tsv"]  # type: ignore[assignment]
+        artifacts: list[dict[str, object]] = [
+            {
+                "name": "content-delta.jsonl",
+                "path": None,
+                "bytes": len(delta),
+                "sha256": _sha(delta),
+                "rows": len(rows),
+            }
+        ]
+        for found in objects:
+            for name, (size, digest, count) in sorted(found.files.items()):
+                artifacts.append(
+                    {
+                        "name": f"LIBRARIES/{name.removeprefix('LIBRARIES/')}",
+                        "path": f"CONTENT/{name}",
+                        "bytes": size,
+                        "sha256": digest,
+                        "rows": count,
+                    }
+                )
+        artifacts.extend(dict(extra) for extra in extra_artifacts)
+        dependencies = [index] + ([predecessor] if predecessor else [])
+        identifier = publication_id(
+            self.project_number,
+            "content",
+            self.registry_sha256,
+            artifacts,
+            dependencies,
+        )
+        prefix = publication_prefix(PublicationKind.CONTENT, identifier)
+        artifacts[0]["path"] = f"{prefix}/content-delta.jsonl"
+        self.write(f"{prefix}/content-delta.jsonl", delta)
+        self.write(f"{prefix}/registry.json", self.registry_bytes)
+        sides = sorted({str(row["library"]) for row in rows} | {o.side for o in objects}) or [
+            "Team"
+        ]
+        if libraries is not None:
+            sides = sorted(libraries)
+        per_side = {side: sum(1 for row in rows if row["library"] == side) for side in sides}
+        scopes = json.loads(self.registry_bytes)["libraries"]
+        envelope = {
+            "contract": "pdi-publication-v1",
+            "kind": "content",
+            "publication_id": identifier,
+            "project_number": self.project_number,
+            "folder_code": self.folder_code,
+            "my_pa_project_id": self.project_id,
+            "registry_revision": json.loads(self.registry_bytes)["registry_revision"],
+            "registry_sha256": self.registry_sha256,
+            "created_utc": observed,
+            "source_observed_utc": observed,
+            "producer": {"name": "synthetic-producer", "version": "0", "run_reference": None},
+            "source": {
+                "state": "verified_sharepoint_publication",
+                "manifest_sha256": facts["manifest"],
+                "last_sync_et": None,
+                "observation_basis": "synthetic",
+            },
+            "coverage_state": "incremental_delta",
+            "libraries": {
+                side: {
+                    "drive_id": self.drives[side],
+                    "delta_scope": scopes[side]["delta_scope"],
+                    "sync_state": "verified_success",
+                    "last_success_utc": observed,
+                    "item_index_sha256": tsv_shas[side],
+                    "coverage_state": "incremental_delta",
+                    "counts": {"rows": per_side[side]},
+                }
+                for side in sides
+            },
+            "artifacts": sorted(artifacts, key=lambda a: str(a["name"])),
+            # Sorted, so the predecessor (`cnt_`) precedes the capture INDEX (`idx_`).
+            "dependencies": sorted(dependencies),
+            "warnings": [],
+            "coverage_notes": [],
+        }
+        self.write(f"{prefix}/publication.json", _json(envelope))
+        return identifier
+
     # --- pointers -------------------------------------------------------------------
 
     def pointer_bytes(
@@ -393,8 +716,8 @@ class SyntheticProject:
             {
                 "contract": "pdi-current-pointer-v1",
                 "kind": kind.value,
-                "project_number": PROJECT_NUMBER,
-                "folder_code": FOLDER_CODE,
+                "project_number": self.project_number,
+                "folder_code": self.folder_code,
                 "my_pa_project_id": self.project_id,
                 "publication_id": identifier,
                 "publication_path": f"{prefix}/publication.json",
@@ -415,12 +738,12 @@ class SyntheticProject:
     ) -> None:
         """Commit `kind`'s current pointer to `identifier` (the producer's last write)."""
         self.write(
-            f"{KIND_DIR[kind]}/CURRENT/publication.json",
+            POINTER[kind],
             self.pointer_bytes(kind, identifier, committed=committed, previous=previous),
         )
 
     def pointer_path(self, kind: PublicationKind) -> Path:
-        return self.root / KIND_DIR[kind] / "CURRENT" / "publication.json"
+        return self.root / POINTER[kind]
 
     def generation_dir(self, kind: PublicationKind, identifier: str) -> Path:
         return self.root / publication_prefix(kind, identifier)
@@ -428,3 +751,32 @@ class SyntheticProject:
 
 def two_libraries(team: Sequence[Item], shared: Sequence[Item] = ()) -> dict[str, Sequence[Item]]:
     return {"Team": team, "Shared": shared}
+
+
+class StagedProject(SyntheticProject):
+    """An existing (copied) project root: its own registry, INDEX generations read back.
+
+    Used by the opt-in real-fixture test to write SYNTHETIC CONTENT generations
+    into a temporary copy of the operator's staged folder. Nothing is written
+    outside `root`; the caller passes a temporary copy, never the staged source.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.workspace = root
+        self.registry_bytes = (root / "registry.json").read_bytes()
+        registry = json.loads(self.registry_bytes)
+        self.project_id = registry["my_pa_project_id"]
+        self.project_number = registry["project_number"]
+        self.folder_code = registry["folder_code"]
+        self.drives = {side: lib["drive_id"] for side, lib in registry["libraries"].items()}
+        self.index_facts = {}
+
+    def read_index(self, identifier: str) -> None:
+        """Record an existing INDEX generation's digests (for CONTENT envelopes)."""
+        envelope = json.loads(self.read(f"INDEX/PUBLICATIONS/{identifier}/publication.json"))
+        self.index_facts[identifier] = {
+            "tsv": {side: lib["item_index_sha256"] for side, lib in envelope["libraries"].items()},
+            "manifest": envelope["source"]["manifest_sha256"],
+            "live": {},
+        }

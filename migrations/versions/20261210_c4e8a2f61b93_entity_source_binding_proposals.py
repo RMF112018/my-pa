@@ -1,15 +1,15 @@
 """Admit the two source-binding Entity proposal kinds (WP-ELR-3a).
 
 Revision ID: c4e8a2f61b93
-Revises: b5d9f3a7c218
+Revises: 02b6d8252972
 Create Date: 2026-12-10
 
-The one additive revision of WP-ELR-3a, on the head `b5d9f3a7c218` (WP-RMNT-2).
+The one additive revision of WP-ELR-3a, on the head `02b6d8252972` (WP-PDI-1).
 In order it:
 
 1. sets `lock_timeout` to 10 s for this revision's transaction only (`SET
    LOCAL`), so a lock that cannot be taken aborts the whole revision and leaves
-   the database at `b5d9f3a7c218`; then takes `ACCESS EXCLUSIVE` on
+   the database at `02b6d8252972`; then takes `ACCESS EXCLUSIVE` on
    `entity_proposals`, the one table it alters;
 2. restates `entity_proposals.a_proposal_kind_is_known` with the frozen sorted
    set of 19 kinds: the 17 `c7a1f04b9e63` admitted plus `bind_constraint_party`
@@ -42,7 +42,7 @@ from typing import Final
 from alembic import op
 
 revision: str = "c4e8a2f61b93"
-down_revision: str | None = "b5d9f3a7c218"
+down_revision: str | None = "02b6d8252972"
 branch_labels: str | None = None
 depends_on: str | None = None
 

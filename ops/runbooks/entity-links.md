@@ -540,6 +540,6 @@ One `entity_proposals.run` line per pass carries closed counts only:
 ### Rollback
 
 Set the switch off and recreate the worker. Open proposals can be rejected or
-invalidated through `review.decide`. `alembic downgrade b5d9f3a7c218` restores
+invalidated through `review.decide`. `alembic downgrade 02b6d8252972` restores
 the previous CHECK and refuses (`restrict_violation`) while any `bind_*`
 proposal exists; nothing else references them.

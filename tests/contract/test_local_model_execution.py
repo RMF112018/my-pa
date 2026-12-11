@@ -8,6 +8,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from time import monotonic
+from typing import cast
 
 import pytest
 
@@ -31,8 +32,10 @@ from my_pa.contracts.local_model import (
 )
 from my_pa.domain.common.classification import Classification
 from my_pa.domain.modeling.local_model_evidence import (
+    VALIDATOR_VERSION,
     AuthorizedEvidenceUnit,
     EvidenceCitation,
+    EvidenceCitationProof,
     EvidenceUnitIdentity,
 )
 from my_pa.domain.modeling.local_model_execution_identity import ExecutionIdentity, ExecutionKeys
@@ -58,7 +61,6 @@ from my_pa.domain.modeling.local_model_policy import (
 from my_pa.domain.modeling.local_model_reconciliation import (
     Disposition,
     Reason,
-    ReviewAttempt,
     Verdict,
 )
 
@@ -225,13 +227,16 @@ class _Owner:
             identity.qualified.qualification,
         )
 
-    def seal(self, execution: ReviewExecution, attempt: ReviewAttempt) -> bool:
+    def seal(self, execution: ReviewExecution, sealed: SealedReviewResult) -> bool:
         identity, keys = execution.identity, execution.keys
         self.seal_calls.append(identity.role)
         assert self.current is not None
-        assert attempt.attempt_id == keys.attempt_key
-        assert attempt.verdicts[0].evidence_refs == {"context"}
-        self.receipts[keys.result_key] = SealedReviewResult(keys.result_key, attempt)
+        assert sealed.result_key == keys.result_key
+        assert sealed.attempt.attempt_id == keys.attempt_key
+        assert sealed.attempt.verdicts[0].evidence_refs == frozenset(
+            proof.reference_id for proof in sealed.citation_proofs
+        )
+        self.receipts[keys.result_key] = sealed
         return True
 
     def decode(self, output: Mapping[str, object]) -> CitedVerdict:
@@ -437,3 +442,127 @@ def test_remaining_budget_after_primary_must_fit_a_fresh_review(
     assert actual.independent_attempt_id is None
     assert [request.role for request in owner.seen] == [Role.PRIMARY]
     assert owner.seal_calls == [Role.PRIMARY]
+
+
+def test_distinct_exact_spans_remain_in_the_sealed_role_receipt() -> None:
+    owner = _Owner(review_verdict=Verdict.REFUTED)
+    assert owner.current is not None
+    source = owner.current
+    unit = source.units[1]
+
+    def decode(output: Mapping[str, object]) -> CitedVerdict:
+        verdict = output["verdict"]
+        assert type(verdict) is Verdict
+        span = EvidenceCitation("context", unit.identity, 0, 7, "blocked")
+        other = EvidenceCitation("context", unit.identity, 11, 21, "inspection")
+        return CitedVerdict(
+            "claim", verdict, (span, other) if verdict is Verdict.AFFIRMED else (other,)
+        )
+
+    effects = replace(owner.effects(), decode=decode)
+    actual = execute_local_review(_plan(source), _policy(), effects)
+
+    assert actual.disposition is Disposition.CONFLICT
+    primary, independent = owner.receipts.values()
+    assert primary.citation_proofs == (
+        EvidenceCitationProof("context", unit.identity, 0, 7, _GRANT, VALIDATOR_VERSION),
+        EvidenceCitationProof("context", unit.identity, 11, 21, _GRANT, VALIDATOR_VERSION),
+    )
+    assert independent.citation_proofs == primary.citation_proofs[1:]
+    assert primary.attempt.verdicts[0].evidence_refs == {"context"}
+    assert independent.attempt.verdicts[0].evidence_refs == {"context"}
+    for proof in primary.citation_proofs:
+        assert not hasattr(proof, "quote")
+        assert not hasattr(proof, "utf8")
+        assert "blocked" not in repr(proof)
+        assert "inspection" not in repr(proof)
+    repeat = _plan(source, primary_id="primary-0002", review_id="review-0002")
+    assert execute_local_review(repeat, _policy(), effects) == actual
+    assert len(owner.seen) == 2
+
+
+@pytest.mark.parametrize(
+    "alteration",
+    [
+        "changed_version",
+        "changed_locator",
+        "changed_hash",
+        "changed_source",
+        "changed_unit",
+        "old_authority",
+        "old_validator",
+        "wrong_alias",
+        "offset_outside_unit",
+        "bool_offset",
+        "duplicate",
+        "too_many",
+        "empty",
+        "extra_reference",
+        "mutable_container",
+    ],
+)
+def test_malformed_or_stale_cached_citation_proof_is_not_reused(alteration: str) -> None:
+    owner = _Owner()
+    assert owner.current is not None
+    source = owner.current
+    original = execute_local_review(_plan(source), _policy(), owner.effects())
+    assert original.disposition is Disposition.AGREEMENT
+    primary_key = owner.envelopes[0][1].result_key
+    receipt = owner.receipts[primary_key]
+    (proof,) = receipt.citation_proofs
+    source_identities = {
+        "changed_version": replace(proof.identity, version_id="v0"),
+        "changed_locator": replace(proof.identity, locator="line:2"),
+        "changed_hash": replace(proof.identity, content_sha256="f" * 64),
+        "changed_source": replace(proof.identity, source_id="source:other"),
+        "changed_unit": replace(proof.identity, unit_id="unit:other"),
+    }
+    alternative_unit = source.units[0]
+    modified = {
+        "old_authority": (replace(proof, authorization_sha256="a" * 64),),
+        "old_validator": (replace(proof, validator_version="old"),),
+        "wrong_alias": (replace(proof, reference_id="absent"),),
+        "offset_outside_unit": (replace(proof, end=999_999),),
+        "bool_offset": (replace(proof, start=False),),
+        "duplicate": (proof, proof),
+        "too_many": (proof,) * 101,
+        "empty": (),
+        "extra_reference": (
+            proof,
+            replace(proof, reference_id="claim", identity=alternative_unit.identity),
+        ),
+        "mutable_container": cast("tuple[EvidenceCitationProof, ...]", [proof]),
+    }
+    replacement = (
+        (replace(proof, identity=source_identities[alteration]),)
+        if alteration in source_identities
+        else modified[alteration]
+    )
+    owner.receipts[primary_key] = replace(receipt, citation_proofs=replacement)
+    repeat = _plan(source, primary_id="primary-0002", review_id="review-0002")
+
+    current = execute_local_review(repeat, _policy(), owner.effects())
+
+    assert current.disposition is Disposition.AGREEMENT
+    assert current.primary_attempt_id != original.primary_attempt_id
+    assert current.independent_attempt_id == original.independent_attempt_id
+    assert [wire.role for wire in owner.seen] == [Role.PRIMARY, Role.INDEPENDENT, Role.PRIMARY]
+    assert owner.receipts[primary_key].citation_proofs == receipt.citation_proofs
+
+
+def test_unsupported_without_evidence_refs_can_reuse_empty_proof_tuple() -> None:
+    owner = _Owner()
+    assert owner.current is not None
+    source = owner.current
+
+    def unsupported(_: Mapping[str, object]) -> CitedVerdict:
+        return CitedVerdict("claim", Verdict.UNSUPPORTED, ())
+
+    effects = replace(owner.effects(), decode=unsupported)
+    first = execute_local_review(_plan(source), _policy(), effects)
+    repeat = _plan(source, primary_id="primary-0002", review_id="review-0002")
+
+    assert first.disposition is Disposition.UNSUPPORTED
+    assert all(receipt.citation_proofs == () for receipt in owner.receipts.values())
+    assert execute_local_review(repeat, _policy(), effects) == first
+    assert len(owner.seen) == 2

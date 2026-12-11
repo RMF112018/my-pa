@@ -14,9 +14,12 @@ from time import monotonic
 from my_pa.contracts.local_model import RoutedJudgeRequest, RoutedJudgeResult
 from my_pa.domain.common.identifiers import IdKind, InvalidIdentifierError, validate_identifier
 from my_pa.domain.modeling.local_model_evidence import (
+    VALIDATOR_VERSION,
     AuthorizedEvidenceUnit,
     EvidenceCitation,
+    EvidenceCitationProof,
     EvidenceUnitIdentity,
+    EvidenceValidationError,
     validate_local_model_evidence,
 )
 from my_pa.domain.modeling.local_model_execution_identity import (
@@ -98,10 +101,11 @@ class CitedVerdict:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class SealedReviewResult:
-    """Current owner-verified role receipt projection, without source or output text."""
+    """A sealed role result with exact, text-free citation spans."""
 
     result_key: str
     attempt: ReviewAttempt
+    citation_proofs: tuple[EvidenceCitationProof, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,13 +122,15 @@ class LocalReviewEffects:
     """Existing owner and admission operations, supplied by the consumer.
 
     The owner rechecks disclosure rights and exact current source versions on
-    every read. Lookup verifies current scope and the sealed ledger digest in
-    one transaction. Invoke holds a broker admission and owner-controlled,
-    source-authorized serving scope, rechecks rights at payload release,
+    every read. Lookup verifies current scope and the sealed ledger digest,
+    including the complete citation proofs, in one transaction. Invoke holds a
+    broker admission and owner-controlled, source-authorized serving scope,
+    rechecks rights at payload release,
     and preserves an uncertain fence on interrupted submission. It holds no
-    DB transaction across inference. Seal writes advisory role metadata and its
-    receipt atomically through that same attempt's fence, rechecking rights and
-    source versions on the write transaction. It cannot promote a claim.
+    DB transaction across inference. Seal writes the complete sealed result and
+    its receipt atomically through the same attempt's fence. Its digest binds
+    every field, including each citation proof. Seal rechecks rights and source
+    versions on the write transaction. It cannot promote a claim.
     """
 
     read_current_source: Callable[[str, SourceScope], CurrentReviewSource | None] = field(
@@ -134,7 +140,7 @@ class LocalReviewEffects:
     invoke: Callable[
         [ReviewExecution, RoutedJudgeRequest], AbstractContextManager[RoutedJudgeResult]
     ] = field(repr=False)
-    seal: Callable[[ReviewExecution, ReviewAttempt], bool] = field(repr=False)
+    seal: Callable[[ReviewExecution, SealedReviewResult], bool] = field(repr=False)
     decode: Callable[[Mapping[str, object]], CitedVerdict] = field(repr=False)
 
 
@@ -169,13 +175,9 @@ def review_evidence_digest(units: tuple[AuthorizedEvidenceUnit, ...]) -> str:
     )
 
 
-def _valid_unit(unit: AuthorizedEvidenceUnit, authorization: str) -> bool:
-    if type(unit) is not AuthorizedEvidenceUnit or type(unit.identity) is not EvidenceUnitIdentity:
-        return False
-    identity = unit.identity
+def _valid_identity(identity: EvidenceUnitIdentity) -> bool:
     return (
-        unit.authorization_sha256 == authorization
-        and _matches(unit.reference_id, _ALIAS)
+        type(identity) is EvidenceUnitIdentity
         and all(
             type(part) is str
             and 0 < len(part) <= 512
@@ -188,10 +190,19 @@ def _valid_unit(unit: AuthorizedEvidenceUnit, authorization: str) -> bool:
                 identity.locator,
             )
         )
+        and _matches(identity.content_sha256, _SHA256)
+    )
+
+
+def _valid_unit(unit: AuthorizedEvidenceUnit, authorization: str) -> bool:
+    return (
+        type(unit) is AuthorizedEvidenceUnit
+        and _valid_identity(unit.identity)
+        and unit.authorization_sha256 == authorization
+        and _matches(unit.reference_id, _ALIAS)
         and type(unit.utf8) is bytes
         and 0 < len(unit.utf8) <= 65_536
-        and _matches(identity.content_sha256, _SHA256)
-        and hashlib.sha256(unit.utf8).hexdigest() == identity.content_sha256
+        and hashlib.sha256(unit.utf8).hexdigest() == unit.identity.content_sha256
     )
 
 
@@ -270,12 +281,12 @@ def _seal(
         or type(decoded.citations) is not tuple
     ):
         return None
-    refs: frozenset[str] = frozenset()
+    proofs: tuple[EvidenceCitationProof, ...] = ()
     if decoded.citations:
         proofs = validate_local_model_evidence(
             source.units, decoded.citations, current_authorization_sha256=plan.authorization_sha256
         )
-        refs = frozenset(proof.reference_id for proof in proofs)
+    refs = frozenset(proof.reference_id for proof in proofs)
     attempt = ReviewAttempt(
         execution.keys.attempt_key,
         _review_role(identity.role),
@@ -287,11 +298,66 @@ def _seal(
     )
     if not _still_authorized(plan, effects, source):
         return None
-    return attempt if effects.seal(execution, attempt) is True else None
+    sealed = SealedReviewResult(execution.keys.result_key, attempt, proofs)
+    return attempt if effects.seal(execution, sealed) is True else None
 
 
 def _review_role(role: Role) -> AttemptRole:
     return AttemptRole.PRIMARY if role is Role.PRIMARY else AttemptRole.INDEPENDENT
+
+
+def _proofs_current(
+    proofs: tuple[EvidenceCitationProof, ...], claim: ClaimVerdict, source: CurrentReviewSource
+) -> bool:
+    # Bound candidate reconstruction before calling the existing evidence validator.
+    if type(proofs) is not tuple or len(proofs) > 100:
+        return False
+    if not proofs:
+        return claim.verdict is Verdict.UNSUPPORTED and not claim.evidence_refs
+
+    units = {unit.reference_id: (unit.identity, unit.utf8.decode("utf-8")) for unit in source.units}
+    reconstructed: list[EvidenceCitation] = []
+    for proof in proofs:
+        if (
+            type(proof) is not EvidenceCitationProof
+            or not _matches(proof.reference_id, _ALIAS)
+            or not _valid_identity(proof.identity)
+            or not _matches(proof.authorization_sha256, _SHA256)
+            or proof.authorization_sha256 != source.authorization_sha256
+            or type(proof.validator_version) is not str
+            or proof.validator_version != VALIDATOR_VERSION
+            or type(proof.start) is not int
+            or type(proof.end) is not int
+        ):
+            return False
+        unit = units.get(proof.reference_id)
+        if unit is None:
+            return False
+        identity, text = unit
+        if proof.identity != identity:
+            return False
+        if not 0 <= proof.start < proof.end <= len(text):
+            return False
+        reconstructed.append(
+            EvidenceCitation(
+                proof.reference_id,
+                identity,
+                proof.start,
+                proof.end,
+                text[proof.start : proof.end],
+            )
+        )
+    if frozenset(citation.reference_id for citation in reconstructed) != claim.evidence_refs:
+        return False
+    try:
+        current = validate_local_model_evidence(
+            source.units,
+            tuple(reconstructed),
+            current_authorization_sha256=source.authorization_sha256,
+        )
+    except EvidenceValidationError:
+        return False
+    return current == proofs
 
 
 def _reuse(
@@ -300,6 +366,7 @@ def _reuse(
     keys: ExecutionKeys,
     scope: ReviewScope,
     claim: str,
+    source: CurrentReviewSource,
 ) -> ReviewAttempt | None:
     if type(cached) is not SealedReviewResult or cached.result_key != keys.result_key:
         return None
@@ -314,6 +381,7 @@ def _reuse(
         and _matches(attempt.attempt_id, _SHA256)
         and len(attempt.verdicts) == 1
         and attempt.verdicts[0].claim_id == claim
+        and _proofs_current(cached.citation_proofs, attempt.verdicts[0], source)
     ):
         return attempt
     return None
@@ -364,7 +432,9 @@ def _attempt(
             attempt_id=prompt.attempt_id,
         )
         execution = ReviewExecution(identity, keys, prompt.attempt_id)
-        cached = _reuse(effects.lookup(execution), identity, keys, scope, plan.claim_reference)
+        cached = _reuse(
+            effects.lookup(execution), identity, keys, scope, plan.claim_reference, source
+        )
         if not _still_authorized(plan, effects, source):
             return None
         if cached is not None:

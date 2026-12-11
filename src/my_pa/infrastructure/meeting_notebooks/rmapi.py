@@ -116,11 +116,25 @@ _AUTH: Final = (
     "re-authenticate",
     "reauthenticate",
 )
+#: WP-RMNT-2b corrective cycle 1: after the throttling check has failed, any
+#: other mention of a token or of authenticating is a refused credential
+#: ("unable to authenticate device", "failed to create a new device token",
+#: "invalid user token"), so the write steps stop instead of retrying it. The
+#: call's own names are hidden first, so a notebook named "token" is not one.
+_AUTH_CATCH_ALL: Final = ("token", "authenticat")
 #: WP-RMNT-2b: the cloud throttling rmapi (each call renews the user token, so
 #: a burst of calls draws a 429). Checked before every other marker: a throttled
-#: token renewal ("failed to renew user token: 429") is `rate_limited`, never
-#: `auth_refused`. The bare words "token" and "auth" are no longer markers.
-_RATE_LIMITED: Final = re.compile(r"\b429\b|too many requests|rate[ -]?limit")
+#: token renewal ("failed to renew user token: status 429") is `rate_limited`,
+#: never `auth_refused`. A bare 429 counts only in HTTP context (after
+#: status/code/error/http/failed/token/response, or as "429 too many"), and the
+#: call's own names are hidden before matching: a notebook "Room 429 sync" is
+#: not a throttle (corrective cycle 1).
+_RATE_LIMITED: Final = re.compile(
+    r"(?:status|code|error|http|failed|token|response)\D{0,3}429\b"
+    r"|\b429\s+too many"
+    r"|too many requests"
+    r"|rate[ -]?limit"
+)
 _UNREACHABLE: Final = (
     "dial tcp",
     "no such host",
@@ -141,14 +155,18 @@ class _Completed:
     output: str
 
 
-def classify(output: str) -> str:
-    """The closed code of a failed rmapi run, from its own words (never kept)."""
-    text = output.casefold()
+def classify(output: str, *, hide: Sequence[str] = ()) -> str:
+    """The closed code of a failed rmapi run, from its own words (never kept).
+
+    `hide`: the call's own cloud paths and names (`redact`), removed before any
+    marker is matched, so a name echoed back can never choose the code.
+    """
+    text = _hidden(" ".join(output.split()), hide).casefold()
     if _RATE_LIMITED.search(text):
         return "rate_limited"
     if any(marker in text for marker in _UNREACHABLE):
         return "unreachable"
-    if any(marker in text for marker in _AUTH):
+    if any(marker in text for marker in _AUTH) or any(marker in text for marker in _AUTH_CATCH_ALL):
         return "auth_refused"
     return "rmapi_error"
 
@@ -160,27 +178,40 @@ _REDACTIONS: Final = (
 )
 
 
-def redact(output: str, *, limit: int = 300, hide: Sequence[str] = ()) -> str:
-    """A bounded excerpt of rmapi's output with tokens, URLs and addresses removed.
+def _hidden(text: str, hide: Sequence[str]) -> str:
+    """`text` with each of the call's own cloud paths and names replaced by `[target]`.
 
-    `hide` (WP-RMNT-2b): the call's own arguments. Each path among them (an
-    argument with a `/`), each `/` part of it and its last part without the
-    suffix, when three or more characters long, becomes `[target]`, so a
-    notebook's name (a Meeting title) never reaches a log line through rmapi
-    echoing its path.
+    `hide` holds only user-meaningful values: cloud paths, cloud folders and
+    document names, never a local temporary path (its fixed components would
+    cut tokens apart). Each value, each `/` part of it and its last part
+    without a suffix, when three or more characters long, is replaced, longest
+    first.
     """
-    text = " ".join(output.split())
-    paths = [" ".join(value.split()) for value in hide if "/" in value]
-    parts = set(paths)
-    for value in paths:
+    parts: set[str] = set()
+    for value in hide:
+        value = " ".join(value.split())
         pieces = value.split("/")
+        parts.add(value)
         parts.update(pieces)
         parts.add(pieces[-1].rpartition(".")[0])
     for part in sorted((part for part in parts if len(part) >= 3), key=len, reverse=True):
         text = text.replace(part, "[target]")
+    return text
+
+
+def redact(output: str, *, limit: int = 300, hide: Sequence[str] = ()) -> str:
+    """A bounded excerpt of rmapi's output with tokens, URLs and addresses removed.
+
+    The token, URL and address patterns run first, on rmapi's own words; then
+    `hide` (WP-RMNT-2b: the call's own cloud paths and names, see `_hidden`)
+    becomes `[target]`, so a notebook's name (a Meeting title) never reaches a
+    log line through rmapi echoing it. In that order a hidden value can never
+    split a token into pieces short enough to survive (corrective cycle 1).
+    """
+    text = " ".join(output.split())
     for pattern, replacement in _REDACTIONS:
         text = pattern.sub(replacement, text)
-    return text[:limit]
+    return _hidden(text, hide)[:limit]
 
 
 def _has_control(text: str) -> bool:
@@ -269,7 +300,8 @@ class RmapiDelivery(NotebookDeliveryPort, NotebookWritePort):
             return None
         if completed.returncode != 0:
             raise NotebookDeliveryError(
-                classify(completed.output), redact(completed.output, hide=(path,))
+                classify(completed.output, hide=(path,)),
+                redact(completed.output, hide=(path,)),
             )
         try:
             entry = json.loads(completed.stdout)
@@ -298,7 +330,7 @@ class RmapiDelivery(NotebookDeliveryPort, NotebookWritePort):
         if self.stat(path) is None:
             return False
         with tempfile.TemporaryDirectory(prefix="my-pa-rmapi-get-") as work:
-            self._checked_call(("get", path), cwd=Path(work))
+            self._checked_call(("get", path), cwd=Path(work), targets=(path,))
             archives = [
                 entry
                 for entry in Path(work).iterdir()
@@ -317,14 +349,14 @@ class RmapiDelivery(NotebookDeliveryPort, NotebookWritePort):
         """WP-RMNT-1: `get` into a private directory; the one `.rmdoc` it wrote."""
         _checked_name(_checked_folder(path).rpartition("/")[2])
         with tempfile.TemporaryDirectory(prefix="my-pa-rmapi-get-") as work:
-            self._checked_call(("get", path), cwd=Path(work))
+            self._checked_call(("get", path), cwd=Path(work), targets=(path,))
             return _only_file(Path(work), (".rmdoc", ".zip"), "download_unreadable")
 
     def annotations(self, path: str) -> bytes:
         """WP-RMNT-1: `geta` into a private directory; the one PDF it wrote."""
         _checked_name(_checked_folder(path).rpartition("/")[2])
         with tempfile.TemporaryDirectory(prefix="my-pa-rmapi-geta-") as work:
-            self._checked_call(("geta", path), cwd=Path(work))
+            self._checked_call(("geta", path), cwd=Path(work), targets=(path,))
             return _only_file(Path(work), (".pdf",), "annotations_unreadable")
 
     def put(self, folder: str, name: str, pdf: bytes) -> str:
@@ -335,7 +367,9 @@ class RmapiDelivery(NotebookDeliveryPort, NotebookWritePort):
             local = Path(work) / f"{name}.pdf"
             local.write_bytes(pdf)
             local.chmod(0o600)
-            self._checked_call(("put", "--force", str(local), folder))
+            self._checked_call(
+                ("put", "--force", str(local), folder), targets=(folder, f"{name}.pdf")
+            )
         return f"{folder}/{name}"
 
     # ---- writing back (WP-RMNT-2) ----------------------------------------------------
@@ -347,7 +381,9 @@ class RmapiDelivery(NotebookDeliveryPort, NotebookWritePort):
             local = Path(work) / f"{name}.pdf"
             local.write_bytes(pdf)
             local.chmod(0o600)
-            self._checked_call(("put", "--content-only", str(local), folder))
+            self._checked_call(
+                ("put", "--content-only", str(local), folder), targets=(folder, f"{name}.pdf")
+            )
 
     def put_document(self, folder: str, name: str, rmdoc: bytes) -> None:
         folder = _checked_folder(folder)
@@ -356,13 +392,14 @@ class RmapiDelivery(NotebookDeliveryPort, NotebookWritePort):
             local = Path(work) / f"{name}.rmdoc"
             local.write_bytes(rmdoc)
             local.chmod(0o600)
-            self._checked_call(("put", str(local), folder))
+            self._checked_call(("put", str(local), folder), targets=(folder, f"{name}.rmdoc"))
 
     def move(self, path: str, folder: str) -> None:
         path = _checked_folder(path)
         _checked_name(path.rpartition("/")[2])
         folder = _checked_folder(folder)
-        self._checked_call(("mv", _glob_escaped(path), folder))
+        escaped = _glob_escaped(path)
+        self._checked_call(("mv", escaped, folder), targets=(path, escaped, folder))
 
     def ensure_folder(self, folder: str) -> None:
         self._ensure_folder(_checked_folder(folder))
@@ -374,15 +411,21 @@ class RmapiDelivery(NotebookDeliveryPort, NotebookWritePort):
         for depth in range(len(parts)):
             prefix = "/" + "/".join(parts[: depth + 1])
             if self.stat(prefix) is None:
-                self._checked_call(("mkdir", prefix))
+                self._checked_call(("mkdir", prefix), targets=(prefix,))
 
-    def _checked_call(self, arguments: Sequence[str], *, cwd: Path | None = None) -> None:
-        """Run rmapi once; any non-zero exit raises its closed code."""
+    def _checked_call(
+        self, arguments: Sequence[str], *, cwd: Path | None = None, targets: Sequence[str] = ()
+    ) -> None:
+        """Run rmapi once; any non-zero exit raises its closed code.
+
+        `targets`: the call's cloud paths and document names (never the local
+        temporary file), hidden before classifying and in the excerpt.
+        """
         completed = self._run(arguments, cwd=cwd)
         if completed.returncode != 0:
             raise NotebookDeliveryError(
-                classify(completed.output),
-                redact(completed.output, hide=arguments),
+                classify(completed.output, hide=targets),
+                redact(completed.output, hide=targets),
             )
 
     def _run(self, arguments: Sequence[str], *, cwd: Path | None = None) -> _Completed:

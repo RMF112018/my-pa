@@ -81,8 +81,9 @@ the original moved back when it is in the archive (`move_failed`,
 (`notebook_unopened`) gets no summary and nothing recorded; it is not
 downloaded again until its cloud identity moves. A `.content` that names every
 PDF page except a trailing typed transcription block (an append the tablet has
-not synced yet) is `awaiting_tablet_sync`, retried next run, never the
-`content_incomplete` summary block. `rate_limited` (the cloud throttling
+not synced yet) is `awaiting_tablet_sync`, retried next run (a `stat` only
+while the notebook is unchanged), for up to 7 days after the last append;
+after that it is the `content_incomplete` summary block. `rate_limited` (the cloud throttling
 rmapi) stops the run like `timeout`. A per-notebook failure line carries
 rmapi's redacted excerpt as `detail`.
 
@@ -155,6 +156,7 @@ from my_pa.domain.meeting.notebook_writes import (
 __all__ = [
     "DEFAULT_ARCHIVE_FOLDER",
     "MAX_WRITES_PER_RUN",
+    "TABLET_SYNC_WAIT",
     "NotebookWriteSettings",
     "NotebookWriteStore",
     "NotebookWriter",
@@ -204,6 +206,9 @@ _PERMANENT_REBUILD: Final = frozenset(
         "pagedata_unreadable",
     }
 )
+#: How long after the last append an unsynced `.content` is waited for
+#: (`awaiting_tablet_sync`); after that it is the `content_incomplete` block.
+TABLET_SYNC_WAIT: Final = timedelta(days=7)
 #: Characters rmapi's `mv` would glob: such a notebook is never moved.
 _GLOB: Final = frozenset("*?\\")
 
@@ -219,6 +224,7 @@ class NotebookWriteStore(Protocol):
     def meeting(self, principal_id: str, meeting_id: str) -> DueNotebook | None: ...
     def read(self, principal_id: str, read_id: str) -> NotebookReadRecord | None: ...
     def own_page_ids(self, principal_id: str, remote_path: str) -> frozenset[str]: ...
+    def last_appended_at(self, principal_id: str, remote_path: str) -> datetime | None: ...
     def write_state(self, principal_id: str, remote_path: str) -> NotebookWriteState | None: ...
     def save_write_state(
         self, principal_id: str, state: NotebookWriteState, at: datetime
@@ -437,6 +443,9 @@ class NotebookWriter:
         #: download was never opened on the tablet, so it is not downloaded
         #: again every run until that identity moves.
         self._unopened: dict[str, RemoteDocument] = {}
+        #: In memory: the cloud identity of each notebook waiting for the tablet
+        #: to list an append's pages, so an unchanged one is only `stat`ed.
+        self._awaiting: dict[str, RemoteDocument] = {}
 
     # ---- the steps ------------------------------------------------------------------
 
@@ -584,6 +593,12 @@ class NotebookWriter:
             store.save_write_state(
                 principal_id, replace(state, summary_blocked_reason=reason), self._clock()
             )
+
+    def _sync_pending(self, principal_id: str, path: str) -> bool:
+        """The last append into `path` is recent enough to wait for the tablet's sync."""
+        with self._sessions() as store:
+            appended = store.last_appended_at(principal_id, path)
+        return appended is not None and self._clock() - appended < TABLET_SYNC_WAIT
 
     def _notice(self, event: str, code: str, **fields: object) -> None:
         """The one-line failure notice (design T3 step 4): a closed code, no content."""
@@ -840,6 +855,10 @@ class NotebookWriter:
             return WriteOutcome(path, "notebook_active")
         if _same(first, self._unopened.get(path)):
             return WriteOutcome(path, "notebook_unopened")
+        if path in self._awaiting:
+            if _same(first, self._awaiting[path]) and self._sync_pending(principal_id, path):
+                return WriteOutcome(path, "awaiting_tablet_sync")
+            del self._awaiting[path]
         try:
             members, ink = self._fetch(writer, path, own)
         except NotebookFormatError as error:
@@ -913,10 +932,16 @@ class NotebookWriter:
                 page_ids=page_ids,
             )
         except NotebookWriteError as error:
-            if error.code == "content_incomplete" and _awaiting_tablet_sync(ink, texts):
+            if (
+                error.code == "content_incomplete"
+                and _awaiting_tablet_sync(ink, texts)
+                and self._sync_pending(principal_id, path)
+            ):
                 # Typed transcription pages an append added are in the PDF but
                 # not yet in the cloud's `.content` (the tablet lists them when
-                # it next syncs): a deferral, never a block (WP-RMNT-2b).
+                # it next syncs): a deferral for up to TABLET_SYNC_WAIT after
+                # the append, then the block below (WP-RMNT-2b).
+                self._awaiting[path] = first
                 return WriteOutcome(path, "awaiting_tablet_sync")
             if error.code in _PERMANENT_REBUILD:
                 self._summary_block(principal_id, state, error.code)

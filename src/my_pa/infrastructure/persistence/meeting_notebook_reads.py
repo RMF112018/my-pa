@@ -217,6 +217,15 @@ class SqlNotebookReadStore:
         )
         return None if row is None else _read(row)
 
+    def last_appended_at(self, principal_id: str, remote_path: str) -> datetime | None:
+        """When the append step last put typed pages into this notebook (any read), or None."""
+        found = self._connection.execute(
+            select(func.max(reads.c.appended_at)).where(
+                _mine(reads, principal_id), reads.c.remote_path == remote_path
+            )
+        ).scalar_one()
+        return found if isinstance(found, datetime) else None
+
     def latest_version(self, principal_id: str, remote_path: str) -> int:
         found = self._connection.execute(
             select(func.max(reads.c.version)).where(

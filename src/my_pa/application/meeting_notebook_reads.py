@@ -432,9 +432,11 @@ class NotebookReadsPull:
                 and seen is not None
                 and _same_identity(first, seen.document_id, seen.modified_client)
             ):
-                return PullOutcome(
-                    path, "notebook_unopened" if path in self._unopened else "no_ink"
-                )
+                if path not in self._unopened:
+                    return PullOutcome(path, "no_ink")
+                if seen.version == first.version:
+                    # Never opened, and not even the version moved.
+                    return PullOutcome(path, "notebook_unopened")
         members = _archive_members(pull.download(path))
         # WP-RMNT-2: the summary pages my-pa put in front are not numbered, so
         # its own insert moves no inked position (`domain` module docstring).

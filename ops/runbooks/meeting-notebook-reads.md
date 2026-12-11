@@ -221,7 +221,9 @@ An unchanged summary is a database read only. A name containing `*`, `?` or
    (`member_unknown`), a `.content` that leaves a PDF page out
    (`content_incomplete`; except when the pages left out are exactly the
    trailing typed transcription block an append added and the tablet has not
-   synced yet: `awaiting_tablet_sync`, nothing recorded, retried next run) or
+   synced yet: `awaiting_tablet_sync`, nothing recorded, retried next run with
+   a `stat` only while the notebook is unchanged, for up to 7 days after
+   the last append, then the `content_incomplete` block) or
    that it cannot place (`front_order_unknown`,
    `front_redir_conflict`, `content_unreadable`, ...). The rebuild's ink set
    (summary pages unnumbered) must equal the download's (`rebuild_mismatch`,

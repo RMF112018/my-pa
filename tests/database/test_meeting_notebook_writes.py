@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import time
 import zipfile
 from collections.abc import Mapping
@@ -1075,6 +1076,13 @@ def test_an_unopened_notebook_gets_no_summary_and_is_not_downloaded_again(
     calls = len(bench.fake.calls())
     assert dict(writer.summary_due(bench.world.mine).counts) == {"notebook_unopened": 1}
     assert [call["args"][0] for call in bench.fake.calls()[calls:]] == ["stat"]
+    # A new version under the same ModifiedClient is downloaded again (nit 8).
+    state = bench.fake.load()
+    state["entries"][PATH]["version"] += 1
+    bench.fake.save()
+    calls = len(bench.fake.calls())
+    assert dict(writer.summary_due(bench.world.mine).counts) == {"notebook_unopened": 1}
+    assert [call["args"][0] for call in bench.fake.calls()[calls:]] == ["stat", "get"]
     # Opened on the tablet (a new identity): looked at again, and inserted.
     bench.sync(rmdoc(), pages=4, stamp="2026-09-15T10:00:50Z")
     assert dict(writer.summary_due(bench.world.mine).counts) == {"inserted": 1}
@@ -1089,7 +1097,8 @@ def test_the_summary_waits_for_the_tablet_to_list_appended_pages(bench: Bench) -
     writer = bench.writer()
     assert dict(writer.append_due(bench.world.mine).counts) == {"appended": 1}
     before = bench.fake.stored_archive(PATH)
-    for _ in range(2):
+    for run in range(2):
+        calls = len(bench.fake.calls())
         counts = dict(writer.summary_due(bench.world.mine).counts)
         assert counts == {"awaiting_tablet_sync": 1}
         state = bench.state()
@@ -1097,8 +1106,56 @@ def test_the_summary_waits_for_the_tablet_to_list_appended_pages(bench: Bench) -
             None,
             None,
         )
+        if run:
+            # Unchanged since the deferral: a `stat`, nothing downloaded.
+            assert [call["args"][0] for call in bench.fake.calls()[calls:]] == ["stat"]
     assert "mv" not in _verbs(bench)
     assert bench.fake.stored_archive(PATH) == before
+
+
+def _age_the_append(bench: Bench, days: int) -> None:
+    with bench.world.engine.begin() as connection:
+        connection.execute(
+            meeting_notebook_reads.update().values(
+                appended_at=meeting_notebook_reads.c.appended_at - timedelta(days=days)
+            )
+        )
+
+
+def test_the_wait_for_the_tablet_ends_in_the_content_incomplete_block(bench: Bench) -> None:
+    bench.notebook(rmdoc())
+    bench.pull().run_due(bench.world.mine)
+    bench.submit()
+    bench.fake.flag("keep_content_on_content_only")
+    writer = bench.writer()
+    assert dict(writer.append_due(bench.world.mine).counts) == {"appended": 1}
+    assert dict(writer.summary_due(bench.world.mine).counts) == {"awaiting_tablet_sync": 1}
+    _age_the_append(bench, 6)
+    assert dict(writer.summary_due(bench.world.mine).counts) == {"awaiting_tablet_sync": 1}
+    _age_the_append(bench, 2)  # eight days since the append: no longer waited for
+    assert dict(writer.summary_due(bench.world.mine).counts) == {"content_incomplete": 1}
+    assert bench.state()["summary_blocked_reason"] == "content_incomplete"
+    assert "mv" not in _verbs(bench)
+
+
+def test_a_middle_page_missing_besides_typed_pages_still_blocks(bench: Bench) -> None:
+    bench.notebook(rmdoc())
+    bench.pull().run_due(bench.world.mine)
+    bench.submit()
+    bench.fake.flag("keep_content_on_content_only")
+    writer = bench.writer()
+    assert dict(writer.append_due(bench.world.mine).counts) == {"appended": 1}
+    members = _members(bench.fake.stored_archive(PATH))
+    name = f"{DOCUMENT_ID}.content"
+    content = json.loads(members[name])
+    # Drop the un-inked third page: a user page is unnamed too, not only the typed block.
+    content["cPages"]["pages"] = [
+        page for page in content["cPages"]["pages"] if page["id"] != PAGE_IDS[2]
+    ]
+    members[name] = json.dumps(content).encode()
+    bench.fake.archive(PATH, _zip(members))
+    assert dict(writer.summary_due(bench.world.mine).counts) == {"content_incomplete": 1}
+    assert bench.state()["summary_blocked_reason"] == "content_incomplete"
 
 
 def test_a_content_missing_a_users_page_still_blocks_the_summary(bench: Bench) -> None:

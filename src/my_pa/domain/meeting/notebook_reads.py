@@ -322,7 +322,7 @@ def _numbered(
 
 
 def _is_unopened(content: Mapping[str, object]) -> bool:
-    """A delivered PDF the tablet never opened: no page list yet and `pageCount` 0.
+    """A delivered PDF the tablet never opened: `fileType` pdf, no page list, `pageCount` 0.
 
     The cloud keeps such a document's `.content` as uploaded: `pages` null (or
     absent), no `cPages.pages` and `pageCount` 0 (WP-RMNT-2b, seen on 16
@@ -330,6 +330,8 @@ def _is_unopened(content: Mapping[str, object]) -> bool:
     also requires that no `.rm` member exists, and anything else that lacks a
     page list stays `content_unreadable`.
     """
+    if content.get("fileType") != "pdf":
+        return False
     page_count = content.get("pageCount")
     if isinstance(page_count, bool) or page_count != 0:
         return False

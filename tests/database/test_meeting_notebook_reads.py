@@ -527,6 +527,11 @@ def test_a_never_opened_notebook_is_quiet_and_not_downloaded_again(reads: Reads)
     assert dict(service.run_due(reads.world.mine).counts) == {"notebook_unopened": 1}
     assert reads.puller.verbs() == ["stat"]
     assert _rows(reads.world.engine) == []
+    # A new version under the same ModifiedClient is looked at again (nit 5).
+    reads.puller.docs[reads.path] = RemoteDocument("doc-1", 2, "2026-12-07T10:00:00Z")
+    reads.puller.calls.clear()
+    assert dict(service.run_due(reads.world.mine).counts) == {"notebook_unopened": 1}
+    assert reads.puller.verbs() == ["stat", "get"]
     # Opened and written on: a new identity, so it is read.
     reads.puller.set(reads.path, rmdoc(), annotated_pdf(4), "2026-12-07T11:00:00Z")
     assert dict(service.run_due(reads.world.mine).counts) == {"pulled": 1}

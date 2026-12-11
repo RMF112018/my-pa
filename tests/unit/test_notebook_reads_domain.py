@@ -258,6 +258,11 @@ def test_a_never_opened_notebook_is_unopened_not_unreadable(content: dict[str, o
             "no page count at all",
         ),
         (
+            unopened_rmdoc(content={"fileType": "notebook", "pages": None, "pageCount": 0}),
+            "not a PDF document",
+        ),
+        (unopened_rmdoc(content={"pages": None, "pageCount": 0}), "no file type"),
+        (
             unopened_rmdoc(content={"fileType": "pdf", "pages": "x", "pageCount": 0}),
             "a page list that is not one",
         ),

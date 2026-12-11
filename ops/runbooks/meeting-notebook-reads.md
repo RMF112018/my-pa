@@ -24,7 +24,11 @@ handwriting recognition.
      page, or a reorder, is a new ink set (a read's pages and transcriptions
      are positional). A page added after the last inked page is not: it moves
      no ink, and the stored `page_count` stays that of the rendered version. No `.rm` files:
-     nothing is stored (`no_ink`). An unchanged ink set (a sync that only moved
+     nothing is stored (`no_ink`). A delivered notebook never opened on the
+     tablet (`.content` with `pages` null, `pageCount` 0, no `.rm`) is
+     `notebook_unopened`: as quiet as `no_ink`, retried, and not downloaded
+     again until its cloud identity moves. Any other `.content` without a page
+     list stays `content_unreadable`. An unchanged ink set (a sync that only moved
      the mtime, or a replaced document with the same pages): the read records
      the new document id and mtime, nothing else.
   3. `rmapi geta` writes the annotations PDF (template plus strokes). Its page
@@ -60,8 +64,12 @@ handwriting recognition.
   `limit` (not `conflict`, which tells a client to list again). The next run exports it to the version folder as
   `transcription-{id}.json` and `.md`.
 * **Bounded.** One run stops after `MY_PA_NOTEBOOK_READS_RUN_BUDGET_S` (60 s),
-  least recently checked notebooks first. The first `timeout` or `unreachable`
-  opens a 5-minute circuit. The step takes the delivery step's lock
+  least recently checked notebooks first. The first `timeout`, `unreachable`
+  or `rate_limited` opens a 5-minute circuit. A per-notebook failure line
+  (`notebook_reads.notebook`, and the write steps' `notebook_append.notebook`
+  and `notebook_summary.notebook`) carries rmapi's redacted excerpt as
+  `detail` (at most 300 characters; tokens, URLs, addresses and the call's own
+  paths removed). The step takes the delivery step's lock
   (`MEETING_NOTEBOOKS_LOCK_KEY`): one rmapi process on the credential at a time.
 * **Never.** The pull runs no `put`, no `mkdir`, no write to the cloud (the
   writes are section 9's own steps). No PNG or page text in a log line (counts
@@ -211,7 +219,10 @@ An unchanged summary is a database read only. A name containing `*`, `?` or
    next run would only repeat it): ink on a summary page being replaced
    (`summary_pages_inked`), a member the rebuild does not know
    (`member_unknown`), a `.content` that leaves a PDF page out
-   (`content_incomplete`) or that it cannot place (`front_order_unknown`,
+   (`content_incomplete`; except when the pages left out are exactly the
+   trailing typed transcription block an append added and the tablet has not
+   synced yet: `awaiting_tablet_sync`, nothing recorded, retried next run) or
+   that it cannot place (`front_order_unknown`,
    `front_redir_conflict`, `content_unreadable`, ...). The rebuild's ink set
    (summary pages unnumbered) must equal the download's (`rebuild_mismatch`,
    blocked).
@@ -277,7 +288,7 @@ Summary blocks (the append keeps running):
 | `move_uncertain` (summary scope) | `mv` reported failure after it landed; the original was moved back. | That the notebook is at its path; clear to retry. |
 | `summary_pages_missing` | The recorded summary pages are gone or lost their footer. | Decide whether to re-insert. |
 | `summary_pages_inked` | The user wrote on a summary page; a revision would hide that ink. | Move that ink first, or leave the old summary. |
-| `rebuild_mismatch`, `member_unknown`, `content_incomplete`, `front_*`, `content_*`, `metadata_unreadable`, `pagedata_unreadable` | The rebuild refused a notebook it does not understand. | The notebook's `.content`/members; report it. |
+| `rebuild_mismatch`, `member_unknown`, `content_incomplete`, `front_*`, `content_*`, `metadata_unreadable`, `pagedata_unreadable` | The rebuild refused a notebook it does not understand. (`content_incomplete` is no longer recorded for a `.content` missing only an unsynced append's typed pages: that is `awaiting_tablet_sync`, not a block.) | The notebook's `.content`/members; report it. |
 | `name_unsupported` | The name has a character rmapi's `mv` globs. | Rename the notebook. |
 
 ```text
@@ -342,8 +353,10 @@ Each runs every guard of its step once, now. Refusals: `target_mismatch`,
    `<id>.<suffix>/` folders (otherwise every insert is summary-blocked
    `member_unknown`);
    (l) after a real content-only append, the `.content` names every PDF page,
-   typed pages included (otherwise the next summary revision is
-   summary-blocked `content_incomplete`).
+   typed pages included, once the tablet has synced (until then the summary
+   step answers `awaiting_tablet_sync` and waits; WP-RMNT-2b. A row
+   summary-blocked `content_incomplete` before that change is cleared with
+   `unblock`).
    If (a) fails the append ends `page_ids_changed` and blocks the notebook:
    leave the append switch off and report.
 3. Turn `MY_PA_NOTEBOOK_SUMMARY_INSERT_ENABLED` on; then, after one transcribed

@@ -18,7 +18,13 @@ from my_pa.domain.meeting.notebook_reads import (
     transcription_markdown,
     validate_transcription,
 )
-from tests.notebook_reads_fixtures import DOCUMENT_ID, PAGE_IDS, rmdoc, transcription
+from tests.notebook_reads_fixtures import (
+    DOCUMENT_ID,
+    PAGE_IDS,
+    rmdoc,
+    transcription,
+    unopened_rmdoc,
+)
 
 
 def _members(archive: bytes) -> dict[str, bytes]:
@@ -217,3 +223,51 @@ def test_an_oversize_transcription_is_refused() -> None:
 def test_heading_is_the_first_typed_line() -> None:
     assert heading_of("\n  Field   Notes - Alex \nmore") == "Field Notes - Alex"
     assert heading_of("") is None
+
+
+# ---- WP-RMNT-2b: a delivered notebook never opened on the tablet ---------------------
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        {"fileType": "pdf", "pages": None, "pageCount": 0},
+        {"fileType": "pdf", "pageCount": 0},
+        {"formatVersion": 1, "fileType": "pdf", "pages": None, "pageCount": 0},
+        {"formatVersion": 2, "fileType": "pdf", "pageCount": 0},
+        {"formatVersion": 2, "fileType": "pdf", "cPages": {"pages": None}, "pageCount": 0},
+    ],
+)
+def test_a_never_opened_notebook_is_unopened_not_unreadable(content: dict[str, object]) -> None:
+    with pytest.raises(NotebookFormatError) as raised:
+        ink_set(_members(unopened_rmdoc(content=content)))
+    assert raised.value.code == "notebook_unopened"
+
+
+@pytest.mark.parametrize(
+    ("archive", "why"),
+    [
+        (unopened_rmdoc(page_count=4), "a page count without a page list"),
+        (unopened_rmdoc(inked=True), "ink without a page list"),
+        (
+            unopened_rmdoc(content={"fileType": "pdf", "pages": None, "pageCount": False}),
+            "a boolean page count",
+        ),
+        (
+            unopened_rmdoc(content={"fileType": "pdf", "pages": None}),
+            "no page count at all",
+        ),
+        (
+            unopened_rmdoc(content={"fileType": "pdf", "pages": "x", "pageCount": 0}),
+            "a page list that is not one",
+        ),
+        (
+            unopened_rmdoc(content={"formatVersion": 2, "cPages": {"pages": "x"}, "pageCount": 0}),
+            "cPages pages that are not a list",
+        ),
+    ],
+)
+def test_malformed_content_stays_content_unreadable(archive: bytes, why: str) -> None:
+    with pytest.raises(NotebookFormatError) as raised:
+        ink_set(_members(archive))
+    assert raised.value.code == "content_unreadable", why

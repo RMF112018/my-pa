@@ -41,7 +41,10 @@ Both `.content` formats are read:
   `redirectionPageMap` (the PDF page of each, `-1` for an inserted page).
 
 Anything else is `NotebookFormatError` with a closed code; the pull records
-nothing for such a notebook rather than guess at its pages.
+nothing for such a notebook rather than guess at its pages. One such case is
+not an error (WP-RMNT-2b): a delivered notebook never opened on the tablet has
+`pages` null, `pageCount` 0 and no `.rm`. That is `notebook_unopened`, which
+every caller treats as "nothing to read yet" and retries on a later run.
 
 **A transcription** (design T2) is the client's `notebook_transcription_v1`
 document (the field set of `client-notebook-transcription-prompt.md`). It is
@@ -318,6 +321,26 @@ def _numbered(
     return tuple(numbered)
 
 
+def _is_unopened(content: Mapping[str, object]) -> bool:
+    """A delivered PDF the tablet never opened: no page list yet and `pageCount` 0.
+
+    The cloud keeps such a document's `.content` as uploaded: `pages` null (or
+    absent), no `cPages.pages` and `pageCount` 0 (WP-RMNT-2b, seen on 16
+    delivered notebooks). Not malformed, just not laid out yet: the caller
+    also requires that no `.rm` member exists, and anything else that lacks a
+    page list stays `content_unreadable`.
+    """
+    page_count = content.get("pageCount")
+    if isinstance(page_count, bool) or page_count != 0:
+        return False
+    if content.get("pages") is not None:
+        return False
+    c_pages = content.get("cPages")
+    if c_pages is None:
+        return True
+    return isinstance(c_pages, Mapping) and c_pages.get("pages") is None
+
+
 def document_id_of(members: Mapping[str, bytes]) -> str:
     """The document id of one `.rmdoc` (its single top-level `.content`)."""
     contents = [name for name in members if "/" not in name and name.endswith(".content")]
@@ -341,8 +364,12 @@ def ink_set(members: Mapping[str, bytes], *, own_pages: frozenset[str] = frozens
         raise NotebookFormatError("content_unreadable") from None
     if not isinstance(content, Mapping):
         raise NotebookFormatError("content_unreadable")
-    pages = _ordered_pages(content)
     prefix = f"{document_id}/"
+    if _is_unopened(content) and not any(
+        name.startswith(prefix) and name.endswith(".rm") for name in members
+    ):
+        raise NotebookFormatError("notebook_unopened")
+    pages = _ordered_pages(content)
     ink: list[tuple[str, str]] = []
     for name, data in members.items():
         if not (name.startswith(prefix) and name.endswith(".rm")):

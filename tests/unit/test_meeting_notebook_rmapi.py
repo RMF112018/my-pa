@@ -260,6 +260,64 @@ def test_classify_prefers_unreachable_over_auth() -> None:
     assert classify("auth request: dial tcp 1.2.3.4:443: connection refused") == "unreachable"
 
 
+# ---- WP-RMNT-2b: a throttled cloud is not a refused credential --------------------------
+
+
+@pytest.mark.parametrize(
+    ("output", "code"),
+    [
+        ("Error: failed to renew user token: 429", "rate_limited"),
+        ("Error: failed to renew user token: request failed with status 429", "rate_limited"),
+        ("Error: failed to get user token: Too Many Requests", "rate_limited"),
+        ("failed to renew user token: TOO MANY REQUESTS", "rate_limited"),
+        ("sync: HTTP 429 Too Many Requests", "rate_limited"),
+        ("Error: rate limit exceeded, retry later", "rate_limited"),
+        ("Error: rate-limited by the server", "rate_limited"),
+        ("auth request: dial tcp: 429 too many requests", "rate_limited"),
+        ("Error: failed to renew user token", "auth_refused"),
+        ("Error: failed to get user token: 401 Unauthorized", "auth_refused"),
+        ("Error: 403 Forbidden", "auth_refused"),
+        ("Enter one-time code:", "auth_refused"),
+        # The bare words are no longer markers: a token or auth in passing is an error.
+        ("Error: unexpected token in JSON at position 4", "rmapi_error"),
+        ("Error: author field missing", "rmapi_error"),
+        ("Error: upload id 14290 failed", "rmapi_error"),
+    ],
+)
+def test_classify_tells_throttling_from_a_refused_credential(output: str, code: str) -> None:
+    assert classify(output) == code
+
+
+def test_a_throttled_call_raises_rate_limited_with_a_redacted_detail(fake: FakeRmapi) -> None:
+    fake.answer(
+        "stat",
+        code=1,
+        stderr=(
+            "Error: failed to renew user token: 429 Too Many Requests "
+            "token eyJhbGciOiJIUzI1NiJ9.payloadpayload.signature for "
+            "/TBR/TBR Meetings/Weekly sync with Pat"
+        ),
+    )
+    with pytest.raises(NotebookDeliveryError) as raised:
+        fake.delivery().stat("/TBR/TBR Meetings/Weekly sync with Pat")
+    assert raised.value.code == "rate_limited"
+    detail = raised.value.detail
+    assert "429" in detail and "eyJ" not in detail
+    assert "Weekly sync" not in detail and "with Pat" not in detail and "[target]" in detail
+
+
+def test_redaction_hides_the_calls_own_paths_and_names() -> None:
+    output = (
+        "Error: put /work/w/Budget review.pdf into /TBR/TBR Meetings failed: Budget review exists"
+    )
+    hidden = redact(
+        output,
+        hide=("put", "/work/w/Budget review.pdf", "/TBR/TBR Meetings"),
+    )
+    assert "Budget" not in hidden and "TBR Meetings" not in hidden
+    assert hidden.startswith("Error: put ")
+
+
 # ---- has_ink: `put --force` deletes handwriting, so the service asks first -------------
 
 

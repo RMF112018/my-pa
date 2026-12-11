@@ -77,6 +77,15 @@ reports failure is checked like a failed `put`: both places are `stat`ed and
 the original moved back when it is in the archive (`move_failed`,
 `move_uncertain`).
 
+**Waiting, not blocking (WP-RMNT-2b).** A notebook never opened on the tablet
+(`notebook_unopened`) gets no summary and nothing recorded; it is not
+downloaded again until its cloud identity moves. A `.content` that names every
+PDF page except a trailing typed transcription block (an append the tablet has
+not synced yet) is `awaiting_tablet_sync`, retried next run, never the
+`content_incomplete` summary block. `rate_limited` (the cloud throttling
+rmapi) stops the run like `timeout`. A per-notebook failure line carries
+rmapi's redacted excerpt as `detail`.
+
 **Failing safe.** A verify that fails after an upload blocks the notebook
 (`meeting_notebook_writes.blocked_reason`): no further append or insert until
 the operator clears it. `page_ids_changed` is the case where the cloud
@@ -166,10 +175,19 @@ _MAX_ARCHIVE_BYTES: Final = 300_000_000
 _SUMMARY_FILE: Final = "summary.md"
 _MEETINGS_PREFIX: Final = "My PA/Meetings/"
 #: rmapi outcomes after which the step stops for this run (as the pull does).
-_CIRCUIT: Final = frozenset({"timeout", "unreachable", "budget_exhausted", "auth_refused"})
+_CIRCUIT: Final = frozenset(
+    {"timeout", "unreachable", "budget_exhausted", "auth_refused", "rate_limited"}
+)
 #: Outcomes that leave nothing changed and need no log line.
 _QUIET: Final = frozenset(
-    {"unchanged", "no_summary", "append_blocked", "summary_blocked", "notebook_active"}
+    {
+        "unchanged",
+        "no_summary",
+        "append_blocked",
+        "summary_blocked",
+        "notebook_active",
+        "notebook_unopened",
+    }
 )
 #: Rebuild refusals the next run would only repeat: the notebook is blocked.
 _PERMANENT_REBUILD: Final = frozenset(
@@ -373,6 +391,18 @@ def _strokes_kept(before: InkSet, after: InkSet) -> bool:
     return all(count >= 0 for count in left.values())
 
 
+def _awaiting_tablet_sync(ink: InkSet, texts: Sequence[str]) -> bool:
+    """The `.content` names every PDF page but the trailing typed transcription block.
+
+    That is the notebook right after an append, before the tablet has synced
+    the pages `put --content-only` added (WP-RMNT-2b). Anything else a
+    `.content` leaves out stays `content_incomplete`, a summary block.
+    """
+    typed = trailing_marked(texts, TRANSCRIPTION_MARKER)
+    named = sorted(page.pdf_index for page in ink.pages if page.pdf_index is not None)
+    return typed > 0 and named == list(range(len(texts) - typed))
+
+
 def _split(path: str) -> tuple[str, str]:
     folder, _, name = path.rpartition("/")
     return folder, name
@@ -403,6 +433,10 @@ class NotebookWriter:
         self._log = log
         self._monotonic = monotonic
         self._new_id = new_id
+        #: In memory (WP-RMNT-2b): the cloud identity of each notebook whose last
+        #: download was never opened on the tablet, so it is not downloaded
+        #: again every run until that identity moves.
+        self._unopened: dict[str, RemoteDocument] = {}
 
     # ---- the steps ------------------------------------------------------------------
 
@@ -502,7 +536,15 @@ class NotebookWriter:
         except Exception:
             outcome = WriteOutcome(path, "internal_error")
         if outcome.code not in _QUIET:
-            self._log({"event": event, "outcome": outcome.code, "read_id": outcome.read_id})
+            self._log(
+                {
+                    "event": event,
+                    "outcome": outcome.code,
+                    "read_id": outcome.read_id,
+                    # rmapi's redacted excerpt (WP-RMNT-2b), only on an rmapi failure.
+                    **({"detail": outcome.detail} if outcome.detail else {}),
+                }
+            )
         return outcome
 
     def _bounded(self, deadline: float) -> NotebookWritePort:
@@ -796,7 +838,17 @@ class NotebookWriter:
             # The user may still be writing (or the time is unreadable): the
             # next run looks again. Nothing downloaded, nothing moved.
             return WriteOutcome(path, "notebook_active")
-        members, ink = self._fetch(writer, path, own)
+        if _same(first, self._unopened.get(path)):
+            return WriteOutcome(path, "notebook_unopened")
+        try:
+            members, ink = self._fetch(writer, path, own)
+        except NotebookFormatError as error:
+            if error.code == "notebook_unopened":
+                # Never opened on the tablet: nothing recorded, the next run
+                # whose `stat` shows a change looks again (WP-RMNT-2b).
+                self._unopened[path] = first
+            raise
+        self._unopened.pop(path, None)
         pdf = members.get(ink.pdf_member) if ink.pdf_member else None
         if pdf is None:
             return WriteOutcome(path, "no_document_pdf")
@@ -861,6 +913,11 @@ class NotebookWriter:
                 page_ids=page_ids,
             )
         except NotebookWriteError as error:
+            if error.code == "content_incomplete" and _awaiting_tablet_sync(ink, texts):
+                # Typed transcription pages an append added are in the PDF but
+                # not yet in the cloud's `.content` (the tablet lists them when
+                # it next syncs): a deferral, never a block (WP-RMNT-2b).
+                return WriteOutcome(path, "awaiting_tablet_sync")
             if error.code in _PERMANENT_REBUILD:
                 self._summary_block(principal_id, state, error.code)
             raise

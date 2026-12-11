@@ -28,8 +28,10 @@ nothing else:
   error can never read as "no document, so no ink" and lead to `put --force`
   over handwriting (review round 1, finding 1). The same rule makes folders.
 * **Nothing leaks.** stdout and stderr are captured, never logged, and reduced
-  to a closed code (`timeout`, `auth_refused`, `unreachable`, `rmapi_missing`,
-  `rmapi_error`). The operator CLI may print `detail`, a bounded excerpt with
+  to a closed code (`timeout`, `rate_limited`, `auth_refused`, `unreachable`,
+  `rmapi_missing`, `rmapi_error`). `rate_limited` (an HTTP 429, "too many
+  requests", "rate limit") is checked first: a throttled token renewal is not a
+  refused credential (WP-RMNT-2b). The operator CLI may print `detail`, a bounded excerpt with
   every token-like run, URL and e-mail address redacted.
 * **Replace in place, never over ink.** `put --force` replaces a document of
   the same name by recreating it, which **deletes any handwriting on it**
@@ -103,9 +105,22 @@ _AUTH: Final = (
     "onetime code",
     "enter one",
     "failed to get user token",
-    "token",
-    "auth",
+    "failed to renew user token",
+    "invalid token",
+    "token expired",
+    "token is expired",
+    "authentication failed",
+    "failed to authenticate",
+    "authorization failed",
+    "not authenticated",
+    "re-authenticate",
+    "reauthenticate",
 )
+#: WP-RMNT-2b: the cloud throttling rmapi (each call renews the user token, so
+#: a burst of calls draws a 429). Checked before every other marker: a throttled
+#: token renewal ("failed to renew user token: 429") is `rate_limited`, never
+#: `auth_refused`. The bare words "token" and "auth" are no longer markers.
+_RATE_LIMITED: Final = re.compile(r"\b429\b|too many requests|rate[ -]?limit")
 _UNREACHABLE: Final = (
     "dial tcp",
     "no such host",
@@ -129,6 +144,8 @@ class _Completed:
 def classify(output: str) -> str:
     """The closed code of a failed rmapi run, from its own words (never kept)."""
     text = output.casefold()
+    if _RATE_LIMITED.search(text):
+        return "rate_limited"
     if any(marker in text for marker in _UNREACHABLE):
         return "unreachable"
     if any(marker in text for marker in _AUTH):
@@ -143,9 +160,24 @@ _REDACTIONS: Final = (
 )
 
 
-def redact(output: str, *, limit: int = 300) -> str:
-    """A bounded excerpt of rmapi's output with tokens, URLs and addresses removed."""
+def redact(output: str, *, limit: int = 300, hide: Sequence[str] = ()) -> str:
+    """A bounded excerpt of rmapi's output with tokens, URLs and addresses removed.
+
+    `hide` (WP-RMNT-2b): the call's own arguments. Each path among them (an
+    argument with a `/`), each `/` part of it and its last part without the
+    suffix, when three or more characters long, becomes `[target]`, so a
+    notebook's name (a Meeting title) never reaches a log line through rmapi
+    echoing its path.
+    """
     text = " ".join(output.split())
+    paths = [" ".join(value.split()) for value in hide if "/" in value]
+    parts = set(paths)
+    for value in paths:
+        pieces = value.split("/")
+        parts.update(pieces)
+        parts.add(pieces[-1].rpartition(".")[0])
+    for part in sorted((part for part in parts if len(part) >= 3), key=len, reverse=True):
+        text = text.replace(part, "[target]")
     for pattern, replacement in _REDACTIONS:
         text = pattern.sub(replacement, text)
     return text[:limit]
@@ -236,7 +268,9 @@ class RmapiDelivery(NotebookDeliveryPort, NotebookWritePort):
         if completed.returncode == 1 and _NOT_FOUND in completed.output:
             return None
         if completed.returncode != 0:
-            raise NotebookDeliveryError(classify(completed.output), redact(completed.output))
+            raise NotebookDeliveryError(
+                classify(completed.output), redact(completed.output, hide=(path,))
+            )
         try:
             entry = json.loads(completed.stdout)
         except ValueError:
@@ -346,7 +380,10 @@ class RmapiDelivery(NotebookDeliveryPort, NotebookWritePort):
         """Run rmapi once; any non-zero exit raises its closed code."""
         completed = self._run(arguments, cwd=cwd)
         if completed.returncode != 0:
-            raise NotebookDeliveryError(classify(completed.output), redact(completed.output))
+            raise NotebookDeliveryError(
+                classify(completed.output),
+                redact(completed.output, hide=arguments),
+            )
 
     def _run(self, arguments: Sequence[str], *, cwd: Path | None = None) -> _Completed:
         """Run rmapi once (module docstring); a timeout or a missing binary raises.

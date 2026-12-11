@@ -6,6 +6,8 @@
   rmapi `geta`'s annotations PDF.
 * `rmdoc(...)`: a zip shaped as a reMarkable `.rmdoc` (`<doc>.content`, `<doc>.pdf`,
   `<doc>.metadata`, `<doc>/<page>.rm`), the `.rm` files fake bytes.
+* `unopened_rmdoc(...)`: a delivered notebook never opened on the tablet
+  (`pages` null, `pageCount` 0, no `.rm`; WP-RMNT-2b), or a variant of it.
 * `transcription(...)`: a minimal valid `notebook_transcription_v1` document.
 """
 
@@ -26,6 +28,7 @@ __all__ = [
     "rmdoc",
     "transcription",
     "typed_pdf",
+    "unopened_rmdoc",
 ]
 
 DOCUMENT_ID: Final = "0b1d2c3e-4f50-6172-8394-a5b6c7d8e9f0"
@@ -119,6 +122,34 @@ def rmdoc(
         for index, data in inked.items():
             page_id = PAGE_IDS[7] if index == -1 else ids[index]
             archive.writestr(f"{DOCUMENT_ID}/{page_id}.rm", data)
+    return buffer.getvalue()
+
+
+def unopened_rmdoc(
+    *,
+    page_count: int = 0,
+    inked: bool = False,
+    content: Mapping[str, object] | None = None,
+    pdf_pages: int = 4,
+) -> bytes:
+    """A delivered `.rmdoc` the tablet never opened (WP-RMNT-2b): the cloud's `.content`.
+
+    `pages` is null and `pageCount` 0, as observed on delivered notebooks;
+    `page_count`, `inked` (one `.rm`) and `content` (the whole `.content`)
+    make the malformed variants that must stay `content_unreadable`.
+    """
+    shape = dict(
+        content
+        if content is not None
+        else {"fileType": "pdf", "pages": None, "pageCount": page_count}
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr(f"{DOCUMENT_ID}.content", json.dumps(shape))
+        archive.writestr(f"{DOCUMENT_ID}.metadata", json.dumps({"visibleName": "Synthetic"}))
+        archive.writestr(f"{DOCUMENT_ID}.pdf", typed_pdf(pdf_pages))
+        if inked:
+            archive.writestr(f"{DOCUMENT_ID}/{PAGE_IDS[0]}.rm", b"ink")
     return buffer.getvalue()
 
 

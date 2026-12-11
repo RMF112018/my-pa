@@ -143,7 +143,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "detail": outcome.detail,
                 }
             )
-            return 0 if outcome.code in ("pulled", "unchanged", "no_ink") else 1
+            return (
+                0 if outcome.code in ("pulled", "unchanged", "no_ink", "notebook_unopened") else 1
+            )
         with notebook_read_sessions(engine)() as store:
             reads = store.pending(principal, limit=200, after_read_id=None)
         for read in reads:

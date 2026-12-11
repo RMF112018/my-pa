@@ -46,6 +46,7 @@ from my_pa.contracts.v1.errors import (
     MAX_ALLOWED_VALUE_ENTRIES,
     MAX_ALLOWED_VALUES,
     AllowedValues,
+    BareRecordId,
 )
 from my_pa.domain.common.classification import Classification
 from my_pa.domain.common.provenance import TrustLevel
@@ -174,6 +175,8 @@ def test_problem_detail_has_no_field_that_can_carry_free_form_content() -> None:
         "correlation_id": "validate_identifier in the model validator",
         "safe_details": "token pattern and arity bound in the model validator",
         "allowed_values": "detail and value token patterns and both arity bounds",
+        "bare_record_ids": "an issued id and its own one-line citation, at most ten, "
+        "only on a bare_record_id invalid_request (WP-CITE corrective cycle 1, M3)",
     }
     string_bearing = {
         name
@@ -189,6 +192,23 @@ def test_problem_detail_has_no_field_that_can_carry_free_form_content() -> None:
         f"unbounded free-text field(s): {sorted(string_bearing - set(constrained))}"
     )
     assert ProblemDetail.model_fields["message"].metadata, "message lost its length bound"
+
+
+@pytest.mark.parametrize(
+    ("record_id", "cited"),
+    [
+        ("/Users/someone/tax.pdf", None),
+        ("SELECT ssn FROM people", None),
+        ("tsk_" + "a" * 32, "postgres://user:hunter2@db.internal/prod"),
+        ("tsk_" + "a" * 32, "[tsk_" + "b" * 32 + " | task_other]"),
+        ("tsk_" + "a" * 32, "[tsk_" + "a" * 32 + " | task_two\nlines]"),
+    ],
+)
+def test_a_bare_record_id_entry_cannot_carry_free_form_content(
+    record_id: str, cited: str | None
+) -> None:
+    with pytest.raises(ValidationError):
+        BareRecordId(record_id=record_id, citation=cited)
 
 
 @pytest.mark.parametrize(

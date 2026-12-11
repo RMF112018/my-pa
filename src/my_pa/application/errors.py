@@ -43,7 +43,9 @@ from types import MappingProxyType
 
 from my_pa.contracts.v1.errors import (
     MAX_ALLOWED_VALUE_ENTRIES,
+    MAX_BARE_RECORD_IDS,
     AllowedValues,
+    BareRecordId,
     ErrorCode,
     ProblemDetail,
     is_allowed_value_token,
@@ -53,6 +55,7 @@ from my_pa.contracts.v1.errors import (
 __all__ = [
     "AmbiguousRequestError",
     "ApplicationError",
+    "BareRecordIdError",
     "ConflictError",
     "DeniedError",
     "InternalError",
@@ -1075,6 +1078,9 @@ class SafeDetail(StrEnum):
     EXCERPT_CHARS = "excerpt_chars"
     FAMILY_ID = "family_id"
     CURRENT_ONLY = "current_only"
+    #: WP-CITE corrective cycle 1 (M3): submitted free text held a bare record id
+    #: under `MY_PA_CITATION_ENFORCEMENT=refuse`.
+    BARE_RECORD_ID = "bare_record_id"
 
 
 #: The complete set of sentences a public error may carry. Flat on purpose: a
@@ -1199,6 +1205,21 @@ class InternalError(ApplicationError):
     code = ErrorCode.INTERNAL_ERROR
 
 
+class BareRecordIdError(InvalidRequestError):
+    """WP-CITE `refuse`: submitted free text named a record by its bare id.
+
+    Raised before the handler runs, so nothing is written. `bare_record_ids`
+    is the bounded list (`MAX_BARE_RECORD_IDS`) of offending ids, each with the
+    citation it should have been under the submitting caller's grants.
+    """
+
+    def __init__(self, bare_record_ids: Sequence[tuple[str, str | None]]) -> None:
+        super().__init__(SafeDetail.BARE_RECORD_ID)
+        self.bare_record_ids: tuple[tuple[str, str | None], ...] = tuple(
+            bare_record_ids[:MAX_BARE_RECORD_IDS]
+        )
+
+
 def invalid_choice(detail: SafeDetail, vocabulary: Iterable[object]) -> InvalidRequestError:
     """An `invalid_request` for `detail` that lists the closed `vocabulary`.
 
@@ -1254,4 +1275,12 @@ def problem_detail(error: ApplicationError, *, correlation_id: str) -> ProblemDe
         retry=retry_guidance_for(error.code),
         safe_details=tuple(detail.value for detail in error.safe_details),
         allowed_values=_allowed_values(error),
+        bare_record_ids=(
+            tuple(
+                BareRecordId(record_id=record_id, citation=cited)
+                for record_id, cited in error.bare_record_ids
+            )
+            if isinstance(error, BareRecordIdError)
+            else None
+        ),
     )

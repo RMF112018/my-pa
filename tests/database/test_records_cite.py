@@ -10,9 +10,13 @@ can show:
   all answering `unavailable` alike, and the audit row the revision admits;
 * a remote caller cited only the kinds it holds a read grant on;
 * a cited read (`tasks.read`) answering `citation` beside the record's id;
-* `MY_PA_CITATION_ENFORCEMENT` on `meetings.update` notes: `warn` writes and
-  warns, `refuse` writes nothing and lists the ids with their citations, `off`
-  neither scans nor warns.
+* `MY_PA_CITATION_ENFORCEMENT` on a connected client's `meetings.update` notes:
+  `warn` writes and warns, `refuse` is an `invalid_request` problem naming
+  `bare_record_id` and writes no row at all, `off` neither scans nor warns; a
+  local caller is never scanned (corrective cycle 1, L1 and M3);
+* a citation lookup failing in SQL answers the read uncited (L4: the lookup's
+  savepoint keeps the transaction usable);
+* a message whose time basis is not `sent` cites its stored time (L5).
 
 Every identifier, name, address and text here is invented.
 """
@@ -22,10 +26,11 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from types import MappingProxyType
 from typing import Any, Final
 
 import pytest
-from sqlalchemy import Engine, insert, select
+from sqlalchemy import Connection, Engine, func, insert, select, text
 
 from my_pa.adapters.normalization import normalize
 from my_pa.application.errors import InvalidRequestError
@@ -39,8 +44,10 @@ from my_pa.domain.identity.principal import Principal, PrincipalKind
 from my_pa.domain.identity.purpose import Purpose
 from my_pa.domain.source.registry import issue_identifier
 from my_pa.infrastructure.database.engine import create_database_engine
+from my_pa.infrastructure.persistence import citations as citation_lookup
 from my_pa.infrastructure.persistence.audit import SqlAlchemyAuditSink
 from my_pa.infrastructure.persistence.tables import (
+    METADATA,
     audit_events,
     entities,
     meetings,
@@ -268,12 +275,20 @@ def test_a_cited_read_answers_the_citation_beside_the_record_id(world: World) ->
     assert f"[{seeded['meeting']} | notes_Synthetic OAC_12/04/26_08:00]" in str(meeting)
 
 
-def _notes(world: World, meeting_id: str, text: str, **kwargs: Any) -> dict[str, Any]:  # noqa: ANN401
+#: A connected client's grants for the enforcement tests (corrective cycle 1, L1:
+#: only a remote client's submission is scanned).
+WRITER: Final = frozenset(
+    _grant(capability)
+    for capability in (Capability.MEETINGS_UPDATE, Capability.MEETINGS_READ, Capability.TASKS_READ)
+)
+
+
+def _notes(world: World, meeting_id: str, text: str, **kwargs: Any) -> ResponseEnvelope:  # noqa: ANN401
     with world.engine.connect() as connection:
         version = connection.execute(
             select(meetings.c.version).where(meetings.c.meeting_id == meeting_id)
         ).scalar_one()
-    return world.ok(
+    return world.call(
         "meetings.update",
         {
             "meeting_id": meeting_id,
@@ -286,6 +301,23 @@ def _notes(world: World, meeting_id: str, text: str, **kwargs: Any) -> dict[str,
     )
 
 
+def _result(envelope: ResponseEnvelope) -> dict[str, Any]:
+    assert envelope.error is None, envelope.error
+    result = envelope.to_canonical_dict()["result"]
+    assert isinstance(result, dict)
+    return result
+
+
+def _row_counts(engine: Engine) -> dict[str, int]:
+    """Every table's row count but the audit trail's (a refusal is audited)."""
+    with engine.connect() as connection:
+        return {
+            table.name: connection.execute(select(func.count()).select_from(table)).scalar_one()
+            for table in METADATA.tables.values()
+            if table.name != audit_events.name
+        }
+
+
 def test_enforcement_warns_by_default_refuses_when_set_and_is_off_when_off(world: World) -> None:
     seeded = _seed(world)
     task = seeded["task"]
@@ -293,33 +325,104 @@ def test_enforcement_warns_by_default_refuses_when_set_and_is_off_when_off(world
     meeting = seeded["meeting"]
 
     # A citation is not a bare id: accepted without a warning.
-    clean = _notes(world, meeting, f"Follow up on {cited_task}.")
+    clean = _result(_notes(world, meeting, f"Follow up on {cited_task}.", grants=WRITER))
     assert "citation_warning" not in clean
 
-    warned = _notes(world, meeting, f"Follow up on {task}.")
+    warned = _result(_notes(world, meeting, f"Follow up on {task}.", grants=WRITER))
     assert warned["citation_warning"] == {
         "code": "bare_record_id",
         "bare_record_ids": [{"record_id": task, "citation": cited_task}],
         "truncated": False,
     }
 
-    with world.engine.connect() as connection:
-        before = connection.execute(
-            select(meetings.c.version).where(meetings.c.meeting_id == meeting)
-        ).scalar_one()
-    refused = _notes(world, meeting, f"Again {task}.", enforcement=CitationEnforcement.REFUSE)
-    assert refused == {
-        "outcome": "refused",
-        "code": "bare_record_id",
-        "bare_record_ids": [{"record_id": task, "citation": cited_task}],
-        "truncated": False,
-    }
-    with world.engine.connect() as connection:
-        after = connection.execute(
-            select(meetings.c.version).where(meetings.c.meeting_id == meeting)
-        ).scalar_one()
-    assert after == before  # nothing was written
+    # M3: `refuse` is an `invalid_request` problem and writes no row at all --
+    # no note version, record event, idempotency receipt or Meeting change.
+    before = _row_counts(world.engine)
+    refused = _notes(
+        world,
+        meeting,
+        f"Again {task}.",
+        grants=WRITER,
+        enforcement=CitationEnforcement.REFUSE,
+    )
+    assert refused.result is None and refused.error is not None
+    problem = refused.error.model_dump(mode="json")
+    assert problem["code"] == "invalid_request"
+    assert problem["safe_details"] == ["bare_record_id"]
+    assert problem["bare_record_ids"] == [{"record_id": task, "citation": cited_task}]
+    assert _row_counts(world.engine) == before
 
-    off = _notes(world, meeting, f"Off {task}.", enforcement=CitationEnforcement.OFF)
+    off = _result(
+        _notes(world, meeting, f"Off {task}.", grants=WRITER, enforcement=CitationEnforcement.OFF)
+    )
     assert "citation_warning" not in off
     assert find_bare_ids(f"Off {task}.") == (task,)
+
+
+def test_a_local_submission_is_never_scanned(world: World) -> None:
+    """L1: the operator CLI and the local web gateway are not connected clients."""
+    seeded = _seed(world)
+    local = _result(
+        _notes(
+            world,
+            seeded["meeting"],
+            f"Local {seeded['task']}.",
+            enforcement=CitationEnforcement.REFUSE,
+        )
+    )
+    assert "citation_warning" not in local
+
+
+def test_a_failed_lookup_answers_the_read_uncited(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L4: a lookup that fails in SQL answers uncited and leaves the transaction usable."""
+    seeded = _seed(world)
+
+    def broken(connection: Connection, context: object, ids: list[str]) -> dict[str, Any]:
+        connection.execute(text("SELECT no_such_column FROM no_such_table"))
+        return {}
+
+    monkeypatch.setattr(
+        citation_lookup,
+        "LOADERS",
+        MappingProxyType({**citation_lookup.LOADERS, IdKind.TASK: broken}),
+    )
+    result = world.ok("tasks.read", {"task_id": seeded["task"]})
+    assert result["task"]["task_id"] == seeded["task"]
+    assert "citation" not in result["task"]
+
+    # A write scanned under `warn` resolves its offending ids *before* it
+    # writes: without the savepoint the aborted transaction would fail the
+    # write itself. It is written, and the offending id is listed uncited.
+    def version() -> int:
+        with world.engine.connect() as connection:
+            return int(
+                connection.execute(
+                    select(meetings.c.version).where(meetings.c.meeting_id == seeded["meeting"])
+                ).scalar_one()
+            )
+
+    before = version()
+    warned = _result(_notes(world, seeded["meeting"], f"See {seeded['task']}.", grants=WRITER))
+    assert warned["citation_warning"]["bare_record_ids"] == [
+        {"record_id": seeded["task"], "citation": None}
+    ]
+    assert version() == before + 1
+
+
+def test_a_message_without_a_sent_time_cites_its_stored_time(world: World) -> None:
+    """L5: a `received` basis keeps the format and shows the stored time."""
+    received = MailWorld(world.engine, principal_id=world.mine, tag="recv").message(
+        1,
+        subject="Synthetic received",
+        text="Synthetic body.",
+        # 2026-12-03 15:45 UTC is 10:45 Eastern (EST).
+        when=datetime(2026, 12, 3, 15, 45, tzinfo=UTC),
+        participants=(("from", "jo@example.invalid"),),
+        time_basis="received",
+    )
+    result = world.ok(CITE, {"record_ids": [received]})
+    assert result["citations"][0]["citation"] == (
+        f"[{received} | email_Synthetic received_jo@example.invalid_12/03/26_10:45]"
+    )

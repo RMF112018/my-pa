@@ -75,6 +75,7 @@ from my_pa.infrastructure.persistence.unit_of_work import SqlAlchemyUnitOfWork
 from tests.conftest import DEFAULT_LIMITS
 from tests.contract.test_meeting_mcp import _insert_partition
 from tests.contract.test_transport_parity import document
+from tests.database.communications_search_world import World as MailWorld
 from tests.database.test_embedding_chunks import MODEL, FakeModel, seed_task, sweeper
 
 pytestmark = pytest.mark.database
@@ -1332,3 +1333,58 @@ def test_runs_plans_and_items_are_append_only(world: World) -> None:
                 statement = statement.replace("created_at = created_at", "ordinal = ordinal")
             with pytest.raises(DBAPIError, match="refuses"), world.engine.begin() as connection:
                 connection.execute(text(statement))
+
+
+def _prep_markdown(world: World, meeting_id: str) -> str:
+    with world.engine.connect() as connection:
+        return str(
+            connection.execute(
+                select(meeting_prep_versions.c.content_markdown)
+                .where(meeting_prep_versions.c.meeting_id == meeting_id)
+                .order_by(meeting_prep_versions.c.version_number.desc())
+                .limit(1)
+            ).scalar_one()
+        )
+
+
+def test_evidence_is_cited_only_under_the_submitters_own_grants(world: World) -> None:
+    """WP-CITE corrective cycle 1 (M2): an email the client may not read stays uncited.
+
+    Its subject and sender reach the prep only when the submitting client holds
+    `communications.read`; without it the message is named by its kind alone.
+    """
+    upcoming, _prior = world.series()
+    other = str(world.meeting("2026-12-11T15:00:00Z", title="Synthetic other")["meeting_id"])
+    subject = "Synthetic curtain wall submittal"
+    mail = MailWorld(world.engine, principal_id=world.mine, tag="prepcite").message(
+        1,
+        subject=subject,
+        text="Synthetic body.",
+        when=datetime(2026, 12, 3, 15, 45, tzinfo=UTC),
+        participants=(("from", "sender@example.invalid"),),
+    )
+
+    def submission(meeting_id: str) -> dict[str, Any]:
+        return {
+            "meeting_id": meeting_id,
+            "items": [
+                {
+                    "kind": "rfi",
+                    "title": "Submittal review",
+                    "expected_discussion": True,
+                    "evidence": [{"kind": "communication_message", "record_id": mail}],
+                }
+            ],
+        }
+
+    world.ok(
+        "prep.run.submit",
+        submission(upcoming),
+        client=CLAUDE_CLIENT,
+        withhold=("communications.read", "communications.search"),
+    )
+    restricted = _prep_markdown(world, upcoming)
+    assert subject not in restricted and mail not in restricted
+
+    world.ok("prep.run.submit", submission(other), client=CLAUDE_CLIENT)
+    assert f"[{mail} | email_{subject}_" in _prep_markdown(world, other)

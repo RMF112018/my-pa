@@ -596,6 +596,7 @@ from my_pa.application.entity_resolution import (
 from my_pa.application.errors import (
     AmbiguousRequestError,
     ApplicationError,
+    BareRecordIdError,
     ConflictError,
     DeniedError,
     InternalError,
@@ -5990,25 +5991,20 @@ class ApplicationService:
                 )
                 if authorization.allowed:
                     try:
-                        refusal, warning = self._bare_id_check(unit_of_work, authorization, command)
-                        if refusal is not None:
-                            result = refusal
-                        else:
-                            result = _HANDLERS[command.capability](
-                                self, unit_of_work, authorization, command
+                        warning = self._bare_id_check(unit_of_work, authorization, command)
+                        result = _HANDLERS[command.capability](
+                            self, unit_of_work, authorization, command
+                        )
+                        if warning is not None:
+                            result = replace(
+                                result,
+                                payload={**result.payload, "citation_warning": warning},
                             )
-                            if warning is not None:
-                                result = replace(
-                                    result,
-                                    payload={**result.payload, "citation_warning": warning},
-                                )
-                            if command.capability in CITED_READS:
-                                result = replace(
-                                    result,
-                                    payload=self._cited(
-                                        unit_of_work, authorization, result.payload
-                                    ),
-                                )
+                        if command.capability in CITED_READS:
+                            result = replace(
+                                result,
+                                payload=self._cited(unit_of_work, authorization, result.payload),
+                            )
                         if (
                             command.capability in _LINEAGE_CAPABILITIES
                             and authorization.capability_grants is not None
@@ -6066,13 +6062,15 @@ class ApplicationService:
         """Each id's citation under the caller's grants; `None` without a lookup.
 
         A unit of work without a citation lookup (an in-memory double) cites
-        nothing rather than failing the read it decorates.
+        nothing rather than failing the read it decorates. Corrective cycle 1
+        (L4): neither does a lookup that fails -- the failure is logged (its
+        type only) and the read answers uncited, never `internal_error`.
         """
         try:
             lookup = unit_of_work.citations
         except NotImplementedError:
             return None
-        with _translated():
+        try:
             return resolve_citations(
                 lookup,
                 authorization.principal.principal_id,
@@ -6081,6 +6079,12 @@ class ApplicationService:
                 grants=authorization.capability_grants,
                 remote=knowledge_is_remote(authorization),
             )
+        except Exception as error:  # a citation never fails the read it decorates
+            _CITATION_LOGGER.warning(
+                "citation lookup failed; answering uncited",
+                extra={"error_type": type(error).__name__},
+            )
+            return None
 
     def _cited(
         self,
@@ -6102,36 +6106,52 @@ class ApplicationService:
         unit_of_work: UnitOfWork,
         authorization: Authorization,
         command: Command,
-    ) -> tuple[_Result | None, dict[str, Any] | None]:
-        """`MY_PA_CITATION_ENFORCEMENT` over a content submission's free text.
+    ) -> dict[str, Any] | None:
+        """`MY_PA_CITATION_ENFORCEMENT` over a connected client's submitted free text.
 
-        `refuse`: a refusal result (nothing written) and no warning; `warn`: no
-        refusal and the warning the write's answer carries; `off`, or no bare
-        id: neither.
+        `refuse`: raises `BareRecordIdError` (an `invalid_request` naming
+        `bare_record_id`, before the handler runs, so nothing is written);
+        `warn`: the warning the write's answer carries; `off`, no bare id, or a
+        submission that is not a remote client's (the operator CLI and the local
+        web gateway, corrective cycle 1 L1): nothing.
+        """
+        if command.capability not in CONTENT_SUBMISSIONS:
+            return None
+        return self._enforce_citations(
+            unit_of_work, authorization, command.capability, lambda: submitted_texts(command)
+        )
+
+    def _enforce_citations(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        capability: Capability,
+        texts: Callable[[], Iterable[str]],
+    ) -> dict[str, Any] | None:
+        """The enforcement over `texts` (read only when it applies); see `_bare_id_check`.
+
+        Also called by the handlers of `ASSEMBLED_SUBMISSIONS` once their text
+        is assembled (corrective cycle 1, M1), which add the warning themselves.
         """
         if self._citation_enforcement is CitationEnforcement.OFF:
-            return None, None
-        if command.capability not in CONTENT_SUBMISSIONS:
-            return None, None
-        bare = bare_ids_in(submitted_texts(command))
+            return None
+        if authorization.operator_surface is not None or not knowledge_is_remote(authorization):
+            return None
+        bare = bare_ids_in(texts())
         if not bare:
-            return None, None
+            return None
         resolved = self._resolve_citations(unit_of_work, authorization, bare) or {}
-        found = enforcement_payload(bare, resolved)
         _CITATION_LOGGER.warning(
             "bare record ids in submitted content",
             extra={
-                "capability": command.capability.value,
+                "capability": capability.value,
                 "bare_record_ids": len(bare),
                 "enforcement": self._citation_enforcement.value,
             },
         )
         if self._citation_enforcement is CitationEnforcement.REFUSE:
-            refusal = {"outcome": "refused", **found}
-            return _Result(
-                payload=refusal, disclosure=unenrolled_disclosure(authorization.at)
-            ), None
-        return None, found
+            raise BareRecordIdError([(record_id, resolved.get(record_id)) for record_id in bare])
+        return enforcement_payload(bare, resolved)
 
     def _records_cite(
         self,
@@ -19375,6 +19395,9 @@ class ApplicationService:
                 writer_ref=writer_ref,
                 now=authorization.at,
                 correlation_id=authorization.correlation_id,
+                cite=lambda record_ids: self._resolve_citations(
+                    unit_of_work, authorization, record_ids
+                ),
             )
         return _Result(
             payload=payload,
@@ -19645,7 +19668,14 @@ class ApplicationService:
         files = self._file_workspace
         if files is None:
             raise UnsupportedError()
-        payload = files.handle(unit_of_work, authorization, command)
+        payload = files.handle(
+            unit_of_work,
+            authorization,
+            command,
+            content_check=lambda capability, texts: self._enforce_citations(
+                unit_of_work, authorization, capability, lambda: texts
+            ),
+        )
         return _Result(payload=payload, disclosure=unenrolled_disclosure(authorization.at))
 
     def _communications(
@@ -20058,6 +20088,14 @@ class ApplicationService:
                 max_decoded=self._report_content_decode_limit,
             )
             del staged
+            # Corrective cycle 1 (M1): the assembled content's prose, scanned
+            # before anything is written (a refusal raises out of this block).
+            warning = self._enforce_citations(
+                unit_of_work,
+                authorization,
+                command.capability,
+                lambda: () if content.body is None else (content.body,),
+            )
             content_token, token_digest = mint_content_token()
             finalized = transfers.finalize(session, token_digest=token_digest, now=authorization.at)
         except ReportTransferNotFoundError:
@@ -20071,10 +20109,10 @@ class ApplicationService:
         except ReportTransferStagingError:
             refusal = InternalError()
         else:
-            return _Result(
-                payload=_transfer_finalize_payload(finalized, content, content_token=content_token),
-                disclosure=unenrolled_disclosure(authorization.at),
-            )
+            payload = _transfer_finalize_payload(finalized, content, content_token=content_token)
+            if warning is not None:
+                payload["citation_warning"] = warning
+            return _Result(payload=payload, disclosure=unenrolled_disclosure(authorization.at))
         raise refusal
 
     def _reports_transfer_abort(

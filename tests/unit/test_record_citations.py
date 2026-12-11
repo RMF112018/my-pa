@@ -8,40 +8,63 @@ Every identifier and value is synthetic.
 
 from __future__ import annotations
 
+import base64
+import collections.abc
+import dataclasses
+import gzip
+import json
+import types
+import typing
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, date, datetime
+from types import SimpleNamespace
 from typing import Any, Final
 
 import pytest
 
 from my_pa.application.citations import (
+    ASSEMBLED_SUBMISSIONS,
     CITED_READS,
     CONTENT_SUBMISSIONS,
     KIND_READS,
     OWN_ID_KEYS,
+    SEALED_KEYS,
+    SERVER_BUILT_FIELD_NAMES,
     admitted_kinds,
     bare_ids_in,
     cite_payload,
     cite_records_payload,
     enforcement_payload,
+    is_machine_format,
     own_record_ids,
     resolve_citations,
     submitted_texts,
 )
 from my_pa.application.commands import (
     CiteRecords,
+    Command,
+    CreateManagedDocument,
     PublishGeneralReport,
     UpdateMeeting,
+    WriteFileText,
 )
-from my_pa.application.errors import InvalidRequestError
+from my_pa.application.errors import BareRecordIdError, InvalidRequestError, problem_detail
 from my_pa.contracts.ports import CitationLookupRepository
+from my_pa.contracts.v1.errors import (
+    BARE_RECORD_ID_DETAIL,
+    MAX_BARE_RECORD_IDS,
+    BareRecordId,
+    ErrorCode,
+    ProblemDetail,
+    retry_guidance_for,
+)
 from my_pa.domain.common.citation import (
     BARE_ID,
     CITATION_FORMATS,
     ELLIPSIS,
     INTERNAL_ONLY,
     MAX_HUMAN_CHARS,
-    PENDING_APPROVAL,
     citation,
     eastern_date,
     eastern_time,
@@ -53,6 +76,12 @@ from my_pa.domain.common.citation import (
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.identity.operation import Capability
 from my_pa.domain.identity.purpose import Purpose
+from my_pa.domain.intelligence.source_manifest import structured_content_sha256
+from my_pa.domain.meeting.notebook_writes import (
+    clean_summary,
+    summary_items,
+    transcription_items,
+)
 from my_pa.infrastructure.persistence.citations import LOADERS
 
 HEX: Final = "0123456789abcdef" * 2
@@ -178,14 +207,17 @@ def test_every_id_kind_is_citable_or_internal_only() -> None:
     citable = set(CITATION_FORMATS)
     assert citable | INTERNAL_ONLY == set(IdKind)
     assert not citable & INTERNAL_ONLY
-    assert citable >= PENDING_APPROVAL
     # Machinery is internal-only: receipts, versions, runs, audit, principals.
     for kind in (IdKind.AUDIT, IdKind.PRINCIPAL, IdKind.RECEIPT, IdKind.PREP_RUN, IdKind.VERSION):
         assert kind in INTERNAL_ONLY
 
 
 def test_every_citable_kind_has_a_governing_read_and_tables_agree() -> None:
-    assert set(KIND_READS) == set(CITATION_FORMATS)
+    # Corrective cycle 1 (L2): no capability serves `per_`/`org_` names yet, so
+    # neither has a governing read nor a lookup -- both are always unavailable.
+    unserved = {IdKind.PERSON, IdKind.ORGANIZATION}
+    assert set(KIND_READS) == set(CITATION_FORMATS) - unserved
+    assert not set(LOADERS) & unserved
     assert set(LOADERS) <= set(CITATION_FORMATS)
     # The kinds with no lookup are named, not silently missing: two have no
     # stored title, and a relationship memory stays behind its own plane's
@@ -194,6 +226,7 @@ def test_every_citable_kind_has_a_governing_read_and_tables_agree() -> None:
         IdKind.CONVERSATION,
         IdKind.TIMELINE_ITEM,
         IdKind.RELATIONSHIP_MEMORY,
+        *unserved,
     }
     assert {kind for _, kind in OWN_ID_KEYS} <= set(CITATION_FORMATS)
 
@@ -274,14 +307,14 @@ def test_find_bare_ids() -> None:
     cited = citation(IdKind.TASK, task, {"title": "A [x|y] task"})
     text = f"See {message}, then {cited}, and {message} again; per_week op_codes."
     assert find_bare_ids(text) == (message,)
-    # Short or non-hex suffixes, longer words, and escaped ids are not ids.
+    # Short or non-hex suffixes and longer words are not ids.
     assert find_bare_ids("tsk_abc123 xtsk_" + HEX + " tsk_" + "g" * 32) == ()
     assert find_bare_ids(f"{task}x") == ()
     assert find_bare_ids(f"({task})") == (task,)
-    # The longest prefix wins: `capver_` is not `cap_`.
+    # `capver_` is not `cap_`, and an internal-only kind is never flagged.
     capver = f"capver_{HEX}"
-    assert BARE_ID.fullmatch(capver) is not None
-    assert find_bare_ids(capver) == (capver,)
+    assert BARE_ID.fullmatch(capver) is None
+    assert find_bare_ids(capver) == ()
 
 
 # ---- application helpers -----------------------------------------------------------
@@ -453,3 +486,187 @@ def test_a_sealed_document_is_never_cited_inside() -> None:
     assert "citation" not in payload["content"][0]
     assert "citation" not in payload["body"]
     assert payload["task"]["citation"] == resolved[task]
+
+
+# ---- corrective cycle 1 -------------------------------------------------------------
+
+
+def test_the_detector_flags_ids_in_a_citations_human_part_and_after_a_backslash() -> None:
+    """L3: only the id that opens a citation is exempt; `\\` hides nothing."""
+    message, task = _id(IdKind.COMMUNICATION_MESSAGE), _id(IdKind.TASK, "b")
+    assert find_bare_ids(f"[{message} | see {task}]") == (task,)
+    assert find_bare_ids(f"[{message} | email_x]") == ()
+    assert find_bare_ids(f"\\{message}") == (message,)
+
+
+def test_the_detector_skips_urls_and_internal_only_kinds() -> None:
+    """L3: an id in a URL addresses a page; an internal-only kind has no citation."""
+    meeting = _id(IdKind.MEETING)
+    assert find_bare_ids(f"https://pa.example.test/meetings/{meeting}") == ()
+    assert find_bare_ids(f"<https://pa.example.test/m/{meeting}?x=1>") == ()
+    assert find_bare_ids(f"[{meeting}](https://pa.example.test/m/{meeting})") == (meeting,)
+    for kind in (IdKind.AUDIT, IdKind.CORRELATION, IdKind.PRINCIPAL):
+        assert kind in INTERNAL_ONLY
+        assert find_bare_ids(f"see {_id(kind)}") == ()
+
+
+def test_machine_formats_are_not_scanned() -> None:
+    """L3: JSON, CSV, YAML and XML content is data; a document's title is still prose."""
+    task = _id(IdKind.TASK)
+    title = _id(IdKind.MEETING, "c")
+    machine = CreateManagedDocument(
+        title=f"About {title}",
+        media_type="application/json",
+        content=f'{{"ref": "{task}"}}'.encode(),
+        idempotency_key="k" * 16,
+    )
+    assert bare_ids_in(submitted_texts(machine)) == (title,)
+    prose = replace(machine, media_type="text/markdown")
+    assert bare_ids_in(submitted_texts(prose)) == (title, task)
+    for path in ("data.csv", "x.json", "a/b.YAML", "c.yml", "d.xml"):
+        written = WriteFileText(
+            workspace_id="ws", path=path, text=f"id,{task}", idempotency_key="k" * 16
+        )
+        assert submitted_texts(written) == (), path
+    note = WriteFileText(workspace_id="ws", path="n.md", text=task, idempotency_key="k" * 16)
+    assert bare_ids_in(submitted_texts(note)) == (task,)
+    assert is_machine_format(media_type="application/vnd.api+json")
+    assert not is_machine_format(media_type="text/plain", path="notes.txt")
+
+
+def test_gzip_report_content_is_decoded_before_the_scan() -> None:
+    """M1: `gzip+base64` report content is scanned as its decoded body."""
+    message = _id(IdKind.COMMUNICATION_MESSAGE)
+    body = f"Follow up on {message}"
+    encoded = base64.b64encode(gzip.compress(body.encode())).decode()
+    content = {"format": "markdown", "encoding": "gzip+base64", "encoded": encoded}
+    published = PublishGeneralReport(title="t", content=content, idempotency_key="k" * 16)
+    assert bare_ids_in(submitted_texts(published)) == (message,)
+    # An update's patch carries the same content object.
+    updated = SimpleNamespace(capability=Capability.REPORTS_UPDATE, patch={"content": content})
+    assert bare_ids_in(submitted_texts(updated)) == (message,)
+    # Undecodable content yields nothing here; the handler refuses it.
+    broken = SimpleNamespace(
+        capability=Capability.REPORTS_UPDATE,
+        patch={"content": {**content, "encoded": "!!"}},
+    )
+    assert submitted_texts(broken) == ()
+    assert {
+        Capability.REPORTS_TRANSFER_FINALIZE,
+        Capability.FILES_UPLOAD_FINALIZE,
+    } <= ASSEMBLED_SUBMISSIONS
+
+
+def test_every_printed_transcription_field_is_scanned() -> None:
+    """The typed transcription page prints these fields, so the submission scans each."""
+    ids = [_id(IdKind.TASK, digit) for digit in "abcdef"]
+    transcription = {
+        "pages": [
+            {
+                "page": 1,
+                "person": f"P {ids[0]}",
+                "entries": [
+                    {
+                        "section": "notes",
+                        "row": ids[1],
+                        "item_id": ids[2],
+                        "text": ids[3],
+                        "project": ids[4],
+                    }
+                ],
+            }
+        ],
+        "unreadable": [{"page": 2, "note": ids[5]}],
+    }
+    command = SimpleNamespace(
+        capability=Capability.NOTEBOOKS_TRANSCRIPTION_SUBMIT, transcription=transcription
+    )
+    printed = transcription_items(transcription, tablet_pages={}, typed_texts={})
+    shown = bare_ids_in(item.text for item in printed)
+    assert set(shown) == set(ids)
+    assert set(shown) <= set(bare_ids_in(submitted_texts(command)))
+
+
+def test_a_plaud_summary_page_prints_only_the_submitted_note() -> None:
+    """The summary page is the note's own text, which `meetings.*` scanned on submission."""
+    task = _id(IdKind.TASK)
+    note = f"## Plaud Summary\n\n- Action: {task}\n- See [the deck](https://x.test/{task})\n"
+    shown = bare_ids_in(item.text for item in summary_items(clean_summary(note)))
+    assert set(shown) <= set(find_bare_ids(note))
+
+
+def test_structured_content_comes_back_byte_identical() -> None:
+    """H1: an artifact's caller-supplied `structured_content` is never walked."""
+    task, report = _id(IdKind.TASK), _id(IdKind.INTELLIGENCE_ARTIFACT, "b")
+    structured = {"actions": [{"task_id": task, "note": "x"}], "meeting_id": _id(IdKind.MEETING)}
+    before = json.dumps(structured, sort_keys=True)
+    digest = structured_content_sha256(structured)
+    payload: dict[str, Any] = {
+        "report_id": report,
+        "structured_content": structured,
+        "structured_content_sha256": digest,
+        "metadata": {"task_id": task},
+        "associated_with": {"task_id": task},
+    }
+    assert own_record_ids(payload) == (report,)
+    cite_payload(payload, {report: "[R]", task: "[T]"})
+    assert payload["citation"] == "[R]"
+    assert json.dumps(payload["structured_content"], sort_keys=True) == before
+    assert structured_content_sha256(payload["structured_content"]) == digest
+    assert payload["metadata"] == {"task_id": task}
+    assert payload["associated_with"] == {"task_id": task}
+    # Sealed even without the digest sibling beside it.
+    bare = {"structured_content": {"task_id": task}}
+    cite_payload(bare, {task: "[T]"})
+    assert bare == {"structured_content": {"task_id": task}}
+
+
+def _free_json(annotation: object) -> bool:
+    """Whether a command field accepts one caller-supplied free JSON object."""
+    if annotation is object or annotation is Any:
+        return True
+    origin = typing.get_origin(annotation)
+    if origin in (types.UnionType, typing.Union):
+        return any(_free_json(arg) for arg in typing.get_args(annotation) if arg is not type(None))
+    if origin is dict or origin is collections.abc.Mapping:
+        args = typing.get_args(annotation)
+        return len(args) == 2 and args[1] in (object, Any)
+    return False
+
+
+def test_every_free_json_command_field_is_sealed_or_named_server_built() -> None:
+    """H1 sweep: a new free-JSON field is sealed by default unless argued otherwise."""
+    found: set[str] = set()
+    for member in typing.get_args(Command.__value__):
+        hints = typing.get_type_hints(member)
+        found |= {f.name for f in dataclasses.fields(member) if _free_json(hints[f.name])}
+    assert found, "the sweep found nothing: the derivation is broken"
+    assert found <= SEALED_KEYS | SERVER_BUILT_FIELD_NAMES, sorted(
+        found - SEALED_KEYS - SERVER_BUILT_FIELD_NAMES
+    )
+    assert not SEALED_KEYS & SERVER_BUILT_FIELD_NAMES
+    assert {"structured_content", "metadata", "payload", "attributes", "extra"} <= SEALED_KEYS
+
+
+def test_a_refusal_problem_lists_at_most_ten_ids_with_citations() -> None:
+    """M3: the `bare_record_id` extension on an `invalid_request` problem."""
+    ids = [f"tsk_{index:032x}" for index in range(12)]
+    error = BareRecordIdError([(record_id, None) for record_id in ids])
+    problem = problem_detail(error, correlation_id=_id(IdKind.CORRELATION))
+    assert problem.code is ErrorCode.INVALID_REQUEST
+    assert problem.safe_details == (BARE_RECORD_ID_DETAIL,)
+    assert problem.bare_record_ids is not None
+    assert [entry.record_id for entry in problem.bare_record_ids] == ids[:MAX_BARE_RECORD_IDS]
+    dumped = problem.model_dump(mode="json")
+    assert dumped["bare_record_ids"][0] == {"record_id": ids[0], "citation": None}
+    # Absent from every other problem, and refused on any other code.
+    other = problem_detail(InvalidRequestError(), correlation_id=_id(IdKind.CORRELATION))
+    assert "bare_record_ids" not in other.model_dump(mode="json")
+    with pytest.raises(ValueError, match="bare record ids"):
+        ProblemDetail(
+            code=ErrorCode.CONFLICT,
+            message="m",
+            correlation_id=_id(IdKind.CORRELATION),
+            retry=retry_guidance_for(ErrorCode.CONFLICT),
+            bare_record_ids=(BareRecordId(record_id=ids[0]),),
+        )

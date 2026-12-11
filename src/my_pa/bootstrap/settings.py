@@ -959,9 +959,10 @@ class Settings(StrictModel):
     #: WP6: apply the active lessons to `prep.plan.read`, env
     #: `MY_PA_PREP_LESSONS_APPLY`. Default off: the plan is the WP5 plan exactly.
     prep_lessons_apply: bool = False
-    #: WP-CITE: what a bare my-pa record id in client-submitted user-facing
-    #: content does, env `MY_PA_CITATION_ENFORCEMENT`: `refuse` (nothing written;
-    #: the answer lists the ids and their citations), `warn` (written, with a
+    #: WP-CITE: what a bare my-pa record id in a connected client's submitted
+    #: user-facing content does, env `MY_PA_CITATION_ENFORCEMENT`: `refuse`
+    #: (nothing written; an `invalid_request` problem naming `bare_record_id`
+    #: lists the ids and their citations), `warn` (written, with a
     #: `citation_warning`) or `off`. Default `warn`; the operator moves it to
     #: `refuse` after a clean week.
     citation_enforcement: CitationEnforcement = CitationEnforcement.WARN

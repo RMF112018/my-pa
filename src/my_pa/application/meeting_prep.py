@@ -110,7 +110,7 @@ from my_pa.contracts.ports import (
     PrepRunRecord,
     UnitOfWork,
 )
-from my_pa.domain.common.citation import CITATION_FORMATS, citation
+from my_pa.domain.common.citation import CITATION_FORMATS
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.common.time import format_rfc3339
 from my_pa.domain.communications.addresses import address_match_key
@@ -294,27 +294,34 @@ def _run_payload(run: PrepRunRecord, items: Sequence[PrepItemRecord]) -> dict[st
     }
 
 
-def _evidence_citations(
-    uow: UnitOfWork, principal_id: str, request: PrepRunRequest
-) -> dict[str, str]:
-    """WP-CITE: each cited my-pa evidence record's citation (the run's own records).
+#: Resolves record ids to citations under the submitting caller's own grants
+#: (`ApplicationService._resolve_citations`): `None` for an id it may not cite.
+type CitationResolver = Callable[[Sequence[str]], Mapping[str, str | None] | None]
 
-    The records were just checked to be the caller's own, so each is cited from
-    its stored values; a kind with no citation format, or a unit of work without
-    a citation lookup, leaves the record uncited (named by its kind alone).
+
+def _evidence_citations(
+    request: PrepRunRequest, resolve: CitationResolver | None
+) -> dict[str, str]:
+    """WP-CITE: each cited my-pa evidence record's citation, under the caller's grants.
+
+    Corrective cycle 1 (M2): resolved through `resolve_citations` with the
+    submitting authorization, so a record of a kind the caller may not read
+    (an email under a grant set without `communications.read`) stays uncited
+    -- named by its kind alone -- and its subject or sender never reaches the
+    prep. No resolver (an in-memory double) cites nothing.
     """
-    try:
-        lookup = uow.citations
-    except NotImplementedError:
+    if resolve is None:
         return {}
-    cited: dict[str, str] = {}
-    for kind, record_ids in request.record_ids().items():
-        id_kind = RECORD_EVIDENCE_ID_KINDS[kind]
-        if id_kind not in CITATION_FORMATS:
-            continue
-        for record_id, values in lookup.values(principal_id, id_kind, record_ids).items():
-            cited[record_id] = citation(id_kind, record_id, values)
-    return cited
+    record_ids = [
+        record_id
+        for kind, ids in request.record_ids().items()
+        if RECORD_EVIDENCE_ID_KINDS[kind] in CITATION_FORMATS
+        for record_id in ids
+    ]
+    if not record_ids:
+        return {}
+    resolved = resolve(record_ids) or {}
+    return {record_id: cited for record_id, cited in resolved.items() if cited is not None}
 
 
 class PrepRuns:
@@ -333,6 +340,7 @@ class PrepRuns:
         writer_ref: str,
         now: datetime,
         correlation_id: str | None = None,
+        cite: CitationResolver | None = None,
     ) -> dict[str, object]:
         """Store the run, render it and write it as the Meeting's prep (module doc).
 
@@ -360,9 +368,7 @@ class PrepRuns:
             if set(record_ids) - found:
                 raise NotFoundError(SafeDetail.EVIDENCE_ID)
         run_id = issue_identifier(IdKind.PREP_RUN)
-        markdown = render_prep_markdown(
-            request, citations=_evidence_citations(uow, principal_id, request)
-        )
+        markdown = render_prep_markdown(request, citations=_evidence_citations(request, cite))
         if len(markdown) > MAX_MEETING_PREP_CHARACTERS:
             # The brief plus its footer, or the item list, over the prep limit.
             raise InvalidRequestError(

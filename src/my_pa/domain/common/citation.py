@@ -23,8 +23,8 @@ and time fields are never cut.
 **One table.** `CITATION_FORMATS` holds every format keyed by `IdKind`, so a
 later change to one format is a one-line edit with its golden test.
 `INTERNAL_ONLY` names every kind that is never cited to the user; a test keeps
-the two a partition of `IdKind`. `PENDING_APPROVAL` names the labelled default
-formats (``{kind}_{title}``) still awaiting the operator's approval.
+the two a partition of `IdKind`. Every format is the operator's (2026-12-10 and
+2026-12-11; the last four labelled defaults approved in corrective cycle 1).
 
 **Files** cite as ``[file: {url}]`` (`file_citation`): a safe canonical URL,
 never a ticket, temporary or token URL; the caller supplies only such a URL.
@@ -35,7 +35,7 @@ Pure and dependency-free (the standard library's `zoneinfo` only).
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import StrEnum
@@ -52,7 +52,6 @@ __all__ = [
     "INTERNAL_ONLY",
     "MAX_HUMAN_CHARS",
     "MISSING",
-    "PENDING_APPROVAL",
     "TIME_ZONE",
     "CitationEnforcement",
     "CitationFormat",
@@ -116,9 +115,10 @@ def eastern_time(moment: datetime) -> str:
 class CitationEnforcement(StrEnum):
     """`MY_PA_CITATION_ENFORCEMENT`: what a bare id in client-submitted content does.
 
-    `refuse`: nothing is written and the answer lists the offending ids with
-    their citations; `warn` (the default): written, with the same list as a
-    `citation_warning`; `off`: not scanned.
+    `refuse`: nothing is written and the answer is an `invalid_request`
+    problem listing the offending ids with their citations; `warn` (the
+    default): written, with the same list as a `citation_warning`; `off`: not
+    scanned. Only a connected client's submission is scanned.
     """
 
     REFUSE = "refuse"
@@ -207,21 +207,12 @@ CITATION_FORMATS: Final[Mapping[IdKind, CitationFormat]] = MappingProxyType(
         IdKind.NOTEBOOK_READ: _f("notebook", _t("notebook_name"), _d("meeting_date")),
         IdKind.PERSON: _f("entity", _t("display_name"), _t("entity_type")),
         IdKind.ORGANIZATION: _f("entity", _t("display_name"), _t("entity_type")),
-        # Labelled defaults `{kind}_{title}`, pending the operator's approval.
+        # Labelled defaults `{kind}_{title}`, approved by the operator 2026-12-11
+        # (WP-CITE corrective cycle 1).
         IdKind.MANAGED_DOCUMENT: _f("document", _t("title")),
         IdKind.SITUATION: _f("situation", _t("title")),
         IdKind.RELATIONSHIP_MEMORY: _f("memory", _t("title", 80)),
         IdKind.STANDUP_LIST_SNAPSHOT: _f("standup_list", _t("title"), _d("as_of")),
-    }
-)
-
-#: The labelled default formats still awaiting the operator's approval.
-PENDING_APPROVAL: Final = frozenset(
-    {
-        IdKind.MANAGED_DOCUMENT,
-        IdKind.SITUATION,
-        IdKind.RELATIONSHIP_MEMORY,
-        IdKind.STANDUP_LIST_SNAPSHOT,
     }
 )
 
@@ -329,26 +320,48 @@ def file_citation(url: str) -> str:
 #: non-hex suffixes are not matched, so ordinary words such as ``per_week`` or
 #: ``op_codes`` are never mistaken for an id.
 _SUFFIX: Final = r"[0-9a-f]{24,64}"
-_PREFIXES: Final = "|".join(
-    re.escape(kind.value) for kind in sorted(IdKind, key=lambda k: (-len(k.value), k.value))
-)
-_ID: Final = rf"(?:{_PREFIXES})_{_SUFFIX}"
 
-#: One bare my-pa record id: an `IdKind` prefix, ``_`` and a hex suffix, not part
-#: of a longer word. `find_bare_ids` excludes the ones inside well-formed citations.
-BARE_ID: Final = re.compile(rf"(?<![A-Za-z0-9_\\]){_ID}(?![A-Za-z0-9_])")
 
-#: A well-formed citation: ``[`` id `` | `` escaped human part ``]``.
-_CITATION: Final = re.compile(rf"\[{_ID} \| (?:\\.|[^\\\]\n])+\]")
+def _alternation(kinds: Iterable[IdKind]) -> str:
+    ordered = sorted(kinds, key=lambda k: (-len(k.value), k.value))
+    return "|".join(re.escape(kind.value) for kind in ordered)
+
+
+_ID: Final = rf"(?:{_alternation(IdKind)})_{_SUFFIX}"
+_CITABLE_ID: Final = rf"(?:{_alternation(CITATION_FORMATS)})_{_SUFFIX}"
+
+#: One bare my-pa record id: a *citable* kind's prefix (an `INTERNAL_ONLY` kind
+#: has no citation to ask for, so it is never flagged), ``_`` and a hex suffix,
+#: not part of a longer word. A preceding ``\`` does not hide it (markdown's
+#: ``\_`` escape is still an id to the reader). `find_bare_ids` excludes the
+#: ones that open a well-formed citation and those inside a URL.
+BARE_ID: Final = re.compile(rf"(?<![A-Za-z0-9_]){_CITABLE_ID}(?![A-Za-z0-9_])")
+
+#: The opening of a well-formed citation, ``[`` id `` | ``, followed by an
+#: escaped human part and ``]``. Only the opening is exempt from the scan: an
+#: id written inside the human part (``[cmsg_… | see tsk_…]``) is still bare.
+_CITATION: Final = re.compile(rf"(\[{_ID} \| )(?:\\.|[^\\\]\n])+\]")
+
+#: A URL: an id in a link target (``https://host/meetings/mtg_…``) addresses a
+#: page rather than citing a record, so it is not flagged.
+_URL: Final = re.compile(r"\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s<>()\[\]\"']+")
+
+
+def _blank(match: re.Match[str], group: int = 0) -> str:
+    return " " * len(match.group(group))
 
 
 def find_bare_ids(text: str) -> tuple[str, ...]:
     """Every distinct bare record id in `text`, in first-seen order.
 
-    An id inside a well-formed citation (``[id | human]``) is not bare; neither
-    is anything inside that citation's human-readable part.
+    The id that opens a well-formed citation (``[id | human]``) is not bare,
+    nor is an id inside a URL. An id inside a citation's human-readable part
+    is bare (corrective cycle 1, L3).
     """
-    masked = _CITATION.sub(lambda match: " " * len(match.group(0)), text)
+    masked = _URL.sub(_blank, text)
+    masked = _CITATION.sub(
+        lambda match: _blank(match, 1) + match.group(0)[len(match.group(1)) :], masked
+    )
     return tuple(dict.fromkeys(match.group(0) for match in BARE_ID.finditer(masked)))
 
 

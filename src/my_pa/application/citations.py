@@ -17,13 +17,16 @@ id (`OWN_ID_KEYS`, the most specific kind first) resolves gains
 and an object that already carries a `citation` (the project-document reads) is
 left as it is.
 
-**Client-submitted content** (`submitted_texts`, `enforcement_payload`). Text a
-connected client submits for my-pa to store or publish for the user is scanned
-with `BARE_ID`; `MY_PA_CITATION_ENFORCEMENT` decides what a match does:
-``refuse`` (nothing is written; the answer is `bare_record_id` with the
-offending ids and their citations), ``warn`` (the default: written, and the
-answer carries `citation_warning` with the same list) or ``off``. Machine
-payloads (report JSON data, structured id fields) are never scanned.
+**Client-submitted content** (`submitted_texts`, `ASSEMBLED_SUBMISSIONS`,
+`enforcement_payload`). Text a connected (remote) client submits for my-pa to
+store or publish for the user is scanned with `BARE_ID` -- `gzip+base64` report
+content decoded first, chunked uploads once assembled; `MY_PA_CITATION_ENFORCEMENT`
+decides what a match does: ``refuse`` (nothing is written; the answer is an
+`invalid_request` problem naming `bare_record_id` with the offending ids and
+their citations), ``warn`` (the default: written, and the answer carries
+`citation_warning` with the same list) or ``off``. Machine payloads (report
+JSON data, machine-format documents and files, structured id fields) are never
+scanned.
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ from types import MappingProxyType
 from typing import Any, Final
 
 from my_pa.contracts.ports import CitationLookupRepository
+from my_pa.contracts.v1.errors import MAX_BARE_RECORD_IDS
 from my_pa.domain.common.citation import (
     CITATION_FORMATS,
     CitationEnforcement,
@@ -42,13 +46,19 @@ from my_pa.domain.common.citation import (
 from my_pa.domain.common.identifiers import IdKind, InvalidIdentifierError, parse_identifier
 from my_pa.domain.identity.operation import Capability, granted_purposes
 from my_pa.domain.identity.purpose import Purpose
+from my_pa.domain.reports.content import is_gzip_content, validate_content
+from my_pa.domain.reports.errors import ReportValidationError
 
 __all__ = [
+    "ASSEMBLED_SUBMISSIONS",
     "CITED_READS",
     "CONTENT_SUBMISSIONS",
     "KIND_READS",
     "MAX_REPORTED_BARE_IDS",
     "OWN_ID_KEYS",
+    "PROSE_SUFFIXES",
+    "SEALED_KEYS",
+    "SERVER_BUILT_FIELD_NAMES",
     "UNAVAILABLE",
     "CitationEnforcement",
     "admitted_kinds",
@@ -56,6 +66,7 @@ __all__ = [
     "cite_payload",
     "cite_records_payload",
     "enforcement_payload",
+    "is_machine_format",
     "own_record_ids",
     "resolve_citations",
     "submitted_texts",
@@ -65,11 +76,15 @@ type Grants = frozenset[tuple[Capability, Purpose | None]]
 
 #: What an id that cannot be cited answers.
 UNAVAILABLE: Final = "unavailable"
-#: The most offending ids one refusal or warning lists.
-MAX_REPORTED_BARE_IDS: Final = 20
+#: The most offending ids one refusal or warning lists (the refusal's
+#: `ProblemDetail.bare_record_ids` bound).
+MAX_REPORTED_BARE_IDS: Final = MAX_BARE_RECORD_IDS
 
 
-#: Every citable kind and the read capability that governs reading it.
+#: Every citable kind and the read capability that governs reading it. A
+#: citable kind absent here is always `unavailable`: `per_`/`org_` have a format
+#: but no capability serves those names yet (corrective cycle 1, L2: they wait
+#: for a relationship read), and a relationship memory has no lookup.
 KIND_READS: Final[Mapping[IdKind, Capability]] = MappingProxyType(
     {
         IdKind.COMMUNICATION_MESSAGE: Capability.COMMUNICATIONS_READ,
@@ -81,8 +96,6 @@ KIND_READS: Final[Mapping[IdKind, Capability]] = MappingProxyType(
         IdKind.TASK: Capability.TASKS_READ,
         IdKind.COMMITMENT: Capability.COMMITMENTS_READ,
         IdKind.ENTITY: Capability.ENTITIES_GET,
-        IdKind.PERSON: Capability.ENTITIES_GET,
-        IdKind.ORGANIZATION: Capability.ENTITIES_GET,
         IdKind.TIMELINE_ITEM: Capability.ENTITIES_PROFILE,
         IdKind.CONVERSATION: Capability.CAPTURE_READ,
         IdKind.PROJECT: Capability.CONTINUITY_PROJECTS_READ,
@@ -303,11 +316,65 @@ def _own_id(node: Mapping[str, Any]) -> str | None:
     return None
 
 
-#: Keys whose value is a sealed document: a digest is computed over it (a report
-#: manifest, its content blocks, a client's JSON `data`), so nothing is added
-#: inside it. A key whose sibling is `<key>_sha256`, `<key>_digest` or
-#: `<key>_hash` is sealed on the same terms.
-_SEALED_KEYS: Final = frozenset({"manifest", "content", "data"})
+#: Keys whose value is never walked: a sealed document a digest is computed over
+#: (a report manifest, its content blocks, an artifact's `structured_content`
+#: under `structured_content_sha256`) or caller-supplied free JSON a read echoes
+#: back as the caller sent it. A key whose sibling is `<key>_sha256`,
+#: `<key>_digest` or `<key>_hash` is sealed on the same terms.
+#:
+#: Corrective cycle 1 (H1): every command field that accepts one free JSON
+#: object is named here or in `SERVER_BUILT_FIELD_NAMES` with its reason;
+#: `tests/unit/test_record_citations.py` derives that set from the `Command`
+#: union, so a new free-JSON field cannot be walked by default.
+SEALED_KEYS: Final = frozenset(
+    {
+        # Digest-bound documents.
+        "manifest",
+        "content",
+        "data",
+        "structured_content",
+        # Caller-supplied free JSON, echoed verbatim.
+        "associated_with",
+        "attributes",
+        "calendars",
+        "change_set",
+        "confidence",
+        "coverage_period",
+        "date_evidence",
+        "extra",
+        "manual_patch",
+        "metadata",
+        "p6",
+        "patch",
+        "payload",
+        "period",
+        "properties",
+        "qualifier",
+        "recording",
+        "sort",
+        "source_file",
+        "structured_value",
+    }
+)
+#: Free-JSON command field names that are *not* sealed, because the command
+#: validates them into a domain value and a read never echoes the caller's JSON
+#: under that name; the name instead holds a server-built record in a cited
+#: read (`{"task": {...}}` in `tasks.read`, `{"document": {...}}` in
+#: `documents.read`).
+SERVER_BUILT_FIELD_NAMES: Final = frozenset(
+    {
+        "commitment",
+        "document",
+        "evidence_anchor",
+        "from_record",
+        "member",
+        "origin",
+        "task",
+        "to_record",
+        "transcription",
+    }
+)
+_SEALED_KEYS: Final = SEALED_KEYS
 _DIGEST_SUFFIXES: Final = ("_sha256", "_digest", "_hash")
 
 
@@ -397,8 +464,72 @@ _TEXT_KEYS: Final = frozenset(
 )
 
 
-def _texts_in(value: object, *, top: bool) -> Iterator[str]:
-    if isinstance(value, str):
+#: The writes whose free text is assembled server-side from chunks, so it is
+#: scanned by the handler once assembled (`ApplicationService._assembled_check`)
+#: rather than from the command: a report transfer's staged content and a
+#: text-kind file upload's staged bytes (corrective cycle 1, M1).
+ASSEMBLED_SUBMISSIONS: Final = frozenset(
+    {
+        Capability.REPORTS_TRANSFER_FINALIZE,
+        Capability.FILES_UPLOAD_FINALIZE,
+        Capability.FILES_UPLOAD_BEGIN,
+    }
+)
+
+#: Machine formats (brief: report JSON data, CSV, YAML, XML) whose text is data,
+#: not prose shown to the user, so it is never scanned: by media type
+#: (`documents.*`) and by path suffix (`files.*`).
+_MACHINE_MEDIA_TYPES: Final = frozenset(
+    {
+        "application/json",
+        "text/csv",
+        "text/tab-separated-values",
+        "application/yaml",
+        "application/x-yaml",
+        "text/yaml",
+        "text/x-yaml",
+        "application/xml",
+        "text/xml",
+    }
+)
+_MACHINE_SUFFIXES: Final = (".json", ".jsonl", ".csv", ".tsv", ".yaml", ".yml", ".xml")
+#: The path suffixes of a text-kind file upload, the only uploads scanned.
+PROSE_SUFFIXES: Final = (".md", ".markdown", ".txt", ".text")
+
+
+def is_machine_format(*, media_type: str | None = None, path: str | None = None) -> bool:
+    """Whether a document's media type or a file's path names a machine format."""
+    if media_type is not None:
+        essence = media_type.split(";", 1)[0].strip().lower()
+        if essence in _MACHINE_MEDIA_TYPES or essence.endswith(("+json", "+xml")):
+            return True
+    return path is not None and path.lower().endswith(_MACHINE_SUFFIXES)
+
+
+def _report_content_texts(value: Mapping[str, Any]) -> Iterator[str]:
+    """The prose of one inline `gzip+base64` report content: its decoded body.
+
+    Decoded with the content pipeline itself (the caller holds the decode
+    permit); a value the pipeline refuses yields nothing here and is refused by
+    the handler. JSON `data` is a machine payload and is not scanned.
+    """
+    try:
+        content = validate_content(value)
+    except ReportValidationError:
+        return
+    if content.body is not None:
+        yield content.body
+
+
+#: A transcription's other printed fields: the typed transcription page prints
+#: each one (`notebook_writes.transcription_items`), so each is scanned too.
+_TRANSCRIPTION_KEYS: Final = _TEXT_KEYS | {"item_id", "project", "person", "row"}
+
+
+def _texts_in(value: object, *, top: bool, keys: frozenset[str] = _TEXT_KEYS) -> Iterator[str]:
+    if isinstance(value, Mapping) and is_gzip_content(value):
+        yield from _report_content_texts(value)
+    elif isinstance(value, str):
         yield value
     elif isinstance(value, bytes):
         try:
@@ -407,12 +538,12 @@ def _texts_in(value: object, *, top: bool) -> Iterator[str]:
             return
     elif isinstance(value, Mapping):
         for key, child in value.items():
-            if key in _TEXT_KEYS or (isinstance(child, (Mapping, list, tuple)) and key != "data"):
-                yield from _texts_in(child, top=False)
+            if key in keys or (isinstance(child, (Mapping, list, tuple)) and key != "data"):
+                yield from _texts_in(child, top=False, keys=keys)
     elif isinstance(value, (list, tuple)):
         for child in value:
             if isinstance(child, (Mapping, list, tuple)) or top:
-                yield from _texts_in(child, top=False)
+                yield from _texts_in(child, top=False, keys=keys)
 
 
 def submitted_texts(command: object) -> tuple[str, ...]:
@@ -421,10 +552,25 @@ def submitted_texts(command: object) -> tuple[str, ...]:
     attributes = CONTENT_SUBMISSIONS.get(capability) if isinstance(capability, Capability) else None
     if attributes is None:
         return ()
+    if is_machine_format(
+        media_type=_optional_str(getattr(command, "media_type", None)),
+        path=_optional_str(getattr(command, "path", None)),
+    ):
+        # The content is data; a document's title is still prose.
+        attributes = tuple(name for name in attributes if name == "title")
     texts: list[str] = []
     for attribute in attributes:
-        texts.extend(_texts_in(getattr(command, attribute, None), top=True))
+        keys = (
+            _TRANSCRIPTION_KEYS
+            if capability is Capability.NOTEBOOKS_TRANSCRIPTION_SUBMIT
+            else _TEXT_KEYS
+        )
+        texts.extend(_texts_in(getattr(command, attribute, None), top=True, keys=keys))
     return tuple(texts)
+
+
+def _optional_str(value: object) -> str | None:
+    return value if isinstance(value, str) else None
 
 
 def bare_ids_in(texts: Iterable[str]) -> tuple[str, ...]:

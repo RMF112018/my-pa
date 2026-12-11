@@ -54,8 +54,6 @@ from my_pa.infrastructure.persistence.tables import (
     project_constraints,
     project_report_bindings,
     projects,
-    relationship_organizations,
-    relationship_people,
     report_roots,
     report_versions,
     schedule_activities,
@@ -116,7 +114,6 @@ def _messages(connection: Connection, context: PrincipalContext, ids: list[str])
                 communication_messages.c.subject,
                 communication_messages.c.sender_address,
                 communication_messages.c.message_time,
-                communication_messages.c.message_time_basis,
             ).where(
                 _mine(communication_messages, context),
                 communication_messages.c.message_id.in_(ids),
@@ -144,8 +141,10 @@ def _messages(connection: Connection, context: PrincipalContext, ids: list[str])
         row.message_id: {
             "subject": row.subject,
             "sender": senders.get(row.message_id) or row.sender_address,
-            # The sent time; a message whose sent time was not observed shows
-            # the time the store selected for it.
+            # Corrective cycle 1 (L5): the sent time when `message_time_basis`
+            # is `sent`; otherwise (`received`, `selected_fallback`) the stored
+            # message time, in the same `email_..._mm/dd/yy_hh:mm` format -- the
+            # citation does not say which basis the time has.
             "sent_at": row.message_time,
         }
         for row in rows
@@ -226,21 +225,6 @@ def _entities(connection: Connection, context: PrincipalContext, ids: list[str])
         row.entity_id: {"display_name": row.display_name, "entity_type": row.entity_type}
         for row in rows
     }
-
-
-def _relationship_identity(table: Table, key: str, label: str) -> Loader:
-    def load(connection: Connection, context: PrincipalContext, ids: list[str]) -> Values:
-        column = table.c[key]
-        rows = connection.execute(
-            select(column.label("record_id"), table.c.display_name).where(
-                _mine(table, context), column.in_(ids)
-            )
-        )
-        return {
-            row.record_id: {"display_name": row.display_name, "entity_type": label} for row in rows
-        }
-
-    return load
 
 
 def _projects(connection: Connection, context: PrincipalContext, ids: list[str]) -> Values:
@@ -575,10 +559,6 @@ LOADERS: Final[Mapping[IdKind, Loader]] = MappingProxyType(
         IdKind.TASK: _tasks,
         IdKind.COMMITMENT: _commitments,
         IdKind.ENTITY: _entities,
-        IdKind.PERSON: _relationship_identity(relationship_people, "person_id", "person"),
-        IdKind.ORGANIZATION: _relationship_identity(
-            relationship_organizations, "organization_id", "organization"
-        ),
         IdKind.PROJECT: _projects,
         IdKind.PROJECT_CONSTRAINT: _constraints,
         IdKind.CONSTRAINT_SIGNAL: _constraint_signals,
@@ -610,4 +590,7 @@ class SqlCitationLookup(CitationLookupRepository):
         ids = sorted(set(record_ids))
         if loader is None or not ids:
             return {}
-        return loader(self._connection, capture_context(principal_id), ids)
+        # Corrective cycle 1 (L4): a savepoint, so a failed lookup leaves the
+        # read's transaction usable and the read answers uncited.
+        with self._connection.begin_nested():
+            return loader(self._connection, capture_context(principal_id), ids)

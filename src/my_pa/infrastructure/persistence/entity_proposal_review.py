@@ -92,7 +92,8 @@ __all__ = [
 #: Derived because a hand-written list is a list that stops being the population
 #: the day a kind gains a field: `entity_id`, `scope_entity_id`,
 #: `from_entity_id`, `to_entity_id`, `retained_entity_id`, `merged_entity_id`
-#: and `rejected_entity_id` are what the seventeen schemas admit today, and the
+#: and `rejected_entity_id` are what the schemas of every `EntityProposalKind`
+#: admit today (no count is stated: the enum is the count), and the
 #: rule that finds them is the suffix the plane already uses for every such
 #: field. A tuple in sorted order rather than a `frozenset[str]`, on the terms
 #: `_DECIDED_PROPOSAL_STATES` records: a live closed set of strings is what the
@@ -113,8 +114,9 @@ ENTITY_PAYLOAD_FIELDS: Final[tuple[str, ...]] = tuple(
 #: reader should prefer them.
 #:
 #: One field rather than all of them, because the listing shows one subject and a
-#: relationship proposal has two ends. `entity_id` first because fourteen of the
-#: seventeen kinds use it for the subject; `retained_entity_id` next because a
+#: relationship proposal has two ends. `entity_id` first because most
+#: `EntityProposalKind` schemas (the two WP-ELR-3a source bindings included) use
+#: it for the subject; `retained_entity_id` next because a
 #: merge is about the identity that survives; `from_entity_id` last because a
 #: relationship is stated from one end. A kind naming none of the three — a
 #: revise or an end, which name a child record — shows no subject, which is

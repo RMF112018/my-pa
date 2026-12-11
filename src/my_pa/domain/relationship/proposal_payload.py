@@ -70,8 +70,10 @@ from my_pa.domain.relationship.authoring import CALLER_SETTABLE_STATUSES
 from my_pa.domain.relationship.proposal_validation import validate_proposal_target
 
 __all__ = [
+    "CLIENT_PROPOSABLE_KINDS",
     "FORBIDDEN_PAYLOAD_FIELDS",
     "PROPOSAL_PAYLOAD_VALUE_LIMIT",
+    "SERVER_PRODUCED_KINDS",
     "EntityProposalKind",
     "EntityProposalPayload",
     "PayloadSchema",
@@ -133,6 +135,14 @@ class EntityProposalKind(StrEnum):
     RESOLVE_MENTION = "resolve_mention"
     MERGE_ENTITIES = "merge_entities"
     SPLIT_IDENTITY = "split_identity"
+    # WP-ELR-3a: bind one source row's unresolved person or organization to the
+    # one entity an exact rule found. Produced only by the server's own
+    # deterministic proposal pass (`application.entity_proposals`), never by a
+    # client (`CLIENT_PROPOSABLE_KINDS`). Accepting one records reviewed intent
+    # and writes nothing: the source row's own plane applies it, and that apply
+    # path is not built in ELR-3a (`SOURCE_BINDING_PROPOSAL_KINDS`).
+    BIND_CONSTRAINT_PARTY = "bind_constraint_party"
+    BIND_MEETING_ATTENDEE = "bind_meeting_attendee"
 
 
 #: The field names no payload may carry, whatever its kind.
@@ -382,7 +392,33 @@ _SCHEMA_BY_KIND: Mapping[EntityProposalKind, PayloadSchema] = MappingProxyType(
             required=frozenset({"entity_id", "source_identity_operation_id"}),
             optional=frozenset({"reason"}),
         ),
+        # WP-ELR-3a. The source row and the entity, plus `evidence_sha256`: a
+        # digest of what the rule matched (the normalized label or address and
+        # the rule version), so the dedupe digest moves when the evidence does
+        # and a rejected proposal is raised again only on new evidence. No label
+        # and no address: the reviewer reads the row through its own plane.
+        EntityProposalKind.BIND_CONSTRAINT_PARTY: PayloadSchema(
+            required=frozenset(
+                {"constraint_id", "party_assignment_id", "entity_id", "evidence_sha256"}
+            ),
+            optional=frozenset({"reason"}),
+        ),
+        EntityProposalKind.BIND_MEETING_ATTENDEE: PayloadSchema(
+            required=frozenset({"meeting_id", "attendee_id", "entity_id", "evidence_sha256"}),
+            optional=frozenset({"reason"}),
+        ),
     }
+)
+
+#: WP-ELR-3a: the kinds only the server's own proposal pass raises. A client's
+#: `entities.proposals.create` admits every other kind; these are refused there
+#: and absent from its published schema, so ELR-3a widens no client contract.
+SERVER_PRODUCED_KINDS: Final = frozenset(
+    {EntityProposalKind.BIND_CONSTRAINT_PARTY, EntityProposalKind.BIND_MEETING_ATTENDEE}
+)
+#: The kinds `entities.proposals.create` admits.
+CLIENT_PROPOSABLE_KINDS: Final = tuple(
+    kind for kind in EntityProposalKind if kind not in SERVER_PRODUCED_KINDS
 )
 
 
@@ -411,7 +447,7 @@ def discriminated_payload_branches() -> tuple[dict[str, object], ...]:
     second semantic validator.
     """
     branches: list[dict[str, object]] = []
-    for kind in EntityProposalKind:
+    for kind in CLIENT_PROPOSABLE_KINDS:
         schema = schema_for(kind)
         properties = {
             name: {"type": "boolean" if name == "end_now" else "string"}

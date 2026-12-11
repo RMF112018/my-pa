@@ -39,6 +39,8 @@ from my_pa.application.errors import InvalidRequestError
 from my_pa.domain.relationship.entity import AliasType, EntityStatus, EntityType
 from my_pa.domain.relationship.governance import (
     IDENTITY_CORRECTION_PROPOSAL_KINDS,
+    INTENT_ONLY_PROPOSAL_KINDS,
+    SOURCE_BINDING_PROPOSAL_KINDS,
     EntityProposal,
     EntityProposalEvidenceLink,
     EntityProposalKind,
@@ -50,6 +52,8 @@ from my_pa.domain.relationship.governance import (
     ResolutionDisposition,
 )
 from my_pa.domain.relationship.proposal_payload import (
+    CLIENT_PROPOSABLE_KINDS,
+    SERVER_PRODUCED_KINDS,
     EntityProposalPayload,
     dedupe_digest,
     schema_for,
@@ -182,7 +186,7 @@ PAYLOADS: Final[dict[EntityProposalKind, dict[str, str | bool]]] = {
 }
 
 ORDINARY_KINDS: Final = tuple(
-    kind for kind in EntityProposalKind if kind not in IDENTITY_CORRECTION_PROPOSAL_KINDS
+    kind for kind in EntityProposalKind if kind not in INTENT_ONLY_PROPOSAL_KINDS
 )
 
 
@@ -200,7 +204,7 @@ def public_payload(kind: EntityProposalKind) -> dict[str, str | bool]:
     }
 
 
-@pytest.mark.parametrize("kind", tuple(EntityProposalKind), ids=lambda kind: kind.value)
+@pytest.mark.parametrize("kind", CLIENT_PROPOSABLE_KINDS, ids=lambda kind: kind.value)
 def test_public_expected_target_version_is_required_exactly_for_existing_targets(
     kind: EntityProposalKind,
 ) -> None:
@@ -244,10 +248,32 @@ def test_public_proposal_schema_publishes_bounded_typed_evidence() -> None:
     assert evidence["maxItems"] == 8
     assert evidence["items"]["required"] == ["role"]
     assert len(evidence["items"]["oneOf"]) == 3
-    assert len(schema["oneOf"]) == len(EntityProposalKind)
+    assert len(schema["oneOf"]) == len(CLIENT_PROPOSABLE_KINDS)
     assert {branch["properties"]["kind"]["const"] for branch in schema["oneOf"]} == {
-        kind.value for kind in EntityProposalKind
+        kind.value for kind in CLIENT_PROPOSABLE_KINDS
     }
+
+
+# WP-ELR-3a: the source-binding kinds are the server's own pass's, never a client's.
+@pytest.mark.parametrize("kind", sorted(SERVER_PRODUCED_KINDS), ids=lambda kind: kind.value)
+def test_a_client_cannot_create_a_server_produced_kind(kind: EntityProposalKind) -> None:
+    payload: dict[str, str | bool] = (
+        {
+            "constraint_id": "cst_aaaa0001aaaa0001",
+            "party_assignment_id": "cpty_aaaa0001aaaa0001",
+            "entity_id": ALICE,
+            "evidence_sha256": "a" * 64,
+        }
+        if kind is EntityProposalKind.BIND_CONSTRAINT_PARTY
+        else {
+            "meeting_id": "mtg_aaaa0001aaaa0001",
+            "attendee_id": "matt_aaaa0001aaaa0001",
+            "entity_id": ALICE,
+            "evidence_sha256": "a" * 64,
+        }
+    )
+    with pytest.raises(InvalidRequestError):
+        CreateEntityProposal(kind=kind, payload=payload, evidence=PUBLIC_EVIDENCE)
 
 
 def test_public_normalization_refuses_caller_controlled_proposed_by() -> None:
@@ -350,6 +376,45 @@ def test_an_accepted_identity_correction_promotes_nothing(kind: EntityProposalKi
         method_version="1",
         dedupe_sha256=dedupe_digest(payload),
         decided_by="the operator",
+        decided_at=LATER,
+        decision_reason="confirmed",
+    )
+    with pytest.raises(UnpromotableProposalError, match="promotes nothing"):
+        promotion_for(accepted)
+
+
+@pytest.mark.parametrize("kind", sorted(SOURCE_BINDING_PROPOSAL_KINDS), ids=lambda kind: kind.value)
+def test_an_accepted_source_binding_promotes_nothing(kind: EntityProposalKind) -> None:
+    """WP-ELR-3a: accepting a binding records intent; the row's own plane applies it."""
+    payload = EntityProposalPayload.of(
+        kind,
+        {
+            "constraint_id": "cst_aaaa0001aaaa0001",
+            "party_assignment_id": "cpty_aaaa0001aaaa0001",
+            "entity_id": ALICE,
+            "evidence_sha256": "b" * 64,
+        }
+        if kind is EntityProposalKind.BIND_CONSTRAINT_PARTY
+        else {
+            "meeting_id": "mtg_aaaa0001aaaa0001",
+            "attendee_id": "matt_aaaa0001aaaa0001",
+            "entity_id": ALICE,
+            "evidence_sha256": "b" * 64,
+        },
+    )
+    accepted = EntityProposal(
+        proposal_id=PROPOSAL,
+        principal_id=PRINCIPAL,
+        kind=kind,
+        state=EntityProposalState.ACCEPTED,
+        payload=payload,
+        observation_ids=(),
+        proposed_at=WHEN,
+        proposed_by="entity_proposals",
+        method=EntityProposalMethod.DETERMINISTIC,
+        method_version="elr-3a.1",
+        dedupe_sha256=dedupe_digest(payload),
+        decided_by="a reviewer",
         decided_at=LATER,
         decision_reason="confirmed",
     )

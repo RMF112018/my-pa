@@ -543,6 +543,8 @@ from my_pa.domain.relationship.memory import (
     validate_context_links,
 )
 from my_pa.domain.relationship.proposal_payload import (
+    CLIENT_PROPOSABLE_KINDS,
+    SERVER_PRODUCED_KINDS,
     EntityProposalKind,
     discriminated_payload_branches,
 )
@@ -10990,6 +10992,9 @@ class CreateEntityProposal:
     mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
         {
             "oneOf": discriminated_payload_branches(),
+            # WP-ELR-3a: the published kinds are the client-proposable ones; the
+            # two source-binding kinds are the server's own pass's.
+            "kind": {"enum": [kind.value for kind in CLIENT_PROPOSABLE_KINDS]},
             "payload": {
                 "description": (
                     "The requested mutation's own fields, as a flat object of "
@@ -11036,6 +11041,10 @@ class CreateEntityProposal:
 
     def __post_init__(self) -> None:
         _entity_vocabulary(self.kind, EntityProposalKind, SafeDetail.PROPOSAL_KIND)
+        # WP-ELR-3a: the source-binding kinds are raised only by the server's own
+        # deterministic pass; a client naming one is refused as an unknown kind.
+        if self.kind in SERVER_PRODUCED_KINDS:
+            raise InvalidRequestError(SafeDetail.PROPOSAL_KIND)
         # Shape only. Which names this kind admits, which it requires, and which
         # are server-owned are `EntityProposalPayload`'s and
         # `FORBIDDEN_PAYLOAD_FIELDS`', and re-deciding any of them here would be

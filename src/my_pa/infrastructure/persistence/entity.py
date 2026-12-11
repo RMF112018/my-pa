@@ -579,6 +579,8 @@ _PROPOSAL_ENTITY_FIELDS: Final[dict[EntityProposalKind, frozenset[str]]] = {
     EntityProposalKind.RESOLVE_MENTION: frozenset({"entity_id", "rejected_entity_id"}),
     EntityProposalKind.MERGE_ENTITIES: frozenset({"retained_entity_id", "merged_entity_id"}),
     EntityProposalKind.SPLIT_IDENTITY: frozenset({"entity_id"}),
+    EntityProposalKind.BIND_CONSTRAINT_PARTY: frozenset({"entity_id"}),
+    EntityProposalKind.BIND_MEETING_ATTENDEE: frozenset({"entity_id"}),
 }
 
 if frozenset(_PROPOSAL_ENTITY_FIELDS) != frozenset(EntityProposalKind):

@@ -1,4 +1,4 @@
-# Source entity links (WP-ELR-1, WP-ELR-1b, WP-ELR-2a, WP-ELR-2b)
+# Source entity links (WP-ELR-1, WP-ELR-1b, WP-ELR-2a, WP-ELR-2b, WP-ELR-3a)
 
 **UNEXECUTED / OPERATOR-GATED.** Nothing here has been run against the canonical
 database or the NAS. Applying migration `a7e2c4b19d36` and turning the step on are
@@ -433,3 +433,113 @@ the owner ruled to avoid matching on common company names. Mail reaches a
 Project through the existing conversation and participant links of the semantic
 constraint sweep, and through person links; revisit only with a precision
 measurement that shows the expansion helps.
+
+## Entity proposals (ELR-3a)
+
+**UNEXECUTED / OPERATOR-GATED.** Applying migration `c4e8a2f61b93` and turning
+the step on are operator steps; this section authorizes neither.
+
+### What it does
+
+With `MY_PA_ENTITY_PROPOSALS_ENABLED=true`, every interval the `cycles` plane runs
+one bounded, deterministic, **model-free** pass
+(`application.entity_proposals`) that turns exact matches the link layer can
+already see into **proposals for a person to decide**. It never binds anything
+itself. Two kinds, on the link layer's exact rules (section 1.3's party rule and
+the email rule of section 1.2), so a proposal and a link never disagree:
+
+| Kind | Source row (read only) | Rule |
+| --- | --- | --- |
+| `bind_constraint_party` | an `unresolved` BIC / Responsible party of a constraint that is not `void` (open **and closed** constraints alike) | its label (`display_label` when it is non-blank, else `original_label`), normalized, equals exactly one active person's or organization's name, canonical name, typed name or alias (a person label needs two tokens) |
+| `bind_meeting_attendee` | an attendee not removed, with no `entity_id`, with an `email_normalized` | the address, case-folded, is exactly one active `email` method (in its window) of an active person or organization |
+
+Two holders: no proposal (`ambiguous`). None: `no_match`. A holder listed in
+`MY_PA_ENTITY_PROPOSALS_EXCLUDE` (the owner, who attends every meeting): no
+proposal (`excluded`). The directory is built with no mention exclusions: a
+party label that is exactly a crowded organization's name is still proposed.
+Unresolved transcript speakers are out of scope for 3a.
+
+**Closed constraints are included on purpose.** Only `void` constraints are
+skipped: binding a closed constraint's party to its entity still makes that
+history findable by entity, so a closed constraint's unresolved party is
+proposed exactly like an open one's.
+
+**Where they go.** Each candidate is filed through the one proposal write
+(`EntityGovernanceService.propose`, the behaviour behind
+`entities.proposals.create`) into `entity_proposals`: state `needs_review`,
+method `deterministic`, method version `elr-3a.1`, `proposed_by`
+`entity_proposals`, a review case on the **canonical Review surface**. A client
+holding `review.list` sees each as an `entity_proposal` case (`proposed_kind`,
+`method`, `target_entity_id` = the entity it would bind; never the label or the
+address), and decides it with `review.decide` (`accept`, `reject`, `defer`, ...).
+No new capability, no profile change. Both kinds are **server-produced only**:
+`entities.proposals.create` refuses them and its published schema omits them.
+
+The payload names the row and the entity and nothing a person wrote:
+`constraint_id` + `party_assignment_id` (or `meeting_id` + `attendee_id`),
+`entity_id`, and `evidence_sha256` (SHA-256 of the rule version, kind, rule and
+the normalized key it matched). A reviewer reads the label or address through
+the constraint or meeting itself.
+
+**Idempotent, and a rejection sticks.** The pass never files a candidate whose
+dedupe digest (kind + payload) any `bind_*` proposal already carries, in any
+state. So a second pass files nothing, an accepted or rejected proposal is not
+raised again, and it returns only when its evidence moves: a different source
+row, a different entity, or a label that now matches by a different key (for
+example through a new alias). A label that only changes case or spacing is the
+same evidence.
+
+**Bounded.** At most `MY_PA_ENTITY_PROPOSALS_MAX_PER_PASS` are written per pass,
+constraint parties first, then attendees newest meeting first; the rest are
+`deferred` to later passes. Only a written proposal spends the budget: a
+candidate that fails (`propose_failed`), is `suppressed` or is an
+`open_equivalent` does not, so one that fails every pass cannot starve the
+candidates behind it.
+
+**Accepting writes nothing.** `bind_constraint_party` and
+`bind_meeting_attendee` are intent-only (`SOURCE_BINDING_PROPOSAL_KINDS`, beside
+the identity corrections in `INTENT_ONLY_PROPOSAL_KINDS`): acceptance records
+the reviewed decision (`accepted`, no `accepted_record_*`) and promotes nothing.
+**The apply path is not built in 3a.** For a party it would be a Constraint
+Management update binding the party (`party_kind = entity`); for an attendee,
+`meeting_attendees.entity_id` is platform-wide and owned by the meeting plane's
+resolution path, so it stays unwritten until that owner builds it. An open
+proposal whose row is bound, edited or removed meanwhile stays open; the apply
+step must re-check the row before writing.
+
+One `entity_proposals.run` line per pass carries closed counts only:
+`parties_seen`, `attendees_seen`, `candidates`, `ambiguous`, `no_match`,
+`excluded`, `already_raised`, `proposed`, `open_equivalent`, `suppressed`,
+`deferred`, `propose_failed`, `lookup_failed` (or `run_failed`).
+
+### Settings
+
+| Env | Default | Meaning |
+| --- | --- | --- |
+| `MY_PA_ENTITY_PROPOSALS_ENABLED` | `false` | compose the step on the `cycles` plane |
+| `MY_PA_ENTITY_PROPOSALS_INTERVAL_SECONDS` | `3600` | how often it runs (300..86400) |
+| `MY_PA_ENTITY_PROPOSALS_MAX_PER_PASS` | `50` | proposals written per pass (1..1000) |
+| `MY_PA_ENTITY_PROPOSALS_EXCLUDE` | empty | comma-separated `ent_...` ids no proposal binds |
+
+### Enable
+
+1. Apply `c4e8a2f61b93` (admits the two kinds to
+   `entity_proposals.a_proposal_kind_is_known`; no other change).
+2. Check the Review surface serves entity proposals: the gateway needs
+   `MY_PA_RELATIONSHIP_INTELLIGENCE_ENABLED` for `review.list` to list
+   `entity_proposal` cases, and `MY_PA_RELATIONSHIP_INTELLIGENCE_WRITES_ENABLED`
+   for `review.decide` to decide them. With those off the proposals are stored
+   but no client sees them.
+3. `PYTHONPATH=src python -m my_pa.bootstrap.entity_proposals coverage` (read
+   only, counts only): row totals, a dry run (candidates per kind, ambiguous,
+   no_match, excluded, already raised) and the proposals per kind and state.
+4. Set `MY_PA_ENTITY_PROPOSALS_EXCLUDE` to the owner's entity id, then either
+   run one pass (`... entity_proposals run`, under the step's lock) or set
+   `MY_PA_ENTITY_PROPOSALS_ENABLED=true` and recreate the cycles worker.
+
+### Rollback
+
+Set the switch off and recreate the worker. Open proposals can be rejected or
+invalidated through `review.decide`. `alembic downgrade 02b6d8252972` restores
+the previous CHECK and refuses (`restrict_violation`) while any `bind_*`
+proposal exists; nothing else references them.

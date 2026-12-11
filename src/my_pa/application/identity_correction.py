@@ -2499,6 +2499,8 @@ _ENTITY_REFERENCE_FIELDS_BY_PROPOSAL_KIND: Final[Mapping[EntityProposalKind, fro
     EntityProposalKind.RESOLVE_MENTION: frozenset({"entity_id", "rejected_entity_id"}),
     EntityProposalKind.MERGE_ENTITIES: frozenset({"retained_entity_id", "merged_entity_id"}),
     EntityProposalKind.SPLIT_IDENTITY: frozenset({"entity_id"}),
+    EntityProposalKind.BIND_CONSTRAINT_PARTY: frozenset({"entity_id"}),
+    EntityProposalKind.BIND_MEETING_ATTENDEE: frozenset({"entity_id"}),
 }
 
 _ASSIGNMENT_REFERENCE_PROPOSAL_KINDS: Final = frozenset(

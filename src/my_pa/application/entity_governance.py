@@ -156,6 +156,7 @@ from my_pa.domain.relationship.entity import Entity, EntityStatus, EntityType
 from my_pa.domain.relationship.governance import (
     ACCEPTED_PROPOSAL_STATES,
     IDENTITY_CORRECTION_PROPOSAL_KINDS,
+    INTENT_ONLY_PROPOSAL_KINDS,
     OPEN_EQUIVALENT_PROPOSAL_STATES,
     UNDECIDED_PROPOSAL_STATES,
     ActorClass,
@@ -854,7 +855,7 @@ class EntityGovernanceService:
             held_for_promotion = self._entities.proposal(principal_id, proposal_id)
             if (
                 held_for_promotion is not None
-                and held_for_promotion.kind not in IDENTITY_CORRECTION_PROPOSAL_KINDS
+                and held_for_promotion.kind not in INTENT_ONLY_PROPOSAL_KINDS
             ):
                 raise InvalidPromotionError(
                     "an ordinary accepted proposal requires canonical promotion"
@@ -879,7 +880,7 @@ class EntityGovernanceService:
             # against. `EntityProposal` refuses the same mismatch on its own
             # payload; this is that rule applied to the reviewer's.
             raise InvalidPromotionError("a correction is a correction of its proposal's own kind")
-        if promotion is None or decided.kind in IDENTITY_CORRECTION_PROPOSAL_KINDS:
+        if promotion is None or decided.kind in INTENT_ONLY_PROPOSAL_KINDS:
             return decided
         promoted = self._promote(
             decided if corrected_payload is None else replace(decided, payload=corrected_payload),

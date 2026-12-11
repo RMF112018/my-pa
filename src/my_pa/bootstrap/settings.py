@@ -1166,6 +1166,29 @@ class Settings(StrictModel):
         """`entity_links_mention_exclude` as a set of entity ids (empty when unset)."""
         return frozenset(item for item in self.entity_links_mention_exclude.split(",") if item)
 
+    #: WP-ELR-3a: the entity proposal step, env `MY_PA_ENTITY_PROPOSALS_ENABLED`.
+    #: Default off; needs no local model. On, the `cycles` plane files, by exact
+    #: rules only, a `bind_constraint_party` proposal for each unresolved constraint
+    #: party whose label names exactly one entity and a `bind_meeting_attendee`
+    #: proposal for each unbound attendee whose address is exactly one entity's,
+    #: onto the canonical Review surface. It writes only `entity_proposals`, never
+    #: an entity, a party or an attendee; a person accepts or rejects each.
+    entity_proposals_enabled: bool = False
+    #: `MY_PA_ENTITY_PROPOSALS_INTERVAL_SECONDS`: how often the step runs.
+    entity_proposals_interval_seconds: int = Field(default=3600, ge=300, le=86_400)
+    #: `MY_PA_ENTITY_PROPOSALS_MAX_PER_PASS`: the most proposals one pass files.
+    entity_proposals_max_per_pass: int = Field(default=50, ge=1, le=1000)
+    #: `MY_PA_ENTITY_PROPOSALS_EXCLUDE`: comma-separated `ent_...` ids no proposal
+    #: binds (the owner, who attends every meeting).
+    entity_proposals_exclude: str = Field(
+        default="", pattern=r"^(ent_[A-Za-z0-9]{8,64})?(,ent_[A-Za-z0-9]{8,64})*$"
+    )
+
+    @property
+    def entity_proposals_exclude_ids(self) -> frozenset[str]:
+        """`entity_proposals_exclude` as a set of entity ids (empty when unset)."""
+        return frozenset(item for item in self.entity_proposals_exclude.split(",") if item)
+
     #: The poll step's interval in seconds, env
     #: `MY_PA_COMMUNICATIONS_INGEST_POLL_SECONDS` (contract section 19: 15
     #: minutes). A file is read once its size and version token held still

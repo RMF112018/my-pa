@@ -6000,7 +6000,10 @@ class ApplicationService:
                                 result,
                                 payload={**result.payload, "citation_warning": warning},
                             )
-                        if command.capability in CITED_READS:
+                        if (
+                            command.capability in CITED_READS
+                            and authorization.operator_surface is None
+                        ):
                             result = replace(
                                 result,
                                 payload=self._cited(unit_of_work, authorization, result.payload),

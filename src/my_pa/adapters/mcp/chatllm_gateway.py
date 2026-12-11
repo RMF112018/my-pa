@@ -18,6 +18,7 @@ from mcp.types import Tool, ToolAnnotations
 from my_pa.adapters.mcp.tools import TOOLS
 from my_pa.adapters.remote_request import remote_tool_schema
 from my_pa.application.errors import InvalidRequestError, SafeDetail, UnsupportedError
+from my_pa.domain.identity.chatllm_capability_policy import chatllm_feature_override
 from my_pa.domain.identity.operation import Capability, is_destructive_capability, is_operator_only
 
 __all__ = [
@@ -147,7 +148,18 @@ def facade_kind(capability: Capability) -> Literal["read", "write", "operator"]:
 
 
 def feature_label(capability_name: str) -> str:
-    """Presentation family for an eligible canonical name. Never a grant."""
+    """Presentation family for an eligible canonical name. Never a grant.
+
+    The domain's ChatLLM policy may relabel a name its family would mislabel
+    (WP-CITE: `records.cite` is no lineage capability); the transport itself
+    names none.
+    """
+    try:
+        overridden = chatllm_feature_override(Capability(capability_name))
+    except ValueError:
+        overridden = None
+    if overridden is not None:
+        return overridden
     family = capability_name.split(".", 1)[0]
     return _FEATURE_BY_FAMILY.get(family, "other")
 

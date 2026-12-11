@@ -210,8 +210,9 @@ OWN_ID_KEYS: Final[tuple[tuple[str, IdKind], ...]] = (
     ("snapshot_id", IdKind.INGEST_SNAPSHOT),
     ("snapshot_id", IdKind.STANDUP_LIST_SNAPSHOT),
     ("report_id", IdKind.REPORT),
-    # An Intelligence artifact is listed beside general reports under `report_id`.
-    ("report_id", IdKind.INTELLIGENCE_ARTIFACT),
+    # Not `("report_id", IdKind.INTELLIGENCE_ARTIFACT)`: a legacy `rpt_` artifact
+    # read or listed under `report_id` is golden-pinned byte for byte
+    # (corrective cycle 2), so it gains no `citation`; `records.cite` cites it.
     ("artifact_id", IdKind.INTELLIGENCE_ARTIFACT),
     ("capture_id", IdKind.CAPTURE),
     ("memory_id", IdKind.RELATIONSHIP_MEMORY),
@@ -229,9 +230,12 @@ OWN_ID_KEYS: Final[tuple[tuple[str, IdKind], ...]] = (
 #: `record_id`), checked after the named keys.
 _GENERIC_ID_KEYS: Final = ("id", "record_id", "source_id", "item_ref", "reference_id")
 
-#: The reads that answer a `citation` beside each record's own id. Not here:
+#: The reads that answer a `citation` beside each record's own id, to a caller
+#: that is not an operator surface (the CLI and the local web gateway render
+#: their own shapes; corrective cycle 2). Not here:
 #: `capabilities.get` and operator diagnostics (the development exception), the
-#: v1 Commitment reads (S4 contract 7.3: a strict old client sees nothing new),
+#: v1 and v2 Commitment reads (S4 contract 7.3: a strict old client sees nothing
+#: new, and a v2 Commitment is exactly the v1 keys plus the five references),
 #: `records.lineage*` (ID/label pairs are its purpose), the project-document
 #: reads (they cite files themselves) and every write.
 CITED_READS: Final = frozenset(
@@ -247,10 +251,6 @@ CITED_READS: Final = frozenset(
         Capability.TASKS_READ,
         Capability.TASKS_LIST,
         Capability.TASKS_SEARCH,
-        Capability.COMMITMENTS_V2_READ,
-        Capability.COMMITMENTS_V2_LIST,
-        Capability.COMMITMENTS_V2_SEARCH,
-        Capability.COMMITMENTS_V2_WAITING_ON,
         Capability.ENTITIES_SEARCH,
         Capability.ENTITIES_GET,
         Capability.ENTITIES_RESOLVE,

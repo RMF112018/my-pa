@@ -542,9 +542,10 @@ def test_list_in_every_plane_with_order_filters_lifecycle_and_readback(world: Wo
     assert merged["plane"] == "all"
     assert ids(merged) == [world.new, world.legacy, world.mid, world.old]
     for item in merged["items"]:
+        # A legacy `rpt_` item keeps exactly its pre-WP-CITE keys (corrective cycle 2).
         assert set(item) == (
-            STANDALONE_KEYS if item["plane"] == "standalone" else INTELLIGENCE_KEYS
-        ) | {"citation"}
+            STANDALONE_KEYS | {"citation"} if item["plane"] == "standalone" else INTELLIGENCE_KEYS
+        )
     pipeline = merged["items"][1]
     assert pipeline["plane"] == "intelligence"
     assert pipeline["type"] == pipeline["artifact_kind"] == "collector_candidates"
@@ -682,7 +683,7 @@ def test_search_in_every_plane_with_filters_and_snippets(world: World) -> None:
     merged = ok(all_answer)
     assert set(ids(merged)) == {world.new, world.legacy, world.mid, world.old}
     pipeline = next(item for item in merged["items"] if item["plane"] == "intelligence")
-    assert set(pipeline) == INTELLIGENCE_KEYS | {"snippet", "citation"}
+    assert set(pipeline) == INTELLIGENCE_KEYS | {"snippet"}
     # Rank first, then the list order: the order is total and deterministic.
     again = ok(world.read(SEARCH, {"query": "curlew", "plane": "all"}))
     assert ids(again) == ids(merged)

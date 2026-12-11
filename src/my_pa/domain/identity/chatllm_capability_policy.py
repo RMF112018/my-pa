@@ -1048,3 +1048,19 @@ def is_chatllm_data_management(capability: Capability) -> bool:
         ChatLLMCapabilityClass.DATA_REQUIRED,
         ChatLLMCapabilityClass.DATA_CONDITIONAL,
     }
+
+
+#: WP-CITE (corrective cycle 2): the compact gateway's feature label for a name
+#: that its family would mislabel. `records.cite` shares the `records` family with
+#: the lineage plane, yet it is no lineage capability: a ChatLLM client is granted
+#: it and must see no `lineage` feature (record lineage S3.1). Kept here, beside
+#: the rest of the per-capability ChatLLM policy, because the transport names no
+#: capability it serves (`tests/architecture/test_mcp_is_a_thin_adapter.py`).
+_CHATLLM_FEATURE_OVERRIDES: Final[Mapping[Capability, str]] = MappingProxyType(
+    {Capability.RECORDS_CITE: "citations"}
+)
+
+
+def chatllm_feature_override(capability: Capability) -> str | None:
+    """A presentation label that replaces the family's, or `None`. Never a grant."""
+    return _CHATLLM_FEATURE_OVERRIDES.get(capability)

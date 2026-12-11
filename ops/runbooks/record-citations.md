@@ -46,7 +46,7 @@ Implemented in `src/my_pa/domain/common/citation.py` (`CITATION_FORMATS`).
 | constraint (`cst_`) | `constraint_<project number>_<title>` |
 | commitment (`cmt_`) | `commitment_<title>` |
 | knowledge assertion (`kasr_`) | `knowledge_<statement, at most 80>` |
-| report (`rpt_`), intelligence artifact (`grpt_`) | `report_<title>_<date>` |
+| report (`grpt_`), intelligence artifact (`rpt_`) | `report_<title>_<date>` |
 | meeting series (`mser_`) | `mtg_series_<title>` |
 | meeting prep version (`mprep_`) | `prep_<meeting title>_<date>_<time>` |
 | schedule activity (`sact_`) | `sch_act_<number>_<code>_<name>` |
@@ -94,10 +94,20 @@ kind is neither citable nor internal-only.
 * **Read answers.** Each read in `CITED_READS`
   (`src/my_pa/application/citations.py`) carries a `citation` field beside each
   citable record's own id field, resolved in one bulk lookup under the caller's
-  own authorization. Not cited: `capabilities.get` (no records),
-  `records.lineage` (lineage nodes, a strict contract), `records.cite` (the
-  citation *is* the answer), the v1 commitment reads (strict-client contract),
-  and `project_documents.*` (already carry PDI-3's own `citation` string).
+  own authorization -- for a **connected (remote) client only**. An operator
+  surface (the CLI and the local web gateway the Reports/Work UI reads through)
+  is answered uncited: the web BFF decodes strict shapes, and
+  `tests/database/test_reports_manual_parity.py` pins that the gateway and the
+  facade differ by the citations alone. Not cited: `capabilities.get` (no
+  records), `records.lineage` (lineage nodes, a strict contract), `records.cite`
+  (the citation *is* the answer), the v1 **and v2** commitment reads (S4 contract
+  7.3: a v2 Commitment is exactly the v1 keys plus five references), a legacy
+  Intelligence artifact (`rpt_`) read or listed under `report_id` (golden-pinned
+  through the compact facade; `records.cite` still cites it), and
+  `project_documents.*` (already carry PDI-3's own `citation` string).
+* **ChatLLM presentation.** `records.cite` is shown under its own `citations`
+  feature in the compact gateway, never `lineage` (a ChatLLM client sees no
+  lineage feature, S3.1).
 * **`records.cite`** (new, `chatllm-data-v36`): 1-50 unique record ids in, one
   `{record_id, citation, status}` per id out, `status` `cited` or `unavailable`.
   A read under `record_lineage_read`, `DATA_REQUIRED`, no switch.

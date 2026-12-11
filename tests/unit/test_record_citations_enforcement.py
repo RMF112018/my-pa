@@ -28,10 +28,13 @@ from typing import Any, Final
 
 import pytest
 
+from my_pa.adapters.mcp.chatllm_gateway import feature_label
+from my_pa.adapters.normalization import normalize
 from my_pa.contracts.ports import CitationLookupRepository
 from my_pa.domain.common.citation import CitationEnforcement
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.identity.operation import Capability
+from my_pa.domain.identity.operator_surface import OperatorSurface
 from my_pa.domain.reports.vocabulary import TransferState
 from tests.conftest import FakeUnitOfWork, Scene
 from tests.unit.test_reports_transfer_application import (
@@ -170,3 +173,38 @@ def _values(value: object, key: str) -> list[object]:
     if isinstance(value, list):
         return [item for child in value for item in _values(child, key)]
     return []
+
+
+# ---- corrective cycle 2 -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("surface", [OperatorSurface.HTTP_GATEWAY, OperatorSurface.CLI])
+def test_an_operator_surface_read_is_not_cited(
+    scene: Scene, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, surface: OperatorSurface
+) -> None:
+    """The CLI and the local web gateway render their own (strictly decoded) shapes."""
+    rig = _with(scene, tmp_path, CitationEnforcement.WARN)
+    published = _ok(_publish(rig, {"format": "text", "body": "Plain."}, "surface-1", None))
+    monkeypatch.setattr(
+        FakeUnitOfWork, "citations", property(lambda _self: _Labels()), raising=False
+    )
+    wire = {
+        "request_id": "req-surface",
+        "purpose": "report_read",
+        "principal_id": rig.scene.principal.principal_id,
+        "requested_at": "2026-11-07T12:00:00.000Z",
+        "payload": {"report_id": published["report_id"]},
+    }
+    metadata, command = normalize(Capability.REPORTS_READ.value, wire)
+    on_surface = rig.service.invoke(
+        metadata, command, principal=rig.scene.principal, operator_surface=surface
+    ).model_dump(mode="json")
+    assert _values(_ok(on_surface), "citation") == []
+    # The control: the same read by a caller that is no operator surface is cited.
+    assert _values(_ok(_invoke(rig, Capability.REPORTS_READ, wire["payload"])), "citation")
+
+
+def test_records_cite_is_not_presented_as_lineage() -> None:
+    """ChatLLM is granted `records.cite` and must see no `lineage` feature (R31-F08)."""
+    assert feature_label("records.cite") == "citations"
+    assert feature_label("records.lineage") == "lineage"

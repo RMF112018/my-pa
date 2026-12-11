@@ -597,7 +597,7 @@ def test_a_plaud_summary_page_prints_only_the_submitted_note() -> None:
 
 def test_structured_content_comes_back_byte_identical() -> None:
     """H1: an artifact's caller-supplied `structured_content` is never walked."""
-    task, report = _id(IdKind.TASK), _id(IdKind.INTELLIGENCE_ARTIFACT, "b")
+    task, report = _id(IdKind.TASK), _id(IdKind.REPORT, "b")
     structured = {"actions": [{"task_id": task, "note": "x"}], "meeting_id": _id(IdKind.MEETING)}
     before = json.dumps(structured, sort_keys=True)
     digest = structured_content_sha256(structured)
@@ -615,6 +615,9 @@ def test_structured_content_comes_back_byte_identical() -> None:
     assert structured_content_sha256(payload["structured_content"]) == digest
     assert payload["metadata"] == {"task_id": task}
     assert payload["associated_with"] == {"task_id": task}
+    # A legacy `rpt_` artifact under `report_id` is golden-pinned: never cited.
+    legacy = {"report_id": _id(IdKind.INTELLIGENCE_ARTIFACT), "structured_content": structured}
+    assert own_record_ids(legacy) == ()
     # Sealed even without the digest sibling beside it.
     bare = {"structured_content": {"task_id": task}}
     cite_payload(bare, {task: "[T]"})

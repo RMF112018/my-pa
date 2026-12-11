@@ -1171,3 +1171,104 @@ def test_missing_generation_evicts_preexisting_verification(
     fixture_store.lease = verified
     _prepare_without_serving(case)
     assert len(artifact_hashes) == 3 and case.peer.opened == 0
+
+
+@pytest.mark.usefixtures("simulated_read_only")
+def test_local_model_from_is_digest_bound_metadata_for_hash_and_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_store: _Fixture,
+    artifact_hashes: list[str],
+    tmp_path: Path,
+) -> None:
+    layers = cast("list[dict[str, object]]", fixture_store.content["layers"])
+    old_digest = fixture_store.lease.model_digest
+    # The asserted source does not exist. The verified weight is the other
+    # file, relative to the opened blobs directory and named by its digest.
+    provenance = tmp_path.resolve() / ".vendor-parent" / "blobs" / fixture_store.weight.name
+    layers[0]["from"] = str(provenance)
+    fixture_store.store_manifest()
+    assert fixture_store.lease.model_digest != old_digest
+    with pytest.raises(OllamaControlError, match="artifact_hash_or_change"):
+        ollama_artifacts.verify_model_artifact(
+            fixture_store.root, _TAG, old_digest, time.monotonic() + 5
+        )
+
+    case = _Case(monkeypatch, fixture_store)
+    fixture_store.lease = replace(fixture_store.lease, artifact_generation_sha256="3" * 64)
+    _prepare_without_serving(case)
+    _prepare_without_serving(case)
+    assert artifact_hashes == [fixture_store.lease.model_digest]
+    assert case.peer.opened == 0
+
+    # Provenance cannot provide or substitute the actual descriptor blob.
+    fixture_store.weight.write_bytes(b"x" * fixture_store.weight.stat().st_size)
+    with pytest.raises(OllamaControlError, match="artifact_hash_or_change"):
+        _prepare_without_serving(case)
+
+
+@pytest.mark.usefixtures("simulated_read_only")
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "remote",
+        "network",
+        "relative",
+        "userinfo",
+        "repeated-slash",
+        "dot",
+        "dot-dot",
+        "escaped",
+        "control",
+        "mismatch",
+        "uppercase",
+        "terminal-slash",
+        "oversized-segment",
+        "oversized-path",
+        "non-string",
+        "license",
+        "config",
+        "extra-key",
+        "duplicate-model",
+    ],
+)
+def test_invalid_model_from_is_rejected_by_hash_and_cache_plan(
+    fixture_store: _Fixture, invalid: str
+) -> None:
+    layers = cast("list[dict[str, object]]", fixture_store.content["layers"])
+    blob_name = fixture_store.weight.name
+    accepted = f"/fixture/.ollama/blobs/{blob_name}"
+    alternatives: dict[str, object] = {
+        "remote": f"https://fixture.invalid/blob/{blob_name}",
+        "network": f"//fixture.invalid/{blob_name}",
+        "relative": f"fixture/{blob_name}",
+        "userinfo": f"/fixture@domain.invalid/{blob_name}",
+        "repeated-slash": f"/fixture//{blob_name}",
+        "dot": f"/fixture/./{blob_name}",
+        "dot-dot": f"/fixture/../{blob_name}",
+        "escaped": f"/fixture/%2e%2e/{blob_name}",
+        "control": f"/fixture/\n/{blob_name}",
+        "mismatch": f"/fixture/sha256-{'0' * 64}",
+        "uppercase": f"/fixture/sha256-{blob_name[7:].upper()}",
+        "terminal-slash": f"{accepted}/",
+        "oversized-segment": f"/{'a' * 256}/{blob_name}",
+        "oversized-path": "/" + "a/" * 2048 + blob_name,
+        "non-string": [accepted],
+    }
+    if invalid == "config":
+        config = cast("dict[str, object]", fixture_store.content["config"])
+        config["from"] = f"/fixture/{str(config['digest']).replace(':', '-')}"
+    elif invalid == "license":
+        layers[1]["from"] = f"/fixture/{str(layers[1]['digest']).replace(':', '-')}"
+    else:
+        layers[0]["from"] = alternatives.get(invalid, accepted)
+        if invalid == "extra-key":
+            layers[0]["url"] = "https://fixture.invalid"
+        elif invalid == "duplicate-model":
+            layers.append(layers[0].copy())
+    fixture_store.store_manifest()
+
+    for operation in (ollama_artifacts.verify_model_artifact, ollama_artifacts.artifact_root_stamp):
+        with pytest.raises(OllamaControlError, match=r"descriptor_invalid|artifact_limit"):
+            operation(
+                fixture_store.root, _TAG, fixture_store.lease.model_digest, time.monotonic() + 5
+            )

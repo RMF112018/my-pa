@@ -14,6 +14,8 @@ from pathlib import Path
 
 _TAG = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_.-]{0,63}")
 _DIGEST = re.compile(r"[a-f0-9]{64}")
+_PROVENANCE_SEGMENT = re.compile(r"[A-Za-z0-9._~-]{1,255}")
+_DESCRIPTOR_KEYS = {"mediaType", "digest", "size"}
 _MANIFEST = "application/vnd.docker.distribution.manifest.v2+json"
 _CONFIG = "application/vnd.docker.container.image.v1+json"
 _MODEL = "application/vnd.ollama.image.model"
@@ -191,10 +193,22 @@ def _metadata(info: os.stat_result) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def _model_provenance(value: object, digest: str) -> bool:
+    # From is vendor provenance text only. All reads still use the declared
+    # digest within the independently verified local blobs directory.
+    if type(value) is not str or len(value) > 4095 or not value.startswith("/"):
+        return False
+    segments = value[1:].split("/")
+    return segments[-1] == "sha256-" + digest and all(
+        segment not in (".", "..") and _PROVENANCE_SEGMENT.fullmatch(segment)
+        for segment in segments
+    )
+
+
 def _descriptor(value: object, allowed: set[str]) -> tuple[str, str, int]:
-    if not isinstance(value, dict) or value.keys() != {"mediaType", "digest", "size"}:
+    if not isinstance(value, dict):
         raise OllamaControlError("ollama_descriptor_invalid")
-    media, digest, size = value["mediaType"], value["digest"], value["size"]
+    media, digest, size = value.get("mediaType"), value.get("digest"), value.get("size")
     if (
         not isinstance(media, str)
         or media not in allowed
@@ -203,6 +217,12 @@ def _descriptor(value: object, allowed: set[str]) -> tuple[str, str, int]:
         or not _DIGEST.fullmatch(digest[7:])
         or type(size) is not int
         or not 0 < size <= _ARTIFACT_LIMIT
+    ):
+        raise OllamaControlError("ollama_descriptor_invalid")
+    if value.keys() != _DESCRIPTOR_KEYS and (
+        media != _MODEL
+        or value.keys() != _DESCRIPTOR_KEYS | {"from"}
+        or not _model_provenance(value["from"], digest[7:])
     ):
         raise OllamaControlError("ollama_descriptor_invalid")
     return media, digest[7:], size

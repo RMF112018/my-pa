@@ -26,9 +26,13 @@ reread goes through the documented public read, keyed by the event's
 * **R-1** `test_affiliations_beyond_the_profile_cap_are_the_documented_r1_residual`
   (MR-R14): a person with more affiliations than the profile carries -- every
   affiliation event still routes to the person, but `entities.profile` discloses
-  at most `ENTITY_PROFILE_COLLECTION_LIMIT` of them and names the overflow, so
-  the ones past the cap cannot be reread. It pins existing behaviour and guards
-  nothing RECR adds, so no single-guard prove-red applies.
+  at most `ENTITY_PROFILE_LINK_COLLECTION_LIMIT` of them and names the overflow,
+  so the ones past the cap cannot be reread. It pins existing behaviour and
+  guards nothing RECR adds, so no single-guard prove-red applies.
+* `test_an_organization_profile_carries_the_link_bound_of_affiliates`: the
+  organization end of the same family, on the owner's floor of 500 -- exactly
+  the bound is carried whole with no limitation, one past it is cut at the
+  bound and names only that collection.
 * `test_routing_never_reads_another_partition`: an owner lookup is scoped to the
   caller's partition, so a forged event naming another Principal's child routes
   nowhere (the RECR-AC-005 class; the M1c prove-red's target).
@@ -116,7 +120,7 @@ from my_pa.domain.record_events import (
 )
 from my_pa.domain.relationship.authoring import CallerNamespace
 from my_pa.domain.relationship.entity import (
-    ENTITY_PROFILE_COLLECTION_LIMIT,
+    ENTITY_PROFILE_LINK_COLLECTION_LIMIT,
     AddressTypeCode,
     AffiliationTypeCode,
     AliasType,
@@ -219,7 +223,10 @@ class Runtime:
         return dumped
 
     def listing(
-        self, *, capability_grants: frozenset[tuple[Capability, Any]] | None = None
+        self,
+        *,
+        capability_grants: frozenset[tuple[Capability, Any]] | None = None,
+        cursor: str | None = None,
     ) -> RecordEventListView:
         with SqlAlchemyUnitOfWork(self.engine, audit=SqlAlchemyAuditSink(self.engine)) as uow:
             return list_record_events(
@@ -229,8 +236,19 @@ class Runtime:
                 capability_grants=capability_grants,
                 record_families=None,
                 page_size=100,
-                cursor=None,
+                cursor=cursor,
             )
+
+    def every_event(self) -> list[RecordEventItemView]:
+        """Every listed event, following `next_cursor` past the first page."""
+        events: list[RecordEventItemView] = []
+        cursor: str | None = None
+        while True:
+            page = self.listing(cursor=cursor)
+            events.extend(page.events)
+            if page.next_cursor is None:
+                return events
+            cursor = page.next_cursor
 
 
 @pytest.fixture
@@ -819,8 +837,9 @@ def test_affiliations_beyond_the_profile_cap_are_the_documented_r1_residual(
     """Residual R-1, asserted as documented (consumer contract, section 5).
 
     Affiliations route to the person end (MR-R05 (i)). Their only read is
-    `entities.profile`, which carries at most `ENTITY_PROFILE_COLLECTION_LIMIT`
-    per collection, names the overflow in `limitations`, and issues no cursor.
+    `entities.profile`, which carries at most `ENTITY_PROFILE_LINK_COLLECTION_LIMIT`
+    per link collection, names the overflow in `limitations`, and issues no
+    cursor.
     So with one affiliation more than the cap, every event routes to the person,
     and exactly the ones past the cap cannot be found through the read.
 
@@ -834,26 +853,27 @@ def test_affiliations_beyond_the_profile_cap_are_the_documented_r1_residual(
             idempotency_key="recr-r1-person",
         )
     )["entity_id"]
-    beyond = ENTITY_PROFILE_COLLECTION_LIMIT + 1
+    beyond = ENTITY_PROFILE_LINK_COLLECTION_LIMIT + 1
     created: list[str] = []
     for index in range(beyond):
         # One open-ended affiliation per person is allowed, so each is a closed,
-        # non-overlapping window.
+        # non-overlapping window: one calendar month each, from 1980.
+        year, month = 1980 + index // 12, index % 12 + 1
         created.append(
             runtime.ok(
                 CreateEntityAffiliation(
                     person_entity_id=person,
                     affiliation_type_code=AffiliationTypeCode.EMPLOYMENT,
-                    idempotency_key=f"recr-r1-affiliation-{index:02d}",
-                    effective_from=datetime(1990 + index, 1, 1, tzinfo=UTC),
-                    effective_to=datetime(1990 + index, 12, 31, tzinfo=UTC),
+                    idempotency_key=f"recr-r1-affiliation-{index:03d}",
+                    effective_from=datetime(year, month, 1, tzinfo=UTC),
+                    effective_to=datetime(year, month, 28, tzinfo=UTC),
                 )
             )["record_id"]
         )
     assert len(set(created)) == beyond
     listed = {
         item.record_id: item
-        for item in runtime.listing().events
+        for item in runtime.every_event()
         if item.record_family is F.PERSON_ORGANIZATION_AFFILIATION
     }
     assert set(listed) == set(created)
@@ -864,7 +884,7 @@ def test_affiliations_beyond_the_profile_cap_are_the_documented_r1_residual(
     disclosed = values_of(profile["affiliations_as_person"], "affiliation_id")
     # The exact bound as the code defines it: the cap, the overflow named, no
     # completeness claimed, and no cursor to continue with.
-    assert len(profile["affiliations_as_person"]) == ENTITY_PROFILE_COLLECTION_LIMIT
+    assert len(profile["affiliations_as_person"]) == ENTITY_PROFILE_LINK_COLLECTION_LIMIT
     assert (
         EntityProfileLimitation.MORE_AFFILIATIONS_AS_PERSON_THAN_THIS_PROFILE_CARRIES.value
         in profile["limitations"]
@@ -872,4 +892,63 @@ def test_affiliations_beyond_the_profile_cap_are_the_documented_r1_residual(
     assert profile["is_complete"] is False
     assert disclosed < set(created)
     unreachable = set(created) - disclosed
-    assert len(unreachable) == beyond - ENTITY_PROFILE_COLLECTION_LIMIT
+    assert len(unreachable) == beyond - ENTITY_PROFILE_LINK_COLLECTION_LIMIT
+
+
+def test_an_organization_profile_carries_the_link_bound_of_affiliates(
+    runtime: Runtime,
+) -> None:
+    """An organization with 500 affiliated people gets all 500; the 501st is named.
+
+    The owner's floor for an organization profile is 500, on the SQL
+    repository with every row written by the production writer. Read twice:
+    at exactly the bound the collection is whole and no limitation is
+    claimed -- the read one row past the bound is what tells "exactly 500"
+    from "more than 500" -- and one affiliation later it is cut at the bound
+    and names only `affiliations_as_organization`.
+    """
+    bound = ENTITY_PROFILE_LINK_COLLECTION_LIMIT
+    organization = runtime.ok(
+        CreateEntity(
+            entity_type=EntityType.ORGANIZATION,
+            display_name="Synthetic Many Hands Ltd",
+            idempotency_key="profile-cap-organization",
+        )
+    )["entity_id"]
+
+    def affiliate(index: int) -> str:
+        person = runtime.ok(
+            CreateEntity(
+                entity_type=EntityType.PERSON,
+                display_name=f"Synthetic Affiliate {index:03d}",
+                idempotency_key=f"profile-cap-person-{index:03d}",
+            )
+        )["entity_id"]
+        return str(
+            runtime.ok(
+                CreateEntityAffiliation(
+                    person_entity_id=person,
+                    affiliation_type_code=AffiliationTypeCode.EMPLOYMENT,
+                    idempotency_key=f"profile-cap-affiliation-{index:03d}",
+                    organization_entity_id=organization,
+                    job_title="Synthetic Engineer",
+                )
+            )["record_id"]
+        )
+
+    created = {affiliate(index) for index in range(bound)}
+    assert len(created) == bound
+    whole = runtime.ok(GetEntityProfile(entity_id=organization))["profile"]
+    assert values_of(whole["affiliations_as_organization"], "affiliation_id") == created
+    assert whole["limitations"] == []
+    assert whole["is_complete"] is True
+
+    created.add(affiliate(bound))
+    cut = runtime.ok(GetEntityProfile(entity_id=organization))["profile"]
+    carried = values_of(cut["affiliations_as_organization"], "affiliation_id")
+    assert len(cut["affiliations_as_organization"]) == bound
+    assert carried < created
+    assert cut["limitations"] == [
+        EntityProfileLimitation.MORE_AFFILIATIONS_AS_ORGANIZATION_THAN_THIS_PROFILE_CARRIES.value
+    ]
+    assert cut["is_complete"] is False

@@ -2785,8 +2785,13 @@ not `_ENTITY_WRITE_CAPABILITIES`, and `tests/contract/test_entity_write_gate.py`
 derives that from the purpose map rather than taking it on trust.
 
 **`entities.profile` is bounded, and says so in the response rather than in a
-runbook.** Each collection is cut at `ENTITY_PROFILE_COLLECTION_LIMIT` (25) with
-one row read past it to detect the overflow; the card carries `is_complete`, and
+runbook.** Each attribute collection (`names`, `addresses`,
+`communication_methods`) is cut at `ENTITY_PROFILE_COLLECTION_LIMIT` (25) and each
+link collection (`participations_as_project`, `participations_as_participant`,
+`affiliations_as_person`, `affiliations_as_organization`) at
+`ENTITY_PROFILE_LINK_COLLECTION_LIMIT` (500, raised from 25 on 2026-12-11 on the
+owner's requirement that an organization profile carry no fewer than 500), with
+one row read past each to detect the overflow; the card carries `is_complete`, and
 `Truncation(is_truncated=..., reason="profile_collection_limit_reached")`
 **issues no cursor**. That absence is deliberate and not an omission: a position
 into an assembly of seven collections would have to mean seven positions at
@@ -2913,8 +2918,9 @@ because a campaign that has been bitten three times by it should say so.
   caller who wants the six families must name `entities.profile`. That is the
   compatibility rule working, not a gap.
 - **`entities.profile` issues no cursor**, so an entity with more than
-  twenty-five rows in a collection is *reported* as incomplete and is not
-  *continuable* through that capability. The four `.list` reads are the
+  twenty-five rows in an attribute collection, or more than 500 in a link
+  collection, is *reported* as incomplete and is not *continuable* through that
+  capability. The four `.list` reads are the
   continuation and the caller has to switch to one.
 - **The four `*_page` SQL bodies were never executed.** They are keyset reads
   written against a closed database tier and verified statically only; the

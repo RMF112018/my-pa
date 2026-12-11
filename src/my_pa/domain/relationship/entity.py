@@ -58,6 +58,7 @@ from my_pa.domain.relationship.normalization import (
 __all__ = [
     "ARCHIVABLE_STATUSES",
     "ENTITY_PROFILE_COLLECTION_LIMIT",
+    "ENTITY_PROFILE_LINK_COLLECTION_LIMIT",
     "MAX_DIRECTED_EVIDENCE_REFS",
     "MAX_DIRECTED_REASON_CHARACTERS",
     "MAX_DIRECTED_TEXT_CHARACTERS",
@@ -2424,14 +2425,42 @@ def descriptor_key(value: str | None) -> str:
 # readers on the port keep their unbounded default, so a caller who wants every
 # address can still ask for every address.
 
-#: How many rows of each record family one `entities.profile` answer carries.
+#: How many rows of each *attribute* collection one `entities.profile` answer
+#: carries: `names`, `addresses` and `communication_methods`.
 #:
-#: The same figure `CONTEXT_CARD_COLLECTION_LIMIT` uses, and deliberately not a
-#: larger one: a profile assembles seven collections where the card assembles
-#: six, so a bound raised here multiplies further than it looks. A caller that
-#: needs past it has the four `entities.*.list` capabilities, which page one
-#: family at a time and issue a real cursor.
+#: The same figure `CONTEXT_CARD_COLLECTION_LIMIT` uses, but a separate
+#: constant: the card's bound is not raised or lowered by changing this one.
+#: These three describe the entity itself, so an entity with more than
+#: twenty-five of any of them is unusual, and a caller that needs past it has
+#: `entities.names.list`, `entities.addresses.list` and
+#: `entities.communication.list`, which page one family at a time and issue a
+#: real cursor. The four *link* collections are bounded by
+#: `ENTITY_PROFILE_LINK_COLLECTION_LIMIT` instead.
 ENTITY_PROFILE_COLLECTION_LIMIT: int = 25
+
+#: How many rows of each *link* collection one `entities.profile` answer
+#: carries: `participations_as_project`, `participations_as_participant`,
+#: `affiliations_as_person` and `affiliations_as_organization`.
+#:
+#: Raised from the attribute bound on the owner's requirement that an
+#: organization's profile carry no fewer than 500 of the people affiliated with
+#: it and the projects it takes part in (and, by the same collection, a
+#: project's participants). These are the collections a hub entity has many
+#: of; the attribute collections keep `ENTITY_PROFILE_COLLECTION_LIMIT`, so the
+#: assembly does not grow for every entity kind at once. The bound is per
+#: collection and only costs rows that exist: a profile is as large as the
+#: records on file, never padded to the ceiling.
+#:
+#: **The affiliation collections have no paged read** -- no
+#: `entities.affiliations.list` exists -- so for them this bound is the whole
+#: reach (residual R-1 of the record-event consumer contract), which is the
+#: other reason it is the one raised. Participations past it continue through
+#: `entities.participations.list`. Measured: an organization profile carrying
+#: 500 affiliations, 500 participations and 25 names serialises to about
+#: 0.6 MiB of canonical JSON, inside the remote transport's
+#: `MAX_REMOTE_RESULT_BYTES` (about 22 MiB) by a wide margin;
+#: `tests/contract/test_entity_record_family_reads.py` pins that margin.
+ENTITY_PROFILE_LINK_COLLECTION_LIMIT: int = 500
 
 
 class EntityProfileLimitation(StrEnum):

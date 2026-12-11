@@ -25,6 +25,7 @@ from typing import Any, Final
 import pytest
 from tests.conftest import FakeUnitOfWork, Scene, build_service, metadata_for
 
+from my_pa.adapters.mcp.remote import MAX_REMOTE_RESULT_BYTES
 from my_pa.application.commands import (
     GetEntityProfile,
     ListEntityAddresses,
@@ -33,11 +34,14 @@ from my_pa.application.commands import (
     ListEntityParticipations,
 )
 from my_pa.application.errors import InvalidRequestError
+from my_pa.contracts.v1.base import canonical_json
 from my_pa.contracts.v1.errors import ErrorCode
 from my_pa.domain.identity.operation import Capability
 from my_pa.domain.identity.purpose import Purpose
+from my_pa.domain.relationship.context_card import CONTEXT_CARD_COLLECTION_LIMIT
 from my_pa.domain.relationship.entity import (
     ENTITY_PROFILE_COLLECTION_LIMIT,
+    ENTITY_PROFILE_LINK_COLLECTION_LIMIT,
     AddressTypeCode,
     AffiliationTypeCode,
     CommunicationMethodTypeCode,
@@ -337,6 +341,189 @@ def test_a_profile_exactly_at_the_ceiling_reports_no_limitation(staged: Scene) -
     assert len(profile["names"]) == ENTITY_PROFILE_COLLECTION_LIMIT
     assert profile["is_complete"] is True
     assert profile["limitations"] == []
+
+
+# --- the link-collection bound (owner requirement: no fewer than 500) ---------
+
+
+def test_the_profile_bounds_are_pinned_and_independent_of_the_card() -> None:
+    """The owner's floor, the attribute bound, and the card's bound, together.
+
+    The link bound is what an organization's people and projects are cut at, and
+    the owner set its floor at 500. The attribute bound and the context card's
+    bound stay at twenty-five, and the card's is a separate constant: raising
+    the profile's link bound must not have widened `entities.context`.
+    """
+    assert ENTITY_PROFILE_LINK_COLLECTION_LIMIT == 500
+    assert ENTITY_PROFILE_LINK_COLLECTION_LIMIT >= 500
+    assert ENTITY_PROFILE_COLLECTION_LIMIT == 25
+    assert CONTEXT_CARD_COLLECTION_LIMIT == 25
+
+
+def _hub_id(kind: str, index: int) -> str:
+    """A synthetic identifier shaped like an issued one (32-hex suffix)."""
+    return f"{kind}_{index:032x}"
+
+
+def _fill_organization_links(scene: Scene, *, affiliations: int, participations: int) -> None:
+    """`affiliations` people affiliated with `ORGANIZATION`, and `participations`
+    projects it takes part in, each row naming its own far-end entity.
+
+    The text fields are filled at realistic lengths rather than left null, so
+    the measured payload is not flattered by empty columns.
+    """
+    principal_id = scene.principal.principal_id
+    with FakeUnitOfWork(scene.world) as unit_of_work:
+        entities = unit_of_work.entities
+        for index in range(1, affiliations + 1):
+            person = _hub_id("ent", 0x10000 + index)
+            entities.create(
+                principal_id,
+                _entity(person, f"Affiliate {index:04d}", principal_id, EntityType.PERSON),
+            )
+            entities.record_person_organization_affiliation(
+                principal_id,
+                PersonOrganizationAffiliation(
+                    affiliation_id=_hub_id("poaf", index),
+                    principal_id=principal_id,
+                    person_entity_id=person,
+                    affiliation_type_code=AffiliationTypeCode.EMPLOYMENT,
+                    organization_entity_id=ORGANIZATION,
+                    job_title=f"Senior Project Engineer, Structures {index:04d}",
+                    effective_from=WHEN,
+                    version=1,
+                    updated_at=WHEN,
+                ),
+            )
+        for index in range(1, participations + 1):
+            project = _hub_id("ent", 0x20000 + index)
+            entities.create(
+                principal_id,
+                _entity(project, f"Harbour Tower {index:04d}", principal_id, EntityType.PROJECT),
+            )
+            entities.record_project_participation(
+                principal_id,
+                EntityProjectParticipation(
+                    participation_id=_hub_id("eppt", index),
+                    principal_id=principal_id,
+                    project_entity_id=project,
+                    participant_entity_id=ORGANIZATION,
+                    project_display_name=f"Harbour Tower Phase {index:04d}",
+                    role_basis_code=RoleBasisCode.CONTRACTUAL,
+                    stakeholder_side_code=StakeholderSideCode.DESIGN,
+                    stakeholder_class_code=StakeholderClassCode.CORE,
+                    relationship_status_code=ParticipationStatusCode.ACTIVE,
+                    role_text="structural engineer of record",
+                    discipline_text="structural engineering",
+                    scope_text=(
+                        "Design of the primary frame, foundations and lateral system, "
+                        "including construction-phase submittal review."
+                    ),
+                    effective_from=WHEN,
+                    version=1,
+                    updated_at=WHEN,
+                ),
+            )
+
+
+def _organization_profile(scene: Scene) -> dict[str, Any]:
+    return _payload(scene, Capability.ENTITIES_PROFILE, GetEntityProfile(entity_id=ORGANIZATION))[
+        "profile"
+    ]
+
+
+def test_an_organization_at_the_link_bound_is_carried_whole(staged: Scene) -> None:
+    """500 affiliated people and 500 projects: every row, and no limitation.
+
+    The fixture's one affiliation names `PERSON` and `ORGANIZATION`, so 499
+    more bring the organization's collection to exactly the bound.
+    """
+    bound = ENTITY_PROFILE_LINK_COLLECTION_LIMIT
+    _fill_organization_links(staged, affiliations=bound - 1, participations=bound)
+    profile = _organization_profile(staged)
+    assert len(profile["affiliations_as_organization"]) == bound
+    assert len(profile["participations_as_participant"]) == bound
+    assert profile["limitations"] == []
+    assert profile["is_complete"] is True
+
+
+def test_an_organization_past_the_link_bound_names_only_that_collection(staged: Scene) -> None:
+    """One row past the bound is observed, and only its own collection is named."""
+    bound = ENTITY_PROFILE_LINK_COLLECTION_LIMIT
+    _fill_organization_links(staged, affiliations=bound, participations=bound)
+    body = _invoke(staged, Capability.ENTITIES_PROFILE, GetEntityProfile(entity_id=ORGANIZATION))
+    profile = body["result"]["profile"]  # type: ignore[index]
+    assert len(profile["affiliations_as_organization"]) == bound
+    assert len(profile["participations_as_participant"]) == bound
+    assert profile["limitations"] == ["more_affiliations_as_organization_than_this_profile_carries"]
+    assert profile["is_complete"] is False
+    truncation = body["disclosure"]["truncation"]  # type: ignore[index]
+    assert truncation["reason"] == "profile_collection_limit_reached"
+    assert truncation["next_cursor"] is None
+
+
+def test_an_organization_past_the_link_bound_on_projects_names_participations(
+    staged: Scene,
+) -> None:
+    bound = ENTITY_PROFILE_LINK_COLLECTION_LIMIT
+    _fill_organization_links(staged, affiliations=0, participations=bound + 1)
+    profile = _organization_profile(staged)
+    assert len(profile["participations_as_participant"]) == bound
+    assert profile["limitations"] == [
+        "more_participations_as_participant_than_this_profile_carries"
+    ]
+
+
+def test_the_attribute_collections_keep_the_attribute_bound(staged: Scene) -> None:
+    """Raising the link bound did not raise the bound on names."""
+    _fill(staged, ENTITY_PROFILE_COLLECTION_LIMIT)
+    profile = _payload(staged, Capability.ENTITIES_PROFILE, GetEntityProfile(entity_id=PERSON))[
+        "profile"
+    ]
+    assert len(profile["names"]) == ENTITY_PROFILE_COLLECTION_LIMIT
+    assert profile["limitations"] == ["more_names_than_this_profile_carries"]
+
+
+def test_a_full_organization_profile_fits_the_remote_result_ceiling(staged: Scene) -> None:
+    """The largest realistic organization answer, measured against the transport.
+
+    Both organization-side link collections full at the bound plus one row
+    past it, and all three attribute collections full, as the canonical JSON
+    the MCP adapter emits. An organization reaches two of the four link
+    collections (it is never a project and never a person), so this is the
+    largest assembly an organization can produce at realistic text lengths.
+    The remote adapter refuses a result past `MAX_REMOTE_RESULT_BYTES` as an
+    `internal_error` rather than truncating it, so crossing it would be loud;
+    this pins the margin instead of waiting to find out.
+    """
+    bound = ENTITY_PROFILE_LINK_COLLECTION_LIMIT
+    _fill_organization_links(staged, affiliations=bound, participations=bound + 1)
+    principal_id = staged.principal.principal_id
+    with FakeUnitOfWork(staged.world) as unit_of_work:
+        for index in range(1, ENTITY_PROFILE_COLLECTION_LIMIT + 1):
+            name = _name(index, principal_id)
+            unit_of_work.entities.record_entity_name(
+                principal_id,
+                EntityName(
+                    entity_name_id=name.entity_name_id,
+                    entity_id=ORGANIZATION,
+                    principal_id=principal_id,
+                    name_type_code=name.name_type_code,
+                    display_value=name.display_value,
+                    normalized_value=name.normalized_value,
+                    is_preferred=False,
+                    version=1,
+                    updated_at=WHEN,
+                ),
+            )
+    body = _invoke(staged, Capability.ENTITIES_PROFILE, GetEntityProfile(entity_id=ORGANIZATION))
+    profile = body["result"]["profile"]  # type: ignore[index]
+    assert len(profile["affiliations_as_organization"]) == bound
+    assert len(profile["participations_as_participant"]) == bound
+    size = len(canonical_json(body).encode("utf-8"))
+    # Under one MiB, and two orders of magnitude inside the transport ceiling.
+    assert size < 1 << 20, size
+    assert size * 20 < MAX_REMOTE_RESULT_BYTES, size
 
 
 def test_the_profile_never_publishes_the_partition_column(staged: Scene) -> None:

@@ -721,6 +721,19 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
     ),
     # WP-RMNT-2: what my-pa wrote into each notebook.
     "b5d9f3a7c218": frozenset({"meeting_notebook_writes"}),
+    # WP-PDI-1: the Project Document Intelligence admission catalog.
+    "02b6d8252972": frozenset(
+        {
+            "project_document_registrations",
+            "project_document_kind_states",
+            "project_document_admissions",
+            "project_document_heads",
+            "project_document_observations",
+            "project_document_items",
+            "project_document_enrichment_rows",
+            "project_document_current",
+        }
+    ),
 }
 
 #: The union of the two lists above. Stated as a name because two tests compare

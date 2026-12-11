@@ -733,6 +733,11 @@ class IdKind(StrEnum):
     #: `IdKind` is append-only.
     NOTEBOOK_READ = "nbrd"
     NOTEBOOK_TRANSCRIPTION = "nbtx"
+    #: WP-PDI-1: one validated Project Document Intelligence generation
+    #: (`project_document_admissions`). Checked against every prior member: none
+    #: collides, none is a prefix of `pdadm` and `pdadm` is a prefix of none.
+    #: Appended last: `IdKind` is append-only.
+    PROJECT_DOCUMENT_ADMISSION = "pdadm"
 
 
 class InvalidIdentifierError(ValueError):

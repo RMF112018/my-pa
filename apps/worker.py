@@ -188,6 +188,15 @@ accept.
     entities each indexed source mentions by exact rules and replaces its rows
     in `source_entity_links` (`application.entity_links`), with one counts-only
     `entity_links.run` line. It never fails the step.
+  - the Project Document Intelligence admission step
+    (`MY_PA_PDI_ADMISSION_ENABLED`, WP-PDI-1; no model): every
+    `MY_PA_PDI_ADMISSION_POLL_SECONDS` (default 900, and at once on start),
+    under its own lock (`PDI_ADMISSION_LOCK_KEY`, the one `project_documents
+    run` takes), one bounded pass over each enabled registration's INDEX and
+    ENRICHMENT current pointers in the files workspace that validates and
+    admits new generations (`application.project_documents`), with one
+    counts-only `pdi_admission.run` line. A misconfigured workspace disables
+    this step only (`pdi_admission.disabled`, `workspace_misconfigured`).
 
   Either ingestion step polls at fixed daily slots instead of every interval
   when its `MY_PA_COMMUNICATIONS_INGEST_POLL_AT` or
@@ -275,6 +284,7 @@ from my_pa.application.meeting_sync_apply import MeetingSyncApplier, MeetingSync
 from my_pa.application.prep_extraction import PrepExtractionReport, PrepExtractionSweep
 from my_pa.application.prep_grading import PrepGradingReport, PrepGradingSweep
 from my_pa.application.prep_lessons import PrepLessonsReport, PrepLessonsSweep
+from my_pa.application.project_documents import ProjectDocumentAdmission
 from my_pa.application.project_reports_rederive import ProjectReportsRederiver, RederiveReport
 from my_pa.application.service import ApplicationService
 from my_pa.application.standup_signals import StandupSignalPass, StandupSignalReport
@@ -302,6 +312,7 @@ from my_pa.bootstrap.meeting_notebooks import (
     NotebookCompositionError,
     meeting_notebook_delivery,
 )
+from my_pa.bootstrap.project_documents import PDI_ADMISSION_LOCK_KEY, project_document_admission
 from my_pa.bootstrap.project_reports import project_reports_lifecycle, rederiver
 from my_pa.bootstrap.settings import AuthMode, Settings, load_settings, parse_poll_at
 from my_pa.bootstrap.standup_signals import standup_signal_pass
@@ -1182,6 +1193,33 @@ def standup_snapshots_step(
     )
 
 
+def pdi_admission_step(
+    service: ProjectDocumentAdmission, principal_id: str, seconds: int
+) -> IntervalStep:
+    """WP-PDI-1: one bounded admission pass per interval, under its own lock.
+
+    Never fails the plane: each unit's failure is isolated inside the pass, and an
+    unexpected error is one closed line (`pdi_admission.run` with `run_failed`).
+    """
+
+    def run_once() -> bool:
+        try:
+            report = service.run(principal_id)
+        except Exception:
+            _log_line({"event": "pdi_admission.run", "counts": {"run_failed": 1}})
+            return False
+        _log_line({"event": "pdi_admission.run", "counts": dict(sorted(report.counts.items()))})
+        return True
+
+    return IntervalStep(
+        name="pdi_admission",
+        event="pdi_admission",
+        lock_key=PDI_ADMISSION_LOCK_KEY,
+        interval_seconds=seconds,
+        run_once=run_once,
+    )
+
+
 def _slots(settings: Settings, *, event: str, poll_at: str, seconds_field: str) -> _Slots | None:
     """The plane's slots, or `None` (interval mode); slot mode logs one start-up line.
 
@@ -1239,6 +1277,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
         or settings.notebook_summary_insert_enabled
         or settings.standup_snapshots_enabled
         or settings.entity_links_enabled
+        or settings.pdi_admission_enabled
     ):
         print("plane cycles disabled")
         return 2
@@ -1378,6 +1417,19 @@ def _run_cycles(args: argparse.Namespace) -> int:
                         standup,
                         local_principal().principal_id,
                         settings.standup_snapshots_interval_seconds,
+                    )
+                )
+        if settings.pdi_admission_enabled:
+            try:
+                admission = project_document_admission(settings, engine, eager=True)
+            except FileWorkspaceRootError:
+                _log_line({"event": "pdi_admission.disabled", "reason": "workspace_misconfigured"})
+            else:
+                steps.append(
+                    pdi_admission_step(
+                        admission,
+                        local_principal().principal_id,
+                        settings.pdi_admission_poll_seconds,
                     )
                 )
         stop = threading.Event()

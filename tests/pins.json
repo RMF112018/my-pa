@@ -160,22 +160,23 @@
       "5c1e7a9d3b42",
       "e3b7a1c95d20",
       "e9c043e18778",
-      "b5d9f3a7c218"
+      "b5d9f3a7c218",
+      "02b6d8252972"
     ],
     "heads": [
-      "b5d9f3a7c218"
+      "02b6d8252972"
     ],
-    "revision_files": 160
+    "revision_files": 161
   },
   "census": {
-    "architecture": 11403,
-    "database": 8377,
+    "architecture": 11479,
+    "database": 8436,
     "evaluation": 2,
-    "fast_collected": 65864,
+    "fast_collected": 66056,
     "fast_skipped": 138,
-    "mypy_files": 911,
-    "src_modules": 685,
-    "test_modules": 1234
+    "mypy_files": 919,
+    "src_modules": 692,
+    "test_modules": 1241
   },
   "chatllm": {
     "classes": {
@@ -190,10 +191,10 @@
     "version": "chatllm-data-v34"
   },
   "counts": {
-    "alembic_revisions": 160,
+    "alembic_revisions": 161,
     "capability": 352,
     "chatllm_policy_entries": 352,
-    "id_kind": 218,
+    "id_kind": 219,
     "purpose": 82,
     "safe_detail": 549
   },
@@ -770,7 +771,8 @@
       "plsn",
       "plev",
       "nbrd",
-      "nbtx"
+      "nbtx",
+      "pdadm"
     ],
     "purpose": [
       "bounded_enrollment",

@@ -503,6 +503,15 @@ def test_downgrading_one_step_removes_exactly_this_table_and_restores_the_origin
         "meeting_notebook_transcriptions",
         # WP-RMNT-2 stacks what my-pa wrote into each notebook.
         "meeting_notebook_writes",
+        # WP-PDI-1 stacks the Project Document Intelligence admission catalog.
+        "project_document_registrations",
+        "project_document_kind_states",
+        "project_document_admissions",
+        "project_document_heads",
+        "project_document_observations",
+        "project_document_items",
+        "project_document_enrichment_rows",
+        "project_document_current",
     }
     # The rest of the entity plane survives the downgrade of this revision alone.
     assert {

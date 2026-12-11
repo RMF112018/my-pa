@@ -27572,3 +27572,259 @@ source_entity_link_states = Table(
     ),
     CheckConstraint("link_count BETWEEN 0 AND 100000", name="a_source_link_state_count_is_bounded"),
 )
+
+
+# --- WP-PDI-1: Project Document Intelligence admission catalog (revision 02b6d8252972) ---
+#
+# Declared for runtime access; the revision's frozen DDL carries every CHECK and
+# composite foreign key. Producer text is stored exactly as published.
+
+#: One consumer registration per (Principal, project): workspace, root, registry.
+project_document_registrations = Table(
+    "project_document_registrations",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("project_number", Text, nullable=False),
+    Column("folder_code", Text, nullable=False),
+    Column("workspace_id", Text, nullable=False),
+    Column("project_root", Text, nullable=False),
+    Column("registry_path", Text, nullable=False),
+    Column("registry_revision", Text, nullable=False),
+    Column("registry_sha256", Text, nullable=False),
+    Column("registry_version", Text, nullable=False),
+    Column("registered_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint("principal_id", "project_id", name="project_document_registrations_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("project_id", IdKind.PROJECT),
+)
+
+#: Per registration and kind: the enablement switch and the durable poll/retry state.
+project_document_kind_states = Table(
+    "project_document_kind_states",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("kind", Text, nullable=False),
+    Column("enabled", Boolean, nullable=False),
+    Column("pointer_state", Text, nullable=False),
+    Column("pointer_version", Text),
+    Column("pointer_size", BigInteger),
+    Column("pointer_sha256", Text),
+    Column("pointer_publication_id", Text),
+    Column("observed_at", DateTime(timezone=True)),
+    Column("pending_reason", Text),
+    Column("attempts", Integer, nullable=False),
+    Column("last_attempt_at", DateTime(timezone=True)),
+    Column("last_success_at", DateTime(timezone=True)),
+    Column("last_failure_at", DateTime(timezone=True)),
+    Column("failure_code", Text),
+    Column("failure_publication_id", Text),
+    Column("failure_pointer_version", Text),
+    Column("next_attempt_at", DateTime(timezone=True)),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id", "project_id", "kind", name="project_document_kind_states_pkey"
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+#: One validated immutable generation per (Principal, project, kind, publication id).
+project_document_admissions = Table(
+    "project_document_admissions",
+    METADATA,
+    Column("admission_id", Text, nullable=False),
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("kind", Text, nullable=False),
+    Column("publication_id", Text, nullable=False),
+    Column("state", Text, nullable=False),
+    Column("pointer_path", Text),
+    Column("pointer_version", Text),
+    Column("pointer_sha256", Text),
+    Column("committed_utc", DateTime(timezone=True)),
+    Column("previous_publication_id", Text),
+    Column("envelope_path", Text, nullable=False),
+    Column("envelope_sha256", Text, nullable=False),
+    Column("envelope_bytes", Integer, nullable=False),
+    Column("registry_revision", Text, nullable=False),
+    Column("registry_sha256", Text, nullable=False),
+    Column("dependency_publication_id", Text),
+    Column("dependency_admission_id", Text),
+    Column("predecessor_admission_id", Text),
+    Column("source_state", Text, nullable=False),
+    Column("source_manifest_sha256", Text),
+    Column("source_last_sync_et", Text),
+    Column("coverage_state", Text, nullable=False),
+    Column("source_observed_utc", DateTime(timezone=True), nullable=False),
+    Column("created_utc", DateTime(timezone=True), nullable=False),
+    Column("producer", JSONB, nullable=False),
+    Column("libraries", JSONB, nullable=False),
+    Column("artifacts", JSONB, nullable=False),
+    Column("warnings", JSONB, nullable=False),
+    Column("counts", JSONB, nullable=False),
+    Column("item_count", Integer, nullable=False),
+    Column("file_count", Integer, nullable=False),
+    Column("folder_count", Integer, nullable=False),
+    Column("row_count", Integer, nullable=False),
+    Column("admitted_at", DateTime(timezone=True), nullable=False),
+    Column("activated_at", DateTime(timezone=True)),
+    Column("retired_at", DateTime(timezone=True)),
+    PrimaryKeyConstraint("admission_id", name="project_document_admissions_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+#: The one row per (Principal, project, kind) current reads choose a generation by.
+project_document_heads = Table(
+    "project_document_heads",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("kind", Text, nullable=False),
+    Column("active_admission_id", Text),
+    Column("active_publication_id", Text),
+    Column("previous_admission_id", Text),
+    Column("activated_at", DateTime(timezone=True)),
+    PrimaryKeyConstraint("principal_id", "project_id", "kind", name="project_document_heads_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+#: One INDEX row as published, per admission and (drive, item). Immutable.
+project_document_observations = Table(
+    "project_document_observations",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("admission_id", Text, nullable=False),
+    Column("drive_id", Text, nullable=False),
+    Column("item_id", Text, nullable=False),
+    Column("library_side", Text, nullable=False),
+    Column("row_no", Integer, nullable=False),
+    Column("item_kind", Text, nullable=False),
+    Column("match_status", Text, nullable=False),
+    Column("tree_path", Text, nullable=False),
+    Column("sharepoint_path", Text, nullable=False),
+    Column("item_name", Text, nullable=False),
+    Column("web_url", Text, nullable=False),
+    Column("source_etag", Text, nullable=False),
+    Column("last_modified_utc", Text, nullable=False),
+    Column("last_modified_by", Text, nullable=False),
+    Column("size_bytes", Text, nullable=False),
+    Column("first_seen_utc", Text, nullable=False),
+    Column("last_changed_utc", Text, nullable=False),
+    Column("last_change_type", Text, nullable=False),
+    Column("etag_conflict", Boolean, nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id",
+        "project_id",
+        "admission_id",
+        "drive_id",
+        "item_id",
+        name="project_document_observations_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+#: Stable source identity per (drive, item) and its presence.
+project_document_items = Table(
+    "project_document_items",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("drive_id", Text, nullable=False),
+    Column("item_id", Text, nullable=False),
+    Column("library_side", Text, nullable=False),
+    Column("item_kind", Text, nullable=False),
+    Column("presence", Text, nullable=False),
+    Column("first_seen_admission_id", Text, nullable=False),
+    Column("last_seen_admission_id", Text, nullable=False),
+    Column("presence_changed_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id", "project_id", "drive_id", "item_id", name="project_document_items_pkey"
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+#: One ENRICHMENT row as published, its dependency join and its derived current join.
+project_document_enrichment_rows = Table(
+    "project_document_enrichment_rows",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("admission_id", Text, nullable=False),
+    Column("drive_id", Text, nullable=False),
+    Column("item_id", Text, nullable=False),
+    Column("library_side", Text, nullable=False),
+    Column("row_no", Integer, nullable=False),
+    Column("source_etag", Text, nullable=False),
+    Column("doc_type", Text, nullable=False),
+    Column("csi_division", Text, nullable=False),
+    Column("vendor", Text, nullable=False),
+    Column("keywords", Text, nullable=False),
+    Column("summary", Text, nullable=False),
+    Column("confidence", Text, nullable=False),
+    Column("classification_method", Text, nullable=False),
+    Column("enrichment_status", Text, nullable=False),
+    Column("enriched_utc", Text, nullable=False),
+    Column("enrichment_version", Text, nullable=False),
+    Column("dependency_join", Text, nullable=False),
+    Column("current_join", Text),
+    Column("current_join_index_admission_id", Text),
+    PrimaryKeyConstraint(
+        "principal_id",
+        "project_id",
+        "admission_id",
+        "drive_id",
+        "item_id",
+        name="project_document_enrichment_rows_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+#: The searchable current projection: live files of the active INDEX and their
+#: current eligible enrichment. Rebuilt in the transaction that flips a head. Names
+#: and paths split on `. / _ -` first, so `Spec.pdf` answers `spec`.
+PROJECT_DOCUMENT_SEARCH_DOCUMENT: Final = (
+    "setweight(to_tsvector('simple'::regconfig, translate(item_name, './_-', '    ')), 'A') || "
+    "setweight(to_tsvector('simple'::regconfig, translate(tree_path, './_-', '    ')), 'B') || "
+    "setweight(to_tsvector('simple'::regconfig, coalesce(doc_type, '') || ' ' || "
+    "coalesce(vendor, '') || ' ' || coalesce(keywords, '')), 'C')"
+)
+project_document_current = Table(
+    "project_document_current",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("drive_id", Text, nullable=False),
+    Column("item_id", Text, nullable=False),
+    Column("library_side", Text, nullable=False),
+    Column("item_name", Text, nullable=False),
+    Column("tree_path", Text, nullable=False),
+    Column("sharepoint_path", Text, nullable=False),
+    Column("web_url", Text, nullable=False),
+    Column("source_etag", Text, nullable=False),
+    Column("size_bytes", Text, nullable=False),
+    Column("last_modified_utc", Text, nullable=False),
+    Column("index_admission_id", Text, nullable=False),
+    Column("index_publication_id", Text, nullable=False),
+    Column("enrichment_admission_id", Text),
+    Column("enrichment_publication_id", Text),
+    Column("enrichment_join", Text),
+    Column("doc_type", Text),
+    Column("csi_division", Text),
+    Column("vendor", Text),
+    Column("keywords", Text),
+    Column("summary", Text),
+    Column("confidence", Text),
+    Column("classification_method", Text),
+    Column("enrichment_status", Text),
+    Column("enriched_utc", Text),
+    Column("enrichment_version", Text),
+    Column("search_document", TSVECTOR, Computed(PROJECT_DOCUMENT_SEARCH_DOCUMENT, persisted=True)),
+    PrimaryKeyConstraint(
+        "principal_id", "project_id", "drive_id", "item_id", name="project_document_current_pkey"
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)

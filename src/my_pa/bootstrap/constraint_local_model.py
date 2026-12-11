@@ -66,6 +66,8 @@ from my_pa.infrastructure.persistence.local_model_admission import (
 from my_pa.infrastructure.persistence.local_model_execution_receipts import (
     CurrentExecutionScope,
     DomainResultReference,
+    ExecutionReceiptError,
+    ReceiptRejection,
     find_completed_local_model_result,
 )
 from my_pa.infrastructure.persistence.tables import communication_messages, project_constraints
@@ -489,10 +491,19 @@ def constraint_review_resolver(
         def seal(execution: ReviewExecution, result: SealedReviewResult) -> bool:
             if open_attempt is None or open_attempt[0] != execution:
                 return False
-            return (
-                open_attempt[1].settle(lambda connection: owner.write(connection, seed, result))
-                is BrokerStatus.DRAINED
-            )
+            expected_digest = constraint_review_receipt_digest(result)
+
+            def write_exact(connection: Connection) -> DomainResultReference:
+                reference = owner.write(connection, seed, result)
+                if (
+                    type(reference) is not DomainResultReference
+                    or reference.content_sha256 != expected_digest
+                ):
+                    # The owner write and LMO receipt share this rollback boundary.
+                    raise ExecutionReceiptError(ReceiptRejection.DOMAIN_REFERENCE_INVALID)
+                return reference
+
+            return open_attempt[1].settle(write_exact) is BrokerStatus.DRAINED
 
         return ConstraintReviewPlan(
             binding,

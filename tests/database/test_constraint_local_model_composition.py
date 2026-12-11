@@ -219,6 +219,7 @@ def _seed(connection: Connection, name: str) -> ConstraintPairGrant:
         "dismissed",
         "revoked-at-release",
         "tampered-seal",
+        "writer-substitutes-proof",
         "host-unavailable",
     ],
 )
@@ -415,6 +416,10 @@ def test_constraint_composition_canonical_scope_and_advisory_receipts(
     ) -> DomainResultReference:
         assert connection.in_transaction() and requested == seed
         result_id = "role:" + result.attempt.attempt_id
+        if scenario == "writer-substitutes-proof":
+            (proof,) = result.citation_proofs
+            # Another in-bounds span under the same intent and result key.
+            result = replace(result, citation_proofs=(replace(proof, start=1),))
         digest = constraint_review_receipt_digest(result)
         connection.execute(insert(_SEALS).values(result_id=result_id, digest=digest))
         results[result_id] = result
@@ -518,6 +523,29 @@ def test_constraint_composition_canonical_scope_and_advisory_receipts(
         else:
             assert repeated == outcome
         assert len([reply for reply in peer.requests if reply.startswith(b"POST ")]) == 2
+    elif scenario == "writer-substitutes-proof":
+        assert outcome.disposition is Disposition.UNAVAILABLE
+        assert outcome.primary_attempt_id is None and outcome.independent_attempt_id is None
+        # The owner writer was reached and returned a digest matching its altered
+        # projection. Both its transaction and the generic receipt must roll back.
+        assert submits and results
+        assert all(result.citation_proofs[0].start == 1 for result in results.values())
+        assert pending_drain
+        with engine.begin() as connection:
+            assert (
+                connection.scalar(
+                    select(func.count()).select_from(_SEALS).where(_SEALS.c.result_id.in_(results))
+                )
+                == 0
+            )
+            assert (
+                connection.scalar(
+                    select(func.count())
+                    .select_from(_RECEIPTS)
+                    .where(_RECEIPTS.c.principal_id == seed.principal_id)
+                )
+                == 0
+            )
     elif scenario == "host-unavailable":
         assert outcome.disposition is Disposition.UNAVAILABLE
         assert not peer.requests and not results

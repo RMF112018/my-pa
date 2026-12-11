@@ -29,7 +29,7 @@ from my_pa.application.meeting_notebook_reads import (
 )
 from my_pa.bootstrap.communications_ingest import ingest_unit_of_work
 from my_pa.bootstrap.gateway import notebook_read_sessions
-from my_pa.contracts.ports import RemoteDocument
+from my_pa.contracts.ports import NotebookDeliveryError, RemoteDocument
 from my_pa.domain.meeting.notebook_reads import PAGES_SCHEMA
 from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceStore
 from my_pa.infrastructure.meeting_notebooks.pages import PdfiumNotebookPages
@@ -39,7 +39,7 @@ from my_pa.infrastructure.persistence.tables import (
 )
 from tests.database.test_meeting_application import ZONE, Harness, _partition
 from tests.database.test_meeting_notebooks import START, World, _record
-from tests.notebook_reads_fixtures import annotated_pdf, rmdoc, transcription
+from tests.notebook_reads_fixtures import annotated_pdf, rmdoc, transcription, unopened_rmdoc
 
 pytestmark = pytest.mark.database
 
@@ -55,6 +55,8 @@ class Puller:
     pdfs: dict[str, bytes] = field(default_factory=dict)
     calls: list[tuple[str, str]] = field(default_factory=list)
     bump_on_geta: bool = False
+    #: WP-RMNT-2b: `stat` raises this (an rmapi failure) when set.
+    stat_error: NotebookDeliveryError | None = None
 
     def set(
         self, path: str, archive: bytes, pdf: bytes, modified: str, document_id: str = "doc-1"
@@ -65,6 +67,8 @@ class Puller:
 
     def stat(self, path: str) -> RemoteDocument | None:
         self.calls.append(("stat", path))
+        if self.stat_error is not None:
+            raise self.stat_error
         return self.docs.get(path)
 
     def with_time_left(self, seconds: float) -> Puller:
@@ -91,6 +95,7 @@ class Reads:
     path: str
     meeting_id: str
     now: datetime = AFTER
+    logs: list[dict[str, object]] = field(default_factory=list)
 
     def service(self) -> NotebookReadsPull:
         store = FilesystemFileWorkspaceStore(self.world.root)
@@ -102,7 +107,7 @@ class Reads:
             renderer=PdfiumNotebookPages(),
             settings=NotebookReadSettings(workspace_id="mcp", timezone=ZONE),
             clock=lambda: self.now,
-            log=lambda _fields: None,
+            log=lambda fields: self.logs.append(dict(fields)),
         )
 
     def sessions(self):  # noqa: ANN201 - the session factory
@@ -508,3 +513,47 @@ def test_a_page_inserted_before_an_inked_page_is_a_new_version(reads: Reads) -> 
     assert _rows(reads.world.engine) == [(1, "stale"), (2, "pending")]
     (read,) = _pending(reads)
     assert read["ink_pages"] == [3, 5] and read["page_count"] == 5
+
+
+# ---- WP-RMNT-2b ------------------------------------------------------------------------
+
+
+def test_a_never_opened_notebook_is_quiet_and_not_downloaded_again(reads: Reads) -> None:
+    reads.puller.set(reads.path, unopened_rmdoc(), annotated_pdf(4), "2026-12-07T10:00:00Z")
+    service = reads.service()
+    assert dict(service.run_due(reads.world.mine).counts) == {"notebook_unopened": 1}
+    assert reads.logs == []  # as quiet as `no_ink`
+    reads.puller.calls.clear()
+    assert dict(service.run_due(reads.world.mine).counts) == {"notebook_unopened": 1}
+    assert reads.puller.verbs() == ["stat"]
+    assert _rows(reads.world.engine) == []
+    # A new version under the same ModifiedClient is looked at again (nit 5).
+    reads.puller.docs[reads.path] = RemoteDocument("doc-1", 2, "2026-12-07T10:00:00Z")
+    reads.puller.calls.clear()
+    assert dict(service.run_due(reads.world.mine).counts) == {"notebook_unopened": 1}
+    assert reads.puller.verbs() == ["stat", "get"]
+    # Opened and written on: a new identity, so it is read.
+    reads.puller.set(reads.path, rmdoc(), annotated_pdf(4), "2026-12-07T11:00:00Z")
+    assert dict(service.run_due(reads.world.mine).counts) == {"pulled": 1}
+
+
+def test_a_throttled_cloud_opens_the_circuit_and_logs_the_redacted_detail(
+    reads: Reads,
+) -> None:
+    reads.puller.set(reads.path, rmdoc(), annotated_pdf(4), "2026-12-07T10:00:00Z")
+    reads.puller.stat_error = NotebookDeliveryError("rate_limited", "token renewal: 429")
+    service = reads.service()
+    assert dict(service.run_due(reads.world.mine).counts) == {"rate_limited": 1}
+    assert reads.logs == [
+        {
+            "event": "notebook_reads.notebook",
+            "meeting_id": reads.meeting_id,
+            "outcome": "rate_limited",
+            "version": None,
+            "detail": "token renewal: 429",
+        }
+    ]
+    # The circuit is open: the next run calls nothing at all.
+    reads.puller.calls.clear()
+    assert dict(service.run_due(reads.world.mine).counts) == {"circuit_open": 1}
+    assert reads.puller.calls == []

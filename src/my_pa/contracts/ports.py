@@ -17999,8 +17999,10 @@ class MeetingNotebookRepository(ABC):
 class NotebookDeliveryError(PortError):
     """An upload that did not complete: `code` is a closed token, never tool output.
 
-    `detail` is a bounded, redacted excerpt for the operator CLI only; the
-    cycle step never logs it.
+    `detail` is a bounded, redacted excerpt (`rmapi.redact`: tokens, URLs,
+    addresses and the call's own paths removed). The operator CLI prints it; the
+    notebook reads and write steps' per-notebook failure lines carry it as
+    `detail` (WP-RMNT-2b). The delivery step never logs it (its nit 15).
     """
 
     def __init__(self, code: str, detail: str = "") -> None:

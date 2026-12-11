@@ -18,6 +18,8 @@ It answers as rmapi v0.0.35 was observed to answer (coordinator, 2026-12-05):
   the unverified real-cloud behaviour RMNT-2 must fail safe on, and
   `drop_rm_on_content_only` loses one `.rm` (a stroke gone), and
   `swap_rm_on_content_only` swaps two pages' `.rm` (the same strokes, moved).
+  `keep_content_on_content_only` swaps the PDF and leaves `.content` as it
+  was (WP-RMNT-2b: the cloud before the tablet has synced the new pages).
   `put_document_lands_then_fails` uploads the `.rmdoc` and still exits 1 (a
   timeout after the upload completed). `put
   <name>.rmdoc <folder>` uploads a document under a free name (refused when
@@ -98,7 +100,7 @@ def stamp():
 def has_rm(encoded):
     with zipfile.ZipFile(io.BytesIO(base64.b64decode(encoded))) as opened:
         return any(name.endswith(".rm") for name in opened.namelist())
-def content_only(encoded, pdf, rename, drop_rm=False, swap_rm=False):
+def content_only(encoded, pdf, rename, drop_rm=False, swap_rm=False, keep=False):
     import pypdfium2
     with zipfile.ZipFile(io.BytesIO(base64.b64decode(encoded))) as opened:
         members = {{name: opened.read(name) for name in opened.namelist()}}
@@ -154,7 +156,8 @@ def content_only(encoded, pdf, rename, drop_rm=False, swap_rm=False):
         lost = sorted(n for n in members if n.endswith(".rm"))[:1]
         for name in lost:
             del members[name]
-    members[doc + ".content"] = json.dumps(content).encode()
+    if not keep:
+        members[doc + ".content"] = json.dumps(content).encode()
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as out:
         for name, data in members.items():
@@ -193,6 +196,7 @@ if verb == "put":
             archives[path], local.read_bytes(), behaviour.get("rename_pages_on_content_only"),
             behaviour.get("drop_rm_on_content_only"),
             behaviour.get("swap_rm_on_content_only"),
+            behaviour.get("keep_content_on_content_only"),
         )
         entries[path]["modified"] = stamp()
         save()

@@ -821,6 +821,24 @@ def test_a_hung_rmapi_opens_the_circuit_and_later_meetings_are_not_attempted(
     assert "circuit_open" not in dict(service.run_due(PRINCIPAL).counts)
 
 
+def test_a_throttled_cloud_opens_the_circuit_like_an_unreachable_one(
+    world: World, tmp_path: Path
+) -> None:
+    """WP-RMNT-2b: a 429 on the token renewal is `rate_limited`, and stops the tick."""
+    from tests.meeting_notebook_fake_rmapi import FakeRmapi
+
+    (tmp_path / "rmapi-home").mkdir()
+    fake = FakeRmapi(tmp_path / "rmapi-home")
+    fake.answer("stat", code=1, stderr="Error: failed to renew user token: 429 Too Many Requests")
+    for n in range(3):
+        world.add(_meeting(f"mtg_Slow00000{n}", start=NOW + timedelta(minutes=10 + n)))
+    service = world.service(delivery=fake.delivery())
+    report = service.run_due(PRINCIPAL)
+    assert dict(report.counts) == {"circuit_open": 2, "failed": 1}
+    assert fake.verbs() == ["stat"]
+    assert dict(service.run_due(PRINCIPAL).counts) == {"circuit_open": 1}
+
+
 def test_a_failed_outcome_carries_the_redacted_detail_for_the_cli_only(world: World) -> None:
     """Nit 15: `notebooks deliver` prints rmapi's redacted detail; no log line carries it."""
     meeting = world.add(_meeting())

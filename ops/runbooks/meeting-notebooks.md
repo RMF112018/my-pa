@@ -53,8 +53,12 @@ cloud through the pinned `rmapi` binary. The author field is `my-pa for RMF`.
   after `MY_PA_MEETING_NOTEBOOKS_RMAPI_TIMEOUT_S` (45 s) **or** when the tick's
   time runs out, whichever comes first. A Meeting cut short before its upload
   is retried next tick. Only the identity read right after a put may run one call
-  past the budget. The first `timeout` or
-  `unreachable` opens a circuit: nothing more that tick, and no rmapi call for 5
+  past the budget. The first `timeout`,
+  `unreachable` or `rate_limited` (the cloud throttling rmapi: a 429 in HTTP
+  context, "too many requests" or "rate limit", checked before the credential
+  markers, so a throttled token renewal is never `auth_refused`; the call's own
+  notebook names are hidden first, so a name with "429" in it is not a
+  throttle) opens a circuit: nothing more that tick, and no rmapi call for 5
   minutes (`meeting_notebooks.circuit_open`). The circuit is in memory, so a
   restart closes it. The rest of the cycles plane is never held up for longer
   than that.

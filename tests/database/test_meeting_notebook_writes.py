@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import time
 import zipfile
 from collections.abc import Mapping
@@ -64,6 +65,8 @@ from tests.notebook_reads_fixtures import (
     annotated_pdf,
     rmdoc,
     transcription,
+    typed_pdf,
+    unopened_rmdoc,
 )
 
 pytestmark = pytest.mark.database
@@ -1023,3 +1026,140 @@ def test_strokes_moved_by_the_append_block_instead_of_looping(bench: Bench) -> N
     assert bench.rows() == [(1, "stale")]
     assert any(log.get("notice") == "ink_moved_after_append" for log in bench.logs)
     bench.no_force()
+
+
+# ---- WP-RMNT-2b: throttling, unopened notebooks, an append not yet synced -------------
+
+THROTTLED: Final = (
+    "Error: failed to renew user token: 429 Too Many Requests "
+    "token eyJhbGciOiJIUzI1NiJ9.payloadpayload.signature"
+)
+
+
+def _second_notebook(bench: Bench) -> str:
+    """Another delivered Meeting with its own summary, after PATH in the due order."""
+    other = _meeting(bench.world, SUMMARY, title="Synthetic second")
+    other_path = "/TBR/TBR Meetings/20261204-1600-Synthetic-second"
+    with bench.world.ledger()() as unit:
+        unit.meeting_notebooks.save_delivery(
+            bench.world.mine, _record(other, remote_path=other_path)
+        )
+    bench.fake.document(other_path, id_="0b1d2c3e-4f50-6172-8394-000000000002")
+    bench.fake.archive(other_path, rmdoc())
+    return other_path
+
+
+def test_a_throttled_cloud_stops_the_run_and_logs_the_redacted_detail(bench: Bench) -> None:
+    bench.notebook(rmdoc())
+    _second_notebook(bench)
+    bench.fake.answer("stat", code=1, stderr=THROTTLED)
+    counts = dict(bench.writer().summary_due(bench.world.mine).counts)
+    # The first throttled call ends the run: the second notebook is not tried.
+    assert counts == {"rate_limited": 1, "circuit_open": 1}
+    assert _verbs(bench) == ["stat"]
+    (line,) = [log for log in bench.logs if log.get("event") == "notebook_summary.notebook"]
+    assert line["outcome"] == "rate_limited"
+    detail = str(line["detail"])
+    assert "429" in detail and "eyJ" not in detail and len(detail) <= 300
+    # Nothing recorded: no block, retried next run.
+    assert bench.state() is None
+
+
+def test_an_unopened_notebook_gets_no_summary_and_is_not_downloaded_again(
+    bench: Bench,
+) -> None:
+    bench.notebook(unopened_rmdoc())
+    writer = bench.writer()
+    assert dict(writer.summary_due(bench.world.mine).counts) == {"notebook_unopened": 1}
+    assert bench.state() is None  # no summary block, nothing recorded
+    assert not [log for log in bench.logs if log.get("event") == "notebook_summary.notebook"]
+    calls = len(bench.fake.calls())
+    assert dict(writer.summary_due(bench.world.mine).counts) == {"notebook_unopened": 1}
+    assert [call["args"][0] for call in bench.fake.calls()[calls:]] == ["stat"]
+    # A new version under the same ModifiedClient is downloaded again (nit 8).
+    state = bench.fake.load()
+    state["entries"][PATH]["version"] += 1
+    bench.fake.save()
+    calls = len(bench.fake.calls())
+    assert dict(writer.summary_due(bench.world.mine).counts) == {"notebook_unopened": 1}
+    assert [call["args"][0] for call in bench.fake.calls()[calls:]] == ["stat", "get"]
+    # Opened on the tablet (a new identity): looked at again, and inserted.
+    bench.sync(rmdoc(), pages=4, stamp="2026-09-15T10:00:50Z")
+    assert dict(writer.summary_due(bench.world.mine).counts) == {"inserted": 1}
+    bench.no_force()
+
+
+def test_the_summary_waits_for_the_tablet_to_list_appended_pages(bench: Bench) -> None:
+    bench.notebook(rmdoc())
+    bench.pull().run_due(bench.world.mine)
+    bench.submit()
+    bench.fake.flag("keep_content_on_content_only")
+    writer = bench.writer()
+    assert dict(writer.append_due(bench.world.mine).counts) == {"appended": 1}
+    before = bench.fake.stored_archive(PATH)
+    for run in range(2):
+        calls = len(bench.fake.calls())
+        counts = dict(writer.summary_due(bench.world.mine).counts)
+        assert counts == {"awaiting_tablet_sync": 1}
+        state = bench.state()
+        assert state is None or (state["blocked_reason"], state["summary_blocked_reason"]) == (
+            None,
+            None,
+        )
+        if run:
+            # Unchanged since the deferral: a `stat`, nothing downloaded.
+            assert [call["args"][0] for call in bench.fake.calls()[calls:]] == ["stat"]
+    assert "mv" not in _verbs(bench)
+    assert bench.fake.stored_archive(PATH) == before
+
+
+def _age_the_append(bench: Bench, days: int) -> None:
+    with bench.world.engine.begin() as connection:
+        connection.execute(
+            meeting_notebook_reads.update().values(
+                appended_at=meeting_notebook_reads.c.appended_at - timedelta(days=days)
+            )
+        )
+
+
+def test_the_wait_for_the_tablet_ends_in_the_content_incomplete_block(bench: Bench) -> None:
+    bench.notebook(rmdoc())
+    bench.pull().run_due(bench.world.mine)
+    bench.submit()
+    bench.fake.flag("keep_content_on_content_only")
+    writer = bench.writer()
+    assert dict(writer.append_due(bench.world.mine).counts) == {"appended": 1}
+    assert dict(writer.summary_due(bench.world.mine).counts) == {"awaiting_tablet_sync": 1}
+    _age_the_append(bench, 6)
+    assert dict(writer.summary_due(bench.world.mine).counts) == {"awaiting_tablet_sync": 1}
+    _age_the_append(bench, 2)  # eight days since the append: no longer waited for
+    assert dict(writer.summary_due(bench.world.mine).counts) == {"content_incomplete": 1}
+    assert bench.state()["summary_blocked_reason"] == "content_incomplete"
+    assert "mv" not in _verbs(bench)
+
+
+def test_a_middle_page_missing_besides_typed_pages_still_blocks(bench: Bench) -> None:
+    bench.notebook(rmdoc())
+    bench.pull().run_due(bench.world.mine)
+    bench.submit()
+    bench.fake.flag("keep_content_on_content_only")
+    writer = bench.writer()
+    assert dict(writer.append_due(bench.world.mine).counts) == {"appended": 1}
+    members = _members(bench.fake.stored_archive(PATH))
+    name = f"{DOCUMENT_ID}.content"
+    content = json.loads(members[name])
+    # Drop the un-inked third page: a user page is unnamed too, not only the typed block.
+    content["cPages"]["pages"] = [
+        page for page in content["cPages"]["pages"] if page["id"] != PAGE_IDS[2]
+    ]
+    members[name] = json.dumps(content).encode()
+    bench.fake.archive(PATH, _zip(members))
+    assert dict(writer.summary_due(bench.world.mine).counts) == {"content_incomplete": 1}
+    assert bench.state()["summary_blocked_reason"] == "content_incomplete"
+
+
+def test_a_content_missing_a_users_page_still_blocks_the_summary(bench: Bench) -> None:
+    # The PDF's fifth page is no typed transcription page: not an unsynced append.
+    bench.notebook(rmdoc(pages=4, pdf=typed_pdf(5)))
+    assert dict(bench.writer().summary_due(bench.world.mine).counts) == {"content_incomplete": 1}
+    assert bench.state()["summary_blocked_reason"] == "content_incomplete"

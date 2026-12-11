@@ -33,8 +33,12 @@ inside `<name>/v<version>/` and never reads or rewrites those files. The
 database is the record; the manifest is superseded, not migrated.
 
 Every rmapi call runs with min(its timeout, the time left in the run); the
-first `timeout` or `unreachable` ends the run and opens a 5 minute circuit, as
-the delivery step does. Log lines carry closed codes and counts only.
+first `timeout`, `unreachable` or `rate_limited` ends the run and opens a 5
+minute circuit, as the delivery step does. Log lines carry closed codes and
+counts only, plus, on an rmapi failure, its redacted excerpt (`detail`:
+bounded, tokens, URLs, addresses and the call's own paths removed;
+WP-RMNT-2b). A notebook never opened on the tablet is `notebook_unopened`:
+quiet like `no_ink`, and not downloaded again until its cloud identity moves.
 
 **The capabilities** (design T2) are the three `*_payload` functions below:
 `pending` lists pending reads; `pages` answers up to 4 ink pages, each with its
@@ -134,7 +138,10 @@ _TRANSIENT_NAS_CODES: Final = frozenset(
     {"nas_unavailable", "nas_digest_mismatch", "nas_quota", "nas_workspace_read_only"}
 )
 CIRCUIT_OPEN: Final = timedelta(minutes=5)
-CIRCUIT_REASONS: Final = frozenset({"timeout", "unreachable"})
+CIRCUIT_REASONS: Final = frozenset({"timeout", "unreachable", "rate_limited"})
+#: Outcomes that need no log line: nothing to read yet. `notebook_unopened`
+#: (WP-RMNT-2b) is a delivered notebook never opened on the tablet (`domain`).
+_QUIET: Final = frozenset({"unchanged", "no_ink", "notebook_unopened"})
 _DEFAULT_PENDING_LIMIT: Final = 20
 _MAX_PENDING_LIMIT: Final = 50
 
@@ -315,6 +322,8 @@ class NotebookReadsPull:
         #: the least recently checked notebooks go first.
         self._seen: dict[str, RemoteDocument] = {}
         self._checked: dict[str, float] = {}
+        #: The paths whose last download was a never-opened notebook (WP-RMNT-2b).
+        self._unopened: set[str] = set()
 
     # ---- the step -------------------------------------------------------------------
 
@@ -383,13 +392,15 @@ class NotebookReadsPull:
             outcome = PullOutcome(notebook.remote_path, error.code)
         except Exception as error:
             outcome = PullOutcome(notebook.remote_path, _store_error_code(error))
-        if outcome.code not in ("unchanged", "no_ink"):
+        if outcome.code not in _QUIET:
             self._log(
                 {
                     "event": "notebook_reads.notebook",
                     "meeting_id": notebook.meeting_id,
                     "outcome": outcome.code,
                     "version": outcome.version,
+                    # rmapi's redacted excerpt (WP-RMNT-2b), only on an rmapi failure.
+                    **({"detail": outcome.detail} if outcome.detail else {}),
                 }
             )
         return outcome
@@ -421,11 +432,25 @@ class NotebookReadsPull:
                 and seen is not None
                 and _same_identity(first, seen.document_id, seen.modified_client)
             ):
-                return PullOutcome(path, "no_ink")
+                if path not in self._unopened:
+                    return PullOutcome(path, "no_ink")
+                if seen.version == first.version:
+                    # Never opened, and not even the version moved.
+                    return PullOutcome(path, "notebook_unopened")
         members = _archive_members(pull.download(path))
         # WP-RMNT-2: the summary pages my-pa put in front are not numbered, so
         # its own insert moves no inked position (`domain` module docstring).
-        ink = ink_set(members, own_pages=own_pages)
+        try:
+            ink = ink_set(members, own_pages=own_pages)
+        except NotebookFormatError as error:
+            if error.code != "notebook_unopened":
+                raise
+            # Never opened on the tablet (WP-RMNT-2b): nothing to read yet, and
+            # not downloaded again until the cloud identity moves.
+            self._seen[path] = first
+            self._unopened.add(path)
+            return PullOutcome(path, "notebook_unopened")
+        self._unopened.discard(path)
         if not ink.ink_pages:
             self._seen[path] = first
             return PullOutcome(path, "no_ink")

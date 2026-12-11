@@ -260,6 +260,123 @@ def test_classify_prefers_unreachable_over_auth() -> None:
     assert classify("auth request: dial tcp 1.2.3.4:443: connection refused") == "unreachable"
 
 
+# ---- WP-RMNT-2b: a throttled cloud is not a refused credential --------------------------
+
+
+@pytest.mark.parametrize(
+    ("output", "code"),
+    [
+        ("Error: failed to renew user token: 429", "rate_limited"),
+        ("Error: status code: 429", "rate_limited"),
+        ("Error: 429 Too Many Requests", "rate_limited"),
+        ("http 429", "rate_limited"),
+        ("Error: failed to renew user token: request failed with status 429", "rate_limited"),
+        ("Error: failed to get user token: Too Many Requests", "rate_limited"),
+        ("failed to renew user token: TOO MANY REQUESTS", "rate_limited"),
+        ("sync: HTTP 429 Too Many Requests", "rate_limited"),
+        ("Error: rate limit exceeded, retry later", "rate_limited"),
+        ("Error: rate-limited by the server", "rate_limited"),
+        ("auth request: dial tcp: 429 too many requests", "rate_limited"),
+        ("Error: failed to renew user token", "auth_refused"),
+        ("Error: failed to get user token: 401 Unauthorized", "auth_refused"),
+        ("Error: 403 Forbidden", "auth_refused"),
+        ("Enter one-time code:", "auth_refused"),
+        # Corrective cycle 1: once it is not a throttle, any token or
+        # authentication failure is a refused credential.
+        ("Error: unable to authenticate device", "auth_refused"),
+        ("Error: failed to create a new device token", "auth_refused"),
+        ("Error: invalid user token", "auth_refused"),
+        ("Error: unexpected token in JSON at position 4", "auth_refused"),
+        # "auth" alone (an author) and a 429 outside HTTP context are not markers.
+        ("Error: author field missing", "rmapi_error"),
+        ("Error: upload id 14290 failed", "rmapi_error"),
+        (
+            "upload failed for /TBR/TBR Meetings/20261204-Room 429 sync: internal server error",
+            "rmapi_error",
+        ),
+    ],
+)
+def test_classify_tells_throttling_from_a_refused_credential(output: str, code: str) -> None:
+    assert classify(output) == code
+
+
+def test_the_calls_own_names_are_hidden_before_classifying() -> None:
+    path = "/TBR/TBR Meetings/Token 429 review"
+    output = "upload of Token 429 review failed: internal server error"
+    assert classify(output, hide=(path,)) == "rmapi_error"
+    assert classify("Error: status 429 for Token 429 review", hide=(path,)) == "rate_limited"
+
+
+def test_a_notebook_named_429_is_not_a_throttle(fake: FakeRmapi) -> None:
+    # "status 429" in the echoed name would read as HTTP context: only hiding the
+    # call's own names keeps it from starving every other notebook.
+    fake.answer(
+        "put",
+        code=1,
+        stderr="Error: upload failed for Status 429 sync: internal server error",
+    )
+    with pytest.raises(NotebookDeliveryError) as raised:
+        fake.delivery().put_content_only("/TBR/TBR Meetings", "Status 429 sync", b"%PDF")
+    assert raised.value.code == "rmapi_error"
+
+
+def test_a_failed_move_hides_the_unescaped_name_too(fake: FakeRmapi) -> None:
+    fake.answer("mv", code=1, stderr="Error: cannot move Plan [draft] review: conflict")
+    with pytest.raises(NotebookDeliveryError) as raised:
+        fake.delivery().move("/TBR/TBR Meetings/Plan [draft] review", "/TBR/Archive")
+    assert "Plan" not in raised.value.detail and "draft" not in raised.value.detail
+
+
+def test_tokens_are_redacted_before_any_name_is_hidden() -> None:
+    hidden = redact("Error: bearer eyJtmpAAAABBBBCCCCDDDD rejected", hide=("/TBR/tmp/Weekly",))
+    assert "AAAABBBB" not in hidden and "eyJ" not in hidden and "[redacted]" in hidden
+
+
+def test_the_local_temporary_path_is_never_hidden(
+    fake: FakeRmapi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "tmp").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
+    fake.answer(
+        "put", code=1, stderr="Error: bearer eyJtmpAAAABBBBCCCCDDDD rejected while reading tmp"
+    )
+    with pytest.raises(NotebookDeliveryError) as raised:
+        fake.delivery().put_content_only("/TBR/TBR Meetings", "Weekly sync", b"%PDF")
+    detail = raised.value.detail
+    assert "AAAABBBB" not in detail and "[redacted]" in detail
+    assert detail.endswith("while reading tmp")
+
+
+def test_a_throttled_call_raises_rate_limited_with_a_redacted_detail(fake: FakeRmapi) -> None:
+    fake.answer(
+        "stat",
+        code=1,
+        stderr=(
+            "Error: failed to renew user token: 429 Too Many Requests "
+            "token eyJhbGciOiJIUzI1NiJ9.payloadpayload.signature for "
+            "/TBR/TBR Meetings/Weekly sync with Pat"
+        ),
+    )
+    with pytest.raises(NotebookDeliveryError) as raised:
+        fake.delivery().stat("/TBR/TBR Meetings/Weekly sync with Pat")
+    assert raised.value.code == "rate_limited"
+    detail = raised.value.detail
+    assert "429" in detail and "eyJ" not in detail
+    assert "Weekly sync" not in detail and "with Pat" not in detail and "[target]" in detail
+
+
+def test_redaction_hides_the_calls_own_paths_and_names() -> None:
+    output = (
+        "Error: put /work/w/Budget review.pdf into /TBR/TBR Meetings failed: Budget review exists"
+    )
+    hidden = redact(
+        output,
+        hide=("/TBR/TBR Meetings", "Budget review.pdf"),
+    )
+    assert "Budget" not in hidden and "TBR Meetings" not in hidden
+    assert hidden.startswith("Error: put ")
+
+
 # ---- has_ink: `put --force` deletes handwriting, so the service asks first -------------
 
 

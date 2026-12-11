@@ -48,9 +48,10 @@ each one decides, builds, checks, copies to the NAS and uploads:
   budget (90 s) is spent, and every rmapi call runs with min(its timeout, the
   time left) (round 3, N3); a Meeting the budget cuts short before its upload
   is simply retried next tick. Only the identity read after a put may run one
-  call past the budget. The first `timeout` or `unreachable` opens the
-  circuit: the rest of the tick and every tick for five minutes call nothing
-  (in memory; a restart closes it).
+  call past the budget. The first `timeout`, `unreachable` or `rate_limited`
+  (the cloud throttling rmapi, WP-RMNT-2b) opens the circuit: the rest of the
+  tick and every tick for five minutes call nothing (in memory; a restart
+  closes it).
 * **NAS copy** (N3): every built notebook is also written through the files
   workspace store to `My PA/Notebooks/{TBR Meetings|TBR Standup}/<name>.pdf`,
   before the upload, so a cloud failure never loses a notebook. A NAS failure
@@ -135,9 +136,10 @@ RETRY_FLOOR: Final = timedelta(minutes=1)
 RETRY_BEFORE_START: Final = timedelta(minutes=2)
 #: Finding 6: an `uploading` row older than this is a crashed upload, verified by stat.
 UPLOAD_STALE: Final = timedelta(minutes=10)
-#: Finding 3: a timeout or an unreachable cloud opens the circuit for five minutes.
+#: Finding 3: a timeout or an unreachable cloud opens the circuit for five minutes;
+#: so does a throttled one (`rate_limited`, WP-RMNT-2b).
 CIRCUIT_OPEN: Final = timedelta(minutes=5)
-CIRCUIT_REASONS: Final = frozenset({"timeout", "unreachable"})
+CIRCUIT_REASONS: Final = frozenset({"timeout", "unreachable", "rate_limited"})
 
 
 class _Keep:
@@ -330,8 +332,8 @@ class MeetingNotebookDelivery:
     def run_due(self, principal_id: str) -> NotebookRunReport:
         """One tick over the due Meetings, inside the tick budget (module docstring).
 
-        One Meeting's failure never stops the others, except that a `timeout` or
-        `unreachable` opens the circuit: the rest of this tick and every tick for
+        One Meeting's failure never stops the others, except that a `timeout`,
+        `unreachable` or `rate_limited` opens the circuit: the rest of this tick and every tick for
         the next five minutes call nothing.
         """
         started = self._monotonic()

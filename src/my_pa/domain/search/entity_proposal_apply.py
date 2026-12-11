@@ -9,6 +9,7 @@ idempotency key), the closed stale vocabulary, and the precondition check.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -21,13 +22,17 @@ from my_pa.domain.search.entity_proposals import party_evidence
 __all__ = [
     "APPLY_COUNTS",
     "APPLY_KEY_PREFIX",
+    "REFUSED_REASON_PREFIX",
     "STALE_REASON_PREFIX",
+    "TRANSIENT_ATTEMPT_CAP",
     "AcceptedBinding",
     "BindingCheck",
     "PartySlot",
+    "PendingBindings",
     "StaleReason",
     "apply_key",
     "binding_check",
+    "refused_reason_text",
     "stale_reason_text",
 ]
 
@@ -35,6 +40,14 @@ __all__ = [
 APPLY_KEY_PREFIX: Final = "entity-proposal-apply-"
 #: `entity_proposals.invalidated_reason` of a proposal found stale at apply time.
 STALE_REASON_PREFIX: Final = "apply_stale:"
+#: `entity_proposals.invalidated_reason` of a proposal Constraint Management
+#: refused deterministically (its stable error code follows the prefix).
+REFUSED_REASON_PREFIX: Final = "apply_refused:"
+#: How many transient failures one proposal may have in one process before the
+#: pass stops attempting it (`quarantined`) until the process restarts.
+TRANSIENT_ATTEMPT_CAP: Final = 3
+#: A refusal code is a lower snake-case token; anything else is `refused`.
+_REFUSAL_CODE: Final = re.compile(r"\A[a-z][a-z0-9_]{0,47}\Z")
 
 
 class StaleReason(StrEnum):
@@ -61,6 +74,10 @@ APPLY_COUNTS: Final = (
     "not_accepted",
     "deferred",
     "apply_failed",
+    "apply_refused",
+    "quarantined",
+    "corrected_payload_missing",
+    "payload_invalid",
     "lookup_failed",
     *(f"stale_{reason.value}" for reason in StaleReason),
 )
@@ -76,6 +93,12 @@ def stale_reason_text(reason: StaleReason) -> str:
     return f"{STALE_REASON_PREFIX}{reason.value}"
 
 
+def refused_reason_text(code: object) -> str:
+    """The `invalidated_reason` of a deterministic refusal: its stable code, or `refused`."""
+    token = code if isinstance(code, str) and _REFUSAL_CODE.fullmatch(code) else "refused"
+    return f"{REFUSED_REASON_PREFIX}{token}"
+
+
 @dataclass(frozen=True, slots=True)
 class AcceptedBinding:
     """One accepted `bind_constraint_party` proposal's effective request."""
@@ -85,6 +108,21 @@ class AcceptedBinding:
     party_assignment_id: str
     entity_id: str
     evidence_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class PendingBindings:
+    """What the apply pass lists: the applicable bindings, and the rows it cannot read.
+
+    `corrected_payload_missing` counts `corrected_accepted` proposals whose latest
+    correction is absent or malformed: they are never applied from the original
+    payload (that is the entity the reviewer corrected away from). `payload_invalid`
+    counts accepted proposals whose own payload is malformed. Neither is attempted.
+    """
+
+    bindings: tuple[AcceptedBinding, ...] = ()
+    corrected_payload_missing: int = 0
+    payload_invalid: int = 0
 
 
 @dataclass(frozen=True, slots=True)

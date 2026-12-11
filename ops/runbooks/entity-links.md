@@ -655,9 +655,25 @@ listed again; a pass that finds the receipt under the Constraint lock counts
 `already_applied` and writes nothing. Rejected, deferred and open proposals are
 never read.
 
+**Failures never block the queue.** The entity row is read `FOR SHARE` inside
+the apply transaction, so a merge or archive waits until the binding commits.
+A deterministic refusal from Constraint Management (an operation rule, an entity
+outside the partition, a domain invariant, an idempotency conflict) applies
+nothing and closes the proposal `invalidated` with
+`apply_refused:<stable code>`; it is never retried. Any other failure rolls its
+transaction back (`apply_failed`): that proposal is then tried after every
+proposal that has not failed, and after 3 failures in one worker process it is
+set aside (`quarantined`, spending no budget) until the process restarts, so a
+bad row can never hold the budget against the good ones behind it. A
+`corrected_accepted` proposal whose correction is missing or malformed is never
+applied from its original payload (the entity the reviewer corrected away from):
+it is counted `corrected_payload_missing` and left accepted; a malformed
+original payload is `payload_invalid`. Investigate either by hand.
+
 One `entity_proposal_apply.run` line per pass, closed counts only:
 `accepted_unapplied`, `applied`, `already_applied`, `not_accepted`, `deferred`,
-`apply_failed`, `lookup_failed`, `stale_<reason>` per reason above (or
+`apply_failed`, `apply_refused`, `quarantined`, `corrected_payload_missing`,
+`payload_invalid`, `lookup_failed`, `stale_<reason>` per reason above (or
 `run_failed`).
 
 ### How the review plane shows it
@@ -666,8 +682,8 @@ One `entity_proposal_apply.run` line per pass, closed counts only:
 `accepted_record_id`); the binding itself is visible on the Constraint (the
 party is an entity party, its history has a `system` receipt whose idempotency
 key names the proposal). A stale one shows `invalidated`, latest disposition
-`accept`; its `invalidated_reason` (`apply_stale:<reason>`) is on the proposal
-row. `entity_proposals coverage` prints an `apply` line: `enabled` and
+`accept`; its `invalidated_reason` (`apply_stale:<reason>`, or
+`apply_refused:<code>` for a deterministic refusal) is on the proposal row. `entity_proposals coverage` prints an `apply` line: `enabled` and
 `accepted_unapplied` (accepted party proposals not applied yet).
 
 ### Enable (and what happens to earlier acceptances)

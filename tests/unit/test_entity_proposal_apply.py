@@ -47,8 +47,10 @@ from my_pa.domain.project_controls.revision import ConstraintRevision
 from my_pa.domain.record_events import RecordEventDraft
 from my_pa.domain.search.entity_proposal_apply import (
     APPLY_COUNTS,
+    TRANSIENT_ATTEMPT_CAP,
     AcceptedBinding,
     PartySlot,
+    PendingBindings,
     StaleReason,
     apply_key,
     binding_check,
@@ -204,6 +206,9 @@ class _World:
     events: list[RecordEventDraft] = field(default_factory=list)
     fail_list: bool = False
     fail_update: bool = False
+    #: Proposals whose transaction always fails transiently (an unexpected error).
+    broken: frozenset[str] = frozenset()
+    corrected_missing: int = 0
 
 
 class _Constraints:
@@ -240,13 +245,15 @@ class _Bindings:
     def __init__(self, world: _World) -> None:
         self._world = world
 
-    def accepted_unapplied(self, principal_id: str) -> list[AcceptedBinding]:
+    def accepted_unapplied(self, principal_id: str) -> PendingBindings:
         if self._world.fail_list:
             raise RuntimeError("synthetic failure")
-        return list(self._world.pending)
+        return PendingBindings(tuple(self._world.pending), self._world.corrected_missing)
 
     def lock_accepted(self, principal_id: str, proposal_id: str) -> bool:
-        return self._world.accepted.get(proposal_id, False)
+        if proposal_id in self._world.broken:
+            raise RuntimeError("synthetic transient failure")
+        return self._world.accepted.get(proposal_id, True)
 
     def party_slots(self, principal_id: str, constraint_id: str) -> list[PartySlot]:
         return list(SLOTS)
@@ -286,10 +293,16 @@ def _sessions(world: _World) -> Any:  # noqa: ANN401 - a fake session factory
     return session
 
 
-def _run(world: _World, max_per_pass: int = 50) -> dict[str, int]:
-    report = ConstraintPartyApplyPass(
+def _pass(world: _World, max_per_pass: int = 50) -> ConstraintPartyApplyPass:
+    return ConstraintPartyApplyPass(
         sessions=_sessions(world), max_per_pass=max_per_pass, clock=lambda: NOW
-    ).apply_accepted(PRINCIPAL)
+    )
+
+
+def _run(
+    world: _World, max_per_pass: int = 50, apply: ConstraintPartyApplyPass | None = None
+) -> dict[str, int]:
+    report = (apply or _pass(world, max_per_pass)).apply_accepted(PRINCIPAL)
     assert set(report.counts) == set(APPLY_COUNTS)
     return {name: n for name, n in report.counts.items() if n}
 
@@ -330,7 +343,7 @@ def test_a_stale_binding_applies_nothing_and_closes_the_proposal() -> None:
     world = _World(before)
     assert _run(world) == {"accepted_unapplied": 1, "stale_label_changed": 1}
     assert world.constraint == before
-    assert world.history == world.revisions == world.events == []
+    assert world.history == [] and world.revisions == [] and world.events == []
     assert world.invalidated == {PROPOSAL: "apply_stale:label_changed"}
 
 
@@ -351,7 +364,7 @@ def test_a_failed_write_rolls_back_and_is_one_count() -> None:
     world = _World(before, fail_update=True)
     assert _run(world) == {"accepted_unapplied": 1, "apply_failed": 1}
     assert world.constraint == before
-    assert world.history == world.events == []
+    assert world.history == [] and world.events == []
 
 
 def test_a_failed_listing_is_one_count() -> None:
@@ -430,3 +443,55 @@ def test_the_cli_apply_refuses_while_the_switch_is_off(
 class _Engine:
     def dispose(self) -> None:
         return None
+
+
+# --- failures never block the queue (review findings 1 and 2) --------------------
+
+
+def test_a_missing_correction_is_counted_and_nothing_is_attempted() -> None:
+    world = _World(_constraint(*GOOD), pending=[], corrected_missing=2)
+    assert _run(world) == {"corrected_payload_missing": 2}
+    assert world.history == []
+
+
+def test_a_deterministic_refusal_closes_the_proposal_and_is_never_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Constraint Management refuses the entity (not in the partition) although the
+    # binding store saw it active: `ConstraintPartyError`, raised before any write.
+    world = _World(_constraint(*GOOD))
+    monkeypatch.setattr(_Constraints, "entity_labels", lambda self, principal_id, ids: {})
+    assert _run(world) == {"accepted_unapplied": 1, "apply_refused": 1}
+    assert world.invalidated == {PROPOSAL: "apply_refused:constraint_party_entity_unavailable"}
+    assert world.history == [] and world.events == []
+
+
+def _many_broken(n: int) -> tuple[_World, list[AcceptedBinding]]:
+    broken = [replace(_binding(), proposal_id=f"eprp_broken{index:08d}") for index in range(n)]
+    good = replace(_binding(), proposal_id="eprp_goodone000001")
+    world = _World(
+        _constraint(*GOOD),
+        pending=[*broken, good],  # the broken ones are older: listed first
+        broken=frozenset(b.proposal_id for b in broken),
+    )
+    return world, broken
+
+
+def test_permanently_failing_rows_never_starve_a_good_one() -> None:
+    world, _ = _many_broken(60)
+    apply = _pass(world, max_per_pass=50)
+    first = _run(world, apply=apply)
+    assert first == {"accepted_unapplied": 61, "apply_failed": 50, "deferred": 11}
+    # Failed rows rotate behind the unattempted ones: the good row goes first.
+    second = _run(world, apply=apply)
+    assert second["applied"] == 1
+    assert world.constraint is not None and world.constraint.version == 4
+
+
+def test_a_row_that_keeps_failing_is_quarantined_and_spends_no_budget() -> None:
+    world, broken = _many_broken(1)
+    world.pending = broken
+    apply = _pass(world)
+    for _ in range(TRANSIENT_ATTEMPT_CAP):
+        assert _run(world, apply=apply) == {"accepted_unapplied": 1, "apply_failed": 1}
+    assert _run(world, apply=apply) == {"accepted_unapplied": 1, "quarantined": 1}

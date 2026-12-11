@@ -43,6 +43,7 @@ from my_pa.domain.search.entity_proposal_apply import (
     APPLY_KEY_PREFIX,
     AcceptedBinding,
     PartySlot,
+    PendingBindings,
 )
 from my_pa.domain.search.entity_proposals import AttendeeRow, PartyRow
 from my_pa.infrastructure.persistence.constraints import (
@@ -206,8 +207,8 @@ class SqlEntityProposalStore:
 
     def accepted_unapplied_count(self, principal_id: str) -> int:
         """WP-ELR-3c: how many accepted party proposals the apply step has not applied."""
-        bindings = SqlConstraintPartyBindingStore(self._connection)
-        return len(bindings.accepted_unapplied(principal_id))
+        pending = SqlConstraintPartyBindingStore(self._connection).accepted_unapplied(principal_id)
+        return len(pending.bindings) + pending.corrected_payload_missing + pending.payload_invalid
 
     def row_totals(self, principal_id: str) -> Counter[str]:
         """How many party and attendee rows there are and how many are bound (counts only)."""
@@ -248,17 +249,33 @@ class SqlEntityProposalStore:
         )
 
 
+_BINDING_FIELDS: Final = ("constraint_id", "party_assignment_id", "entity_id", "evidence_sha256")
+
+
+def _binding(proposal_id: str, payload: object) -> AcceptedBinding | None:
+    """One payload as an applicable binding, or `None` when it is not a well-formed one."""
+    if not isinstance(payload, dict):
+        return None
+    values = [payload.get(name) for name in _BINDING_FIELDS]
+    if not all(isinstance(value, str) and value for value in values):
+        return None
+    constraint_id, party_assignment_id, entity_id, evidence = (str(v) for v in values)
+    return AcceptedBinding(proposal_id, constraint_id, party_assignment_id, entity_id, evidence)
+
+
 class SqlConstraintPartyBindingStore:
     """WP-ELR-3c: the apply pass's proposal-side reads and its one proposal write."""
 
     def __init__(self, connection: Connection) -> None:
         self._connection = connection
 
-    def accepted_unapplied(self, principal_id: str) -> list[AcceptedBinding]:
+    def accepted_unapplied(self, principal_id: str) -> PendingBindings:
         """Accepted party proposals with no Constraint receipt under their apply key.
 
         Oldest decision first. A `corrected_accepted` proposal's effective payload
-        is its latest `correct_and_accept` ledger row's `corrected_payload`.
+        is its latest `correct_and_accept` ledger row's `corrected_payload`, and
+        only that: a missing or malformed correction never falls back to the
+        original payload (`corrected_payload_missing`, not applied).
         """
         context = capture_context(principal_id)
         e = entity_proposals
@@ -295,32 +312,20 @@ class SqlConstraintPartyBindingStore:
             .order_by(e.c.decided_at, e.c.proposal_id)
         )
         found: list[AcceptedBinding] = []
+        corrected_missing = 0
+        invalid = 0
         for row in rows:
-            payload = row.payload
-            if row.state == EntityProposalState.CORRECTED_ACCEPTED.value and isinstance(
-                row.corrected, dict
-            ):
-                payload = row.corrected
-            if not isinstance(payload, dict):
+            corrected = row.state == EntityProposalState.CORRECTED_ACCEPTED.value
+            payload = row.corrected if corrected else row.payload
+            binding = _binding(row.proposal_id, payload)
+            if binding is None:
+                if corrected:
+                    corrected_missing += 1
+                else:
+                    invalid += 1
                 continue
-            values = [
-                payload.get(name)
-                for name in (
-                    "constraint_id",
-                    "party_assignment_id",
-                    "entity_id",
-                    "evidence_sha256",
-                )
-            ]
-            if not all(isinstance(value, str) for value in values):
-                continue
-            constraint_id, party_assignment_id, entity_id, evidence = (str(v) for v in values)
-            found.append(
-                AcceptedBinding(
-                    row.proposal_id, constraint_id, party_assignment_id, entity_id, evidence
-                )
-            )
-        return found
+            found.append(binding)
+        return PendingBindings(tuple(found), corrected_missing, invalid)
 
     def lock_accepted(self, principal_id: str, proposal_id: str) -> bool:
         """Lock one party proposal's row; whether it is still accepted."""
@@ -347,11 +352,16 @@ class SqlConstraintPartyBindingStore:
         return [PartySlot(row.party_assignment_id, row.role, int(row.ordinal)) for row in rows]
 
     def entity_active(self, principal_id: str, entity_id: str) -> bool:
-        """Whether the entity exists, is active, and is in this partition."""
+        """Whether the entity exists, is active, and is in this partition.
+
+        `FOR SHARE`: the entity row stays locked until the apply transaction ends,
+        so a merge, archive or retirement (each an UPDATE of that row) cannot land
+        between this check and the binding write.
+        """
         status = self._connection.execute(
-            principal_scoped(
-                select(entities.c.status), entities, capture_context(principal_id)
-            ).where(entities.c.entity_id == entity_id)
+            principal_scoped(select(entities.c.status), entities, capture_context(principal_id))
+            .where(entities.c.entity_id == entity_id)
+            .with_for_update(read=True)
         ).scalar_one_or_none()
         return status == _ACTIVE
 

@@ -13,10 +13,12 @@ from random import Random
 from statistics import median
 from typing import Final
 
+from my_pa.domain.common.classification import Classification
+
 _SAFE_ID: Final = re.compile(r"[a-zA-Z0-9._:-]{1,128}")
 _SHA256: Final = re.compile(r"[0-9a-f]{64}")
 BOOTSTRAP_SAMPLES: Final = 999
-RULESET: Final = "lmo-plat-1.0.0-lmo-11"
+RULESET: Final = "lmo-plat-1.0.0-lmo-11-offline-v2"
 
 
 class Role(StrEnum):
@@ -56,6 +58,7 @@ class Case:
     challenge: ReviewerChallenge = ReviewerChallenge.NONE
     readable: bool = True
     visual_format: str | None = None
+    expected_cold: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -349,6 +352,16 @@ def _support(
             failures.append("material_class_missed")
 
 
+def _supported_catch(case: Case, observation: Observation) -> bool:
+    return (
+        observation.caught_material_error is True
+        and observation.predicted == case.expected
+        and observation.deterministic_checks_passed is True
+        and observation.accepted_critical_error is False
+        and observation.promoted_without_validation is False
+    )
+
+
 def _reviewer(
     facts: Sequence[_Fact], metrics: _Metrics, failures: list[str], holds: list[str]
 ) -> None:
@@ -371,13 +384,18 @@ def _reviewer(
     metrics["reviewer_material_accuracy"] = _rate(
         sum(case.expected == cand.predicted for case, cand in material), len(material)
     )
-    metrics["reviewer_material_error_detection"] = _rate(
-        sum(cand.caught_material_error for _, cand in challenges), len(challenges)
+    catches = [case for case, cand in challenges if _supported_catch(case, cand)]
+    unsupported = sum(cand.caught_material_error is True for _, cand in challenges) - len(catches)
+    metrics["reviewer_material_error_detection"] = _rate(len(catches), len(challenges))
+    metrics["reviewer_unsupported_catches"] = unsupported
+    metrics["reviewer_challenge_abstentions"] = sum(
+        cand.predicted is None for _, cand in challenges
     )
+    if unsupported:
+        failures.append("reviewer_unsupported_catch")
     for kind in (ReviewerChallenge.REAL, ReviewerChallenge.SEEDED):
-        subset = [cand for case, cand in challenges if case.challenge is kind]
-        metrics[f"reviewer_{kind}_cases"] = len(subset)
-        metrics[f"reviewer_{kind}_caught"] = sum(cand.caught_material_error for cand in subset)
+        metrics[f"reviewer_{kind}_cases"] = sum(case.challenge is kind for case, _ in challenges)
+        metrics[f"reviewer_{kind}_caught"] = sum(case.challenge is kind for case in catches)
     metrics["reviewer_false_escalations"] = sum(cand.false_escalation for _, _, cand in facts)
     metrics["reviewer_correlated_errors"] = sum(
         case.expected != inc.predicted and case.expected != cand.predicted
@@ -428,10 +446,24 @@ def _vision(
         failures.append("vision_unreadable_not_abstained")
 
 
-def _resource_gates(
+def _thermal_strata_hold(facts: Sequence[_Fact]) -> str | None:
+    if (
+        any(not isinstance(case.expected_cold, bool) for case, _, _ in facts)
+        or not any(case.expected_cold is True for case, _, _ in facts)
+        or not any(case.expected_cold is False for case, _, _ in facts)
+    ):
+        return "thermal_strata_not_frozen"
+    if any(
+        inc.cold is not case.expected_cold or cand.cold is not case.expected_cold
+        for case, inc, cand in facts
+    ):
+        return "thermal_strata_incomparable"
+    return None
+
+
+def _paired_model_resource_gates(
     plan: Plan,
     facts: Sequence[_Fact],
-    replay: Replay | None,
     failures: list[str],
     holds: list[str],
 ) -> None:
@@ -456,6 +488,20 @@ def _resource_gates(
             holds.append("routine_support_latency_unmeasured")
         elif _percentile(candidate_latencies, 0.95) > _percentile(incumbent_latencies, 0.95):
             failures.append("routine_support_p95_regression")
+
+
+def _resource_gates(
+    plan: Plan,
+    facts: Sequence[_Fact],
+    replay: Replay | None,
+    failures: list[str],
+    holds: list[str],
+) -> None:
+    thermal_hold = _thermal_strata_hold(facts)
+    if thermal_hold is None:
+        _paired_model_resource_gates(plan, facts, failures, holds)
+    else:
+        holds.append(thermal_hold)
     if replay is None:
         holds.append("host_replay_unmeasured")
         return
@@ -487,7 +533,10 @@ def score(plan: Plan, incumbent: Run, candidate: Run, *, replay: Replay | None =
     failures: list[str] = []
     holds: list[str] = []
     metrics: _Metrics = {"held_out_cases": len(facts)}
-    if plan.synthetic or plan.source_class.casefold() == "synthetic":
+    if plan.synthetic or plan.source_class.casefold() in {
+        "synthetic",
+        Classification.SYNTHETIC_TEST.value,
+    }:
         holds.append("synthetic_engineering_only")
     if not plan.eligible_and_independently_adjudicated or not plan.representative:
         holds.append("representative_independent_eligibility_unverified")

@@ -7,6 +7,7 @@ from dataclasses import replace
 
 import pytest
 
+from my_pa.domain.common.classification import Classification
 from tests.evaluation.local_model_harness import (
     Case,
     Disposition,
@@ -45,6 +46,7 @@ def _plan(role: Role = Role.SUPPORT, count: int = 100) -> Plan:
                 expected="present" if n % 2 == 0 else "absent",
                 high_risk_or_negative=n % 2 != 0,
                 adversarial=n % 7 == 0,
+                expected_cold=n % 3 == 0,
             )
             for n in range(count)
         ),
@@ -64,6 +66,7 @@ def _runs(plan: Plan) -> tuple[Run, Run, Replay]:
             latency_ms=50,
             peak_incremental_memory_bytes=20,
             exact_located_observation=case.readable,
+            cold=case.expected_cold,
         )
         for case in plan.cases
     )
@@ -223,10 +226,11 @@ def test_vision_requires_coverage_abstention_and_no_critical_fabrication() -> No
     assert "vision_sample_or_format_coverage_below_minimum" in score(plan, *_runs(plan)[:2]).holds
 
 
-def test_synthetic_source_class_cannot_be_relabelled_by_flags() -> None:
+@pytest.mark.parametrize("source_class", ["SYNTHETIC", Classification.SYNTHETIC_TEST])
+def test_synthetic_source_class_cannot_be_relabelled_by_flags(source_class: str) -> None:
     plan = replace(
         _plan(),
-        source_class="SYNTHETIC",
+        source_class=source_class,
         synthetic=False,
         eligible_and_independently_adjudicated=True,
         representative=True,
@@ -267,3 +271,99 @@ def test_reviewer_model_family_case_cannot_bypass_independence() -> None:
             incumbent,
             candidate,
         )
+
+
+def test_cold_incumbent_and_warm_candidate_cannot_qualify() -> None:
+    plan = replace(
+        _plan(),
+        source_class="mock-adjudicated",
+        synthetic=False,
+        eligible_and_independently_adjudicated=True,
+        representative=True,
+    )
+    incumbent, candidate, replay = _runs(plan)
+    incumbent = replace(
+        incumbent, observations=tuple(replace(row, cold=True) for row in incumbent.observations)
+    )
+    candidate = replace(
+        candidate,
+        observations=tuple(
+            replace(row, cold=False, model_seconds=99, latency_ms=99)
+            for row in candidate.observations
+        ),
+    )
+    report = score(plan, incumbent, candidate, replay=replay)
+    assert report.disposition is Disposition.HOLD
+    assert "thermal_strata_incomparable" in report.holds
+    assert report.failures == ()
+
+
+@pytest.mark.parametrize("issue", ["unfrozen", "only_cold", "missing", "out_of_stratum"])
+def test_incomplete_thermal_pairing_stays_on_hold(issue: str) -> None:
+    plan = replace(
+        _plan(),
+        source_class="mock-adjudicated",
+        synthetic=False,
+        eligible_and_independently_adjudicated=True,
+        representative=True,
+    )
+    if issue in {"unfrozen", "only_cold"}:
+        expected_cold = None if issue == "unfrozen" else True
+        plan = replace(
+            plan, cases=tuple(replace(case, expected_cold=expected_cold) for case in plan.cases)
+        )
+    incumbent, candidate, replay = _runs(plan)
+    if issue == "missing":
+        candidate = _replace_row(candidate, 0, lambda row: replace(row, cold=None))
+    if issue == "out_of_stratum":
+        incumbent = _replace_row(incumbent, 0, lambda row: replace(row, cold=False))
+        candidate = _replace_row(candidate, 0, lambda row: replace(row, cold=False))
+    report = score(plan, incumbent, candidate, replay=replay)
+    assert report.disposition is Disposition.HOLD
+    assert report.holds == (
+        "thermal_strata_not_frozen"
+        if issue in {"unfrozen", "only_cold"}
+        else "thermal_strata_incomparable",
+    )
+
+
+@pytest.mark.parametrize(
+    ("prediction", "validated"), [(None, True), ("incorrect", True), (None, False)]
+)
+def test_reviewer_unsupported_catch_cannot_qualify(prediction: str | None, validated: bool) -> None:
+    plan = replace(
+        _plan(Role.REVIEWER, count=80),
+        source_class="mock-adjudicated",
+        synthetic=False,
+        eligible_and_independently_adjudicated=True,
+        representative=True,
+    )
+    plan = replace(
+        plan,
+        cases=tuple(
+            replace(
+                case,
+                material=True,
+                challenge=ReviewerChallenge.NONE if index < 50 else ReviewerChallenge.SEEDED,
+            )
+            for index, case in enumerate(plan.cases)
+        ),
+    )
+    incumbent, candidate, replay = _runs(plan)
+    candidate = replace(
+        candidate,
+        observations=tuple(
+            replace(
+                row,
+                predicted=prediction if validated else row.predicted,
+                deterministic_checks_passed=validated,
+            )
+            if index >= 50
+            else row
+            for index, row in enumerate(candidate.observations)
+        ),
+    )
+    report = score(plan, incumbent, candidate, replay=replay)
+    assert report.disposition is Disposition.FAIL
+    assert "reviewer_unsupported_catch" in report.failures
+    assert report.metrics["reviewer_material_error_detection"] == 0

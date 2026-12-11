@@ -1214,6 +1214,15 @@ class Settings(StrictModel):
     #: `entity_proposals.kinds_invalid` line, and the CLI refuses with
     #: `kinds_invalid`.
     entity_proposals_kinds: str = Field(default="constraint_party", max_length=200)
+    #: WP-ELR-3c: the accepted-binding apply step, env
+    #: `MY_PA_ENTITY_PROPOSALS_APPLY_ENABLED`. Default off, so accepting a
+    #: `bind_constraint_party` proposal stays reviewed intent only. On, the
+    #: `cycles` plane binds each accepted-but-unapplied constraint party to its
+    #: entity through Constraint Management's own `update` (a versioned,
+    #: receipted, Record-Evented write), after re-checking its preconditions;
+    #: accepted proposals from before the switch are applied by the first pass.
+    #: Attendee proposals are never applied here (the meeting plane's write).
+    entity_proposals_apply_enabled: bool = False
 
     #: The poll step's interval in seconds, env
     #: `MY_PA_COMMUNICATIONS_INGEST_POLL_SECONDS` (contract section 19: 15

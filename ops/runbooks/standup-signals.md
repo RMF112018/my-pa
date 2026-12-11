@@ -374,3 +374,16 @@ unaddressed false rate). Keep exports and signals outside the repository.
   nothing, while any signal is applied or dismissed or any audit event names
   `standup_signals.*` or either standup signal purpose. With none, it drops both tables (runs and
   undecided signals are derived) and restores the previous audit CHECKs.
+
+### 10.1 A run left in `running` (expected, harmless)
+
+A `standup_signal_runs` row can stay in state `running` for good (its progress
+counter stopped partway) when a later snapshot superseded the one it was reading:
+the run is abandoned, not crashed. The state CHECK admits only `running` and
+`complete`, so there is no `superseded` or `abandoned` state to move it to, and
+none is needed: such a row is never resumed (runs are keyed by an idempotency
+key derived from their snapshot, and a later run keys on the newer one), holds no
+lock, and the latest-run reads prefer a `complete` run. Its signals stay readable
+under their own run. Nothing needs
+cleaning; leave it. To tell whether a run is actually active, look at its
+`updated_at` and at the cycle scheduler's standup line, not at the state alone.

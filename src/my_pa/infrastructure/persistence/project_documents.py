@@ -2313,8 +2313,19 @@ class SqlProjectDocumentStore:
 
     def _historical_passage_select(self, principal_id: str, project_id: str) -> Select[Any]:
         """The guarded historical-passage select (no order, no limit): valid,
-        unwithheld objects of an unwithheld item. WP-PDI-3 narrows it further."""
+        unwithheld objects of an unwithheld item, and nothing at all while the
+        CONTENT kind is disabled (a disabled kind serves no captured text, current
+        or historical). WP-PDI-3 narrows it further."""
         ob, p, i, a = content_objects, passages, items, admissions
+        content_enabled = (
+            select(kind_states.c.enabled)
+            .where(
+                self._mine(kind_states, principal_id, project_id),
+                kind_states.c.kind == PublicationKind.CONTENT.value,
+                kind_states.c.enabled.is_(True),
+            )
+            .exists()
+        )
         invalidated = (
             select(states.c.version_key)
             .where(
@@ -2376,6 +2387,7 @@ class SqlProjectDocumentStore:
             )
             .where(
                 self._mine(ob, principal_id, project_id),
+                content_enabled,
                 i.c.presence.not_in(sorted(WITHHOLD_PRESENCE)),
                 ~invalidated,
                 ~self._withheld(ob),

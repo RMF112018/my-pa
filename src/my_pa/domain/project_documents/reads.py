@@ -40,12 +40,26 @@ everything on every page.
   reads. A head that moved between pages answers `stale_cursor` with no rows,
   so pages from two generations never mix.
 * `p` is the last emitted row's key in the read's total order.
-* `k` is a check digest over `v`, `b`, `s` and `p`: an edited token is
-  `invalid_request` / `cursor` before any binding is compared.
+* `k` is an **integrity check, not a tamper-proof signature**: an unkeyed
+  SHA-256 over `v`, `b`, `s` and `p`, so an accidentally edited or truncated
+  token is `invalid_request` / `cursor` before any binding is compared. Anyone
+  can compute it, so it is never trusted for authority: `b` and `s` are
+  re-derived from the session Principal, the request and the grants on every
+  page and compared, and the project is resolved again, so a forged token can
+  only name a position inside the caller's own scope. (The repository's keyed
+  cursor secrets are per feature, e.g. the GoodNotes pull key; none is general.)
 
-**Citations** (`safe_web_url`, PLAT-14). Only an `https` URL with no userinfo,
-query or fragment is served; anything else (a temporary transfer URL carries
-its token in the query) is withheld as `null`.
+**Citations** (`safe_web_url`, PLAT-14). Only an `https` URL with no userinfo
+is served. Its fragment is dropped, and so is every query parameter except
+the standard SharePoint `Doc.aspx` viewer parameters (`sourcedoc`, `file`,
+`action`, `mobileredirect`) on a `Doc.aspx` path; a temporary transfer URL's
+token, `tempauth` or any other parameter never survives.
+
+**Modified-time bounds** (`parse_bound`, `parse_observed_instant`). Compared as
+UTC instants, never as strings. A bound without a zone is UTC; a date-only
+`modified_from` is that day's 00:00 UTC and a date-only `modified_to` is
+inclusive of that whole UTC day. A stored value that is not an ISO-8601 instant
+never matches a bounded filter.
 """
 
 from __future__ import annotations
@@ -57,9 +71,10 @@ import json
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Final
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 __all__ = [
     "ALTERNATES",
@@ -76,6 +91,8 @@ __all__ = [
     "MAX_READ_LOCATORS",
     "MAX_SEARCH_LIMIT",
     "MIN_EXCERPT_CHARS",
+    "OBSERVED_INSTANT_NAIVE",
+    "OBSERVED_INSTANT_ZONED",
     "PROJECT_DOCUMENT_READS",
     "RANKING_VERSION",
     "ROLE_WORDS",
@@ -104,6 +121,8 @@ __all__ = [
     "encode_cursor",
     "excerpt",
     "grant_digest",
+    "parse_bound",
+    "parse_observed_instant",
     "parse_query",
     "safe_web_url",
 ]
@@ -126,7 +145,7 @@ MAX_QUERY_CHARACTERS: Final = 200
 MAX_QUERY_GROUPS: Final = 12
 #: Raised whenever the ranking of `search` or `content_search` changes, so a
 #: cursor of the old ranking answers `stale_cursor`.
-RANKING_VERSION: Final = 1
+RANKING_VERSION: Final = 2
 
 #: The eight reads; a cursor's scope digest covers the caller's grants on them.
 PROJECT_DOCUMENT_READS: Final = frozenset(
@@ -344,9 +363,14 @@ def excerpt(text: str, terms: Iterable[str], limit: int) -> Excerpt:
     """
     if len(text) <= limit:
         return Excerpt(text=text, start=0, end=len(text), truncated=False)
-    folded = text.lower()
+    # Matched case-insensitively on the original text: lower-casing can change a
+    # string's length ("İ" becomes two characters) and would shift the anchor.
     first = min(
-        (index for term in terms if term and (index := folded.find(term)) >= 0),
+        (
+            found.start()
+            for term in terms
+            if term and (found := re.search(re.escape(term), text, re.IGNORECASE))
+        ),
         default=0,
     )
     start = max(0, min(first - limit // 4, len(text) - limit))
@@ -357,24 +381,85 @@ def excerpt(text: str, terms: Iterable[str], limit: int) -> Excerpt:
 # --- citations ------------------------------------------------------------------
 
 
+#: The standard SharePoint `Doc.aspx` viewer parameters a citation may keep.
+_DOC_ASPX_PARAMETERS: Final = frozenset({"sourcedoc", "file", "action", "mobileredirect"})
+
+
 def safe_web_url(value: str | None) -> str | None:
-    """`value` if it is a plain `https` URL (no userinfo, query or fragment), else `None`."""
+    """The canonical safe form of `value`, or `None` when it cannot be made safe.
+
+    `https` only, no userinfo. The fragment is dropped; on a `Doc.aspx` path the
+    standard viewer parameters are kept in their order, and every other query
+    parameter (tokens, `tempauth`, cache busters) is dropped.
+    """
     if not value or len(value) > 2048 or _CONTROL.search(value) or any(c.isspace() for c in value):
         return None
     try:
         parts = urlsplit(value)
+        hostname = parts.hostname
+        username, password = parts.username, parts.password
     except ValueError:
         return None
+    if parts.scheme != "https" or not hostname or username is not None or password is not None:
+        return None
+    kept = ""
+    if parts.path.lower().endswith("/doc.aspx"):
+        # Each kept parameter is copied exactly as captured (never re-encoded).
+        kept = "&".join(
+            segment
+            for segment in parts.query.split("&")
+            if unquote(segment.partition("=")[0]).lower() in _DOC_ASPX_PARAMETERS
+        )
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, kept, ""))
+
+
+# --- modified-time bounds ----------------------------------------------------------
+
+_DATE_ONLY: Final = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
+#: The stored `last_modified_utc` forms a bounded filter compares: an ISO-8601
+#: date-time with a zone (`Z` or `+hh:mm`), or without one (read as UTC). Written
+#: so PostgreSQL (`~`) and Python (`re`) read them identically; anything else
+#: never matches a bounded filter.
+_INSTANT_STEM: Final = "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2}([.][0-9]{1,6})?)?"
+OBSERVED_INSTANT_ZONED: Final = _INSTANT_STEM + "(Z|[+-][0-9]{2}:[0-9]{2})$"
+OBSERVED_INSTANT_NAIVE: Final = _INSTANT_STEM + "$"
+
+
+def _instant(value: str) -> datetime | None:
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        found = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return found.replace(tzinfo=UTC) if found.tzinfo is None else found.astimezone(UTC)
+
+
+def parse_bound(value: str, *, end: bool) -> datetime:
+    """A request's `modified_from` (`end=False`) or `modified_to` (`end=True`) as UTC.
+
+    A date-only `modified_to` covers that whole UTC day (its last microsecond).
+    `ValueError` if `value` is not an instant (the request validator's form).
+    """
+    found = _instant(value)
+    if found is None:
+        raise ValueError("not an ISO-8601 instant")
+    if end and _DATE_ONLY.fullmatch(value.strip()):
+        return found + timedelta(days=1) - timedelta(microseconds=1)
+    return found
+
+
+def parse_observed_instant(value: str | None) -> datetime | None:
+    """A stored `last_modified_utc` as UTC, or `None` when it is not an instant."""
+    if not value or len(value) > 64 or "\n" in value:
+        return None
     if (
-        parts.scheme != "https"
-        or not parts.hostname
-        or parts.username is not None
-        or parts.password is not None
-        or parts.query
-        or parts.fragment
+        re.match(OBSERVED_INSTANT_ZONED, value) is None
+        and re.match(OBSERVED_INSTANT_NAIVE, value) is None
     ):
         return None
-    return urlunsplit(parts)
+    return _instant(value)
 
 
 # --- cursor ---------------------------------------------------------------------

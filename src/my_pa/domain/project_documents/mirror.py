@@ -63,7 +63,7 @@ class MirrorStatus(StrEnum):
     REVOKED = "revoked"
     #: A historical version was asked for; the mirror holds only another version.
     HISTORICAL_ORIGINAL_UNAVAILABLE = "historical_original_unavailable"
-    #: Available, but the requester holds no file read; nothing locating it is disclosed.
+    #: The requester holds no file read: nothing about the mirrored file is disclosed.
     RESTRICTED = "restricted"
     #: No mirror is registered for this project (until WP-PDI-9).
     MIRROR_NOT_REGISTERED = "mirror_not_registered"
@@ -112,8 +112,8 @@ def mirror_block(
     `requested_etag` is the version the caller asked about (`None`: the current
     one); `current_etag` is the item's current admitted eTag (`None` when not
     current). Order matters: a withheld item discloses nothing, then a missing
-    registration, binding, file, version match and finally the requester's own
-    file permission.
+    registration, then the requester's own file permission (`restricted`
+    discloses nothing about the binding), then binding, file and version.
     """
     status = _status(
         registered=registered,
@@ -170,6 +170,10 @@ def _status(
         return MirrorStatus.REVOKED
     if not registered:
         return MirrorStatus.MIRROR_NOT_REGISTERED
+    # Before anything about the binding: a requester without the file read
+    # learns nothing about the mirrored file, not even that it is unbound.
+    if not file_read_granted:
+        return MirrorStatus.RESTRICTED
     if binding is None or binding.status in (BindingStatus.UNBOUND, BindingStatus.CONFLICTING):
         return MirrorStatus.UNBOUND
     if binding.status is BindingStatus.MISSING:
@@ -180,8 +184,6 @@ def _status(
         return MirrorStatus.HISTORICAL_ORIGINAL_UNAVAILABLE if historical else MirrorStatus.CHANGED
     if not binding.unchanged_since_binding:
         return MirrorStatus.CHANGED
-    if not file_read_granted:
-        return MirrorStatus.RESTRICTED
     return MirrorStatus.AVAILABLE
 
 

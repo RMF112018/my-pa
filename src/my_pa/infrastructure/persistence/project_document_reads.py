@@ -18,10 +18,12 @@ only; source text is never interpreted.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Sequence
 from typing import Any, Final
 
 from sqlalchemy import (
+    TIMESTAMP,
     BigInteger,
     ColumnElement,
     Select,
@@ -42,8 +44,10 @@ from my_pa.contracts.ports import ProjectDocumentReadRepository
 from my_pa.domain.project_documents.catalog import AdmissionRecord, PassageEvidence
 from my_pa.domain.project_documents.content import ObjectStatus
 from my_pa.domain.project_documents.contract import LIVE, PublicationKind
-from my_pa.domain.project_documents.inventory import Presence
+from my_pa.domain.project_documents.inventory import ChangeKind, Presence
 from my_pa.domain.project_documents.reads import (
+    OBSERVED_INSTANT_NAIVE,
+    OBSERVED_INSTANT_ZONED,
     HistoryRow,
     ItemFilters,
     ItemHit,
@@ -54,6 +58,7 @@ from my_pa.domain.project_documents.reads import (
     PassageHit,
     QueryGroup,
     VariantRow,
+    parse_bound,
 )
 from my_pa.infrastructure.persistence.principal_scope import matching_partition_criterion
 from my_pa.infrastructure.persistence.project_documents import (
@@ -119,6 +124,62 @@ def _score(vector: ColumnElement[Any], query: ParsedQuery) -> ColumnElement[Any]
 
 def _int(value: object) -> int | None:
     return value if isinstance(value, int) else None
+
+
+def _instant_of(column: ColumnElement[Any]) -> ColumnElement[Any]:
+    """A stored text instant as `timestamptz` (UTC when zoneless), else NULL.
+
+    The two patterns are the domain's (`OBSERVED_INSTANT_*`), so SQL and the
+    Python `parse_observed_instant` agree on what is an instant; a value that is
+    not one is NULL and never satisfies a bounded filter.
+    """
+    return case(
+        (column.regexp_match(OBSERVED_INSTANT_ZONED), cast(column, TIMESTAMP(timezone=True))),
+        (
+            column.regexp_match(OBSERVED_INSTANT_NAIVE),
+            func.timezone(literal_column("'UTC'"), cast(column, TIMESTAMP(timezone=False))),
+        ),
+        else_=None,
+    )
+
+
+def _modified_between(
+    column: ColumnElement[Any], modified_from: str | None, modified_to: str | None
+) -> list[ColumnElement[bool]]:
+    """Bounded `last_modified_utc` filters, compared as instants (never as text)."""
+    conditions: list[ColumnElement[bool]] = []
+    instant = _instant_of(column)
+    if modified_from is not None:
+        conditions.append(instant >= parse_bound(modified_from, end=False))
+    if modified_to is not None:
+        conditions.append(instant <= parse_bound(modified_to, end=True))
+    return conditions
+
+
+def _field_vectors() -> tuple[ColumnElement[Any], ...]:
+    """The metadata projection's fields as separate vectors (see `_phrase_within_a_field`)."""
+    return (
+        func.to_tsvector(_SIMPLE, func.translate(current.c.item_name, _SPLIT_FROM, _SPLIT_TO)),
+        func.to_tsvector(_SIMPLE, func.translate(current.c.tree_path, _SPLIT_FROM, _SPLIT_TO)),
+        func.to_tsvector(_SIMPLE, func.coalesce(current.c.doc_type, "")),
+        func.to_tsvector(_SIMPLE, func.coalesce(current.c.vendor, "")),
+        func.to_tsvector(_SIMPLE, func.coalesce(current.c.keywords, "")),
+    )
+
+
+def _phrase_within_a_field(query: ParsedQuery) -> list[ColumnElement[bool]]:
+    """Each required phrase must match inside one field.
+
+    `search_document` concatenates the field vectors, which makes the last word
+    of the name adjacent to the first word of the path; the indexed match stays
+    the prefilter and this re-check refuses a phrase spanning that boundary.
+    """
+    conditions: list[ColumnElement[bool]] = []
+    for group in query.required:
+        if len(group.tokens) > 1:
+            phrase = _group_query(group)
+            conditions.append(or_(*(vector.op("@@")(phrase) for vector in _field_vectors())))
+    return conditions
 
 
 def _gaps(value: object) -> tuple[str, ...]:
@@ -287,7 +348,7 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
         if filters.drive_id is not None:
             conditions.append(current.c.drive_id == filters.drive_id)
         if filters.library is not None:
-            conditions.append(current.c.library_side == filters.library)
+            conditions.append(func.lower(current.c.library_side) == filters.library.lower())
         for column, value in (
             (current.c.doc_type, filters.doc_type),
             (current.c.vendor, filters.vendor),
@@ -303,10 +364,11 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
             conditions.append(current.c.enrichment_join.is_not(None))
         elif filters.enrichment == "unenriched":
             conditions.append(current.c.enrichment_join.is_(None))
-        if filters.modified_from is not None:
-            conditions.append(current.c.last_modified_utc >= filters.modified_from)
-        if filters.modified_to is not None:
-            conditions.append(current.c.last_modified_utc <= filters.modified_to)
+        conditions.extend(
+            _modified_between(
+                current.c.last_modified_utc, filters.modified_from, filters.modified_to
+            )
+        )
         return conditions
 
     def ranked_items(
@@ -329,7 +391,10 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
         inner = (
             self._item_select(principal_id, project_id)
             .add_columns(score.label("score"), exact.label("exact"))
-            .where(or_(matched, exact), *self._filters(filters))
+            .where(
+                or_(and_(matched, *_phrase_within_a_field(query)), exact),
+                *self._filters(filters),
+            )
             .subquery()
         )
         conditions: list[ColumnElement[bool]] = []
@@ -386,22 +451,31 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
         ob = content_objects
         base: Select[Any] | None
         if historical:
-            cc = content_current
+            # "Historical" is decided by the item's current INDEX eTag, not by
+            # the CONTENT projection: a version whose eTag is the current one is
+            # never historical, whether or not the projection holds it.
             still_current = (
-                select(cc.c.version_key)
+                select(current.c.item_id)
                 .where(
-                    matching_partition_criterion(cc, ob),
-                    cc.c.project_id == ob.c.project_id,
-                    cc.c.version_key == ob.c.version_key,
+                    matching_partition_criterion(current, ob),
+                    current.c.project_id == ob.c.project_id,
+                    current.c.drive_id == ob.c.drive_id,
+                    current.c.item_id == ob.c.item_id,
+                    current.c.source_etag == ob.c.source_etag,
                 )
                 .exists()
             )
             base = self._historical_passage_select(principal_id, project_id).where(
                 ~still_current, ~self._withheld_item(ob)
             )
+            # Each historical passage is cited by its own version's newest
+            # observation (name and webUrl), not the item's latest.
             base = base.add_columns(
-                ob.c.source_web_url.label("item_web_url"),
-                literal_column("NULL").label("item_name"),
+                func.coalesce(
+                    self._version_observation(ob, "web_url"),
+                    ob.c.source_web_url,
+                ).label("item_web_url"),
+                self._version_observation(ob, "item_name").label("item_name"),
                 literal_column("NULL").label("index_head"),
                 false().label("selected"),
             )
@@ -515,11 +589,48 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
             withheld=bool(row.withheld) or row.presence in WITHHOLD_PRESENCE,
         )
 
-    def item_history(
-        self, principal_id: str, project_id: str, drive_id: str, item_id: str, *, limit: int
-    ) -> list[HistoryRow]:
+    @staticmethod
+    def _version_observation(
+        table: Any,  # noqa: ANN401 - a SQLAlchemy Table
+        column: str,
+    ) -> ColumnElement[Any]:
+        """Column `column` of the newest observation of `table`'s (drive, item, eTag) (correlated).
+
+        `correlate_except(observations, admissions)`: the enclosing historical
+        select joins `admissions` itself, and SQLAlchemy would otherwise
+        auto-correlate this subquery's own FROM away.
+        """
         o, a = observations, admissions
-        statement = (
+        return (
+            select(o.c[column])
+            .select_from(
+                o.join(
+                    a,
+                    and_(
+                        matching_partition_criterion(o, a),
+                        a.c.project_id == o.c.project_id,
+                        a.c.admission_id == o.c.admission_id,
+                    ),
+                )
+            )
+            .where(
+                matching_partition_criterion(o, table),
+                o.c.project_id == table.c.project_id,
+                o.c.drive_id == table.c.drive_id,
+                o.c.item_id == table.c.item_id,
+                o.c.source_etag == table.c.source_etag,
+            )
+            .order_by(a.c.source_observed_utc.desc(), a.c.admission_id.desc())
+            .limit(1)
+            .correlate_except(o, a)
+            .scalar_subquery()
+        )
+
+    def _observation_select(
+        self, principal_id: str, project_id: str, drive_id: str, item_id: str
+    ) -> Select[Any]:
+        o, a = observations, admissions
+        return (
             select(
                 o.c.admission_id,
                 a.c.publication_id,
@@ -550,32 +661,84 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
                 o.c.item_id == item_id,
                 ~self._withheld_item(o),
             )
-            .order_by(a.c.source_observed_utc.desc(), a.c.admission_id.desc())
+        )
+
+    @staticmethod
+    def _history_row(row: Row[Any]) -> HistoryRow:
+        return HistoryRow(
+            admission_id=row.admission_id,
+            publication_id=row.publication_id,
+            admission_state=row.state,
+            source_observed_utc=row.source_observed_utc.isoformat(),
+            source_etag=row.source_etag,
+            item_name=row.item_name,
+            tree_path=row.tree_path,
+            web_url=row.web_url,
+            size_bytes=row.size_bytes,
+            last_modified_utc=row.last_modified_utc,
+            match_status=row.match_status,
+            etag_conflict=row.etag_conflict,
+        )
+
+    def item_history(
+        self, principal_id: str, project_id: str, drive_id: str, item_id: str, *, limit: int
+    ) -> list[HistoryRow]:
+        """The item's newest `limit` distinct versions (change points), newest first.
+
+        A change point is the first observation of a new (eTag, path, name, match
+        status) state; the unchanged generations in between are collapsed before
+        the limit applies, so an old version stays reachable however many
+        unchanged generations followed it.
+        """
+        a = admissions
+        o = observations
+        order = (a.c.source_observed_utc, a.c.admission_id)
+        observed = (
+            self._observation_select(principal_id, project_id, drive_id, item_id)
+            .add_columns(
+                *(
+                    func.lag(column).over(order_by=order).label(f"previous_{column.key}")
+                    for column in (o.c.source_etag, o.c.tree_path, o.c.item_name, o.c.match_status)
+                ),
+                func.row_number().over(order_by=order).label("position"),
+            )
+            .subquery()
+        )
+        changed = or_(
+            observed.c.position == 1,
+            *(
+                observed.c[name].is_distinct_from(observed.c[f"previous_{name}"])
+                for name in ("source_etag", "tree_path", "item_name", "match_status")
+            ),
+        )
+        statement = (
+            select(observed)
+            .where(changed)
+            .order_by(observed.c.source_observed_utc.desc(), observed.c.admission_id.desc())
             .limit(limit)
         )
-        return [
-            HistoryRow(
-                admission_id=row.admission_id,
-                publication_id=row.publication_id,
-                admission_state=row.state,
-                source_observed_utc=row.source_observed_utc.isoformat(),
-                source_etag=row.source_etag,
-                item_name=row.item_name,
-                tree_path=row.tree_path,
-                web_url=row.web_url,
-                size_bytes=row.size_bytes,
-                last_modified_utc=row.last_modified_utc,
-                match_status=row.match_status,
-                etag_conflict=row.etag_conflict,
-            )
-            for row in self._connection.execute(statement)
-        ]
+        return [self._history_row(row) for row in self._connection.execute(statement)]
+
+    def item_version(
+        self, principal_id: str, project_id: str, drive_id: str, item_id: str, source_etag: str
+    ) -> HistoryRow | None:
+        """The newest admitted observation of the item at `source_etag`, if any."""
+        a, o = admissions, observations
+        row = self._connection.execute(
+            self._observation_select(principal_id, project_id, drive_id, item_id)
+            .where(o.c.source_etag == source_etag)
+            .order_by(a.c.source_observed_utc.desc(), a.c.admission_id.desc())
+            .limit(1)
+        ).first()
+        return None if row is None else self._history_row(row)
 
     def item_variants(
         self, principal_id: str, project_id: str, drive_id: str, item_id: str
     ) -> list[VariantRow]:
         ob, s, a = content_objects, states, admissions
-        enabled = self._content_enabled(principal_id, project_id)
+        if not self._content_enabled(principal_id, project_id):
+            # A disabled kind lists no variant (no digest, no passage count).
+            return []
         cc = content_current
         current_row = (
             select(cc.c.selected)
@@ -642,8 +805,8 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
                 passage_count=int(row.passage_count),
                 content_publication_id=row.publication_id,
                 source_verified_utc=row.source_verified_utc.isoformat(),
-                current=enabled and row.selected is not None,
-                selected=enabled and bool(row.selected),
+                current=row.selected is not None,
+                selected=bool(row.selected),
             )
             for row in self._connection.execute(statement)
         ]
@@ -671,6 +834,21 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
                 passages.c.ordinal
             )
             return [_passage_evidence(row) for row in self._connection.execute(statement)]
+        # A version the CONTENT projection holds as current is read through the
+        # current select (current labels and INDEX head), selected or not.
+        current_base = self._current_passage_select(
+            principal_id, project_id, drive_id=drive_id, item_id=item_id, selected_only=False
+        )
+        if current_base is None:
+            return []
+        current_rows = self._connection.execute(
+            current_base.where(
+                content_current.c.version_key == version_key,
+                passages.c.locator.in_(list(locators)),
+            ).order_by(passages.c.ordinal)
+        ).all()
+        if current_rows:
+            return [_passage_evidence(row) for row in current_rows]
         ob = content_objects
         statement = (
             self._historical_passage_select(principal_id, project_id)
@@ -688,9 +866,15 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
     # --- changes and coverage ---------------------------------------------------
 
     def generation_items(
-        self, principal_id: str, project_id: str, admission_id: str
+        self,
+        principal_id: str,
+        project_id: str,
+        admission_id: str,
+        keys: Sequence[tuple[str, str]] | None = None,
     ) -> dict[tuple[str, str], ObservedItem]:
         o = observations
+        if keys is not None and not keys:
+            return {}
         statement = select(
             o.c.drive_id,
             o.c.item_id,
@@ -704,6 +888,10 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
             o.c.last_modified_utc,
             o.c.web_url,
         ).where(self._mine(o, principal_id, project_id), o.c.admission_id == admission_id)
+        if keys is not None:
+            statement = statement.where(
+                tuple_(o.c.drive_id, o.c.item_id).in_([tuple(key) for key in keys])
+            )
         return {
             (row.drive_id, row.item_id): ObservedItem(
                 side=row.library_side,
@@ -719,19 +907,216 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
             for row in self._connection.execute(statement)
         }
 
-    def withheld_items(self, principal_id: str, project_id: str) -> frozenset[tuple[str, str]]:
-        sticky = self._connection.execute(
-            select(items.c.drive_id, items.c.item_id).where(
+    def admission_before(
+        self, principal_id: str, project_id: str, kind: PublicationKind, admission_id: str
+    ) -> str | None:
+        """The activated `kind` admission observed immediately before `admission_id`."""
+        a = admissions
+        target = self._connection.execute(
+            select(a.c.source_observed_utc, a.c.admission_id).where(
+                self._mine(a, principal_id, project_id),
+                a.c.kind == kind.value,
+                a.c.admission_id == admission_id,
+            )
+        ).first()
+        if target is None:
+            return None
+        value = self._connection.execute(
+            select(a.c.admission_id)
+            .where(
+                self._mine(a, principal_id, project_id),
+                a.c.kind == kind.value,
+                a.c.activated_at.is_not(None),
+                tuple_(a.c.source_observed_utc, a.c.admission_id)
+                < tuple_(literal(target.source_observed_utc), literal(target.admission_id)),
+            )
+            .order_by(a.c.source_observed_utc.desc(), a.c.admission_id.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        return value if isinstance(value, str) else None
+
+    def _generation_pair(
+        self,
+        principal_id: str,
+        project_id: str,
+        from_admission_id: str,
+        to_admission_id: str,
+        *,
+        drive_id: str | None,
+        library: str | None,
+        modified_from: str | None,
+        modified_to: str | None,
+    ) -> tuple[Any, Any, list[ColumnElement[bool]], ColumnElement[str], ColumnElement[str]]:
+        """Both generations' rows full-outer-joined per (drive, item), and the shared filters.
+
+        The candidate predicate is a superset of what `diff_generations` reports
+        (either side live and the pair not identical on live, eTag, size and
+        path); the exact events are still the PDI-1 diff's, of the page's keys.
+        """
+        o = observations
+        columns = (
+            o.c.drive_id,
+            o.c.item_id,
+            o.c.library_side,
+            o.c.item_kind,
+            o.c.match_status,
+            o.c.source_etag,
+            o.c.size_bytes,
+            o.c.tree_path,
+            o.c.last_modified_utc,
+        )
+        before = (
+            select(*columns)
+            .where(self._mine(o, principal_id, project_id), o.c.admission_id == from_admission_id)
+            .subquery("before_generation")
+        )
+        after = (
+            select(*columns)
+            .where(self._mine(o, principal_id, project_id), o.c.admission_id == to_admission_id)
+            .subquery("after_generation")
+        )
+        drive = func.coalesce(after.c.drive_id, before.c.drive_id)
+        item = func.coalesce(after.c.item_id, before.c.item_id)
+        was = before.c.match_status == LIVE
+        now = after.c.match_status == LIVE
+        identical = and_(
+            was,
+            now,
+            before.c.source_etag == after.c.source_etag,
+            before.c.size_bytes == after.c.size_bytes,
+            before.c.tree_path == after.c.tree_path,
+        )
+        side = case((now, after.c.library_side), else_=before.c.library_side)
+        shown_modified = case(
+            (after.c.drive_id.is_not(None), after.c.last_modified_utc),
+            else_=before.c.last_modified_utc,
+        )
+        withheld = or_(
+            select(items.c.item_id)
+            .where(
                 self._mine(items, principal_id, project_id),
+                items.c.drive_id == drive,
+                items.c.item_id == item,
                 items.c.presence.in_(sorted(WITHHOLD_PRESENCE)),
             )
-        ).all()
-        producer = self._connection.execute(
-            select(content_withheld.c.drive_id, content_withheld.c.item_id).where(
-                self._mine(content_withheld, principal_id, project_id)
+            .exists(),
+            select(content_withheld.c.item_id)
+            .where(
+                self._mine(content_withheld, principal_id, project_id),
+                content_withheld.c.drive_id == drive,
+                content_withheld.c.item_id == item,
             )
-        ).all()
-        return frozenset((row.drive_id, row.item_id) for row in (*sticky, *producer))
+            .exists(),
+        )
+        conditions: list[ColumnElement[bool]] = [
+            or_(func.coalesce(was, false()), func.coalesce(now, false())),
+            ~func.coalesce(identical, false()),
+            ~withheld,
+        ]
+        if drive_id is not None:
+            conditions.append(drive == drive_id)
+        if library is not None:
+            conditions.append(func.lower(side) == library.lower())
+        conditions.extend(_modified_between(shown_modified, modified_from, modified_to))
+        joined = before.join(
+            after,
+            and_(before.c.drive_id == after.c.drive_id, before.c.item_id == after.c.item_id),
+            full=True,
+        )
+        return joined, (before, after), conditions, drive, item
+
+    def changed_item_keys(
+        self,
+        principal_id: str,
+        project_id: str,
+        from_admission_id: str,
+        to_admission_id: str,
+        *,
+        drive_id: str | None,
+        library: str | None,
+        modified_from: str | None,
+        modified_to: str | None,
+        at_or_after: tuple[str, str] | None,
+        limit: int,
+    ) -> list[tuple[str, str]]:
+        """At most `limit` candidate changed keys in (drive, item) order, keyset paged."""
+        joined, _, conditions, drive, item = self._generation_pair(
+            principal_id,
+            project_id,
+            from_admission_id,
+            to_admission_id,
+            drive_id=drive_id,
+            library=library,
+            modified_from=modified_from,
+            modified_to=modified_to,
+        )
+        if at_or_after is not None:
+            conditions.append(
+                tuple_(drive, item) >= tuple_(literal(at_or_after[0]), literal(at_or_after[1]))
+            )
+        statement = (
+            select(drive.label("drive_id"), item.label("item_id"))
+            .select_from(joined)
+            .where(*conditions)
+            .order_by(drive, item)
+            .limit(limit)
+        )
+        return [(row.drive_id, row.item_id) for row in self._connection.execute(statement)]
+
+    def change_counts(
+        self,
+        principal_id: str,
+        project_id: str,
+        from_admission_id: str,
+        to_admission_id: str,
+        *,
+        drive_id: str | None,
+        library: str | None,
+        modified_from: str | None,
+        modified_to: str | None,
+    ) -> dict[str, int]:
+        """Event counts per kind, aggregated in SQL (the PDI-1 diff's rules, restated).
+
+        `tests/database/test_project_document_reads.py` proves these equal the
+        events every page of the diff emits.
+        """
+        joined, (before, after), conditions, _, _ = self._generation_pair(
+            principal_id,
+            project_id,
+            from_admission_id,
+            to_admission_id,
+            drive_id=drive_id,
+            library=library,
+            modified_from=modified_from,
+            modified_to=modified_to,
+        )
+        was = func.coalesce(before.c.match_status == LIVE, false())
+        now = func.coalesce(after.c.match_status == LIVE, false())
+        both = and_(was, now)
+        rules: dict[ChangeKind, ColumnElement[bool]] = {
+            ChangeKind.ADDED: and_(now, ~was),
+            ChangeKind.NOT_OBSERVED: and_(was, ~now),
+            ChangeKind.ETAG_CHANGED: and_(both, before.c.source_etag != after.c.source_etag),
+            ChangeKind.ETAG_CONFLICT: and_(
+                both,
+                before.c.source_etag == after.c.source_etag,
+                after.c.item_kind == "file",
+                after.c.source_etag != "",
+                before.c.size_bytes != after.c.size_bytes,
+            ),
+            ChangeKind.PATH_MOVED: and_(both, before.c.tree_path != after.c.tree_path),
+        }
+        row = self._connection.execute(
+            select(*(func.count().filter(rule).label(kind.value) for kind, rule in rules.items()))
+            .select_from(joined)
+            .where(*conditions)
+        ).one()
+        counts: Counter[str] = Counter()
+        for kind in rules:
+            value = int(row._mapping[kind.value])
+            if value:
+                counts[kind.value] = value
+        return dict(counts)
 
     def library_coverage(self, principal_id: str, project_id: str) -> list[LibraryCoverage]:
         guard = self._current_guard(principal_id, project_id)

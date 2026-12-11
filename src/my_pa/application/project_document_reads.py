@@ -40,7 +40,6 @@ interpreted.
 from __future__ import annotations
 
 import re
-from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -65,6 +64,7 @@ from my_pa.domain.project_documents.citation import document_citation, passage_c
 from my_pa.domain.project_documents.content import HISTORICAL
 from my_pa.domain.project_documents.contract import PublicationKind
 from my_pa.domain.project_documents.inventory import (
+    Change,
     ChangeKind,
     ItemVersion,
     diff_generations,
@@ -165,6 +165,11 @@ _FAMILY_ID: Final = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
 _VERSION_KEY: Final = re.compile(r"\Av_[0-9a-f]{64}\Z")
 _INDEX_PUBLICATION: Final = re.compile(r"\Aidx_[0-9a-f]{64}\Z")
 _EXTENSION: Final = re.compile(r"\A[a-z0-9]{1,10}\Z")
+#: `changes`: candidate keys fetched per store round trip, and at most this many
+#: keys scanned per call; a page that reaches the bound resumes by cursor.
+CHANGES_KEY_BATCH: Final = 200
+CHANGES_SCAN_KEYS: Final = 2000
+
 _INSTANT: Final = re.compile(
     r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]{1,6})?)?Z?)?\Z"
 )
@@ -948,7 +953,7 @@ class ProjectDocumentReads:
         registered = not withheld and self._mirror_registered(project_id)
         binding = (
             self._mirror.mirror_binding(self._principal, project_id, drive_id, item_id)
-            if registered
+            if registered and self._file_read
             else None
         )
         return mirror_block(
@@ -1146,8 +1151,13 @@ class ProjectDocumentReads:
                     "current_eligibility": Eligibility.CURRENT_EXACT_VERSION.value,
                 }
             else:
-                seen = next(
-                    (row for row in history if row.source_etag == request.source_etag), None
+                # Its own scoped lookup: never limited to the history window.
+                seen = repository.item_version(
+                    self._principal,
+                    request.project_id,
+                    request.drive_id,
+                    request.item_id,
+                    request.source_etag,
                 )
                 if seen is None:
                     raise NotFoundError(SafeDetail.SOURCE_ETAG)
@@ -1165,11 +1175,16 @@ class ProjectDocumentReads:
                     "observed_modified_utc": seen.last_modified_utc or None,
                     "source_observed_utc": seen.source_observed_utc,
                 }
+        # A disabled CONTENT kind serves no captured text and no variant, current
+        # or historical: a request for passages or a version says so explicitly.
+        content_blocked = (
+            _availability(status, PublicationKind.CONTENT) is Explanation.PERMISSION_UNAVAILABLE
+        )
         variants = repository.item_variants(
             self._principal, request.project_id, request.drive_id, request.item_id
         )
         passages: list[dict[str, object]] = []
-        if request.locators:
+        if request.locators and not content_blocked:
             if request.version_key is not None and request.version_key not in {
                 variant.version_key for variant in variants
             }:
@@ -1183,15 +1198,24 @@ class ProjectDocumentReads:
                 locators=request.locators,
             )
             # Each passage is cited by the version it was captured from: the
-            # current observation, else the newest admitted one with its eTag.
-            observed: dict[str, tuple[str | None, str | None]] = {
-                row.source_etag: (row.web_url, row.item_name) for row in reversed(history)
-            }
+            # current observation, else that eTag's own newest admitted one.
+            observed: dict[str, tuple[str | None, str | None]] = {}
             if current is not None:
                 observed[current.source_etag] = (current.web_url, current.item_name)
             passages = []
             for passage in located:
-                url, name = observed.get(passage.source_etag, latest)
+                if passage.source_etag not in observed:
+                    own = repository.item_version(
+                        self._principal,
+                        request.project_id,
+                        request.drive_id,
+                        request.item_id,
+                        passage.source_etag,
+                    )
+                    observed[passage.source_etag] = (
+                        (own.web_url, own.item_name) if own is not None else latest
+                    )
+                url, name = observed[passage.source_etag]
                 passages.append(
                     {
                         **_evidence_payload(passage, request.excerpt_chars, web_url=url, name=name),
@@ -1227,6 +1251,9 @@ class ProjectDocumentReads:
                 requested_etag=request.source_etag,
             ),
             "content": {
+                "availability": (
+                    Explanation.PERMISSION_UNAVAILABLE.value if content_blocked else "available"
+                ),
                 "variants": [
                     {
                         "version_key": variant.version_key,
@@ -1280,7 +1307,11 @@ class ProjectDocumentReads:
                 else None
             ),
             "explanation": (
-                Explanation.MATCHED if current is not None else Explanation.NO_MATCH
+                Explanation.PERMISSION_UNAVAILABLE
+                if content_blocked and (request.locators or request.version_key is not None)
+                else Explanation.MATCHED
+                if current is not None
+                else Explanation.NO_MATCH
             ).value,
         }
 
@@ -1469,7 +1500,14 @@ class ProjectDocumentReads:
                 self._principal, request.project_id, PublicationKind.INDEX
             )
         else:
-            from_id = None
+            # Only `to`: the diff into it, from the admission immediately before it.
+            from_id = (
+                None
+                if to_id is None
+                else repository.admission_before(
+                    self._principal, request.project_id, PublicationKind.INDEX, to_id
+                )
+            )
         limitations = [
             "observed_generation_diff_not_exhaustive_audit",
             "not_observed_is_not_deletion",
@@ -1489,6 +1527,7 @@ class ProjectDocumentReads:
                 "events": [],
                 "counts": {},
                 "explanation": explanation.value,
+                "warnings": [],
                 "cursor_state": None,
                 "next_cursor": None,
             }
@@ -1512,12 +1551,33 @@ class ProjectDocumentReads:
         }
         if stale:
             return {**self._stale_page({**base, **lineage}, "events"), "counts": {}}
-        target = repository.generation_items(self._principal, request.project_id, to_id)
-        baseline = (
-            None
-            if from_id is None
-            else repository.generation_items(self._principal, request.project_id, from_id)
-        )
+        explanation, warnings = _explain(0, status, (PublicationKind.INDEX,), content=False)
+        if from_id is None:
+            # A first generation has no baseline: nothing is reported as changed.
+            return {
+                **base,
+                **lineage,
+                "baseline_only": True,
+                "events": [],
+                "counts": {},
+                "explanation": explanation.value,
+                "warnings": warnings,
+                "cursor_state": None,
+                "next_cursor": None,
+            }
+        rank = {kind: position for position, kind in enumerate(ChangeKind)}
+        resume: tuple[str, str, int] | None = None
+        if cursor is not None:
+            drive, item, position = cursor.position
+            if not (isinstance(drive, str) and isinstance(item, str) and isinstance(position, int)):
+                raise InvalidRequestError(SafeDetail.CURSOR)
+            resume = (drive, item, position)
+        filters = {
+            "drive_id": request.drive_id,
+            "library": request.library,
+            "modified_from": request.modified_from,
+            "modified_to": request.modified_to,
+        }
 
         def versions(
             observed: Mapping[tuple[str, str], ObservedItem],
@@ -1534,41 +1594,54 @@ class ProjectDocumentReads:
                 for key, row in observed.items()
             }
 
-        diff = diff_generations(None if baseline is None else versions(baseline), versions(target))
-        withheld = repository.withheld_items(self._principal, request.project_id)
-        rank = {kind: position for position, kind in enumerate(ChangeKind)}
-        events = []
-        for change in diff.changes:
-            key = (change.drive_id, change.item_id)
-            if key in withheld:
-                continue
-            if request.kinds is not None and change.kind.value not in request.kinds:
-                continue
-            if request.drive_id is not None and change.drive_id != request.drive_id:
-                continue
-            if request.library is not None and change.side != request.library:
-                continue
-            before = None if baseline is None else baseline.get(key)
-            after = target.get(key)
-            shown = after if after is not None else before
-            modified = "" if shown is None else shown.last_modified_utc
-            if request.modified_from is not None and modified < request.modified_from:
-                continue
-            if request.modified_to is not None and modified > request.modified_to:
-                continue
-            events.append((change, before, after))
-        events.sort(key=lambda event: (event[0].drive_id, event[0].item_id, rank[event[0].kind]))
-        counts = Counter(event[0].kind.value for event in events)
-        if cursor is not None:
-            drive, item, position = cursor.position
-            if not (isinstance(drive, str) and isinstance(item, str) and isinstance(position, int)):
-                raise InvalidRequestError(SafeDetail.CURSOR)
-            events = [
-                event
-                for event in events
-                if (event[0].drive_id, event[0].item_id, rank[event[0].kind])
-                > (drive, item, position)
-            ]
+        # Bounded work per page: candidate keys are keyset paged in the store
+        # (at most CHANGES_SCAN_KEYS per call); only those keys' rows are loaded
+        # and run through the PDI-1 diff.
+        events: list[tuple[Change, ObservedItem | None, ObservedItem | None]] = []
+        at_or_after = None if resume is None else (resume[0], resume[1])
+        # A key already fully emitted (or scanned) is skipped, never re-counted;
+        # a cursor that stopped inside a key's events re-reads that key.
+        previous_last: tuple[str, str] | None = (
+            None if resume is None or resume[2] < len(rank) else (resume[0], resume[1])
+        )
+        scanned = 0
+        exhausted = False
+        while len(events) <= request.limit and scanned < CHANGES_SCAN_KEYS:
+            wanted = CHANGES_KEY_BATCH + (0 if previous_last is None else 1)
+            batch = repository.changed_item_keys(
+                self._principal,
+                request.project_id,
+                from_id,
+                to_id,
+                **filters,
+                at_or_after=at_or_after,
+                limit=wanted,
+            )
+            fresh = [key for key in batch if key != previous_last]
+            if not fresh:
+                exhausted = True
+                break
+            scanned += len(fresh)
+            baseline = repository.generation_items(
+                self._principal, request.project_id, from_id, fresh
+            )
+            target = repository.generation_items(self._principal, request.project_id, to_id, fresh)
+            diff = diff_generations(versions(baseline), versions(target))
+            for change in sorted(
+                diff.changes, key=lambda found: (found.drive_id, found.item_id, rank[found.kind])
+            ):
+                spot = (change.drive_id, change.item_id, rank[change.kind])
+                if resume is not None and spot <= resume:
+                    continue
+                if request.kinds is not None and change.kind.value not in request.kinds:
+                    continue
+                key = (change.drive_id, change.item_id)
+                events.append((change, baseline.get(key), target.get(key)))
+            previous_last = fresh[-1]
+            at_or_after = previous_last
+            if len(batch) < wanted:
+                exhausted = True
+                break
         page = events[: request.limit]
         next_cursor = None
         if len(events) > request.limit:
@@ -1576,11 +1649,29 @@ class ProjectDocumentReads:
             next_cursor = encode_cursor(
                 ReadCursor(binding, scope, (last.drive_id, last.item_id, rank[last.kind]))
             )
-        explanation = Explanation.MATCHED if page else Explanation.NO_MATCH
+        elif not exhausted and previous_last is not None:
+            # The scan bound was reached first: resume after the last scanned key.
+            next_cursor = encode_cursor(
+                ReadCursor(binding, scope, (previous_last[0], previous_last[1], len(rank)))
+            )
+            warnings.append("changes_scan_bounded")
+        counts: dict[str, int] | None = None
+        if cursor is None:
+            counts = {
+                kind: count
+                for kind, count in repository.change_counts(
+                    self._principal, request.project_id, from_id, to_id, **filters
+                ).items()
+                if request.kinds is None or kind in request.kinds
+            }
+        if page:
+            explanation = Explanation.MATCHED
+        elif next_cursor is not None:
+            explanation = Explanation.PARTIAL_COVERAGE
         return {
             **base,
             **lineage,
-            "baseline_only": diff.baseline_only,
+            "baseline_only": False,
             "events": [
                 {
                     "kind": change.kind.value,
@@ -1596,8 +1687,10 @@ class ProjectDocumentReads:
                 }
                 for change, before, after in page
             ],
-            "counts": dict(sorted(counts.items())),
+            # Counted once, on the first page (continuations carry `null`).
+            "counts": None if counts is None else dict(sorted(counts.items())),
             "explanation": explanation.value,
+            "warnings": warnings,
             "cursor_state": None,
             "next_cursor": next_cursor,
         }

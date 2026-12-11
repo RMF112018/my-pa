@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import json
+from collections import Counter
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,6 +19,7 @@ from typing import Any, Final
 import pytest
 from sqlalchemy import Engine
 
+from my_pa.application import project_document_reads as reads_module
 from my_pa.application.errors import (
     ApplicationError,
     ConflictError,
@@ -892,3 +894,248 @@ def test_a_changed_or_withheld_item_has_no_available_original(scene: Scene) -> N
     withheld = _call(scene, "read", current, mirror=mirror)["original_mirror"]
     assert withheld["status"] == "revoked"
     assert withheld["binding_status"] is None
+
+
+# --- corrective cycle 1 ---------------------------------------------------------------------
+
+SITE: Final = samples.SITE_URL
+
+
+def _move_e1(scene: Scene, *, renamed: bool = False) -> tuple[Item, ...]:
+    """Advance INDEX so E-1 is at `etag-e1b` (optionally under a new name and webUrl)."""
+    moved = (
+        Item("E-1", "Team/Bids/Electrical leveling v2.pdf", "etag-e1b", url=f"{SITE}/E-1-v2")
+        if renamed
+        else Item("E-1", "Team/Bids/Electrical bid leveling.pdf", "etag-e1b")
+    )
+    team = tuple(moved if i.item_id == "E-1" else i for i in TEAM_ITEMS)
+    newer = scene.project.index(two_libraries(team, SHARED_ITEMS), observed="2026-12-05T00:00:00Z")
+    scene.project.point(INDEX, newer)
+    assert scene.settle()["index_admitted"] == 1
+    return team
+
+
+def _first_version_key(scene: Scene) -> str:
+    key: str = _read(scene, TEAM, "E-1")["content"]["variants"][0]["version_key"]
+    return key
+
+
+def test_disabled_content_serves_no_historical_text_or_variant(scene: Scene) -> None:
+    """HIGH 1: a disabled CONTENT kind serves nothing captured, current or historical."""
+    _ready(scene)
+    first = _first_version_key(scene)
+    _move_e1(scene)
+    assert _content(scene, "switchgear", versions="historical")["hits"]
+    scene.service.set_enabled(PRINCIPAL, scene.project_id, CONTENT, enabled=False)
+    for versions in ("current", "historical"):
+        answer = _content(scene, "switchgear", versions=versions)
+        assert answer["hits"] == []
+        assert answer["explanation"] == "permission_unavailable"
+    read = _read(scene, TEAM, "E-1", version_key=first, locators=["page:1"])
+    assert read["passages"] == []
+    assert read["content"]["variants"] == []
+    assert read["content"]["availability"] == "permission_unavailable"
+    assert read["explanation"] == "permission_unavailable"
+    assert read["missing_locators"] == ["page:1"]
+    # Metadata stays readable.
+    assert read["current"]["source_etag"] == "etag-e1b"
+    current = _read(scene, TEAM, "P-1", locators=["page:1"])
+    assert current["passages"] == [] and current["explanation"] == "permission_unavailable"
+    # Re-enabled: only the version whose eTag left the INDEX is historical.
+    scene.service.set_enabled(PRINCIPAL, scene.project_id, CONTENT, enabled=True)
+    history = _content(scene, "switchgear", versions="historical")["hits"]
+    assert {(hit["item_id"], hit["source_etag"]) for hit in history} == {("E-1", "etag-e1")}
+
+
+def test_the_current_variant_by_version_key_is_labelled_current(scene: Scene) -> None:
+    """MEDIUM 3: a current variant named by key keeps its current labels."""
+    idx = _ready(scene)
+    key = _first_version_key(scene)
+    passage = _read(scene, TEAM, "E-1", version_key=key, locators=["page:1"])["passages"][0]
+    assert passage["evidence_kind"] == "source_passage_as_captured"
+    assert passage["current_eligibility"] != "historical"
+    assert passage["index_publication_id"] == idx
+    # After the INDEX moves on, the same key is historical.
+    _move_e1(scene)
+    old = _read(scene, TEAM, "E-1", version_key=key, locators=["page:1"])["passages"][0]
+    assert old["evidence_kind"] == "historical"
+    assert old["index_publication_id"] is None
+
+
+def test_old_versions_stay_reachable_past_many_unchanged_generations(scene: Scene) -> None:
+    """MEDIUM 2: history is distinct versions; an old eTag has its own lookup."""
+    _ready(scene)
+    key = _first_version_key(scene)
+    team = _move_e1(scene, renamed=True)
+    for day in range(6, 28):
+        bumped = tuple(
+            Item(i.item_id, i.path, f"etag-d1-{day}") if i.item_id == "D-1" else i for i in team
+        )
+        generation = scene.project.index(
+            two_libraries(bumped, SHARED_ITEMS), observed=f"2026-12-{day:02d}T00:00:00Z"
+        )
+        scene.project.point(INDEX, generation)
+        assert scene.settle()["index_admitted"] == 1
+    read = _read(scene, TEAM, "E-1", include_history=True)
+    assert [row["source_etag"] for row in read["history"]] == ["etag-e1b", "etag-e1"]
+    assert len(_read(scene, TEAM, "D-1", include_history=True)["history"]) == 20
+    old = _read(scene, TEAM, "E-1", source_etag="etag-e1")["version"]
+    assert old["name"] == "Electrical bid leveling.pdf"
+    assert old["citation"] == f"[file: {SITE}/E-1]"
+    # Each historical passage cites its own version, not the item's latest.
+    passage = _read(scene, TEAM, "E-1", version_key=key, locators=["page:1"])["passages"][0]
+    assert passage["citation"] == f"[file: {SITE}/E-1 | page:1]"
+    hit = _content(scene, "switchgear", versions="historical")["hits"][0]
+    assert (hit["name"], hit["web_url"]) == ("Electrical bid leveling.pdf", f"{SITE}/E-1")
+    assert hit["citation"] == f"[file: {SITE}/E-1 | page:1]"
+    assert _read(scene, TEAM, "E-1")["item"]["citation"] == f"[file: {SITE}/E-1-v2]"
+
+
+def test_modified_filters_compare_instants_and_a_date_only_end_covers_the_day(
+    scene: Scene,
+) -> None:
+    """LOW 5: never a string compare."""
+    team = tuple(
+        Item(i.item_id, i.path, i.etag, kind=i.kind, modified="2026-12-04T05:00:00Z")
+        if i.item_id == "D-1"
+        else i
+        for i in TEAM_ITEMS
+    )
+    idx = scene.project.index(two_libraries(team, SHARED_ITEMS), observed="2026-12-01T00:00:00Z")
+    scene.project.point(INDEX, idx)
+    scene.register(enable=ALL)
+    scene.settle()
+    # Every other file is modified 2026-12-01T00:00:00Z: a date-only end includes that day.
+    assert "Electrical bid leveling.pdf" in _names(_search(scene, "pdf", modified_to="2026-12-01"))
+    assert _search(scene, "pdf", modified_to="2026-11-30")["hits"] == []
+    # "…T05:00Z" is the stored "…T05:00:00Z".
+    assert _names(_search(scene, "pdf", modified_from="2026-12-04T05:00Z")) == ["Site drawing.pdf"]
+    assert _search(scene, "pdf", modified_from="2026-12-04T05:01Z")["hits"] == []
+
+
+def test_library_filters_ignore_case_and_phrases_stay_inside_one_field(scene: Scene) -> None:
+    _ready(scene)
+    assert _names(_search(scene, "letter", library="shared")) == ["Letter.docx"]
+    assert _names(_search(scene, "letter", library="Shared")) == ["Letter.docx"]
+    # The name's last word is adjacent to the path's first word in the combined
+    # vector; a phrase across that boundary is not a match.
+    assert _search(scene, "pdf-team")["hits"] == []
+    assert "Mechanical bid leveling.pdf" in _names(_search(scene, "mechanical-bid"))
+
+
+def _changed_world(scene: Scene) -> tuple[str, str, tuple[Item, ...], tuple[Item, ...]]:
+    first = _ready(scene)
+    team = (
+        *(
+            Item("E-1", "Team/Bids/Electrical leveling final.pdf", "etag-e1b")
+            if i.item_id == "E-1"
+            else Item(i.item_id, i.path, "etag-d1b", modified="2026-12-04T05:00:00Z")
+            if i.item_id == "D-1"
+            else i
+            for i in TEAM_ITEMS
+            if i.item_id != "G-2"
+        ),
+        Item("N-1", "Team/New file.pdf", "etag-n1"),
+    )
+    shared = tuple(
+        Item(i.item_id, i.path, "etag-s1b") if i.item_id == "S-1" else i for i in SHARED_ITEMS
+    )
+    second = scene.project.index(two_libraries(team, shared), observed="2026-12-05T00:00:00Z")
+    scene.project.point(INDEX, second)
+    assert scene.settle()["index_admitted"] == 1
+    return first, second, team, shared
+
+
+EXPECTED_CHANGES: Final = {
+    ("E-1", "etag_changed"),
+    ("E-1", "path_moved"),
+    ("D-1", "etag_changed"),
+    ("G-2", "not_observed"),
+    ("N-1", "added"),
+    ("S-1", "etag_changed"),
+}
+
+
+def _all_changes(scene: Scene, **fields: object) -> tuple[list[tuple[str, str]], Any]:
+    request = ChangesRequest.build(project_id=scene.project_id, **fields)
+    first = _call(scene, "changes", request)
+    seen = [(e["item_id"], e["kind"]) for e in first["events"]]
+    page = first
+    for _ in range(50):
+        if page["next_cursor"] is None:
+            break
+        request = ChangesRequest.build(
+            project_id=scene.project_id, cursor=page["next_cursor"], **fields
+        )
+        page = _call(scene, "changes", request)
+        assert page["counts"] is None
+        seen.extend((e["item_id"], e["kind"]) for e in page["events"])
+    return seen, first
+
+
+def test_changes_from_to_filters_paging_and_counts(scene: Scene) -> None:
+    """8: explicit from+to, `to` alone, library and time filters, paging, counts."""
+    first, second, _, _ = _changed_world(scene)
+    explicit = _call(
+        scene,
+        "changes",
+        ChangesRequest.build(
+            project_id=scene.project_id, from_publication_id=first, to_publication_id=second
+        ),
+    )
+    assert {(e["item_id"], e["kind"]) for e in explicit["events"]} == EXPECTED_CHANGES
+    # `to` alone diffs against the admission immediately before it, not a baseline.
+    only_to = _call(
+        scene,
+        "changes",
+        ChangesRequest.build(project_id=scene.project_id, to_publication_id=second),
+    )
+    assert only_to["baseline_only"] is False
+    assert only_to["from_publication_id"] == first
+    assert {(e["item_id"], e["kind"]) for e in only_to["events"]} == EXPECTED_CHANGES
+    # One event per page: the pages partition the diff, and the first page's
+    # counts (aggregated in SQL) equal what the pages emit.
+    paged, head = _all_changes(scene, limit=1)
+    assert len(paged) == len(set(paged)) and set(paged) == EXPECTED_CHANGES
+    assert head["counts"] == dict(sorted(Counter(kind for _, kind in paged).items()))
+    # Library (any case) and time filters, both in the page and in the counts.
+    shared, head = _all_changes(scene, library="shared")
+    assert shared == [("S-1", "etag_changed")] and head["counts"] == {"etag_changed": 1}
+    late, head = _all_changes(scene, modified_from="2026-12-04T05:00Z")
+    assert late == [("D-1", "etag_changed")] and head["counts"] == {"etag_changed": 1}
+    early, _ = _all_changes(scene, modified_to="2026-12-01")
+    assert set(early) == EXPECTED_CHANGES - {("D-1", "etag_changed")}
+    kinds, head = _all_changes(scene, kinds=["path_moved"])
+    assert kinds == [("E-1", "path_moved")] and head["counts"] == {"path_moved": 1}
+
+
+def test_changes_cursors_go_stale_and_the_scan_is_bounded(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, _, team, shared = _changed_world(scene)
+    page = _call(scene, "changes", ChangesRequest.build(project_id=scene.project_id, limit=1))
+    token = page["next_cursor"]
+    assert token is not None
+    # Bounded work: one key per round trip and per call. A call that reaches the
+    # bound before filling its page resumes by cursor, never loses an event.
+    monkeypatch.setattr(reads_module, "CHANGES_KEY_BATCH", 1)
+    monkeypatch.setattr(reads_module, "CHANGES_SCAN_KEYS", 1)
+    bounded, _ = _all_changes(scene, kinds=["added"])
+    assert bounded == [("N-1", "added")]
+    partial = _call(
+        scene, "changes", ChangesRequest.build(project_id=scene.project_id, kinds=["added"])
+    )
+    assert partial["events"] == [] and partial["explanation"] == "partial_coverage"
+    assert "changes_scan_bounded" in partial["warnings"]
+    monkeypatch.undo()
+    # A newer INDEX: the old cursor is stale.
+    bumped = tuple(Item(i.item_id, i.path, "etag-r1c") if i.item_id == "R-1" else i for i in team)
+    newer = scene.project.index(two_libraries(bumped, shared), observed="2026-12-06T00:00:00Z")
+    scene.project.point(INDEX, newer)
+    assert scene.settle()["index_admitted"] == 1
+    stale = _call(
+        scene,
+        "changes",
+        ChangesRequest.build(project_id=scene.project_id, limit=1, cursor=token),
+    )
+    assert stale["events"] == [] and stale["cursor_state"] == "stale_cursor"

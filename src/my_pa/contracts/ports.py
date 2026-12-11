@@ -6922,6 +6922,14 @@ class ProjectDocumentReadRepository(ABC):
     def item_history(
         self, principal_id: str, project_id: str, drive_id: str, item_id: str, *, limit: int
     ) -> list[ProjectDocumentHistoryRow]:
+        """The newest `limit` distinct versions (change points), newest first."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def item_version(
+        self, principal_id: str, project_id: str, drive_id: str, item_id: str, source_etag: str
+    ) -> ProjectDocumentHistoryRow | None:
+        """The newest admitted observation of the item at `source_etag` (unwindowed)."""
         raise NotImplementedError
 
     @abstractmethod
@@ -6942,20 +6950,61 @@ class ProjectDocumentReadRepository(ABC):
         version_key: str | None,
         locators: Sequence[str],
     ) -> list[ProjectDocumentPassage]:
-        """The named passages of the selected current variant (`version_key` `None`)
-        or of one valid, unwithheld object of this item (labelled historical)."""
+        """The named passages of the selected current variant (`version_key` `None`),
+        of a current variant by its key (current labels), or of one valid,
+        unwithheld historical object of this item. Nothing while CONTENT is disabled."""
         raise NotImplementedError
 
     @abstractmethod
     def generation_items(
-        self, principal_id: str, project_id: str, admission_id: str
+        self,
+        principal_id: str,
+        project_id: str,
+        admission_id: str,
+        keys: Sequence[tuple[str, str]] | None = None,
     ) -> dict[tuple[str, str], ProjectDocumentObservedItem]:
-        """Every observation of one INDEX admission, keyed by (drive, item)."""
+        """One INDEX admission's observations (only `keys` when given), by (drive, item)."""
         raise NotImplementedError
 
     @abstractmethod
-    def withheld_items(self, principal_id: str, project_id: str) -> frozenset[tuple[str, str]]:
-        """Items withheld by an operator presence or a producer withholding."""
+    def admission_before(
+        self, principal_id: str, project_id: str, kind: ProjectDocumentKind, admission_id: str
+    ) -> str | None:
+        """The activated admission of `kind` observed immediately before `admission_id`."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def changed_item_keys(
+        self,
+        principal_id: str,
+        project_id: str,
+        from_admission_id: str,
+        to_admission_id: str,
+        *,
+        drive_id: str | None,
+        library: str | None,
+        modified_from: str | None,
+        modified_to: str | None,
+        at_or_after: tuple[str, str] | None,
+        limit: int,
+    ) -> list[tuple[str, str]]:
+        """At most `limit` unwithheld candidate changed keys, (drive, item) ordered."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def change_counts(
+        self,
+        principal_id: str,
+        project_id: str,
+        from_admission_id: str,
+        to_admission_id: str,
+        *,
+        drive_id: str | None,
+        library: str | None,
+        modified_from: str | None,
+        modified_to: str | None,
+    ) -> dict[str, int]:
+        """Diff event counts per kind under the same filters, aggregated in the store."""
         raise NotImplementedError
 
     @abstractmethod

@@ -13540,11 +13540,20 @@ class _ProjectDocuments(ProjectDocumentReadRepository):
     def generation_items(self, *args: object, **kwargs: object) -> list[object]:
         return []
 
-    def withheld_items(self, *args: object, **kwargs: object) -> frozenset[tuple[str, str]]:
-        return frozenset()
-
     def library_coverage(self, *args: object, **kwargs: object) -> list[object]:
         return []
+
+    def item_version(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    def admission_before(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    def changed_item_keys(self, *args: object, **kwargs: object) -> list[tuple[str, str]]:
+        return []
+
+    def change_counts(self, *args: object, **kwargs: object) -> dict[str, int]:
+        return {}
 
 
 class FakeUnitOfWork(UnitOfWork):

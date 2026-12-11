@@ -137,3 +137,24 @@ def test_coverage_reports_counts_sync_and_freshness_only_when_registered() -> No
         registered=True, coverage=replace(coverage, last_sync_observed_utc=None), now=NOW
     )
     assert unseen["sync_age_seconds"] is None and unseen["verified"] == 7
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"binding": None},
+        {"binding": replace(BOUND, status=BindingStatus.MISSING)},
+        {"binding": replace(BOUND, status=BindingStatus.CONFLICTING)},
+        {"current_etag": "etag-e1b"},
+        {"current_etag": "etag-e1", "requested_etag": "etag-e0"},
+        {},
+    ],
+)
+def test_without_the_file_read_nothing_about_the_binding_is_disclosed(
+    overrides: dict[str, object],
+) -> None:
+    """`restricted` comes before every binding, file and version check."""
+    block = _block(file_read_granted=False, **overrides)
+    assert block["status"] == "restricted"
+    assert block["binding_status"] is None
+    assert LOCATING.isdisjoint(block)

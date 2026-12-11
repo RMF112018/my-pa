@@ -143,7 +143,7 @@ compared only by equality inside the caller's project.
 | `project_documents.content_search` | Lexical passage hits with exact excerpts and locators | `limit` 10, max 30, `excerpt_chars` 80..1200 |
 | `project_documents.family` | `readiness: relations_not_built`, an empty page (WP-PDI-5) | `limit` 25, max 50 |
 | `project_documents.related` | `readiness: relations_not_built`, an empty page (WP-PDI-5) | `limit` 25, max 50 |
-| `project_documents.changes` | INDEX diff of two admitted generations (default: previous to active) | `limit` 25, max 50 |
+| `project_documents.changes` | INDEX diff of two admitted generations (default: previous to active; `to` alone: the admission before `to`) | `limit` 25, max 50; at most 2,000 candidate keys scanned per call |
 | `project_documents.coverage` | Per library: inventory, enrichment, content and mirror coverage | none |
 | `project_documents.status` | Per kind: readiness, source observation, mirror commit and admission age (kept distinct); downstream readiness | none |
 
@@ -165,7 +165,38 @@ hits with `explanation: semantic_unavailable`; `hybrid` answers the lexical hits
 labelled `retrieval: lexical` and warns `semantic_unavailable_lexical_fallback`
 (semantic indexing is WP-PDI-4). Historical passages appear only with
 `versions: "historical"` and are labelled `evidence_kind: historical`,
-`current_eligibility: historical`.
+`current_eligibility: historical`. A version is historical when its eTag is no
+longer the item's current INDEX eTag; each historical hit is named and cited by
+its own version's newest observation.
+
+**CONTENT disabled.** A disabled CONTENT kind serves no captured text and no
+variant, current or historical: `content_search` (either `versions`) answers no
+hits with `permission_unavailable`, and `read` answers `content.variants: []`,
+`content.availability: permission_unavailable`, no passages and
+`explanation: permission_unavailable` whenever passages or a `version_key` are
+asked for. Metadata reads are unaffected.
+
+**Filters.** `library`, `doc_type`, `vendor` and `csi_division` compare
+case-insensitively. `modified_from` / `modified_to` compare UTC instants, never
+strings: a bound without a zone is UTC, a date-only `modified_from` starts that
+UTC day and a date-only `modified_to` includes the whole UTC day. A stored
+modified time that is not an ISO-8601 date-time never matches a bounded filter.
+A phrase (`E-101`, `bid-leveling`) matches inside one field, never across the
+name/path boundary.
+
+**History.** `read` with `include_history` lists the newest 20 distinct versions
+(change points: a new eTag, path, name or match status), newest first; unchanged
+generations are collapsed first. `source_etag` looks a version up directly, so
+any admitted version stays reachable.
+
+**Changes.** Candidate keys are keyset paged in the database and only those
+keys' rows are diffed (the PDI-1 diff), so a page never loads whole
+generations. `counts` (per kind, under the same filters) is on the first page
+only; continuations carry `null`. A call that reaches the scan bound before
+filling its page returns what it found, `next_cursor` to resume, and warning
+`changes_scan_bounded` (`explanation: partial_coverage` when it found nothing).
+Withheld items are excluded from events and counts. `stale` and the
+availability explanations apply as for the other lists.
 
 **Explanations** (every list read): `matched`, `no_match`, `publication_absent`
 (no pointer was ever admitted), `not_admitted` (a pointer exists, nothing is
@@ -180,18 +211,25 @@ publication ids, the ranking version and the caller's grants. A changed token
 is `invalid_request` (`cursor`); another request's token is `conflict`
 (`cursor`); a head that moved answers an empty page with
 `explanation`/`cursor_state: stale_cursor` (start again). The project is
-resolved again on every continuation.
+resolved again on every continuation. The token's check field is an integrity
+check (an unkeyed SHA-256), not a tamper-proof signature: the token carries no
+authority, and the binding and scope are re-derived from the session and the
+grants on every page, so an edited token can at most name a position inside
+the caller's own scope.
 
 **Citations.** Every hit and record carries native ids and the PDI-PLAT-14
 fields (`evidence_kind`, `index_publication_id`, `enrichment_publication_id`,
 `content_publication_id`, `source_etag`, `version_key`, `locator`, the variant,
-`coverage`, `current_eligibility`, a safe `web_url` that is `https` with no
-query, fragment or credentials, else `null`) and a user-facing `citation`
-(operator ruling 2026-12-11): `[file: {webUrl}]`, or
+`coverage`, `current_eligibility`, a safe `web_url`) and a user-facing
+`citation` (operator ruling 2026-12-11): `[file: {webUrl}]`, or
 `[{drive_id}/{item_id} | file_{name}]` without a safe webUrl; a passage adds
-` | {locator}`. `|`, `[` and `]` are escaped with `\`. Any date in a
-human-readable label is America/New_York `mm/dd/yy_hh:mm`
-(`domain.project_documents.citation`).
+` | {locator}`. `\`, `|`, `[` and `]` are escaped with `\`
+(`domain.project_documents.citation`). No citation or label carries a date, so
+the ruling's America/New_York `mm/dd/yy_hh:mm` format has no current use. The
+safe `web_url` is `https` with no credentials; its fragment is dropped, and so
+is every query parameter except the standard SharePoint `Doc.aspx` viewer
+parameters (`sourcedoc`, `file`, `action`, `mobileredirect`, copied exactly);
+tokens and temporary parameters never survive. Anything else is `null`.
 
 **Mirrored originals** (PDI-PLAT-24). `read` (the item and each named passage),
 `search` and `content_search` hits carry an `original_mirror` block, and
@@ -206,8 +244,9 @@ NAS mirror every block is `status: mirror_not_registered` and every count is
 `source_etag`, and `resolve_with` naming `files.download.begin` with
 `expected_version`, which re-checks access and the pinned version when called),
 `changed`, `missing`, `unbound`, `revoked`, `historical_original_unavailable`,
-`restricted` (the caller holds no files read; nothing locating the file is
-disclosed). `is_live_source_read` is always `false`. No ticket, host path or
+`restricted` (the caller holds no files read: decided right after the withheld
+and registration checks, so nothing about the binding, file or version is
+disclosed, not even `unbound` or `binding_status`). `is_live_source_read` is always `false`. No ticket, host path or
 bytes are ever returned.
 
 **Withheld and revoked items** are excluded from every read, current and

@@ -24,7 +24,6 @@ from my_pa.application.project_document_reads import (
 from my_pa.domain.project_documents.citation import (
     document_citation,
     escape_citation_text,
-    label_time,
     passage_citation,
 )
 from my_pa.domain.project_documents.reads import (
@@ -37,6 +36,8 @@ from my_pa.domain.project_documents.reads import (
     decode_cursor,
     encode_cursor,
     excerpt,
+    parse_bound,
+    parse_observed_instant,
     parse_query,
     safe_web_url,
 )
@@ -98,21 +99,67 @@ def test_an_excerpt_is_an_exact_bounded_substring_around_the_term() -> None:
     assert (short.text, short.truncated) == ("short", False)
 
 
+def test_an_excerpt_anchors_case_insensitively_on_the_original_text() -> None:
+    # "İ" lower-cases to two characters: an anchor found in a lower-cased copy
+    # would land one character late for every such letter before the term.
+    text = "İ" * 300 + " Trenching exclusion. " + "x" * 300
+    quoted = excerpt(text, ("trenching",), 80)
+    assert text[quoted.start : quoted.end] == quoted.text
+    assert "Trenching" in quoted.text
+    assert quoted.start == text.index("Trenching") - 80 // 4
+
+
+DOC = "https://synthetic.sharepoint.example/sites/S/_layouts/15/Doc.aspx"
+
+
 @pytest.mark.parametrize(
-    ("raw", "safe"),
+    ("raw", "served"),
     [
-        ("https://synthetic.sharepoint.example/sites/S/Doc.pdf", True),
-        ("http://synthetic.sharepoint.example/Doc.pdf", False),
-        ("https://user:secret@synthetic.example/Doc.pdf", False),
-        ("https://synthetic.example/Doc.pdf?tempauth=TOKEN", False),
-        ("https://synthetic.example/Doc.pdf#frag", False),
-        ("javascript:alert(1)", False),
-        ("https://synthetic.example/a b.pdf", False),
-        (None, False),
+        (
+            "https://synthetic.sharepoint.example/sites/S/Doc.pdf",
+            "https://synthetic.sharepoint.example/sites/S/Doc.pdf",
+        ),
+        ("http://synthetic.sharepoint.example/Doc.pdf", None),
+        ("https://user:secret@synthetic.example/Doc.pdf", None),
+        # A token or temporary parameter is dropped, never served.
+        ("https://synthetic.example/Doc.pdf?tempauth=TOKEN", "https://synthetic.example/Doc.pdf"),
+        ("https://synthetic.example/Doc.pdf#frag", "https://synthetic.example/Doc.pdf"),
+        # The standard Doc.aspx viewer parameters survive exactly as captured.
+        (
+            f"{DOC}?sourcedoc=%7BAB12%7D&file=Bid.xlsx&action=default&mobileredirect=true",
+            f"{DOC}?sourcedoc=%7BAB12%7D&file=Bid.xlsx&action=default&mobileredirect=true",
+        ),
+        (
+            f"{DOC}?sourcedoc=%7BAB12%7D&tempauth=TOKEN&access_token=T&web=1&file=Bid.xlsx#x",
+            f"{DOC}?sourcedoc=%7BAB12%7D&file=Bid.xlsx",
+        ),
+        # Only on a Doc.aspx path: elsewhere every parameter is dropped.
+        ("https://synthetic.example/x.pdf?sourcedoc=A", "https://synthetic.example/x.pdf"),
+        ("javascript:alert(1)", None),
+        ("https://synthetic.example/a b.pdf", None),
+        (None, None),
     ],
 )
-def test_only_plain_https_web_urls_are_served(raw: str | None, safe: bool) -> None:
-    assert (safe_web_url(raw) == raw) if safe else safe_web_url(raw) is None
+def test_only_safe_https_web_urls_are_served(raw: str | None, served: str | None) -> None:
+    assert safe_web_url(raw) == served
+
+
+def test_modified_bounds_are_utc_instants_and_a_date_only_end_covers_its_day() -> None:
+    assert parse_bound("2026-12-01", end=False) == datetime(2026, 12, 1, tzinfo=UTC)
+    assert parse_bound("2026-12-01", end=True) == datetime(
+        2026, 12, 1, 23, 59, 59, 999999, tzinfo=UTC
+    )
+    assert parse_bound("2026-12-01T05:00Z", end=True) == datetime(2026, 12, 1, 5, tzinfo=UTC)
+    assert parse_bound("2026-12-01T05:00", end=False) == datetime(2026, 12, 1, 5, tzinfo=UTC)
+    # "…T05:00Z" and "…T05:00:00Z" are the same instant (a string compare says otherwise).
+    assert parse_observed_instant("2026-12-01T05:00:00Z") == parse_bound(
+        "2026-12-01T05:00Z", end=False
+    )
+    assert parse_observed_instant("2026-12-01T00:00:00-05:00") == datetime(
+        2026, 12, 1, 5, tzinfo=UTC
+    )
+    for junk in ("", "yesterday", "2026-12-01", "2026-12-01T05:00:00Z\n", None):
+        assert parse_observed_instant(junk) is None
 
 
 # --- citations (operator ruling 2026-12-11) -----------------------------------------
@@ -144,6 +191,9 @@ def test_a_passage_citation_adds_its_locator() -> None:
 
 def test_citation_delimiters_are_escaped() -> None:
     assert escape_citation_text("a|b[c]d") == "a\\|b\\[c\\]d"
+    # A literal backslash is escaped too, so an escape in the source is unambiguous.
+    assert escape_citation_text("a\\|b") == "a\\\\\\|b"
+    assert escape_citation_text("x\\]") == "x\\\\\\]"
     assert escape_citation_text("line\nbreak\x7f") == "line break "
     assert (
         document_citation(web_url=None, drive_id="d|1", item_id="[i]", name="x|[y].pdf")
@@ -159,13 +209,6 @@ def test_citation_delimiters_are_escaped() -> None:
         )
         == "[file: https://synthetic.example/\\[a\\]\\|b.pdf | p\\|1\\]]"
     )
-
-
-def test_label_times_are_new_york_mm_dd_yy_hh_mm() -> None:
-    # 2026-12-11 17:05 UTC is 12:05 EST; 2026-07-04 03:30 UTC is 23:30 EDT the day before.
-    assert label_time(datetime(2026, 12, 11, 17, 5, tzinfo=UTC)) == "12/11/26_12:05"
-    assert label_time(datetime(2026, 7, 4, 3, 30, tzinfo=UTC)) == "07/03/26_23:30"
-    assert label_time(datetime(2026, 7, 4, 3, 30)) == "07/03/26_23:30"
 
 
 # --- cursors ---------------------------------------------------------------------------

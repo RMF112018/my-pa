@@ -10,12 +10,14 @@ fields:
   ``[file: {webUrl} | {locator}]`` (or ``[{drive_id}/{item_id} | file_{name} |
   {locator}]``).
 
-Inside a citation a literal ``|`` is written ``\\|`` and ``[`` / ``]`` are
-``\\[`` / ``\\]``, so the delimiters stay unambiguous. A control character
-(captured names are producer data) becomes a space, so a citation is one line.
+Inside a citation a literal ``\\`` is written ``\\\\`` first, then ``|`` is
+``\\|`` and ``[`` / ``]`` are ``\\[`` / ``\\]``, so the delimiters stay
+unambiguous and the escaping reverses. A control character (captured names are
+producer data) becomes a space, so a citation is one line.
 
-Any date in a human-readable label is rendered in America/New_York as
-``mm/dd/yy_hh:mm`` (`label_time`).
+No citation carries a date. (The ruling's America/New_York ``mm/dd/yy_hh:mm``
+format applies to dated human-readable labels; no WP-PDI-3 payload shows one,
+so no formatter is kept here.)
 
 Pure and dependency-free so the later platform-wide citation work package can
 reuse or replace it wholesale.
@@ -23,26 +25,19 @@ reuse or replace it wholesale.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from typing import Final
-from zoneinfo import ZoneInfo
 
 __all__ = [
-    "LABEL_ZONE",
     "document_citation",
     "escape_citation_text",
-    "label_time",
     "passage_citation",
 ]
 
-#: The zone every human-readable label date is shown in.
-LABEL_ZONE: Final = ZoneInfo("America/New_York")
-
-_ESCAPES: Final = {"|": "\\|", "[": "\\[", "]": "\\]"}
+_ESCAPES: Final = {"\\": "\\\\", "|": "\\|", "[": "\\[", "]": "\\]"}
 
 
 def escape_citation_text(value: str) -> str:
-    """`value` with ``|``, ``[`` and ``]`` escaped and control characters as spaces."""
+    """`value` with ``\\``, ``|``, ``[`` and ``]`` escaped and control characters as spaces."""
     out: list[str] = []
     for character in value:
         if ord(character) < 0x20 or ord(character) == 0x7F:
@@ -78,9 +73,3 @@ def passage_citation(
     """The document citation plus `` | {locator}`` before the closing bracket."""
     head, tail = _file_part(web_url=web_url, drive_id=drive_id, item_id=item_id, name=name)
     return f"[{head}{tail} | {escape_citation_text(locator)}]"
-
-
-def label_time(instant: datetime) -> str:
-    """`instant` in America/New_York as ``mm/dd/yy_hh:mm`` (a naive one is UTC)."""
-    aware = instant if instant.tzinfo is not None else instant.replace(tzinfo=UTC)
-    return aware.astimezone(LABEL_ZONE).strftime("%m/%d/%y_%H:%M")

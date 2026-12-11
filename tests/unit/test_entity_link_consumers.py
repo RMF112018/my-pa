@@ -35,6 +35,7 @@ from my_pa.application.semantic_search import (
     ExclusionReason,
     KindAdmission,
     SemanticSearchRequest,
+    admit_kinds,
     entity_filter_admission,
     semantic_search,
 )
@@ -563,3 +564,19 @@ def test_a_cursor_for_another_filter_is_refused() -> None:
 def test_an_entity_the_principal_does_not_own_is_not_found() -> None:
     with pytest.raises(NotFoundError):
         _read(_Links(list(ROWS), owned=False))
+
+
+def test_an_unindexed_kind_is_not_indexed_before_it_could_be_not_linkable() -> None:
+    """WP-ELR-2b doc note: index availability is reported before linkability."""
+    admission = admit_kinds(
+        (K.FILE, K.ENTITY, K.TASK),
+        served=frozenset(Capability),
+        grants=None,
+        remote=False,
+    )
+    filtered = entity_filter_admission(admission)
+    assert filtered.searched == (K.TASK,)
+    assert filtered.excluded == (
+        (K.FILE, ExclusionReason.NOT_INDEXED),
+        (K.ENTITY, ExclusionReason.NOT_LINKABLE),
+    )

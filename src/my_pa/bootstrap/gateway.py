@@ -1507,13 +1507,24 @@ def _program_read_factory(engine: Engine) -> Callable[[], ProgramReadUnitOfWork]
 
 def standup_signal_sessions(
     engine: Engine,
+    *,
+    mention_exclude: frozenset[str] = frozenset(),
+    crowded_organization_persons: int = 2,
 ) -> Callable[[], AbstractContextManager[SqlStandupSignalStore]]:
-    """WP-SUS-2: one transaction per call over the standup signal tables."""
+    """WP-SUS-2: one transaction per call over the standup signal tables.
+
+    WP-ELR-2b: the pack's name checks apply the entity link pass's mention
+    exclusions (`MY_PA_ENTITY_LINKS_MENTION_EXCLUDE`, crowded organizations).
+    """
 
     @contextmanager
     def session() -> Iterator[SqlStandupSignalStore]:
         with engine.begin() as connection:
-            yield SqlStandupSignalStore(connection)
+            yield SqlStandupSignalStore(
+                connection,
+                mention_exclude=mention_exclude,
+                crowded_organization_persons=crowded_organization_persons,
+            )
 
     return session
 
@@ -1868,7 +1879,15 @@ def build_gateway_runtime(
             # WP-SUS-2: the standup signal tables, never in a restricted composition
             # (an injected `data_engine` holds no privilege on them). Absent, the
             # three `standup_signals.*` names answer `unavailable`.
-            standup_signals=standup_signal_sessions(work_engine) if data_engine is None else None,
+            standup_signals=(
+                standup_signal_sessions(
+                    work_engine,
+                    mention_exclude=settings.entity_links_mention_exclude_ids,
+                    crowded_organization_persons=settings.entity_links_crowded_organization_persons,
+                )
+                if data_engine is None
+                else None
+            ),
             # WP-RMNT-1: the notebook read tables, never in a restricted
             # composition. Absent, the three `notebooks.transcription.*` names
             # answer `unavailable`.

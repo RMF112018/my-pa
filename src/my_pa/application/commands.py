@@ -15581,7 +15581,11 @@ class SemanticSearch:
     participant role (sender, recipient, cc, attendee, organizer, speaker,
     member, author, bic, responsible) and leave out `mention`, which you must
     name to include. Kinds that carry no links are then listed in
-    `excluded_kinds` as `not_linkable`.
+    `excluded_kinds` as `not_linkable`; a kind is checked for index availability
+    first, so one that is not indexed (or not served or not granted) keeps that
+    reason, `not_indexed` before `not_linkable`. A hit is identified by
+    `source_kind` and `source_id` together: a Meeting and its notes share one
+    `source_id`.
     """
 
     capability: ClassVar[Capability] = Capability.KNOWLEDGE_SEMANTIC_SEARCH
@@ -15631,7 +15635,13 @@ class SemanticSearch:
                 "maxItems": SEMANTIC_MAX_ENTITY_IDS,
                 "uniqueItems": True,
                 "items": _meeting_id_schema(IdKind.ENTITY, "An entity id (`ent_...`)."),
-                "description": "Only sources linked to any of these entities.",
+                "description": (
+                    "Only sources linked to any of these entities. A requested kind the "
+                    "index does not hold is excluded as `not_indexed` before one that "
+                    "carries no links is excluded as `not_linkable`. Identify a hit by "
+                    "`source_kind` and `source_id` together: a Meeting and its notes "
+                    "share one `source_id`."
+                ),
             },
             "link_roles": _LINK_ROLES_SCHEMA,
         }
@@ -15773,7 +15783,15 @@ class PackStandupSignals:
     300 characters, and a `project_suggestion` for a `TBD` item. `new_items`:
     whole-row drafts (title, team member, project, status Open, latest update,
     raised = meeting date, due = meeting date + 7 days, source). `unaddressed`: live
-    items no evidence addressed. Unchanged items are omitted. Filter by
+    items no evidence addressed. Each item and unaddressed entry also carries
+    `member_entity` (`entity_id`, `display_name` of the one person the team member
+    names exactly, else null) and `name_checks` (at most 3 derived hints, `kind`
+    `member_ambiguous`, `member_unresolved` or `name_near_match`, `text`,
+    `suggestion` entity or null): a word sequence within one or two letters of an
+    entity name or alias, worth a look before you write the list; never applied by
+    the server. Both are null and empty unless you also hold `entities.get` or
+    `knowledge.entity_links.read`.
+    Unchanged items are omitted. Filter by
     `team_member` (first or full name) or `project`; follow `next_cursor` (a cursor
     from a superseded run answers `conflict`: start again). You write the list; apply or
     dismiss each signal with `standup_signals.review` (signal id and version).

@@ -20,6 +20,10 @@ Model-free and deterministic. One pass (`EntityLinkPass.run`):
    not reach is `deferred` to the next pass;
 4. sweeps the links of vanished sources and of entities no longer active.
 
+`directory_changed` (WP-ELR-2b) counts the sources seen only because their kind's
+scope digest moved (a directory key was bound, edited or retired; the source's own
+input did not move), so a directory-driven refresh backlog is visible in the log.
+
 It writes only `source_entity_links` and `source_entity_link_states`: never an
 entity, an attendee or any identity row. Its report is closed count names and
 integers only, never an address, a name or a source id. A second pass with
@@ -169,6 +173,7 @@ class EntityLinkPass:
             if position % LOAD_BATCH == 0:
                 inputs = self._prefetch(principal_id, stale, position)
             counts["sources_seen"] += 1
+            counts["directory_changed"] += 1 if source.directory_changed else 0
             try:
                 with self._sessions() as store:
                     loaded = inputs.get(position)

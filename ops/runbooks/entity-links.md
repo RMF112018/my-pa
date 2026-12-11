@@ -1,4 +1,4 @@
-# Source entity links (WP-ELR-1, WP-ELR-1b, WP-ELR-2a)
+# Source entity links (WP-ELR-1, WP-ELR-1b, WP-ELR-2a, WP-ELR-2b)
 
 **UNEXECUTED / OPERATOR-GATED.** Nothing here has been run against the canonical
 database or the NAS. Applying migration `a7e2c4b19d36` and turning the step on are
@@ -106,7 +106,8 @@ yet (no capability, no search change); that is ELR-2.
 
 One `entity_links.run` line per pass carries closed counts only: `sources_seen`,
 `sources_linked`, `links_written`, `ambiguous`, `unresolved_speaker`, `no_match`,
-`links_removed`, `unresolved_party`, `party_skipped`, `mention_cap` (ELR-1b), and `deferred` (time budget), `source_failed`, `lookup_failed`,
+`links_removed`, `unresolved_party`, `party_skipped`, `mention_cap` (ELR-1b),
+`mention_redundant` (ELR-1c), `directory_changed` (ELR-2b, section 3.2), and `deferred` (time budget), `source_failed`, `lookup_failed`,
 `sweep_failed`. No address, name, id or database error text is ever logged.
 
 ### 1.3 What ELR-1b adds
@@ -257,6 +258,25 @@ any never-linked source. A directory that changes every interval therefore keeps
 the older sources of the affected kinds in a refresh backlog; their links stay
 as last resolved meanwhile (an entity no longer `active` is swept at once).
 
+**Directory changes re-resolve already-linked sources (measured, WP-ELR-2b).**
+Binding a new address to an entity links existing mail from that address at the
+next pass, and retiring it unlinks it there; nothing changes before the pass.
+The email key reads every `active` `email` method in its window, whatever its
+`verification_status_code` (unlike `entities.resolve`), so an unverified binding
+links too. This needed no fix: each source's state row stores the digest of its
+kind's scope(s) (section 1.1), and a bind, edit or retire moves the `email` digest,
+so every mail and meeting source is listed again as a digest-only refresh (an
+unchanged directory lists nothing: `sources_seen` `0`). Pinned by
+`tests/database/test_entity_links.py::test_binding_an_address_links_existing_mail_after_the_next_pass_and_retiring_unlinks`.
+ELR-2b adds one count, `directory_changed`: the sources a pass resolved only
+because their scope digest moved (their own input did not). It changes no digest
+and no rule version, so deploying it re-resolves nothing. What it does not make
+cheaper: the refresh is per kind, not per key, so one bound address still
+re-queues every mail and meeting source (the expensive case above). Narrowing it
+to the sources that carry the changed key would need the previous key set (a new
+table, so a migration) or a per-source SQL fingerprint of the directory's answers
+(which re-resolves all mail once on deploy); neither is built.
+
 **Links follow the index.** A source no longer in `embedding_chunks` loses its
 links at the next sweep. A local-model switch or a kind purge in the vector
 index (`local-model-index.md`) therefore removes the links of the affected
@@ -325,10 +345,19 @@ A searched kind that carries no links at all (no resolver registered:
 `entity`, `managed_document`, `file`) cannot match; with a filter it moves to
 `excluded_kinds` with reason `not_linkable` instead of silently returning
 nothing. Admission still comes first: a kind that is not served or not granted
-keeps that reason. The answer then carries `entity_filter` (`entity_ids` and the
+keeps that reason. The order is fixed: index availability, then
+service and grant, then linkability. A requested kind the index does not hold is
+reported `not_indexed` even with `entity_ids`, never `not_linkable` (observed in
+the ELR-2a production test). The answer then carries `entity_filter` (`entity_ids` and the
 `link_roles` actually applied). **Without `entity_ids` the request, the index
 query and the answer are exactly as before** (no predicate, no `entity_filter`
 key).
+
+**A hit's identity is `(source_kind, source_id)`.** A Meeting, its note and its
+prep share the Meeting's `source_id` (the index keys all three by it), so one
+answer can hold a `meeting` and a `meeting_note` hit with the same `source_id`.
+Key, deduplicate or compare hits (and link rows) by the pair, never by
+`source_id` alone.
 
 ### `knowledge.entity_links.read`
 
@@ -393,3 +422,14 @@ Revoke the grant on all four clients. `alembic downgrade e3b7a1c95d20` restores
 the previous CHECK and refuses (`restrict_violation`) while any audit event names
 `knowledge.entity_links.read`. The semantic search filter has no switch: a client
 that stops sending `entity_ids` gets the unfiltered search.
+
+## Not built
+
+**Mail to Project through an organization.** ELR-2 planned to relate mail to a
+Project by expanding a linked organization to the Projects it participates in.
+It is intentionally not built: organization-wide expansion is noisy (every
+message from anyone at a large firm would attach to each of its Projects), and
+the owner ruled to avoid matching on common company names. Mail reaches a
+Project through the existing conversation and participant links of the semantic
+constraint sweep, and through person links; revisit only with a precision
+measurement that shows the expansion helps.

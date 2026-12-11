@@ -550,3 +550,62 @@ def test_a_member_reassignment_relinks_with_the_index_version_unchanged(
     assert report.counts["sources_seen"] == 1
     members = {(e, r) for k, _, e, r, _ in _links(migrated_engine) if k == "standup_item"}
     assert members == {(world["jo"], "member")}
+
+
+def _retire_email(engine: Engine, address: str) -> None:
+    with engine.begin() as connection:
+        connection.execute(
+            update(entity_communication_methods)
+            .where(entity_communication_methods.c.normalized_value == address)
+            .values(state="retired", retired_at=NOW)
+        )
+
+
+def test_binding_an_address_links_existing_mail_after_the_next_pass_and_retiring_unlinks(
+    migrated_engine: Engine, world: dict[str, str]
+) -> None:
+    """WP-ELR-2b: a directory change re-resolves the already-linked sources of the
+    kinds whose scope it touches; nothing else, and nothing before the pass.
+
+    The new address is bound with the default `unresolved` verification state: the
+    email key reads every active method, verified or not.
+    """
+    first = _pass(migrated_engine).run(P)
+    assert first.counts["directory_changed"] == 0
+    cc_link = ("communication_message", world["mail"], world["sam"], "cc", "email_exact")
+    assert cc_link not in _links(migrated_engine)
+
+    # Unchanged directory: nothing is re-resolved.
+    idle = _pass(migrated_engine).run(P)
+    assert idle.counts["sources_seen"] == idle.counts["directory_changed"] == 0
+
+    _email(migrated_engine, P, world["sam"], "nobody@example.test")
+    # Not before the pass: the link is derived, never written by the binding.
+    assert cc_link not in _links(migrated_engine)
+    bound = _pass(migrated_engine).run(P)
+    assert cc_link in _links(migrated_engine)
+    # Mail and the meeting read the email scope; the transcript and item do not.
+    assert bound.counts["sources_seen"] == bound.counts["directory_changed"] == 2
+    assert bound.counts["links_written"] == 1
+    assert _pass(migrated_engine).run(P).counts["sources_seen"] == 0
+
+    _retire_email(migrated_engine, "nobody@example.test")
+    retired = _pass(migrated_engine).run(P)
+    assert cc_link not in _links(migrated_engine)
+    assert retired.counts["directory_changed"] == 2
+    assert retired.counts["links_removed"] == 1
+    # Sam's other links are unchanged.
+    assert ("meeting", world["meeting"], world["sam"], "attendee", "email_exact") in _links(
+        migrated_engine
+    )
+
+
+def test_a_moved_input_is_not_counted_as_a_directory_change(
+    migrated_engine: Engine, world: dict[str, str]
+) -> None:
+    _pass(migrated_engine).run(P)
+    with migrated_engine.begin() as connection:
+        connection.execute(update(standup_items).values(team_member="Jo Sample"))
+    report = _pass(migrated_engine).run(P)
+    assert report.counts["sources_seen"] == 1
+    assert report.counts["directory_changed"] == 0

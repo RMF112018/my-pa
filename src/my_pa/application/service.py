@@ -1110,6 +1110,7 @@ from my_pa.domain.relationship.authoring import (
 from my_pa.domain.relationship.context_card import EntityContextCard
 from my_pa.domain.relationship.entity import (
     ENTITY_PROFILE_COLLECTION_LIMIT,
+    ENTITY_PROFILE_LINK_COLLECTION_LIMIT,
     Assignment,
     DirectedWriteError,
     DuplicateDirectedFactError,
@@ -3617,19 +3618,21 @@ def _organization_profile_view(profile: EntityOrganizationProfile) -> dict[str, 
     }
 
 
-def _profile_collection[T](records: list[T]) -> tuple[list[T], bool]:
-    """The first `ENTITY_PROFILE_COLLECTION_LIMIT` records, and whether that bit.
+def _profile_collection[T](read: Callable[[int], list[T]], bound: int) -> tuple[list[T], bool]:
+    """The first `bound` records `read` returns, and whether that bit.
 
-    The caller asks the repository for one row past the ceiling and hands the
-    whole answer here, which is `application.entity_context._bounded`'s shape
-    and its reason: asking for exactly the ceiling and reporting a limitation
-    when a full collection came back would claim "there are more addresses than
-    this profile carries" for an entity holding exactly twenty-five. The extra
+    `bound` is `ENTITY_PROFILE_COLLECTION_LIMIT` (25) for an attribute
+    collection and `ENTITY_PROFILE_LINK_COLLECTION_LIMIT` (500) for a link
+    collection. Each collection names its bound once: the read is issued here,
+    one row past it, so the fetch and the cut cannot be given different
+    figures. That is `application.entity_context._bounded`'s shape and its
+    reason: asking for exactly the bound and reporting a limitation when a full
+    collection came back would claim "there are more addresses than this
+    profile carries" for an entity holding exactly `bound` of them. The extra
     row turns the claim into an observation -- it either exists or it does not.
     """
-    return records[:ENTITY_PROFILE_COLLECTION_LIMIT], len(records) > (
-        ENTITY_PROFILE_COLLECTION_LIMIT
-    )
+    records = read(bound + 1)
+    return records[:bound], len(records) > bound
 
 
 def _moment_or_none(moment: datetime | None) -> str | None:
@@ -10027,7 +10030,9 @@ class ApplicationService:
         six entity-bound record families.
 
         **Bounded like the card, not like the pages.** Each collection is read
-        one row past `ENTITY_PROFILE_COLLECTION_LIMIT`, so an overflow is
+        one row past its ceiling -- `ENTITY_PROFILE_COLLECTION_LIMIT` for the
+        three attribute collections, `ENTITY_PROFILE_LINK_COLLECTION_LIMIT` for
+        the four participation and affiliation collections -- so an overflow is
         observed rather than inferred from a collection that happened to be
         full, and each overflow names itself: a caller told only "something was
         truncated" would have to page all four families to find out which. No
@@ -10040,7 +10045,8 @@ class ApplicationService:
         """
         self._entity_plane()
         principal_id = authorization.principal.principal_id
-        fetch = ENTITY_PROFILE_COLLECTION_LIMIT + 1
+        attribute = ENTITY_PROFILE_COLLECTION_LIMIT
+        link = ENTITY_PROFILE_LINK_COLLECTION_LIMIT
         entity_id = command.entity_id
         with _translated(), _entity_translated():
             entity = unit_of_work.entities.get(principal_id, entity_id)
@@ -10049,29 +10055,38 @@ class ApplicationService:
             entities = unit_of_work.entities
             organization_profile = entities.organization_profile(principal_id, entity_id)
             names, more_names = _profile_collection(
-                entities.names(principal_id, entity_id, limit=fetch)
+                lambda limit: entities.names(principal_id, entity_id, limit=limit), attribute
             )
             addresses, more_addresses = _profile_collection(
-                entities.addresses(principal_id, entity_id, limit=fetch)
+                lambda limit: entities.addresses(principal_id, entity_id, limit=limit), attribute
             )
             methods, more_methods = _profile_collection(
-                entities.communication_methods(principal_id, entity_id, limit=fetch)
+                lambda limit: entities.communication_methods(principal_id, entity_id, limit=limit),
+                attribute,
             )
             as_project, more_as_project = _profile_collection(
-                entities.project_participations_as_project(principal_id, entity_id, limit=fetch)
+                lambda limit: entities.project_participations_as_project(
+                    principal_id, entity_id, limit=limit
+                ),
+                link,
             )
             as_participant, more_as_participant = _profile_collection(
-                entities.project_participations_as_participant(principal_id, entity_id, limit=fetch)
+                lambda limit: entities.project_participations_as_participant(
+                    principal_id, entity_id, limit=limit
+                ),
+                link,
             )
             as_person, more_as_person = _profile_collection(
-                entities.person_organization_affiliations_as_person(
-                    principal_id, entity_id, limit=fetch
-                )
+                lambda limit: entities.person_organization_affiliations_as_person(
+                    principal_id, entity_id, limit=limit
+                ),
+                link,
             )
             as_organization, more_as_organization = _profile_collection(
-                entities.person_organization_affiliations_as_organization(
-                    principal_id, entity_id, limit=fetch
-                )
+                lambda limit: entities.person_organization_affiliations_as_organization(
+                    principal_id, entity_id, limit=limit
+                ),
+                link,
             )
         limitations = [
             limitation

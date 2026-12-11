@@ -188,9 +188,10 @@ Proved by `tests/database/test_record_events_cursor_visibility.py` and
 ## 5. Residuals
 
 - **R-1, affiliations past the profile bound.** Affiliations route to the
-  **person** end. Their only read is `entities.profile`, which carries at most 25
-  affiliations per collection and issues no cursor, so for a person with more
-  than 25 affiliations, the ones past the 25th cannot be reached by any read.
+  **person** end. Their only read is `entities.profile`, which carries at most 500
+  affiliations per collection (`ENTITY_PROFILE_LINK_COLLECTION_LIMIT`, raised
+  from 25 on 2026-12-11) and issues no cursor, so for a person with more than
+  500 affiliations, the ones past the 500th cannot be reached by any read.
 - **R-2, orphaned observations.** An observation with no Entity has null routing
   (section 2.3). It is reachable only through the unkeyed
   `entities.observations.list` scan with `unresolved_only=true`.

@@ -9284,10 +9284,14 @@ class GetEntityProfile:
     aliases, identifiers, assignments, edges, observations and memories. This
     returns *what is on file*, and the two read different tables.
 
-    Every collection is bounded and the answer says whether it hit that bound.
-    When one did, the four `entities.*.list` capabilities page the family that
-    overflowed; this one issues no cursor, deliberately, because a cursor into
-    an assembly of seven collections would have to mean seven different
+    Every collection is bounded and the answer says whether it hit that bound:
+    names, addresses and communication methods at 25 rows each, and the four
+    participation and affiliation collections at 500 rows each. When names,
+    addresses, communication methods or participations overflow, the four
+    `entities.*.list` capabilities page that family. Affiliations have no paged
+    read, so an affiliation past the 500th is not reachable through any read
+    (residual R-1). This one issues no cursor, deliberately, because a cursor
+    into an assembly of seven collections would have to mean seven different
     positions at once.
     """
 

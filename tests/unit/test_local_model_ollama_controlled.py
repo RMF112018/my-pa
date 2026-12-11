@@ -232,6 +232,8 @@ class _Case:
         self.fixture = fixture
         self.peer = _Peer(monkeypatch)
         self.held = False
+        self.drain_pending = False
+        self.exit_dispositions: list[tuple[bool, bool]] = []
         self.released = 0
         self.prepared: dict[str, object] | None = None
         self.enter_control: Callable[[], None] | None = None
@@ -251,18 +253,34 @@ class _Case:
         tag: str,
         model: ObservedModel,
         deadline: float,
+        may_have_submitted: Callable[[], bool],
     ) -> Iterator[OllamaHostLease]:
         assert (origin, tag, model.digest) == (_ORIGIN, _TAG, self.fixture.lease.model_digest)
         assert deadline > time.monotonic()
+        assert not may_have_submitted()
+        if self.drain_pending:
+            raise OllamaControlError("fixture_independent_drain_pending")
         if self.enter_control is not None:
             self.enter_control()
         self.held = True
+        clean_exit = False
         try:
             yield self.fixture.lease
+            clean_exit = True
         finally:
+            self.drain_pending = may_have_submitted()
+            self.exit_dispositions.append((clean_exit, self.drain_pending))
             if self.exit_control is not None:
                 self.exit_control()
             self.held = False
+
+    @property
+    def protection_active(self) -> bool:
+        return self.held or self.drain_pending
+
+    def confirm_synthetic_drain(self) -> None:
+        assert not self.held and self.drain_pending
+        self.drain_pending = False
 
     @property
     def model(self) -> ObservedModel:
@@ -331,6 +349,9 @@ def test_pinned_exchange_releases_once_and_uses_local_nontruncating_controls(
     assert json.loads(output)["model"] == _TAG
     assert b"private reasoning" not in output
     assert case.released == 1 and not case.held
+    assert case.protection_active and case.exit_dispositions == [(True, True)]
+    case.confirm_synthetic_drain()
+    assert not case.drain_pending
     assert [req.split(b" ")[1] for req in case.peer.requests] == [
         b"/api/status",
         b"/api/version",
@@ -449,6 +470,7 @@ def test_preflight_or_final_tls_failure_prevents_untrusted_payload(
     )
     assert case.peer.opened <= 4
     assert not case.held
+    assert case.exit_dispositions == [(False, redirect_on_post)]
 
 
 @pytest.mark.usefixtures("simulated_read_only")
@@ -515,6 +537,7 @@ def test_stock_chunk_framing_and_size_cap(
         ),
     ]
     assert json.loads(case.run())["model"] == _TAG
+    case.confirm_synthetic_drain()
     case.peer.opened = 0
     with pytest.raises(OllamaControlError, match="limit"):
         case.run(limit=20)
@@ -634,6 +657,7 @@ def test_prepared_provider_is_one_shot_and_an_unused_scope_expires_on_exit(
         case.serve(pin)
         with pytest.raises(OllamaControlError, match="prepared_scope"):
             case.serve(pin)
+    case.confirm_synthetic_drain()
     with case.provider.prepare(tag=_TAG, expected=case.model, valid_until=expires) as unused:
         assert case.held
     with pytest.raises(OllamaControlError, match="prepared_scope"):
@@ -693,6 +717,7 @@ def test_prepared_provider_keeps_thread_ownership_and_refuses_expired_call(
         with pytest.raises(OllamaControlError, match="deadline"):
             case.serve(pin, duration=-1)
     assert case.released == case.peer.opened == 0
+    assert not case.protection_active and case.exit_dispositions == [(True, False)]
 
 
 @pytest.mark.usefixtures("simulated_read_only")
@@ -713,7 +738,7 @@ def test_scope_closed_during_release_withholds_inference_write(
 
         with pytest.raises(OllamaControlError, match="prepared_scope"):
             case.serve(pin, before_release=abandon)
-    assert not case.held
+    assert not case.protection_active and case.exit_dispositions == [(True, False)]
     assert len(case.peer.requests) == 3
     assert all(request.startswith(b"GET ") for request in case.peer.requests)
 
@@ -747,7 +772,9 @@ def test_scope_closed_after_post_discards_response_and_leaves_drain_to_owner(
         with pytest.raises(OllamaControlError, match="prepared_scope"):
             case.serve(pin)
     assert case.released == 1 and exited_after_post == [True]
-    assert not case.held
+    assert case.protection_active and case.exit_dispositions == [(True, True)]
+    case.confirm_synthetic_drain()
+    assert not case.drain_pending
 
 
 @pytest.mark.usefixtures("simulated_read_only")
@@ -874,3 +901,64 @@ def test_real_typed_judge_uses_prepared_provider_and_reports_exact_provenance(
     post = [request for request in case.peer.requests if request.startswith(b"POST ")]
     assert len(post) == 1
     assert json.loads(post[0].split(b"\r\n\r\n", 1)[1])["model"] == _ALIAS
+
+
+@pytest.mark.usefixtures("simulated_read_only")
+@pytest.mark.parametrize("caught", [False, True])
+def test_possible_post_holds_protections_across_dirty_and_clean_exit(
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_store: _Fixture,
+    caught: bool,
+) -> None:
+    case = _Case(monkeypatch, fixture_store)
+    case.chat_ready()
+    old_drain = _Writer.drain
+
+    async def fail_after_enqueue(writer: _Writer) -> None:
+        await old_drain(writer)
+        if writer.contents.startswith(b"POST "):
+            raise OSError("synthetic transport interruption")
+
+    monkeypatch.setattr(_Writer, "drain", fail_after_enqueue)
+    expires = time.monotonic() + 10
+    prepared = case.provider.prepare(tag=_TAG, expected=case.model, valid_until=expires)
+    if caught:
+        with prepared as pin:
+            with pytest.raises(OllamaControlError, match="transport_unavailable"):
+                case.serve(pin)
+            with pytest.raises(OllamaControlError, match="prepared_scope"):
+                case.serve(pin)
+    else:
+        with pytest.raises(OllamaControlError, match="transport_unavailable"), prepared as pin:
+            case.serve(pin)
+
+    assert case.exit_dispositions == [(caught, True)]
+    assert not case.held and case.protection_active
+    with pytest.raises(OllamaControlError, match="fixture_independent_drain_pending"):
+        case.run()
+    assert case.released == 1 and len(case.peer.requests) == 4
+    case.confirm_synthetic_drain()
+    assert not case.drain_pending
+
+
+@pytest.mark.usefixtures("simulated_read_only")
+def test_first_post_write_failure_arms_before_transport_can_confirm_any_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_store: _Fixture,
+) -> None:
+    case = _Case(monkeypatch, fixture_store)
+    case.chat_ready()
+    previous_write = _Writer.write
+
+    def fail_first_post_write(writer: _Writer, value: bytes) -> None:
+        previous_write(writer, value)
+        if value.startswith(b"POST "):
+            raise OSError("synthetic partial write")
+
+    monkeypatch.setattr(_Writer, "write", fail_first_post_write)
+    with pytest.raises(OllamaControlError, match="transport_unavailable"):
+        case.run()
+    assert len(case.peer.requests) == 3 and case.released == 1
+    assert case.protection_active and case.exit_dispositions == [(False, True)]
+    case.confirm_synthetic_drain()
+    assert not case.drain_pending

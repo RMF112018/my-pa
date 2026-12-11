@@ -9,7 +9,7 @@ import json
 import re
 import ssl
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock, current_thread
@@ -62,7 +62,7 @@ class OllamaHostLease:
 
 
 _AcquireHostControl = Callable[
-    [str, str, ObservedModel, float],
+    [str, str, ObservedModel, float, Callable[[], bool]],
     AbstractContextManager[OllamaHostLease],
 ]
 
@@ -72,10 +72,11 @@ class ControlledOllama:
 
     The trusted controller protects the listener throughout the prepared scope.
     Synchronous setup must complete before the preparation expiry to yield a
-    callable. Context entry and cleanup run outside the serving deadline. After
-    interruption the controller must retain effective protections until an
-    independently verified runtime drain. HTTP inventory and transport timeout
-    cannot issue a lease or prove drain.
+    callable. Context entry and cleanup run outside the serving deadline. On
+    every exit, the controller must consult the supplied submission indicator.
+    If set, including after a successful reply or a handled failure, it must
+    retain effective protections until independently verified runtime drain.
+    HTTP inventory, terminal replies and transport timeout cannot prove drain.
     """
 
     def __init__(
@@ -134,7 +135,15 @@ class ControlledOllama:
         ):
             raise OllamaControlError("ollama_controlled_request_scope")
         remaining(valid_until)
-        with self._acquire(self._origin, tag, expected, valid_until) as lease:
+        scope = _PreparedScope()
+
+        def may_have_submitted() -> bool:
+            return scope.may_have_submitted
+
+        with (
+            self._acquire(self._origin, tag, expected, valid_until, may_have_submitted) as lease,
+            closing(scope),
+        ):
             self._check_control(lease, tag, expected, valid_until)
             verify_model_artifact(self._model_root, tag, expected.digest, valid_until)
             try:
@@ -144,7 +153,6 @@ class ControlledOllama:
             except OSError:
                 raise OllamaControlError("ollama_tls_trust_unavailable") from None
             self._check_control(lease, tag, expected, valid_until)
-            scope = _PreparedScope()
             serving = OllamaServingIdentity(self._origin, expected, cloud_disabled=True)
 
             def serve(
@@ -186,10 +194,7 @@ class ControlledOllama:
                 scope.check(deadline)
                 return PinnedOllamaResponse(serving, input_complete=True, raw=raw)
 
-            try:
-                yield serve
-            finally:
-                scope.close()
+            yield serve
 
     def _check_control(
         self, lease: OllamaHostLease, tag: str, expected: ObservedModel, deadline: float
@@ -279,7 +284,7 @@ class ControlledOllama:
                 body = prepare()
                 headers += f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
                 request = f"POST {endpoint} HTTP/1.1\r\n{headers}\r\n".encode("ascii")
-            scope.write(writer, request, body, deadline)
+            scope.write(writer, request, body, deadline, inference=prepare is not None)
             await writer.drain()
             return json_object(await _response(reader, limit))
         finally:
@@ -292,7 +297,12 @@ class _PreparedScope:
         self._owner = current_thread()
         self._open = True
         self._used = False
+        self._may_have_submitted = False
         self._write_gate = Lock()
+
+    @property
+    def may_have_submitted(self) -> bool:
+        return self._may_have_submitted
 
     def claim(self) -> None:
         if current_thread() is not self._owner or not self._open or self._used:
@@ -309,13 +319,22 @@ class _PreparedScope:
             self._open = False
 
     def write(
-        self, writer: asyncio.StreamWriter, request: bytes, body: bytes, deadline: float
+        self,
+        writer: asyncio.StreamWriter,
+        request: bytes,
+        body: bytes,
+        deadline: float,
+        *,
+        inference: bool,
     ) -> None:
         # Serialize the nonblocking enqueue with a concurrent scope exit.
         if not self._write_gate.acquire(blocking=False):
             raise OllamaControlError("ollama_prepared_scope_unavailable")
         try:
             self.check(deadline)
+            if inference:
+                # A write can fail after queuing bytes. Arm before either write.
+                self._may_have_submitted = True
             writer.write(request)
             if body:
                 writer.write(body)

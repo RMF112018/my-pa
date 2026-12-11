@@ -1053,6 +1053,28 @@ class SafeDetail(StrEnum):
     LINK_ROLES = "link_roles"
     ROLES = "roles"
     SOURCE_KIND = "source_kind"
+    #: WP-PDI-3: the fields of the eight `project_documents.*` reads. `PROJECT_ID`,
+    #: `QUERY`, `LIMIT`, `CURSOR`, `ITEM_ID`, `KINDS`, `DIRECTION`, `STATUSES`,
+    #: `RELATION_TYPES` and the two publication ids are reused.
+    DRIVE_ID = "drive_id"
+    LIBRARY = "library"
+    DOC_TYPE = "doc_type"
+    VENDOR = "vendor"
+    CSI_DIVISION = "csi_division"
+    EXTENSION = "extension"
+    ENRICHMENT = "enrichment"
+    MODIFIED_FROM = "modified_from"
+    MODIFIED_TO = "modified_to"
+    MATCH = "match"
+    MODE = "mode"
+    VERSIONS = "versions"
+    SOURCE_ETAG = "source_etag"
+    VERSION_KEY = "version_key"
+    LOCATORS = "locators"
+    INCLUDE_HISTORY = "include_history"
+    EXCERPT_CHARS = "excerpt_chars"
+    FAMILY_ID = "family_id"
+    CURRENT_ONLY = "current_only"
 
 
 #: The complete set of sentences a public error may carry. Flat on purpose: a

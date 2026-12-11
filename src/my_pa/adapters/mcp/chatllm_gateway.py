@@ -105,6 +105,8 @@ _FEATURE_BY_FAMILY: Final[Mapping[str, str]] = {
     "communications": "communications",
     # Project-report reads WP4P-S4 (design section 2.9): the 5 reads.
     "project_reports": "project_reports",
+    # WP-PDI-3: the eight Project Document Intelligence reads.
+    "project_documents": "project_documents",
 }
 
 _WRAPPER_SCHEMA: Final[dict[str, Any]] = {

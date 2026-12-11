@@ -145,6 +145,8 @@ __all__ = [
     "ProjectDocumentStore",
     "ProjectStatus",
     "RegistrationRefusedError",
+    "StatusSource",
+    "project_status",
 ]
 
 #: The largest single artifact read (a real producer library TSV is about 9 MB).
@@ -476,6 +478,11 @@ class KindStatus:
     failure_code: str | None
     next_attempt_at: datetime | None
     counts: Mapping[str, object]
+    #: WP-PDI-3: the active generation's source sync observation (source freshness),
+    #: its pointer commit (mirror age) and its native admission time (admission age).
+    source_observed_utc: datetime | None = None
+    committed_utc: datetime | None = None
+    admitted_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1624,83 +1631,122 @@ class ProjectDocumentAdmission:
     def status(self, principal_id: str, project_id: str) -> ProjectStatus:
         """Per kind: pointer, heads, readiness, attempts; and both coverage joins."""
         with self._sessions() as session:
-            registration = session.registration(principal_id, project_id)
-            if registration is None:
-                raise RegistrationRefusedError("not_found")
-            states = session.kind_states(principal_id, project_id)
-            kinds: dict[PublicationKind, KindStatus] = {}
-            active: dict[PublicationKind, AdmissionRecord | None] = {}
-            for kind in KIND_ORDER:
-                state = states.get(kind)
-                if state is None:
-                    continue
-                head = session.head(principal_id, project_id, kind)
-                record = (
-                    None
-                    if head is None or head.active_admission_id is None
-                    else session.admission_by_id(principal_id, project_id, head.active_admission_id)
-                )
-                active[kind] = record
-                dependency = (
-                    None
-                    if record is None or record.dependency_admission_id is None
-                    else session.admission_by_id(
-                        principal_id, project_id, record.dependency_admission_id
-                    )
-                )
-                kinds[kind] = KindStatus(
-                    kind=kind,
-                    enabled=state.enabled,
-                    readiness=_readiness(state, head),
-                    pointer_state=state.pointer_state,
-                    observed_publication_id=state.pointer_publication_id,
-                    observed_at=state.observed_at,
-                    pending_reason=state.pending_reason,
-                    active_publication_id=None if record is None else record.publication_id,
-                    active_admission_id=None if record is None else record.admission_id,
-                    activated_at=None if record is None else record.activated_at,
-                    dependency_publication_id=None
-                    if record is None
-                    else record.dependency_publication_id,
-                    dependency_state=None if dependency is None else dependency.state.value,
-                    attempts=state.attempts,
-                    last_attempt_at=state.last_attempt_at,
-                    last_success_at=state.last_success_at,
-                    last_failure_at=state.last_failure_at,
-                    failure_code=state.failure_code,
-                    next_attempt_at=state.next_attempt_at,
-                    counts={} if record is None else dict(record.counts),
-                )
-            enrichment = active.get(PublicationKind.ENRICHMENT)
-            index = active.get(PublicationKind.INDEX)
-            dependency_join = current_join = None
-            if enrichment is not None and enrichment.dependency_admission_id is not None:
-                dependency_join = session.coverage(
-                    principal_id,
-                    project_id,
-                    index_id=enrichment.dependency_admission_id,
-                    enrichment_id=enrichment.admission_id,
-                    current_join=False,
-                )
-                if index is not None:
-                    current_join = session.coverage(
-                        principal_id,
-                        project_id,
-                        index_id=index.admission_id,
-                        enrichment_id=enrichment.admission_id,
-                        current_join=True,
-                    )
-            return ProjectStatus(
-                project_id=project_id,
-                registry_revision=registration.registry_revision,
-                kinds=kinds,
-                dependency_join=dependency_join,
-                current_join=current_join,
-                current_files=session.current_count(principal_id, project_id),
-                presence=session.presence_counts(principal_id, project_id),
-                content=(
-                    session.content_status(principal_id, project_id)
-                    if PublicationKind.CONTENT in states
-                    else None
-                ),
+            return project_status(session, principal_id, project_id)
+
+
+class StatusSource(Protocol):
+    """The catalog reads `project_status` needs (WP-PDI-3 reuses it through the reads port)."""
+
+    def registration(self, principal_id: str, project_id: str) -> Registration | None: ...
+
+    def kind_states(
+        self, principal_id: str, project_id: str
+    ) -> dict[PublicationKind, KindState]: ...
+
+    def head(self, principal_id: str, project_id: str, kind: PublicationKind) -> Head | None: ...
+
+    def admission_by_id(
+        self, principal_id: str, project_id: str, admission_id: str
+    ) -> AdmissionRecord | None: ...
+
+    def coverage(
+        self,
+        principal_id: str,
+        project_id: str,
+        *,
+        index_id: str,
+        enrichment_id: str,
+        current_join: bool,
+    ) -> CoverageCounts: ...
+
+    def current_count(self, principal_id: str, project_id: str) -> int: ...
+
+    def presence_counts(self, principal_id: str, project_id: str) -> dict[str, int]: ...
+
+    def content_status(self, principal_id: str, project_id: str) -> ContentStatus: ...
+
+
+def project_status(session: StatusSource, principal_id: str, project_id: str) -> ProjectStatus:
+    """The internal status read (`ProjectDocumentAdmission.status`), on one open session.
+
+    `RegistrationRefusedError("not_found")` when the Principal has no registration.
+    """
+    registration = session.registration(principal_id, project_id)
+    if registration is None:
+        raise RegistrationRefusedError("not_found")
+    states = session.kind_states(principal_id, project_id)
+    kinds: dict[PublicationKind, KindStatus] = {}
+    active: dict[PublicationKind, AdmissionRecord | None] = {}
+    for kind in KIND_ORDER:
+        state = states.get(kind)
+        if state is None:
+            continue
+        head = session.head(principal_id, project_id, kind)
+        record = (
+            None
+            if head is None or head.active_admission_id is None
+            else session.admission_by_id(principal_id, project_id, head.active_admission_id)
+        )
+        active[kind] = record
+        dependency = (
+            None
+            if record is None or record.dependency_admission_id is None
+            else session.admission_by_id(principal_id, project_id, record.dependency_admission_id)
+        )
+        kinds[kind] = KindStatus(
+            kind=kind,
+            enabled=state.enabled,
+            readiness=_readiness(state, head),
+            pointer_state=state.pointer_state,
+            observed_publication_id=state.pointer_publication_id,
+            observed_at=state.observed_at,
+            pending_reason=state.pending_reason,
+            active_publication_id=None if record is None else record.publication_id,
+            active_admission_id=None if record is None else record.admission_id,
+            activated_at=None if record is None else record.activated_at,
+            dependency_publication_id=None if record is None else record.dependency_publication_id,
+            dependency_state=None if dependency is None else dependency.state.value,
+            attempts=state.attempts,
+            last_attempt_at=state.last_attempt_at,
+            last_success_at=state.last_success_at,
+            last_failure_at=state.last_failure_at,
+            failure_code=state.failure_code,
+            next_attempt_at=state.next_attempt_at,
+            counts={} if record is None else dict(record.counts),
+            source_observed_utc=None if record is None else record.source_observed_utc,
+            committed_utc=None if record is None else record.committed_utc,
+            admitted_at=None if record is None else record.admitted_at,
+        )
+    enrichment = active.get(PublicationKind.ENRICHMENT)
+    index = active.get(PublicationKind.INDEX)
+    dependency_join = current_join = None
+    if enrichment is not None and enrichment.dependency_admission_id is not None:
+        dependency_join = session.coverage(
+            principal_id,
+            project_id,
+            index_id=enrichment.dependency_admission_id,
+            enrichment_id=enrichment.admission_id,
+            current_join=False,
+        )
+        if index is not None:
+            current_join = session.coverage(
+                principal_id,
+                project_id,
+                index_id=index.admission_id,
+                enrichment_id=enrichment.admission_id,
+                current_join=True,
             )
+    return ProjectStatus(
+        project_id=project_id,
+        registry_revision=registration.registry_revision,
+        kinds=kinds,
+        dependency_join=dependency_join,
+        current_join=current_join,
+        current_files=session.current_count(principal_id, project_id),
+        presence=session.presence_counts(principal_id, project_id),
+        content=(
+            session.content_status(principal_id, project_id)
+            if PublicationKind.CONTENT in states
+            else None
+        ),
+    )

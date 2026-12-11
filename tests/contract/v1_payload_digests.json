@@ -450,9 +450,24 @@
       "reason": "WP-ELR-2b: entity_ids description documents not_indexed before not_linkable and the (source_kind, source_id) hit identity (text only)",
       "section": "tools",
       "to": "1d353760c787eeaff63950637adbd56b107d45353138e2fa454cf6b112beeef5"
+    },
+    {
+      "date": "2026-12-11",
+      "kind": "added",
+      "names": [
+        "project_documents.changes",
+        "project_documents.content_search",
+        "project_documents.coverage",
+        "project_documents.family",
+        "project_documents.read",
+        "project_documents.related",
+        "project_documents.search",
+        "project_documents.status"
+      ],
+      "section": "tools"
     }
   ],
-  "seal": "83103dc7cdacc22a347a47187929b49ee8505883a979812c75fe084f118c8d77",
+  "seal": "4ab9c8dca0183e06dcb79285486551d25de1d6df7204f6c446fc246caecf4533",
   "tools": {
     "canvas.workspace.get": "65876ad8f7197a4e8465b3a9019dd234b782f605dfda37d10c1026b660941fb3",
     "canvas.workspace.put": "985bbd6cd28bbaffe0520daa1883b0503a592f4369171a366ca14de8b43a5a8b",
@@ -692,6 +707,14 @@
     "programs.overview": "28a20ac098b923d152829f14e24f75d94014fe225cd04f84e9df80500b09f850",
     "project_controls.configure": "3a3c2ca1101aec02551e33f9a77685599984d32b134b0fa417d9fd157d590751",
     "project_controls.status": "bf7f9192978f1785b0939d890a89c3b562db9125d34cb44f988d990e2bbc509c",
+    "project_documents.changes": "04c139b4d02d5850dbfccd9ee351c1e8616c4999af9e5034c907d881268758d9",
+    "project_documents.content_search": "520da2b0a30ba96e188117ab3b884ea4cffc2a2cd4fcb39f9a7b686f6f30a9dc",
+    "project_documents.coverage": "a8dd2787fd0a72169e9db294612b7376c4a0d3a7fd88aa5f6c023301de0a0394",
+    "project_documents.family": "859b57b3d60f7f9bf02ba52e8faa6a3d15e00de9bbe2b547c2593565f2cb0613",
+    "project_documents.read": "7ba42b5eb8646db4e18b81ef38e6e1c78c70cbd5451b29f6120eb62cdde913bf",
+    "project_documents.related": "4d83e1dfc4d191a127cbe498d9bdb6a524792ab04c5b184b0d26d35bfd717acf",
+    "project_documents.search": "edb9f87119ec9853fe7c084f03833e1db52efffa8b087fb0bc68c3e8fccf18d7",
+    "project_documents.status": "fd792afed276ea9f2228d74ca4b9188aef5574f859e4ff2a4924ead4378c685b",
     "project_reports.catalog": "9a9a09277c3d85397d88a5eb41b1af5d4121e192aa3a516035b09f4d5a74c5cd",
     "project_reports.compare": "19a537deffff51b062af77cb7d4fd8b8c077dd7f00e119e568bc369dfc3f943e",
     "project_reports.coverage": "008cc963027cac19b7fc4ed9dca0ca1859691e80d63a5e7e6a77472a3b8bac25",

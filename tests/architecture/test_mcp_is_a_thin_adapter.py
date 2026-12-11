@@ -550,6 +550,25 @@ EXEMPT_PROPERTIES: Final[frozenset[tuple[str, str]]] = frozenset(
         ("records.associations.contest", "root_id"),
         ("records.associations.reinstate", "root_id"),
         ("issues.handoffs.correct", "root_id"),
+        # WP-PDI-3: a SharePoint document library's opaque Graph `drive_id`
+        # (`b!...`), as admitted from the project's own INDEX publication. It is
+        # matched by equality against admitted catalog rows of the caller's own
+        # project and never resolved, opened or fetched; an unknown one is
+        # `not_found`. It trips the scan on the substring "drive".
+        *(
+            (name, "drive_id")
+            for name in (
+                "project_documents.search",
+                "project_documents.read",
+                "project_documents.content_search",
+                "project_documents.family",
+                "project_documents.related",
+                "project_documents.changes",
+            )
+        ),
+        # Which way a document relation points (`outgoing`, `incoming`, `both`),
+        # on exactly the `entities.relationships` precedent above.
+        ("project_documents.related", "direction"),
     }
 )
 
@@ -874,8 +893,9 @@ def test_the_location_scan_would_catch_one() -> None:
     # Plus PREPLOOP WP1's Meetings-folder-relative `workspace_path` on the attach.
     # Plus PREPLOOP WP2's SharePoint evidence `url` and `drive_item_id` on the
     # submit, stored as reported and never fetched. Plus PREPLOOP WP5's same pair
-    # on a gap report's finds.
-    assert len(EXEMPT_PROPERTIES) == 103
+    # on a gap report's finds. Plus WP-PDI-3's opaque Graph `drive_id` on 6
+    # `project_documents.*` reads and the relation `direction` on the related read.
+    assert len(EXEMPT_PROPERTIES) == 110
     for tool_name, property_name in EXEMPT_PROPERTIES:
         tool = next(entry for entry in TOOLS if entry.name == tool_name)
         assert property_name in set(_schema_property_names(tool.input_schema))

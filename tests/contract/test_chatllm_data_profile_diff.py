@@ -262,8 +262,9 @@ def test_full_plane_effective_target_is_one_hundred_forty_nine() -> None:
     """
     composed = composed_capabilities(IMPLEMENTED, _FULL_PLANES)
     desired = desired_effective_capabilities(composed)
-    # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6, WP5/WP6 +5, RMNT-1 +3, ELR-2a +1
-    assert len(desired) == 209
+    # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6, WP5/WP6 +5, RMNT-1 +3, ELR-2a +1,
+    # PDI-3 +8
+    assert len(desired) == 217
     assert Capability.MEETINGS_PROVIDER_BIND in desired
     assert Capability.REPORTS_PUBLISH in desired
     assert desired >= _WP06_TRANSFER
@@ -286,8 +287,9 @@ def test_default_plane_effective_target_is_eighty_three() -> None:
     # and v12's eleven Reports Modernization names (`reports.publish`, the five
     # report management names and the five `reports.transfer.*` names), and
     # v15's `meetings.provider.bind`, and v16's review and reconcile.
-    # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6, WP5/WP6 +5, RMNT-1 +3, ELR-2a +1
-    assert len(desired) == 143
+    # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6, WP5/WP6 +5, RMNT-1 +3, ELR-2a +1,
+    # PDI-3 +8
+    assert len(desired) == 151
     assert Capability.MEETINGS_PROVIDER_BIND in desired
     assert desired >= _WP06_TRANSFER
     assert Capability.REPORTS_PUBLISH in desired
@@ -1594,10 +1596,12 @@ LESSONS_PROFILE = "chatllm-data-v30"
 #: WP-RMNT-1: v30 + the three notebook transcription names.
 #: v31 and v32 are reserved for WP-ELR-2 and WP-ELR-3 and were never issued here.
 NOTEBOOK_PROFILE = "chatllm-data-v33"
-#: WP-ELR-2a: the current profile, v33 + `knowledge.entity_links.read` (it ships
-#: after v33 is live, so it takes v34 rather than reserved v31).
+#: WP-ELR-2a: v33 + `knowledge.entity_links.read` (it ships after v33 is live,
+#: so it takes v34 rather than reserved v31).
 ENTITY_LINKS_PROFILE = "chatllm-data-v34"
-CURRENT_PROFILE = ENTITY_LINKS_PROFILE
+#: WP-PDI-3: the current profile, v34 + the eight `project_documents.*` reads.
+PROJECT_DOCUMENTS_PROFILE = "chatllm-data-v35"
+CURRENT_PROFILE = PROJECT_DOCUMENTS_PROFILE
 
 _STANDUP_SIGNALS = frozenset(
     {
@@ -2093,7 +2097,7 @@ def test_v34_adds_exactly_the_entity_link_read_on_every_composition() -> None:
     ChatLLM, ChatGPT, Grok and Claude (grant parity); defined here, applied by the
     operator.
     """
-    assert CHATLLM_DATA_PROFILE_VERSION == ENTITY_LINKS_PROFILE
+    assert ENTITY_LINKS_PROFILE == "chatllm-data-v34"
     capability = Capability.KNOWLEDGE_ENTITY_LINKS_READ
     policy = CHATLLM_CAPABILITY_POLICY[capability]
     assert policy.classification is ChatLLMCapabilityClass.DATA_REQUIRED
@@ -2143,7 +2147,7 @@ def test_a_v33_converged_client_plans_exactly_the_entity_link_read_add() -> None
         scope=SCOPE,
     )
     assert not diff.is_healthy()
-    assert diff.profile_version == ENTITY_LINKS_PROFILE
+    assert diff.profile_version == CURRENT_PROFILE
     assert diff.add == _ENTITY_LINKS
     assert diff.renew == frozenset()
     actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
@@ -2152,3 +2156,88 @@ def test_a_v33_converged_client_plans_exactly_the_entity_link_read_add() -> None
         capability: (action.kind, action.purpose, action.is_write)
         for capability, action in added.items()
     } == {Capability.KNOWLEDGE_ENTITY_LINKS_READ: ("add", Purpose.ENTITY_READ, False)}
+
+
+# ---- WP-PDI-3 (chatllm-data-v35 = v34 + the eight project_documents.* reads) ----
+
+_PROJECT_DOCUMENTS = frozenset(
+    {
+        Capability.PROJECT_DOCUMENTS_SEARCH,
+        Capability.PROJECT_DOCUMENTS_READ,
+        Capability.PROJECT_DOCUMENTS_CONTENT_SEARCH,
+        Capability.PROJECT_DOCUMENTS_FAMILY,
+        Capability.PROJECT_DOCUMENTS_RELATED,
+        Capability.PROJECT_DOCUMENTS_CHANGES,
+        Capability.PROJECT_DOCUMENTS_COVERAGE,
+        Capability.PROJECT_DOCUMENTS_STATUS,
+    }
+)
+
+
+def test_v35_adds_exactly_the_eight_project_document_reads_on_every_composition() -> None:
+    """chatllm-data-v35 = v34 + the eight `project_documents.*` reads.
+
+    `DATA_REQUIRED`, no switch, reads under `project_documents_read`. Across
+    every composition removing them leaves exactly the v34 desired set. One
+    profile serves ChatLLM, ChatGPT, Grok and Claude (grant parity); defined
+    here, applied by the operator.
+    """
+    assert CHATLLM_DATA_PROFILE_VERSION == PROJECT_DOCUMENTS_PROFILE
+    for capability in _PROJECT_DOCUMENTS:
+        policy = CHATLLM_CAPABILITY_POLICY[capability]
+        assert policy.classification is ChatLLMCapabilityClass.DATA_REQUIRED
+        assert policy.composition_prerequisite is ChatLLMCompositionPrerequisite.ALWAYS
+        assert chatllm_grant_purpose(capability) is Purpose.PROJECT_DOCUMENTS_READ
+        assert resolve_remote_purpose(capability, None) is Purpose.PROJECT_DOCUMENTS_READ
+        assert not is_write_capability(capability)
+    names = (
+        "managed_documents",
+        "relationship_intelligence",
+        "relationship_intelligence_writes",
+        "relationship_memory",
+        "constraints",
+        "knowledge_assertions",
+        "lineage",
+        "program_reporting",
+        "schedule",
+        "schedule_scenarios",
+        "files_workspace",
+        "communications",
+        "schedule_p6",
+        "project_reports",
+    )
+    for bits in range(1 << len(names)):
+        planes = ChatLLMCompositionPlanes(
+            **{name: bool(bits & (1 << index)) for index, name in enumerate(names)}
+        )
+        v35 = desired_effective_capabilities(composed_capabilities(frozenset(Capability), planes))
+        v34 = desired_effective_capabilities(
+            composed_capabilities(frozenset(Capability) - _PROJECT_DOCUMENTS, planes)
+        )
+        assert v35 - v34 == _PROJECT_DOCUMENTS, planes
+
+
+def test_a_v34_converged_client_plans_exactly_the_eight_project_document_adds() -> None:
+    """A client converged on v34 needs exactly the eight new read grants, nothing else."""
+    composed = composed_capabilities(IMPLEMENTED, _FULL_PLANES)
+    desired = desired_effective_capabilities(composed)
+    assert desired >= _PROJECT_DOCUMENTS
+    grants = tuple(_grant(capability) for capability in desired - _PROJECT_DOCUMENTS)
+    diff = diff_chatllm_data_profile(
+        implemented=IMPLEMENTED,
+        composed=composed,
+        grants=grants,
+        now=NOW,
+        resource=RESOURCE,
+        scope=SCOPE,
+    )
+    assert not diff.is_healthy()
+    assert diff.profile_version == PROJECT_DOCUMENTS_PROFILE
+    assert diff.add == _PROJECT_DOCUMENTS
+    assert diff.renew == frozenset()
+    actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
+    added = {action.capability: action for action in actions if action.kind != "noop"}
+    assert {
+        capability: (action.kind, action.purpose, action.is_write)
+        for capability, action in added.items()
+    } == dict.fromkeys(_PROJECT_DOCUMENTS, ("add", Purpose.PROJECT_DOCUMENTS_READ, False))

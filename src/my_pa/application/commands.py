@@ -162,6 +162,27 @@ from my_pa.application.meeting_prep import (
     prep_refusal,
 )
 from my_pa.application.meeting_prep import MAX_TERM_CHARACTERS as MAX_PREP_TERM_CHARACTERS
+from my_pa.application.project_document_reads import CHANGE_KINDS as PDI_CHANGE_KINDS
+from my_pa.application.project_document_reads import (
+    ENRICHMENT_FILTERS as PDI_ENRICHMENT_FILTERS,
+)
+from my_pa.application.project_document_reads import (
+    RELATION_DIRECTIONS as PDI_RELATION_DIRECTIONS,
+)
+from my_pa.application.project_document_reads import (
+    RELATION_STATUSES as PDI_RELATION_STATUSES,
+)
+from my_pa.application.project_document_reads import RELATION_TYPES as PDI_RELATION_TYPES
+from my_pa.application.project_document_reads import ChangesRequest as PdiChangesRequest
+from my_pa.application.project_document_reads import (
+    ContentSearchRequest as PdiContentSearchRequest,
+)
+from my_pa.application.project_document_reads import CoverageRequest as PdiCoverageRequest
+from my_pa.application.project_document_reads import FamilyRequest as PdiFamilyRequest
+from my_pa.application.project_document_reads import ReadRequest as PdiReadRequest
+from my_pa.application.project_document_reads import RelatedRequest as PdiRelatedRequest
+from my_pa.application.project_document_reads import SearchRequest as PdiSearchRequest
+from my_pa.application.project_document_reads import StatusRequest as PdiStatusRequest
 from my_pa.application.project_reports_reads import (
     DEFAULT_COMPARE_LIMIT as PROJECT_REPORTS_DEFAULT_COMPARE_LIMIT,
 )
@@ -482,6 +503,26 @@ from my_pa.domain.project_controls.sync import (
     NormalizedExternalConstraintRow,
     validate_digest,
 )
+from my_pa.domain.project_documents.reads import (
+    DEFAULT_CONTENT_LIMIT as PDI_DEFAULT_CONTENT_LIMIT,
+)
+from my_pa.domain.project_documents.reads import DEFAULT_PAGE_LIMIT as PDI_DEFAULT_PAGE_LIMIT
+from my_pa.domain.project_documents.reads import (
+    DEFAULT_SEARCH_LIMIT as PDI_DEFAULT_SEARCH_LIMIT,
+)
+from my_pa.domain.project_documents.reads import MAX_CONTENT_LIMIT as PDI_MAX_CONTENT_LIMIT
+from my_pa.domain.project_documents.reads import (
+    MAX_CURSOR_CHARACTERS as PDI_MAX_CURSOR_CHARACTERS,
+)
+from my_pa.domain.project_documents.reads import MAX_EXCERPT_CHARS as PDI_MAX_EXCERPT_CHARS
+from my_pa.domain.project_documents.reads import MAX_PAGE_LIMIT as PDI_MAX_PAGE_LIMIT
+from my_pa.domain.project_documents.reads import (
+    MAX_QUERY_CHARACTERS as PDI_MAX_QUERY_CHARACTERS,
+)
+from my_pa.domain.project_documents.reads import MAX_READ_LOCATORS as PDI_MAX_READ_LOCATORS
+from my_pa.domain.project_documents.reads import MAX_SEARCH_LIMIT as PDI_MAX_SEARCH_LIMIT
+from my_pa.domain.project_documents.reads import MIN_EXCERPT_CHARS as PDI_MIN_EXCERPT_CHARS
+from my_pa.domain.project_documents.reads import SearchMode as PdiSearchMode
 from my_pa.domain.project_reports.catalogue import MEASURES as PROJECT_REPORT_MEASURES
 from my_pa.domain.project_reports.model import RecordFamily as ProjectReportFamily
 from my_pa.domain.project_reports.model import StatusClass as ProjectReportStatusClass
@@ -806,6 +847,12 @@ __all__ = [
     "ReadPrepRuns",
     "ReadPrepTrends",
     "ReadProject",
+    "ReadProjectDocument",
+    "ReadProjectDocumentChanges",
+    "ReadProjectDocumentCoverage",
+    "ReadProjectDocumentFamily",
+    "ReadProjectDocumentStatus",
+    "ReadRelatedProjectDocuments",
     "ReadTask",
     "ReconcileMeetingProviders",
     "RecordContextFeedback",
@@ -838,6 +885,8 @@ __all__ = [
     "SearchIntelligenceArtifacts",
     "SearchKnowledge",
     "SearchPrepGaps",
+    "SearchProjectDocumentContent",
+    "SearchProjectDocuments",
     "SearchTasks",
     "SemanticSearch",
     "SetCommunicationStatusOverride",
@@ -15749,6 +15798,552 @@ class ReadEntityLinks:
         )
 
 
+# --- Project Document Intelligence reads (WP-PDI-3) ---------------------------------
+#
+# PDI-PLAT-12-14, 17. MCP publishes only the first docstring line, so what a
+# client must know lives in the field descriptions. Validation is
+# `application.project_document_reads`' own (`*Request.build`).
+
+_PDI_PROJECT: Final[Mapping[str, object]] = MappingProxyType(
+    _meeting_id_schema(
+        IdKind.PROJECT,
+        "Your Project (`prj_`) with registered project documents; any other is not_found.",
+    )
+)
+_PDI_DRIVE: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512,
+        "description": "The document library's drive id (an item id is only unique within it).",
+    }
+)
+_PDI_ITEM: Final[Mapping[str, object]] = MappingProxyType(
+    {"type": "string", "minLength": 1, "maxLength": 512, "description": "The item id."}
+)
+_PDI_QUERY: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": PDI_MAX_QUERY_CHARACTERS,
+        "description": (
+            "Words, codes or a file name. Every subject word is required (AND); document "
+            "role words (bid, leveling, comparison, scope, proposal, submittal, ...) only "
+            "rank when a subject word is present. Codes such as E-101 or RFI-012 match as "
+            "adjacent tokens; plural words also match the singular. No OR, quote or "
+            "negation syntax. An exact item id, eTag or whole file name ranks first."
+        ),
+    }
+)
+_PDI_MATCH: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "type": "string",
+        "enum": ["auto", "all"],
+        "default": "auto",
+        "description": "`all` requires every word, role words included.",
+    }
+)
+_PDI_CURSOR: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": PDI_MAX_CURSOR_CHARACTERS,
+        "description": (
+            "The previous page's `next_cursor`, with the identical request. If the "
+            "catalog moved meanwhile the answer is `stale_cursor`: restart without it."
+        ),
+    }
+)
+_PDI_EXCERPT: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "type": "integer",
+        "minimum": PDI_MIN_EXCERPT_CHARS,
+        "maximum": PDI_MAX_EXCERPT_CHARS,
+        "default": PDI_MAX_EXCERPT_CHARS,
+        "description": "Characters of each exact excerpt.",
+    }
+)
+_PDI_INSTANT: Final = (
+    "ISO-8601 UTC date or instant, inclusive, against the observed source modification "
+    "time (not a formal issue date)."
+)
+
+
+def _pdi_page(default: int, maximum: int) -> Mapping[str, object]:
+    return MappingProxyType(
+        {"type": "integer", "minimum": 1, "maximum": maximum, "default": default}
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class SearchProjectDocuments:
+    """Find a project's current documents by name, path and advisory metadata.
+
+    Ranked inventory and enrichment search, independent of captured content.
+    """
+
+    capability: ClassVar[Capability] = Capability.PROJECT_DOCUMENTS_SEARCH
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "project_id": _PDI_PROJECT,
+            "query": _PDI_QUERY,
+            "match": _PDI_MATCH,
+            "drive_id": _PDI_DRIVE,
+            "library": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "Only this registered library side.",
+            },
+            "doc_type": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "Advisory document type (exact, case-insensitive); excludes "
+                "unenriched files.",
+            },
+            "vendor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "Advisory vendor (exact, case-insensitive); excludes unenriched "
+                "files.",
+            },
+            "csi_division": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "Advisory CSI division (exact); excludes unenriched files.",
+            },
+            "extension": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 11,
+                "description": "File extension, e.g. `pdf` or `xlsx`.",
+            },
+            "enrichment": {
+                "type": "string",
+                "enum": list(PDI_ENRICHMENT_FILTERS),
+                "default": "any",
+                "description": "`unenriched` files are always searchable; this narrows them.",
+            },
+            "modified_from": {"type": "string", "maxLength": 32, "description": _PDI_INSTANT},
+            "modified_to": {"type": "string", "maxLength": 32, "description": _PDI_INSTANT},
+            "limit": _pdi_page(PDI_DEFAULT_SEARCH_LIMIT, PDI_MAX_SEARCH_LIMIT),
+            "cursor": _PDI_CURSOR,
+        }
+    )
+
+    project_id: str
+    query: str
+    match: str = "auto"
+    drive_id: str | None = None
+    library: str | None = None
+    doc_type: str | None = None
+    vendor: str | None = None
+    csi_division: str | None = None
+    extension: str | None = None
+    enrichment: str = "any"
+    modified_from: str | None = None
+    modified_to: str | None = None
+    limit: int = PDI_DEFAULT_SEARCH_LIMIT
+    cursor: str | None = None
+
+    def __post_init__(self) -> None:
+        self.read_request()
+
+    def read_request(self) -> PdiSearchRequest:
+        """The validated request this command states."""
+        return PdiSearchRequest.build(
+            project_id=self.project_id,
+            query=self.query,
+            match=self.match,
+            drive_id=self.drive_id,
+            library=self.library,
+            doc_type=self.doc_type,
+            vendor=self.vendor,
+            csi_division=self.csi_division,
+            extension=self.extension,
+            enrichment=self.enrichment,
+            modified_from=self.modified_from,
+            modified_to=self.modified_to,
+            limit=self.limit,
+            cursor=self.cursor,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ReadProjectDocument:
+    """One project document's exact metadata, versions and selected captured passages.
+
+    Never the whole document: passages only by named locator.
+    """
+
+    capability: ClassVar[Capability] = Capability.PROJECT_DOCUMENTS_READ
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "project_id": _PDI_PROJECT,
+            "drive_id": _PDI_DRIVE,
+            "item_id": _PDI_ITEM,
+            "source_etag": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512,
+                "description": "An exact observed version (eTag); a past one is labelled "
+                "historical.",
+            },
+            "version_key": {
+                "type": "string",
+                "pattern": "^v_[0-9a-f]{64}$",
+                "description": "A content variant (from `content.variants`) whose passages "
+                "`locators` names; absent is the selected current variant.",
+            },
+            "locators": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": PDI_MAX_READ_LOCATORS,
+                "items": {"type": "string", "minLength": 1, "maxLength": 300},
+                "description": "Passage locators (from `content_search` hits) to return.",
+            },
+            "include_history": {
+                "type": "boolean",
+                "default": False,
+                "description": "Also list the item's observed versions, newest first.",
+            },
+            "excerpt_chars": _PDI_EXCERPT,
+        }
+    )
+
+    project_id: str
+    drive_id: str
+    item_id: str
+    source_etag: str | None = None
+    version_key: str | None = None
+    locators: tuple[str, ...] | None = None
+    include_history: bool = False
+    excerpt_chars: int = PDI_MAX_EXCERPT_CHARS
+
+    def __post_init__(self) -> None:
+        self.read_request()
+
+    def read_request(self) -> PdiReadRequest:
+        """The validated request this command states."""
+        return PdiReadRequest.build(
+            project_id=self.project_id,
+            drive_id=self.drive_id,
+            item_id=self.item_id,
+            source_etag=self.source_etag,
+            version_key=self.version_key,
+            locators=self.locators,
+            include_history=self.include_history,
+            excerpt_chars=self.excerpt_chars,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SearchProjectDocumentContent:
+    """Search a project's captured document passages; exact excerpts with locators.
+
+    Lexical today; `semantic` answers `semantic_unavailable`.
+    """
+
+    capability: ClassVar[Capability] = Capability.PROJECT_DOCUMENTS_CONTENT_SEARCH
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "project_id": _PDI_PROJECT,
+            "query": _PDI_QUERY,
+            "mode": {
+                "type": "string",
+                "enum": [mode.value for mode in PdiSearchMode],
+                "default": "lexical",
+                "description": (
+                    "`lexical` only is built. `semantic` returns no hits with "
+                    "`semantic_unavailable`; `hybrid` returns lexical hits labelled "
+                    "`mode_applied: lexical`."
+                ),
+            },
+            "match": _PDI_MATCH,
+            "drive_id": _PDI_DRIVE,
+            "item_id": {**_PDI_ITEM, "description": "Only this item (needs `drive_id`)."},
+            "versions": {
+                "type": "string",
+                "enum": ["current", "historical"],
+                "default": "current",
+                "description": (
+                    "`historical` searches only admitted versions that are no longer "
+                    "current, each labelled historical."
+                ),
+            },
+            "excerpt_chars": _PDI_EXCERPT,
+            "limit": _pdi_page(PDI_DEFAULT_CONTENT_LIMIT, PDI_MAX_CONTENT_LIMIT),
+            "cursor": _PDI_CURSOR,
+        }
+    )
+
+    project_id: str
+    query: str
+    mode: str = "lexical"
+    match: str = "auto"
+    drive_id: str | None = None
+    item_id: str | None = None
+    versions: str = "current"
+    excerpt_chars: int = PDI_MAX_EXCERPT_CHARS
+    limit: int = PDI_DEFAULT_CONTENT_LIMIT
+    cursor: str | None = None
+
+    def __post_init__(self) -> None:
+        self.read_request()
+
+    def read_request(self) -> PdiContentSearchRequest:
+        """The validated request this command states."""
+        return PdiContentSearchRequest.build(
+            project_id=self.project_id,
+            query=self.query,
+            mode=self.mode,
+            match=self.match,
+            drive_id=self.drive_id,
+            item_id=self.item_id,
+            versions=self.versions,
+            excerpt_chars=self.excerpt_chars,
+            limit=self.limit,
+            cursor=self.cursor,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ReadProjectDocumentFamily:
+    """A project document's family: revisions and alternate representations.
+
+    `relations_not_built` until document relations are built.
+    """
+
+    capability: ClassVar[Capability] = Capability.PROJECT_DOCUMENTS_FAMILY
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "project_id": _PDI_PROJECT,
+            "family_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,128}$",
+                "description": "A family id; or name `drive_id` and `item_id` instead.",
+            },
+            "drive_id": _PDI_DRIVE,
+            "item_id": _PDI_ITEM,
+            "include_history": {"type": "boolean", "default": False},
+            "limit": _pdi_page(PDI_DEFAULT_PAGE_LIMIT, PDI_MAX_PAGE_LIMIT),
+            "cursor": _PDI_CURSOR,
+        }
+    )
+
+    project_id: str
+    family_id: str | None = None
+    drive_id: str | None = None
+    item_id: str | None = None
+    include_history: bool = False
+    limit: int = PDI_DEFAULT_PAGE_LIMIT
+    cursor: str | None = None
+
+    def __post_init__(self) -> None:
+        self.read_request()
+
+    def read_request(self) -> PdiFamilyRequest:
+        """The validated request this command states."""
+        return PdiFamilyRequest.build(
+            project_id=self.project_id,
+            family_id=self.family_id,
+            drive_id=self.drive_id,
+            item_id=self.item_id,
+            include_history=self.include_history,
+            limit=self.limit,
+            cursor=self.cursor,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ReadRelatedProjectDocuments:
+    """Documents and project records related to one project document.
+
+    `relations_not_built` until document relations are built.
+    """
+
+    capability: ClassVar[Capability] = Capability.PROJECT_DOCUMENTS_RELATED
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "project_id": _PDI_PROJECT,
+            "drive_id": _PDI_DRIVE,
+            "item_id": _PDI_ITEM,
+            "direction": {
+                "type": "string",
+                "enum": list(PDI_RELATION_DIRECTIONS),
+                "default": "both",
+            },
+            "relation_types": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": True,
+                "items": {"type": "string", "enum": list(PDI_RELATION_TYPES)},
+            },
+            "statuses": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": True,
+                "items": {"type": "string", "enum": list(PDI_RELATION_STATUSES)},
+            },
+            "current_only": {"type": "boolean", "default": True},
+            "limit": _pdi_page(PDI_DEFAULT_PAGE_LIMIT, PDI_MAX_PAGE_LIMIT),
+            "cursor": _PDI_CURSOR,
+        }
+    )
+
+    project_id: str
+    drive_id: str
+    item_id: str
+    direction: str = "both"
+    relation_types: tuple[str, ...] | None = None
+    statuses: tuple[str, ...] | None = None
+    current_only: bool = True
+    limit: int = PDI_DEFAULT_PAGE_LIMIT
+    cursor: str | None = None
+
+    def __post_init__(self) -> None:
+        self.read_request()
+
+    def read_request(self) -> PdiRelatedRequest:
+        """The validated request this command states."""
+        return PdiRelatedRequest.build(
+            project_id=self.project_id,
+            drive_id=self.drive_id,
+            item_id=self.item_id,
+            direction=self.direction,
+            relation_types=self.relation_types,
+            statuses=self.statuses,
+            current_only=self.current_only,
+            limit=self.limit,
+            cursor=self.cursor,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ReadProjectDocumentChanges:
+    """What changed between two admitted document index generations of a project.
+
+    Observed diffs (added, version changed, moved, not observed, conflict).
+    """
+
+    capability: ClassVar[Capability] = Capability.PROJECT_DOCUMENTS_CHANGES
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "project_id": _PDI_PROJECT,
+            "from_publication_id": {
+                "type": "string",
+                "pattern": "^idx_[0-9a-f]{64}$",
+                "description": "Baseline INDEX publication; default the previous active one.",
+            },
+            "to_publication_id": {
+                "type": "string",
+                "pattern": "^idx_[0-9a-f]{64}$",
+                "description": "Target INDEX publication; default the active one.",
+            },
+            "drive_id": _PDI_DRIVE,
+            "library": {"type": "string", "minLength": 1, "maxLength": 256},
+            "kinds": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": True,
+                "items": {"type": "string", "enum": list(PDI_CHANGE_KINDS)},
+                "description": "`not_observed` is never a deletion.",
+            },
+            "modified_from": {"type": "string", "maxLength": 32, "description": _PDI_INSTANT},
+            "modified_to": {"type": "string", "maxLength": 32, "description": _PDI_INSTANT},
+            "limit": _pdi_page(PDI_DEFAULT_PAGE_LIMIT, PDI_MAX_PAGE_LIMIT),
+            "cursor": _PDI_CURSOR,
+        }
+    )
+
+    project_id: str
+    from_publication_id: str | None = None
+    to_publication_id: str | None = None
+    drive_id: str | None = None
+    library: str | None = None
+    kinds: tuple[str, ...] | None = None
+    modified_from: str | None = None
+    modified_to: str | None = None
+    limit: int = PDI_DEFAULT_PAGE_LIMIT
+    cursor: str | None = None
+
+    def __post_init__(self) -> None:
+        self.read_request()
+
+    def read_request(self) -> PdiChangesRequest:
+        """The validated request this command states."""
+        return PdiChangesRequest.build(
+            project_id=self.project_id,
+            from_publication_id=self.from_publication_id,
+            to_publication_id=self.to_publication_id,
+            drive_id=self.drive_id,
+            library=self.library,
+            kinds=self.kinds,
+            modified_from=self.modified_from,
+            modified_to=self.modified_to,
+            limit=self.limit,
+            cursor=self.cursor,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ReadProjectDocumentCoverage:
+    """How much of a project's documents is inventoried, enriched and captured, per library."""
+
+    capability: ClassVar[Capability] = Capability.PROJECT_DOCUMENTS_COVERAGE
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "project_id": _PDI_PROJECT,
+            "library": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "Only this library side in `libraries`.",
+            },
+        }
+    )
+
+    project_id: str
+    library: str | None = None
+
+    def __post_init__(self) -> None:
+        self.read_request()
+
+    def read_request(self) -> PdiCoverageRequest:
+        """The validated request this command states."""
+        return PdiCoverageRequest.build(project_id=self.project_id, library=self.library)
+
+
+@dataclass(frozen=True, slots=True)
+class ReadProjectDocumentStatus:
+    """Publication, admission and readiness status of a project's documents, per kind."""
+
+    capability: ClassVar[Capability] = Capability.PROJECT_DOCUMENTS_STATUS
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {"project_id": _PDI_PROJECT}
+    )
+
+    project_id: str
+
+    def __post_init__(self) -> None:
+        self.read_request()
+
+    def read_request(self) -> PdiStatusRequest:
+        """The validated request this command states."""
+        return PdiStatusRequest.build(project_id=self.project_id)
+
+
 # --- standup update signals (WP-SUS-2) ----------------------------------------------
 
 _STANDUP_MEETING_SCHEMA: Final[Mapping[str, object]] = MappingProxyType(
@@ -22849,6 +23444,14 @@ type Command = (
     | ReadMeetingRecords
     | SemanticSearch
     | ReadEntityLinks
+    | ReadProjectDocument
+    | ReadProjectDocumentChanges
+    | ReadProjectDocumentCoverage
+    | ReadProjectDocumentFamily
+    | ReadProjectDocumentStatus
+    | ReadRelatedProjectDocuments
+    | SearchProjectDocumentContent
+    | SearchProjectDocuments
     | PackStandupSignals
     | ListStandupSignals
     | ReviewStandupSignals

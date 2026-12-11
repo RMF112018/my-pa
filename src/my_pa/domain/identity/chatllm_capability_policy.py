@@ -21,8 +21,9 @@ from my_pa.domain.identity.operation import Capability
 #: v32 are reserved for WP-ELR-2 and WP-ELR-3 (not on main at this writing);
 #: v33 is WP-RMNT-1's three notebook transcription names; v34 is v33 plus
 #: WP-ELR-2a's `knowledge.entity_links.read` (it ships after v33 is live, so it
-#: takes the next number rather than reserved v31).
-CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v34"
+#: takes the next number rather than reserved v31); v35 is v34 plus WP-PDI-3's
+#: eight `project_documents.*` reads (agreed with the v35 reservation).
+CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v35"
 
 
 class ChatLLMCapabilityClass(StrEnum):
@@ -200,6 +201,16 @@ _DATA_REQUIRED: Final[frozenset[Capability]] = frozenset(
         # chatllm-data-v34 (WP-ELR-2a): one entity's derived source links --
         # identical for all four clients (grant parity).
         Capability.KNOWLEDGE_ENTITY_LINKS_READ,
+        # chatllm-data-v35 (WP-PDI-3): the eight project-document reads --
+        # identical for all four clients (grant parity); no switch.
+        Capability.PROJECT_DOCUMENTS_SEARCH,
+        Capability.PROJECT_DOCUMENTS_READ,
+        Capability.PROJECT_DOCUMENTS_CONTENT_SEARCH,
+        Capability.PROJECT_DOCUMENTS_FAMILY,
+        Capability.PROJECT_DOCUMENTS_RELATED,
+        Capability.PROJECT_DOCUMENTS_CHANGES,
+        Capability.PROJECT_DOCUMENTS_COVERAGE,
+        Capability.PROJECT_DOCUMENTS_STATUS,
         Capability.REPORTS_BEGIN_CYCLE,
         Capability.REPORTS_COMMIT,
         Capability.REPORTS_LATEST,

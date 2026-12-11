@@ -356,6 +356,16 @@ _SCOPELESS: frozenset[Capability] = frozenset(
         # WP-ELR-2a: an entity's derived links name the caller's own entity and
         # sources, never a configured source.
         Capability.KNOWLEDGE_ENTITY_LINKS_READ,
+        # WP-PDI-3: the eight project-document reads name the caller's own
+        # registered project and its catalog rows, never a configured source.
+        Capability.PROJECT_DOCUMENTS_SEARCH,
+        Capability.PROJECT_DOCUMENTS_READ,
+        Capability.PROJECT_DOCUMENTS_CONTENT_SEARCH,
+        Capability.PROJECT_DOCUMENTS_FAMILY,
+        Capability.PROJECT_DOCUMENTS_RELATED,
+        Capability.PROJECT_DOCUMENTS_CHANGES,
+        Capability.PROJECT_DOCUMENTS_COVERAGE,
+        Capability.PROJECT_DOCUMENTS_STATUS,
         # WP-CEREF: a pairing names a Project and a Constraint, never a source.
         Capability.CONSTRAINT_EXTERNAL_REFS_LIST,
         Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE,

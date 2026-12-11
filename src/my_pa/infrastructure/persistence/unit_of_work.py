@@ -94,6 +94,8 @@ from my_pa.contracts.ports import (
     OperationQueue,
     PrepLessonRepository,
     PrepReviewRepository,
+    ProjectDocumentMirrorRepository,
+    ProjectDocumentReadRepository,
     ProjectReportReadsRepository,
     ProjectReportsRepository,
     ProjectRepository,
@@ -243,6 +245,10 @@ from my_pa.infrastructure.persistence.meetings import SqlMeetingRepository
 from my_pa.infrastructure.persistence.prep_lessons import SqlPrepLessonRepository
 from my_pa.infrastructure.persistence.prep_reviews import SqlPrepReviewRepository
 from my_pa.infrastructure.persistence.principal_scope import capture_context
+from my_pa.infrastructure.persistence.project_document_mirror import (
+    UnregisteredProjectDocumentMirror,
+)
+from my_pa.infrastructure.persistence.project_document_reads import SqlProjectDocumentReads
 from my_pa.infrastructure.persistence.project_report_reads import (
     SqlProjectReportReadsRepository,
 )
@@ -1570,6 +1576,16 @@ class SqlAlchemyUnitOfWork(UnitOfWork):
     def entity_links(self) -> EntityLinkReadRepository:
         """One entity's derived source links, read only (WP-ELR-2a)."""
         return SqlEntityLinkReads(self._open)
+
+    @property
+    def project_documents(self) -> ProjectDocumentReadRepository:
+        """The admitted project-document catalog, read only (WP-PDI-3)."""
+        return SqlProjectDocumentReads(self._open)
+
+    @property
+    def project_document_mirror(self) -> ProjectDocumentMirrorRepository:
+        """Mirror observation and binding lookup; unregistered until WP-PDI-9."""
+        return UnregisteredProjectDocumentMirror()
 
     @property
     def ingestion(self) -> IngestionRepository:

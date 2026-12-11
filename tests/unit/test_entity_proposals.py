@@ -4,9 +4,10 @@ The rules: a party label naming exactly one entity, an attendee address that is
 exactly one entity's, ambiguity and exclusion yielding nothing, and an evidence
 digest that moves with the matched key and only with it. The pass: parties
 first, never a digest already raised (whatever its state), at most
-`max_proposals` filed with the rest deferred, a failing filing counted and the
-pass going on, a failing lookup one count, and closed counts only. The step:
-composed only with its own switch, on its own lock and interval, never failing.
+`max_proposals` written with the rest deferred (only a written row spends the
+budget), a failing filing counted and the pass going on, a failing lookup one
+count, and closed counts only. The step: composed only with its own switch, on
+its own lock and interval, never failing.
 
 Every name and address here is invented.
 """
@@ -312,6 +313,18 @@ def test_a_failing_or_suppressed_filing_is_counted_and_the_pass_goes_on(
     assert report.counts["suppressed"] == 1
     assert report.counts["proposed"] == 1
     assert "private detail" not in json.dumps(report.counts)
+
+
+def test_only_a_written_proposal_spends_the_budget(governance: type[_Governance]) -> None:
+    """A candidate that fails or is suppressed every pass cannot starve the rest."""
+    governance.fail_on = frozenset({"cpty_party0000000001"})
+    governance.suppress_on = frozenset({"cpty_party0000000003"})
+    report = _pass(_Store(*WORLD), max_proposals=1).run(PRINCIPAL)
+    assert [call["kind"] for call in governance.filed] == [EntityProposalKind.BIND_MEETING_ATTENDEE]
+    assert report.counts["propose_failed"] == 1
+    assert report.counts["suppressed"] == 1
+    assert report.counts["proposed"] == 1
+    assert report.counts["deferred"] == 0
 
 
 def test_a_failing_lookup_is_one_count_and_never_raises(governance: type[_Governance]) -> None:

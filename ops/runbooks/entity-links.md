@@ -450,7 +450,7 @@ the email rule of section 1.2), so a proposal and a link never disagree:
 
 | Kind | Source row (read only) | Rule |
 | --- | --- | --- |
-| `bind_constraint_party` | an `unresolved` BIC / Responsible party of a constraint that is not `void` | its label (`display_label`, else `original_label`), normalized, equals exactly one active person's or organization's name, canonical name, typed name or alias (a person label needs two tokens) |
+| `bind_constraint_party` | an `unresolved` BIC / Responsible party of a constraint that is not `void` (open **and closed** constraints alike) | its label (`display_label` when it is non-blank, else `original_label`), normalized, equals exactly one active person's or organization's name, canonical name, typed name or alias (a person label needs two tokens) |
 | `bind_meeting_attendee` | an attendee not removed, with no `entity_id`, with an `email_normalized` | the address, case-folded, is exactly one active `email` method (in its window) of an active person or organization |
 
 Two holders: no proposal (`ambiguous`). None: `no_match`. A holder listed in
@@ -458,6 +458,11 @@ Two holders: no proposal (`ambiguous`). None: `no_match`. A holder listed in
 proposal (`excluded`). The directory is built with no mention exclusions: a
 party label that is exactly a crowded organization's name is still proposed.
 Unresolved transcript speakers are out of scope for 3a.
+
+**Closed constraints are included on purpose.** Only `void` constraints are
+skipped: binding a closed constraint's party to its entity still makes that
+history findable by entity, so a closed constraint's unresolved party is
+proposed exactly like an open one's.
 
 **Where they go.** Each candidate is filed through the one proposal write
 (`EntityGovernanceService.propose`, the behaviour behind
@@ -484,9 +489,12 @@ row, a different entity, or a label that now matches by a different key (for
 example through a new alias). A label that only changes case or spacing is the
 same evidence.
 
-**Bounded.** At most `MY_PA_ENTITY_PROPOSALS_MAX_PER_PASS` are filed per pass,
+**Bounded.** At most `MY_PA_ENTITY_PROPOSALS_MAX_PER_PASS` are written per pass,
 constraint parties first, then attendees newest meeting first; the rest are
-`deferred` to later passes.
+`deferred` to later passes. Only a written proposal spends the budget: a
+candidate that fails (`propose_failed`), is `suppressed` or is an
+`open_equivalent` does not, so one that fails every pass cannot starve the
+candidates behind it.
 
 **Accepting writes nothing.** `bind_constraint_party` and
 `bind_meeting_attendee` are intent-only (`SOURCE_BINDING_PROPOSAL_KINDS`, beside
@@ -510,7 +518,7 @@ One `entity_proposals.run` line per pass carries closed counts only:
 | --- | --- | --- |
 | `MY_PA_ENTITY_PROPOSALS_ENABLED` | `false` | compose the step on the `cycles` plane |
 | `MY_PA_ENTITY_PROPOSALS_INTERVAL_SECONDS` | `3600` | how often it runs (300..86400) |
-| `MY_PA_ENTITY_PROPOSALS_MAX_PER_PASS` | `50` | proposals filed per pass (1..1000) |
+| `MY_PA_ENTITY_PROPOSALS_MAX_PER_PASS` | `50` | proposals written per pass (1..1000) |
 | `MY_PA_ENTITY_PROPOSALS_EXCLUDE` | empty | comma-separated `ent_...` ids no proposal binds |
 
 ### Enable

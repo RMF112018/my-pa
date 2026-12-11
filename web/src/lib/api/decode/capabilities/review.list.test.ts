@@ -91,7 +91,49 @@ const MEMORY_CASE = {
   accepted_memory_version_id: null,
 };
 
+const ENTITY_PROPOSAL_CASE = {
+  review_case_id: "rvc_dddd0001dddd0001dddd0001",
+  proposal_id: "prop_dddd0001dddd0001dddd0001",
+  proposal_state: "needs_review",
+  risk_class: "moderate",
+  opened_at: "2026-01-01T00:00:00Z",
+  review_version: 0,
+  latest_disposition: null,
+  subject_kind: "entity_proposal",
+  subject_entity_id: "ent_aaaa0001aaaa0001aaaa0001",
+  proposed_kind: "record_alias",
+  method: "deterministic",
+  escalated: false,
+  accepted_record_id: null,
+};
+
 describe("decodeReviewList", () => {
+  it.each(["bind_constraint_party", "bind_meeting_attendee"])(
+    "accepts a WP-ELR-3a %s entity proposal row",
+    (proposedKind) => {
+      const decoded = decodeReviewList({
+        review_cases: [{ ...ENTITY_PROPOSAL_CASE, proposed_kind: proposedKind }],
+      });
+      expect(decoded.ok).toBe(true);
+      if (decoded.ok) {
+        expect(decoded.value.review_cases[0]).toMatchObject({
+          subject_kind: "entity_proposal",
+          proposed_kind: proposedKind,
+          method: "deterministic",
+          accepted_record_id: null,
+        });
+      }
+    },
+  );
+
+  it("fails closed on an unknown entity proposal kind", () => {
+    expect(
+      decodeReviewList({
+        review_cases: [{ ...ENTITY_PROPOSAL_CASE, proposed_kind: "bind_anything" }],
+      }).ok,
+    ).toBe(false);
+  });
+
   it("accepts polymorphic Python-derived cases", () => {
     const decoded = decodeReviewList({ review_cases: [CAPTURE_CASE, MEMORY_CASE] });
     expect(decoded.ok).toBe(true);

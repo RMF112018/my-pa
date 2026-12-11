@@ -1304,7 +1304,8 @@ def _run_cycles(args: argparse.Namespace) -> int:
     `MY_PA_LOCAL_MODEL_ENABLED`, `MY_PA_MEETING_NOTEBOOKS_ENABLED`,
     `MY_PA_NOTEBOOK_READS_ENABLED`, `MY_PA_NOTEBOOK_APPEND_ENABLED`,
     `MY_PA_NOTEBOOK_SUMMARY_INSERT_ENABLED`,
-    `MY_PA_STANDUP_SNAPSHOTS_ENABLED` or `MY_PA_ENTITY_LINKS_ENABLED` is on. The
+    `MY_PA_STANDUP_SNAPSHOTS_ENABLED`, `MY_PA_ENTITY_LINKS_ENABLED` or
+    `MY_PA_ENTITY_PROPOSALS_ENABLED` is on. The
     Principal is the fixed local operator (`local_principal`): every remote OAuth client row is
     constrained to it, so it owns ChatLLM's cycles and the ingested
     communications. The daily begin step goes through a minimal

@@ -77,7 +77,12 @@ class SqlEntityProposalStore:
         return SqlEntityLinkStore(self._connection).directory(principal_id)
 
     def unresolved_parties(self, principal_id: str) -> list[PartyRow]:
-        """Unresolved parties of constraints that are not void, in a stable order."""
+        """Unresolved parties of constraints that are not void, in a stable order.
+
+        Closed constraints are included on purpose: binding a closed
+        constraint's party still makes its history findable by entity. The label
+        is the display label when it is non-blank, else the original label.
+        """
         context = capture_context(principal_id)
         p = project_constraint_parties
         c = project_constraints
@@ -87,7 +92,9 @@ class SqlEntityProposalStore:
                     select(
                         p.c.party_assignment_id,
                         p.c.constraint_id,
-                        func.coalesce(p.c.display_label, p.c.original_label).label("label"),
+                        func.coalesce(
+                            func.nullif(func.trim(p.c.display_label), ""), p.c.original_label
+                        ).label("label"),
                     ).join(
                         c,
                         (c.c.constraint_id == p.c.constraint_id)

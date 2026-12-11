@@ -21,6 +21,7 @@ from typing import Final
 
 import pytest
 from sqlalchemy import Connection, Engine, func, insert, select, update
+from sqlalchemy.exc import IntegrityError
 
 from my_pa.application.entity_governance import EntityProposalReviewService
 from my_pa.application.entity_proposals import (
@@ -153,7 +154,15 @@ def _constraint(engine: Engine, state: ConstraintLifecycleState) -> str:
     return constraint_id
 
 
-def _party(engine: Engine, constraint_id: str, role: str, ordinal: int, label: str) -> str:
+def _party(
+    engine: Engine,
+    constraint_id: str,
+    role: str,
+    ordinal: int,
+    label: str,
+    *,
+    original: str | None = None,
+) -> str:
     party_id = issue_identifier(IdKind.CONSTRAINT_PARTY_ASSIGNMENT)
     with engine.begin() as connection:
         connection.execute(
@@ -166,7 +175,7 @@ def _party(engine: Engine, constraint_id: str, role: str, ordinal: int, label: s
                 party_kind="unresolved",
                 entity_id=None,
                 display_label=label,
-                original_label=label,
+                original_label=label if original is None else original,
                 resolved_at=None,
                 created_at=T0,
                 updated_at=T0,
@@ -469,6 +478,27 @@ def test_a_bound_party_or_attendee_is_never_proposed(
     }
     assert w["bic"] not in named
     assert w["newer_jo"] not in named
+
+
+def test_the_label_is_the_non_blank_display_label_else_the_original(
+    migrated_engine: Engine, world: dict[str, str]
+) -> None:
+    """The display label wins over the original; a blank one never stands in.
+
+    The schema already refuses a blank or absent display label on an unresolved
+    party, so the store's `nullif(trim(display_label), '')` is defence in depth;
+    this pins both halves of why a blank label can never become a match key.
+    """
+    w = world
+    relabelled = _party(
+        migrated_engine, w["live"], "responsible", 3, "Jo Sample", original="Unknown Typist"
+    )
+    with _store(migrated_engine) as store:
+        labels = {row.party_assignment_id: row.label for row in store.unresolved_parties(P)}
+    assert labels[relabelled] == "Jo Sample"
+    for blank in ("   ", None):
+        with pytest.raises(IntegrityError):
+            _party(migrated_engine, w["live"], "responsible", 4, blank, original="Jo Sample")  # type: ignore[arg-type]
 
 
 def test_coverage_is_counts_only_and_writes_nothing(

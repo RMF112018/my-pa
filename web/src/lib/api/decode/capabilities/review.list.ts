@@ -88,6 +88,10 @@ export const ENTITY_PROPOSAL_KINDS = [
   "resolve_mention",
   "merge_entities",
   "split_identity",
+  // WP-ELR-3a: server-produced, intent-only source bindings (accepting one
+  // writes nothing yet). Never client-proposable, but reviewable here.
+  "bind_constraint_party",
+  "bind_meeting_attendee",
 ] as const;
 
 export const ENTITY_PROPOSAL_METHODS = ["deterministic", "rule", "local_model"] as const;

@@ -4,7 +4,9 @@ Model-free. One pass (`EntityProposalPass.run`):
 
 1. in one read transaction: builds the entity directory under the link layer's
    exact rules (`EntityDirectory.build`, no exclusions), reads the unresolved
-   constraint parties and the unbound meeting attendees (read only), and the
+   constraint parties (of every non-void constraint, closed ones included:
+   binding a closed constraint's party still makes its history findable by
+   entity) and the unbound meeting attendees (read only), and the
    dedupe digests every `bind_constraint_party` / `bind_meeting_attendee`
    proposal already carries, in any state;
 2. derives the candidates (`domain.search.entity_proposals`): exactly one holder,
@@ -13,7 +15,10 @@ Model-free. One pass (`EntityProposalPass.run`):
    candidate whose digest no proposal carries yet through
    `EntityGovernanceService.propose` (the one proposal write: `needs_review`, a
    review case on the canonical Review surface, method `deterministic`), one
-   transaction each, at most `max_proposals` per pass; the rest are `deferred`.
+   transaction each, at most `max_proposals` written per pass; the rest are
+   `deferred`. Only a written proposal spends the budget: a candidate that
+   fails, is suppressed or is already open does not, so a candidate that fails
+   every pass cannot starve the ones behind it.
 
 It writes only `entity_proposals` (through `propose`). It never writes an entity,
 a communication method, `project_constraint_parties` or `meeting_attendees`, and
@@ -150,9 +155,13 @@ class EntityProposalPass:
             if filed >= self._settings.max_proposals:
                 counts["deferred"] += 1
                 continue
-            filed += 1
             outcome = self._file(principal_id, candidate)
             counts[outcome] += 1
+            # Only a written row spends the budget: a candidate that fails,
+            # is suppressed or is already open every pass must not starve the
+            # candidates behind it.
+            if outcome == "proposed":
+                filed += 1
             raised = raised | {digest}
         return EntityProposalReport(dict(sorted(counts.items())))
 

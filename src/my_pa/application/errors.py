@@ -414,7 +414,7 @@ class SafeDetail(StrEnum):
     #: one worth arguing about: a proposal's `payload` is a nested object whose
     #: admitted names come from the kind, so a refusal of a name inside it is
     #: still a refusal of `payload`, and a token per admitted name would restate
-    #: seventeen schemas here.
+    #: every kind's schema here.
     #:
     #: **Four tokens B4 offered and this package declined**, recorded here so
     #: the decision is legible rather than a silence: `CORRECTION_PATCH`,

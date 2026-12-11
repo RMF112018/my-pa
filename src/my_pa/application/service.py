@@ -2855,7 +2855,7 @@ def _entity_governance_translated() -> Iterator[None]:
         # proposes a status a caller may not ask for. Every one of those is the
         # caller's own move to correct, so `invalid_request` and not `conflict`
         # -- and the token is `payload` rather than the offending field, because
-        # a token per admitted name would restate seventeen schemas in
+        # a token per admitted name would restate every kind's schema in
         # `SafeDetail` and would tell a caller which of its fields the *schema*
         # objected to, which is the one thing a closed vocabulary must not do.
         failure = InvalidRequestError(SafeDetail.PAYLOAD)

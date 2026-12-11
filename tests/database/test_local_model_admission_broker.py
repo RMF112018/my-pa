@@ -255,18 +255,33 @@ def test_lock_is_transaction_scoped_and_concurrent_grants_do_not_overbook(
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(contend, request_a.request_id)
         second = pool.submit(contend, request_b.request_id)
-        outcomes = [first.result(timeout=8), second.result(timeout=8)]
-    granted = [result for result in outcomes if result.status is Reason.ADMIT]
-    assert len(granted) == 1
-    assert granted[0].lease is not None
-    assert granted[0].lease.request_id == request_b.request_id
-    assert all(
-        result.status
-        in {Reason.ADMIT, Reason.NO_ELIGIBLE_REQUEST, BrokerStatus.BUSY, BrokerStatus.WAIT_TURN}
-        for result in outcomes
-    )
+        background, foreground = first.result(timeout=8), second.result(timeout=8)
+    assert sum(result.status is Reason.ADMIT for result in (background, foreground)) <= 1
+    if foreground.status is Reason.ADMIT:
+        assert background.status in {
+            BrokerStatus.BUSY,
+            BrokerStatus.WAIT_TURN,
+            Reason.NO_ELIGIBLE_REQUEST,
+        }
+        lease = foreground.lease
+        assert lease is not None
+    else:
+        # The background caller can hold the try-lock long enough for the
+        # foreground caller to return BUSY, then yield to that same caller.
+        assert background.status is BrokerStatus.WAIT_TURN
+        assert foreground.status is BrokerStatus.BUSY
+        lease = _admit(broker, policy, request_b.request_id)
+    assert lease.request_id == request_b.request_id
     with broker_engine.begin() as connection:
         assert connection.scalar(select(func.pg_try_advisory_xact_lock(_lock_key(host)))) is True
+        grants = connection.execute(
+            select(_REQUESTS.c.request_id, _REQUESTS.c.state).where(
+                _REQUESTS.c.host_id == host, _REQUESTS.c.grant_order.is_not(None)
+            )
+        ).all()
+        assert len(grants) == 1
+        assert grants[0].request_id == request_b.request_id
+        assert grants[0].state == "reserved"
     assert _reserve(broker, policy, request_a.request_id).status is Reason.NO_ELIGIBLE_REQUEST
 
 

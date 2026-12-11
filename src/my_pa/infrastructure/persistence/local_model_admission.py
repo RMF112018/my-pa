@@ -10,6 +10,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 from typing import Final, cast
@@ -17,8 +19,10 @@ from uuid import uuid4
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     Column,
+    ColumnElement,
     Connection,
     Engine,
     Index,
@@ -28,6 +32,7 @@ from sqlalchemy import (
     Table,
     UniqueConstraint,
     and_,
+    false,
     func,
     insert,
     or_,
@@ -86,6 +91,7 @@ _REQUESTS: Final = Table(
     Column("fence", String(32)),
     Column("expires_at_ms", BigInteger),
     Column("drained_at_ms", BigInteger),
+    Column("publication_completed", Boolean, nullable=False, server_default=false()),
     CheckConstraint(
         "window_ms > 0 AND queued_at_ms >= 0 AND deadline_ms > queued_at_ms AND "
         "attempt_ms > 0 AND max_attempts > 0 AND setup_ms >= 0 AND "
@@ -108,6 +114,10 @@ _REQUESTS: Final = Table(
         "(drained_at_ms IS NULL OR drained_at_ms >= granted_at_ms)",
         name="local_model_admission_drain_shape",
     ),
+    CheckConstraint(
+        "NOT publication_completed OR state = 'drained'",
+        name="local_model_admission_publication_shape",
+    ),
     UniqueConstraint("host_id", "grant_order", name="local_model_admission_grant_order"),
     Index("local_model_admission_state_idx", "host_id", "state", "deadline_ms"),
     Index("local_model_admission_window_idx", "host_id", "drained_at_ms"),
@@ -122,6 +132,7 @@ class BrokerStatus(StrEnum):
     FENCE_LOST = "fence_lost"
     WAIT_TURN = "wait_turn"
     DRAINED = "drained"
+    NOT_PUBLISHED = "not_published"
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +172,10 @@ def _policy_sha256(policy: AdmissionPolicy) -> str:
 def _now_ms(connection: Connection) -> int:
     epoch = func.extract("epoch", func.clock_timestamp())
     return cast(int, connection.scalar(select(func.floor(epoch * 1000).cast(BigInteger))))
+
+
+class _CompletionFenceExpiredError(Exception):
+    pass
 
 
 def _pending(row: RowMapping) -> PendingRequest:
@@ -206,6 +221,16 @@ class SqlLocalModelAdmissionBroker:
         self._window_ms = window_ms
         self._lock_key = _lock_key(host_id)
 
+    @contextmanager
+    def _transaction(self) -> Iterator[Connection]:
+        # Engine.begin() alone does not turn off DBAPI autocommit. Apply the
+        # isolation on the checked-out connection before starting its transaction
+        # so inherited Engine option listeners cannot override it.
+        with self._engine.connect() as connection:
+            connection.execution_options(isolation_level="READ COMMITTED")
+            with connection.begin():
+                yield connection
+
     def _lock(self, connection: Connection) -> bool:
         return bool(connection.scalar(select(func.pg_try_advisory_xact_lock(self._lock_key))))
 
@@ -243,7 +268,7 @@ class SqlLocalModelAdmissionBroker:
             return Reason.UNKNOWN_CONSUMER
         columns = _REQUESTS.c
         configured = _policy_sha256(policy)
-        with self._engine.begin() as connection:
+        with self._transaction() as connection:
             if not self._lock(connection):
                 return BrokerStatus.BUSY
             now = _now_ms(connection)
@@ -405,7 +430,7 @@ class SqlLocalModelAdmissionBroker:
             return ReservationResult(Reason.INVALID_SNAPSHOT)
         columns = _REQUESTS.c
         configured = _policy_sha256(policy)
-        with self._engine.begin() as connection:
+        with self._transaction() as connection:
             if not self._lock(connection):
                 return ReservationResult(BrokerStatus.BUSY)
             now = _now_ms(connection)
@@ -477,6 +502,70 @@ class SqlLocalModelAdmissionBroker:
                 ),
             )
 
+    def _owned(self, lease: AdmissionLease) -> ColumnElement[bool]:
+        columns = _REQUESTS.c
+        return and_(
+            columns.host_id == lease.host_id,
+            columns.request_id == lease.request_id,
+            columns.consumer_id == lease.consumer_id,
+            columns.fence == lease.fence,
+            columns.expires_at_ms == lease.expires_at_ms,
+            columns.deadline_ms == lease.deadline_ms,
+        )
+
+    def settle_completed(
+        self,
+        lease: AdmissionLease,
+        *,
+        intent_sha256: str,
+        publish: Callable[[Connection], None],
+    ) -> Reason | BrokerStatus:
+        """Publish a confirmed completion and release capacity in one transaction.
+
+        The trusted caller has already verified the exchange ended and drained.
+        The publisher does bounded work on this connection only, without a
+        separate commit, model invocation or other external side effect.
+        Uncertain submissions cannot publish even with the original fence.
+        """
+        if lease.host_id != self._host_id or not _DIGEST.fullmatch(intent_sha256):
+            return BrokerStatus.FENCE_LOST
+        columns = _REQUESTS.c
+        exact = and_(self._owned(lease), columns.intent_sha256 == intent_sha256)
+        try:
+            with self._transaction() as connection:
+                if connection.get_isolation_level() != "READ COMMITTED":
+                    return Reason.INVALID_SNAPSHOT
+                if not self._lock(connection):
+                    return BrokerStatus.BUSY
+                if not self._configuration_matches(connection):
+                    return Reason.POLICY_CHANGED
+                now = _now_ms(connection)
+                prior = connection.execute(
+                    select(columns.state, columns.publication_completed).where(exact)
+                ).one_or_none()
+                if prior is not None and prior.state == _State.DRAINED:
+                    return (
+                        BrokerStatus.REPLAYED
+                        if prior.publication_completed
+                        else BrokerStatus.NOT_PUBLISHED
+                    )
+                if prior is None or prior.state != _State.RESERVED or lease.expires_at_ms <= now:
+                    return BrokerStatus.FENCE_LOST
+
+                publish(connection)
+                now = _now_ms(connection)
+                settled = connection.execute(
+                    update(_REQUESTS)
+                    .where(exact, columns.state == _State.RESERVED, columns.expires_at_ms > now)
+                    .values(state=_State.DRAINED, drained_at_ms=now, publication_completed=True)
+                    .returning(columns.request_id)
+                ).scalar_one_or_none()
+                if settled is None:
+                    raise _CompletionFenceExpiredError
+                return BrokerStatus.DRAINED
+        except _CompletionFenceExpiredError:
+            return BrokerStatus.FENCE_LOST
+
     def settle(self, lease: AdmissionLease, *, confirmed_drained: bool) -> Reason | BrokerStatus:
         """Release active capacity only with the current, unexpired owner fence.
 
@@ -486,20 +575,13 @@ class SqlLocalModelAdmissionBroker:
         if lease.host_id != self._host_id or type(confirmed_drained) is not bool:
             return BrokerStatus.FENCE_LOST
         columns = _REQUESTS.c
-        with self._engine.begin() as connection:
+        with self._transaction() as connection:
             if not self._lock(connection):
                 return BrokerStatus.BUSY
             now = _now_ms(connection)
             if not self._configuration_matches(connection):
                 return Reason.POLICY_CHANGED
-            owned = and_(
-                columns.host_id == lease.host_id,
-                columns.request_id == lease.request_id,
-                columns.consumer_id == lease.consumer_id,
-                columns.fence == lease.fence,
-                columns.expires_at_ms == lease.expires_at_ms,
-                columns.deadline_ms == lease.deadline_ms,
-            )
+            owned = self._owned(lease)
             prior = connection.scalar(select(columns.state).where(owned))
             if prior == _State.DRAINED and confirmed_drained:
                 return BrokerStatus.REPLAYED

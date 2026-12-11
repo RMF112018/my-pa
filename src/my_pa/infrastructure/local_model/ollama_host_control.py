@@ -40,7 +40,19 @@ from my_pa.infrastructure.persistence.local_model_admission import (
 _NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}")
 _HASH = re.compile(r"[a-f0-9]{64}")
 _FENCE = re.compile(r"[a-f0-9]{32}")
-_RECORD = re.compile(rb"[a-f0-9]{64}:(?:-|[cr]:[a-f0-9]{64}:[a-f0-9]{64}:[pcr])\n")
+_DIGEST_BYTES = rb"[a-f0-9]{64}"
+_OPERATION_PROOF = _DIGEST_BYTES + rb":" + _DIGEST_BYTES
+_RECORD = re.compile(
+    _DIGEST_BYTES
+    + rb":(?:-|c:"
+    + _OPERATION_PROOF
+    + rb":[pcdr]|r:"
+    + _OPERATION_PROOF
+    + rb"(?::"
+    + _OPERATION_PROOF
+    + rb")?:[pcr])\n"
+)
+_MAX_RECORD_BYTES = 329
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 _CREATE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -104,7 +116,7 @@ def _load(directory: int) -> bytes:
     fd = os.open(_STATE, _READ, dir_fd=directory)
     try:
         _owner_file(fd)
-        record = os.read(fd, 200)
+        record = os.read(fd, _MAX_RECORD_BYTES + 1)
         if record != _IDLE and not _RECORD.fullmatch(record):
             raise OllamaControlError("ollama_owner_state_invalid")
         return record
@@ -331,7 +343,11 @@ class OllamaOwnerControl:
             return
         operation = _operation_prefix(fingerprint, purpose, recovery_id)
         prearmed = fingerprint + b":-\n"
-        if prior != prearmed and not prior.startswith(operation):
+        completion = fingerprint + b":c:"
+        denied = prior.startswith(completion) and prior.endswith(b":d\n")
+        can_recover = denied and purpose == "recovery"
+        same_operation = prior.startswith(operation) and not denied
+        if prior != prearmed and not (same_operation or can_recover):
             yield None
             return
         remaining(deadline)
@@ -350,9 +366,15 @@ class OllamaOwnerControl:
                 yield None
                 return
             proved = operation + _proof_key(proof)
-            if prior not in (prearmed, proved + b":p\n", proved + b":c\n", proved + b":r\n"):
-                yield None
-                return
+            if can_recover:
+                # Keep the denied completion's operation and proof digests in
+                # the recovery record. No completion may reopen this attempt.
+                proved += b":" + prior[len(completion) : -3]
+            elif prior != prearmed:
+                if not prior.startswith(proved + b":"):
+                    yield None
+                    return
+                proved = prior[:-3]
             resolving = prior != proved + b":r\n"
             if resolving:
                 _store(directory, proved + b":p\n")
@@ -417,7 +439,10 @@ class OllamaOwnerControl:
         and returns success after that transaction commits. The authenticated
         completion identity stays committed across both rollover and cleanup
         error. An exact replay can recheck the commitment but cannot publish
-        a second result.
+        a second result. Return FENCE_LOST only from the existing broker's
+        definitive no-publication outcome for this exact lease and intent. A
+        cleanly verified denial can proceed to independently authorized recovery;
+        a transport/driver exception or unconfirmed cleanup cannot.
         """
         with self._locked() as directory:
             with self._verified(
@@ -426,7 +451,9 @@ class OllamaOwnerControl:
                 if proof is None:
                     return BrokerStatus.RECOVERY_UNVERIFIED
                 result = settle(target)
-            if result is BrokerStatus.DRAINED or result is BrokerStatus.REPLAYED:
+            completed = result is BrokerStatus.DRAINED or result is BrokerStatus.REPLAYED
+            denied = result is BrokerStatus.FENCE_LOST
+            if completed or denied:
                 state = _load(directory)
                 operation = _operation_prefix(
                     self._match_target(target), "completion", completion_id
@@ -434,7 +461,8 @@ class OllamaOwnerControl:
                 if not state.startswith(operation):
                     raise OllamaControlError("ollama_owner_completion_host_held")
                 if state.endswith(b":c\n"):
-                    _store(directory, state[:-2] + b"r\n")
+                    remaining(deadline)
+                    _store(directory, state[:-2] + (b"d\n" if denied else b"r\n"))
                 elif not state.endswith(b":r\n"):
                     raise OllamaControlError("ollama_owner_completion_host_held")
             return result

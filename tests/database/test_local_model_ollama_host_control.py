@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
@@ -38,12 +39,16 @@ from tests.database.test_local_model_admission_broker import broker_engine as br
 pytestmark = pytest.mark.database
 
 
-@pytest.mark.parametrize("purpose", ["recovery", "completion"])
+@pytest.mark.parametrize(
+    "purpose", ["recovery", "completion", "transition", "denial-cleanup", "callback-exception"]
+)
 def test_actual_broker_commit_and_verifier_cleanup_both_gate_release(
     broker_engine: Engine,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    purpose: Literal["recovery", "completion"],
+    purpose: Literal[
+        "recovery", "completion", "transition", "denial-cleanup", "callback-exception"
+    ],
 ) -> None:
     directory = tmp_path.resolve() / "control"
     directory.mkdir(mode=0o700)
@@ -122,6 +127,74 @@ def test_actual_broker_commit_and_verifier_cleanup_both_gate_release(
     acquire = owner.bind(target)
     with acquire(host.origin, tag, model, monotonic() + 3, lambda: True):
         pass
+    if purpose in ("transition", "denial-cleanup", "callback-exception"):
+        authorize = True
+        cleanup_uncertain = purpose == "denial-cleanup"
+        callback_uncertain = purpose == "callback-exception"
+        assert broker.settle(target.lease, confirmed_drained=False) is Reason.DRAIN_UNCERTAIN
+
+        def must_not_publish(_: Connection) -> None:
+            pytest.fail("an uncertain row may not publish")
+
+        def finish(current: DrainRecoveryTarget) -> Reason | BrokerStatus:
+            result = broker.settle_completed(
+                current.lease, intent_sha256=current.intent_sha256, publish=must_not_publish
+            )
+            if callback_uncertain:
+                raise OllamaControlError("synthetic_callback_response_lost")
+            return result
+
+        def complete_transition(operation: str = "completion-op") -> Reason | BrokerStatus:
+            return owner.settle_drained(
+                target, completion_id=operation, deadline=monotonic() + 3, settle=finish
+            )
+
+        def recover() -> Reason | BrokerStatus:
+            return owner.recover_uncertain(
+                broker, target, recovery_id="recovery-op", deadline=monotonic() + 3
+            )
+
+        if purpose != "transition":
+            with pytest.raises(OllamaControlError, match="synthetic_"):
+                complete_transition()
+            assert recover() is BrokerStatus.RECOVERY_UNVERIFIED
+            assert _broker_row(broker_engine, target.lease)["state"] == "uncertain"
+            cleanup_uncertain = callback_uncertain = False
+            assert complete_transition("alien-completion") is BrokerStatus.RECOVERY_UNVERIFIED
+
+        assert complete_transition() is BrokerStatus.FENCE_LOST
+        assert _broker_row(broker_engine, target.lease)["state"] == "uncertain"
+        marker = directory / "dispatch.state"
+        denied = marker.read_bytes().strip().split(b":")
+        assert denied[1] == b"c" and denied[-1] == b"d"
+        assert complete_transition() is BrokerStatus.RECOVERY_UNVERIFIED
+        assert complete_transition("alien-completion") is BrokerStatus.RECOVERY_UNVERIFIED
+        wrong = replace(target, intent_sha256="f" * 64)
+        with owner.verify_recovery(
+            target=wrong, recovery_id="recovery-op", deadline=monotonic() + 3
+        ) as proof:
+            assert proof is None
+        with (
+            pytest.raises(OllamaControlError, match="ollama_owner_runtime_held"),
+            acquire(host.origin, tag, model, monotonic() + 3, lambda: True),
+        ):
+            pytest.fail("a conclusive completion denial allowed redispatch")
+        if purpose == "transition":
+            cleanup_uncertain = True
+            with pytest.raises(OllamaControlError, match="ollama_owner_recovery_host_held"):
+                recover()
+            assert marker.read_bytes().endswith(b":p\n")
+            cleanup_uncertain = False
+            assert recover() is BrokerStatus.RECOVERY_REPLAYED
+        else:
+            assert recover() is BrokerStatus.RECOVERED
+        assert _broker_row(broker_engine, target.lease)["state"] == "drained"
+        assert not _broker_row(broker_engine, target.lease)["publication_completed"]
+        recovered = marker.read_bytes().strip().split(b":")
+        assert recovered[1] == b"r" and recovered[-1] == b"r"
+        assert recovered[-3:-1] == denied[2:4]
+        assert recover() is BrokerStatus.RECOVERY_REPLAYED
+        return
     if purpose == "completion":
         published = Table(
             "synthetic_native_publication", MetaData(), Column("id", String, primary_key=True)

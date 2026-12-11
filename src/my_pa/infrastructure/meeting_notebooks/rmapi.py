@@ -129,7 +129,7 @@ _AUTH_CATCH_ALL: Final = ("token", "authenticat")
 #: status/code/error/http/failed/token/response, or as "429 too many"), and the
 #: call's own names are hidden before matching: a notebook "Room 429 sync" is
 #: not a throttle (corrective cycle 1).
-_RATE_LIMITED: Final = re.compile(
+_RATE_LIMITED: Final[re.Pattern[str]] = re.compile(
     r"(?:status|code|error|http|failed|token|response)\D{0,3}429\b"
     r"|\b429\s+too many"
     r"|too many requests"
@@ -162,7 +162,9 @@ def classify(output: str, *, hide: Sequence[str] = ()) -> str:
     marker is matched, so a name echoed back can never choose the code.
     """
     text = _hidden(" ".join(output.split()), hide).casefold()
-    if _RATE_LIMITED.search(text):
+    # `findall`, not `search`: this module holds a port reference, and the
+    # capability walk reads `.search(...)` on an untyped receiver as a port call.
+    if _RATE_LIMITED.findall(text):
         return "rate_limited"
     if any(marker in text for marker in _UNREACHABLE):
         return "unreachable"

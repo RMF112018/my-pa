@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from my_pa.domain.project_documents import content, contract
+from my_pa.domain.project_documents import consumer_interpretation, content, contract
 from my_pa.domain.project_documents.content import (
     ContentLimits,
     ObjectIdentity,
@@ -100,7 +100,7 @@ def test_payload_and_version_key_match_the_package_formulas() -> None:
     ],
 )
 def test_the_item_segment_is_verbatim_only_when_safe(item_id: str, verbatim: bool) -> None:
-    segment = contract.item_segment(item_id)
+    segment = consumer_interpretation.item_segment(item_id)
     assert (segment == item_id) is verbatim
     if not verbatim:
         assert segment.startswith("i_") and len(segment) == 66
@@ -219,6 +219,43 @@ def test_bad_delta_rows_are_refused(
     assert _code(lambda: content.delta_rows(data, _registry(project), ContentLimits())) is code
 
 
+def test_an_upsert_and_an_invalidation_of_one_object_may_share_a_delta(
+    project: SyntheticProject,
+) -> None:
+    """The schema permits it (rows apply in order); the same row twice stays refused."""
+    reg = _registry(project)
+    path = f"CONTENT/LIBRARIES/Team/T-1/v_{'a' * 64}/metadata.json"
+    upsert = _row(operation="upsert", metadata_path=path, metadata_sha256="b" * 64, reason=None)
+    invalidate = _row(metadata_path=path, metadata_sha256="b" * 64)
+    rows = content.delta_rows(jsonl([upsert, invalidate]), reg, ContentLimits())
+    assert [r.operation for r in rows] == ["upsert", "invalidate"]
+    assert (
+        _code(lambda: content.delta_rows(jsonl([upsert, upsert]), reg, ContentLimits()))
+        is ContractFailure.DUPLICATE_IDENTITY
+    )
+
+
+@pytest.mark.parametrize(
+    ("reason", "withheld"),
+    [
+        ("access_revoked", "access_revoked"),
+        ("Access-Revoked: sharing removed", "access_revoked"),
+        ("out_of_scope", "out_of_scope"),
+        ("removed", "removed"),
+        ("deleted", "removed"),
+        ("deleted_confirmed: gone", "removed"),
+        ("re-extracted", None),
+        ("superseded removed", None),
+        ("  ", None),
+        (None, None),
+    ],
+)
+def test_an_invalidation_reason_maps_to_a_withholding(
+    reason: str | None, withheld: str | None
+) -> None:
+    assert content.withholding(reason) == withheld
+
+
 def test_delta_rows_are_bounded_and_unique(project: SyntheticProject) -> None:
     reg = _registry(project)
     assert (
@@ -287,8 +324,19 @@ def test_metadata_in_the_wrong_folder_is_refused(project: SyntheticProject) -> N
         ({"source_sha256": "XYZ"}, ContractFailure.METADATA_INVALID),
         ({"gaps": ["g"] * 1001}, ContractFailure.FIELD_TOO_LONG),
         ({"extra": 1}, ContractFailure.METADATA_INVALID),
+        ({"inspected_units": 2**31}, ContractFailure.INTEGER_OUT_OF_RANGE),
+        ({"total_units": 2**31}, ContractFailure.INTEGER_OUT_OF_RANGE),
     ],
-    ids=["payload", "version-key", "project", "sha-shape", "gap-count", "extra-key"],
+    ids=[
+        "payload",
+        "version-key",
+        "project",
+        "sha-shape",
+        "gap-count",
+        "extra-key",
+        "inspected-over-int32",
+        "total-over-int32",
+    ],
 )
 def test_bad_metadata_is_refused(
     project: SyntheticProject, override: dict[str, object], code: ContractFailure
@@ -351,6 +399,43 @@ def test_passage_bounds_are_enforced(
     assert _code(lambda: content.passages(stream, meta, ContentLimits())) is code
 
 
+def test_a_passages_size_over_the_catalog_bound_is_out_of_range(
+    project: SyntheticProject,
+) -> None:
+    """`passages_bytes` is BIGINT with a 1 GiB CHECK: refused before any insert."""
+    project.index(
+        two_libraries([Item("T-1", "Team/a.pdf", "etag-1")]), observed="2026-12-01T00:00:00Z"
+    )
+    found = project.content_object("Team", "T-1", "etag-1")
+    document = json.loads(
+        (project.root / "CONTENT" / found.directory / "metadata.json").read_bytes()
+    )
+    for artifact in document["artifacts"]:
+        if artifact["name"] == content.PASSAGES:
+            artifact["bytes"] = content.MAX_PASSAGES_BYTES + 1
+    data = json.dumps(document).encode()
+    assert (
+        _code(lambda: content.metadata(data, _registry(project), directory=found.directory))
+        is ContractFailure.INTEGER_OUT_OF_RANGE
+    )
+
+
+def test_row_counts_are_clamped_to_the_catalog_bound(
+    project: SyntheticProject, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Delta rows and passages per object never exceed the tables' CHECK bound."""
+    monkeypatch.setattr(content, "MAX_ROWS_PER_TABLE", 1)
+    reg = _registry(project)
+    rows = jsonl([_row(source_etag="a"), _row(source_etag="b")])
+    assert _code(lambda: content.delta_rows(rows, reg, ContentLimits())) is (
+        ContractFailure.CONTENT_TOO_LARGE
+    )
+    meta, stream = _object(project, passages=(("page:1", "a"), ("page:2", "b")))
+    assert _code(lambda: content.passages(stream, meta, ContentLimits())) is (
+        ContractFailure.CONTENT_TOO_LARGE
+    )
+
+
 def test_the_passage_row_limit_is_enforced(project: SyntheticProject) -> None:
     meta, stream = _object(project, passages=(("a", "1"), ("b", "2")))
     assert (
@@ -359,7 +444,40 @@ def test_the_passage_row_limit_is_enforced(project: SyntheticProject) -> None:
     )
 
 
-def test_content_llm_classification_requires_evidence(project: SyntheticProject) -> None:
+@pytest.mark.parametrize(
+    ("evidence", "confidence"),
+    [(False, "high"), (True, None)],
+    ids=["no-evidence", "no-confidence"],
+)
+def test_an_unsupported_content_llm_role_is_kept_unknown(
+    project: SyntheticProject, evidence: bool, confidence: str | None
+) -> None:
+    """PLAT-08 "leave it unknown": schema-valid, so stored, never refused."""
+    meta, stream = _object(project)
+    found = content.passages(stream, meta, ContentLimits())
+    cited = [{"locator": found[0].locator, "quote": found[0].text}] if evidence else []
+    document = {
+        "contract": "pdi-classification-v1",
+        "drive_id": meta.drive_id,
+        "item_id": meta.item_id,
+        "source_etag": meta.source_etag,
+        "source_sha256": meta.source_sha256,
+        "primary_role": "Submittal",
+        "secondary_roles": [],
+        "primary_evidence": cited,
+        "classification_method": "content_llm",
+        "confidence": confidence,
+        "summary": "s",
+        "observations": [],
+        "model_version": None,
+        "prompt_version": None,
+    }
+    labelled = content.classification(json.dumps(document).encode(), meta, found)
+    (role,) = [row for row in labelled.rows if row.kind == "primary_role"]
+    assert (role.value, role.status, role.label) == ("Submittal", "unknown", "unknown")
+
+
+def test_a_supported_content_llm_role_is_advisory(project: SyntheticProject) -> None:
     meta, stream = _object(project)
     found = content.passages(stream, meta, ContentLimits())
     document = {
@@ -370,7 +488,7 @@ def test_content_llm_classification_requires_evidence(project: SyntheticProject)
         "source_sha256": meta.source_sha256,
         "primary_role": "Submittal",
         "secondary_roles": [],
-        "primary_evidence": [],
+        "primary_evidence": [{"locator": found[0].locator, "quote": found[0].text}],
         "classification_method": "content_llm",
         "confidence": "high",
         "summary": "s",
@@ -378,10 +496,9 @@ def test_content_llm_classification_requires_evidence(project: SyntheticProject)
         "model_version": None,
         "prompt_version": None,
     }
-    data = json.dumps(document).encode()
-    assert _code(lambda: content.classification(data, meta, found)) is (
-        ContractFailure.CLASSIFICATION_INVALID
-    )
+    labelled = content.classification(json.dumps(document).encode(), meta, found)
+    (role,) = [row for row in labelled.rows if row.kind == "primary_role"]
+    assert (role.status, role.label) == ("advisory", "advisory")
 
 
 # --- split -------------------------------------------------------------------------------

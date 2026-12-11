@@ -41,7 +41,10 @@ The one additive revision of WP-PDI-2 (PDI-PLAT-07, 08), on the sole head
 11. creates `project_document_content_current` -- the current content
     projection: valid objects whose exact source version is the active INDEX's
     observation of a current live file, every variant with a deterministic
-    `selected` one per item (a partial unique index).
+    `selected` one per item (a partial unique index);
+12. creates `project_document_content_withheld` -- items a producer invalidation
+    withheld (`access_revoked`, `out_of_scope`, `removed`): sticky, excluded from
+    current and historical reads (WP-PDI-2 corrective cycle 1).
 
 Every closed set is a frozen literal and this revision imports nothing from the
 live domain. No capability or purpose (WP-PDI-3), no `GRANT`, no backfill.
@@ -70,6 +73,7 @@ depends_on: str | None = None
 _LOCK_TIMEOUT: Final = "SET LOCAL lock_timeout = '10s'"
 
 _TABLES: Final = (
+    "project_document_content_withheld",
     "project_document_content_current",
     "project_document_content_checkpoint_states",
     "project_document_content_checkpoints",
@@ -421,6 +425,29 @@ _STATES: Final = f"""
     )
     """
 
+_WITHHELD: Final = f"""
+    CREATE TABLE knowledge.project_document_content_withheld (
+      principal_id TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      drive_id TEXT NOT NULL,
+      item_id TEXT NOT NULL,
+      withholding TEXT NOT NULL,
+      admission_id TEXT NOT NULL,
+      row_no INTEGER NOT NULL,
+      withheld_at TIMESTAMP WITH TIME ZONE NOT NULL,
+      CONSTRAINT project_document_content_withheld_pkey PRIMARY KEY (principal_id, project_id,
+        drive_id, item_id),
+      CONSTRAINT principal_id_is_an_opaque_identifier {_PRINCIPAL},
+      CONSTRAINT project_id_is_an_opaque_identifier {_PROJECT},
+      CONSTRAINT a_pdi_content_withholding_is_known CHECK (withholding IN ('access_revoked',
+        'out_of_scope', 'removed') AND char_length(drive_id) BETWEEN 1 AND 256 AND
+        char_length(item_id) BETWEEN 1 AND 256),
+      CONSTRAINT a_pdi_content_withholding_names_its_delta_row FOREIGN KEY (principal_id,
+        project_id, admission_id, row_no) REFERENCES knowledge.project_document_content_deltas
+        (principal_id, project_id, admission_id, row_no) ON DELETE RESTRICT
+    )
+    """
+
 _CHECKPOINTS: Final = f"""
     CREATE TABLE knowledge.project_document_content_checkpoints (
       principal_id TEXT NOT NULL,
@@ -562,6 +589,7 @@ def upgrade() -> None:
     op.execute(_DELTAS)
     op.execute(_CHAIN)
     op.execute(_STATES)
+    op.execute(_WITHHELD)
     op.execute(_CHECKPOINTS)
     op.execute(_CHECKPOINT_STATES)
     op.execute(_CURRENT)

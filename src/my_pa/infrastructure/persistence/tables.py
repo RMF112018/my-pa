@@ -27991,6 +27991,28 @@ project_document_content_states = Table(
     _is_identifier("principal_id", IdKind.PRINCIPAL),
 )
 
+#: Items a producer invalidation withheld (sticky; excluded from every read).
+project_document_content_withheld = Table(
+    "project_document_content_withheld",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("drive_id", Text, nullable=False),
+    Column("item_id", Text, nullable=False),
+    Column("withholding", Text, nullable=False),
+    Column("admission_id", Text, nullable=False),
+    Column("row_no", Integer, nullable=False),
+    Column("withheld_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id",
+        "project_id",
+        "drive_id",
+        "item_id",
+        name="project_document_content_withheld_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
 #: A compact native replay checkpoint of the fold at one chain position.
 project_document_content_checkpoints = Table(
     "project_document_content_checkpoints",

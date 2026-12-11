@@ -520,6 +520,7 @@ def test_downgrading_one_step_removes_exactly_this_table_and_restores_the_origin
         "project_document_content_states",
         "project_document_content_checkpoints",
         "project_document_content_checkpoint_states",
+        "project_document_content_withheld",
         "project_document_content_current",
     }
     # The rest of the entity plane survives the downgrade of this revision alone.

@@ -1150,6 +1150,17 @@ class Settings(StrictModel):
     pdi_admission_max_artifact_bytes: int = Field(
         default=128 * 1024 * 1024, ge=1024 * 1024, le=1024 * 1024 * 1024
     )
+    #: `MY_PA_PDI_ADMISSION_MAX_UNIT_BYTES`: the most bytes one unit reads in a
+    #: pass; a CONTENT chain over it is admitted as its oldest prefix that fits.
+    pdi_admission_max_unit_bytes: int = Field(
+        default=512 * 1024 * 1024, ge=1024 * 1024, le=8 * 1024 * 1024 * 1024
+    )
+    #: `MY_PA_PDI_ADMISSION_MAX_CHAIN_DEPTH`: the most unadmitted CONTENT
+    #: generations one chain walk resolves (envelopes only).
+    pdi_admission_max_chain_depth: int = Field(default=1024, ge=1, le=100_000)
+    #: `MY_PA_PDI_ADMISSION_CONTENT_GENERATIONS_PER_PASS`: the most CONTENT
+    #: generations one pass admits (the oldest pending prefix).
+    pdi_admission_content_generations_per_pass: int = Field(default=16, ge=1, le=1000)
     #: `MY_PA_ENTITY_LINKS_CROWDED_ORGANIZATION_PERSONS`: an organization with at
     #: least this many affiliated persons is never mentioned by name (its people
     #: link by email and name); 0 turns the rule off.

@@ -53,6 +53,7 @@ from my_pa.domain.project_documents.catalog import (
     ActivationOutcome,
     AdmissionRecord,
     AdmissionState,
+    ContentObject,
     ContentStatus,
     CoverageCounts,
     Head,
@@ -68,12 +69,14 @@ from my_pa.domain.project_documents.content import (
     COVERAGE_RANK,
     HISTORICAL,
     SOURCE_PASSAGE_AS_CAPTURED,
+    DeltaRow,
     ObjectIdentity,
     ObjectState,
     ObjectStatus,
     ResolvedRow,
     apply_delta,
     state_digest,
+    withholding,
 )
 from my_pa.domain.project_documents.contract import (
     CONTENT_CATEGORIES,
@@ -109,6 +112,7 @@ from my_pa.infrastructure.persistence.tables import (
     project_document_content_observations,
     project_document_content_passages,
     project_document_content_states,
+    project_document_content_withheld,
     project_document_current,
     project_document_enrichment_rows,
     project_document_heads,
@@ -143,11 +147,16 @@ states = project_document_content_states
 checkpoints = project_document_content_checkpoints
 checkpoint_states = project_document_content_checkpoint_states
 content_current = project_document_content_current
+content_withheld = project_document_content_withheld
 
 #: Rows per insert statement.
 _BATCH: Final = 1000
 #: A native replay checkpoint is written every this many chain positions.
 CHECKPOINT_INTERVAL: Final = 50
+#: Every this-many-th automatic checkpoint is verified against a full replay before
+#: it is written (an operator `checkpoint` always is): verification costs a whole
+#: chain replay, so it is amortised over 200 positions by default.
+CHECKPOINT_VERIFY_EVERY: Final = 4
 #: Withholding states an operator may set on one item (sticky presence).
 WITHHOLD_PRESENCE: Final = frozenset({p.value for p in STICKY_PRESENCE})
 
@@ -299,9 +308,15 @@ class SqlProjectDocumentStore:
         enabled: bool,
         now: datetime,
     ) -> bool:
-        """Switch one kind; a kind added after registration (CONTENT) gets its rows first."""
+        """Switch one kind; a kind added after registration (CONTENT) gets its rows first.
+
+        Switching CONTENT rebuilds the current content projection in the same
+        transaction: disabled serves nothing, re-enabled serves it again.
+        """
         if self.registration(principal_id, project_id) is None:
             return False
+        if kind is PublicationKind.CONTENT:
+            self._lock(principal_id, project_id)
         self._ensure_kind(principal_id, project_id, kind, now)
         result = self._connection.execute(
             update(kind_states)
@@ -310,6 +325,8 @@ class SqlProjectDocumentStore:
             )
             .values(enabled=enabled, updated_at=now)
         )
+        if kind is PublicationKind.CONTENT:
+            self._rebuild_content_current(principal_id, project_id)
         return result.rowcount == 1
 
     def _ensure_kind(
@@ -611,11 +628,10 @@ class SqlProjectDocumentStore:
         if generation.kind is PublicationKind.INDEX:
             self._insert_observations(principal_id, project_id, admission_id, generation, now)
         elif generation.kind is PublicationKind.CONTENT:
+            # Objects and delta rows follow, streamed (`insert_content_object`,
+            # `insert_content_deltas`), in the caller's same transaction.
             if dependency_admission_id is None:
                 raise ValueError("a CONTENT generation names its capture INDEX admission")
-            self._insert_content(
-                principal_id, project_id, admission_id, generation, dependency_admission_id, now
-            )
         else:
             self._insert_enrichment(principal_id, project_id, admission_id, generation)
         return admission_id
@@ -800,11 +816,14 @@ class SqlProjectDocumentStore:
         recheck: Callable[[], bool],
         now: datetime,
         chain: Sequence[str] = (),
+        partial: bool = False,
     ) -> ActivationOutcome:
         """Promote one admission to the head of its kind (module docstring).
 
         For CONTENT, `chain` is every newly stored generation from the head's
         successor to `admission_id`, oldest first; each delta is applied in order.
+        `partial`: `admission_id` is not the pointer's generation but the last of
+        the oldest prefix admitted this pass (`_activate_content`).
         """
         self._lock(principal_id, project_id)
         head = self._connection.execute(
@@ -835,6 +854,7 @@ class SqlProjectDocumentStore:
                 pointer=pointer,
                 recheck=recheck,
                 now=now,
+                partial=partial,
             )
         if previous is not None and candidate.source_observed_utc < previous.source_observed_utc:
             return ActivationOutcome.OLDER_THAN_ACTIVE
@@ -1155,116 +1175,116 @@ class SqlProjectDocumentStore:
 
     # --- CONTENT (WP-PDI-2) ---------------------------------------------------
 
-    def _insert_content(
+    def insert_content_object(
         self,
         principal_id: str,
         project_id: str,
         admission_id: str,
-        generation: ValidatedGeneration,
         capture_index_admission_id: str,
+        found: ContentObject,
         now: datetime,
     ) -> None:
-        """Store a CONTENT generation's new objects, passages, claims and delta rows."""
-        payload = generation.content
-        if payload is None:
-            raise ValueError("a CONTENT generation carries its content payload")
+        """Store one validated object, its passages and claims (idempotent by version key).
+
+        Called once per object as it is read, so a generation is never held in
+        memory whole; the caller's transaction makes the generation atomic.
+        """
         context = capture_context(principal_id)
         object_values: list[dict[str, object]] = []
         passage_values: list[dict[str, object]] = []
         claim_values: list[dict[str, object]] = []
-        for found in payload.objects:
-            meta = found.metadata
-            passages_ref = meta.artifact("passages.jsonl.gz")
-            classification_ref = meta.artifact("classification.json")
-            if passages_ref is None:
-                raise ValueError("an object has passages")
-            labelled = found.classification
-            object_values.append(
+        meta = found.metadata
+        passages_ref = meta.artifact("passages.jsonl.gz")
+        classification_ref = meta.artifact("classification.json")
+        if passages_ref is None:
+            raise ValueError("an object has passages")
+        labelled = found.classification
+        object_values.append(
+            principal_bound_values(
+                {
+                    "project_id": project_id,
+                    "version_key": meta.version_key,
+                    "admission_id": admission_id,
+                    "capture_index_admission_id": capture_index_admission_id,
+                    "library_side": meta.library,
+                    "drive_id": meta.drive_id,
+                    "item_id": meta.item_id,
+                    "source_etag": meta.source_etag,
+                    "source_sha256": meta.source_sha256,
+                    "metadata_path": found.metadata_path,
+                    "metadata_sha256": found.metadata_sha256,
+                    "metadata_bytes": found.metadata_bytes,
+                    "payload_sha256": meta.payload_sha256,
+                    "passages_sha256": passages_ref.sha256,
+                    "passages_bytes": passages_ref.bytes,
+                    "passage_count": len(found.passages),
+                    "classification_sha256": (
+                        None if classification_ref is None else classification_ref.sha256
+                    ),
+                    "classification_bytes": (
+                        None if classification_ref is None else classification_ref.bytes
+                    ),
+                    "classification_method": None if labelled is None else labelled.method,
+                    "classification_confidence": (
+                        None if labelled is None else labelled.confidence
+                    ),
+                    "classification_summary": None if labelled is None else labelled.summary,
+                    "extraction_profile": meta.extraction_profile,
+                    "extractor_version": meta.extractor_version,
+                    "modalities": list(found.modalities),
+                    "coverage": meta.coverage,
+                    "inspected_units": meta.inspected_units,
+                    "total_units": meta.total_units,
+                    "gaps": list(meta.gaps),
+                    "source_verified_utc": meta.source_verified_utc,
+                    "source_web_url": meta.source_web_url,
+                    "model_version": meta.model_version,
+                    "prompt_version": meta.prompt_version,
+                    "admitted_at": now,
+                },
+                content_objects,
+                context,
+            )
+        )
+        passage_values.extend(
+            principal_bound_values(
+                {
+                    "project_id": project_id,
+                    "version_key": meta.version_key,
+                    "ordinal": passage.ordinal,
+                    "locator": passage.locator,
+                    "text": passage.text,
+                    "extraction_method": passage.extraction_method,
+                    "coverage": passage.coverage,
+                },
+                passages,
+                context,
+            )
+            for passage in found.passages
+        )
+        if labelled is not None and found.classification_sha256 is not None:
+            claim_values.extend(
                 principal_bound_values(
                     {
                         "project_id": project_id,
                         "version_key": meta.version_key,
-                        "admission_id": admission_id,
-                        "capture_index_admission_id": capture_index_admission_id,
-                        "library_side": meta.library,
-                        "drive_id": meta.drive_id,
-                        "item_id": meta.item_id,
-                        "source_etag": meta.source_etag,
-                        "source_sha256": meta.source_sha256,
-                        "metadata_path": found.metadata_path,
-                        "metadata_sha256": found.metadata_sha256,
-                        "metadata_bytes": found.metadata_bytes,
-                        "payload_sha256": meta.payload_sha256,
-                        "passages_sha256": passages_ref.sha256,
-                        "passages_bytes": passages_ref.bytes,
-                        "passage_count": len(found.passages),
-                        "classification_sha256": (
-                            None if classification_ref is None else classification_ref.sha256
-                        ),
-                        "classification_bytes": (
-                            None if classification_ref is None else classification_ref.bytes
-                        ),
-                        "classification_method": None if labelled is None else labelled.method,
-                        "classification_confidence": (
-                            None if labelled is None else labelled.confidence
-                        ),
-                        "classification_summary": None if labelled is None else labelled.summary,
-                        "extraction_profile": meta.extraction_profile,
-                        "extractor_version": meta.extractor_version,
-                        "modalities": list(found.modalities),
-                        "coverage": meta.coverage,
-                        "inspected_units": meta.inspected_units,
-                        "total_units": meta.total_units,
-                        "gaps": list(meta.gaps),
-                        "source_verified_utc": meta.source_verified_utc,
-                        "source_web_url": meta.source_web_url,
-                        "model_version": meta.model_version,
-                        "prompt_version": meta.prompt_version,
-                        "admitted_at": now,
+                        "row_no": number,
+                        "kind": row.kind,
+                        "field": row.field,
+                        "value": row.value,
+                        "status": row.status,
+                        "evidence_label": row.label,
+                        "locator": row.locator,
+                        "quote": row.quote,
+                        "passage_ordinal": row.passage_ordinal,
+                        "quote_in_passage": row.quote_in_passage,
+                        "classification_sha256": found.classification_sha256,
                     },
-                    content_objects,
+                    content_observations,
                     context,
                 )
+                for number, row in enumerate(labelled.rows, start=1)
             )
-            passage_values.extend(
-                principal_bound_values(
-                    {
-                        "project_id": project_id,
-                        "version_key": meta.version_key,
-                        "ordinal": passage.ordinal,
-                        "locator": passage.locator,
-                        "text": passage.text,
-                        "extraction_method": passage.extraction_method,
-                        "coverage": passage.coverage,
-                    },
-                    passages,
-                    context,
-                )
-                for passage in found.passages
-            )
-            if labelled is not None and found.classification_sha256 is not None:
-                claim_values.extend(
-                    principal_bound_values(
-                        {
-                            "project_id": project_id,
-                            "version_key": meta.version_key,
-                            "row_no": number,
-                            "kind": row.kind,
-                            "field": row.field,
-                            "value": row.value,
-                            "status": row.status,
-                            "evidence_label": row.label,
-                            "locator": row.locator,
-                            "quote": row.quote,
-                            "passage_ordinal": row.passage_ordinal,
-                            "quote_in_passage": row.quote_in_passage,
-                            "classification_sha256": found.classification_sha256,
-                        },
-                        content_observations,
-                        context,
-                    )
-                    for number, row in enumerate(labelled.rows, start=1)
-                )
         for batch in _batches(object_values):
             statement = pg_insert(content_objects).values(list(batch))
             self._connection.execute(
@@ -1284,6 +1304,17 @@ class SqlProjectDocumentStore:
                     constraint="project_document_content_observations_pkey"
                 )
             )
+
+    def insert_content_deltas(
+        self,
+        principal_id: str,
+        project_id: str,
+        admission_id: str,
+        rows: Sequence[DeltaRow],
+        version_keys: Sequence[str | None],
+    ) -> None:
+        """Store a generation's delta rows exactly as published, with their objects."""
+        context = capture_context(principal_id)
         delta_values = [
             principal_bound_values(
                 {
@@ -1303,7 +1334,7 @@ class SqlProjectDocumentStore:
                 deltas,
                 context,
             )
-            for row, key in zip(payload.rows, payload.version_keys, strict=True)
+            for row, key in zip(rows, version_keys, strict=True)
         ]
         for batch in _batches(delta_values):
             self._connection.execute(deltas.insert(), list(batch))
@@ -1391,8 +1422,13 @@ class SqlProjectDocumentStore:
         pointer: PointerRef,
         recheck: Callable[[], bool],
         now: datetime,
+        partial: bool = False,
     ) -> ActivationOutcome:
         """Apply a validated chain of CONTENT generations and flip the CONTENT head.
+
+        `partial`: the members are the oldest prefix of a longer pending chain;
+        the head moves to the prefix's last generation (a valid historical state)
+        and no pointer is recorded on it, since the pointer names a later one.
 
         Under the caller's lock and `FOR UPDATE` head row. A generation already
         applied to the chain is older than the head (history only). Every member
@@ -1450,6 +1486,7 @@ class SqlProjectDocumentStore:
         context = capture_context(principal_id)
         predecessor = head_admission_id
         touched: set[str] = set()
+        withheld: set[tuple[str, str]] = set()
         for record in records:
             position += 1
             self._connection.execute(
@@ -1468,7 +1505,9 @@ class SqlProjectDocumentStore:
                     )
                 )
             )
-            touched |= self._fold(principal_id, project_id, record.admission_id, now)
+            folded, items_withheld = self._fold(principal_id, project_id, record.admission_id, now)
+            touched |= folded
+            withheld |= items_withheld
             last = record.admission_id == admission_id
             values: dict[str, object] = {
                 "state": (AdmissionState.ACTIVE if last else AdmissionState.HISTORICAL).value,
@@ -1476,7 +1515,7 @@ class SqlProjectDocumentStore:
                 "retired_at": None if last else now,
                 "predecessor_admission_id": predecessor,
             }
-            if last:
+            if last and not partial:
                 values.update(
                     pointer_path=pointer.path,
                     pointer_version=pointer.version,
@@ -1493,9 +1532,20 @@ class SqlProjectDocumentStore:
                 .values(**values)
             )
             if position % CHECKPOINT_INTERVAL == 0:
-                self._write_checkpoint(principal_id, project_id, record.admission_id, position, now)
+                self._write_checkpoint(
+                    principal_id,
+                    project_id,
+                    record.admission_id,
+                    position,
+                    now,
+                    verify=position % (CHECKPOINT_INTERVAL * CHECKPOINT_VERIFY_EVERY) == 0,
+                )
             predecessor = record.admission_id
-        keys = {
+        if withheld:
+            # A producer withholding moves the item out of the INDEX projections too.
+            self._rejoin(principal_id, project_id)
+            self._rebuild_current(principal_id, project_id)
+        keys = withheld | {
             (row.drive_id, row.item_id)
             for batch in _batches(sorted(touched))
             for row in self._connection.execute(
@@ -1581,14 +1631,57 @@ class SqlProjectDocumentStore:
 
     def _fold(
         self, principal_id: str, project_id: str, admission_id: str, now: datetime
-    ) -> set[str]:
-        """Apply one stored delta to the stored states (bounded to the objects it reaches)."""
+    ) -> tuple[set[str], set[tuple[str, str]]]:
+        """Apply one stored delta to the stored states (bounded to the objects it reaches).
+
+        Returns the objects whose record changed and the items an invalidation
+        `reason` withheld (`content.withholding`): those are recorded sticky in
+        `project_document_content_withheld`; `access_revoked` / `out_of_scope`
+        also set the item's sticky presence, exactly as an operator `withhold`.
+        """
         rows = self._resolved_rows(principal_id, project_id, admission_id)
         identities = self._identities(principal_id, project_id, rows)
         state = self._states(principal_id, project_id, identities)
         touched = apply_delta(state, identities, rows, admission_id)
         self._write_states(principal_id, project_id, {k: state[k] for k in touched}, now)
-        return touched
+        withheld: set[tuple[str, str]] = set()
+        context = capture_context(principal_id)
+        for row in rows:
+            kind = withholding(row.reason) if row.operation == "invalidate" else None
+            if kind is None:
+                continue
+            key = (row.identity.drive_id, row.identity.item_id)
+            withheld.add(key)
+            self._connection.execute(
+                pg_insert(content_withheld)
+                .values(
+                    principal_bound_values(
+                        {
+                            "project_id": project_id,
+                            "drive_id": key[0],
+                            "item_id": key[1],
+                            "withholding": kind,
+                            "admission_id": admission_id,
+                            "row_no": row.row_no,
+                            "withheld_at": now,
+                        },
+                        content_withheld,
+                        context,
+                    )
+                )
+                .on_conflict_do_nothing(constraint="project_document_content_withheld_pkey")
+            )
+            if kind in WITHHOLD_PRESENCE:
+                self._connection.execute(
+                    update(items)
+                    .where(
+                        self._mine(items, principal_id, project_id),
+                        items.c.drive_id == key[0],
+                        items.c.item_id == key[1],
+                    )
+                    .values(presence=kind, presence_changed_at=now, updated_at=now)
+                )
+        return touched, withheld
 
     def _write_states(
         self,
@@ -1641,7 +1734,8 @@ class SqlProjectDocumentStore:
         INDEX's observation of a live, unconflicted file whose item is `current`
         and was last seen in that INDEX. Every eligible variant is kept; per item
         they rank by coverage (best first), then the most recent chain record,
-        then version key, and rank 1 is `selected`.
+        then version key, and rank 1 is `selected`. Nothing is eligible while the
+        CONTENT kind is disabled, or for an item a producer invalidation withheld.
         """
         if keys is not None and not keys:
             return
@@ -1661,6 +1755,8 @@ class SqlProjectDocumentStore:
             self._connection.execute(content_current.delete().where(where))
         index_head = self.head(principal_id, project_id, PublicationKind.INDEX)
         if index_head is None or index_head.active_admission_id is None:
+            return
+        if not self._content_enabled(principal_id, project_id):
             return
         s, ob, o, i, a, c = states, content_objects, observations, items, admissions, chain
         rank = (
@@ -1689,6 +1785,7 @@ class SqlProjectDocumentStore:
                 o.c.etag_conflict.is_(False),
                 i.c.presence == Presence.CURRENT.value,
                 i.c.last_seen_admission_id == o.c.admission_id,
+                ~self._withheld(ob),
             ]
             if batch is not None:
                 conditions.append(tuple_(ob.c.drive_id, ob.c.item_id).in_(batch))
@@ -1796,6 +1893,30 @@ class SqlProjectDocumentStore:
             )
             self._connection.execute(content_current.insert().from_select(columns, source))
 
+    def _content_enabled(self, principal_id: str, project_id: str) -> bool:
+        return bool(
+            self._connection.execute(
+                select(kind_states.c.enabled).where(
+                    self._mine(kind_states, principal_id, project_id),
+                    kind_states.c.kind == PublicationKind.CONTENT.value,
+                )
+            ).scalar_one_or_none()
+        )
+
+    def _withheld(self, objects: Table) -> ColumnElement[bool]:
+        """EXISTS a producer withholding of `objects`' item (correlated)."""
+        w = content_withheld
+        return (
+            select(w.c.item_id)
+            .where(
+                matching_partition_criterion(w, objects),
+                w.c.project_id == objects.c.project_id,
+                w.c.drive_id == objects.c.drive_id,
+                w.c.item_id == objects.c.item_id,
+            )
+            .exists()
+        )
+
     def withhold(
         self,
         principal_id: str,
@@ -1833,10 +1954,25 @@ class SqlProjectDocumentStore:
     # --- CONTENT checkpoints and replay ---------------------------------------
 
     def _write_checkpoint(
-        self, principal_id: str, project_id: str, admission_id: str, position: int, now: datetime
+        self,
+        principal_id: str,
+        project_id: str,
+        admission_id: str,
+        position: int,
+        now: datetime,
+        *,
+        verify: bool,
     ) -> None:
+        """Snapshot the incremental states at `position`.
+
+        `verify`: the snapshot must first equal a full replay of the chain up to
+        here (independence: a checkpoint never launders a drifted incremental
+        state); a mismatch raises `CheckpointCorruptError` and writes nothing.
+        """
         context = capture_context(principal_id)
         state = self._states(principal_id, project_id)
+        if verify and state != self.replay_content(principal_id, project_id, from_checkpoint=False):
+            raise CheckpointCorruptError("checkpoint_replay_mismatch")
         self._connection.execute(
             checkpoints.insert().values(
                 principal_bound_values(
@@ -1886,7 +2022,7 @@ class SqlProjectDocumentStore:
             )
         ).first()
         if exists is None and position is not None:
-            self._write_checkpoint(principal_id, project_id, head, position, now)
+            self._write_checkpoint(principal_id, project_id, head, position, now, verify=True)
         return head
 
     def _chain(self, principal_id: str, project_id: str) -> list[Row[Any]]:
@@ -1970,9 +2106,12 @@ class SqlProjectDocumentStore:
 
         Besides the projection row, the query re-requires the object's `valid`
         record, the active INDEX head's live unconflicted observation of the exact
-        source eTag, and the item's `current` presence: a stale or withheld row
-        left in the projection still cannot be served.
+        source eTag, the item's `current` presence and no producer withholding,
+        and an enabled CONTENT kind: a stale or withheld row left in the
+        projection still cannot be served.
         """
+        if not self._content_enabled(principal_id, project_id):
+            return []
         cc, ob, p, s, o, i, h = (
             content_current,
             content_objects,
@@ -1991,6 +2130,7 @@ class SqlProjectDocumentStore:
             o.c.etag_conflict.is_(False),
             i.c.presence == Presence.CURRENT.value,
             i.c.last_seen_admission_id == o.c.admission_id,
+            ~self._withheld(ob),
         ]
         if selected_only:
             conditions.append(cc.c.selected.is_(True))
@@ -2105,9 +2245,22 @@ class SqlProjectDocumentStore:
         """One object's passages by explicit request, labelled `historical`.
 
         Still bound to current permission: an item an operator withheld
-        (`access_revoked` / `out_of_scope`) answers nothing, history included.
+        (`access_revoked` / `out_of_scope`) or a producer invalidation withheld
+        (`content.withholding`) answers nothing, and an object the producer
+        invalidated is not history either (ruling, corrective cycle 1). History
+        is a valid object that is no longer current (its source version moved on).
         """
         ob, p, i, a = content_objects, passages, items, admissions
+        invalidated = (
+            select(states.c.version_key)
+            .where(
+                matching_partition_criterion(states, ob),
+                states.c.project_id == ob.c.project_id,
+                states.c.version_key == ob.c.version_key,
+                states.c.status == ObjectStatus.INVALIDATED.value,
+            )
+            .exists()
+        )
         statement = (
             select(
                 ob.c.drive_id,
@@ -2157,6 +2310,8 @@ class SqlProjectDocumentStore:
                 self._mine(ob, principal_id, project_id),
                 ob.c.version_key == version_key,
                 i.c.presence.not_in(sorted(WITHHOLD_PRESENCE)),
+                ~invalidated,
+                ~self._withheld(ob),
             )
             .order_by(p.c.ordinal)
             .limit(limit)

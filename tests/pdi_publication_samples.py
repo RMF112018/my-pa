@@ -36,12 +36,12 @@ from pathlib import Path
 from typing import Final
 
 from my_pa.domain.project_documents import content as content_domain
+from my_pa.domain.project_documents.consumer_interpretation import content_object_dir
 from my_pa.domain.project_documents.contract import (
     ENRICHMENT_HEADER,
     INDEX_HEADER,
     EnrichmentRow,
     PublicationKind,
-    content_object_dir,
     enrichment_counts,
     publication_id,
     publication_prefix,
@@ -611,8 +611,11 @@ class SyntheticProject:
         observed: str = "2026-12-03T00:00:00Z",
         delta_bytes: bytes | None = None,
         extra_artifacts: Sequence[Mapping[str, object]] = (),
+        libraries: Sequence[str] | None = None,
     ) -> str:
         """Write one CONTENT generation over capture INDEX `index`; returns its id.
+
+        `libraries` replaces the envelope's library sides (a scope-mismatch test).
 
         `objects` are the object folders this generation introduces (their
         artifacts are bound by the envelope); a row may also name an object an
@@ -657,6 +660,8 @@ class SyntheticProject:
         sides = sorted({str(row["library"]) for row in rows} | {o.side for o in objects}) or [
             "Team"
         ]
+        if libraries is not None:
+            sides = sorted(libraries)
         per_side = {side: sum(1 for row in rows if row["library"] == side) for side in sides}
         scopes = json.loads(self.registry_bytes)["libraries"]
         envelope = {

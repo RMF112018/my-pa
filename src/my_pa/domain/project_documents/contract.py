@@ -66,14 +66,12 @@ __all__ = [
     "Registry",
     "canonical_json",
     "classify_enrichment",
-    "content_object_dir",
     "content_object_name",
     "enrichment_counts",
     "enrichment_rows",
     "envelope",
     "expected_artifacts",
     "index_rows",
-    "item_segment",
     "load_json",
     "parse_utc",
     "pointer",
@@ -245,6 +243,9 @@ class ContractFailure(StrEnum):
     CHAIN_FORK = "chain_fork"
     CHAIN_CYCLE = "chain_cycle"
     CHAIN_TOO_DEEP = "chain_too_deep"
+    # WP-PDI-2 corrective cycle 1.
+    INTEGER_OUT_OF_RANGE = "integer_out_of_range"
+    POINTER_PREDECESSOR_MISMATCH = "pointer_predecessor_mismatch"
 
 
 class ContractError(ValueError):
@@ -637,29 +638,11 @@ CONTENT_OBJECT_FILES: Final = frozenset(
     {"metadata.json", "passages.jsonl.gz", "classification.json"}
 )
 _CONTENT_LIBRARIES: Final = "LIBRARIES/"
-#: An item id used verbatim as its path segment: a safe ASCII identifier that
-#: cannot be mistaken for the escaped form (`i_` + SHA-256).
-_SAFE_SEGMENT: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 _VERSION_KEY: Final = re.compile(r"v_[0-9a-f]{64}")
 _OBJECT_NAME: Final = re.compile(
     r"LIBRARIES/(Team|Shared|Precon)/(i_[0-9a-f]{64}|[A-Za-z0-9][A-Za-z0-9_-]{0,127})/"
     r"(v_[0-9a-f]{64})/(metadata\.json|passages\.jsonl\.gz|classification\.json)"
 )
-
-
-def item_segment(item_id: str) -> str:
-    """The item's path segment: the id itself when a safe ASCII identifier, else `i_`+SHA-256.
-
-    An id that already starts `i_` is always escaped, so the two forms never collide.
-    """
-    if _SAFE_SEGMENT.fullmatch(item_id) and not item_id.startswith("i_"):
-        return item_id
-    return "i_" + sha256_hex(item_id.encode("utf-8"))
-
-
-def content_object_dir(side: str, item_id: str, version_key: str) -> str:
-    """The logical folder of one content object: `LIBRARIES/<side>/<item-segment>/<version_key>`."""
-    return f"LIBRARIES/{side}/{item_segment(item_id)}/{version_key}"
 
 
 def content_object_name(name: str) -> tuple[str, str, str, str] | None:
@@ -932,6 +915,11 @@ def envelope(
     if kind is PublicationKind.CONTENT:
         _require(coverage == "incremental_delta", ContractFailure.COVERAGE_UNSUPPORTED)
         _require(set(libraries) <= set(reg.libraries), ContractFailure.LIBRARY_SCOPE_MISMATCH)
+        # Every object folder sits under a library the envelope itself declares.
+        sides = {
+            parsed[0] for a in artifacts if (parsed := content_object_name(a.name)) is not None
+        }
+        _require(sides <= set(libraries), ContractFailure.LIBRARY_SCOPE_MISMATCH)
     else:
         _require(coverage == "complete_snapshot", ContractFailure.COVERAGE_UNSUPPORTED)
         _require(set(libraries) == set(reg.libraries), ContractFailure.LIBRARY_SCOPE_MISMATCH)

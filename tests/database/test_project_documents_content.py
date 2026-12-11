@@ -7,6 +7,7 @@ section 13 CONTENT matrix are each named in a test's docstring.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from collections import Counter
@@ -35,13 +36,16 @@ from my_pa.infrastructure.persistence.tables import (
     project_document_admissions,
     project_document_content_chain,
     project_document_content_checkpoint_states,
+    project_document_content_checkpoints,
     project_document_content_current,
     project_document_content_deltas,
     project_document_content_objects,
     project_document_content_observations,
     project_document_content_passages,
     project_document_content_states,
+    project_document_content_withheld,
     project_document_heads,
+    project_document_items,
 )
 from tests.database.test_project_documents import (
     BASE_ENRICHMENT,
@@ -132,7 +136,8 @@ def _advance(
 
 
 def _failure(scene: Scene) -> str | None:
-    return scene.state(CONTENT).failure_code
+    code: str | None = scene.state(CONTENT).failure_code
+    return code
 
 
 def _fails(scene: Scene, code: str) -> None:
@@ -438,15 +443,127 @@ def test_an_over_deep_chain_walk_is_bounded(scene: Scene) -> None:
         AdmissionSettings(retry_base_seconds=900, content=ContentLimits(max_chain_depth=2)),
     )
     idx, c1, t1, _ = _first(scene)
-    previous = c1
-    for reason in ("a", "b", "c"):
-        previous = scene.project.content(
-            [t1.invalidate(reason)], [], index=idx, predecessor=previous
-        )
-    scene.project.point(CONTENT, previous)
+    _generations(scene, t1, idx, c1, 3)
     assert scene.settle()["content_failed"] == 1
     assert _failure(scene) == "chain_too_deep"
     assert scene.head(CONTENT) == c1
+
+
+def _generations(scene: Scene, t1: ContentObject, idx: str, after: str, count: int) -> list[str]:
+    """`count` pending generations after `after`, alternating invalidate / upsert of T-1."""
+    made: list[str] = []
+    previous = after
+    for n in range(count):
+        rows = [t1.invalidate(f"redo-{n}")] if n % 2 == 0 else [t1.upsert()]
+        previous = scene.project.content(rows, [], index=idx, predecessor=previous)
+        made.append(previous)
+    scene.project.point(CONTENT, made[-1], previous=made[-2] if count > 1 else after)
+    return made
+
+
+def _content_admission(scene: Scene, publication: str) -> Any:  # noqa: ANN401
+    return scene.rows(
+        select(project_document_admissions).where(
+            project_document_admissions.c.project_id == scene.project_id,
+            project_document_admissions.c.publication_id == publication,
+        )
+    )[0]
+
+
+def test_a_long_pending_chain_converges_over_passes(scene: Scene) -> None:
+    """70 pending generations: the oldest 16 per pass, each a valid head, then the pointer."""
+    idx, c1, t1, _ = _first(scene)
+    made = _generations(scene, t1, idx, c1, 70)
+    assert scene.run()["content_skipped_unstable"] == 1
+    heads: list[str | None] = []
+    outcomes: list[str] = []
+    for _ in range(6):
+        report = scene.run()
+        outcomes += [k for k in report if k.startswith("content_")]
+        heads.append(scene.head(CONTENT))
+    assert outcomes == ["content_advanced"] * 4 + ["content_admitted", "content_unchanged"]
+    assert heads[:5] == [made[15], made[31], made[47], made[63], made[69]]
+    assert scene.count(project_document_content_chain) == 71
+    # A prefix head records no pointer; the pointer's own generation does.
+    assert _content_admission(scene, made[15]).pointer_version is None
+    assert _content_admission(scene, made[69]).pointer_version is not None
+    assert _content_admission(scene, made[69]).state == "active"
+    assert scene.state(CONTENT).failure_code is None
+    assert _current_items(scene) == {("T-1", "etag-1"), ("T-2", "etag-2")}
+
+
+def _big_object(scene: Scene, item: str, etag: str) -> ContentObject:
+    """An object whose passages stay large compressed (hex of a hash chain)."""
+    seed = hashlib.sha256(item.encode())
+    chunks = []
+    for n in range(24):
+        text = ""
+        while len(text) < 8000:
+            seed = hashlib.sha256(seed.digest())
+            text += seed.hexdigest()
+        chunks.append((f"page:{n + 1}", text))
+    return scene.project.content_object("Team", item, etag, tuple(chunks))
+
+
+def test_the_unit_byte_budget_admits_a_prefix_per_pass(scene: Scene) -> None:
+    """A chain over the byte budget converges: one generation that fits per pass."""
+    idx, c1, _, _ = _first(scene)
+    t3 = _big_object(scene, "T-3", "etag-3")
+    same = _big_object(scene, "SAME", "etag-team-same")
+    size = max(sum(f[0] for f in o.files.values()) for o in (t3, same))
+    c2 = scene.project.content([t3.upsert()], [t3], index=idx, predecessor=c1)
+    c3 = scene.project.content([same.upsert()], [same], index=idx, predecessor=c2)
+    scene.project.point(CONTENT, c3, previous=c2)
+    scene.service = _service(
+        scene.engine,
+        scene.store,  # type: ignore[arg-type]
+        scene.clock,
+        AdmissionSettings(retry_base_seconds=900, max_unit_bytes=size * 3 // 2),
+    )
+    scene.run()
+    assert scene.run()["content_advanced"] == 1
+    assert scene.head(CONTENT) == c2
+    assert scene.run()["content_admitted"] == 1
+    assert scene.head(CONTENT) == c3
+
+
+def test_one_generation_over_the_budget_is_refused_and_backs_off(scene: Scene) -> None:
+    """Alone over budget: a closed refusal, recorded on this pointer version; no loop."""
+    idx, c1, _, _ = _first(scene)
+    t3 = _big_object(scene, "T-3", "etag-3")
+    size = sum(f[0] for f in t3.files.values())
+    c2 = scene.project.content([t3.upsert()], [t3], index=idx, predecessor=c1)
+    scene.project.point(CONTENT, c2, previous=c1)
+    scene.service = _service(
+        scene.engine,
+        scene.store,  # type: ignore[arg-type]
+        scene.clock,
+        AdmissionSettings(retry_base_seconds=3600, max_unit_bytes=size // 2),
+    )
+    scene.run()
+    assert scene.run()["content_failed"] == 1
+    assert _failure(scene) == "publication_too_large"
+    assert scene.run()["content_retry_wait"] == 1
+    assert scene.head(CONTENT) == c1
+
+
+def test_a_pointer_naming_the_wrong_predecessor_is_refused(scene: Scene) -> None:
+    idx, c1, t1, _ = _first(scene)
+    c2 = scene.project.content([t1.invalidate("redo")], [], index=idx, predecessor=c1)
+    scene.project.point(CONTENT, c2)
+    assert scene.settle()["content_failed"] == 1
+    assert _failure(scene) == "pointer_predecessor_mismatch"
+    assert scene.head(CONTENT) == c1
+
+
+def test_an_object_outside_the_envelope_libraries_is_refused(scene: Scene) -> None:
+    idx = _base(scene)
+    t1 = scene.project.content_object("Team", "T-1", "etag-1")
+    s1 = scene.project.content_object("Shared", "S-1", "etag-s1")
+    scene.project.point(
+        CONTENT, scene.project.content([t1.upsert()], [t1, s1], index=idx, libraries=["Team"])
+    )
+    _fails(scene, "library_scope_mismatch")
 
 
 def test_a_multi_generation_chain_is_applied_in_order_in_one_pass(scene: Scene) -> None:
@@ -550,6 +667,22 @@ def test_a_conflict_with_a_stored_object_is_refused(scene: Scene) -> None:
     assert scene.head(CONTENT) == c1
 
 
+def test_a_republished_object_must_be_the_stored_object_byte_for_byte(scene: Scene) -> None:
+    """Same version key, different metadata bytes (outside the key): refused, not ignored."""
+    idx, c1, _, _ = _first(scene)
+    t1b = scene.project.content_object(
+        "Team",
+        "T-1",
+        "etag-1",
+        (("page:1", "Synthetic spec text."), ("page:2", "More text.")),
+        metadata_override={"gaps": ["a gap the stored object does not have"]},
+    )
+    _, report = _advance(scene, [t1b.upsert()], [t1b], index=idx, predecessor=c1)
+    assert report["content_failed"] == 1
+    assert _failure(scene) == "object_mismatch"
+    assert scene.head(CONTENT) == c1
+
+
 def test_an_object_for_a_source_version_the_index_never_saw_is_refused(scene: Scene) -> None:
     idx = _base(scene)
     t1 = scene.project.content_object("Team", "T-1", "etag-never")
@@ -639,13 +772,79 @@ def test_upsert_then_invalidate_then_upsert_follows_the_latest_row(scene: Scene)
     )[0]
     assert (state.status, state.reason, state.row_no) == ("invalidated", "re-extracted", 1)
     assert scene.service.current_passages(PRINCIPAL, scene.project_id, item_id="T-1") == []
-    history = scene.service.historical_passages(PRINCIPAL, scene.project_id, t1.version_key)
-    assert [p.locator for p in history] == ["page:1", "page:2"]
-    assert all(p.labels == (SOURCE_PASSAGE_AS_CAPTURED, HISTORICAL) for p in history)
-    assert all(p.selected_variant is False for p in history)
+    # Ruling (corrective cycle 1): a producer-invalidated object is not history.
+    assert scene.service.historical_passages(PRINCIPAL, scene.project_id, t1.version_key) == []
     _, report = _advance(scene, [t1.upsert()], [], index=idx, predecessor=c2)
     assert report["content_admitted"] == 1
     assert _current_items(scene) == {("T-1", "etag-1"), ("T-2", "etag-2")}
+    history = scene.service.historical_passages(PRINCIPAL, scene.project_id, t1.version_key)
+    assert [p.locator for p in history] == ["page:1", "page:2"]
+    assert all(p.labels == (SOURCE_PASSAGE_AS_CAPTURED, HISTORICAL) for p in history)
+
+
+@pytest.mark.parametrize(
+    ("reason", "withholding", "presence"),
+    [
+        ("access_revoked: sharing removed", "access_revoked", "access_revoked"),
+        ("out-of-scope", "out_of_scope", "out_of_scope"),
+        ("removed", "removed", "current"),
+    ],
+)
+def test_a_withholding_invalidation_is_sticky_for_current_and_history(
+    scene: Scene, reason: str, withholding: str, presence: str
+) -> None:
+    """A producer invalidation whose reason withholds the item excludes it everywhere."""
+    idx, c1, t1, _ = _first(scene)
+    c2, report = _advance(scene, [t1.invalidate(reason)], [], index=idx, predecessor=c1)
+    assert report["content_admitted"] == 1
+    withheld = scene.rows(
+        select(project_document_content_withheld).where(
+            project_document_content_withheld.c.project_id == scene.project_id
+        )
+    )
+    assert [(w.item_id, w.withholding, w.row_no) for w in withheld] == [("T-1", withholding, 1)]
+    item = scene.rows(
+        select(project_document_items.c.presence).where(
+            project_document_items.c.project_id == scene.project_id,
+            project_document_items.c.item_id == "T-1",
+        )
+    )
+    assert {r.presence for r in item} == {presence}
+    # Re-upserting the same object does not bring the item back.
+    _, report = _advance(scene, [t1.upsert()], [], index=idx, predecessor=c2)
+    assert report["content_admitted"] == 1
+    assert _current_items(scene) == {("T-2", "etag-2")}
+    assert scene.service.current_passages(PRINCIPAL, scene.project_id, item_id="T-1") == []
+    assert scene.service.historical_passages(PRINCIPAL, scene.project_id, t1.version_key) == []
+
+
+def test_an_ordinary_invalidation_reason_withholds_nothing(scene: Scene) -> None:
+    idx, c1, t1, _ = _first(scene)
+    _advance(scene, [t1.invalidate("re-extracted")], [], index=idx, predecessor=c1)
+    assert scene.count(project_document_content_withheld) == 0
+
+
+def test_disabling_content_withdraws_the_projection_and_enabling_restores_it(
+    scene: Scene,
+) -> None:
+    _first(scene)
+    before = _current_items(scene)
+    assert before
+    scene.service.set_enabled(PRINCIPAL, scene.project_id, CONTENT, enabled=False)
+    assert _current_items(scene) == set()
+    with scene.engine.begin() as connection:
+        store = SqlProjectDocumentStore(connection)
+        assert store.current_passages(PRINCIPAL, scene.project_id) == []
+    scene.service.set_enabled(PRINCIPAL, scene.project_id, CONTENT, enabled=True)
+    assert _current_items(scene) == before
+    assert scene.service.current_passages(PRINCIPAL, scene.project_id, item_id="T-1")
+
+
+def test_an_upsert_and_an_invalidation_in_one_delta_apply_in_order(scene: Scene) -> None:
+    idx, c1, t1, _ = _first(scene)
+    _, report = _advance(scene, [t1.upsert(), t1.invalidate("redo")], [], index=idx, predecessor=c1)
+    assert report["content_admitted"] == 1
+    assert _current_items(scene) == {("T-2", "etag-2")}
 
 
 def test_a_whole_source_version_invalidation_reaches_every_variant(scene: Scene) -> None:
@@ -731,6 +930,40 @@ def test_the_passage_query_guards_independently_of_the_projection(
     scene.settle()
     assert ("T-1", "etag-1") in _current_items(scene)  # the projection was left stale
     assert scene.service.current_passages(PRINCIPAL, scene.project_id, item_id="T-1") == []
+
+
+@pytest.mark.parametrize("guard", ["withheld", "disabled"])
+def test_the_passage_query_guards_withholding_and_the_switch_without_the_projection(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch, guard: str
+) -> None:
+    """Query-time guard: a producer withholding or a disabled kind serves nothing."""
+    _, c1, t1, _ = _first(scene)
+    monkeypatch.setattr(SqlProjectDocumentStore, "_rebuild_content_current", lambda *a, **k: None)
+    with scene.engine.begin() as connection:
+        if guard == "withheld":
+            row_no = 1
+            connection.execute(
+                project_document_content_withheld.insert().values(
+                    principal_id=PRINCIPAL,
+                    project_id=scene.project_id,
+                    drive_id=t1.drive_id,
+                    item_id="T-1",
+                    withholding="removed",
+                    admission_id=_content_admission(scene, c1).admission_id,
+                    row_no=row_no,
+                    withheld_at=scene.clock(),
+                )
+            )
+        else:
+            SqlProjectDocumentStore(connection).set_enabled(
+                PRINCIPAL, scene.project_id, CONTENT, False, scene.clock()
+            )
+    assert ("T-1", "etag-1") in _current_items(scene)  # the projection was left stale
+    with scene.engine.begin() as connection:
+        found = SqlProjectDocumentStore(connection).current_passages(
+            PRINCIPAL, scene.project_id, item_id="T-1"
+        )
+    assert found == []
 
 
 def test_withholding_an_item_removes_current_and_historical_evidence(scene: Scene) -> None:
@@ -900,11 +1133,50 @@ def test_periodic_checkpoints_are_written_at_the_interval(
     idx, c1, t1, _ = _first(scene)
     c2 = scene.project.content([t1.invalidate("a")], [], index=idx, predecessor=c1)
     c3 = scene.project.content([t1.upsert()], [], index=idx, predecessor=c2)
-    scene.project.point(CONTENT, c3)
+    scene.project.point(CONTENT, c3, previous=c2)
     scene.settle()
     status = scene.service.status(PRINCIPAL, scene.project_id).content
     assert status is not None
     assert (status.chain_depth, status.checkpoint_depth) == (3, 2)
+
+
+def test_an_operator_checkpoint_is_verified_against_a_full_replay(scene: Scene) -> None:
+    """Checkpoint independence: a drifted incremental state is never snapshotted."""
+    _first(scene)
+    with scene.engine.begin() as connection:
+        connection.execute(
+            project_document_content_states.update()
+            .where(project_document_content_states.c.project_id == scene.project_id)
+            .values(reason="drifted")
+        )
+    with scene.engine.begin() as connection, pytest.raises(CheckpointCorruptError):
+        SqlProjectDocumentStore(connection).checkpoint(PRINCIPAL, scene.project_id, scene.clock())
+    assert scene.count(project_document_content_checkpoints) == 0
+
+
+@pytest.mark.parametrize("every", [1, 4])
+def test_every_kth_automatic_checkpoint_is_verified(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch, every: int
+) -> None:
+    """Interval 1: position 2's automatic checkpoint is verified only when K divides 2."""
+    monkeypatch.setattr(persistence, "CHECKPOINT_INTERVAL", 1)
+    monkeypatch.setattr(persistence, "CHECKPOINT_VERIFY_EVERY", every)
+    idx, c1, t1, t2 = _first(scene)
+    with scene.engine.begin() as connection:
+        connection.execute(
+            project_document_content_states.update()
+            .where(
+                project_document_content_states.c.project_id == scene.project_id,
+                project_document_content_states.c.version_key == t2.version_key,
+            )
+            .values(reason="drifted")
+        )
+    _, report = _advance(scene, [t1.invalidate("redo")], [], index=idx, predecessor=c1)
+    if every == 1:
+        assert report["content_unit_failed"] == 1
+        assert scene.head(CONTENT) == c1
+    else:
+        assert report["content_admitted"] == 1
 
 
 def test_content_is_partitioned_by_principal(scene: Scene, migrated_engine: Engine) -> None:

@@ -28,7 +28,6 @@ from enum import StrEnum
 from my_pa.domain.project_documents.content import (
     Classification,
     ContentMetadata,
-    DeltaRow,
     ObjectIdentity,
     Passage,
 )
@@ -44,7 +43,6 @@ __all__ = [
     "ActivationOutcome",
     "AdmissionRecord",
     "AdmissionState",
-    "ContentGeneration",
     "ContentObject",
     "ContentStatus",
     "CoverageCounts",
@@ -192,19 +190,6 @@ class KnownObject:
 
 
 @dataclass(frozen=True, slots=True)
-class ContentGeneration:
-    """The CONTENT payload of a validated generation."""
-
-    #: The delta rows exactly as published, each with its resolved object (or None).
-    rows: tuple[DeltaRow, ...]
-    version_keys: tuple[str | None, ...]
-    #: Objects this generation's artifacts introduce (existing ones are bound by digest).
-    objects: tuple[ContentObject, ...]
-    index_publication_id: str
-    predecessor_publication_id: str | None
-
-
-@dataclass(frozen=True, slots=True)
 class PassageEvidence:
     """One passage served from the catalog, with its exact provenance and labels."""
 
@@ -262,7 +247,6 @@ class ValidatedGeneration:
     enrichment_rows: tuple[EnrichmentRow, ...] = ()
     dependency_joins: tuple[EnrichmentCategory, ...] = ()
     totals: Mapping[str, int] = field(default_factory=dict)
-    content: ContentGeneration | None = None
 
 
 @dataclass(frozen=True, slots=True)

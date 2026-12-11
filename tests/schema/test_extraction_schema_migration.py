@@ -745,6 +745,7 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
             "project_document_content_states",
             "project_document_content_checkpoints",
             "project_document_content_checkpoint_states",
+            "project_document_content_withheld",
             "project_document_content_current",
         }
     ),

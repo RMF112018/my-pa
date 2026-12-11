@@ -18,7 +18,7 @@ import pytest
 from pydantic import ValidationError
 
 from my_pa.application.project_documents import AdmissionReport
-from my_pa.bootstrap.project_documents import PDI_ADMISSION_LOCK_KEY
+from my_pa.bootstrap.project_documents import PDI_ADMISSION_LOCK_KEY, admission_settings
 from my_pa.bootstrap.settings import Settings, SettingsError
 from my_pa.bootstrap.standup_snapshots import STANDUP_SNAPSHOTS_LOCK_KEY
 from my_pa.infrastructure.jobs.cycle_scheduler import (
@@ -88,6 +88,21 @@ def test_the_settings_default_off_at_a_fifteen_minute_poll() -> None:
     assert fields["pdi_admission_poll_seconds"].default == 900
     assert fields["pdi_admission_max_units"].default == 20
     assert fields["pdi_admission_max_artifact_bytes"].default == 128 * 1024 * 1024
+    assert fields["pdi_admission_max_unit_bytes"].default == 512 * 1024 * 1024
+    assert fields["pdi_admission_max_chain_depth"].default == 1024
+    assert fields["pdi_admission_content_generations_per_pass"].default == 16
+
+
+def test_the_content_bounds_reach_the_admission_service() -> None:
+    settings = Settings(
+        database_url=DATABASE,
+        pdi_admission_max_unit_bytes=2 * 1024 * 1024,
+        pdi_admission_max_chain_depth=7,
+        pdi_admission_content_generations_per_pass=3,
+    )
+    built = admission_settings(settings)
+    assert built.max_unit_bytes == 2 * 1024 * 1024
+    assert (built.content.max_chain_depth, built.content.generations_per_pass) == (7, 3)
 
 
 @pytest.mark.parametrize(
@@ -96,6 +111,9 @@ def test_the_settings_default_off_at_a_fifteen_minute_poll() -> None:
         {"pdi_admission_poll_seconds": 10},
         {"pdi_admission_max_units": 0},
         {"pdi_admission_max_artifact_bytes": 10},
+        {"pdi_admission_max_unit_bytes": 10},
+        {"pdi_admission_max_chain_depth": 0},
+        {"pdi_admission_content_generations_per_pass": 0},
     ],
 )
 def test_bad_settings_are_refused(values: dict[str, object]) -> None:

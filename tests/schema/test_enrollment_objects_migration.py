@@ -526,6 +526,7 @@ TABLES_ABOVE: Final[frozenset[str]] = frozenset(
         "project_document_content_states",
         "project_document_content_checkpoints",
         "project_document_content_checkpoint_states",
+        "project_document_content_withheld",
         "project_document_content_current",
     }
 )

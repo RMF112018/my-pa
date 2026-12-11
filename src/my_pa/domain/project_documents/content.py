@@ -4,7 +4,9 @@ Pure domain: bytes and parsed JSON in, typed values out or a `ContractError`
 with a closed `ContractFailure` code that never quotes a value, a path or a row.
 Nothing here reads a file, persists or reads a clock.
 
-**Identity** (PDI-PUB section 5.3). An immutable content object is keyed by
+**Identity** (PDI-PUB section 5.3; the formulas live in
+`consumer_interpretation`, pending producer confirmation, and are re-exported
+here). An immutable content object is keyed by
 `(project_number, drive_id, item_id, source_etag, source_sha256,
 extraction_profile/extractor_version, payload_sha256)`.
 
@@ -17,7 +19,7 @@ extraction_profile/extractor_version, payload_sha256)`.
   eight values under the metadata's own field names.
 * The object folder is `LIBRARIES/<side>/<item-segment>/<version_key>` where the
   segment is the item id itself when it is a safe ASCII identifier, else `i_`
-  plus the SHA-256 of its UTF-8 bytes (`contract.item_segment`).
+  plus the SHA-256 of its UTF-8 bytes (`consumer_interpretation.item_segment`).
 
 **Payloads.** `metadata.json` binds the passages and classification digests
 (its `artifacts`); `passages.jsonl.gz` is a deterministic gzip (`mtime` 0, one
@@ -50,15 +52,19 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any, Final
 
+from my_pa.domain.project_documents.consumer_interpretation import (
+    content_object_dir,
+    item_segment,
+    payload_sha256,
+    version_key,
+)
 from my_pa.domain.project_documents.contract import (
     MAX_IDENTITY_CHARS,
     ContractError,
     ContractFailure,
     Registry,
     canonical_json,
-    content_object_dir,
     content_object_name,
-    item_segment,
     load_json,
     parse_utc,
     sha256_hex,
@@ -96,6 +102,7 @@ __all__ = [
     "split_passage",
     "state_digest",
     "version_key",
+    "withholding",
 ]
 
 METADATA: Final = "metadata.json"
@@ -123,6 +130,24 @@ MAX_GAP: Final = 2000
 MAX_GAPS: Final = 1000
 MAX_SUMMARY: Final = 500
 MAX_CLASSIFICATION_ROWS: Final = 10_000
+#: Integer bounds of the catalog's columns (INTEGER, and the BIGINT/CHECK bound of
+#: `passages_bytes`), enforced before any insert (`integer_out_of_range`).
+MAX_INT32: Final = 2**31 - 1
+MAX_PASSAGES_BYTES: Final = 1024 * 1024 * 1024
+#: The CHECK bound on passages per object and on delta rows per generation: every
+#: JSONL read (`_jsonl`) is clamped to it, whatever the configured limit.
+MAX_ROWS_PER_TABLE: Final = 1_000_000
+#: How a free-text invalidation `reason` maps to an item withholding (the delta
+#: schema has no reason enum): the reason's first token -- lower-cased, up to the
+#: first `:` or whitespace, `-` read as `_` -- names it. Anything else withholds
+#: nothing beyond the invalidated object.
+WITHHOLDING_REASONS: Final = {
+    "access_revoked": "access_revoked",
+    "out_of_scope": "out_of_scope",
+    "removed": "removed",
+    "deleted": "removed",
+    "deleted_confirmed": "removed",
+}
 
 _DELTA_KEYS: Final = frozenset(
     {
@@ -235,11 +260,13 @@ def _hex64(value: object, code: ContractFailure) -> str:
     return value
 
 
-def _count(value: object, code: ContractFailure) -> int | None:
+def _count(value: object, code: ContractFailure, *, maximum: int = MAX_INT32) -> int | None:
+    """A nonnegative integer (or `None`); above the catalog's column bound is out of range."""
     if value is None:
         return None
     if type(value) is not int or value < 0:
         raise ContractError(code)
+    _require(value <= maximum, ContractFailure.INTEGER_OUT_OF_RANGE)
     return value
 
 
@@ -248,7 +275,7 @@ def _jsonl(data: bytes, code: ContractFailure, max_rows: int) -> list[object]:
     lines = data.split(b"\n")
     if lines and lines[-1] == b"":
         lines.pop()
-    _require(len(lines) <= max_rows, ContractFailure.CONTENT_TOO_LARGE)
+    _require(len(lines) <= min(max_rows, MAX_ROWS_PER_TABLE), ContractFailure.CONTENT_TOO_LARGE)
     records: list[object] = []
     for line in lines:
         _require(bool(line.strip()), code)
@@ -259,47 +286,6 @@ def _jsonl(data: bytes, code: ContractFailure, max_rows: int) -> list[object]:
         _require(not line.startswith(b"\xef\xbb\xbf"), code)
         records.append(load_json(line, failure=code))
     return records
-
-
-# --- identity ------------------------------------------------------------------------
-
-
-def payload_sha256(artifacts: Sequence[Mapping[str, object]]) -> str:
-    """The digest of an object's payload descriptors (`metadata.json` excluded)."""
-    descriptors = sorted(
-        (
-            {key: artifact[key] for key in ("name", "sha256", "bytes")}
-            for artifact in artifacts
-            if artifact["name"] != METADATA
-        ),
-        key=lambda descriptor: str(descriptor["name"]),
-    )
-    return sha256_hex(canonical_json(descriptors))
-
-
-def version_key(
-    *,
-    project_number: str,
-    drive_id: str,
-    item_id: str,
-    source_etag: str,
-    source_sha256: str,
-    extraction_profile: str,
-    extractor_version: str,
-    payload_sha256: str,
-) -> str:
-    """`v_` + SHA-256 of the canonical identity (PDI-PUB section 5.3)."""
-    identity = {
-        "project_number": project_number,
-        "drive_id": drive_id,
-        "item_id": item_id,
-        "source_etag": source_etag,
-        "source_sha256": source_sha256,
-        "extraction_profile": extraction_profile,
-        "extractor_version": extractor_version,
-        "payload_sha256": payload_sha256,
-    }
-    return "v_" + sha256_hex(canonical_json(identity))
 
 
 # --- limits --------------------------------------------------------------------------
@@ -318,8 +304,10 @@ class ContentLimits:
     ratio_floor_bytes: int = 1024 * 1024
     #: The most rows one `content-delta.jsonl` may hold.
     max_delta_rows: int = 10_000
-    #: The most unadmitted generations one chain walk may resolve.
-    max_chain_depth: int = 64
+    #: The most unadmitted generations one chain walk may resolve (envelopes only).
+    max_chain_depth: int = 1024
+    #: The most generations one pass admits: the oldest prefix from the head.
+    generations_per_pass: int = 16
 
 
 def gunzip_bounded(data: bytes, limits: ContentLimits) -> bytes:
@@ -383,7 +371,7 @@ def delta_rows(data: bytes, reg: Registry, limits: ContentLimits) -> tuple[Delta
     """Parse and validate a content delta against the registry (schema, scope, paths)."""
     code = ContractFailure.DELTA_INVALID
     rows: list[DeltaRow] = []
-    seen: set[tuple[str, str, str, str | None]] = set()
+    seen: set[tuple[str, str, str, str, str | None]] = set()
     for number, record in enumerate(_jsonl(data, code, limits.max_delta_rows), start=1):
         raw = _obj(record, _DELTA_KEYS, code)
         operation = raw["operation"]
@@ -416,7 +404,9 @@ def delta_rows(data: bytes, reg: Registry, limits: ContentLimits) -> tuple[Delta
                 and parsed[1] == item_segment(item),
                 ContractFailure.ARTIFACT_UNSAFE,
             )
-        key = (drive, item, etag, digest)
+        # The same row twice is refused; an upsert and an invalidation of one
+        # object may share a delta (the schema permits it; rows apply in order).
+        key = (operation, drive, item, etag, digest)
         _require(key not in seen, ContractFailure.DUPLICATE_IDENTITY)
         seen.add(key)
         rows.append(
@@ -524,7 +514,9 @@ def metadata(data: bytes, reg: Registry, *, directory: str) -> ContentMetadata:
         artifact = _obj(value, _ARTIFACT_KEYS, code)
         name = artifact["name"]
         _require(name in (PASSAGES, CLASSIFICATION), ContractFailure.ARTIFACT_UNKNOWN)
-        size = _count(artifact["bytes"], code)
+        size = _count(
+            artifact["bytes"], code, maximum=MAX_PASSAGES_BYTES if name == PASSAGES else MAX_INT32
+        )
         _require(size is not None, code)
         artifacts.append(
             ObjectArtifact(
@@ -735,9 +727,11 @@ def classification(data: bytes, meta: ContentMetadata, found: Sequence[Passage])
             )
 
     primary_evidence = evidence(raw["primary_evidence"])
-    if method == "content_llm":
-        _require(bool(primary_evidence) and confidence is not None, code)
-    add("primary_role", "primary_role", primary, "advisory", "advisory", primary_evidence)
+    # PLAT-08 "leave it unknown": a schema-valid `content_llm` role with no
+    # evidence or no confidence is kept, labelled `unknown`, never refused.
+    supported = method != "content_llm" or (bool(primary_evidence) and confidence is not None)
+    role_label = "advisory" if supported else "unknown"
+    add("primary_role", "primary_role", primary, role_label, role_label, primary_evidence)
     secondary = raw["secondary_roles"]
     _require(isinstance(secondary, list), code)
     for value in secondary:
@@ -891,3 +885,16 @@ def resolve_chain(
         chain.append(predecessor)
         current = predecessor
     return tuple(reversed(chain))
+
+
+def withholding(reason: str | None) -> str | None:
+    """The item withholding a producer invalidation's `reason` names, if any.
+
+    `WITHHOLDING_REASONS` (the delta schema's `reason` is free text): e.g.
+    `access_revoked`, `access-revoked: sharing removed`, `Removed` and
+    `deleted_confirmed` withhold; `re-extracted` does not.
+    """
+    if reason is None:
+        return None
+    token = reason.strip().lower().replace("-", "_").split(":", 1)[0].split(None, 1)
+    return WITHHOLDING_REASONS.get(token[0]) if token else None

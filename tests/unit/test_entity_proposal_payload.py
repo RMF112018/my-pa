@@ -46,6 +46,7 @@ from my_pa.domain.relationship.proposal_payload import (
     discriminated_payload_branches,
     schema_for,
 )
+from my_pa.domain.relationship.proposal_validation import validate_proposal_target
 
 ALICE: Final = "ent_aaaa0001aaaa0001"
 ALICE_TWO: Final = "ent_bbbb0002bbbb0002"
@@ -582,6 +583,75 @@ def test_a_different_request_digests_differently() -> None:
         EntityProposalKind.RECORD_ALIAS,
         {"entity_id": ALICE, "alias_type": "nickname", "display_value": "Alicia"},
     )
+    assert dedupe_digest(first) != dedupe_digest(second)
+
+
+def _attendee(**extra: str) -> EntityProposalPayload:
+    return EntityProposalPayload.of(
+        EntityProposalKind.BIND_MEETING_ATTENDEE,
+        {**VALID[EntityProposalKind.BIND_MEETING_ATTENDEE], **extra},
+    )
+
+
+def test_a_collapsed_attendee_payload_is_an_additive_shape() -> None:
+    """WP-ELR-3b: the ELR-3a shape stays valid; the counts are optional additions."""
+    assert _attendee().as_mapping().keys() == VALID[EntityProposalKind.BIND_MEETING_ATTENDEE].keys()
+    collapsed = _attendee(attendee_count="1200", meeting_count="900").as_mapping()
+    assert collapsed["attendee_count"] == "1200"
+    assert collapsed["meeting_count"] == "900"
+
+
+@pytest.mark.parametrize("count", ["0", "-1", "01", "1.5", "many", "1" * 10])
+@pytest.mark.parametrize("name", ["attendee_count", "meeting_count"])
+def test_a_collapsed_attendee_count_is_a_positive_decimal(name: str, count: str) -> None:
+    with pytest.raises(ProposalPayloadError, match="positive decimal count"):
+        _attendee(**{name: count})
+
+
+@pytest.mark.parametrize("name", ["attendee_count", "meeting_count"])
+def test_a_count_is_never_a_flag(name: str) -> None:
+    values: dict[str, str | bool] = {**VALID[EntityProposalKind.BIND_MEETING_ATTENDEE], name: True}
+    with pytest.raises(ValueError, match="positive decimal count"):
+        validate_proposal_target("bind_meeting_attendee", values)
+    with pytest.raises(ProposalPayloadError):
+        EntityProposalPayload.of(EntityProposalKind.BIND_MEETING_ATTENDEE, values)
+
+
+@pytest.mark.parametrize("name", ["attendee_count", "meeting_count"])
+@pytest.mark.parametrize(
+    "kind",
+    [kind for kind in EntityProposalKind if kind is not EntityProposalKind.BIND_MEETING_ATTENDEE],
+)
+def test_only_a_collapsed_attendee_payload_carries_a_count(
+    kind: EntityProposalKind, name: str
+) -> None:
+    values: dict[str, str | bool] = {**VALID[kind], name: "3"}
+    with pytest.raises(ValueError, match=f"only a collapsed attendee payload carries {name}"):
+        validate_proposal_target(kind.value, values)
+    with pytest.raises(ProposalPayloadError):
+        EntityProposalPayload.of(kind, values)
+
+
+def test_an_attendee_digest_leaves_out_the_representative_and_the_counts() -> None:
+    """The request is the entity and the evidence; its current reach drifts."""
+    base = _attendee(attendee_count="3", meeting_count="2")
+    drifted = _attendee(
+        meeting_id="mtg_bbbb0002bbbb0002",
+        attendee_id="matt_bbbb0002bbbb0002",
+        attendee_count="4000",
+        meeting_count="3500",
+    )
+    assert dedupe_digest(base) == dedupe_digest(drifted) == dedupe_digest(_attendee())
+    assert dedupe_digest(base) != dedupe_digest(_attendee(evidence_sha256="d" * 64))
+    assert dedupe_digest(base) != dedupe_digest(_attendee(entity_id=ALICE_TWO))
+
+
+def test_a_party_digest_still_covers_its_source_row() -> None:
+    """Only the collapsed attendee kind leaves fields out of its digest."""
+    values = dict(VALID[EntityProposalKind.BIND_CONSTRAINT_PARTY])
+    first = EntityProposalPayload.of(EntityProposalKind.BIND_CONSTRAINT_PARTY, values)
+    values["party_assignment_id"] = "cpty_bbbb0002bbbb0002"
+    second = EntityProposalPayload.of(EntityProposalKind.BIND_CONSTRAINT_PARTY, values)
     assert dedupe_digest(first) != dedupe_digest(second)
 
 

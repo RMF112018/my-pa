@@ -7,7 +7,9 @@ surface (`_Reviews.cases`, the router `review.list` runs); that it writes no
 identity row (entities, communication methods, constraint parties, attendees are
 byte-for-byte unchanged); that a second pass files nothing; that a rejected
 proposal is not raised again until its evidence moves; that an accepted binding
-promotes nothing; and that the per-pass bound defers the rest.
+promotes nothing; and that the per-pass bound defers the rest. WP-ELR-3b: that
+attendee rows collapse to one proposal per (entity, address), idempotently as
+meetings accrue, and that `MY_PA_ENTITY_PROPOSALS_KINDS` can enable parties alone.
 
 Every name, address and label here is invented.
 """
@@ -25,6 +27,8 @@ from sqlalchemy.exc import IntegrityError
 
 from my_pa.application.entity_governance import EntityProposalReviewService
 from my_pa.application.entity_proposals import (
+    ALL_PROPOSAL_KINDS,
+    DEFAULT_PROPOSAL_KINDS,
     EntityProposalPass,
     EntityProposalSettings,
     EntityProposalStore,
@@ -39,6 +43,7 @@ from my_pa.domain.project_controls.constraint import (
     ConstraintOrigin,
     ConstraintRecordQuality,
 )
+from my_pa.domain.relationship.proposal_payload import EntityProposalKind
 from my_pa.domain.source.registry import issue_identifier
 from my_pa.infrastructure.persistence.entity import SqlEntityRepository
 from my_pa.infrastructure.persistence.entity_proposals import SqlEntityProposalStore
@@ -65,11 +70,15 @@ NOW: Final = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
 
 
 def _pass(
-    engine: Engine, *, max_proposals: int = 50, exclude: frozenset[str] = frozenset()
+    engine: Engine,
+    *,
+    max_proposals: int = 50,
+    exclude: frozenset[str] = frozenset(),
+    kinds: frozenset[EntityProposalKind] = frozenset(ALL_PROPOSAL_KINDS),
 ) -> EntityProposalPass:
     return EntityProposalPass(
         sessions=entity_proposal_sessions(engine),
-        settings=EntityProposalSettings(max_proposals=max_proposals, exclude=exclude),
+        settings=EntityProposalSettings(max_proposals=max_proposals, exclude=exclude, kinds=kinds),
         clock=lambda: NOW,
     )
 
@@ -326,10 +335,12 @@ def test_one_pass_files_exactly_the_unambiguous_bindings_and_writes_no_identity_
         ("bind_constraint_party", w["jo"], w["jo_party"]),
         ("bind_meeting_attendee", w["jo"], None),
     }
-    attendees = {
-        row["payload"]["attendee_id"] for row in rows if row["kind"] == "bind_meeting_attendee"
-    }  # type: ignore[index]
-    assert attendees == {w["older_jo"], w["newer_jo"]}
+    # One collapsed proposal for Jo's address: the newest meeting's row stands
+    # for both rows (the removed one is never read) across both meetings.
+    [attendee] = [row["payload"] for row in rows if row["kind"] == "bind_meeting_attendee"]
+    assert attendee["attendee_id"] == w["newer_jo"]  # type: ignore[index]
+    assert attendee["attendee_count"] == "2"  # type: ignore[index]
+    assert attendee["meeting_count"] == "2"  # type: ignore[index]
     for row in rows:
         assert row["principal_id"] == P
         assert row["state"] == "needs_review"
@@ -340,8 +351,9 @@ def test_one_pass_files_exactly_the_unambiguous_bindings_and_writes_no_identity_
     counts = report.counts
     assert counts["parties_seen"] == 4
     assert counts["attendees_seen"] == 5  # the removed attendee is never read
-    assert counts["candidates"] == 4
-    assert counts["proposed"] == 4
+    assert counts["attendee_rows_matched"] == 2
+    assert counts["candidates"] == 3
+    assert counts["proposed"] == 3
     assert counts["ambiguous"] == 2  # Pat Twin, the shared address
     assert counts["no_match"] == 2  # Somebody Unknown, nobody@
     assert counts["excluded"] == 1  # the owner
@@ -351,7 +363,7 @@ def test_one_pass_files_exactly_the_unambiguous_bindings_and_writes_no_identity_
     with migrated_engine.connect() as connection:
         cases = _reviews(connection).cases(limit=50, principal_id=P)
     entity_cases = [case for case in cases if isinstance(case, EntityProposalReviewCase)]
-    assert len(entity_cases) == 4
+    assert len(entity_cases) == 3
     assert {case.proposed_kind.value for case in entity_cases} == {
         "bind_constraint_party",
         "bind_meeting_attendee",
@@ -445,11 +457,11 @@ def test_the_bound_defers_the_rest_to_later_passes(
     exclude = frozenset({world["owner"]})
     first = _pass(migrated_engine, max_proposals=2, exclude=exclude).run(P)
     assert first.counts["proposed"] == 2
-    assert first.counts["deferred"] == 2
+    assert first.counts["deferred"] == 1
     # Parties first.
     assert {row["kind"] for row in _proposals(migrated_engine)} == {"bind_constraint_party"}
     second = _pass(migrated_engine, max_proposals=2, exclude=exclude).run(P)
-    assert second.counts["proposed"] == 2
+    assert second.counts["proposed"] == 1
     assert second.counts["already_raised"] == 2
     assert second.counts["deferred"] == 0
 
@@ -509,9 +521,9 @@ def test_coverage_is_counts_only_and_writes_nothing(
     before = _proposals(migrated_engine)
     with _store(migrated_engine) as store:
         assert isinstance(store, SqlEntityProposalStore)
-        lines = coverage_lines(store, P, frozenset({w["owner"]}), NOW)
+        lines = coverage_lines(store, P, frozenset({w["owner"]}), NOW, DEFAULT_PROPOSAL_KINDS)
     assert _proposals(migrated_engine) == before
-    rows, dry, proposals = lines
+    rows, enabled, dry, proposals = lines
     assert rows["rows"] == {
         "attendee_bound": 0,
         "attendee_current": 5,
@@ -520,11 +532,27 @@ def test_coverage_is_counts_only_and_writes_nothing(
         "party_rows": 5,
         "party_unresolved": 5,
     }
-    assert dry["dry_run"]["candidates"] == 4  # type: ignore[index]
-    assert dry["dry_run"]["already_raised"] == 1  # type: ignore[index]
-    assert dry["dry_run"]["candidates_by_kind"] == {  # type: ignore[index]
-        "bind_constraint_party": 2,
-        "bind_meeting_attendee": 2,
+    # Both kinds are derived whatever is enabled; only parties are enabled.
+    assert enabled == {"enabled_kinds": ["bind_constraint_party"]}
+    assert dry["dry_run"] == {
+        "bind_constraint_party": {
+            "parties_seen": 4,
+            "candidates": 2,
+            "ambiguous": 1,
+            "no_match": 1,
+            "already_raised": 1,
+            "enabled": True,
+        },
+        "bind_meeting_attendee": {
+            "attendees_seen": 5,
+            "attendee_rows_matched": 2,
+            "candidates": 1,
+            "ambiguous": 1,
+            "no_match": 1,
+            "excluded": 1,
+            "already_raised": 0,
+            "enabled": False,
+        },
     }
     assert proposals["proposals"] == {
         "bind_constraint_party": {"needs_review": 1},
@@ -533,6 +561,131 @@ def test_coverage_is_counts_only_and_writes_nothing(
     text = repr(lines)
     for secret in ("Jo Sample", "example.test", "Glazing", w["jo"], w["live"]):
         assert secret not in text
+
+
+def _attendee_proposals(engine: Engine) -> list[dict[str, object]]:
+    return [row for row in _proposals(engine) if row["kind"] == "bind_meeting_attendee"]
+
+
+def test_many_meetings_of_one_address_are_one_proposal_and_drift_raises_nothing(
+    migrated_engine: Engine, world: dict[str, str]
+) -> None:
+    """WP-ELR-3b: the review flood collapses, and accruing meetings re-raise nothing."""
+    for day in range(12):
+        _meeting(
+            migrated_engine,
+            [("jo@example.test", False)],
+            datetime(2026, 11, 1 + day, 9, tzinfo=UTC),
+        )
+    attendees = frozenset({EntityProposalKind.BIND_MEETING_ATTENDEE})
+    owner = frozenset({world["owner"]})
+    first = _pass(migrated_engine, kinds=attendees, exclude=owner).run(P)
+    assert first.counts["proposed"] == 1
+    [held] = _attendee_proposals(migrated_engine)
+    assert held["payload"]["attendee_count"] == "14"  # type: ignore[index]
+    assert held["payload"]["meeting_count"] == "14"  # type: ignore[index]
+
+    again = _pass(migrated_engine, kinds=attendees, exclude=owner).run(P)
+    assert again.counts["proposed"] == 0
+    assert again.counts["already_raised"] == 1
+
+    with migrated_engine.begin() as connection:
+        EntityProposalReviewService(SqlEntityRepository(connection), _reviews(connection)).decide(
+            _request(str(held["review_case_id"]), Disposition.REJECT), decided_by="me"
+        )
+    # A newer meeting moves the representative and every count; not the digest.
+    _meeting(migrated_engine, [("jo@example.test", False)], datetime(2026, 12, 9, 9, tzinfo=UTC))
+    drifted = _pass(migrated_engine, kinds=attendees, exclude=owner).run(P)
+    assert drifted.counts["proposed"] == 0
+    assert drifted.counts["already_raised"] == 1
+    assert [row["state"] for row in _attendee_proposals(migrated_engine)] == ["rejected"]
+
+
+def test_a_proposal_whose_representative_row_is_gone_still_reviews_cleanly(
+    migrated_engine: Engine, world: dict[str, str]
+) -> None:
+    """The payload's attendee is a pointer for the reviewer, not the binding target.
+
+    Once the representative row is removed the proposal still lists on the
+    Review surface and still decides; the (future) apply step must re-resolve
+    the rows by (entity, address) rather than trust the payload's row.
+    """
+    w = world
+    _pass(migrated_engine, exclude=frozenset({w["owner"]})).run(P)
+    [held] = _attendee_proposals(migrated_engine)
+    assert held["payload"]["attendee_id"] == w["newer_jo"]  # type: ignore[index]
+    with migrated_engine.begin() as connection:
+        connection.execute(
+            update(meeting_attendees)
+            .where(meeting_attendees.c.attendee_id == w["newer_jo"])
+            .values(removed_at=NOW)
+        )
+    with migrated_engine.connect() as connection:
+        cases = _reviews(connection).cases(limit=50, principal_id=P)
+    [case] = [
+        case
+        for case in cases
+        if isinstance(case, EntityProposalReviewCase)
+        and case.proposed_kind.value == "bind_meeting_attendee"
+    ]
+    assert case.target_entity_id == w["jo"]
+    with migrated_engine.begin() as connection:
+        decision = EntityProposalReviewService(
+            SqlEntityRepository(connection), _reviews(connection)
+        ).decide(_request(str(held["review_case_id"]), Disposition.ACCEPT), decided_by="me")
+    assert decision.disposition is Disposition.ACCEPT
+    [accepted] = _attendee_proposals(migrated_engine)
+    assert accepted["state"] == "accepted"
+    # The remaining row of the address is still covered: the pass raises nothing new.
+    assert _pass(migrated_engine, exclude=frozenset({w["owner"]})).run(P).counts["proposed"] == 0
+
+
+def test_two_addresses_of_one_entity_are_two_proposals(
+    migrated_engine: Engine, world: dict[str, str]
+) -> None:
+    w = world
+    _email(migrated_engine, w["jo"], "jo@other.test")
+    _meeting(
+        migrated_engine,
+        [("jo@other.test", False), ("jo@example.test", False)],
+        datetime(2026, 12, 9, 9, tzinfo=UTC),
+    )
+    report = _pass(
+        migrated_engine,
+        exclude=frozenset({w["owner"]}),
+        kinds=frozenset({EntityProposalKind.BIND_MEETING_ATTENDEE}),
+    ).run(P)
+    assert report.counts["proposed"] == 2
+    held = _attendee_proposals(migrated_engine)
+    assert {row["payload"]["entity_id"] for row in held} == {w["jo"]}  # type: ignore[index]
+    assert sorted(row["payload"]["attendee_count"] for row in held) == ["1", "3"]  # type: ignore[index]
+    assert len({row["dedupe_sha256"] for row in held}) == 2
+
+
+def test_the_default_kinds_file_constraint_parties_alone(
+    migrated_engine: Engine, world: dict[str, str]
+) -> None:
+    report = _pass(migrated_engine, kinds=DEFAULT_PROPOSAL_KINDS).run(P)
+    assert report.counts["proposed"] == 2
+    assert report.counts["attendees_seen"] == 0
+    assert {row["kind"] for row in _proposals(migrated_engine)} == {"bind_constraint_party"}
+    # Enabling attendees later files only them; the parties are already raised.
+    later = _pass(migrated_engine, exclude=frozenset({world["owner"]})).run(P)
+    assert later.counts["proposed"] == 1
+    assert later.counts["already_raised"] == 2
+
+
+def test_the_owner_is_excludable_from_attendee_proposals(
+    migrated_engine: Engine, world: dict[str, str]
+) -> None:
+    w = world
+    _pass(migrated_engine, exclude=frozenset({w["owner"]})).run(P)
+    excluded = {row["payload"]["entity_id"] for row in _attendee_proposals(migrated_engine)}  # type: ignore[index]
+    assert excluded == {w["jo"]}
+    # The same world without the exclusion raises the owner's address.
+    _pass(migrated_engine).run(P)
+    included = {row["payload"]["entity_id"] for row in _attendee_proposals(migrated_engine)}  # type: ignore[index]
+    assert included == {w["jo"], w["owner"]}
 
 
 def _request(review_case_id: str, disposition: Disposition) -> ReviewDecisionRequest:

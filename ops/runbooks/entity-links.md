@@ -434,7 +434,7 @@ Project through the existing conversation and participant links of the semantic
 constraint sweep, and through person links; revisit only with a precision
 measurement that shows the expansion helps.
 
-## Entity proposals (ELR-3a)
+## Entity proposals (ELR-3a, ELR-3b)
 
 **UNEXECUTED / OPERATOR-GATED.** Applying migration `c4e8a2f61b93` and turning
 the step on are operator steps; this section authorizes neither.
@@ -451,7 +451,15 @@ the email rule of section 1.2), so a proposal and a link never disagree:
 | Kind | Source row (read only) | Rule |
 | --- | --- | --- |
 | `bind_constraint_party` | an `unresolved` BIC / Responsible party of a constraint that is not `void` (open **and closed** constraints alike) | its label (`display_label` when it is non-blank, else `original_label`), normalized, equals exactly one active person's or organization's name, canonical name, typed name or alias (a person label needs two tokens) |
-| `bind_meeting_attendee` | an attendee not removed, with no `entity_id`, with an `email_normalized` | the address, case-folded, is exactly one active `email` method (in its window) of an active person or organization |
+| `bind_meeting_attendee` | attendees not removed, with no `entity_id`, with an `email_normalized`; **one proposal per (entity, normalized address)** (ELR-3b), not per row | the address, case-folded, is exactly one active `email` method (in its window) of an active person or organization |
+
+**Attendees are collapsed (ELR-3b).** The same few addresses recur across
+thousands of meetings (the production dry run found 4,688 attendee rows), so
+one proposal per row would flood Review with the same decision. Instead the pass
+files one `bind_meeting_attendee` proposal per (entity, normalized address): a
+reviewer decides the address once. `ambiguous`, `no_match`, `excluded` and
+`attendees_seen` still count attendee rows; `candidates` counts collapsed
+proposals and `attendee_rows_matched` the rows they cover.
 
 Two holders: no proposal (`ambiguous`). None: `no_match`. A holder listed in
 `MY_PA_ENTITY_PROPOSALS_EXCLUDE` (the owner, who attends every meeting): no
@@ -479,15 +487,30 @@ The payload names the row and the entity and nothing a person wrote:
 `constraint_id` + `party_assignment_id` (or `meeting_id` + `attendee_id`),
 `entity_id`, and `evidence_sha256` (SHA-256 of the rule version, kind, rule and
 the normalized key it matched). A reviewer reads the label or address through
-the constraint or meeting itself.
+the constraint or meeting itself. A collapsed attendee proposal's
+`meeting_id` + `attendee_id` are a **representative** row (the newest meeting's
+at filing time), and it also carries `attendee_count` and `meeting_count`
+(decimal strings: how many current unbound rows and distinct meetings the
+address covered when filed). The address itself is never in the payload; open
+the representative meeting to see it. The representative is a pointer for the
+reviewer, not the binding target: if that row is later removed or bound, the
+proposal still lists, reviews and decides normally. **The future apply step
+must re-resolve the rows by (entity, address)**, the unbound, not-removed
+attendees whose address is that entity's, and must not bind the payload's row
+alone or trust its counts.
 
 **Idempotent, and a rejection sticks.** The pass never files a candidate whose
-dedupe digest (kind + payload) any `bind_*` proposal already carries, in any
-state. So a second pass files nothing, an accepted or rejected proposal is not
-raised again, and it returns only when its evidence moves: a different source
-row, a different entity, or a label that now matches by a different key (for
-example through a new alias). A label that only changes case or spacing is the
-same evidence.
+dedupe digest any `bind_*` proposal already carries, in any state. For a party
+the digest is over the kind and the whole payload; for a collapsed attendee it
+is over the kind, `entity_id` and `evidence_sha256` only: the representative
+row and the two counts are left out (`proposal_payload._UNDIGESTED_FIELDS`), so
+new meetings with the same address move the counts but raise nothing. So a
+second pass files nothing, an accepted or rejected proposal is not raised
+again, and it returns only when its evidence moves: a different source row (for
+a party), a different entity, or a key that now matches differently (for
+example a label matching through a new alias, or a new address). A label that
+only changes case or spacing is the same evidence. A stored proposal's counts
+are as of filing and are not refreshed; `coverage` shows today's.
 
 **Bounded.** At most `MY_PA_ENTITY_PROPOSALS_MAX_PER_PASS` are written per pass,
 constraint parties first, then attendees newest meeting first; the rest are
@@ -508,7 +531,8 @@ proposal whose row is bound, edited or removed meanwhile stays open; the apply
 step must re-check the row before writing.
 
 One `entity_proposals.run` line per pass carries closed counts only:
-`parties_seen`, `attendees_seen`, `candidates`, `ambiguous`, `no_match`,
+`parties_seen`, `attendees_seen`, `attendee_rows_matched`, `candidates`,
+`ambiguous`, `no_match`,
 `excluded`, `already_raised`, `proposed`, `open_equivalent`, `suppressed`,
 `deferred`, `propose_failed`, `lookup_failed` (or `run_failed`).
 
@@ -520,6 +544,27 @@ One `entity_proposals.run` line per pass carries closed counts only:
 | `MY_PA_ENTITY_PROPOSALS_INTERVAL_SECONDS` | `3600` | how often it runs (300..86400) |
 | `MY_PA_ENTITY_PROPOSALS_MAX_PER_PASS` | `50` | proposals written per pass (1..1000) |
 | `MY_PA_ENTITY_PROPOSALS_EXCLUDE` | empty | comma-separated `ent_...` ids no proposal binds |
+| `MY_PA_ENTITY_PROPOSALS_KINDS` | `constraint_party` | comma-separated kinds the pass (step and `run`) files: `constraint_party`, `meeting_attendee` (ELR-3b). A kind left out is not even read |
+
+`MY_PA_ENTITY_PROPOSALS_KINDS` is parsed tolerantly: spaces, case, repeats and
+empty items are ignored, and a blank value means the default. An unknown name
+never stops a process that loads Settings: the cycles step falls back to
+`constraint_party` only and logs one `entity_proposals.kinds_invalid` line
+(with the fallback), and `run` / `coverage` refuse with
+`{"refused": "kinds_invalid"}` (exit 2) before connecting.
+
+`coverage` derives **both** kinds whatever `MY_PA_ENTITY_PROPOSALS_KINDS` says,
+and prints an `enabled_kinds` line plus `enabled: true|false` per kind, so the
+attendee dry run can be inspected before attendees are enabled.
+
+**The `coverage` output shape changed in ELR-3b.** ELR-3a printed three lines
+(`rows`, a flat `dry_run` with summed counts and `candidates_by_kind`, and
+`proposals`). ELR-3b prints four: `rows`, `enabled_kinds`, `dry_run` keyed by
+kind (`dry_run.bind_constraint_party.*`, `dry_run.bind_meeting_attendee.*`; the
+old flat keys, `already_raised` included, moved under each kind and
+`candidates_by_kind` became each kind's `candidates`), and `proposals`
+(unchanged). Nothing in the repository parses it; update any operator script
+that read the old keys.
 
 ### Enable
 
@@ -531,15 +576,25 @@ One `entity_proposals.run` line per pass carries closed counts only:
    for `review.decide` to decide them. With those off the proposals are stored
    but no client sees them.
 3. `PYTHONPATH=src python -m my_pa.bootstrap.entity_proposals coverage` (read
-   only, counts only): row totals, a dry run (candidates per kind, ambiguous,
-   no_match, excluded, already raised) and the proposals per kind and state.
-4. Set `MY_PA_ENTITY_PROPOSALS_EXCLUDE` to the owner's entity id, then either
-   run one pass (`... entity_proposals run`, under the step's lock) or set
-   `MY_PA_ENTITY_PROPOSALS_ENABLED=true` and recreate the cycles worker.
+   only, counts only): row totals, the enabled kinds, a dry run per kind (seen,
+   candidates, ambiguous, no_match, excluded, already raised, enabled; for
+   attendees also `attendee_rows_matched`) and the proposals per kind and state.
+4. Set `MY_PA_ENTITY_PROPOSALS_EXCLUDE` to the owner's entity id.
+5. **Parties only first.** Leave `MY_PA_ENTITY_PROPOSALS_KINDS` unset (or set it
+   to `constraint_party`), then either run one pass (`... entity_proposals run`,
+   under the step's lock) or set `MY_PA_ENTITY_PROPOSALS_ENABLED=true` and
+   recreate the cycles worker. Only `bind_constraint_party` proposals are filed;
+   attendee rows are not read.
+6. **Then attendees**, once the party proposals have been worked through: rerun
+   `coverage` (the `bind_meeting_attendee` dry run shows the collapsed count and
+   whether the owner is excluded), set
+   `MY_PA_ENTITY_PROPOSALS_KINDS=constraint_party,meeting_attendee` and recreate
+   the worker (or run one pass). Parties already raised are not raised again.
 
 ### Rollback
 
-Set the switch off and recreate the worker. Open proposals can be rejected or
+Set the switch off and recreate the worker (or drop `meeting_attendee` from
+`MY_PA_ENTITY_PROPOSALS_KINDS` to stop attendee proposals alone). Open proposals can be rejected or
 invalidated through `review.decide`. `alembic downgrade 02b6d8252972` restores
 the previous CHECK and refuses (`restrict_violation`) while any `bind_*`
 proposal exists; nothing else references them.

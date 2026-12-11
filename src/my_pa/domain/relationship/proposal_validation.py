@@ -63,6 +63,9 @@ _IDS: Final = {
 
 
 _SHA256: Final = re.compile(r"[0-9a-f]{64}")
+#: WP-ELR-3b: a collapsed attendee proposal's counts, as positive decimal strings.
+_COUNT: Final = re.compile(r"[1-9][0-9]{0,8}")
+_COUNTS: Final = ("attendee_count", "meeting_count")
 
 
 def _text(values: Mapping[str, str | bool], name: str) -> str | None:
@@ -118,6 +121,14 @@ def validate_proposal_target(kind: str, values: Mapping[str, str | bool]) -> Non
     evidence = _text(values, "evidence_sha256")
     if evidence is not None and _SHA256.fullmatch(evidence) is None:
         raise ValueError("a payload's evidence digest is a SHA-256 digest")
+    for name in _COUNTS:
+        if name not in values:
+            continue
+        if kind != "bind_meeting_attendee":
+            raise ValueError(f"only a collapsed attendee payload carries {name}")
+        count = values[name]
+        if not isinstance(count, str) or _COUNT.fullmatch(count) is None:
+            raise ValueError(f"a payload's {name} is a positive decimal count")
     _member(values, "entity_type", EntityType)
     _member(values, "namespace", CallerNamespace)
     _member(values, "alias_type", AliasType)

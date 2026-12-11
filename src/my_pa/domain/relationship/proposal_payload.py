@@ -403,9 +403,33 @@ _SCHEMA_BY_KIND: Mapping[EntityProposalKind, PayloadSchema] = MappingProxyType(
             ),
             optional=frozenset({"reason"}),
         ),
+        # WP-ELR-3b: one proposal per (entity, normalized address), not per
+        # attendee row. `meeting_id` / `attendee_id` name a *representative* row
+        # (the newest meeting's) and the two optional counts say how many current
+        # unbound rows and meetings the address covers, as decimal strings (a
+        # payload value is a string or a flag). Additive: an ELR-3a payload is
+        # still valid. None of the four is digested (`_UNDIGESTED_FIELDS`).
         EntityProposalKind.BIND_MEETING_ATTENDEE: PayloadSchema(
             required=frozenset({"meeting_id", "attendee_id", "entity_id", "evidence_sha256"}),
-            optional=frozenset({"reason"}),
+            optional=frozenset({"attendee_count", "meeting_count", "reason"}),
+        ),
+    }
+)
+
+#: WP-ELR-3b: the payload fields a kind's dedupe digest leaves out.
+#:
+#: A collapsed `bind_meeting_attendee` proposal asks one thing -- bind this
+#: address's rows to this entity -- and that request is the entity and the
+#: evidence (`evidence_sha256`: rule version, kind, rule, normalized address).
+#: Which row is the representative and how many rows and meetings the address
+#: currently covers drift every time a meeting is synced; digesting them would
+#: re-raise a rejected proposal on every new meeting, which is the flood the
+#: collapse exists to stop. So they are carried for the reviewer and left out of
+#: the digest. Every other kind digests its whole payload, as before.
+_UNDIGESTED_FIELDS: Mapping[EntityProposalKind, frozenset[str]] = MappingProxyType(
+    {
+        EntityProposalKind.BIND_MEETING_ATTENDEE: frozenset(
+            {"meeting_id", "attendee_id", "attendee_count", "meeting_count"}
         ),
     }
 )
@@ -554,12 +578,20 @@ def dedupe_digest(payload: EntityProposalPayload) -> str:
     target version: including it would let a producer multiply a refused
     proposal by re-reading the target first.
 
+    One exception, named per kind in `_UNDIGESTED_FIELDS` (WP-ELR-3b): a
+    collapsed `bind_meeting_attendee` proposal's representative row and counts
+    describe the request's current reach, not the request, and are left out.
+
     The encoding is the compact, key-sorted JSON `EntityGovernanceService`
     already digests observations with, so the two digests on this plane are
     produced the same way and neither depends on `dict` ordering.
     """
+    undigested = _UNDIGESTED_FIELDS.get(payload.kind, frozenset())
     encoded = json.dumps(
-        {"kind": payload.kind.value, "payload": dict(payload.values)},
+        {
+            "kind": payload.kind.value,
+            "payload": {name: value for name, value in payload.values if name not in undigested},
+        },
         sort_keys=True,
         separators=(",", ":"),
     )

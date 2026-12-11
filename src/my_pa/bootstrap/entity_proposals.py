@@ -22,7 +22,8 @@ plane composes the same `EntityProposalPass` (`apps/worker.py`) when
   kind and state. Counts only: no label, no address, no id.
 
 The Principal is the local operator (`local_principal`). Exit `0` done, `1`
-refused, `2` usage. Any failure prints `{"refused": "run_failed"}` only: no
+refused, `2` usage (including `{"refused": "kinds_invalid"}`: an unknown name
+in `MY_PA_ENTITY_PROPOSALS_KINDS`). Any failure prints `{"refused": "run_failed"}` only: no
 traceback and no database error text (a CHECK's DETAIL can quote a value).
 """
 
@@ -49,7 +50,7 @@ from my_pa.bootstrap.gateway import local_principal
 from my_pa.bootstrap.settings import Settings, load_settings
 from my_pa.domain.common.time import utc_now
 from my_pa.domain.relationship.proposal_payload import EntityProposalKind
-from my_pa.domain.search.entity_proposals import proposal_kinds_named
+from my_pa.domain.search.entity_proposals import parse_proposal_kinds
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.jobs.cycle_scheduler import advisory_lock_key, single_flight
 from my_pa.infrastructure.persistence.entity_proposals import SqlEntityProposalStore
@@ -87,15 +88,25 @@ def entity_proposal_sessions(
 
 
 def entity_proposal_pass(
-    settings: Settings, engine: Engine, *, clock: Callable[[], datetime] = utc_now
+    settings: Settings,
+    engine: Engine,
+    *,
+    kinds: frozenset[EntityProposalKind] | None = None,
+    clock: Callable[[], datetime] = utc_now,
 ) -> EntityProposalPass:
-    """The pass, bounded by `MY_PA_ENTITY_PROPOSALS_MAX_PER_PASS`."""
+    """The pass, bounded by `MY_PA_ENTITY_PROPOSALS_MAX_PER_PASS`.
+
+    `kinds` defaults to `MY_PA_ENTITY_PROPOSALS_KINDS`, parsed (a `ValueError`
+    for an unknown name: the caller decides whether to fall back or refuse).
+    """
+    if kinds is None:
+        kinds = parse_proposal_kinds(settings.entity_proposals_kinds)
     return EntityProposalPass(
         sessions=entity_proposal_sessions(engine),
         settings=EntityProposalSettings(
             max_proposals=settings.entity_proposals_max_per_pass,
             exclude=settings.entity_proposals_exclude_ids,
-            kinds=proposal_kinds_named(settings.entity_proposals_kind_names),
+            kinds=kinds,
         ),
         clock=clock,
     )
@@ -160,6 +171,12 @@ def coverage_lines(
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     settings = load_settings()
+    try:
+        kinds = parse_proposal_kinds(settings.entity_proposals_kinds)
+    except ValueError:
+        # The operator is present: refuse rather than silently fall back.
+        _print({"refused": "kinds_invalid"})
+        return 2
     principal = local_principal().principal_id
     engine = create_database_engine(settings.parsed_database_url(), statement_timeout_ms=30_000)
     try:
@@ -168,7 +185,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if not held:
                     _print({"refused": "lock_held"})
                     return 1
-                report = entity_proposal_pass(settings, engine).run(principal)
+                report = entity_proposal_pass(settings, engine, kinds=kinds).run(principal)
             _print({"counts": dict(report.counts)})
             return 0
         with _read_only(engine) as reader:
@@ -177,7 +194,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 principal,
                 settings.entity_proposals_exclude_ids,
                 utc_now(),
-                proposal_kinds_named(settings.entity_proposals_kind_names),
+                kinds,
             )
         for line in lines:
             _print(line)

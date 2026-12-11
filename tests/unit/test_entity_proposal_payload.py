@@ -46,6 +46,7 @@ from my_pa.domain.relationship.proposal_payload import (
     discriminated_payload_branches,
     schema_for,
 )
+from my_pa.domain.relationship.proposal_validation import validate_proposal_target
 
 ALICE: Final = "ent_aaaa0001aaaa0001"
 ALICE_TWO: Final = "ent_bbbb0002bbbb0002"
@@ -605,6 +606,30 @@ def test_a_collapsed_attendee_payload_is_an_additive_shape() -> None:
 def test_a_collapsed_attendee_count_is_a_positive_decimal(name: str, count: str) -> None:
     with pytest.raises(ProposalPayloadError, match="positive decimal count"):
         _attendee(**{name: count})
+
+
+@pytest.mark.parametrize("name", ["attendee_count", "meeting_count"])
+def test_a_count_is_never_a_flag(name: str) -> None:
+    values: dict[str, str | bool] = {**VALID[EntityProposalKind.BIND_MEETING_ATTENDEE], name: True}
+    with pytest.raises(ValueError, match="positive decimal count"):
+        validate_proposal_target("bind_meeting_attendee", values)
+    with pytest.raises(ProposalPayloadError):
+        EntityProposalPayload.of(EntityProposalKind.BIND_MEETING_ATTENDEE, values)
+
+
+@pytest.mark.parametrize("name", ["attendee_count", "meeting_count"])
+@pytest.mark.parametrize(
+    "kind",
+    [kind for kind in EntityProposalKind if kind is not EntityProposalKind.BIND_MEETING_ATTENDEE],
+)
+def test_only_a_collapsed_attendee_payload_carries_a_count(
+    kind: EntityProposalKind, name: str
+) -> None:
+    values: dict[str, str | bool] = {**VALID[kind], name: "3"}
+    with pytest.raises(ValueError, match=f"only a collapsed attendee payload carries {name}"):
+        validate_proposal_target(kind.value, values)
+    with pytest.raises(ProposalPayloadError):
+        EntityProposalPayload.of(kind, values)
 
 
 def test_an_attendee_digest_leaves_out_the_representative_and_the_counts() -> None:

@@ -492,7 +492,12 @@ the constraint or meeting itself. A collapsed attendee proposal's
 at filing time), and it also carries `attendee_count` and `meeting_count`
 (decimal strings: how many current unbound rows and distinct meetings the
 address covered when filed). The address itself is never in the payload; open
-the representative meeting to see it.
+the representative meeting to see it. The representative is a pointer for the
+reviewer, not the binding target: if that row is later removed or bound, the
+proposal still lists, reviews and decides normally. **The future apply step
+must re-resolve the rows by (entity, address)**, the unbound, not-removed
+attendees whose address is that entity's, and must not bind the payload's row
+alone or trust its counts.
 
 **Idempotent, and a rejection sticks.** The pass never files a candidate whose
 dedupe digest any `bind_*` proposal already carries, in any state. For a party
@@ -541,9 +546,25 @@ One `entity_proposals.run` line per pass carries closed counts only:
 | `MY_PA_ENTITY_PROPOSALS_EXCLUDE` | empty | comma-separated `ent_...` ids no proposal binds |
 | `MY_PA_ENTITY_PROPOSALS_KINDS` | `constraint_party` | comma-separated kinds the pass (step and `run`) files: `constraint_party`, `meeting_attendee` (ELR-3b). A kind left out is not even read |
 
+`MY_PA_ENTITY_PROPOSALS_KINDS` is parsed tolerantly: spaces, case, repeats and
+empty items are ignored, and a blank value means the default. An unknown name
+never stops a process that loads Settings: the cycles step falls back to
+`constraint_party` only and logs one `entity_proposals.kinds_invalid` line
+(with the fallback), and `run` / `coverage` refuse with
+`{"refused": "kinds_invalid"}` (exit 2) before connecting.
+
 `coverage` derives **both** kinds whatever `MY_PA_ENTITY_PROPOSALS_KINDS` says,
 and prints an `enabled_kinds` line plus `enabled: true|false` per kind, so the
 attendee dry run can be inspected before attendees are enabled.
+
+**The `coverage` output shape changed in ELR-3b.** ELR-3a printed three lines
+(`rows`, a flat `dry_run` with summed counts and `candidates_by_kind`, and
+`proposals`). ELR-3b prints four: `rows`, `enabled_kinds`, `dry_run` keyed by
+kind (`dry_run.bind_constraint_party.*`, `dry_run.bind_meeting_attendee.*`; the
+old flat keys, `already_raised` included, moved under each kind and
+`candidates_by_kind` became each kind's `candidates`), and `proposals`
+(unchanged). Nothing in the repository parses it; update any operator script
+that read the old keys.
 
 ### Enable
 

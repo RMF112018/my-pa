@@ -203,7 +203,9 @@ accept.
     the one `entity_proposals run` takes), one bounded, model-free pass that files
     `bind_constraint_party` / `bind_meeting_attendee` proposals for a person to
     review (`application.entity_proposals`; only the kinds
-    `MY_PA_ENTITY_PROPOSALS_KINDS` enables, default parties), with one counts-only
+    `MY_PA_ENTITY_PROPOSALS_KINDS` enables, default parties; an unknown name
+    falls back to parties with one `entity_proposals.kinds_invalid` line), with
+    one counts-only
     `entity_proposals.run` line. It writes no identity record and never fails the
     step.
 
@@ -282,7 +284,7 @@ from my_pa.application.constraint_signals import (
 from my_pa.application.daily_cycle import DailyCycleRunner
 from my_pa.application.embedding_sweep import IndexSweep, IndexSweepReport
 from my_pa.application.entity_links import EntityLinkPass
-from my_pa.application.entity_proposals import EntityProposalPass
+from my_pa.application.entity_proposals import DEFAULT_PROPOSAL_KINDS, EntityProposalPass
 from my_pa.application.ingestion import IngestionLifecycle, IngestRunReport
 from my_pa.application.meeting_notebook_delivery import (
     MeetingNotebookDelivery,
@@ -330,6 +332,7 @@ from my_pa.bootstrap.standup_signals import standup_signal_pass
 from my_pa.bootstrap.standup_snapshots import STANDUP_SNAPSHOTS_LOCK_KEY, standup_snapshot_ingest
 from my_pa.contracts.ports import FileWorkspaceRootError, IngestRunOutcome
 from my_pa.domain.common.time import utc_now
+from my_pa.domain.search.entity_proposals import parse_proposal_kinds
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.jobs.capture_pipeline import (
     configure_processing_eligibility,
@@ -877,7 +880,19 @@ def entity_proposals_steps(
     """
     if not settings.entity_proposals_enabled:
         return []
-    proposals = entity_proposal_pass(settings, engine)
+    try:
+        kinds = parse_proposal_kinds(settings.entity_proposals_kinds)
+    except ValueError:
+        # A typo in the kinds switch must not stop the plane: fall back to the
+        # default (parties only, the safe subset) and say so once.
+        kinds = DEFAULT_PROPOSAL_KINDS
+        _log_line(
+            {
+                "event": "entity_proposals.kinds_invalid",
+                "fallback": sorted(kind.value for kind in kinds),
+            }
+        )
+    proposals = entity_proposal_pass(settings, engine, kinds=kinds)
     return [
         IntervalStep(
             name="entity_proposals",

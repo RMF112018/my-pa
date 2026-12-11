@@ -122,8 +122,12 @@ def validate_proposal_target(kind: str, values: Mapping[str, str | bool]) -> Non
     if evidence is not None and _SHA256.fullmatch(evidence) is None:
         raise ValueError("a payload's evidence digest is a SHA-256 digest")
     for name in _COUNTS:
-        count = _text(values, name)
-        if count is not None and _COUNT.fullmatch(count) is None:
+        if name not in values:
+            continue
+        if kind != "bind_meeting_attendee":
+            raise ValueError(f"only a collapsed attendee payload carries {name}")
+        count = values[name]
+        if not isinstance(count, str) or _COUNT.fullmatch(count) is None:
             raise ValueError(f"a payload's {name} is a positive decimal count")
     _member(values, "entity_type", EntityType)
     _member(values, "namespace", CallerNamespace)

@@ -28,6 +28,7 @@ import pytest
 from pydantic import ValidationError
 
 import my_pa.application.entity_proposals as module
+import my_pa.bootstrap.entity_proposals as cli
 from my_pa.application.entity_governance import ProposalSuppressedError
 from my_pa.application.entity_proposals import (
     ALL_PROPOSAL_KINDS,
@@ -50,8 +51,8 @@ from my_pa.domain.search.entity_proposals import (
     AttendeeRow,
     PartyRow,
     attendee_candidates,
+    parse_proposal_kinds,
     party_candidates,
-    proposal_kinds_named,
 )
 
 PRINCIPAL: Final = "prn_proposalsunit001"
@@ -520,10 +521,7 @@ def test_the_settings_default_off_with_the_documented_budget() -> None:
     assert fields["entity_proposals_enabled"].default is False
     assert fields["entity_proposals_interval_seconds"].default == 3600
     assert fields["entity_proposals_max_per_pass"].default == DEFAULT_MAX_PROPOSALS == 50
-    assert _settings().entity_proposals_kind_names == {"constraint_party"}
-    assert proposal_kinds_named(_settings().entity_proposals_kind_names) == DEFAULT_PROPOSAL_KINDS
-    both = _settings(entity_proposals_kinds="constraint_party,meeting_attendee")
-    assert proposal_kinds_named(both.entity_proposals_kind_names) == set(ALL_PROPOSAL_KINDS)
+    assert parse_proposal_kinds(_settings().entity_proposals_kinds) == DEFAULT_PROPOSAL_KINDS
     assert _settings().entity_proposals_exclude_ids == frozenset()
     assert _settings(entity_proposals_exclude=f"{OWNER},{JO}").entity_proposals_exclude_ids == {
         OWNER,
@@ -537,11 +535,89 @@ def test_the_settings_default_off_with_the_documented_budget() -> None:
         {"entity_proposals_interval_seconds": 10},
         {"entity_proposals_max_per_pass": 0},
         {"entity_proposals_exclude": "not-an-entity"},
-        {"entity_proposals_kinds": ""},
-        {"entity_proposals_kinds": "constraint_party,everything"},
-        {"entity_proposals_kinds": "bind_meeting_attendee"},
     ],
 )
 def test_bad_settings_are_refused(values: Mapping[str, object]) -> None:
     with pytest.raises((SettingsError, ValidationError)):
         _settings(**values)
+
+
+BOTH_NAMES: Final = frozenset(ALL_PROPOSAL_KINDS)
+
+
+@pytest.mark.parametrize(
+    ("raw", "kinds"),
+    [
+        ("constraint_party", DEFAULT_PROPOSAL_KINDS),
+        ("constraint_party,meeting_attendee", BOTH_NAMES),
+        ("constraint_party, meeting_attendee", BOTH_NAMES),
+        (" meeting_attendee , constraint_party ,", BOTH_NAMES),
+        ("Meeting_Attendee,meeting_attendee", {EntityProposalKind.BIND_MEETING_ATTENDEE}),
+        ("", DEFAULT_PROPOSAL_KINDS),
+        (" , ,", DEFAULT_PROPOSAL_KINDS),
+    ],
+)
+def test_the_kinds_switch_is_parsed_tolerantly(
+    raw: str, kinds: frozenset[EntityProposalKind]
+) -> None:
+    """Spaces, case, trailing commas and repeats are fine; blank is the default."""
+    assert _settings(entity_proposals_kinds=raw).entity_proposals_kinds == raw  # never refused
+    assert parse_proposal_kinds(raw) == kinds
+
+
+@pytest.mark.parametrize("raw", ["constraint_party,everything", "bind_meeting_attendee", "all"])
+def test_an_unknown_kind_name_is_refused_by_name_only(raw: str) -> None:
+    # Settings still load: a typo in one step's switch stops no process.
+    assert _settings(entity_proposals_kinds=raw).entity_proposals_kinds == raw
+    with pytest.raises(ValueError, match="names only constraint_party, meeting_attendee") as error:
+        parse_proposal_kinds(raw)
+    assert raw not in str(error.value)
+
+
+def _step_kinds(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings
+) -> frozenset[EntityProposalKind]:
+    seen: dict[str, frozenset[EntityProposalKind]] = {}
+
+    def fake(settings: Settings, engine: object, *, kinds: frozenset[EntityProposalKind]) -> object:
+        seen["kinds"] = kinds
+        return object()
+
+    monkeypatch.setattr(worker, "entity_proposal_pass", fake)
+    [_step] = worker.entity_proposals_steps(settings, None, PRINCIPAL)  # type: ignore[arg-type]
+    return seen["kinds"]
+
+
+def test_the_step_files_the_configured_kinds(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    on = _settings(
+        entity_proposals_enabled=True, entity_proposals_kinds="constraint_party, meeting_attendee"
+    )
+    assert _step_kinds(monkeypatch, on) == BOTH_NAMES
+    assert _lines(capsys) == []
+
+
+def test_an_invalid_kinds_switch_falls_back_to_parties_with_one_line(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    on = _settings(entity_proposals_enabled=True, entity_proposals_kinds="meeting_atendee")
+    assert _step_kinds(monkeypatch, on) == DEFAULT_PROPOSAL_KINDS
+    assert _lines(capsys) == [
+        {"event": "entity_proposals.kinds_invalid", "fallback": ["bind_constraint_party"]}
+    ]
+
+
+def test_the_cli_refuses_an_invalid_kinds_switch_before_any_connection(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bad = _settings(entity_proposals_kinds="everything")
+    monkeypatch.setattr(cli, "load_settings", lambda: bad)
+
+    def no_engine(*args: object, **kwargs: object) -> object:
+        raise AssertionError("no engine for a refused switch")
+
+    monkeypatch.setattr(cli, "create_database_engine", no_engine)
+    for command in ("run", "coverage"):
+        assert cli.main([command]) == 2
+        assert _lines(capsys) == [{"refused": "kinds_invalid"}]

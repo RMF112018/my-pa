@@ -71,11 +71,18 @@ __all__ = [
     "PartyRow",
     "attendee_candidates",
     "evidence_digest",
+    "parse_proposal_kinds",
     "party_candidates",
     "proposal_kinds_named",
 ]
 
 #: The method version every proposal of this pass carries (a bounded token).
+#:
+#: Deliberately still `elr-3a.1` after WP-ELR-3b's attendee collapse. It is part
+#: of every `evidence_sha256`, so bumping it would move every party proposal's
+#: dedupe digest and re-raise parties a reviewer already rejected, though the
+#: matching rules did not change. Nothing needs the bump: production never ran
+#: the ELR-3a pass, so no per-row (ELR-3a shaped) attendee proposal exists.
 PROPOSAL_RULES_VERSION: Final = "elr-3a.1"
 #: `entity_proposals.proposed_by` for this pass.
 PROPOSER: Final = "entity_proposals"
@@ -89,9 +96,30 @@ PROPOSAL_KIND_SWITCHES: Final[Mapping[str, EntityProposalKind]] = MappingProxyTy
 )
 
 
+#: The switch names enabled when `MY_PA_ENTITY_PROPOSALS_KINDS` is unset or blank.
+DEFAULT_KIND_SWITCHES: Final = ("constraint_party",)
+
+
 def proposal_kinds_named(names: Iterable[str]) -> frozenset[EntityProposalKind]:
     """The kinds `names` (switch names, `PROPOSAL_KIND_SWITCHES`) enable."""
     return frozenset(PROPOSAL_KIND_SWITCHES[switch] for switch in names)
+
+
+def parse_proposal_kinds(raw: str) -> frozenset[EntityProposalKind]:
+    """`MY_PA_ENTITY_PROPOSALS_KINDS` as kinds, tolerantly.
+
+    Items are stripped, case-folded and deduplicated; empty items are dropped
+    (`"constraint_party, meeting_attendee,"` is fine). Nothing left is the
+    default, parties only. Only an unknown name is refused, with a `ValueError`
+    naming the accepted names (never the value).
+    """
+    names = {item.strip().casefold() for item in raw.split(",")} - {""}
+    if not names:
+        return proposal_kinds_named(DEFAULT_KIND_SWITCHES)
+    if not names <= PROPOSAL_KIND_SWITCHES.keys():
+        accepted = ", ".join(sorted(PROPOSAL_KIND_SWITCHES))
+        raise ValueError(f"MY_PA_ENTITY_PROPOSALS_KINDS names only {accepted}")
+    return proposal_kinds_named(names)
 
 
 #: The closed count names of one pass's report (and of `coverage`).

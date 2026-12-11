@@ -601,6 +601,45 @@ def test_many_meetings_of_one_address_are_one_proposal_and_drift_raises_nothing(
     assert [row["state"] for row in _attendee_proposals(migrated_engine)] == ["rejected"]
 
 
+def test_a_proposal_whose_representative_row_is_gone_still_reviews_cleanly(
+    migrated_engine: Engine, world: dict[str, str]
+) -> None:
+    """The payload's attendee is a pointer for the reviewer, not the binding target.
+
+    Once the representative row is removed the proposal still lists on the
+    Review surface and still decides; the (future) apply step must re-resolve
+    the rows by (entity, address) rather than trust the payload's row.
+    """
+    w = world
+    _pass(migrated_engine, exclude=frozenset({w["owner"]})).run(P)
+    [held] = _attendee_proposals(migrated_engine)
+    assert held["payload"]["attendee_id"] == w["newer_jo"]  # type: ignore[index]
+    with migrated_engine.begin() as connection:
+        connection.execute(
+            update(meeting_attendees)
+            .where(meeting_attendees.c.attendee_id == w["newer_jo"])
+            .values(removed_at=NOW)
+        )
+    with migrated_engine.connect() as connection:
+        cases = _reviews(connection).cases(limit=50, principal_id=P)
+    [case] = [
+        case
+        for case in cases
+        if isinstance(case, EntityProposalReviewCase)
+        and case.proposed_kind.value == "bind_meeting_attendee"
+    ]
+    assert case.target_entity_id == w["jo"]
+    with migrated_engine.begin() as connection:
+        decision = EntityProposalReviewService(
+            SqlEntityRepository(connection), _reviews(connection)
+        ).decide(_request(str(held["review_case_id"]), Disposition.ACCEPT), decided_by="me")
+    assert decision.disposition is Disposition.ACCEPT
+    [accepted] = _attendee_proposals(migrated_engine)
+    assert accepted["state"] == "accepted"
+    # The remaining row of the address is still covered: the pass raises nothing new.
+    assert _pass(migrated_engine, exclude=frozenset({w["owner"]})).run(P).counts["proposed"] == 0
+
+
 def test_two_addresses_of_one_entity_are_two_proposals(
     migrated_engine: Engine, world: dict[str, str]
 ) -> None:

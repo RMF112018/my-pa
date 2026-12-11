@@ -1206,15 +1206,14 @@ class Settings(StrictModel):
     #: files, of `constraint_party` and `meeting_attendee`. Default parties only,
     #: so turning the step on enables parties alone; attendees are added
     #: deliberately. `coverage` reports both kinds whatever this says.
-    entity_proposals_kinds: str = Field(
-        default="constraint_party",
-        pattern=r"^(constraint_party|meeting_attendee)(,(constraint_party|meeting_attendee))*$",
-    )
-
-    @property
-    def entity_proposals_kind_names(self) -> frozenset[str]:
-        """`entity_proposals_kinds` as a set of switch names."""
-        return frozenset(self.entity_proposals_kinds.split(","))
+    #:
+    #: Kept raw and never validated here: a typo in one step's switch must not
+    #: stop every process that loads Settings. It is parsed tolerantly
+    #: (`domain.search.entity_proposals.parse_proposal_kinds`) where it is used:
+    #: the cycles step falls back to parties only with an
+    #: `entity_proposals.kinds_invalid` line, and the CLI refuses with
+    #: `kinds_invalid`.
+    entity_proposals_kinds: str = Field(default="constraint_party", max_length=200)
 
     #: The poll step's interval in seconds, env
     #: `MY_PA_COMMUNICATIONS_INGEST_POLL_SECONDS` (contract section 19: 15

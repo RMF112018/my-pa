@@ -347,15 +347,14 @@ def test_a_profile_exactly_at_the_ceiling_reports_no_limitation(staged: Scene) -
 
 
 def test_the_profile_bounds_are_pinned_and_independent_of_the_card() -> None:
-    """The owner's floor, the attribute bound, and the card's bound, together.
+    """The three bounds pinned exactly, so any change to one is a deliberate edit.
 
-    The link bound is what an organization's people and projects are cut at, and
-    the owner set its floor at 500. The attribute bound and the context card's
-    bound stay at twenty-five, and the card's is a separate constant: raising
-    the profile's link bound must not have widened `entities.context`.
+    The link bound is what an organization's people and projects are cut at:
+    500, the owner's figure. The attribute bound and the context card's bound
+    stay at twenty-five, and the card's is a separate constant: raising the
+    profile's link bound must not have widened `entities.context`.
     """
     assert ENTITY_PROFILE_LINK_COLLECTION_LIMIT == 500
-    assert ENTITY_PROFILE_LINK_COLLECTION_LIMIT >= 500
     assert ENTITY_PROFILE_COLLECTION_LIMIT == 25
     assert CONTEXT_CARD_COLLECTION_LIMIT == 25
 
@@ -485,14 +484,14 @@ def test_the_attribute_collections_keep_the_attribute_bound(staged: Scene) -> No
 
 
 def test_a_full_organization_profile_fits_the_remote_result_ceiling(staged: Scene) -> None:
-    """The largest realistic organization answer, measured against the transport.
+    """A full organization answer, measured against the transport.
 
-    Both organization-side link collections full at the bound plus one row
-    past it, and all three attribute collections full, as the canonical JSON
-    the MCP adapter emits. An organization reaches two of the four link
-    collections (it is never a project and never a person), so this is the
-    largest assembly an organization can produce at realistic text lengths.
-    The remote adapter refuses a result past `MAX_REMOTE_RESULT_BYTES` as an
+    Both organization-side link collections at the bound (the affiliations one
+    row past it) and the names collection full, measured as the canonical JSON
+    of the whole envelope, at realistic text lengths. Person and project
+    profiles can also reach the link bound in their own two link collections;
+    their rows are the same views, so this is an indicative size rather than a
+    proven maximum. The remote adapter refuses a result past `MAX_REMOTE_RESULT_BYTES` as an
     `internal_error` rather than truncating it, so crossing it would be loud;
     this pins the margin instead of waiting to find out.
     """
@@ -521,7 +520,7 @@ def test_a_full_organization_profile_fits_the_remote_result_ceiling(staged: Scen
     assert len(profile["affiliations_as_organization"]) == bound
     assert len(profile["participations_as_participant"]) == bound
     size = len(canonical_json(body).encode("utf-8"))
-    # Under one MiB, and two orders of magnitude inside the transport ceiling.
+    # Under one MiB, and under a twentieth of the transport ceiling.
     assert size < 1 << 20, size
     assert size * 20 < MAX_REMOTE_RESULT_BYTES, size
 

@@ -120,6 +120,10 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # retire through `partition_criterion`, the insert through
         # `principal_bound_values`.
         "infrastructure/persistence/constraint_external_refs.py",
+        # WP-CITE: the citation lookups. Every read through `partition_criterion`
+        # (each joined table too), the one outer join through
+        # `matching_partition_criterion`; it writes nothing.
+        "infrastructure/persistence/citations.py",
         # WP-CSIG: signals read through `principal_scoped`, join through
         # `matching_partition_criterion`, retire through `partition_criterion` and insert
         # through `principal_bound_values`.
@@ -651,6 +655,14 @@ PER_MODULE_ONLY: Final = {
         "The state upsert's `ON CONFLICT DO UPDATE` is on its key, which includes "
         "`principal_id`, so it reaches only the inserting partition's row. Per module "
         "because the link reads and deletes share one locally composed predicate."
+    ),
+    "infrastructure/persistence/citations.py": (
+        "WP-CITE: read-only. Every SELECT composes `partition_criterion` for each table it "
+        "reads (joined tables included) through the module's `_mine` helper, the one outer "
+        "join of standup items to signals composes `matching_partition_criterion`, and the "
+        "Capture lifecycle read goes through `capture_lifecycle_states`, itself scoped. "
+        "There is no INSERT, UPDATE or DELETE. Per module because the statements are "
+        "built per citable kind by small loaders rather than by one statement builder."
     ),
     "infrastructure/persistence/meeting_prep.py": (
         "PREPLOOP WP2/WP3: every SELECT composes `principal_scoped` over the prep table it "

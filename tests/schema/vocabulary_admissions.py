@@ -195,6 +195,9 @@ CAPABILITY_ADMISSIONS: Final[Mapping[str, tuple[str, frozenset[str]]]] = Mapping
                 }
             ),
         ),
+        # WP-CITE: the record citation read revision. The domain declares the
+        # name in the same change.
+        "records_cite": ("8775d17c3ec0", frozenset({"records.cite"})),
     }
 )
 

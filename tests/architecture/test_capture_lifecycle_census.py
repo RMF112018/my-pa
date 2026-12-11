@@ -71,7 +71,12 @@ def test_the_capture_census_at_this_head_is_the_three_lifecycle_modules() -> Non
     WP2 makes it 72: `infrastructure/persistence/meeting_prep.py` checks that a
     prep item's cited `capture_id` exists in the caller's partition (one
     `captures` id lookup); it reads no capture text, calls no publication fence
-    and publishes nothing.
+    and publishes nothing. WP-CITE makes it 74: `application/citations.py`
+    names `capture_id` as a record's own id key (it reads no row), and
+    `infrastructure/persistence/citations.py` reads an owned, active Capture's
+    list-safe display label (never its text) into its citation; it withholds an
+    archived root (`capture_lifecycle_states`), calls no publication fence and
+    publishes nothing.
     """
     import re
 
@@ -84,7 +89,7 @@ def test_the_capture_census_at_this_head_is_the_three_lifecycle_modules() -> Non
         for path in (ROOT / "src").rglob("*.py")
         if pattern.search(path.read_text(encoding="utf-8"))
     )
-    assert len(hits) == 72
+    assert len(hits) == 74
     assert "src/my_pa/domain/intelligence/catalog.py" in hits
     assert set(DELTA) <= set(hits)
     assert "src/my_pa/adapters/remote_request.py" in hits

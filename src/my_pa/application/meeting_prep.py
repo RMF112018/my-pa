@@ -110,6 +110,7 @@ from my_pa.contracts.ports import (
     PrepRunRecord,
     UnitOfWork,
 )
+from my_pa.domain.common.citation import CITATION_FORMATS, citation
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.common.time import format_rfc3339
 from my_pa.domain.communications.addresses import address_match_key
@@ -126,6 +127,7 @@ from my_pa.domain.meeting.prep import (
     MAX_RUNS_READ,
     PREP_ITEM_RULE,
     PREP_RENDER_RULE,
+    RECORD_EVIDENCE_ID_KINDS,
     PrepField,
     PrepInvalidError,
     PrepRunRequest,
@@ -292,6 +294,29 @@ def _run_payload(run: PrepRunRecord, items: Sequence[PrepItemRecord]) -> dict[st
     }
 
 
+def _evidence_citations(
+    uow: UnitOfWork, principal_id: str, request: PrepRunRequest
+) -> dict[str, str]:
+    """WP-CITE: each cited my-pa evidence record's citation (the run's own records).
+
+    The records were just checked to be the caller's own, so each is cited from
+    its stored values; a kind with no citation format, or a unit of work without
+    a citation lookup, leaves the record uncited (named by its kind alone).
+    """
+    try:
+        lookup = uow.citations
+    except NotImplementedError:
+        return {}
+    cited: dict[str, str] = {}
+    for kind, record_ids in request.record_ids().items():
+        id_kind = RECORD_EVIDENCE_ID_KINDS[kind]
+        if id_kind not in CITATION_FORMATS:
+            continue
+        for record_id, values in lookup.values(principal_id, id_kind, record_ids).items():
+            cited[record_id] = citation(id_kind, record_id, values)
+    return cited
+
+
 class PrepRuns:
     """`prep.run.submit` and `prep.run.read`, in the caller's unit of work."""
 
@@ -335,7 +360,9 @@ class PrepRuns:
             if set(record_ids) - found:
                 raise NotFoundError(SafeDetail.EVIDENCE_ID)
         run_id = issue_identifier(IdKind.PREP_RUN)
-        markdown = render_prep_markdown(request, run_id=run_id)
+        markdown = render_prep_markdown(
+            request, citations=_evidence_citations(uow, principal_id, request)
+        )
         if len(markdown) > MAX_MEETING_PREP_CHARACTERS:
             # The brief plus its footer, or the item list, over the prep limit.
             raise InvalidRequestError(

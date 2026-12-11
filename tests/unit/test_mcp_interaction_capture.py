@@ -2343,6 +2343,8 @@ def test_the_omitted_capabilities_are_exactly_the_content_bearing_ones() -> None
                 "project_documents.search",
                 "project_documents.read",
                 "project_documents.content_search",
+                # WP-CITE: each citation carries a subject, title or name.
+                "records.cite",
             }
         )
         == capture._TEXT_OMITTED_RESPONSES
@@ -2366,6 +2368,8 @@ def test_the_omitted_capabilities_are_exactly_the_content_bearing_ones() -> None
                 "notebook_name",
                 "note",
                 "person",
+                # WP-CITE: a citation's human part is record text.
+                "citation",
             }
         )
         == capture._OMITTED_KEYS

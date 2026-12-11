@@ -755,6 +755,7 @@ __all__ = [
     "BindMeetingProvider",
     "BulkConfirmTasks",
     "BulkPreviewTasks",
+    "CiteRecords",
     "ClearCommunicationStatusOverride",
     "CloseCommitment",
     "CloseProject",
@@ -1526,7 +1527,11 @@ def _managed_content(value: bytes) -> bytes:
 
 @dataclass(frozen=True, slots=True)
 class GetCapabilities:
-    """`capabilities.get`: what this build supports and under which limits."""
+    """`capabilities.get`: what this build supports; cite records by `citation`, verbatim.
+
+    WP-CITE: the first line is the published tool description, so every client
+    reads the citation rule where it discovers the surface.
+    """
 
     capability: ClassVar[Capability] = Capability.CAPABILITIES_GET
 
@@ -23227,6 +23232,60 @@ class WriteFileText:
         _files_version(self.expected_version)
 
 
+# --- Record citations (WP-CITE) ----------------------------------------------------
+
+#: The most ids one `records.cite` call names.
+MAX_CITE_RECORD_IDS: Final = 50
+
+
+@dataclass(frozen=True, slots=True)
+class CiteRecords:
+    """The human-readable citation of each named record: show it, never a bare id.
+
+    Answers `citations`, one entry per requested id in request order, each
+    `{"record_id", "citation"}` where `citation` is `[{id} | {human-readable}]`
+    (for example `[cmsg_... | email_{subject}_{sender}_{mm/dd/yy}_{hh:mm}]`) or
+    `null` with `"status": "unavailable"` when the record is not yours, does not
+    exist, is of a kind that is never cited, or is of a kind you hold no read
+    grant for. Show `citation` verbatim wherever you would show the id.
+    """
+
+    capability: ClassVar[Capability] = Capability.RECORDS_CITE
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "record_ids": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": MAX_CITE_RECORD_IDS,
+                "uniqueItems": True,
+                "items": {"type": "string", "minLength": 1, "maxLength": 72},
+                "description": (
+                    "1 to 50 my-pa record ids (`cmsg_`, `mtg_`, `tsk_`, ...) to cite. "
+                    "Use each answer's `citation` verbatim."
+                ),
+            }
+        }
+    )
+
+    record_ids: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        ids: object = self.record_ids
+        if (
+            not isinstance(ids, tuple)
+            or not 1 <= len(ids) <= MAX_CITE_RECORD_IDS
+            or any(type(record_id) is not str for record_id in ids)
+            or len(set(ids)) != len(ids)
+        ):
+            raise InvalidRequestError(SafeDetail.RECORD_IDS)
+        for record_id in ids:
+            try:
+                validate_identifier(record_id)
+            except InvalidIdentifierError:
+                raise InvalidRequestError(SafeDetail.RECORD_IDS) from None
+
+
 type Command = (
     GetCapabilities
     | ListSources
@@ -23448,6 +23507,7 @@ type Command = (
     | ReadMeetingRecords
     | SemanticSearch
     | ReadEntityLinks
+    | CiteRecords
     | ReadProjectDocument
     | ReadProjectDocumentChanges
     | ReadProjectDocumentCoverage

@@ -115,6 +115,8 @@ from my_pa.contracts.local_model import (
     LocalModelUnavailable,
 )
 from my_pa.contracts.ports import FileWorkspaceEntry, FileWorkspaceStore
+from my_pa.domain.common.citation import citation
+from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.common.time import utc_now
 from my_pa.domain.files.errors import FilesRefusal
 from my_pa.domain.files.versions import EntryKind
@@ -421,6 +423,13 @@ class SignalSession(Protocol):
 
 
 type Sessions = Callable[[], AbstractContextManager[SignalSession]]
+
+
+def _meeting_citation(meeting: _Meeting) -> str:
+    """WP-CITE: the standup Meeting as its citation in a row's `source`, never a bare id."""
+    return citation(
+        IdKind.MEETING, meeting.meeting_id, {"title": meeting.title, "start_at": meeting.start_at}
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1392,7 +1401,7 @@ class StandupSignalPass:
                         meeting_date=standup.on,
                         source=(
                             f"My PA standup notebook {standup.on.isoformat()} | "
-                            f"{standup.meeting.meeting_id} | notebook {row.locator}"
+                            f"{_meeting_citation(standup.meeting)} | notebook {row.locator}"
                         ),
                     ).as_dict(),
                 ),
@@ -1472,7 +1481,8 @@ class StandupSignalPass:
                 continue
             start, end = mention.quote
             source = (
-                f"My PA standup {standup.on.isoformat()} | {standup.meeting.meeting_id} | "
+                f"My PA standup {standup.on.isoformat()} | "
+                f"{_meeting_citation(standup.meeting)} | "
                 f"transcript {format_seconds(start)}\u2013{format_seconds(end)}"
             )
             drafts.append(

@@ -687,6 +687,8 @@ SCOPED_CAPABILITIES = [
         *ENTITY_LINKS_NOT_FOUND_ON_EMPTY_WORLD,
         # WP-PDI-3: the eight project-document reads (scopeless; own project).
         *PROJECT_DOCUMENTS_NOT_FOUND_ON_EMPTY_WORLD,
+        # WP-CITE: record citations (scopeless; the caller's own records).
+        Capability.RECORDS_CITE,
         # WP-SUS-2: standup signals (scopeless; the caller's own standups).
         *STANDUP_SIGNALS_UNAVAILABLE_ON_EMPTY_WORLD,
         # WP-RMNT-1: notebook reads (scopeless; the caller's own notebooks).

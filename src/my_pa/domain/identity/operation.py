@@ -1475,6 +1475,13 @@ class Capability(StrEnum):
     PROJECT_DOCUMENTS_COVERAGE = "project_documents.coverage"
     #: Per-kind publication, admission and downstream readiness.
     PROJECT_DOCUMENTS_STATUS = "project_documents.status"
+    #: WP-CITE (operator ruling 2026-12-11): the human-readable citation of 1 to
+    #: 50 named records, each `[{id} | {human-readable}]` or `unavailable`. A read
+    #: under `Purpose.RECORD_LINEAGE_READ` (no new purpose: the narrowest read
+    #: purpose already over arbitrary named records); scopeless (the records are
+    #: the caller's own); not operator-only; no switch. Each record kind is
+    #: further admitted only under the caller's grant on that kind's own read.
+    RECORDS_CITE = "records.cite"
 
 
 class NativeSourceCapability(StrEnum):
@@ -2304,6 +2311,9 @@ _PERMITTED_PURPOSES: Mapping[AuthorizedCapability, frozenset[Purpose]] = Mapping
         Capability.PROJECT_DOCUMENTS_CHANGES: frozenset({Purpose.PROJECT_DOCUMENTS_READ}),
         Capability.PROJECT_DOCUMENTS_COVERAGE: frozenset({Purpose.PROJECT_DOCUMENTS_READ}),
         Capability.PROJECT_DOCUMENTS_STATUS: frozenset({Purpose.PROJECT_DOCUMENTS_READ}),
+        # WP-CITE: record citations, under the record read purpose `records.*`
+        # reads already use.
+        Capability.RECORDS_CITE: frozenset({Purpose.RECORD_LINEAGE_READ}),
         NativeSourceCapability.DISCOVER: frozenset({Purpose.SOURCE_INSPECTION}),
         NativeSourceCapability.CONFIGURE: frozenset({Purpose.BOUNDED_ENROLLMENT}),
         NativeSourceCapability.PREFLIGHT: frozenset({Purpose.SECURITY_VALIDATION}),

@@ -1905,6 +1905,7 @@ def build_gateway_runtime(
             prep_review_deadline_hours=settings.prep_review_deadline_hours,
             prep_review_lease_minutes=settings.prep_review_lease_minutes,
             prep_lessons_apply=settings.prep_lessons_apply,
+            citation_enforcement=settings.citation_enforcement,
         ),
         principal=principal,
         authenticate=entra_authenticator(settings, control_engine) if entra else None,

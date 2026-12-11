@@ -366,6 +366,8 @@ _SCOPELESS: frozenset[Capability] = frozenset(
         Capability.PROJECT_DOCUMENTS_CHANGES,
         Capability.PROJECT_DOCUMENTS_COVERAGE,
         Capability.PROJECT_DOCUMENTS_STATUS,
+        # WP-CITE: a citation names the caller's own records, never a source.
+        Capability.RECORDS_CITE,
         # WP-CEREF: a pairing names a Project and a Constraint, never a source.
         Capability.CONSTRAINT_EXTERNAL_REFS_LIST,
         Capability.CONSTRAINT_EXTERNAL_REFS_RESOLVE,

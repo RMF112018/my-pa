@@ -263,8 +263,8 @@ def test_full_plane_effective_target_is_one_hundred_forty_nine() -> None:
     composed = composed_capabilities(IMPLEMENTED, _FULL_PLANES)
     desired = desired_effective_capabilities(composed)
     # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6, WP5/WP6 +5, RMNT-1 +3, ELR-2a +1,
-    # PDI-3 +8
-    assert len(desired) == 217
+    # PDI-3 +8, CITE +1
+    assert len(desired) == 218
     assert Capability.MEETINGS_PROVIDER_BIND in desired
     assert Capability.REPORTS_PUBLISH in desired
     assert desired >= _WP06_TRANSFER
@@ -288,8 +288,8 @@ def test_default_plane_effective_target_is_eighty_three() -> None:
     # report management names and the five `reports.transfer.*` names), and
     # v15's `meetings.provider.bind`, and v16's review and reconcile.
     # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6, WP5/WP6 +5, RMNT-1 +3, ELR-2a +1,
-    # PDI-3 +8
-    assert len(desired) == 151
+    # PDI-3 +8, CITE +1
+    assert len(desired) == 152
     assert Capability.MEETINGS_PROVIDER_BIND in desired
     assert desired >= _WP06_TRANSFER
     assert Capability.REPORTS_PUBLISH in desired
@@ -1599,9 +1599,11 @@ NOTEBOOK_PROFILE = "chatllm-data-v33"
 #: WP-ELR-2a: v33 + `knowledge.entity_links.read` (it ships after v33 is live,
 #: so it takes v34 rather than reserved v31).
 ENTITY_LINKS_PROFILE = "chatllm-data-v34"
-#: WP-PDI-3: the current profile, v34 + the eight `project_documents.*` reads.
+#: WP-PDI-3: v34 + the eight `project_documents.*` reads.
 PROJECT_DOCUMENTS_PROFILE = "chatllm-data-v35"
-CURRENT_PROFILE = PROJECT_DOCUMENTS_PROFILE
+#: WP-CITE: the current profile, v35 + `records.cite`.
+RECORDS_CITE_PROFILE = "chatllm-data-v36"
+CURRENT_PROFILE = RECORDS_CITE_PROFILE
 
 _STANDUP_SIGNALS = frozenset(
     {
@@ -2182,7 +2184,7 @@ def test_v35_adds_exactly_the_eight_project_document_reads_on_every_composition(
     profile serves ChatLLM, ChatGPT, Grok and Claude (grant parity); defined
     here, applied by the operator.
     """
-    assert CHATLLM_DATA_PROFILE_VERSION == PROJECT_DOCUMENTS_PROFILE
+    assert PROJECT_DOCUMENTS_PROFILE == "chatllm-data-v35"
     for capability in _PROJECT_DOCUMENTS:
         policy = CHATLLM_CAPABILITY_POLICY[capability]
         assert policy.classification is ChatLLMCapabilityClass.DATA_REQUIRED
@@ -2232,7 +2234,7 @@ def test_a_v34_converged_client_plans_exactly_the_eight_project_document_adds() 
         scope=SCOPE,
     )
     assert not diff.is_healthy()
-    assert diff.profile_version == PROJECT_DOCUMENTS_PROFILE
+    assert diff.profile_version == CURRENT_PROFILE
     assert diff.add == _PROJECT_DOCUMENTS
     assert diff.renew == frozenset()
     actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
@@ -2241,3 +2243,76 @@ def test_a_v34_converged_client_plans_exactly_the_eight_project_document_adds() 
         capability: (action.kind, action.purpose, action.is_write)
         for capability, action in added.items()
     } == dict.fromkeys(_PROJECT_DOCUMENTS, ("add", Purpose.PROJECT_DOCUMENTS_READ, False))
+
+
+# ---- WP-CITE (chatllm-data-v36 = v35 + records.cite) ----
+
+_RECORDS_CITE = frozenset({Capability.RECORDS_CITE})
+
+
+def test_v36_adds_exactly_records_cite_on_every_composition() -> None:
+    """chatllm-data-v36 = v35 + `records.cite`.
+
+    `DATA_REQUIRED`, no switch, a read under `record_lineage_read`. Across every
+    composition removing it leaves exactly the v35 desired set. One profile
+    serves ChatLLM, ChatGPT, Grok and Claude (grant parity); defined here,
+    applied by the operator.
+    """
+    assert CHATLLM_DATA_PROFILE_VERSION == RECORDS_CITE_PROFILE
+    policy = CHATLLM_CAPABILITY_POLICY[Capability.RECORDS_CITE]
+    assert policy.classification is ChatLLMCapabilityClass.DATA_REQUIRED
+    assert policy.composition_prerequisite is ChatLLMCompositionPrerequisite.ALWAYS
+    assert chatllm_grant_purpose(Capability.RECORDS_CITE) is Purpose.RECORD_LINEAGE_READ
+    assert resolve_remote_purpose(Capability.RECORDS_CITE, None) is Purpose.RECORD_LINEAGE_READ
+    assert not is_write_capability(Capability.RECORDS_CITE)
+    names = (
+        "managed_documents",
+        "relationship_intelligence",
+        "relationship_intelligence_writes",
+        "relationship_memory",
+        "constraints",
+        "knowledge_assertions",
+        "lineage",
+        "program_reporting",
+        "schedule",
+        "schedule_scenarios",
+        "files_workspace",
+        "communications",
+        "schedule_p6",
+        "project_reports",
+    )
+    for bits in range(1 << len(names)):
+        planes = ChatLLMCompositionPlanes(
+            **{name: bool(bits & (1 << index)) for index, name in enumerate(names)}
+        )
+        v36 = desired_effective_capabilities(composed_capabilities(frozenset(Capability), planes))
+        v35 = desired_effective_capabilities(
+            composed_capabilities(frozenset(Capability) - _RECORDS_CITE, planes)
+        )
+        assert v36 - v35 == _RECORDS_CITE, planes
+
+
+def test_a_v35_converged_client_plans_exactly_the_records_cite_add() -> None:
+    """A client converged on v35 needs exactly the one new read grant, nothing else."""
+    composed = composed_capabilities(IMPLEMENTED, _FULL_PLANES)
+    desired = desired_effective_capabilities(composed)
+    assert desired >= _RECORDS_CITE
+    grants = tuple(_grant(capability) for capability in desired - _RECORDS_CITE)
+    diff = diff_chatllm_data_profile(
+        implemented=IMPLEMENTED,
+        composed=composed,
+        grants=grants,
+        now=NOW,
+        resource=RESOURCE,
+        scope=SCOPE,
+    )
+    assert not diff.is_healthy()
+    assert diff.profile_version == RECORDS_CITE_PROFILE
+    assert diff.add == _RECORDS_CITE
+    assert diff.renew == frozenset()
+    actions = plan_chatllm_grant_actions(diff, grants, now=NOW, resource=RESOURCE, scope=SCOPE)
+    added = {action.capability: action for action in actions if action.kind != "noop"}
+    assert {
+        capability: (action.kind, action.purpose, action.is_write)
+        for capability, action in added.items()
+    } == {Capability.RECORDS_CITE: ("add", Purpose.RECORD_LINEAGE_READ, False)}

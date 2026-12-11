@@ -782,6 +782,8 @@ class _Body:
 #: their stored bodies are unchanged).
 #: WP-PDI-3: the three project-document reads that answer captured passage text
 #: (`excerpt`) or the producer's model summary (`summary`) omit those keys alone.
+#: WP-CITE: a `citation` carries a subject, title or name, so every omitting
+#: response omits it too, and `records.cite` (whose answer is citations) omits.
 _TEXT_OMITTED_REQUESTS: Final = frozenset(
     {
         "files.write_text",
@@ -812,6 +814,8 @@ _TEXT_OMITTED_RESPONSES: Final = frozenset(
         "project_documents.search",
         "project_documents.read",
         "project_documents.content_search",
+        # WP-CITE: citations carry subjects, titles and names.
+        "records.cite",
     }
 )
 #: The keys whose values an omitting capability never stores.
@@ -832,6 +836,7 @@ _OMITTED_KEYS: Final = frozenset(
         "notebook_name",
         "note",
         "person",
+        "citation",
     }
 )
 #: Keys omitted only from the named capability's response (WP-ELR-2a: a link's

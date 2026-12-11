@@ -1194,6 +1194,11 @@ DYNAMIC_ATTRIBUTE_LOOKUPS: Final[dict[tuple[str, str], str]] = {
     ("my_pa.application.context.providers", "getattr(record, text_attr, '')"): (
         "the label field of the same continuity record, from the same tuple."
     ),
+    ("my_pa.application.citations", "getattr(command, attribute, None)"): (
+        "WP-CITE's bare-id scan reads a submitted command's free-text fields, named by "
+        "the literal `CONTENT_SUBMISSIONS` table in the same module. A command is a "
+        "dataclass of values; it holds no port, and the lookup selects no method."
+    ),
     ("my_pa.application.service", "getattr(command, field_name)"): (
         "the task-update command's optional fields, named by the literal tuple "
         "immediately above it. A command is a dataclass of values; it holds no port."

@@ -66,7 +66,10 @@ def test_rendering_is_deterministic_and_embeds_only_dejavu() -> None:
         assert document.get_metadata_dict()["Author"] == "my-pa for RMF"
         assert document.get_metadata_dict()["Title"] == MEETING.title
         assert document.get_metadata_dict()["Subject"] == (
-            "Meeting notebook 2026-12-04T15:30:00-05:00 (mtg_Synthetic0001)"
+            # WP-CITE: the Meeting as its citation, never a bare id.
+            "Meeting notebook 2026-12-04T15:30:00-05:00 [mtg_Synthetic0001 | notes_\\[In "
+            "Person\\] Synthetic Coordination - Example Builders & Partners - Riverside "
+            "Phase 2_12/04/26_15:30]"
         )
         fonts = {
             (t.font_name.split("+", 1)[-1], t.embedded)

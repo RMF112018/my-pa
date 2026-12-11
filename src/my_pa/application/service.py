@@ -126,6 +126,18 @@ from my_pa.application import goodnotes_browse
 from my_pa.application.authorization import Authorization, authorize
 from my_pa.application.capabilities import build_capability_manifest, build_readiness_report
 from my_pa.application.capture_lifecycle import transition_capture
+from my_pa.application.citations import (
+    CITED_READS,
+    CONTENT_SUBMISSIONS,
+    CitationEnforcement,
+    bare_ids_in,
+    cite_payload,
+    cite_records_payload,
+    enforcement_payload,
+    own_record_ids,
+    resolve_citations,
+    submitted_texts,
+)
 from my_pa.application.commands import (
     DEFAULT_ISSUE_PAGE_SIZE,
     MAX_ISSUE_PAGE_SIZE,
@@ -157,6 +169,7 @@ from my_pa.application.commands import (
     BulkConfirmTasks,
     BulkPreviewTasks,
     CheckpointKnowledgeDiscovery,
+    CiteRecords,
     ClearCommunicationStatusOverride,
     CloseCommitment,
     CloseConstraint,
@@ -5120,6 +5133,8 @@ def _report_content_decode_permit(command: object) -> AbstractContextManager[obj
 #: The post-commit staging discard is best effort; a failure is logged with no
 #: identifier, path or value and left to the transfer GC (T13/T19).
 _TRANSFER_LOGGER: Final = logging.getLogger("my_pa.application.report_transfer")
+#: WP-CITE: bare-id counts in submitted content (never the text or the ids).
+_CITATION_LOGGER: Final = logging.getLogger("my_pa.application.citations")
 
 #: The domain rules a transfer refusal also answers `max_bytes` for, exactly as
 #: `report_refusal` does for `content`.
@@ -5295,8 +5310,12 @@ class ApplicationService:
         prep_review_deadline_hours: int = DEFAULT_REVIEW_DEADLINE_HOURS,
         prep_review_lease_minutes: int = DEFAULT_LEASE_MINUTES,
         prep_lessons_apply: bool = False,
+        citation_enforcement: CitationEnforcement = CitationEnforcement.WARN,
     ) -> None:
         self._unit_of_work = unit_of_work
+        #: WP-CITE: what a bare record id in client-submitted content does
+        #: (`MY_PA_CITATION_ENFORCEMENT`; default `warn`).
+        self._citation_enforcement = CitationEnforcement(citation_enforcement)
         #: PREPLOOP WP2/WP3: the OAuth client id -> prep platform map
         #: (`MY_PA_PREP_CLIENT_PLATFORMS`), and the planner, which reads the
         #: extraction ledger under the configured judge model and never calls it.
@@ -5971,9 +5990,25 @@ class ApplicationService:
                 )
                 if authorization.allowed:
                     try:
-                        result = _HANDLERS[command.capability](
-                            self, unit_of_work, authorization, command
-                        )
+                        refusal, warning = self._bare_id_check(unit_of_work, authorization, command)
+                        if refusal is not None:
+                            result = refusal
+                        else:
+                            result = _HANDLERS[command.capability](
+                                self, unit_of_work, authorization, command
+                            )
+                            if warning is not None:
+                                result = replace(
+                                    result,
+                                    payload={**result.payload, "citation_warning": warning},
+                                )
+                            if command.capability in CITED_READS:
+                                result = replace(
+                                    result,
+                                    payload=self._cited(
+                                        unit_of_work, authorization, result.payload
+                                    ),
+                                )
                         if (
                             command.capability in _LINEAGE_CAPABILITIES
                             and authorization.capability_grants is not None
@@ -6019,6 +6054,103 @@ class ApplicationService:
         if committed_conflict is not None:
             raise committed_conflict
         raise DeniedError()
+
+    # ---- record citations (WP-CITE) ------------------------------------------
+
+    def _resolve_citations(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        record_ids: Iterable[str],
+    ) -> dict[str, str | None] | None:
+        """Each id's citation under the caller's grants; `None` without a lookup.
+
+        A unit of work without a citation lookup (an in-memory double) cites
+        nothing rather than failing the read it decorates.
+        """
+        try:
+            lookup = unit_of_work.citations
+        except NotImplementedError:
+            return None
+        with _translated():
+            return resolve_citations(
+                lookup,
+                authorization.principal.principal_id,
+                record_ids,
+                served=self.available_capabilities,
+                grants=authorization.capability_grants,
+                remote=knowledge_is_remote(authorization),
+            )
+
+    def _cited(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """`payload` with a `citation` beside each record's own id (CITED_READS)."""
+        record_ids = own_record_ids(payload)
+        if not record_ids:
+            return payload
+        resolved = self._resolve_citations(unit_of_work, authorization, record_ids)
+        if resolved is None:
+            return payload
+        return cite_payload(payload, resolved)
+
+    def _bare_id_check(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        command: Command,
+    ) -> tuple[_Result | None, dict[str, Any] | None]:
+        """`MY_PA_CITATION_ENFORCEMENT` over a content submission's free text.
+
+        `refuse`: a refusal result (nothing written) and no warning; `warn`: no
+        refusal and the warning the write's answer carries; `off`, or no bare
+        id: neither.
+        """
+        if self._citation_enforcement is CitationEnforcement.OFF:
+            return None, None
+        if command.capability not in CONTENT_SUBMISSIONS:
+            return None, None
+        bare = bare_ids_in(submitted_texts(command))
+        if not bare:
+            return None, None
+        resolved = self._resolve_citations(unit_of_work, authorization, bare) or {}
+        found = enforcement_payload(bare, resolved)
+        _CITATION_LOGGER.warning(
+            "bare record ids in submitted content",
+            extra={
+                "capability": command.capability.value,
+                "bare_record_ids": len(bare),
+                "enforcement": self._citation_enforcement.value,
+            },
+        )
+        if self._citation_enforcement is CitationEnforcement.REFUSE:
+            refusal = {"outcome": "refused", **found}
+            return _Result(
+                payload=refusal, disclosure=unenrolled_disclosure(authorization.at)
+            ), None
+        return None, found
+
+    def _records_cite(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        command: CiteRecords,
+    ) -> _Result:
+        """`records.cite`: each named record's citation, or `unavailable`.
+
+        Each kind is admitted under the caller's grant on its own read; anything
+        else -- an internal-only kind, another Principal's record, no record --
+        is `unavailable`, indistinguishably. The grant re-check first: `invoke`
+        does not consult the grant set, so the handler does (R3-F13).
+        """
+        require_read_grant(authorization.capability_grants, command.capability)
+        resolved = self._resolve_citations(unit_of_work, authorization, command.record_ids) or {}
+        payload = cite_records_payload(command.record_ids, resolved)
+        # Labels of the caller's own records, never source bodies.
+        return _Result(payload=payload, disclosure=unenrolled_disclosure(authorization.at))
 
     # ---- the source and knowledge planes -----------------------------------
 
@@ -21616,6 +21748,7 @@ _HANDLERS: Final[Mapping[Capability, Callable[..., _Result]]] = MappingProxyType
         # WP-LMR-2: no switch; the local model absent or asleep is `unavailable`.
         Capability.KNOWLEDGE_SEMANTIC_SEARCH: ApplicationService._knowledge_semantic_search,
         Capability.KNOWLEDGE_ENTITY_LINKS_READ: ApplicationService._knowledge_entity_links_read,
+        Capability.RECORDS_CITE: ApplicationService._records_cite,
         Capability.PROJECT_DOCUMENTS_SEARCH: ApplicationService._project_documents,
         Capability.PROJECT_DOCUMENTS_READ: ApplicationService._project_documents,
         Capability.PROJECT_DOCUMENTS_CONTENT_SEARCH: ApplicationService._project_documents,

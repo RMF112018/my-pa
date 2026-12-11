@@ -512,7 +512,8 @@ def test_list_in_every_plane_with_order_filters_lifecycle_and_readback(world: Wo
     # Active only by default, newest root first; the stranger's never.
     assert ids(standalone) == [world.new, world.mid, world.old]
     for item in standalone["items"]:
-        assert set(item) == STANDALONE_KEYS
+        # WP-CITE: a read cites each report it lists.
+        assert set(item) == STANDALONE_KEYS | {"citation"}
         assert item["plane"] == "standalone"
         assert item["lifecycle_state"] == "active"
     newest = standalone["items"][0]
@@ -543,7 +544,7 @@ def test_list_in_every_plane_with_order_filters_lifecycle_and_readback(world: Wo
     for item in merged["items"]:
         assert set(item) == (
             STANDALONE_KEYS if item["plane"] == "standalone" else INTELLIGENCE_KEYS
-        )
+        ) | {"citation"}
     pipeline = merged["items"][1]
     assert pipeline["plane"] == "intelligence"
     assert pipeline["type"] == pipeline["artifact_kind"] == "collector_candidates"
@@ -674,14 +675,14 @@ def test_search_in_every_plane_with_filters_and_snippets(world: World) -> None:
     assert set(standalone) == {"plane", "items", "next_cursor"}
     assert set(ids(standalone)) == {world.new, world.mid, world.old}
     for item in standalone["items"]:
-        assert set(item) == STANDALONE_KEYS | {"snippet"}
+        assert set(item) == STANDALONE_KEYS | {"snippet", "citation"}
         assert item["plane"] == "standalone"
     snippets = {item["report_id"]: item["snippet"] for item in standalone["items"]}
     assert "Curlew" in snippets[world.old]
     merged = ok(all_answer)
     assert set(ids(merged)) == {world.new, world.legacy, world.mid, world.old}
     pipeline = next(item for item in merged["items"] if item["plane"] == "intelligence")
-    assert set(pipeline) == INTELLIGENCE_KEYS | {"snippet"}
+    assert set(pipeline) == INTELLIGENCE_KEYS | {"snippet", "citation"}
     # Rank first, then the list order: the order is total and deterministic.
     again = ok(world.read(SEARCH, {"query": "curlew", "plane": "all"}))
     assert ids(again) == ids(merged)

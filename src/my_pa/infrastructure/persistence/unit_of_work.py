@@ -67,6 +67,7 @@ from my_pa.contracts.ports import (
     CaptureSearchOutcome,
     CaptureSearchRequest,
     CaptureSummary,
+    CitationLookupRepository,
     CommitmentManagementRepository,
     CommunicationsRepository,
     ContextPreferenceRepository,
@@ -179,6 +180,7 @@ from my_pa.infrastructure.persistence.capture_lifecycle import (
     suspend_capture_jobs,
 )
 from my_pa.infrastructure.persistence.capture_search import search_captures
+from my_pa.infrastructure.persistence.citations import SqlCitationLookup
 from my_pa.infrastructure.persistence.commitment_management import SqlCommitmentManagementRepository
 from my_pa.infrastructure.persistence.communications import SqlCommunicationsRepository
 from my_pa.infrastructure.persistence.context_preferences import (
@@ -1581,6 +1583,11 @@ class SqlAlchemyUnitOfWork(UnitOfWork):
     def project_documents(self) -> ProjectDocumentReadRepository:
         """The admitted project-document catalog, read only (WP-PDI-3)."""
         return SqlProjectDocumentReads(self._open)
+
+    @property
+    def citations(self) -> CitationLookupRepository:
+        """The values record citations show, read only (WP-CITE)."""
+        return SqlCitationLookup(self._open)
 
     @property
     def project_document_mirror(self) -> ProjectDocumentMirrorRepository:

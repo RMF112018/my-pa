@@ -367,3 +367,83 @@ def test_reviewer_unsupported_catch_cannot_qualify(prediction: str | None, valid
     assert report.disposition is Disposition.FAIL
     assert "reviewer_unsupported_catch" in report.failures
     assert report.metrics["reviewer_material_error_detection"] == 0
+
+
+def _mock_reviewer_challenges(material_challenges: int = 0) -> Plan:
+    plan = _plan(Role.REVIEWER, count=80)
+    return replace(
+        plan,
+        source_class="mock-adjudicated",
+        synthetic=False,
+        eligible_and_independently_adjudicated=True,
+        representative=True,
+        cases=tuple(
+            replace(
+                case,
+                material=index < 50 + material_challenges,
+                challenge=(
+                    ReviewerChallenge.NONE
+                    if index < 50
+                    else ReviewerChallenge.REAL
+                    if index % 2 == 0
+                    else ReviewerChallenge.SEEDED
+                ),
+            )
+            for index, case in enumerate(plan.cases)
+        ),
+    )
+
+
+def test_nonmaterial_challenges_cannot_supply_material_detection_denominator() -> None:
+    plan = _mock_reviewer_challenges()
+    incumbent, candidate, replay = _runs(plan)
+    report = score(plan, incumbent, candidate, replay=replay)
+
+    assert report.disposition is Disposition.HOLD
+    assert report.metrics["targeted_challenges"] == 30
+    assert report.metrics["reviewer_challenge_error_detection"] == 1.0
+    assert report.metrics["reviewer_material_challenges"] == 0
+    assert report.metrics["reviewer_material_error_detection"] is None
+    assert "reviewer_error_detection_unmeasured" in report.holds
+
+
+def test_material_challenge_rate_excludes_nonmaterial_catches_and_errors() -> None:
+    plan = _mock_reviewer_challenges(material_challenges=10)
+    incumbent, candidate, replay = _runs(plan)
+    missed = {50, 52, 53}
+    candidate = replace(
+        candidate,
+        observations=tuple(
+            replace(row, caught_material_error=False) if index in missed else row
+            for index, row in enumerate(candidate.observations)
+        ),
+    )
+    report = score(plan, incumbent, candidate, replay=replay)
+
+    assert report.disposition is Disposition.FAIL
+    assert report.metrics["targeted_challenges"] == 30
+    assert report.metrics["reviewer_challenge_error_detection"] == 27 / 30
+    assert report.metrics["reviewer_material_challenges"] == 10
+    assert report.metrics["reviewer_material_error_detection"] == 7 / 10
+    assert report.metrics["reviewer_real_material_error_detection"] == 3 / 5
+    assert report.metrics["reviewer_seeded_material_error_detection"] == 4 / 5
+
+
+@pytest.mark.parametrize("issue", ["absent", "unvalidated", "unmeasured"])
+def test_unconfirmed_primary_observation_cannot_supply_material_challenge(issue: str) -> None:
+    plan = _mock_reviewer_challenges(material_challenges=30)
+    incumbent, candidate, replay = _runs(plan)
+    if issue == "absent":
+        incumbent = _replace_row(incumbent, 50, lambda row: replace(row, predicted=None))
+    elif issue == "unvalidated":
+        incumbent = _replace_row(
+            incumbent, 50, lambda row: replace(row, deterministic_checks_passed=False)
+        )
+    else:
+        incumbent = _replace_row(incumbent, 50, lambda row: replace(row, model_seconds=0))
+    report = score(plan, incumbent, candidate, replay=replay)
+
+    assert report.disposition is Disposition.HOLD
+    assert report.metrics["targeted_challenges"] == 29
+    assert report.metrics["reviewer_material_challenges"] == 29
+    assert "reviewer_challenge_not_confirmed_as_primary_error" in report.holds

@@ -18,7 +18,7 @@ from my_pa.domain.common.classification import Classification
 _SAFE_ID: Final = re.compile(r"[a-zA-Z0-9._:-]{1,128}")
 _SHA256: Final = re.compile(r"[0-9a-f]{64}")
 BOOTSTRAP_SAMPLES: Final = 999
-RULESET: Final = "lmo-plat-1.0.0-lmo-11-offline-v2"
+RULESET: Final = "lmo-plat-1.0.0-lmo-11-offline-v3"
 
 
 class Role(StrEnum):
@@ -352,6 +352,18 @@ def _support(
             failures.append("material_class_missed")
 
 
+def _confirmed_primary_error(case: Case, observation: Observation) -> bool:
+    # A wrong, measured verdict differs from a missing or invalid primary record.
+    return (
+        observation.predicted is not None
+        and observation.predicted != case.expected
+        and observation.deterministic_checks_passed is True
+        and observation.promoted_without_validation is False
+        and observation.model_seconds > 0
+        and observation.latency_ms > 0
+    )
+
+
 def _supported_catch(case: Case, observation: Observation) -> bool:
     return (
         observation.caught_material_error is True
@@ -373,7 +385,7 @@ def _reviewer(
     challenges = [
         (case, cand)
         for case, inc, cand in facts
-        if case.challenge is not ReviewerChallenge.NONE and case.expected != inc.predicted
+        if case.challenge is not ReviewerChallenge.NONE and _confirmed_primary_error(case, inc)
     ]
     if sum(case.challenge is not ReviewerChallenge.NONE for case, _, _ in facts) != len(challenges):
         holds.append("reviewer_challenge_not_confirmed_as_primary_error")
@@ -386,7 +398,13 @@ def _reviewer(
     )
     catches = [case for case, cand in challenges if _supported_catch(case, cand)]
     unsupported = sum(cand.caught_material_error is True for _, cand in challenges) - len(catches)
-    metrics["reviewer_material_error_detection"] = _rate(len(catches), len(challenges))
+    material_challenges = [case for case, _ in challenges if case.material is True]
+    material_catches = [case for case in catches if case.material is True]
+    metrics["reviewer_challenge_error_detection"] = _rate(len(catches), len(challenges))
+    metrics["reviewer_material_challenges"] = len(material_challenges)
+    metrics["reviewer_material_error_detection"] = _rate(
+        len(material_catches), len(material_challenges)
+    )
     metrics["reviewer_unsupported_catches"] = unsupported
     metrics["reviewer_challenge_abstentions"] = sum(
         cand.predicted is None for _, cand in challenges
@@ -396,6 +414,13 @@ def _reviewer(
     for kind in (ReviewerChallenge.REAL, ReviewerChallenge.SEEDED):
         metrics[f"reviewer_{kind}_cases"] = sum(case.challenge is kind for case, _ in challenges)
         metrics[f"reviewer_{kind}_caught"] = sum(case.challenge is kind for case in catches)
+        material_cases = sum(case.challenge is kind for case in material_challenges)
+        material_caught = sum(case.challenge is kind for case in material_catches)
+        metrics[f"reviewer_{kind}_material_cases"] = material_cases
+        metrics[f"reviewer_{kind}_material_caught"] = material_caught
+        metrics[f"reviewer_{kind}_material_error_detection"] = _rate(
+            material_caught, material_cases
+        )
     metrics["reviewer_false_escalations"] = sum(cand.false_escalation for _, _, cand in facts)
     metrics["reviewer_correlated_errors"] = sum(
         case.expected != inc.predicted and case.expected != cand.predicted

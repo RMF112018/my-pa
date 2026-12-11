@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Final, Protocol
 
 from my_pa.domain.modeling.local_model_policy import Qualification, Role, RouteRequest
@@ -44,6 +45,7 @@ __all__ = [
     "RoutedJudgeRequest",
     "RoutedJudgeResult",
     "RoutedLocalModelPort",
+    "RoutedModelProvenance",
     "RoutedOutputContract",
 ]
 
@@ -179,20 +181,30 @@ class RoutedOutputContract:
     accepts: Callable[[RoutedJudgeRequest, Mapping[str, object]], bool] = field(repr=False)
 
 
+class RoutedModelProvenance(StrEnum):
+    """The basis on which a routed adapter established the model identity."""
+
+    UNSPECIFIED = "unspecified"
+    ATTESTED = "attested"
+    STOCK_OBSERVED = "stock_observed"
+
+
 @dataclass(frozen=True, slots=True)
 class RoutedEmbedResult:
     result: EmbedResult
     qualification: Qualification
+    provenance: RoutedModelProvenance = RoutedModelProvenance.UNSPECIFIED
 
 
 @dataclass(frozen=True, slots=True)
 class RoutedJudgeResult:
     result: JudgeResult
     qualification: Qualification
+    provenance: RoutedModelProvenance = RoutedModelProvenance.UNSPECIFIED
 
 
 class RoutedLocalModelPort(Protocol):
-    """Opt-in active calls. Success requires actual request-bound serving identity.
+    """Opt-in active calls with an explicit serving identity basis.
 
     The caller resolves rights, supplies the current authorization fingerprint,
     and carries its absolute monotonic deadline through queueing and execution.

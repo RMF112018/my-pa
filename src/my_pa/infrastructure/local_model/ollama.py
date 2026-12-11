@@ -37,7 +37,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from http.client import HTTPException
-from typing import Any, Final, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, OpenerDirector, Request, build_opener
@@ -54,6 +54,7 @@ from my_pa.contracts.local_model import (
     RoutedEmbedResult,
     RoutedJudgeRequest,
     RoutedJudgeResult,
+    RoutedModelProvenance,
     RoutedOutputContract,
 )
 from my_pa.domain.modeling.local_model_policy import (
@@ -77,6 +78,9 @@ from my_pa.domain.modeling.local_model_visual import (
     VisualValidationError,
     validate_local_model_visual,
 )
+
+if TYPE_CHECKING:
+    from my_pa.infrastructure.local_model.ollama_stock import StockOllamaTransport
 
 __all__ = [
     "DEFAULT_MAX_EMBED_CHARS",
@@ -181,6 +185,7 @@ class OllamaLocalModel:
         routed_policy: RoutePolicy | None = None,
         routed_outputs: Mapping[ProfileKey, RoutedOutputContract] | None = None,
         pin_model: PinOllamaModel | None = None,
+        stock_transport: StockOllamaTransport | None = None,
     ) -> None:
         if timeout_s <= 0 or max_embed_chars < 1 or probe_ttl_s < 0:
             raise ValueError("timeouts and bounds must be positive")
@@ -203,6 +208,11 @@ class OllamaLocalModel:
         self._runtime_version = ""
         self._routed_policy = routed_policy
         self._pin_model = pin_model
+        if stock_transport is not None and (
+            pin_model is not None or stock_transport.origin != self._base
+        ):
+            raise ValueError("stock Ollama requires the same origin and no attested transport")
+        self._stock_transport = stock_transport
         if pin_model is not None:
             _check_routed_origin(base_url)
         self._routed_outputs = {
@@ -213,6 +223,8 @@ class OllamaLocalModel:
     # --- the port ----------------------------------------------------------------------
 
     def available(self, *, fresh: bool = False) -> bool:
+        if self._stock_transport is not None:
+            return False
         with self._lock:
             now = self._clock()
             if not fresh and self._probe is not None and now - self._probe[0] < self._probe_ttl:
@@ -230,6 +242,8 @@ class OllamaLocalModel:
         return up
 
     def embed(self, request: EmbedRequest) -> EmbedResult:
+        if self._stock_transport is not None:
+            raise LocalModelUnavailable("stock_ollama_requires_typed_request")
         truncated = tuple(len(text) > self._max_embed_chars for text in request.texts)
         inputs = [text[: self._max_embed_chars] for text in request.texts]
         answer = self._call(
@@ -248,6 +262,8 @@ class OllamaLocalModel:
         )
 
     def judge(self, request: JudgeRequest) -> JudgeResult:
+        if self._stock_transport is not None:
+            raise LocalModelUnavailable("stock_ollama_requires_typed_request")
         user = request.user[: request.max_input_chars]
         body: dict[str, object] = {
             "model": self.judge_model,
@@ -289,9 +305,8 @@ class OllamaLocalModel:
         caller_deadline: float,
         started: float,
     ) -> tuple[TaskProfile, QualifiedModel, float]:
-        # No stock endpoint can provide this lease. Check the capability before
-        # touching or serializing any caller payload.
-        if self._pin_model is None:
+        # Check for an explicit transport before touching any caller payload.
+        if self._pin_model is None and self._stock_transport is None:
             raise LocalModelUnavailable("routed_serving_identity_unavailable")
         policy = self._routed_policy
         if policy is None:
@@ -356,7 +371,7 @@ class OllamaLocalModel:
             > _ROUTED_MAX_TEXT_BYTES
         ):
             raise LocalModelBadOutput("routed_input_bound")
-        answer = self._post_routed(
+        answer, provenance = self._post_routed(
             "/api/embed",
             {
                 "model": selected.model.tag,
@@ -378,6 +393,7 @@ class OllamaLocalModel:
                 selected.qualification.runtime,
             ),
             selected.qualification,
+            provenance,
         )
 
     def judge_routed(
@@ -386,6 +402,7 @@ class OllamaLocalModel:
         *,
         current_authorization_sha256: str | None,
         current_visual_binding: VisualBinding | None = None,
+        authorize_dispatch: Callable[[], bool] | None = None,
     ) -> RoutedJudgeResult:
         started = self._clock()
         profile, selected, deadline = self._select_route(
@@ -415,10 +432,12 @@ class OllamaLocalModel:
             raise LocalModelBadOutput("routed_input_bound")
         user_message: dict[str, object] = {"role": "user", "content": request.user}
         if request.route.profile.task is Task.VISUAL_OBSERVATION:
+            if self._stock_transport is not None:
+                raise LocalModelUnavailable("stock_ollama_visual_unavailable")
             user_message["images"] = [_validated_png(request, current_visual_binding)]
         elif request.image is not None or current_visual_binding is not None:
             raise LocalModelBadOutput("routed_unexpected_image")
-        answer = self._post_routed(
+        answer, provenance = self._post_routed(
             "/api/chat",
             {
                 "model": selected.model.tag,
@@ -434,6 +453,7 @@ class OllamaLocalModel:
             },
             selected,
             deadline,
+            authorize_dispatch=authorize_dispatch,
         )
         output = _routed_judgment(answer)
         try:
@@ -453,6 +473,7 @@ class OllamaLocalModel:
                 False,
             ),
             selected.qualification,
+            provenance,
         )
 
     def _post_routed(
@@ -461,7 +482,18 @@ class OllamaLocalModel:
         payload: dict[str, object],
         selected: QualifiedModel,
         deadline: float,
-    ) -> dict[str, object]:
+        *,
+        authorize_dispatch: Callable[[], bool] | None = None,
+    ) -> tuple[dict[str, object], RoutedModelProvenance]:
+        if self._stock_transport is not None:
+            return (
+                self._stock_transport._exchange(
+                    endpoint, payload, selected, deadline, authorize_dispatch=authorize_dispatch
+                ),
+                RoutedModelProvenance.STOCK_OBSERVED,
+            )
+        if authorize_dispatch is not None:
+            raise LocalModelUnavailable("routed_stock_authorization_callback_requires_stock")
         pin_model = self._pin_model
         if pin_model is None:
             raise LocalModelUnavailable("routed_serving_identity_unavailable")
@@ -521,7 +553,7 @@ class OllamaLocalModel:
         if answer.get("model") != selected.model.tag:
             raise LocalModelUnavailable("routed_serving_identity_mismatch")
         self._remaining(deadline)
-        return answer
+        return answer, RoutedModelProvenance.ATTESTED
 
     # --- HTTP --------------------------------------------------------------------------
 

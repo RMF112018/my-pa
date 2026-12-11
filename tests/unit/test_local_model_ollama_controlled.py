@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import shutil
 import ssl
 import time
 from collections.abc import Callable, Iterator
@@ -12,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
+from threading import Barrier
 from typing import Literal, cast
 
 import pytest
@@ -962,3 +964,210 @@ def test_first_post_write_failure_arms_before_transport_can_confirm_any_bytes(
     assert case.protection_active and case.exit_dispositions == [(False, True)]
     case.confirm_synthetic_drain()
     assert not case.drain_pending
+
+
+def _prepare_without_serving(case: _Case) -> None:
+    with case.provider.prepare(tag=_TAG, expected=case.model, valid_until=time.monotonic() + 10):
+        pass
+
+
+@pytest.fixture
+def artifact_hashes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    calls: list[str] = []
+
+    def record(root: Path, tag: str, digest: str, deadline: float) -> None:
+        calls.append(digest)
+        ollama_artifacts.verify_model_artifact(root, tag, digest, deadline)
+
+    monkeypatch.setattr(ollama_controlled, "verify_model_artifact", record)
+    return calls
+
+
+@pytest.mark.usefixtures("simulated_read_only")
+@pytest.mark.parametrize("generation", [None, "3" * 64])
+def test_full_hash_reused_only_with_fresh_lease_for_same_generation(
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_store: _Fixture,
+    artifact_hashes: list[str],
+    generation: str | None,
+) -> None:
+    case = _Case(monkeypatch, fixture_store)
+    fixture_store.lease = replace(fixture_store.lease, artifact_generation_sha256=generation)
+    entered: list[bool] = []
+    case.enter_control = lambda: entered.append(True)
+
+    _prepare_without_serving(case)
+    _prepare_without_serving(case)
+
+    assert len(artifact_hashes) == (1 if generation else 2)
+    assert entered == [True, True] and case.exit_dispositions == [(True, False)] * 2
+    assert case.peer.opened == 0
+
+
+@pytest.mark.usefixtures("simulated_read_only")
+@pytest.mark.parametrize("drift", ["generation", "incarnation", "physical_root", "manifest"])
+def test_binding_drift_forces_a_new_full_hash(
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_store: _Fixture,
+    artifact_hashes: list[str],
+    drift: str,
+) -> None:
+    case = _Case(monkeypatch, fixture_store)
+    fixture_store.lease = replace(fixture_store.lease, artifact_generation_sha256="3" * 64)
+    _prepare_without_serving(case)
+
+    if drift == "generation":
+        fixture_store.lease = replace(fixture_store.lease, artifact_generation_sha256="4" * 64)
+    elif drift == "incarnation":
+        fixture_store.lease = replace(fixture_store.lease, incarnation_sha256="4" * 64)
+    elif drift == "physical_root":
+        old_root = fixture_store.root.with_name("old-root")
+        fixture_store.root.rename(old_root)
+        shutil.copytree(old_root, fixture_store.root)
+    else:
+        layers = cast("list[dict[str, object]]", fixture_store.content["layers"])
+        layers.append(
+            _descriptor(
+                fixture_store.root,
+                b"second fixture license",
+                "application/vnd.ollama.image.license",
+            )
+        )
+        fixture_store.store_manifest()
+    _prepare_without_serving(case)
+    _prepare_without_serving(case)
+
+    assert len(artifact_hashes) == 2 and case.peer.opened == 0
+
+
+@pytest.mark.usefixtures("simulated_read_only")
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "egress",
+        "listener",
+        "generation",
+        "origin",
+        "address",
+        "certificate",
+        "owner",
+        "missing_weight",
+        "corrupt_weight",
+        "linked_weight",
+    ],
+)
+def test_failed_refresh_invalidates_existing_verification_and_withholds_payload(
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_store: _Fixture,
+    artifact_hashes: list[str],
+    failure: str,
+) -> None:
+    case = _Case(monkeypatch, fixture_store)
+    valid_lease = replace(fixture_store.lease, artifact_generation_sha256="3" * 64)
+    fixture_store.lease = valid_lease
+    original_weight = fixture_store.weight.read_bytes()
+    _prepare_without_serving(case)
+
+    if failure == "egress":
+        fixture_store.lease = replace(valid_lease, local_egress_enforced=False)
+    elif failure == "listener":
+        fixture_store.lease = replace(valid_lease, listener_and_runners_bound=False)
+    elif failure == "generation":
+        fixture_store.lease = replace(valid_lease, artifact_generation_sha256="invalid")
+    elif failure == "origin":
+        fixture_store.lease = replace(valid_lease, origin="https://wrong.invalid")
+    elif failure == "address":
+        fixture_store.lease = replace(valid_lease, address="192.168.42.19")
+    elif failure == "certificate":
+        fixture_store.lease = replace(valid_lease, certificate_sha256="0" * 64)
+    elif failure == "owner":
+
+        def refuse() -> None:
+            raise OllamaControlError("synthetic_owner_unavailable")
+
+        case.enter_control = refuse
+    elif failure == "missing_weight":
+        fixture_store.weight.unlink()
+    elif failure == "linked_weight":
+        target = fixture_store.weight.with_suffix(".source")
+        fixture_store.weight.rename(target)
+        fixture_store.weight.symlink_to(target)
+    else:
+        fixture_store.weight.write_bytes(b"x" * len(original_weight))
+    with pytest.raises(OllamaControlError):
+        case.run()
+    assert case.released == case.peer.opened == 0
+    assert len(artifact_hashes) == (2 if failure == "corrupt_weight" else 1)
+
+    fixture_store.lease = valid_lease
+    case.enter_control = None
+    if failure == "linked_weight":
+        fixture_store.weight.unlink()
+    if failure.endswith("_weight"):
+        fixture_store.weight.write_bytes(original_weight)
+    before_recovery = len(artifact_hashes)
+    _prepare_without_serving(case)
+    _prepare_without_serving(case)
+    assert len(artifact_hashes) == before_recovery + 1
+
+
+def test_read_only_mount_is_rechecked_even_after_a_successful_full_hash(
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_store: _Fixture,
+    artifact_hashes: list[str],
+) -> None:
+    case = _Case(monkeypatch, fixture_store)
+    fixture_store.lease = replace(fixture_store.lease, artifact_generation_sha256="3" * 64)
+
+    with monkeypatch.context() as simulated:
+        simulated.setattr(ollama_artifacts, "_read_only", lambda _: None)
+        _prepare_without_serving(case)
+    with pytest.raises(OllamaControlError, match="artifact_writable"):
+        case.run()
+    assert case.released == case.peer.opened == 0 and len(artifact_hashes) == 1
+    with monkeypatch.context() as simulated:
+        simulated.setattr(ollama_artifacts, "_read_only", lambda _: None)
+        _prepare_without_serving(case)
+    assert len(artifact_hashes) == 2
+
+
+@pytest.mark.usefixtures("simulated_read_only")
+def test_concurrent_fresh_leases_publish_one_verified_entry(
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_store: _Fixture,
+    artifact_hashes: list[str],
+) -> None:
+    case = _Case(monkeypatch, fixture_store)
+    fixture_store.lease = replace(fixture_store.lease, artifact_generation_sha256="3" * 64)
+    both_leases = Barrier(2, timeout=3)
+    calls: list[int] = []
+
+    def simultaneous_control() -> None:
+        calls.append(both_leases.wait())
+
+    case.enter_control = simultaneous_control
+    with ThreadPoolExecutor(max_workers=2) as test_threads:
+        first = test_threads.submit(_prepare_without_serving, case)
+        second = test_threads.submit(_prepare_without_serving, case)
+        first.result(timeout=5)
+        second.result(timeout=5)
+
+    assert sorted(calls) == [0, 1] and len(artifact_hashes) == 1
+    assert case.exit_dispositions == [(True, False)] * 2 and case.peer.opened == 0
+
+
+@pytest.mark.usefixtures("simulated_read_only")
+def test_missing_generation_evicts_preexisting_verification(
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_store: _Fixture,
+    artifact_hashes: list[str],
+) -> None:
+    case = _Case(monkeypatch, fixture_store)
+    verified = replace(fixture_store.lease, artifact_generation_sha256="3" * 64)
+    fixture_store.lease = verified
+    _prepare_without_serving(case)
+    fixture_store.lease = replace(verified, artifact_generation_sha256=None)
+    _prepare_without_serving(case)
+    fixture_store.lease = verified
+    _prepare_without_serving(case)
+    assert len(artifact_hashes) == 3 and case.peer.opened == 0

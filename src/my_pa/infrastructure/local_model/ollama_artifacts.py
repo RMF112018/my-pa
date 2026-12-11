@@ -208,7 +208,12 @@ def _descriptor(value: object, allowed: set[str]) -> tuple[str, str, int]:
     return media, digest[7:], size
 
 
-def _verify_layers(root: int, artifact: dict[str, object], deadline: float) -> None:
+type _LayerDescriptor = tuple[str, str, int]
+
+
+def _artifact_descriptors(
+    artifact: dict[str, object],
+) -> tuple[_LayerDescriptor, list[_LayerDescriptor]]:
     layers = artifact.get("layers")
     if (
         artifact.keys() != {"schemaVersion", "mediaType", "config", "layers"}
@@ -219,7 +224,8 @@ def _verify_layers(root: int, artifact: dict[str, object], deadline: float) -> N
         or not 1 <= len(layers) <= _LAYER_LIMIT
     ):
         raise OllamaControlError("ollama_manifest_invalid")
-    _, config_digest, config_size = _descriptor(artifact["config"], {_CONFIG})
+    config = _descriptor(artifact["config"], {_CONFIG})
+    config_size = config[2]
     descriptors = [_descriptor(layer, _LAYER_TYPES) for layer in layers]
     if (
         config_size > _JSON_LIMIT
@@ -227,6 +233,11 @@ def _verify_layers(root: int, artifact: dict[str, object], deadline: float) -> N
         or sum(media == _MODEL for media, _, _ in descriptors) != 1
     ):
         raise OllamaControlError("ollama_artifact_limit")
+    return config, descriptors
+
+
+def _verify_layers(root: int, artifact: dict[str, object], deadline: float) -> None:
+    (_, config_digest, config_size), descriptors = _artifact_descriptors(artifact)
     with _directory(root, "blobs") as blobs:
         config = json_object(
             _consume(
@@ -253,6 +264,70 @@ def _verify_layers(root: int, artifact: dict[str, object], deadline: float) -> N
                 return_bytes=False,
                 deadline=deadline,
             )
+
+
+type ArtifactRootStamp = tuple[tuple[int, ...], ...]
+
+
+def artifact_root_stamp(root: Path, tag: str, digest: str, deadline: float) -> ArtifactRootStamp:
+    """Check the mount and entries for the bounded, digest-pinned local artifact plan."""
+    if not valid_model(tag, digest):
+        raise OllamaControlError("ollama_artifact_identity_invalid")
+    name, version = tag.split(":")
+    remaining(deadline)
+    try:
+        with (
+            _root(root) as base,
+            _directory(base, "blobs") as blobs,
+            _directory(base, "manifests") as manifests,
+            _model_directory(manifests, "registry.ollama.ai", deadline) as registry,
+            _model_directory(registry, "library", deadline) as library,
+            _model_directory(library, name, deadline) as model,
+        ):
+            _canonical_model_entry(model, version, deadline)
+            manifest = _consume(
+                model,
+                version,
+                size=None,
+                cap=_JSON_LIMIT,
+                digest=digest,
+                return_bytes=True,
+                deadline=deadline,
+            )
+            config, layers = _artifact_descriptors(json_object(manifest))
+            roots = tuple(
+                _physical_stamp(entry)
+                for entry in (base, blobs, manifests, registry, library, model)
+            )
+            manifest_stamp = _entry_stamp(model, version, size=None, deadline=deadline)
+            layer_stamps = tuple(
+                _entry_stamp(blobs, "sha256-" + item_digest, size=size, deadline=deadline)
+                for _, item_digest, size in (config, *layers)
+            )
+    except (OSError, NotImplementedError):
+        raise OllamaControlError("ollama_artifact_unavailable") from None
+    remaining(deadline)
+    return (*roots, manifest_stamp, *layer_stamps)
+
+
+def _entry_stamp(
+    directory: int, name: str, *, size: int | None, deadline: float
+) -> tuple[int, ...]:
+    remaining(deadline)
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    try:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode) or (size is not None and metadata.st_size != size):
+            raise OllamaControlError("ollama_artifact_size_or_type")
+        return _physical_stamp(fd)
+    finally:
+        os.close(fd)
+
+
+def _physical_stamp(fd: int) -> tuple[int, ...]:
+    _read_only(fd)
+    filesystem = os.fstatvfs(fd)
+    return (*_metadata(os.fstat(fd)), filesystem.f_fsid)
 
 
 def verify_model_artifact(root: Path, tag: str, digest: str, deadline: float) -> None:

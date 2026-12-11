@@ -23,7 +23,9 @@ from my_pa.infrastructure.local_model.ollama import (
     PinOllamaModel,
 )
 from my_pa.infrastructure.local_model.ollama_artifacts import (
+    ArtifactRootStamp,
     OllamaControlError,
+    artifact_root_stamp,
     json_object,
     remaining,
     valid_model,
@@ -46,6 +48,10 @@ class OllamaHostLease:
 
     Controls must hold for the whole context, including any already resident runner.
     The evidence identity binds the request to the controlled listener incarnation.
+    Only supply an artifact generation when independently enforced immutability
+    identifies the entire backing tree throughout and between matching leases,
+    including paths, layers, and writable aliases. A tag or catalog digest
+    cannot serve as this generation evidence.
     """
 
     origin: str
@@ -59,6 +65,7 @@ class OllamaHostLease:
     local_egress_enforced: bool
     backing_store_immutable: bool
     listener_and_runners_bound: bool
+    artifact_generation_sha256: str | None = None
 
 
 _AcquireHostControl = Callable[
@@ -116,6 +123,8 @@ class ControlledOllama:
         self._certificate = certificate_sha256
         self._model_root = model_root
         self._acquire = acquire_host_control
+        self._artifact_lock = Lock()
+        self._verified_artifact: tuple[tuple[str, ...], ArtifactRootStamp] | None = None
 
     @contextmanager
     def prepare(
@@ -141,11 +150,12 @@ class ControlledOllama:
             return scope.may_have_submitted
 
         with (
+            self._invalidate_artifact_on_error(),
             self._acquire(self._origin, tag, expected, valid_until, may_have_submitted) as lease,
             closing(scope),
         ):
             self._check_control(lease, tag, expected, valid_until)
-            verify_model_artifact(self._model_root, tag, expected.digest, valid_until)
+            self._verify_artifact(lease, expected, valid_until)
             try:
                 # Avoid enabling TLS key logging via the environment.
                 tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -196,6 +206,50 @@ class ControlledOllama:
 
             yield serve
 
+    @contextmanager
+    def _invalidate_artifact_on_error(self) -> Iterator[None]:
+        try:
+            yield
+        except BaseException:
+            with self._artifact_lock:
+                self._verified_artifact = None
+            raise
+
+    def _verify_artifact(
+        self, lease: OllamaHostLease, expected: ObservedModel, deadline: float
+    ) -> None:
+        with self._artifact_lock:
+            generation = lease.artifact_generation_sha256
+            if generation is None:
+                self._verified_artifact = None
+                verify_model_artifact(self._model_root, lease.tag, expected.digest, deadline)
+                return
+
+            identity = (
+                lease.origin,
+                lease.address,
+                lease.certificate_sha256,
+                expected.runtime,
+                lease.tag,
+                expected.digest,
+                lease.incarnation_sha256,
+                generation,
+            )
+            previous = self._verified_artifact
+            # Clear before any refresh work. A failed stamp or hash cannot leave
+            # a previous generation available to another preparation.
+            self._verified_artifact = None
+            stamp = artifact_root_stamp(self._model_root, lease.tag, expected.digest, deadline)
+            key = (identity, stamp)
+            if key != previous:
+                verify_model_artifact(self._model_root, lease.tag, expected.digest, deadline)
+                if (
+                    artifact_root_stamp(self._model_root, lease.tag, expected.digest, deadline)
+                    != stamp
+                ):
+                    raise OllamaControlError("ollama_artifact_changed_during_verification")
+            self._verified_artifact = key
+
     def _check_control(
         self, lease: OllamaHostLease, tag: str, expected: ObservedModel, deadline: float
     ) -> None:
@@ -209,6 +263,10 @@ class ControlledOllama:
             or lease.tag != tag
             or lease.model_digest != expected.digest
             or not _HEX.fullmatch(lease.incarnation_sha256)
+            or (
+                lease.artifact_generation_sha256 is not None
+                and not _HEX.fullmatch(lease.artifact_generation_sha256)
+            )
             or not deadline <= lease.valid_until < float("inf")
             or lease.local_egress_enforced is not True
             or lease.backing_store_immutable is not True

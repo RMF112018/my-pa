@@ -208,6 +208,15 @@ accept.
     one counts-only
     `entity_proposals.run` line. It writes no identity record and never fails the
     step.
+  - the entity proposal apply step (`MY_PA_ENTITY_PROPOSALS_APPLY_ENABLED`,
+    WP-ELR-3c; default off, so accepting a binding stays intent only): every
+    `MY_PA_ENTITY_PROPOSALS_INTERVAL_SECONDS`, under its own lock
+    (`ENTITY_PROPOSAL_APPLY_LOCK_KEY`, the one `entity_proposals apply` takes),
+    one bounded pass that binds each accepted-but-unapplied constraint party
+    through Constraint Management's `update` or closes a stale proposal
+    `invalidated` (`application.entity_proposal_apply`), with one counts-only
+    `entity_proposal_apply.run` line. Attendee proposals are never applied. It
+    never fails the step.
 
   Either ingestion step polls at fixed daily slots instead of every interval
   when its `MY_PA_COMMUNICATIONS_INGEST_POLL_AT` or
@@ -284,6 +293,7 @@ from my_pa.application.constraint_signals import (
 from my_pa.application.daily_cycle import DailyCycleRunner
 from my_pa.application.embedding_sweep import IndexSweep, IndexSweepReport
 from my_pa.application.entity_links import EntityLinkPass
+from my_pa.application.entity_proposal_apply import ConstraintPartyApplyPass
 from my_pa.application.entity_proposals import DEFAULT_PROPOSAL_KINDS, EntityProposalPass
 from my_pa.application.ingestion import IngestionLifecycle, IngestRunReport
 from my_pa.application.meeting_notebook_delivery import (
@@ -308,7 +318,12 @@ from my_pa.bootstrap.communications_ingest import (
     meeting_sync_applier,
 )
 from my_pa.bootstrap.entity_links import ENTITY_LINKS_LOCK_KEY, entity_link_pass
-from my_pa.bootstrap.entity_proposals import ENTITY_PROPOSALS_LOCK_KEY, entity_proposal_pass
+from my_pa.bootstrap.entity_proposals import (
+    ENTITY_PROPOSAL_APPLY_LOCK_KEY,
+    ENTITY_PROPOSALS_LOCK_KEY,
+    entity_proposal_apply_pass,
+    entity_proposal_pass,
+)
 from my_pa.bootstrap.gateway import local_principal
 from my_pa.bootstrap.local_model import (
     gated_purge,
@@ -904,6 +919,46 @@ def entity_proposals_steps(
     ]
 
 
+def _run_entity_proposal_apply(apply: ConstraintPartyApplyPass, principal_id: str) -> bool:
+    """Run one WP-ELR-3c apply pass without ever failing the step.
+
+    Each binding is its own transaction and its own count; anything else is one
+    closed line (`entity_proposal_apply.run` with `run_failed`). An unapplied
+    accepted proposal is listed again next pass, so a failure is never a reason
+    to retry or alarm.
+    """
+    try:
+        report = apply.apply_accepted(principal_id)
+        _log_line(
+            {"event": "entity_proposal_apply.run", "counts": dict(sorted(report.counts.items()))}
+        )
+    except Exception:
+        _log_line({"event": "entity_proposal_apply.run", "counts": {"run_failed": 1}})
+    return True
+
+
+def entity_proposal_apply_steps(
+    settings: Settings, engine: Engine, principal_id: str
+) -> list[IntervalStep]:
+    """The WP-ELR-3c apply step: on only with `MY_PA_ENTITY_PROPOSALS_APPLY_ENABLED`.
+
+    Independent of the proposal step's own switch (accepted proposals can be
+    applied with filing stopped), on its own lock, at the proposal interval.
+    """
+    if not settings.entity_proposals_apply_enabled:
+        return []
+    apply = entity_proposal_apply_pass(settings, engine)
+    return [
+        IntervalStep(
+            name="entity_proposal_apply",
+            event="entity_proposal_apply",
+            lock_key=ENTITY_PROPOSAL_APPLY_LOCK_KEY,
+            interval_seconds=settings.entity_proposals_interval_seconds,
+            run_once=lambda: _run_entity_proposal_apply(apply, principal_id),
+        )
+    ]
+
+
 def prep_extraction_log_fields(report: PrepExtractionReport) -> dict[str, object]:
     """The extraction pass's one line: the judge model, the prompt version and counts.
 
@@ -1320,8 +1375,8 @@ def _run_cycles(args: argparse.Namespace) -> int:
     `MY_PA_LOCAL_MODEL_ENABLED`, `MY_PA_MEETING_NOTEBOOKS_ENABLED`,
     `MY_PA_NOTEBOOK_READS_ENABLED`, `MY_PA_NOTEBOOK_APPEND_ENABLED`,
     `MY_PA_NOTEBOOK_SUMMARY_INSERT_ENABLED`,
-    `MY_PA_STANDUP_SNAPSHOTS_ENABLED`, `MY_PA_ENTITY_LINKS_ENABLED` or
-    `MY_PA_ENTITY_PROPOSALS_ENABLED` is on. The
+    `MY_PA_STANDUP_SNAPSHOTS_ENABLED`, `MY_PA_ENTITY_LINKS_ENABLED`,
+    `MY_PA_ENTITY_PROPOSALS_ENABLED` or `MY_PA_ENTITY_PROPOSALS_APPLY_ENABLED` is on. The
     Principal is the fixed local operator (`local_principal`): every remote OAuth client row is
     constrained to it, so it owns ChatLLM's cycles and the ingested
     communications. The daily begin step goes through a minimal
@@ -1344,6 +1399,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
         or settings.entity_links_enabled
         or settings.pdi_admission_enabled
         or settings.entity_proposals_enabled
+        or settings.entity_proposals_apply_enabled
     ):
         print("plane cycles disabled")
         return 2
@@ -1425,6 +1481,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
         steps.extend(vector_index_steps(settings, engine, local_principal().principal_id))
         steps.extend(entity_links_steps(settings, engine, local_principal().principal_id))
         steps.extend(entity_proposals_steps(settings, engine, local_principal().principal_id))
+        steps.extend(entity_proposal_apply_steps(settings, engine, local_principal().principal_id))
         steps.extend(prep_extraction_steps(settings, engine, local_principal().principal_id))
         steps.extend(prep_grading_steps(settings, engine, local_principal().principal_id))
         steps.extend(prep_lessons_steps(settings, engine, local_principal().principal_id))

@@ -1,4 +1,4 @@
-# Source entity links (WP-ELR-1, WP-ELR-1b, WP-ELR-2a, WP-ELR-2b, WP-ELR-3a)
+# Source entity links (WP-ELR-1, WP-ELR-1b, WP-ELR-2a, WP-ELR-2b, WP-ELR-3a, WP-ELR-3c)
 
 **UNEXECUTED / OPERATOR-GATED.** Nothing here has been run against the canonical
 database or the NAS. Applying migration `a7e2c4b19d36` and turning the step on are
@@ -523,12 +523,11 @@ candidates behind it.
 `bind_meeting_attendee` are intent-only (`SOURCE_BINDING_PROPOSAL_KINDS`, beside
 the identity corrections in `INTENT_ONLY_PROPOSAL_KINDS`): acceptance records
 the reviewed decision (`accepted`, no `accepted_record_*`) and promotes nothing.
-**The apply path is not built in 3a.** For a party it would be a Constraint
-Management update binding the party (`party_kind = entity`); for an attendee,
-`meeting_attendees.entity_id` is platform-wide and owned by the meeting plane's
-resolution path, so it stays unwritten until that owner builds it. An open
-proposal whose row is bound, edited or removed meanwhile stays open; the apply
-step must re-check the row before writing.
+**The party apply is a separate, switched pass (ELR-3c, below).** For an
+attendee, `meeting_attendees.entity_id` is platform-wide and owned by the meeting
+plane's resolution path, so an accepted `bind_meeting_attendee` stays intent only
+until that owner builds its apply. An open proposal whose row is bound, edited
+or removed meanwhile stays open; the apply pass re-checks the row before writing.
 
 One `entity_proposals.run` line per pass carries closed counts only:
 `parties_seen`, `attendees_seen`, `attendee_rows_matched`, `candidates`,
@@ -598,3 +597,101 @@ Set the switch off and recreate the worker (or drop `meeting_attendee` from
 invalidated through `review.decide`. `alembic downgrade 02b6d8252972` restores
 the previous CHECK and refuses (`restrict_violation`) while any `bind_*`
 proposal exists; nothing else references them.
+
+## Applying accepted constraint-party bindings (ELR-3c)
+
+### What it does
+
+Accepting a `bind_constraint_party` proposal on `review.decide` is still intent
+only: the decision writes no Constraint. With
+`MY_PA_ENTITY_PROPOSALS_APPLY_ENABLED=true` a separate `cycles` step
+(`entity_proposal_apply`, own lock, every
+`MY_PA_ENTITY_PROPOSALS_INTERVAL_SECONDS`, at most
+`MY_PA_ENTITY_PROPOSALS_MAX_PER_PASS` per pass, the rest `deferred`) applies each
+accepted (`accepted` / `corrected_accepted`, the correction's payload for the
+latter) proposal that has not been applied yet
+(`application.entity_proposal_apply`). The step is independent of
+`MY_PA_ENTITY_PROPOSALS_ENABLED`: filing can be off while accepted ones apply.
+
+**The write is Constraint Management's, never ELR's.** Each proposal is one
+transaction on the Constraint unit of work: the proposal row and the Constraint
+row are locked, then the preconditions are re-checked and, if they hold,
+`ConstraintManagementService.update` replaces the one party slot (`bic` or
+`responsible`, located by `party_assignment_id`'s role and ordinal) with an
+`entity` party naming the proposal's entity, keeping the preserved wording as its
+label. It runs with `expected_version` = the locked version, actor `system`,
+idempotency key `entity-proposal-apply-<proposal_id>` and Record Event source
+`entity_proposals.apply`, so the Constraint gets what any update gets: version
++1, a revision, an `applied` receipt in `project_constraint_history`, an
+`updated` Record Event (`changed_fields` `bic` or `responsible`), and Constraint
+Management's own check that the entity is in the Principal's partition. Slot
+identities are derived from (constraint, role, ordinal), so the rewrite keeps
+every sibling slot's `party_assignment_id`. No migration, capability, profile or
+grant: the pass is an internal worker step, like the proposal pass.
+
+**Preconditions, re-checked under the locks.** In order; the first that fails is
+a closed stale reason, nothing is written to the Constraint, and the proposal is
+closed `invalidated` with `invalidated_reason = apply_stale:<reason>` (its
+`decided_by` / `decided_at` / `decision_reason` keep the reviewer's acceptance):
+
+| Reason | Meaning |
+| --- | --- |
+| `constraint_missing` | the Constraint is gone from this partition |
+| `constraint_void` | the Constraint was voided |
+| `party_missing` | the slot no longer exists |
+| `party_already_bound` | the slot already names this entity (bound by hand) |
+| `party_resolved` | the slot is no longer `unresolved` (another entity, or the Principal) |
+| `label_changed` | the slot's wording no longer hashes to the proposal's `evidence_sha256` |
+| `entity_unavailable` | the entity is gone, not `active`, or not in this partition |
+
+A stale proposal's digest stays raised, so the proposal pass never re-files it;
+if the wording changed and still names exactly one entity, the new evidence is a
+new digest and a fresh proposal is filed for review.
+
+**Idempotent.** The applied marker is the Constraint receipt under the apply key
+(no `accepted_record_*` is written: their CHECK admits only entity-plane record
+families, and widening it would be a migration). An applied proposal is not
+listed again; a pass that finds the receipt under the Constraint lock counts
+`already_applied` and writes nothing. Rejected, deferred and open proposals are
+never read.
+
+One `entity_proposal_apply.run` line per pass, closed counts only:
+`accepted_unapplied`, `applied`, `already_applied`, `not_accepted`, `deferred`,
+`apply_failed`, `lookup_failed`, `stale_<reason>` per reason above (or
+`run_failed`).
+
+### How the review plane shows it
+
+`review.list` shows an applied proposal as `accepted` (with no
+`accepted_record_id`); the binding itself is visible on the Constraint (the
+party is an entity party, its history has a `system` receipt whose idempotency
+key names the proposal). A stale one shows `invalidated`, latest disposition
+`accept`; its `invalidated_reason` (`apply_stale:<reason>`) is on the proposal
+row. `entity_proposals coverage` prints an `apply` line: `enabled` and
+`accepted_unapplied` (accepted party proposals not applied yet).
+
+### Enable (and what happens to earlier acceptances)
+
+1. `... entity_proposals coverage`: note `apply.accepted_unapplied`.
+2. Set `MY_PA_ENTITY_PROPOSALS_APPLY_ENABLED=true` on the cycles worker and
+   recreate it. Every proposal accepted while the switch was off is picked up by
+   the first passes (oldest decision first, `MAX_PER_PASS` at a time); nothing
+   needs re-deciding. One pass on demand:
+   `PYTHONPATH=src python -m my_pa.bootstrap.entity_proposals apply` (under the
+   step's lock; refuses `{"refused": "apply_disabled"}` while the switch is off,
+   so accepting stays intent only for the operator too).
+3. Check the `entity_proposal_apply.run` line and that
+   `apply.accepted_unapplied` falls to 0.
+
+### Rollback
+
+Set the switch off and recreate the worker: accepting goes back to intent only
+and nothing already applied is touched. An applied binding is undone like any
+Constraint edit, through `constraints.update` (set the party back), which is
+itself versioned and receipted; to find what the pass applied, read
+`project_constraint_history` rows whose `idempotency_key` starts
+`entity-proposal-apply-` (each names its proposal and the revision it produced).
+A proposal closed `apply_stale:*` is not reopened; if the binding is still
+wanted, bind the party through `constraints.update` or let the next proposal
+pass file a fresh proposal on new evidence.
+

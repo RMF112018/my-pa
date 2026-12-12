@@ -241,7 +241,7 @@ def _source_pair(
         )
         .order_by(signal.c.signal_id)
         .limit(1)
-        .with_for_update(read=True, nowait=True, of=(signal, linked.right))
+        .with_for_update(read=True, nowait=True, of=[signal.c.signal_id, linked.right.c.message_id])
     )
     if link is None:
         return None

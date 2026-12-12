@@ -557,6 +557,9 @@ TABLES_ABOVE: Final[frozenset[str]] = frozenset(
         "project_document_extraction_jobs",
         "project_document_extraction_attempts",
         "project_document_extraction_passages",
+        # LMO stacks durable admission and completion receipts.
+        "local_model_admission_requests",
+        "local_model_execution_receipts",
     }
 )
 

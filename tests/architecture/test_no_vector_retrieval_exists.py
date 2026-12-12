@@ -271,6 +271,13 @@ SANCTIONED_VECTOR_NAMES: Final = (
 #: adapter, which must read the runtime's `embeddings` answer field. Exact.
 SANCTIONED_VECTOR_MODULES: Final = ("src/my_pa/infrastructure/local_model/ollama.py",)
 
+#: The model policy's three existing operation vocabulary values. This admits
+#: only the exact StrEnum member declarations, never the module or a SQL name.
+_MODEL_OPERATION_ENUMS: Final = {
+    "src/my_pa/domain/modeling/local_model_policy.py": ("Task", "Role", "Modality"),
+}
+
+
 #: WP-LMR-2: the one sanctioned *retrieval* over the index, by module, with the
 #: reason it may score vectors. A module that calls `.nearest(...)` or imports the
 #: search use case is a reader; every reader is registered here, and every
@@ -420,15 +427,49 @@ def _docstring_nodes(tree: ast.Module) -> set[int]:
     return found
 
 
-def _string_literals(path: Path, *, executable_only: bool = False) -> list[tuple[int, str]]:
+def _model_operation_values(tree: ast.Module, enum_names: tuple[str, ...]) -> set[int]:
+    exempt: set[int] = set()
+    for name in enum_names:
+        definitions = [
+            node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == name
+        ]
+        if len(definitions) != 1:
+            continue
+        (definition,) = definitions
+        if len(definition.bases) != 1 or not (
+            isinstance(definition.bases[0], ast.Name) and definition.bases[0].id == "StrEnum"
+        ):
+            continue
+        declarations = [
+            item.value
+            for item in definition.body
+            if isinstance(item, ast.Assign)
+            and len(item.targets) == 1
+            and isinstance(item.targets[0], ast.Name)
+            and item.targets[0].id == "EMBEDDING"
+            and isinstance(item.value, ast.Constant)
+            and item.value.value == "embedding"
+        ]
+        if len(declarations) == 1:
+            exempt.add(id(declarations[0]))
+    return exempt
+
+
+def _string_literals(
+    path: Path,
+    *,
+    executable_only: bool = False,
+    model_operation_enums: tuple[str, ...] = (),
+) -> list[tuple[int, str]]:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    docstrings = _docstring_nodes(tree) if executable_only else set()
+    ignored = _docstring_nodes(tree) if executable_only else set()
+    ignored |= _model_operation_values(tree, model_operation_enums)
     return [
         (node.lineno, node.value)
         for node in ast.walk(tree)
         if isinstance(node, ast.Constant)
         and isinstance(node.value, str)
-        and id(node) not in docstrings
+        and id(node) not in ignored
     ]
 
 
@@ -508,7 +549,7 @@ def _ddl_bearing_files() -> tuple[Path, ...]:
     return (*_revision_files(), *support, *_modules())
 
 
-def _statement_texts(path: Path) -> list[tuple[int, str]]:
+def _statement_texts(path: Path, *, root: Path = ROOT) -> list[tuple[int, str]]:
     """Every string one file could execute, per literal and per assembly.
 
     Docstrings are excluded, and the exclusion is load-bearing in one direction
@@ -519,7 +560,11 @@ def _statement_texts(path: Path) -> list[tuple[int, str]]:
     narrowed to survive it, which is how a guard loses the word that matters. A
     docstring executes nothing, so nothing is lost by not reading them here.
     """
-    return [*_string_literals(path, executable_only=True), *_assembled_strings(path)]
+    registered_enums = _MODEL_OPERATION_ENUMS.get(path.relative_to(root).as_posix(), ())
+    return [
+        *_string_literals(path, executable_only=True, model_operation_enums=registered_enums),
+        *_assembled_strings(path),
+    ]
 
 
 def test_the_universes_this_guard_quantifies_over_are_not_empty() -> None:
@@ -678,6 +723,40 @@ def test_no_executed_statement_names_vector_machinery() -> None:
         "gates semantic retrieval behind a benchmark and a security review, and a "
         "migration is how that gate gets opened without a declaration to notice"
     )
+
+
+def test_model_operation_enum_admission_excludes_no_other_vector_statement(tmp_path: Path) -> None:
+    (relative,) = _MODEL_OPERATION_ENUMS
+    production_policy = ROOT / relative
+    production_tree = ast.parse(production_policy.read_text(encoding="utf-8"))
+    assert len(_model_operation_values(production_tree, _MODEL_OPERATION_ENUMS[relative])) == 3
+    model_policy = tmp_path / relative
+    model_policy.parent.mkdir(parents=True)
+    specimen = (
+        "from enum import StrEnum\n"
+        "class Task(StrEnum):\n"
+        "    EMBEDDING = 'embedding'\n"
+        "    OTHER = 'embedding'\n"
+        "verbatim = 'embedding'\n"
+        "ddl = 'CREATE TABLE fixture (embedding real[])'\n"
+    )
+    model_policy.write_text(specimen, encoding="utf-8")
+    misplaced = tmp_path / "other_policy.py"
+    misplaced.write_text(specimen, encoding="utf-8")
+
+    def detected(path: Path) -> list[tuple[int, str]]:
+        return sorted(
+            (lineno, statement)
+            for lineno, statement in _statement_texts(path, root=tmp_path)
+            if schema_words_in(without_sanctioned(statement))
+        )
+
+    assert detected(model_policy) == [
+        (4, "embedding"),
+        (5, "embedding"),
+        (6, "CREATE TABLE fixture (embedding real[])"),
+    ]
+    assert detected(misplaced) == [(3, "embedding"), *detected(model_policy)]
 
 
 def test_the_revision_ddl_scan_finds_each_shape_a_statement_can_be_written_in() -> None:

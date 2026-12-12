@@ -22,9 +22,13 @@ No I/O here: the port, its request and result values and its errors.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Final, Protocol
+
+from my_pa.domain.modeling.local_model_policy import Qualification, Role, RouteRequest
+from my_pa.domain.modeling.local_model_visual import ValidatedVisualInput, VisualBinding
 
 __all__ = [
     "DEFAULT_NUM_CTX",
@@ -36,6 +40,13 @@ __all__ = [
     "LocalModelError",
     "LocalModelPort",
     "LocalModelUnavailable",
+    "RoutedEmbedRequest",
+    "RoutedEmbedResult",
+    "RoutedJudgeRequest",
+    "RoutedJudgeResult",
+    "RoutedLocalModelPort",
+    "RoutedModelProvenance",
+    "RoutedOutputContract",
 ]
 
 #: The context window a judgement asks for unless the caller says otherwise.
@@ -129,3 +140,85 @@ class LocalModelPort(Protocol):
     def judge(self, request: JudgeRequest) -> JudgeResult:
         """One JSON object; raises `LocalModelUnavailable` or `LocalModelBadOutput`."""
         ...
+
+
+@dataclass(frozen=True, slots=True)
+class RoutedEmbedRequest:
+    """Owner-authorized embedding inputs in the currently permitted evidence scope."""
+
+    route: RouteRequest
+    authorization_sha256: str = field(repr=False)
+    deadline: float
+    texts: tuple[str, ...] = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class RoutedJudgeRequest:
+    """A prepared primary, support, independent or visual input. The adapter selects the model."""
+
+    route: RouteRequest
+    authorization_sha256: str = field(repr=False)
+    deadline: float
+    role: Role
+    prompt_version: str
+    system: str = field(repr=False)
+    user: str = field(repr=False)
+    image: ValidatedVisualInput | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class RoutedOutputContract:
+    """Owner-curated wire schema and local schema/evidence validator for one task profile.
+
+    The validator must check the complete output, including evidence references,
+    against the supplied prepared request. The wire schema alone is not proof
+    of validity. Neither schema nor validator is selected by model output.
+    """
+
+    output_contract: str
+    validator: str
+    schema: Mapping[str, object] = field(repr=False)
+    accepts: Callable[[RoutedJudgeRequest, Mapping[str, object]], bool] = field(repr=False)
+
+
+class RoutedModelProvenance(StrEnum):
+    """The basis on which a routed adapter established the model identity."""
+
+    UNSPECIFIED = "unspecified"
+    ATTESTED = "attested"
+    STOCK_OBSERVED = "stock_observed"
+
+
+@dataclass(frozen=True, slots=True)
+class RoutedEmbedResult:
+    result: EmbedResult
+    qualification: Qualification
+    provenance: RoutedModelProvenance = RoutedModelProvenance.UNSPECIFIED
+
+
+@dataclass(frozen=True, slots=True)
+class RoutedJudgeResult:
+    result: JudgeResult
+    qualification: Qualification
+    provenance: RoutedModelProvenance = RoutedModelProvenance.UNSPECIFIED
+
+
+class RoutedLocalModelPort(Protocol):
+    """Opt-in active calls with an explicit serving identity basis.
+
+    The caller resolves rights, supplies the current authorization fingerprint,
+    and carries its absolute monotonic deadline through queueing and execution.
+    A failed or unavailable routed request does not cause a legacy call.
+    """
+
+    def embed_routed(
+        self, request: RoutedEmbedRequest, *, current_authorization_sha256: str | None
+    ) -> RoutedEmbedResult: ...
+
+    def judge_routed(
+        self,
+        request: RoutedJudgeRequest,
+        *,
+        current_authorization_sha256: str | None,
+        current_visual_binding: VisualBinding | None = None,
+    ) -> RoutedJudgeResult: ...

@@ -903,6 +903,13 @@ VERIFIED_CALLER_STATEMENTS: Final = {
     "domain/context/prepared.py": (("item", "principal_id"),),
     "domain/context/run.py": (("item", "principal_id"),),
     "domain/modeling/gate.py": (("item", "principal_id"),),
+    # The visual validator refuses a malformed ID or one that differs from the
+    # current owner binding before examining or returning any image bytes.
+    "domain/modeling/local_model_visual.py": (
+        ("current", "principal_id"),
+        ("presented", "principal_id"),
+        ("value", "principal_id"),
+    ),
     # PC-CM-IMP-WP01: `validate_publish_completeness` compares the Draft's
     # stored partition with the Category's and refuses a mismatch, so a Publish
     # can never bind a Constraint to a Category from another Principal. Both

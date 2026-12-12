@@ -100,6 +100,9 @@ DECLARATIONS: Final = PACKAGE / "infrastructure" / "persistence" / "tables.py"
 #: that query — it names `capture_versions` to read that owner and nothing else.
 REACHED_THROUGH_THE_GUARD: Final = frozenset(
     {
+        # The LMO constraint source gateway grounds both source rows and the
+        # title linkage in the authenticated owner-supplied processing grant.
+        "bootstrap/constraint_local_model.py",
         "infrastructure/jobs/capture_pipeline.py",
         # WP-03's re-enrichment plane, and the same shape as the line above it:
         # it derives the Principal from the *stored* work row it holds the
@@ -568,6 +571,7 @@ QUARANTINED: Final = {
 #: for every statement it builds over a partitioned table.
 STATEMENT_LEVEL: Final = frozenset(
     {
+        "bootstrap/constraint_local_model.py",
         "infrastructure/persistence/entity.py",
         # The same plane's governed write path (`WP-RI-A-02`), separated from the
         # module above because a guarded write is a transaction rather than a
@@ -2712,6 +2716,47 @@ def test_the_job_statement_scan_reports_a_statement_that_really_is_unscoped() ->
     assert guarded == 4
 
 
+def _unguarded_constraint_owner_queries(tree: ast.Module) -> tuple[int, list[int]]:
+    """Check every statement dispatched by the constraint owner source adapter."""
+    aliases = {
+        "message": "messages",
+        "messages": "messages",
+        "constraint": "constraints",
+        "constraints": "constraints",
+    }
+    checked = 0
+    unguarded = []
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"execute", "scalar", "scalars"}
+            and node.args
+        ):
+            continue
+        checked += 1
+        statement = node.args[0]
+        required = {
+            aliases[part.id]
+            for part in ast.walk(statement)
+            if isinstance(part, ast.Name) and part.id in aliases
+        }
+        if not required or not required <= _tables_the_guard_reaches(statement):
+            unguarded.append(node.lineno)
+    return checked, unguarded
+
+
+def test_each_constraint_owner_query_reaches_the_authenticated_partition() -> None:
+    source = (PACKAGE / "bootstrap" / "constraint_local_model.py").read_text("utf-8")
+    assert _unguarded_constraint_owner_queries(ast.parse(source)) == (3, [])
+
+    # Removing the constraint predicate must be detected even though the other
+    # two statements in the same function still use the principal guard.
+    unsafe = source.replace("partition_criterion(constraints, context),", "", 1)
+    checked, unguarded = _unguarded_constraint_owner_queries(ast.parse(unsafe))
+    assert checked == 3 and len(unguarded) == 1
+
+
 def test_every_guarded_module_is_checked_per_statement_or_registered_as_not() -> None:
     """The other half of C-3: which guarded modules got the stronger check.
 
@@ -2736,6 +2781,7 @@ def test_every_guarded_module_is_checked_per_statement_or_registered_as_not() ->
     assert (
         frozenset(
             {
+                "bootstrap/constraint_local_model.py",
                 "infrastructure/persistence/jobs.py",
                 "infrastructure/persistence/knowledge.py",
                 "infrastructure/persistence/managed_documents.py",

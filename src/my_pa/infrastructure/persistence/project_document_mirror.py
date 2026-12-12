@@ -248,7 +248,7 @@ class SqlProjectDocumentMirrorStore(SqlProjectDocumentStore):
             )
             self._fresh_state(principal_id, record.project_id, record.drive_id, now)
             return False
-        decisive = any(getattr(old, key) != values[key] for key in _DECISIVE)
+        decisive = any(old._mapping[key] != values[key] for key in _DECISIVE)
         refreshed = {
             key: value
             for key, value in values.items()
@@ -657,7 +657,7 @@ class SqlProjectDocumentMirrorStore(SqlProjectDocumentStore):
             }
             old = existing.get(decision.item_id)
             if old is not None:
-                if all(getattr(old, key) == values[key] for key in _DECIDED):
+                if all(old._mapping[key] == values[key] for key in _DECIDED):
                     continue
                 if old.status == values["status"]:
                     values["status_since"] = old.status_since

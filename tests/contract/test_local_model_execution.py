@@ -31,6 +31,7 @@ from my_pa.contracts.local_model import (
     RoutedJudgeResult,
 )
 from my_pa.domain.common.classification import Classification
+from my_pa.domain.identity.principal import Principal, PrincipalKind
 from my_pa.domain.modeling.local_model_evidence import (
     VALIDATOR_VERSION,
     AuthorizedEvidenceUnit,
@@ -94,7 +95,7 @@ def _plan(
         frozenset({Trigger.MATERIAL}),
     )
     return LocalReviewRequest(
-        _PRINCIPAL,
+        Principal(_PRINCIPAL, PrincipalKind.OPERATOR, authenticated=True),
         current.authorization_sha256,
         route,
         monotonic() + 10,

@@ -74,6 +74,16 @@ class ExecutionIdentity:
     schema_sha256: str
     payload_sha256: str
 
+    def matches_principal(self, principal_id: str) -> bool:
+        """Check this intent against the authenticated owner's partition."""
+        return self.principal_id == principal_id
+
+    def partition_key(self) -> str:
+        """Return a validated key component, which alone grants no source rights."""
+        if not _is_principal(self.principal_id):
+            raise ExecutionIdentityError(IdentityRejection.INVALID_PROVENANCE)
+        return self.principal_id
+
 
 @dataclass(frozen=True, slots=True)
 class ExecutionKeys:
@@ -96,7 +106,7 @@ def _is_principal(value: str) -> bool:
 
 def _validate_input(
     identity: ExecutionIdentity, *, current_authorization_sha256: str | None, attempt_id: str
-) -> None:
+) -> str:
     if type(identity) is not ExecutionIdentity:
         raise ExecutionIdentityError(IdentityRejection.INVALID_PROVENANCE)
     request = identity.request
@@ -108,8 +118,7 @@ def _validate_input(
         or identity.authorization_sha256 != current_authorization_sha256
     ):
         raise ExecutionIdentityError(IdentityRejection.AUTHORIZATION_MISMATCH)
-    if not _is_principal(identity.principal_id):
-        raise ExecutionIdentityError(IdentityRejection.INVALID_PROVENANCE)
+    principal_id = identity.partition_key()
 
     if (
         type(identity.role) is not Role
@@ -137,6 +146,7 @@ def _validate_input(
         )
     ):
         raise ExecutionIdentityError(IdentityRejection.INVALID_PROVENANCE)
+    return principal_id
 
 
 def _validate_model(identity: ExecutionIdentity) -> None:
@@ -190,7 +200,7 @@ def derive_execution_keys(
     own attempt ID. The caller verifies paired model-family independence before
     requesting review. Recompute with current rights before comparing result keys.
     """
-    _validate_input(
+    principal_id = _validate_input(
         identity, current_authorization_sha256=current_authorization_sha256, attempt_id=attempt_id
     )
     _validate_model(identity)
@@ -200,7 +210,7 @@ def derive_execution_keys(
         {
             "version": KEY_VERSION,
             "kind": "result",
-            "principal": identity.principal_id,
+            "principal": principal_id,
             "authorization": identity.authorization_sha256,
             "task": profile.task.value,
             "profile": profile.revision,

@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from urllib.request import OpenerDirector, Request
 
 import pytest
-from sqlalchemy import Connection, Engine, func, insert, select, update
+from sqlalchemy import Connection, Engine, event, func, insert, select, update
 from sqlalchemy.pool import QueuePool
 
 from my_pa.application.constraint_semantic_signals import ConstraintReviewPlan, ConstraintReviewSeed
@@ -30,6 +30,7 @@ from my_pa.bootstrap.constraint_local_model import (
     stock_constraint_review_resolver,
 )
 from my_pa.contracts.local_model import RoutedModelProvenance, RoutedOutputContract
+from my_pa.domain.identity.principal import Principal, PrincipalKind
 from my_pa.domain.modeling.local_model_admission import (
     AdmissionPolicy,
     Capacity,
@@ -47,17 +48,17 @@ from my_pa.infrastructure.persistence.local_model_execution_receipts import (
     DomainResultReference,
 )
 from tests.contract.test_local_model_execution import _policy
-from tests.database.test_constraint_local_model_composition import (
+from tests.database.local_model_constraint_fixtures import (
     _CONSTRAINTS,
     _GRANTS,
     _MESSAGES,
     _SEALS,
     _seed,
 )
-from tests.database.test_constraint_local_model_composition import (
+from tests.database.local_model_constraint_fixtures import (
     broker_engine as broker_engine,
 )
-from tests.database.test_constraint_local_model_composition import (
+from tests.database.local_model_constraint_fixtures import (
     composition_engine as composition_engine,
 )
 from tests.database.test_local_model_admission_broker import _WINDOW
@@ -67,7 +68,17 @@ from tests.unit.test_local_model_typed_adapter import _response
 pytestmark = pytest.mark.database
 
 
-@pytest.mark.parametrize("scenario", ["reusable", "revoked-at-release", "owner-write-mismatch"])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "reusable",
+        "revoked-at-release",
+        "owner-write-mismatch",
+        "no-processing-grant",
+        "wrong-owner-principal",
+        "unauthenticated-owner-principal",
+    ],
+)
 def test_stock_constraint_review_owner_scope_and_atomic_reuse(
     composition_engine: Engine, scenario: str
 ) -> None:
@@ -75,10 +86,18 @@ def test_stock_constraint_review_owner_scope_and_atomic_reuse(
     with engine.begin() as connection:
         approval = _seed(connection, "stock-" + scenario)
     seed = approval.binding.seed
+    if scenario == "wrong-owner-principal":
+        approval = replace(
+            approval,
+            principal=Principal("prn_OtherOwner", PrincipalKind.OPERATOR, authenticated=True),
+        )
+    elif scenario == "unauthenticated-owner-principal":
+        approval = replace(approval, principal=replace(approval.principal, authenticated=False))
     host_id = "stock-constraint-" + scenario
     policy = _policy()
     task = policy.profiles[Task.SUBSTANTIVE_JUDGMENT]
     posts: list[tuple[str, list[dict[str, object]]]] = []
+    stock_requests: list[str] = []
     sealed: dict[str, SealedReviewResult] = {}
 
     class StockFixture:
@@ -86,6 +105,7 @@ def test_stock_constraint_review_owner_scope_and_atomic_reuse(
             assert timeout > 0
             assert cast(QueuePool, engine.pool).checkedout() == 0
             path = urlsplit(request.full_url).path
+            stock_requests.append(path)
             if path == "/api/version":
                 reply: dict[str, object] = {"version": "0.24.0"}
             elif path == "/api/status":
@@ -210,6 +230,31 @@ def test_stock_constraint_review_owner_scope_and_atomic_reuse(
             window_ms=_WINDOW,
             timeout_s=3.0,
         )
+
+    if scenario == "no-processing-grant":
+        with engine.begin() as connection:
+            connection.execute(_GRANTS.delete().where(_GRANTS.c.principal == seed.principal_id))
+
+    if scenario in {
+        "no-processing-grant",
+        "wrong-owner-principal",
+        "unauthenticated-owner-principal",
+    }:
+        authority_queries: list[str] = []
+
+        def record_sql(
+            _connection: object, _cursor: object, statement: str, *_rest: object
+        ) -> None:
+            authority_queries.append(statement)
+
+        event.listen(engine, "before_cursor_execute", record_sql)
+        try:
+            assert resolver()(seed, monotonic() + 20) is None
+        finally:
+            event.remove(engine, "before_cursor_execute", record_sql)
+        assert len(authority_queries) == 1 and _GRANTS.name in authority_queries[0]
+        assert not stock_requests and not sealed
+        return
 
     plan = resolver()(seed, monotonic() + 20)
     assert plan is not None

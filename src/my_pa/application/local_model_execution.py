@@ -16,7 +16,7 @@ from my_pa.contracts.local_model import (
     RoutedJudgeResult,
     RoutedModelProvenance,
 )
-from my_pa.domain.common.identifiers import IdKind, InvalidIdentifierError, validate_identifier
+from my_pa.domain.identity.principal import Principal
 from my_pa.domain.modeling.local_model_evidence import (
     VALIDATOR_VERSION,
     AuthorizedEvidenceUnit,
@@ -71,7 +71,7 @@ class ReviewPrompt:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class LocalReviewRequest:
-    principal_id: str
+    principal: Principal
     authorization_sha256: str
     route: RouteRequest
     deadline: float
@@ -92,6 +92,10 @@ class CurrentReviewSource:
     authorization_sha256: str
     source: SourceScope
     units: tuple[AuthorizedEvidenceUnit, ...]
+
+    def matches_principal(self, principal_id: str) -> bool:
+        """Check the exact owner of this reread against authenticated scope."""
+        return self.principal_id == principal_id
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -214,13 +218,14 @@ def _valid_unit(unit: AuthorizedEvidenceUnit, authorization: str) -> bool:
 def _read_current(
     plan: LocalReviewRequest, effects: LocalReviewEffects
 ) -> CurrentReviewSource | None:
+    principal = plan.principal
     try:
-        current = effects.read_current_source(plan.principal_id, plan.route.source)
+        current = effects.read_current_source(principal.principal_id, plan.route.source)
     except Exception:
         return None
     if (
         type(current) is not CurrentReviewSource
-        or current.principal_id != plan.principal_id
+        or not current.matches_principal(principal.principal_id)
         or current.authorization_sha256 != plan.authorization_sha256
         or current.source != plan.route.source
         or type(current.units) is not tuple
@@ -411,8 +416,9 @@ def _attempt(
     effects: LocalReviewEffects,
 ) -> ReviewAttempt | None:
     role = selected.qualification.role
+    principal = plan.principal
     identity = ExecutionIdentity(
-        plan.principal_id,
+        principal.principal_id,
         plan.authorization_sha256,
         route,
         policy.profiles[route.profile.task].mode,
@@ -469,12 +475,11 @@ def _unavailable() -> Reconciliation:
 
 
 def _valid_plan(plan: LocalReviewRequest) -> bool:
-    try:
-        validate_identifier(plan.principal_id, IdKind.PRINCIPAL)
-    except InvalidIdentifierError:
-        return False
+    principal = plan.principal
     return (
-        type(plan.deadline) is float
+        type(principal) is Principal
+        and principal.may_hold_authority
+        and type(plan.deadline) is float
         and math.isfinite(plan.deadline)
         and plan.deadline > monotonic()
         and _matches(plan.authorization_sha256, _SHA256)
@@ -506,7 +511,7 @@ def execute_local_review(
         plan.route,
         remaining_ms=min(plan.route.remaining_ms, int((plan.deadline - monotonic()) * 1000)),
     )
-    decision = policy.decide(route)
+    decision = policy.decide(route_request=route)
     if (
         decision.status is not Status.ROUTED
         or decision.selected is None

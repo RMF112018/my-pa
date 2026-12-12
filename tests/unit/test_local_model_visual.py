@@ -224,3 +224,15 @@ def test_results_and_diagnostics_hide_payload_and_source_ids() -> None:
         )
     assert invalid_marker.decode() not in repr(err.value)
     assert exact.source_id not in repr(err.value)
+
+
+def test_presented_principal_cannot_override_current_owner() -> None:
+    presented = replace(_BINDING, principal_id="other-owner")
+    with pytest.raises(VisualValidationError) as error:
+        validate_local_model_visual(
+            b"",
+            mime="image/png",
+            presented=presented,
+            current=_BINDING,
+        )
+    assert error.value.reason is VisualRejection.AUTHORIZATION_MISMATCH

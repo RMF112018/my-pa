@@ -38,6 +38,7 @@ from my_pa.contracts.local_model import (
     RoutedOutputContract,
 )
 from my_pa.domain.common.classification import Classification
+from my_pa.domain.identity.principal import Principal
 from my_pa.domain.modeling.local_model_admission import (
     AdmissionPolicy,
     HostState,
@@ -57,12 +58,11 @@ from my_pa.domain.modeling.local_model_policy import (
     Task,
     Trigger,
 )
-from my_pa.infrastructure.local_model.admitted_ollama import (
+from my_pa.infrastructure.local_model.admitted_stock_ollama import (
     _STOCK_ROUTER_PREFIX,
     AdmittedJudgment,
-    AdmittedOllama,
+    AdmittedStockOllama,
 )
-from my_pa.infrastructure.local_model.admitted_stock_ollama import AdmittedStockOllama
 from my_pa.infrastructure.local_model.ollama_stock import StockOllamaTransport
 from my_pa.infrastructure.persistence.constraint_signals import _OPEN_STATES, _linking_signals
 from my_pa.infrastructure.persistence.local_model_admission import (
@@ -78,6 +78,11 @@ from my_pa.infrastructure.persistence.local_model_execution_receipts import (
     ReceiptRejection,
     find_completed_local_model_result,
 )
+from my_pa.infrastructure.persistence.principal_scope import (
+    PrincipalContext,
+    capture_context,
+    partition_criterion,
+)
 from my_pa.infrastructure.persistence.tables import communication_messages, project_constraints
 
 _SHA256 = re.compile(r"[a-f0-9]{64}")
@@ -92,6 +97,7 @@ class ConstraintPairGrant:
     binding: ConstraintReviewBinding
     authorization_sha256: str
     classification: Classification
+    principal: Principal
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,7 +137,7 @@ class ConstraintReviewOwner:
     A writer binds every field using `constraint_review_receipt_digest`.
     """
 
-    grant: Callable[[Connection, ConstraintReviewSeed], ConstraintPairGrant | None]
+    read_grant: Callable[[Connection, ConstraintReviewSeed], ConstraintPairGrant | None]
     read: Callable[
         [Connection, ConstraintReviewSeed, DomainResultReference], SealedReviewResult | None
     ]
@@ -170,8 +176,8 @@ def _source_pair(
     connection: Connection,
     seed: ConstraintReviewSeed,
     owner: ConstraintReviewOwner,
-) -> tuple[ConstraintReviewBinding, CurrentReviewSource] | None:
-    grant = owner.grant(connection, seed)
+) -> tuple[Principal, PrincipalContext, ConstraintReviewBinding, CurrentReviewSource] | None:
+    grant = owner.read_grant(connection, seed)
     if (
         type(grant) is not ConstraintPairGrant
         or type(grant.binding) is not ConstraintReviewBinding
@@ -182,6 +188,14 @@ def _source_pair(
         or not connection.in_transaction()
     ):
         return None
+    principal = grant.principal
+    if (
+        type(principal) is not Principal
+        or not principal.may_hold_authority
+        or not seed.matches_principal(principal.principal_id)
+    ):
+        return None
+    context = capture_context(principal.principal_id)
     messages = communication_messages
     constraints = project_constraints
     message = messages.c
@@ -198,7 +212,7 @@ def _source_pair(
             message.text_record_ordinal,
         )
         .where(
-            message.principal_id == seed.principal_id,
+            partition_criterion(messages, context),
             message.message_id == seed.message_id,
             message.search_text_sha256 == seed.scan_digest,
             message.search_text.is_not(None),
@@ -217,7 +231,7 @@ def _source_pair(
             constraint.lifecycle_state,
         )
         .where(
-            constraint.principal_id == seed.principal_id,
+            partition_criterion(constraints, context),
             constraint.constraint_id == seed.constraint_id,
             constraint.project_id == seed.project_id,
             constraint.lifecycle_state.in_(_OPEN_STATES),
@@ -235,7 +249,7 @@ def _source_pair(
         select(signal.c.signal_id)
         .select_from(messages.join(linked, predicate))
         .where(
-            message.principal_id == seed.principal_id,
+            partition_criterion(messages, context),
             message.message_id == seed.message_id,
             signal.c.project_id == seed.project_id,
         )
@@ -275,14 +289,18 @@ def _source_pair(
     if binding != grant.binding:
         return None
     authorization = grant.authorization_sha256
-    return binding, CurrentReviewSource(
-        seed.principal_id,
-        authorization,
-        SourceScope(SourceKind.CONSTRAINT, grant.classification),
-        (
-            AuthorizedEvidenceUnit("message", mail_identity, authorization, mail_bytes),
-            AuthorizedEvidenceUnit(
-                "constraint", constraint_identity, authorization, constraint_bytes
+    return (
+        principal,
+        binding,
+        CurrentReviewSource(
+            principal.principal_id,
+            authorization,
+            SourceScope(SourceKind.CONSTRAINT, grant.classification),
+            (
+                AuthorizedEvidenceUnit("message", mail_identity, authorization, mail_bytes),
+                AuthorizedEvidenceUnit(
+                    "constraint", constraint_identity, authorization, constraint_bytes
+                ),
             ),
         ),
     )
@@ -291,7 +309,7 @@ def _source_pair(
 def constraint_review_resolver(
     engine: Engine,
     broker: SqlLocalModelAdmissionBroker,
-    runner: AdmittedOllama | AdmittedStockOllama,
+    runner: AdmittedStockOllama,
     *,
     owner: ConstraintReviewOwner,
     profile: ConstraintReviewProfile,
@@ -311,18 +329,14 @@ def constraint_review_resolver(
     ):
         raise ValueError("constraint_review_profile_unavailable")
     schema_sha256 = hashlib.sha256(_canonical(dict(profile.output.schema))).hexdigest()
-    stock = isinstance(runner, AdmittedStockOllama)
-    router_revision = profile.router_revision
-    if stock:
-        if type(router_revision) is not str or not _ROUTER_REVISION.fullmatch(router_revision):
-            raise ValueError("constraint_review_profile_unavailable")
-        # Result keys include this revision. Keep stock-observed outcomes out of
-        # the attested cache even when role, prompt, model and source all match.
-        router_revision = (
-            _STOCK_ROUTER_PREFIX + hashlib.sha256(router_revision.encode("ascii")).hexdigest()
-        )
-    elif type(router_revision) is str and router_revision.startswith(_STOCK_ROUTER_PREFIX):
+    if type(profile.router_revision) is not str or not _ROUTER_REVISION.fullmatch(
+        profile.router_revision
+    ):
         raise ValueError("constraint_review_profile_unavailable")
+    # Keep observed results distinct from historical attested results.
+    router_revision = (
+        _STOCK_ROUTER_PREFIX + hashlib.sha256(profile.router_revision.encode("ascii")).hexdigest()
+    )
 
     def resolve(seed: ConstraintReviewSeed, deadline: float) -> ConstraintReviewPlan | None:
         if type(deadline) is not float or not math.isfinite(deadline) or deadline <= monotonic():
@@ -336,7 +350,7 @@ def constraint_review_resolver(
         remaining_ms = min(configured.max_latency_ms, int((deadline - monotonic()) * 1000))
         if initial is None or remaining_ms <= 0:
             return None
-        binding, source = initial
+        principal, context, binding, source = initial
         route = RouteRequest(
             profile.profile,
             source.source,
@@ -346,10 +360,10 @@ def constraint_review_resolver(
             remaining_ms,
             frozenset({Trigger.MATERIAL}),
         )
-        if profile.policy.decide(route).status is not Status.ROUTED:
+        if profile.policy.decide(route_request=route).status is not Status.ROUTED:
             return None
         request = LocalReviewRequest(
-            seed.principal_id,
+            principal,
             source.authorization_sha256,
             route,
             deadline,
@@ -372,7 +386,7 @@ def constraint_review_resolver(
                 return binding if current_source(connection) is not None else None
 
         def read_source(principal_id: str, scope: SourceScope) -> CurrentReviewSource | None:
-            if (principal_id, scope) != (source.principal_id, source.source):
+            if principal_id != principal.principal_id or scope != source.source:
                 return None
             with engine.begin() as connection:
                 return current_source(connection)
@@ -382,7 +396,7 @@ def constraint_review_resolver(
         ) -> CurrentExecutionScope | None:
             if (
                 current_source(connection) is None
-                or identity.principal_id != source.principal_id
+                or not identity.matches_principal(principal.principal_id)
                 or identity.authorization_sha256 != source.authorization_sha256
                 or identity.request.evidence_digest != route.evidence_digest
                 or identity.request.source != route.source
@@ -390,7 +404,7 @@ def constraint_review_resolver(
             ):
                 return None
             return CurrentExecutionScope(
-                source.principal_id,
+                context,
                 source.authorization_sha256,
                 route.evidence_digest,
                 route.profile,
@@ -406,7 +420,7 @@ def constraint_review_resolver(
             if (
                 type(result) is not SealedReviewResult
                 or result.result_key != execution.keys.result_key
-                or (stock and result.provenance is not RoutedModelProvenance.STOCK_OBSERVED)
+                or result.provenance is not RoutedModelProvenance.STOCK_OBSERVED
                 or constraint_review_receipt_digest(result) != reference.content_sha256
             ):
                 return None
@@ -508,7 +522,7 @@ def constraint_review_resolver(
                     read_sealed(active, ref, execution) is not None
                 ),
             ) as admitted:
-                if stock and admitted.output.provenance is not RoutedModelProvenance.STOCK_OBSERVED:
+                if admitted.output.provenance is not RoutedModelProvenance.STOCK_OBSERVED:
                     raise LocalModelUnavailable("constraint_review_stock_provenance_unavailable")
                 open_attempt = execution, admitted
                 try:

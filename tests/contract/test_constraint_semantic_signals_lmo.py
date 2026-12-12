@@ -51,6 +51,7 @@ from my_pa.application.local_model_execution import (
 from my_pa.bootstrap import local_model as local_model_bootstrap
 from my_pa.bootstrap.settings import Settings
 from my_pa.contracts.local_model import RoutedJudgeRequest, RoutedJudgeResult
+from my_pa.domain.identity.principal import Principal, PrincipalKind
 from my_pa.domain.modeling.local_model_evidence import (
     AuthorizedEvidenceUnit,
     EvidenceCitation,
@@ -182,7 +183,11 @@ class _Review:
 
         return ConstraintReviewPlan(
             binding,
-            replace(_plan(source), principal_id=PRINCIPAL, deadline=deadline + 60),
+            replace(
+                _plan(source),
+                principal=Principal(PRINCIPAL, PrincipalKind.OPERATOR, authenticated=True),
+                deadline=deadline + 60,
+            ),
             _policy(),
             effects,
             current_binding,

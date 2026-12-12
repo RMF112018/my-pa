@@ -55,11 +55,14 @@ def run_stock_advisory_review(
         nonlocal dispatch_allowed
         if not dispatch_allowed:
             raise LocalModelUnavailable("stock_advisory_batch_interrupted")
-        principal_id = execution.identity.principal_id
+        principal = request.principal
+        principal_id = principal.principal_id
+        if not execution.identity.matches_principal(principal_id):
+            raise LocalModelUnavailable("stock_advisory_scope_unavailable")
         source = read_current_source(principal_id, wire.route.source)
         if (
             type(source) is not CurrentReviewSource
-            or source.principal_id != principal_id
+            or not source.matches_principal(principal_id)
             or source.source != wire.route.source
             or source.authorization_sha256 != wire.authorization_sha256
             or review_evidence_digest(source.units) != wire.route.evidence_digest

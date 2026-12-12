@@ -86,6 +86,7 @@ from my_pa.contracts.local_model import (
 )
 from my_pa.domain.common.identifiers import IdKind, validate_identifier
 from my_pa.domain.common.time import utc_now
+from my_pa.domain.identity.principal import Principal
 from my_pa.domain.modeling.local_model_evidence import AuthorizedEvidenceUnit, EvidenceUnitIdentity
 from my_pa.domain.modeling.local_model_policy import (
     Authority,
@@ -307,6 +308,10 @@ class ConstraintReviewSeed:
     scan_digest: str
     constraint_id: str
 
+    def matches_principal(self, principal_id: str) -> bool:
+        """Check the seed's partition against the current sweep or grant."""
+        return self.principal_id == principal_id
+
 
 @dataclass(frozen=True, slots=True, repr=False)
 class ConstraintReviewBinding:
@@ -463,7 +468,7 @@ class SemanticSignalSweep:
             counts["model_unavailable"] += 1
             return self._report(counts)
         if review_seeds:
-            self._review(review_seeds[0], deadline)
+            self._review(principal_id, review_seeds[0], deadline)
         return self._report(counts)
 
     def _report(self, counts: Counter[str]) -> SemanticSignalReport:
@@ -584,7 +589,7 @@ class SemanticSignalSweep:
                 )
         return True
 
-    def _review(self, seed: ConstraintReviewSeed, deadline: float) -> None:
+    def _review(self, principal_id: str, seed: ConstraintReviewSeed, deadline: float) -> None:
         """Run one advisory review after the legacy writes, within the sweep deadline."""
         resolver = self._resolve_constraint_review
         if resolver is None:
@@ -592,7 +597,9 @@ class SemanticSignalSweep:
         try:
             if self._monotonic() >= deadline:
                 return
-            validate_identifier(seed.principal_id, IdKind.PRINCIPAL)
+            validate_identifier(principal_id, IdKind.PRINCIPAL)
+            if not seed.matches_principal(principal_id):
+                return
             validate_identifier(seed.project_id, IdKind.PROJECT)
             validate_identifier(seed.message_id, IdKind.COMMUNICATION_MESSAGE)
             validate_identifier(seed.constraint_id, IdKind.PROJECT_CONSTRAINT)
@@ -779,6 +786,9 @@ class SemanticSignalSweep:
 
 def _valid_review(approved: ConstraintReviewPlan, seed: ConstraintReviewSeed) -> bool:
     binding, request = approved.binding, approved.request
+    if type(request) is not LocalReviewRequest:
+        return False
+    principal = request.principal
     return (
         type(binding) is ConstraintReviewBinding
         and binding.seed == seed
@@ -786,8 +796,9 @@ def _valid_review(approved: ConstraintReviewPlan, seed: ConstraintReviewSeed) ->
         and type(binding.constraint) is EvidenceUnitIdentity
         and binding.message.source_id == seed.message_id
         and binding.constraint.source_id == seed.constraint_id
-        and type(request) is LocalReviewRequest
-        and request.principal_id == seed.principal_id
+        and type(principal) is Principal
+        and principal.may_hold_authority
+        and seed.matches_principal(principal.principal_id)
         and request.route.source.kind is SourceKind.CONSTRAINT
         and request.route.authority is Authority.PERMITTED
         and Trigger.MATERIAL in request.route.triggers

@@ -23,10 +23,11 @@ and method), by deterministic rules only (`domain.search.mail_project_links`):
 | `title_rule` | 2 | an undismissed title-rule `match` signal of the Project on the message or another message of its conversation (exactly `_linking_signals`) | `sig:<signal id>` |
 | `number_body` | 2 | the stored, body-derived `search_text` holds the token (quoted history, so below the subject) | `tok:...` |
 | `participant` | 3 | a sender or recipient, other than the owner's own addresses, with a current participation in the Project (exactly `_participant_projects`) | `ppt:<participation id>` |
-| `conversation` | 4 | a message no rule above links inherits the Project of the other messages of its conversation, only when all their links name one Project; disagreement propagates nothing (`conflicted`) | `msg:<source message id>` |
+| `conversation` | 4 | a message no rule above links inherits the Project of the other messages of its conversation, only from their tier 1-2 links (number and title rules; a lone participant link never stamps a thread) and only when those name one Project; disagreement propagates nothing (`conflicted`) | `msg:<source message id>` |
 
 A number token is a Project's `project_number`, or an alias shaped like one (4-64
-letters, digits, `.` or `-`, at least one digit). Name aliases ("Residences") are
+letters, digits, `.` or `-`, at least one digit; a digits-only token needs at least
+6 digits, so a year or count such as `2025` or `1000` is never one). Name aliases ("Residences") are
 never matched. A token two Projects claim is dropped (`tokens_ambiguous`). The
 boundary is "no letter or digit immediately before or after", so `N30260` never
 matches inside `N302602` and `N302602` matches in `N302602-01` and `file_N302602.pdf`.
@@ -39,14 +40,28 @@ consumers are unchanged.
 **Chunk Project.** A mail chunk's `project_id` is the one Project of the message's
 strongest deterministic tier, else NULL (two Projects at that tier: ambiguous,
 never guessed). The index reader (`embedding_chunks._messages`) computes it, and
-the pass rewrites stale chunks **in place** (`SqlChunkRepository.refresh_message_projects`):
+the pass sets the chunks of each message it examines **in place**
+(`SqlChunkRepository.set_message_projects`, only chunks whose value differs):
 `project_id` is not part of a message's `source_version`, so nothing is ever
 re-embedded by a link change.
 
-**Project filter.** `knowledge.semantic_search` with `project_id` now also
-admits a mail chunk whose message has *any* deterministic link to that Project
-(an `EXISTS` on the link table), so multi-project mail is found under each of its
-Projects. Every other kind still filters on its own column.
+**Project filter.** `knowledge.semantic_search` with `project_id` (`nearest`) and
+`nearest_sources` with `project_ids` now also admit a mail chunk whose message
+has *any* deterministic link to one of those Projects (an `EXISTS` on the link
+table), so multi-project mail is found under each of its Projects. Every other
+kind still filters on its own column. `nearest_sources`' only caller today (the
+semantic Constraint sweep) reads `constraint` chunks only, so its answers do not
+change.
+
+**Bounded work.** A pass walks the mail in message-id order from where the
+previous pass stopped, one key range of at most 500 messages per transaction,
+until `MY_PA_MAIL_PROJECT_LINKS_MAX_PER_PASS` messages are examined or the last
+message is reached (`sweep_completed`). Every statement reads one range and the
+other messages of its conversations, never the whole mailbox, so each stays far
+below the cycles plane's 30 s statement timeout; a range commits on its own, and a
+failed range is retried by the next pass. The cursor lives in the step's process:
+a restart begins a new sweep from the first message (derived rows, so only work
+is repeated).
 
 The step writes only `communication_project_links` and the mail chunks'
 `project_id`. Its log line and the CLI print counts only.
@@ -57,20 +72,35 @@ The step writes only `communication_project_links` and the mail chunks'
 | --- | --- | --- |
 | `MY_PA_MAIL_PROJECT_LINKS_ENABLED` | `false` | the switch; needs no model |
 | `MY_PA_MAIL_PROJECT_LINKS_INTERVAL_SECONDS` | `3600` | how often the step runs (own lock `my-pa-mail-project-links`), 60..86400 |
-| `MY_PA_MAIL_PROJECT_LINKS_MAX_PER_PASS` | `20000` | the most link-row changes one pass writes, and separately the most messages whose chunks it rewrites; the rest is `deferred` / `chunks_deferred` |
+| `MY_PA_MAIL_PROJECT_LINKS_MAX_PER_PASS` | `5000` | the most messages one pass examines (its work budget), in key ranges of at most 500 messages, one transaction each; at the default a mailbox of about 9,500 messages is swept in two passes |
 
-A pass reads every message id and conversation of the Principal and runs two
-regular-expression scans (subject, stored text) in one transaction under the
-cycles plane's 30 s statement timeout; the CLI uses 120 s.
+The log line is `mail_project_links.run` with counts only (`messages_examined`,
+`ranges`, `sweep_completed`, `inserted`, `updated`, `deleted`, `chunks_updated`,
+the derivation's counts). A failure adds `"stage"` (`tokens`, `range` or `step`)
+and `"error"`: the exception's class name only (for a database failure the
+driver's class, e.g. `QueryCanceled` for a statement timeout), never a message.
+The same class name pass after pass is the signal to investigate.
 
-## 3. Enable
+## 3. Deploy order and enable
+
+**Hard requirement: migration `5d3a9c7e1b42` before the image.** From this image
+on, the vector index's mail reader (`embedding_chunks._messages`, used by the
+index sweep and by every search snippet) and the Project filter of
+`knowledge.semantic_search` read `knowledge.communication_project_links`,
+whether or not the step is enabled. An image started against a database without
+the table fails those reads with
+`psycopg.errors.UndefinedTable: relation "knowledge.communication_project_links" does not exist`
+(SQLSTATE `42P01`): the vector index step logs a failed sweep and mail
+search/snippets refuse. There is no runtime switch around it; apply the
+migration first, as every release does.
 
 1. Back up, then apply migration `5d3a9c7e1b42` (revises `2f7152aa90da`; additive:
-   one new table, nothing existing altered).
+   one new table, nothing existing altered). Then deploy the image.
 2. Backfill under the step's lock:
-   `PYTHONPATH=src python -m my_pa.bootstrap.mail_project_links run`, repeated
-   until `deferred` and `chunks_deferred` are `0`. It prints one counts line;
-   any failure is `{"refused": "run_failed"}`, a held lock `{"refused": "lock_held"}`.
+   `PYTHONPATH=src python -m my_pa.bootstrap.mail_project_links run`. One `run`
+   is one full sweep (bounded passes until `sweep_completed`); it prints the summed
+   counts, and on a failure the `stage` and `error` class and exit code 1. A held
+   lock is `{"refused": "lock_held"}`; anything else `{"refused": "run_failed"}`.
 3. Set `MY_PA_MAIL_PROJECT_LINKS_ENABLED=true` on the cycle scheduler and recreate it.
 4. Check: `PYTHONPATH=src python -m my_pa.bootstrap.mail_project_links coverage`
    prints `stored` (`rows`, `rows_<method>`, `messages_with_rows`,
@@ -87,8 +117,9 @@ cycles plane's 30 s statement timeout; the CLI uses 120 s.
   rebuilt by the next pass), then
   `UPDATE knowledge.embedding_chunks SET project_id = NULL WHERE source_kind = 'communication_message';`
   restores the pre-WP-MPL chunk column without re-embedding.
-* Schema: `alembic downgrade 2f7152aa90da` drops the table (clear the chunk column
-  first as above: the reader would otherwise fail on the missing table).
+* Schema: `alembic downgrade 2f7152aa90da` drops the table. Roll the image back
+  first (clearing the chunk column as above): a WP-MPL image fails its mail
+  reads without the table (section 3).
 
 ## 5. Extension points (phase 2, not built)
 

@@ -580,6 +580,8 @@ STACKED_ABOVE: Final[frozenset[str]] = frozenset(
         "project_document_classification_jobs",
         "project_document_classification_attempts",
         "project_document_classification_values",
+        "constraint_review_local_grants",
+        "constraint_review_advisory_seals",
     }
 )
 

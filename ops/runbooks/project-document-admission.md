@@ -338,13 +338,23 @@ used; a local `fv1_` token is never compared with an eTag.
 | `MY_PA_PDI_MIRROR_MAX_FILES_HASHED` | `200` | Files hashed per pass |
 | `MY_PA_PDI_MIRROR_MAX_BYTES_HASHED` | `2147483648` | Bytes read to hash per pass (a file larger than what is left waits) |
 | `MY_PA_PDI_MIRROR_MAX_SECONDS` | `120` | Wall clock per pass: listing stops (no binding decided that pass), a hash in progress is abandoned unrecorded |
-| `MY_PA_PDI_MIRROR_MAX_FILE_BYTES` | `4294967296` | Larger files are `unsupported` (`too_large`) |
+| `MY_PA_PDI_MIRROR_MAX_FILE_BYTES` | `4294967296` | Larger files are `unsupported` (`too_large`); a file larger than `MAX_BYTES_HASHED` is `unsupported` (`exceeds_pass_byte_budget`), never left waiting |
 | `MY_PA_PDI_MIRROR_SETTLE_SECONDS` | `300` | Hash a file only once its mtime, or its first sighting at its current version, is this old |
 
 A file unchanged since its last observation (same files-plane version token,
 which covers device, inode, size, mtime and ctime) is never hashed again. A
 file that changes while it is read (per-chunk version check, then a re-stat)
-is `unstable` and retried next pass; nothing partial is promoted.
+is `unstable`; nothing partial is promoted. Hash order: never-attempted files
+first, then unstable or unreadable retries, oldest attempt first, each at most
+once per `max(SETTLE_SECONDS, 60)` and at most `max(1, MAX_FILES_HASHED/10)` per
+pass (`hash_backing_off`, `hash_retry_capped`), so they cannot starve new files.
+
+Known and accepted: the wall clock is checked between files and between 1 MiB
+chunks, so a pass can overrun `MAX_SECONDS` by one chunk read and the closing
+database writes of the root in progress. A root whose listing is incomplete
+short-circuits: no binding is decided for it that pass (nothing is claimed
+missing from a partial listing), and reconciliation writes only the bindings
+whose decision changed.
 
 ### Operator CLI
 
@@ -371,8 +381,15 @@ $M list [--project-id PRJ]
 $M disable --project-id PRJ --drive-id DRIVE --expected-database my_pa   # revokes its bindings
 ```
 
-* A root is registered **disabled**; re-running `register` refreshes it and
-  keeps its switch. `--exclude PATTERN` (repeatable) replaces the default
+* A root is registered **disabled**. Re-running `register` with the same
+  workspace, mirror root, subroot, receipt dir, source prefix, exclusions and
+  library keeps its switch and evidence (the output reports the stored
+  `enabled`); changing any of them **disables** the root, revokes its bindings
+  (`root_reregistered`) and forgets its receipt rows, observations and state,
+  in one transaction, so re-`enable` it after the dry run. `register`,
+  `enable` and `disable` take the reconciliation step's lock and refuse
+  `lock_held` while a pass runs; a disable can never be overwritten by a pass
+  (bindings are written only while the root is still enabled, under a row lock). `--exclude PATTERN` (repeatable) replaces the default
   exclusions: `_MossAIc`, `_mypa_sync_receipts`, `_mypa_deleted`, `~$*`,
   `.~lock*`, `*.tmp`, `*.partial`, `.DS_Store`, `._*`, `Icon\r`, `desktop.ini`,
   `Thumbs.db` (any path component). The files store also omits `.my-pa`,
@@ -411,10 +428,10 @@ WP-PDI-1 `register` first), `drive_not_in_registry`, `lock_held`, `run_failed`.
 | `mirror_ahead` | Same item, the mirror holds a newer version than the INDEX | no (`unbound`) |
 | `missing_local` | The sync says it was synced (or the receipt is newer than the change) but the mirror has no file | no (`missing`) |
 | `ambiguous` | Two items or two local files map to one normalized path (NFC, rclone full-width map, case fold) | no (`unbound`) |
-| `conflict` | Same eTag with other bytes, or another item's eTag at the path | no (`unbound`) |
+| `conflict` | Same eTag, same receipt length, other bytes; or another item's eTag at the path | no (`unbound`) |
 | `revoked` | Root disabled, or the item left the active INDEX | no (`revoked`) |
 | `unsupported` | Not a regular file, hard-linked, too large, outside the registered prefix, or a non-QuickXor receipt hash | no (`unbound`) |
-| `stale` | The receipt describes other bytes than the mirror holds now | no (`unbound`) |
+| `stale` | The receipt describes other bytes than the mirror holds now (`receipt_not_local_bytes`; `receipt_newer_than_local` when the eTag matches but the receipt's length differs from the NAS copy: the NAS lags the client), or the eTag order is unknown | no (`unbound`) |
 
 Coverage (`project_documents.coverage`/`status`/`changes` →
 `original_mirror_coverage`) adds per library: `by_status`, `receipt` (`state`
@@ -425,6 +442,18 @@ Coverage (`project_documents.coverage`/`status`/`changes` →
 `failure_code`; and `missing_coverage` for every active-INDEX library without an
 enabled root. A newer receipt that is incomplete or invalid is recorded with its
 code and the last accepted receipt stays the evidence.
+
+Who sees what: the aggregate counts (`verified`, `unbound`, `conflicting`,
+`missing`, `by_status`) are ungated, as in WP-PDI-3. The per-library detail
+(`libraries`: drive ids, library names, receipt counts and codes, prefix
+evidence, admission ids, failure codes) and which library is missing need the
+files read (`files.download.begin`): without it `library_detail` is `restricted`,
+`libraries` is `[]` and `missing_coverage` is only `[{reason, count}]`.
+An original is `available` only for a `verified` binding whose item is live in
+the active INDEX at the bound eTag, whose observation still names the bound
+version, and which a pass has reconciled since it was decided; an item that
+left the INDEX, or whose eTag advanced, reads `changed` at once, before the
+next pass.
 
 ### Enable and rollback
 

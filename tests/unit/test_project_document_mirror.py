@@ -142,6 +142,7 @@ def test_coverage_reports_counts_sync_and_freshness_only_when_registered() -> No
         "missing": 2,
         "by_status": {},
         "libraries": [],
+        "library_detail": "restricted",
         "missing_coverage": [],
         "evidence_basis": "sync_receipt_etag_and_quickxorhash",
         "last_sync_observed_utc": (NOW - timedelta(minutes=5)).isoformat(),
@@ -174,3 +175,61 @@ def test_without_the_file_read_nothing_about_the_binding_is_disclosed(
     assert block["status"] == "restricted"
     assert block["binding_status"] is None
     assert LOCATING.isdisjoint(block)
+
+
+# --- corrective cycle 1 (review M1, L2) ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("requested", "status"),
+    [(None, "changed"), ("etag-e1", "historical_original_unavailable")],
+)
+def test_an_item_no_longer_in_the_active_index_is_never_available(
+    requested: str | None, status: str
+) -> None:
+    """A still-`verified` binding of an item that left the INDEX resolves nothing."""
+    block = _block(current_etag=None, requested_etag=requested)
+    assert block["status"] == status
+    assert "resolve_with" not in block and "path" not in block
+
+
+LIBRARY_DETAIL = {
+    "drive_id": "b!synthetic",
+    "library_side": "Team",
+    "library": "Synthetic Team Library",
+    "receipt": {"state": "accepted", "code": None},
+    "prefix_evidence": {"agreeing": 3},
+    "failure_code": None,
+    "index_admission_id": "pdadm_synthetic01",
+}
+MISSING = (
+    {"library_side": "Shared", "drive_id": "b!synthetic-shared", "reason": "mirror_not_registered"},
+    {"library_side": "Precon", "drive_id": "b!synthetic-precon", "reason": "mirror_not_registered"},
+)
+
+
+def test_library_detail_needs_the_file_read_and_aggregates_do_not() -> None:
+    coverage = MirrorCoverage(
+        verified=3,
+        unbound=1,
+        conflicting=0,
+        missing=0,
+        last_sync_observed_utc=None,
+        by_status={"verified": 3, "candidate": 1},
+        libraries=(LIBRARY_DETAIL,),
+        missing_coverage=MISSING,
+    )
+    granted = mirror_coverage_block(
+        registered=True, coverage=coverage, now=NOW, file_read_granted=True
+    )
+    assert granted["library_detail"] == "available"
+    assert granted["libraries"] == [LIBRARY_DETAIL]
+    assert granted["missing_coverage"] == [dict(entry) for entry in MISSING]
+    ungated = mirror_coverage_block(registered=True, coverage=coverage, now=NOW)
+    assert ungated["library_detail"] == "restricted"
+    assert ungated["libraries"] == []
+    assert ungated["missing_coverage"] == [{"reason": "mirror_not_registered", "count": 2}]
+    assert ungated["by_status"] == granted["by_status"] == {"candidate": 1, "verified": 3}
+    assert ungated["verified"] == 3
+    text = repr(ungated)
+    assert "b!synthetic" not in text and "Synthetic Team Library" not in text

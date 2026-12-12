@@ -175,9 +175,9 @@
   },
   "census": {
     "architecture": 11728,
-    "database": 8645,
+    "database": 8660,
     "evaluation": 2,
-    "fast_collected": 68021,
+    "fast_collected": 68028,
     "fast_skipped": 138,
     "mypy_files": 945,
     "src_modules": 713,

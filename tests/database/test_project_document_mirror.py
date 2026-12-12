@@ -32,16 +32,22 @@ from my_pa.application.project_document_reads import (
     ReadRequest,
     StatusRequest,
 )
-from my_pa.bootstrap.project_document_mirror import mirror_sessions
-from my_pa.contracts.ports import FileWorkspaceStore
+from my_pa.bootstrap.project_document_mirror import PDI_MIRROR_LOCK_KEY, mirror_sessions
+from my_pa.contracts.ports import FileWorkspaceStore, FileWorkspaceUnavailableError
 from my_pa.domain.project_documents.contract import PublicationKind
 from my_pa.domain.project_documents.quickxorhash import quickxorhash_b64
 from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceStore
-from my_pa.infrastructure.persistence.project_document_mirror import SqlProjectDocumentMirror
+from my_pa.infrastructure.jobs.cycle_scheduler import single_flight
+from my_pa.infrastructure.persistence.project_document_mirror import (
+    SqlProjectDocumentMirror,
+    SqlProjectDocumentMirrorStore,
+)
 from my_pa.infrastructure.persistence.project_document_reads import SqlProjectDocumentReads
 from my_pa.infrastructure.persistence.tables import (
     project_document_mirror_bindings,
     project_document_mirror_observations,
+    project_document_mirror_receipt_rows,
+    project_document_mirror_root_states,
 )
 from tests.database.test_project_documents import (
     OTHER,
@@ -88,7 +94,8 @@ SHARED_ITEMS: Final = (Item("S-1", "Shared/S.pdf", g(12, 1)),)
 #: `None` bytes: no local file; `None` receipt eTag: no receipt row.
 TEAM_MIRROR: Final[dict[str, tuple[bytes | None, str | None, bytes | None]]] = {
     "A/verified.pdf": (b"verified bytes", g(1, 3), b"verified bytes"),
-    "A/conflict.pdf": (b"nas bytes", g(2, 2), b"other bytes the client saw"),
+    # Same length, other bytes: a real conflict (another length would be `stale`).
+    "A/conflict.pdf": (b"nas bytes", g(2, 2), b"sat bytes"),
     "B/older.pdf": (b"older bytes", g(3, 4), b"older bytes"),
     "B/newer.pdf": (b"newer bytes", g(4, 2), b"newer bytes"),
     "B/missing.pdf": (None, g(5, 1), b"gone bytes"),
@@ -146,6 +153,7 @@ class World:
             sessions=mirror_sessions(self.engine),
             settings=settings,
             clock=self.clock,
+            lock=lambda: single_flight(self.engine, key=PDI_MIRROR_LOCK_KEY),
         )
 
     def admit(self, team: tuple[Item, ...] = TEAM_ITEMS) -> None:
@@ -202,12 +210,18 @@ class World:
             ).all()
         return {row.item_id: (row.status, row.reason) for row in rows}
 
-    def read(self, method: str, request: object, principal: str = PRINCIPAL) -> Any:  # noqa: ANN401
+    def read(
+        self,
+        method: str,
+        request: object,
+        principal: str = PRINCIPAL,
+        grants: list[tuple[str, str | None]] | None = None,
+    ) -> Any:  # noqa: ANN401
         with self.engine.begin() as connection:
             reads = ProjectDocumentReads(
                 SqlProjectDocumentReads(connection),
                 principal_id=principal,
-                grants=None,
+                grants=grants,
                 now=self.clock.now,
                 mirror=SqlProjectDocumentMirror(connection),
             )
@@ -361,9 +375,12 @@ def test_a_changed_file_is_rehashed_and_rebound(world: World) -> None:
     _ready(world)
     world.run()
     target = world.work / MIRROR / TEAM_DIR / "A/verified.pdf"
-    target.write_bytes(b"edited on the NAS")
+    target.write_bytes(b"VERIFIED BYTES")  # same length, other bytes
     world.run()
     assert world.bindings(TEAM)["V-1"] == ("conflict", "same_etag_other_bytes")
+    target.write_bytes(b"edited on the NAS, longer")  # the NAS copy differs in length
+    world.run()
+    assert world.bindings(TEAM)["V-1"] == ("stale", "receipt_newer_than_local")
 
 
 def test_a_file_that_changes_while_read_is_never_promoted(world: World) -> None:
@@ -386,7 +403,7 @@ def test_a_file_that_changes_while_read_is_never_promoted(world: World) -> None:
     # Settled now: the next pass hashes the whole new bytes, which the receipt never saw.
     world.work_store = _CountingStore(inner)
     world.run()
-    assert world.bindings(TEAM)["V-1"] == ("conflict", "same_etag_other_bytes")
+    assert world.bindings(TEAM)["V-1"] == ("stale", "receipt_newer_than_local")
 
 
 def test_the_budgets_bound_one_pass_and_later_passes_continue(world: World) -> None:
@@ -552,7 +569,7 @@ def test_no_other_principal_sees_the_mirror(world: World) -> None:
 # --- registration (PDI-PLAT-19) -------------------------------------------------------
 
 
-def _register(world: World, **overrides: object) -> None:
+def _register(world: World, **overrides: object) -> Any:  # noqa: ANN401
     arguments: dict[str, object] = {
         "drive_id": TEAM,
         "library_side": "Team",
@@ -562,7 +579,7 @@ def _register(world: World, **overrides: object) -> None:
         "receipt_dir": "_mypa_sync_receipts/Team Lib",
         **overrides,
     }
-    world.mirrors().register(PRINCIPAL, world.project_id, **arguments)  # type: ignore[arg-type]
+    return world.mirrors().register(PRINCIPAL, world.project_id, **arguments)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
@@ -690,3 +707,220 @@ def test_a_first_incomplete_listing_claims_nothing_missing(world: World) -> None
     world.run(max_entries=2)
     assert world.bindings(TEAM) == {}
     assert world.bindings(SHARED) == {"S-1": ("verified", "receipt_etag_and_quickxorhash_v1")}
+
+
+# --- corrective cycle 1 ---------------------------------------------------------------
+
+
+def _count(world: World, table: Any, drive: str) -> int:  # noqa: ANN401
+    with world.engine.connect() as connection:
+        return connection.execute(
+            select(func.count()).select_from(table).where(table.c.drive_id == drive)
+        ).scalar_one()
+
+
+def _binding(world: World, item: str) -> Any:  # noqa: ANN401
+    with world.engine.connect() as connection:
+        return SqlProjectDocumentMirror(connection).mirror_binding(
+            PRINCIPAL, world.project_id, TEAM, item
+        )
+
+
+def test_an_item_that_left_the_index_is_not_served_before_the_next_pass(world: World) -> None:
+    """Review M1: the binding row is still `verified`; the read must not serve it."""
+    _ready(world)
+    world.run()
+    world.admit(tuple(item for item in TEAM_ITEMS if item.item_id != "V-1"))
+    assert world.bindings(TEAM)["V-1"][0] == "verified"  # no pass since
+    read = world.read(
+        "read", ReadRequest.build(project_id=world.project_id, drive_id=TEAM, item_id="V-1")
+    )
+    assert read["original_mirror"]["status"] == "changed"
+    assert "resolve_with" not in read["original_mirror"]
+    binding = _binding(world, "V-1")
+    assert binding is not None and binding.unchanged_since_binding is False
+
+
+def test_an_index_advance_withdraws_the_binding_before_the_next_pass(world: World) -> None:
+    _ready(world)
+    world.run()
+    assert _binding(world, "V-1").unchanged_since_binding is True
+    world.admit(
+        tuple(
+            Item("V-1", "Team/A/verified.pdf", g(1, 4)) if item.item_id == "V-1" else item
+            for item in TEAM_ITEMS
+        )
+    )
+    assert _binding(world, "V-1").unchanged_since_binding is False
+
+
+def test_re_registering_unchanged_keeps_the_switch_and_the_evidence(world: World) -> None:
+    """Review M2, the no-op half: the stored switch is reported and nothing is lost."""
+    _ready(world)
+    world.run()
+    observed = _count(world, project_document_mirror_observations, TEAM)
+    record = _register(world, source_prefix="Team")
+    assert record.enabled is True
+    assert world.bindings(TEAM) == EXPECTED
+    assert _count(world, project_document_mirror_observations, TEAM) == observed > 0
+    assert _binding(world, "V-1").unchanged_since_binding is True
+
+
+def test_re_registering_with_another_meaning_disables_and_forgets(world: World) -> None:
+    """Review M2: evidence gathered under the old registration is never carried over."""
+    _ready(world)
+    world.run()
+    record = _register(world, source_prefix="Team/A")
+    assert record.enabled is False
+    assert set(world.bindings(TEAM).values()) == {("revoked", "root_reregistered")}
+    assert _count(world, project_document_mirror_observations, TEAM) == 0
+    assert _count(world, project_document_mirror_receipt_rows, TEAM) == 0
+    listed = {root.drive_id: (root, state) for root, state in world.mirrors().list_roots(PRINCIPAL)}
+    root, state = listed[TEAM]
+    assert root.enabled is False and root.source_prefix == "Team/A"
+    assert state.receipt_state == "absent" and state.last_reconciled_at is None
+    # The other root is untouched.
+    assert world.bindings(SHARED) == {"S-1": ("verified", "receipt_etag_and_quickxorhash_v1")}
+    read = world.read(
+        "read", ReadRequest.build(project_id=world.project_id, drive_id=TEAM, item_id="V-1")
+    )
+    assert read["original_mirror"]["status"] != "available"
+
+
+@pytest.mark.parametrize("action", ["register", "enable", "disable"])
+def test_registration_and_the_switch_wait_for_the_step_lock(world: World, action: str) -> None:
+    """Review L1: never interleaved with a pass."""
+    _ready(world)
+    with single_flight(world.engine, key=PDI_MIRROR_LOCK_KEY) as held:
+        assert held
+        with pytest.raises(MirrorRefusedError) as refused:
+            if action == "register":
+                _register(world, source_prefix="Team")
+            else:
+                world.mirrors().set_enabled(
+                    PRINCIPAL, world.project_id, TEAM, enabled=action == "enable"
+                )
+    assert refused.value.code == "lock_held"
+
+
+def test_a_disable_during_a_pass_is_never_overwritten(world: World) -> None:
+    """Review L1: the pass writes bindings only while the root is still enabled."""
+    _ready(world)
+    world.run()
+    world.mirrors().set_enabled(PRINCIPAL, world.project_id, TEAM, enabled=False)
+    world.mirrors().set_enabled(PRINCIPAL, world.project_id, TEAM, enabled=True)
+    inner = world.work_store.inner
+    engine = world.engine
+    project = world.project_id
+
+    class DisablingStore(_CountingStore):
+        def list_directory(self, path: str, **kwargs: Any) -> Any:  # noqa: ANN401
+            if path.endswith(TEAM_DIR):
+                # An operator disable that lands mid-pass (bypassing the lock).
+                with engine.begin() as connection:
+                    SqlProjectDocumentMirrorStore(connection).set_root_enabled(
+                        PRINCIPAL, project, TEAM, enabled=False, now=datetime.now(UTC)
+                    )
+            return inner.list_directory(path, **kwargs)
+
+    world.work_store = DisablingStore(inner)
+    counts = world.run()
+    assert counts["root_disabled_during_pass"] == 1
+    assert set(world.bindings(TEAM).values()) == {("revoked", "root_disabled")}
+
+
+def test_coverage_detail_needs_the_file_read(world: World) -> None:
+    """Review L2: aggregates ungated, per-library detail gated."""
+    _ready(world)
+    world.run()
+    world.mirrors().set_enabled(PRINCIPAL, world.project_id, SHARED, enabled=False)
+    request = CoverageRequest.build(project_id=world.project_id)
+    granted = world.read("coverage", request)["original_mirror_coverage"]
+    ungated = world.read("coverage", request, grants=[("project_documents.coverage", None)])[
+        "original_mirror_coverage"
+    ]
+    assert granted["library_detail"] == "available" and granted["libraries"]
+    assert ungated["library_detail"] == "restricted" and ungated["libraries"] == []
+    assert ungated["missing_coverage"] == [{"reason": "mirror_not_registered", "count": 1}]
+    assert ungated["by_status"] == granted["by_status"]
+    assert ungated["verified"] == granted["verified"] == 3
+    assert TEAM not in repr(ungated) and SHARED not in repr(ungated)
+
+
+def test_new_files_are_hashed_before_unstable_retries_which_back_off(world: World) -> None:
+    """Review L3: an unreadable file never starves the queue."""
+    _ready(world)
+    inner = world.work_store.inner
+
+    class Unreadable(_CountingStore):
+        def open_download(self, path: str, **kwargs: Any) -> Any:  # noqa: ANN401
+            self.opened.append(path)
+            if path.endswith("A/conflict.pdf"):
+                raise FileWorkspaceUnavailableError
+            return inner.open_download(path, **kwargs)
+
+    store = Unreadable(inner)
+    world.work_store = store
+    first = world.run()
+    assert first["hash_unstable"] == 1
+    # A new file appears; one file of budget: the new file wins over the retry.
+    (world.work / MIRROR / TEAM_DIR / "A/new.pdf").write_bytes(b"new")
+    store.opened.clear()
+    world.run(max_files_hashed=1)
+    assert [path.rsplit("/", 1)[-1] for path in store.opened] == ["new.pdf"]
+    # Retried once its backoff has passed ...
+    store.opened.clear()
+    world.run()
+    assert [path.rsplit("/", 1)[-1] for path in store.opened] == ["conflict.pdf"]
+    # ... and not again within the backoff window.
+    store.opened.clear()
+    world.clock.tick(10)
+    counts = dict(world.mirrors().run(PRINCIPAL).counts)
+    assert counts["hash_backing_off"] == 1
+    assert store.opened == []
+
+
+def test_a_file_no_pass_could_read_is_unsupported_not_queued(world: World) -> None:
+    """Review L3: larger than the per-pass byte budget, so never left waiting."""
+    _ready(world)
+    world.run(max_bytes_hashed=9)
+    assert world.bindings(TEAM)["V-1"] == ("unsupported", "exceeds_pass_byte_budget")
+
+
+class _ReadOnly:
+    """A files store that raises on anything but stat, listing and download."""
+
+    ALLOWED: Final = frozenset({"stat", "list_directory", "open_download"})
+
+    def __init__(self, inner: FileWorkspaceStore) -> None:
+        self.inner = inner
+        self.opens = 0
+
+    def __getattr__(self, name: str) -> Any:  # noqa: ANN401
+        if name not in self.ALLOWED:
+            raise AssertionError(f"the mirror pass called {name}")
+        return getattr(self.inner, name)
+
+
+def test_a_pass_only_ever_reads_the_workspace(world: World) -> None:
+    """Review NIT: no write, rename, create or delete is reachable; the tree is unchanged."""
+    _ready(world)
+    before = _snapshot(world.work)
+    world.work_store = _ReadOnly(world.work_store.inner)  # type: ignore[assignment]
+    counts = world.run()
+    assert counts.get("root_failed", 0) == 0
+    assert world.bindings(TEAM) == EXPECTED
+    assert _snapshot(world.work) == before
+
+
+def test_a_binding_no_pass_has_reconciled_since_is_not_unchanged(world: World) -> None:
+    """Review M1: the flag never claims what no pass since the decision has checked."""
+    _ready(world)
+    world.run()
+    with world.engine.begin() as connection:
+        connection.execute(
+            project_document_mirror_root_states.update()
+            .where(project_document_mirror_root_states.c.drive_id == TEAM)
+            .values(last_reconciled_at=world.clock.now - timedelta(days=1))
+        )
+    assert _binding(world, "V-1").unchanged_since_binding is False

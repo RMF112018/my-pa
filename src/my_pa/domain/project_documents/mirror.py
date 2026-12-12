@@ -225,8 +225,14 @@ def _status(
     # Only a verified binding may ever be available.
     if binding.status is not BindingStatus.VERIFIED:
         return MirrorStatus.UNBOUND
+    # An item that is not live in the active INDEX has no current original: a
+    # binding decided before it left is never served (WP-PDI-9 review M1).
+    if current_etag is None:
+        if requested_etag is None:
+            return MirrorStatus.CHANGED
+        return MirrorStatus.HISTORICAL_ORIGINAL_UNAVAILABLE
     wanted = requested_etag if requested_etag is not None else current_etag
-    if wanted is not None and wanted != binding.source_etag:
+    if wanted != binding.source_etag:
         historical = requested_etag is not None and requested_etag != current_etag
         return MirrorStatus.HISTORICAL_ORIGINAL_UNAVAILABLE if historical else MirrorStatus.CHANGED
     if not binding.unchanged_since_binding:
@@ -235,12 +241,20 @@ def _status(
 
 
 def mirror_coverage_block(
-    *, registered: bool, coverage: MirrorCoverage | None, now: datetime
+    *,
+    registered: bool,
+    coverage: MirrorCoverage | None,
+    now: datetime,
+    file_read_granted: bool = False,
 ) -> dict[str, object]:
     """The `mirror` section of coverage and status: counts, sync observation, freshness.
 
     Never inferred from a directory listing: without a registered mirror and its
-    scanner's coverage every count is `None`.
+    scanner's coverage every count is `None`. The aggregate counts are ungated, as
+    in PDI-3; the per-library detail (drive ids, library names, receipt counts and
+    codes, prefix evidence, failure codes, admission ids) and which library is
+    missing need the files read (`library_detail: restricted` without it, and
+    `missing_coverage` is then only counted by reason).
     """
     if not registered or coverage is None:
         return {
@@ -251,6 +265,7 @@ def mirror_coverage_block(
             "missing": None,
             "by_status": None,
             "libraries": [],
+            "library_detail": None,
             "missing_coverage": [],
             "evidence_basis": None,
             "last_sync_observed_utc": None,
@@ -265,8 +280,15 @@ def mirror_coverage_block(
         "conflicting": coverage.conflicting,
         "missing": coverage.missing,
         "by_status": dict(sorted(coverage.by_status.items())),
-        "libraries": [dict(library) for library in coverage.libraries],
-        "missing_coverage": [dict(entry) for entry in coverage.missing_coverage],
+        "libraries": (
+            [dict(library) for library in coverage.libraries] if file_read_granted else []
+        ),
+        "library_detail": "available" if file_read_granted else "restricted",
+        "missing_coverage": (
+            [dict(entry) for entry in coverage.missing_coverage]
+            if file_read_granted
+            else _reason_counts(coverage.missing_coverage)
+        ),
         "evidence_basis": EVIDENCE_BASIS,
         "last_sync_observed_utc": None if observed is None else observed.isoformat(),
         "sync_age_seconds": (
@@ -274,3 +296,12 @@ def mirror_coverage_block(
         ),
         "is_live_source_read": False,
     }
+
+
+def _reason_counts(entries: tuple[Mapping[str, object], ...]) -> list[dict[str, object]]:
+    """`missing_coverage` without the library detail: how many, per reason."""
+    counted: dict[str, int] = {}
+    for entry in entries:
+        reason = str(entry.get("reason"))
+        counted[reason] = counted.get(reason, 0) + 1
+    return [{"reason": reason, "count": count} for reason, count in sorted(counted.items())]

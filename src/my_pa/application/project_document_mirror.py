@@ -43,7 +43,7 @@ import hashlib
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Final, Protocol
@@ -133,7 +133,7 @@ class MirrorStore(Protocol):
         self, principal_id: str, project_id: str | None = None, *, enabled_only: bool = False
     ) -> list[RootRecord]: ...
 
-    def upsert_root(self, principal_id: str, record: RootRecord, now: datetime) -> None: ...
+    def upsert_root(self, principal_id: str, record: RootRecord, now: datetime) -> bool: ...
 
     def set_root_enabled(
         self, principal_id: str, project_id: str, drive_id: str, *, enabled: bool, now: datetime
@@ -233,11 +233,22 @@ class ProjectDocumentMirrors:
         sessions: Callable[[], AbstractContextManager[MirrorStore]],
         settings: MirrorSettings,
         clock: Callable[[], datetime] = utc_now,
+        lock: Callable[[], AbstractContextManager[bool]] | None = None,
     ) -> None:
         self._stores = stores
         self._sessions = sessions
         self._settings = settings
         self._clock = clock
+        #: The reconciliation step's lock (`PDI_MIRROR_LOCK_KEY` when composed):
+        #: registration and the switch never interleave with a pass.
+        self._lock = lock if lock is not None else _unlocked
+
+    @contextmanager
+    def _exclusive(self) -> Iterator[None]:
+        with self._lock() as held:
+            if not held:
+                raise MirrorRefusedError("lock_held")
+            yield
 
     # --- registration ---------------------------------------------------------
 
@@ -286,7 +297,7 @@ class ProjectDocumentMirrors:
             raise MirrorRefusedError("library_root_missing") from None
         if entry.kind is not EntryKind.DIRECTORY:
             raise MirrorRefusedError("library_root_missing")
-        record = RootRecord(
+        candidate = RootRecord(
             project_id=project_id,
             drive_id=drive_id,
             library_side=library_side,
@@ -301,9 +312,9 @@ class ProjectDocumentMirrors:
             enabled=False,
             registry_sha256=registration.registry_sha256,
         )
-        with self._sessions() as session:
-            session.upsert_root(principal_id, record, self._clock())
-        return record
+        with self._exclusive(), self._sessions() as session:
+            enabled = session.upsert_root(principal_id, candidate, self._clock())
+        return replace(candidate, enabled=enabled)
 
     def _registered_library(
         self, registration: Registration, side: str, drive_id: str
@@ -333,7 +344,7 @@ class ProjectDocumentMirrors:
     def set_enabled(
         self, principal_id: str, project_id: str, drive_id: str, *, enabled: bool
     ) -> None:
-        with self._sessions() as session:
+        with self._exclusive(), self._sessions() as session:
             if enabled and not session.owns_project(principal_id, project_id):
                 raise MirrorRefusedError("not_found")
             if not session.set_root_enabled(
@@ -503,6 +514,9 @@ class ProjectDocumentMirrors:
                 receipt_sha256=state.receipt_sha256,
                 now=now,
             )
+            if written.get("skipped_disabled"):
+                report.counts["root_disabled_during_pass"] += 1
+                return
             session.save_state(
                 principal_id,
                 record.project_id,
@@ -716,6 +730,9 @@ class ProjectDocumentMirrors:
                 state, reason = LocalState.UNSUPPORTED, "not_a_regular_file"
             elif size > self._settings.max_file_bytes:
                 state, reason = LocalState.UNSUPPORTED, "too_large"
+            elif size > self._settings.max_bytes_hashed:
+                # No pass could ever read it: never left waiting at the head of the queue.
+                state, reason = LocalState.UNSUPPORTED, "exceeds_pass_byte_budget"
             seen.append((path, entry.version, size, entry.mtime_ns, state, reason))
             merged[path] = (
                 LocalFile(path=path, version=entry.version, size=size, state=state, reason=reason),
@@ -741,10 +758,8 @@ class ProjectDocumentMirrors:
         """Hash settled unhashed files within the budget; the merged view, updated."""
         now = self._clock()
         settle = timedelta(seconds=self._settings.settle_seconds)
-        for path in sorted(merged):
+        for path in self._hash_order(merged, now, report):
             local, mtime_ns, seen_at = merged[path]
-            if local.state not in (LocalState.SEEN, LocalState.UNSTABLE):
-                continue
             modified = datetime.fromtimestamp(mtime_ns / 1e9, tz=now.tzinfo)
             if now - modified < settle and now - seen_at < settle:
                 report.counts["hash_unsettled"] += 1
@@ -791,6 +806,43 @@ class ProjectDocumentMirrors:
                     seen_at,
                 )
         return merged
+
+    def _hash_order(
+        self,
+        merged: dict[str, tuple[LocalFile, int, datetime]],
+        now: datetime,
+        report: MirrorReport,
+    ) -> list[str]:
+        """Never-attempted files first (by path), then a few unstable retries.
+
+        An unstable or unreadable file is retried at most once per settle window
+        and at most `max(1, max_files_hashed // 10)` per pass, oldest attempt
+        first, so it can never starve new files.
+        """
+        fresh = sorted(
+            path for path, (local, _m, _s) in merged.items() if local.state is LocalState.SEEN
+        )
+        backoff = timedelta(seconds=max(self._settings.settle_seconds, 60))
+        retries = sorted(
+            (
+                (local.observed_at or now, path)
+                for path, (local, _m, _s) in merged.items()
+                if local.state is LocalState.UNSTABLE
+            ),
+        )
+        due = [path for attempted, path in retries if now - attempted >= backoff]
+        cap = max(1, self._settings.max_files_hashed // 10)
+        for key, value in (
+            ("hash_backing_off", len(retries) - len(due)),
+            ("hash_retry_capped", len(due) - cap),
+        ):
+            if value > 0:
+                report.counts[key] += value
+        return fresh + due[:cap]
+
+
+def _unlocked() -> AbstractContextManager[bool]:
+    return nullcontext(True)
 
 
 def _read_whole(store: FileWorkspaceStore, path: str, entry: FileWorkspaceEntry) -> bytes:

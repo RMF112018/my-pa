@@ -973,6 +973,7 @@ class ProjectDocumentReads:
                 self._mirror.mirror_coverage(self._principal, project_id) if registered else None
             ),
             now=self._now,
+            file_read_granted=self._file_read,
         )
 
     # --- scope ------------------------------------------------------------------

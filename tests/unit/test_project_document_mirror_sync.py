@@ -419,3 +419,37 @@ def _root_fields() -> dict[str, object]:
         "library_root": ROOT.library_root,
         "source_prefix": ROOT.source_prefix,
     }
+
+
+# --- corrective cycle 1 (review L4, L5) ------------------------------------------------
+
+
+def test_a_receipt_of_another_length_than_the_mirror_is_stale_not_conflict() -> None:
+    """Same eTag, other bytes: the NAS copy lags the client when the lengths differ."""
+    assert _decide(locals_=(_local(qxh=QXH_2, size=10),), rows=(_row(local_size=12),)) == (
+        BindingStatus.STALE,
+        "receipt_newer_than_local",
+    )
+    # Same receipt length, other bytes: a real conflict.
+    assert _decide(locals_=(_local(qxh=QXH_2, size=10),), rows=(_row(local_size=10),)) == (
+        BindingStatus.CONFLICT,
+        "same_etag_other_bytes",
+    )
+
+
+@pytest.mark.parametrize(
+    ("prefix_form", "path_form"), [("NFD", "NFC"), ("NFC", "NFD"), ("NFD", "NFD")]
+)
+def test_a_prefix_is_dropped_by_components_in_any_unicode_form(
+    prefix_form: str, path_form: str
+) -> None:
+    """Never sliced by character count: NFD and NFC spell `é` in 2 and 1 code points."""
+    prefix = unicodedata.normalize(prefix_form, "Caf\u00e9 \u00c9t\u00e9/Sub")  # type: ignore[arg-type]
+    tree = unicodedata.normalize(path_form, "Caf\u00e9 \u00c9t\u00e9/Sub/A/file.pdf")  # type: ignore[arg-type]
+    root = MirrorRoot(**{**_root_fields(), "source_prefix": prefix})
+    outcome = reconcile(
+        root, sources=[_source(path=tree)], observations=[_local()], receipt=_receipt(_row())
+    )
+    assert [(d.status, d.mirror_path) for d in outcome.decisions] == [
+        (BindingStatus.VERIFIED, _local().path)
+    ]

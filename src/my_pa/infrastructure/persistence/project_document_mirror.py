@@ -97,6 +97,18 @@ _DECIDED: Final = (
     "receipt_sha256",
 )
 #: The WP-PDI-3 summary: which statuses each legacy count covers.
+#: The registration fields that change what a root means (review M2).
+_DECISIVE: Final = (
+    "library_side",
+    "library_name",
+    "workspace_id",
+    "mirror_root",
+    "library_subroot",
+    "receipt_dir",
+    "source_prefix",
+    "exclusions",
+)
+
 _SUMMARY_EXCLUDED: Final = frozenset(
     {
         BindingStatus.VERIFIED.value,
@@ -196,8 +208,16 @@ class SqlProjectDocumentMirrorStore(SqlProjectDocumentStore):
         ).all()
         return [_root(row) for row in rows]
 
-    def upsert_root(self, principal_id: str, record: RootRecord, now: datetime) -> None:
-        """Insert a disabled root, or refresh an existing one keeping its switch."""
+    def upsert_root(self, principal_id: str, record: RootRecord, now: datetime) -> bool:
+        """Insert a disabled root, or refresh an existing one; the stored switch.
+
+        A refresh that changes nothing decisive keeps the switch and the evidence.
+        A refresh that changes what the root means (workspace, mirror root,
+        subroot, receipt dir, source prefix, exclusions, library) disables it,
+        revokes its bindings and forgets its state, receipt rows and observations,
+        in this one transaction: evidence gathered under the old registration is
+        never carried to the new one.
+        """
         context = capture_context(principal_id)
         values: dict[str, object] = {
             "project_id": record.project_id,
@@ -217,19 +237,48 @@ class SqlProjectDocumentMirrorStore(SqlProjectDocumentStore):
             "updated_at": now,
             "disabled_at": None,
         }
-        statement = pg_insert(roots).values(principal_bound_values(values, roots, context))
-        kept = {"project_id", "drive_id", "registered_at", "enabled", "disabled_at"}
-        self._connection.execute(
-            statement.on_conflict_do_update(
-                constraint="project_document_mirror_roots_pkey",
-                set_={key: statement.excluded[key] for key in values if key not in kept},
-            )
+        mine = and_(
+            self._mine(roots, principal_id, record.project_id),
+            roots.c.drive_id == record.drive_id,
         )
+        old = self._connection.execute(select(roots).where(mine).with_for_update()).first()
+        if old is None:
+            self._connection.execute(
+                pg_insert(roots).values(principal_bound_values(values, roots, context))
+            )
+            self._fresh_state(principal_id, record.project_id, record.drive_id, now)
+            return False
+        decisive = any(getattr(old, key) != values[key] for key in _DECISIVE)
+        refreshed = {
+            key: value
+            for key, value in values.items()
+            if key not in ("project_id", "drive_id", "registered_at", "enabled", "disabled_at")
+        }
+        if not decisive:
+            self._connection.execute(update(roots).where(mine).values(**refreshed))
+            return bool(old.enabled)
+        self._connection.execute(
+            update(roots).where(mine).values(**refreshed, enabled=False, disabled_at=now)
+        )
+        self._revoke(principal_id, record.project_id, record.drive_id, "root_reregistered", now)
+        for table in (observations, receipt_rows, root_states):
+            self._connection.execute(
+                delete(table).where(
+                    self._mine(table, principal_id, record.project_id),
+                    table.c.drive_id == record.drive_id,
+                )
+            )
+        self._fresh_state(principal_id, record.project_id, record.drive_id, now)
+        return False
+
+    def _fresh_state(
+        self, principal_id: str, project_id: str, drive_id: str, now: datetime
+    ) -> None:
         state = pg_insert(root_states).values(
             principal_bound_values(
                 {
-                    "project_id": record.project_id,
-                    "drive_id": record.drive_id,
+                    "project_id": project_id,
+                    "drive_id": drive_id,
                     "receipt_state": "absent",
                     "enumeration_complete": False,
                     "local_files": 0,
@@ -240,11 +289,29 @@ class SqlProjectDocumentMirrorStore(SqlProjectDocumentStore):
                     "updated_at": now,
                 },
                 root_states,
-                context,
+                capture_context(principal_id),
             )
         )
         self._connection.execute(
             state.on_conflict_do_nothing(constraint="project_document_mirror_root_states_pkey")
+        )
+
+    def _revoke(
+        self, principal_id: str, project_id: str, drive_id: str, reason: str, now: datetime
+    ) -> None:
+        self._connection.execute(
+            update(bindings)
+            .where(
+                self._mine(bindings, principal_id, project_id),
+                bindings.c.drive_id == drive_id,
+                bindings.c.status != BindingStatus.REVOKED.value,
+            )
+            .values(
+                status=BindingStatus.REVOKED.value,
+                reason=reason,
+                decided_at=now,
+                status_since=now,
+            )
         )
 
     def set_root_enabled(
@@ -257,21 +324,17 @@ class SqlProjectDocumentMirrorStore(SqlProjectDocumentStore):
             .values(enabled=enabled, updated_at=now, disabled_at=None if enabled else now)
         ).rowcount
         if changed and not enabled:
-            self._connection.execute(
-                update(bindings)
-                .where(
-                    self._mine(bindings, principal_id, project_id),
-                    bindings.c.drive_id == drive_id,
-                    bindings.c.status != BindingStatus.REVOKED.value,
-                )
-                .values(
-                    status=BindingStatus.REVOKED.value,
-                    reason="root_disabled",
-                    decided_at=now,
-                    status_since=now,
-                )
-            )
+            self._revoke(principal_id, project_id, drive_id, "root_disabled", now)
         return bool(changed)
+
+    def root_enabled_for_update(self, principal_id: str, project_id: str, drive_id: str) -> bool:
+        """Whether the root is enabled, row-locked until this transaction ends."""
+        row = self._connection.execute(
+            select(roots.c.enabled)
+            .where(self._mine(roots, principal_id, project_id), roots.c.drive_id == drive_id)
+            .with_for_update()
+        ).first()
+        return bool(row is not None and row.enabled)
 
     def root_state(self, principal_id: str, project_id: str, drive_id: str) -> RootState | None:
         row = self._connection.execute(
@@ -390,7 +453,9 @@ class SqlProjectDocumentMirrorStore(SqlProjectDocumentStore):
                     state=LocalState(row.state),
                     quickxorhash=row.quickxorhash,
                     sha256=row.sha256,
-                    observed_at=row.hashed_at,
+                    # A hashed file's hashing time; otherwise its last hash attempt
+                    # (orders the unstable retries, oldest first).
+                    observed_at=row.hashed_at if row.hashed_at is not None else row.updated_at,
                     reason=row.reason,
                 ),
                 row.mtime_ns,
@@ -550,8 +615,13 @@ class SqlProjectDocumentMirrorStore(SqlProjectDocumentStore):
     ) -> Counter[str]:
         """Write the changed decisions; a bound item no longer decided is `revoked`.
 
-        Returns how many rows were inserted, changed and revoked.
+        Returns how many rows were inserted, changed and revoked. Writes nothing
+        (`skipped_disabled`) unless the root is still enabled, checked under a row
+        lock in this transaction: a disable that landed during the pass is never
+        overwritten by it.
         """
+        if not self.root_enabled_for_update(principal_id, project_id, drive_id):
+            return Counter({"skipped_disabled": 1})
         context = capture_context(principal_id)
         existing = {
             row.item_id: row
@@ -684,21 +754,50 @@ class SqlProjectDocumentMirror(SqlProjectDocumentMirrorStore, ProjectDocumentMir
     def mirror_binding(
         self, principal_id: str, project_id: str, drive_id: str, item_id: str
     ) -> MirrorBinding | None:
-        joined = bindings.join(
-            roots,
-            and_(
-                matching_partition_criterion(roots, bindings),
-                roots.c.project_id == bindings.c.project_id,
-                roots.c.drive_id == bindings.c.drive_id,
-            ),
-        ).outerjoin(
-            observations,
-            and_(
-                matching_partition_criterion(observations, bindings),
-                observations.c.project_id == bindings.c.project_id,
-                observations.c.drive_id == bindings.c.drive_id,
-                observations.c.path == bindings.c.mirror_path,
-            ),
+        joined = (
+            bindings.join(
+                roots,
+                and_(
+                    matching_partition_criterion(roots, bindings),
+                    roots.c.project_id == bindings.c.project_id,
+                    roots.c.drive_id == bindings.c.drive_id,
+                ),
+            )
+            .outerjoin(
+                observations,
+                and_(
+                    matching_partition_criterion(observations, bindings),
+                    observations.c.project_id == bindings.c.project_id,
+                    observations.c.drive_id == bindings.c.drive_id,
+                    observations.c.path == bindings.c.mirror_path,
+                ),
+            )
+            .outerjoin(
+                root_states,
+                and_(
+                    matching_partition_criterion(root_states, bindings),
+                    root_states.c.project_id == bindings.c.project_id,
+                    root_states.c.drive_id == bindings.c.drive_id,
+                ),
+            )
+            .outerjoin(
+                heads,
+                and_(
+                    matching_partition_criterion(heads, bindings),
+                    heads.c.project_id == bindings.c.project_id,
+                    heads.c.kind == PublicationKind.INDEX.value,
+                ),
+            )
+            .outerjoin(
+                current,
+                and_(
+                    matching_partition_criterion(current, bindings),
+                    current.c.project_id == bindings.c.project_id,
+                    current.c.drive_id == bindings.c.drive_id,
+                    current.c.item_id == bindings.c.item_id,
+                    current.c.index_admission_id == heads.c.active_admission_id,
+                ),
+            )
         )
         row = self._connection.execute(
             select(
@@ -706,6 +805,8 @@ class SqlProjectDocumentMirror(SqlProjectDocumentMirrorStore, ProjectDocumentMir
                 roots.c.workspace_id,
                 observations.c.version.label("observed_version"),
                 observations.c.state.label("observed_state"),
+                root_states.c.last_reconciled_at,
+                current.c.source_etag.label("current_etag"),
             )
             .select_from(joined)
             .where(
@@ -717,10 +818,19 @@ class SqlProjectDocumentMirror(SqlProjectDocumentMirrorStore, ProjectDocumentMir
         ).first()
         if row is None:
             return None
+        # Unchanged only while: the observation still names the bound version and
+        # bytes, the item is live in the active INDEX at the bound eTag (a stale
+        # `verified` row between passes is never served), and a pass has
+        # reconciled since the binding was decided (state reset by re-registration
+        # leaves no such pass).
         unchanged = (
             row.local_version is not None
             and row.observed_version == row.local_version
             and row.observed_state == LocalState.HASHED.value
+            and row.current_etag is not None
+            and row.current_etag == row.source_etag
+            and row.last_reconciled_at is not None
+            and row.last_reconciled_at >= row.decided_at
         )
         return MirrorBinding(
             status=BindingStatus(row.status),

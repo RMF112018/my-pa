@@ -115,3 +115,36 @@ def test_reconcile_refuses_while_the_step_holds_the_lock(
     finally:
         engine.dispose()
     assert (code, line) == (1, {"refused": "lock_held"})
+
+
+@pytest.mark.parametrize("command", ["enable", "disable"])
+def test_the_switch_refuses_while_the_step_holds_the_lock(
+    cloned_database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+) -> None:
+    """Corrective cycle 1 (review L1): the switch never interleaves with a pass."""
+    database = make_url(cloned_database_url).database
+    assert database is not None
+    engine = create_engine(make_url(cloned_database_url))
+    try:
+        with single_flight(engine, key=cli.PDI_MIRROR_LOCK_KEY) as held:
+            assert held
+            code, line = _run(
+                [
+                    command,
+                    "--project-id",
+                    PROJECT,
+                    "--drive-id",
+                    "b!d",
+                    "--expected-database",
+                    database,
+                ],
+                cloned_database_url,
+                monkeypatch,
+                capsys,
+            )
+    finally:
+        engine.dispose()
+    assert (code, line) == (1, {"refused": "lock_held"})

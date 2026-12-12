@@ -120,6 +120,7 @@ def project_document_mirrors(
         sessions=mirror_sessions(engine),
         settings=mirror_settings(settings),
         clock=clock,
+        lock=lambda: single_flight(engine, key=PDI_MIRROR_LOCK_KEY),
     )
 
 
@@ -199,7 +200,7 @@ def _command(args: argparse.Namespace, settings: Settings, engine: Engine, princ
                 "registered": record.project_id,
                 "drive_id": record.drive_id,
                 "library_side": record.library_side,
-                "enabled": False,
+                "enabled": record.enabled,
                 "policy_version": record.policy_version,
             }
         )

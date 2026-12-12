@@ -340,12 +340,21 @@ def library_relative(root: MirrorRoot, workspace_path: str) -> str | None:
 
 
 def _source_relative(root: MirrorRoot, tree_path: str) -> str | None:
-    prefix = root.source_prefix.strip("/")
-    if not prefix:
+    """`tree_path` without the registered prefix, compared component by component.
+
+    Each component is compared by `path_key` (NFC, rclone map, case fold) and
+    exactly that many components are dropped: never a character count, which
+    differs between an NFC prefix and an NFD path.
+    """
+    wanted = [part for part in root.source_prefix.split("/") if part]
+    if not wanted:
         return tree_path
-    if path_key(tree_path).startswith(path_key(prefix) + "/"):
-        return tree_path[len(prefix) + 1 :]
-    return None
+    parts = tree_path.split("/")
+    if len(parts) <= len(wanted):
+        return None
+    if any(path_key(a) != path_key(b) for a, b in zip(parts, wanted, strict=False)):
+        return None
+    return "/".join(parts[len(wanted) :])
 
 
 def parse_etag(etag: str | None) -> tuple[str, int] | None:
@@ -518,6 +527,10 @@ def decide(
     if row.etag == source.source_etag:
         if same_bytes:
             return out(BindingStatus.VERIFIED, BINDING_METHOD, **evidence)
+        if row.local_size is not None and row.local_size != local.size:
+            # The receipt describes bytes of another length than the mirror holds:
+            # the copy on the NAS is behind (or ahead of) what the client synced.
+            return out(BindingStatus.STALE, "receipt_newer_than_local", **evidence)
         return out(BindingStatus.CONFLICT, "same_etag_other_bytes", **evidence)
     wanted = parse_etag(source.source_etag)
     held = parse_etag(row.etag)

@@ -95,6 +95,7 @@ from my_pa.contracts.ports import (
     OperationQueue,
     PrepLessonRepository,
     PrepReviewRepository,
+    ProjectDocumentClassificationRepository,
     ProjectDocumentMirrorRepository,
     ProjectDocumentReadRepository,
     ProjectReportReadsRepository,
@@ -247,6 +248,9 @@ from my_pa.infrastructure.persistence.meetings import SqlMeetingRepository
 from my_pa.infrastructure.persistence.prep_lessons import SqlPrepLessonRepository
 from my_pa.infrastructure.persistence.prep_reviews import SqlPrepReviewRepository
 from my_pa.infrastructure.persistence.principal_scope import capture_context
+from my_pa.infrastructure.persistence.project_document_classification import (
+    SqlProjectDocumentClassificationReads,
+)
 from my_pa.infrastructure.persistence.project_document_mirror import (
     SqlProjectDocumentMirror,
 )
@@ -1593,6 +1597,11 @@ class SqlAlchemyUnitOfWork(UnitOfWork):
     def project_document_mirror(self) -> ProjectDocumentMirrorRepository:
         """Mirror registration, binding and coverage lookup (WP-PDI-9), read only."""
         return SqlProjectDocumentMirror(self._open)
+
+    @property
+    def project_document_classifications(self) -> ProjectDocumentClassificationRepository:
+        """Native document classification lookup (WP-PDI-11), read only."""
+        return SqlProjectDocumentClassificationReads(self._open)
 
     @property
     def ingestion(self) -> IngestionRepository:

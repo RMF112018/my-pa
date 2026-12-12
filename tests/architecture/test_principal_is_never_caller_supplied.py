@@ -257,12 +257,15 @@ VERIFIED_CALLER_STATEMENTS: Final = {
     "bootstrap/standup_snapshots.py": (("local_principal", "principal_id"),),
     # WP-ELR-1's operator CLI, in the same shape: the fixed local operator.
     "bootstrap/entity_links.py": (("local_principal", "principal_id"),),
+    # WP-MPL's operator CLI, in the same shape: the fixed local operator.
+    "bootstrap/mail_project_links.py": (("local_principal", "principal_id"),),
     # WP-PDI-1's operator CLI, in the same shape: the fixed local operator.
     "bootstrap/project_documents.py": (("local_principal", "principal_id"),),
     # WP-PDI-9's mirror operator CLI, in the same shape: the fixed local operator.
     "bootstrap/project_document_mirror.py": (("local_principal", "principal_id"),),
     # WP-PDI-10's extraction operator CLI, in the same shape: the fixed local operator.
     "bootstrap/project_document_extraction.py": (("local_principal", "principal_id"),),
+    "bootstrap/project_document_classification.py": (("local_principal", "principal_id"),),
     # WP-ELR-3a's operator CLI, in the same shape: the fixed local operator.
     "bootstrap/entity_proposals.py": (("local_principal", "principal_id"),),
     # WP-SUS-2's operator CLI, in the same shape: the fixed local operator.
@@ -903,6 +906,13 @@ VERIFIED_CALLER_STATEMENTS: Final = {
     "domain/context/prepared.py": (("item", "principal_id"),),
     "domain/context/run.py": (("item", "principal_id"),),
     "domain/modeling/gate.py": (("item", "principal_id"),),
+    # The visual validator refuses a malformed ID or one that differs from the
+    # current owner binding before examining or returning any image bytes.
+    "domain/modeling/local_model_visual.py": (
+        ("current", "principal_id"),
+        ("presented", "principal_id"),
+        ("value", "principal_id"),
+    ),
     # PC-CM-IMP-WP01: `validate_publish_completeness` compares the Draft's
     # stored partition with the Category's and refuses a mismatch, so a Publish
     # can never bind a Constraint to a Category from another Principal. Both

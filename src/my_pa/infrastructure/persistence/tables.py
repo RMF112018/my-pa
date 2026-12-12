@@ -28338,3 +28338,201 @@ project_document_extraction_passages = Table(
     ),
     _is_identifier("principal_id", IdKind.PRINCIPAL),
 )
+
+
+# --- WP-PDI-11: native classification of staged documents (revision 8e4b2d7c1f35) ---
+
+#: The job key: one extraction job's exact version under one classifier version.
+_CLASSIFICATION_JOB_KEY: Final = (
+    "principal_id",
+    "project_id",
+    "sha256",
+    "extractor_id",
+    "extractor_version",
+    "classifier_id",
+    "classifier_version",
+)
+
+#: One native classification per (extraction job, classifier version): the queue
+#: row, its two stages' states and the classification's state. Never a legacy row.
+project_document_classification_jobs = Table(
+    "project_document_classification_jobs",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("sha256", Text, nullable=False),
+    Column("extractor_id", Text, nullable=False),
+    Column("extractor_version", Text, nullable=False),
+    Column("classifier_id", Text, nullable=False),
+    Column("classifier_version", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("claimed_from", Text),
+    Column("lease_until", DateTime(timezone=True)),
+    Column("reason", Text),
+    Column("attempts", Integer, nullable=False),
+    Column("failures", Integer, nullable=False),
+    Column("next_attempt_at", DateTime(timezone=True)),
+    Column("input_marker", Text, nullable=False),
+    Column("content_basis", Text),
+    Column("classification_status", Text),
+    Column("path_basis", Text),
+    Column("scanned_passages", Integer, nullable=False),
+    Column("scanned_chars", Integer, nullable=False),
+    Column("model_state", Text),
+    Column("model_attempts", Integer, nullable=False),
+    Column("model_failures", Integer, nullable=False),
+    Column("model_outages", Integer, nullable=False),
+    Column("model_next_attempt_at", DateTime(timezone=True)),
+    Column("model_prompt_version", Text),
+    Column("model_name", Text),
+    Column("model_runtime_version", Text),
+    Column("model_latency_ms", Integer),
+    Column("model_input", JSONB, nullable=False),
+    Column("model_dropped", JSONB, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    Column("classified_at", DateTime(timezone=True)),
+    Column("model_at", DateTime(timezone=True)),
+    PrimaryKeyConstraint(
+        *_CLASSIFICATION_JOB_KEY, name="project_document_classification_jobs_pkey"
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+#: Every attempt at a job's deterministic or model stage: outcome, reason, timing.
+project_document_classification_attempts = Table(
+    "project_document_classification_attempts",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("sha256", Text, nullable=False),
+    Column("extractor_id", Text, nullable=False),
+    Column("extractor_version", Text, nullable=False),
+    Column("classifier_id", Text, nullable=False),
+    Column("classifier_version", Text, nullable=False),
+    Column("attempt", Integer, nullable=False),
+    Column("stage", Text, nullable=False),
+    Column("outcome", Text, nullable=False),
+    Column("reason", Text),
+    Column("values_kept", Integer, nullable=False),
+    Column("prompt_version", Text),
+    Column("model_name", Text),
+    Column("passages_shown", Integer, nullable=False),
+    Column("chars_shown", Integer, nullable=False),
+    Column("started_at", DateTime(timezone=True), nullable=False),
+    Column("finished_at", DateTime(timezone=True), nullable=False),
+    Column("duration_ms", Integer, nullable=False),
+    PrimaryKeyConstraint(
+        *_CLASSIFICATION_JOB_KEY,
+        "attempt",
+        name="project_document_classification_attempts_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+#: The classified values of a job: field, value, method, provenance and evidence.
+project_document_classification_values = Table(
+    "project_document_classification_values",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("sha256", Text, nullable=False),
+    Column("extractor_id", Text, nullable=False),
+    Column("extractor_version", Text, nullable=False),
+    Column("classifier_id", Text, nullable=False),
+    Column("classifier_version", Text, nullable=False),
+    Column("ordinal", Integer, nullable=False),
+    Column("field", Text, nullable=False),
+    Column("value", Text, nullable=False),
+    Column("qualifier", Text),
+    Column("method", Text, nullable=False),
+    Column("rule_id", Text),
+    Column("rule_version", Text),
+    Column("prompt_version", Text),
+    Column("model_name", Text),
+    Column("confidence", Numeric(3, 2), nullable=False),
+    Column("label", Text, nullable=False),
+    Column("uncertainty", Text, nullable=False),
+    Column("evidence", JSONB, nullable=False),
+    PrimaryKeyConstraint(
+        *_CLASSIFICATION_JOB_KEY,
+        "ordinal",
+        name="project_document_classification_values_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+#: WP-MPL: which Projects a mail message belongs to, one row per (Principal,
+#: message, Project, method): derived by the mail project link pass
+#: (`application.mail_project_links`), deletable and rebuildable, never the source
+#: of truth. `tier` orders confidence (1 strongest; 1..4 deterministic, 8..9
+#: reserved for model suggestions that never decide a chunk's Project). `method`
+#: and `evidence` are shape-checked, not closed sets, so a new method needs only a
+#: rules-version bump; `evidence` is a descriptor (`tok:`, `sig:`, `ppt:`,
+#: `msg:`), never text. The Project is a composite foreign key with `ON DELETE
+#: CASCADE`: a link never holds a Project in place.
+communication_project_links = Table(
+    "communication_project_links",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("message_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("method", Text, nullable=False),
+    Column("tier", SmallInteger, nullable=False),
+    Column("evidence", Text, nullable=False),
+    Column("rules_version", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id",
+        "message_id",
+        "project_id",
+        "method",
+        name="communication_project_links_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("message_id", IdKind.COMMUNICATION_MESSAGE),
+    _is_identifier("project_id", IdKind.PROJECT),
+    CheckConstraint(
+        "method ~ '^[a-z][a-z0-9_]{2,39}$'",
+        name="a_communication_project_link_method_is_shaped",
+    ),
+    CheckConstraint("tier BETWEEN 1 AND 9", name="a_communication_project_link_tier_is_known"),
+    CheckConstraint(
+        "evidence ~ '^[a-z]{2,8}:[A-Za-z0-9_]{1,128}$'",
+        name="a_communication_project_link_evidence_is_a_descriptor",
+    ),
+    CheckConstraint(
+        "rules_version ~ '^[a-z0-9][a-z0-9._-]{0,39}$'",
+        name="a_communication_project_link_rules_version_is_shaped",
+    ),
+    ForeignKeyConstraint(
+        ["project_id", "principal_id"],
+        [f"{SCHEMA}.projects.project_id", f"{SCHEMA}.projects.principal_id"],
+        ondelete="CASCADE",
+        name="a_communication_project_link_names_a_project_of_its_principal",
+    ),
+    # The primary key's leading (principal_id, message_id) serves the per-message reads.
+    Index("communication_project_links_by_project", "principal_id", "project_id"),
+)
+
+#: WP-MPL: the mail project link pass's sweep cursor, one row per Principal: the
+#: last message id of the last range finished (`NULL`: the next pass starts a new
+#: sweep), under which rules version. Advanced in the same transaction as each
+#: range's writes, so a restart continues the sweep rather than starting over.
+#: Derived like the links: deleting it only restarts the sweep.
+communication_project_link_cursors = Table(
+    "communication_project_link_cursors",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("resume_after", Text, nullable=True),
+    Column("rules_version", Text, nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint("principal_id", name="communication_project_link_cursors_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("resume_after", IdKind.COMMUNICATION_MESSAGE),
+    CheckConstraint(
+        "rules_version ~ '^[a-z0-9][a-z0-9._-]{0,39}$'",
+        name="a_communication_project_link_cursor_rules_version_is_shaped",
+    ),
+)

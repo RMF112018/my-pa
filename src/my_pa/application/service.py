@@ -19018,6 +19018,7 @@ class ApplicationService:
             ),
             now=authorization.at,
             mirror=unit_of_work.project_document_mirror,
+            classifications=unit_of_work.project_document_classifications,
         )
         if isinstance(command, SearchProjectDocuments):
             payload = reads.search(command.read_request())

@@ -71,7 +71,9 @@ from sqlalchemy import (
     Table,
     Text,
     and_,
+    case,
     delete,
+    distinct,
     false,
     func,
     insert,
@@ -81,12 +83,18 @@ from sqlalchemy import (
     or_,
     select,
     tuple_,
+    update,
 )
 from sqlalchemy import cast as sql_cast
 from sqlalchemy.dialects.postgresql import aggregate_order_by as _aggregate_order_by
 from sqlalchemy.engine import Connection, Row
 from sqlalchemy.sql import ColumnElement, Select
 
+from my_pa.domain.search.mail_project_links import (
+    DETERMINISTIC_MAX_TIER,
+    FILTER_MAX_PARTICIPANT_PROJECTS,
+    PARTICIPANT_TIER,
+)
 from my_pa.domain.search.semantic_sources import (
     CALENDAR_MAIL_SUBJECT_PATTERN,
     Chunk,
@@ -107,6 +115,7 @@ from my_pa.infrastructure.persistence.tables import (
     capture_processing_text,
     capture_versions,
     communication_messages,
+    communication_project_links,
     embedding_chunks,
     entities,
     entity_names,
@@ -250,7 +259,10 @@ def _messages(context: PrincipalContext) -> Select[Any]:
             m.c.message_id.label("source_id"),
             version.label("source_version"),
             m.c.message_time.label("item_time"),
-            _NO_PROJECT.label("project_id"),
+            # WP-MPL: the one Project of the message's strongest deterministic link
+            # tier, else NULL. Not part of the version, so a link change re-embeds
+            # nothing: `set_message_projects` rewrites the column in place.
+            message_chunk_project(m.c.message_id, m).label("project_id"),
             m.c.subject,
             m.c.search_text,
         ),
@@ -278,6 +290,45 @@ def _message_document(row: Row[Any]) -> SourceDocument:
         body=row.search_text or "",
         derived=is_derived_mail(row.subject),
         item_time=row.item_time,
+        project_id=row.project_id,
+    )
+
+
+def message_chunk_project(message_id: ColumnElement[str], anchor: Table) -> ColumnElement[Any]:
+    """WP-MPL: a message's chunk Project, correlated to `anchor`'s partition.
+
+    The one Project of the message's strongest deterministic tier in
+    `communication_project_links` (tiers above `DETERMINISTIC_MAX_TIER`, the
+    reserved suggestion tiers, never count); NULL with no such link or when that
+    tier names several Projects (ambiguous never guesses). The same rule as
+    `domain.search.mail_project_links.chunk_project`.
+    """
+    link = cast(Table, communication_project_links.alias("chunk_project_link"))
+    best = cast(Table, communication_project_links.alias("chunk_project_best"))
+    best_tier = (
+        select(func.min(best.c.tier))
+        .where(
+            # Correlated to the enclosing link row (the immediately enclosing
+            # SELECT), which the outer predicate ties to the anchor.
+            matching_partition_criterion(best, link),
+            best.c.message_id == link.c.message_id,
+            best.c.tier <= DETERMINISTIC_MAX_TIER,
+        )
+        .scalar_subquery()
+    )
+    return (
+        select(
+            case(
+                (func.count(distinct(link.c.project_id)) == 1, func.min(link.c.project_id)),
+                else_=_NO_PROJECT,
+            )
+        )
+        .where(
+            matching_partition_criterion(link, anchor),
+            link.c.message_id == message_id,
+            link.c.tier == best_tier,
+        )
+        .scalar_subquery()
     )
 
 
@@ -998,6 +1049,48 @@ class SqlChunkRepository:
             found.update({row.source_id: row.source_version for row in rows})
         return found
 
+    def set_message_projects(self, principal_id: str, wanted: Mapping[str, str | None]) -> int:
+        """WP-MPL: set the named messages' chunk `project_id`, in place; chunks changed.
+
+        A metadata-only update: no vector, version or text changes, so nothing is
+        re-embedded. Only chunks whose stored value differs are written, one
+        statement per target Project (NULL included) per batch of messages.
+        """
+        context = capture_context(principal_id)
+        by_target: dict[str | None, list[str]] = {}
+        for source_id, project_id in wanted.items():
+            by_target.setdefault(project_id, []).append(source_id)
+        changed = 0
+        for project_id, source_ids in sorted(by_target.items(), key=lambda item: item[0] or ""):
+            for batch in _batches(sorted(source_ids)):
+                changed += self._connection.execute(
+                    update(chunks)
+                    .where(
+                        partition_criterion(chunks, context),
+                        chunks.c.source_kind == SemanticSourceKind.COMMUNICATION_MESSAGE.value,
+                        chunks.c.source_id.in_(list(batch)),
+                        chunks.c.project_id.is_distinct_from(project_id),
+                    )
+                    .values(project_id=project_id)
+                ).rowcount
+        return changed
+
+    def message_project_coverage(self, principal_id: str) -> tuple[int, int]:
+        """WP-MPL: (indexed messages, indexed messages whose chunks carry a Project)."""
+        rows = self._connection.execute(
+            principal_scoped(
+                select(
+                    func.count(distinct(chunks.c.source_id)),
+                    func.count(distinct(chunks.c.source_id)).filter(
+                        chunks.c.project_id.is_not(None)
+                    ),
+                ),
+                chunks,
+                capture_context(principal_id),
+            ).where(chunks.c.source_kind == SemanticSourceKind.COMMUNICATION_MESSAGE.value)
+        ).one()
+        return int(rows[0]), int(rows[1])
+
     def source_vectors(
         self,
         principal_id: str,
@@ -1155,7 +1248,9 @@ class SqlChunkRepository:
             chunks.c.dims == dims,
         )
         if project_id is not None:
-            statement = statement.where(chunks.c.project_id == project_id)
+            statement = statement.where(
+                or_(chunks.c.project_id == project_id, _mail_linked_to((project_id,)))
+            )
         if from_utc is not None:
             statement = statement.where(chunks.c.item_time >= from_utc)
         if to_utc is not None:
@@ -1230,7 +1325,8 @@ class SqlChunkRepository:
         """Each source's best score against any query vector, in one read (WP-LMR-3).
 
         The semantic signal sweep's read: the chunks of `source_kinds` in
-        `project_ids`, under `model`, read once and scored against every query
+        `project_ids` (for mail, also a message the Project filter finds under one of
+        them, `_mail_linked_to`, WP-MPL), under `model`, read once and scored against every query
         vector in memory, keeping each source's best chunk score. The same answer as
         `nearest(..., best_per_source=True)` per project and per query vector,
         maximised by source, without reading a chunk more than once. Same prefilters
@@ -1251,7 +1347,9 @@ class SqlChunkRepository:
             chunks.c.source_kind.in_([kind.value for kind in source_kinds]),
             chunks.c.model == model,
             chunks.c.dims.in_(sorted(dims)),
-            chunks.c.project_id.in_(list(project_ids)),
+            # The same Project predicate as `nearest` (WP-MPL): the chunk's own
+            # column, or, for mail, any deterministic link to one of the Projects.
+            or_(chunks.c.project_id.in_(list(project_ids)), _mail_linked_to(project_ids)),
             chunks.c.derived == false(),
         )
         mul = operator.mul
@@ -1567,6 +1665,58 @@ def _linked_to(entity_ids: Sequence[str], roles: Sequence[str]) -> ColumnElement
         )
         .exists()
     )
+
+
+def _mail_linked_to(project_ids: Sequence[str]) -> ColumnElement[bool]:
+    """WP-MPL: a mail chunk whose message the Project filter finds under one of `project_ids`.
+
+    The rule is `domain.search.mail_project_links.filter_projects` (pinned to this by
+    a database test): the Project must be among the message's strongest
+    deterministic tier's Projects (all of them when several share it, which is why
+    the filter reads the link table rather than the chunk's own column), and when
+    that is the participant tier, it may name at most
+    `FILTER_MAX_PARTICIPANT_PROJECTS`. A weaker tier never admits a message, and a
+    suggested tier never counts.
+    """
+    link = cast(Table, communication_project_links.alias("filter_project_link"))
+    best = cast(Table, communication_project_links.alias("filter_project_best"))
+    peer = cast(Table, communication_project_links.alias("filter_project_peer"))
+    best_tier = (
+        select(func.min(best.c.tier))
+        .where(
+            # Correlated to the enclosing link row, as in `message_chunk_project`.
+            matching_partition_criterion(best, link),
+            best.c.message_id == link.c.message_id,
+            best.c.tier <= DETERMINISTIC_MAX_TIER,
+        )
+        .scalar_subquery()
+    )
+    participant_projects = (
+        select(func.count(distinct(peer.c.project_id)))
+        .where(
+            matching_partition_criterion(peer, link),
+            peer.c.message_id == link.c.message_id,
+            peer.c.tier == PARTICIPANT_TIER,
+        )
+        .scalar_subquery()
+    )
+    linked = (
+        select(literal(1))
+        .select_from(link)
+        .where(
+            matching_partition_criterion(link, chunks),
+            link.c.message_id == chunks.c.source_id,
+            link.c.project_id.in_(list(project_ids)),
+            link.c.tier <= DETERMINISTIC_MAX_TIER,
+            link.c.tier == best_tier,
+            or_(
+                link.c.tier != PARTICIPANT_TIER,
+                participant_projects <= FILTER_MAX_PARTICIPANT_PROJECTS,
+            ),
+        )
+        .exists()
+    )
+    return and_(chunks.c.source_kind == SemanticSourceKind.COMMUNICATION_MESSAGE.value, linked)
 
 
 def _best_per_source(scored: Iterable[_Scored]) -> list[_Scored]:

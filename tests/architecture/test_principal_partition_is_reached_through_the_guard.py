@@ -100,6 +100,9 @@ DECLARATIONS: Final = PACKAGE / "infrastructure" / "persistence" / "tables.py"
 #: that query — it names `capture_versions` to read that owner and nothing else.
 REACHED_THROUGH_THE_GUARD: Final = frozenset(
     {
+        # The LMO constraint source gateway grounds both source rows and the
+        # title linkage in the authenticated owner-supplied processing grant.
+        "bootstrap/constraint_local_model.py",
         "infrastructure/jobs/capture_pipeline.py",
         # WP-03's re-enrichment plane, and the same shape as the line above it:
         # it derives the Principal from the *stored* work row it holds the
@@ -154,6 +157,11 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # `partition_criterion`, every delete through `partition_criterion`, every
         # insert (the state upsert included) through `principal_bound_values`.
         "infrastructure/persistence/entity_links.py",
+        # WP-MPL's mail project links: every read through `principal_scoped`, the
+        # reused Constraint signal joins through `matching_partition_criterion`,
+        # every UPDATE and DELETE through `partition_criterion`, every insert
+        # through `principal_bound_values`.
+        "infrastructure/persistence/mail_project_links.py",
         # WP-PDI-1's Project Document Intelligence admission catalog: every
         # statement names the project and reaches the partition through the
         # module's `_mine` helper (`partition_criterion`), a `principal_scoped`
@@ -167,6 +175,10 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # shape: the inherited `_mine` or `partition_criterion`, joins through
         # `matching_partition_criterion`, inserts through `principal_bound_values`.
         "infrastructure/persistence/project_document_extraction.py",
+        # WP-PDI-11's classification queue, attempts and values, and its reads, in
+        # the same shape: `_mine` or `partition_criterion`, joins through
+        # `matching_partition_criterion`, inserts through `principal_bound_values`.
+        "infrastructure/persistence/project_document_classification.py",
         # WP-ELR-3a's proposal pass reads: every SELECT through `principal_scoped`
         # (both sides of the party/constraint and attendee/meeting joins, each
         # join also `matching_partition_criterion`); it inserts nothing itself
@@ -568,6 +580,7 @@ QUARANTINED: Final = {
 #: for every statement it builds over a partitioned table.
 STATEMENT_LEVEL: Final = frozenset(
     {
+        "bootstrap/constraint_local_model.py",
         "infrastructure/persistence/entity.py",
         # The same plane's governed write path (`WP-RI-A-02`), separated from the
         # module above because a guarded write is a transaction rather than a
@@ -603,6 +616,15 @@ STATEMENT_LEVEL: Final = frozenset(
 #: modules is reached only through an application path that has already resolved
 #: the Principal, which is the same argument the `QUARANTINED` entries make.
 PER_MODULE_ONLY: Final = {
+    "infrastructure/persistence/project_document_classification.py": (
+        "WP-PDI-11: every SELECT, UPDATE and DELETE over a classification, extraction, mirror, "
+        "catalog or entity table composes `partition_criterion`, through the inherited `_mine` "
+        "helper (which also names the project) or `_all` for the Principal's whole queue; "
+        "every join (extraction jobs, passages, observations, roots, bindings, participations, "
+        "entities) adds `matching_partition_criterion`; every INSERT is stamped through "
+        "`principal_bound_values`. The job insert's `ON CONFLICT` target is a key that "
+        "includes `principal_id`. Per module because the predicate is composed by local helpers."
+    ),
     "infrastructure/persistence/project_document_extraction.py": (
         "WP-PDI-10: every SELECT and UPDATE over an extraction, mirror or catalog table "
         "composes `partition_criterion`, through the inherited `_mine` helper (which also "
@@ -689,6 +711,14 @@ PER_MODULE_ONLY: Final = {
         "Capture lifecycle read goes through `capture_lifecycle_states`, itself scoped. "
         "There is no INSERT, UPDATE or DELETE. Per module because the statements are "
         "built per citable kind by small loaders rather than by one statement builder."
+    ),
+    "infrastructure/persistence/mail_project_links.py": (
+        "WP-MPL: every SELECT composes `principal_scoped` over the table it reads (the "
+        "Projects, the mail and the link table); the title-rule and participant joins are "
+        "the Constraint signal module's own `matching_partition_criterion` expressions; every "
+        "UPDATE and DELETE of the link table `partition_criterion`, every INSERT "
+        "`principal_bound_values`. The chunk rewrite is `embedding_chunks`' own scoped "
+        "statement. Per module because the reused joins are composed in another module."
     ),
     "infrastructure/persistence/meeting_prep.py": (
         "PREPLOOP WP2/WP3: every SELECT composes `principal_scoped` over the prep table it "
@@ -2712,6 +2742,47 @@ def test_the_job_statement_scan_reports_a_statement_that_really_is_unscoped() ->
     assert guarded == 4
 
 
+def _unguarded_constraint_owner_queries(tree: ast.Module) -> tuple[int, list[int]]:
+    """Check every statement dispatched by the constraint owner source adapter."""
+    aliases = {
+        "message": "messages",
+        "messages": "messages",
+        "constraint": "constraints",
+        "constraints": "constraints",
+    }
+    checked = 0
+    unguarded = []
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"execute", "scalar", "scalars"}
+            and node.args
+        ):
+            continue
+        checked += 1
+        statement = node.args[0]
+        required = {
+            aliases[part.id]
+            for part in ast.walk(statement)
+            if isinstance(part, ast.Name) and part.id in aliases
+        }
+        if not required or not required <= _tables_the_guard_reaches(statement):
+            unguarded.append(node.lineno)
+    return checked, unguarded
+
+
+def test_each_constraint_owner_query_reaches_the_authenticated_partition() -> None:
+    source = (PACKAGE / "bootstrap" / "constraint_local_model.py").read_text("utf-8")
+    assert _unguarded_constraint_owner_queries(ast.parse(source)) == (3, [])
+
+    # Removing the constraint predicate must be detected even though the other
+    # two statements in the same function still use the principal guard.
+    unsafe = source.replace("partition_criterion(constraints, context),", "", 1)
+    checked, unguarded = _unguarded_constraint_owner_queries(ast.parse(unsafe))
+    assert checked == 3 and len(unguarded) == 1
+
+
 def test_every_guarded_module_is_checked_per_statement_or_registered_as_not() -> None:
     """The other half of C-3: which guarded modules got the stronger check.
 
@@ -2736,6 +2807,7 @@ def test_every_guarded_module_is_checked_per_statement_or_registered_as_not() ->
     assert (
         frozenset(
             {
+                "bootstrap/constraint_local_model.py",
                 "infrastructure/persistence/jobs.py",
                 "infrastructure/persistence/knowledge.py",
                 "infrastructure/persistence/managed_documents.py",

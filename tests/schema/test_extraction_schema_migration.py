@@ -3,8 +3,9 @@
 Two claims live here, and the second is the reason the first can be trusted.
 
 The **structural guard** is `test_each_revision_creates_exactly_the_tables_it_declares`.
-Every revision that creates a table in the `knowledge` schema does it from one
-shared `MetaData`, declared in `my_pa.infrastructure.persistence.tables`. A
+Most `knowledge` table declarations use the shared `MetaData` in
+`my_pa.infrastructure.persistence.tables`. The LMO tables have separate
+narrow metadata. A
 revision that called `create_all(bind)` without naming its tables would create
 whatever that module happens to declare *now*, so declaring a new table would
 silently change what an already-landed revision does and the revision would stop
@@ -61,6 +62,8 @@ from my_pa.infrastructure.persistence.extraction import (
     record_outcome,
 )
 from my_pa.infrastructure.persistence.knowledge import pending_objects
+from my_pa.infrastructure.persistence.local_model_admission import _REQUESTS
+from my_pa.infrastructure.persistence.local_model_execution_receipts import _RECEIPTS
 from my_pa.infrastructure.persistence.registry import observe_object, register_source
 from my_pa.infrastructure.persistence.tables import METADATA, extractions
 
@@ -765,6 +768,19 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
             "project_document_extraction_passages",
         }
     ),
+    "bc08c11179a0": frozenset({"local_model_admission_requests", "local_model_execution_receipts"}),
+    # WP-MPL: the mail project links and their sweep cursor.
+    "5d3a9c7e1b42": frozenset(
+        {"communication_project_links", "communication_project_link_cursors"}
+    ),
+    # WP-PDI-11: the native classification queue, attempts and values.
+    "8e4b2d7c1f35": frozenset(
+        {
+            "project_document_classification_jobs",
+            "project_document_classification_attempts",
+            "project_document_classification_values",
+        }
+    ),
 }
 
 #: The union of the two lists above. Stated as a name because two tests compare
@@ -1017,7 +1033,7 @@ def test_the_stored_status_vocabulary_is_the_outcome_vocabulary_less_quarantined
 
 
 def test_every_declared_table_is_created_by_exactly_one_revision() -> None:
-    """A table in `tables.py` that no revision creates would never exist.
+    """A declared table that no revision creates would never exist.
 
     The other half of the guard. Pinning revisions to explicit lists makes it
     possible to declare a table that nothing creates, and the writers would then
@@ -1025,7 +1041,7 @@ def test_every_declared_table_is_created_by_exactly_one_revision() -> None:
     comparing against the declaration catches both that and a table created
     twice.
     """
-    declared = {table.name for table in METADATA.tables.values()}
+    declared = {table.name for table in METADATA.tables.values()} | {_REQUESTS.name, _RECEIPTS.name}
     pinned = [name for tables in KNOWLEDGE_TABLES_BY_REVISION.values() for name in tables]
 
     assert len(pinned) == len(set(pinned)), "a table is created by more than one revision"

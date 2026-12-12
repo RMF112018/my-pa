@@ -188,6 +188,18 @@ accept.
     entities each indexed source mentions by exact rules and replaces its rows
     in `source_entity_links` (`application.entity_links`), with one counts-only
     `entity_links.run` line. It never fails the step.
+  - the mail project link step (`MY_PA_MAIL_PROJECT_LINKS_ENABLED`, WP-MPL; no
+    model): every `MY_PA_MAIL_PROJECT_LINKS_INTERVAL_SECONDS` (default 3600, and
+    at once on start), under its own lock (`MAIL_PROJECT_LINKS_LOCK_KEY`, the one
+    `mail_project_links run` takes), one pass of at most
+    `MY_PA_MAIL_PROJECT_LINKS_MAX_PER_PASS` messages (default 5000; one
+    transaction per key range, resuming from the stored cursor; a failing range
+    is skipped, never blocking the rest) that derives
+    which Projects each mail message belongs to by deterministic rules, replaces
+    the difference in `communication_project_links` and sets the mail chunks'
+    `project_id` in place (`application.mail_project_links`), with one counts-only
+    `mail_project_links.run` line (plus stage and error class on a failure). It
+    never fails the step.
   - the Project Document Intelligence admission step
     (`MY_PA_PDI_ADMISSION_ENABLED`, WP-PDI-1; no model): every
     `MY_PA_PDI_ADMISSION_POLL_SECONDS` (default 900, and at once on start),
@@ -217,6 +229,18 @@ accept.
     `pdi_extraction.run` line. It reads the workspace only. A misconfigured
     workspace disables this step only (`pdi_extraction.disabled`,
     `workspace_misconfigured`).
+  - the Project Document Intelligence classification step
+    (`MY_PA_PDI_CLASSIFICATION_ENABLED`, WP-PDI-11): every
+    `MY_PA_PDI_CLASSIFICATION_SECONDS` (default 900, and at once on start), under
+    its own lock (`PDI_CLASSIFICATION_LOCK_KEY`, the one
+    `project_document_classification run-once` takes), one pass bounded by
+    documents and wall clock that classifies staged documents into native
+    version-bound records (`application.project_document_classification`), with
+    one counts-only `pdi_classification.run` line. Deterministic rules need no
+    model; the bounded local-model stage runs only under
+    `MY_PA_PDI_CLASSIFICATION_MODEL_ENABLED` (which requires
+    `MY_PA_LOCAL_MODEL_ENABLED`). It reads no file and never writes a legacy
+    ENRICHMENT row.
   - the entity proposal step (`MY_PA_ENTITY_PROPOSALS_ENABLED`, WP-ELR-3a; no
     local model needed): every `MY_PA_ENTITY_PROPOSALS_INTERVAL_SECONDS` (default
     3600, and at once on start), under its own lock (`ENTITY_PROPOSALS_LOCK_KEY`,
@@ -316,6 +340,7 @@ from my_pa.application.entity_links import EntityLinkPass
 from my_pa.application.entity_proposal_apply import ConstraintPartyApplyPass
 from my_pa.application.entity_proposals import DEFAULT_PROPOSAL_KINDS, EntityProposalPass
 from my_pa.application.ingestion import IngestionLifecycle, IngestRunReport
+from my_pa.application.mail_project_links import MailProjectLinkPass
 from my_pa.application.meeting_notebook_delivery import (
     MeetingNotebookDelivery,
     NotebookRunReport,
@@ -326,6 +351,7 @@ from my_pa.application.meeting_sync_apply import MeetingSyncApplier, MeetingSync
 from my_pa.application.prep_extraction import PrepExtractionReport, PrepExtractionSweep
 from my_pa.application.prep_grading import PrepGradingReport, PrepGradingSweep
 from my_pa.application.prep_lessons import PrepLessonsReport, PrepLessonsSweep
+from my_pa.application.project_document_classification import ProjectDocumentClassification
 from my_pa.application.project_document_extraction import ProjectDocumentExtraction
 from my_pa.application.project_document_mirror import ProjectDocumentMirrors
 from my_pa.application.project_documents import ProjectDocumentAdmission
@@ -355,12 +381,20 @@ from my_pa.bootstrap.local_model import (
     prep_lessons_sweep,
     semantic_signal_sweep,
 )
+from my_pa.bootstrap.mail_project_links import (
+    MAIL_PROJECT_LINKS_LOCK_KEY,
+    mail_project_link_pass,
+)
 from my_pa.bootstrap.meeting_notebook_reads import notebook_reads_pull
 from my_pa.bootstrap.meeting_notebook_writes import notebook_writer
 from my_pa.bootstrap.meeting_notebooks import (
     MEETING_NOTEBOOKS_LOCK_KEY,
     NotebookCompositionError,
     meeting_notebook_delivery,
+)
+from my_pa.bootstrap.project_document_classification import (
+    PDI_CLASSIFICATION_LOCK_KEY,
+    project_document_classification,
 )
 from my_pa.bootstrap.project_document_extraction import (
     PDI_EXTRACTION_LOCK_KEY,
@@ -896,6 +930,58 @@ def entity_links_steps(settings: Settings, engine: Engine, principal_id: str) ->
     ]
 
 
+def _run_mail_project_links(links: MailProjectLinkPass, principal_id: str) -> bool:
+    """Run one WP-MPL link pass without ever failing the step.
+
+    Bounded by `MY_PA_MAIL_PROJECT_LINKS_MAX_PER_PASS` messages; a failure is the
+    pass's `run_failed` count with its stage and error class (never a message), and
+    anything else the same closed line. The links are derived, so a failed pass is
+    never a reason to retry or alarm; a persistent error class is the signal.
+    """
+    try:
+        report = links.run(principal_id)
+        line: dict[str, object] = {
+            "event": "mail_project_links.run",
+            "counts": dict(sorted(report.counts.items())),
+        }
+        if report.error is not None:
+            line.update({"stage": report.stage, "error": report.error})
+        _log_line(line)
+    except Exception as exc:
+        _log_line(
+            {
+                "event": "mail_project_links.run",
+                "counts": {"run_failed": 1},
+                "stage": "step",
+                "error": type(exc).__name__,
+            }
+        )
+    return True
+
+
+def mail_project_links_steps(
+    settings: Settings, engine: Engine, principal_id: str
+) -> list[IntervalStep]:
+    """The mail project link step on the cycles plane: on only with its own switch.
+
+    It needs no model: the rules are deterministic. It is composed after the vector
+    index step, whose mail chunks it rewrites in place, on its own lock and
+    interval, so neither ever waits on the other.
+    """
+    if not settings.mail_project_links_enabled:
+        return []
+    links = mail_project_link_pass(settings, engine)
+    return [
+        IntervalStep(
+            name="mail_project_links",
+            event="mail_project_links",
+            lock_key=MAIL_PROJECT_LINKS_LOCK_KEY,
+            interval_seconds=settings.mail_project_links_interval_seconds,
+            run_once=lambda: _run_mail_project_links(links, principal_id),
+        )
+    ]
+
+
 def _run_entity_proposals(proposals: EntityProposalPass, principal_id: str) -> bool:
     """Run one WP-ELR-3a proposal pass without ever failing the step.
 
@@ -1421,6 +1507,36 @@ def pdi_extraction_step(
     )
 
 
+def pdi_classification_step(
+    service: ProjectDocumentClassification, principal_id: str, seconds: int
+) -> IntervalStep:
+    """WP-PDI-11: one bounded classification pass per interval, under its own lock.
+
+    Never fails the plane: each document's failure is recorded on its job inside
+    the pass, a sleeping model only defers the model stage, and an unexpected
+    error is one closed line (`pdi_classification.run` with `run_failed`).
+    """
+
+    def run_once() -> bool:
+        try:
+            report = service.run(principal_id)
+        except Exception:
+            _log_line({"event": "pdi_classification.run", "counts": {"run_failed": 1}})
+            return False
+        _log_line(
+            {"event": "pdi_classification.run", "counts": dict(sorted(report.counts.items()))}
+        )
+        return True
+
+    return IntervalStep(
+        name="pdi_classification",
+        event="pdi_classification",
+        lock_key=PDI_CLASSIFICATION_LOCK_KEY,
+        interval_seconds=seconds,
+        run_once=run_once,
+    )
+
+
 def _slots(settings: Settings, *, event: str, poll_at: str, seconds_field: str) -> _Slots | None:
     """The plane's slots, or `None` (interval mode); slot mode logs one start-up line.
 
@@ -1458,8 +1574,9 @@ def _run_cycles(args: argparse.Namespace) -> int:
     `MY_PA_NOTEBOOK_READS_ENABLED`, `MY_PA_NOTEBOOK_APPEND_ENABLED`,
     `MY_PA_NOTEBOOK_SUMMARY_INSERT_ENABLED`,
     `MY_PA_STANDUP_SNAPSHOTS_ENABLED`, `MY_PA_ENTITY_LINKS_ENABLED`,
+    `MY_PA_MAIL_PROJECT_LINKS_ENABLED`,
     `MY_PA_PDI_ADMISSION_ENABLED`, `MY_PA_PDI_MIRROR_RECONCILE_ENABLED`,
-    `MY_PA_PDI_EXTRACTION_ENABLED`,
+    `MY_PA_PDI_EXTRACTION_ENABLED`, `MY_PA_PDI_CLASSIFICATION_ENABLED`,
     `MY_PA_ENTITY_PROPOSALS_ENABLED` or `MY_PA_ENTITY_PROPOSALS_APPLY_ENABLED` is on. The
     Principal is the fixed local operator (`local_principal`): every remote OAuth client row is
     constrained to it, so it owns ChatLLM's cycles and the ingested
@@ -1481,9 +1598,11 @@ def _run_cycles(args: argparse.Namespace) -> int:
         or settings.notebook_summary_insert_enabled
         or settings.standup_snapshots_enabled
         or settings.entity_links_enabled
+        or settings.mail_project_links_enabled
         or settings.pdi_admission_enabled
         or settings.pdi_mirror_reconcile_enabled
         or settings.pdi_extraction_enabled
+        or settings.pdi_classification_enabled
         or settings.entity_proposals_enabled
         or settings.entity_proposals_apply_enabled
     ):
@@ -1566,6 +1685,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
             )
         steps.extend(vector_index_steps(settings, engine, local_principal().principal_id))
         steps.extend(entity_links_steps(settings, engine, local_principal().principal_id))
+        steps.extend(mail_project_links_steps(settings, engine, local_principal().principal_id))
         steps.extend(entity_proposals_steps(settings, engine, local_principal().principal_id))
         steps.extend(entity_proposal_apply_steps(settings, engine, local_principal().principal_id))
         steps.extend(prep_extraction_steps(settings, engine, local_principal().principal_id))
@@ -1668,6 +1788,14 @@ def _run_cycles(args: argparse.Namespace) -> int:
                         settings.pdi_extraction_seconds,
                     )
                 )
+        if settings.pdi_classification_enabled:
+            steps.append(
+                pdi_classification_step(
+                    project_document_classification(settings, engine),
+                    local_principal().principal_id,
+                    settings.pdi_classification_seconds,
+                )
+            )
         stop = threading.Event()
         _install_stop_handlers(stop)
         run = run_scheduler_steps(

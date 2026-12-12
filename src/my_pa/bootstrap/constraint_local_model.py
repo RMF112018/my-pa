@@ -45,7 +45,12 @@ from my_pa.domain.modeling.local_model_admission import (
     PendingRequest,
     Reason,
 )
-from my_pa.domain.modeling.local_model_evidence import AuthorizedEvidenceUnit, EvidenceUnitIdentity
+from my_pa.domain.modeling.local_model_evidence import (
+    VALIDATOR_VERSION,
+    AuthorizedEvidenceUnit,
+    EvidenceCitationProof,
+    EvidenceUnitIdentity,
+)
 from my_pa.domain.modeling.local_model_execution_identity import ExecutionIdentity
 from my_pa.domain.modeling.local_model_policy import (
     Authority,
@@ -58,12 +63,27 @@ from my_pa.domain.modeling.local_model_policy import (
     Task,
     Trigger,
 )
+from my_pa.domain.modeling.local_model_reconciliation import (
+    AttemptRole,
+    AttemptState,
+    ClaimVerdict,
+    ReviewAttempt,
+    ReviewScope,
+    Verdict,
+)
 from my_pa.infrastructure.local_model.admitted_stock_ollama import (
     _STOCK_ROUTER_PREFIX,
     AdmittedJudgment,
     AdmittedStockOllama,
 )
 from my_pa.infrastructure.local_model.ollama_stock import StockOllamaTransport
+from my_pa.infrastructure.persistence.constraint_local_model_owner import (
+    _MAX_SEAL_BYTES,
+    ConstraintReviewPair,
+    SqlConstraintReviewOwnerStore,
+    StoredConstraintReviewGrant,
+    StoredConstraintReviewSeal,
+)
 from my_pa.infrastructure.persistence.constraint_signals import _OPEN_STATES, _linking_signals
 from my_pa.infrastructure.persistence.local_model_admission import (
     BrokerStatus,
@@ -163,13 +183,167 @@ def _canonical(value: object) -> bytes:
     ).encode("ascii")
 
 
-def constraint_review_receipt_digest(result: SealedReviewResult) -> str:
-    """Bind the entire sealed envelope, including every text-free proof field."""
+def _seal_bytes(result: SealedReviewResult) -> bytes:
     payload = asdict(result)
     if result.provenance is RoutedModelProvenance.UNSPECIFIED:
-        # Preserve the exact digest of pre-stock seals when provenance was absent.
+        # The older seal digest did not carry a provenance field.
         del payload["provenance"]
-    return hashlib.sha256(_canonical(payload)).hexdigest()
+    return _canonical(payload)
+
+
+def constraint_review_receipt_digest(result: SealedReviewResult) -> str:
+    """Bind the entire sealed envelope, including every text-free proof field."""
+    return hashlib.sha256(_seal_bytes(result)).hexdigest()
+
+
+def _valid_persisted_seal(result: SealedReviewResult, grant: StoredConstraintReviewGrant) -> bool:
+    attempt = result.attempt
+    scope = attempt.scope
+    identities = {"message": grant.message, "constraint": grant.constraint}
+    authorization = grant.authorization_sha256
+    evidence = tuple(
+        AuthorizedEvidenceUnit(alias, identity, authorization, b"")
+        for alias, identity in identities.items()
+    )
+    if (
+        type(result.result_key) is not str
+        or not _SHA256.fullmatch(result.result_key)
+        or not _SHA256.fullmatch(attempt.attempt_id)
+        or result.provenance is not RoutedModelProvenance.STOCK_OBSERVED
+        or attempt.state is not AttemptState.COMPLETE
+        or scope.authorization_digest != authorization
+        or scope.source_versions_digest != review_evidence_digest(evidence)
+        or scope.evidence_refs != frozenset(identities)
+        or len(attempt.verdicts) != 1
+        or attempt.verdicts[0].claim_id != "constraint"
+        or attempt.verdicts[0].evidence_refs
+        != frozenset(proof.reference_id for proof in result.citation_proofs)
+    ):
+        return False
+    return all(
+        proof.identity == identities.get(proof.reference_id)
+        and proof.authorization_sha256 == authorization
+        and proof.validator_version == VALIDATOR_VERSION
+        and type(proof.start) is int
+        and type(proof.end) is int
+        and 0 <= proof.start < proof.end <= _UNIT_LIMIT
+        for proof in result.citation_proofs
+    )
+
+
+def _decode_seal(payload: bytes) -> SealedReviewResult | None:
+    if not 0 < len(payload) <= _MAX_SEAL_BYTES:
+        return None
+    try:
+        value = json.loads(payload)
+        attempt = value["attempt"]
+        scope = attempt["scope"]
+        decoded = SealedReviewResult(
+            value["result_key"],
+            ReviewAttempt(
+                **{
+                    **attempt,
+                    "role": AttemptRole(attempt["role"]),
+                    "scope": ReviewScope(
+                        **{**scope, "evidence_refs": frozenset(scope["evidence_refs"])}
+                    ),
+                    "state": AttemptState(attempt["state"]),
+                    "verdicts": tuple(
+                        ClaimVerdict(
+                            **{
+                                **verdict,
+                                "verdict": Verdict(verdict["verdict"]),
+                                "evidence_refs": frozenset(verdict["evidence_refs"]),
+                            }
+                        )
+                        for verdict in attempt["verdicts"]
+                    ),
+                }
+            ),
+            tuple(
+                EvidenceCitationProof(
+                    **{**proof, "identity": EvidenceUnitIdentity(**proof["identity"])}
+                )
+                for proof in value["citation_proofs"]
+            ),
+            RoutedModelProvenance(value["provenance"]),
+        )
+        # Exact canonical bytes reject extra fields, duplicate keys, and alternate encodings.
+        return decoded if _seal_bytes(decoded) == payload else None
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return None
+
+
+def persisted_constraint_review_owner(principal: Principal) -> ConstraintReviewOwner:
+    """Bind the dormant exact-grant and advisory-seal store to an authenticated owner."""
+    if type(principal) is not Principal or not principal.may_hold_authority:
+        raise ValueError("constraint_review_authenticated_owner_required")
+    store = SqlConstraintReviewOwnerStore(capture_context(principal.principal_id))
+
+    def owner_pair(seed: ConstraintReviewSeed) -> ConstraintReviewPair | None:
+        if not seed.matches_principal(principal.principal_id):
+            return None
+        return ConstraintReviewPair(
+            seed.project_id, seed.message_id, seed.constraint_id, seed.scan_digest
+        )
+
+    def read_grant(
+        connection: Connection, seed: ConstraintReviewSeed
+    ) -> ConstraintPairGrant | None:
+        pair = owner_pair(seed)
+        stored = store.read_current_grant(connection, pair) if pair is not None else None
+        if stored is None:
+            return None
+        binding = ConstraintReviewBinding(seed, stored.message, stored.constraint)
+        return ConstraintPairGrant(
+            binding, stored.authorization_sha256, stored.classification, principal
+        )
+
+    def read_seal(
+        connection: Connection, seed: ConstraintReviewSeed, ref: DomainResultReference
+    ) -> SealedReviewResult | None:
+        pair = owner_pair(seed)
+        stored = store.read_seal(connection, pair, ref) if pair is not None else None
+        if stored is None:
+            return None
+        grant, seal = stored
+        result = _decode_seal(seal.payload)
+        if (
+            result is None
+            or result.result_key != seal.result_key
+            or result.attempt.attempt_id != seal.attempt_key
+            or result.attempt.role is not seal.role
+            or not _valid_persisted_seal(result, grant)
+        ):
+            return None
+        return result
+
+    def append_seal(
+        connection: Connection, seed: ConstraintReviewSeed, result: SealedReviewResult
+    ) -> DomainResultReference:
+        pair = owner_pair(seed)
+        grant = store.read_current_grant(connection, pair) if pair is not None else None
+        if pair is None or grant is None:
+            raise ExecutionReceiptError(ReceiptRejection.SCOPE_CHANGED)
+        if type(result) is not SealedReviewResult:
+            raise ExecutionReceiptError(ReceiptRejection.DOMAIN_REFERENCE_INVALID)
+        payload = _seal_bytes(result)
+        decoded = _decode_seal(payload)
+        if decoded is None or decoded != result or not _valid_persisted_seal(decoded, grant):
+            raise ExecutionReceiptError(ReceiptRejection.DOMAIN_REFERENCE_INVALID)
+        return store.append_seal(
+            connection,
+            pair,
+            StoredConstraintReviewSeal(
+                decoded.result_key,
+                decoded.attempt.attempt_id,
+                decoded.attempt.role,
+                grant.authorization_sha256,
+                payload,
+            ),
+        )
+
+    return ConstraintReviewOwner(read_grant, read_seal, append_seal)
 
 
 def _source_pair(

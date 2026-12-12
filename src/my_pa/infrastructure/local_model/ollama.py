@@ -329,7 +329,7 @@ class OllamaLocalModel:
         profile = policy.profiles.get(route.profile.task)
         if profile is None or profile.mode is not Mode.ACTIVE:
             raise LocalModelUnavailable("routed_profile_unavailable")
-        decision = policy.decide(route)
+        decision = policy.decide(route_request=route)
         selected = decision.reviewer if role is Role.INDEPENDENT else decision.selected
         if (
             decision.status is not Status.ROUTED

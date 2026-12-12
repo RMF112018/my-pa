@@ -25,8 +25,10 @@ from my_pa.domain.modeling.local_model_execution_identity import (
     derive_execution_keys,
 )
 from my_pa.domain.modeling.local_model_policy import Role, Task
-from my_pa.infrastructure.local_model.admitted_ollama import _canonical_digest
-from my_pa.infrastructure.local_model.admitted_stock_ollama import AdmittedStockOllama
+from my_pa.infrastructure.local_model.admitted_stock_ollama import (
+    AdmittedStockOllama,
+    _canonical_digest,
+)
 from my_pa.infrastructure.local_model.ollama_stock import StockOllamaTransport
 from my_pa.infrastructure.persistence.local_model_admission import (
     AdmissionLease,

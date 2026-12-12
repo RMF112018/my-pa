@@ -288,11 +288,11 @@ class TaskProfile:
         if self.support is not None and self.key.task not in _SUPPORT_TASKS:
             raise ValueError("task does not support advisory routing")
         if self.independent is not None and self.key.task in {Task.EMBEDDING, Task.NORMALIZATION}:
-            raise ValueError("deterministic and embedding tasks cannot invoke a reviewer")
+            raise ValueError("this task cannot invoke a reviewer")
         if self.key.task is Task.EMBEDDING and (
             self.primary is not None or self.output_tokens or self.think is not Think.OFF
         ):
-            raise ValueError("embedding cannot override model, request generated output or think")
+            raise ValueError("this task cannot override model, request generated output or think")
 
 
 @dataclass(frozen=True, slots=True)
@@ -482,27 +482,27 @@ class RoutePolicy:
             fallback_reason=fallback_reason,
         )
 
-    def decide(self, request: RouteRequest) -> RouteDecision:
-        if request.authority is not Authority.PERMITTED:
+    def decide(self, route_request: RouteRequest) -> RouteDecision:
+        if route_request.authority is not Authority.PERMITTED:
             return RouteDecision(Status.ABSTAIN, Reason.AUTHORITY_UNVERIFIED)
-        profile = self.profiles.get(request.profile.task)
-        if profile is None or profile.key != request.profile:
+        profile = self.profiles.get(route_request.profile.task)
+        if profile is None or profile.key != route_request.profile:
             return RouteDecision(Status.ABSTAIN, Reason.PROFILE_MISMATCH)
-        if request.source not in profile.sources:
+        if route_request.source not in profile.sources:
             return RouteDecision(Status.ABSTAIN, Reason.SOURCE_OUTSIDE_PROFILE)
-        if request.evidence_count < profile.min_evidence:
+        if route_request.evidence_count < profile.min_evidence:
             return RouteDecision(Status.ABSTAIN, Reason.INSUFFICIENT_EVIDENCE)
-        if request.profile.task is Task.NORMALIZATION:
+        if route_request.profile.task is Task.NORMALIZATION:
             return RouteDecision(Status.NATIVE, Reason.NATIVE_TASK)
-        if request.remaining_ms <= 0:
+        if route_request.remaining_ms <= 0:
             return RouteDecision(Status.UNAVAILABLE, Reason.DEADLINE)
-        has_legacy = request.profile.task in _LEGACY_TASKS
+        has_legacy = route_request.profile.task in _LEGACY_TASKS
         if profile.mode is Mode.LEGACY:
             return RouteDecision(
                 Status.LEGACY if has_legacy else Status.UNAVAILABLE,
                 Reason.LEGACY_DEFAULT if has_legacy else Reason.LEGACY_UNAVAILABLE,
             )
-        selected, reason, fallback_reason = self._choose(profile, request)
+        selected, reason, fallback_reason = self._choose(profile, route_request)
         if profile.mode is Mode.SHADOW:
             return self._shadow(selected, reason, fallback_reason, has_legacy=has_legacy)
         if selected is None:
@@ -510,11 +510,11 @@ class RoutePolicy:
         reviewer = None
         review_reason = None
         needs_review = selected.qualification.role is not Role.EMBEDDING and (
-            bool(request.triggers) or request.profile.task is Task.MATERIAL_CONFLICT
+            bool(route_request.triggers) or route_request.profile.task is Task.MATERIAL_CONFLICT
         )
         if needs_review:
             reviewer, review_reason = self._resolve(
-                profile.independent, Role.INDEPENDENT, profile, request, primary=selected
+                profile.independent, Role.INDEPENDENT, profile, route_request, primary=selected
             )
         return RouteDecision(
             Status.ROUTED,

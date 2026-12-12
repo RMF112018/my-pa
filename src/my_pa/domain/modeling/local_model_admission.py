@@ -311,7 +311,7 @@ def decide_local_model_admission(
 
     Caller clocks, measurements, limits, pending order timestamps, and grant
     history must come from the broker. A drained lease occupies no active slots
-    or memory. Expiry alone cannot rule out an Ollama call still running.
+    or memory. Expiry alone cannot rule out a model request still running.
     """
     if not _typed(policy, AdmissionPolicy) or not _typed(snapshot, HostSnapshot):
         return AdmissionDecision(Reason.INVALID_SNAPSHOT)

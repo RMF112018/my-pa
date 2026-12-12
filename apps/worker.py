@@ -197,6 +197,16 @@ accept.
     admits new generations (`application.project_documents`), with one
     counts-only `pdi_admission.run` line. A misconfigured workspace disables
     this step only (`pdi_admission.disabled`, `workspace_misconfigured`).
+  - the Project Document Intelligence mirror reconciliation step
+    (`MY_PA_PDI_MIRROR_RECONCILE_ENABLED`, WP-PDI-9; no model): every
+    `MY_PA_PDI_MIRROR_RECONCILE_SECONDS` (default 900, and at once on start),
+    under its own lock (`PDI_MIRROR_LOCK_KEY`, the one `project_document_mirror
+    reconcile` takes), one pass bounded by files, bytes and wall clock over each
+    enabled NAS mirror root: sync receipt, listing, hashing of settled files and
+    source-to-mirror bindings (`application.project_document_mirror`), with one
+    counts-only `pdi_mirror.run` line. It reads the workspace only. A
+    misconfigured workspace disables this step only (`pdi_mirror.disabled`,
+    `workspace_misconfigured`).
   - the entity proposal step (`MY_PA_ENTITY_PROPOSALS_ENABLED`, WP-ELR-3a; no
     local model needed): every `MY_PA_ENTITY_PROPOSALS_INTERVAL_SECONDS` (default
     3600, and at once on start), under its own lock (`ENTITY_PROPOSALS_LOCK_KEY`,
@@ -306,6 +316,7 @@ from my_pa.application.meeting_sync_apply import MeetingSyncApplier, MeetingSync
 from my_pa.application.prep_extraction import PrepExtractionReport, PrepExtractionSweep
 from my_pa.application.prep_grading import PrepGradingReport, PrepGradingSweep
 from my_pa.application.prep_lessons import PrepLessonsReport, PrepLessonsSweep
+from my_pa.application.project_document_mirror import ProjectDocumentMirrors
 from my_pa.application.project_documents import ProjectDocumentAdmission
 from my_pa.application.project_reports_rederive import ProjectReportsRederiver, RederiveReport
 from my_pa.application.service import ApplicationService
@@ -340,6 +351,7 @@ from my_pa.bootstrap.meeting_notebooks import (
     NotebookCompositionError,
     meeting_notebook_delivery,
 )
+from my_pa.bootstrap.project_document_mirror import PDI_MIRROR_LOCK_KEY, project_document_mirrors
 from my_pa.bootstrap.project_documents import PDI_ADMISSION_LOCK_KEY, project_document_admission
 from my_pa.bootstrap.project_reports import project_reports_lifecycle, rederiver
 from my_pa.bootstrap.settings import AuthMode, Settings, load_settings, parse_poll_at
@@ -1339,6 +1351,33 @@ def pdi_admission_step(
     )
 
 
+def pdi_mirror_step(
+    service: ProjectDocumentMirrors, principal_id: str, seconds: int
+) -> IntervalStep:
+    """WP-PDI-9: one bounded mirror reconciliation pass per interval, under its own lock.
+
+    Never fails the plane: each root's failure is isolated inside the pass, and an
+    unexpected error is one closed line (`pdi_mirror.run` with `run_failed`).
+    """
+
+    def run_once() -> bool:
+        try:
+            report = service.run(principal_id)
+        except Exception:
+            _log_line({"event": "pdi_mirror.run", "counts": {"run_failed": 1}})
+            return False
+        _log_line({"event": "pdi_mirror.run", "counts": dict(sorted(report.counts.items()))})
+        return True
+
+    return IntervalStep(
+        name="pdi_mirror",
+        event="pdi_mirror",
+        lock_key=PDI_MIRROR_LOCK_KEY,
+        interval_seconds=seconds,
+        run_once=run_once,
+    )
+
+
 def _slots(settings: Settings, *, event: str, poll_at: str, seconds_field: str) -> _Slots | None:
     """The plane's slots, or `None` (interval mode); slot mode logs one start-up line.
 
@@ -1376,6 +1415,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
     `MY_PA_NOTEBOOK_READS_ENABLED`, `MY_PA_NOTEBOOK_APPEND_ENABLED`,
     `MY_PA_NOTEBOOK_SUMMARY_INSERT_ENABLED`,
     `MY_PA_STANDUP_SNAPSHOTS_ENABLED`, `MY_PA_ENTITY_LINKS_ENABLED`,
+    `MY_PA_PDI_ADMISSION_ENABLED`, `MY_PA_PDI_MIRROR_RECONCILE_ENABLED`,
     `MY_PA_ENTITY_PROPOSALS_ENABLED` or `MY_PA_ENTITY_PROPOSALS_APPLY_ENABLED` is on. The
     Principal is the fixed local operator (`local_principal`): every remote OAuth client row is
     constrained to it, so it owns ChatLLM's cycles and the ingested
@@ -1398,6 +1438,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
         or settings.standup_snapshots_enabled
         or settings.entity_links_enabled
         or settings.pdi_admission_enabled
+        or settings.pdi_mirror_reconcile_enabled
         or settings.entity_proposals_enabled
         or settings.entity_proposals_apply_enabled
     ):
@@ -1554,6 +1595,19 @@ def _run_cycles(args: argparse.Namespace) -> int:
                         admission,
                         local_principal().principal_id,
                         settings.pdi_admission_poll_seconds,
+                    )
+                )
+        if settings.pdi_mirror_reconcile_enabled:
+            try:
+                mirrors = project_document_mirrors(settings, engine, eager=True)
+            except FileWorkspaceRootError:
+                _log_line({"event": "pdi_mirror.disabled", "reason": "workspace_misconfigured"})
+            else:
+                steps.append(
+                    pdi_mirror_step(
+                        mirrors,
+                        local_principal().principal_id,
+                        settings.pdi_mirror_reconcile_seconds,
                     )
                 )
         stop = threading.Event()

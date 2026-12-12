@@ -6770,11 +6770,11 @@ class ProjectDocumentMirrorRepository(ABC):
 
     Narrow and internal: whether a project's libraries are mirrored onto a files
     workspace, one item's binding to its mirrored file, and the mirror's
-    coverage. The NAS mirror and its tables arrive with WP-PDI-9; until then the
-    only implementation answers "not registered" (`UnregisteredProjectDocumentMirror`).
-    It never opens, lists or reads a file: availability is decided from the
-    scanner's recorded observations, and bytes are reached only through the
-    separately granted `files.download.begin`.
+    coverage. The NAS mirror registration, observations and bindings are
+    WP-PDI-9's (`SqlProjectDocumentMirror`); a project without an enabled mirror
+    root answers "not registered". It never opens, lists or reads a file:
+    availability is decided from the reconciliation's recorded bindings, and
+    bytes are reached only through the separately granted `files.download.begin`.
     """
 
     @abstractmethod

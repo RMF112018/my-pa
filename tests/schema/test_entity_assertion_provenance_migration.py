@@ -454,6 +454,12 @@ def test_downgrading_one_step_removes_exactly_these_two_tables(migrated_engine: 
         "project_document_content_checkpoint_states",
         "project_document_content_withheld",
         "project_document_content_current",
+        # WP-PDI-9 stacks the NAS mirror registration, observations and bindings.
+        "project_document_mirror_roots",
+        "project_document_mirror_root_states",
+        "project_document_mirror_receipt_rows",
+        "project_document_mirror_observations",
+        "project_document_mirror_bindings",
     }
     assert {
         "entities",

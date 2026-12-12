@@ -1169,6 +1169,27 @@ class Settings(StrictModel):
     #: `MY_PA_PDI_ADMISSION_CONTENT_GENERATIONS_PER_PASS`: the most CONTENT
     #: generations one pass admits (the oldest pending prefix).
     pdi_admission_content_generations_per_pass: int = Field(default=16, ge=1, le=1000)
+    #: WP-PDI-9: the NAS mirror reconciliation step, env
+    #: `MY_PA_PDI_MIRROR_RECONCILE_ENABLED`. Default off; needs no model. On, the
+    #: `cycles` plane reads each enabled mirror root's sync receipt and files
+    #: (read only, through the composed files workspace store), hashes settled
+    #: files within the budgets below and records source-to-mirror bindings. It
+    #: never writes the workspace and never copies an original.
+    pdi_mirror_reconcile_enabled: bool = False
+    #: `MY_PA_PDI_MIRROR_RECONCILE_SECONDS`: how often the step runs (and at once on start).
+    pdi_mirror_reconcile_seconds: int = Field(default=900, ge=60, le=86_400)
+    #: `MY_PA_PDI_MIRROR_MAX_FILES_HASHED`: the most files one pass hashes.
+    pdi_mirror_max_files_hashed: int = Field(default=200, ge=1, le=100_000)
+    #: `MY_PA_PDI_MIRROR_MAX_BYTES_HASHED`: the most bytes one pass reads to hash.
+    pdi_mirror_max_bytes_hashed: int = Field(default=2 * 1024**3, ge=1024 * 1024, le=1024**4)
+    #: `MY_PA_PDI_MIRROR_MAX_SECONDS`: the wall-clock budget of one pass (listing
+    #: and hashing stop there; a file being hashed is abandoned, not recorded).
+    pdi_mirror_max_seconds: int = Field(default=120, ge=5, le=3600)
+    #: `MY_PA_PDI_MIRROR_MAX_FILE_BYTES`: a larger file is `unsupported` (never hashed).
+    pdi_mirror_max_file_bytes: int = Field(default=4 * 1024**3, ge=1024 * 1024, le=1024**4)
+    #: `MY_PA_PDI_MIRROR_SETTLE_SECONDS`: a file is hashed only once its mtime, or
+    #: its first sighting at its current version, is at least this old.
+    pdi_mirror_settle_seconds: int = Field(default=300, ge=0, le=86_400)
     #: `MY_PA_ENTITY_LINKS_CROWDED_ORGANIZATION_PERSONS`: an organization with at
     #: least this many affiliated persons is never mentioned by name (its people
     #: link by email and name); 0 turns the rule off.

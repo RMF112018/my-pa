@@ -159,6 +159,10 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # module's `_mine` helper (`partition_criterion`), a `principal_scoped`
         # read, a `matching_partition_criterion` join or `principal_bound_values`.
         "infrastructure/persistence/project_documents.py",
+        # WP-PDI-9's mirror registration, receipts, observations and bindings, in the
+        # same shape: the inherited `_mine` (`partition_criterion`), joins through
+        # `matching_partition_criterion`, inserts through `principal_bound_values`.
+        "infrastructure/persistence/project_document_mirror.py",
         # WP-ELR-3a's proposal pass reads: every SELECT through `principal_scoped`
         # (both sides of the party/constraint and attendee/meeting joins, each
         # join also `matching_partition_criterion`); it inserts nothing itself
@@ -595,6 +599,15 @@ STATEMENT_LEVEL: Final = frozenset(
 #: modules is reached only through an application path that has already resolved
 #: the Principal, which is the same argument the `QUARANTINED` entries make.
 PER_MODULE_ONLY: Final = {
+    "infrastructure/persistence/project_document_mirror.py": (
+        "WP-PDI-9: every SELECT, UPDATE and DELETE over a mirror or catalog table composes "
+        "`partition_criterion` through the inherited `_mine` helper (which also names the "
+        "project), or directly for the Principal's root listing; the binding read's joins to "
+        "roots and observations and the INDEX libraries read's join of heads to admissions "
+        "`matching_partition_criterion`; every INSERT is stamped through "
+        "`principal_bound_values`. The upserts' `ON CONFLICT` targets are keys that include "
+        "`principal_id`. Per module because the predicate is composed by that one local helper."
+    ),
     "infrastructure/persistence/project_documents.py": (
         "WP-PDI-1: every SELECT, UPDATE and DELETE over a catalog table composes "
         "`partition_criterion` through the module's `_mine` helper (which also names the "

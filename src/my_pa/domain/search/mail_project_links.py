@@ -20,10 +20,10 @@ derives is *deterministic* (tier `1`..`DETERMINISTIC_MAX_TIER`):
   current participation in the Project (exactly
   `constraint_signals._participant_projects`, which the store reuses);
 * `conversation` (tier 4): a message no rule above links inherits the Project of
-  the *other* messages of its conversation, only when every link of those
-  messages names one and the same Project (`derive`); a conversation whose linked
-  messages disagree propagates nothing and its unlinked messages are counted
-  `conflicted`.
+  the *other* messages of its conversation, only from their tier 1-2 links (number
+  and title rules; a participant link never stamps a thread) and only when those
+  name one and the same Project (`derive`); a conversation whose tier 1-2 links
+  disagree propagates nothing and its unlinked messages are counted `conflicted`.
 
 Tiers `SUGGESTED_TIER` and above are reserved for model-suggested links (a later
 phase): such rows never decide a chunk's Project (`chunk_project` reads only the
@@ -35,8 +35,9 @@ method needs a `RULES_VERSION` bump and no schema change.
 **Number tokens** (`project_tokens`): a Project's `project_number`, and each of its
 aliases that is shaped like a number (`is_number_token`: 4 to 64 characters of
 letters, digits, `.` and `-`, at least one digit, starting and ending with a letter
-or digit). Name aliases ("Residences") are never matched: they are not exact
-evidence. A token that two Projects claim is ambiguous and dropped.
+or digit; a digit-only token needs `MIN_DIGIT_ONLY_TOKEN` digits, so a year or a
+count such as `2025` is never one). Name aliases ("Residences") are never matched:
+they are not exact evidence. A token that two Projects claim is ambiguous and dropped.
 
 **Evidence** is a descriptor, never text: `tok:<16 hex>` (a SHA-256 prefix of the
 lower-cased token), `sig:<signal id>`, `ppt:<participation id>` or
@@ -48,7 +49,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final
@@ -60,6 +61,8 @@ __all__ = [
     "EVIDENCE_SHAPE",
     "METHOD_SHAPE",
     "METHOD_TIERS",
+    "MIN_DIGIT_ONLY_TOKEN",
+    "PROPAGATING_MAX_TIER",
     "RULES_VERSION",
     "SUGGESTED_TIER",
     "Derivation",
@@ -124,8 +127,12 @@ COUNT_NAMES: Final = (
     *(f"method_{method.value}" for method in LinkMethod),
 )
 
-_NUMBER_TOKEN: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-]{2,62}[A-Za-z0-9]$")
+_NUMBER_TOKEN: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9.\-]{2,62}[A-Za-z0-9]")
 _DIGIT: Final = re.compile(r"[0-9]")
+#: A digit-only token shorter than this is a year or a count ("2025", "1000"), not a number.
+MIN_DIGIT_ONLY_TOKEN: Final = 6
+#: The strongest tier a conversation link propagates from (the number and title rules).
+PROPAGATING_MAX_TIER: Final = 2
 #: The token boundary: no letter or digit immediately before or after (lookarounds, so
 #: two tokens one separator apart are both found by one global match).
 _EDGE_BEFORE: Final = "(?<![A-Za-z0-9])"
@@ -180,7 +187,9 @@ class Derivation:
 
 def is_number_token(value: str) -> bool:
     """Whether `value` is shaped like a project number (module docstring)."""
-    return bool(_NUMBER_TOKEN.match(value)) and bool(_DIGIT.search(value))
+    if not _NUMBER_TOKEN.fullmatch(value) or not _DIGIT.search(value):
+        return False
+    return not value.isdigit() or len(value) >= MIN_DIGIT_ONLY_TOKEN
 
 
 def project_tokens(projects: Iterable[ProjectKeys]) -> tuple[dict[str, str], int]:
@@ -230,21 +239,34 @@ def _direct(hits: Iterable[Hit]) -> dict[tuple[str, str, LinkMethod], str]:
     return found
 
 
-def derive(messages: Sequence[MessageFact], hits: Iterable[Hit]) -> Derivation:
-    """Every link of `messages` from the rules' `hits`, plus conversation propagation.
+def derive(
+    messages: Sequence[MessageFact],
+    hits: Iterable[Hit],
+    scope: Collection[str] | None = None,
+) -> Derivation:
+    """Every link of the `scope` messages from the rules' `hits`, plus propagation.
 
-    Hits on a message outside `messages` are ignored. Counts: `messages`,
+    `messages` holds the scope (default: all of them) and every other message of
+    their conversations, which serve as context for propagation only. Hits on a
+    message outside `messages` are ignored. A message with no direct link inherits
+    a conversation link only from the other messages' tier 1-2 links (number and
+    title rules; a participant link never stamps a thread), and only when those
+    name exactly one Project. Counts, over the scope: `messages`,
     `messages_linked`, `links`, per-method `method_<m>`, `ambiguous` (messages whose
     strongest tier names several Projects), `conflicted` (unlinked messages of a
-    conversation whose linked messages disagree) and `unlinked`.
+    conversation whose tier 1-2 links disagree) and `unlinked`.
     """
     known = {message.message_id for message in messages}
+    inside = known if scope is None else known & set(scope)
     direct = {key: value for key, value in _direct(hits).items() if key[0] in known}
     if any(method is LinkMethod.CONVERSATION for _, _, method in direct):
         raise ValueError("conversation links are derived here, never supplied")
     by_message: dict[str, set[str]] = defaultdict(set)
-    for message_id, project_id, _ in direct:
+    strong: dict[str, set[str]] = defaultdict(set)
+    for message_id, project_id, method in direct:
         by_message[message_id].add(project_id)
+        if METHOD_TIERS[method] <= PROPAGATING_MAX_TIER:
+            strong[message_id].add(project_id)
     by_conversation: dict[str, list[MessageFact]] = defaultdict(list)
     for message in messages:
         if message.conversation_id is not None:
@@ -252,19 +274,24 @@ def derive(messages: Sequence[MessageFact], hits: Iterable[Hit]) -> Derivation:
     links = [
         Link(message_id, project_id, method.value, METHOD_TIERS[method], evidence)
         for (message_id, project_id, method), evidence in direct.items()
+        if message_id in inside
     ]
     conflicted = 0
     for members in by_conversation.values():
-        linked = sorted(m.message_id for m in members if m.message_id in by_message)
-        if not linked:
+        linked = sorted(m.message_id for m in members if m.message_id in strong)
+        orphans = [
+            m.message_id
+            for m in members
+            if m.message_id not in by_message and m.message_id in inside
+        ]
+        if not linked or not orphans:
             continue
-        projects = set().union(*(by_message[message_id] for message_id in linked))
-        orphans = [m.message_id for m in members if m.message_id not in by_message]
+        projects = set().union(*(strong[message_id] for message_id in linked))
         if len(projects) != 1:
             conflicted += len(orphans)
             continue
         (project_id,) = projects
-        source = next(message_id for message_id in linked if project_id in by_message[message_id])
+        source = linked[0]
         for message_id in orphans:
             links.append(
                 Link(
@@ -286,12 +313,12 @@ def derive(messages: Sequence[MessageFact], hits: Iterable[Hit]) -> Derivation:
     )
     methods = Counter(link.method for link in links)
     counts: dict[str, int] = {
-        "messages": len(known),
+        "messages": len(inside),
         "messages_linked": len(grouped),
         "links": len(links),
         "ambiguous": ambiguous,
         "conflicted": conflicted,
-        "unlinked": len(known) - len(grouped),
+        "unlinked": len(inside) - len(grouped),
     }
     counts.update({f"method_{method.value}": methods[method.value] for method in LinkMethod})
     return Derivation(links=tuple(links), counts=counts)

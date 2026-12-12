@@ -191,11 +191,14 @@ accept.
   - the mail project link step (`MY_PA_MAIL_PROJECT_LINKS_ENABLED`, WP-MPL; no
     model): every `MY_PA_MAIL_PROJECT_LINKS_INTERVAL_SECONDS` (default 3600, and
     at once on start), under its own lock (`MAIL_PROJECT_LINKS_LOCK_KEY`, the one
-    `mail_project_links run` takes), one bounded pass that derives which Projects
-    each mail message belongs to by deterministic rules, replaces the difference in
-    `communication_project_links` and rewrites the mail chunks' `project_id` in
-    place (`application.mail_project_links`), with one counts-only
-    `mail_project_links.run` line. It never fails the step.
+    `mail_project_links run` takes), one pass of at most
+    `MY_PA_MAIL_PROJECT_LINKS_MAX_PER_PASS` messages (default 5000; one
+    transaction per key range, resuming where the last pass stopped) that derives
+    which Projects each mail message belongs to by deterministic rules, replaces
+    the difference in `communication_project_links` and sets the mail chunks'
+    `project_id` in place (`application.mail_project_links`), with one counts-only
+    `mail_project_links.run` line (plus stage and error class on a failure). It
+    never fails the step.
   - the Project Document Intelligence admission step
     (`MY_PA_PDI_ADMISSION_ENABLED`, WP-PDI-1; no model): every
     `MY_PA_PDI_ADMISSION_POLL_SECONDS` (default 900, and at once on start),
@@ -897,17 +900,29 @@ def entity_links_steps(settings: Settings, engine: Engine, principal_id: str) ->
 def _run_mail_project_links(links: MailProjectLinkPass, principal_id: str) -> bool:
     """Run one WP-MPL link pass without ever failing the step.
 
-    Bounded by `MY_PA_MAIL_PROJECT_LINKS_MAX_PER_PASS`; a store failure is the
-    pass's `run_failed` count, and anything else the same one closed line. The
-    links are derived, so a failed pass is never a reason to retry or alarm.
+    Bounded by `MY_PA_MAIL_PROJECT_LINKS_MAX_PER_PASS` messages; a failure is the
+    pass's `run_failed` count with its stage and error class (never a message), and
+    anything else the same closed line. The links are derived, so a failed pass is
+    never a reason to retry or alarm; a persistent error class is the signal.
     """
     try:
         report = links.run(principal_id)
+        line: dict[str, object] = {
+            "event": "mail_project_links.run",
+            "counts": dict(sorted(report.counts.items())),
+        }
+        if report.error is not None:
+            line.update({"stage": report.stage, "error": report.error})
+        _log_line(line)
+    except Exception as exc:
         _log_line(
-            {"event": "mail_project_links.run", "counts": dict(sorted(report.counts.items()))}
+            {
+                "event": "mail_project_links.run",
+                "counts": {"run_failed": 1},
+                "stage": "step",
+                "error": type(exc).__name__,
+            }
         )
-    except Exception:
-        _log_line({"event": "mail_project_links.run", "counts": {"run_failed": 1}})
     return True
 
 

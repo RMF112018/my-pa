@@ -48,38 +48,73 @@ A: Final = "prj_workermplaaaa01"
 type Key = tuple[str, str, str]
 
 
+MESSAGES: Final = {"m1": "c1", "m2": "c1", "m3": None}
+
+
 class _Store:
     """An in-memory store: three messages, one Project number, rows in a dict."""
 
-    def __init__(self, *, fail: bool = False) -> None:
+    def __init__(
+        self, *, fail: str | None = None, messages: dict[str, str | None] | None = None
+    ) -> None:
         self.fail = fail
+        self.messages = dict(MESSAGES if messages is None else messages)
         self.rows: dict[Key, tuple[int, str, str]] = {}
         self.writes = 0
-        self.refresh_limits: list[int] = []
+        self.ranges: list[tuple[str | None, int, int]] = []
+        self.chunks: dict[str, str | None] = {}
 
     def projects(self, principal_id: str) -> list[ProjectKeys]:
-        if self.fail:
-            raise RuntimeError("private detail")
+        if self.fail == "tokens":
+            raise KeyError("private detail")
         return [ProjectKeys(A, "N302602")]
 
-    def messages(self, principal_id: str) -> list[MessageFact]:
-        return [MessageFact("m1", "c1"), MessageFact("m2", "c1"), MessageFact("m3", None)]
+    def range_ids(self, principal_id: str, after: str | None, limit: int) -> list[str]:
+        if self.fail == "range":
+            raise _CodedError("QueryCanceled")
+        ids = sorted(m for m in self.messages if after is None or m > after)[:limit]
+        self.ranges.append((after, limit, len(ids)))
+        return ids
 
-    def number_hits(self, principal_id: str, tokens: Mapping[str, str]) -> list[Hit]:
+    def range_messages(self, principal_id: str, message_ids: Sequence[str]) -> list[MessageFact]:
+        conversations = {self.messages[m] for m in message_ids} - {None}
+        return [
+            MessageFact(m, c)
+            for m, c in sorted(self.messages.items())
+            if m in message_ids or c in conversations
+        ]
+
+    def number_hits(
+        self, principal_id: str, tokens: Mapping[str, str], message_ids: Sequence[str]
+    ) -> list[Hit]:
         assert tokens == {"n302602": A}
-        return [Hit("m1", A, LinkMethod.NUMBER_SUBJECT, evidence_for_token("n302602"))]
+        hit = Hit("m1", A, LinkMethod.NUMBER_SUBJECT, evidence_for_token("n302602"))
+        return [hit] if "m1" in message_ids else []
 
-    def rule_hits(self, principal_id: str) -> list[Hit]:
-        return [Hit("m1", A, LinkMethod.TITLE_RULE, "sig:csg_x1")]
+    def rule_hits(self, principal_id: str, message_ids: Sequence[str]) -> list[Hit]:
+        hit = Hit("m1", A, LinkMethod.TITLE_RULE, "sig:csg_x1")
+        return [hit] if "m1" in message_ids else []
 
-    def participant_hits(self, principal_id: str, as_of: datetime) -> list[Hit]:
+    def participant_hits(
+        self, principal_id: str, as_of: datetime, message_ids: Sequence[str]
+    ) -> list[Hit]:
         assert as_of == NOW
         return []
 
     def stored(
-        self, principal_id: str, methods: Collection[str]
+        self,
+        principal_id: str,
+        methods: Collection[str],
+        after: str | None = None,
+        upto: str | None = None,
     ) -> dict[Key, tuple[int, str, str]]:
-        return {key: value for key, value in self.rows.items() if key[2] in methods}
+        return {
+            key: value
+            for key, value in self.rows.items()
+            if key[2] in methods
+            and (after is None or key[0] > after)
+            and (upto is None or key[0] <= upto)
+        }
 
     def insert(
         self, principal_id: str, rows: Sequence[Link], rules_version: str, now: datetime
@@ -104,22 +139,29 @@ class _Store:
         self.writes += len(keys)
         return len(keys)
 
-    def refresh_chunks(self, principal_id: str, limit: int) -> tuple[int, int]:
-        self.refresh_limits.append(limit)
-        return 0, 0
+    def set_chunk_projects(self, principal_id: str, wanted: Mapping[str, str | None]) -> int:
+        changed = sum(1 for m, p in wanted.items() if self.chunks.get(m) != p)
+        self.chunks.update(wanted)
+        return changed
 
     def coverage(self, principal_id: str) -> dict[str, int]:
         return {}
 
 
-def _pass(store: _Store, max_writes: int = 100) -> MailProjectLinkPass:
+class _CodedError(Exception):
+    def __init__(self, code: str) -> None:
+        super().__init__("SELECT ... a private value")
+        self.code = code
+
+
+def _pass(store: _Store, max_messages: int = 100, range_size: int = 500) -> MailProjectLinkPass:
     @contextmanager
     def session() -> Iterator[MailProjectLinkStore]:
         yield store
 
     return MailProjectLinkPass(
         sessions=session,
-        settings=MailProjectLinkSettings(max_writes=max_writes),
+        settings=MailProjectLinkSettings(max_messages=max_messages, range_size=range_size),
         clock=lambda: NOW,
     )
 
@@ -130,33 +172,46 @@ def test_a_pass_writes_the_derivation_and_a_second_pass_writes_nothing() -> None
     assert report.counts["inserted"] == 3
     assert report.counts["method_conversation"] == 1
     assert report.counts["unlinked"] == 1
+    assert report.counts["sweep_completed"] == 1
     assert set(store.rows) == {
         ("m1", A, "number_subject"),
         ("m1", A, "title_rule"),
         ("m2", A, "conversation"),
     }
+    assert store.chunks == {"m1": A, "m2": A, "m3": None}
     assert all(value[2] == RULES_VERSION for value in store.rows.values())
     before = store.writes
     again = _pass(store).run(PRINCIPAL)
     assert store.writes == before
     assert (again.counts["inserted"], again.counts["updated"], again.counts["deleted"]) == (0, 0, 0)
+    assert again.counts["chunks_updated"] == 0
 
 
 def test_counts_are_closed_names_and_integers_only() -> None:
     report = _pass(_Store()).run(PRINCIPAL)
     assert all(isinstance(value, int) for value in report.counts.values())
     assert not any("m1" in name or "N302602" in name for name in report.counts)
+    assert (report.stage, report.error) == (None, None)
 
 
-def test_the_write_budget_defers_the_rest_and_later_passes_converge() -> None:
-    store = _Store()
-    first = _pass(store, max_writes=2).run(PRINCIPAL)
-    assert first.counts["inserted"] == 2
-    assert first.counts["deferred"] == 1
-    assert store.refresh_limits == [2]
-    second = _pass(store, max_writes=2).run(PRINCIPAL)
-    assert second.counts["inserted"] == 1
-    assert second.counts["deferred"] == 0
+def test_the_work_budget_bounds_each_pass_and_the_cursor_resumes_the_sweep() -> None:
+    corpus = {f"m{n:03d}": None for n in range(1, 26)}
+    corpus.update({"m1": "c1", "m2": "c1", "m3": None})
+    store = _Store(messages=corpus)
+    links = _pass(store, max_messages=10, range_size=4)
+    seen = passes = 0
+    for _ in range(10):
+        passes += 1
+        report = links.run(PRINCIPAL)
+        assert report.counts["messages_examined"] <= 10
+        assert all(limit <= 4 for _, limit, _ in store.ranges)
+        seen += report.counts["messages_examined"]
+        if report.counts.get("sweep_completed"):
+            break
+    assert passes == 3 and seen == len(corpus)
+    assert ("m2", A, "conversation") in store.rows
+    restart = _pass(store, max_messages=1000).run(PRINCIPAL)
+    assert restart.counts["inserted"] == 0 and restart.counts["sweep_completed"] == 1
 
 
 def test_a_vanished_link_is_deleted_and_a_changed_one_updated() -> None:
@@ -177,8 +232,36 @@ def test_rows_of_a_method_the_pass_does_not_own_are_never_touched() -> None:
     assert store.rows[("m3", A, "neighbour_vote")] == (8, "nn:x1", "suggest-v1")
 
 
-def test_a_failing_store_is_one_closed_count() -> None:
-    assert _pass(_Store(fail=True)).run(PRINCIPAL).counts == {"run_failed": 1}
+def test_a_failure_reports_its_stage_and_error_class_never_its_message() -> None:
+    tokens = _pass(_Store(fail="tokens")).run(PRINCIPAL)
+    assert (tokens.counts, tokens.stage, tokens.error) == ({"run_failed": 1}, "tokens", "KeyError")
+    ranged = _pass(_Store(fail="range")).run(PRINCIPAL)
+    assert ranged.counts["run_failed"] == 1
+    assert (ranged.stage, ranged.error) == ("range", "QueryCanceled")
+
+
+def test_a_failed_range_is_retried_by_the_next_pass() -> None:
+    store = _Store()
+    links = _pass(store, range_size=2)
+    store.fail = "range"
+    assert links.run(PRINCIPAL).error == "QueryCanceled"
+    store.fail = None
+    report = links.run(PRINCIPAL)
+    assert report.counts["messages_examined"] == 3
+    assert report.counts["sweep_completed"] == 1
+
+
+def test_the_step_logs_the_stage_and_error_class(capsys: pytest.CaptureFixture[str]) -> None:
+    links = _Links(MailProjectLinkReport({"run_failed": 1}, stage="range", error="QueryCanceled"))
+    assert worker._run_mail_project_links(links, PRINCIPAL) is True  # type: ignore[arg-type]
+    assert _lines(capsys) == [
+        {
+            "event": "mail_project_links.run",
+            "counts": {"run_failed": 1},
+            "stage": "range",
+            "error": "QueryCanceled",
+        }
+    ]
 
 
 class _Links:
@@ -208,7 +291,14 @@ def test_a_failing_run_is_one_closed_line_and_still_completes(
 ) -> None:
     links = _Links(RuntimeError("private detail"))
     assert worker._run_mail_project_links(links, PRINCIPAL) is True  # type: ignore[arg-type]
-    assert _lines(capsys) == [{"event": "mail_project_links.run", "counts": {"run_failed": 1}}]
+    assert _lines(capsys) == [
+        {
+            "event": "mail_project_links.run",
+            "counts": {"run_failed": 1},
+            "stage": "step",
+            "error": "RuntimeError",
+        }
+    ]
 
 
 def _settings(**values: object) -> Settings:
@@ -233,7 +323,7 @@ def test_the_settings_default_off_with_the_documented_budget() -> None:
     fields = Settings.model_fields
     assert fields["mail_project_links_enabled"].default is False
     assert fields["mail_project_links_interval_seconds"].default == 3600
-    assert fields["mail_project_links_max_per_pass"].default == 20_000
+    assert fields["mail_project_links_max_per_pass"].default == 5000
 
 
 @pytest.mark.parametrize(

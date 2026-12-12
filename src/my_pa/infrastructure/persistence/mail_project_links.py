@@ -16,8 +16,12 @@ matched token, never text.
 
 **Writes** touch only the rows of the methods the caller names (the deterministic
 pass's own): a model-suggested method's rows are never read, rewritten or deleted
-by it. The chunks' `project_id` is rewritten by the chunk repository
-(`SqlChunkRepository.refresh_message_projects`), in place.
+by it. The chunks' `project_id` is set by the chunk repository
+(`SqlChunkRepository.set_message_projects`), in place, for the named messages only.
+
+**Bounded reads.** Every fact read is restricted to the message ids the caller
+names (one key range and its conversations' other messages), so no statement
+scans the whole mailbox.
 """
 
 from __future__ import annotations
@@ -27,8 +31,9 @@ from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 from typing import Final
 
-from sqlalchemy import delete, func, insert, select, tuple_, update
+from sqlalchemy import delete, func, insert, or_, select, tuple_, update
 from sqlalchemy.engine import Connection
+from sqlalchemy.sql import ColumnElement
 
 from my_pa.domain.search.mail_project_links import (
     Hit,
@@ -99,25 +104,56 @@ class SqlMailProjectLinkStore:
             for row in rows
         ]
 
-    def messages(self, principal_id: str) -> list[MessageFact]:
-        """Every message of the Principal: its id and conversation, no text."""
+    def range_ids(self, principal_id: str, after: str | None, limit: int) -> list[str]:
+        """The next `limit` message ids after `after` (all from the start when `None`)."""
+        statement = principal_scoped(
+            select(messages.c.message_id), messages, capture_context(principal_id)
+        )
+        if after is not None:
+            statement = statement.where(messages.c.message_id > after)
+        return list(
+            self._connection.execute(statement.order_by(messages.c.message_id).limit(limit))
+            .scalars()
+            .all()
+        )
+
+    def range_messages(self, principal_id: str, message_ids: Sequence[str]) -> list[MessageFact]:
+        """The named messages and every other message of their conversations (no text)."""
+        if not message_ids:
+            return []
+        context = capture_context(principal_id)
+        conversations = sorted(
+            set(
+                self._connection.execute(
+                    principal_scoped(select(messages.c.conversation_id), messages, context).where(
+                        messages.c.message_id.in_(list(message_ids)),
+                        messages.c.conversation_id.is_not(None),
+                    )
+                ).scalars()
+            )
+        )
+        members: ColumnElement[bool] = messages.c.message_id.in_(list(message_ids))
+        if conversations:
+            members = or_(members, messages.c.conversation_id.in_(conversations))
         rows = self._connection.execute(
             principal_scoped(
-                select(messages.c.message_id, messages.c.conversation_id),
-                messages,
-                capture_context(principal_id),
-            ).order_by(messages.c.message_id)
+                select(messages.c.message_id, messages.c.conversation_id), messages, context
+            )
+            .where(members)
+            .order_by(messages.c.message_id)
         ).all()
         return [MessageFact(row.message_id, row.conversation_id) for row in rows]
 
-    def number_hits(self, principal_id: str, tokens: Mapping[str, str]) -> list[Hit]:
-        """Messages whose subject or stored text holds a number token, per field.
+    def number_hits(
+        self, principal_id: str, tokens: Mapping[str, str], message_ids: Sequence[str]
+    ) -> list[Hit]:
+        """Named messages whose subject or stored text holds a number token, per field.
 
         `tokens` maps a lower-cased token to its Project. One global,
-        case-insensitive match per field over the Principal's mail; only the matched
-        token comes back (as its evidence hash), never text.
+        case-insensitive match per field over the named messages only; only the
+        matched token comes back (as its evidence hash), never text.
         """
-        if not tokens:
+        if not tokens or not message_ids:
             return []
         pattern = token_pattern(tokens)
         context = capture_context(principal_id)
@@ -133,7 +169,7 @@ class SqlMailProjectLinkStore:
                     select(messages.c.message_id, matched.label("hit")),
                     messages,
                     context,
-                ).where(column.is_not(None))
+                ).where(column.is_not(None), messages.c.message_id.in_(list(message_ids)))
             ).all()
             for row in rows:
                 token = str(row.hit[0]).lower()
@@ -142,8 +178,10 @@ class SqlMailProjectLinkStore:
                     hits.append(Hit(row.message_id, project_id, method, evidence_for_token(token)))
         return hits
 
-    def rule_hits(self, principal_id: str) -> list[Hit]:
-        """The title-rule link, exactly as the Constraint signal consumers read it."""
+    def rule_hits(self, principal_id: str, message_ids: Sequence[str]) -> list[Hit]:
+        """The title-rule link of the named messages, as the Constraint signal consumers read it."""
+        if not message_ids:
+            return []
         joined, signal, linking = _linking_signals(messages)
         rows = self._connection.execute(
             principal_scoped(
@@ -152,18 +190,22 @@ class SqlMailProjectLinkStore:
                 ),
                 messages,
                 capture_context(principal_id),
-            )
+            ).where(messages.c.message_id.in_(list(message_ids)))
         ).all()
         return [
             Hit(row.message_id, row.project_id, LinkMethod.TITLE_RULE, f"sig:{row.signal_id}")
             for row in rows
         ]
 
-    def participant_hits(self, principal_id: str, as_of: datetime) -> list[Hit]:
-        """The participant link, exactly as the Constraint signal consumers read it.
+    def participant_hits(
+        self, principal_id: str, as_of: datetime, message_ids: Sequence[str]
+    ) -> list[Hit]:
+        """The participant link of the named messages, as the Constraint signal consumers read it.
 
         The owner's own addresses (`semantic_self_addresses`) never link.
         """
+        if not message_ids:
+            return []
         exclude = semantic_self_addresses(self._connection, principal_id)
         joined, project, linking = _participant_projects(messages, exclude, as_of)
         participation = joined.c.linking_participation_participation_id
@@ -176,7 +218,7 @@ class SqlMailProjectLinkStore:
                 ).select_from(messages.join(joined, linking)),
                 messages,
                 capture_context(principal_id),
-            )
+            ).where(messages.c.message_id.in_(list(message_ids)))
         ).all()
         return [
             Hit(
@@ -191,23 +233,33 @@ class SqlMailProjectLinkStore:
     # --- the link table ------------------------------------------------------------
 
     def stored(
-        self, principal_id: str, methods: Collection[str]
+        self,
+        principal_id: str,
+        methods: Collection[str],
+        after: str | None = None,
+        upto: str | None = None,
     ) -> dict[tuple[str, str, str], StoredLink]:
-        """The stored rows of `methods`: (message, project, method) -> (tier, evidence, rules)."""
-        rows = self._connection.execute(
-            principal_scoped(
-                select(
-                    links.c.message_id,
-                    links.c.project_id,
-                    links.c.method,
-                    links.c.tier,
-                    links.c.evidence,
-                    links.c.rules_version,
-                ),
-                links,
-                capture_context(principal_id),
-            ).where(links.c.method.in_(sorted(methods)))
-        ).all()
+        """The stored rows of `methods` whose message id is in `(after, upto]`.
+
+        `None` leaves that end open. (message, project, method) -> (tier, evidence, rules).
+        """
+        statement = principal_scoped(
+            select(
+                links.c.message_id,
+                links.c.project_id,
+                links.c.method,
+                links.c.tier,
+                links.c.evidence,
+                links.c.rules_version,
+            ),
+            links,
+            capture_context(principal_id),
+        ).where(links.c.method.in_(sorted(methods)))
+        if after is not None:
+            statement = statement.where(links.c.message_id > after)
+        if upto is not None:
+            statement = statement.where(links.c.message_id <= upto)
+        rows = self._connection.execute(statement).all()
         return {
             (row.message_id, row.project_id, row.method): (
                 int(row.tier),
@@ -278,9 +330,9 @@ class SqlMailProjectLinkStore:
             ).rowcount
         return removed
 
-    def refresh_chunks(self, principal_id: str, limit: int) -> tuple[int, int]:
-        """Rewrite mail chunks' Project in place (`SqlChunkRepository`), at most `limit`."""
-        return SqlChunkRepository(self._connection).refresh_message_projects(principal_id, limit)
+    def set_chunk_projects(self, principal_id: str, wanted: Mapping[str, str | None]) -> int:
+        """Set the named messages' chunk Project in place (`SqlChunkRepository`)."""
+        return SqlChunkRepository(self._connection).set_message_projects(principal_id, wanted)
 
     # --- coverage ------------------------------------------------------------------
 

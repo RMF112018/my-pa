@@ -17,6 +17,7 @@ Every identifier, address, number, subject and body here is invented.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime, timedelta
@@ -86,10 +87,12 @@ def _sessions(engine: Engine) -> Callable[[], AbstractContextManager[MailProject
     return session
 
 
-def _pass(engine: Engine, *, max_writes: int = 10_000, at: datetime = NOW) -> MailProjectLinkPass:
+def _pass(
+    engine: Engine, *, max_messages: int = 10_000, range_size: int = 500, at: datetime = NOW
+) -> MailProjectLinkPass:
     return MailProjectLinkPass(
         sessions=_sessions(engine),
-        settings=MailProjectLinkSettings(max_writes=max_writes),
+        settings=MailProjectLinkSettings(max_messages=max_messages, range_size=range_size),
         clock=lambda: at,
     )
 
@@ -218,8 +221,12 @@ def _mail(
 
 
 @pytest.fixture
-def mail(staged: Engine) -> dict[str, str]:
-    world = World(staged, principal_id=PRINCIPAL_A, tag="mp")
+def world(staged: Engine) -> World:
+    return World(staged, principal_id=PRINCIPAL_A, tag="mp")
+
+
+@pytest.fixture
+def mail(staged: Engine, world: World) -> dict[str, str]:
     found = {
         "owner_sent": _mail(world, 90, "Sent note", "Owner wrote this.", sender=OWNER_MAIL),
         "number": _mail(world, 1, f"RE: {NUMBER_A} pay app", "Attached."),
@@ -308,7 +315,8 @@ def test_postgres_applies_the_token_boundary_as_the_rules_do(
 ) -> None:
     with staged.begin() as connection:
         store = SqlMailProjectLinkStore(connection)
-        hits = store.number_hits(PRINCIPAL_A, {"n302602": PROJECT_A, "n30260": PROJECT_C})
+        every = store.range_ids(PRINCIPAL_A, None, 1000)
+        hits = store.number_hits(PRINCIPAL_A, {"n302602": PROJECT_A, "n30260": PROJECT_C}, every)
     found = {(hit.message_id, hit.project_id, hit.method.value) for hit in hits}
     assert (mail["both"], PROJECT_A, "number_subject") in found
     assert (mail["both"], PROJECT_C, "number_subject") in found
@@ -504,17 +512,75 @@ def test_a_suggested_row_is_neither_touched_nor_projected(
     assert hits == []
 
 
-def test_the_budget_defers_and_later_passes_converge(mail: dict[str, str], staged: Engine) -> None:
-    first = _pass(staged, max_writes=3).run(PRINCIPAL_A)
-    assert first.counts["inserted"] == 3 and first.counts["deferred"] > 0
-    for _ in range(10):
-        if _pass(staged, max_writes=3).run(PRINCIPAL_A).counts["deferred"] == 0:
+def test_a_large_corpus_is_covered_across_bounded_passes(
+    mail: dict[str, str], staged: Engine, world: World
+) -> None:
+    world.background(600, subject=f"{NUMBER_A} bulk update", text="Routine.")
+    world.background(600, subject="Bulk plain", text="Routine.")
+    with staged.begin() as connection:
+        total = connection.execute(
+            select(func.count()).where(communication_messages.c.principal_id == PRINCIPAL_A)
+        ).scalar_one()
+    links_pass = _pass(staged, max_messages=500, range_size=200)
+    examined = passes = 0
+    while True:
+        passes += 1
+        report = links_pass.run(PRINCIPAL_A)
+        assert report.error is None
+        assert report.counts["messages_examined"] <= 500
+        assert report.counts["ranges"] <= 3
+        examined += report.counts["messages_examined"]
+        if report.counts.get("sweep_completed"):
             break
+        assert passes < 10
+    assert examined == total and passes == 3
+    bulk = {row for row in _rows(staged) if row[0] >= "cmsg_srchmp500000"}
+    assert len(bulk) == 600 and {row[1:] for row in bulk} == {(PROJECT_A, "number_subject")}
+    # A second sweep writes nothing; one unbounded sweep from empty writes the same rows.
+    again = Counter[str]()
+    while not again.get("sweep_completed"):
+        again.update(links_pass.run(PRINCIPAL_A).counts)
+    assert (again["inserted"], again["updated"], again["deleted"]) == (0, 0, 0)
     full = _rows(staged)
     with staged.begin() as connection:
         connection.execute(delete(links))
     _pass(staged).run(PRINCIPAL_A)
     assert _rows(staged) == full
+
+
+def test_nearest_sources_sees_multi_project_mail_under_each_project(
+    mail: dict[str, str], staged: Engine
+) -> None:
+    _index(staged, mail["both"], (1.0, 0.0))
+    _index(staged, mail["plain"], (1.0, 0.0))
+    _pass(staged).run(PRINCIPAL_A)
+    assert _chunk(staged, mail["both"]).project_id is None
+
+    def found(project_ids: list[str]) -> set[str]:
+        with staged.begin() as connection:
+            scores = SqlChunkRepository(connection).nearest_sources(
+                PRINCIPAL_A,
+                [(1.0, 0.0)],
+                model=MODEL,
+                source_kinds=[SemanticSourceKind.COMMUNICATION_MESSAGE],
+                project_ids=project_ids,
+            )
+        return {score.source_id for score in scores}
+
+    assert found([PROJECT_A]) == {mail["both"]}
+    assert found([PROJECT_C]) == {mail["both"]}
+    assert found([PROJECT_B]) == set()
+
+
+def test_a_participant_link_never_stamps_its_thread(
+    mail: dict[str, str], staged: Engine, world: World
+) -> None:
+    partner = _mail(world, 41, "Site walk", "Monday.", conversation="cw", sender=PARTNER_MAIL)
+    reply = _mail(world, 42, "Re: site walk", "Fine.", conversation="cw")
+    _pass(staged).run(PRINCIPAL_A)
+    rows = _rows(staged)
+    assert (partner, PROJECT_C, "participant") in rows
+    assert reply not in {row[0] for row in rows}
 
 
 def test_rows_carry_the_rules_version_and_no_text(mail: dict[str, str], staged: Engine) -> None:

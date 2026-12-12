@@ -1151,9 +1151,9 @@ class Settings(StrictModel):
     mail_project_links_enabled: bool = False
     #: `MY_PA_MAIL_PROJECT_LINKS_INTERVAL_SECONDS`: how often the step runs.
     mail_project_links_interval_seconds: int = Field(default=3600, ge=60, le=86_400)
-    #: `MY_PA_MAIL_PROJECT_LINKS_MAX_PER_PASS`: the most link-row changes one pass
-    #: writes (and, separately, the most messages whose chunks it rewrites).
-    mail_project_links_max_per_pass: int = Field(default=20_000, ge=1, le=1_000_000)
+    #: `MY_PA_MAIL_PROJECT_LINKS_MAX_PER_PASS`: the most messages one pass examines
+    #: (its work budget; one transaction per key range of at most 500 messages).
+    mail_project_links_max_per_pass: int = Field(default=5000, ge=1, le=1_000_000)
     #: WP-PDI-1/2: the Project Document Intelligence admission step, env
     #: `MY_PA_PDI_ADMISSION_ENABLED`. Default off; needs no local model. On, the
     #: `cycles` plane polls each enabled registration's INDEX, ENRICHMENT and

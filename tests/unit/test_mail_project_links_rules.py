@@ -73,7 +73,13 @@ def test_a_dot_in_a_token_is_literal() -> None:
     [
         ("N302602", True),
         ("23-045", True),
-        ("2304", True),
+        ("2304", False),
+        ("2025", False),
+        ("1000", False),
+        ("23045", False),
+        ("230450", True),
+        ("23-04", True),
+        ("N302602\n", False),
         ("Residences", False),
         ("N30", False),
         ("N302 602", False),
@@ -227,6 +233,42 @@ def test_a_message_already_linked_inherits_nothing_and_no_conversation_is_no_pro
     )
     assert {(link.message_id, link.project_id) for link in derived.links} == {("m1", A), ("m2", B)}
     assert derived.counts["unlinked"] == 1
+
+
+def test_a_lone_participant_link_never_stamps_its_thread() -> None:
+    derived = derive(
+        [MessageFact("m1", "c1"), MessageFact("m2", "c1")],
+        [_hit("m1", A, LinkMethod.PARTICIPANT, "ppt:p1")],
+    )
+    assert [link.method for link in derived.links] == ["participant"]
+    assert derived.counts["unlinked"] == 1
+    assert derived.counts["conflicted"] == 0
+
+
+def test_a_participant_link_on_another_project_does_not_block_propagation() -> None:
+    derived = derive(
+        [MessageFact("m1", "c1"), MessageFact("m2", "c1"), MessageFact("m3", "c1")],
+        [
+            _hit("m1", A, LinkMethod.TITLE_RULE, "sig:s1"),
+            _hit("m2", B, LinkMethod.PARTICIPANT, "ppt:p1"),
+        ],
+    )
+    assert Link("m3", A, "conversation", 4, "msg:m1") in derived.links
+    assert derived.counts["conflicted"] == 0
+
+
+def test_the_scope_limits_links_and_counts_while_context_still_propagates() -> None:
+    messages = [MessageFact("m1", "c1"), MessageFact("m2", "c1"), MessageFact("m3", None)]
+    hits = [
+        _hit("m1", A, LinkMethod.NUMBER_SUBJECT, "tok:aaaa"),
+        _hit("m3", B, LinkMethod.NUMBER_SUBJECT, "tok:bbbb"),
+    ]
+    derived = derive(messages, hits, scope=["m2"])
+    assert derived.links == (Link("m2", A, "conversation", 4, "msg:m1"),)
+    assert derived.counts["messages"] == 1
+    assert derived.counts["unlinked"] == 0
+    full = derive(messages, hits)
+    assert {link for link in full.links if link.message_id == "m2"} == set(derived.links)
 
 
 def test_a_supplied_conversation_hit_is_refused() -> None:

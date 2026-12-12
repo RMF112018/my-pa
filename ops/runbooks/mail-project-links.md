@@ -25,10 +25,14 @@ and method), by deterministic rules only (`domain.search.mail_project_links`):
 | `participant` | 3 | a sender or recipient, other than the owner's own addresses, with a current participation in the Project (exactly `_participant_projects`) | `ppt:<participation id>` |
 | `conversation` | 4 | a message no rule above links inherits the Project of the other messages of its conversation, only from their tier 1-2 links (number and title rules; a lone participant link never stamps a thread) and only when those name one Project; disagreement propagates nothing (`conflicted`) | `msg:<source message id>` |
 
-A number token is a Project's `project_number`, or an alias shaped like one (4-64
-letters, digits, `.` or `-`, at least one digit; a digits-only token needs at least
-6 digits, so a year or count such as `2025` or `1000` is never one). Name aliases ("Residences") are
-never matched. A token two Projects claim is dropped (`tokens_ambiguous`). The
+A number token is a Project's `project_number` when shaped like a number (4-64
+letters, digits, `.` or `-`, at least one digit; a digits-only number needs at
+least 6 digits, so a year or count such as `2025` or `1000` is never one), or an
+alias shaped like a project number: a number token with at least one letter **and**
+at least 4 digits (`N302602`, `BPC-2026-01107`). So `Phase-2`, `Lot-12`, `Tower-3`
+and `2025.12` never match as aliases, and a digits-only token counts only as a
+`project_number`. Name aliases ("Residences") are never matched. A token two
+Projects claim is dropped (`tokens_ambiguous`). The
 boundary is "no letter or digit immediately before or after", so `N30260` never
 matches inside `N302602` and `N302602` matches in `N302602-01` and `file_N302602.pdf`.
 
@@ -46,25 +50,43 @@ the pass sets the chunks of each message it examines **in place**
 re-embedded by a link change.
 
 **Project filter.** `knowledge.semantic_search` with `project_id` (`nearest`) and
-`nearest_sources` with `project_ids` now also admit a mail chunk whose message
-has *any* deterministic link to one of those Projects (an `EXISTS` on the link
-table), so multi-project mail is found under each of its Projects. Every other
-kind still filters on its own column. `nearest_sources`' only caller today (the
-semantic Constraint sweep) reads `constraint` chunks only, so its answers do not
-change.
+`nearest_sources` with `project_ids` share one predicate (`_mail_linked_to`, the
+rule `filter_projects`, pinned by a database test). A mail chunk is admitted under
+Project X when X is among its message's **strongest deterministic tier's** Projects:
+all of them when several share that tier (so mail naming two job numbers is found
+under both), never by a weaker tier (a participant link never beats a number or
+title rule). When the strongest tier is the participant tier, the message is
+admitted only if it names at most 3 Projects (`FILTER_MAX_PARTICIPANT_PROJECTS`):
+mail from a subcontractor on twelve Projects says nothing about which one it is
+about, so it is found under none of them by participation alone. (Decision: cap
+rather than admit all, because a participant-only match is the weakest evidence
+and twelve false positives per message would swamp a Project's results.) Every
+other kind still filters on its own column. `nearest_sources`' only caller today
+(the semantic Constraint sweep) reads `constraint` chunks only, so its answers do
+not change.
 
-**Bounded work.** A pass walks the mail in message-id order from where the
-previous pass stopped, one key range of at most 500 messages per transaction,
-until `MY_PA_MAIL_PROJECT_LINKS_MAX_PER_PASS` messages are examined or the last
-message is reached (`sweep_completed`). Every statement reads one range and the
-other messages of its conversations, never the whole mailbox, so each stays far
-below the cycles plane's 30 s statement timeout; a range commits on its own, and a
-failed range is retried by the next pass. The cursor lives in the step's process:
-a restart begins a new sweep from the first message (derived rows, so only work
-is repeated).
+**Bounded work.** A pass walks the mail in message-id order from the stored
+cursor (`knowledge.communication_project_link_cursors`, one row per Principal),
+one key range of at most 500 messages per transaction, until
+`MY_PA_MAIL_PROJECT_LINKS_MAX_PER_PASS` messages are examined or the last message
+is reached (`sweep_completed`, and the cursor resets so the next pass starts a new
+sweep). Every statement reads one range and the other messages of its
+conversations, never the whole mailbox, so each stays far below the cycles
+plane's 30 s statement timeout. Each range re-reads the Projects' tokens and
+commits its rows together with the advanced cursor, so a restarted worker
+continues the sweep where it stopped and frequent restarts still reach the tail.
+A cursor written under another rules version is ignored: a `RULES_VERSION` bump
+starts a new sweep.
 
-The step writes only `communication_project_links` and the mail chunks'
-`project_id`. Its log line and the CLI print counts only.
+**A failing range never blocks the sweep.** Its transaction rolls back alone, the
+pass counts it (`ranges_failed`, `messages_skipped`) and moves the cursor past it
+in a transaction of its own, and the later ranges are still examined; the next
+full sweep examines it again. A derived row the table's CHECKs would refuse (an
+evidence descriptor out of shape) is dropped before the write and counted
+(`links_invalid`), never raised.
+
+The step writes only `communication_project_links`, its cursor row and the mail
+chunks' `project_id`. Its log line and the CLI print counts only.
 
 ## 2. Settings
 
@@ -76,10 +98,13 @@ The step writes only `communication_project_links` and the mail chunks'
 
 The log line is `mail_project_links.run` with counts only (`messages_examined`,
 `ranges`, `sweep_completed`, `inserted`, `updated`, `deleted`, `chunks_updated`,
-the derivation's counts). A failure adds `"stage"` (`tokens`, `range` or `step`)
-and `"error"`: the exception's class name only (for a database failure the
-driver's class, e.g. `QueryCanceled` for a statement timeout), never a message.
-The same class name pass after pass is the signal to investigate.
+`ranges_failed`, `messages_skipped`, `links_invalid`, `tokens`, `tokens_ambiguous`,
+the derivation's counts). A failure adds `"stage"` and `"error"`: the exception's
+class name only (for a database failure the driver's class, e.g. `QueryCanceled`
+for a statement timeout), never a message. Stage `range` means ranges were
+skipped and the pass went on (the first failure's class); `cursor`, `skip` or
+`step` mean the pass itself stopped (`run_failed`). The same class name pass after
+pass is the signal to investigate.
 
 ## 3. Deploy order and enable
 
@@ -95,11 +120,16 @@ search/snippets refuse. There is no runtime switch around it; apply the
 migration first, as every release does.
 
 1. Back up, then apply migration `5d3a9c7e1b42` (revises `2f7152aa90da`; additive:
-   one new table, nothing existing altered). Then deploy the image.
+   two new tables, the links and their cursor, nothing existing altered). Then
+   deploy the image.
 2. Backfill under the step's lock:
    `PYTHONPATH=src python -m my_pa.bootstrap.mail_project_links run`. One `run`
-   is one full sweep (bounded passes until `sweep_completed`); it prints the summed
-   counts, and on a failure the `stage` and `error` class and exit code 1. A held
+   finishes the current sweep (bounded passes from the stored cursor until
+   `sweep_completed`; from the first message when none is under way, as on a
+   fresh install). It prints the counts summed over its passes, except `tokens`
+   and `tokens_ambiguous` (the last pass's values), and exits 1 with `stage` and
+   `error` when ranges were skipped (`range`), a pass stopped (`run_failed`) or no
+   sweep completed within its pass cap (`"error": "sweep_incomplete"`). A held
    lock is `{"refused": "lock_held"}`; anything else `{"refused": "run_failed"}`.
 3. Set `MY_PA_MAIL_PROJECT_LINKS_ENABLED=true` on the cycle scheduler and recreate it.
 4. Check: `PYTHONPATH=src python -m my_pa.bootstrap.mail_project_links coverage`
@@ -113,11 +143,12 @@ migration first, as every release does.
 
 * Step: set `MY_PA_MAIL_PROJECT_LINKS_ENABLED=false` and recreate the scheduler.
   The rows stay and the Project filter keeps reading them.
-* Rows (optional): `DELETE FROM knowledge.communication_project_links;` (derived,
-  rebuilt by the next pass), then
+* Rows (optional): `DELETE FROM knowledge.communication_project_links;` and
+  `DELETE FROM knowledge.communication_project_link_cursors;` (derived, rebuilt by
+  the next sweep), then
   `UPDATE knowledge.embedding_chunks SET project_id = NULL WHERE source_kind = 'communication_message';`
   restores the pre-WP-MPL chunk column without re-embedding.
-* Schema: `alembic downgrade 2f7152aa90da` drops the table. Roll the image back
+* Schema: `alembic downgrade 2f7152aa90da` drops both tables. Roll the image back
   first (clearing the chunk column as above): a WP-MPL image fails its mail
   reads without the table (section 3).
 
@@ -129,11 +160,14 @@ for it without a schema change:
 
 * **Tiers.** `1..4` are deterministic; `8..9` (`SUGGESTED_TIER`) are reserved for
   suggestions. Only tiers `<= DETERMINISTIC_MAX_TIER` (4) ever decide a chunk's
-  `project_id` or satisfy the Project filter.
+  `project_id` or satisfy the Project filter (and only the strongest of them
+  present on a message, `filter_projects`).
 * **Methods** are checked by shape (`^[a-z][a-z0-9_]{2,39}$`), not by a closed
   SQL set: a new method needs a rules-version bump and no migration. Evidence is
   any `prefix:opaque` descriptor (`^[a-z]{2,8}:[A-Za-z0-9_]{1,128}$`), so text can
-  never be stored there.
+  never be stored there; the pass validates it before writing (`is_storable`).
+* **Rules version.** Bumping `RULES_VERSION` re-derives every row and restarts the
+  sweep (the stored cursor is version-stamped).
 * **Per-method ownership.** The deterministic pass reads, writes and deletes only
   the rows of its own methods (`DETERMINISTIC_METHODS`); a model method's rows can
   be rebuilt or purged (`DELETE ... WHERE method = '<m>'`) without touching them.

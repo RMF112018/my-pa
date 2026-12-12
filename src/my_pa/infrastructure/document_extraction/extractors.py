@@ -2,10 +2,13 @@
 
 `NativeExtractors.extract` dispatches one captured file to its extractor by id
 (`domain.project_documents.extraction.EXTRACTORS`). Every parser here is
-bounded by `ExtractionLimits`; any unexpected parser error is `failed`
-(`extractor_error`) with no exception text kept, since a parser message can
-quote document content. `BudgetWaitError` passes through: the document waits
-for a later pass.
+bounded by `ExtractionLimits`; any unexpected parser error is `deferred`
+(`extractor_error`, or `resource_limit` for memory or recursion) with no
+exception text kept, since a parser message can quote document content. Both
+are counted failures (`COUNTED_FAILURES`): retried with backoff, then
+`failed`. `BudgetWaitError` passes through: the document waits for a later
+pass. In production this runs inside the per-document child process
+(`isolated.IsolatedExtractors`).
 """
 
 from __future__ import annotations
@@ -22,7 +25,10 @@ from my_pa.domain.project_documents.extraction import (
     PassAllowance,
 )
 from my_pa.infrastructure.document_extraction import images, ooxml, pdf, textfiles
-from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
+from my_pa.infrastructure.document_extraction.scratch import (
+    ProtectedScratch,
+    ScratchUnavailableError,
+)
 
 __all__ = ["NativeExtractors"]
 
@@ -56,10 +62,11 @@ class NativeExtractors:
         extractor_id: str,
         limits: ExtractionLimits,
         allowance: PassAllowance,
+        deadline: float | None = None,
     ) -> ExtractionResult:
         try:
             if extractor_id == "pdf":
-                return pdf.extract_pdf(path, limits, allowance, self._ocr, self._scratch)
+                return pdf.extract_pdf(path, limits, allowance, self._ocr, self._scratch, deadline)
             if extractor_id == "docx":
                 return ooxml.extract_docx(path, limits)
             if extractor_id == "xlsx":
@@ -71,11 +78,11 @@ class NativeExtractors:
             if extractor_id == "eml":
                 return textfiles.extract_eml(path, limits)
             if extractor_id == "image":
-                return images.extract_image(path, limits, allowance, self._ocr)
-        except BudgetWaitError:
+                return images.extract_image(path, limits, allowance, self._ocr, deadline)
+        except (BudgetWaitError, ScratchUnavailableError):
             raise
         except (MemoryError, RecursionError):
-            return ExtractionResult(JobStatus.FAILED, "resource_limit")
+            return ExtractionResult(JobStatus.DEFERRED, "resource_limit")
         except Exception:
-            return ExtractionResult(JobStatus.FAILED, "extractor_error")
+            return ExtractionResult(JobStatus.DEFERRED, "extractor_error")
         return ExtractionResult(JobStatus.UNSUPPORTED, "unknown_format")

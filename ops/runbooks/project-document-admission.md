@@ -476,8 +476,9 @@ never see it. A later publication step promotes staged passages.
 
 What a pass does, under its own advisory lock (`my-pa-pdi-extraction`):
 
-1. Recovers expired leases: `queued` → `eligible`; `extracting` → `deferred`
-   `lease_expired` (a counted failure; after 4, `failed` `retries_exhausted`).
+1. Recovers expired leases: `queued` → the status it was claimed from;
+   `extracting` → `deferred` `lease_expired` (a counted failure; the 4th makes
+   it `failed` `retries_exhausted`).
 2. Enqueues one job per (Principal, project, SHA-256, extractor, profile
    version) for every `hashed` mirror observation under an **enabled** root.
    The same bytes under a new path, a new eTag or a duplicate item reuse the
@@ -493,7 +494,29 @@ What a pass does, under its own advisory lock (`my-pa-pdi-extraction`):
    observation and the version again, extracts, stages, and deletes the scratch
    file. Any mismatch is `deferred` `bytes_changed` (retried with backoff),
    never staged. The workspace is never written.
-5. Releases unstarted claims to `eligible` when the budget runs out.
+   Each document is extracted in its **own child process** (`python -I`, its
+   own process group) with a hard wall clock
+   (`MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS`), `RLIMIT_AS`
+   (`MY_PA_PDI_EXTRACTION_CHILD_MEMORY_MB`) and `RLIMIT_CPU`. On expiry the
+   group (with any `tesseract`) is killed: `deferred` `extraction_timeout`; a
+   memory or CPU kill is `resource_limit`; anything else that raises after the
+   job started (the extractor, staging, recording) is `extractor_error`. All
+   three are **counted** failures: backoff, and the 4th is `failed`
+   `retries_exhausted`. Start-up costs about 0.1–0.3 s per document.
+   Every byte read counts against `MAX_BYTES` whatever the outcome; a PDF or
+   image is not read at all once the pass's page or OCR allowance is spent.
+   The pass deadline is checked between documents and between OCR pages; the
+   pages left are a retryable `pass_deadline` gap (`partial`).
+   A scratch directory that cannot be created, is not a directory or is not
+   owned by the service user stops the pass (`scratch_unavailable`).
+5. Releases unstarted (`queued`) claims to the status each was claimed from
+   (`partial` and `deferred` stay so, with their retry time). A started job is
+   never released: its outcome is always recorded.
+
+A retried `partial` job that then ends `deferred` or `failed` **keeps** the
+passages its earlier attempt staged (still the best text of those bytes):
+`staged_attempt` on the job names that attempt, and `status` counts such files
+as `earlier_attempt_passages`, per library and in total.
 
 Statuses: `eligible`, `queued`, `extracting`, `staged`, `partial`,
 `unsupported`, `deferred`, `failed`. Retries back off from 15 minutes,
@@ -503,9 +526,19 @@ doubling, capped at 24 hours. `deferred` `ocr_engine_unavailable` and
 | Extractor | Profile | Method | Locators |
 |---|---|---|---|
 | PDF (pypdfium2 text layer; sparse pages OCR'd) | `pdi-pdf-v1` | `pdf_text_layer` / `ocr_tesseract` | `page N` |
-| DOCX (zip + expat, no DTD/entities) | `pdi-docx-v1` | `ooxml_wordprocessing` | `paragraphs A-B`, `table T rows A-B` |
-| XLSX (cached values only; formulas recorded as text, never evaluated) | `pdi-xlsx-v1` | `ooxml_spreadsheet_cached_values` | `'Sheet'!A1:F40` |
+| DOCX (zip + expat, no DTD/entities) | `pdi-docx-v1` | `ooxml_wordprocessing` | `paragraphs A-B`, `table T rows A-B`, `header N`, `footer N`, `footnote ID`, `endnote ID`, `comment ID` |
+| XLSX (cached values only; formulas recorded as text, never evaluated) | `pdi-xlsx-v1` | `ooxml_spreadsheet_cached_values` | `'Sheet'!A1:F40`, `'Sheet' comments` |
 | PPTX | `pdi-pptx-v1` | `ooxml_presentation` | `slide N`, `slide N notes` |
+
+OOXML coverage is honest: of each `mc:AlternateContent` only the first branch
+is read (a text box is extracted once, in its place in the body). Parts that
+are present but not extracted are gaps and make the document `partial`:
+`chart_not_extracted`, `smartart_not_extracted`,
+`embedded_object_not_extracted` (DOCX, PPTX by slide, XLSX drawings),
+`threaded_comments_not_extracted` and `drawing_text_not_extracted` (XLSX). An
+XLSX cell or row reference is used only when it is a valid, increasing A1
+reference within Excel's limits (column ≤ `XFD`, row ≤ 1,048,576); otherwise
+the position is counted.
 | TXT/MD/CSV (BOM, UTF-8, cp1252, Latin-1) | `pdi-text-v1` | `text_decode` | `lines A-B` |
 | EML (subject + first plain body) | `pdi-eml-v1` | `rfc5322_plain_body` | `subject`, `body lines A-B` |
 | PNG/JPEG/TIFF | `pdi-image-v1` | `ocr_tesseract` | `image`, `image page N` |
@@ -537,13 +570,18 @@ size, compression ratio), `xml_dtd_refused`, `content_type_mismatch`,
 | `MY_PA_PDI_EXTRACTION_MAX_PASSAGE_CHARS` | `20000` | 100..20000 (the CONTENT contract's limit) |
 | `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_CHARS` | `2000000` | Characters per document; beyond it `partial` `document_limit` |
 | `MY_PA_PDI_EXTRACTION_OCR_TIMEOUT_SECONDS` | `60` | Per OCR page |
+| `MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS` | `120` | Per document: its child process is killed after this (`extraction_timeout`, counted) |
+| `MY_PA_PDI_EXTRACTION_CHILD_MEMORY_MB` | `2048` | Per document: the child's `RLIMIT_AS` (Linux enforces it) |
 | `MY_PA_PDI_EXTRACTION_OCR_DPI` | `200` | Render resolution (lowered to stay under 40 MP) |
 | `MY_PA_PDI_EXTRACTION_TESSERACT` | `tesseract` | Engine binary (`eng` must be installed) |
 | `MY_PA_PDI_EXTRACTION_SCRATCH_DIR` | system temp `/my-pa-pdi-extraction` | Private scratch; leftovers from a crash are purged on the next pass |
 
 A document whose remaining page or OCR need exceeds what is left of the pass
-waits for a later pass (`deferred_page_budget`), unrecorded. The image ships
-`tesseract-ocr` 5.3.0-2 and `tesseract-ocr-eng` 1:4.1.0-2 (bookworm); without
+waits for a later pass (`deferred_page_budget`): unread and released when the
+allowance is already spent, or, once read, `deferred` `page_budget`
+(uncounted, due at the next pass); its text pages are refunded. The image ships
+`tesseract-ocr` 5.3.0-2 and `tesseract-ocr-eng` 1:4.1.0-2, with `libtesseract5`
+5.3.0-2 and `liblept5` 1.82.0-3+b3 (bookworm), all pinned; without
 an engine, scanned pages are gaps (`partial`, retried) and images are
 `deferred` — text is never invented.
 

@@ -726,3 +726,445 @@ def test_the_real_engine_reads_a_rendered_pdf_page(tmp_path: Path) -> None:
     assert result.units[0].method == "ocr_tesseract"
     assert "SYNTHETIC" in result.units[0].text
     assert result.units[0].confidence is not None
+
+
+# --- corrective cycle 1: linear parsing, honest coverage, isolation ----------------------
+
+MC_NS: Final = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+WPS_NS: Final = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+
+
+def _office(main: str, parts: dict[str, str | bytes], *, kind: str = "word") -> bytes:
+    """A package whose main part is `main`; `parts` adds or replaces any part."""
+    targets = {"word": "word/document.xml", "xl": "xl/workbook.xml", "ppt": "ppt/presentation.xml"}
+    base: dict[str, str | bytes] = {
+        "_rels/.rels": rels([("rId1", f"{OFFICE}/officeDocument", targets[kind])]),
+        targets[kind]: main,
+    }
+    return package({**base, **parts})
+
+
+def _document(body: str) -> str:
+    return (
+        f'<w:document xmlns:w="{WNS}" xmlns:mc="{MC_NS}" xmlns:wps="{WPS_NS}">'
+        f"<w:body>{body}</w:body></w:document>"
+    )
+
+
+def test_many_empty_paragraphs_parse_in_linear_time(extract: Extract) -> None:
+    # The review's docxdos input: 40,000 `<w:p/>` in about 240 KB took 12.6 s.
+    import time
+
+    data = package(
+        {
+            "_rels/.rels": rels([("rId1", f"{OFFICE}/officeDocument", "word/document.xml")]),
+            "word/document.xml": _document("<w:p/>" * 40_000),
+        },
+        compression=zipfile.ZIP_STORED,
+    )
+    started = time.perf_counter()
+    result = extract("a.docx", data)
+    assert time.perf_counter() - started < 2.0
+    assert result.status is JobStatus.STAGED
+
+
+def test_a_block_is_flushed_by_paragraph_count_as_well_as_by_size(extract: Extract) -> None:
+    body = "".join(para(f"p{n}") for n in range(1, 1201))
+    result = extract("a.docx", docx(body), limits=ExtractionLimits(max_block_units=500))
+    assert [u.locator for u in result.units] == [
+        "paragraphs 1-500",
+        "paragraphs 501-1000",
+        "paragraphs 1001-1200",
+    ]
+
+
+def test_table_rows_are_flushed_by_row_count(extract: Extract) -> None:
+    rows = "".join(f"<w:tr><w:tc>{para(f'r{n}')}</w:tc></w:tr>" for n in range(1, 8))
+    result = extract(
+        "a.docx", docx(f"<w:tbl>{rows}</w:tbl>"), limits=ExtractionLimits(max_block_units=3)
+    )
+    assert [u.locator for u in result.units] == [
+        "table 1 rows 1-3",
+        "table 1 rows 4-6",
+        "table 1 row 7",
+    ]
+
+
+def test_alternate_content_is_read_once_and_a_text_box_keeps_its_place(
+    extract: Extract,
+) -> None:
+    box = f"<wps:txbx><w:txbxContent>{para('Boxed note')}</w:txbxContent></wps:txbx>"
+    alternate = (
+        f'<mc:AlternateContent><mc:Choice Requires="wps">{box}</mc:Choice>'
+        f"<mc:Fallback>{box}</mc:Fallback></mc:AlternateContent>"
+    )
+    holder = f"<w:p><w:r><w:t>Before box</w:t></w:r><w:r>{alternate}</w:r></w:p>"
+    data = _office(_document(para("First") + holder + para("Last")), {})
+    result = extract("a.docx", data)
+    assert result.status is JobStatus.STAGED
+    assert [(u.locator, u.text) for u in result.units] == [
+        ("paragraphs 1-3", "First\nBefore box\nBoxed note\nLast"),
+    ]
+
+
+def _docx_with(parts: dict[str, str | bytes], related: list[tuple[str, str, str]]) -> bytes:
+    return _office(
+        _document(para("Body")),
+        {"word/_rels/document.xml.rels": rels(related), **parts},
+    )
+
+
+def test_docx_headers_footers_notes_and_comments_are_extracted(extract: Extract) -> None:
+    header = f'<w:hdr xmlns:w="{WNS}">{para("Synthetic header")}</w:hdr>'
+    footer = f'<w:ftr xmlns:w="{WNS}">{para("Page footer")}</w:ftr>'
+    notes = (
+        f'<w:footnotes xmlns:w="{WNS}">'
+        f'<w:footnote w:type="separator" w:id="-1">{para("----")}</w:footnote>'
+        f'<w:footnote w:id="1">{para("See clause 4")}</w:footnote></w:footnotes>'
+    )
+    endnotes = (
+        f'<w:endnotes xmlns:w="{WNS}"><w:endnote w:id="2">{para("End")}</w:endnote></w:endnotes>'
+    )
+    comments = (
+        f'<w:comments xmlns:w="{WNS}"><w:comment w:id="7">{para("Check quantity")}'
+        "</w:comment></w:comments>"
+    )
+    data = _docx_with(
+        {
+            "word/header1.xml": header,
+            "word/footer1.xml": footer,
+            "word/footnotes.xml": notes,
+            "word/endnotes.xml": endnotes,
+            "word/comments.xml": comments,
+        },
+        [
+            ("rId1", f"{OFFICE}/header", "header1.xml"),
+            ("rId2", f"{OFFICE}/footer", "footer1.xml"),
+            ("rId3", f"{OFFICE}/footnotes", "footnotes.xml"),
+            ("rId4", f"{OFFICE}/endnotes", "endnotes.xml"),
+            ("rId5", f"{OFFICE}/comments", "comments.xml"),
+        ],
+    )
+    result = extract("a.docx", data)
+    assert result.status is JobStatus.STAGED
+    assert [(u.locator, u.text) for u in result.units] == [
+        ("paragraph 1", "Body"),
+        ("header 1", "Synthetic header"),
+        ("footer 1", "Page footer"),
+        ("footnote 1", "See clause 4"),
+        ("endnote 2", "End"),
+        ("comment 7", "Check quantity"),
+    ]
+
+
+def test_a_chart_or_embedded_object_is_a_gap_and_the_document_partial(extract: Extract) -> None:
+    data = _docx_with(
+        {"word/charts/chart1.xml": "<c/>", "word/embeddings/x.bin": b"\x00"},
+        [
+            ("rId1", f"{OFFICE}/chart", "charts/chart1.xml"),
+            ("rId2", f"{OFFICE}/oleObject", "embeddings/x.bin"),
+        ],
+    )
+    result = extract("a.docx", data)
+    assert result.status is JobStatus.PARTIAL
+    assert result.gaps == (
+        "document: chart_not_extracted",
+        "document: embedded_object_not_extracted",
+    )
+    assert result.reason == "chart_not_extracted"
+
+
+def test_cell_references_are_validated_against_excel_limits() -> None:
+    from my_pa.infrastructure.document_extraction.ooxml import cell_reference
+
+    assert cell_reference("A1") == (1, 1)
+    assert cell_reference("XFD1048576") == (16_384, 1_048_576)
+    for invalid in ("XFE1", "A1048577", "AAAA1", "A0", "a1", "1A", "", "Z" * 50 + "1", "A-1"):
+        assert cell_reference(invalid) is None, invalid
+
+
+def test_an_absurd_cell_reference_is_ignored_quickly(extract: Extract) -> None:
+    # The review's xlsxdos input: `r="ZZZ...Z1"` made a 26**n integer.
+    import time
+
+    rows = f'<row r="1"><c r="{"Z" * 40_000}1"><v>1</v></c></row>'
+    started = time.perf_counter()
+    result = extract("a.xlsx", xlsx(rows))
+    assert time.perf_counter() - started < 1.0
+    assert [(u.locator, u.text) for u in result.units] == [("'Bid Level'!A1:A1", "A1: 1")]
+
+
+def test_cells_without_references_are_placed_by_position(extract: Extract) -> None:
+    rows = (
+        '<row><c t="inlineStr"><is><t>a</t></is></c><c><v>2</v></c></row>'
+        '<row><c><v>3</v></c><c r="D2"><v>4</v></c><c r="B2"><v>5</v></c></row>'
+        '<row r="2"><c><v>6</v></c></row>'
+    )
+    result = extract("a.xlsx", xlsx(rows))
+    assert result.status is JobStatus.STAGED
+    assert [(u.locator, u.text) for u in result.units] == [
+        ("'Bid Level'!A1:E3", "A1: a\nB1: 2\nA2: 3\nD2: 4\nE2: 5\nA3: 6"),
+    ]
+
+
+def test_a_negative_shared_string_index_is_ignored(extract: Extract) -> None:
+    rows = '<row r="1"><c r="A1" t="s"><v>-1</v></c><c r="B1" t="s"><v>0</v></c></row>'
+    result = extract("a.xlsx", xlsx(rows, shared=["first", "last"]))
+    assert [u.text for u in result.units] == ["B1: first"]
+
+
+def _workbook_with(sheet_parts: dict[str, str], sheet_rels: list[tuple[str, str, str]]) -> bytes:
+    data: dict[str, str | bytes] = {
+        "xl/workbook.xml": (
+            f'<workbook xmlns="{SNS}" xmlns:r="{OFFICE}"><sheets>'
+            '<sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>'
+        ),
+        "xl/_rels/workbook.xml.rels": rels([("rId1", f"{OFFICE}/worksheet", "worksheets/s.xml")]),
+        "xl/worksheets/s.xml": (
+            f'<worksheet xmlns="{SNS}"><sheetData><row r="1"><c r="A1"><v>1</v></c></row>'
+            "</sheetData></worksheet>"
+        ),
+        "xl/worksheets/_rels/s.xml.rels": rels(sheet_rels),
+        **sheet_parts,
+    }
+    return _office(str(data.pop("xl/workbook.xml")), data, kind="xl")
+
+
+def test_xlsx_notes_are_extracted_and_threaded_comments_are_a_gap(extract: Extract) -> None:
+    notes = (
+        f'<comments xmlns="{SNS}"><commentList><comment ref="A1">'
+        "<text><r><t>Synthetic note</t></r></text></comment></commentList></comments>"
+    )
+    data = _workbook_with(
+        {"xl/comments1.xml": notes, "xl/threadedComments/t1.xml": "<x/>"},
+        [
+            ("rId1", f"{OFFICE}/comments", "../comments1.xml"),
+            (
+                "rId2",
+                "http://schemas.microsoft.com/office/2017/10/relationships/threadedComment",
+                "../threadedComments/t1.xml",
+            ),
+        ],
+    )
+    result = extract("a.xlsx", data)
+    assert [(u.locator, u.text) for u in result.units] == [
+        ("'S'!A1:A1", "A1: 1"),
+        ("'S' comments", "A1: Synthetic note"),
+    ]
+    assert result.status is JobStatus.PARTIAL
+    assert result.gaps == ("'S': threaded_comments_not_extracted",)
+
+
+def test_pptx_charts_and_smartart_are_gaps_by_slide(extract: Extract) -> None:
+    source = zipfile.ZipFile(io.BytesIO(pptx([("One", None), ("Two", None)])))
+    parts: dict[str, str | bytes] = {name: source.read(name) for name in source.namelist()}
+    for n in (1, 2):
+        parts[f"ppt/slides/_rels/slide{n}.xml.rels"] = rels(
+            [
+                ("rId1", f"{OFFICE}/chart", "../charts/c.xml"),
+                ("rId2", f"{OFFICE}/diagramData", "../diagrams/d.xml"),
+            ]
+        )
+    result = extract("a.pptx", package(parts))
+    assert result.status is JobStatus.PARTIAL
+    assert result.gaps == (
+        "slides 1-2: chart_not_extracted",
+        "slides 1-2: smartart_not_extracted",
+    )
+
+
+def test_one_oversized_part_is_refused_from_its_declared_size(extract: Extract) -> None:
+    data = docx(para("x" * 5000))
+    assert extract("a.docx", data).status is JobStatus.STAGED
+    limits = ExtractionLimits(max_part_bytes=4096, max_archive_bytes=10 * 1024 * 1024)
+    assert extract("b.docx", data, limits=limits).reason == "archive_limits_exceeded"
+
+
+def test_the_declared_archive_total_is_bounded(extract: Extract) -> None:
+    parts: dict[str, str | bytes] = {f"pad/{n}": b"y" * 3000 for n in range(4)}
+    data = _office(_document(para("Body")), parts)
+    limits = ExtractionLimits(max_part_bytes=4096, max_archive_bytes=10_000)
+    assert extract("a.docx", data, limits=limits).reason == "archive_limits_exceeded"
+    roomy = ExtractionLimits(max_part_bytes=4096, max_archive_bytes=20_000)
+    assert extract("b.docx", data, limits=roomy).status is JobStatus.STAGED
+
+
+def test_reading_one_part_again_and_again_is_bounded(extract: Extract) -> None:
+    # A presentation listing the same slide over and over: every read counts.
+    slide = (
+        f'<p:sld xmlns:p="{PNS}" xmlns:a="{ANS}"><a:p><a:r><a:t>{"s" * 2000}</a:t></a:r></a:p>'
+        "</p:sld>"
+    )
+    ids = "".join(f'<p:sldId id="{256 + n}" r:id="rId1"/>' for n in range(50))
+    main = (
+        f'<p:presentation xmlns:p="{PNS}" xmlns:r="{OFFICE}"><p:sldIdLst>{ids}</p:sldIdLst>'
+        "</p:presentation>"
+    )
+    data = _office(
+        main,
+        {
+            "ppt/_rels/presentation.xml.rels": rels([("rId1", f"{OFFICE}/slide", "slides/1.xml")]),
+            "ppt/slides/1.xml": slide,
+        },
+        kind="ppt",
+    )
+    limits = ExtractionLimits(max_archive_bytes=40_000)
+    assert extract("a.pptx", data, limits=limits).reason == "archive_limits_exceeded"
+
+
+def test_an_unexpected_extractor_error_is_a_counted_deferral(
+    extract: Extract, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from my_pa.domain.project_documents.extraction import COUNTED_FAILURES
+    from my_pa.infrastructure.document_extraction import ooxml
+
+    def boom(*_args: object) -> ExtractionResult:
+        raise KeyError("synthetic")
+
+    monkeypatch.setattr(ooxml, "extract_docx", boom)
+    result = extract("a.docx", docx(para("x")))
+    assert (result.status, result.reason) == (JobStatus.DEFERRED, "extractor_error")
+    assert result.reason in COUNTED_FAILURES
+
+
+def test_ocr_stops_at_the_pass_deadline_with_a_retryable_gap(tmp_path: Path) -> None:
+    path = tmp_path / "a.pdf"
+    path.write_bytes(pdf_bytes([None, None, None]))
+    native = NativeExtractors(ocr=FakeOcr(), scratch=ProtectedScratch(tmp_path / "s"))
+    allowance = PassAllowance(pages=10, ocr_pages=10)
+    result = native.extract(path, "pdf", LIMITS, allowance, deadline=0.0)
+    assert result.status is JobStatus.PARTIAL
+    assert (result.reason, result.retry) == ("pass_deadline", True)
+    assert result.gaps == ("pages 1-3: pass_deadline",)
+    assert allowance.used_ocr_pages == 0
+    image = tmp_path / "a.png"
+    image.write_bytes(png(10, 10))
+    late = native.extract(image, "image", LIMITS, PassAllowance(10, 10), deadline=0.0)
+    assert (late.status, late.reason, late.retry) == (JobStatus.PARTIAL, "pass_deadline", True)
+
+
+def test_pages_are_refunded_when_the_ocr_grant_waits(extract: Extract) -> None:
+    allowance = PassAllowance(pages=10, ocr_pages=2)
+    allowance.used_ocr_pages = 1
+    with pytest.raises(BudgetWaitError):
+        extract("a.pdf", pdf_bytes([None, None]), ocr=FakeOcr(), allowance=allowance)
+    assert (allowance.used_pages, allowance.used_ocr_pages) == (0, 1)
+
+
+def test_a_workfile_is_created_private_and_exclusively(tmp_path: Path) -> None:
+    scratch = ProtectedScratch(tmp_path / "s")
+    with scratch.workfile(".pgm") as target:
+        assert target.exists()
+        assert target.stat().st_mode & 0o777 == 0o600
+    assert not target.exists()
+
+
+def test_a_scratch_that_is_not_a_private_directory_is_unavailable(tmp_path: Path) -> None:
+    from my_pa.domain.project_documents.extraction import ScratchUnavailableError
+
+    (tmp_path / "file").write_bytes(b"")
+    with pytest.raises(ScratchUnavailableError):
+        ProtectedScratch(tmp_path / "file").prepare()
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    with pytest.raises(ScratchUnavailableError):
+        ProtectedScratch(tmp_path / "link").prepare()
+    shared = ProtectedScratch(tmp_path / "real", purge=False)
+    (tmp_path / "real" / "capture-other").write_bytes(b"in use")
+    shared.prepare()
+    assert (tmp_path / "real" / "capture-other").exists()
+
+
+def _fake_engine(tmp_path: Path, output_bytes: int) -> Path:
+    script = tmp_path / "fake-tesseract"
+    script.write_text(f"#!/bin/sh\nhead -c {output_bytes} /dev/zero | tr '\\0' 'a'\n")
+    script.chmod(0o700)
+    return script
+
+
+def test_the_ocr_output_is_bounded_on_disk_and_removed(tmp_path: Path) -> None:
+    from my_pa.infrastructure.document_extraction.tesseract import (
+        MAX_OUTPUT_BYTES,
+        OcrFailedError,
+    )
+
+    image = tmp_path / "s" / "capture-page.pgm"
+    image.parent.mkdir()
+    image.write_bytes(b"P5 1 1 255 \x00")
+    big = TesseractOcr(str(_fake_engine(tmp_path, MAX_OUTPUT_BYTES + 1)), known_version="fake 1")
+    with pytest.raises(OcrFailedError, match="ocr_output_too_large"):
+        big.recognize(image)
+    assert sorted(p.name for p in image.parent.iterdir()) == ["capture-page.pgm"]
+
+
+def test_a_child_failure_maps_to_a_counted_code() -> None:
+    import signal
+
+    from my_pa.domain.project_documents.extraction import COUNTED_FAILURES
+    from my_pa.infrastructure.document_extraction.isolated import child_failure
+
+    assert child_failure(-signal.SIGKILL) == "resource_limit"
+    assert child_failure(-signal.SIGXCPU) == "resource_limit"
+    assert child_failure(3) == "resource_limit"
+    assert child_failure(1) == "extractor_error"
+    assert child_failure(-signal.SIGSEGV) == "extractor_error"
+    assert {"resource_limit", "extractor_error", "extraction_timeout"} <= COUNTED_FAILURES
+
+
+def _isolated(tmp_path: Path, seconds: float) -> object:
+    from my_pa.infrastructure.document_extraction.isolated import ChildLimits, IsolatedExtractors
+
+    scratch = ProtectedScratch(tmp_path / "s")
+    scratch.prepare()
+    return IsolatedExtractors(
+        ocr=TesseractOcr("definitely-not-a-real-ocr-binary"),
+        tesseract="definitely-not-a-real-ocr-binary",
+        ocr_timeout_seconds=5.0,
+        scratch=scratch,
+        child=ChildLimits(seconds=seconds),
+    )
+
+
+def test_a_document_is_extracted_in_a_child_process(tmp_path: Path) -> None:
+    from my_pa.infrastructure.document_extraction.isolated import IsolatedExtractors
+
+    isolated = _isolated(tmp_path, 60.0)
+    assert isinstance(isolated, IsolatedExtractors)
+    path = tmp_path / "s" / "capture-a.pdf"
+    path.write_bytes(pdf_bytes(["Synthetic child page text", "Second synthetic page"]))
+    allowance = PassAllowance(pages=10, ocr_pages=0)
+    result = isolated.extract(path, "pdf", LIMITS, allowance)
+    assert result.status is JobStatus.STAGED
+    assert [u.locator for u in result.units] == ["page 1", "page 2"]
+    assert allowance.used_pages == 2
+    assert sorted(p.name for p in (tmp_path / "s").iterdir()) == ["capture-a.pdf"]
+    waits = PassAllowance(pages=4, ocr_pages=0)
+    waits.used_pages = 3
+    with pytest.raises(BudgetWaitError):
+        isolated.extract(path, "pdf", LIMITS, waits)
+
+
+def test_a_document_over_its_wall_clock_is_killed_and_a_counted_timeout(tmp_path: Path) -> None:
+    import time
+
+    from my_pa.infrastructure.document_extraction.isolated import IsolatedExtractors
+
+    isolated = _isolated(tmp_path, 0.01)
+    assert isinstance(isolated, IsolatedExtractors)
+    path = tmp_path / "s" / "capture-a.docx"
+    path.write_bytes(docx(para("Synthetic")))
+    started = time.perf_counter()
+    result = isolated.extract(path, "docx", LIMITS, PassAllowance(10, 10))
+    assert time.perf_counter() - started < 5.0
+    assert (result.status, result.reason) == (JobStatus.DEFERRED, "extraction_timeout")
+    assert sorted(p.name for p in (tmp_path / "s").iterdir()) == ["capture-a.docx"]
+
+
+def test_a_malformed_child_result_is_an_extractor_error() -> None:
+    from my_pa.infrastructure.document_extraction.isolated import _decode
+
+    allowance = PassAllowance(10, 10)
+    for payload in (b"not json", b"{}", b'{"status": "staged", "units": [[1]]}'):
+        result = _decode(payload, allowance)
+        assert (result.status, result.reason) == (JobStatus.DEFERRED, "extractor_error")
+    assert (allowance.used_pages, allowance.used_ocr_pages) == (0, 0)

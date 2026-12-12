@@ -1223,6 +1223,12 @@ class Settings(StrictModel):
     pdi_extraction_max_document_chars: int = Field(default=2_000_000, ge=1000, le=100_000_000)
     #: `MY_PA_PDI_EXTRACTION_OCR_TIMEOUT_SECONDS`: one page's OCR process timeout.
     pdi_extraction_ocr_timeout_seconds: int = Field(default=60, ge=5, le=600)
+    #: `MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS`: one document's hard wall clock (its
+    #: child process is killed on expiry: `extraction_timeout`, a counted failure).
+    pdi_extraction_document_seconds: int = Field(default=120, ge=5, le=3600)
+    #: `MY_PA_PDI_EXTRACTION_CHILD_MEMORY_MB`: one document's child process address
+    #: space (`RLIMIT_AS`; enforced on Linux).
+    pdi_extraction_child_memory_mb: int = Field(default=2048, ge=256, le=65_536)
     #: `MY_PA_PDI_EXTRACTION_OCR_DPI`: the PDF page rendering resolution for OCR.
     pdi_extraction_ocr_dpi: int = Field(default=200, ge=72, le=600)
     #: `MY_PA_PDI_EXTRACTION_TESSERACT`: the OCR binary (absent: OCR work is deferred).

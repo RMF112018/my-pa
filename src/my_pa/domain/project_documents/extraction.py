@@ -49,6 +49,7 @@ from typing import Final, Protocol
 from my_pa.domain.project_documents.content import MAX_LOCATOR, MAX_TEXT, split_passage
 
 __all__ = [
+    "COUNTED_FAILURES",
     "COVERAGE_COMPLETE",
     "COVERAGE_METADATA_ONLY",
     "COVERAGE_PARTIAL",
@@ -73,6 +74,7 @@ __all__ = [
     "OcrEngine",
     "OcrPage",
     "PassAllowance",
+    "ScratchUnavailableError",
     "StagedDocument",
     "StagedPassage",
     "UndecodableError",
@@ -97,8 +99,17 @@ COVERAGE_UNAVAILABLE: Final = "unavailable"
 #: A retry waits `BACKOFF_BASE * 2**(n-1)`, at most `BACKOFF_CAP`.
 BACKOFF_BASE: Final = timedelta(minutes=15)
 BACKOFF_CAP: Final = timedelta(hours=24)
-#: A transient failure (timeout, unexpected error) is retried this many times.
+#: Counted failures before a job is `failed` (`retries_exhausted`). A counted
+#: failure is one of `COUNTED_FAILURES` (the document's child process timed out
+#: or hit a resource limit, the extractor or the pass raised after `start`) or a
+#: lease that expired while `extracting`; each defers the job with `backoff`, and
+#: the `MAX_FAILURES`-th makes it `failed`. Deterministic refusals (`malformed`,
+#: `encrypted`, ...) are `failed` or `unsupported` at once and never retried.
 MAX_FAILURES: Final = 4
+#: The deferral reasons that count towards `MAX_FAILURES`.
+COUNTED_FAILURES: Final = frozenset(
+    {"extraction_timeout", "resource_limit", "extractor_error", "lease_expired"}
+)
 #: A `bytes_changed` or `source_unavailable` deferral is retried after this.
 SOURCE_RETRY: Final = timedelta(minutes=15)
 
@@ -254,8 +265,10 @@ class ExtractionLimits:
     max_archive_bytes: int = 512 * 1024 * 1024
     max_part_bytes: int = 256 * 1024 * 1024
     max_compression_ratio: int = 200
-    #: Text units are packed into passages of about this many characters.
+    #: Text units are packed into passages of about this many characters, and of
+    #: at most this many paragraphs, rows or lines (so empty units still flush).
     target_passage_chars: int = 4000
+    max_block_units: int = 500
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,6 +289,10 @@ class ExtractionResult:
 
 class BudgetWaitError(Exception):
     """The document fits a later pass's page or OCR budget: leave it for then."""
+
+
+class ScratchUnavailableError(Exception):
+    """The private scratch cannot be made or is not private: the pass stops."""
 
 
 @dataclass(slots=True)
@@ -308,6 +325,17 @@ class PassAllowance:
 
     def refund_ocr_pages(self, unused: int) -> None:
         self.used_ocr_pages = max(0, self.used_ocr_pages - unused)
+
+    def refund_pages(self, unused: int) -> None:
+        self.used_pages = max(0, self.used_pages - unused)
+
+    @property
+    def pages_left(self) -> int:
+        return max(0, self.pages - self.used_pages)
+
+    @property
+    def ocr_pages_left(self) -> int:
+        return max(0, self.ocr_pages - self.used_ocr_pages)
 
 
 class UnitCollector:
@@ -494,6 +522,12 @@ class JobRow:
     next_attempt_at: datetime | None
     attempts: int
     failures: int
+    #: Staged passages held now, and the attempt that staged them. A job retried
+    #: after `partial` that then ends `deferred` or `failed` keeps its earlier
+    #: passages (they are still the best text for those bytes); `status` reports
+    #: them as `earlier_attempt_passages`.
+    passages: int = 0
+    staged_attempt: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

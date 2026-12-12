@@ -15,6 +15,8 @@ per-document caps are gaps (`page_limit`, `ocr_page_limit`).
 from __future__ import annotations
 
 import math
+import os
+import time
 from pathlib import Path
 from typing import Any, Final
 
@@ -24,6 +26,7 @@ import pypdfium2.raw as pdfium_c  # type: ignore[import-untyped]
 from my_pa.domain.project_documents.extraction import (
     EXTRACTORS,
     OCR_METHOD,
+    BudgetWaitError,
     ExtractionLimits,
     ExtractionResult,
     JobStatus,
@@ -106,8 +109,9 @@ def extract_pdf(
     allowance: PassAllowance,
     ocr: OcrEngine,
     scratch: ProtectedScratch,
+    deadline: float | None = None,
 ) -> ExtractionResult:
-    """One captured PDF (module docstring)."""
+    """One captured PDF (module docstring); `deadline` is the pass's, in `time.monotonic`."""
     if not has_pdf_magic(path):
         return ExtractionResult(JobStatus.FAILED, "content_type_mismatch")
     _prime_last_error()
@@ -139,9 +143,14 @@ def extract_pdf(
             gaps.append(f"pages {page_ranges(range(granted + 1, total + 1))}: page_limit")
         ocr_done, retry, reason = 0, False, None
         if needs_ocr and not collector.full:
-            ocr_done, retry, reason = _ocr_pages(
-                document, needs_ocr, limits, allowance, ocr, scratch, collector, gaps
-            )
+            try:
+                ocr_done, retry, reason = _ocr_pages(
+                    document, needs_ocr, limits, allowance, ocr, scratch, collector, gaps, deadline
+                )
+            except BudgetWaitError:
+                # The text pages are not spent: the whole document waits for a later pass.
+                allowance.refund_pages(granted)
+                raise
             inspected += ocr_done
         elif needs_ocr:
             gaps.append(f"pages {page_ranges(i + 1 for i in needs_ocr)}: document_limit")
@@ -170,6 +179,7 @@ def _ocr_pages(
     scratch: ProtectedScratch,
     collector: UnitCollector,
     gaps: list[str],
+    deadline: float | None = None,
 ) -> tuple[int, bool, str | None]:
     """OCR the pages without a text layer; `(pages recognised, retry, reason)`."""
     numbers = [index + 1 for index in pages]
@@ -181,15 +191,20 @@ def _ocr_pages(
         gaps.append(f"pages {page_ranges(numbers[granted:])}: ocr_page_limit")
     done = 0
     failed: list[int] = []
-    for index in pages[:granted]:
+    late: list[int] = []
+    for position, index in enumerate(pages[:granted]):
+        if deadline is not None and time.monotonic() >= deadline:
+            late = [page + 1 for page in pages[position:granted]]
+            break
         try:
             image = render_pgm(document, index, limits)
         except (ValueError, pdfium.PdfiumError):
             failed.append(index + 1)
             continue
         with scratch.workfile(".pgm") as target:
-            target.write_bytes(image)
-            target.chmod(0o600)
+            descriptor = os.open(target, os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(image)
             try:
                 result = ocr.recognize(target)
             except OcrFailedError:
@@ -201,4 +216,8 @@ def _ocr_pages(
     allowance.refund_ocr_pages(granted - done - len(failed))
     if failed:
         gaps.append(f"pages {page_ranges(failed)}: ocr_failed")
+    if late:
+        # Out of pass time: the rest is a retryable gap, picked up by a later pass.
+        gaps.append(f"pages {page_ranges(late)}: pass_deadline")
+        return done, True, "pass_deadline"
     return done, False, None

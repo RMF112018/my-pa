@@ -10,6 +10,7 @@ Locators: `image` for a single image, `image page N` for a TIFF page.
 from __future__ import annotations
 
 import struct
+import time
 from pathlib import Path
 from typing import BinaryIO, Final
 
@@ -132,7 +133,11 @@ def image_pages(path: Path) -> tuple[str, list[tuple[int, int]]] | None:
 
 
 def extract_image(
-    path: Path, limits: ExtractionLimits, allowance: PassAllowance, ocr: OcrEngine
+    path: Path,
+    limits: ExtractionLimits,
+    allowance: PassAllowance,
+    ocr: OcrEngine,
+    deadline: float | None = None,
 ) -> ExtractionResult:
     """One captured image, OCR'd page by page (module docstring)."""
     found = image_pages(path)
@@ -150,8 +155,12 @@ def extract_image(
         gaps.append(f"pages {page_ranges(range(granted + 1, len(pages) + 1))}: ocr_page_limit")
     large: list[int] = []
     failed: list[int] = []
+    late: list[int] = []
     done = 0
     for number, (width, height) in enumerate(pages[:granted], start=1):
+        if deadline is not None and time.monotonic() >= deadline:
+            late = list(range(number, granted + 1))
+            break
         if width < 1 or height < 1 or width * height > limits.max_ocr_pixels:
             large.append(number)
             continue
@@ -169,10 +178,13 @@ def extract_image(
         gaps.append(f"pages {page_ranges(large)}: image_too_large")
     if failed:
         gaps.append(f"pages {page_ranges(failed)}: ocr_failed")
+    if late:
+        gaps.append(f"pages {page_ranges(late)}: pass_deadline")
     partial = bool(gaps) or collector.truncated
     return ExtractionResult(
         status=JobStatus.PARTIAL if partial else JobStatus.STAGED,
-        reason=partial_reason(gaps, truncated=collector.truncated),
+        reason="pass_deadline" if late else partial_reason(gaps, truncated=collector.truncated),
+        retry=bool(late),
         units=tuple(collector.units),
         total_units=len(pages),
         inspected_units=done,

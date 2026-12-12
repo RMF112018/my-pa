@@ -107,6 +107,8 @@ class XWorld:
     scratch: Path
     ocr: FakeOcr = field(default_factory=lambda: FakeOcr(available=False))
     settings: ExtractionSettings = field(default_factory=ExtractionSettings)
+    #: Wraps the native extractors (a test's failing or slow extractor), if set.
+    wrap: Any = None
 
     @property
     def engine(self) -> Engine:
@@ -117,12 +119,16 @@ class XWorld:
         return ProjectDocumentExtraction(
             stores=self.world.stores,
             sessions=extraction_sessions(self.engine),
-            extractors=NativeExtractors(ocr=self.ocr, scratch=ProtectedScratch(self.scratch)),
+            extractors=self._extractors(),
             scratch=ProtectedScratch(self.scratch),
             settings=settings,
             clock=self.world.clock,
             lock=lambda: single_flight(self.engine, key=PDI_EXTRACTION_LOCK_KEY),
         )
+
+    def _extractors(self) -> Any:  # noqa: ANN401
+        native = NativeExtractors(ocr=self.ocr, scratch=ProtectedScratch(self.scratch))
+        return native if self.wrap is None else self.wrap(native)
 
     def run(self, **overrides: Any) -> dict[str, int]:  # noqa: ANN401
         self.world.clock.tick()
@@ -365,11 +371,16 @@ def test_a_page_budget_too_small_for_a_document_leaves_it_for_a_later_pass(
     counts = xworld.run(
         max_pages=2, limits=ExtractionLimits(max_document_pages=2, max_document_ocr_pages=0)
     )
-    # One PDF uses the pass's pages; the other fits a later pass and waits, unrecorded.
+    # One PDF uses the pass's pages; the other fits a later pass and waits: unread and
+    # released (`eligible`) when no page is left, or, once read, deferred uncounted and
+    # due at the next pass (`page_budget`).
     assert counts["deferred_page_budget"] == 1
     jobs = xworld.jobs()
-    pair = {jobs[(_sha(SHARED_PDF), "pdf")][0], jobs[(_sha(REPORT), "pdf")][0]}
-    assert pair == {"staged", "eligible"}
+    pair = sorted(jobs[(_sha(sha), "pdf")][:2] for sha in (SHARED_PDF, REPORT))
+    assert pair in (
+        [("eligible", None), ("staged", None)],
+        [("deferred", "page_budget"), ("staged", None)],
+    )
     xworld.run(max_pages=2, limits=ExtractionLimits(max_document_pages=2))
     jobs = xworld.jobs()
     assert jobs[(_sha(SHARED_PDF), "pdf")][0] == jobs[(_sha(REPORT), "pdf")][0] == "staged"
@@ -394,6 +405,7 @@ def test_a_crashed_extraction_is_recovered_and_retries_are_bounded(xworld: XWorl
                 .where(key)
                 .values(
                     status="extracting",
+                    claimed_from="eligible",
                     lease_until=xworld.world.clock.now - timedelta(seconds=1),
                 )
             )
@@ -475,3 +487,220 @@ def test_every_extraction_row_is_partitioned_by_principal(xworld: XWorld) -> Non
         ):
             owners = set(connection.execute(select(table.c.principal_id).distinct()).scalars())
             assert owners == {PRINCIPAL}
+
+
+# --- corrective cycle 1: counted failures, release, budgets, retained passages -------------
+
+
+class _Failing:
+    """Native extractors whose `xlsx` extraction raises, or returns `outcome`."""
+
+    def __init__(self, native: NativeExtractors, outcome: str | None = None) -> None:
+        self._native = native
+        self._outcome = outcome
+        self.calls = 0
+
+    def __getattr__(self, name: str) -> Any:  # noqa: ANN401
+        return getattr(self._native, name)
+
+    def extract(self, path: Path, extractor_id: str, *args: Any) -> Any:  # noqa: ANN401
+        if extractor_id != "xlsx":
+            return self._native.extract(path, extractor_id, *args)
+        self.calls += 1
+        if self._outcome is None:
+            raise RuntimeError("synthetic extractor crash")
+        return domain.ExtractionResult(domain.JobStatus.DEFERRED, self._outcome)
+
+
+def _due_now(xworld: XWorld, extractor: str) -> None:
+    with xworld.engine.begin() as connection:
+        connection.execute(
+            update(project_document_extraction_jobs)
+            .where(project_document_extraction_jobs.c.extractor_id == extractor)
+            .values(next_attempt_at=xworld.world.clock.now - timedelta(seconds=1))
+        )
+
+
+def _job(xworld: XWorld, extractor: str) -> Any:  # noqa: ANN401
+    with xworld.engine.connect() as connection:
+        return connection.execute(
+            select(project_document_extraction_jobs).where(
+                project_document_extraction_jobs.c.extractor_id == extractor
+            )
+        ).one()
+
+
+@pytest.mark.parametrize("outcome", [None, "extraction_timeout", "resource_limit"])
+def test_a_failure_after_start_is_counted_then_failed(xworld: XWorld, outcome: str | None) -> None:
+    xworld.wrap = lambda native: _Failing(native, outcome)
+    expected = outcome or "extractor_error"
+    for attempt in range(1, domain.MAX_FAILURES + 1):
+        xworld.run()
+        row = _job(xworld, "xlsx")
+        assert row.failures == attempt
+        assert row.lease_until is None and row.claimed_from is None
+        if attempt < domain.MAX_FAILURES:
+            assert (row.status, row.reason) == ("deferred", expected)
+            assert row.next_attempt_at > xworld.world.clock.now
+            _due_now(xworld, "xlsx")
+        else:
+            assert (row.status, row.reason) == ("failed", "retries_exhausted")
+    xworld.run()
+    assert _job(xworld, "xlsx").attempts == domain.MAX_FAILURES
+
+
+@pytest.mark.parametrize("where", ["stage", "finish"])
+def test_an_exception_from_staging_or_recording_is_a_counted_failure(
+    xworld: XWorld, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    from my_pa.infrastructure.persistence import project_document_extraction as store_module
+
+    real_finish = store_module.SqlProjectDocumentExtractionStore.finish
+    raised: list[str] = []
+
+    def stage(*_args: Any) -> Any:  # noqa: ANN401
+        raised.append("stage")
+        raise RuntimeError("synthetic staging crash")
+
+    def finish(self: Any, principal: str, key: Any, source: Any, outcome: Any) -> None:  # noqa: ANN401
+        if key[2] == "xlsx" and not raised:
+            raised.append("finish")
+            raise RuntimeError("synthetic recording crash")
+        real_finish(self, principal, key, source, outcome)
+
+    if where == "stage":
+        original = domain.stage
+        monkeypatch.setattr(
+            service_module,
+            "stage",
+            lambda result, limits: (
+                stage()
+                if any(u.locator.startswith("'") for u in result.units)
+                else original(result, limits)
+            ),
+        )
+    else:
+        monkeypatch.setattr(store_module.SqlProjectDocumentExtractionStore, "finish", finish)
+    counts = xworld.run()
+    assert raised[:1] == [where]
+    assert counts["extractor_raised"] == 1
+    row = _job(xworld, "xlsx")
+    assert (row.status, row.reason, row.failures) == ("deferred", "extractor_error", 1)
+    assert row.lease_until is None
+    assert all(status != "extracting" for status, _r, _n in xworld.jobs().values())
+
+
+def test_release_restores_the_claimed_status_and_never_an_extracting_job(xworld: XWorld) -> None:
+    xworld.run()
+    row = _job(xworld, "xlsx")
+    key = (row.project_id, row.sha256, row.extractor_id, row.extractor_version)
+    now = xworld.world.clock.now
+    sessions = extraction_sessions(xworld.engine)
+    with xworld.engine.begin() as connection:
+        connection.execute(
+            update(project_document_extraction_jobs)
+            .where(project_document_extraction_jobs.c.extractor_id == "xlsx")
+            .values(status="partial", reason="document_limit", next_attempt_at=now)
+        )
+    with sessions() as store:
+        assert store.claim(PRINCIPAL, [key], lease_until=now + timedelta(minutes=5), now=now)
+    assert _job(xworld, "xlsx").claimed_from == "partial"
+    with sessions() as store:
+        assert store.release(PRINCIPAL, [key], now) == 1
+    released = _job(xworld, "xlsx")
+    assert (released.status, released.reason, released.claimed_from) == (
+        "partial",
+        "document_limit",
+        None,
+    )
+    assert released.next_attempt_at == now
+    with sessions() as store:
+        store.claim(PRINCIPAL, [key], lease_until=now + timedelta(minutes=5), now=now)
+    with xworld.engine.begin() as connection:
+        connection.execute(
+            update(project_document_extraction_jobs)
+            .where(project_document_extraction_jobs.c.extractor_id == "xlsx")
+            .values(status="extracting")
+        )
+    with sessions() as store:
+        assert store.release(PRINCIPAL, [key], now) == 0
+    assert _job(xworld, "xlsx").status == "extracting"
+    # An expired `queued` lease also returns to the status it was claimed from.
+    with xworld.engine.begin() as connection:
+        connection.execute(
+            update(project_document_extraction_jobs)
+            .where(project_document_extraction_jobs.c.extractor_id == "xlsx")
+            .values(status="queued", claimed_from="deferred", lease_until=now - timedelta(1))
+        )
+    with sessions() as store:
+        assert store.recover_leases(PRINCIPAL, now)["lease_requeued"] == 1
+    assert _job(xworld, "xlsx").status == "deferred"
+
+
+def test_no_pdf_or_image_is_read_once_the_page_allowances_are_spent(xworld: XWorld) -> None:
+    xworld.ocr = FakeOcr()
+    opened = xworld.world.work_store.opens
+    counts = xworld.run(max_pages=0, max_ocr_pages=0)
+    by = xworld.by_extractor()
+    assert by["pdf"] == [("eligible", None)] * 3
+    assert by["image"] == [("eligible", None)]
+    assert counts["deferred_page_budget"] == 4
+    # Only the DOCX and the XLSX were read.
+    assert xworld.world.work_store.opens - opened == 2
+    with xworld.engine.connect() as connection:
+        attempted = connection.execute(
+            select(project_document_extraction_attempts.c.extractor_id)
+        ).scalars()
+        assert sorted(attempted) == ["docx", "xlsx"]
+
+
+def test_every_byte_read_counts_and_a_pass_stays_within_its_byte_budget(xworld: XWorld) -> None:
+    sizes = sorted(len(data) for data in (REPORT, LOCKED, SHEET, LETTER, SHARED_PDF))
+    budget = sizes[0] + sizes[1] + sizes[2]
+    counts = xworld.run(max_bytes=budget)
+    assert 0 < counts["bytes_read"] <= budget + max(sizes)
+    assert counts["bytes_read"] <= budget
+    with xworld.engine.connect() as connection:
+        recorded = connection.execute(
+            select(func.coalesce(func.sum(project_document_extraction_attempts.c.bytes_read), 0))
+        ).scalar_one()
+    # A failed or unsupported outcome's bytes count as much as a staged one's.
+    assert recorded == counts["bytes_read"]
+
+
+def test_a_retried_partial_that_fails_keeps_its_earlier_passages(xworld: XWorld) -> None:
+    xworld.run()
+    before = xworld.passages("xlsx")
+    assert before
+    with xworld.engine.begin() as connection:
+        connection.execute(
+            update(project_document_extraction_jobs)
+            .where(project_document_extraction_jobs.c.extractor_id == "xlsx")
+            .values(
+                status="partial",
+                reason="document_limit",
+                coverage="partial",
+                next_attempt_at=xworld.world.clock.now,
+            )
+        )
+    xworld.wrap = lambda native: _Failing(native, "resource_limit")
+    xworld.run()
+    row = _job(xworld, "xlsx")
+    assert (row.status, row.reason) == ("deferred", "resource_limit")
+    assert xworld.passages("xlsx") == before
+    assert (row.passages, row.coverage) == (len(before), "partial")
+    assert row.staged_attempt == 1 and row.attempts == 2
+    libraries = xworld.service().status(PRINCIPAL)["libraries"]
+    assert isinstance(libraries, list)
+    team = next(entry for entry in libraries if entry["files"] == 7)
+    assert team["earlier_attempt_passages"] == 1
+
+
+def test_a_scratch_that_is_not_private_stops_the_pass(xworld: XWorld) -> None:
+    xworld.scratch.write_bytes(b"not a directory")
+    opened = xworld.world.work_store.opens
+    counts = xworld.run()
+    assert counts["scratch_unavailable"] == 1
+    assert xworld.world.work_store.opens == opened
+    statuses = {status for status, _r, _n in xworld.jobs().values()}
+    assert statuses <= {"eligible", "unsupported"}

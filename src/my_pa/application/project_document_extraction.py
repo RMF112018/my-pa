@@ -15,8 +15,8 @@ real parser here gets an `unsupported` job with its reason and is never read.
 
 **One pass** (`run`), under the step's lock, in order and each step restart-safe:
 
-1. *Recover leases.* A `queued` job whose lease ran out returns to `eligible`;
-   an `extracting` one (a crash mid-document) is `deferred` (`lease_expired`)
+1. *Recover leases.* A `queued` job whose lease ran out returns to the status
+   it was claimed from; an `extracting` one (a crash mid-document) is `deferred` (`lease_expired`)
    with backoff and counts as a failure, `failed` (`retries_exhausted`) after
    `MAX_FAILURES`.
 2. *Enqueue* a job for each stably hashed observation whose key has none
@@ -33,6 +33,19 @@ real parser here gets an `unsupported` job with its reason and is never read.
    hash to the observation's SHA-256, or a version that moved, defer the job
    (`bytes_changed`) and nothing is staged. The scratch copy is deleted
    whatever happens. The result is staged in one transaction with its attempt.
+   Each document runs in its own child process with a hard wall clock and
+   memory and CPU limits (`isolated.IsolatedExtractors`): a document that
+   overruns is killed and `deferred` (`extraction_timeout`, `resource_limit`),
+   a counted failure. Every byte read counts against the byte budget whatever
+   the outcome; a PDF or image is not read once the pass's page or OCR
+   allowance is spent; the pass deadline is checked between documents and
+   between OCR pages (the rest of a document's pages are a retryable
+   `pass_deadline` gap). Once a job is started its outcome is always recorded:
+   anything that raises (extractor, staging, recording) is a counted
+   `extractor_error`. A scratch directory that cannot be made or is not private
+   stops the pass (`scratch_unavailable`).
+5. *Release* the claims the pass did not start (still `queued`) to the status
+   each was claimed from (a `partial` or `deferred` job stays so).
 
 `run(dry_run=True)` reads the queue and prints what would be enqueued and
 extracted, with the budgets; it writes nothing and reads no file.
@@ -54,6 +67,7 @@ from my_pa.domain.common.time import utc_now
 from my_pa.domain.files.errors import FilesDomainError, FilesRefusal
 from my_pa.domain.files.vocabulary import FilesReason
 from my_pa.domain.project_documents.extraction import (
+    COUNTED_FAILURES,
     EXTRACTORS,
     SOURCE_RETRY,
     BudgetWaitError,
@@ -67,6 +81,7 @@ from my_pa.domain.project_documents.extraction import (
     NewJob,
     ObservedFile,
     PassAllowance,
+    ScratchUnavailableError,
     StagedDocument,
     backoff,
     due,
@@ -180,7 +195,13 @@ class CapturedFile(Protocol):
 
 
 class ScratchSpace(Protocol):
-    """Protected private scratch (`infrastructure.document_extraction.scratch`)."""
+    """Protected private scratch (`infrastructure.document_extraction.scratch`).
+
+    `prepare` and `capture` raise `ScratchUnavailableError` when the directory
+    cannot be made or is not private.
+    """
+
+    def prepare(self) -> None: ...
 
     def capture(
         self, chunks: Iterable[bytes], *, max_bytes: int
@@ -203,6 +224,7 @@ class DocumentExtractors(Protocol):
         extractor_id: str,
         limits: ExtractionLimits,
         allowance: PassAllowance,
+        deadline: float | None = None,
     ) -> ExtractionResult: ...
 
 
@@ -269,12 +291,16 @@ class ProjectDocumentExtraction:
         with self._sessions() as session:
             libraries = session.library_counts(principal_id, CURRENT_PROFILES, project_id)
         total: Counter[str] = Counter()
+        earlier = 0
         for library in libraries:
             counts = library.get("by_status")
             if isinstance(counts, Mapping):
                 total.update({str(k): int(v) for k, v in counts.items()})
+            earlier += int(str(library.get("earlier_attempt_passages") or 0))
         return {
             "by_status": dict(sorted(total.items())),
+            # Files whose kept passages came from an earlier attempt (`JobRow.passages`).
+            "earlier_attempt_passages": earlier,
             "libraries": libraries,
             "budgets": self.budgets(),
         }
@@ -330,6 +356,7 @@ class ProjectDocumentExtraction:
         allowance = PassAllowance(pages=settings.max_pages, ocr_pages=settings.max_ocr_pages)
         bytes_left = settings.max_bytes
         try:
+            self._scratch.prepare()
             for candidate in picked:
                 if _key(candidate) not in claimed:
                     continue
@@ -339,10 +366,18 @@ class ProjectDocumentExtraction:
                 if candidate.size > bytes_left:
                     report.counts["deferred_byte_budget"] += 1
                     continue
-                outcome = self._one(principal_id, candidate, allowance, lease, report)
-                if outcome is not None:
-                    bytes_left -= outcome
-                    claimed.discard(_key(candidate))
+                if _out_of_pages(candidate, allowance):
+                    # Never read a document the pass could not render or recognise.
+                    report.counts["deferred_page_budget"] += 1
+                    continue
+                read: Counter[str] = Counter()
+                self._one(principal_id, candidate, allowance, lease, report, read, deadline)
+                # Every byte read counts against the pass, whatever the outcome.
+                bytes_left -= read["bytes"]
+                report.counts["bytes_read"] += read["bytes"]
+                claimed.discard(_key(candidate))
+        except ScratchUnavailableError:
+            report.counts["scratch_unavailable"] += 1
         finally:
             if claimed:
                 with self._sessions() as session:
@@ -427,8 +462,16 @@ class ProjectDocumentExtraction:
         allowance: PassAllowance,
         lease: datetime,
         report: ExtractionReport,
-    ) -> int | None:
-        """Extract one claimed job; the bytes read, or `None` when it waits for a later pass."""
+        read: Counter[str],
+        deadline: float | None = None,
+    ) -> None:
+        """Extract one claimed job and record its outcome; `read["bytes"]` is what was read.
+
+        Once the job is `started` (`extracting`) its outcome is always recorded: an
+        exception from the source, the extractor, staging or `finish` itself becomes
+        a counted `extractor_error` (backoff, then `failed`), never a silent release.
+        `ScratchUnavailableError` is recorded (not counted) and stops the pass.
+        """
         key = _key(candidate)
         started = self._clock()
         clock = time.monotonic()
@@ -442,8 +485,7 @@ class ProjectDocumentExtraction:
             failure: bool = False,
             result: ExtractionResult | None = None,
             staged: StagedDocument | None = None,
-            read: int = 0,
-        ) -> int:
+        ) -> None:
             finished = self._clock()
             outcome = JobOutcome(
                 status=status,
@@ -452,7 +494,7 @@ class ProjectDocumentExtraction:
                 failure=failure,
                 result=result,
                 staged=staged,
-                bytes_read=read,
+                bytes_read=read["bytes"],
                 engine_version=engine,
                 started_at=started,
                 finished_at=max(finished, started),
@@ -463,29 +505,56 @@ class ProjectDocumentExtraction:
             report.counts[f"job_{status.value}"] += 1
             if reason:
                 report.counts[f"reason_{reason}"] += 1
-            return read
 
         if candidate.size > self._settings.file_byte_limit:
-            return finish(JobStatus.DEFERRED, OVER_LIMIT)
+            finish(JobStatus.DEFERRED, OVER_LIMIT)
+            return
         if candidate.extractor_id == "image" and not self._extractors.ocr_available:
-            return finish(
+            finish(
                 JobStatus.DEFERRED,
                 "ocr_engine_unavailable",
                 next_attempt_at=backoff(candidate.attempts + 1, started),
             )
+            return
         with self._sessions() as session:
             if not session.start(principal_id, key, candidate, lease_until=lease, now=started):
                 report.counts["claim_lost"] += 1
-                return 0
+                return
+        try:
+            self._started(candidate, allowance, report, read, deadline, started, finish)
+        except ScratchUnavailableError:
+            finish(
+                JobStatus.DEFERRED, "scratch_unavailable", next_attempt_at=started + SOURCE_RETRY
+            )
+            raise
+        except Exception:
+            # The extractor, staging or recording raised after `start`: a counted failure.
+            report.counts["extractor_raised"] += 1
+            finish(
+                JobStatus.DEFERRED,
+                "extractor_error",
+                next_attempt_at=backoff(candidate.failures + 1, started),
+                failure=True,
+            )
+
+    def _started(
+        self,
+        candidate: Candidate,
+        allowance: PassAllowance,
+        report: ExtractionReport,
+        read: Counter[str],
+        deadline: float | None,
+        started: datetime,
+        finish: Callable[..., None],
+    ) -> None:
         try:
             store = self._stores(candidate.workspace_id)
         except LookupError:
-            return finish(
-                JobStatus.DEFERRED, "source_unavailable", next_attempt_at=started + SOURCE_RETRY
-            )
+            finish(JobStatus.DEFERRED, "source_unavailable", next_attempt_at=started + SOURCE_RETRY)
+            return
         try:
             with self._scratch.capture(
-                _chunks(store, candidate), max_bytes=candidate.size
+                _counted(_chunks(store, candidate), read), max_bytes=candidate.size
             ) as captured:
                 if (
                     captured.size != candidate.size
@@ -496,36 +565,29 @@ class ProjectDocumentExtraction:
                 limits = self._settings.document_limits
                 try:
                     result = self._extractors.extract(
-                        captured.path, candidate.extractor_id, limits, allowance
+                        captured.path, candidate.extractor_id, limits, allowance, deadline
                     )
                 except BudgetWaitError:
-                    # Released (back to `eligible`) with the pass's other unworked claims.
+                    # Started, so not released: deferred (uncounted), due at the next pass.
                     report.counts["deferred_page_budget"] += 1
-                    return None
+                    finish(JobStatus.DEFERRED, "page_budget", next_attempt_at=started)
+                    return
+        except ScratchUnavailableError:
+            raise
         except _ChangedError:
-            return finish(
-                JobStatus.DEFERRED,
-                "bytes_changed",
-                next_attempt_at=started + SOURCE_RETRY,
-                read=candidate.size,
-            )
+            finish(JobStatus.DEFERRED, "bytes_changed", next_attempt_at=started + SOURCE_RETRY)
+            return
         except FilesRefusal as refusal:
             code = "bytes_changed" if refusal.reason in _CHANGED else "source_unavailable"
-            return finish(JobStatus.DEFERRED, code, next_attempt_at=started + SOURCE_RETRY)
-        except FilesDomainError:
-            return finish(
-                JobStatus.DEFERRED, "source_unavailable", next_attempt_at=started + SOURCE_RETRY
-            )
-        except (FileWorkspaceUnavailableError, OSError):
-            return finish(
-                JobStatus.DEFERRED, "source_unavailable", next_attempt_at=started + SOURCE_RETRY
-            )
+            finish(JobStatus.DEFERRED, code, next_attempt_at=started + SOURCE_RETRY)
+            return
+        except (FilesDomainError, FileWorkspaceUnavailableError, OSError):
+            finish(JobStatus.DEFERRED, "source_unavailable", next_attempt_at=started + SOURCE_RETRY)
+            return
         except ValueError:
             # The scratch refused the stream (longer than the observed size): never staged.
-            return finish(
-                JobStatus.DEFERRED, "bytes_changed", next_attempt_at=started + SOURCE_RETRY
-            )
-        read = candidate.size
+            finish(JobStatus.DEFERRED, "bytes_changed", next_attempt_at=started + SOURCE_RETRY)
+            return
         if result.status in (JobStatus.STAGED, JobStatus.PARTIAL):
             staged = stage(result, self._settings.document_limits)
             status = JobStatus.PARTIAL if staged.coverage == "partial" else JobStatus.STAGED
@@ -533,23 +595,24 @@ class ProjectDocumentExtraction:
             reason = result.reason if status is JobStatus.PARTIAL else None
             if status is JobStatus.PARTIAL and reason is None:
                 reason = "document_limit"
-            return finish(
-                status, reason, next_attempt_at=retry, result=result, staged=staged, read=read
-            )
+            finish(status, reason, next_attempt_at=retry, result=result, staged=staged)
+            return
         if result.status is JobStatus.DEFERRED:
-            return finish(
+            counted = result.reason in COUNTED_FAILURES
+            failures = candidate.failures + 1 if counted else candidate.attempts + 1
+            finish(
                 JobStatus.DEFERRED,
                 result.reason,
-                next_attempt_at=backoff(candidate.attempts + 1, started),
+                next_attempt_at=backoff(failures, started),
+                failure=counted,
                 result=result,
-                read=read,
             )
-        return finish(
+            return
+        finish(
             result.status,
             result.reason,
             failure=result.status is JobStatus.FAILED,
             result=result,
-            read=read,
         )
 
 
@@ -560,6 +623,20 @@ def _key(candidate: Candidate) -> JobKey:
         candidate.extractor_id,
         candidate.extractor_version,
     )
+
+
+def _out_of_pages(candidate: Candidate, allowance: PassAllowance) -> bool:
+    if candidate.extractor_id == "pdf":
+        return allowance.pages_left == 0
+    if candidate.extractor_id == "image":
+        return allowance.ocr_pages_left == 0
+    return False
+
+
+def _counted(chunks: Iterator[bytes], read: Counter[str]) -> Iterator[bytes]:
+    for chunk in chunks:
+        read["bytes"] += len(chunk)
+        yield chunk
 
 
 def _chunks(store: FileWorkspaceStore, candidate: Candidate) -> Iterator[bytes]:

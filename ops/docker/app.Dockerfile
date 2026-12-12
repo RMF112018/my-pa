@@ -23,9 +23,13 @@ RUN python -m venv /opt/my-pa/venv
 # versions this base image resolves; the package lists are removed afterwards.
 ARG TESSERACT_VERSION=5.3.0-2
 ARG TESSERACT_ENG_VERSION=1:4.1.0-2
+# The engine's own libraries, pinned too (resolved from the same base image).
+ARG LIBTESSERACT_VERSION=5.3.0-2
+ARG LIBLEPT_VERSION=1.82.0-3+b3
 RUN set -eu; apt-get update; \
     apt-get install -y --no-install-recommends \
-      "tesseract-ocr=${TESSERACT_VERSION}" "tesseract-ocr-eng=${TESSERACT_ENG_VERSION}"; \
+      "tesseract-ocr=${TESSERACT_VERSION}" "tesseract-ocr-eng=${TESSERACT_ENG_VERSION}" \
+      "libtesseract5=${LIBTESSERACT_VERSION}" "liblept5=${LIBLEPT_VERSION}"; \
     apt-get clean; rm -rf /var/lib/apt/lists/*; \
     tesseract --list-langs | grep -qx eng
 # WP-RMNB: the pinned rmapi binary and the DejaVu fonts the meeting notebooks

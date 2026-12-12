@@ -28281,6 +28281,8 @@ project_document_extraction_jobs = Table(
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
     Column("staged_at", DateTime(timezone=True)),
+    Column("claimed_from", Text),
+    Column("staged_attempt", Integer),
     PrimaryKeyConstraint(*_EXTRACTION_JOB_KEY, name="project_document_extraction_jobs_pkey"),
     _is_identifier("principal_id", IdKind.PRINCIPAL),
 )

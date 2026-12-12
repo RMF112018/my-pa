@@ -67,10 +67,10 @@ roots = project_document_mirror_roots
 bindings = project_document_mirror_bindings
 
 _BATCH: Final = 1000
-_LEASED: Final = (JobStatus.QUEUED.value, JobStatus.EXTRACTING.value)
+_HOLDS_CURRENT_PASSAGES: Final = frozenset({JobStatus.STAGED, JobStatus.PARTIAL})
+#: The resting statuses a pass may claim; the claim remembers which (`claimed_from`).
 _CLAIMABLE: Final = (
     JobStatus.ELIGIBLE.value,
-    JobStatus.QUEUED.value,
     JobStatus.DEFERRED.value,
     JobStatus.PARTIAL.value,
 )
@@ -189,6 +189,8 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                 next_attempt_at=row.next_attempt_at,
                 attempts=row.attempts,
                 failures=row.failures,
+                passages=row.passages,
+                staged_attempt=row.staged_attempt,
             )
             for row in rows
         }
@@ -236,13 +238,18 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
     def claim(
         self, principal_id: str, keys: Sequence[JobKey], *, lease_until: datetime, now: datetime
     ) -> set[JobKey]:
-        """Lease the picked jobs (`queued`); the keys actually claimed."""
+        """Lease the picked jobs (`queued`, remembering the status each was claimed from)."""
         claimed: set[JobKey] = set()
         for key in keys:
             row = self._connection.execute(
                 update(jobs)
                 .where(self._job(principal_id, key), jobs.c.status.in_(_CLAIMABLE))
-                .values(status=JobStatus.QUEUED.value, lease_until=lease_until, updated_at=now)
+                .values(
+                    status=JobStatus.QUEUED.value,
+                    claimed_from=jobs.c.status,
+                    lease_until=lease_until,
+                    updated_at=now,
+                )
                 .returning(jobs.c.sha256)
             ).first()
             if row is not None:
@@ -274,18 +281,28 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
         )
 
     def release(self, principal_id: str, keys: Sequence[JobKey], now: datetime) -> int:
-        """Return unworked claims to `eligible` (their retry time, if any, is kept)."""
+        """Return unstarted (`queued`) claims to the status they were claimed from.
+
+        Their retry time is kept. A job already `extracting` is never released: the
+        pass records its outcome (a counted failure if it raised), or, if the pass
+        died, lease recovery counts the failure.
+        """
         released = 0
         for key in keys:
             released += self._connection.execute(
                 update(jobs)
-                .where(self._job(principal_id, key), jobs.c.status.in_(_LEASED))
-                .values(status=JobStatus.ELIGIBLE.value, lease_until=None, updated_at=now)
+                .where(self._job(principal_id, key), jobs.c.status == JobStatus.QUEUED.value)
+                .values(
+                    status=func.coalesce(jobs.c.claimed_from, JobStatus.ELIGIBLE.value),
+                    claimed_from=None,
+                    lease_until=None,
+                    updated_at=now,
+                )
             ).rowcount
         return released
 
     def recover_leases(self, principal_id: str, now: datetime) -> Counter[str]:
-        """Expired leases: `queued` back to `eligible`; `extracting` is a counted failure."""
+        """Expired leases: `queued` back to its prior status; `extracting` is a counted failure."""
         recovered: Counter[str] = Counter()
         recovered["lease_requeued"] += self._connection.execute(
             update(jobs)
@@ -294,7 +311,12 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                 jobs.c.status == JobStatus.QUEUED.value,
                 jobs.c.lease_until < now,
             )
-            .values(status=JobStatus.ELIGIBLE.value, lease_until=None, updated_at=now)
+            .values(
+                status=func.coalesce(jobs.c.claimed_from, JobStatus.ELIGIBLE.value),
+                claimed_from=None,
+                lease_until=None,
+                updated_at=now,
+            )
         ).rowcount
         stuck = self._connection.execute(
             select(jobs)
@@ -322,6 +344,7 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                     failures=failures,
                     next_attempt_at=None if exhausted else backoff(failures, now),
                     lease_until=None,
+                    claimed_from=None,
                     coverage=COVERAGE_UNAVAILABLE if row.coverage is None else row.coverage,
                     updated_at=now,
                 )
@@ -359,7 +382,14 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
     def finish(
         self, principal_id: str, key: JobKey, source: Candidate | None, outcome: JobOutcome
     ) -> None:
-        """Record one attempt and the job's new state; staged passages replace the old ones."""
+        """Record one attempt and the job's new state; staged passages replace the old ones.
+
+        An attempt that stages nothing (`deferred`, `failed`) keeps any passages an
+        earlier attempt staged, with that attempt's coverage, counts and gaps:
+        `staged_attempt` (below `attempts`) marks them as from the earlier attempt.
+        A counted failure that is the `MAX_FAILURES`-th becomes `failed`
+        (`retries_exhausted`).
+        """
         context = capture_context(principal_id)
         row = self._connection.execute(
             select(jobs).where(self._job(principal_id, key)).with_for_update()
@@ -370,13 +400,18 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
         failures = row.failures + (1 if outcome.failure else 0)
         result = outcome.result
         staged = outcome.staged
+        status, reason, retry_at = outcome.status, outcome.reason, outcome.next_attempt_at
+        if outcome.failure and status is JobStatus.DEFERRED and failures >= MAX_FAILURES:
+            # The `MAX_FAILURES`-th counted failure: no further retry.
+            status, reason, retry_at = JobStatus.FAILED, "retries_exhausted", None
         values: dict[str, object] = {
-            "status": outcome.status.value,
-            "reason": outcome.reason,
+            "status": status.value,
+            "reason": reason,
             "attempts": attempt,
             "failures": failures,
-            "next_attempt_at": outcome.next_attempt_at,
+            "next_attempt_at": retry_at,
             "lease_until": None,
+            "claimed_from": None,
             "engine_version": outcome.engine_version,
             "updated_at": outcome.finished_at,
         }
@@ -386,7 +421,7 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                 source_path=source.path,
                 source_version=source.version,
             )
-        if result is not None:
+        if result is not None and (staged is not None or row.passages == 0):
             values.update(
                 total_units=result.total_units,
                 inspected_units=result.inspected_units,
@@ -426,6 +461,7 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                 truncated=staged.truncated,
                 gaps=list(staged.gaps),
                 staged_at=outcome.finished_at,
+                staged_attempt=attempt,
             )
         elif row.passages == 0:
             values.update(
@@ -446,8 +482,8 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                         "extractor_id": key[2],
                         "extractor_version": key[3],
                         "attempt": attempt,
-                        "status": outcome.status.value,
-                        "reason": outcome.reason,
+                        "status": status.value,
+                        "reason": reason,
                         "source_drive_id": None if source is None else source.drive_id,
                         "source_path": None if source is None else source.path,
                         "source_version": None if source is None else source.version,
@@ -511,7 +547,12 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
             .group_by(observations.c.project_id, observations.c.drive_id, observations.c.state)
         ).all()
         libraries: dict[tuple[str, str], dict[str, Any]] = defaultdict(
-            lambda: {"files": 0, "awaiting_stable_hash": 0, "by_status": Counter()}
+            lambda: {
+                "files": 0,
+                "awaiting_stable_hash": 0,
+                "earlier_attempt_passages": 0,
+                "by_status": Counter(),
+            }
         )
         for project, drive, state, count in states:
             entry = libraries[(project, drive)]
@@ -527,13 +568,19 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                 (file.project_id, file.sha256, extractor.extractor_id, extractor.version)
             )
             status = "not_enqueued" if job is None else job.status.value
-            libraries[(file.project_id, file.drive_id)]["by_status"][status] += 1
+            entry = libraries[(file.project_id, file.drive_id)]
+            entry["by_status"][status] += 1
+            if job is not None and job.passages and job.status not in _HOLDS_CURRENT_PASSAGES:
+                # A retried `partial` that ended `deferred`/`failed` keeps the passages an
+                # earlier attempt staged (`staged_attempt`): counted here, not hidden.
+                entry["earlier_attempt_passages"] += 1
         return [
             {
                 "project_id": project,
                 "drive_id": drive,
                 "files": entry["files"],
                 "awaiting_stable_hash": entry["awaiting_stable_hash"],
+                "earlier_attempt_passages": entry["earlier_attempt_passages"],
                 "by_status": dict(sorted(entry["by_status"].items())),
             }
             for (project, drive), entry in sorted(libraries.items())

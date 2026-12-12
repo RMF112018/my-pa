@@ -52,7 +52,7 @@ from my_pa.bootstrap.settings import Settings, load_settings
 from my_pa.domain.common.time import utc_now
 from my_pa.domain.project_documents.extraction import ExtractionLimits
 from my_pa.infrastructure.database.engine import create_database_engine
-from my_pa.infrastructure.document_extraction.extractors import NativeExtractors
+from my_pa.infrastructure.document_extraction.isolated import ChildLimits, IsolatedExtractors
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
 from my_pa.infrastructure.document_extraction.tesseract import TesseractOcr
 from my_pa.infrastructure.jobs.cycle_scheduler import advisory_lock_key, single_flight
@@ -117,13 +117,18 @@ def _scratch(settings: Settings) -> ProtectedScratch:
     return ProtectedScratch(Path(directory) if directory else None)
 
 
-def native_extractors(settings: Settings, scratch: ProtectedScratch) -> NativeExtractors:
-    return NativeExtractors(
-        ocr=TesseractOcr(
-            settings.pdi_extraction_tesseract,
-            timeout_seconds=float(settings.pdi_extraction_ocr_timeout_seconds),
-        ),
+def native_extractors(settings: Settings, scratch: ProtectedScratch) -> IsolatedExtractors:
+    """The native extractors, each document in its own bounded child process."""
+    timeout = float(settings.pdi_extraction_ocr_timeout_seconds)
+    return IsolatedExtractors(
+        ocr=TesseractOcr(settings.pdi_extraction_tesseract, timeout_seconds=timeout),
+        tesseract=settings.pdi_extraction_tesseract,
+        ocr_timeout_seconds=timeout,
         scratch=scratch,
+        child=ChildLimits(
+            seconds=float(settings.pdi_extraction_document_seconds),
+            memory_bytes=settings.pdi_extraction_child_memory_mb * 1024 * 1024,
+        ),
     )
 
 

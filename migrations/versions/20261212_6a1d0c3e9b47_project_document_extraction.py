@@ -116,6 +116,8 @@ _JOBS: Final = f"""
       created_at TIMESTAMP WITH TIME ZONE NOT NULL,
       updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
       staged_at TIMESTAMP WITH TIME ZONE,
+      claimed_from TEXT,
+      staged_attempt INTEGER,
       CONSTRAINT project_document_extraction_jobs_pkey PRIMARY KEY ({_KEY}),{
     _shared("a_pdi_extraction_job")
 },
@@ -131,7 +133,11 @@ _JOBS: Final = f"""
       CONSTRAINT a_pdi_extraction_job_gaps_are_a_list CHECK (jsonb_typeof(gaps) = 'array' AND
         jsonb_array_length(gaps) <= 1000),
       CONSTRAINT a_leased_pdi_extraction_job_has_a_lease CHECK (status NOT IN ('queued',
-        'extracting') OR lease_until IS NOT NULL),
+        'extracting') OR (lease_until IS NOT NULL AND claimed_from IS NOT NULL)),
+      CONSTRAINT a_pdi_extraction_claim_restores_a_resting_status CHECK (claimed_from IS NULL
+        OR claimed_from IN ('eligible', 'deferred', 'partial')),
+      CONSTRAINT a_pdi_extraction_staged_attempt_is_numbered CHECK (staged_attempt IS NULL OR
+        (staged_attempt BETWEEN 1 AND attempts)),
       CONSTRAINT a_staged_pdi_extraction_job_carries_its_coverage CHECK (status NOT IN
         ('staged', 'partial') OR (coverage IS NOT NULL AND staged_at IS NOT NULL)),
       CONSTRAINT a_pdi_extraction_job_source_is_bounded CHECK ((source_drive_id IS NULL OR

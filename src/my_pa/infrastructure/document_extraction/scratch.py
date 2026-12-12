@@ -22,14 +22,31 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-__all__ = ["CaptureTooLargeError", "Captured", "ProtectedScratch", "default_scratch_dir"]
+from my_pa.domain.project_documents.extraction import ScratchUnavailableError
+
+__all__ = [
+    "CaptureTooLargeError",
+    "Captured",
+    "ProtectedScratch",
+    "ScratchUnavailableError",
+    "create_private_file",
+    "default_scratch_dir",
+]
 
 _PREFIX: Final = "capture-"
 _NAME: Final = "my-pa-pdi-extraction"
 
 
+_CREATE: Final = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+
+
 class CaptureTooLargeError(ValueError):
     """The stream ran past the capture's byte limit."""
+
+
+def create_private_file(path: Path) -> int:
+    """Create `path` exclusively (0600, never following a link); its open descriptor."""
+    return os.open(path, _CREATE, 0o600)
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,34 +67,43 @@ def default_scratch_dir() -> Path:
 class ProtectedScratch:
     """One private directory holding at most the copies in flight (module docstring)."""
 
-    def __init__(self, directory: Path | None = None) -> None:
+    def __init__(self, directory: Path | None = None, *, purge: bool = True) -> None:
         self._directory = directory if directory is not None else default_scratch_dir()
         self._prepared = False
+        #: The extraction child shares the parent's directory and must not purge it.
+        self._purge = purge
 
     @property
     def directory(self) -> Path:
         return self._directory
 
     def prepare(self) -> None:
-        """Create (0700) or verify the directory; once, delete copies left by a crash."""
+        """Create (0700) or verify the directory; once, delete copies left by a crash.
+
+        `ScratchUnavailableError` when it cannot be made or is not this user's private
+        directory: the pass stops (`scratch_unavailable`) rather than blaming a source.
+        """
         if self._prepared and self._directory.is_dir():
             return
-        self._directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        status = os.lstat(self._directory)
-        if not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid():
-            raise PermissionError("scratch_not_private")
-        self._directory.chmod(0o700)
-        for entry in os.scandir(self._directory):
-            if entry.name.startswith(_PREFIX) and entry.is_file(follow_symlinks=False):
-                Path(entry.path).unlink()
+        try:
+            self._directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            status = os.lstat(self._directory)
+            if not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid():
+                raise ScratchUnavailableError
+            self._directory.chmod(0o700)
+            if self._purge:
+                for entry in os.scandir(self._directory):
+                    if entry.name.startswith(_PREFIX) and entry.is_file(follow_symlinks=False):
+                        Path(entry.path).unlink()
+        except OSError:
+            raise ScratchUnavailableError from None
         self._prepared = True
 
     @contextmanager
     def capture(self, chunks: Iterable[bytes], *, max_bytes: int) -> Iterator[Captured]:
         self.prepare()
         path = self._directory / f"{_PREFIX}{secrets.token_hex(16)}"
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(path, flags, 0o600)
+        descriptor = create_private_file(path)
         try:
             digest = hashlib.sha256()
             size = 0
@@ -94,10 +120,11 @@ class ProtectedScratch:
 
     @contextmanager
     def workfile(self, suffix: str) -> Iterator[Path]:
-        """A private empty file name for a derived artefact (an OCR page image)."""
+        """A new private empty file (0600, created exclusively) for a derived artefact."""
         self.prepare()
         path = self._directory / f"{_PREFIX}{secrets.token_hex(16)}{suffix}"
         try:
+            os.close(create_private_file(path))
             yield path
         finally:
             path.unlink(missing_ok=True)

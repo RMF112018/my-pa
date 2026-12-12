@@ -4,7 +4,10 @@
 an argument vector (never a shell) with a fixed language (`eng`), a fixed page
 segmentation mode, one OCR thread, a minimal environment, no stdin and a
 timeout, and reads the engine's TSV: the words of each line in reading order
-and the mean confidence of the recognised words.
+and the mean confidence of the recognised words. The engine writes its TSV to a
+new private file beside the image (in the extraction scratch, created
+exclusively, mode 0600), never to a pipe held in memory; the file's size is
+checked before it is read and it is deleted afterwards.
 
 When the binary or its English data is absent (local development, tests),
 `available` is false and callers defer OCR work (`ocr_engine_unavailable`); a
@@ -14,6 +17,7 @@ result is never invented.
 from __future__ import annotations
 
 import os
+import secrets
 import shutil
 import subprocess
 from pathlib import Path
@@ -48,11 +52,21 @@ def _environment() -> dict[str, str]:
 class TesseractOcr:
     """The `tesseract` CLI as the OCR port (module docstring)."""
 
-    def __init__(self, binary: str = "tesseract", *, timeout_seconds: float = 60.0) -> None:
+    def __init__(
+        self,
+        binary: str = "tesseract",
+        *,
+        timeout_seconds: float = 60.0,
+        known_version: str | None = None,
+    ) -> None:
         self._binary = shutil.which(binary)
         self._timeout = timeout_seconds
         self._version: str | None = None
         self._probed = False
+        if known_version is not None and self._binary is not None:
+            # The extraction child is told what the parent probed: no second probe.
+            self._version = known_version
+            self._probed = True
 
     def _probe(self) -> None:
         if self._probed:
@@ -102,24 +116,37 @@ class TesseractOcr:
         if page is not None:
             command += ["-c", f"tessedit_page_number={int(page)}"]
         command.append("tsv")
+        output = image.parent / f"capture-{secrets.token_hex(16)}.tsv"
+        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         try:
-            completed = subprocess.run(  # noqa: S603 - fixed argument vector, no shell
-                command,
-                capture_output=True,
-                timeout=self._timeout,
-                check=False,
-                stdin=subprocess.DEVNULL,
-                env=_environment(),
-            )
-        except subprocess.TimeoutExpired:
-            raise OcrFailedError("ocr_timeout") from None
+            descriptor = os.open(output, flags, 0o600)
         except OSError:
             raise OcrFailedError("ocr_engine_error") from None
-        if completed.returncode != 0:
-            raise OcrFailedError("ocr_engine_error")
-        if len(completed.stdout) > MAX_OUTPUT_BYTES:
-            raise OcrFailedError("ocr_output_too_large")
-        return parse_tsv(completed.stdout.decode("utf-8", "replace"))
+        try:
+            with os.fdopen(descriptor, "r+b") as handle:
+                try:
+                    completed = subprocess.run(  # noqa: S603 - fixed argument vector, no shell
+                        command,
+                        stdout=handle,
+                        stderr=subprocess.DEVNULL,
+                        timeout=self._timeout,
+                        check=False,
+                        stdin=subprocess.DEVNULL,
+                        env=_environment(),
+                    )
+                except subprocess.TimeoutExpired:
+                    raise OcrFailedError("ocr_timeout") from None
+                except OSError:
+                    raise OcrFailedError("ocr_engine_error") from None
+                if completed.returncode != 0:
+                    raise OcrFailedError("ocr_engine_error")
+                if os.fstat(handle.fileno()).st_size > MAX_OUTPUT_BYTES:
+                    raise OcrFailedError("ocr_output_too_large")
+                handle.seek(0)
+                data = handle.read(MAX_OUTPUT_BYTES + 1)
+        finally:
+            output.unlink(missing_ok=True)
+        return parse_tsv(data.decode("utf-8", "replace"))
 
 
 def parse_tsv(output: str) -> OcrPage:

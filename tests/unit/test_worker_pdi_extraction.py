@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from pathlib import Path
 from typing import Final
 
 import apps.worker as worker
@@ -109,3 +110,24 @@ def test_the_budgets_reach_the_service_and_document_caps_never_exceed_the_pass()
     limits = built.document_limits
     assert (limits.max_document_pages, limits.max_document_ocr_pages) == (40, 5)
     assert limits.max_passages == 7
+
+
+def test_each_document_runs_in_a_bounded_child_process(tmp_path: Path) -> None:
+    from my_pa.bootstrap.project_document_extraction import native_extractors
+    from my_pa.infrastructure.document_extraction.isolated import IsolatedExtractors
+    from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
+
+    fields = Settings.model_fields
+    assert fields["pdi_extraction_document_seconds"].default == 120
+    assert fields["pdi_extraction_child_memory_mb"].default == 2048
+    settings = Settings(
+        database_url=DATABASE,
+        pdi_extraction_document_seconds=30,
+        pdi_extraction_child_memory_mb=512,
+    )
+    built = native_extractors(settings, ProtectedScratch(tmp_path / "s"))
+    assert isinstance(built, IsolatedExtractors)
+    assert built._child.seconds == 30.0
+    assert built._child.memory_bytes == 512 * 1024 * 1024
+    with pytest.raises(ValidationError):
+        Settings(database_url=DATABASE, pdi_extraction_document_seconds=0)

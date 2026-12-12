@@ -528,6 +528,15 @@ TABLES_ABOVE: Final[frozenset[str]] = frozenset(
         "project_document_content_checkpoint_states",
         "project_document_content_withheld",
         "project_document_content_current",
+        # WP-PDI-9 stacks the NAS mirror registration, observations and bindings.
+        "project_document_mirror_roots",
+        "project_document_mirror_root_states",
+        "project_document_mirror_receipt_rows",
+        "project_document_mirror_observations",
+        "project_document_mirror_bindings",
+        # LMO stacks durable admission and completion receipts.
+        "local_model_admission_requests",
+        "local_model_execution_receipts",
     }
 )
 

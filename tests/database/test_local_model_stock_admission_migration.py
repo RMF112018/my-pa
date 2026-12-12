@@ -15,7 +15,7 @@ from my_pa.infrastructure.persistence.local_model_execution_receipts import _REC
 
 pytestmark = pytest.mark.database
 
-PARENT = "8775d17c3ec0"
+PARENT = "2f7152aa90da"
 REVISION = "bc08c11179a0"
 
 
@@ -23,7 +23,7 @@ def _config() -> Config:
     return Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
 
 
-def test_stock_admission_is_a_linear_successor_of_wp_cite() -> None:
+def test_stock_admission_is_a_linear_successor_of_pdi_9() -> None:
     script = ScriptDirectory.from_config(_config())
     current_head = script.get_current_head()
     revision = script.get_revision(REVISION)

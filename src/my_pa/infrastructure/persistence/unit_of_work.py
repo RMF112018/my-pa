@@ -248,7 +248,7 @@ from my_pa.infrastructure.persistence.prep_lessons import SqlPrepLessonRepositor
 from my_pa.infrastructure.persistence.prep_reviews import SqlPrepReviewRepository
 from my_pa.infrastructure.persistence.principal_scope import capture_context
 from my_pa.infrastructure.persistence.project_document_mirror import (
-    UnregisteredProjectDocumentMirror,
+    SqlProjectDocumentMirror,
 )
 from my_pa.infrastructure.persistence.project_document_reads import SqlProjectDocumentReads
 from my_pa.infrastructure.persistence.project_report_reads import (
@@ -1591,8 +1591,8 @@ class SqlAlchemyUnitOfWork(UnitOfWork):
 
     @property
     def project_document_mirror(self) -> ProjectDocumentMirrorRepository:
-        """Mirror observation and binding lookup; unregistered until WP-PDI-9."""
-        return UnregisteredProjectDocumentMirror()
+        """Mirror registration, binding and coverage lookup (WP-PDI-9), read only."""
+        return SqlProjectDocumentMirror(self._open)
 
     @property
     def ingestion(self) -> IngestionRepository:

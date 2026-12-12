@@ -1,7 +1,7 @@
 """Register internal local-model admission and completion receipts.
 
 Revision ID: bc08c11179a0
-Revises: 8775d17c3ec0
+Revises: 2f7152aa90da
 Create Date: 2026-12-11
 
 Store fenced host admission metadata and opaque completion references. No
@@ -15,7 +15,7 @@ from __future__ import annotations
 from alembic import op
 
 revision: str = "bc08c11179a0"
-down_revision: str | None = "8775d17c3ec0"
+down_revision: str | None = "2f7152aa90da"
 branch_labels: str | None = None
 depends_on: str | None = None
 

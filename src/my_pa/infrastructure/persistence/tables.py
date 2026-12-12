@@ -28085,3 +28085,155 @@ project_document_content_current = Table(
     ),
     _is_identifier("principal_id", IdKind.PRINCIPAL),
 )
+
+
+# --- WP-PDI-9: Project Document Intelligence NAS mirror (revision 2f7152aa90da) ---
+#
+# Declared for runtime access; the revision's frozen DDL carries every CHECK and
+# composite foreign key.
+
+#: One registered library mirror per (Principal, project, drive).
+project_document_mirror_roots = Table(
+    "project_document_mirror_roots",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("drive_id", Text, nullable=False),
+    Column("library_side", Text, nullable=False),
+    Column("library_name", Text, nullable=False),
+    Column("workspace_id", Text, nullable=False),
+    Column("mirror_root", Text, nullable=False),
+    Column("library_subroot", Text, nullable=False),
+    Column("receipt_dir", Text, nullable=False),
+    Column("source_prefix", Text, nullable=False),
+    Column("exclusions", JSONB, nullable=False),
+    Column("policy_version", Text, nullable=False),
+    Column("enabled", Boolean, nullable=False),
+    Column("registry_sha256", Text, nullable=False),
+    Column("registered_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    Column("disabled_at", DateTime(timezone=True)),
+    PrimaryKeyConstraint(
+        "principal_id", "project_id", "drive_id", name="project_document_mirror_roots_pkey"
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("project_id", IdKind.PROJECT),
+)
+
+#: Per root: the accepted receipt and the last pass's counts and evidence.
+project_document_mirror_root_states = Table(
+    "project_document_mirror_root_states",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("drive_id", Text, nullable=False),
+    Column("receipt_state", Text, nullable=False),
+    Column("receipt_code", Text),
+    Column("receipt_version", Text),
+    Column("receipt_sha256", Text),
+    Column("receipt_generated_utc", DateTime(timezone=True)),
+    Column("receipt_listed", Integer),
+    Column("receipt_matched", Integer),
+    Column("receipt_prefix_dropped", Integer),
+    Column("receipt_observed_at", DateTime(timezone=True)),
+    Column("enumeration_complete", Boolean, nullable=False),
+    Column("local_files", Integer, nullable=False),
+    Column("local_unmapped", Integer, nullable=False),
+    Column("local_pending_hash", Integer, nullable=False),
+    Column("prefix_evidence", JSONB, nullable=False),
+    Column("counts", JSONB, nullable=False),
+    Column("reconciled_index_admission_id", Text),
+    Column("last_pass_at", DateTime(timezone=True)),
+    Column("last_reconciled_at", DateTime(timezone=True)),
+    Column("failure_code", Text),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id", "project_id", "drive_id", name="project_document_mirror_root_states_pkey"
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+#: The accepted receipt's rows, replaced by the next accepted receipt.
+project_document_mirror_receipt_rows = Table(
+    "project_document_mirror_receipt_rows",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("drive_id", Text, nullable=False),
+    Column("path", Text, nullable=False),
+    Column("binding", Text, nullable=False),
+    Column("etag", Text),
+    Column("local_hash", Text),
+    Column("hash_algorithm", Integer),
+    Column("local_size", BigInteger),
+    PrimaryKeyConstraint(
+        "principal_id",
+        "project_id",
+        "drive_id",
+        "path",
+        name="project_document_mirror_receipt_rows_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+#: One stable local observation per mirrored file.
+project_document_mirror_observations = Table(
+    "project_document_mirror_observations",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("drive_id", Text, nullable=False),
+    Column("path", Text, nullable=False),
+    Column("version", Text, nullable=False),
+    Column("size", BigInteger, nullable=False),
+    Column("mtime_ns", BigInteger, nullable=False),
+    Column("state", Text, nullable=False),
+    Column("reason", Text),
+    Column("version_seen_at", DateTime(timezone=True), nullable=False),
+    Column("sha256", Text),
+    Column("quickxorhash", Text),
+    Column("hashed_at", DateTime(timezone=True)),
+    Column("receipt_sha256", Text),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id",
+        "project_id",
+        "drive_id",
+        "path",
+        name="project_document_mirror_observations_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+#: Per source item: its binding to a mirrored file, with the evidence.
+project_document_mirror_bindings = Table(
+    "project_document_mirror_bindings",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("drive_id", Text, nullable=False),
+    Column("item_id", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("reason", Text, nullable=False),
+    Column("source_etag", Text, nullable=False),
+    Column("source_path", Text, nullable=False),
+    Column("index_admission_id", Text, nullable=False),
+    Column("mirror_path", Text),
+    Column("local_version", Text),
+    Column("sha256", Text),
+    Column("quickxorhash", Text),
+    Column("receipt_etag", Text),
+    Column("receipt_hash", Text),
+    Column("receipt_sha256", Text),
+    Column("method", Text, nullable=False),
+    Column("decided_at", DateTime(timezone=True), nullable=False),
+    Column("status_since", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id",
+        "project_id",
+        "drive_id",
+        "item_id",
+        name="project_document_mirror_bindings_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)

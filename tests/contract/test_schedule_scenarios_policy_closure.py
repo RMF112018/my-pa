@@ -326,21 +326,22 @@ def test_v13_targets() -> None:
     """
     full = _desired(_planes(**_FULL))
     # PREPLOOP WP4: +6 everywhere; WP5/WP6: +5 everywhere.
-    # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6, WP5/WP6 +5, RMNT-1 +3, ELR-2a +1
-    assert len(full) == 209
-    assert len(_desired(_planes(constraints=True))) == 143
+    # PREPLOOP WP1 +2, LMR-2 +1, SUS-2 +3, WP2/WP3 +4, WP4 +6, WP5/WP6 +5, RMNT-1 +3, ELR-2a +1,
+    # PDI-3 +8, CITE +1
+    assert len(full) == 218
+    assert len(_desired(_planes(constraints=True))) == 152
     # The scenario switch alone (without the Schedule switch) composes nothing.
     assert _desired(_planes(**_FULL, schedule_scenarios=True)) == full
     with_schedule = _desired(_planes(**_FULL, schedule=True))
-    assert len(with_schedule) == 215
+    assert len(with_schedule) == 224
     with_scenarios = _desired(_planes(**_FULL, schedule=True, schedule_scenarios=True))
-    assert len(with_scenarios) == 237
+    assert len(with_scenarios) == 246
     assert with_scenarios - with_schedule == _CLIENT_USABLE
     everything = {"lineage": True, "program_reporting": True, "schedule": True}
-    assert len(_desired(_planes(**_FULL, **everything))) == 249
-    assert len(_desired(_planes(**_FULL, **everything, schedule_scenarios=True))) == 271
-    assert len(_desired(_planes(constraints=True, **everything))) == 181
-    assert len(_desired(_planes(constraints=True, **everything, schedule_scenarios=True))) == 203
+    assert len(_desired(_planes(**_FULL, **everything))) == 258
+    assert len(_desired(_planes(**_FULL, **everything, schedule_scenarios=True))) == 280
+    assert len(_desired(_planes(constraints=True, **everything))) == 190
+    assert len(_desired(_planes(constraints=True, **everything, schedule_scenarios=True))) == 212
     # Files workspace WP5 (chatllm-data-v14): its own flag, 1,024 -> 2,048.
     # Communications WP4-S5 (chatllm-data-v17): its own flag, 2,048 -> 4,096.
     # P6 XER import S7-4a: the 13th plane flag (`schedule_p6`), 4,096 -> 8,192.

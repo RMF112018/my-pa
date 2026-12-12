@@ -174,6 +174,31 @@ from my_pa.domain.project_controls.read_models import (
 from my_pa.domain.project_controls.relationship import ConstraintRelationship
 from my_pa.domain.project_controls.revision import ConstraintRevision
 from my_pa.domain.project_controls.settings import ConstraintProjectSettings
+from my_pa.domain.project_documents.catalog import (
+    AdmissionRecord as ProjectDocumentAdmissionRecord,
+)
+from my_pa.domain.project_documents.catalog import ContentStatus as ProjectDocumentContentStatus
+from my_pa.domain.project_documents.catalog import CoverageCounts as ProjectDocumentCoverage
+from my_pa.domain.project_documents.catalog import Head as ProjectDocumentHead
+from my_pa.domain.project_documents.catalog import KindState as ProjectDocumentKindState
+from my_pa.domain.project_documents.catalog import PassageEvidence as ProjectDocumentPassage
+from my_pa.domain.project_documents.catalog import Registration as ProjectDocumentRegistration
+from my_pa.domain.project_documents.contract import PublicationKind as ProjectDocumentKind
+from my_pa.domain.project_documents.mirror import MirrorBinding as ProjectDocumentMirrorBinding
+from my_pa.domain.project_documents.mirror import MirrorCoverage as ProjectDocumentMirrorCoverage
+from my_pa.domain.project_documents.reads import (
+    HistoryRow as ProjectDocumentHistoryRow,
+)
+from my_pa.domain.project_documents.reads import ItemFilters as ProjectDocumentItemFilters
+from my_pa.domain.project_documents.reads import ItemHit as ProjectDocumentItemHit
+from my_pa.domain.project_documents.reads import ItemRecord as ProjectDocumentItemRecord
+from my_pa.domain.project_documents.reads import (
+    LibraryCoverage as ProjectDocumentLibraryCoverage,
+)
+from my_pa.domain.project_documents.reads import ObservedItem as ProjectDocumentObservedItem
+from my_pa.domain.project_documents.reads import ParsedQuery as ProjectDocumentQuery
+from my_pa.domain.project_documents.reads import PassageHit as ProjectDocumentPassageHit
+from my_pa.domain.project_documents.reads import VariantRow as ProjectDocumentVariantRow
 from my_pa.domain.project_reports import model as report_model
 from my_pa.domain.record_events import (
     EntityEventShape,
@@ -478,6 +503,7 @@ __all__ = [
     "CaptureSearchOutcome",
     "CaptureSearchRequest",
     "CaptureSummary",
+    "CitationLookupRepository",
     "CommitmentManagementRepository",
     "CommitmentManagementUnitOfWork",
     "CommitmentReferenceOwners",
@@ -675,6 +701,8 @@ __all__ = [
     "ProgramMetricsRepository",
     "ProgramReadUnavailableError",
     "ProgramSyncFacts",
+    "ProjectDocumentMirrorRepository",
+    "ProjectDocumentReadRepository",
     "ProjectLinkEventRecord",
     "ProjectRepository",
     "ProposalAdmissionConflictError",
@@ -6737,6 +6765,270 @@ class PrepLessonEventRecord:
     created_at: datetime
 
 
+class ProjectDocumentMirrorRepository(ABC):
+    """Mirror observation and binding lookup for project-document reads (PDI-PLAT-24).
+
+    Narrow and internal: whether a project's libraries are mirrored onto a files
+    workspace, one item's binding to its mirrored file, and the mirror's
+    coverage. The NAS mirror and its tables arrive with WP-PDI-9; until then the
+    only implementation answers "not registered" (`UnregisteredProjectDocumentMirror`).
+    It never opens, lists or reads a file: availability is decided from the
+    scanner's recorded observations, and bytes are reached only through the
+    separately granted `files.download.begin`.
+    """
+
+    @abstractmethod
+    def mirror_registered(self, principal_id: str, project_id: str) -> bool:
+        """Whether a mirror is registered for this project of this Principal."""
+
+    @abstractmethod
+    def mirror_binding(
+        self, principal_id: str, project_id: str, drive_id: str, item_id: str
+    ) -> ProjectDocumentMirrorBinding | None:
+        """The item's last observed binding to a mirrored file, if any."""
+
+    @abstractmethod
+    def mirror_coverage(
+        self, principal_id: str, project_id: str
+    ) -> ProjectDocumentMirrorCoverage | None:
+        """Counts by binding status and the last sync observation, if registered."""
+
+
+class CitationLookupRepository(ABC):
+    """The values one record kind's citation shows, read in bulk (WP-CITE).
+
+    Read only, in the caller's own partition. An id that is not the caller's or
+    does not exist is absent from the answer; nothing distinguishes the two.
+    """
+
+    @abstractmethod
+    def values(
+        self, principal_id: str, kind: IdKind, record_ids: Sequence[str]
+    ) -> Mapping[str, Mapping[str, object]]:
+        """Each found id of `kind` and the citation format's field values."""
+
+
+class ProjectDocumentReadRepository(ABC):
+    """WP-PDI-3: the admitted Project Document Intelligence catalog, read only.
+
+    Every statement is constrained to the named Principal's partition and the
+    named project (`knowledge.project_document_*` rows carry both), so a bare
+    drive or item id of another project or Principal never matches. Current
+    reads re-apply the query-time guards of the internal reads (active INDEX
+    head, exact eTag, `current` presence, no withholding, enabled kind).
+    The status methods are the internal `project_status` read's own.
+    """
+
+    # --- the internal status read (`application.project_documents.project_status`) ---
+
+    @abstractmethod
+    def owns_project(self, principal_id: str, project_id: str) -> bool:
+        raise NotImplementedError
+
+    @abstractmethod
+    def registration(
+        self, principal_id: str, project_id: str
+    ) -> ProjectDocumentRegistration | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def kind_states(
+        self, principal_id: str, project_id: str
+    ) -> dict[ProjectDocumentKind, ProjectDocumentKindState]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def head(
+        self, principal_id: str, project_id: str, kind: ProjectDocumentKind
+    ) -> ProjectDocumentHead | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def admission_by_id(
+        self, principal_id: str, project_id: str, admission_id: str
+    ) -> ProjectDocumentAdmissionRecord | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def coverage(
+        self,
+        principal_id: str,
+        project_id: str,
+        *,
+        index_id: str,
+        enrichment_id: str,
+        current_join: bool,
+    ) -> ProjectDocumentCoverage:
+        raise NotImplementedError
+
+    @abstractmethod
+    def current_count(self, principal_id: str, project_id: str) -> int:
+        raise NotImplementedError
+
+    @abstractmethod
+    def presence_counts(self, principal_id: str, project_id: str) -> dict[str, int]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def content_status(self, principal_id: str, project_id: str) -> ProjectDocumentContentStatus:
+        raise NotImplementedError
+
+    # --- the reads ---------------------------------------------------------------
+
+    @abstractmethod
+    def admission_of_publication(
+        self, principal_id: str, project_id: str, kind: ProjectDocumentKind, publication_id: str
+    ) -> ProjectDocumentAdmissionRecord | None:
+        """An admitted generation of the kind by its publication id, or `None`."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def previous_admission_id(
+        self, principal_id: str, project_id: str, kind: ProjectDocumentKind
+    ) -> str | None:
+        """The head's previous active admission of the kind (the default diff baseline)."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def ranked_items(
+        self,
+        principal_id: str,
+        project_id: str,
+        *,
+        query: ProjectDocumentQuery,
+        filters: ProjectDocumentItemFilters,
+        after: tuple[int, str, str] | None,
+        limit: int,
+    ) -> list[ProjectDocumentItemHit]:
+        """Current files matching `query` and `filters`, by score then drive and item."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def ranked_passages(
+        self,
+        principal_id: str,
+        project_id: str,
+        *,
+        query: ProjectDocumentQuery,
+        drive_id: str | None,
+        item_id: str | None,
+        historical: bool,
+        after: tuple[int, str, str, str, int] | None,
+        limit: int,
+    ) -> list[ProjectDocumentPassageHit]:
+        """Captured passages matching `query`: current selected variants, or with
+        `historical` only valid objects no longer current, never withheld."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def item_record(
+        self, principal_id: str, project_id: str, drive_id: str, item_id: str
+    ) -> ProjectDocumentItemRecord | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def current_item(
+        self, principal_id: str, project_id: str, drive_id: str, item_id: str
+    ) -> ProjectDocumentItemHit | None:
+        """The item's row of the current metadata projection (score 0), or `None`."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def item_history(
+        self, principal_id: str, project_id: str, drive_id: str, item_id: str, *, limit: int
+    ) -> list[ProjectDocumentHistoryRow]:
+        """The newest `limit` distinct versions (change points), newest first."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def item_version(
+        self, principal_id: str, project_id: str, drive_id: str, item_id: str, source_etag: str
+    ) -> ProjectDocumentHistoryRow | None:
+        """The newest admitted observation of the item at `source_etag` (unwindowed)."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def item_variants(
+        self, principal_id: str, project_id: str, drive_id: str, item_id: str
+    ) -> list[ProjectDocumentVariantRow]:
+        """The item's valid content objects, current variants first."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def located_passages(
+        self,
+        principal_id: str,
+        project_id: str,
+        drive_id: str,
+        item_id: str,
+        *,
+        version_key: str | None,
+        locators: Sequence[str],
+    ) -> list[ProjectDocumentPassage]:
+        """The named passages of the selected current variant (`version_key` `None`),
+        of a current variant by its key (current labels), or of one valid,
+        unwithheld historical object of this item. Nothing while CONTENT is disabled."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def generation_items(
+        self,
+        principal_id: str,
+        project_id: str,
+        admission_id: str,
+        keys: Sequence[tuple[str, str]] | None = None,
+    ) -> dict[tuple[str, str], ProjectDocumentObservedItem]:
+        """One INDEX admission's observations (only `keys` when given), by (drive, item)."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def admission_before(
+        self, principal_id: str, project_id: str, kind: ProjectDocumentKind, admission_id: str
+    ) -> str | None:
+        """The activated admission of `kind` observed immediately before `admission_id`."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def changed_item_keys(
+        self,
+        principal_id: str,
+        project_id: str,
+        from_admission_id: str,
+        to_admission_id: str,
+        *,
+        drive_id: str | None,
+        library: str | None,
+        modified_from: str | None,
+        modified_to: str | None,
+        at_or_after: tuple[str, str] | None,
+        limit: int,
+    ) -> list[tuple[str, str]]:
+        """At most `limit` unwithheld candidate changed keys, (drive, item) ordered."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def change_counts(
+        self,
+        principal_id: str,
+        project_id: str,
+        from_admission_id: str,
+        to_admission_id: str,
+        *,
+        drive_id: str | None,
+        library: str | None,
+        modified_from: str | None,
+        modified_to: str | None,
+    ) -> dict[str, int]:
+        """Diff event counts per kind under the same filters, aggregated in the store."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def library_coverage(
+        self, principal_id: str, project_id: str
+    ) -> list[ProjectDocumentLibraryCoverage]:
+        raise NotImplementedError
+
+
 class EntityLinkReadRepository(ABC):
     """WP-ELR-2a: the derived source entity links of one entity, read only.
 
@@ -6974,6 +7266,33 @@ class UnitOfWork(ABC):
 
         A refusing default, on the `prep_lessons` precedent; every SQL unit of
         work overrides it.
+        """
+        raise NotImplementedError
+
+    @property
+    def project_documents(self) -> ProjectDocumentReadRepository:
+        """The admitted project-document catalog, read only (WP-PDI-3).
+
+        A refusing default, on the `prep_lessons` precedent; every SQL unit of
+        work overrides it.
+        """
+        raise NotImplementedError
+
+    @property
+    def citations(self) -> CitationLookupRepository:
+        """The values record citations show, read only (WP-CITE).
+
+        A refusing default, on the `project_documents` precedent; every SQL unit
+        of work overrides it. A double without it serves responses uncited.
+        """
+        raise NotImplementedError
+
+    @property
+    def project_document_mirror(self) -> ProjectDocumentMirrorRepository:
+        """Mirror observation and binding lookup (PDI-PLAT-24, WP-PDI-3).
+
+        A refusing default, on the `project_documents` precedent; every unit of
+        work overrides it (with the not-registered mirror until WP-PDI-9).
         """
         raise NotImplementedError
 

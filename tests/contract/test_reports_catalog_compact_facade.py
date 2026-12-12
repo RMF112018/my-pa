@@ -512,7 +512,8 @@ def test_list_in_every_plane_with_order_filters_lifecycle_and_readback(world: Wo
     # Active only by default, newest root first; the stranger's never.
     assert ids(standalone) == [world.new, world.mid, world.old]
     for item in standalone["items"]:
-        assert set(item) == STANDALONE_KEYS
+        # WP-CITE: a read cites each report it lists.
+        assert set(item) == STANDALONE_KEYS | {"citation"}
         assert item["plane"] == "standalone"
         assert item["lifecycle_state"] == "active"
     newest = standalone["items"][0]
@@ -541,8 +542,9 @@ def test_list_in_every_plane_with_order_filters_lifecycle_and_readback(world: Wo
     assert merged["plane"] == "all"
     assert ids(merged) == [world.new, world.legacy, world.mid, world.old]
     for item in merged["items"]:
+        # A legacy `rpt_` item keeps exactly its pre-WP-CITE keys (corrective cycle 2).
         assert set(item) == (
-            STANDALONE_KEYS if item["plane"] == "standalone" else INTELLIGENCE_KEYS
+            STANDALONE_KEYS | {"citation"} if item["plane"] == "standalone" else INTELLIGENCE_KEYS
         )
     pipeline = merged["items"][1]
     assert pipeline["plane"] == "intelligence"
@@ -674,7 +676,7 @@ def test_search_in_every_plane_with_filters_and_snippets(world: World) -> None:
     assert set(standalone) == {"plane", "items", "next_cursor"}
     assert set(ids(standalone)) == {world.new, world.mid, world.old}
     for item in standalone["items"]:
-        assert set(item) == STANDALONE_KEYS | {"snippet"}
+        assert set(item) == STANDALONE_KEYS | {"snippet", "citation"}
         assert item["plane"] == "standalone"
     snippets = {item["report_id"]: item["snippet"] for item in standalone["items"]}
     assert "Curlew" in snippets[world.old]

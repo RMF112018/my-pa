@@ -103,33 +103,38 @@ def _request(**overrides: Any) -> PrepRunRequest:  # noqa: ANN401
 
 
 def test_the_renderer_is_deterministic_and_reads_only_the_manifest() -> None:
-    first = render_prep_markdown(_request(), run_id=RUN)
-    assert first == render_prep_markdown(_request(), run_id="prun_unitother0001")
+    first = render_prep_markdown(_request())
+    assert first == render_prep_markdown(_request())
     assert first.startswith("# Meeting prep\n\nNo plan cited.\n2 items, 1 expected")
     assert "## 1. RFI 174 answer" in first
     assert "- Why: Open at last occurrence" in first
-    assert f"  - meeting `{PRIOR}`" in first
+    # WP-CITE (v3): an evidence record is its citation, never a bare id.
+    assert "  - meeting record" in first
+    assert f"  - meeting [{PRIOR} | notes_Prior_12/01/26_09:00]" in render_prep_markdown(
+        _request(), citations={PRIOR: f"[{PRIOR} | notes_Prior_12/01/26_09:00]"}
+    )
     assert (
         "  - SharePoint: A <https://example.sharepoint.com/a.pdf>, modified "
         "2026-11-30T12:00:00.000Z, query `spq_0123456789ab`"
     ) in first
     assert "- Expected to be discussed: no" in first
-    assert first.endswith("_Rendered by prep_render_v2._\n")
+    assert first.endswith("_Rendered by prep_render_v3._\n")
     assert RUN not in first
-    cited = render_prep_markdown(_request(plan_id="pplan_unitprep0001", plan_version=3), run_id=RUN)
-    assert "Plan `pplan_unitprep0001` version 3." in cited
+    cited = render_prep_markdown(_request(plan_id="pplan_unitprep0001", plan_version=3))
+    assert "From the prep plan, version 3." in cited
+    assert "pplan_unitprep0001" not in cited
 
 
 BRIEF: Final = "# Purpose\n\nAgree the crane pad.\n\n## Sources\n\n- [1] RFI 174\n"
 
 
 def test_a_brief_is_stored_verbatim_with_one_deterministic_footer() -> None:
-    """`prep_render_v2`: the brief byte for byte, the footer, and no item list."""
+    """`prep_render_v3`: the brief byte for byte, the footer (no run id), no item list."""
     request = _request(brief_markdown=BRIEF)
-    rendered = render_prep_markdown(request, run_id=RUN)
-    assert rendered == render_prep_markdown(_request(brief_markdown=BRIEF), run_id=RUN)
+    rendered = render_prep_markdown(request)
+    assert rendered == render_prep_markdown(_request(brief_markdown=BRIEF))
     assert rendered == (
-        f"{BRIEF}\n\n_Prep run {RUN}: 2 items, 1 expected to be discussed (prep_render_v2)._"
+        f"{BRIEF}\n\n_Prep run: 2 items, 1 expected to be discussed (prep_render_v3)._"
     )
     assert "RFI 174 answer" not in rendered
 
@@ -153,9 +158,7 @@ def test_a_blank_overlong_or_non_text_brief_is_refused(brief: object) -> None:
 
 
 def test_a_brief_at_the_ceiling_fits_the_prep_limit_with_its_footer() -> None:
-    rendered = render_prep_markdown(
-        _request(brief_markdown="y" * MAX_BRIEF_CHARACTERS), run_id="prun_" + "a" * 64
-    )
+    rendered = render_prep_markdown(_request(brief_markdown="y" * MAX_BRIEF_CHARACTERS))
     assert len(rendered) <= MAX_MEETING_PREP_CHARACTERS
 
 

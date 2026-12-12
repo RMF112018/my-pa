@@ -21,8 +21,10 @@ from my_pa.domain.identity.operation import Capability
 #: v32 are reserved for WP-ELR-2 and WP-ELR-3 (not on main at this writing);
 #: v33 is WP-RMNT-1's three notebook transcription names; v34 is v33 plus
 #: WP-ELR-2a's `knowledge.entity_links.read` (it ships after v33 is live, so it
-#: takes the next number rather than reserved v31).
-CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v34"
+#: takes the next number rather than reserved v31); v35 is v34 plus WP-PDI-3's
+#: eight `project_documents.*` reads (agreed with the v35 reservation); v36 is
+#: v35 plus WP-CITE's `records.cite` (claimed for WP-CITE by the Manager).
+CHATLLM_DATA_PROFILE_VERSION: Final = "chatllm-data-v36"
 
 
 class ChatLLMCapabilityClass(StrEnum):
@@ -200,6 +202,19 @@ _DATA_REQUIRED: Final[frozenset[Capability]] = frozenset(
         # chatllm-data-v34 (WP-ELR-2a): one entity's derived source links --
         # identical for all four clients (grant parity).
         Capability.KNOWLEDGE_ENTITY_LINKS_READ,
+        # chatllm-data-v35 (WP-PDI-3): the eight project-document reads --
+        # identical for all four clients (grant parity); no switch.
+        Capability.PROJECT_DOCUMENTS_SEARCH,
+        Capability.PROJECT_DOCUMENTS_READ,
+        Capability.PROJECT_DOCUMENTS_CONTENT_SEARCH,
+        Capability.PROJECT_DOCUMENTS_FAMILY,
+        Capability.PROJECT_DOCUMENTS_RELATED,
+        Capability.PROJECT_DOCUMENTS_CHANGES,
+        Capability.PROJECT_DOCUMENTS_COVERAGE,
+        Capability.PROJECT_DOCUMENTS_STATUS,
+        # chatllm-data-v36 (WP-CITE): record citations -- identical for all four
+        # clients (grant parity); no switch.
+        Capability.RECORDS_CITE,
         Capability.REPORTS_BEGIN_CYCLE,
         Capability.REPORTS_COMMIT,
         Capability.REPORTS_LATEST,
@@ -1033,3 +1048,19 @@ def is_chatllm_data_management(capability: Capability) -> bool:
         ChatLLMCapabilityClass.DATA_REQUIRED,
         ChatLLMCapabilityClass.DATA_CONDITIONAL,
     }
+
+
+#: WP-CITE (corrective cycle 2): the compact gateway's feature label for a name
+#: that its family would mislabel. `records.cite` shares the `records` family with
+#: the lineage plane, yet it is no lineage capability: a ChatLLM client is granted
+#: it and must see no `lineage` feature (record lineage S3.1). Kept here, beside
+#: the rest of the per-capability ChatLLM policy, because the transport names no
+#: capability it serves (`tests/architecture/test_mcp_is_a_thin_adapter.py`).
+_CHATLLM_FEATURE_OVERRIDES: Final[Mapping[Capability, str]] = MappingProxyType(
+    {Capability.RECORDS_CITE: "citations"}
+)
+
+
+def chatllm_feature_override(capability: Capability) -> str | None:
+    """A presentation label that replaces the family's, or `None`. Never a grant."""
+    return _CHATLLM_FEATURE_OVERRIDES.get(capability)

@@ -2339,6 +2339,12 @@ def test_the_omitted_capabilities_are_exactly_the_content_bearing_ones() -> None
                 "notebooks.transcription.pages",
                 # WP-ELR-2a: link labels are mail subjects and Meeting titles.
                 "knowledge.entity_links.read",
+                # WP-PDI-3: passage excerpts and the producer's model summaries.
+                "project_documents.search",
+                "project_documents.read",
+                "project_documents.content_search",
+                # WP-CITE: each citation carries a subject, title or name.
+                "records.cite",
             }
         )
         == capture._TEXT_OMITTED_RESPONSES
@@ -2362,13 +2368,20 @@ def test_the_omitted_capabilities_are_exactly_the_content_bearing_ones() -> None
                 "notebook_name",
                 "note",
                 "person",
+                # WP-CITE: a citation's human part is record text.
+                "citation",
             }
         )
         == capture._OMITTED_KEYS
     )
     # WP-ELR-2a: `label` is omitted from the entity link read alone.
+    # WP-PDI-3: `excerpt` (captured passage text) and `summary` (the producer's
+    # model summary) are omitted from the project-document reads alone.
     assert dict(capture._CAPABILITY_OMITTED_KEYS) == {
-        "knowledge.entity_links.read": frozenset({"label"})
+        "knowledge.entity_links.read": frozenset({"label"}),
+        "project_documents.search": frozenset({"summary"}),
+        "project_documents.read": frozenset({"excerpt", "summary"}),
+        "project_documents.content_search": frozenset({"excerpt"}),
     }
     assert set(capture._CAPABILITY_OMITTED_KEYS) <= capture._TEXT_OMITTED_RESPONSES
 
@@ -2388,6 +2401,43 @@ def test_the_entity_link_labels_are_omitted_from_the_stored_response() -> None:
     stored = _serialized(row)
     assert label not in stored
     assert OMITTED in stored
+
+
+@pytest.mark.parametrize(
+    "capability",
+    ["project_documents.search", "project_documents.read", "project_documents.content_search"],
+)
+def test_project_document_excerpts_and_summaries_are_omitted_from_the_stored_response(
+    capability: str,
+) -> None:
+    """WP-PDI-3: captured passage text and the producer's model summary are not stored.
+
+    Each read omits exactly the keys it answers: search the summary, read both,
+    content search the excerpt.
+    """
+    passage, summary = "Synthetic passage words 9911", "Synthetic model summary 9922"
+    request = _files_call(capability, {"payload": {"project_id": "prj_x", "query": "q"}})
+    envelope = {
+        "result": {
+            "hits": [
+                {
+                    "item_id": "I-1",
+                    "excerpt": passage,
+                    "enrichment": {"summary": {"text": summary}},
+                }
+            ],
+            "passages": [{"locator": "page:1", "excerpt": passage}],
+            "current": {"enrichment": {"summary": {"text": summary}}},
+        }
+    }
+    row = _row(_exchange(request, _files_result(envelope)))
+    assert row["capability"] == capability
+    stored = _serialized(row)
+    # The metadata search answers no passage text; only the other two omit it.
+    assert (passage in stored) is (capability == "project_documents.search")
+    # A summary's own `text` key is omitted by every omitting response anyway.
+    assert summary not in stored
+    assert "I-1" in stored
 
 
 def test_a_label_is_kept_in_another_omitting_capabilitys_response() -> None:

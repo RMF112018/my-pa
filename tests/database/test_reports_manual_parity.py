@@ -36,6 +36,12 @@ One structural difference is by design and asserted, not hidden: the BFF sends a
 browser-generated `idempotency_key` in the payload (it is in gateway.json's
 `payloadFields`), while the remote facade never accepts one and derives a
 client-bound key server-side. Every identity, title and byte here is synthetic.
+
+A second is WP-CITE's (corrective cycle 2): a remote caller's read cites each
+record beside its own id, while an operator surface (the BFF's HTTP gateway, the
+CLI) is answered uncited because it decodes its own strict shapes. `_uncited`
+asserts the facade's citation names its own report and that the gateway answer
+carries none, and only then compares the rest byte for byte.
 """
 
 from __future__ import annotations
@@ -330,6 +336,37 @@ def walk(path: ReportPath) -> Walk:
     return Walk(steps, rid)
 
 
+def _citations(value: Any) -> list[tuple[Any, str]]:  # noqa: ANN401 - any JSON value
+    """Every `(owner object, citation)` pair in a JSON value."""
+    found: list[tuple[Any, str]] = []
+    if isinstance(value, Mapping):
+        if "citation" in value:
+            found.append((value, value["citation"]))
+        for item in value.values():
+            found.extend(_citations(item))
+    elif isinstance(value, list):
+        for item in value:
+            found.extend(_citations(item))
+    return found
+
+
+def _strip(value: Any) -> Any:  # noqa: ANN401 - any JSON value
+    if isinstance(value, Mapping):
+        return {key: _strip(item) for key, item in value.items() if key != "citation"}
+    if isinstance(value, list):
+        return [_strip(item) for item in value]
+    return value
+
+
+def _uncited(by_gateway: Mapping[str, Any], by_facade: Mapping[str, Any]) -> Any:  # noqa: ANN401
+    """The facade answer without its citations, once each is checked well-formed."""
+    assert _citations(by_gateway) == [], "an operator surface is answered uncited"
+    for owner, cited in _citations(by_facade):
+        assert cited.startswith(f"[{owner['report_id']} | "), cited
+        assert cited.endswith("]") and len(cited) > len(owner["report_id"]) + 4, cited
+    return _strip(by_facade)
+
+
 def _comparable(result: Mapping[str, Any]) -> dict[str, Any]:
     """The values both paths must agree on (identifiers and times differ by construction)."""
     picked = {
@@ -397,8 +434,11 @@ def test_one_scenario_is_the_same_use_case_through_the_bff_gateway_and_the_facad
             # The same refusal class and safe detail on both, before any write.
             assert ours.refusal() == theirs.refusal() == ("conflict", ("stale_version",)), step
             continue
-        assert shape(ours.ok()) == shape(theirs.ok()), step
-        assert _comparable(ours.ok()) == _comparable(theirs.ok()), step
+        served = _uncited(ours.ok(), theirs.ok())
+        assert shape(ours.ok()) == shape(served), step
+        assert _comparable(ours.ok()) == _comparable(served), step
+    # The read is cited on the facade and only there (the difference is real).
+    assert _citations(by_mcp.steps["read"].ok()) != [], "the facade read is cited"
 
     steps = by_http.steps
     # The version succession and the lifecycle walk, stated once (both paths agree above).
@@ -447,15 +487,14 @@ def test_a_report_written_through_one_path_reads_identically_through_the_other(
     ).ok()
     for rid in (by_http["report_id"], by_mcp["report_id"]):
         request = {"report_id": rid, "include_manifest": True}
-        assert (
-            http.call(Capability.REPORTS_READ, request, key="").ok()
-            == mcp.call(Capability.REPORTS_READ, request, key="").ok()
-        )
+        read_http = http.call(Capability.REPORTS_READ, request, key="").ok()
+        read_mcp = mcp.call(Capability.REPORTS_READ, request, key="").ok()
+        assert _citations(read_mcp) != [], "the facade read is cited"
+        assert read_http == _uncited(read_http, read_mcp)
         history = {"report_id": rid, "entries": "versions", "include_manifests": True}
-        assert (
-            http.call(Capability.REPORTS_HISTORY, history, key="").ok()
-            == mcp.call(Capability.REPORTS_HISTORY, history, key="").ok()
-        )
+        history_http = http.call(Capability.REPORTS_HISTORY, history, key="").ok()
+        history_mcp = mcp.call(Capability.REPORTS_HISTORY, history, key="").ok()
+        assert history_http == _uncited(history_http, history_mcp)
 
 
 def _foreign_report(service: ApplicationService) -> str:

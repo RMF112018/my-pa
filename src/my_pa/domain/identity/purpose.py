@@ -580,3 +580,15 @@ class Purpose(StrEnum):
     # (`prep.review.lease`, `prep.review.submit`, `prep.review.rule`).
     MEETING_PREP_REVIEW = "meeting_prep_review"
     MEETING_PREP_REVIEW_AUTHORING = "meeting_prep_review_authoring"
+    # WP-PDI-3 (PDI-PLAT-12/17), on `D-91`: would reuse widen the grant? Every
+    # existing purpose would: none reads the admitted Project Document
+    # Intelligence catalog -- mirrored enterprise SharePoint inventory, advisory
+    # enrichment and captured source passages. `document_read` discloses managed
+    # documents (a custody plane of their own), `file_workspace_read` discloses
+    # the workspace's raw bytes (the producer's whole mirror, beyond what the
+    # catalog admits and serves), `knowledge_read` / `knowledge_search` the
+    # extraction plane of enrolled sources, `project_reports_read` the ingested
+    # report series and `semantic_search_read` the cross-plane vector index. A
+    # read purpose of its own, implied by no other, for exactly the 8
+    # `project_documents.*` reads.
+    PROJECT_DOCUMENTS_READ = "project_documents_read"

@@ -25,9 +25,11 @@ Model-free. One pass (`EntityProposalPass.run`):
 It writes only `entity_proposals` (through `propose`). It never writes an entity,
 a communication method, `project_constraint_parties` or `meeting_attendees`, and
 it decides nothing: a person accepts or rejects each proposal through
-`review.decide`. Accepting one records reviewed intent and writes no record; the
-apply path (the constraint party through Constraint Management, the attendee
-through the meeting plane) is not built in ELR-3a.
+`review.decide`. Accepting one records reviewed intent and writes no record.
+The constraint-party apply is WP-ELR-3c's separate pass
+(`application.entity_proposal_apply`, off unless
+`MY_PA_ENTITY_PROPOSALS_APPLY_ENABLED`), through Constraint Management; the
+attendee apply belongs to the meeting plane and is not built.
 
 Idempotent: a candidate whose digest any proposal of these kinds carries is
 `already_raised` and not filed, so a second pass with nothing changed files

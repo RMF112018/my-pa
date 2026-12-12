@@ -100,6 +100,7 @@ from my_pa.application.commands import (
     BulkConfirmTasks,
     BulkPreviewTasks,
     CheckpointKnowledgeDiscovery,
+    CiteRecords,
     ClearCommunicationStatusOverride,
     CloseCommitment,
     CloseConstraint,
@@ -310,8 +311,14 @@ from my_pa.application.commands import (
     ReadProgramOverview,
     ReadProject,
     ReadProjectControlsStatus,
+    ReadProjectDocument,
+    ReadProjectDocumentChanges,
+    ReadProjectDocumentCoverage,
+    ReadProjectDocumentFamily,
+    ReadProjectDocumentStatus,
     ReadRecordAssociationHistory,
     ReadRecordLineage,
+    ReadRelatedProjectDocuments,
     ReadRelatedRecords,
     ReadReportManifest,
     ReadReportTransferChunk,
@@ -388,6 +395,8 @@ from my_pa.application.commands import (
     SearchMeetings,
     SearchPortfolioConstraints,
     SearchPrepGaps,
+    SearchProjectDocumentContent,
+    SearchProjectDocuments,
     SearchRelationshipMemories,
     SearchTasks,
     SemanticSearch,
@@ -3073,6 +3082,15 @@ def _read_entity_links(payload: Mapping[str, Any]) -> Command:
     return ReadEntityLinks(**converted)
 
 
+def _tupled(payload: Mapping[str, Any], *names: str) -> dict[str, Any]:
+    """`payload` with the named JSON arrays as tuples (WP-PDI-3)."""
+    converted = dict(payload)
+    for name in names:
+        if isinstance(converted.get(name), list):
+            converted[name] = tuple(converted[name])
+    return converted
+
+
 def _review_standup_signals(payload: Mapping[str, Any]) -> Command:
     """`standup_signals.review` (WP-SUS-2): the JSON array becomes a tuple."""
     converted = dict(payload)
@@ -3508,6 +3526,27 @@ _BUILDERS: Mapping[Capability, Callable[[Mapping[str, Any]], Command]] = Mapping
         Capability.MEETINGS_RECORD_READ: _read_meeting_records,
         Capability.KNOWLEDGE_SEMANTIC_SEARCH: _semantic_search,
         Capability.KNOWLEDGE_ENTITY_LINKS_READ: _read_entity_links,
+        # WP-PDI-3: the eight project-document reads.
+        Capability.PROJECT_DOCUMENTS_SEARCH: lambda payload: SearchProjectDocuments(**payload),
+        Capability.PROJECT_DOCUMENTS_READ: lambda payload: ReadProjectDocument(
+            **_tupled(payload, "locators")
+        ),
+        Capability.PROJECT_DOCUMENTS_CONTENT_SEARCH: lambda payload: SearchProjectDocumentContent(
+            **payload
+        ),
+        Capability.PROJECT_DOCUMENTS_FAMILY: lambda payload: ReadProjectDocumentFamily(**payload),
+        Capability.PROJECT_DOCUMENTS_RELATED: lambda payload: ReadRelatedProjectDocuments(
+            **_tupled(payload, "relation_types", "statuses")
+        ),
+        Capability.PROJECT_DOCUMENTS_CHANGES: lambda payload: ReadProjectDocumentChanges(
+            **_tupled(payload, "kinds")
+        ),
+        Capability.PROJECT_DOCUMENTS_COVERAGE: lambda payload: ReadProjectDocumentCoverage(
+            **payload
+        ),
+        Capability.PROJECT_DOCUMENTS_STATUS: lambda payload: ReadProjectDocumentStatus(**payload),
+        # WP-CITE: record citations; the ids array becomes a tuple.
+        Capability.RECORDS_CITE: lambda payload: CiteRecords(**_tupled(payload, "record_ids")),
         Capability.STANDUP_SIGNALS_PACK: lambda payload: PackStandupSignals(**payload),
         Capability.STANDUP_SIGNALS_LIST: lambda payload: ListStandupSignals(**payload),
         Capability.STANDUP_SIGNALS_REVIEW: _review_standup_signals,

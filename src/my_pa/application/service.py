@@ -126,6 +126,18 @@ from my_pa.application import goodnotes_browse
 from my_pa.application.authorization import Authorization, authorize
 from my_pa.application.capabilities import build_capability_manifest, build_readiness_report
 from my_pa.application.capture_lifecycle import transition_capture
+from my_pa.application.citations import (
+    CITED_READS,
+    CONTENT_SUBMISSIONS,
+    CitationEnforcement,
+    bare_ids_in,
+    cite_payload,
+    cite_records_payload,
+    enforcement_payload,
+    own_record_ids,
+    resolve_citations,
+    submitted_texts,
+)
 from my_pa.application.commands import (
     DEFAULT_ISSUE_PAGE_SIZE,
     MAX_ISSUE_PAGE_SIZE,
@@ -157,6 +169,7 @@ from my_pa.application.commands import (
     BulkConfirmTasks,
     BulkPreviewTasks,
     CheckpointKnowledgeDiscovery,
+    CiteRecords,
     ClearCommunicationStatusOverride,
     CloseCommitment,
     CloseConstraint,
@@ -361,8 +374,14 @@ from my_pa.application.commands import (
     ReadProgramOverview,
     ReadProject,
     ReadProjectControlsStatus,
+    ReadProjectDocument,
+    ReadProjectDocumentChanges,
+    ReadProjectDocumentCoverage,
+    ReadProjectDocumentFamily,
+    ReadProjectDocumentStatus,
     ReadRecordAssociationHistory,
     ReadRecordLineage,
+    ReadRelatedProjectDocuments,
     ReadRelatedRecords,
     ReadReportManifest,
     ReadReportTransferChunk,
@@ -438,6 +457,8 @@ from my_pa.application.commands import (
     SearchMeetings,
     SearchPortfolioConstraints,
     SearchPrepGaps,
+    SearchProjectDocumentContent,
+    SearchProjectDocuments,
     SearchRelationshipMemories,
     SearchTasks,
     SemanticSearch,
@@ -575,6 +596,7 @@ from my_pa.application.entity_resolution import (
 from my_pa.application.errors import (
     AmbiguousRequestError,
     ApplicationError,
+    BareRecordIdError,
     ConflictError,
     DeniedError,
     InternalError,
@@ -753,6 +775,7 @@ from my_pa.application.program_membership import (
     resolve_program_members,
 )
 from my_pa.application.program_work import read_program_overview, recompute_program_reference
+from my_pa.application.project_document_reads import ProjectDocumentReads
 from my_pa.application.project_reports_reads import (
     ProjectReportReads,
     catalog_payload,
@@ -1101,6 +1124,7 @@ from my_pa.domain.relationship.authoring import (
 from my_pa.domain.relationship.context_card import EntityContextCard
 from my_pa.domain.relationship.entity import (
     ENTITY_PROFILE_COLLECTION_LIMIT,
+    ENTITY_PROFILE_LINK_COLLECTION_LIMIT,
     Assignment,
     DirectedWriteError,
     DuplicateDirectedFactError,
@@ -3608,19 +3632,21 @@ def _organization_profile_view(profile: EntityOrganizationProfile) -> dict[str, 
     }
 
 
-def _profile_collection[T](records: list[T]) -> tuple[list[T], bool]:
-    """The first `ENTITY_PROFILE_COLLECTION_LIMIT` records, and whether that bit.
+def _profile_collection[T](read: Callable[[int], list[T]], bound: int) -> tuple[list[T], bool]:
+    """The first `bound` records `read` returns, and whether that bit.
 
-    The caller asks the repository for one row past the ceiling and hands the
-    whole answer here, which is `application.entity_context._bounded`'s shape
-    and its reason: asking for exactly the ceiling and reporting a limitation
-    when a full collection came back would claim "there are more addresses than
-    this profile carries" for an entity holding exactly twenty-five. The extra
+    `bound` is `ENTITY_PROFILE_COLLECTION_LIMIT` (25) for an attribute
+    collection and `ENTITY_PROFILE_LINK_COLLECTION_LIMIT` (500) for a link
+    collection. Each collection names its bound once: the read is issued here,
+    one row past it, so the fetch and the cut cannot be given different
+    figures. That is `application.entity_context._bounded`'s shape and its
+    reason: asking for exactly the bound and reporting a limitation when a full
+    collection came back would claim "there are more addresses than this
+    profile carries" for an entity holding exactly `bound` of them. The extra
     row turns the claim into an observation -- it either exists or it does not.
     """
-    return records[:ENTITY_PROFILE_COLLECTION_LIMIT], len(records) > (
-        ENTITY_PROFILE_COLLECTION_LIMIT
-    )
+    records = read(bound + 1)
+    return records[:bound], len(records) > bound
 
 
 def _moment_or_none(moment: datetime | None) -> str | None:
@@ -3665,6 +3691,8 @@ _COMMUNICATIONS_TRUST_BASIS: Final = ("principal_partition",)
 #: Project-report reads WP4P-S4: the reads answer derived rows of the acting
 #: Principal's own partition.
 _PROJECT_REPORTS_TRUST_BASIS: Final = ("principal_partition",)
+#: WP-PDI-3: the admitted project-document catalog of the caller's own project.
+_PROJECT_DOCUMENTS_TRUST_BASIS: Final = ("principal_partition", "admitted_publication")
 #: WP-SUS-2: standup signals are drafts the local model and the notebook rules
 #: derived from the Principal's own records.
 _STANDUP_SIGNALS_TRUST_BASIS: Final = ("local_model_draft", "principal_partition")
@@ -5106,6 +5134,8 @@ def _report_content_decode_permit(command: object) -> AbstractContextManager[obj
 #: The post-commit staging discard is best effort; a failure is logged with no
 #: identifier, path or value and left to the transfer GC (T13/T19).
 _TRANSFER_LOGGER: Final = logging.getLogger("my_pa.application.report_transfer")
+#: WP-CITE: bare-id counts in submitted content (never the text or the ids).
+_CITATION_LOGGER: Final = logging.getLogger("my_pa.application.citations")
 
 #: The domain rules a transfer refusal also answers `max_bytes` for, exactly as
 #: `report_refusal` does for `content`.
@@ -5281,8 +5311,12 @@ class ApplicationService:
         prep_review_deadline_hours: int = DEFAULT_REVIEW_DEADLINE_HOURS,
         prep_review_lease_minutes: int = DEFAULT_LEASE_MINUTES,
         prep_lessons_apply: bool = False,
+        citation_enforcement: CitationEnforcement = CitationEnforcement.WARN,
     ) -> None:
         self._unit_of_work = unit_of_work
+        #: WP-CITE: what a bare record id in client-submitted content does
+        #: (`MY_PA_CITATION_ENFORCEMENT`; default `warn`).
+        self._citation_enforcement = CitationEnforcement(citation_enforcement)
         #: PREPLOOP WP2/WP3: the OAuth client id -> prep platform map
         #: (`MY_PA_PREP_CLIENT_PLATFORMS`), and the planner, which reads the
         #: extraction ledger under the configured judge model and never calls it.
@@ -5957,9 +5991,23 @@ class ApplicationService:
                 )
                 if authorization.allowed:
                     try:
+                        warning = self._bare_id_check(unit_of_work, authorization, command)
                         result = _HANDLERS[command.capability](
                             self, unit_of_work, authorization, command
                         )
+                        if warning is not None:
+                            result = replace(
+                                result,
+                                payload={**result.payload, "citation_warning": warning},
+                            )
+                        if (
+                            command.capability in CITED_READS
+                            and authorization.operator_surface is None
+                        ):
+                            result = replace(
+                                result,
+                                payload=self._cited(unit_of_work, authorization, result.payload),
+                            )
                         if (
                             command.capability in _LINEAGE_CAPABILITIES
                             and authorization.capability_grants is not None
@@ -6005,6 +6053,127 @@ class ApplicationService:
         if committed_conflict is not None:
             raise committed_conflict
         raise DeniedError()
+
+    # ---- record citations (WP-CITE) ------------------------------------------
+
+    def _resolve_citations(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        record_ids: Iterable[str],
+    ) -> dict[str, str | None] | None:
+        """Each id's citation under the caller's grants; `None` without a lookup.
+
+        A unit of work without a citation lookup (an in-memory double) cites
+        nothing rather than failing the read it decorates. Corrective cycle 1
+        (L4): neither does a lookup that fails -- the failure is logged (its
+        type only) and the read answers uncited, never `internal_error`.
+        """
+        try:
+            lookup = unit_of_work.citations
+        except NotImplementedError:
+            return None
+        try:
+            return resolve_citations(
+                lookup,
+                authorization.principal.principal_id,
+                record_ids,
+                served=self.available_capabilities,
+                grants=authorization.capability_grants,
+                remote=knowledge_is_remote(authorization),
+            )
+        except Exception as error:  # a citation never fails the read it decorates
+            _CITATION_LOGGER.warning(
+                "citation lookup failed; answering uncited",
+                extra={"error_type": type(error).__name__},
+            )
+            return None
+
+    def _cited(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """`payload` with a `citation` beside each record's own id (CITED_READS)."""
+        record_ids = own_record_ids(payload)
+        if not record_ids:
+            return payload
+        resolved = self._resolve_citations(unit_of_work, authorization, record_ids)
+        if resolved is None:
+            return payload
+        return cite_payload(payload, resolved)
+
+    def _bare_id_check(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        command: Command,
+    ) -> dict[str, Any] | None:
+        """`MY_PA_CITATION_ENFORCEMENT` over a connected client's submitted free text.
+
+        `refuse`: raises `BareRecordIdError` (an `invalid_request` naming
+        `bare_record_id`, before the handler runs, so nothing is written);
+        `warn`: the warning the write's answer carries; `off`, no bare id, or a
+        submission that is not a remote client's (the operator CLI and the local
+        web gateway, corrective cycle 1 L1): nothing.
+        """
+        if command.capability not in CONTENT_SUBMISSIONS:
+            return None
+        return self._enforce_citations(
+            unit_of_work, authorization, command.capability, lambda: submitted_texts(command)
+        )
+
+    def _enforce_citations(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        capability: Capability,
+        texts: Callable[[], Iterable[str]],
+    ) -> dict[str, Any] | None:
+        """The enforcement over `texts` (read only when it applies); see `_bare_id_check`.
+
+        Also called by the handlers of `ASSEMBLED_SUBMISSIONS` once their text
+        is assembled (corrective cycle 1, M1), which add the warning themselves.
+        """
+        if self._citation_enforcement is CitationEnforcement.OFF:
+            return None
+        if authorization.operator_surface is not None or not knowledge_is_remote(authorization):
+            return None
+        bare = bare_ids_in(texts())
+        if not bare:
+            return None
+        resolved = self._resolve_citations(unit_of_work, authorization, bare) or {}
+        _CITATION_LOGGER.warning(
+            "bare record ids in submitted content",
+            extra={
+                "capability": capability.value,
+                "bare_record_ids": len(bare),
+                "enforcement": self._citation_enforcement.value,
+            },
+        )
+        if self._citation_enforcement is CitationEnforcement.REFUSE:
+            raise BareRecordIdError([(record_id, resolved.get(record_id)) for record_id in bare])
+        return enforcement_payload(bare, resolved)
+
+    def _records_cite(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        command: CiteRecords,
+    ) -> _Result:
+        """`records.cite`: each named record's citation, or `unavailable`.
+
+        Each kind is admitted under the caller's grant on its own read; anything
+        else -- an internal-only kind, another Principal's record, no record --
+        is `unavailable`, indistinguishably. The grant re-check first: `invoke`
+        does not consult the grant set, so the handler does (R3-F13).
+        """
+        require_read_grant(authorization.capability_grants, command.capability)
+        resolved = self._resolve_citations(unit_of_work, authorization, command.record_ids) or {}
+        payload = cite_records_payload(command.record_ids, resolved)
+        # Labels of the caller's own records, never source bodies.
+        return _Result(payload=payload, disclosure=unenrolled_disclosure(authorization.at))
 
     # ---- the source and knowledge planes -----------------------------------
 
@@ -10016,7 +10185,9 @@ class ApplicationService:
         six entity-bound record families.
 
         **Bounded like the card, not like the pages.** Each collection is read
-        one row past `ENTITY_PROFILE_COLLECTION_LIMIT`, so an overflow is
+        one row past its ceiling -- `ENTITY_PROFILE_COLLECTION_LIMIT` for the
+        three attribute collections, `ENTITY_PROFILE_LINK_COLLECTION_LIMIT` for
+        the four participation and affiliation collections -- so an overflow is
         observed rather than inferred from a collection that happened to be
         full, and each overflow names itself: a caller told only "something was
         truncated" would have to page all four families to find out which. No
@@ -10029,7 +10200,8 @@ class ApplicationService:
         """
         self._entity_plane()
         principal_id = authorization.principal.principal_id
-        fetch = ENTITY_PROFILE_COLLECTION_LIMIT + 1
+        attribute = ENTITY_PROFILE_COLLECTION_LIMIT
+        link = ENTITY_PROFILE_LINK_COLLECTION_LIMIT
         entity_id = command.entity_id
         with _translated(), _entity_translated():
             entity = unit_of_work.entities.get(principal_id, entity_id)
@@ -10038,29 +10210,38 @@ class ApplicationService:
             entities = unit_of_work.entities
             organization_profile = entities.organization_profile(principal_id, entity_id)
             names, more_names = _profile_collection(
-                entities.names(principal_id, entity_id, limit=fetch)
+                lambda limit: entities.names(principal_id, entity_id, limit=limit), attribute
             )
             addresses, more_addresses = _profile_collection(
-                entities.addresses(principal_id, entity_id, limit=fetch)
+                lambda limit: entities.addresses(principal_id, entity_id, limit=limit), attribute
             )
             methods, more_methods = _profile_collection(
-                entities.communication_methods(principal_id, entity_id, limit=fetch)
+                lambda limit: entities.communication_methods(principal_id, entity_id, limit=limit),
+                attribute,
             )
             as_project, more_as_project = _profile_collection(
-                entities.project_participations_as_project(principal_id, entity_id, limit=fetch)
+                lambda limit: entities.project_participations_as_project(
+                    principal_id, entity_id, limit=limit
+                ),
+                link,
             )
             as_participant, more_as_participant = _profile_collection(
-                entities.project_participations_as_participant(principal_id, entity_id, limit=fetch)
+                lambda limit: entities.project_participations_as_participant(
+                    principal_id, entity_id, limit=limit
+                ),
+                link,
             )
             as_person, more_as_person = _profile_collection(
-                entities.person_organization_affiliations_as_person(
-                    principal_id, entity_id, limit=fetch
-                )
+                lambda limit: entities.person_organization_affiliations_as_person(
+                    principal_id, entity_id, limit=limit
+                ),
+                link,
             )
             as_organization, more_as_organization = _profile_collection(
-                entities.person_organization_affiliations_as_organization(
-                    principal_id, entity_id, limit=fetch
-                )
+                lambda limit: entities.person_organization_affiliations_as_organization(
+                    principal_id, entity_id, limit=limit
+                ),
+                link,
             )
         limitations = [
             limitation
@@ -18811,6 +18992,66 @@ class ApplicationService:
         disclosure = unenrolled_disclosure(authorization.at)
         return _Result(payload=payload, disclosure=disclosure)
 
+    # ---- project document reads (WP-PDI-3) -----------------------------------------
+
+    def _project_documents(
+        self, unit_of_work: UnitOfWork, authorization: Authorization, command: Command
+    ) -> _Result:
+        """The eight `project_documents.*` reads (PDI-PLAT-12-14, 17).
+
+        The grant re-check first (defence in depth: `invoke` admitted the
+        capability), then one read in the caller's own partition and this
+        invocation's unit of work. The Principal is the session's; the project
+        is resolved natively inside the read (owned and registered, else
+        `not_found`). Source passages are `private_local`, never cloud eligible.
+        """
+        grants = authorization.capability_grants
+        require_read_grant(grants, command.capability)
+        reads = ProjectDocumentReads(
+            unit_of_work.project_documents,
+            principal_id=authorization.principal.principal_id,
+            grants=None
+            if grants is None
+            else tuple(
+                (granted.value, None if purpose is None else purpose.value)
+                for granted, purpose in grants
+            ),
+            now=authorization.at,
+            mirror=unit_of_work.project_document_mirror,
+        )
+        if isinstance(command, SearchProjectDocuments):
+            payload = reads.search(command.read_request())
+        elif isinstance(command, ReadProjectDocument):
+            payload = reads.read(command.read_request())
+        elif isinstance(command, SearchProjectDocumentContent):
+            payload = reads.content_search(command.read_request())
+        elif isinstance(command, ReadProjectDocumentFamily):
+            payload = reads.family(command.read_request())
+        elif isinstance(command, ReadRelatedProjectDocuments):
+            payload = reads.related(command.read_request())
+        elif isinstance(command, ReadProjectDocumentChanges):
+            payload = reads.changes(command.read_request())
+        elif isinstance(command, ReadProjectDocumentCoverage):
+            payload = reads.coverage(command.read_request())
+        elif isinstance(command, ReadProjectDocumentStatus):
+            payload = reads.status(command.read_request())
+        else:  # pragma: no cover - bound to exactly the 8 names below
+            raise UnsupportedError()
+        next_cursor = payload.get("next_cursor")
+        cursor = next_cursor if isinstance(next_cursor, str) else None
+        return _Result(
+            payload=payload,
+            disclosure=unenrolled_disclosure(
+                authorization.at,
+                trust_basis=_PROJECT_DOCUMENTS_TRUST_BASIS,
+                truncation=Truncation(
+                    is_truncated=cursor is not None,
+                    reason="page_size_reached" if cursor is not None else None,
+                    next_cursor=cursor,
+                ),
+            ),
+        )
+
     # ---- standup update signals (WP-SUS-2) -----------------------------------------
 
     def _standup_store(self) -> Callable[[], AbstractContextManager[StandupSignalStore]]:
@@ -19157,6 +19398,9 @@ class ApplicationService:
                 writer_ref=writer_ref,
                 now=authorization.at,
                 correlation_id=authorization.correlation_id,
+                cite=lambda record_ids: self._resolve_citations(
+                    unit_of_work, authorization, record_ids
+                ),
             )
         return _Result(
             payload=payload,
@@ -19427,7 +19671,14 @@ class ApplicationService:
         files = self._file_workspace
         if files is None:
             raise UnsupportedError()
-        payload = files.handle(unit_of_work, authorization, command)
+        payload = files.handle(
+            unit_of_work,
+            authorization,
+            command,
+            content_check=lambda capability, texts: self._enforce_citations(
+                unit_of_work, authorization, capability, lambda: texts
+            ),
+        )
         return _Result(payload=payload, disclosure=unenrolled_disclosure(authorization.at))
 
     def _communications(
@@ -19840,6 +20091,14 @@ class ApplicationService:
                 max_decoded=self._report_content_decode_limit,
             )
             del staged
+            # Corrective cycle 1 (M1): the assembled content's prose, scanned
+            # before anything is written (a refusal raises out of this block).
+            warning = self._enforce_citations(
+                unit_of_work,
+                authorization,
+                command.capability,
+                lambda: () if content.body is None else (content.body,),
+            )
             content_token, token_digest = mint_content_token()
             finalized = transfers.finalize(session, token_digest=token_digest, now=authorization.at)
         except ReportTransferNotFoundError:
@@ -19853,10 +20112,10 @@ class ApplicationService:
         except ReportTransferStagingError:
             refusal = InternalError()
         else:
-            return _Result(
-                payload=_transfer_finalize_payload(finalized, content, content_token=content_token),
-                disclosure=unenrolled_disclosure(authorization.at),
-            )
+            payload = _transfer_finalize_payload(finalized, content, content_token=content_token)
+            if warning is not None:
+                payload["citation_warning"] = warning
+            return _Result(payload=payload, disclosure=unenrolled_disclosure(authorization.at))
         raise refusal
 
     def _reports_transfer_abort(
@@ -21530,6 +21789,15 @@ _HANDLERS: Final[Mapping[Capability, Callable[..., _Result]]] = MappingProxyType
         # WP-LMR-2: no switch; the local model absent or asleep is `unavailable`.
         Capability.KNOWLEDGE_SEMANTIC_SEARCH: ApplicationService._knowledge_semantic_search,
         Capability.KNOWLEDGE_ENTITY_LINKS_READ: ApplicationService._knowledge_entity_links_read,
+        Capability.RECORDS_CITE: ApplicationService._records_cite,
+        Capability.PROJECT_DOCUMENTS_SEARCH: ApplicationService._project_documents,
+        Capability.PROJECT_DOCUMENTS_READ: ApplicationService._project_documents,
+        Capability.PROJECT_DOCUMENTS_CONTENT_SEARCH: ApplicationService._project_documents,
+        Capability.PROJECT_DOCUMENTS_FAMILY: ApplicationService._project_documents,
+        Capability.PROJECT_DOCUMENTS_RELATED: ApplicationService._project_documents,
+        Capability.PROJECT_DOCUMENTS_CHANGES: ApplicationService._project_documents,
+        Capability.PROJECT_DOCUMENTS_COVERAGE: ApplicationService._project_documents,
+        Capability.PROJECT_DOCUMENTS_STATUS: ApplicationService._project_documents,
         Capability.STANDUP_SIGNALS_PACK: ApplicationService._standup_signals_pack,
         Capability.STANDUP_SIGNALS_LIST: ApplicationService._standup_signals_list,
         Capability.STANDUP_SIGNALS_REVIEW: ApplicationService._standup_signals_review,

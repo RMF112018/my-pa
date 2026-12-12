@@ -69,6 +69,7 @@ from my_pa.contracts.mcp_database_profiles import (
 from my_pa.contracts.oauth import valid_operator_secret
 from my_pa.contracts.v1.base import StrictModel
 from my_pa.contracts.v1.capabilities import EffectiveLimits
+from my_pa.domain.common.citation import CitationEnforcement
 from my_pa.domain.extraction.text import MAX_EXTRACTED_CHARACTERS
 from my_pa.domain.files.errors import FilesDomainError
 from my_pa.domain.files.paths import parse_path
@@ -958,6 +959,13 @@ class Settings(StrictModel):
     #: WP6: apply the active lessons to `prep.plan.read`, env
     #: `MY_PA_PREP_LESSONS_APPLY`. Default off: the plan is the WP5 plan exactly.
     prep_lessons_apply: bool = False
+    #: WP-CITE: what a bare my-pa record id in a connected client's submitted
+    #: user-facing content does, env `MY_PA_CITATION_ENFORCEMENT`: `refuse`
+    #: (nothing written; an `invalid_request` problem naming `bare_record_id`
+    #: lists the ids and their citations), `warn` (written, with a
+    #: `citation_warning`) or `off`. Default `warn`; the operator moves it to
+    #: `refuse` after a clean week.
+    citation_enforcement: CitationEnforcement = CitationEnforcement.WARN
     #: Seconds between passes, env `MY_PA_PREP_LESSONS_INTERVAL_SECONDS`,
     #: 60..86,400, default 1,800.
     prep_lessons_interval_seconds: int = Field(default=1800, ge=60, le=86_400)
@@ -1214,6 +1222,15 @@ class Settings(StrictModel):
     #: `entity_proposals.kinds_invalid` line, and the CLI refuses with
     #: `kinds_invalid`.
     entity_proposals_kinds: str = Field(default="constraint_party", max_length=200)
+    #: WP-ELR-3c: the accepted-binding apply step, env
+    #: `MY_PA_ENTITY_PROPOSALS_APPLY_ENABLED`. Default off, so accepting a
+    #: `bind_constraint_party` proposal stays reviewed intent only. On, the
+    #: `cycles` plane binds each accepted-but-unapplied constraint party to its
+    #: entity through Constraint Management's own `update` (a versioned,
+    #: receipted, Record-Evented write), after re-checking its preconditions;
+    #: accepted proposals from before the switch are applied by the first pass.
+    #: Attendee proposals are never applied here (the meeting plane's write).
+    entity_proposals_apply_enabled: bool = False
 
     #: The poll step's interval in seconds, env
     #: `MY_PA_COMMUNICATIONS_INGEST_POLL_SECONDS` (contract section 19: 15

@@ -282,3 +282,119 @@ def test_synthetic_content_chains_onto_the_staged_publication(
     )
     assert dict(after.current_join.categories) == CURRENT_JOIN  # type: ignore[union-attr]
     assert after.current_files == 12436
+
+
+def test_the_reads_answer_over_the_staged_publication(
+    migrated_engine: Engine, tmp_path: Path
+) -> None:
+    """WP-PDI-3: the eight reads over the real admission, asserting shapes and counts only.
+
+    No fixture name, path or id is asserted or printed: the relevance check is
+    structural (every hit of a subject query names its subject), the paging
+    check is that pages partition the ranked list.
+    """
+    from my_pa.application.project_document_reads import (
+        ContentSearchRequest,
+        CoverageRequest,
+        ProjectDocumentReads,
+        SearchRequest,
+        StatusRequest,
+    )
+    from my_pa.infrastructure.persistence.project_document_mirror import (
+        UnregisteredProjectDocumentMirror,
+    )
+    from my_pa.infrastructure.persistence.project_document_reads import (
+        SqlProjectDocumentReads,
+    )
+
+    source = Path(FIXTURE_ROOT)
+    registry = json.loads((source / "registry.json").read_bytes())
+    root: str = registry["project_root"]
+    project_id: str = registry["my_pa_project_id"]
+    workspace = tmp_path / "workspace"
+    shutil.copytree(source, workspace / root)
+    with migrated_engine.begin() as connection:
+        connection.execute(
+            insert(projects).values(
+                project_id=project_id,
+                principal_id=PRINCIPAL,
+                name="Fixture Project",
+                state="active",
+                participants=[],
+                opened_at=T0,
+                created_at=T0,
+                updated_at=T0,
+            )
+        )
+    store = FilesystemFileWorkspaceStore(workspace, disk_reserve_bytes=0)
+    times = iter(T0 + timedelta(minutes=15 * n) for n in range(100))
+    service = ProjectDocumentAdmission(
+        stores=lambda workspace_id: store,
+        sessions=project_document_sessions(migrated_engine),
+        settings=AdmissionSettings(),
+        clock=lambda: next(times),
+    )
+    service.register(PRINCIPAL, project_id, workspace_id="mcp", project_root=root)
+    for kind in PublicationKind:
+        service.set_enabled(PRINCIPAL, project_id, kind, enabled=True)
+    service.run(PRINCIPAL)
+    assert service.run(PRINCIPAL).counts["index_admitted"] == 1
+
+    def call(method: str, request: object) -> dict[str, object]:
+        with migrated_engine.begin() as connection:
+            reads = ProjectDocumentReads(
+                SqlProjectDocumentReads(connection),
+                principal_id=PRINCIPAL,
+                grants=None,
+                now=T0 + timedelta(days=1),
+                mirror=UnregisteredProjectDocumentMirror(),
+            )
+            answer: dict[str, object] = getattr(reads, method)(request)
+            return answer
+
+    coverage = call("coverage", CoverageRequest.build(project_id=project_id))
+    files = {
+        row["library"]: row["inventory"]["current_files"]  # type: ignore[index]
+        for row in coverage["libraries"]  # type: ignore[attr-defined]
+    }
+    assert files == {name: counts["live_files"] for name, counts in LIBRARIES.items()}
+
+    subject = call(
+        "search",
+        SearchRequest.build(
+            project_id=project_id, query="electrical bid leveling scope comparison"
+        ),
+    )
+    assert subject["query"]["required"] == ["electrical"]  # type: ignore[index]
+    hits = subject["hits"]
+    assert isinstance(hits, list) and len(hits) <= 25
+    # Counted, never printed: a failure must not echo a fixture name.
+    off_subject = sum("elec" not in f"{hit['name']} {hit['path']}".lower() for hit in hits)
+    assert off_subject == 0
+    scores = [hit["score"] for hit in hits]
+    assert scores == sorted(scores, reverse=True)
+
+    full = call("search", SearchRequest.build(project_id=project_id, query="pdf", limit=50))
+    first = [(h["drive_id"], h["item_id"]) for h in full["hits"]]  # type: ignore[attr-defined]
+    seen: list[tuple[str, str]] = []
+    cursor = None
+    for _ in range(5):
+        page = call(
+            "search",
+            SearchRequest.build(project_id=project_id, query="pdf", limit=10, cursor=cursor),
+        )
+        seen.extend((h["drive_id"], h["item_id"]) for h in page["hits"])  # type: ignore[attr-defined]
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert seen == first[: len(seen)]
+    assert len(set(seen)) == len(seen)
+
+    content = call(
+        "content_search", ContentSearchRequest.build(project_id=project_id, query="scope")
+    )
+    assert content["hits"] == []
+    assert content["explanation"] in {"publication_absent", "not_admitted"}
+    status = call("status", StatusRequest.build(project_id=project_id))
+    assert status["kinds"]["index"]["readiness"] == "ready"  # type: ignore[index]
+    assert status["original_mirror_coverage"]["readiness"] == "mirror_not_registered"  # type: ignore[index]

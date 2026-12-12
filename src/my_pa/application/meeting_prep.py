@@ -110,6 +110,7 @@ from my_pa.contracts.ports import (
     PrepRunRecord,
     UnitOfWork,
 )
+from my_pa.domain.common.citation import CITATION_FORMATS
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.common.time import format_rfc3339
 from my_pa.domain.communications.addresses import address_match_key
@@ -126,6 +127,7 @@ from my_pa.domain.meeting.prep import (
     MAX_RUNS_READ,
     PREP_ITEM_RULE,
     PREP_RENDER_RULE,
+    RECORD_EVIDENCE_ID_KINDS,
     PrepField,
     PrepInvalidError,
     PrepRunRequest,
@@ -292,6 +294,36 @@ def _run_payload(run: PrepRunRecord, items: Sequence[PrepItemRecord]) -> dict[st
     }
 
 
+#: Resolves record ids to citations under the submitting caller's own grants
+#: (`ApplicationService._resolve_citations`): `None` for an id it may not cite.
+type CitationResolver = Callable[[Sequence[str]], Mapping[str, str | None] | None]
+
+
+def _evidence_citations(
+    request: PrepRunRequest, resolve: CitationResolver | None
+) -> dict[str, str]:
+    """WP-CITE: each cited my-pa evidence record's citation, under the caller's grants.
+
+    Corrective cycle 1 (M2): resolved through `resolve_citations` with the
+    submitting authorization, so a record of a kind the caller may not read
+    (an email under a grant set without `communications.read`) stays uncited
+    -- named by its kind alone -- and its subject or sender never reaches the
+    prep. No resolver (an in-memory double) cites nothing.
+    """
+    if resolve is None:
+        return {}
+    record_ids = [
+        record_id
+        for kind, ids in request.record_ids().items()
+        if RECORD_EVIDENCE_ID_KINDS[kind] in CITATION_FORMATS
+        for record_id in ids
+    ]
+    if not record_ids:
+        return {}
+    resolved = resolve(record_ids) or {}
+    return {record_id: cited for record_id, cited in resolved.items() if cited is not None}
+
+
 class PrepRuns:
     """`prep.run.submit` and `prep.run.read`, in the caller's unit of work."""
 
@@ -308,6 +340,7 @@ class PrepRuns:
         writer_ref: str,
         now: datetime,
         correlation_id: str | None = None,
+        cite: CitationResolver | None = None,
     ) -> dict[str, object]:
         """Store the run, render it and write it as the Meeting's prep (module doc).
 
@@ -335,7 +368,7 @@ class PrepRuns:
             if set(record_ids) - found:
                 raise NotFoundError(SafeDetail.EVIDENCE_ID)
         run_id = issue_identifier(IdKind.PREP_RUN)
-        markdown = render_prep_markdown(request, run_id=run_id)
+        markdown = render_prep_markdown(request, citations=_evidence_citations(request, cite))
         if len(markdown) > MAX_MEETING_PREP_CHARACTERS:
             # The brief plus its footer, or the item list, over the prep limit.
             raise InvalidRequestError(

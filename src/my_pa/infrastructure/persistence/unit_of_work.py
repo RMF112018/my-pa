@@ -67,6 +67,7 @@ from my_pa.contracts.ports import (
     CaptureSearchOutcome,
     CaptureSearchRequest,
     CaptureSummary,
+    CitationLookupRepository,
     CommitmentManagementRepository,
     CommunicationsRepository,
     ContextPreferenceRepository,
@@ -94,6 +95,8 @@ from my_pa.contracts.ports import (
     OperationQueue,
     PrepLessonRepository,
     PrepReviewRepository,
+    ProjectDocumentMirrorRepository,
+    ProjectDocumentReadRepository,
     ProjectReportReadsRepository,
     ProjectReportsRepository,
     ProjectRepository,
@@ -177,6 +180,7 @@ from my_pa.infrastructure.persistence.capture_lifecycle import (
     suspend_capture_jobs,
 )
 from my_pa.infrastructure.persistence.capture_search import search_captures
+from my_pa.infrastructure.persistence.citations import SqlCitationLookup
 from my_pa.infrastructure.persistence.commitment_management import SqlCommitmentManagementRepository
 from my_pa.infrastructure.persistence.communications import SqlCommunicationsRepository
 from my_pa.infrastructure.persistence.context_preferences import (
@@ -243,6 +247,10 @@ from my_pa.infrastructure.persistence.meetings import SqlMeetingRepository
 from my_pa.infrastructure.persistence.prep_lessons import SqlPrepLessonRepository
 from my_pa.infrastructure.persistence.prep_reviews import SqlPrepReviewRepository
 from my_pa.infrastructure.persistence.principal_scope import capture_context
+from my_pa.infrastructure.persistence.project_document_mirror import (
+    UnregisteredProjectDocumentMirror,
+)
+from my_pa.infrastructure.persistence.project_document_reads import SqlProjectDocumentReads
 from my_pa.infrastructure.persistence.project_report_reads import (
     SqlProjectReportReadsRepository,
 )
@@ -1570,6 +1578,21 @@ class SqlAlchemyUnitOfWork(UnitOfWork):
     def entity_links(self) -> EntityLinkReadRepository:
         """One entity's derived source links, read only (WP-ELR-2a)."""
         return SqlEntityLinkReads(self._open)
+
+    @property
+    def project_documents(self) -> ProjectDocumentReadRepository:
+        """The admitted project-document catalog, read only (WP-PDI-3)."""
+        return SqlProjectDocumentReads(self._open)
+
+    @property
+    def citations(self) -> CitationLookupRepository:
+        """The values record citations show, read only (WP-CITE)."""
+        return SqlCitationLookup(self._open)
+
+    @property
+    def project_document_mirror(self) -> ProjectDocumentMirrorRepository:
+        """Mirror observation and binding lookup; unregistered until WP-PDI-9."""
+        return UnregisteredProjectDocumentMirror()
 
     @property
     def ingestion(self) -> IngestionRepository:

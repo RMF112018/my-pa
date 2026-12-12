@@ -35,6 +35,7 @@ from typing import Any, Final
 
 from sqlalchemy import (
     ColumnElement,
+    Select,
     Table,
     and_,
     bindparam,
@@ -202,6 +203,53 @@ def _admission(row: Row[Any]) -> AdmissionRecord:
         counts=row.counts,
         libraries=row.libraries,
         source_manifest_sha256=row.source_manifest_sha256,
+        committed_utc=row.committed_utc,
+    )
+
+
+def _passage_evidence(row: Row[Any]) -> PassageEvidence:
+    return PassageEvidence(
+        drive_id=row.drive_id,
+        item_id=row.item_id,
+        library_side=row.library_side,
+        source_etag=row.source_etag,
+        source_sha256=row.source_sha256,
+        version_key=row.version_key,
+        extraction_profile=row.extraction_profile,
+        extractor_version=row.extractor_version,
+        object_coverage=row.coverage,
+        ordinal=row.ordinal,
+        locator=row.locator,
+        text=row.text,
+        extraction_method=row.extraction_method,
+        passage_coverage=row.passage_coverage,
+        labels=(SOURCE_PASSAGE_AS_CAPTURED,),
+        selected_variant=row.selected,
+        content_publication_id=row.content_publication_id,
+        index_publication_id=row.index_head,
+    )
+
+
+def _historical_evidence(row: Row[Any]) -> PassageEvidence:
+    return PassageEvidence(
+        drive_id=row.drive_id,
+        item_id=row.item_id,
+        library_side=row.library_side,
+        source_etag=row.source_etag,
+        source_sha256=row.source_sha256,
+        version_key=row.version_key,
+        extraction_profile=row.extraction_profile,
+        extractor_version=row.extractor_version,
+        object_coverage=row.coverage,
+        ordinal=row.ordinal,
+        locator=row.locator,
+        text=row.text,
+        extraction_method=row.extraction_method,
+        passage_coverage=row.passage_coverage,
+        labels=(SOURCE_PASSAGE_AS_CAPTURED, HISTORICAL),
+        selected_variant=False,
+        content_publication_id=row.content_publication_id,
+        index_publication_id=None,
     )
 
 
@@ -2110,8 +2158,34 @@ class SqlProjectDocumentStore:
         and an enabled CONTENT kind: a stale or withheld row left in the
         projection still cannot be served.
         """
-        if not self._content_enabled(principal_id, project_id):
+        statement = self._current_passage_select(
+            principal_id,
+            project_id,
+            drive_id=drive_id,
+            item_id=item_id,
+            selected_only=selected_only,
+        )
+        if statement is None:
             return []
+        cc, p = content_current, passages
+        statement = statement.order_by(
+            cc.c.drive_id, cc.c.item_id, cc.c.variant_rank, p.c.ordinal
+        ).limit(limit)
+        return [_passage_evidence(row) for row in self._connection.execute(statement)]
+
+    def _current_passage_select(
+        self,
+        principal_id: str,
+        project_id: str,
+        *,
+        drive_id: str | None = None,
+        item_id: str | None = None,
+        selected_only: bool = True,
+    ) -> Select[Any] | None:
+        """The guarded current-passage select (no order, no limit); `None` when the
+        CONTENT kind is disabled. WP-PDI-3's passage search adds its match to it."""
+        if not self._content_enabled(principal_id, project_id):
+            return None
         cc, ob, p, s, o, i, h = (
             content_current,
             content_objects,
@@ -2138,7 +2212,7 @@ class SqlProjectDocumentStore:
             conditions.append(cc.c.drive_id == drive_id)
         if item_id is not None:
             conditions.append(cc.c.item_id == item_id)
-        statement = (
+        return (
             select(
                 cc.c.drive_id,
                 cc.c.item_id,
@@ -2151,6 +2225,10 @@ class SqlProjectDocumentStore:
                 cc.c.selected,
                 cc.c.content_publication_id,
                 ob.c.source_sha256,
+                ob.c.inspected_units,
+                ob.c.total_units,
+                ob.c.source_verified_utc,
+                ob.c.source_web_url,
                 p.c.ordinal,
                 p.c.locator,
                 p.c.text,
@@ -2212,32 +2290,7 @@ class SqlProjectDocumentStore:
                 )
             )
             .where(*conditions)
-            .order_by(cc.c.drive_id, cc.c.item_id, cc.c.variant_rank, p.c.ordinal)
-            .limit(limit)
         )
-        return [
-            PassageEvidence(
-                drive_id=row.drive_id,
-                item_id=row.item_id,
-                library_side=row.library_side,
-                source_etag=row.source_etag,
-                source_sha256=row.source_sha256,
-                version_key=row.version_key,
-                extraction_profile=row.extraction_profile,
-                extractor_version=row.extractor_version,
-                object_coverage=row.coverage,
-                ordinal=row.ordinal,
-                locator=row.locator,
-                text=row.text,
-                extraction_method=row.extraction_method,
-                passage_coverage=row.passage_coverage,
-                labels=(SOURCE_PASSAGE_AS_CAPTURED,),
-                selected_variant=row.selected,
-                content_publication_id=row.content_publication_id,
-                index_publication_id=row.index_head,
-            )
-            for row in self._connection.execute(statement)
-        ]
 
     def historical_passages(
         self, principal_id: str, project_id: str, version_key: str, *, limit: int = 100
@@ -2250,7 +2303,29 @@ class SqlProjectDocumentStore:
         invalidated is not history either (ruling, corrective cycle 1). History
         is a valid object that is no longer current (its source version moved on).
         """
+        statement = (
+            self._historical_passage_select(principal_id, project_id)
+            .where(content_objects.c.version_key == version_key)
+            .order_by(passages.c.ordinal)
+            .limit(limit)
+        )
+        return [_historical_evidence(row) for row in self._connection.execute(statement)]
+
+    def _historical_passage_select(self, principal_id: str, project_id: str) -> Select[Any]:
+        """The guarded historical-passage select (no order, no limit): valid,
+        unwithheld objects of an unwithheld item, and nothing at all while the
+        CONTENT kind is disabled (a disabled kind serves no captured text, current
+        or historical). WP-PDI-3 narrows it further."""
         ob, p, i, a = content_objects, passages, items, admissions
+        content_enabled = (
+            select(kind_states.c.enabled)
+            .where(
+                self._mine(kind_states, principal_id, project_id),
+                kind_states.c.kind == PublicationKind.CONTENT.value,
+                kind_states.c.enabled.is_(True),
+            )
+            .exists()
+        )
         invalidated = (
             select(states.c.version_key)
             .where(
@@ -2261,7 +2336,7 @@ class SqlProjectDocumentStore:
             )
             .exists()
         )
-        statement = (
+        return (
             select(
                 ob.c.drive_id,
                 ob.c.item_id,
@@ -2272,6 +2347,10 @@ class SqlProjectDocumentStore:
                 ob.c.extraction_profile,
                 ob.c.extractor_version,
                 ob.c.coverage,
+                ob.c.inspected_units,
+                ob.c.total_units,
+                ob.c.source_verified_utc,
+                ob.c.source_web_url,
                 p.c.ordinal,
                 p.c.locator,
                 p.c.text,
@@ -2308,37 +2387,12 @@ class SqlProjectDocumentStore:
             )
             .where(
                 self._mine(ob, principal_id, project_id),
-                ob.c.version_key == version_key,
+                content_enabled,
                 i.c.presence.not_in(sorted(WITHHOLD_PRESENCE)),
                 ~invalidated,
                 ~self._withheld(ob),
             )
-            .order_by(p.c.ordinal)
-            .limit(limit)
         )
-        return [
-            PassageEvidence(
-                drive_id=row.drive_id,
-                item_id=row.item_id,
-                library_side=row.library_side,
-                source_etag=row.source_etag,
-                source_sha256=row.source_sha256,
-                version_key=row.version_key,
-                extraction_profile=row.extraction_profile,
-                extractor_version=row.extractor_version,
-                object_coverage=row.coverage,
-                ordinal=row.ordinal,
-                locator=row.locator,
-                text=row.text,
-                extraction_method=row.extraction_method,
-                passage_coverage=row.passage_coverage,
-                labels=(SOURCE_PASSAGE_AS_CAPTURED, HISTORICAL),
-                selected_variant=False,
-                content_publication_id=row.content_publication_id,
-                index_publication_id=None,
-            )
-            for row in self._connection.execute(statement)
-        ]
 
     def content_status(self, principal_id: str, project_id: str) -> ContentStatus:
         """CONTENT head, chain depth, object, current and coverage figures (counts only)."""

@@ -523,7 +523,7 @@ def test_coverage_is_counts_only_and_writes_nothing(
         assert isinstance(store, SqlEntityProposalStore)
         lines = coverage_lines(store, P, frozenset({w["owner"]}), NOW, DEFAULT_PROPOSAL_KINDS)
     assert _proposals(migrated_engine) == before
-    rows, enabled, dry, proposals = lines
+    rows, enabled, dry, proposals, apply = lines
     assert rows["rows"] == {
         "attendee_bound": 0,
         "attendee_current": 5,
@@ -558,6 +558,8 @@ def test_coverage_is_counts_only_and_writes_nothing(
         "bind_constraint_party": {"needs_review": 1},
         "bind_meeting_attendee": {},
     }
+    # WP-ELR-3c: the apply line, counts only (nothing accepted yet).
+    assert apply == {"apply": {"enabled": False, "accepted_unapplied": 0}}
     text = repr(lines)
     for secret in ("Jo Sample", "example.test", "Glazing", w["jo"], w["live"]):
         assert secret not in text

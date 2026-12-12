@@ -1126,6 +1126,8 @@ def test_e01_a_standalone_create_reads_back_with_no_series(canonical: Canonical)
     assert meeting["meeting_series_id"] is None and meeting["series_title"] is None
     assert created["history"]["outcome"] == "applied" and created["history"]["after_version"] == 1
     read = canonical.ok(Capability.MEETINGS_READ, {"meeting_id": meeting["meeting_id"]})
+    # WP-CITE: the read cites the Meeting; the create's answer does not.
+    assert read["meeting"].pop("citation").startswith(f"[{meeting['meeting_id']} | notes_")
     assert read["meeting"] == meeting
     assert canonical.count(meeting_series, principal_id=canonical.mine.principal.principal_id) == 0
 

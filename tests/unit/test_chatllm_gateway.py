@@ -250,3 +250,50 @@ def test_compact_read_forwards_nested_arguments_through_normalize_to_invoke(
     assert command is seen["command"]
     assert principal is scene.principal
     assert authenticated_client_id is None
+
+
+# ---- WP-PDI-3: the eight project-document reads through the compact facade ----
+
+_PROJECT_DOCUMENT_READS = frozenset(
+    capability.value
+    for capability in Capability
+    if capability.value.startswith("project_documents.")
+)
+
+
+def test_the_eight_project_document_reads_are_discoverable_reads_under_v35() -> None:
+    """Facade discovery: all eight are `read` kind, listed under their own family
+    for a client granted them (chatllm-data-v35, identical for ChatLLM, ChatGPT,
+    Grok and Claude), hidden from one that is not, and routed by `my_pa_read`."""
+    assert len(_PROJECT_DOCUMENT_READS) == 8
+    for name in _PROJECT_DOCUMENT_READS:
+        assert facade_kind(Capability(name)) == "read"
+    granted = frozenset({Capability.CAPABILITIES_GET.value}) | _PROJECT_DOCUMENT_READS
+    assert facade_tool_names(granted) == {DESCRIBE_TOOL, READ_TOOL}
+    listed = json.loads(
+        render_describe({"feature": "project_documents", "limit": 50}, allowed_canonical=granted)
+    )
+    assert {item["capability"] for item in listed["items"]} == _PROJECT_DOCUMENT_READS
+    for name in sorted(_PROJECT_DOCUMENT_READS):
+        canonical, arguments = prepare_compact_call(
+            READ_TOOL,
+            {"capability": name, "arguments": {"project_id": "prj_" + "d0c5" * 8}},
+            allowed_canonical=granted,
+        )
+        assert canonical == name and arguments is not None
+        with pytest.raises(InvalidRequestError):
+            prepare_compact_call(
+                WRITE_TOOL, {"capability": name, "arguments": {}}, allowed_canonical=granted
+            )
+    # A profile without the grants (any other client) sees none of them.
+    ungranted = frozenset({Capability.CAPABILITIES_GET.value})
+    hidden = json.loads(
+        render_describe({"feature": "project_documents"}, allowed_canonical=ungranted)
+    )
+    assert hidden["items"] == []
+    with pytest.raises(UnsupportedError):
+        prepare_compact_call(
+            READ_TOOL,
+            {"capability": "project_documents.search", "arguments": {}},
+            allowed_canonical=ungranted,
+        )

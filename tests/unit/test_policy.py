@@ -450,6 +450,17 @@ PERMITTED_PAIRS: frozenset[tuple[Capability, Purpose]] = frozenset(
         (Capability.NOTEBOOKS_TRANSCRIPTION_PAGES, Purpose.MEETING_RECORD_READ),
         (Capability.NOTEBOOKS_TRANSCRIPTION_SUBMIT, Purpose.MEETING_AUTHORING),
         (Capability.KNOWLEDGE_ENTITY_LINKS_READ, Purpose.ENTITY_READ),
+        # WP-PDI-3: the eight project-document reads, one purpose.
+        (Capability.PROJECT_DOCUMENTS_SEARCH, Purpose.PROJECT_DOCUMENTS_READ),
+        (Capability.PROJECT_DOCUMENTS_READ, Purpose.PROJECT_DOCUMENTS_READ),
+        (Capability.PROJECT_DOCUMENTS_CONTENT_SEARCH, Purpose.PROJECT_DOCUMENTS_READ),
+        (Capability.PROJECT_DOCUMENTS_FAMILY, Purpose.PROJECT_DOCUMENTS_READ),
+        (Capability.PROJECT_DOCUMENTS_RELATED, Purpose.PROJECT_DOCUMENTS_READ),
+        (Capability.PROJECT_DOCUMENTS_CHANGES, Purpose.PROJECT_DOCUMENTS_READ),
+        (Capability.PROJECT_DOCUMENTS_COVERAGE, Purpose.PROJECT_DOCUMENTS_READ),
+        (Capability.PROJECT_DOCUMENTS_STATUS, Purpose.PROJECT_DOCUMENTS_READ),
+        # WP-CITE: record citations, under the `records.*` read purpose.
+        (Capability.RECORDS_CITE, Purpose.RECORD_LINEAGE_READ),
         (Capability.CONSTRAINT_SYNC_STATE, Purpose.CONSTRAINT_SYNC_READ),
         (Capability.CONSTRAINT_SYNC_DELTA, Purpose.CONSTRAINT_SYNC_READ),
         (Capability.CONSTRAINT_SYNC_CONFLICTS, Purpose.CONSTRAINT_SYNC_READ),

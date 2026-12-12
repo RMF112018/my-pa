@@ -180,8 +180,11 @@ def test_v1_tool_schemas_are_unchanged_by_s4() -> None:
     # WP-LMR-2 `semantic_search_read` after that, and WP-SUS-2
     # `standup_signals_read` and `standup_signals_authoring` after that, and
     # PREPLOOP WP3 `meeting_prep_planning` after those, and PREPLOOP WP4
-    # `meeting_prep_review` and `meeting_prep_review_authoring` after that.
-    assert len(published) == 82
+    # `meeting_prep_review` and `meeting_prep_review_authoring` after that, and
+    # WP-PDI-3 `project_documents_read` after those.
+    assert len(published) == 83
+    assert published[-1] == "project_documents_read"
+    published = published[:-1]
     assert published[-7:] == [
         "meeting_record_read",
         "semantic_search_read",

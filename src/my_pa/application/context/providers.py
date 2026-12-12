@@ -614,7 +614,9 @@ def _search_continuity(
         identities = _identities(pulse_item.pulse_id, pulse_item.item_ref, *pulse_item.basis_refs)
         if not _continuity_matches(searchable, identities, query, extra_terms, subject_hints):
             continue
-        text = _excerpt(f"{pulse_item.item_ref} {pulse_item.reason}")
+        # WP-CITE: the excerpt is user-facing text, so the item is named by
+        # `reference_id` (and its citation), never inline as a bare id.
+        text = _excerpt(pulse_item.reason)
         if not text:
             continue
         try:

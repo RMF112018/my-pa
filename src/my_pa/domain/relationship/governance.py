@@ -625,8 +625,11 @@ IDENTITY_CORRECTION_PROPOSAL_KINDS: Final[frozenset[EntityProposalKind]] = froze
 #: attendee) to an entity. Accepting one records reviewed intent and writes no
 #: record here: the row belongs to another plane (Constraint Management, the
 #: meeting plane), and applying an accepted binding is that plane's write. The
-#: apply path is not built in ELR-3a. No operator handoff either: this is not
-#: an identity correction.
+#: constraint-party apply is WP-ELR-3c's separate pass
+#: (`application.entity_proposal_apply`, behind
+#: `MY_PA_ENTITY_PROPOSALS_APPLY_ENABLED`), through Constraint Management's own
+#: `update`; the attendee apply belongs to the meeting plane and is not built.
+#: No operator handoff either: this is not an identity correction.
 SOURCE_BINDING_PROPOSAL_KINDS: Final[frozenset[EntityProposalKind]] = frozenset(
     {EntityProposalKind.BIND_CONSTRAINT_PARTY, EntityProposalKind.BIND_MEETING_ATTENDEE}
 )

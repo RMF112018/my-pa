@@ -78,6 +78,10 @@ class Item:
     size: int = 100
     kind: str = "file"
     status: str = "LIVE"
+    #: The published `last_modified_utc` (WP-PDI-3 time-filter tests vary it).
+    modified: str = "2026-12-01T00:00:00Z"
+    #: The published webUrl; `None` is `{SITE_URL}/{item_id}`.
+    url: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,9 +327,9 @@ class SyntheticProject:
                         row.status,
                         row.item_id,
                         row.path.rsplit("/", 1)[-1],
-                        f"{SITE_URL}/{row.item_id}",
+                        row.url or f"{SITE_URL}/{row.item_id}",
                         row.etag,
-                        "2026-12-01T00:00:00Z",
+                        row.modified,
                         "Synthetic Person",
                         str(row.size),
                         "2026-11-01T00:00:00Z",

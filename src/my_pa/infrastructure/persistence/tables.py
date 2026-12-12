@@ -28237,3 +28237,102 @@ project_document_mirror_bindings = Table(
     ),
     _is_identifier("principal_id", IdKind.PRINCIPAL),
 )
+
+# --- WP-PDI-10: native extraction and OCR of mirrored documents (revision 6a1d0c3e9b47) ---
+
+#: The job key: the exact bytes (SHA-256) under one extractor profile, per project.
+_EXTRACTION_JOB_KEY: Final = (
+    "principal_id",
+    "project_id",
+    "sha256",
+    "extractor_id",
+    "extractor_version",
+)
+
+#: One durable extraction job per (project, stable bytes, extractor profile).
+project_document_extraction_jobs = Table(
+    "project_document_extraction_jobs",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("sha256", Text, nullable=False),
+    Column("extractor_id", Text, nullable=False),
+    Column("extractor_version", Text, nullable=False),
+    Column("size", BigInteger, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("reason", Text),
+    Column("attempts", Integer, nullable=False),
+    Column("failures", Integer, nullable=False),
+    Column("next_attempt_at", DateTime(timezone=True)),
+    Column("lease_until", DateTime(timezone=True)),
+    Column("engine_version", Text),
+    Column("coverage", Text),
+    Column("total_units", Integer),
+    Column("inspected_units", Integer),
+    Column("pages", Integer, nullable=False),
+    Column("ocr_pages", Integer, nullable=False),
+    Column("passages", Integer, nullable=False),
+    Column("chars", BigInteger, nullable=False),
+    Column("truncated", Boolean, nullable=False),
+    Column("gaps", JSONB, nullable=False),
+    Column("source_drive_id", Text),
+    Column("source_path", Text),
+    Column("source_version", Text),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    Column("staged_at", DateTime(timezone=True)),
+    PrimaryKeyConstraint(*_EXTRACTION_JOB_KEY, name="project_document_extraction_jobs_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+#: Every attempt at a job: what was read, the outcome, the reason and the timing.
+project_document_extraction_attempts = Table(
+    "project_document_extraction_attempts",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("sha256", Text, nullable=False),
+    Column("extractor_id", Text, nullable=False),
+    Column("extractor_version", Text, nullable=False),
+    Column("attempt", Integer, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("reason", Text),
+    Column("source_drive_id", Text),
+    Column("source_path", Text),
+    Column("source_version", Text),
+    Column("bytes_read", BigInteger, nullable=False),
+    Column("pages", Integer, nullable=False),
+    Column("ocr_pages", Integer, nullable=False),
+    Column("engine_version", Text),
+    Column("started_at", DateTime(timezone=True), nullable=False),
+    Column("finished_at", DateTime(timezone=True), nullable=False),
+    Column("duration_ms", Integer, nullable=False),
+    PrimaryKeyConstraint(
+        *_EXTRACTION_JOB_KEY, "attempt", name="project_document_extraction_attempts_pkey"
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+#: The private staged passages of a job (PLAT-08 shape); never current content.
+project_document_extraction_passages = Table(
+    "project_document_extraction_passages",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("sha256", Text, nullable=False),
+    Column("extractor_id", Text, nullable=False),
+    Column("extractor_version", Text, nullable=False),
+    Column("ordinal", Integer, nullable=False),
+    Column("locator", Text, nullable=False),
+    Column("text", Text, nullable=False),
+    Column("char_count", Integer, nullable=False),
+    Column("char_start", Integer, nullable=False),
+    Column("extraction_method", Text, nullable=False),
+    Column("coverage", Text, nullable=False),
+    Column("truncated", Boolean, nullable=False),
+    Column("ocr_confidence", Numeric(5, 2)),
+    PrimaryKeyConstraint(
+        *_EXTRACTION_JOB_KEY, "ordinal", name="project_document_extraction_passages_pkey"
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)

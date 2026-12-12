@@ -262,6 +262,9 @@ CONFINED_IMPORT_ROOTS: dict[str, str | tuple[str, ...]] = {
         "infrastructure/goodnotes",
         "infrastructure/schedule/pdf.py",
         "infrastructure/meeting_notebooks",
+        # WP-PDI-10: the native extractor reads PDF text layers and renders
+        # pages for OCR in this one module; the service consumes its results.
+        "infrastructure/document_extraction/pdf.py",
     ),
     "reportlab": "infrastructure/meeting_notebooks",
     "webauthn": "infrastructure/security",

@@ -18,6 +18,16 @@ RUN test "${TARGETPLATFORM}" = "linux/amd64" \
  && test -n "${BUILD_TIMESTAMP}" \
  && test -n "${PYTHON_RUNTIME_LOCK_SHA256}"
 RUN python -m venv /opt/my-pa/venv
+# WP-PDI-10: the OCR engine the project-document extractor calls as a
+# subprocess (no shell, a timeout, English only). Pinned to the Debian bookworm
+# versions this base image resolves; the package lists are removed afterwards.
+ARG TESSERACT_VERSION=5.3.0-2
+ARG TESSERACT_ENG_VERSION=1:4.1.0-2
+RUN set -eu; apt-get update; \
+    apt-get install -y --no-install-recommends \
+      "tesseract-ocr=${TESSERACT_VERSION}" "tesseract-ocr-eng=${TESSERACT_ENG_VERSION}"; \
+    apt-get clean; rm -rf /var/lib/apt/lists/*; \
+    tesseract --list-langs | grep -qx eng
 # WP-RMNB: the pinned rmapi binary and the DejaVu fonts the meeting notebooks
 # render with. Both are fetched by URL and admitted only by their SHA-256
 # (`sha256sum --check --strict`); nothing else from either archive is kept.

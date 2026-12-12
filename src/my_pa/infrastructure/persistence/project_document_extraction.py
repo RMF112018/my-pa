@@ -1,0 +1,550 @@
+"""Persistence of native extraction jobs, attempts and staged passages (WP-PDI-10).
+
+Revision 6a1d0c3e9b47. `SqlProjectDocumentExtractionStore` is the store
+`application.project_document_extraction` composes: it reads WP-PDI-9's stable
+observations of enabled mirror roots (and whether a `verified` binding names
+each exact path and version), and writes the job queue, its attempts and the
+privately staged passages. Nothing here is read by the WP-PDI-3 reads: staged
+passages are never current content.
+
+Every statement is partitioned as the WP-PDI-1 catalog's are: reads and
+updates through `partition_criterion` (the inherited `_mine`, which also names
+the project, or directly for the Principal's whole queue), joins through
+`matching_partition_criterion`, inserts through `principal_bound_values`.
+"""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from collections.abc import Sequence
+from datetime import datetime
+from typing import Any, Final
+
+from sqlalchemy import and_, delete, exists, func, select, tuple_, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.engine import Connection, Row
+from sqlalchemy.sql.elements import ColumnElement
+
+from my_pa.domain.project_documents.extraction import (
+    COVERAGE_METADATA_ONLY,
+    COVERAGE_UNAVAILABLE,
+    MAX_FAILURES,
+    Candidate,
+    JobKey,
+    JobOutcome,
+    JobRow,
+    JobStatus,
+    NewJob,
+    ObservedFile,
+    backoff,
+    select_extractor,
+)
+from my_pa.domain.project_documents.mirror import BindingStatus
+from my_pa.domain.project_documents.mirror_sync import LocalState
+from my_pa.infrastructure.persistence.principal_scope import (
+    capture_context,
+    matching_partition_criterion,
+    partition_criterion,
+    principal_bound_values,
+)
+from my_pa.infrastructure.persistence.project_documents import SqlProjectDocumentStore
+from my_pa.infrastructure.persistence.tables import (
+    project_document_extraction_attempts,
+    project_document_extraction_jobs,
+    project_document_extraction_passages,
+    project_document_mirror_bindings,
+    project_document_mirror_observations,
+    project_document_mirror_roots,
+)
+
+__all__ = ["SqlProjectDocumentExtractionStore"]
+
+jobs = project_document_extraction_jobs
+attempts = project_document_extraction_attempts
+passages = project_document_extraction_passages
+observations = project_document_mirror_observations
+roots = project_document_mirror_roots
+bindings = project_document_mirror_bindings
+
+_BATCH: Final = 1000
+_LEASED: Final = (JobStatus.QUEUED.value, JobStatus.EXTRACTING.value)
+_CLAIMABLE: Final = (
+    JobStatus.ELIGIBLE.value,
+    JobStatus.QUEUED.value,
+    JobStatus.DEFERRED.value,
+    JobStatus.PARTIAL.value,
+)
+
+
+def _batches[T](rows: Sequence[T]) -> list[Sequence[T]]:
+    return [rows[start : start + _BATCH] for start in range(0, len(rows), _BATCH)]
+
+
+def _key_of(row: Row[Any]) -> JobKey:
+    return (row.project_id, row.sha256, row.extractor_id, row.extractor_version)
+
+
+class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
+    """The extraction queue over one connection (one transaction), partitioned per call."""
+
+    def __init__(self, connection: Connection) -> None:
+        super().__init__(connection)
+
+    def _all(self, principal_id: str) -> ColumnElement[bool]:
+        return partition_criterion(jobs, capture_context(principal_id))
+
+    def _job(self, principal_id: str, key: JobKey) -> ColumnElement[bool]:
+        project, sha, extractor, version = key
+        return and_(
+            self._mine(jobs, principal_id, project),
+            jobs.c.sha256 == sha,
+            jobs.c.extractor_id == extractor,
+            jobs.c.extractor_version == version,
+        )
+
+    # --- the input: stable observations -----------------------------------------
+
+    def stable_observations(self, principal_id: str) -> list[ObservedFile]:
+        """Every hashed observation of an enabled root, with its binding and age class."""
+        context = capture_context(principal_id)
+        verified = exists(
+            select(bindings.c.item_id).where(
+                matching_partition_criterion(bindings, observations),
+                bindings.c.project_id == observations.c.project_id,
+                bindings.c.drive_id == observations.c.drive_id,
+                bindings.c.mirror_path == observations.c.path,
+                bindings.c.local_version == observations.c.version,
+                bindings.c.status == BindingStatus.VERIFIED.value,
+            )
+        )
+        first = (
+            select(jobs.c.project_id, func.min(jobs.c.created_at).label("began"))
+            .where(partition_criterion(jobs, context))
+            .group_by(jobs.c.project_id)
+            .subquery("began")
+        )
+        rows = self._connection.execute(
+            select(
+                observations.c.project_id,
+                observations.c.drive_id,
+                roots.c.workspace_id,
+                observations.c.path,
+                observations.c.version,
+                observations.c.size,
+                observations.c.sha256,
+                observations.c.version_seen_at,
+                verified.label("verified"),
+                first.c.began,
+            )
+            .select_from(
+                observations.join(
+                    roots,
+                    and_(
+                        matching_partition_criterion(roots, observations),
+                        roots.c.project_id == observations.c.project_id,
+                        roots.c.drive_id == observations.c.drive_id,
+                    ),
+                ).outerjoin(first, first.c.project_id == observations.c.project_id)
+            )
+            .where(
+                partition_criterion(observations, context),
+                observations.c.state == LocalState.HASHED.value,
+                observations.c.sha256.is_not(None),
+                roots.c.enabled.is_(True),
+            )
+            .order_by(observations.c.project_id, observations.c.drive_id, observations.c.path)
+        ).all()
+        return [
+            ObservedFile(
+                project_id=row.project_id,
+                drive_id=row.drive_id,
+                workspace_id=row.workspace_id,
+                path=row.path,
+                version=row.version,
+                size=row.size,
+                sha256=row.sha256,
+                seen_at=row.version_seen_at,
+                verified=bool(row.verified),
+                fresh=row.began is not None and row.version_seen_at > row.began,
+            )
+            for row in rows
+        ]
+
+    # --- the queue ----------------------------------------------------------------
+
+    def jobs(self, principal_id: str, profiles: Sequence[tuple[str, str]]) -> dict[JobKey, JobRow]:
+        """The Principal's jobs under the current profiles."""
+        rows = self._connection.execute(
+            select(jobs).where(
+                self._all(principal_id),
+                tuple_(jobs.c.extractor_id, jobs.c.extractor_version).in_(list(profiles)),
+            )
+        ).all()
+        return {
+            _key_of(row): JobRow(
+                key=_key_of(row),
+                size=row.size,
+                status=JobStatus(row.status),
+                reason=row.reason,
+                next_attempt_at=row.next_attempt_at,
+                attempts=row.attempts,
+                failures=row.failures,
+            )
+            for row in rows
+        }
+
+    def insert_jobs(self, principal_id: str, new: Sequence[NewJob], now: datetime) -> int:
+        context = capture_context(principal_id)
+        values = [
+            principal_bound_values(
+                {
+                    "project_id": job.key[0],
+                    "sha256": job.key[1],
+                    "extractor_id": job.key[2],
+                    "extractor_version": job.key[3],
+                    "size": job.size,
+                    "status": job.status.value,
+                    "reason": job.reason,
+                    "attempts": 0,
+                    "failures": 0,
+                    "coverage": (
+                        COVERAGE_METADATA_ONLY if job.status is JobStatus.UNSUPPORTED else None
+                    ),
+                    "pages": 0,
+                    "ocr_pages": 0,
+                    "passages": 0,
+                    "chars": 0,
+                    "truncated": False,
+                    "gaps": [],
+                    "created_at": now,
+                    "updated_at": now,
+                },
+                jobs,
+                context,
+            )
+            for job in new
+        ]
+        inserted = 0
+        for batch in _batches(values):
+            inserted += self._connection.execute(
+                pg_insert(jobs)
+                .values(list(batch))
+                .on_conflict_do_nothing(constraint="project_document_extraction_jobs_pkey")
+            ).rowcount
+        return inserted
+
+    def claim(
+        self, principal_id: str, keys: Sequence[JobKey], *, lease_until: datetime, now: datetime
+    ) -> set[JobKey]:
+        """Lease the picked jobs (`queued`); the keys actually claimed."""
+        claimed: set[JobKey] = set()
+        for key in keys:
+            row = self._connection.execute(
+                update(jobs)
+                .where(self._job(principal_id, key), jobs.c.status.in_(_CLAIMABLE))
+                .values(status=JobStatus.QUEUED.value, lease_until=lease_until, updated_at=now)
+                .returning(jobs.c.sha256)
+            ).first()
+            if row is not None:
+                claimed.add(key)
+        return claimed
+
+    def start(
+        self,
+        principal_id: str,
+        key: JobKey,
+        source: Candidate,
+        *,
+        lease_until: datetime,
+        now: datetime,
+    ) -> bool:
+        return bool(
+            self._connection.execute(
+                update(jobs)
+                .where(self._job(principal_id, key), jobs.c.status == JobStatus.QUEUED.value)
+                .values(
+                    status=JobStatus.EXTRACTING.value,
+                    lease_until=lease_until,
+                    source_drive_id=source.drive_id,
+                    source_path=source.path,
+                    source_version=source.version,
+                    updated_at=now,
+                )
+            ).rowcount
+        )
+
+    def release(self, principal_id: str, keys: Sequence[JobKey], now: datetime) -> int:
+        """Return unworked claims to `eligible` (their retry time, if any, is kept)."""
+        released = 0
+        for key in keys:
+            released += self._connection.execute(
+                update(jobs)
+                .where(self._job(principal_id, key), jobs.c.status.in_(_LEASED))
+                .values(status=JobStatus.ELIGIBLE.value, lease_until=None, updated_at=now)
+            ).rowcount
+        return released
+
+    def recover_leases(self, principal_id: str, now: datetime) -> Counter[str]:
+        """Expired leases: `queued` back to `eligible`; `extracting` is a counted failure."""
+        recovered: Counter[str] = Counter()
+        recovered["lease_requeued"] += self._connection.execute(
+            update(jobs)
+            .where(
+                self._all(principal_id),
+                jobs.c.status == JobStatus.QUEUED.value,
+                jobs.c.lease_until < now,
+            )
+            .values(status=JobStatus.ELIGIBLE.value, lease_until=None, updated_at=now)
+        ).rowcount
+        stuck = self._connection.execute(
+            select(jobs)
+            .where(
+                self._all(principal_id),
+                jobs.c.status == JobStatus.EXTRACTING.value,
+                jobs.c.lease_until < now,
+            )
+            .with_for_update()
+        ).all()
+        context = capture_context(principal_id)
+        for row in stuck:
+            failures = row.failures + 1
+            exhausted = failures >= MAX_FAILURES
+            status = JobStatus.FAILED if exhausted else JobStatus.DEFERRED
+            reason = "retries_exhausted" if exhausted else "lease_expired"
+            key = _key_of(row)
+            self._connection.execute(
+                update(jobs)
+                .where(self._job(principal_id, key))
+                .values(
+                    status=status.value,
+                    reason=reason,
+                    attempts=row.attempts + 1,
+                    failures=failures,
+                    next_attempt_at=None if exhausted else backoff(failures, now),
+                    lease_until=None,
+                    coverage=COVERAGE_UNAVAILABLE if row.coverage is None else row.coverage,
+                    updated_at=now,
+                )
+            )
+            self._connection.execute(
+                attempts.insert().values(
+                    principal_bound_values(
+                        {
+                            "project_id": key[0],
+                            "sha256": key[1],
+                            "extractor_id": key[2],
+                            "extractor_version": key[3],
+                            "attempt": row.attempts + 1,
+                            "status": status.value,
+                            "reason": reason,
+                            "source_drive_id": row.source_drive_id,
+                            "source_path": row.source_path,
+                            "source_version": row.source_version,
+                            "bytes_read": 0,
+                            "pages": 0,
+                            "ocr_pages": 0,
+                            "engine_version": row.engine_version,
+                            "started_at": min(row.updated_at, now),
+                            "finished_at": now,
+                            "duration_ms": 0,
+                        },
+                        attempts,
+                        context,
+                    )
+                )
+            )
+            recovered[f"lease_{reason}"] += 1
+        return recovered
+
+    def finish(
+        self, principal_id: str, key: JobKey, source: Candidate | None, outcome: JobOutcome
+    ) -> None:
+        """Record one attempt and the job's new state; staged passages replace the old ones."""
+        context = capture_context(principal_id)
+        row = self._connection.execute(
+            select(jobs).where(self._job(principal_id, key)).with_for_update()
+        ).first()
+        if row is None:
+            return
+        attempt = row.attempts + 1
+        failures = row.failures + (1 if outcome.failure else 0)
+        result = outcome.result
+        staged = outcome.staged
+        values: dict[str, object] = {
+            "status": outcome.status.value,
+            "reason": outcome.reason,
+            "attempts": attempt,
+            "failures": failures,
+            "next_attempt_at": outcome.next_attempt_at,
+            "lease_until": None,
+            "engine_version": outcome.engine_version,
+            "updated_at": outcome.finished_at,
+        }
+        if source is not None:
+            values.update(
+                source_drive_id=source.drive_id,
+                source_path=source.path,
+                source_version=source.version,
+            )
+        if result is not None:
+            values.update(
+                total_units=result.total_units,
+                inspected_units=result.inspected_units,
+                pages=result.pages,
+                ocr_pages=result.ocr_pages,
+            )
+        if staged is not None:
+            self._connection.execute(delete(passages).where(self._passages_of(principal_id, key)))
+            rows = [
+                principal_bound_values(
+                    {
+                        "project_id": key[0],
+                        "sha256": key[1],
+                        "extractor_id": key[2],
+                        "extractor_version": key[3],
+                        "ordinal": passage.ordinal,
+                        "locator": passage.locator,
+                        "text": passage.text,
+                        "char_count": len(passage.text),
+                        "char_start": passage.char_start,
+                        "extraction_method": passage.extraction_method,
+                        "coverage": passage.coverage,
+                        "truncated": passage.truncated,
+                        "ocr_confidence": passage.confidence,
+                    },
+                    passages,
+                    context,
+                )
+                for passage in staged.passages
+            ]
+            for batch in _batches(rows):
+                self._connection.execute(passages.insert(), list(batch))
+            values.update(
+                coverage=staged.coverage,
+                passages=len(staged.passages),
+                chars=staged.chars,
+                truncated=staged.truncated,
+                gaps=list(staged.gaps),
+                staged_at=outcome.finished_at,
+            )
+        elif row.passages == 0:
+            values.update(
+                coverage=(
+                    COVERAGE_METADATA_ONLY
+                    if outcome.status is JobStatus.UNSUPPORTED
+                    else COVERAGE_UNAVAILABLE
+                ),
+                gaps=list(result.gaps) if result is not None else [],
+            )
+        self._connection.execute(update(jobs).where(self._job(principal_id, key)).values(values))
+        self._connection.execute(
+            attempts.insert().values(
+                principal_bound_values(
+                    {
+                        "project_id": key[0],
+                        "sha256": key[1],
+                        "extractor_id": key[2],
+                        "extractor_version": key[3],
+                        "attempt": attempt,
+                        "status": outcome.status.value,
+                        "reason": outcome.reason,
+                        "source_drive_id": None if source is None else source.drive_id,
+                        "source_path": None if source is None else source.path,
+                        "source_version": None if source is None else source.version,
+                        "bytes_read": outcome.bytes_read,
+                        "pages": 0 if result is None else result.pages,
+                        "ocr_pages": 0 if result is None else result.ocr_pages,
+                        "engine_version": outcome.engine_version,
+                        "started_at": outcome.started_at,
+                        "finished_at": outcome.finished_at,
+                        "duration_ms": outcome.duration_ms,
+                    },
+                    attempts,
+                    context,
+                )
+            )
+        )
+
+    def _passages_of(self, principal_id: str, key: JobKey) -> ColumnElement[bool]:
+        project, sha, extractor, version = key
+        return and_(
+            self._mine(passages, principal_id, project),
+            passages.c.sha256 == sha,
+            passages.c.extractor_id == extractor,
+            passages.c.extractor_version == version,
+        )
+
+    # --- coverage -----------------------------------------------------------------
+
+    def library_counts(
+        self, principal_id: str, profiles: Sequence[tuple[str, str]], project_id: str | None
+    ) -> list[dict[str, object]]:
+        """Per enabled library: files observed, awaiting a stable hash, and by job status.
+
+        A file counts under the status of the job its bytes and current profile
+        key to; a hashed file with no job yet is `not_enqueued`. Ids and counts only.
+        """
+        context = capture_context(principal_id)
+        criterion = (
+            partition_criterion(observations, context)
+            if project_id is None
+            else self._mine(observations, principal_id, project_id)
+        )
+        states = self._connection.execute(
+            select(
+                observations.c.project_id,
+                observations.c.drive_id,
+                observations.c.state,
+                func.count(),
+            )
+            .select_from(
+                observations.join(
+                    roots,
+                    and_(
+                        matching_partition_criterion(roots, observations),
+                        roots.c.project_id == observations.c.project_id,
+                        roots.c.drive_id == observations.c.drive_id,
+                    ),
+                )
+            )
+            .where(criterion, roots.c.enabled.is_(True))
+            .group_by(observations.c.project_id, observations.c.drive_id, observations.c.state)
+        ).all()
+        libraries: dict[tuple[str, str], dict[str, Any]] = defaultdict(
+            lambda: {"files": 0, "awaiting_stable_hash": 0, "by_status": Counter()}
+        )
+        for project, drive, state, count in states:
+            entry = libraries[(project, drive)]
+            entry["files"] += count
+            if state != LocalState.HASHED.value:
+                entry["awaiting_stable_hash"] += count
+        queue = self.jobs(principal_id, profiles)
+        for file in self.stable_observations(principal_id):
+            if project_id is not None and file.project_id != project_id:
+                continue
+            extractor, _ = select_extractor(file.path)
+            job = queue.get(
+                (file.project_id, file.sha256, extractor.extractor_id, extractor.version)
+            )
+            status = "not_enqueued" if job is None else job.status.value
+            libraries[(file.project_id, file.drive_id)]["by_status"][status] += 1
+        return [
+            {
+                "project_id": project,
+                "drive_id": drive,
+                "files": entry["files"],
+                "awaiting_stable_hash": entry["awaiting_stable_hash"],
+                "by_status": dict(sorted(entry["by_status"].items())),
+            }
+            for (project, drive), entry in sorted(libraries.items())
+        ]
+
+    def staged_passages(
+        self, principal_id: str, key: JobKey
+    ) -> list[dict[str, object]]:  # used by tests and WP-PDI-12
+        rows = self._connection.execute(
+            select(passages)
+            .where(self._passages_of(principal_id, key))
+            .order_by(passages.c.ordinal)
+        ).all()
+        return [dict(row._mapping) for row in rows]

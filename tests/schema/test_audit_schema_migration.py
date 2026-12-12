@@ -553,6 +553,10 @@ TABLES_ABOVE: Final[frozenset[str]] = frozenset(
         "project_document_mirror_receipt_rows",
         "project_document_mirror_observations",
         "project_document_mirror_bindings",
+        # WP-PDI-10 stacks the native extraction queue and staged passages.
+        "project_document_extraction_jobs",
+        "project_document_extraction_attempts",
+        "project_document_extraction_passages",
     }
 )
 

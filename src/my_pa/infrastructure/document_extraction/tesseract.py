@@ -1,0 +1,153 @@
+"""The OCR adapter: the `tesseract` command line, English only (WP-PDI-10, PLAT-21).
+
+`TesseractOcr` implements the domain's `OcrEngine` port. It runs the binary as
+an argument vector (never a shell) with a fixed language (`eng`), a fixed page
+segmentation mode, one OCR thread, a minimal environment, no stdin and a
+timeout, and reads the engine's TSV: the words of each line in reading order
+and the mean confidence of the recognised words.
+
+When the binary or its English data is absent (local development, tests),
+`available` is false and callers defer OCR work (`ocr_engine_unavailable`); a
+result is never invented.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Final
+
+from my_pa.domain.project_documents.extraction import OcrPage
+
+__all__ = ["OcrFailedError", "TesseractOcr", "parse_tsv"]
+
+LANGUAGE: Final = "eng"
+#: Automatic page segmentation without orientation detection.
+PAGE_SEGMENTATION: Final = "3"
+MAX_OUTPUT_BYTES: Final = 16 * 1024 * 1024
+_PROBE_SECONDS: Final = 20.0
+_ENVIRONMENT: Final = ("PATH", "TESSDATA_PREFIX", "LANG", "LC_ALL")
+
+
+class OcrFailedError(Exception):
+    """One recognition failed (`timeout`, `engine_error`, `output_too_large`)."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _environment() -> dict[str, str]:
+    kept = {key: os.environ[key] for key in _ENVIRONMENT if key in os.environ}
+    kept["OMP_THREAD_LIMIT"] = "1"
+    return kept
+
+
+class TesseractOcr:
+    """The `tesseract` CLI as the OCR port (module docstring)."""
+
+    def __init__(self, binary: str = "tesseract", *, timeout_seconds: float = 60.0) -> None:
+        self._binary = shutil.which(binary)
+        self._timeout = timeout_seconds
+        self._version: str | None = None
+        self._probed = False
+
+    def _probe(self) -> None:
+        if self._probed:
+            return
+        self._probed = True
+        if self._binary is None:
+            return
+        try:
+            version = subprocess.run(  # noqa: S603 - fixed argument vector, no shell
+                [self._binary, "--version"],
+                capture_output=True,
+                timeout=_PROBE_SECONDS,
+                check=False,
+                stdin=subprocess.DEVNULL,
+                env=_environment(),
+            )
+            languages = subprocess.run(  # noqa: S603 - fixed argument vector, no shell
+                [self._binary, "--list-langs"],
+                capture_output=True,
+                timeout=_PROBE_SECONDS,
+                check=False,
+                stdin=subprocess.DEVNULL,
+                env=_environment(),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return
+        listed = {line.strip() for line in languages.stdout.decode("utf-8", "replace").splitlines()}
+        first = (version.stdout or version.stderr).decode("utf-8", "replace").splitlines()
+        if version.returncode == 0 and LANGUAGE in listed and first:
+            self._version = first[0].strip()[:64]
+
+    @property
+    def available(self) -> bool:
+        self._probe()
+        return self._version is not None
+
+    @property
+    def version(self) -> str | None:
+        self._probe()
+        return self._version
+
+    def recognize(self, image: Path, *, page: int | None = None) -> OcrPage:
+        """The text of `image` (one page of a multi-page TIFF when `page` is given, 0-based)."""
+        if not self.available or self._binary is None:
+            raise OcrFailedError("ocr_engine_unavailable")
+        command = [self._binary, str(image), "stdout", "-l", LANGUAGE, "--psm", PAGE_SEGMENTATION]
+        if page is not None:
+            command += ["-c", f"tessedit_page_number={int(page)}"]
+        command.append("tsv")
+        try:
+            completed = subprocess.run(  # noqa: S603 - fixed argument vector, no shell
+                command,
+                capture_output=True,
+                timeout=self._timeout,
+                check=False,
+                stdin=subprocess.DEVNULL,
+                env=_environment(),
+            )
+        except subprocess.TimeoutExpired:
+            raise OcrFailedError("ocr_timeout") from None
+        except OSError:
+            raise OcrFailedError("ocr_engine_error") from None
+        if completed.returncode != 0:
+            raise OcrFailedError("ocr_engine_error")
+        if len(completed.stdout) > MAX_OUTPUT_BYTES:
+            raise OcrFailedError("ocr_output_too_large")
+        return parse_tsv(completed.stdout.decode("utf-8", "replace"))
+
+
+def parse_tsv(output: str) -> OcrPage:
+    """Tesseract's TSV as text (a line per recognised line) and mean word confidence."""
+    lines: dict[tuple[int, int, int, int], list[str]] = {}
+    confidences: list[float] = []
+    for number, row in enumerate(output.splitlines()):
+        fields = row.split("\t")
+        if number == 0 or len(fields) < 12 or fields[0] != "5":
+            continue
+        word = "\t".join(fields[11:]).strip()
+        if not word:
+            continue
+        try:
+            key = (int(fields[1]), int(fields[2]), int(fields[3]), int(fields[4]))
+            confidence = float(fields[10])
+        except ValueError:
+            continue
+        lines.setdefault(key, []).append(word)
+        if confidence >= 0:
+            confidences.append(confidence)
+    paragraphs: list[str] = []
+    previous: tuple[int, int, int] | None = None
+    for key in sorted(lines):
+        text = " ".join(lines[key])
+        if previous is not None and key[:3] != previous:
+            paragraphs.append("")
+        paragraphs.append(text)
+        previous = key[:3]
+    mean = round(sum(confidences) / len(confidences), 2) if confidences else None
+    return OcrPage(text="\n".join(paragraphs), confidence=mean)

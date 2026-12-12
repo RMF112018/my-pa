@@ -460,6 +460,10 @@ def test_downgrading_one_step_removes_exactly_these_two_tables(migrated_engine: 
         "project_document_mirror_receipt_rows",
         "project_document_mirror_observations",
         "project_document_mirror_bindings",
+        # WP-PDI-10 stacks the native extraction queue and staged passages.
+        "project_document_extraction_jobs",
+        "project_document_extraction_attempts",
+        "project_document_extraction_passages",
     }
     assert {
         "entities",

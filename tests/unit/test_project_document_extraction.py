@@ -1111,18 +1111,32 @@ def test_a_child_failure_maps_to_a_counted_code() -> None:
     assert {"resource_limit", "extractor_error", "extraction_timeout"} <= COUNTED_FAILURES
 
 
-def _isolated(tmp_path: Path, seconds: float) -> object:
+def _isolated(
+    tmp_path: Path,
+    seconds: float,
+    *,
+    engine: str = "definitely-not-a-real-ocr-binary",
+    ocr_timeout: float = 5.0,
+    python: str | None = None,
+) -> object:
+    """A child runner; a wall clock below the OCR window is forced in after validation."""
     from my_pa.infrastructure.document_extraction.isolated import ChildLimits, IsolatedExtractors
 
     scratch = ProtectedScratch(tmp_path / "s")
     scratch.prepare()
-    return IsolatedExtractors(
-        ocr=TesseractOcr("definitely-not-a-real-ocr-binary"),
-        tesseract="definitely-not-a-real-ocr-binary",
-        ocr_timeout_seconds=5.0,
+    from my_pa.domain.project_documents.extraction import CHILD_MARGIN_SECONDS
+
+    valid = seconds if seconds > ocr_timeout + CHILD_MARGIN_SECONDS else ocr_timeout + 10.0
+    isolated = IsolatedExtractors(
+        ocr=TesseractOcr(engine, timeout_seconds=ocr_timeout),
+        tesseract=engine,
+        ocr_timeout_seconds=ocr_timeout,
         scratch=scratch,
-        child=ChildLimits(seconds=seconds),
+        child=ChildLimits(seconds=valid),
+        python=python,
     )
+    isolated._child = ChildLimits(seconds=seconds)
+    return isolated
 
 
 def test_a_document_is_extracted_in_a_child_process(tmp_path: Path) -> None:
@@ -1168,3 +1182,125 @@ def test_a_malformed_child_result_is_an_extractor_error() -> None:
         result = _decode(payload, allowance)
         assert (result.status, result.reason) == (JobStatus.DEFERRED, "extractor_error")
     assert (allowance.used_pages, allowance.used_ocr_pages) == (0, 0)
+
+
+# --- corrective cycle 2: the child's deadline, scratch, spawn and file size ---------------
+
+
+def _engine(tmp_path: Path, name: str, body: str) -> str:
+    """A fake OCR engine: answers the probes, then runs `body` (stdout is the TSV)."""
+    script = tmp_path / name
+    script.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        '  --version) echo "tesseract 9.9.9-fake"; exit 0;;\n'
+        '  --list-langs) echo "List of available languages (1):"; echo eng; exit 0;;\n'
+        "esac\n" + body
+    )
+    script.chmod(0o700)
+    return str(script)
+
+
+_TSV_LINE: Final = (
+    "printf 'level\\tpage_num\\tblock_num\\tpar_num\\tline_num\\tword_num\\tleft\\ttop"
+    "\\twidth\\theight\\tconf\\ttext\\n5\\t1\\t1\\t1\\t1\\t1\\t0\\t0\\t1\\t1\\t90\\tWORD\\n'\n"
+)
+
+
+def test_a_child_clock_must_leave_room_for_one_ocr_page() -> None:
+    from my_pa.domain.project_documents.extraction import CHILD_MARGIN_SECONDS
+    from my_pa.infrastructure.document_extraction.isolated import ChildLimits
+
+    assert ChildLimits(seconds=120).ocr_window(60) == 60 - CHILD_MARGIN_SECONDS
+    for seconds in (60.0, 60.0 + CHILD_MARGIN_SECONDS, 10.0):
+        with pytest.raises(ValueError, match="OCR timeout"):
+            ChildLimits(seconds=seconds).ocr_window(60)
+
+
+def test_a_slow_scan_stops_starting_pages_in_time_and_keeps_them(tmp_path: Path) -> None:
+    # The review's h3b: a slow engine used to be killed on every attempt and lose
+    # its pages; now the child stops starting pages early and ends `partial`.
+    import time
+
+    from my_pa.infrastructure.document_extraction.isolated import IsolatedExtractors
+
+    engine = _engine(tmp_path, "slow-tesseract", "sleep 0.5\n" + _TSV_LINE)
+    isolated = _isolated(tmp_path, 6.0, engine=engine, ocr_timeout=2.0)
+    assert isinstance(isolated, IsolatedExtractors)
+    path = tmp_path / "s" / "capture-scan.pdf"
+    path.write_bytes(pdf_bytes([None] * 12))
+    started = time.perf_counter()
+    result = isolated.extract(path, "pdf", LIMITS, PassAllowance(100, 100))
+    assert time.perf_counter() - started < 6.0
+    assert (result.status, result.reason, result.retry) == (
+        JobStatus.PARTIAL,
+        "pass_deadline",
+        True,
+    )
+    assert 1 <= len(result.units) < 12
+    assert all(unit.method == "ocr_tesseract" for unit in result.units)
+    assert result.gaps[-1].endswith(": pass_deadline")
+
+
+def test_a_killed_child_leaves_no_scratch_files_or_processes(tmp_path: Path) -> None:
+    import os
+    import time
+
+    from my_pa.infrastructure.document_extraction.isolated import IsolatedExtractors
+
+    marker = tmp_path / "pids"
+    engine = _engine(tmp_path, "hung-tesseract", f'echo $$ >> "{marker}"\nexec sleep 1000\n')
+    isolated = _isolated(tmp_path, 3.0, engine=engine, ocr_timeout=500.0)
+    assert isinstance(isolated, IsolatedExtractors)
+    isolated._window = 500.0
+    path = tmp_path / "s" / "capture-scan.pdf"
+    path.write_bytes(pdf_bytes([None]))
+    result = isolated.extract(path, "pdf", LIMITS, PassAllowance(10, 10))
+    assert (result.status, result.reason) == (JobStatus.DEFERRED, "extraction_timeout")
+    assert sorted(p.name for p in (tmp_path / "s").iterdir()) == ["capture-scan.pdf"]
+    time.sleep(0.2)
+    pids = marker.read_text().split()
+    assert pids
+    for pid in pids:
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pid), 0)
+
+
+def test_a_child_that_cannot_start_is_a_counted_extractor_error(tmp_path: Path) -> None:
+    from my_pa.infrastructure.document_extraction.isolated import IsolatedExtractors
+
+    isolated = _isolated(tmp_path, 60.0, python=str(tmp_path / "no-such-python"))
+    assert isinstance(isolated, IsolatedExtractors)
+    path = tmp_path / "s" / "capture-a.docx"
+    path.write_bytes(docx(para("Synthetic")))
+    result = isolated.extract(path, "docx", LIMITS, PassAllowance(10, 10))
+    assert (result.status, result.reason) == (JobStatus.DEFERRED, "extractor_error")
+    assert sorted(p.name for p in (tmp_path / "s").iterdir()) == ["capture-a.docx"]
+
+
+def test_an_engine_writing_past_the_file_size_limit_is_a_resource_limit(tmp_path: Path) -> None:
+    from my_pa.infrastructure.document_extraction.isolated import (
+        IsolatedExtractors,
+        file_size_limit,
+    )
+
+    limits = ExtractionLimits(max_document_chars=1000, max_passages=1, max_ocr_pixels=400_000)
+    too_much = file_size_limit(limits) * 2
+    engine = _engine(tmp_path, "big-tesseract", f"exec head -c {too_much} /dev/zero\n")
+    isolated = _isolated(tmp_path, 60.0, engine=engine)
+    assert isinstance(isolated, IsolatedExtractors)
+    path = tmp_path / "s" / "capture-scan.pdf"
+    path.write_bytes(pdf_bytes([None]))
+    result = isolated.extract(path, "pdf", limits, PassAllowance(10, 10))
+    assert (result.status, result.reason) == (JobStatus.DEFERRED, "resource_limit")
+    assert sorted(p.name for p in (tmp_path / "s").iterdir()) == ["capture-scan.pdf"]
+
+
+def test_a_crashed_workers_document_directories_are_purged(tmp_path: Path) -> None:
+    left = tmp_path / "s" / "capture-doc-leftover"
+    left.mkdir(parents=True)
+    (left / "capture-page.pgm").write_bytes(b"P5")
+    other = tmp_path / "s" / "not-ours"
+    other.mkdir()
+    ProtectedScratch(tmp_path / "s").prepare()
+    assert sorted(p.name for p in (tmp_path / "s").iterdir()) == ["not-ours"]

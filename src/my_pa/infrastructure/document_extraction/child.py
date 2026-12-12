@@ -10,6 +10,7 @@ shared scratch directory.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import sys
@@ -23,13 +24,19 @@ _MAX_REQUEST: Final = 1024 * 1024
 _RESOURCE_EXIT: Final = 3
 
 
-def _limit(memory_bytes: int, cpu_seconds: int) -> None:
-    """Bound this process (and the OCR engine it starts). Not every OS enforces `RLIMIT_AS`."""
+def _limit(memory_bytes: int, cpu_seconds: int, file_bytes: int) -> None:
+    """Bound this process (and the OCR engine it starts). Not every OS enforces `RLIMIT_AS`.
+
+    `RLIMIT_FSIZE` bounds every file written: Python ignores `SIGXFSZ`, so a write
+    past it here fails with `EFBIG` (exit `_RESOURCE_EXIT`); the engine, started
+    with default signal handling, is stopped by `SIGXFSZ`.
+    """
     import resource
 
     for name, soft, hard in (
         ("RLIMIT_CORE", 0, 0),
         ("RLIMIT_CPU", cpu_seconds, cpu_seconds + 5),
+        ("RLIMIT_FSIZE", file_bytes, file_bytes),
         ("RLIMIT_AS", memory_bytes, memory_bytes),
     ):
         limit = getattr(resource, name, None)
@@ -44,11 +51,15 @@ def _limit(memory_bytes: int, cpu_seconds: int) -> None:
 
 def main() -> int:
     request = json.loads(sys.stdin.buffer.read(_MAX_REQUEST))
-    _limit(int(request["memory_bytes"]), int(request["cpu_seconds"]))
+    _limit(int(request["memory_bytes"]), int(request["cpu_seconds"]), int(request["file_bytes"]))
     try:
         return _extract(request)
     except MemoryError:
         return _RESOURCE_EXIT
+    except OSError as error:
+        if error.errno == errno.EFBIG:
+            return _RESOURCE_EXIT
+        raise
 
 
 def _extract(request: dict[str, object]) -> int:

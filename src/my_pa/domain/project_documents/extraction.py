@@ -49,6 +49,7 @@ from typing import Final, Protocol
 from my_pa.domain.project_documents.content import MAX_LOCATOR, MAX_TEXT, split_passage
 
 __all__ = [
+    "CHILD_MARGIN_SECONDS",
     "COUNTED_FAILURES",
     "COVERAGE_COMPLETE",
     "COVERAGE_METADATA_ONLY",
@@ -285,6 +286,13 @@ class ExtractionResult:
     ocr_pages: int = 0
     #: Whether a `partial`/`deferred` result should be retried (OCR engine absent).
     retry: bool = False
+
+
+#: Seconds a document's child keeps in hand beyond its last OCR page: the child
+#: starts no OCR page after `document seconds - OCR timeout - this`, so a slow page
+#: ends inside the wall clock (the rest is a retryable `pass_deadline` gap) and
+#: the child is not killed with its recognised pages.
+CHILD_MARGIN_SECONDS: Final = 2.0
 
 
 class BudgetWaitError(Exception):

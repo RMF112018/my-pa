@@ -5,13 +5,24 @@ every document's parse, render and OCR in a fresh child Python process
 (`child.main`), so a document that hangs a parser, loops in a native library
 or balloons in memory cannot stall the cycles plane or the pass:
 
+* each document's child works in its own private scratch directory
+  (`ProtectedScratch.document_directory`), removed by the parent whatever the
+  outcome, so a killed child leaves no page image or OCR output behind;
 * a hard wall clock per document (`seconds`): on expiry the child's whole
   process group (the child and any `tesseract` it started) is killed with
   `SIGKILL` and the job is `deferred` (`extraction_timeout`);
 * `RLIMIT_AS` (memory) and `RLIMIT_CPU` set by the child on itself before it
   imports any parser, inherited by the OCR engine it starts; a child killed by
   `SIGXCPU`/`SIGKILL`, or reporting `MemoryError`, is `deferred`
-  (`resource_limit`); `RLIMIT_CORE` is 0;
+  (`resource_limit`); `RLIMIT_CORE` is 0; `RLIMIT_FSIZE` (`file_size_limit`)
+  bounds every file the child or its OCR engine writes (an engine stopped by
+  `SIGXFSZ`, or a child whose write fails with `EFBIG`, is `resource_limit`);
+* the child stops starting OCR pages `ocr timeout + CHILD_MARGIN_SECONDS`
+  before its wall clock (or at the pass deadline, if earlier): a slow scan ends
+  `partial` with a retryable `pass_deadline` gap and keeps the pages it
+  recognised, instead of being killed on every attempt;
+* a child that cannot be started, or whose result cannot be read (`OSError`),
+  is `extractor_error`;
 * both are counted failures (`COUNTED_FAILURES`): retried with backoff, then
   `failed` (`retries_exhausted`) at `MAX_FAILURES`.
 
@@ -46,6 +57,7 @@ from typing import Final
 
 import my_pa
 from my_pa.domain.project_documents.extraction import (
+    CHILD_MARGIN_SECONDS,
     BudgetWaitError,
     ExtractionLimits,
     ExtractionResult,
@@ -54,7 +66,10 @@ from my_pa.domain.project_documents.extraction import (
     Unit,
 )
 from my_pa.infrastructure.document_extraction import pdf
-from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
+from my_pa.infrastructure.document_extraction.scratch import (
+    ProtectedScratch,
+    create_private_file,
+)
 from my_pa.infrastructure.document_extraction.tesseract import TesseractOcr
 
 __all__ = ["ChildLimits", "IsolatedExtractors", "child_failure"]
@@ -79,6 +94,18 @@ class ChildLimits:
 
     seconds: float = 120.0
     memory_bytes: int = 2048 * 1024 * 1024
+
+    def ocr_window(self, ocr_timeout_seconds: float) -> float:
+        """Seconds after the child starts in which it may still begin an OCR page.
+
+        One page can take the whole OCR timeout, so the last one must start that
+        long (plus `CHILD_MARGIN_SECONDS`) before the wall clock; a page begun
+        later would get the child killed and lose every page it had recognised.
+        """
+        window = self.seconds - ocr_timeout_seconds - CHILD_MARGIN_SECONDS
+        if window <= 0:
+            raise ValueError("document seconds must exceed the OCR timeout plus the margin")
+        return window
 
     @property
     def cpu_seconds(self) -> int:
@@ -109,6 +136,15 @@ def _result_bound(limits: ExtractionLimits) -> int:
     return limits.max_document_chars * 4 + limits.max_passages * 2048 + 1024 * 1024
 
 
+def file_size_limit(limits: ExtractionLimits) -> int:
+    """The child's `RLIMIT_FSIZE`: its result, one page image, and a margin.
+
+    The OCR engine inherits it; an engine that writes past it is stopped by
+    `SIGXFSZ` (`resource_limit`), as is a child whose own write would.
+    """
+    return _result_bound(limits) + limits.max_ocr_pixels + 1024 * 1024
+
+
 class IsolatedExtractors:
     """`NativeExtractors` behind a per-document child process (module docstring)."""
 
@@ -128,6 +164,7 @@ class IsolatedExtractors:
         self._scratch = scratch
         self._child = child
         self._python = python or sys.executable
+        self._window = child.ocr_window(ocr_timeout_seconds)
 
     @property
     def ocr_available(self) -> bool:
@@ -152,34 +189,61 @@ class IsolatedExtractors:
         allowance: PassAllowance,
         deadline: float | None = None,
     ) -> ExtractionResult:
-        with self._scratch.workfile(".json") as result:
-            request = {
-                "path": str(path),
-                "extractor_id": extractor_id,
-                "limits": asdict(limits),
-                "allowance": {
-                    "pages": allowance.pages,
-                    "ocr_pages": allowance.ocr_pages,
-                    "used_pages": allowance.used_pages,
-                    "used_ocr_pages": allowance.used_ocr_pages,
-                },
-                "seconds_left": None if deadline is None else max(0.0, deadline - time.monotonic()),
-                "scratch": str(self._scratch.directory),
-                "result": str(result),
-                "tesseract": self._tesseract,
-                "ocr_version": self._ocr.version,
-                "ocr_timeout": self._ocr_timeout,
-                "memory_bytes": self._child.memory_bytes,
-                "cpu_seconds": self._child.cpu_seconds,
-            }
-            outcome = self._spawn(json.dumps(request).encode("utf-8"))
-            if outcome is not None:
-                return ExtractionResult(JobStatus.DEFERRED, outcome)
-            size = result.stat().st_size
-            if size == 0 or size > _result_bound(limits):
+        """One document in a child, in its own scratch directory, removed afterwards.
+
+        The child's deadline is the earlier of the pass's and the last moment it may
+        start an OCR page (`ChildLimits.ocr_window`). A failure to start the child or
+        read its result (an `OSError`) is a counted `extractor_error`, never a
+        source problem.
+        """
+        left = self._window
+        if deadline is not None:
+            left = min(left, max(0.0, deadline - time.monotonic()))
+        with self._scratch.document_directory() as directory:
+            try:
+                return self._run(path, extractor_id, limits, allowance, left, directory)
+            except OSError:
                 return ExtractionResult(JobStatus.DEFERRED, "extractor_error")
-            with result.open("rb") as handle:
-                payload = handle.read(size)
+
+    def _run(
+        self,
+        path: Path,
+        extractor_id: str,
+        limits: ExtractionLimits,
+        allowance: PassAllowance,
+        seconds_left: float,
+        directory: Path,
+    ) -> ExtractionResult:
+        result = directory / "result.json"
+        os.close(create_private_file(result))
+        request = {
+            "path": str(path),
+            "extractor_id": extractor_id,
+            "limits": asdict(limits),
+            "allowance": {
+                "pages": allowance.pages,
+                "ocr_pages": allowance.ocr_pages,
+                "used_pages": allowance.used_pages,
+                "used_ocr_pages": allowance.used_ocr_pages,
+            },
+            "seconds_left": seconds_left,
+            "scratch": str(directory),
+            "result": str(result),
+            "tesseract": self._tesseract,
+            "ocr_version": self._ocr.version,
+            "ocr_timeout": self._ocr_timeout,
+            "memory_bytes": self._child.memory_bytes,
+            "cpu_seconds": self._child.cpu_seconds,
+            "file_bytes": file_size_limit(limits),
+        }
+        outcome = self._spawn(json.dumps(request).encode("utf-8"))
+        if outcome is not None:
+            return ExtractionResult(JobStatus.DEFERRED, outcome)
+        size = result.stat().st_size
+        if size == 0 or size > _result_bound(limits):
+            return ExtractionResult(JobStatus.DEFERRED, "extractor_error")
+        with result.open("rb") as handle:
+            payload = handle.read(size)
         return _decode(payload, allowance)
 
     def _spawn(self, request: bytes) -> str | None:

@@ -29,6 +29,7 @@ from my_pa.infrastructure.document_extraction.scratch import (
     ProtectedScratch,
     ScratchUnavailableError,
 )
+from my_pa.infrastructure.document_extraction.tesseract import OcrResourceLimitError
 
 __all__ = ["NativeExtractors"]
 
@@ -81,7 +82,7 @@ class NativeExtractors:
                 return images.extract_image(path, limits, allowance, self._ocr, deadline)
         except (BudgetWaitError, ScratchUnavailableError):
             raise
-        except (MemoryError, RecursionError):
+        except (MemoryError, RecursionError, OcrResourceLimitError):
             return ExtractionResult(JobStatus.DEFERRED, "resource_limit")
         except Exception:
             return ExtractionResult(JobStatus.DEFERRED, "extractor_error")

@@ -123,6 +123,7 @@ def test_each_document_runs_in_a_bounded_child_process(tmp_path: Path) -> None:
     settings = Settings(
         database_url=DATABASE,
         pdi_extraction_document_seconds=30,
+        pdi_extraction_ocr_timeout_seconds=20,
         pdi_extraction_child_memory_mb=512,
     )
     built = native_extractors(settings, ProtectedScratch(tmp_path / "s"))
@@ -131,3 +132,7 @@ def test_each_document_runs_in_a_bounded_child_process(tmp_path: Path) -> None:
     assert built._child.memory_bytes == 512 * 1024 * 1024
     with pytest.raises(ValidationError):
         Settings(database_url=DATABASE, pdi_extraction_document_seconds=0)
+    # The last OCR page must fit: document seconds > OCR timeout + margin (60 + 2).
+    with pytest.raises(ValidationError, match="DOCUMENT_SECONDS must exceed"):
+        Settings(database_url=DATABASE, pdi_extraction_document_seconds=62)
+    Settings(database_url=DATABASE, pdi_extraction_document_seconds=63)

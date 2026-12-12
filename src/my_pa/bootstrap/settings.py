@@ -92,6 +92,7 @@ from my_pa.domain.meeting.prep_lessons import MAX_GAP_SUBJECTS
 from my_pa.domain.meeting.prep_plan import parse_daily_window
 from my_pa.domain.meeting.prep_review import MAX_GRADE_CHUNKS
 from my_pa.domain.meeting.standup_notebook import parse_project_map
+from my_pa.domain.project_documents.extraction import CHILD_MARGIN_SECONDS
 from my_pa.domain.source.enrollment import MAX_ENROLLMENT_DEPTH
 
 __all__ = [
@@ -1225,6 +1226,8 @@ class Settings(StrictModel):
     pdi_extraction_ocr_timeout_seconds: int = Field(default=60, ge=5, le=600)
     #: `MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS`: one document's hard wall clock (its
     #: child process is killed on expiry: `extraction_timeout`, a counted failure).
+    #: Must exceed the OCR timeout plus `CHILD_MARGIN_SECONDS`: no OCR page starts
+    #: later than that before the wall clock.
     pdi_extraction_document_seconds: int = Field(default=120, ge=5, le=3600)
     #: `MY_PA_PDI_EXTRACTION_CHILD_MEMORY_MB`: one document's child process address
     #: space (`RLIMIT_AS`; enforced on Linux).
@@ -1777,6 +1780,15 @@ class Settings(StrictModel):
         if self.constraint_semantic_signals_enabled and not self.local_model_enabled:
             raise SettingsError(
                 "MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_ENABLED requires MY_PA_LOCAL_MODEL_ENABLED"
+            )
+        if (
+            self.pdi_extraction_document_seconds
+            <= self.pdi_extraction_ocr_timeout_seconds + CHILD_MARGIN_SECONDS
+        ):
+            raise SettingsError(
+                "MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS must exceed "
+                "MY_PA_PDI_EXTRACTION_OCR_TIMEOUT_SECONDS plus "
+                f"{CHILD_MARGIN_SECONDS:g} s (the last OCR page must end inside it)"
             )
         try:
             parse_automated_senders(self.communications_automated_senders)

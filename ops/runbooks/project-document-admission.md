@@ -497,10 +497,18 @@ What a pass does, under its own advisory lock (`my-pa-pdi-extraction`):
    Each document is extracted in its **own child process** (`python -I`, its
    own process group) with a hard wall clock
    (`MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS`), `RLIMIT_AS`
-   (`MY_PA_PDI_EXTRACTION_CHILD_MEMORY_MB`) and `RLIMIT_CPU`. On expiry the
-   group (with any `tesseract`) is killed: `deferred` `extraction_timeout`; a
-   memory or CPU kill is `resource_limit`; anything else that raises after the
-   job started (the extractor, staging, recording) is `extractor_error`. All
+   (`MY_PA_PDI_EXTRACTION_CHILD_MEMORY_MB`), `RLIMIT_CPU` and `RLIMIT_FSIZE`
+   (the result plus one page image plus 1 MiB; `tesseract` inherits it). The
+   child works in its own private `capture-doc-*` directory, which the parent
+   removes whatever happens, so a killed child leaves no page image or OCR
+   output. The child starts no OCR page later than `DOCUMENT_SECONDS −
+   OCR_TIMEOUT_SECONDS − 2 s` (or the pass deadline, if earlier): a slow scan
+   ends `partial` with a retryable `pass_deadline` gap and keeps the pages it
+   recognised. Settings refuse `DOCUMENT_SECONDS ≤ OCR_TIMEOUT_SECONDS + 2`.
+   On expiry the group (with any `tesseract`) is killed: `deferred`
+   `extraction_timeout`; a memory, CPU or file-size kill is `resource_limit`;
+   a child that cannot be started, and anything else that raises after the job
+   started (the extractor, staging, recording), is `extractor_error`. All
    three are **counted** failures: backoff, and the 4th is `failed`
    `retries_exhausted`. Start-up costs about 0.1–0.3 s per document.
    Every byte read counts against `MAX_BYTES` whatever the outcome; a PDF or
@@ -570,7 +578,7 @@ size, compression ratio), `xml_dtd_refused`, `content_type_mismatch`,
 | `MY_PA_PDI_EXTRACTION_MAX_PASSAGE_CHARS` | `20000` | 100..20000 (the CONTENT contract's limit) |
 | `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_CHARS` | `2000000` | Characters per document; beyond it `partial` `document_limit` |
 | `MY_PA_PDI_EXTRACTION_OCR_TIMEOUT_SECONDS` | `60` | Per OCR page |
-| `MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS` | `120` | Per document: its child process is killed after this (`extraction_timeout`, counted) |
+| `MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS` | `120` | Per document: its child process is killed after this (`extraction_timeout`, counted); must exceed `OCR_TIMEOUT_SECONDS` + 2 |
 | `MY_PA_PDI_EXTRACTION_CHILD_MEMORY_MB` | `2048` | Per document: the child's `RLIMIT_AS` (Linux enforces it) |
 | `MY_PA_PDI_EXTRACTION_OCR_DPI` | `200` | Render resolution (lowered to stay under 40 MP) |
 | `MY_PA_PDI_EXTRACTION_TESSERACT` | `tesseract` | Engine binary (`eng` must be installed) |

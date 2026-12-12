@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import os
 import secrets
+import shutil
 import stat
 import tempfile
 from collections.abc import Iterable, Iterator
@@ -34,6 +35,8 @@ __all__ = [
 ]
 
 _PREFIX: Final = "capture-"
+#: A per-document directory the extraction child works in (`document_directory`).
+_DOCUMENT_PREFIX: Final = "capture-doc-"
 _NAME: Final = "my-pa-pdi-extraction"
 
 
@@ -93,8 +96,14 @@ class ProtectedScratch:
             self._directory.chmod(0o700)
             if self._purge:
                 for entry in os.scandir(self._directory):
-                    if entry.name.startswith(_PREFIX) and entry.is_file(follow_symlinks=False):
+                    if not entry.name.startswith(_PREFIX):
+                        continue
+                    if entry.is_file(follow_symlinks=False):
                         Path(entry.path).unlink()
+                    elif entry.name.startswith(_DOCUMENT_PREFIX) and entry.is_dir(
+                        follow_symlinks=False
+                    ):
+                        shutil.rmtree(entry.path, ignore_errors=True)
         except OSError:
             raise ScratchUnavailableError from None
         self._prepared = True
@@ -117,6 +126,25 @@ class ProtectedScratch:
             yield Captured(path=path, size=size, sha256=digest.hexdigest())
         finally:
             path.unlink(missing_ok=True)
+
+    @contextmanager
+    def document_directory(self) -> Iterator[Path]:
+        """A new private (0700) directory for one document's child; removed on exit.
+
+        The child writes its result, page images and OCR output only here, so
+        removing the directory after the child ends (normally or killed) leaves
+        nothing behind, whatever the child was doing when it stopped.
+        """
+        self.prepare()
+        path = self._directory / f"{_DOCUMENT_PREFIX}{secrets.token_hex(16)}"
+        try:
+            path.mkdir(mode=0o700)
+        except OSError:
+            raise ScratchUnavailableError from None
+        try:
+            yield path
+        finally:
+            shutil.rmtree(path, ignore_errors=True)
 
     @contextmanager
     def workfile(self, suffix: str) -> Iterator[Path]:

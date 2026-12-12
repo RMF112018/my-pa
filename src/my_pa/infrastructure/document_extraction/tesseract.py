@@ -19,13 +19,14 @@ from __future__ import annotations
 import os
 import secrets
 import shutil
+import signal
 import subprocess
 from pathlib import Path
 from typing import Final
 
 from my_pa.domain.project_documents.extraction import OcrPage
 
-__all__ = ["OcrFailedError", "TesseractOcr", "parse_tsv"]
+__all__ = ["OcrFailedError", "OcrResourceLimitError", "TesseractOcr", "parse_tsv"]
 
 LANGUAGE: Final = "eng"
 #: Automatic page segmentation without orientation detection.
@@ -33,6 +34,19 @@ PAGE_SEGMENTATION: Final = "3"
 MAX_OUTPUT_BYTES: Final = 16 * 1024 * 1024
 _PROBE_SECONDS: Final = 20.0
 _ENVIRONMENT: Final = ("PATH", "TESSDATA_PREFIX", "LANG", "LC_ALL")
+#: An engine killed by one of these hit a limit the extraction child set.
+_LIMIT_SIGNALS: Final = frozenset(
+    -number
+    for number in (getattr(signal, "SIGXFSZ", None), getattr(signal, "SIGXCPU", None))
+    if number is not None
+)
+
+
+class OcrResourceLimitError(Exception):
+    """The engine was stopped by a resource limit it inherited (`SIGXFSZ`, `SIGXCPU`).
+
+    Not a page gap: the document is `resource_limit`, a counted failure.
+    """
 
 
 class OcrFailedError(Exception):
@@ -138,6 +152,8 @@ class TesseractOcr:
                     raise OcrFailedError("ocr_timeout") from None
                 except OSError:
                     raise OcrFailedError("ocr_engine_error") from None
+                if completed.returncode in _LIMIT_SIGNALS:
+                    raise OcrResourceLimitError
                 if completed.returncode != 0:
                     raise OcrFailedError("ocr_engine_error")
                 if os.fstat(handle.fileno()).st_size > MAX_OUTPUT_BYTES:

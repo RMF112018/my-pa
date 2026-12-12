@@ -193,7 +193,8 @@ accept.
     at once on start), under its own lock (`MAIL_PROJECT_LINKS_LOCK_KEY`, the one
     `mail_project_links run` takes), one pass of at most
     `MY_PA_MAIL_PROJECT_LINKS_MAX_PER_PASS` messages (default 5000; one
-    transaction per key range, resuming where the last pass stopped) that derives
+    transaction per key range, resuming from the stored cursor; a failing range
+    is skipped, never blocking the rest) that derives
     which Projects each mail message belongs to by deterministic rules, replaces
     the difference in `communication_project_links` and sets the mail chunks'
     `project_id` in place (`application.mail_project_links`), with one counts-only

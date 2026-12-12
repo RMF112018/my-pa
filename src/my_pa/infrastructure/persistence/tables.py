@@ -28291,3 +28291,24 @@ communication_project_links = Table(
     # The primary key's leading (principal_id, message_id) serves the per-message reads.
     Index("communication_project_links_by_project", "principal_id", "project_id"),
 )
+
+#: WP-MPL: the mail project link pass's sweep cursor, one row per Principal: the
+#: last message id of the last range finished (`NULL`: the next pass starts a new
+#: sweep), under which rules version. Advanced in the same transaction as each
+#: range's writes, so a restart continues the sweep rather than starting over.
+#: Derived like the links: deleting it only restarts the sweep.
+communication_project_link_cursors = Table(
+    "communication_project_link_cursors",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("resume_after", Text, nullable=True),
+    Column("rules_version", Text, nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint("principal_id", name="communication_project_link_cursors_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("resume_after", IdKind.COMMUNICATION_MESSAGE),
+    CheckConstraint(
+        "rules_version ~ '^[a-z0-9][a-z0-9._-]{0,39}$'",
+        name="a_communication_project_link_cursor_rules_version_is_shaped",
+    ),
+)

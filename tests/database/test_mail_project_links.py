@@ -10,7 +10,11 @@ title-rule and participant subset equals what the Constraint signal consumers re
 another Principal is never read or written; that a chunk's `project_id` follows
 only one Project of the strongest deterministic tier, in place, without changing
 its version or vector; that the Project filter of `nearest` finds mail on any of
-its Projects; and that a suggested-tier row is neither touched nor projected.
+its Projects under the strongest-tier rule (`filter_projects`, pinned here), with
+participant-only mail capped; that a suggested-tier row is neither touched nor
+projected; that the stored cursor lets a new pass object continue a sweep to its
+tail; that a failing range is skipped without stopping the later ones and retried
+by the next sweep; and that `update` returns the rows it really changed.
 
 Every identifier, address, number, subject and body here is invented.
 """
@@ -18,7 +22,7 @@ Every identifier, address, number, subject and body here is invented.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
@@ -33,9 +37,16 @@ from my_pa.application.mail_project_links import (
     MailProjectLinkSettings,
     MailProjectLinkStore,
 )
+from my_pa.bootstrap.mail_project_links import mail_project_link_sessions
 from my_pa.domain.relationship.entity import Entity, EntityStatus, EntityType
 from my_pa.domain.relationship.normalization import normalize_name
-from my_pa.domain.search.mail_project_links import RULES_VERSION, Link, chunk_project
+from my_pa.domain.search.mail_project_links import (
+    RULES_VERSION,
+    Link,
+    MessageFact,
+    chunk_project,
+    filter_projects,
+)
 from my_pa.domain.search.semantic_sources import Chunk, SemanticSourceKind, SourceDocument
 from my_pa.infrastructure.persistence.constraint_signals import (
     linked_messages,
@@ -46,6 +57,7 @@ from my_pa.infrastructure.persistence.entity import SqlEntityRepository
 from my_pa.infrastructure.persistence.mail_project_links import SqlMailProjectLinkStore
 from my_pa.infrastructure.persistence.tables import (
     communication_messages,
+    communication_project_link_cursors,
     communication_project_links,
     embedding_chunks,
     entity_communication_methods,
@@ -521,25 +533,28 @@ def test_a_large_corpus_is_covered_across_bounded_passes(
         total = connection.execute(
             select(func.count()).where(communication_messages.c.principal_id == PRINCIPAL_A)
         ).scalar_one()
-    links_pass = _pass(staged, max_messages=500, range_size=200)
     examined = passes = 0
     while True:
         passes += 1
-        report = links_pass.run(PRINCIPAL_A)
+        # A new pass object each time, as a restarted worker builds: the stored
+        # cursor, not process memory, carries the sweep to its tail.
+        report = _pass(staged, max_messages=500, range_size=200).run(PRINCIPAL_A)
         assert report.error is None
         assert report.counts["messages_examined"] <= 500
         assert report.counts["ranges"] <= 3
         examined += report.counts["messages_examined"]
         if report.counts.get("sweep_completed"):
             break
+        assert _cursor(staged) is not None
         assert passes < 10
     assert examined == total and passes == 3
+    assert _cursor(staged) == (None, RULES_VERSION)
     bulk = {row for row in _rows(staged) if row[0] >= "cmsg_srchmp500000"}
     assert len(bulk) == 600 and {row[1:] for row in bulk} == {(PROJECT_A, "number_subject")}
     # A second sweep writes nothing; one unbounded sweep from empty writes the same rows.
     again = Counter[str]()
     while not again.get("sweep_completed"):
-        again.update(links_pass.run(PRINCIPAL_A).counts)
+        again.update(_pass(staged, max_messages=500, range_size=200).run(PRINCIPAL_A).counts)
     assert (again["inserted"], again["updated"], again["deleted"]) == (0, 0, 0)
     full = _rows(staged)
     with staged.begin() as connection:
@@ -592,3 +607,163 @@ def test_rows_carry_the_rules_version_and_no_text(mail: dict[str, str], staged: 
     assert versions == {RULES_VERSION}
     assert count == len(evidence) > 0
     assert all(" " not in value and "302602" not in value for value in evidence)
+
+
+def _cursor(engine: Engine) -> tuple[str | None, str] | None:
+    with engine.begin() as connection:
+        return SqlMailProjectLinkStore(connection).cursor(PRINCIPAL_A)
+
+
+def test_a_cursor_of_another_rules_version_restarts_the_sweep(
+    mail: dict[str, str], staged: Engine
+) -> None:
+    with staged.begin() as connection:
+        SqlMailProjectLinkStore(connection).save_cursor(
+            PRINCIPAL_A, "cmsg_zzzzzzzzzzzz", "mpl-v0", NOW
+        )
+    report = _pass(staged).run(PRINCIPAL_A)
+    assert report.counts["messages_examined"] == len(mail)
+    assert _cursor(staged) == (None, RULES_VERSION)
+    with staged.begin() as connection:
+        count = connection.execute(
+            select(func.count()).select_from(communication_project_link_cursors)
+        ).scalar_one()
+    assert count == 1
+
+
+def test_a_failing_range_is_skipped_and_retried_by_the_next_sweep(
+    mail: dict[str, str], staged: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ordered = sorted(mail.values())
+    second = ordered[5:10]  # the second range of five
+    real = SqlMailProjectLinkStore.range_messages
+
+    def failing(
+        self: SqlMailProjectLinkStore, principal_id: str, ids: Sequence[str]
+    ) -> list[MessageFact]:
+        if second[0] in ids:
+            # A real server error inside the range's transaction.
+            self._connection.execute(select(func.sqrt(-1)))
+        return real(self, principal_id, ids)
+
+    monkeypatch.setattr(SqlMailProjectLinkStore, "range_messages", failing)
+    production = MailProjectLinkPass(
+        sessions=mail_project_link_sessions(staged),  # the composition's error mapping
+        settings=MailProjectLinkSettings(range_size=5),
+        clock=lambda: NOW,
+    )
+    report = production.run(PRINCIPAL_A)
+    assert report.counts["ranges_failed"] == 1
+    assert (report.stage, report.error) == ("range", "InvalidArgumentForPowerFunction")
+    assert report.counts["messages_skipped"] == 5
+    assert report.counts["sweep_completed"] == 1
+    linked = {row[0] for row in _rows(staged)}
+    assert not linked & set(second)  # the failing range rolled back alone
+    assert {m for m in linked if m > second[-1]}  # the later ranges were written
+
+    monkeypatch.setattr(SqlMailProjectLinkStore, "range_messages", real)
+    again = production.run(PRINCIPAL_A)
+    assert again.error is None and "ranges_failed" not in again.counts
+    assert again.counts["inserted"] > 0  # the skipped range, examined again
+    full = _rows(staged)
+    with staged.begin() as connection:
+        connection.execute(delete(links))
+    _pass(staged).run(PRINCIPAL_A)
+    assert _rows(staged) == full
+
+
+def test_update_returns_the_rows_it_really_changed(mail: dict[str, str], staged: Engine) -> None:
+    _pass(staged).run(PRINCIPAL_A)
+    with staged.begin() as connection:
+        store = SqlMailProjectLinkStore(connection)
+        changed = store.update(
+            PRINCIPAL_A,
+            [
+                Link(mail["number"], PROJECT_A, "number_subject", 1, "tok:0000000000000000"),
+                Link(mail["plain"], PROJECT_A, "number_subject", 1, "tok:0000000000000000"),
+            ],
+            RULES_VERSION,
+            NOW,
+        )
+        assert changed == 1
+        evidence = connection.execute(
+            select(links.c.evidence).where(links.c.message_id == mail["number"])
+        ).scalar_one()
+    assert evidence == "tok:0000000000000000"
+
+
+FILTER_PROJECTS: Final = tuple(f"prj_mplfilter{n:04d}aaaa" for n in range(12))
+
+
+def test_the_sql_project_filter_is_the_domain_rule(mail: dict[str, str], staged: Engine) -> None:
+    """`_mail_linked_to` agrees with `filter_projects`, the participant cap included."""
+    shapes: dict[str, list[tuple[str, str, int]]] = {
+        # Two Projects at tier 1 and a weaker participant link: the two only.
+        "both": [
+            (FILTER_PROJECTS[0], "number_subject", 1),
+            (FILTER_PROJECTS[1], "number_subject", 1),
+            (FILTER_PROJECTS[2], "participant", 3),
+        ],
+        # A subcontractor on all twelve: participant only, above the cap.
+        "plain": [(project, "participant", 3) for project in FILTER_PROJECTS],
+        # Participant only, within the cap.
+        "partner": [(project, "participant", 3) for project in FILTER_PROJECTS[:2]],
+        # A title rule beats twelve participations.
+        "number": [
+            *((project, "participant", 3) for project in FILTER_PROJECTS),
+            (FILTER_PROJECTS[5], "title_rule", 2),
+        ],
+        # A suggested link never counts.
+        "body": [(FILTER_PROJECTS[3], "neighbour_vote", 8)],
+    }
+    with staged.begin() as connection:
+        for project in FILTER_PROJECTS:
+            _seed_project(connection, PRINCIPAL_A, project)
+        for name, rows in shapes.items():
+            for project, method, tier in rows:
+                connection.execute(
+                    insert(links).values(
+                        principal_id=PRINCIPAL_A,
+                        message_id=mail[name],
+                        project_id=project,
+                        method=method,
+                        tier=tier,
+                        evidence="sig:x1",
+                        rules_version="test-v1",
+                        created_at=NOW,
+                        updated_at=NOW,
+                    )
+                )
+    for name in shapes:
+        _index(staged, mail[name], (1.0, 0.0))
+
+    def found(project_id: str) -> set[str]:
+        with staged.begin() as connection:
+            hits = SqlChunkRepository(connection).nearest(
+                PRINCIPAL_A,
+                (1.0, 0.0),
+                model=MODEL,
+                source_kinds=[SemanticSourceKind.COMMUNICATION_MESSAGE],
+                project_id=project_id,
+                limit=50,
+            )
+            sources = SqlChunkRepository(connection).nearest_sources(
+                PRINCIPAL_A,
+                [(1.0, 0.0)],
+                model=MODEL,
+                source_kinds=[SemanticSourceKind.COMMUNICATION_MESSAGE],
+                project_ids=[project_id],
+            )
+        assert {hit.source_id for hit in hits} == {score.source_id for score in sources}
+        return {hit.source_id for hit in hits}
+
+    expected = {
+        mail[name]: filter_projects(
+            [Link(mail[name], project, method, tier, "sig:x1") for project, method, tier in rows]
+        )
+        for name, rows in shapes.items()
+    }
+    assert expected[mail["plain"]] == set()
+    assert expected[mail["partner"]] == set(FILTER_PROJECTS[:2])
+    for project in FILTER_PROJECTS:
+        assert found(project) == {m for m, admitted in expected.items() if project in admitted}

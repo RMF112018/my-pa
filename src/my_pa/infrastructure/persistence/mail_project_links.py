@@ -16,7 +16,8 @@ matched token, never text.
 
 **Writes** touch only the rows of the methods the caller names (the deterministic
 pass's own): a model-suggested method's rows are never read, rewritten or deleted
-by it. The chunks' `project_id` is set by the chunk repository
+by it. `update` changes one batch per statement (`UPDATE ... FROM (VALUES ...)`)
+and returns the rows it really changed. The chunks' `project_id` is set by the chunk repository
 (`SqlChunkRepository.set_message_projects`), in place, for the named messages only.
 
 **Bounded reads.** Every fact read is restricted to the message ids the caller
@@ -31,7 +32,20 @@ from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 from typing import Final
 
-from sqlalchemy import delete, func, insert, or_, select, tuple_, update
+from sqlalchemy import (
+    SmallInteger,
+    Text,
+    delete,
+    func,
+    insert,
+    or_,
+    select,
+    tuple_,
+    update,
+    values,
+)
+from sqlalchemy import column as sql_column
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection
 from sqlalchemy.sql import ColumnElement
 
@@ -58,6 +72,7 @@ from my_pa.infrastructure.persistence.principal_scope import (
 )
 from my_pa.infrastructure.persistence.tables import (
     communication_messages,
+    communication_project_link_cursors,
     communication_project_links,
     projects,
 )
@@ -65,6 +80,7 @@ from my_pa.infrastructure.persistence.tables import (
 __all__ = ["SqlMailProjectLinkStore", "StoredLink"]
 
 links = communication_project_links
+cursors = communication_project_link_cursors
 messages = communication_messages
 
 #: Rows per write statement.
@@ -299,24 +315,39 @@ class SqlMailProjectLinkStore:
     def update(
         self, principal_id: str, rows: Sequence[Link], rules_version: str, now: datetime
     ) -> int:
+        """Rewrite the named rows' tier and evidence, one batch per statement; the rows changed."""
         context = capture_context(principal_id)
-        for link in rows:
-            self._connection.execute(
+        changed = 0
+        for batch in _batches(rows):
+            wanted = values(
+                sql_column("message_id", Text),
+                sql_column("project_id", Text),
+                sql_column("method", Text),
+                sql_column("tier", SmallInteger),
+                sql_column("evidence", Text),
+                name="wanted",
+            ).data(
+                [
+                    (link.message_id, link.project_id, link.method, link.tier, link.evidence)
+                    for link in batch
+                ]
+            )
+            changed += self._connection.execute(
                 update(links)
                 .where(
                     partition_criterion(links, context),
-                    links.c.message_id == link.message_id,
-                    links.c.project_id == link.project_id,
-                    links.c.method == link.method,
+                    links.c.message_id == wanted.c.message_id,
+                    links.c.project_id == wanted.c.project_id,
+                    links.c.method == wanted.c.method,
                 )
                 .values(
-                    tier=link.tier,
-                    evidence=link.evidence,
+                    tier=wanted.c.tier,
+                    evidence=wanted.c.evidence,
                     rules_version=rules_version,
                     updated_at=now,
                 )
-            )
-        return len(rows)
+            ).rowcount
+        return changed
 
     def delete(self, principal_id: str, keys: Sequence[tuple[str, str, str]]) -> int:
         context = capture_context(principal_id)
@@ -333,6 +364,37 @@ class SqlMailProjectLinkStore:
     def set_chunk_projects(self, principal_id: str, wanted: Mapping[str, str | None]) -> int:
         """Set the named messages' chunk Project in place (`SqlChunkRepository`)."""
         return SqlChunkRepository(self._connection).set_message_projects(principal_id, wanted)
+
+    # --- the sweep cursor ----------------------------------------------------------
+
+    def cursor(self, principal_id: str) -> tuple[str | None, str] | None:
+        """The stored cursor: (resume after this message id, rules version), or `None`."""
+        row = self._connection.execute(
+            principal_scoped(
+                select(cursors.c.resume_after, cursors.c.rules_version),
+                cursors,
+                capture_context(principal_id),
+            )
+        ).one_or_none()
+        return None if row is None else (row.resume_after, row.rules_version)
+
+    def save_cursor(
+        self, principal_id: str, after: str | None, rules_version: str, now: datetime
+    ) -> None:
+        """Store the cursor (`None`: the next pass starts a new sweep)."""
+        bound = principal_bound_values(
+            {"resume_after": after, "rules_version": rules_version, "updated_at": now},
+            cursors,
+            capture_context(principal_id),
+        )
+        self._connection.execute(
+            pg_insert(cursors)
+            .values(bound)
+            .on_conflict_do_update(
+                index_elements=[cursors.c.principal_id],
+                set_={"resume_after": after, "rules_version": rules_version, "updated_at": now},
+            )
+        )
 
     # --- coverage ------------------------------------------------------------------
 

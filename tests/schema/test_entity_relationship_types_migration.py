@@ -528,8 +528,9 @@ def test_downgrading_one_step_removes_exactly_this_table_and_restores_the_origin
         "project_document_mirror_receipt_rows",
         "project_document_mirror_observations",
         "project_document_mirror_bindings",
-        # WP-MPL stacks the mail project links.
+        # WP-MPL stacks the mail project links and their sweep cursor.
         "communication_project_links",
+        "communication_project_link_cursors",
     }
     # The rest of the entity plane survives the downgrade of this revision alone.
     assert {

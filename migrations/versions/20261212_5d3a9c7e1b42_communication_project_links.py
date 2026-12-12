@@ -20,14 +20,18 @@ In order it:
    Project is a composite foreign key on `projects (project_id, principal_id)`
    with `ON DELETE CASCADE`: a link is derived, so it never holds a Project in
    place; plus an index by Project. The primary key's leading
-   `(principal_id, message_id)` serves the per-message reads.
+   `(principal_id, message_id)` serves the per-message reads;
+3. creates `communication_project_link_cursors` -- one row per Principal: the
+   pass's sweep cursor (the last message id of the last range finished, `NULL`
+   to start a new sweep) and the rules version it was written under, so a
+   restarted worker continues the sweep instead of re-walking its head.
 
-The table is derived and rebuildable from the mail, the Projects, the title-rule
+Both tables are derived and rebuildable from the mail, the Projects, the title-rule
 signals and the participations. This revision imports nothing from the live
 domain. No capability or purpose is added, no `GRANT`, no `REVOKE`, no backfill,
 and nothing existing is altered.
 
-`downgrade` drops the table (derived rows only; the pass rebuilds them).
+`downgrade` drops both tables (derived rows only; the pass rebuilds them).
 
 Applying this revision to a persistent, shared or production database requires
 separate operator authority; nothing here grants it.
@@ -84,13 +88,32 @@ _BY_PROJECT: Final = """
     """
 
 
+_CURSORS_DDL: Final = """
+    CREATE TABLE knowledge.communication_project_link_cursors (
+      principal_id TEXT NOT NULL,
+      resume_after TEXT,
+      rules_version TEXT NOT NULL,
+      updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
+      CONSTRAINT communication_project_link_cursors_pkey PRIMARY KEY (principal_id),
+      CONSTRAINT principal_id_is_an_opaque_identifier CHECK (principal_id ~
+        '^prn_[A-Za-z0-9]{8,64}$'),
+      CONSTRAINT resume_after_is_an_opaque_identifier CHECK (resume_after ~
+        '^cmsg_[A-Za-z0-9]{8,64}$'),
+      CONSTRAINT a_communication_project_link_cursor_rules_version_is_shaped CHECK
+        (rules_version ~ '^[a-z0-9][a-z0-9._-]{0,39}$')
+    )
+    """
+
+
 def upgrade() -> None:
     op.execute(_LOCK_TIMEOUT)
     op.execute(_LINKS_DDL)
     op.execute(_BY_PROJECT)
+    op.execute(_CURSORS_DDL)
 
 
 def downgrade() -> None:
     op.execute(_LOCK_TIMEOUT)
+    op.execute("DROP TABLE knowledge.communication_project_link_cursors RESTRICT")
     op.execute("DROP INDEX knowledge.communication_project_links_by_project")
     op.execute("DROP TABLE knowledge.communication_project_links RESTRICT")

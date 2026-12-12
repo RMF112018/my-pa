@@ -13,6 +13,7 @@ from my_pa.domain.search.mail_project_links import (
     DETERMINISTIC_MAX_TIER,
     DETERMINISTIC_METHODS,
     EVIDENCE_SHAPE,
+    FILTER_MAX_PARTICIPANT_PROJECTS,
     METHOD_SHAPE,
     METHOD_TIERS,
     SUGGESTED_TIER,
@@ -24,7 +25,10 @@ from my_pa.domain.search.mail_project_links import (
     chunk_project,
     derive,
     evidence_for_token,
+    filter_projects,
+    is_alias_token,
     is_number_token,
+    is_storable,
     project_tokens,
     token_pattern,
 )
@@ -98,15 +102,52 @@ def test_token_pattern_refuses_a_non_token() -> None:
         token_pattern([])
 
 
+@pytest.mark.parametrize(
+    ("value", "ok"),
+    [
+        ("N302602", True),
+        ("BPC-2026-01107", True),
+        ("TBR-2026", True),
+        ("Phase-2", False),
+        ("Lot-12", False),
+        ("Tower-3", False),
+        ("2025.12", False),
+        ("230450", False),  # digit-only: a project number, never an alias
+        ("N302", False),
+        ("Residences", False),
+    ],
+)
+def test_the_alias_token_shape(value: str, ok: bool) -> None:
+    assert is_alias_token(value) is ok
+
+
 def test_tokens_come_from_numbers_and_number_shaped_aliases_and_a_shared_token_is_dropped() -> None:
     tokens, ambiguous = project_tokens(
         [
-            ProjectKeys(A, "N302602", ("Residences", "TBR-2026", "SHARED-01")),
-            ProjectKeys(B, None, ("shared-01", "Golf")),
+            ProjectKeys(
+                A, "N302602", ("Residences", "TBR-2026", "SHR-2026-01", "Phase-2", "Lot-12")
+            ),
+            ProjectKeys(B, "230450", ("shr-2026-01", "Golf", "Tower-3", "2025.12", "230451")),
         ]
     )
-    assert tokens == {"n302602": A, "tbr-2026": A}
+    assert tokens == {"n302602": A, "tbr-2026": A, "230450": B}
     assert ambiguous == 1
+
+
+@pytest.mark.parametrize(
+    ("link", "ok"),
+    [
+        (Link("m1", A, "title_rule", 2, "sig:csg_x1"), True),
+        (Link("m1", A, "title_rule", 2, "sig:RE N302602 pay app"), False),
+        (Link("m1", A, "title_rule", 2, "sig:x1\n"), False),
+        (Link("m1", A, "title_rule", 2, "sig:" + "x" * 129), False),
+        (Link("m1", A, "Title Rule", 2, "sig:x1"), False),
+        (Link("m1", A, "title_rule", 0, "sig:x1"), False),
+        (Link("m1", A, "neighbour_vote", 9, "nn:x1"), True),
+    ],
+)
+def test_a_link_is_storable_only_when_the_table_would_admit_it(link: Link, ok: bool) -> None:
+    assert is_storable(link) is ok
 
 
 def test_evidence_is_a_hash_never_the_token() -> None:
@@ -189,6 +230,30 @@ def test_a_suggested_tier_never_decides_the_chunk_project() -> None:
         )
         == B
     )
+
+
+def _participants(count: int) -> list[Link]:
+    return [Link("m1", f"prj_mplunitpppp{n:04d}", "participant", 3, "ppt:p1") for n in range(count)]
+
+
+def test_the_filter_admits_only_the_strongest_tiers_projects() -> None:
+    links = [
+        Link("m1", A, "number_subject", 1, "tok:aaaa"),
+        Link("m1", B, "number_subject", 1, "tok:bbbb"),
+        *_participants(2),
+    ]
+    assert filter_projects(links) == {A, B}  # both top-tier Projects; no participant
+    assert filter_projects([Link("m1", A, "neighbour_vote", SUGGESTED_TIER, "nn:x1")]) == set()
+    assert filter_projects([]) == set()
+
+
+def test_the_filter_caps_participant_only_messages() -> None:
+    few = _participants(FILTER_MAX_PARTICIPANT_PROJECTS)
+    assert filter_projects(few) == {link.project_id for link in few}
+    # A subcontractor on twelve Projects: found under none of them by participation.
+    assert filter_projects(_participants(12)) == set()
+    # A stronger tier still decides, whatever the participant count.
+    assert filter_projects([*_participants(12), Link("m1", A, "title_rule", 2, "sig:s1")]) == {A}
 
 
 def test_an_unlinked_message_inherits_its_conversations_one_project() -> None:

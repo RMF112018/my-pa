@@ -32,12 +32,25 @@ deterministic tiers) and the deterministic pass never writes nor deletes them
 (`METHOD_SHAPE`, mirrored by the table's CHECK), not by a closed SQL set, so a new
 method needs a `RULES_VERSION` bump and no schema change.
 
-**Number tokens** (`project_tokens`): a Project's `project_number`, and each of its
-aliases that is shaped like a number (`is_number_token`: 4 to 64 characters of
-letters, digits, `.` and `-`, at least one digit, starting and ending with a letter
-or digit; a digit-only token needs `MIN_DIGIT_ONLY_TOKEN` digits, so a year or a
-count such as `2025` is never one). Name aliases ("Residences") are never matched:
-they are not exact evidence. A token that two Projects claim is ambiguous and dropped.
+**Number tokens** (`project_tokens`): a Project's `project_number` when it is shaped
+like a number (`is_number_token`: 4 to 64 characters of letters, digits, `.` and
+`-`, at least one digit, starting and ending with a letter or digit; a digit-only
+number needs `MIN_DIGIT_ONLY_TOKEN` digits, so a year or a count such as `2025` is
+never one), and each alias shaped like a project number (`is_alias_token`: a number
+token with at least one letter and at least `MIN_ALIAS_DIGITS` digits, such as
+`N302602` or `BPC-2026-01107`). So `Phase-2`, `Lot-12`, `Tower-3` and `2025.12` are
+never matched as aliases, and a digit-only token counts only as a `project_number`.
+Name aliases ("Residences") are never matched: they are not exact evidence. A token
+that two Projects claim is ambiguous and dropped.
+
+**Storable rows** (`is_storable`): a link is written only when its method, tier and
+evidence satisfy the table's CHECKs; the pass drops (and counts) any other.
+
+**The Project filter** (`filter_projects`): a message is found under a Project only
+when that Project is among its strongest deterministic tier's Projects (all of them
+when several share that tier), and, when that tier is the participant tier, only
+when it names at most `FILTER_MAX_PARTICIPANT_PROJECTS` Projects: a subcontractor
+on a dozen Projects says nothing about which one a mail is about.
 
 **Evidence** is a descriptor, never text: `tok:<16 hex>` (a SHA-256 prefix of the
 lower-cased token), `sig:<signal id>`, `ppt:<participation id>` or
@@ -59,9 +72,12 @@ __all__ = [
     "DETERMINISTIC_MAX_TIER",
     "DETERMINISTIC_METHODS",
     "EVIDENCE_SHAPE",
+    "FILTER_MAX_PARTICIPANT_PROJECTS",
     "METHOD_SHAPE",
     "METHOD_TIERS",
+    "MIN_ALIAS_DIGITS",
     "MIN_DIGIT_ONLY_TOKEN",
+    "PARTICIPANT_TIER",
     "PROPAGATING_MAX_TIER",
     "RULES_VERSION",
     "SUGGESTED_TIER",
@@ -74,7 +90,10 @@ __all__ = [
     "chunk_project",
     "derive",
     "evidence_for_token",
+    "filter_projects",
+    "is_alias_token",
     "is_number_token",
+    "is_storable",
     "project_tokens",
     "token_pattern",
 ]
@@ -113,6 +132,12 @@ METHOD_TIERS: Final[Mapping[LinkMethod, int]] = {
     LinkMethod.CONVERSATION: 4,
 }
 
+#: The participant method's tier (the filter caps how many Projects it may name).
+PARTICIPANT_TIER: Final = METHOD_TIERS[LinkMethod.PARTICIPANT]
+#: The most Projects a message whose strongest tier is the participant tier may be
+#: found under by the Project filter; above it, none.
+FILTER_MAX_PARTICIPANT_PROJECTS: Final = 3
+
 #: The methods the deterministic pass owns: it writes and deletes rows of these only.
 DETERMINISTIC_METHODS: Final = frozenset(method.value for method in LinkMethod)
 
@@ -129,6 +154,11 @@ COUNT_NAMES: Final = (
 
 _NUMBER_TOKEN: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9.\-]{2,62}[A-Za-z0-9]")
 _DIGIT: Final = re.compile(r"[0-9]")
+_LETTER: Final = re.compile(r"[A-Za-z]")
+_METHOD: Final = re.compile(METHOD_SHAPE)
+_EVIDENCE: Final = re.compile(EVIDENCE_SHAPE)
+#: The fewest digits an alias needs to count as a project number ("N302602": 6).
+MIN_ALIAS_DIGITS: Final = 4
 #: A digit-only token shorter than this is a year or a count ("2025", "1000"), not a number.
 MIN_DIGIT_ONLY_TOKEN: Final = 6
 #: The strongest tier a conversation link propagates from (the number and title rules).
@@ -192,19 +222,40 @@ def is_number_token(value: str) -> bool:
     return not value.isdigit() or len(value) >= MIN_DIGIT_ONLY_TOKEN
 
 
+def is_alias_token(value: str) -> bool:
+    """Whether an alias is shaped like a project number (module docstring): a number
+    token with a letter and at least `MIN_ALIAS_DIGITS` digits."""
+    return (
+        is_number_token(value)
+        and _LETTER.search(value) is not None
+        and len(_DIGIT.findall(value)) >= MIN_ALIAS_DIGITS
+    )
+
+
+def is_storable(link: Link) -> bool:
+    """Whether `link` satisfies the table's shape CHECKs (method, tier, evidence)."""
+    return (
+        _METHOD.fullmatch(link.method) is not None
+        and 1 <= link.tier <= MAX_TIER
+        and _EVIDENCE.fullmatch(link.evidence) is not None
+    )
+
+
 def project_tokens(projects: Iterable[ProjectKeys]) -> tuple[dict[str, str], int]:
     """Lower-cased number token -> Project, and how many tokens two Projects claimed.
 
-    A Project's number counts only when it is shaped like a token; its aliases only
-    when they are. A token claimed by more than one Project is dropped (ambiguous).
+    A Project's number counts when `is_number_token`; an alias only when
+    `is_alias_token`. A token claimed by more than one Project is dropped (ambiguous).
     """
     claims: dict[str, set[str]] = defaultdict(set)
     for project in projects:
-        candidates = [project.project_number or "", *project.aliases]
-        for raw in candidates:
-            token = raw.strip()
-            if token and is_number_token(token):
-                claims[token.lower()].add(project.project_id)
+        number = (project.project_number or "").strip()
+        if number and is_number_token(number):
+            claims[number.lower()].add(project.project_id)
+        for raw in project.aliases:
+            alias = raw.strip()
+            if alias and is_alias_token(alias):
+                claims[alias.lower()].add(project.project_id)
     tokens = {token: next(iter(owners)) for token, owners in claims.items() if len(owners) == 1}
     return tokens, sum(1 for owners in claims.values() if len(owners) > 1)
 
@@ -346,3 +397,21 @@ def chunk_project(links: Iterable[Link]) -> str | None:
         return None
     (project_id,) = top
     return project_id
+
+
+def filter_projects(links: Iterable[Link]) -> frozenset[str]:
+    """The Projects the Project filter finds a message under (module docstring).
+
+    Every Project of its strongest deterministic tier; none when that is the
+    participant tier and it names more than `FILTER_MAX_PARTICIPANT_PROJECTS`. The
+    store's SQL (`embedding_chunks._mail_linked_to`) is the same rule, pinned to this
+    one by a database test.
+    """
+    own = [link for link in links if link.tier <= DETERMINISTIC_MAX_TIER]
+    if not own:
+        return frozenset()
+    best = min(link.tier for link in own)
+    top = frozenset(link.project_id for link in own if link.tier == best)
+    if best == PARTICIPANT_TIER and len(top) > FILTER_MAX_PARTICIPANT_PROJECTS:
+        return frozenset()
+    return top

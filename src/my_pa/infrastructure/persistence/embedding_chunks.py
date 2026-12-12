@@ -90,7 +90,11 @@ from sqlalchemy.dialects.postgresql import aggregate_order_by as _aggregate_orde
 from sqlalchemy.engine import Connection, Row
 from sqlalchemy.sql import ColumnElement, Select
 
-from my_pa.domain.search.mail_project_links import DETERMINISTIC_MAX_TIER
+from my_pa.domain.search.mail_project_links import (
+    DETERMINISTIC_MAX_TIER,
+    FILTER_MAX_PARTICIPANT_PROJECTS,
+    PARTICIPANT_TIER,
+)
 from my_pa.domain.search.semantic_sources import (
     CALENDAR_MAIL_SUBJECT_PATTERN,
     Chunk,
@@ -1321,8 +1325,8 @@ class SqlChunkRepository:
         """Each source's best score against any query vector, in one read (WP-LMR-3).
 
         The semantic signal sweep's read: the chunks of `source_kinds` in
-        `project_ids` (for mail, also a message any deterministic link ties to one of
-        them, WP-MPL), under `model`, read once and scored against every query
+        `project_ids` (for mail, also a message the Project filter finds under one of
+        them, `_mail_linked_to`, WP-MPL), under `model`, read once and scored against every query
         vector in memory, keeping each source's best chunk score. The same answer as
         `nearest(..., best_per_source=True)` per project and per query vector,
         maximised by source, without reading a chunk more than once. Same prefilters
@@ -1664,12 +1668,38 @@ def _linked_to(entity_ids: Sequence[str], roles: Sequence[str]) -> ColumnElement
 
 
 def _mail_linked_to(project_ids: Sequence[str]) -> ColumnElement[bool]:
-    """WP-MPL: a mail chunk whose message any deterministic link ties to one of `project_ids`.
+    """WP-MPL: a mail chunk whose message the Project filter finds under one of `project_ids`.
 
-    A message on several Projects carries none of them in its chunk's column
-    (`message_chunk_project`), so the Project filter reads the link table too.
+    The rule is `domain.search.mail_project_links.filter_projects` (pinned to this by
+    a database test): the Project must be among the message's strongest
+    deterministic tier's Projects (all of them when several share it, which is why
+    the filter reads the link table rather than the chunk's own column), and when
+    that is the participant tier, it may name at most
+    `FILTER_MAX_PARTICIPANT_PROJECTS`. A weaker tier never admits a message, and a
+    suggested tier never counts.
     """
     link = cast(Table, communication_project_links.alias("filter_project_link"))
+    best = cast(Table, communication_project_links.alias("filter_project_best"))
+    peer = cast(Table, communication_project_links.alias("filter_project_peer"))
+    best_tier = (
+        select(func.min(best.c.tier))
+        .where(
+            # Correlated to the enclosing link row, as in `message_chunk_project`.
+            matching_partition_criterion(best, link),
+            best.c.message_id == link.c.message_id,
+            best.c.tier <= DETERMINISTIC_MAX_TIER,
+        )
+        .scalar_subquery()
+    )
+    participant_projects = (
+        select(func.count(distinct(peer.c.project_id)))
+        .where(
+            matching_partition_criterion(peer, link),
+            peer.c.message_id == link.c.message_id,
+            peer.c.tier == PARTICIPANT_TIER,
+        )
+        .scalar_subquery()
+    )
     linked = (
         select(literal(1))
         .select_from(link)
@@ -1678,6 +1708,11 @@ def _mail_linked_to(project_ids: Sequence[str]) -> ColumnElement[bool]:
             link.c.message_id == chunks.c.source_id,
             link.c.project_id.in_(list(project_ids)),
             link.c.tier <= DETERMINISTIC_MAX_TIER,
+            link.c.tier == best_tier,
+            or_(
+                link.c.tier != PARTICIPANT_TIER,
+                participant_projects <= FILTER_MAX_PARTICIPANT_PROJECTS,
+            ),
         )
         .exists()
     )

@@ -8,12 +8,17 @@ PYTHONPATH=src python -m my_pa.bootstrap.mail_project_links coverage
 An operator command, not a capability: no MCP client can reach it. The cycles
 plane composes the same `MailProjectLinkPass` (`apps/worker.py`).
 
-* `run` is one full sweep now, under the step's lock (`lock_held` while the cycle
-  step holds it): bounded passes (`MY_PA_MAIL_PROJECT_LINKS_MAX_PER_PASS`
-  messages each, one transaction per key range) until the sweep reaches the last
-  message; it prints the summed counts (and, on a failure, the stage and error
-  class). It does not need `MY_PA_MAIL_PROJECT_LINKS_ENABLED` (an operator may
-  backfill with the step off) and never needs a model.
+* `run` finishes the current sweep now, under the step's lock (`lock_held` while
+  the cycle step holds it): bounded passes (`MY_PA_MAIL_PROJECT_LINKS_MAX_PER_PASS`
+  messages each, one transaction per key range) from the stored cursor until the
+  sweep reaches the last message (from the first message when no sweep is under
+  way). It prints the counts, summed over the passes except the snapshot counts
+  (`tokens`, `tokens_ambiguous`: the last pass's), and, on a failure, the stage and
+  error class: a pass that stopped (`run_failed`), ranges skipped (`ranges_failed`,
+  stage `range`) or no sweep completed within `MAX_RUN_PASSES` passes (error
+  `sweep_incomplete`); each of those exits `1`. It does not need
+  `MY_PA_MAIL_PROJECT_LINKS_ENABLED` (an operator may backfill with the step off)
+  and never needs a model.
 * `coverage` prints two lines: `stored` (rows, rows per method, messages with
   rows, indexed messages and indexed messages whose chunks carry a Project) and
   `derived` (a read-only derivation under the current rules, range by range:
@@ -41,6 +46,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from my_pa.application.mail_project_links import (
     DEFAULT_RANGE_SIZE,
+    SNAPSHOT_COUNTS,
     MailProjectLinkPass,
     MailProjectLinkSettings,
     MailProjectLinkStore,
@@ -157,21 +163,27 @@ def _derived(reader: SqlMailProjectLinkStore, principal: str) -> dict[str, int]:
 
 
 def _run(settings: Settings, engine: Engine, principal: str) -> dict[str, object]:
-    """Passes of one link pass object until its sweep completes or a pass fails."""
+    """Passes until the sweep completes, a pass stops, or `MAX_RUN_PASSES` run out."""
     links = mail_project_link_pass(settings, engine)
     total: Counter[str] = Counter()
+    failure: tuple[str | None, str] | None = None
     for _ in range(MAX_RUN_PASSES):
         report = links.run(principal)
-        total.update(report.counts)
+        for name, value in report.counts.items():
+            if name in SNAPSHOT_COUNTS:
+                total[name] = value
+            else:
+                total[name] += value
         if report.error is not None:
-            return {
-                "counts": dict(sorted(total.items())),
-                "stage": report.stage,
-                "error": report.error,
-            }
-        if report.counts.get("sweep_completed"):
+            failure = (report.stage, report.error)
+        if report.counts.get("run_failed") or report.counts.get("sweep_completed"):
             break
-    return {"counts": dict(sorted(total.items()))}
+    else:
+        failure = ("run", "sweep_incomplete")
+    outcome: dict[str, object] = {"counts": dict(sorted(total.items()))}
+    if failure is not None:
+        outcome["stage"], outcome["error"] = failure
+    return outcome
 
 
 def main(argv: Sequence[str] | None = None) -> int:

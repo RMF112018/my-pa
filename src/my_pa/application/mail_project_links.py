@@ -3,26 +3,32 @@
 Model-free and deterministic, and bounded in the SQL work it does, not only in
 what it writes. One pass (`MailProjectLinkPass.run`):
 
-1. reads the Projects' number tokens once
-   (`domain.search.mail_project_links.project_tokens`);
-2. walks the Principal's mail in message-id order from where the previous pass
-   stopped (a cursor this object holds per Principal), one key range of at most
-   `range_size` messages at a time, until `max_messages` messages are examined or
-   the end of the mail is reached (`sweep_completed`, and the cursor starts over);
-3. per range, in its own transaction: reads the range's messages and the other
-   messages of their conversations (context for propagation only), the number
-   hits, the title-rule link and the participant link of those messages only (the
-   last two through the very expressions the Constraint signal consumers use),
-   derives the range's links (`derive`), applies the difference against the stored
-   rows of the deterministic methods whose message id falls in the range (so a
-   vanished message's rows go too), and sets the range's mail chunks' `project_id`
-   in place (nothing is re-embedded).
+1. reads the Principal's stored sweep cursor (`communication_project_link_cursors`):
+   the last message id of the last range finished. A cursor written under another
+   `RULES_VERSION` is ignored, so a rules change starts a new sweep;
+2. walks the Principal's mail in message-id order from that cursor, one key range
+   of at most `range_size` messages at a time, until `max_messages` messages are
+   examined or the end of the mail is reached (`sweep_completed`; the cursor is
+   reset so the next pass starts a new sweep);
+3. per range, in its own transaction: reads the Projects' number tokens (inside
+   the range's transaction, so a Project deleted meanwhile cannot be linked from a
+   stale read), the range's messages and the other messages of their
+   conversations (context for propagation only), the number hits, the title-rule
+   link and the participant link of those messages only (the last two through the
+   very expressions the Constraint signal consumers use), derives the range's links
+   (`derive`), drops any link the table's CHECKs would refuse (`is_storable`,
+   counted `links_invalid`), applies the difference against the stored rows of the
+   deterministic methods whose message id falls in the range (so a vanished
+   message's rows go too), sets the range's mail chunks' `project_id` in place
+   (nothing is re-embedded) and advances the stored cursor past the range.
 
 Each statement therefore reads one range and its conversations, never the whole
-mailbox, and each range commits on its own: a pass stopped by a failure keeps the
-ranges it finished and the next pass resumes at the failed range. A restarted
-process starts a new sweep from the first message (the rows are derived, so this
-only repeats work). A second sweep with nothing changed writes nothing.
+mailbox, and each range commits with its cursor: a restarted process continues the
+sweep where the last committed range ended, so frequent restarts still reach the
+tail. A range that fails is rolled back alone, counted (`ranges_failed`, with the
+closed error class as the report's `error`) and skipped: the cursor moves past it
+in a transaction of its own and the later ranges are still examined; the next full
+sweep examines it again. A second sweep with nothing changed writes nothing.
 
 The report is closed count names and integers, plus, on a failure, the failing
 stage and a closed error code: the exception's class name (for a store failure,
@@ -50,12 +56,14 @@ from my_pa.domain.search.mail_project_links import (
     ProjectKeys,
     chunk_project,
     derive,
+    is_storable,
     project_tokens,
 )
 
 __all__ = [
     "DEFAULT_MAX_MESSAGES",
     "DEFAULT_RANGE_SIZE",
+    "SNAPSHOT_COUNTS",
     "MailProjectLinkPass",
     "MailProjectLinkReport",
     "MailProjectLinkSettings",
@@ -68,6 +76,10 @@ __all__ = [
 DEFAULT_MAX_MESSAGES: Final = 5000
 #: The most messages one key range (one transaction) examines.
 DEFAULT_RANGE_SIZE: Final = 500
+
+#: Counts that describe the state a pass saw rather than work it did: the last
+#: value stands, they are never summed across ranges or passes.
+SNAPSHOT_COUNTS: Final = frozenset({"tokens", "tokens_ambiguous"})
 
 _CODE: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 
@@ -112,6 +124,12 @@ class MailProjectLinkStore(Protocol):
     def delete(self, principal_id: str, keys: Sequence[tuple[str, str, str]]) -> int: ...
 
     def set_chunk_projects(self, principal_id: str, wanted: Mapping[str, str | None]) -> int: ...
+
+    def cursor(self, principal_id: str) -> tuple[str | None, str] | None: ...
+
+    def save_cursor(
+        self, principal_id: str, after: str | None, rules_version: str, now: datetime
+    ) -> None: ...
 
     def coverage(self, principal_id: str) -> dict[str, int]: ...
 
@@ -163,6 +181,14 @@ def derive_range(
     return derive(context, hits, scope=message_ids)
 
 
+@dataclass(frozen=True, slots=True)
+class _Step:
+    """One range's outcome: how many messages it held and where the cursor now is."""
+
+    examined: int
+    upto: str | None
+
+
 class MailProjectLinkPass:
     """One bounded, resumable link pass (module docstring)."""
 
@@ -176,60 +202,63 @@ class MailProjectLinkPass:
         self._sessions = sessions
         self._settings = settings or MailProjectLinkSettings()
         self._clock = clock
-        self._cursors: dict[str, str | None] = {}
 
     def run(self, principal_id: str) -> MailProjectLinkReport:
         now = self._clock()
         counts: Counter[str] = Counter()
-        stage = "tokens"
+        failure: str | None = None
+        stage = "cursor"
         try:
             with self._sessions() as store:
-                tokens, ambiguous_tokens = project_tokens(store.projects(principal_id))
-            counts["tokens"] = len(tokens)
-            counts["tokens_ambiguous"] = ambiguous_tokens
-            stage = "range"
+                held = store.cursor(principal_id)
+            after = held[0] if held is not None and held[1] == RULES_VERSION else None
             while counts["messages_examined"] < self._settings.max_messages:
                 limit = min(
                     self._settings.range_size,
                     self._settings.max_messages - counts["messages_examined"],
                 )
-                done = self._range(
-                    store_sessions=self._sessions,
-                    principal_id=principal_id,
-                    tokens=tokens,
-                    limit=limit,
-                    now=now,
-                    counts=counts,
-                )
-                if done:
+                stage = "range"
+                try:
+                    step = self._range(principal_id, after, limit, now, counts)
+                except Exception as exc:
+                    # The range rolled back alone; skip it so the sweep goes on.
+                    counts["ranges_failed"] += 1
+                    failure = failure or error_code(exc)
+                    stage = "skip"
+                    step = self._skip(principal_id, after, limit, now)
+                    counts["messages_skipped"] += step.examined
+                counts["messages_examined"] += step.examined
+                after = step.upto
+                if after is None:
                     counts["sweep_completed"] = 1
                     break
         except Exception as exc:
             failed = {key: value for key, value in counts.items() if value}
             failed["run_failed"] = 1
             return MailProjectLinkReport(counts=failed, stage=stage, error=error_code(exc))
+        if failure is not None:
+            return MailProjectLinkReport(counts=dict(counts), stage="range", error=failure)
         return MailProjectLinkReport(counts=dict(counts))
 
     def _range(
         self,
-        *,
-        store_sessions: Sessions,
         principal_id: str,
-        tokens: Mapping[str, str],
+        after: str | None,
         limit: int,
         now: datetime,
         counts: Counter[str],
-    ) -> bool:
-        """Process the next key range in one transaction; `True` when it reached the end."""
-        after = self._cursors.get(principal_id)
-        with store_sessions() as store:
+    ) -> _Step:
+        """Process the next key range and advance the cursor, in one transaction."""
+        found: Counter[str] = Counter()
+        with self._sessions() as store:
+            tokens, ambiguous_tokens = project_tokens(store.projects(principal_id))
             ids = store.range_ids(principal_id, after, limit)
             upto = ids[-1] if len(ids) == limit else None
             derived = derive_range(store, principal_id, tokens, ids, now)
+            valid = [link for link in derived.links if is_storable(link)]
+            found["links_invalid"] = len(derived.links) - len(valid)
             stored = store.stored(principal_id, DETERMINISTIC_METHODS, after=after, upto=upto)
-            wanted = {
-                (link.message_id, link.project_id, link.method): link for link in derived.links
-            }
+            wanted = {(link.message_id, link.project_id, link.method): link for link in valid}
             inserts = [wanted[key] for key in sorted(wanted.keys() - stored.keys())]
             updates = [
                 wanted[key]
@@ -237,19 +266,29 @@ class MailProjectLinkPass:
                 if stored[key] != (wanted[key].tier, wanted[key].evidence, RULES_VERSION)
             ]
             deletes = sorted(stored.keys() - wanted.keys())
-            counts["inserted"] += store.insert(principal_id, inserts, RULES_VERSION, now)
-            counts["updated"] += store.update(principal_id, updates, RULES_VERSION, now)
-            counts["deleted"] += store.delete(principal_id, deletes)
+            found["inserted"] = store.insert(principal_id, inserts, RULES_VERSION, now)
+            found["updated"] = store.update(principal_id, updates, RULES_VERSION, now)
+            found["deleted"] = store.delete(principal_id, deletes)
             by_message: dict[str, list[Link]] = {message_id: [] for message_id in ids}
-            for link in derived.links:
+            for link in valid:
                 by_message[link.message_id].append(link)
-            counts["chunks_updated"] += store.set_chunk_projects(
+            found["chunks_updated"] = store.set_chunk_projects(
                 principal_id,
                 {message_id: chunk_project(own) for message_id, own in by_message.items()},
             )
-        # Committed: only now does the cursor move past the range.
+            store.save_cursor(principal_id, upto, RULES_VERSION, now)
+        # Committed: only now do the range's counts join the pass's.
+        counts.update(found)
         counts.update(dict(derived.counts))
-        counts["messages_examined"] += len(ids)
+        counts["tokens"] = len(tokens)
+        counts["tokens_ambiguous"] = ambiguous_tokens
         counts["ranges"] += 1
-        self._cursors[principal_id] = upto
-        return upto is None
+        return _Step(len(ids), upto)
+
+    def _skip(self, principal_id: str, after: str | None, limit: int, now: datetime) -> _Step:
+        """Move the cursor past the range after `after`, writing nothing else."""
+        with self._sessions() as store:
+            ids = store.range_ids(principal_id, after, limit)
+            upto = ids[-1] if len(ids) == limit else None
+            store.save_cursor(principal_id, upto, RULES_VERSION, now)
+        return _Step(len(ids), upto)

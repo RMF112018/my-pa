@@ -1,8 +1,12 @@
 """WP-MPL: the mail project link pass and how the cycle worker runs it.
 
-The pass applies only the difference, within its write budget, touches only the
+The pass applies only the difference, within its work budget, touches only the
 deterministic methods' rows, writes nothing on a pass with nothing changed, and
-reports closed counts only; a failing store is one closed count. The step is
+reports closed counts only. Its cursor is stored, so a new pass object (a
+restarted worker) continues the sweep, and a rules change restarts it. A failing
+range is skipped, never blocking the later ones, and retried by the next sweep; a
+row the table would refuse is dropped and counted. The CLI's `run` keeps snapshot
+counts unsummed and fails closed when no sweep completes. The step is
 composed only with its own switch (never needing a model), under its own lock and
 interval, and a failing pass is one closed line, never a failed step. The settings
 default off with the documented budget.
@@ -20,6 +24,7 @@ import apps.worker as worker
 import pytest
 from pydantic import ValidationError
 
+import my_pa.bootstrap.mail_project_links as cli
 from my_pa.application.mail_project_links import (
     MailProjectLinkPass,
     MailProjectLinkReport,
@@ -55,9 +60,17 @@ class _Store:
     """An in-memory store: three messages, one Project number, rows in a dict."""
 
     def __init__(
-        self, *, fail: str | None = None, messages: dict[str, str | None] | None = None
+        self,
+        *,
+        fail: str | None = None,
+        messages: dict[str, str | None] | None = None,
+        fail_on: str | None = None,
     ) -> None:
         self.fail = fail
+        self.fail_on = fail_on
+        self.cursor_row: tuple[str | None, str] | None = None
+        self.projects_read = 0
+        self.evidence = "sig:csg_x1"
         self.messages = dict(MESSAGES if messages is None else messages)
         self.rows: dict[Key, tuple[int, str, str]] = {}
         self.writes = 0
@@ -65,9 +78,20 @@ class _Store:
         self.chunks: dict[str, str | None] = {}
 
     def projects(self, principal_id: str) -> list[ProjectKeys]:
+        self.projects_read += 1
         if self.fail == "tokens":
             raise KeyError("private detail")
         return [ProjectKeys(A, "N302602")]
+
+    def cursor(self, principal_id: str) -> tuple[str | None, str] | None:
+        if self.fail == "cursor":
+            raise _CodedError("OperationalError")
+        return self.cursor_row
+
+    def save_cursor(
+        self, principal_id: str, after: str | None, rules_version: str, now: datetime
+    ) -> None:
+        self.cursor_row = (after, rules_version)
 
     def range_ids(self, principal_id: str, after: str | None, limit: int) -> list[str]:
         if self.fail == "range":
@@ -77,6 +101,8 @@ class _Store:
         return ids
 
     def range_messages(self, principal_id: str, message_ids: Sequence[str]) -> list[MessageFact]:
+        if self.fail_on is not None and self.fail_on in message_ids:
+            raise _CodedError("ForeignKeyViolation")
         conversations = {self.messages[m] for m in message_ids} - {None}
         return [
             MessageFact(m, c)
@@ -92,7 +118,7 @@ class _Store:
         return [hit] if "m1" in message_ids else []
 
     def rule_hits(self, principal_id: str, message_ids: Sequence[str]) -> list[Hit]:
-        hit = Hit("m1", A, LinkMethod.TITLE_RULE, "sig:csg_x1")
+        hit = Hit("m1", A, LinkMethod.TITLE_RULE, self.evidence)
         return [hit] if "m1" in message_ids else []
 
     def participant_hits(
@@ -157,7 +183,13 @@ class _CodedError(Exception):
 def _pass(store: _Store, max_messages: int = 100, range_size: int = 500) -> MailProjectLinkPass:
     @contextmanager
     def session() -> Iterator[MailProjectLinkStore]:
-        yield store
+        # One transaction: a failure rolls back the rows, chunks and cursor it wrote.
+        saved = (dict(store.rows), dict(store.chunks), store.cursor_row)
+        try:
+            yield store
+        except Exception:
+            store.rows, store.chunks, store.cursor_row = saved
+            raise
 
     return MailProjectLinkPass(
         sessions=session,
@@ -194,24 +226,51 @@ def test_counts_are_closed_names_and_integers_only() -> None:
     assert (report.stage, report.error) == (None, None)
 
 
-def test_the_work_budget_bounds_each_pass_and_the_cursor_resumes_the_sweep() -> None:
-    corpus = {f"m{n:03d}": None for n in range(1, 26)}
+def _corpus() -> dict[str, str | None]:
+    corpus: dict[str, str | None] = {f"m{n:03d}": None for n in range(1, 26)}
     corpus.update({"m1": "c1", "m2": "c1", "m3": None})
-    store = _Store(messages=corpus)
-    links = _pass(store, max_messages=10, range_size=4)
+    return corpus
+
+
+def test_the_work_budget_bounds_each_pass_and_a_new_pass_object_continues_the_sweep() -> None:
+    """Every pass is a fresh object (a restarted worker): the stored cursor carries on."""
+    store = _Store(messages=_corpus())
     seen = passes = 0
     for _ in range(10):
         passes += 1
-        report = links.run(PRINCIPAL)
+        report = _pass(store, max_messages=10, range_size=4).run(PRINCIPAL)
         assert report.counts["messages_examined"] <= 10
         assert all(limit <= 4 for _, limit, _ in store.ranges)
         seen += report.counts["messages_examined"]
         if report.counts.get("sweep_completed"):
             break
-    assert passes == 3 and seen == len(corpus)
+        assert store.cursor_row is not None and store.cursor_row[0] is not None
+    assert passes == 3 and seen == len(_corpus())
     assert ("m2", A, "conversation") in store.rows
+    assert store.cursor_row == (None, RULES_VERSION)  # reset: the next pass starts over
     restart = _pass(store, max_messages=1000).run(PRINCIPAL)
     assert restart.counts["inserted"] == 0 and restart.counts["sweep_completed"] == 1
+    assert restart.counts["messages_examined"] == len(_corpus())
+
+
+def test_a_cursor_of_another_rules_version_starts_a_new_sweep() -> None:
+    store = _Store(messages=_corpus())
+    store.cursor_row = ("m020", "mpl-v0")
+    report = _pass(store, max_messages=1000).run(PRINCIPAL)
+    assert store.ranges[0][0] is None
+    assert report.counts["messages_examined"] == len(_corpus())
+    store.ranges.clear()
+    store.cursor_row = ("m020", RULES_VERSION)
+    resumed = _pass(store, max_messages=1000).run(PRINCIPAL)
+    assert store.ranges[0][0] == "m020"
+    assert resumed.counts["messages_examined"] == len([m for m in _corpus() if m > "m020"])
+
+
+def test_the_projects_are_read_inside_every_range_and_tokens_are_not_summed() -> None:
+    store = _Store()
+    report = _pass(store, range_size=1).run(PRINCIPAL)
+    assert report.counts["ranges"] == 4 == store.projects_read  # the 4th finds the end
+    assert (report.counts["tokens"], report.counts["tokens_ambiguous"]) == (1, 0)
 
 
 def test_a_vanished_link_is_deleted_and_a_changed_one_updated() -> None:
@@ -233,22 +292,100 @@ def test_rows_of_a_method_the_pass_does_not_own_are_never_touched() -> None:
 
 
 def test_a_failure_reports_its_stage_and_error_class_never_its_message() -> None:
+    stopped = _pass(_Store(fail="cursor")).run(PRINCIPAL)
+    assert (stopped.counts, stopped.stage, stopped.error) == (
+        {"run_failed": 1},
+        "cursor",
+        "OperationalError",
+    )
+    skipped = _pass(_Store(fail="range")).run(PRINCIPAL)
+    assert skipped.counts["run_failed"] == 1
+    assert (skipped.stage, skipped.error) == ("skip", "QueryCanceled")
     tokens = _pass(_Store(fail="tokens")).run(PRINCIPAL)
-    assert (tokens.counts, tokens.stage, tokens.error) == ({"run_failed": 1}, "tokens", "KeyError")
-    ranged = _pass(_Store(fail="range")).run(PRINCIPAL)
-    assert ranged.counts["run_failed"] == 1
-    assert (ranged.stage, ranged.error) == ("range", "QueryCanceled")
+    assert (tokens.stage, tokens.error) == ("range", "KeyError")
+    assert tokens.counts["ranges_failed"] == 1 and "run_failed" not in tokens.counts
 
 
-def test_a_failed_range_is_retried_by_the_next_pass() -> None:
-    store = _Store()
-    links = _pass(store, range_size=2)
-    store.fail = "range"
-    assert links.run(PRINCIPAL).error == "QueryCanceled"
-    store.fail = None
-    report = links.run(PRINCIPAL)
-    assert report.counts["messages_examined"] == 3
+def test_a_failing_range_is_skipped_and_the_later_ranges_still_examined() -> None:
+    store = _Store(messages=_corpus(), fail_on="m005")
+    report = _pass(store, max_messages=1000, range_size=4).run(PRINCIPAL)
+    assert (report.stage, report.error) == ("range", "ForeignKeyViolation")
+    assert report.counts["ranges_failed"] == 1
+    assert report.counts["messages_skipped"] == 4
+    assert report.counts["messages_examined"] == len(_corpus())
     assert report.counts["sweep_completed"] == 1
+    assert "run_failed" not in report.counts
+    skipped = sorted(_corpus())[4:8]
+    assert "m005" in skipped
+    # The ranges after the failing one were written; the failing one rolled back.
+    assert store.chunks.keys() == set(_corpus()) - set(skipped)
+    # The next full sweep examines it again.
+    store.fail_on = None
+    again = _pass(store, max_messages=1000, range_size=4).run(PRINCIPAL)
+    assert again.error is None and "ranges_failed" not in again.counts
+    assert store.chunks.keys() == set(_corpus())
+
+
+def test_a_row_the_table_would_refuse_is_dropped_and_counted() -> None:
+    store = _Store()
+    store.evidence = "sig:RE N302602 pay app"
+    report = _pass(store).run(PRINCIPAL)
+    assert report.counts["links_invalid"] == 1
+    assert ("m1", A, "title_rule") not in store.rows
+    assert ("m1", A, "number_subject") in store.rows
+    assert report.error is None
+
+
+class _Passes:
+    def __init__(self, reports: list[MailProjectLinkReport]) -> None:
+        self.reports = reports
+
+    def run(self, principal_id: str) -> MailProjectLinkReport:
+        return self.reports.pop(0)
+
+
+def _cli_run(monkeypatch: pytest.MonkeyPatch, reports: list[MailProjectLinkReport]) -> object:
+    monkeypatch.setattr(cli, "mail_project_link_pass", lambda *_: _Passes(reports))
+    return cli._run(None, None, PRINCIPAL)  # type: ignore[arg-type]
+
+
+def test_cli_run_sums_work_but_keeps_the_last_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+    outcome = _cli_run(
+        monkeypatch,
+        [
+            MailProjectLinkReport({"tokens": 4, "tokens_ambiguous": 1, "inserted": 2}),
+            MailProjectLinkReport(
+                {"tokens": 5, "tokens_ambiguous": 0, "inserted": 3, "sweep_completed": 1}
+            ),
+        ],
+    )
+    assert outcome == {
+        "counts": {"inserted": 5, "sweep_completed": 1, "tokens": 5, "tokens_ambiguous": 0}
+    }
+
+
+def test_cli_run_without_a_completed_sweep_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "MAX_RUN_PASSES", 2)
+    outcome = _cli_run(
+        monkeypatch, [MailProjectLinkReport({"inserted": 1}), MailProjectLinkReport({})]
+    )
+    assert outcome == {"counts": {"inserted": 1}, "stage": "run", "error": "sweep_incomplete"}
+
+
+def test_cli_run_reports_skipped_ranges(monkeypatch: pytest.MonkeyPatch) -> None:
+    outcome = _cli_run(
+        monkeypatch,
+        [
+            MailProjectLinkReport(
+                {"ranges_failed": 1, "sweep_completed": 1}, stage="range", error="QueryCanceled"
+            )
+        ],
+    )
+    assert outcome == {
+        "counts": {"ranges_failed": 1, "sweep_completed": 1},
+        "stage": "range",
+        "error": "QueryCanceled",
+    }
 
 
 def test_the_step_logs_the_stage_and_error_class(capsys: pytest.CaptureFixture[str]) -> None:

@@ -566,8 +566,9 @@ STACKED_ABOVE: Final[frozenset[str]] = frozenset(
         "project_document_mirror_receipt_rows",
         "project_document_mirror_observations",
         "project_document_mirror_bindings",
-        # WP-MPL stacks the mail project links.
+        # WP-MPL stacks the mail project links and their sweep cursor.
         "communication_project_links",
+        "communication_project_link_cursors",
     }
 )
 

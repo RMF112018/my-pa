@@ -23,7 +23,9 @@ def test_owner_store_migration_registers_storage_without_erasing_history(
 ) -> None:
     config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
     revisions = ScriptDirectory.from_config(config)
-    assert revisions.get_current_head() == REVISION
+    # A later revision may sit on top; the chain itself is what is pinned.
+    chain = {r.revision for r in revisions.walk_revisions()}
+    assert REVISION in chain
     successor = revisions.get_revision(REVISION)
     assert successor is not None and successor.down_revision == PARENT
 

@@ -179,6 +179,10 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # the same shape: `_mine` or `partition_criterion`, joins through
         # `matching_partition_criterion`, inserts through `principal_bound_values`.
         "infrastructure/persistence/project_document_classification.py",
+        # WP-PDI-12's CONTENT writer records and reads, in the same shape: `_mine` or
+        # `partition_criterion`, joins through `matching_partition_criterion`,
+        # inserts through `principal_bound_values`.
+        "infrastructure/persistence/project_document_content_writer.py",
         # WP-ELR-3a's proposal pass reads: every SELECT through `principal_scoped`
         # (both sides of the party/constraint and attendee/meeting joins, each
         # join also `matching_partition_criterion`); it inserts nothing itself
@@ -616,6 +620,16 @@ STATEMENT_LEVEL: Final = frozenset(
 #: modules is reached only through an application path that has already resolved
 #: the Principal, which is the same argument the `QUARANTINED` entries make.
 PER_MODULE_ONLY: Final = {
+    "infrastructure/persistence/project_document_content_writer.py": (
+        "WP-PDI-12: every SELECT, UPDATE and DELETE over a writer, catalog, mirror, extraction "
+        "or classification table composes `partition_criterion`, through the inherited `_mine` "
+        "helper (which also names the project) or directly for the Principal's claimed "
+        "projects; every join (heads, admissions, objects, states, bindings, roots, "
+        "observations, extraction and classification jobs) adds "
+        "`matching_partition_criterion`; every INSERT is stamped through "
+        "`principal_bound_values`, and each `ON CONFLICT` target includes `principal_id`. "
+        "Per module because the predicate is composed by local helpers."
+    ),
     "infrastructure/persistence/project_document_classification.py": (
         "WP-PDI-11: every SELECT, UPDATE and DELETE over a classification, extraction, mirror, "
         "catalog or entity table composes `partition_criterion`, through the inherited `_mine` "

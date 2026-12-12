@@ -594,8 +594,8 @@ def test_runtime_metadata_matches_the_revision(disposable_database: str, engine:
                     continue
                 assert migrated[table][kind] == declared[table][kind], (table, kind)
             assert migrated[table]["constraints"], table
-        # WP-RMNB (`c4a8e2f7d913`) widens the version cause CHECK by one cause; every
-        # other constraint of the table is this revision's exactly.
+        # WP-RMNB (`c4a8e2f7d913`) and WP-PDI-12 (`9c2e7a4d1b58`) each widen the
+        # version cause CHECK by one cause; every other constraint is this revision's.
         cause = "a_file_version_cause_is_known"
         versions_head = dict(migrated["file_workspace_versions"]["constraints"])
         versions_runtime = dict(declared["file_workspace_versions"]["constraints"])
@@ -604,7 +604,8 @@ def test_runtime_metadata_matches_the_revision(disposable_database: str, engine:
         }
         assert versions_runtime[cause] == versions_head[cause].replace(
             "'files.write_text'::text]",
-            "'files.write_text'::text, 'meeting_notebooks.nas_copy'::text]",
+            "'files.write_text'::text, 'meeting_notebooks.nas_copy'::text, "
+            "'project_documents.content_pointer'::text]",
         )
         head, runtime = _checks(engine), _checks(engine, parity)
         assert (

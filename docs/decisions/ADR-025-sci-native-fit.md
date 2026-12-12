@@ -1,0 +1,113 @@
+# ADR-025: Strategic Construction Intelligence native fit
+
+- **Status:** Accepted 2026-12-12 by owner delegation (the owner told claude-5b on 2026-12-12 to resolve the WP01 decision items in the most effective manner). Written by SCI-WP01 under the owner's SCI engineering authorization of 2026-12-12 (SCI-PLAT v1.0.0 with the v1.0.1 amendment, checkpoint SCI-CP002). Acceptance covers the design only: it does not authorize a migration apply, a deploy, a grant, a switch or any production step.
+- **Decision date:** 2026-12-12
+- **Repository basis:** `origin/main` `224921489` (WP-PDI-10, #456). The Alembic head in `tests/pins.json` is `6a1d0c3e9b47`, with 167 revisions and data profile `chatllm-data-v36`. Open PR #457 (`integ/20261212-4`, head `45eb90a6b`) stacks `bc08c11179a0` → `5d3a9c7e1b42` → `8e4b2d7c1f35` on that head. Codex-LMO's reviewed overlay `2b90b55ba8a4` sits on `8e4b2d7c1f35`. ADR-025 was checked as unallocated on `main` and on every remote branch at that commit.
+- **Scope:** how SCI represents a stable strategic situation, its immutable revisions, candidate and accepted relations, human disposition, review and outcome history, idempotency, the atomic fence before commit and before serve, point-in-time reads, and scoped retrieval. For each concern it states what native contract SCI **reuses** or what **narrow additive extension** it needs, with the reason the native contract is not enough. The companion integration map is [`docs/plans/sci/SCI-WP01-integration-map.md`](../plans/sci/SCI-WP01-integration-map.md). The requirement trace is [`docs/plans/sci/SCI-requirements-traceability-stub.md`](../plans/sci/SCI-requirements-traceability-stub.md).
+- **Normative inputs (cited by identifier, not copied):** SCI-R001 to R004, R014 to R023, R042 and R050 to R058, and the amendment findings SCI-SR-F001, F002, F003, F004/F011, F005, F006, F007 and F018. They live in the feature folder `SDCR/30-Features/Strategic Construction Intelligence/` in the `mcp` files workspace.
+
+## Context
+
+SCI has to keep one continuing *question* (a decision opportunity, a risk to an outcome, or a conflict) stable across many source versions. It has to show that question on every existing surface, record what a human decided about each revision, and never treat an inferred link or a human advisory review as external approval. The repository already has several partial owners of these ideas:
+
+- **ADR-007 continuity** (`knowledge.situations`, `frames`, `traces`, `projects`, `project_situations`, `pulse_items`). Situations carry `principal_id`, a mutable `state`, and free-form `object_refs`. Frames are mutable (`state = current`, `updated_at`). Pulse is accepted-only, and the schema, the domain and the query all enforce it.
+- **ADR-015 lineage.** An Issue is a `kind = issue_workstream` Situation with `version` compare-and-swap and an append-only `issue_revisions` ledger (title, description and state only). Associations are immutable `record_links` roots with `record_link_revisions`, revision-owned evidence and a rebuildable `record_link_heads`. `records.associations.assert` is an open write recorded as `client_identified`, never accepted-grade, and its evidence anchors are limited to Meeting note versions, Capture versions and legacy Capture roots (F018). The relation families are closed: Situation, Meeting, note version, Task, Commitment, Constraint, Capture version and the six Schedule families.
+- **ADR-006 and the canonical Review surface.** `review.list` and `review.decide` page across every composed subject kind (Capture, entity proposals, Knowledge Assertions). Each plane owns its own proposal and decision tables, as the entity proposal pattern shows: `entity_proposals` plus `entity_proposal_review_decisions`, with `UNIQUE (review_case_id, sequence)` for concurrent reviewers. Accepting records reviewed intent and writes no record. A separate apply pass, behind its own switch, does any native write.
+- **ADR-010 report plane.** Immutable `intelligence_artifacts` in cycle runs, with heads keyed by (Principal, cycle, stage, kind, focus area, source lane). Built-in kinds feed the Daily Briefing. Client kinds are standalone, and nothing consumes them. A recorded open risk: a commit validates and then writes, not as one serialized step.
+- **The report library** (`report_roots`, `report_versions`, `report_associations`, `report_receipts`). Stable roots, immutable numbered versions, expected-version CAS, idempotency receipts, version-bound associations, holds and retention.
+- **Native product records** (`tasks`, `commitments`, `constraints`, and a `decisions` table that no capability exposes). Native explicit schedule logic (`schedule_p6_*`, scenario versions, `run_cpm`).
+- **ADR-024 project reports.** Append-only, rebuildable derivations with `derived_at` and `supersedes_derivation_id`, binding revisions with `recorded_at`, and current reads only through `project_report_current_derivations`. An architecture guard enforces that last rule.
+- **Retrieval.** `knowledge.semantic_search` admits each source kind by its read grant, prefilters on project and entity before scoring, and rebuilds snippets from the *current* source version, dropping stale hits.
+- **The cycles worker plane** (`apps/worker.py`, `cycle_scheduler`). Interval, slot and daily steps, each with its own advisory lock. The Record Event feed (`record_events`, 24 canonical families) is the native committed-change watermark.
+
+## Decision
+
+Each item says **REUSE** (with the exact native table, service or file) or **EXTEND** (narrow and additive, with the proof that the native contract is insufficient).
+
+1. **Stable situation identity: REUSE the canonical encoding, EXTEND with a derived root (see decision 4).** An SCI situation's identity is the Principal plus a canonical identity document: `{schema_version, question_family, scope: [sorted typed scope refs], roots: [sorted typed native root IDs]}`. It is encoded with ADR-014 decision 6's canonical JSON, the same encoding ADR-015 decision 4 uses for `normalized_identity`, and hashed with the prefix `b"sci-situation-identity-v1\n"`. It never contains a source version, a digest of cited text, subject text or a revision number, so it is stable across source refreshes (SCI-R018). Same native code in two projects means two scope refs, so two identities. An ambiguous match is a candidate, never a merge.
+   - *Why not reuse `knowledge.situations`:* a derived pass would have to insert product-owned Situation rows. ADR-007 makes those product-owned records that `continuity.situations` lists. ADR-015 fixes `kind` at insert and keeps the closed `SituationKind` (`context`, `issue_workstream`). A third kind needs an ADR-015 amendment, a CHECK widening, and exclusion from every existing Situation read. Machine-created rows in a canonical table are the automatic canonical mutation SCI-R016, R017 and R021 forbid.
+   - *Accepted form, REUSE:* when a person adopts an SCI situation as a tracked workstream, they create or choose an Issue through the existing `issues.create` and `issues.memberships.*` or `issues.project_links.*` capabilities, on the human channel. SCI records only the adopted `sit_` reference in a disposition (decision 4). It writes nothing to `situations`, `issue_revisions`, `project_situations` or `record_links` itself.
+   - *Merge and split:* recorded as revisions of the affected roots (actions `merged_into` and `split_from`, with `related_root_id`), only on a human disposition. Prior identities and their dispositions stay readable (SCI-R018, F003).
+
+2. **Candidate and accepted relations: REUSE the ADR-015 ledger for accepted links in supported families. Keep inferred relations inside SCI revisions as hypothetical only.**
+   - A relation contributes to a *qualified* consequence only when it is one of these (F001):
+     - (a) a native explicit edge at its own source authority: P6 or scenario relationships through `schedule_p6_relationships.list` and `schedule_scenario_versions.relationships`, or the ADR-015 `native_virtual` edges;
+     - (b) an ADR-015 link whose head revision is `user_confirmed`, with exact-version evidence;
+     - (c) an SCI relation pinned to exact source versions, carried in a revision that has an authorized human disposition. A later source version invalidates it (decision 6).
+   - L/F-inferred and subject-only relations (for example an RFI sharing a subject) stay `unreviewed`. They may only feed an explicitly hypothetical option, never accepted-only Pulse or a current approved consequence.
+   - **SCI never calls `records.associations.assert` from a derived pass.** It is a described WRITE that records `client_identified`. It is not a source anchor or an approval, and it cannot anchor report rows, communications, PDI documents or RFIs (F018). For those families SCI cites the source through WP-CITE (`records.cite`, `src/my_pa/application/citations.py`) and through the source-specific reads (`project_reports.record_history`, `communications.read`, `project_documents.read`).
+   - *Why not widen `record_links` now:* a new family needs an ADR-015 amendment, a migration widening its CHECKs, and tests (ADR-015 decision 6). SCI's need is evidence and review of a *derived revision*, not a new canonical association. Widening stays open as a later, separate amendment if WP03 shows a qualified relation must outlive the revision it was reviewed in.
+
+3. **Human disposition vs external authority: REUSE the ADR-006 and ADR-015 rule. Record no external approval.** An SCI disposition (accept-as-advisory, reject, defer, contest, needs-evidence, adopt-as-Issue, record-decision-statement, record-outcome-label) is product-owned reviewed intent, like an entity proposal acceptance. It never writes a Task, Commitment, Constraint, `decisions` row, schedule baseline, scenario or source. External authority is shown only from source-backed evidence: an operator-approved baseline (ADR-017), an approved source record, or a source document citation. Its epistemic class is `approved_external_decision` only with that evidence (SCI-R016, R017). A model client never disposes. The actor and authority class are server-derived, using `derive_knowledge_review_authority` as ADR-015 decision 7 does, and are never supplied in a request.
+
+4. **Review and outcome history: REUSE the canonical Review surface. EXTEND with one narrow derived SCI situation ledger (specified, not migrated).**
+   - *REUSE:* `review.list` and `review.decide` gain one subject kind, `sci_situation_revision`, composed like the entity proposal and Knowledge Assertion planes in `ApplicationService._review_list` (`src/my_pa/application/service.py`). Review case IDs use the existing `IdKind.REVIEW_CASE`.
+   - *Proof the native contracts are insufficient:*
+     - `issue_revisions` stores only title, description and state, and its closure is operator-attested. It cannot hold an input fence, consequence, window or calculation receipts.
+     - `frames` are mutable (`updated_at`, `state`), so they are not immutable revisions (F003).
+     - `intelligence_artifacts` are keyed to a cycle run and a head coordinate, not to a situation, and client kinds are standalone (ADR-010).
+     - `report_roots` and `report_versions` are the closest fit (stable root, immutable versions, CAS, idempotency, associations, holds), but they have no review or disposition state. They are a user-visible authored library (`reports.list` and `reports.search` would surface every machine revision). Their payload is a document body, not typed fence columns a commit can compare in-transaction.
+     - `entity_proposals` is entity-governance specific (kinds, apply pass, target versions).
+   - *Specified extension* (schema `knowledge`, principal-partitioned, every foreign key principal-composite `ON DELETE RESTRICT`, append-only by `BEFORE UPDATE OR DELETE` and `BEFORE TRUNCATE` refusal triggers, after the ADR-015 decision 10 precedent):
+
+     | Table | Keys | Columns (typed unless stated) | Authority |
+     |---|---|---|---|
+     | `sci_situation_roots` | PK `situation_root_id` (new IdKind prefix, allocated in WP03 through `tests/pins.json`); `UNIQUE (principal_id, identity_digest)`; `UNIQUE (situation_root_id, principal_id)` | `principal_id`, `question_family` (closed token), `identity_digest` (hex), `identity_canonical` (ASCII canonical JSON, checked on insert), `created_at`, `created_by_pass_version` | derived; immutable |
+     | `sci_situation_revisions` | PK `revision_id`; `UNIQUE (principal_id, situation_root_id, revision_no)`; FK root | `revision_no`, `predecessor_revision_no` (CAS: must equal current max), `action` (`detected`, `revised`, `invalidated`, `withdrawn`, `restricted`, `merged_into`, `split_from`), `related_root_id`, `business_state`, `epistemic_class`, `input_fence_digest` (decision 6), `input_fence` (bounded schema-versioned JSONB of typed version tokens, never served), `content_schema_version`, `content` (bounded schema-versioned JSONB: consequence, window, alternatives, calculation receipt refs, coverage; derived advisory, not canonical facts), `as_of_cutoff`, `computed_at`, `recorded_at`, `idempotency_key`, `request_digest`, `review_case_id` | derived advisory; immutable |
+     | `sci_situation_dispositions` | PK `disposition_id`; `UNIQUE (review_case_id, sequence)`; FK revision | `sequence`, `kind` (`review`, `decision_statement`, `action_statement`, `outcome_label`, `adopt_issue`, `merge`, `split`), `disposition`, `expected_revision_no`, `reason`, `adopted_situation_id` (an existing `sit_` Issue, nullable), bounded schema-versioned `label` (outcome, censoring, evidence refs), `authority_class` and `decision_channel` (server-derived), `decided_at`, `idempotency_key`, `request_digest` | product-owned reviewed intent; immutable; not external approval |
+
+   - *Head:* computed by `max(revision_no)` per root under the unique index. There is no head table, because nothing needs one until WP07 measures a read cost.
+   - *Retention:* rows are never deleted by application code. A revocation is a visibility filter at read and fence time, plus a `restricted` revision. It is never a deletion.
+   - *Rebuild:* re-derivation appends new revisions and never rewrites one. Dispositions are never rebuilt (SCI-R023).
+   - *Rollback:* a default-off switch (proposed name `MY_PA_SCI_ENABLED`) withholds every SCI read and write. The downgrade refuses with `restrict_violation` while any row exists (ADR-015 decision 13 precedent).
+   - *Backfill:* none. No migration is written in WP01.
+   - *Alternatives rejected:* a new Situation kind (decision 1), widening `record_links` (decision 2), a report-library host (above), a separate canonical approval store (forbidden by SCI-R017 and F003), and a graph or vector store (AGENTS.md section 2).
+
+5. **Expected revision and idempotency: REUSE the repository pattern.** Every SCI write (revision append, disposition) carries `idempotency_key` scoped to `(principal_id, capability, key)` with a request digest, after ADR-015 decision 11 and `meeting_write_requests`. The same key with the same digest returns the recorded receipt (`replayed: true`) and writes nothing. The same key with a different digest is `conflict`. A disposition carries `expected_revision_no`. A stale value is `conflict` with a safe re-read, and a prior review is never carried onto a newer revision silently (SCI-R020, R021). Two reviewers racing on one case are serialized by `UNIQUE (review_case_id, sequence)`, as `entity_proposal_review_decisions` are.
+
+6. **Atomic fence before commit and before serve: EXTEND, scoped to SCI only.** The input fence of a revision lists every input head as a typed version token, then digests it. Fence families and their native head tokens:
+   - **report derivations:** `derivation_id` in `project_report_current_derivations` per (snapshot, family);
+   - **binding revisions:** `binding_revision_id`;
+   - **schedule:** `schedule_series.current` publication;
+   - **PDI:** current version head;
+   - **mail:** message version;
+   - **native families:** `record_events` sequence for Task, Commitment, Constraint, Project, Meeting, Entity and Capture;
+   - **lineage:** the head revision of each used link, and the Issue `version`;
+   - **dependencies:** the revision numbers of the SCI situations it depends on;
+   - **policy:** the policy revision (settings switch state, served capability set, data profile version), the calendar, and the calculation, model and adapter versions.
+   - *Before commit:* inside the commit transaction the writer re-reads those heads with `FOR SHARE` locks in a fixed order (ADR-015 decision 9). If any token differs, it aborts with `conflict` (stale input) and leaves the root for re-evaluation.
+   - *Before serve:* every read re-checks the caller's current authorization (the ordinary `ApplicationService` path) and compares the stored fence with the current heads. A stale revision is served only as `stale` with its reason, or withheld, never as current. A denied input withholds the revision without revealing IDs or counts (F010).
+   - This closes SCI's own validate-then-commit race. It does **not** redesign the ADR-010 open risk for other report commits (F004).
+
+7. **As-known-at and point-in-time: REUSE native history where it exists, EXTEND with per-family adapters, otherwise `HISTORICAL_VERSION_UNAVAILABLE`.** Each source adapter declares its current and historical capabilities separately (F002). The current semantics of every native read stay unchanged.
+   - **Project reports:** a *new, separate* historical adapter. It selects, per snapshot, the derivation chain member whose `derived_at` is at or before the cutoff and the binding revision whose `recorded_at` is at or before the cutoff. Snapshot availability comes from first-seen or admission time. `project_reports.query` keeps selecting current derivations, even for an older snapshot. Because `tests/architecture/test_project_report_reads_use_current_derivations.py` keeps the current read module off the derivations table, the adapter lives in its own module, with its own guard entry, agreed with the report owner.
+   - **Lineage:** REUSE ADR-015 S3 `known_at` reads (commit marks, `issue_revisions.commit_seq`).
+   - **Meeting notes and Capture:** REUSE the immutable versions with `recorded_at`.
+   - **Schedule:** REUSE immutable publications and their admission time. `schedule_series.current` is current-only.
+   - **Communications and PDI:** WP02 maps the admission clock. Until it does, they answer `HISTORICAL_VERSION_UNAVAILABLE`, and a PDI version selector is not a cutoff proof.
+   - **Semantic retrieval:** current-only, because snippets are rebuilt from the current version and stale hits are dropped. Historical retrieval is `HISTORICAL_VERSION_UNAVAILABLE`, never current-index-filtered-by-date.
+   - Current authorization is enforced on every historical view.
+
+8. **Scoped retrieval before scoring: REUSE `knowledge.semantic_search` and the exact native reads.** Eligibility (Principal, per-kind read grant, project prefilter, entity `EXISTS` prefilter) is already applied before scoring in `src/my_pa/application/semantic_search.py` and `src/my_pa/infrastructure/persistence/embedding_chunks.py`. SCI adds no unscoped fallback and no post-filter top-k. Project-null evidence is recovered only as reviewed candidate attribution. WP-MPL `communication_project_links` (PR #457) is the native candidate source for mail, and a candidate link is never a scope grant. There is no pgvector, ANN index or new store without a WP07 measurement (AGENTS.md section 2, F016).
+
+9. **Delivery seam: REUSE existing surfaces through one shared typed read. No client report kind, no new report plane, no change to Pulse.** One SCI read service (logical name `sci.situations.read` / `.list`; capability names allocated in WP09 and WP10 through the normal vocabulary and pins) is consumed by the daily brief producers, the standup pack, meeting prep and `context.prepare`, interactive MCP, and the web/BFF. The integration map has the per-surface seam. A backend-committed built-in `collector_candidates` artifact on the `my_pa` source lane is the only permitted push path into the brief. It needs owner approval as a new scheduled behavior. `pulse_items` is never written or widened.
+
+10. **Worker boundary: REUSE the cycles plane.** The SCI pass is one more default-off `IntervalStep` in `apps/worker.py` with its own advisory lock (`cycle_scheduler.advisory_lock_key`). It reads the `record_events` watermark and the per-source change reads (`project_documents.changes`, `schedule_changes.list`, report derivations, mail ingestion runs). There is no new daemon, queue or lease table unless WP10 measures a need.
+
+11. **Source admission and authority registry (SCI-R004): REUSE.** The adapter inventory is a code-level catalog of typed adapters over the existing ingestion lifecycles (ADR-022 and ADR-024 ingest sources, snapshots and runs, PDI admission, schedule import). It has no table and no crawl. An unadmitted file is a discovery candidate only.
+
+## Consequences
+
+- No new table is required for WP01, WP02's first slice or WP04. WP03 needs exactly the three-table derived ledger above. It is justified by the specific gaps listed, and it waits on owner acceptance and a migration parent.
+- The Issue stays the single canonical "workstream" object. SCI situations are advisory, stable and reviewable. They become canonical only through a human adopting them as an Issue.
+- Qualified consequences depend on accepted or native edges. Most early cross-domain relations will be hypothetical until people review them. That is intended (F001).
+- Historical replay is honest per family. Several families answer `HISTORICAL_VERSION_UNAVAILABLE` until WP02 maps their clocks.
+- The fence makes stale SCI output fail closed, at the cost of re-reading input heads on every commit and serve. WP10 measures that cost.
+
+## Supersession
+
+This ADR supersedes nothing. ADR-003, ADR-006, ADR-007, ADR-010, ADR-014, ADR-015, ADR-017, ADR-022 and ADR-024 are unchanged; SCI composes them. A later need to widen the ADR-015 taxonomy, add a Situation kind, change the ADR-010 consumption rules or alter Pulse needs an amendment to that ADR, not to this one.
+
+## Implementation status
+
+Documents only (SCI-WP01, branch `feat/sci-wp01-native-fit`): this ADR, the integration map and the traceability stub. Nothing is implemented, migrated, granted, enabled or deployed. The decision 4 ledger, the decision 6 fence, the decision 7 adapters and the decision 9 read are specified for WP02, WP03, WP07, WP09, WP10 and WP11.

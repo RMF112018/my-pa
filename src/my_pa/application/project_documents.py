@@ -367,6 +367,12 @@ class ProjectDocumentStore(Protocol):
 
     def presence_counts(self, principal_id: str, project_id: str) -> dict[str, int]: ...
 
+    def content_writer_claimed(self, principal_id: str, project_id: str) -> bool: ...
+
+
+#: A promotion policy (WP-PDI-12): evaluated inside the activation transaction,
+#: after the head lock and before the head moves; a code refuses the promotion.
+type PromotionPolicy = Callable[[ProjectDocumentStore], str | None]
 
 type Sessions = Callable[[], AbstractContextManager[ProjectDocumentStore]]
 
@@ -627,8 +633,14 @@ class ProjectDocumentAdmission:
         with self._sessions() as session:
             for registration in session.registrations(principal_id):
                 states = session.kind_states(principal_id, registration.project_id)
+                # A project whose CONTENT head the native writer owns (WP-PDI-12) is
+                # admitted only by that writer, right after its own readback.
+                owned = session.content_writer_claimed(principal_id, registration.project_id)
                 for kind in KIND_ORDER:
                     state = states.get(kind)
+                    if kind is PublicationKind.CONTENT and owned:
+                        counts["content_writer_owned"] += 1
+                        continue
                     if state is not None and state.enabled:
                         units.append((registration, kind, state))
         for number, (registration, kind, state) in enumerate(units):
@@ -787,7 +799,70 @@ class ProjectDocumentAdmission:
             )
         return "failed"
 
-    def _admit(self, unit: _Unit, entry: FileWorkspaceEntry, active: str | None) -> str:
+    def admit_written(
+        self,
+        principal_id: str,
+        project_id: str,
+        *,
+        pointer_version: str,
+        policy: PromotionPolicy,
+    ) -> str:
+        """Admit a CONTENT pointer its single writer has just committed and read back.
+
+        WP-PDI-12 (PDI-PLAT-23): the writer's own readback is the stability
+        evidence, so only the two-poll rule is skipped; every other WP-PDI-2
+        rule (registry, pointer, envelope, chain, objects, head CAS, the pointer
+        recheck) applies unchanged and atomically. `policy` re-verifies the
+        local binding and the writer's claim inside the activation transaction;
+        a code refuses the promotion and nothing is admitted. The pointer must
+        still be at `pointer_version`, else `pointer_moved`. The chain from the
+        head to the pointer is admitted whole or not at all: a chain the pass
+        budgets would admit only a prefix of is refused `chain_too_large`
+        (the policy checks the state the whole chain makes current). Failures
+        are recorded with backoff like a pass's; the outcome is returned.
+        """
+        now = self._clock()
+        with self._sessions() as session:
+            registration = session.registration(principal_id, project_id)
+            states = {} if registration is None else session.kind_states(principal_id, project_id)
+        state = states.get(PublicationKind.CONTENT)
+        if registration is None or state is None or not state.enabled:
+            raise RegistrationRefusedError("content_not_enabled")
+        try:
+            store = self._stores(registration.workspace_id)
+        except LookupError:
+            raise RegistrationRefusedError("workspace_unavailable") from None
+        unit = _Unit(principal_id, registration, PublicationKind.CONTENT, state, store, now)
+        entry: FileWorkspaceEntry | None = None
+        try:
+            try:
+                entry = store.stat(unit.pointer_path)
+            except (FilesRefusal, FilesDomainError, FileWorkspaceUnavailableError):
+                raise _UnitFailureError("pointer_unavailable") from None
+            if entry.version != pointer_version:
+                return "pointer_moved"
+            if entry.kind is not EntryKind.FILE or entry.size is None:
+                raise _UnitFailureError("pointer_unsafe")
+            if entry.size > MAX_POINTER_BYTES:
+                raise _UnitFailureError("pointer_too_large")
+            with self._sessions() as session:
+                head = session.head(principal_id, project_id, PublicationKind.CONTENT)
+            active = None if head is None else head.active_publication_id
+            return self._admit(unit, entry, active, policy=policy, whole=True)
+        except _UnitFailureError as failure:
+            return self._fail_unit(
+                principal_id, registration, unit.kind, state, failure, entry, now
+            )
+
+    def _admit(
+        self,
+        unit: _Unit,
+        entry: FileWorkspaceEntry,
+        active: str | None,
+        *,
+        policy: PromotionPolicy | None = None,
+        whole: bool = False,
+    ) -> str:
         registry, registry_bytes = self._registry(unit)
         _, pointer_bytes = self._read(
             unit.store, unit.pointer_path, MAX_POINTER_BYTES, entry, unit=unit
@@ -844,6 +919,10 @@ class ProjectDocumentAdmission:
                     plans, partial = self._content_plan(
                         unit, registry, registry_bytes, pointer, active
                     )
+                    if partial and whole:
+                        # The policy replays the whole chain; activating only a
+                        # prefix of it would promote a state it never checked.
+                        raise _UnitFailureError("chain_too_large")
                 else:
                     generations = self._validate(unit, registry, registry_bytes, pointer)
             except _UnitFailureError as failure:
@@ -864,6 +943,15 @@ class ProjectDocumentAdmission:
                 except _UnitFailureError as failure:
                     raise _UnitFailureError(failure.code, pointer.publication_id) from None
                 admission_id = existing.admission_id if existing is not None else stored[-1]
+                bound = session
+
+                def recheck() -> bool:
+                    if policy is not None:
+                        refused = policy(bound)
+                        if refused is not None:
+                            raise _UnitFailureError(refused, pointer.publication_id)
+                    return self._unmoved(unit, entry)
+
                 outcome = session.activate(
                     unit.principal,
                     unit.project_id,
@@ -871,7 +959,7 @@ class ProjectDocumentAdmission:
                     admission_id,
                     expected_previous=active,
                     pointer=ref,
-                    recheck=lambda: self._unmoved(unit, entry),
+                    recheck=recheck,
                     now=unit.now,
                     chain=tuple(stored) if unit.kind is PublicationKind.CONTENT else (),
                     partial=partial,

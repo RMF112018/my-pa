@@ -806,3 +806,139 @@ Rollback: switch the model stage off (deterministic results stay; content
 documents wait as `not_requested`), or the whole step off (queued work stays).
 Reads then serve only what is recorded and still current. The downgrade refuses
 (`restrict_violation`) while any job exists.
+
+## 10. Native CONTENT writer and admission (WP-PDI-12)
+
+A bounded pass on the cycles plane publishes **PDI-PUB v1.0.0 CONTENT** from
+verified NAS mirror versions (PLAT-23, plan row NAS-05) and admits each
+generation at once through the unchanged WP-PDI-2 rules. It runs only for
+projects the operator has **claimed** (`enable`): the claim states that My PA
+is the single writer of that project's CONTENT head. While claimed, the
+WP-PDI-2 admission pass leaves the project's CONTENT kind to the writer
+(`content_writer_owned`). Its records live in
+`knowledge.project_document_content_writer_{states,items,generations}`
+(revision `9c2e7a4d1b58`).
+
+**Inputs, never re-derived.** An item is eligible when it is current in the
+active INDEX (not withheld), its mirror binding is `verified` at that eTag,
+the bound observation is `hashed` with the same SHA-256 under an enabled root,
+and its WP-PDI-10 extraction job of those bytes holds staged passages under a
+current profile. The eligible WP-PDI-11 classification of the same bytes is
+mapped when the wire can carry it: a `local_model` document type with passage
+evidence → `content_llm`; a `path_metadata` type → `path_fallback` (no path on
+the wire); lexical-only stays native. A retry rebuilds from staged rows only:
+no re-sync, re-extraction or re-classification. Unbound, candidate, conflicted
+or revoked versions, and versions with no staged text, are never published.
+
+**Object layout** (synthetic example, project `T000001`):
+
+```text
+<root>/CONTENT/manifest.json                                   pointer (CAS, last)
+<root>/CONTENT/PUBLICATIONS/cnt_3a6e…/publication.json          envelope (after all objects)
+<root>/CONTENT/PUBLICATIONS/cnt_3a6e…/content-delta.jsonl        upsert / invalidate rows
+<root>/CONTENT/PUBLICATIONS/cnt_3a6e…/registry.json              registry copy
+<root>/CONTENT/LIBRARIES/Shared/S-1/v_3e9c…/metadata.json        pdi-content-object-v1
+<root>/CONTENT/LIBRARIES/Shared/S-1/v_3e9c…/passages.jsonl.gz    deterministic gzip (mtime 0)
+<root>/CONTENT/LIBRARIES/Shared/S-1/v_3e9c…/classification.json  only when mappable
+```
+
+`version_key`, `payload_sha256`, the folder and the `cnt_` id are the
+consumer's own formulas; the envelope's `producer.name` is
+`my-pa-native-content`, `source.observation_basis`
+`native_verified_mirror_binding`; dependencies are the active `idx_` and the
+predecessor `cnt_`. Coverage is the extraction's, `partial` with a
+`truncated:` gap when text was cut.
+
+**Commit and admission.** Under the files workspace lock: objects create-only
+(an equal existing file is reused; any other is `object_conflict`) with digest
+readback; delta and registry copy; the envelope last; then the pointer
+compare-and-swap against the version read at the start of the pass (create
+when absent, else replace with `expected_version`, preserving the preimage as
+a `project_documents.content_pointer` file version); then a byte-exact pointer
+readback. Admission follows at once (`admit_written`): every WP-PDI-2 rule,
+and inside the activation transaction the writer claim, head ownership and,
+for every object that becomes valid and is still current, a `verified`
+binding over the same bytes (rows locked `FOR SHARE`). A refusal admits
+nothing; the last good head stays.
+
+**Invalidation.** A valid object of ours whose exact version is still current
+but whose binding no longer verifies those bytes is invalidated at the next
+pass (`binding_<status>`, `binding_bytes_changed`); a rebuild of the same
+version and profile invalidates its predecessor (`superseded_by_rebuild`).
+Neither reason withholds the item. A version change is immediate at read time
+(the eTag guard); `withhold` stays the immediate revocation path.
+
+**Recovery.** A pointer committed but not admitted (crash) is admitted first
+on the next pass. Only when the writer's own binding policy refuses it
+(`binding_changed`) is the next generation written on top, carrying only the
+corrective invalidation rows; the chain is then admitted whole or not at all
+(`chain_too_large` when the admission budgets would reach only a prefix;
+`chain_too_long` past `MY_PA_PDI_ADMISSION_CONTENT_GENERATIONS_PER_PASS`
+generations). Any other refusal of the recovery stops the pass with that code
+and backs off; nothing is stacked. Generation records the chain no longer
+reaches (staged, or committed/refused off the chain) are forgotten; their
+immutable files are reused byte-identically by the retry, including the
+envelope. Objects are written outside the workspace lock; only the envelope and
+the pointer compare-and-swap hold it.
+
+**Row cap.** A generation carries at most 5000 delta rows (the consumer refuses
+over 10 000): invalidations first, the rest on the next pass (`rows_deferred`).
+
+**Readback mismatch.** The pointer is not restored: the bytes found are not the
+ones written and may be another writer's. The generation stays `committed` with
+`failure_code = readback_mismatch`; the next pass re-reads and validates the
+pointer whole before admitting anything.
+
+**Refusal codes.** `ownership_conflict` (a pointer or head another producer
+wrote: nothing is written; adopting it is an operator decision),
+`pointer_conflict`, `object_conflict`, `readback_mismatch`,
+`workspace_not_approved` (not `MY_PA_PDI_CONTENT_WRITER_WORKSPACE_ID`),
+`workspace_not_writable` (not `direct`), `content_root_is_mirror`,
+`registry_changed`, `index_not_admitted`, `content_not_enabled`,
+`binding_changed`, `chain_too_large`, `chain_too_long`, `publication_too_large`,
+`internal_error`. Each backs off (interval doubling to 24 h). A project another
+pass holds a live lease on is skipped (`lease_held`); an expired lease is taken
+over (`lease_recovered`). `published_pointer_advanced` and `recovered_*`
+progress outcomes are not failures.
+
+### Settings (default off)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MY_PA_PDI_CONTENT_WRITER_ENABLED` | `false` | Run the pass on the cycles plane |
+| `MY_PA_PDI_CONTENT_WRITER_SECONDS` | `900` | Interval (60..86400); also the backoff base |
+| `MY_PA_PDI_CONTENT_WRITER_MAX_DOCUMENTS` | `100` | Objects built per pass (1..2500) |
+| `MY_PA_PDI_CONTENT_WRITER_MAX_BYTES` | `67108864` | Object bytes per pass (1 MiB..1 GiB; at most half `MY_PA_PDI_ADMISSION_MAX_UNIT_BYTES`, refused at composition) |
+| `MY_PA_PDI_CONTENT_WRITER_WORKSPACE_ID` | `mcp` | The only files workspace CONTENT is written to |
+| `MY_PA_PDI_CONTENT_WRITER_MAX_SECONDS` | `120` | Wall clock; no object starts after it |
+
+### Operator CLI
+
+```sh
+X="PYTHONPATH=src python -m my_pa.bootstrap.project_document_content_writer"
+$X status [--project-id prj_...]            # claim, outcome, generations, items, sizes
+$X run-once --dry-run [--project-id prj_...] # build and validate; writes nothing, no lock
+$X run-once --project-id prj_... --expected-database my_pa   # one real pass now
+$X enable  --project-id prj_... --expected-database my_pa    # take the writer claim
+$X disable --project-id prj_... --expected-database my_pa    # release it
+```
+
+One JSON line; refusals `target_mismatch`, `lock_held`, `not_found`,
+`run_failed`. The worker logs one `pdi_content_writer.run` line per pass
+(`published`, `idle`, `recovered`, `item_built`, `items_deferred`,
+`invalidated_*`, `recovery_*`, refusal codes), or `{"run_failed": 1}`.
+
+### Enable and rollback
+
+1. Apply `9c2e7a4d1b58` (operator authority). 2. Confirm the project's CONTENT
+   root is in a `direct` workspace outside every mirror root, and that no other
+   producer writes its `CONTENT/` (else `ownership_conflict`). 3. Enable the
+   CONTENT kind (section 4), `enable` the claim, then `run-once --dry-run`.
+4. `run-once --project-id ... --expected-database ...`, check `status`, then set
+   `MY_PA_PDI_CONTENT_WRITER_ENABLED=true` on the cycles plane and restart.
+
+Rollback: switch the step off, or `disable` the claim (the WP-PDI-2 pass then
+admits the pointer as any producer's). Published generations stay valid and
+admitted; nothing is deleted. Preimages of replaced pointers accumulate in the
+workspace versions store. The downgrade refuses (`restrict_violation`) while
+any writer row or pointer preimage exists.

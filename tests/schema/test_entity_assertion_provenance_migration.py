@@ -476,6 +476,9 @@ def test_downgrading_one_step_removes_exactly_these_two_tables(migrated_engine: 
         "project_document_classification_values",
         "constraint_review_local_grants",
         "constraint_review_advisory_seals",
+        "project_document_content_writer_states",
+        "project_document_content_writer_items",
+        "project_document_content_writer_generations",
     }
     assert {
         "entities",

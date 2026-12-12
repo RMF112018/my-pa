@@ -27141,8 +27141,15 @@ FILE_RECEIPT_CAPABILITIES: Final = frozenset(
 #: The capabilities that replace a file's content, and so preserve a preimage.
 #: WP-RMNB adds `meeting_notebooks.nas_copy`: the cycle step's NAS copy of a
 #: rebuilt notebook preserves the copy it replaces, like a client replace does.
+#: WP-PDI-12 adds `project_documents.content_pointer`: the native CONTENT writer's
+#: compare-and-swap of `CONTENT/manifest.json` preserves the pointer it replaces.
 FILE_VERSION_CAUSES: Final = frozenset(
-    {"files.upload.finalize", "files.write_text", "meeting_notebooks.nas_copy"}
+    {
+        "files.upload.finalize",
+        "files.write_text",
+        "meeting_notebooks.nas_copy",
+        "project_documents.content_pointer",
+    }
 )
 FILE_TRANSFER_KINDS: Final = frozenset({"download", "upload"})
 FILE_TRANSFER_STATES: Final = frozenset({"aborted", "expired", "finalized", "open"})
@@ -28461,6 +28468,107 @@ project_document_classification_values = Table(
     ),
     _is_identifier("principal_id", IdKind.PRINCIPAL),
 )
+
+# --- WP-PDI-12: the native CONTENT writer's durable state (revision 9c2e7a4d1b58) ---
+
+#: Per (Principal, project): the writer claim (the single authorised writer of the
+#: project's CONTENT head), the pass lease, attempts, backoff and last outcome.
+project_document_content_writer_states = Table(
+    "project_document_content_writer_states",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("enabled", Boolean, nullable=False),
+    Column("claimed_at", DateTime(timezone=True), nullable=False),
+    Column("lease_until", DateTime(timezone=True)),
+    Column("attempts", Integer, nullable=False),
+    Column("failures", Integer, nullable=False),
+    Column("next_attempt_at", DateTime(timezone=True)),
+    Column("failure_code", Text),
+    Column("last_pass_at", DateTime(timezone=True)),
+    Column("last_outcome", Text),
+    Column("last_publication_id", Text),
+    Column("last_admitted_publication_id", Text),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id", "project_id", name="project_document_content_writer_states_pkey"
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("project_id", IdKind.PROJECT),
+)
+
+#: One row per build key: the object built for it (or why it could not be built).
+project_document_content_writer_items = Table(
+    "project_document_content_writer_items",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("build_key", Text, nullable=False),
+    Column("library_side", Text, nullable=False),
+    Column("drive_id", Text, nullable=False),
+    Column("item_id", Text, nullable=False),
+    Column("source_etag", Text, nullable=False),
+    Column("sha256", Text, nullable=False),
+    Column("extractor_id", Text, nullable=False),
+    Column("extractor_version", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("reason", Text),
+    Column("attempts", Integer, nullable=False),
+    Column("failures", Integer, nullable=False),
+    Column("next_attempt_at", DateTime(timezone=True)),
+    Column("version_key", Text),
+    Column("verified_utc", DateTime(timezone=True)),
+    Column("web_url", Text),
+    Column("metadata_sha256", Text),
+    Column("object_bytes", BigInteger),
+    Column("passages", Integer),
+    Column("has_classification", Boolean),
+    Column("coverage", Text),
+    Column("build_ms", Integer),
+    Column("publication_id", Text),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id",
+        "project_id",
+        "build_key",
+        name="project_document_content_writer_items_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("project_id", IdKind.PROJECT),
+)
+
+#: Every generation the writer staged, committed and admitted (its own linear chain).
+project_document_content_writer_generations = Table(
+    "project_document_content_writer_generations",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("publication_id", Text, nullable=False),
+    Column("predecessor_publication_id", Text),
+    Column("index_publication_id", Text, nullable=False),
+    Column("state", Text, nullable=False),
+    Column("ops", JSONB, nullable=False),
+    Column("rows", Integer, nullable=False),
+    Column("objects", Integer, nullable=False),
+    Column("bytes", BigInteger, nullable=False),
+    Column("envelope_sha256", Text, nullable=False),
+    Column("pointer_version", Text),
+    Column("failure_code", Text),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("committed_at", DateTime(timezone=True)),
+    Column("admitted_at", DateTime(timezone=True)),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id",
+        "project_id",
+        "publication_id",
+        name="project_document_content_writer_generations_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("project_id", IdKind.PROJECT),
+)
+
 
 #: WP-MPL: which Projects a mail message belongs to, one row per (Principal,
 #: message, Project, method): derived by the mail project link pass

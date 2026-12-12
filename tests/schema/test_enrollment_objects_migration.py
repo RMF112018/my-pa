@@ -541,6 +541,9 @@ TABLES_ABOVE: Final[frozenset[str]] = frozenset(
         # LMO stacks durable admission and completion receipts.
         "local_model_admission_requests",
         "local_model_execution_receipts",
+        # WP-MPL stacks the mail project links and their sweep cursor.
+        "communication_project_links",
+        "communication_project_link_cursors",
     }
 )
 

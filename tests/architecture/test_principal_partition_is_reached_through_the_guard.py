@@ -157,6 +157,11 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # `partition_criterion`, every delete through `partition_criterion`, every
         # insert (the state upsert included) through `principal_bound_values`.
         "infrastructure/persistence/entity_links.py",
+        # WP-MPL's mail project links: every read through `principal_scoped`, the
+        # reused Constraint signal joins through `matching_partition_criterion`,
+        # every UPDATE and DELETE through `partition_criterion`, every insert
+        # through `principal_bound_values`.
+        "infrastructure/persistence/mail_project_links.py",
         # WP-PDI-1's Project Document Intelligence admission catalog: every
         # statement names the project and reaches the partition through the
         # module's `_mine` helper (`partition_criterion`), a `principal_scoped`
@@ -693,6 +698,14 @@ PER_MODULE_ONLY: Final = {
         "Capture lifecycle read goes through `capture_lifecycle_states`, itself scoped. "
         "There is no INSERT, UPDATE or DELETE. Per module because the statements are "
         "built per citable kind by small loaders rather than by one statement builder."
+    ),
+    "infrastructure/persistence/mail_project_links.py": (
+        "WP-MPL: every SELECT composes `principal_scoped` over the table it reads (the "
+        "Projects, the mail and the link table); the title-rule and participant joins are "
+        "the Constraint signal module's own `matching_partition_criterion` expressions; every "
+        "UPDATE and DELETE of the link table `partition_criterion`, every INSERT "
+        "`principal_bound_values`. The chunk rewrite is `embedding_chunks`' own scoped "
+        "statement. Per module because the reused joins are composed in another module."
     ),
     "infrastructure/persistence/meeting_prep.py": (
         "PREPLOOP WP2/WP3: every SELECT composes `principal_scoped` over the prep table it "

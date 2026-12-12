@@ -28338,3 +28338,79 @@ project_document_extraction_passages = Table(
     ),
     _is_identifier("principal_id", IdKind.PRINCIPAL),
 )
+
+
+#: WP-MPL: which Projects a mail message belongs to, one row per (Principal,
+#: message, Project, method): derived by the mail project link pass
+#: (`application.mail_project_links`), deletable and rebuildable, never the source
+#: of truth. `tier` orders confidence (1 strongest; 1..4 deterministic, 8..9
+#: reserved for model suggestions that never decide a chunk's Project). `method`
+#: and `evidence` are shape-checked, not closed sets, so a new method needs only a
+#: rules-version bump; `evidence` is a descriptor (`tok:`, `sig:`, `ppt:`,
+#: `msg:`), never text. The Project is a composite foreign key with `ON DELETE
+#: CASCADE`: a link never holds a Project in place.
+communication_project_links = Table(
+    "communication_project_links",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("message_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("method", Text, nullable=False),
+    Column("tier", SmallInteger, nullable=False),
+    Column("evidence", Text, nullable=False),
+    Column("rules_version", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id",
+        "message_id",
+        "project_id",
+        "method",
+        name="communication_project_links_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("message_id", IdKind.COMMUNICATION_MESSAGE),
+    _is_identifier("project_id", IdKind.PROJECT),
+    CheckConstraint(
+        "method ~ '^[a-z][a-z0-9_]{2,39}$'",
+        name="a_communication_project_link_method_is_shaped",
+    ),
+    CheckConstraint("tier BETWEEN 1 AND 9", name="a_communication_project_link_tier_is_known"),
+    CheckConstraint(
+        "evidence ~ '^[a-z]{2,8}:[A-Za-z0-9_]{1,128}$'",
+        name="a_communication_project_link_evidence_is_a_descriptor",
+    ),
+    CheckConstraint(
+        "rules_version ~ '^[a-z0-9][a-z0-9._-]{0,39}$'",
+        name="a_communication_project_link_rules_version_is_shaped",
+    ),
+    ForeignKeyConstraint(
+        ["project_id", "principal_id"],
+        [f"{SCHEMA}.projects.project_id", f"{SCHEMA}.projects.principal_id"],
+        ondelete="CASCADE",
+        name="a_communication_project_link_names_a_project_of_its_principal",
+    ),
+    # The primary key's leading (principal_id, message_id) serves the per-message reads.
+    Index("communication_project_links_by_project", "principal_id", "project_id"),
+)
+
+#: WP-MPL: the mail project link pass's sweep cursor, one row per Principal: the
+#: last message id of the last range finished (`NULL`: the next pass starts a new
+#: sweep), under which rules version. Advanced in the same transaction as each
+#: range's writes, so a restart continues the sweep rather than starting over.
+#: Derived like the links: deleting it only restarts the sweep.
+communication_project_link_cursors = Table(
+    "communication_project_link_cursors",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("resume_after", Text, nullable=True),
+    Column("rules_version", Text, nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint("principal_id", name="communication_project_link_cursors_pkey"),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("resume_after", IdKind.COMMUNICATION_MESSAGE),
+    CheckConstraint(
+        "rules_version ~ '^[a-z0-9][a-z0-9._-]{0,39}$'",
+        name="a_communication_project_link_cursor_rules_version_is_shaped",
+    ),
+)

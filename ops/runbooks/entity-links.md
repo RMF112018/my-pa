@@ -433,6 +433,8 @@ the owner ruled to avoid matching on common company names. Mail reaches a
 Project through the existing conversation and participant links of the semantic
 constraint sweep, and through person links; revisit only with a precision
 measurement that shows the expansion helps.
+WP-MPL ([`mail-project-links.md`](mail-project-links.md)) now stores those
+conversation and participant links, with project-number tokens, durably.
 
 ## Entity proposals (ELR-3a, ELR-3b)
 

@@ -1142,6 +1142,18 @@ class Settings(StrictModel):
     entity_links_max_sources: int = Field(default=2000, ge=1, le=100_000)
     #: `MY_PA_ENTITY_LINKS_MAX_SECONDS`: the longest one pass resolves sources.
     entity_links_max_seconds: int = Field(default=120, ge=5, le=3600)
+    #: WP-MPL: the mail project link step, env `MY_PA_MAIL_PROJECT_LINKS_ENABLED`.
+    #: Default off; needs no model. On, the `cycles` plane derives, by deterministic
+    #: rules only (project number token, title-rule signal, participant
+    #: participation, conversation agreement), which Projects each mail message
+    #: belongs to. It writes only `communication_project_links` and the mail
+    #: chunks' `project_id` column (in place, nothing re-embedded).
+    mail_project_links_enabled: bool = False
+    #: `MY_PA_MAIL_PROJECT_LINKS_INTERVAL_SECONDS`: how often the step runs.
+    mail_project_links_interval_seconds: int = Field(default=3600, ge=60, le=86_400)
+    #: `MY_PA_MAIL_PROJECT_LINKS_MAX_PER_PASS`: the most link-row changes one pass
+    #: writes (and, separately, the most messages whose chunks it rewrites).
+    mail_project_links_max_per_pass: int = Field(default=20_000, ge=1, le=1_000_000)
     #: WP-PDI-1/2: the Project Document Intelligence admission step, env
     #: `MY_PA_PDI_ADMISSION_ENABLED`. Default off; needs no local model. On, the
     #: `cycles` plane polls each enabled registration's INDEX, ENRICHMENT and

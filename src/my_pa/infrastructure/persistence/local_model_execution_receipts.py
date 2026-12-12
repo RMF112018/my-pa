@@ -28,7 +28,6 @@ from sqlalchemy import (
 from my_pa.domain.modeling.local_model_admission import Reason
 from my_pa.domain.modeling.local_model_execution_identity import (
     ExecutionIdentity,
-    ExecutionKeys,
     derive_execution_keys,
 )
 from my_pa.domain.modeling.local_model_policy import ProfileKey, Role
@@ -36,6 +35,12 @@ from my_pa.infrastructure.persistence.local_model_admission import (
     AdmissionLease,
     BrokerStatus,
     SqlLocalModelAdmissionBroker,
+)
+from my_pa.infrastructure.persistence.principal_scope import (
+    PrincipalContext,
+    capture_context,
+    partition_criterion,
+    principal_bound_values,
 )
 
 _REF: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
@@ -70,9 +75,9 @@ class ExecutionReceiptError(ValueError):
 
 @dataclass(frozen=True, slots=True, repr=False)
 class CurrentExecutionScope:
-    """Current source-owner binding checked by trusted composition."""
+    """Current owner context and source binding supplied by trusted composition."""
 
-    principal_id: str
+    owner: PrincipalContext
     authorization_sha256: str
     evidence_sha256: str
     profile: ProfileKey
@@ -100,32 +105,47 @@ class _ContendedResultError(Exception):
     pass
 
 
-def _verify_current(identity: ExecutionIdentity, current: CurrentExecutionScope | None) -> str:
-    if type(current) is not CurrentExecutionScope or (
-        current.principal_id != identity.principal_id
-        or current.authorization_sha256 != identity.authorization_sha256
+def _verify_current(
+    identity: ExecutionIdentity, current: CurrentExecutionScope | None
+) -> tuple[CurrentExecutionScope, str]:
+    if type(current) is not CurrentExecutionScope:
+        raise ExecutionReceiptError(ReceiptRejection.SCOPE_CHANGED)
+    owner_key = _verified_owner_key(identity, current.owner)
+    if (
+        current.authorization_sha256 != identity.authorization_sha256
         or current.evidence_sha256 != identity.request.evidence_digest
         or current.profile != identity.request.profile
         or current.role is not identity.role
     ):
         raise ExecutionReceiptError(ReceiptRejection.SCOPE_CHANGED)
-    return current.authorization_sha256
+    return current, owner_key
 
 
-def _result_lock(principal_id: str, result_key: str) -> int:
+def _verified_owner_key(identity: ExecutionIdentity, context: PrincipalContext) -> str:
+    owner_key = context.capture_principal_id
+    if (
+        owner_key is None
+        or not identity.matches_principal(owner_key)
+        or context != capture_context(owner_key)
+    ):
+        raise ExecutionReceiptError(ReceiptRejection.SCOPE_CHANGED)
+    return owner_key
+
+
+def _result_lock(owner_key: str, result_key: str) -> int:
     raw = hashlib.blake2b(
-        f"my-pa:lmo-result:{principal_id}:{result_key}".encode("ascii"), digest_size=8
+        f"my-pa:lmo-result:{owner_key}:{result_key}".encode("ascii"), digest_size=8
     ).digest()
     return int.from_bytes(raw, byteorder="big", signed=True)
 
 
 def _read_receipt(
-    connection: Connection, principal_id: str, result_key: str
+    connection: Connection, owner: PrincipalContext, result_key: str
 ) -> DomainResultReference | None:
     columns = _RECEIPTS.c
     row = connection.execute(
         select(columns.domain_result_id, columns.domain_result_sha256).where(
-            columns.principal_id == principal_id, columns.result_key == result_key
+            partition_criterion(_RECEIPTS, owner), columns.result_key == result_key
         )
     ).one_or_none()
     return None if row is None else DomainResultReference(row[0], row[1])
@@ -148,11 +168,11 @@ def find_completed_local_model_result(
     """
     if not connection.in_transaction():
         raise ExecutionReceiptError(ReceiptRejection.OUTSIDE_TRANSACTION)
-    current = _verify_current(identity, read_current_scope(connection))
+    current, _ = _verify_current(identity, read_current_scope(connection))
     keys = derive_execution_keys(
-        identity, current_authorization_sha256=current, attempt_id=attempt_id
+        identity, current_authorization_sha256=current.authorization_sha256, attempt_id=attempt_id
     )
-    stored = _read_receipt(connection, identity.principal_id, keys.result_key)
+    stored = _read_receipt(connection, current.owner, keys.result_key)
     if stored is not None and verify_domain_result(connection, stored) is True:
         _verify_current(identity, read_current_scope(connection))
         return stored
@@ -183,11 +203,10 @@ def settle_local_model_result(
     )
 
     def publish(connection: Connection) -> None:
-        _verify_current(identity, read_current_scope(connection))
         _publish_receipt(
             connection,
             identity,
-            keys,
+            lease.request_id,
             read_current_scope,
             write_domain_result,
             verify_domain_result,
@@ -202,19 +221,23 @@ def settle_local_model_result(
 def _publish_receipt(
     connection: Connection,
     identity: ExecutionIdentity,
-    keys: ExecutionKeys,
+    attempt_id: str,
     read_current_scope: Callable[[Connection], CurrentExecutionScope | None],
     write_domain_result: Callable[[Connection], DomainResultReference],
     verify_domain_result: Callable[[Connection, DomainResultReference], bool],
 ) -> None:
+    current, owner_key = _verify_current(identity, read_current_scope(connection))
+    keys = derive_execution_keys(
+        identity, current_authorization_sha256=current.authorization_sha256, attempt_id=attempt_id
+    )
     # Lock order is host -> result, with one nonblocking result lock. This
     # prevents two host reservations invoking the same result writer.
     locked = connection.scalar(
-        select(func.pg_try_advisory_xact_lock(_result_lock(identity.principal_id, keys.result_key)))
+        select(func.pg_try_advisory_xact_lock(_result_lock(owner_key, keys.result_key)))
     )
     if not locked:
         raise _ContendedResultError
-    prior = _read_receipt(connection, identity.principal_id, keys.result_key)
+    prior = _read_receipt(connection, current.owner, keys.result_key)
     if prior is not None:
         if verify_domain_result(connection, prior) is not True:
             raise ExecutionReceiptError(ReceiptRejection.DOMAIN_REFERENCE_STALE)
@@ -225,13 +248,18 @@ def _publish_receipt(
         raise ExecutionReceiptError(ReceiptRejection.DOMAIN_REFERENCE_INVALID)
     if verify_domain_result(connection, result) is not True:
         raise ExecutionReceiptError(ReceiptRejection.DOMAIN_REFERENCE_STALE)
-    _verify_current(identity, read_current_scope(connection))
+    current, _ = _verify_current(identity, read_current_scope(connection))
     connection.execute(
         insert(_RECEIPTS).values(
-            principal_id=identity.principal_id,
-            result_key=keys.result_key,
-            attempt_key=keys.attempt_key,
-            domain_result_id=result.result_id,
-            domain_result_sha256=result.content_sha256,
+            **principal_bound_values(
+                {
+                    "result_key": keys.result_key,
+                    "attempt_key": keys.attempt_key,
+                    "domain_result_id": result.result_id,
+                    "domain_result_sha256": result.content_sha256,
+                },
+                _RECEIPTS,
+                current.owner,
+            )
         )
     )

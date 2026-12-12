@@ -56,6 +56,7 @@ from my_pa.infrastructure.persistence.local_model_execution_receipts import (
     find_completed_local_model_result,
     settle_local_model_result,
 )
+from my_pa.infrastructure.persistence.principal_scope import capture_context
 from tests.database.test_local_model_admission_broker import _WINDOW, _policy, _request
 from tests.database.test_local_model_admission_broker import broker_engine as broker_engine
 from tests.unit.test_local_model_execution_identity import _identity
@@ -92,7 +93,7 @@ def receipt_engine(broker_engine: Engine) -> Engine:
 
 def _scope(identity: ExecutionIdentity) -> CurrentExecutionScope:
     return CurrentExecutionScope(
-        identity.principal_id,
+        capture_context(identity.principal_id),
         identity.authorization_sha256,
         identity.request.evidence_digest,
         identity.request.profile,
@@ -298,6 +299,9 @@ def test_expiry_during_publisher_rolls_back(receipt_engine: Engine) -> None:
 def test_exact_reuse_checks_current_scope_and_domain_digest(receipt_engine: Engine) -> None:
     identity = replace(_identity(), router_revision="router-reuse")
     broker, lease = _reserve(receipt_engine, "reuse", identity, "attempt-reuse")
+    other_owner = replace(_scope(identity), owner=capture_context("prn_OtherOwner9"))
+    with pytest.raises(ExecutionReceiptError, match=ReceiptRejection.SCOPE_CHANGED.value):
+        _finish(broker, lease, identity, _never_write, read_current=lambda _: other_owner)
     assert (
         _finish(broker, lease, identity, lambda c: _store(c, identity, "reuse"))
         is BrokerStatus.DRAINED
@@ -309,6 +313,7 @@ def test_exact_reuse_checks_current_scope_and_domain_digest(receipt_engine: Engi
     with receipt_engine.begin() as connection:
         for changed in (
             None,
+            other_owner,
             replace(_scope(identity), evidence_sha256="c" * 64),
             replace(_scope(identity), role=Role.INDEPENDENT),
         ):

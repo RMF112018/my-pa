@@ -53,6 +53,7 @@ from my_pa.domain.source.enrollment import EnrollmentRequest, EnrollmentScope
 from my_pa.domain.source.provider import ObjectKind
 from my_pa.domain.source.registry import SourceProviderKind, issue_identifier
 from my_pa.infrastructure.database.engine import create_database_engine
+from my_pa.infrastructure.persistence.constraint_local_model_owner import _GRANTS, _SEALS
 from my_pa.infrastructure.persistence.enrollment import accept_enrollment, record_scope
 from my_pa.infrastructure.persistence.extraction import (
     UnauthorizedObjectError,
@@ -781,6 +782,9 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
             "project_document_classification_values",
         }
     ),
+    "2b90b55ba8a4": frozenset(
+        {"constraint_review_local_grants", "constraint_review_advisory_seals"}
+    ),
 }
 
 #: The union of the two lists above. Stated as a name because two tests compare
@@ -1041,7 +1045,12 @@ def test_every_declared_table_is_created_by_exactly_one_revision() -> None:
     comparing against the declaration catches both that and a table created
     twice.
     """
-    declared = {table.name for table in METADATA.tables.values()} | {_REQUESTS.name, _RECEIPTS.name}
+    declared = {table.name for table in METADATA.tables.values()} | {
+        _REQUESTS.name,
+        _RECEIPTS.name,
+        _GRANTS.name,
+        _SEALS.name,
+    }
     pinned = [name for tables in KNOWLEDGE_TABLES_BY_REVISION.values() for name in tables]
 
     assert len(pinned) == len(set(pinned)), "a table is created by more than one revision"

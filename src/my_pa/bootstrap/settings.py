@@ -92,6 +92,7 @@ from my_pa.domain.meeting.prep_lessons import MAX_GAP_SUBJECTS
 from my_pa.domain.meeting.prep_plan import parse_daily_window
 from my_pa.domain.meeting.prep_review import MAX_GRADE_CHUNKS
 from my_pa.domain.meeting.standup_notebook import parse_project_map
+from my_pa.domain.project_documents.extraction import CHILD_MARGIN_SECONDS
 from my_pa.domain.source.enrollment import MAX_ENROLLMENT_DEPTH
 
 __all__ = [
@@ -1190,6 +1191,55 @@ class Settings(StrictModel):
     #: `MY_PA_PDI_MIRROR_SETTLE_SECONDS`: a file is hashed only once its mtime, or
     #: its first sighting at its current version, is at least this old.
     pdi_mirror_settle_seconds: int = Field(default=300, ge=0, le=86_400)
+    #: WP-PDI-10: the native extraction and OCR step, env
+    #: `MY_PA_PDI_EXTRACTION_ENABLED`. Default off; needs no model. On, the
+    #: `cycles` plane turns stably hashed mirror observations into privately
+    #: staged passages (read only, through the composed files workspace store),
+    #: within the budgets below. Staged passages are never current content.
+    pdi_extraction_enabled: bool = False
+    #: `MY_PA_PDI_EXTRACTION_SECONDS`: how often the step runs (and at once on start).
+    pdi_extraction_seconds: int = Field(default=900, ge=60, le=86_400)
+    #: `MY_PA_PDI_EXTRACTION_MAX_FILES`: the most documents one pass extracts.
+    pdi_extraction_max_files: int = Field(default=50, ge=1, le=10_000)
+    #: `MY_PA_PDI_EXTRACTION_MAX_BYTES`: the most source bytes one pass reads.
+    pdi_extraction_max_bytes: int = Field(default=1024**3, ge=1024 * 1024, le=1024**4)
+    #: `MY_PA_PDI_EXTRACTION_MAX_PAGES`: the most PDF pages one pass reads.
+    pdi_extraction_max_pages: int = Field(default=2000, ge=1, le=1_000_000)
+    #: `MY_PA_PDI_EXTRACTION_MAX_OCR_PAGES`: the most pages or images one pass OCRs.
+    pdi_extraction_max_ocr_pages: int = Field(default=100, ge=0, le=100_000)
+    #: `MY_PA_PDI_EXTRACTION_MAX_SECONDS`: a document is started only within this
+    #: wall-clock budget (the document in progress then finishes within its caps).
+    pdi_extraction_max_seconds: int = Field(default=120, ge=5, le=3600)
+    #: `MY_PA_PDI_EXTRACTION_MAX_FILE_BYTES`: a larger file waits (`exceeds_file_byte_limit`).
+    pdi_extraction_max_file_bytes: int = Field(default=256 * 1024**2, ge=1024 * 1024, le=1024**4)
+    #: `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_PAGES`: pages read per PDF (the rest are a gap).
+    pdi_extraction_max_document_pages: int = Field(default=2000, ge=1, le=1_000_000)
+    #: `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_OCR_PAGES`: pages OCR'd per document.
+    pdi_extraction_max_document_ocr_pages: int = Field(default=50, ge=0, le=100_000)
+    #: `MY_PA_PDI_EXTRACTION_MAX_PASSAGES`: staged passages per document.
+    pdi_extraction_max_passages: int = Field(default=5000, ge=1, le=1_000_000)
+    #: `MY_PA_PDI_EXTRACTION_MAX_PASSAGE_CHARS`: characters per passage (longer units split).
+    pdi_extraction_max_passage_chars: int = Field(default=20_000, ge=100, le=20_000)
+    #: `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_CHARS`: staged characters per document.
+    pdi_extraction_max_document_chars: int = Field(default=2_000_000, ge=1000, le=100_000_000)
+    #: `MY_PA_PDI_EXTRACTION_OCR_TIMEOUT_SECONDS`: one page's OCR process timeout.
+    pdi_extraction_ocr_timeout_seconds: int = Field(default=60, ge=5, le=600)
+    #: `MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS`: one document's hard wall clock (its
+    #: child process is killed on expiry: `extraction_timeout`, a counted failure).
+    #: Must exceed the OCR timeout plus `CHILD_MARGIN_SECONDS`: no OCR page starts
+    #: later than that before the wall clock.
+    pdi_extraction_document_seconds: int = Field(default=120, ge=5, le=3600)
+    #: `MY_PA_PDI_EXTRACTION_CHILD_MEMORY_MB`: one document's child process address
+    #: space (`RLIMIT_AS`; enforced on Linux).
+    pdi_extraction_child_memory_mb: int = Field(default=2048, ge=256, le=65_536)
+    #: `MY_PA_PDI_EXTRACTION_OCR_DPI`: the PDF page rendering resolution for OCR.
+    pdi_extraction_ocr_dpi: int = Field(default=200, ge=72, le=600)
+    #: `MY_PA_PDI_EXTRACTION_TESSERACT`: the OCR binary (absent: OCR work is deferred).
+    pdi_extraction_tesseract: str = Field(default="tesseract", min_length=1, max_length=256)
+    #: `MY_PA_PDI_EXTRACTION_SCRATCH_DIR`: the private scratch directory (default:
+    #: `my-pa-pdi-extraction` under the system temporary directory). It holds at
+    #: most the one file being extracted and that file's OCR page image.
+    pdi_extraction_scratch_dir: str | None = None
     #: `MY_PA_ENTITY_LINKS_CROWDED_ORGANIZATION_PERSONS`: an organization with at
     #: least this many affiliated persons is never mentioned by name (its people
     #: link by email and name); 0 turns the rule off.
@@ -1730,6 +1780,15 @@ class Settings(StrictModel):
         if self.constraint_semantic_signals_enabled and not self.local_model_enabled:
             raise SettingsError(
                 "MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_ENABLED requires MY_PA_LOCAL_MODEL_ENABLED"
+            )
+        if (
+            self.pdi_extraction_document_seconds
+            <= self.pdi_extraction_ocr_timeout_seconds + CHILD_MARGIN_SECONDS
+        ):
+            raise SettingsError(
+                "MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS must exceed "
+                "MY_PA_PDI_EXTRACTION_OCR_TIMEOUT_SECONDS plus "
+                f"{CHILD_MARGIN_SECONDS:g} s (the last OCR page must end inside it)"
             )
         try:
             parse_automated_senders(self.communications_automated_senders)

@@ -757,6 +757,13 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
             "project_document_mirror_observations",
             "project_document_mirror_bindings",
         }
+    ),  # WP-PDI-10: the native extraction queue, attempts and staged passages.
+    "6a1d0c3e9b47": frozenset(
+        {
+            "project_document_extraction_jobs",
+            "project_document_extraction_attempts",
+            "project_document_extraction_passages",
+        }
     ),
 }
 

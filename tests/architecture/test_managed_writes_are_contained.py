@@ -229,6 +229,28 @@ REGISTERED_WRITERS: Final[dict[str, str]] = {
         "exports only through the files workspace store (mkdir, begin/append/publish "
         "upload, create-only) under its containment; no direct filesystem write."
     ),
+    "src/my_pa/infrastructure/document_extraction/scratch.py": (
+        "WP-PDI-10 extraction scratch: copies one file's verified bytes (0600, O_EXCL, "
+        "O_NOFOLLOW, size-capped) into its own private 0700 directory, hands the copy "
+        "to an extractor and deletes it; it also purges copies a crash left behind. No "
+        "workspace, managed or source bytes: the workspace is read only."
+    ),
+    "src/my_pa/infrastructure/document_extraction/pdf.py": (
+        "WP-PDI-10 PDF extractor: writes one rendered page image (a grayscale PGM) for "
+        "OCR to a scratch work file the private extraction scratch names, and deletes "
+        "it after the engine has read it. No workspace, managed or source bytes."
+    ),
+    "src/my_pa/infrastructure/document_extraction/child.py": (
+        "WP-PDI-10 per-document extraction child: writes its result (JSON, bounded by "
+        "the document limits) into the private result file the parent created in the "
+        "extraction scratch (0600, O_EXCL; opened O_NOFOLLOW). No workspace, managed or "
+        "source bytes."
+    ),
+    "src/my_pa/infrastructure/document_extraction/tesseract.py": (
+        "WP-PDI-10 OCR adapter: the engine's TSV goes to a new private file beside the "
+        "page image in the extraction scratch (0600, O_EXCL, O_NOFOLLOW), size-checked "
+        "before it is read and deleted after. No workspace, managed or source bytes."
+    ),
     "src/my_pa/infrastructure/meeting_notebooks/rmapi.py": (
         "WP-RMNB rmapi adapter: writes the PDF to upload (0600) and lets rmapi download "
         "a notebook to check it for ink or to read it (WP-RMNT-1 `get` and `geta`), all "

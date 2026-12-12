@@ -466,3 +466,160 @@ plane's `MY_PA_FILES_WORKSPACES` if absent. 3. `register` each library, then
 `mirror_not_registered` once no root is enabled). The downgrade refuses
 (`restrict_violation`) while any mirror root exists. No profile change: the
 mirror data rides on the existing eight reads (`chatllm-data-v35`).
+
+## 8. Native extraction and OCR (WP-PDI-10)
+
+A bounded, durable queue on the cycles plane turns stable, hashed project
+document bytes into **private staged passages** (PLAT-21). Nothing it writes is
+current content: the WP-PDI-3 reads, `content_search` and the CONTENT passages
+never see it. A later publication step promotes staged passages.
+
+What a pass does, under its own advisory lock (`my-pa-pdi-extraction`):
+
+1. Recovers expired leases: `queued` → the status it was claimed from;
+   `extracting` → `deferred` `lease_expired` (a counted failure; the 4th makes
+   it `failed` `retries_exhausted`).
+2. Enqueues one job per (Principal, project, SHA-256, extractor, profile
+   version) for every `hashed` mirror observation under an **enabled** root.
+   The same bytes under a new path, a new eTag or a duplicate item reuse the
+   job; unchanged bytes and an unchanged profile are never extracted again. A
+   profile bump (`pdi-xlsx-v1` → `v2`) enqueues only that extractor's files.
+3. Orders the due jobs: verified bindings first, then other hashed files
+   (`unbound_staging`); new or changed bytes before backfill; retries last;
+   round-robin across libraries within a tier.
+4. Claims a bounded batch with a 30-minute-plus lease, then for each file:
+   re-stats it, streams it through the files workspace store (read only; each
+   chunk is version-checked) into a private scratch file (directory 0700, file
+   0600, `O_EXCL|O_NOFOLLOW`), verifies the size, the SHA-256 against the
+   observation and the version again, extracts, stages, and deletes the scratch
+   file. Any mismatch is `deferred` `bytes_changed` (retried with backoff),
+   never staged. The workspace is never written.
+   Each document is extracted in its **own child process** (`python -I`, its
+   own process group) with a hard wall clock
+   (`MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS`), `RLIMIT_AS`
+   (`MY_PA_PDI_EXTRACTION_CHILD_MEMORY_MB`), `RLIMIT_CPU` and `RLIMIT_FSIZE`
+   (the result plus one page image plus 1 MiB; `tesseract` inherits it). The
+   child works in its own private `capture-doc-*` directory, which the parent
+   removes whatever happens, so a killed child leaves no page image or OCR
+   output. The child starts no OCR page later than `DOCUMENT_SECONDS −
+   OCR_TIMEOUT_SECONDS − 2 s` (or the pass deadline, if earlier): a slow scan
+   ends `partial` with a retryable `pass_deadline` gap and keeps the pages it
+   recognised. Settings refuse `DOCUMENT_SECONDS ≤ OCR_TIMEOUT_SECONDS + 2`.
+   On expiry the group (with any `tesseract`) is killed: `deferred`
+   `extraction_timeout`; a memory, CPU or file-size kill is `resource_limit`;
+   a child that cannot be started, and anything else that raises after the job
+   started (the extractor, staging, recording), is `extractor_error`. All
+   three are **counted** failures: backoff, and the 4th is `failed`
+   `retries_exhausted`. Start-up costs about 0.1–0.3 s per document.
+   Every byte read counts against `MAX_BYTES` whatever the outcome; a PDF or
+   image is not read at all once the pass's page or OCR allowance is spent.
+   The pass deadline is checked between documents and between OCR pages; the
+   pages left are a retryable `pass_deadline` gap (`partial`).
+   A scratch directory that cannot be created, is not a directory or is not
+   owned by the service user stops the pass (`scratch_unavailable`).
+5. Releases unstarted (`queued`) claims to the status each was claimed from
+   (`partial` and `deferred` stay so, with their retry time). A started job is
+   never released: its outcome is always recorded.
+
+A retried `partial` job that then ends `deferred` or `failed` **keeps** the
+passages its earlier attempt staged (still the best text of those bytes):
+`staged_attempt` on the job names that attempt, and `status` counts such files
+as `earlier_attempt_passages`, per library and in total.
+
+Statuses: `eligible`, `queued`, `extracting`, `staged`, `partial`,
+`unsupported`, `deferred`, `failed`. Retries back off from 15 minutes,
+doubling, capped at 24 hours. `deferred` `ocr_engine_unavailable` and
+`partial` with that reason become due as soon as an engine is installed.
+
+| Extractor | Profile | Method | Locators |
+|---|---|---|---|
+| PDF (pypdfium2 text layer; sparse pages OCR'd) | `pdi-pdf-v1` | `pdf_text_layer` / `ocr_tesseract` | `page N` |
+| DOCX (zip + expat, no DTD/entities) | `pdi-docx-v1` | `ooxml_wordprocessing` | `paragraphs A-B`, `table T rows A-B`, `header N`, `footer N`, `footnote ID`, `endnote ID`, `comment ID` |
+| XLSX (cached values only; formulas recorded as text, never evaluated) | `pdi-xlsx-v1` | `ooxml_spreadsheet_cached_values` | `'Sheet'!A1:F40`, `'Sheet' comments` |
+| PPTX | `pdi-pptx-v1` | `ooxml_presentation` | `slide N`, `slide N notes` |
+
+OOXML coverage is honest: of each `mc:AlternateContent` only the first branch
+is read (a text box is extracted once, in its place in the body). Parts that
+are present but not extracted are gaps and make the document `partial`:
+`chart_not_extracted`, `smartart_not_extracted`,
+`embedded_object_not_extracted` (DOCX, PPTX by slide, XLSX drawings),
+`threaded_comments_not_extracted` and `drawing_text_not_extracted` (XLSX). An
+XLSX cell or row reference is used only when it is a valid, increasing A1
+reference within Excel's limits (column ≤ `XFD`, row ≤ 1,048,576); otherwise
+the position is counted.
+| TXT/MD/CSV (BOM, UTF-8, cp1252, Latin-1) | `pdi-text-v1` | `text_decode` | `lines A-B` |
+| EML (subject + first plain body) | `pdi-eml-v1` | `rfc5322_plain_body` | `subject`, `body lines A-B` |
+| PNG/JPEG/TIFF | `pdi-image-v1` | `ocr_tesseract` | `image`, `image page N` |
+
+A split passage carries `#n` (`page 3 #2`). Unsupported, never read:
+legacy `.doc/.xls/.ppt` (`legacy_binary_format`), macro formats
+(`macro_enabled_format`), `.xlsb`, drawings (`drawing_format`: dwg, dxf, rvt,
+…), archives, `.msg`, anything else (`unknown_format`). Read and refused:
+`encrypted` (PDF security handler, OLE-wrapped OOXML, encrypted zip members),
+`archive_limits_exceeded` (entries, declared or actual inflated bytes, part
+size, compression ratio), `xml_dtd_refused`, `content_type_mismatch`,
+`malformed`.
+
+### Settings (default off)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MY_PA_PDI_EXTRACTION_ENABLED` | `false` | Run the pass on the cycles plane |
+| `MY_PA_PDI_EXTRACTION_SECONDS` | `900` | Interval |
+| `MY_PA_PDI_EXTRACTION_MAX_FILES` | `50` | Files per pass |
+| `MY_PA_PDI_EXTRACTION_MAX_BYTES` | `1073741824` | Bytes read per pass |
+| `MY_PA_PDI_EXTRACTION_MAX_PAGES` | `2000` | PDF pages per pass |
+| `MY_PA_PDI_EXTRACTION_MAX_OCR_PAGES` | `100` | OCR pages per pass |
+| `MY_PA_PDI_EXTRACTION_MAX_SECONDS` | `120` | Wall clock; no file starts after it (one file may overrun to its own caps) |
+| `MY_PA_PDI_EXTRACTION_MAX_FILE_BYTES` | `268435456` | Larger files are `deferred` `exceeds_file_byte_limit` |
+| `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_PAGES` | `2000` | Per document (clamped to the pass cap); the rest is a `page_limit` gap |
+| `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_OCR_PAGES` | `50` | Per document (clamped); the rest is an `ocr_page_limit` gap |
+| `MY_PA_PDI_EXTRACTION_MAX_PASSAGES` | `5000` | Passages per document |
+| `MY_PA_PDI_EXTRACTION_MAX_PASSAGE_CHARS` | `20000` | 100..20000 (the CONTENT contract's limit) |
+| `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_CHARS` | `2000000` | Characters per document; beyond it `partial` `document_limit` |
+| `MY_PA_PDI_EXTRACTION_OCR_TIMEOUT_SECONDS` | `60` | Per OCR page |
+| `MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS` | `120` | Per document: its child process is killed after this (`extraction_timeout`, counted); must exceed `OCR_TIMEOUT_SECONDS` + 2 |
+| `MY_PA_PDI_EXTRACTION_CHILD_MEMORY_MB` | `2048` | Per document: the child's `RLIMIT_AS` (Linux enforces it) |
+| `MY_PA_PDI_EXTRACTION_OCR_DPI` | `200` | Render resolution (lowered to stay under 40 MP) |
+| `MY_PA_PDI_EXTRACTION_TESSERACT` | `tesseract` | Engine binary (`eng` must be installed) |
+| `MY_PA_PDI_EXTRACTION_SCRATCH_DIR` | system temp `/my-pa-pdi-extraction` | Private scratch; leftovers from a crash are purged on the next pass |
+
+A document whose remaining page or OCR need exceeds what is left of the pass
+waits for a later pass (`deferred_page_budget`): unread and released when the
+allowance is already spent, or, once read, `deferred` `page_budget`
+(uncounted, due at the next pass); its text pages are refunded. The image ships
+`tesseract-ocr` 5.3.0-2 and `tesseract-ocr-eng` 1:4.1.0-2, with `libtesseract5`
+5.3.0-2 and `liblept5` 1.82.0-3+b3 (bookworm), all pinned; without
+an engine, scanned pages are gaps (`partial`, retried) and images are
+`deferred` — text is never invented.
+
+### Operator CLI
+
+```sh
+X="PYTHONPATH=src python -m my_pa.bootstrap.project_document_extraction"
+$X status                                   # files by status, per library, counts only
+$X status --project-id prj_...              # one project
+$X run-once --dry-run                       # the plan: no lock, no write, no file read
+$X run-once --expected-database my_pa       # one real pass now (refuses another database)
+```
+
+Output is one JSON line. Refusals are closed codes: `target_mismatch`,
+`lock_held` (the plane's pass is running), `run_failed` (never a traceback).
+The dry-run plan lists, per file, the priority (`verified`/`unbound_staging`),
+freshness, extractor, profile and size, plus the budgets and the OCR engine
+version. The worker logs one `pdi_extraction.run` line per pass with counts
+only (`job_<status>`, `reason_<code>`, `enqueued_<status>`, `due`, `pages`,
+`ocr_pages`, `deferred_<budget>`, `lease_*`), or `{"run_failed": 1}`.
+
+### Enable and rollback
+
+1. Apply `6a1d0c3e9b47` (operator authority). 2. Rebuild the app image (it now
+   carries Tesseract). 3. `status`, then `run-once --dry-run` and read the plan.
+4. Set `MY_PA_PDI_EXTRACTION_ENABLED=true` on the cycles plane and restart;
+   watch `pdi_extraction.run`. The mirror (section 7) must be reconciling: only
+   enabled roots' hashed files are queued.
+
+Rollback: set the switch off (no pass runs; queued work stays and resumes
+later). Disabling a mirror root stops its files being queued. The downgrade
+refuses (`restrict_violation`) while any job exists. No profile, grant or
+read change: staged passages are private until a publication step exists.

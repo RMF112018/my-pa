@@ -8,6 +8,9 @@ import socket
 import ssl
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
+from contextvars import ContextVar
+from dataclasses import dataclass
+from enum import Enum, auto
 from http.client import HTTPConnection, HTTPException, HTTPResponse, IncompleteRead
 from ipaddress import IPv6Address, ip_address, ip_network
 from threading import Lock, Timer
@@ -18,7 +21,7 @@ from urllib.parse import urlsplit
 from urllib.request import OpenerDirector, Request
 
 from my_pa.contracts.local_model import LocalModelBadOutput, LocalModelUnavailable
-from my_pa.domain.modeling.local_model_policy import QualifiedModel
+from my_pa.domain.modeling.local_model_policy import _NONLOCAL, _TAG, _TOKEN, QualifiedModel
 from my_pa.infrastructure.local_model.ollama import (
     _ROUTED_MAX_REQUEST_BYTES,
     _ROUTED_MAX_RESPONSE_BYTES,
@@ -32,6 +35,38 @@ _PRIVATE_NETWORKS: Final = tuple(
     for network in ("10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
 )
 _VERSION: Final = re.compile(r"([0-9]{1,5})\.([0-9]{1,5})\.([0-9]{1,5})")
+
+
+@dataclass(frozen=True, slots=True)
+class StockModelPin:
+    """Locally observed stock identity, with no role qualification claim."""
+
+    tag: str
+    digest: str
+    quantization: str
+    runtime: str
+
+    def __post_init__(self) -> None:
+        if (
+            _TAG.fullmatch(self.tag) is None
+            or _NONLOCAL.search(self.tag) is not None
+            or re.fullmatch(r"[0-9a-f]{64}", self.digest) is None
+            or _TOKEN.fullmatch(self.quantization) is None
+            or _VERSION.fullmatch(self.runtime) is None
+        ):
+            raise ValueError("stock_ollama_model_pin_invalid")
+
+
+class _SubmissionState(Enum):
+    NOT_SUBMITTED = auto()
+    POSSIBLY_SUBMITTED = auto()
+    TERMINAL = auto()
+
+
+@dataclass(slots=True)
+class _StockSubmission:
+    tag: str
+    state: _SubmissionState = _SubmissionState.NOT_SUBMITTED
 
 
 class StockOllamaTransport:
@@ -69,10 +104,25 @@ class StockOllamaTransport:
         self._clock = clock
         self._exchange_lock = Lock()
         self._uncertain_models: set[str] = set()
+        self._submission: ContextVar[_StockSubmission | None] = ContextVar(
+            "stock_ollama_submission", default=None
+        )
 
     @property
     def origin(self) -> str:
         return self._origin
+
+    @contextmanager
+    def _track_chat_submission(self, tag: str) -> Iterator[_StockSubmission]:
+        """Keep the disposition local to one durable chat attempt."""
+        if self._submission.get() is not None:
+            raise LocalModelUnavailable("stock_ollama_nested_submission")
+        submission = _StockSubmission(tag)
+        token = self._submission.set(submission)
+        try:
+            yield submission
+        finally:
+            self._submission.reset(token)
 
     def _exchange(
         self,
@@ -82,12 +132,41 @@ class StockOllamaTransport:
         deadline: float,
         authorize_dispatch: Callable[[], bool] | None = None,
     ) -> dict[str, object]:
-        tag = selected.model.tag
+        try:
+            model = StockModelPin(
+                selected.model.tag,
+                selected.model.digest,
+                selected.model.quantization,
+                selected.qualification.runtime,
+            )
+        except ValueError:
+            raise LocalModelUnavailable("stock_ollama_runtime_mismatch") from None
+        return self._exchange_observed(
+            endpoint, payload, model, deadline, authorize_dispatch=authorize_dispatch
+        )
+
+    def _exchange_observed(
+        self,
+        endpoint: Literal["/api/chat", "/api/embed"],
+        payload: dict[str, object],
+        model: StockModelPin,
+        deadline: float,
+        *,
+        authorize_dispatch: Callable[[], bool] | None = None,
+    ) -> dict[str, object]:
+        tag = model.tag
         if endpoint not in ("/api/chat", "/api/embed") or payload.get("model") != tag:
             raise LocalModelUnavailable("stock_ollama_request_mismatch")
         if not self._exchange_lock.acquire(blocking=False):
             raise LocalModelUnavailable("stock_ollama_busy")
+        submission = self._submission.get()
         try:
+            if submission is not None and (
+                endpoint != "/api/chat"
+                or submission.tag != tag
+                or submission.state is not _SubmissionState.NOT_SUBMITTED
+            ):
+                raise LocalModelUnavailable("stock_ollama_submission_mismatch")
             if tag in self._uncertain_models:
                 raise LocalModelUnavailable("stock_ollama_execution_uncertain")
             wire = dict(payload, truncate=False)
@@ -96,28 +175,38 @@ class StockOllamaTransport:
             data = _json_wire_bytes(wire, "routed_request_invalid")
             if len(data) > _ROUTED_MAX_REQUEST_BYTES:
                 raise LocalModelBadOutput("routed_input_bound")
-            self._observe(selected, deadline)
+            self._observe(model, deadline)
             answer = self._request(
                 endpoint,
                 deadline,
                 data=data,
                 submitted_tag=tag,
                 authorize_dispatch=authorize_dispatch,
+                submission=submission,
             )
             if answer.get("model") != tag or not _local(answer):
                 raise LocalModelUnavailable("stock_ollama_identity_mismatch")
-            self._observe(selected, deadline)
+            if submission is not None:
+                # A fully framed, matching nonstreaming chat completion ends
+                # this exchange. Output grading and the postflight probe can fail
+                # independently of whether the backend request is still running.
+                if answer.get("done") is not True:
+                    raise LocalModelUnavailable("stock_ollama_execution_uncertain")
+                submission.state = _SubmissionState.TERMINAL
+            self._observe(model, deadline)
             return answer
         finally:
+            if submission is not None and submission.state is _SubmissionState.POSSIBLY_SUBMITTED:
+                self._uncertain_models.add(tag)
             self._exchange_lock.release()
 
-    def _observe(self, selected: QualifiedModel, deadline: float) -> None:
+    def _observe(self, expected: StockModelPin, deadline: float) -> None:
         version = self._request("/api/version", deadline).get("version")
         release = _VERSION.fullmatch(version) if isinstance(version, str) else None
         if (
             release is None
             or tuple(map(int, release.groups())) < (0, 24, 0)
-            or version != selected.qualification.runtime
+            or version != expected.runtime
         ):
             raise LocalModelUnavailable("stock_ollama_runtime_mismatch")
         cloud = self._request("/api/status", deadline).get("cloud")
@@ -126,7 +215,6 @@ class StockOllamaTransport:
         models = self._request("/api/tags", deadline).get("models")
         if not isinstance(models, list):
             raise LocalModelBadOutput("stock_ollama_inventory_invalid")
-        expected = selected.model
         matches = [
             model
             for model in models
@@ -205,6 +293,7 @@ class StockOllamaTransport:
         data: bytes | None = None,
         submitted_tag: str | None = None,
         authorize_dispatch: Callable[[], bool] | None = None,
+        submission: _StockSubmission | None = None,
     ) -> dict[str, object]:
         potentially_submitted = False
 
@@ -219,6 +308,8 @@ class StockOllamaTransport:
                     raise LocalModelUnavailable("stock_ollama_authority_unverified")
             self._remaining(deadline)
             potentially_submitted = submitted_tag is not None
+            if submission is not None:
+                submission.state = _SubmissionState.POSSIBLY_SUBMITTED
 
         try:
             with self._open(endpoint, deadline, data, before_dispatch) as response:

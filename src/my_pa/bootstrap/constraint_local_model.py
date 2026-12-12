@@ -34,6 +34,7 @@ from my_pa.contracts.local_model import (
     LocalModelUnavailable,
     RoutedJudgeRequest,
     RoutedJudgeResult,
+    RoutedModelProvenance,
     RoutedOutputContract,
 )
 from my_pa.domain.common.classification import Classification
@@ -56,11 +57,18 @@ from my_pa.domain.modeling.local_model_policy import (
     Task,
     Trigger,
 )
-from my_pa.infrastructure.local_model.admitted_ollama import AdmittedJudgment, AdmittedOllama
+from my_pa.infrastructure.local_model.admitted_ollama import (
+    _STOCK_ROUTER_PREFIX,
+    AdmittedJudgment,
+    AdmittedOllama,
+)
+from my_pa.infrastructure.local_model.admitted_stock_ollama import AdmittedStockOllama
+from my_pa.infrastructure.local_model.ollama_stock import StockOllamaTransport
 from my_pa.infrastructure.persistence.constraint_signals import _OPEN_STATES, _linking_signals
 from my_pa.infrastructure.persistence.local_model_admission import (
     BrokerStatus,
     SqlLocalModelAdmissionBroker,
+    VerifyDrainRecovery,
     _now_ms,
 )
 from my_pa.infrastructure.persistence.local_model_execution_receipts import (
@@ -73,6 +81,7 @@ from my_pa.infrastructure.persistence.local_model_execution_receipts import (
 from my_pa.infrastructure.persistence.tables import communication_messages, project_constraints
 
 _SHA256 = re.compile(r"[a-f0-9]{64}")
+_ROUTER_REVISION = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}")
 _UNIT_LIMIT = 65_536
 
 
@@ -150,7 +159,11 @@ def _canonical(value: object) -> bytes:
 
 def constraint_review_receipt_digest(result: SealedReviewResult) -> str:
     """Bind the entire sealed envelope, including every text-free proof field."""
-    return hashlib.sha256(_canonical(result)).hexdigest()
+    payload = asdict(result)
+    if result.provenance is RoutedModelProvenance.UNSPECIFIED:
+        # Preserve the exact digest of pre-stock seals when provenance was absent.
+        del payload["provenance"]
+    return hashlib.sha256(_canonical(payload)).hexdigest()
 
 
 def _source_pair(
@@ -278,7 +291,7 @@ def _source_pair(
 def constraint_review_resolver(
     engine: Engine,
     broker: SqlLocalModelAdmissionBroker,
-    runner: AdmittedOllama,
+    runner: AdmittedOllama | AdmittedStockOllama,
     *,
     owner: ConstraintReviewOwner,
     profile: ConstraintReviewProfile,
@@ -298,6 +311,18 @@ def constraint_review_resolver(
     ):
         raise ValueError("constraint_review_profile_unavailable")
     schema_sha256 = hashlib.sha256(_canonical(dict(profile.output.schema))).hexdigest()
+    stock = isinstance(runner, AdmittedStockOllama)
+    router_revision = profile.router_revision
+    if stock:
+        if type(router_revision) is not str or not _ROUTER_REVISION.fullmatch(router_revision):
+            raise ValueError("constraint_review_profile_unavailable")
+        # Result keys include this revision. Keep stock-observed outcomes out of
+        # the attested cache even when role, prompt, model and source all match.
+        router_revision = (
+            _STOCK_ROUTER_PREFIX + hashlib.sha256(router_revision.encode("ascii")).hexdigest()
+        )
+    elif type(router_revision) is str and router_revision.startswith(_STOCK_ROUTER_PREFIX):
+        raise ValueError("constraint_review_profile_unavailable")
 
     def resolve(seed: ConstraintReviewSeed, deadline: float) -> ConstraintReviewPlan | None:
         if type(deadline) is not float or not math.isfinite(deadline) or deadline <= monotonic():
@@ -334,7 +359,7 @@ def constraint_review_resolver(
             schema_sha256,
             profile.normalization_revision,
             profile.chunking_revision,
-            profile.router_revision,
+            router_revision,
         )
         open_attempt: tuple[ReviewExecution, AdmittedJudgment] | None = None
 
@@ -381,6 +406,7 @@ def constraint_review_resolver(
             if (
                 type(result) is not SealedReviewResult
                 or result.result_key != execution.keys.result_key
+                or (stock and result.provenance is not RoutedModelProvenance.STOCK_OBSERVED)
                 or constraint_review_receipt_digest(result) != reference.content_sha256
             ):
                 return None
@@ -482,6 +508,8 @@ def constraint_review_resolver(
                     read_sealed(active, ref, execution) is not None
                 ),
             ) as admitted:
+                if stock and admitted.output.provenance is not RoutedModelProvenance.STOCK_OBSERVED:
+                    raise LocalModelUnavailable("constraint_review_stock_provenance_unavailable")
                 open_attempt = execution, admitted
                 try:
                     yield admitted.output
@@ -516,3 +544,46 @@ def constraint_review_resolver(
         )
 
     return resolve
+
+
+def stock_constraint_review_resolver(
+    engine: Engine,
+    transport: StockOllamaTransport,
+    *,
+    owner: ConstraintReviewOwner,
+    profile: ConstraintReviewProfile,
+    admission_policy: AdmissionPolicy,
+    consumer_id: str,
+    read_host: Callable[[ReviewExecution, float], ConstraintHostAdmission | None],
+    host_id: str,
+    window_ms: int,
+    timeout_s: float,
+    verify_recovery: VerifyDrainRecovery | None = None,
+) -> Callable[[ConstraintReviewSeed, float], ConstraintReviewPlan | None]:
+    """Compose the dormant sweep resolver for an expressly configured stock host.
+
+    The caller supplies the approved origin, current host observations, real
+    owner grant and ledger, and qualified role policy. Source and result
+    callbacks share the broker's engine. The sweep receives this factory's
+    result through its existing opt-in resolver argument.
+    """
+    broker = SqlLocalModelAdmissionBroker(
+        engine, host_id=host_id, window_ms=window_ms, verify_recovery=verify_recovery
+    )
+    runner = AdmittedStockOllama(
+        broker,
+        transport,
+        policy=profile.policy,
+        outputs={profile.profile: profile.output},
+        timeout_s=timeout_s,
+    )
+    return constraint_review_resolver(
+        engine,
+        broker,
+        runner,
+        owner=owner,
+        profile=profile,
+        admission_policy=admission_policy,
+        consumer_id=consumer_id,
+        read_host=read_host,
+    )

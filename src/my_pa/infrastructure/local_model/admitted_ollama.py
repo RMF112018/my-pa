@@ -79,6 +79,8 @@ from my_pa.infrastructure.persistence.local_model_execution_receipts import (
     settle_local_model_result,
 )
 
+_STOCK_ROUTER_PREFIX = "stock-observed-v1-"
+
 ReadOwnerScope = Callable[
     [Connection, ExecutionIdentity, RoutedJudgeRequest], CurrentExecutionScope | None
 ]
@@ -150,6 +152,109 @@ def embedding_execution_digests(
         raise ValueError("admitted_ollama_embedding_dimensions_invalid")
     _check_embedding_texts(texts, DEFAULT_MAX_EMBED_CHARS)
     return _embedding_digests(texts, dimensions)
+
+
+def _validate_judgment(
+    policy: RoutePolicy,
+    outputs: Mapping[ProfileKey, RoutedOutputContract],
+    identity: ExecutionIdentity,
+    request: RoutedJudgeRequest,
+    attempt_id: str,
+) -> str:
+    remaining(request.deadline)
+    profile = policy.profiles.get(request.route.profile.task)
+    if profile is None:
+        raise LocalModelUnavailable("admitted_ollama_profile_missing")
+    text_bound = min(profile.context_tokens - profile.output_tokens, _ROUTED_MAX_TEXT_BYTES)
+    text_bytes = _bounded_text_bytes(request.system, text_bound)
+    if text_bytes + _bounded_text_bytes(request.user, text_bound) > text_bound:
+        raise LocalModelUnavailable("admitted_ollama_input_bound")
+    route = policy.decide(request.route)
+    selected = route.reviewer if request.role is Role.INDEPENDENT else route.selected
+    output = outputs.get(request.route.profile)
+    if (
+        identity.mode is not Mode.ACTIVE
+        or identity.request != request.route
+        or request.role is not identity.role
+        or request.role is Role.EMBEDDING
+        or request.route.profile.task is Task.VISUAL_OBSERVATION
+        or request.image is not None
+        or request.authorization_sha256 != identity.authorization_sha256
+        or route.status is not Status.ROUTED
+        or selected != identity.qualified
+        or policy.observed.get(identity.qualified.model.tag) != identity.observed
+        or output is None
+        or _canonical_digest(dict(output.schema)) != identity.schema_sha256
+        or _canonical_digest((request.prompt_version, request.system)) != identity.prompt_sha256
+        or _canonical_digest(request.user) != identity.payload_sha256
+    ):
+        raise LocalModelUnavailable("admitted_ollama_identity_mismatch")
+    return derive_execution_keys(
+        identity,
+        current_authorization_sha256=request.authorization_sha256,
+        attempt_id=attempt_id,
+    ).attempt_key
+
+
+def _owned_deadline(
+    broker: SqlLocalModelAdmissionBroker,
+    connection: Connection,
+    target: DrainRecoveryTarget,
+    *,
+    stock_claimed: bool,
+) -> float:
+    lease = target.lease
+    columns = _REQUESTS.c
+    anchored = monotonic()
+    current = _now_ms(connection)
+    row = (
+        connection.execute(
+            select(_REQUESTS).where(
+                broker._owned(lease),
+                columns.state == _State.RESERVED,
+                columns.stock_dispatch_claimed.is_(stock_claimed),
+                columns.intent_sha256 == target.intent_sha256,
+                columns.runtime_incarnation_sha256 == target.runtime_incarnation_sha256,
+                columns.deadline_ms > current,
+                columns.expires_at_ms > current,
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if row is None or _pending(row).required != lease.capacity:
+        raise LocalModelUnavailable("admitted_ollama_lease_mismatch")
+    return anchored + (min(lease.expires_at_ms, lease.deadline_ms) - current) / 1000
+
+
+def _current_deadline(
+    broker: SqlLocalModelAdmissionBroker,
+    target: DrainRecoveryTarget,
+    identity: ExecutionIdentity,
+    read_scope: _ScopeReader,
+    verify_domain_result: Callable[[Connection, DomainResultReference], bool],
+    deadline: float,
+    *,
+    stock_claimed: bool = False,
+) -> tuple[float, bool]:
+    remaining(deadline)
+    with broker._transaction() as connection:
+        if not _recovery_read_committed(connection, deadline):
+            raise LocalModelUnavailable("admitted_ollama_broker_isolation")
+        owned_deadline = _owned_deadline(broker, connection, target, stock_claimed=stock_claimed)
+        cached = find_completed_local_model_result(
+            connection,
+            identity,
+            attempt_id=target.lease.request_id,
+            read_current_scope=read_scope,
+            verify_domain_result=verify_domain_result,
+        )
+        owned_deadline = min(
+            owned_deadline, _owned_deadline(broker, connection, target, stock_claimed=stock_claimed)
+        )
+    deadline = min(deadline, owned_deadline)
+    remaining(deadline)
+    return deadline, cached is not None
 
 
 class AdmittedOllama:
@@ -243,43 +348,6 @@ class AdmittedOllama:
                 self._preparation_target.reset(token)
             yield prepared
 
-    def _validate_judgment(
-        self, identity: ExecutionIdentity, request: RoutedJudgeRequest, attempt_id: str
-    ) -> str:
-        remaining(request.deadline)
-        profile = self._policy.profiles.get(request.route.profile.task)
-        if profile is None:
-            raise LocalModelUnavailable("admitted_ollama_profile_missing")
-        text_bound = min(profile.context_tokens - profile.output_tokens, _ROUTED_MAX_TEXT_BYTES)
-        text_bytes = _bounded_text_bytes(request.system, text_bound)
-        if text_bytes + _bounded_text_bytes(request.user, text_bound) > text_bound:
-            raise LocalModelUnavailable("admitted_ollama_input_bound")
-        route = self._policy.decide(request.route)
-        selected = route.reviewer if request.role is Role.INDEPENDENT else route.selected
-        output = self._outputs.get(request.route.profile)
-        if (
-            identity.mode is not Mode.ACTIVE
-            or identity.request != request.route
-            or request.role is not identity.role
-            or request.role is Role.EMBEDDING
-            or request.route.profile.task is Task.VISUAL_OBSERVATION
-            or request.image is not None
-            or request.authorization_sha256 != identity.authorization_sha256
-            or route.status is not Status.ROUTED
-            or selected != identity.qualified
-            or self._policy.observed.get(identity.qualified.model.tag) != identity.observed
-            or output is None
-            or _canonical_digest(dict(output.schema)) != identity.schema_sha256
-            or _canonical_digest((request.prompt_version, request.system)) != identity.prompt_sha256
-            or _canonical_digest(request.user) != identity.payload_sha256
-        ):
-            raise LocalModelUnavailable("admitted_ollama_identity_mismatch")
-        return derive_execution_keys(
-            identity,
-            current_authorization_sha256=request.authorization_sha256,
-            attempt_id=attempt_id,
-        ).attempt_key
-
     def _validate_embedding(
         self, identity: ExecutionIdentity, request: RoutedEmbedRequest, attempt_id: str
     ) -> str:
@@ -317,54 +385,6 @@ class AdmittedOllama:
             attempt_id=attempt_id,
         ).attempt_key
 
-    def _owned_deadline(self, connection: Connection, target: DrainRecoveryTarget) -> float:
-        lease = target.lease
-        columns = _REQUESTS.c
-        anchored = monotonic()
-        current = _now_ms(connection)
-        row = (
-            connection.execute(
-                select(_REQUESTS).where(
-                    self._broker._owned(lease),
-                    columns.state == _State.RESERVED,
-                    columns.intent_sha256 == target.intent_sha256,
-                    columns.runtime_incarnation_sha256 == target.runtime_incarnation_sha256,
-                    columns.deadline_ms > current,
-                    columns.expires_at_ms > current,
-                )
-            )
-            .mappings()
-            .one_or_none()
-        )
-        if row is None or _pending(row).required != lease.capacity:
-            raise LocalModelUnavailable("admitted_ollama_lease_mismatch")
-        return anchored + (min(lease.expires_at_ms, lease.deadline_ms) - current) / 1000
-
-    def _current_deadline(
-        self,
-        target: DrainRecoveryTarget,
-        identity: ExecutionIdentity,
-        read_scope: _ScopeReader,
-        verify_domain_result: Callable[[Connection, DomainResultReference], bool],
-        deadline: float,
-    ) -> tuple[float, bool]:
-        remaining(deadline)
-        with self._broker._transaction() as connection:
-            if not _recovery_read_committed(connection, deadline):
-                raise LocalModelUnavailable("admitted_ollama_broker_isolation")
-            owned_deadline = self._owned_deadline(connection, target)
-            cached = find_completed_local_model_result(
-                connection,
-                identity,
-                attempt_id=target.lease.request_id,
-                read_current_scope=read_scope,
-                verify_domain_result=verify_domain_result,
-            )
-            owned_deadline = min(owned_deadline, self._owned_deadline(connection, target))
-        deadline = min(deadline, owned_deadline)
-        remaining(deadline)
-        return deadline, cached is not None
-
     @contextmanager
     def invoke_admitted(
         self,
@@ -401,7 +421,9 @@ class AdmittedOllama:
             runtime_incarnation_sha256=runtime_incarnation_sha256,
             completion_id=completion_id,
             caller_deadline=request.deadline,
-            verify_intent=lambda: self._validate_judgment(identity, request, attempt_id),
+            verify_intent=lambda: _validate_judgment(
+                self._policy, self._outputs, identity, request, attempt_id
+            ),
             read_scope=lambda connection: read_owner_scope(connection, identity, request),
             verify_domain_result=verify_domain_result,
             execute=execute,
@@ -473,7 +495,11 @@ class AdmittedOllama:
         verify_domain_result: Callable[[Connection, DomainResultReference], bool],
         execute: Callable[[OllamaLocalModel, float], Output],
     ) -> Iterator[tuple[Output, _Settle]]:
-        if lease.request_id != attempt_id or lease.host_id != self._host.host_id:
+        if (
+            lease.request_id != attempt_id
+            or lease.host_id != self._host.host_id
+            or identity.router_revision.startswith(_STOCK_ROUTER_PREFIX)
+        ):
             raise LocalModelUnavailable("admitted_ollama_lease_mismatch")
         if not _NAME.fullmatch(completion_id):
             raise LocalModelUnavailable("admitted_ollama_completion_invalid")
@@ -486,8 +512,8 @@ class AdmittedOllama:
         try:
             intent = verify_intent()
             target = DrainRecoveryTarget(lease, intent, runtime_incarnation_sha256)
-            deadline, reused = self._current_deadline(
-                target, identity, read_scope, verify_domain_result, caller_deadline
+            deadline, reused = _current_deadline(
+                self._broker, target, identity, read_scope, verify_domain_result, caller_deadline
             )
             if reused:
                 raise LocalModelUnavailable("admitted_ollama_result_reused")
@@ -505,7 +531,8 @@ class AdmittedOllama:
                 ) -> PinnedOllamaResponse:
                     def release(serving: OllamaServingIdentity) -> bytes:
                         nonlocal possibly_submitted, reused
-                        current_deadline, reused = self._current_deadline(
+                        current_deadline, reused = _current_deadline(
+                            self._broker,
                             target,
                             identity,
                             read_scope,

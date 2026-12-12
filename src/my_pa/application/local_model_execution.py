@@ -11,7 +11,11 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from time import monotonic
 
-from my_pa.contracts.local_model import RoutedJudgeRequest, RoutedJudgeResult
+from my_pa.contracts.local_model import (
+    RoutedJudgeRequest,
+    RoutedJudgeResult,
+    RoutedModelProvenance,
+)
 from my_pa.domain.common.identifiers import IdKind, InvalidIdentifierError, validate_identifier
 from my_pa.domain.modeling.local_model_evidence import (
     VALIDATOR_VERSION,
@@ -106,6 +110,7 @@ class SealedReviewResult:
     result_key: str
     attempt: ReviewAttempt
     citation_proofs: tuple[EvidenceCitationProof, ...]
+    provenance: RoutedModelProvenance = RoutedModelProvenance.UNSPECIFIED
 
 
 @dataclass(frozen=True, slots=True)
@@ -298,7 +303,14 @@ def _seal(
     )
     if not _still_authorized(plan, effects, source):
         return None
-    sealed = SealedReviewResult(execution.keys.result_key, attempt, proofs)
+    # Older strict/manual seals predate stored runtime provenance. Record the
+    # stock observation explicitly without claiming attestation in the ledger.
+    provenance = (
+        RoutedModelProvenance.STOCK_OBSERVED
+        if output.provenance is RoutedModelProvenance.STOCK_OBSERVED
+        else RoutedModelProvenance.UNSPECIFIED
+    )
+    sealed = SealedReviewResult(execution.keys.result_key, attempt, proofs, provenance)
     return attempt if effects.seal(execution, sealed) is True else None
 
 

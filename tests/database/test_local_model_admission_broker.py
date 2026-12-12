@@ -137,6 +137,7 @@ def broker_engine() -> Iterator[Engine]:
                     ).scalar_one()
                     assert Path(actual_data).resolve() == data
                     assert Path(actual_socket).resolve() == socket
+                    connection.exec_driver_sql("CREATE SCHEMA knowledge")
                     _REQUESTS.metadata.create_all(connection)
                 yield engine
             finally:
@@ -837,7 +838,7 @@ def test_recovery_bounds_postgresql_statement_wait_to_deadline(broker_engine: En
     ) -> None:
         if (
             not statement.startswith("SELECT")
-            or "FROM local_model_admission_requests" not in statement
+            or "FROM knowledge.local_model_admission_requests" not in statement
         ):
             return
         try:

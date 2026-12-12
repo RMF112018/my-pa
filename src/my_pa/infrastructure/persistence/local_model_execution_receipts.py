@@ -41,7 +41,7 @@ from my_pa.infrastructure.persistence.local_model_admission import (
 _REF: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 _SHA256: Final = re.compile(r"[a-f0-9]{64}")
 
-# Deliberately unregistered. Production schema changes require separate approval.
+# Schema managed by Alembic revision bc08c11179a0.
 _RECEIPTS: Final = Table(
     "local_model_execution_receipts",
     MetaData(),
@@ -51,6 +51,7 @@ _RECEIPTS: Final = Table(
     Column("domain_result_id", String(128), nullable=False),
     Column("domain_result_sha256", String(64), nullable=False),
     UniqueConstraint("principal_id", "attempt_key", name="local_model_execution_attempt_unique"),
+    schema="knowledge",
 )
 
 

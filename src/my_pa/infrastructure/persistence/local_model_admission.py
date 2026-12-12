@@ -71,7 +71,7 @@ class _State(StrEnum):
 
 
 _ACTIVE: Final = (_State.RESERVED, _State.UNCERTAIN)
-# Deliberately unregistered. This tranche declares the contract but installs no DDL.
+# Registered by the additive LMO migration. Callers remain opt-in.
 _REQUESTS: Final = Table(
     "local_model_admission_requests",
     MetaData(),
@@ -97,6 +97,7 @@ _REQUESTS: Final = Table(
     Column("expires_at_ms", BigInteger),
     Column("drained_at_ms", BigInteger),
     Column("publication_completed", Boolean, nullable=False, server_default=false()),
+    Column("stock_dispatch_claimed", Boolean, nullable=False, server_default=false()),
     Column("runtime_incarnation_sha256", String(64)),
     Column("recovery_id", String(128)),
     Column("recovery_operator_id", String(128)),
@@ -144,10 +145,16 @@ _REQUESTS: Final = Table(
         "runtime_incarnation_sha256 IS NOT NULL)",
         name="local_model_admission_recovery_shape",
     ),
+    CheckConstraint(
+        "NOT stock_dispatch_claimed OR "
+        "(state <> 'queued' AND runtime_incarnation_sha256 IS NOT NULL)",
+        name="local_model_admission_stock_claim_shape",
+    ),
     UniqueConstraint("host_id", "grant_order", name="local_model_admission_grant_order"),
     UniqueConstraint("host_id", "recovery_id", name="local_model_admission_recovery_unique"),
     Index("local_model_admission_state_idx", "host_id", "state", "deadline_ms"),
     Index("local_model_admission_window_idx", "host_id", "drained_at_ms"),
+    schema="knowledge",
 )
 
 
@@ -686,6 +693,37 @@ class SqlLocalModelAdmissionBroker:
             columns.expires_at_ms == lease.expires_at_ms,
             columns.deadline_ms == lease.deadline_ms,
         )
+
+    def _claim_stock_dispatch(self, target: DrainRecoveryTarget, *, deadline: float) -> bool:
+        """Consume this exact reservation once before its stock transport preflight."""
+        lease = target.lease
+        if lease.host_id != self._host_id or lease.capacity.slots != 1:
+            return False
+        columns = _REQUESTS.c
+        with self._transaction() as connection:
+            if not _recovery_read_committed(connection, deadline) or not self._lock(connection):
+                return False
+            if not self._configuration_matches(connection):
+                return False
+            now = _now_ms(connection)
+            claimed = connection.execute(
+                update(_REQUESTS)
+                .where(
+                    self._owned(lease),
+                    columns.state == _State.RESERVED,
+                    columns.stock_dispatch_claimed.is_(False),
+                    columns.intent_sha256 == target.intent_sha256,
+                    columns.runtime_incarnation_sha256 == target.runtime_incarnation_sha256,
+                    columns.expires_at_ms > now,
+                    columns.deadline_ms > now,
+                    columns.peak_memory_bytes == lease.capacity.memory_bytes,
+                    columns.compute_ms == lease.capacity.compute_ms,
+                    columns.max_attempts == lease.capacity.requests,
+                )
+                .values(stock_dispatch_claimed=True)
+                .returning(columns.request_id)
+            ).scalar_one_or_none()
+            return claimed is not None
 
     def recover_uncertain(
         self, lease: AdmissionLease, *, recovery_id: str, deadline: float

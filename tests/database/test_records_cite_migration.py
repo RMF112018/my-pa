@@ -45,12 +45,14 @@ def _config() -> Config:
     return Config(str(ROOT / "alembic.ini"))
 
 
-def test_the_parent_is_the_project_document_reads_revision_and_this_is_the_head() -> None:
+def test_wp_cite_keeps_the_project_document_reads_predecessor() -> None:
     script = ScriptDirectory.from_config(_config())
     revision = script.get_revision(REVISION)
     assert revision is not None
     assert revision.down_revision == PARENT
-    assert script.get_heads() == [REVISION]
+    current_head = script.get_current_head()
+    assert current_head is not None
+    assert REVISION in {item.revision for item in script.iterate_revisions(current_head, PARENT)}
     assert Capability(NAME) is Capability.RECORDS_CITE
     assert permitted_purposes(Capability.RECORDS_CITE) == frozenset({Purpose(PURPOSE)})
 

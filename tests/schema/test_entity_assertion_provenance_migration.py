@@ -460,6 +460,8 @@ def test_downgrading_one_step_removes_exactly_these_two_tables(migrated_engine: 
         "project_document_mirror_receipt_rows",
         "project_document_mirror_observations",
         "project_document_mirror_bindings",
+        # WP-MPL stacks the mail project links.
+        "communication_project_links",
     }
     assert {
         "entities",

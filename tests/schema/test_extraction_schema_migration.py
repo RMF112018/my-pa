@@ -758,6 +758,8 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
             "project_document_mirror_bindings",
         }
     ),
+    # WP-MPL: the mail project links.
+    "5d3a9c7e1b42": frozenset({"communication_project_links"}),
 }
 
 #: The union of the two lists above. Stated as a name because two tests compare

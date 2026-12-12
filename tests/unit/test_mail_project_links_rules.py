@@ -1,0 +1,243 @@
+"""WP-MPL: the pure mail project link rules (`domain.search.mail_project_links`).
+
+Every identifier, number and subject here is invented.
+"""
+
+from __future__ import annotations
+
+import re
+
+import pytest
+
+from my_pa.domain.search.mail_project_links import (
+    DETERMINISTIC_MAX_TIER,
+    DETERMINISTIC_METHODS,
+    EVIDENCE_SHAPE,
+    METHOD_SHAPE,
+    METHOD_TIERS,
+    SUGGESTED_TIER,
+    Hit,
+    Link,
+    LinkMethod,
+    MessageFact,
+    ProjectKeys,
+    chunk_project,
+    derive,
+    evidence_for_token,
+    is_number_token,
+    project_tokens,
+    token_pattern,
+)
+
+A = "prj_mplunitaaaa0001"
+B = "prj_mplunitbbbb0002"
+
+
+def _found(text: str, tokens: list[str]) -> list[str]:
+    return [m.group(1).lower() for m in re.finditer(token_pattern(tokens), text, re.IGNORECASE)]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("RE: N302602 submittal", ["n302602"]),
+        ("re: n302602-01 pay app", ["n302602"]),
+        ("file_N302602_rev.pdf", ["n302602"]),
+        ("(N302602)", ["n302602"]),
+        ("N3026021 is another job", []),
+        ("AN302602 is not it", []),
+        ("N30260 alone", ["n30260"]),
+        ("N302602 and N30260 both", ["n302602", "n30260"]),
+        ("N302602 N30260", ["n302602", "n30260"]),
+        ("nothing here", []),
+    ],
+)
+def test_a_token_matches_only_as_a_whole_token_case_insensitive(
+    text: str, expected: list[str]
+) -> None:
+    assert _found(text, ["N302602", "N30260"]) == expected
+
+
+def test_the_short_token_never_matches_inside_the_long_one() -> None:
+    assert _found("Job N302602 kickoff", ["N30260"]) == []
+    assert _found("Job N302602 kickoff", ["N302602"]) == ["n302602"]
+
+
+def test_a_dot_in_a_token_is_literal() -> None:
+    assert _found("job 23.045 starts", ["23.045"]) == ["23.045"]
+    assert _found("job 23x045 starts", ["23.045"]) == []
+
+
+@pytest.mark.parametrize(
+    ("value", "ok"),
+    [
+        ("N302602", True),
+        ("23-045", True),
+        ("2304", True),
+        ("Residences", False),
+        ("N30", False),
+        ("N302 602", False),
+        ("N302602-", False),
+        ("N_302602", False),
+    ],
+)
+def test_the_number_token_shape(value: str, ok: bool) -> None:
+    assert is_number_token(value) is ok
+
+
+def test_token_pattern_refuses_a_non_token() -> None:
+    with pytest.raises(ValueError):
+        token_pattern(["Residences"])
+    with pytest.raises(ValueError):
+        token_pattern([])
+
+
+def test_tokens_come_from_numbers_and_number_shaped_aliases_and_a_shared_token_is_dropped() -> None:
+    tokens, ambiguous = project_tokens(
+        [
+            ProjectKeys(A, "N302602", ("Residences", "TBR-2026", "SHARED-01")),
+            ProjectKeys(B, None, ("shared-01", "Golf")),
+        ]
+    )
+    assert tokens == {"n302602": A, "tbr-2026": A}
+    assert ambiguous == 1
+
+
+def test_evidence_is_a_hash_never_the_token() -> None:
+    evidence = evidence_for_token("N302602")
+    assert re.match(EVIDENCE_SHAPE, evidence)
+    assert "302602" not in evidence
+    assert evidence == evidence_for_token("n302602")
+
+
+def test_every_method_is_shaped_and_deterministic_tiers_sit_below_the_suggested_tier() -> None:
+    assert all(re.match(METHOD_SHAPE, method) for method in DETERMINISTIC_METHODS)
+    assert max(METHOD_TIERS.values()) == DETERMINISTIC_MAX_TIER < SUGGESTED_TIER
+    assert (
+        METHOD_TIERS[LinkMethod.NUMBER_SUBJECT]
+        < METHOD_TIERS[LinkMethod.TITLE_RULE]
+        < METHOD_TIERS[LinkMethod.PARTICIPANT]
+        < METHOD_TIERS[LinkMethod.CONVERSATION]
+    )
+
+
+def _hit(message: str, project: str, method: LinkMethod, evidence: str = "sig:x1") -> Hit:
+    return Hit(message, project, method, evidence)
+
+
+def test_each_method_yields_its_own_row_with_the_smallest_evidence() -> None:
+    derived = derive(
+        [MessageFact("m1", None)],
+        [
+            _hit("m1", A, LinkMethod.NUMBER_SUBJECT, "tok:bbbb"),
+            _hit("m1", A, LinkMethod.NUMBER_SUBJECT, "tok:aaaa"),
+            _hit("m1", A, LinkMethod.TITLE_RULE, "sig:s2"),
+            _hit("m1", A, LinkMethod.PARTICIPANT, "ppt:p1"),
+        ],
+    )
+    assert [(link.method, link.evidence) for link in derived.links] == [
+        ("number_subject", "tok:aaaa"),
+        ("participant", "ppt:p1"),
+        ("title_rule", "sig:s2"),
+    ]
+    assert chunk_project(derived.links) == A
+    assert derived.counts["links"] == 3
+    assert derived.counts["method_number_subject"] == 1
+
+
+def test_a_hit_on_an_unknown_message_is_ignored() -> None:
+    derived = derive([MessageFact("m1", None)], [_hit("m9", A, LinkMethod.TITLE_RULE)])
+    assert derived.links == ()
+    assert derived.counts["unlinked"] == 1
+
+
+def test_the_strongest_tier_decides_the_chunk_project() -> None:
+    links = [
+        Link("m1", A, "number_subject", 1, "tok:aaaa"),
+        Link("m1", B, "participant", 3, "ppt:p1"),
+    ]
+    assert chunk_project(links) == A
+
+
+def test_two_projects_at_the_strongest_tier_are_ambiguous_and_never_guessed() -> None:
+    derived = derive(
+        [MessageFact("m1", None)],
+        [
+            _hit("m1", A, LinkMethod.TITLE_RULE, "sig:s1"),
+            _hit("m1", B, LinkMethod.NUMBER_BODY, "tok:bbbb"),
+            _hit("m1", A, LinkMethod.PARTICIPANT, "ppt:p1"),
+        ],
+    )
+    assert chunk_project(derived.links) is None
+    assert derived.counts["ambiguous"] == 1
+
+
+def test_a_suggested_tier_never_decides_the_chunk_project() -> None:
+    assert chunk_project([Link("m1", A, "neighbour_vote", SUGGESTED_TIER, "nn:x1")]) is None
+    assert (
+        chunk_project(
+            [
+                Link("m1", A, "neighbour_vote", SUGGESTED_TIER, "nn:x1"),
+                Link("m1", B, "conversation", 4, "msg:m2"),
+            ]
+        )
+        == B
+    )
+
+
+def test_an_unlinked_message_inherits_its_conversations_one_project() -> None:
+    derived = derive(
+        [MessageFact("m1", "c1"), MessageFact("m2", "c1"), MessageFact("m3", "c1")],
+        [
+            _hit("m1", A, LinkMethod.NUMBER_SUBJECT, "tok:aaaa"),
+            _hit("m3", A, LinkMethod.PARTICIPANT, "ppt:p1"),
+        ],
+    )
+    inherited = [link for link in derived.links if link.method == "conversation"]
+    assert inherited == [Link("m2", A, "conversation", 4, "msg:m1")]
+    assert derived.counts["unlinked"] == 0
+    assert derived.counts["conflicted"] == 0
+
+
+def test_a_conversation_that_disagrees_propagates_nothing_and_counts_its_orphans() -> None:
+    derived = derive(
+        [
+            MessageFact("m1", "c1"),
+            MessageFact("m2", "c1"),
+            MessageFact("m3", "c1"),
+            MessageFact("m4", "c1"),
+        ],
+        [
+            _hit("m1", A, LinkMethod.NUMBER_SUBJECT, "tok:aaaa"),
+            _hit("m2", B, LinkMethod.NUMBER_SUBJECT, "tok:bbbb"),
+        ],
+    )
+    assert all(link.method != "conversation" for link in derived.links)
+    assert derived.counts["conflicted"] == 2
+    assert derived.counts["unlinked"] == 2
+
+
+def test_a_message_already_linked_inherits_nothing_and_no_conversation_is_no_propagation() -> None:
+    derived = derive(
+        [MessageFact("m1", "c1"), MessageFact("m2", "c1"), MessageFact("m3", None)],
+        [
+            _hit("m1", A, LinkMethod.NUMBER_SUBJECT, "tok:aaaa"),
+            _hit("m2", B, LinkMethod.PARTICIPANT, "ppt:p1"),
+        ],
+    )
+    assert {(link.message_id, link.project_id) for link in derived.links} == {("m1", A), ("m2", B)}
+    assert derived.counts["unlinked"] == 1
+
+
+def test_a_supplied_conversation_hit_is_refused() -> None:
+    with pytest.raises(ValueError):
+        derive([MessageFact("m1", "c1")], [_hit("m1", A, LinkMethod.CONVERSATION, "msg:m2")])
+
+
+def test_derivation_is_order_independent() -> None:
+    messages = [MessageFact("m1", "c1"), MessageFact("m2", "c1")]
+    hits = [
+        _hit("m1", A, LinkMethod.NUMBER_SUBJECT, "tok:aaaa"),
+        _hit("m1", A, LinkMethod.TITLE_RULE, "sig:s1"),
+    ]
+    assert derive(messages, hits) == derive(list(reversed(messages)), list(reversed(hits)))

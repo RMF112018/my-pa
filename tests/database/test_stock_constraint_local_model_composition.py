@@ -56,12 +56,10 @@ from tests.database.local_model_constraint_fixtures import (
     _seed,
 )
 from tests.database.local_model_constraint_fixtures import (
-    broker_engine as broker_engine,
-)
-from tests.database.local_model_constraint_fixtures import (
     composition_engine as composition_engine,
 )
 from tests.database.test_local_model_admission_broker import _WINDOW
+from tests.database.test_local_model_admission_broker import broker_engine as broker_engine
 from tests.unit.test_local_model_ollama_stock import _ORIGIN, _Response
 from tests.unit.test_local_model_typed_adapter import _response
 

@@ -291,6 +291,7 @@ def _source_pair(
     authorization = grant.authorization_sha256
     return (
         principal,
+        context,
         binding,
         CurrentReviewSource(
             principal.principal_id,

@@ -1281,6 +1281,25 @@ class Settings(StrictModel):
     pdi_classification_model_max_passage_chars: int = Field(default=1500, ge=100, le=8000)
     #: `MY_PA_PDI_CLASSIFICATION_MODEL_MAX_CHARS`: characters shown per document.
     pdi_classification_model_max_chars: int = Field(default=6000, ge=100, le=24_000)
+    #: WP-PDI-12: the native CONTENT writer, env `MY_PA_PDI_CONTENT_WRITER_ENABLED`.
+    #: Default off. On, the `cycles` plane publishes PDI-PUB CONTENT from verified
+    #: mirror versions for the projects an operator claimed (`enable`), and admits it.
+    pdi_content_writer_enabled: bool = False
+    #: `MY_PA_PDI_CONTENT_WRITER_SECONDS`: how often the step runs (and at once on start).
+    pdi_content_writer_seconds: int = Field(default=900, ge=60, le=86_400)
+    #: `MY_PA_PDI_CONTENT_WRITER_MAX_DOCUMENTS`: the most objects one pass builds
+    #: (at most 2500: a generation carries at most 5000 delta rows).
+    pdi_content_writer_max_documents: int = Field(default=100, ge=1, le=2_500)
+    #: `MY_PA_PDI_CONTENT_WRITER_WORKSPACE_ID`: the one files workspace CONTENT is
+    #: written to; a project registered on any other is refused.
+    pdi_content_writer_workspace_id: str = Field(default="mcp", pattern=r"^[a-z][a-z0-9_]{0,63}$")
+    #: `MY_PA_PDI_CONTENT_WRITER_MAX_BYTES`: the most object bytes one pass writes;
+    #: at most half `MY_PA_PDI_ADMISSION_MAX_UNIT_BYTES` (checked at composition).
+    pdi_content_writer_max_bytes: int = Field(
+        default=64 * 1024 * 1024, ge=1024 * 1024, le=1024 * 1024 * 1024
+    )
+    #: `MY_PA_PDI_CONTENT_WRITER_MAX_SECONDS`: an object is built only within this budget.
+    pdi_content_writer_max_seconds: int = Field(default=120, ge=5, le=3600)
     #: `MY_PA_ENTITY_LINKS_CROWDED_ORGANIZATION_PERSONS`: an organization with at
     #: least this many affiliated persons is never mentioned by name (its people
     #: link by email and name); 0 turns the rule off.

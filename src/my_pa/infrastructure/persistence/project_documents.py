@@ -114,6 +114,7 @@ from my_pa.infrastructure.persistence.tables import (
     project_document_content_passages,
     project_document_content_states,
     project_document_content_withheld,
+    project_document_content_writer_states,
     project_document_current,
     project_document_enrichment_rows,
     project_document_heads,
@@ -2573,6 +2574,15 @@ class SqlProjectDocumentStore:
             .group_by(items.c.presence)
         ).all()
         return {name: int(count) for name, count in rows}
+
+    def content_writer_claimed(self, principal_id: str, project_id: str) -> bool:
+        """Whether the native CONTENT writer (WP-PDI-12) owns this project's CONTENT head."""
+        claimed = self._connection.execute(
+            select(project_document_content_writer_states.c.enabled).where(
+                self._mine(project_document_content_writer_states, principal_id, project_id)
+            )
+        ).scalar_one_or_none()
+        return bool(claimed)
 
     def observations_of(
         self, principal_id: str, project_id: str, admission_id: str

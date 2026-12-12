@@ -1,0 +1,178 @@
+# SCI requirements traceability stub
+
+Machine-friendly trace of the Strategic Construction Intelligence (SCI) identifiers, created by SCI-WP01 on 2026-12-12. Later work packages update the `Status` and `Evidence` cells in place. The identifiers and their WP mapping are fixed by the SCI-PLAT v1.0.0 work-package register and the v1.0.1 crosswalk (`REQUIREMENTS_AND_ACCEPTANCE_CROSSWALK_v1.0.1.jsonl` in the `mcp` feature folder `SDCR/30-Features/Strategic Construction Intelligence/`). The normative text stays there; it is referenced by ID and not copied here. Titles are the crosswalk's short titles.
+
+**Status vocabulary:** `NOT_STARTED`, `IN_PROGRESS`, `IMPLEMENTED` (code merged, technical test green), `TECH_PASS` / `TECH_FAIL` / `NOT_IMPLEMENTED` (per amendment F005), `BLOCKED` (name the hold), `NOT_RUN`. Technical status is never source readiness, route qualification, empirical utility or release; record those separately (F005, F009). A requirement is not passed by a merge or by this document.
+
+**Evidence cell:** a commit SHA, a pytest node ID, or a feature-folder receipt path with its SHA-256. Never private content.
+
+## Work packages
+
+| WP | Scope | Requirements | Tests | Status |
+|---|---|---|---|---|
+| SCI-WP01 | Authority, native fit and integration foundation | R001–R004, R023 | T001–T004, T023 (+ shared T063, T064) | IN_PROGRESS (documents on feat/sci-wp01-native-fit; not accepted) |
+| SCI-WP02 | Source coverage, temporal/identity/fact and evidence projection | R005–R014 | T005–T014 | NOT_STARTED |
+| SCI-WP03 | Typed dependencies, situation lifecycle, decision/outcome review | R015–R022 | T015–T022 | NOT_STARTED |
+| SCI-WP04 | Exact calculation, time/calendar, network and scenarios | R024–R027 | T024–T027 | NOT_STARTED |
+| SCI-WP05 | Domain intelligence and trajectory | R028–R036 | T028–T036 | NOT_STARTED |
+| SCI-WP06 | Statistical forecast, constrained options, portfolio and workload | R037–R041 | T037–T041 | NOT_STARTED |
+| SCI-WP07 | Scoped retrieval and database performance/integrity | R042–R043 | T042–T043 | NOT_STARTED |
+| SCI-WP08 | Local semantic task routing and validation | R044–R046 | T044–T046 | NOT_STARTED |
+| SCI-WP09 | Frontier dossiers, analytical interaction, authorized review | R047–R049 | T047–T049 | NOT_STARTED |
+| SCI-WP10 | Incremental orchestration, reliability, security, budgets | R050–R055 | T050–T055 | NOT_STARTED |
+| SCI-WP11 | Integrated strategic surfaces, role review and attention | R056–R058 | T056–T058 | NOT_STARTED |
+| SCI-WP12 | Qualification, acceptance and release path | R059–R064 | T059–T064 | NOT_STARTED |
+
+## Requirements (SCI-R001 to SCI-R064)
+
+| R ID | Title | WP | Test ID | v1.0.1 findings (SCI-SR-) | AR-L added (F006) | Status | Evidence | Notes |
+|---|---|---|---|---|---|---|---|---|
+| SCI-R001 | Full capability and authority | SCI-WP01 | SCI-T001 | F011 | - | NOT_STARTED | - | WP01 design: ADR-025 + integration map (documents; not an executed test) |
+| SCI-R002 | Controlling architecture and verified dependencies | SCI-WP01 | SCI-T002 | F007 | - | NOT_STARTED | - | WP01 design: ADR-025 + integration map (documents; not an executed test) |
+| SCI-R003 | Native ownership and governance | SCI-WP01 | SCI-T003 | - | - | NOT_STARTED | - | WP01 design: ADR-025 + integration map (documents; not an executed test) |
+| SCI-R004 | Source admission and authority registry | SCI-WP01 | SCI-T004 | - | - | NOT_STARTED | - | WP01 design: ADR-025 + integration map (documents; not an executed test) |
+| SCI-R005 | Source coverage and freshness | SCI-WP02 | SCI-T005 | - | - | NOT_STARTED | - | - |
+| SCI-R006 | Time and provenance | SCI-WP02 | SCI-T006 | F002 | AR-L09 | NOT_STARTED | - | - |
+| SCI-R007 | Stable identity and crosswalk | SCI-WP02 | SCI-T007 | - | - | NOT_STARTED | - | - |
+| SCI-R008 | Scope and role | SCI-WP02 | SCI-T008 | - | AR-L09 | NOT_STARTED | - | - |
+| SCI-R009 | Operational population | SCI-WP02 | SCI-T009 | F014 | AR-L09 | NOT_STARTED | - | - |
+| SCI-R010 | Current state projection | SCI-WP02 | SCI-T010 | F002 | - | NOT_STARTED | - | - |
+| SCI-R011 | As-known-at projection | SCI-WP02 | SCI-T011 | F002 | - | NOT_STARTED | - | - |
+| SCI-R012 | Conflict and authority | SCI-WP02 | SCI-T012 | - | - | NOT_STARTED | - | - |
+| SCI-R013 | Typed facts and deduplication | SCI-WP02 | SCI-T013 | - | - | NOT_STARTED | - | - |
+| SCI-R014 | Evidence lineage and citations | SCI-WP02 | SCI-T014 | F018 | - | NOT_STARTED | - | - |
+| SCI-R015 | Relation and causal semantics | SCI-WP03 | SCI-T015 | F001 F018 | - | NOT_STARTED | - | - |
+| SCI-R016 | Epistemic classes and promotion | SCI-WP03 | SCI-T016 | F001 | - | NOT_STARTED | - | - |
+| SCI-R017 | Authority boundaries | SCI-WP03 | SCI-T017 | - | - | NOT_STARTED | - | - |
+| SCI-R018 | Stable situation identity | SCI-WP03 | SCI-T018 | F003 | - | NOT_STARTED | - | - |
+| SCI-R019 | Lifecycle | SCI-WP03 | SCI-T019 | - | - | NOT_STARTED | - | - |
+| SCI-R020 | Revision, validity and invalidation | SCI-WP03 | SCI-T020 | F003 F004 | - | NOT_STARTED | - | - |
+| SCI-R021 | Review and action | SCI-WP03 | SCI-T021 | F003 F018 | AR-L10 | NOT_STARTED | - | - |
+| SCI-R022 | Outcome and feedback | SCI-WP03 | SCI-T022 | - | - | NOT_STARTED | - | - |
+| SCI-R023 | Physical data design and decision | SCI-WP01 | SCI-T023 | F003 F016 | - | NOT_STARTED | - | WP01 design: ADR-025 + integration map (documents; not an executed test) |
+| SCI-R024 | Reproducible exact and conditional calculation | SCI-WP04 | SCI-T024 | - | - | NOT_STARTED | - | - |
+| SCI-R025 | Calendar-aware backward and forward planning | SCI-WP04 | SCI-T025 | F012 | AR-L09 | NOT_STARTED | - | - |
+| SCI-R026 | Native schedule and dependency fidelity | SCI-WP04 | SCI-T026 | F012 | - | NOT_STARTED | - | - |
+| SCI-R027 | Counterfactual and recovery scenarios | SCI-WP04 | SCI-T027 | - | - | NOT_STARTED | - | - |
+| SCI-R028 | Long-lead procurement and release (UC01) | SCI-WP05 | SCI-T028 | - | - | NOT_STARTED | - | - |
+| SCI-R029 | Design, RFI, submittal and workfront intelligence (UC02/11/12) | SCI-WP05 | SCI-T029 | F001 | - | NOT_STARTED | - | - |
+| SCI-R030 | Commercial/buyout/change/forecast (UC04/07) | SCI-WP05 | SCI-T030 | F008 | - | NOT_STARTED | - | - |
+| SCI-R031 | Field production and workfront readiness (UC08) | SCI-WP05 | SCI-T031 | - | - | NOT_STARTED | - | - |
+| SCI-R032 | Permits, utilities, inspections and external dependencies (UC13) | SCI-WP05 | SCI-T032 | - | - | NOT_STARTED | - | - |
+| SCI-R033 | QA/QC, safety and sensitive release (UC14) | SCI-WP05 | SCI-T033 | - | - | NOT_STARTED | - | - |
+| SCI-R034 | Commissioning, turnover and closeout (UC15) | SCI-WP05 | SCI-T034 | - | - | NOT_STARTED | - | - |
+| SCI-R035 | Communications, meeting, relationship, obligation and decision intelligence (UC06/09/12) | SCI-WP05 | SCI-T035 | - | - | NOT_STARTED | - | - |
+| SCI-R036 | Trajectory, change and anomaly detection | SCI-WP05 | SCI-T036 | F008 | - | NOT_STARTED | - | - |
+| SCI-R037 | Statistical forecasting and uncertainty | SCI-WP06 | SCI-T037 | F005 | - | NOT_STARTED | - | - |
+| SCI-R038 | Constrained optimization and strategic alternative evaluation (UC05/09/10) | SCI-WP06 | SCI-T038 | F005 | - | NOT_STARTED | - | - |
+| SCI-R039 | Portfolio ranking and exposure synthesis | SCI-WP06 | SCI-T039 | - | - | NOT_STARTED | - | - |
+| SCI-R040 | Positive opportunity and mitigation | SCI-WP06 | SCI-T040 | F005 F019 | - | NOT_STARTED | - | - |
+| SCI-R041 | Personal workload and cross-project decision coordination | SCI-WP06 | SCI-T041 | F005 | - | NOT_STARTED | - | - |
+| SCI-R042 | Scoped retrieval and evidence assembly | SCI-WP07 | SCI-T042 | F002 F016 | - | NOT_STARTED | - | - |
+| SCI-R043 | Database integrity and performance | SCI-WP07 | SCI-T043 | F016 | - | NOT_STARTED | - | - |
+| SCI-R044 | Function routing and local task contracts | SCI-WP08 | SCI-T044 | F007 F013 | - | NOT_STARTED | - | - |
+| SCI-R045 | Candidate validation and qualification | SCI-WP08 | SCI-T045 | F007 | AR-L10 | NOT_STARTED | - | - |
+| SCI-R046 | Local runtime, resource and fallback | SCI-WP08 | SCI-T046 | F007 | AR-L08 | NOT_STARTED | - | - |
+| SCI-R047 | Frontier dossier and analysis contract | SCI-WP09 | SCI-T047 | - | - | NOT_STARTED | - | - |
+| SCI-R048 | Client capability and disclosure | SCI-WP09 | SCI-T048 | - | - | NOT_STARTED | - | - |
+| SCI-R049 | Application/MCP interface and review | SCI-WP09 | SCI-T049 | F018 | - | NOT_STARTED | - | - |
+| SCI-R050 | Change-driven orchestration | SCI-WP10 | SCI-T050 | F004 | - | NOT_STARTED | - | - |
+| SCI-R051 | Dependency invalidation and incremental computation | SCI-WP10 | SCI-T051 | F003 F004 | - | NOT_STARTED | - | - |
+| SCI-R052 | Idempotency, concurrency and job control | SCI-WP10 | SCI-T052 | F003 F004 | AR-L08 AR-L10 | NOT_STARTED | - | - |
+| SCI-R053 | Degraded mode and failure | SCI-WP10 | SCI-T053 | F010 | AR-L08 AR-L10 | NOT_STARTED | - | - |
+| SCI-R054 | Security and privacy | SCI-WP10 | SCI-T054 | F010 | AR-L08 | NOT_STARTED | - | - |
+| SCI-R055 | Observability, budgets and economics | SCI-WP10 | SCI-T055 | F004 F019 | AR-L10 | NOT_STARTED | - | - |
+| SCI-R056 | Shared strategic surfaces | SCI-WP11 | SCI-T056 | F004 F011 F013 | - | NOT_STARTED | - | - |
+| SCI-R057 | Review UX and attention | SCI-WP11 | SCI-T057 | - | - | NOT_STARTED | - | - |
+| SCI-R058 | Surface integrity and usability | SCI-WP11 | SCI-T058 | F004 F011 | - | NOT_STARTED | - | - |
+| SCI-R059 | Fair comparison and pre-registration | SCI-WP12 | SCI-T059 | F009 | AR-L09 | NOT_STARTED | - | - |
+| SCI-R060 | Leakage-safe historical and technical qualification | SCI-WP12 | SCI-T060 | F002 F009 | - | NOT_STARTED | - | - |
+| SCI-R061 | Owner-authorized advisory evaluation | SCI-WP12 | SCI-T061 | F009 | AR-L09 | NOT_STARTED | - | - |
+| SCI-R062 | Evidence, metrics and acceptance | SCI-WP12 | SCI-T062 | F005 F009 F014 F019 | AR-L09 | NOT_STARTED | - | - |
+| SCI-R063 | Engineering integration, migrations and release | SCI-WP12 | SCI-T063 | F011 | - | NOT_STARTED | - | - |
+| SCI-R064 | Operations, documentation and handoff | SCI-WP12 | SCI-T064 | F011 | - | NOT_STARTED | - | - |
+
+## Acceptance tests (SCI-T001 to SCI-T064)
+
+Every test is prospective (`SPECIFIED_NOT_EXECUTED` in the crosswalk). Prior investigation receipts are bounded feasibility evidence, never a pass.
+
+| T ID | Requirement | WP | Status | Evidence (commit / test node / receipt) |
+|---|---|---|---|---|
+| SCI-T001 | SCI-R001 | SCI-WP01 | NOT_STARTED | - |
+| SCI-T002 | SCI-R002 | SCI-WP01 | NOT_STARTED | - |
+| SCI-T003 | SCI-R003 | SCI-WP01 | NOT_STARTED | - |
+| SCI-T004 | SCI-R004 | SCI-WP01 | NOT_STARTED | - |
+| SCI-T005 | SCI-R005 | SCI-WP02 | NOT_STARTED | - |
+| SCI-T006 | SCI-R006 | SCI-WP02 | NOT_STARTED | - |
+| SCI-T007 | SCI-R007 | SCI-WP02 | NOT_STARTED | - |
+| SCI-T008 | SCI-R008 | SCI-WP02 | NOT_STARTED | - |
+| SCI-T009 | SCI-R009 | SCI-WP02 | NOT_STARTED | - |
+| SCI-T010 | SCI-R010 | SCI-WP02 | NOT_STARTED | - |
+| SCI-T011 | SCI-R011 | SCI-WP02 | NOT_STARTED | - |
+| SCI-T012 | SCI-R012 | SCI-WP02 | NOT_STARTED | - |
+| SCI-T013 | SCI-R013 | SCI-WP02 | NOT_STARTED | - |
+| SCI-T014 | SCI-R014 | SCI-WP02 | NOT_STARTED | - |
+| SCI-T015 | SCI-R015 | SCI-WP03 | NOT_STARTED | - |
+| SCI-T016 | SCI-R016 | SCI-WP03 | NOT_STARTED | - |
+| SCI-T017 | SCI-R017 | SCI-WP03 | NOT_STARTED | - |
+| SCI-T018 | SCI-R018 | SCI-WP03 | NOT_STARTED | - |
+| SCI-T019 | SCI-R019 | SCI-WP03 | NOT_STARTED | - |
+| SCI-T020 | SCI-R020 | SCI-WP03 | NOT_STARTED | - |
+| SCI-T021 | SCI-R021 | SCI-WP03 | NOT_STARTED | - |
+| SCI-T022 | SCI-R022 | SCI-WP03 | NOT_STARTED | - |
+| SCI-T023 | SCI-R023 | SCI-WP01 | NOT_STARTED | - |
+| SCI-T024 | SCI-R024 | SCI-WP04 | NOT_STARTED | - |
+| SCI-T025 | SCI-R025 | SCI-WP04 | NOT_STARTED | - |
+| SCI-T026 | SCI-R026 | SCI-WP04 | NOT_STARTED | - |
+| SCI-T027 | SCI-R027 | SCI-WP04 | NOT_STARTED | - |
+| SCI-T028 | SCI-R028 | SCI-WP05 | NOT_STARTED | - |
+| SCI-T029 | SCI-R029 | SCI-WP05 | NOT_STARTED | - |
+| SCI-T030 | SCI-R030 | SCI-WP05 | NOT_STARTED | - |
+| SCI-T031 | SCI-R031 | SCI-WP05 | NOT_STARTED | - |
+| SCI-T032 | SCI-R032 | SCI-WP05 | NOT_STARTED | - |
+| SCI-T033 | SCI-R033 | SCI-WP05 | NOT_STARTED | - |
+| SCI-T034 | SCI-R034 | SCI-WP05 | NOT_STARTED | - |
+| SCI-T035 | SCI-R035 | SCI-WP05 | NOT_STARTED | - |
+| SCI-T036 | SCI-R036 | SCI-WP05 | NOT_STARTED | - |
+| SCI-T037 | SCI-R037 | SCI-WP06 | NOT_STARTED | - |
+| SCI-T038 | SCI-R038 | SCI-WP06 | NOT_STARTED | - |
+| SCI-T039 | SCI-R039 | SCI-WP06 | NOT_STARTED | - |
+| SCI-T040 | SCI-R040 | SCI-WP06 | NOT_STARTED | - |
+| SCI-T041 | SCI-R041 | SCI-WP06 | NOT_STARTED | - |
+| SCI-T042 | SCI-R042 | SCI-WP07 | NOT_STARTED | - |
+| SCI-T043 | SCI-R043 | SCI-WP07 | NOT_STARTED | - |
+| SCI-T044 | SCI-R044 | SCI-WP08 | NOT_STARTED | - |
+| SCI-T045 | SCI-R045 | SCI-WP08 | NOT_STARTED | - |
+| SCI-T046 | SCI-R046 | SCI-WP08 | NOT_STARTED | - |
+| SCI-T047 | SCI-R047 | SCI-WP09 | NOT_STARTED | - |
+| SCI-T048 | SCI-R048 | SCI-WP09 | NOT_STARTED | - |
+| SCI-T049 | SCI-R049 | SCI-WP09 | NOT_STARTED | - |
+| SCI-T050 | SCI-R050 | SCI-WP10 | NOT_STARTED | - |
+| SCI-T051 | SCI-R051 | SCI-WP10 | NOT_STARTED | - |
+| SCI-T052 | SCI-R052 | SCI-WP10 | NOT_STARTED | - |
+| SCI-T053 | SCI-R053 | SCI-WP10 | NOT_STARTED | - |
+| SCI-T054 | SCI-R054 | SCI-WP10 | NOT_STARTED | - |
+| SCI-T055 | SCI-R055 | SCI-WP10 | NOT_STARTED | - |
+| SCI-T056 | SCI-R056 | SCI-WP11 | NOT_STARTED | - |
+| SCI-T057 | SCI-R057 | SCI-WP11 | NOT_STARTED | - |
+| SCI-T058 | SCI-R058 | SCI-WP11 | NOT_STARTED | - |
+| SCI-T059 | SCI-R059 | SCI-WP12 | NOT_STARTED | - |
+| SCI-T060 | SCI-R060 | SCI-WP12 | NOT_STARTED | - |
+| SCI-T061 | SCI-R061 | SCI-WP12 | NOT_STARTED | - |
+| SCI-T062 | SCI-R062 | SCI-WP12 | NOT_STARTED | - |
+| SCI-T063 | SCI-R063 | SCI-WP12 | NOT_STARTED | - |
+| SCI-T064 | SCI-R064 | SCI-WP12 | NOT_STARTED | - |
+
+## Corrected AR-L mappings (SCI-SR-F006)
+
+Added mappings from the v1.0.1 amendment, section 3. The 165 original crosswalk rows and the historical 185/47 ledger identities are unchanged; these rows only add links. Each original item remains `NOT_RUN` until its tests execute.
+
+| AR-L ID | Added requirements | Added tests | Added WPs | Scope of the addition | Status |
+|---|---|---|---|---|---|
+| AR-L08 | SCI-R046, SCI-R052, SCI-R053, SCI-R054 | SCI-T046, SCI-T052, SCI-T053, SCI-T054 | SCI-WP08, SCI-WP10 | orchestration and retrieval: workers, retry, leases, scope and revocation, model budgets, queue/deadline/idempotency, targeted authorized query-plan or isolated retrieval/load proof | NOT_STARTED |
+| AR-L09 | SCI-R006, SCI-R008, SCI-R009, SCI-R025, SCI-R059, SCI-R061, SCI-R062 | SCI-T006, SCI-T008, SCI-T009, SCI-T025, SCI-T059, SCI-T061, SCI-T062 | SCI-WP02, SCI-WP04, SCI-WP12 | proving cases and the 109-assertion producer/value audit (Q14), owner, action window, outcomes, source availability, baseline recognition, false authority, fixture exclusion | NOT_STARTED |
+| AR-L10 | SCI-R021, SCI-R045, SCI-R052, SCI-R053, SCI-R055 | SCI-T021, SCI-T045, SCI-T052, SCI-T053, SCI-T055 | SCI-WP03, SCI-WP08, SCI-WP10 | evaluation and security: hard boundaries, review, replay, failure/abstention and economics | NOT_STARTED |
+
+## Original investigation identifiers mapped to WP01
+
+From the crosswalk's `investigation_work_package` rows: SCI-01 (baseline and authority reconciliation; WP01 and WP12), SCI-03 (data quality, coverage and freshness; WP01, WP02, WP07, WP10) and SCI-13 (synthesis and production decision; WP01 and WP12). Original gates stay `NOT_ADVANCED`.

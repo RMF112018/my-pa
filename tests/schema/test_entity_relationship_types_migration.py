@@ -544,6 +544,9 @@ def test_downgrading_one_step_removes_exactly_this_table_and_restores_the_origin
         "project_document_classification_values",
         "constraint_review_local_grants",
         "constraint_review_advisory_seals",
+        "project_document_content_writer_states",
+        "project_document_content_writer_items",
+        "project_document_content_writer_generations",
     }
     # The rest of the entity plane survives the downgrade of this revision alone.
     assert {

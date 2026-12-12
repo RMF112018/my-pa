@@ -819,6 +819,18 @@ def files_workspaces(settings: Settings, work_engine: Engine) -> tuple[ComposedF
     return tuple(composed)
 
 
+def composed_file_workspaces(
+    settings: Settings, work_engine: Engine
+) -> dict[str, ComposedFileWorkspace]:
+    """`workspace_id -> ComposedFileWorkspace` over the composed workspaces (WP-PDI-12).
+
+    For a writer that must know each workspace's write mode as well as its
+    primary store; every containment check and overlap refusal composed above
+    holds, exactly as for `files_workspace_stores`.
+    """
+    return {space.workspace_id: space for space in files_workspaces(settings, work_engine)}
+
+
 def files_workspace_stores(
     settings: Settings, work_engine: Engine
 ) -> dict[str, FileWorkspaceStore]:

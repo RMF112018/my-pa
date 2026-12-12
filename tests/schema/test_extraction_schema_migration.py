@@ -785,6 +785,14 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
     "2b90b55ba8a4": frozenset(
         {"constraint_review_local_grants", "constraint_review_advisory_seals"}
     ),
+    # WP-PDI-12: the native CONTENT writer's claim, build records and generations.
+    "9c2e7a4d1b58": frozenset(
+        {
+            "project_document_content_writer_states",
+            "project_document_content_writer_items",
+            "project_document_content_writer_generations",
+        }
+    ),
 }
 
 #: The union of the two lists above. Stated as a name because two tests compare

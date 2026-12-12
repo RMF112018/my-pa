@@ -241,6 +241,16 @@ accept.
     `MY_PA_PDI_CLASSIFICATION_MODEL_ENABLED` (which requires
     `MY_PA_LOCAL_MODEL_ENABLED`). It reads no file and never writes a legacy
     ENRICHMENT row.
+  - the Project Document Intelligence native CONTENT writer
+    (`MY_PA_PDI_CONTENT_WRITER_ENABLED`, WP-PDI-12): every
+    `MY_PA_PDI_CONTENT_WRITER_SECONDS` (default 900, and at once on start), under
+    its own lock (`PDI_CONTENT_WRITER_LOCK_KEY`, the one
+    `project_document_content_writer run-once` takes), one pass bounded by
+    documents, bytes and wall clock that publishes PDI-PUB CONTENT for the
+    operator-claimed projects from verified mirror versions and admits it at
+    once (`application.project_document_content_writer`), with one counts-only
+    `pdi_content_writer.run` line. A misconfigured workspace disables this step
+    only (`pdi_content_writer.disabled`, `workspace_misconfigured`).
   - the entity proposal step (`MY_PA_ENTITY_PROPOSALS_ENABLED`, WP-ELR-3a; no
     local model needed): every `MY_PA_ENTITY_PROPOSALS_INTERVAL_SECONDS` (default
     3600, and at once on start), under its own lock (`ENTITY_PROPOSALS_LOCK_KEY`,
@@ -352,6 +362,7 @@ from my_pa.application.prep_extraction import PrepExtractionReport, PrepExtracti
 from my_pa.application.prep_grading import PrepGradingReport, PrepGradingSweep
 from my_pa.application.prep_lessons import PrepLessonsReport, PrepLessonsSweep
 from my_pa.application.project_document_classification import ProjectDocumentClassification
+from my_pa.application.project_document_content_writer import ProjectDocumentContentWriter
 from my_pa.application.project_document_extraction import ProjectDocumentExtraction
 from my_pa.application.project_document_mirror import ProjectDocumentMirrors
 from my_pa.application.project_documents import ProjectDocumentAdmission
@@ -395,6 +406,10 @@ from my_pa.bootstrap.meeting_notebooks import (
 from my_pa.bootstrap.project_document_classification import (
     PDI_CLASSIFICATION_LOCK_KEY,
     project_document_classification,
+)
+from my_pa.bootstrap.project_document_content_writer import (
+    PDI_CONTENT_WRITER_LOCK_KEY,
+    project_document_content_writer,
 )
 from my_pa.bootstrap.project_document_extraction import (
     PDI_EXTRACTION_LOCK_KEY,
@@ -1537,6 +1552,36 @@ def pdi_classification_step(
     )
 
 
+def pdi_content_writer_step(
+    service: ProjectDocumentContentWriter, principal_id: str, seconds: int
+) -> IntervalStep:
+    """WP-PDI-12: one bounded CONTENT writer pass per interval, under its own lock.
+
+    Never fails the plane: each project's failure is recorded on its writer
+    state with backoff inside the pass, and an unexpected error is one closed
+    line (`pdi_content_writer.run` with `run_failed`).
+    """
+
+    def run_once() -> bool:
+        try:
+            report = service.run(principal_id)
+        except Exception:
+            _log_line({"event": "pdi_content_writer.run", "counts": {"run_failed": 1}})
+            return False
+        _log_line(
+            {"event": "pdi_content_writer.run", "counts": dict(sorted(report.counts.items()))}
+        )
+        return True
+
+    return IntervalStep(
+        name="pdi_content_writer",
+        event="pdi_content_writer",
+        lock_key=PDI_CONTENT_WRITER_LOCK_KEY,
+        interval_seconds=seconds,
+        run_once=run_once,
+    )
+
+
 def _slots(settings: Settings, *, event: str, poll_at: str, seconds_field: str) -> _Slots | None:
     """The plane's slots, or `None` (interval mode); slot mode logs one start-up line.
 
@@ -1577,6 +1622,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
     `MY_PA_MAIL_PROJECT_LINKS_ENABLED`,
     `MY_PA_PDI_ADMISSION_ENABLED`, `MY_PA_PDI_MIRROR_RECONCILE_ENABLED`,
     `MY_PA_PDI_EXTRACTION_ENABLED`, `MY_PA_PDI_CLASSIFICATION_ENABLED`,
+    `MY_PA_PDI_CONTENT_WRITER_ENABLED`,
     `MY_PA_ENTITY_PROPOSALS_ENABLED` or `MY_PA_ENTITY_PROPOSALS_APPLY_ENABLED` is on. The
     Principal is the fixed local operator (`local_principal`): every remote OAuth client row is
     constrained to it, so it owns ChatLLM's cycles and the ingested
@@ -1603,6 +1649,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
         or settings.pdi_mirror_reconcile_enabled
         or settings.pdi_extraction_enabled
         or settings.pdi_classification_enabled
+        or settings.pdi_content_writer_enabled
         or settings.entity_proposals_enabled
         or settings.entity_proposals_apply_enabled
     ):
@@ -1796,6 +1843,21 @@ def _run_cycles(args: argparse.Namespace) -> int:
                     settings.pdi_classification_seconds,
                 )
             )
+        if settings.pdi_content_writer_enabled:
+            try:
+                content_writer = project_document_content_writer(settings, engine, eager=True)
+            except FileWorkspaceRootError:
+                _log_line(
+                    {"event": "pdi_content_writer.disabled", "reason": "workspace_misconfigured"}
+                )
+            else:
+                steps.append(
+                    pdi_content_writer_step(
+                        content_writer,
+                        local_principal().principal_id,
+                        settings.pdi_content_writer_seconds,
+                    )
+                )
         stop = threading.Event()
         _install_stop_handlers(stop)
         run = run_scheduler_steps(

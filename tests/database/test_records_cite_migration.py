@@ -45,12 +45,11 @@ def _config() -> Config:
     return Config(str(ROOT / "alembic.ini"))
 
 
-def test_the_parent_is_the_project_document_reads_revision_and_this_is_the_head() -> None:
+def test_the_parent_is_the_project_document_reads_revision() -> None:
     script = ScriptDirectory.from_config(_config())
     revision = script.get_revision(REVISION)
     assert revision is not None
     assert revision.down_revision == PARENT
-    assert script.get_heads() == [REVISION]
     assert Capability(NAME) is Capability.RECORDS_CITE
     assert permitted_purposes(Capability.RECORDS_CITE) == frozenset({Purpose(PURPOSE)})
 

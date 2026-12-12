@@ -623,3 +623,186 @@ Rollback: set the switch off (no pass runs; queued work stays and resumes
 later). Disabling a mirror root stops its files being queued. The downgrade
 refuses (`restrict_violation`) while any job exists. No profile, grant or
 read change: staged passages are private until a publication step exists.
+
+## 9. Native classification and enrichment continuity (WP-PDI-11)
+
+A bounded, durable queue on the cycles plane builds a **native, version-bound
+classification** of every settled WP-PDI-10 extraction job (PLAT-22). It reads
+staged passages and the mirror path only; it reads no file, writes no
+workspace, and **never writes** the legacy ENRICHMENT rows, the ENRICHMENT head
+or `ENRICHMENT/CURRENT`. Its records live in
+`knowledge.project_document_classification_{jobs,attempts,values}`.
+
+**Keys and versions.** A job is keyed by (Principal, project, SHA-256,
+extractor id, extractor profile version, classifier id `pdi-native`, classifier
+version `pdi-classify-v1`). Every value records its method (`path_metadata`,
+`lexical_rule`, `local_model`), its rule id and rule version (`v1`) or prompt
+version (`pdi-classify-prompt-v1`) and model name, a confidence in `[0, 1]`, an
+uncertainty code, a label (`advisory`; `captured` only for literal identifiers
+and quoted observations), and 1–3 evidence refs: a staged passage's ordinal,
+exact locator and span (with the quote), or the bound path and its segment.
+
+**Reuse and re-queue.** Unchanged bytes under an unchanged extractor profile and
+classifier version are classified once. A classifier version bump re-queues
+every job under the new version (the old rows stay); an extractor profile bump
+re-queues only that extractor's documents (their extraction jobs are new); a
+prompt version or judge model change re-runs **only the model stage**. When
+PDI-10 re-stages the bytes, or a deferred extraction stages them at last, the
+job's input marker (`<basis>:<staged attempt>`) changes: the job is reset
+(`reset_input_changed`) and re-built, and no read serves it in between.
+
+**States.** Job: `eligible`, `queued`, `classifying`, `classified`, `failed`.
+Classification (only on `classified`):
+
+| State | Meaning |
+|---|---|
+| `content_classified` | Staged passages exist and at least one value is evidenced by them |
+| `unresolved` | Passages exist but no rule (or model) value is evidenced; or no content and no path value |
+| `path_fallback` | No content (deferred, failed, empty): path values only |
+| `unsupported` | PDI-10 refused the format: path values may be kept, never content |
+
+A document without passages is **never** `content_classified` and never goes
+to the model (both are frozen CHECKs). Model stage: `not_requested` (switch
+off), `pending` (budget), `retry` (backoff), `done`, `bad_output`,
+`exhausted` (final until the prompt or model changes), `not_applicable`.
+
+**A pass**, under its own advisory lock (`my-pa-pdi-classification`):
+
+1. Recovers expired leases (`queued` → prior status; `classifying` → a counted
+   failure, the 4th is `failed` `retries_exhausted`; a crashed model-only run
+   stays `classified` and counts a model failure, `retry` with backoff,
+   `exhausted` at the 3rd — `lease_model_expired`).
+2. Enqueues every settled extraction job (`staged`, `partial`, `unsupported`,
+   `failed`, `deferred`) that has a current hashed observation; resets jobs
+   whose input marker changed.
+3. Orders due work: verified bindings first, new before retries, round-robin
+   across libraries.
+4. Deterministic stage (no model): path rules (document-type tokens and
+   phrases, a full CSI section number such as `03 21 00` written in a segment,
+   known parties named in a segment) and, with content, lexical
+   rules over at most `MAX_SCAN_CHARS` of staged text: document type and CSI
+   section/division from the first three passages (CSI only when a section or
+   division heading is present), known project parties (organizations bound to
+   the project through `project_entity_links` → active participations) as
+   vendor, identifiers (RFI, submittal, change order, drawing, spec section,
+   revision, dates), roles (transmittal cover, product data, shop drawing,
+   scope of work, signature block, attendance, price schedule), observations
+   (pricing, inclusions, exclusions, qualifications, allowances, validity) and
+   frequency keywords.
+5. Model stage (only with `MY_PA_PDI_CLASSIFICATION_MODEL_ENABLED`, content
+   documents only): one `judge` call through the local-model port with the
+   configured judge model (`MY_PA_LOCAL_MODEL_JUDGE_MODEL`; no pulls, no cloud
+   fallback): the first `FIRST_PASSAGES` passages plus the passages the rules
+   found signal in, up to `MAX_PASSAGES` × `MAX_PASSAGE_CHARS` and `MAX_CHARS`
+   in all, labelled `P1..Pn`. The answer must match the schema exactly (else
+   `bad_output`); each value must cite shown labels and, except the summary,
+   appear in a cited passage; document types and roles must be in the
+   vocabulary; approvals, acceptances and signatures are refused
+   (`assertion_refused`). Drops are counted (`model_dropped_<code>`). A model
+   call starts only while twice `MY_PA_LOCAL_MODEL_TIMEOUT_S` plus 3 s (a
+   retried non-JSON answer and the probe) of the pass remains.
+   A runtime that does not answer (and a fresh probe agrees) is an **outage**:
+   rules are kept, the model stage is `retry` with backoff (15 min doubling to
+   24 h), uncounted, and no further calls are made this pass. A failed call
+   while the runtime answers, or bad output, is counted; the 3rd makes it
+   `bad_output`/`exhausted`. Any other fault inside the model stage is a
+   counted model failure too (`model_stage_raised`); the deterministic values
+   are always kept. Model evidence must stand as whole tokens in a cited
+   passage (a short identifier only after its cue, such as `Rev. 1`; a CSI
+   division alone only after SECTION/DIVISION; keywords at least 3 characters).
+6. Releases unstarted claims.
+
+### Settings (default off)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MY_PA_PDI_CLASSIFICATION_ENABLED` | `false` | Run the pass on the cycles plane |
+| `MY_PA_PDI_CLASSIFICATION_SECONDS` | `900` | Interval (60..86400) |
+| `MY_PA_PDI_CLASSIFICATION_MAX_DOCUMENTS` | `200` | Documents per pass |
+| `MY_PA_PDI_CLASSIFICATION_MAX_SECONDS` | `240` | Wall clock; no document starts after it |
+| `MY_PA_PDI_CLASSIFICATION_MAX_SCAN_CHARS` | `200000` | Staged characters the rules read per document |
+| `MY_PA_PDI_CLASSIFICATION_MODEL_ENABLED` | `false` | The model stage; requires `MY_PA_LOCAL_MODEL_ENABLED` |
+| `MY_PA_PDI_CLASSIFICATION_MODEL_MAX_DOCUMENTS` | `10` | Model judgements per pass |
+| `MY_PA_PDI_CLASSIFICATION_MODEL_FIRST_PASSAGES` | `3` | Leading passages always shown |
+| `MY_PA_PDI_CLASSIFICATION_MODEL_MAX_PASSAGES` | `6` | Passages shown per document |
+| `MY_PA_PDI_CLASSIFICATION_MODEL_MAX_PASSAGE_CHARS` | `1500` | Characters shown per passage |
+| `MY_PA_PDI_CLASSIFICATION_MODEL_MAX_CHARS` | `6000` | Characters shown per document |
+
+### Reads: selection and coverage
+
+`project_documents` `read` gains a `classification` block beside the
+**unchanged** legacy `enrichment` block; `coverage` gains a `classification`
+object. No contract field, profile, grant or ENRICHMENT format changes; search
+filters stay legacy-only.
+
+A native record is served only for the item's exact current version: a
+`verified` binding at the current eTag, under an enabled root, whose hashed
+observation and extraction job (current profile) match, and a `classified` job
+of the current classifier whose input marker matches the extraction job's. The
+legacy candidate counts only when the item's current ENRICHMENT join is
+eligible (`current_content`, `current_path_fallback`).
+
+Per contract field (`doc_type`, `csi_division`, `vendor`, `keywords`,
+`summary`) the selector ranks candidates by evidence quality, then confidence,
+then number of refs, then value — never by time:
+
+1. `content_rule` (native lexical rule with passage refs)
+2. `content_model` (native model, checked against the passages shown)
+3. `legacy_content` (legacy `content_llm`)
+4. `path_metadata` (native, from the bound path only; another copy's path is
+   `path_mismatch`)
+5. `legacy_path_fallback` (its summary is ignored: it read no content)
+
+The other candidates stay in `competing` with origin, method, quality and
+`agrees`. `uncertainty: competing_values` when a candidate disagrees at the
+selected quality, or two content-read candidates disagree on a single-valued
+field. Keyword lists are one candidate's list, never merged; summaries are never
+concatenated. Native roles, identifiers and observations are counted
+(`native_only_fields`), not selected. Refs show passage, locator, span or
+segment, never staged text or the mirror path.
+
+Examples (synthetic): legacy `content_llm` says `Submittal`, a native rule
+found `REQUEST FOR INFORMATION` on page 1 → `RFI` selected (`content_rule`),
+legacy retained with `agrees: false`, `uncertainty: competing_values`. Legacy
+`content_llm` `Submittal`, native only a path token `RFI` → legacy selected,
+the path value retained, no uncertainty. Legacy `path_fallback` with a summary
+and no native record → `doc_type` from the fallback, `summary: null`.
+
+While CONTENT is disabled for the project, content-derived native values
+(lexical rules over staged passages, and the model) are withheld from the
+`classification` block with their refs and spans (`content_withheld` counts
+them); path values, the coverage and the legacy candidate stay. A legacy
+keyword string is split on `;`, `,`, `|` or line breaks before comparing.
+
+Coverage: `current_files`, `legacy`, `native`, `overlap`, `legacy_only`,
+`native_only`, `neither`, `native_by_status`, `native_model_by_state`.
+
+### Operator CLI
+
+```sh
+X="PYTHONPATH=src python -m my_pa.bootstrap.project_document_classification"
+$X status                                   # per library: by job status, classification, model stage
+$X status --project-id prj_...
+$X run-once --dry-run                       # the plan and budgets: no lock, no write, no model
+$X run-once --expected-database my_pa       # one real pass now (refuses another database)
+```
+
+One JSON line; refusals `target_mismatch`, `lock_held`, `run_failed`. The worker
+logs one `pdi_classification.run` line per pass (`enqueued`, `due`,
+`job_<status>`, `classified_<state>`, `model_<outcome>`,
+`model_dropped_<code>`, `model_unavailable`, `model_deferred_<why>`,
+`reset_input_changed`, `lease_*`), or `{"run_failed": 1}`.
+
+### Enable and rollback
+
+1. Apply `8e4b2d7c1f35` (operator authority). 2. `status`, then
+   `run-once --dry-run`. 3. Set `MY_PA_PDI_CLASSIFICATION_ENABLED=true` on the
+   cycles plane (PDI-10 extraction must be running) and restart; watch
+   `pdi_classification.run`. 4. Optionally, with `MY_PA_LOCAL_MODEL_ENABLED`
+   and the judge model already present on the runtime, set
+   `MY_PA_PDI_CLASSIFICATION_MODEL_ENABLED=true`.
+
+Rollback: switch the model stage off (deterministic results stay; content
+documents wait as `not_requested`), or the whole step off (queued work stays).
+Reads then serve only what is recorded and still current. The downgrade refuses
+(`restrict_violation`) while any job exists.

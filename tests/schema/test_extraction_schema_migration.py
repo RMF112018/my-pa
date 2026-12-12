@@ -773,6 +773,14 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
     "5d3a9c7e1b42": frozenset(
         {"communication_project_links", "communication_project_link_cursors"}
     ),
+    # WP-PDI-11: the native classification queue, attempts and values.
+    "8e4b2d7c1f35": frozenset(
+        {
+            "project_document_classification_jobs",
+            "project_document_classification_attempts",
+            "project_document_classification_values",
+        }
+    ),
 }
 
 #: The union of the two lists above. Stated as a name because two tests compare

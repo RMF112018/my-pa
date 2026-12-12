@@ -183,6 +183,12 @@ from my_pa.domain.project_documents.catalog import Head as ProjectDocumentHead
 from my_pa.domain.project_documents.catalog import KindState as ProjectDocumentKindState
 from my_pa.domain.project_documents.catalog import PassageEvidence as ProjectDocumentPassage
 from my_pa.domain.project_documents.catalog import Registration as ProjectDocumentRegistration
+from my_pa.domain.project_documents.classification import (
+    ClassificationCoverage as ProjectDocumentClassificationCoverage,
+)
+from my_pa.domain.project_documents.classification import (
+    NativeRecord as ProjectDocumentNativeClassification,
+)
 from my_pa.domain.project_documents.contract import PublicationKind as ProjectDocumentKind
 from my_pa.domain.project_documents.mirror import MirrorBinding as ProjectDocumentMirrorBinding
 from my_pa.domain.project_documents.mirror import MirrorCoverage as ProjectDocumentMirrorCoverage
@@ -701,6 +707,7 @@ __all__ = [
     "ProgramMetricsRepository",
     "ProgramReadUnavailableError",
     "ProgramSyncFacts",
+    "ProjectDocumentClassificationRepository",
     "ProjectDocumentMirrorRepository",
     "ProjectDocumentReadRepository",
     "ProjectLinkEventRecord",
@@ -6794,6 +6801,31 @@ class ProjectDocumentMirrorRepository(ABC):
         """Counts by binding status and the last sync observation, if registered."""
 
 
+class ProjectDocumentClassificationRepository(ABC):
+    """Native document classification lookup for project-document reads (WP-PDI-11).
+
+    Narrow and internal: the eligible native classification of one item's exact
+    current version (a `verified` binding at the current eTag, the bound bytes
+    still observed, the current extractor profile and classifier version, built
+    from the extraction's current input), and legacy/native coverage of the
+    project's current files. It never reads a legacy ENRICHMENT row as native and
+    never writes. Values outside the read contract stay native and are only
+    referenced.
+    """
+
+    @abstractmethod
+    def current_classification(
+        self, principal_id: str, project_id: str, drive_id: str, item_id: str
+    ) -> ProjectDocumentNativeClassification | None:
+        """The item's eligible native record, if any."""
+
+    @abstractmethod
+    def classification_coverage(
+        self, principal_id: str, project_id: str
+    ) -> ProjectDocumentClassificationCoverage | None:
+        """Legacy, native and overlapping coverage of the current files (`None`: not built)."""
+
+
 class CitationLookupRepository(ABC):
     """The values one record kind's citation shows, read in bulk (WP-CITE).
 
@@ -7293,6 +7325,15 @@ class UnitOfWork(ABC):
 
         A refusing default, on the `project_documents` precedent; every unit of
         work overrides it (with the not-registered mirror until WP-PDI-9).
+        """
+        raise NotImplementedError
+
+    @property
+    def project_document_classifications(self) -> ProjectDocumentClassificationRepository:
+        """Native document classification lookup (WP-PDI-11), read only.
+
+        A refusing default, on the `project_document_mirror` precedent; every
+        unit of work overrides it.
         """
         raise NotImplementedError
 

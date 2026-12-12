@@ -176,6 +176,7 @@ from my_pa.contracts.ports import (
     PrepReviewRulingRecord,
     PrepRunRecord,
     ProgramReadUnitOfWork,
+    ProjectDocumentClassificationRepository,
     ProjectDocumentMirrorRepository,
     ProjectDocumentReadRepository,
     ProjectReportBindingRecord,
@@ -684,6 +685,9 @@ from my_pa.domain.task.lifecycle import (
 )
 from my_pa.domain.task.role import TaskRole
 from my_pa.domain.task.task import Task as TaskV2
+from my_pa.infrastructure.persistence.project_document_classification import (
+    NoProjectDocumentClassifications,
+)
 from my_pa.infrastructure.persistence.project_document_mirror import (
     UnregisteredProjectDocumentMirror,
 )
@@ -13753,6 +13757,11 @@ class FakeUnitOfWork(UnitOfWork):
     def project_document_mirror(self) -> ProjectDocumentMirrorRepository:
         """WP-PDI-3 mirror lookup: nothing is mirrored in a FAST world."""
         return UnregisteredProjectDocumentMirror()
+
+    @property
+    def project_document_classifications(self) -> ProjectDocumentClassificationRepository:
+        """WP-PDI-11 native classification lookup: nothing is classified in a FAST world."""
+        return NoProjectDocumentClassifications()
 
     @property
     def meeting_sync(self) -> MeetingSyncRepository:

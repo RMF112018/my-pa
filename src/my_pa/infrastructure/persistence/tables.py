@@ -28340,6 +28340,128 @@ project_document_extraction_passages = Table(
 )
 
 
+# --- WP-PDI-11: native classification of staged documents (revision 8e4b2d7c1f35) ---
+
+#: The job key: one extraction job's exact version under one classifier version.
+_CLASSIFICATION_JOB_KEY: Final = (
+    "principal_id",
+    "project_id",
+    "sha256",
+    "extractor_id",
+    "extractor_version",
+    "classifier_id",
+    "classifier_version",
+)
+
+#: One native classification per (extraction job, classifier version): the queue
+#: row, its two stages' states and the classification's state. Never a legacy row.
+project_document_classification_jobs = Table(
+    "project_document_classification_jobs",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("sha256", Text, nullable=False),
+    Column("extractor_id", Text, nullable=False),
+    Column("extractor_version", Text, nullable=False),
+    Column("classifier_id", Text, nullable=False),
+    Column("classifier_version", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("claimed_from", Text),
+    Column("lease_until", DateTime(timezone=True)),
+    Column("reason", Text),
+    Column("attempts", Integer, nullable=False),
+    Column("failures", Integer, nullable=False),
+    Column("next_attempt_at", DateTime(timezone=True)),
+    Column("input_marker", Text, nullable=False),
+    Column("content_basis", Text),
+    Column("classification_status", Text),
+    Column("path_basis", Text),
+    Column("scanned_passages", Integer, nullable=False),
+    Column("scanned_chars", Integer, nullable=False),
+    Column("model_state", Text),
+    Column("model_attempts", Integer, nullable=False),
+    Column("model_failures", Integer, nullable=False),
+    Column("model_outages", Integer, nullable=False),
+    Column("model_next_attempt_at", DateTime(timezone=True)),
+    Column("model_prompt_version", Text),
+    Column("model_name", Text),
+    Column("model_runtime_version", Text),
+    Column("model_latency_ms", Integer),
+    Column("model_input", JSONB, nullable=False),
+    Column("model_dropped", JSONB, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    Column("classified_at", DateTime(timezone=True)),
+    Column("model_at", DateTime(timezone=True)),
+    PrimaryKeyConstraint(
+        *_CLASSIFICATION_JOB_KEY, name="project_document_classification_jobs_pkey"
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+#: Every attempt at a job's deterministic or model stage: outcome, reason, timing.
+project_document_classification_attempts = Table(
+    "project_document_classification_attempts",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("sha256", Text, nullable=False),
+    Column("extractor_id", Text, nullable=False),
+    Column("extractor_version", Text, nullable=False),
+    Column("classifier_id", Text, nullable=False),
+    Column("classifier_version", Text, nullable=False),
+    Column("attempt", Integer, nullable=False),
+    Column("stage", Text, nullable=False),
+    Column("outcome", Text, nullable=False),
+    Column("reason", Text),
+    Column("values_kept", Integer, nullable=False),
+    Column("prompt_version", Text),
+    Column("model_name", Text),
+    Column("passages_shown", Integer, nullable=False),
+    Column("chars_shown", Integer, nullable=False),
+    Column("started_at", DateTime(timezone=True), nullable=False),
+    Column("finished_at", DateTime(timezone=True), nullable=False),
+    Column("duration_ms", Integer, nullable=False),
+    PrimaryKeyConstraint(
+        *_CLASSIFICATION_JOB_KEY,
+        "attempt",
+        name="project_document_classification_attempts_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
+#: The classified values of a job: field, value, method, provenance and evidence.
+project_document_classification_values = Table(
+    "project_document_classification_values",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("sha256", Text, nullable=False),
+    Column("extractor_id", Text, nullable=False),
+    Column("extractor_version", Text, nullable=False),
+    Column("classifier_id", Text, nullable=False),
+    Column("classifier_version", Text, nullable=False),
+    Column("ordinal", Integer, nullable=False),
+    Column("field", Text, nullable=False),
+    Column("value", Text, nullable=False),
+    Column("qualifier", Text),
+    Column("method", Text, nullable=False),
+    Column("rule_id", Text),
+    Column("rule_version", Text),
+    Column("prompt_version", Text),
+    Column("model_name", Text),
+    Column("confidence", Numeric(3, 2), nullable=False),
+    Column("label", Text, nullable=False),
+    Column("uncertainty", Text, nullable=False),
+    Column("evidence", JSONB, nullable=False),
+    PrimaryKeyConstraint(
+        *_CLASSIFICATION_JOB_KEY,
+        "ordinal",
+        name="project_document_classification_values_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
 #: WP-MPL: which Projects a mail message belongs to, one row per (Principal,
 #: message, Project, method): derived by the mail project link pass
 #: (`application.mail_project_links`), deletable and rebuildable, never the source

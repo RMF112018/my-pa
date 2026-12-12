@@ -41,7 +41,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Final
 
@@ -57,10 +57,16 @@ from my_pa.application.project_documents import (
     RegistrationRefusedError,
     project_status,
 )
-from my_pa.contracts.ports import ProjectDocumentMirrorRepository, ProjectDocumentReadRepository
+from my_pa.contracts.ports import (
+    ProjectDocumentClassificationRepository,
+    ProjectDocumentMirrorRepository,
+    ProjectDocumentReadRepository,
+)
 from my_pa.domain.common.identifiers import IdKind, InvalidIdentifierError, validate_identifier
 from my_pa.domain.project_documents.catalog import CoverageCounts, PassageEvidence, PointerState
 from my_pa.domain.project_documents.citation import document_citation, passage_citation
+from my_pa.domain.project_documents.classification import Method, NativeRecord
+from my_pa.domain.project_documents.classification_selection import LegacyFields, select
 from my_pa.domain.project_documents.content import HISTORICAL
 from my_pa.domain.project_documents.contract import PublicationKind
 from my_pa.domain.project_documents.inventory import (
@@ -767,6 +773,123 @@ def _enrichment(hit: ItemHit) -> dict[str, object] | None:
     }
 
 
+#: The evidence ref keys a read may show: the staged passage's ordinal, exact
+#: locator and the value's span in it, or the path segment. Never the quoted
+#: staged text (staged passages are not current content) nor the mirror path.
+_SHOWN_REF_KEYS: Final = ("passage", "locator", "start", "end", "segment")
+
+
+def _shown_refs(candidate: dict[str, object]) -> dict[str, object]:
+    refs = candidate.get("refs")
+    shown = dict(candidate)
+    if isinstance(refs, list):
+        shown["refs"] = [
+            {key: ref[key] for key in _SHOWN_REF_KEYS if key in ref}
+            for ref in refs
+            if isinstance(ref, dict)
+        ]
+    value = shown.get("value")
+    if isinstance(value, str):
+        shown["value"] = value[:MAX_SUMMARY_CHARS]
+    return shown
+
+
+def _classification(
+    hit: ItemHit,
+    native: NativeRecord | None,
+    *,
+    native_built: bool,
+    content_blocked: bool = False,
+) -> dict[str, object]:
+    """WP-PDI-11: the explainable native/legacy selection of one current item.
+
+    The legacy `enrichment` block is unchanged beside it. Only the read
+    contract's enrichment fields are selected; other native values (roles,
+    identifiers, observations) stay native and are only counted here.
+
+    While CONTENT is disabled for the project (`content_blocked`), no
+    content-derived native value is shown or selected (a lexical rule over
+    staged passages, or the model): their values, passage refs and spans are
+    withheld and only counted (`content_withheld`). Path-derived values, the
+    coverage and the legacy candidate are unchanged.
+    """
+    withheld = 0
+    if native is not None and content_blocked:
+        kept = tuple(v for v in native.values if v.method is Method.PATH_METADATA)
+        withheld = len(native.values) - len(kept)
+        native = replace(native, values=kept)
+    legacy = (
+        None
+        if hit.enrichment_join is None
+        else LegacyFields(
+            method=hit.classification_method,
+            confidence=hit.confidence,
+            doc_type=hit.doc_type,
+            csi_division=hit.csi_division,
+            vendor=hit.vendor,
+            keywords=hit.keywords,
+            summary=hit.summary,
+        )
+    )
+    selection = select(
+        legacy=legacy,
+        native=None if native is None else native.values,
+        bound_path=None if native is None else native.bound_path,
+    )
+    fields: dict[str, object] = {}
+    for name, entry in selection.fields.items():
+        if entry is None:
+            fields[name] = None
+            continue
+        fields[name] = {
+            "selected": _shown_refs(entry.selected),
+            "uncertainty": entry.uncertainty,
+            "competing": [_shown_refs(candidate) for candidate in entry.competing],
+            "evidence_kind": (
+                EvidenceKind.MODEL_SUMMARY.value
+                if name == "summary"
+                else EvidenceKind.METADATA_CLASSIFICATION.value
+            ),
+        }
+    native_only: dict[str, int] = {}
+    if native is not None:
+        for value in native.values:
+            if value.field.value not in (
+                "doc_type",
+                "csi_division",
+                "vendor",
+                "keyword",
+                "summary",
+            ):
+                native_only[value.field.value] = native_only.get(value.field.value, 0) + 1
+    return {
+        "advisory": True,
+        "coverage": {
+            "legacy": hit.enrichment_join or "none",
+            "native": "not_built"
+            if not native_built
+            else ("none" if native is None else native.status.value),
+            "native_model": None if native is None else native.model_state.value,
+        },
+        "fields": fields,
+        "native": None
+        if native is None
+        else {
+            "classifier_id": native.classifier_id,
+            "classifier_version": native.classifier_version,
+            "extractor_id": native.extractor_id,
+            "extractor_version": native.extractor_version,
+            "content_basis": native.basis.value,
+            "prompt_version": native.model_prompt_version,
+            "model": native.model_name,
+            "values": len(native.values),
+            "native_only_fields": dict(sorted(native_only.items())),
+            "content_withheld": withheld,
+        },
+        "not_selected": dict(selection.not_selected),
+    }
+
+
 def _item_payload(hit: ItemHit, content_publication_id: str | None) -> dict[str, object]:
     return {
         "drive_id": hit.drive_id,
@@ -917,9 +1040,11 @@ class ProjectDocumentReads:
         grants: Iterable[tuple[str, str | None]] | None,
         now: datetime,
         mirror: ProjectDocumentMirrorRepository,
+        classifications: ProjectDocumentClassificationRepository | None = None,
     ) -> None:
         held = None if grants is None else tuple(grants)
         self._repository = repository
+        self._classifications = classifications
         self._principal = principal_id
         self._grants = grant_digest(held)
         self._now = now
@@ -1243,6 +1368,18 @@ class ProjectDocumentReads:
                 ),
             },
             "current": None if current is None else _item_payload(current, content_id),
+            "classification": None
+            if current is None
+            else _classification(
+                current,
+                None
+                if self._classifications is None
+                else self._classifications.current_classification(
+                    self._principal, request.project_id, request.drive_id, request.item_id
+                ),
+                native_built=self._classifications is not None,
+                content_blocked=content_blocked,
+            ),
             "version": version,
             "original_mirror": self._original(
                 request.project_id,
@@ -1774,9 +1911,31 @@ class ProjectDocumentReads:
                 "current_passages": content.current_passages,
                 "coverage": dict(sorted(content.coverage.items())),
             },
+            "classification": self._classification_coverage(request.project_id),
             "lexical_readiness": "ready" if content and content.current_passages else "empty",
             "semantic_readiness": SEMANTIC_NOT_BUILT,
             "relation_readiness": RELATIONS_NOT_BUILT,
+        }
+
+    def _classification_coverage(self, project_id: str) -> dict[str, object] | None:
+        """WP-PDI-11: legacy and native coverage of the current files, kept apart."""
+        found = (
+            None
+            if self._classifications is None
+            else self._classifications.classification_coverage(self._principal, project_id)
+        )
+        if found is None:
+            return None
+        return {
+            "current_files": found.current_files,
+            "legacy": found.legacy,
+            "native": found.native,
+            "overlap": found.overlap,
+            "legacy_only": found.legacy - found.overlap,
+            "native_only": found.native - found.overlap,
+            "neither": found.current_files - found.legacy - found.native + found.overlap,
+            "native_by_status": dict(found.native_by_status),
+            "native_model_by_state": dict(found.model_by_state),
         }
 
     def status(self, request: StatusRequest) -> dict[str, object]:

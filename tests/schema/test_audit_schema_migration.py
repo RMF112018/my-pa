@@ -563,6 +563,10 @@ TABLES_ABOVE: Final[frozenset[str]] = frozenset(
         # WP-MPL stacks the mail project links and their sweep cursor.
         "communication_project_links",
         "communication_project_link_cursors",
+        # WP-PDI-11 stacks the native classification queue, attempts and values.
+        "project_document_classification_jobs",
+        "project_document_classification_attempts",
+        "project_document_classification_values",
     }
 )
 

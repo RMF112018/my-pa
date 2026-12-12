@@ -1252,6 +1252,35 @@ class Settings(StrictModel):
     #: `my-pa-pdi-extraction` under the system temporary directory). It holds at
     #: most the one file being extracted and that file's OCR page image.
     pdi_extraction_scratch_dir: str | None = None
+    #: WP-PDI-11: the native classification step, env `MY_PA_PDI_CLASSIFICATION_ENABLED`.
+    #: Default off. On, the `cycles` plane classifies WP-PDI-10's staged documents
+    #: (path and lexical rules, needing no model) into native version-bound records
+    #: kept apart from the legacy ENRICHMENT rows, which it never writes.
+    pdi_classification_enabled: bool = False
+    #: `MY_PA_PDI_CLASSIFICATION_SECONDS`: how often the step runs (and at once on start).
+    pdi_classification_seconds: int = Field(default=900, ge=60, le=86_400)
+    #: `MY_PA_PDI_CLASSIFICATION_MAX_DOCUMENTS`: the most documents one pass classifies.
+    pdi_classification_max_documents: int = Field(default=200, ge=1, le=10_000)
+    #: `MY_PA_PDI_CLASSIFICATION_MAX_SECONDS`: a document is started only within this
+    #: wall-clock budget; a model call only while `MY_PA_LOCAL_MODEL_TIMEOUT_S` remains.
+    pdi_classification_max_seconds: int = Field(default=240, ge=5, le=3600)
+    #: `MY_PA_PDI_CLASSIFICATION_MAX_SCAN_CHARS`: staged characters the rules read per document.
+    pdi_classification_max_scan_chars: int = Field(default=200_000, ge=1000, le=2_000_000)
+    #: `MY_PA_PDI_CLASSIFICATION_MODEL_ENABLED`: the bounded local-model stage, default
+    #: off; requires `MY_PA_LOCAL_MODEL_ENABLED` (the owner's own runtime and the
+    #: configured judge model; never a cloud model). Off, deterministic classification
+    #: runs alone and content documents wait as `not_requested`.
+    pdi_classification_model_enabled: bool = False
+    #: `MY_PA_PDI_CLASSIFICATION_MODEL_MAX_DOCUMENTS`: model judgements per pass.
+    pdi_classification_model_max_documents: int = Field(default=10, ge=0, le=1000)
+    #: `MY_PA_PDI_CLASSIFICATION_MODEL_FIRST_PASSAGES`: leading passages always shown.
+    pdi_classification_model_first_passages: int = Field(default=3, ge=1, le=20)
+    #: `MY_PA_PDI_CLASSIFICATION_MODEL_MAX_PASSAGES`: passages shown per document.
+    pdi_classification_model_max_passages: int = Field(default=6, ge=1, le=20)
+    #: `MY_PA_PDI_CLASSIFICATION_MODEL_MAX_PASSAGE_CHARS`: characters shown per passage.
+    pdi_classification_model_max_passage_chars: int = Field(default=1500, ge=100, le=8000)
+    #: `MY_PA_PDI_CLASSIFICATION_MODEL_MAX_CHARS`: characters shown per document.
+    pdi_classification_model_max_chars: int = Field(default=6000, ge=100, le=24_000)
     #: `MY_PA_ENTITY_LINKS_CROWDED_ORGANIZATION_PERSONS`: an organization with at
     #: least this many affiliated persons is never mentioned by name (its people
     #: link by email and name); 0 turns the rule off.
@@ -1789,6 +1818,21 @@ class Settings(StrictModel):
             raise SettingsError("MY_PA_LOCAL_MODEL_ENABLED requires MY_PA_LOCAL_MODEL_URL")
         if self.standup_signals_enabled and not self.local_model_enabled:
             raise SettingsError("MY_PA_STANDUP_SIGNALS_ENABLED requires MY_PA_LOCAL_MODEL_ENABLED")
+        if self.pdi_classification_model_enabled and not self.local_model_enabled:
+            raise SettingsError(
+                "MY_PA_PDI_CLASSIFICATION_MODEL_ENABLED requires MY_PA_LOCAL_MODEL_ENABLED"
+            )
+        if not (
+            self.pdi_classification_model_first_passages
+            <= self.pdi_classification_model_max_passages
+        ) or (
+            self.pdi_classification_model_max_chars
+            < self.pdi_classification_model_max_passage_chars
+        ):
+            raise SettingsError(
+                "MY_PA_PDI_CLASSIFICATION_MODEL_FIRST_PASSAGES must not exceed MAX_PASSAGES, "
+                "and MODEL_MAX_CHARS must hold one passage (MODEL_MAX_PASSAGE_CHARS)"
+            )
         if self.constraint_semantic_signals_enabled and not self.local_model_enabled:
             raise SettingsError(
                 "MY_PA_CONSTRAINT_SEMANTIC_SIGNALS_ENABLED requires MY_PA_LOCAL_MODEL_ENABLED"

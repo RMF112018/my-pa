@@ -17,17 +17,32 @@ vocabulary `pass`, `fail`, `insufficient_sample`:
   `model_assisted`: there is no independent sample to evaluate it on, so it
   can neither pass nor be held against the method.
 
+Before any criterion is evaluated the ledger re-checks the ordering rule
+(owner ruling, 2026-12-13) on the comparison it is given, and refuses an
+outcome with verdict `refused`, no criterion results and one closed reason
+when:
+
+* `score_predates_registration`: the earliest run or score is strictly
+  before the registration's `frozen_at`;
+* `label_set_changed`: the registration pinned a label-set digest and the
+  comparison's case set is another;
+* `threshold_source_derived_from_labels` / `threshold_source_required`: the
+  thresholds came from the labels, or the labels predate the registration
+  and no fixed threshold source is named.
+
 `insufficient_sample` never passes. The overall verdict is closed too:
-`rejected` when any hard criterion fails; otherwise `inconclusive` when any
+`refused` as above; `rejected` when any hard criterion fails; otherwise `inconclusive` when any
 hard criterion is `insufficient_sample` or there is no hard criterion;
 otherwise `accepted`. So `accepted` is impossible while any hard criterion is
 inconclusive, and impossible for a model-assisted label set wherever a hard
 criterion requires independent labels. Soft criteria are reported, and a
 failing soft criterion is named in the reasons, but they never change the
-verdict. The ledger carries the registration and case-set digests and the
-label provenance; a comparison produced under another registration raises
-`ProtocolMismatchError`. A ledger is technical evidence only, never source
-readiness, owner acceptance or release (SCI-SR-F005, F009).
+verdict. The ledger carries the registration and case-set digests, the label
+provenance and `labels_predate_registration` (also named in the reasons when
+true, so the report shows that the labels came first); a comparison produced
+under another registration raises `ProtocolMismatchError`. A ledger is
+technical evidence only, never source readiness, owner acceptance or release
+(SCI-SR-F005, F009).
 """
 
 from __future__ import annotations
@@ -46,6 +61,7 @@ from my_pa.domain.sci_qualification.registration import (
     LabelProvenance,
     PreRegistration,
     Statistic,
+    ThresholdSourceKind,
     encode_fraction,
 )
 
@@ -73,6 +89,7 @@ class Verdict(StrEnum):
     ACCEPTED = "accepted"
     REJECTED = "rejected"
     INCONCLUSIVE = "inconclusive"
+    REFUSED = "refused"
 
 
 class ProtocolMismatchError(ValueError):
@@ -95,6 +112,7 @@ class AcceptanceLedger:
     registration_digest: str
     case_set_digest: str
     label_provenance: LabelProvenance
+    labels_predate_registration: bool
     results: tuple[CriterionResult, ...]
     verdict: Verdict
     reasons: tuple[str, ...]
@@ -171,12 +189,37 @@ def _evaluate(
     return _result(criterion, outcome, observed, f"{criterion.statistic}_{criterion.comparator}")
 
 
+def _ordering_refusal(registration: PreRegistration, comparison: ComparisonResult) -> str | None:
+    if comparison.earliest_run_at < registration.frozen_at:
+        return "score_predates_registration"
+    pinned = registration.label_set_digest
+    if pinned is not None and pinned != comparison.case_set_digest:
+        return "label_set_changed"
+    source = registration.threshold_source
+    if source is not None and source.kind is ThresholdSourceKind.DERIVED_FROM_LABELS:
+        return "threshold_source_derived_from_labels"
+    if comparison.labels_predate_registration and source is None:
+        return "threshold_source_required"
+    return None
+
+
 def evaluate_acceptance(
     registration: PreRegistration, comparison: ComparisonResult
 ) -> AcceptanceLedger:
     """Per-criterion outcomes and the closed overall verdict."""
     if comparison.registration_digest != registration.digest:
         raise ProtocolMismatchError("protocol_changed_after_freeze")
+    refusal = _ordering_refusal(registration, comparison)
+    if refusal is not None:
+        return AcceptanceLedger(
+            registration_digest=registration.digest,
+            case_set_digest=comparison.case_set_digest,
+            label_provenance=comparison.label_provenance,
+            labels_predate_registration=comparison.labels_predate_registration,
+            results=(),
+            verdict=Verdict.REFUSED,
+            reasons=(refusal,),
+        )
     results = tuple(
         _evaluate(registration, comparison, criterion) for criterion in registration.criteria
     )
@@ -205,10 +248,13 @@ def evaluate_acceptance(
         reasons.append(f"hard_inconclusive:{','.join(open_)}")
     if soft_failed:
         reasons.append(f"soft_not_passed:{','.join(soft_failed)}")
+    if comparison.labels_predate_registration:
+        reasons.append("labels_predate_registration")
     return AcceptanceLedger(
         registration_digest=registration.digest,
         case_set_digest=comparison.case_set_digest,
         label_provenance=comparison.label_provenance,
+        labels_predate_registration=comparison.labels_predate_registration,
         results=results,
         verdict=verdict,
         reasons=tuple(reasons),

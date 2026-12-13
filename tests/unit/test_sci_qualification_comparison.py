@@ -27,6 +27,7 @@ from my_pa.domain.sci_qualification.registration import (
     CandidateMethod,
     Comparator,
     CutoffPolicy,
+    InvalidRegistrationError,
     LabelProvenance,
     LabelSource,
     Metric,
@@ -34,10 +35,14 @@ from my_pa.domain.sci_qualification.registration import (
     PreRegistration,
     SampleSizeRule,
     ThresholdCriterion,
+    ThresholdSource,
+    ThresholdSourceKind,
 )
 
 T0 = datetime(2026, 3, 2, 12, 0, tzinfo=UTC)
 DAY = timedelta(days=1)
+FROZEN = T0 - 30 * DAY
+RUN_AT = T0 + 60 * DAY  # after the freeze and after every label
 BASELINE = CandidateMethod("baseline-majority", "1", baseline=True)
 CANDIDATE = CandidateMethod("cand-a", "2")
 ACCURACY = ThresholdCriterion(
@@ -54,10 +59,10 @@ def registration(**overrides: object) -> PreRegistration:
         "metrics": (Metric.ACCURACY, Metric.PRECISION, Metric.RECALL, Metric.F1),
         "criteria": (ACCURACY, BaselineCriterion("beats", "cand-a", Fraction(1, 20))),
         "sample_size": SampleSizeRule(5),
-        "label_source": LabelSource("owner-labels", LabelProvenance.INDEPENDENT),
+        "label_source": LabelSource("owner-labels", LabelProvenance.INDEPENDENT, False),
         "cutoff_policy": CutoffPolicy(4, 2, 2, 3),
         "confidence_z": Fraction(49, 25),
-        "frozen_at": T0 - 30 * DAY,
+        "frozen_at": FROZEN,
         "positive_label": "late",
     }
     fields.update(overrides)
@@ -83,12 +88,18 @@ CANDIDATE_PREDICTIONS = ["late", "late", "late", "on_time", "late"] + ["on_time"
 CASES = FrozenCaseSet(tuple(labeled(i, label=label) for i, label in enumerate(LABELS)))
 
 
-def run(method: CandidateMethod, labels: list[str], case_set: FrozenCaseSet = CASES) -> MethodRun:
+def run(
+    method: CandidateMethod,
+    labels: list[str],
+    case_set: FrozenCaseSet = CASES,
+    run_at: datetime = RUN_AT,
+) -> MethodRun:
     return MethodRun(
         method.method_id,
         method.version,
         case_set.digest,
         tuple(Prediction(f"c{i:02d}", label=value) for i, value in enumerate(labels)),
+        run_at,
     )
 
 
@@ -133,6 +144,8 @@ def test_exact_categorical_metrics_and_paired_sign_test() -> None:
     assert result.registration_digest == registration().digest
     assert result.case_set_digest == CASES.digest
     assert result.label_provenance is LabelProvenance.INDEPENDENT
+    assert result.earliest_run_at == RUN_AT
+    assert result.labels_predate_registration is False
 
 
 def test_the_comparison_does_not_depend_on_run_or_prediction_order() -> None:
@@ -162,23 +175,121 @@ def test_a_run_against_the_old_digest_is_refused_after_a_post_freeze_change(
     assert refused(compare_methods(changed, CASES, old)) == "protocol_changed_after_freeze"
 
 
-def test_a_registration_frozen_after_a_label_was_determined_is_refused() -> None:
-    late = registration(frozen_at=T0 + 400 * DAY)
-    result = compare_methods(
-        late, CASES, ComparisonRequest(late.digest, CASES.digest, (BASELINE_RUN, CANDIDATE_RUN))
+SECOND = timedelta(seconds=1)
+SPEC = ThresholdSource(ThresholdSourceKind.SPEC, "spec:SCI-v1.0.1")
+LATE_FREEZE = T0 + 400 * DAY  # after every label in CASES
+
+
+def ordered(
+    reg: PreRegistration, case_set: FrozenCaseSet = CASES, run_at: datetime = RUN_AT
+) -> ComparisonResult | ComparisonRefusal:
+    runs = (
+        run(BASELINE, ["on_time"] * 10, case_set, run_at),
+        run(CANDIDATE, CANDIDATE_PREDICTIONS, case_set, run_at),
     )
-    assert refused(result) == "registration_after_label"
+    return compare_methods(reg, case_set, ComparisonRequest(reg.digest, case_set.digest, runs))
 
 
-def test_the_pre_registration_ordering_rule_has_one_switch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from my_pa.domain.sci_qualification import comparison
+def test_a_run_scored_before_the_registration_is_refused() -> None:
+    assert refused(ordered(registration(), run_at=FROZEN - SECOND)) == (
+        "score_predates_registration"
+    )
+    one_early = (BASELINE_RUN, run(CANDIDATE, CANDIDATE_PREDICTIONS, run_at=FROZEN - SECOND))
+    assert refused(compare_methods(registration(), CASES, request(*one_early))) == (
+        "score_predates_registration"
+    )
 
-    late = registration(frozen_at=T0 + 400 * DAY)
-    req = ComparisonRequest(late.digest, CASES.digest, (BASELINE_RUN, CANDIDATE_RUN))
-    monkeypatch.setattr(comparison, "PRE_REGISTRATION_MUST_PRECEDE_LABELS", False)
-    assert isinstance(compare_methods(late, CASES, req), ComparisonResult)
+
+def test_a_run_instant_must_be_timezone_aware() -> None:
+    with pytest.raises(InvalidRegistrationError) as raised:
+        run(CANDIDATE, CANDIDATE_PREDICTIONS, run_at=datetime(2026, 5, 1, 12, 0))
+    assert raised.value.code == "naive_instant"
+
+
+def test_a_run_at_or_after_the_freeze_is_allowed_and_the_earliest_is_recorded() -> None:
+    at_freeze = (BASELINE_RUN, run(CANDIDATE, CANDIDATE_PREDICTIONS, run_at=FROZEN))
+    result = compare_methods(registration(), CASES, request(*at_freeze))
+    assert isinstance(result, ComparisonResult)
+    assert result.earliest_run_at == FROZEN
+    later = ordered(registration(), run_at=FROZEN + SECOND)
+    assert isinstance(later, ComparisonResult)
+    assert later.earliest_run_at == FROZEN + SECOND
+
+
+def test_labels_after_the_registration_need_no_threshold_source() -> None:
+    result = ordered(registration())
+    assert isinstance(result, ComparisonResult)
+    assert result.labels_predate_registration is False
+    pinned = ordered(registration(label_set_digest=CASES.digest))
+    assert isinstance(pinned, ComparisonResult)
+    assert pinned.labels_predate_registration is False
+
+
+def test_labels_that_predate_the_registration_are_allowed_and_flagged() -> None:
+    reg = registration(frozen_at=LATE_FREEZE, label_set_digest=CASES.digest, threshold_source=SPEC)
+    result = ordered(reg, run_at=LATE_FREEZE)
+    assert isinstance(result, ComparisonResult)
+    assert result.labels_predate_registration is True
+    # One early label is enough: c00's label is known at T0 + 2 days.
+    partial = registration(
+        frozen_at=T0 + 2 * DAY + SECOND, label_set_digest=CASES.digest, threshold_source=SPEC
+    )
+    flagged = ordered(partial, run_at=LATE_FREEZE)
+    assert isinstance(flagged, ComparisonResult)
+    assert flagged.labels_predate_registration is True
+    edge = registration(frozen_at=T0 + 2 * DAY, label_set_digest=CASES.digest)
+    unflagged = ordered(edge, run_at=LATE_FREEZE)
+    assert isinstance(unflagged, ComparisonResult)
+    assert unflagged.labels_predate_registration is False  # determined at the freeze itself
+
+
+def test_labels_that_predate_the_registration_need_a_named_fixed_threshold_source() -> None:
+    reg = registration(frozen_at=LATE_FREEZE, label_set_digest=CASES.digest)
+    assert refused(ordered(reg, run_at=LATE_FREEZE)) == "threshold_source_required"
+
+
+@pytest.mark.parametrize("freeze", [FROZEN, LATE_FREEZE])
+def test_thresholds_derived_from_the_labels_are_refused(freeze: datetime) -> None:
+    derived = ThresholdSource(ThresholdSourceKind.DERIVED_FROM_LABELS, "labels:median")
+    reg = registration(frozen_at=freeze, label_set_digest=CASES.digest, threshold_source=derived)
+    assert refused(ordered(reg, run_at=LATE_FREEZE)) == "threshold_source_derived_from_labels"
+
+
+def test_labels_that_predate_an_unpinned_registration_are_refused() -> None:
+    reg = registration(frozen_at=LATE_FREEZE, threshold_source=SPEC)
+    assert refused(ordered(reg, run_at=LATE_FREEZE)) == "label_set_unregistered"
+
+
+RELABELED = FrozenCaseSet(
+    tuple(labeled(i, label=label) for i, label in enumerate(["on_time", *LABELS[1:]]))
+)
+
+
+def test_a_label_change_after_the_registration_voids_it() -> None:
+    assert RELABELED.digest != CASES.digest
+    reg = registration(frozen_at=LATE_FREEZE, label_set_digest=CASES.digest, threshold_source=SPEC)
+    assert refused(ordered(reg, RELABELED, LATE_FREEZE)) == "label_set_changed"
+    renewed = registration(
+        frozen_at=LATE_FREEZE + DAY, label_set_digest=RELABELED.digest, threshold_source=SPEC
+    )
+    result = ordered(renewed, RELABELED, LATE_FREEZE + DAY)
+    assert isinstance(result, ComparisonResult)
+    assert result.case_set_digest == RELABELED.digest
+    assert result.labels_predate_registration is True
+
+
+def test_a_labeller_who_saw_candidate_outputs_cannot_supply_independent_labels() -> None:
+    seen = LabelSource("owner-labels", LabelProvenance.MODEL_ASSISTED, True)
+    assert refused(ordered(registration(label_source=seen))) == "labeller_not_blind"
+    assisted = FrozenCaseSet(
+        tuple(
+            dataclasses.replace(case, label_provenance=LabelProvenance.MODEL_ASSISTED)
+            for case in CASES.cases
+        )
+    )
+    result = ordered(registration(label_source=seen), assisted)
+    assert isinstance(result, ComparisonResult)
+    assert result.label_provenance is LabelProvenance.MODEL_ASSISTED
 
 
 def test_a_missing_baseline_is_refused() -> None:
@@ -288,6 +399,7 @@ def interval_run(method: CandidateMethod, bounds: list[tuple[int, int]]) -> Meth
             Prediction(f"c{i:02d}", lower=Fraction(low), upper=Fraction(high))
             for i, (low, high) in enumerate(bounds)
         ),
+        RUN_AT,
     )
 
 

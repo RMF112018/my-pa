@@ -2,13 +2,26 @@
 
 `compare_methods` takes the pre-registration, the frozen case set and a
 `ComparisonRequest` (the registration digest and the case-set digest it was
-run against, and one `MethodRun` per method). It refuses, with a closed
-reason and no numbers:
+run against, and one `MethodRun` per method, with the instant it was run and
+scored). It refuses, with a closed reason and no numbers:
 
 * `protocol_changed_after_freeze`: the request's registration digest is not
   the registration's current digest;
 * `case_set_mismatch`: the request, or any run, names another case-set
   digest, or a run's predicted case ids are not exactly the set's;
+* `label_set_changed`: the registration pinned a label-set digest and the
+  case set's digest differs (any label changed after the freeze voids the
+  registration; a new registration is needed);
+* `label_set_unregistered`: a label predates `frozen_at` but the
+  registration pinned no label-set digest;
+* `labeller_not_blind`: the registered labeller saw candidate outputs while
+  the case set claims independent labels;
+* `threshold_source_derived_from_labels`: the registered threshold source
+  is the label data (refused whenever it is named);
+* `threshold_source_required`: a label predates `frozen_at` and the
+  registration names no threshold source;
+* `score_predates_registration`: a run was run or scored strictly before
+  `frozen_at` (a run at exactly `frozen_at` is allowed);
 * `baseline_absent`: no run of the registered baseline;
 * `registered_method_absent`: a registered candidate has no run (a candidate
   cannot be dropped after the fact);
@@ -25,14 +38,20 @@ lies in the closed interval). Precision, recall and F1 are one-vs-rest for
 the registered positive label. A metric whose denominator is zero is
 undefined (`None`), never zero. Results are sorted by method id and do not
 depend on the order of runs or predictions.
+
+Ordering (owner ruling, 2026-12-13): registration must precede every run and
+score, not label determination. Labels determined before `frozen_at` are
+allowed; the result records `labels_predate_registration` (computed from the
+cases, never asserted by the caller) and the earliest run instant, which the
+acceptance ledger checks again.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 from fractions import Fraction
-from typing import Final
 
 from my_pa.domain.sci_qualification.cases import FrozenCaseSet, LabeledCase
 from my_pa.domain.sci_qualification.exact import SignTest, ratio, sign_test
@@ -41,7 +60,9 @@ from my_pa.domain.sci_qualification.registration import (
     Metric,
     OutcomeKind,
     PreRegistration,
+    ThresholdSourceKind,
     is_exact,
+    require_aware,
 )
 
 __all__ = [
@@ -57,16 +78,15 @@ __all__ = [
 ]
 
 
-# Owner question open (relayed 2026-12-13): must pre-registration precede the
-# determination of every label? Until answered the stricter rule holds. This is
-# the one place to relax it.
-PRE_REGISTRATION_MUST_PRECEDE_LABELS: Final = True
-
-
 class ComparisonRefusalReason(StrEnum):
     PROTOCOL_CHANGED_AFTER_FREEZE = "protocol_changed_after_freeze"
-    REGISTRATION_AFTER_LABEL = "registration_after_label"
     CASE_SET_MISMATCH = "case_set_mismatch"
+    LABEL_SET_CHANGED = "label_set_changed"
+    LABEL_SET_UNREGISTERED = "label_set_unregistered"
+    LABELLER_NOT_BLIND = "labeller_not_blind"
+    THRESHOLD_SOURCE_DERIVED_FROM_LABELS = "threshold_source_derived_from_labels"
+    THRESHOLD_SOURCE_REQUIRED = "threshold_source_required"
+    SCORE_PREDATES_REGISTRATION = "score_predates_registration"
     BASELINE_ABSENT = "baseline_absent"
     REGISTERED_METHOD_ABSENT = "registered_method_absent"
     UNREGISTERED_METHOD = "unregistered_method"
@@ -89,10 +109,16 @@ class Prediction:
 
 @dataclass(frozen=True)
 class MethodRun:
+    """One method's predictions over the case set, and when it was run and scored."""
+
     method_id: str
     version: str
     case_set_digest: str
     predictions: tuple[Prediction, ...]
+    run_at: datetime
+
+    def __post_init__(self) -> None:
+        require_aware(self.run_at, "run_at")
 
 
 @dataclass(frozen=True)
@@ -166,6 +192,8 @@ class ComparisonResult:
     label_provenance: LabelProvenance
     methods: tuple[MethodMetrics, ...]
     paired: tuple[PairedComparison, ...]
+    earliest_run_at: datetime
+    labels_predate_registration: bool
 
     def method(self, method_id: str) -> MethodMetrics | None:
         return next((item for item in self.methods if item.method_id == method_id), None)
@@ -262,10 +290,27 @@ def compare_methods(
         return _refuse(reason.PROTOCOL_CHANGED_AFTER_FREEZE, request.registration_digest)
     if request.case_set_digest != case_set.digest:
         return _refuse(reason.CASE_SET_MISMATCH, "request names another case set")
-    if PRE_REGISTRATION_MUST_PRECEDE_LABELS:
-        for case in case_set.cases:
-            if case.label_determined_at < registration.frozen_at:
-                return _refuse(reason.REGISTRATION_AFTER_LABEL, case.case_id)
+    early = sorted(
+        case.case_id for case in case_set.cases if case.label_determined_at < registration.frozen_at
+    )
+    if registration.label_set_digest is not None:
+        if registration.label_set_digest != case_set.digest:
+            return _refuse(reason.LABEL_SET_CHANGED, "the case set is not the registered one")
+    elif early:
+        return _refuse(reason.LABEL_SET_UNREGISTERED, ",".join(early))
+    if (
+        registration.label_source.labeller_saw_candidate_outputs
+        and case_set.label_provenance is LabelProvenance.INDEPENDENT
+    ):
+        return _refuse(reason.LABELLER_NOT_BLIND, registration.label_source.source_id)
+    source = registration.threshold_source
+    if source is not None and source.kind is ThresholdSourceKind.DERIVED_FROM_LABELS:
+        return _refuse(reason.THRESHOLD_SOURCE_DERIVED_FROM_LABELS, source.reference)
+    if early and source is None:
+        return _refuse(reason.THRESHOLD_SOURCE_REQUIRED, ",".join(early))
+    premature = sorted(run.method_id for run in request.runs if run.run_at < registration.frozen_at)
+    if premature:
+        return _refuse(reason.SCORE_PREDATES_REGISTRATION, ",".join(premature))
     for case in case_set.cases:
         if not _outcome_fits(registration.outcome_kind, case):
             return _refuse(reason.OUTCOME_SHAPE_MISMATCH, case.case_id)
@@ -320,4 +365,6 @@ def compare_methods(
         label_provenance=case_set.label_provenance,
         methods=tuple(metrics),
         paired=paired,
+        earliest_run_at=min(run.run_at for run in runs).astimezone(UTC),
+        labels_predate_registration=bool(early),
     )

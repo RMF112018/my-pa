@@ -54,6 +54,7 @@ __all__ = [
     "index_reader",
     "index_sweep",
     "local_model",
+    "pdi_semantic_composed",
     "prep_extraction_sweep",
     "prep_grading_sweep",
     "prep_lesson_policy",
@@ -78,6 +79,16 @@ def local_model(settings: Settings, *, for_queries: bool = False) -> OllamaLocal
         judge_think=settings.local_model_judge_think,
         timeout_s=float(timeout),
     )
+
+
+def pdi_semantic_composed(settings: Settings, *, restricted: bool = False) -> bool:
+    """WP-PDI-4: whether semantic passage scoring and its index step are composed.
+
+    Only with `MY_PA_PDI_SEMANTIC_ENABLED` and the local model on, and never in a
+    restricted composition (an injected MCP data engine holds no privilege on
+    the vector index). The gateway and the worker both decide by this.
+    """
+    return settings.pdi_semantic_enabled and settings.local_model_enabled and not restricted
 
 
 def _sessions(engine: Engine) -> Callable[[], AbstractContextManager[SqlChunkRepository]]:

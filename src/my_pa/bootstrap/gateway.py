@@ -213,7 +213,7 @@ from my_pa.application.session_service_auth import (
 from my_pa.application.webauthn_bff_attestation import verify_webauthn_attestation
 from my_pa.bootstrap.apple_machine_control import SqlAppleMachineControl
 from my_pa.bootstrap.goodnotes_rollout import allowed_activation_steps
-from my_pa.bootstrap.local_model import index_reader, local_model
+from my_pa.bootstrap.local_model import index_reader, local_model, pdi_semantic_composed
 from my_pa.bootstrap.settings import AuthMode, Settings
 from my_pa.contracts.ports import (
     FileHandleFetcher,
@@ -1883,6 +1883,11 @@ def build_gateway_runtime(
                 else None
             ),
             local_model_embed_model=settings.local_model_embed_model,
+            # WP-PDI-4: semantic passage scoring, only with the local model above and
+            # never in a restricted composition (no privilege on the vector index).
+            pdi_semantic_enabled=pdi_semantic_composed(
+                settings, restricted=data_engine is not None
+            ),
             semantic_index=(
                 index_reader(work_engine)
                 if settings.local_model_enabled and data_engine is None

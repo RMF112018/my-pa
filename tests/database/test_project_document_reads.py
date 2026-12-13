@@ -522,7 +522,7 @@ def test_content_search_returns_bounded_exact_cited_excerpts(scene: Scene) -> No
     _ready(scene)
     result = _content(scene, "switchgear")
     assert result["mode_applied"] == "lexical"
-    assert result["semantic_readiness"] == "not_built"
+    assert result["semantic_readiness"] == "disabled"
     assert {(hit["item_id"], hit["locator"]) for hit in result["hits"]} == {
         ("E-1", "page:1"),
         ("P-1", "page:1"),
@@ -544,15 +544,18 @@ def test_content_search_returns_bounded_exact_cited_excerpts(scene: Scene) -> No
     assert full[long["excerpt_start"] : long["excerpt_end"]] == long["excerpt"]
 
 
-def test_semantic_and_hybrid_never_report_a_semantic_success(scene: Scene) -> None:
+def test_semantic_and_hybrid_without_the_switch_never_report_a_semantic_success(
+    scene: Scene,
+) -> None:
     _ready(scene)
     semantic = _content(scene, "switchgear", mode="semantic")
     assert semantic["hits"] == []
     assert semantic["explanation"] == "semantic_unavailable"
     assert semantic["mode_applied"] is None
+    assert semantic["warnings"] == ["semantic_unavailable", "semantic_disabled"]
     hybrid = _content(scene, "switchgear", mode="hybrid")
     assert hybrid["mode_applied"] == "lexical"
-    assert hybrid["warnings"][0] == "semantic_unavailable_lexical_fallback"
+    assert hybrid["warnings"][:2] == ["semantic_unavailable_lexical_fallback", "semantic_disabled"]
     assert {hit["retrieval"] for hit in hybrid["hits"]} == {"lexical"}
 
 
@@ -756,7 +759,8 @@ def test_coverage_and_status_report_per_kind_and_library(scene: Scene) -> None:
     assert libraries["Team"]["content"]["items"] == 2
     assert libraries["Team"]["content"]["current_passages"] == 3
     assert libraries["Shared"]["inventory"]["current_files"] == 2
-    assert coverage["semantic_readiness"] == "not_built"
+    assert coverage["semantic_readiness"] == "disabled"
+    assert coverage["semantic"]["model"] is None
     assert coverage["relation_readiness"] == "relations_not_built"
     status = _call(scene, "status", StatusRequest.build(project_id=scene.project_id))
     index = status["kinds"]["index"]
@@ -767,7 +771,7 @@ def test_coverage_and_status_report_per_kind_and_library(scene: Scene) -> None:
     assert status["downstream"] == {
         "lexical_metadata": "ready",
         "lexical_passages": "ready",
-        "semantic": "not_built",
+        "semantic": "disabled",
         "relations": "relations_not_built",
     }
 

@@ -793,6 +793,8 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
             "project_document_content_writer_generations",
         }
     ),
+    # WP-PDI-4: the passage semantic index's per-project state.
+    "5d8b1f3a6c92": frozenset({"project_document_semantic_states"}),
 }
 
 #: The union of the two lists above. Stated as a name because two tests compare

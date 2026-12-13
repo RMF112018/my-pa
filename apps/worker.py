@@ -251,6 +251,16 @@ accept.
     once (`application.project_document_content_writer`), with one counts-only
     `pdi_content_writer.run` line. A misconfigured workspace disables this step
     only (`pdi_content_writer.disabled`, `workspace_misconfigured`).
+  - the Project Document Intelligence passage semantic index
+    (`MY_PA_PDI_SEMANTIC_ENABLED` with `MY_PA_LOCAL_MODEL_ENABLED`,
+    WP-PDI-4): every `MY_PA_PDI_SEMANTIC_SECONDS` (default 900, and at once
+    on start), under its own lock (`PDI_SEMANTIC_LOCK_KEY`, the one
+    `project_document_semantic run-once` takes), one pass bounded by passages,
+    characters and wall clock that embeds the changed current passages of the
+    operator-enabled projects into the shared vector index
+    (`application.project_document_semantic`), with one counts-only
+    `pdi_semantic.run` line. The model asleep is a counted outcome; the
+    step never fails the plane.
   - the entity proposal step (`MY_PA_ENTITY_PROPOSALS_ENABLED`, WP-ELR-3a; no
     local model needed): every `MY_PA_ENTITY_PROPOSALS_INTERVAL_SECONDS` (default
     3600, and at once on start), under its own lock (`ENTITY_PROPOSALS_LOCK_KEY`,
@@ -365,6 +375,7 @@ from my_pa.application.project_document_classification import ProjectDocumentCla
 from my_pa.application.project_document_content_writer import ProjectDocumentContentWriter
 from my_pa.application.project_document_extraction import ProjectDocumentExtraction
 from my_pa.application.project_document_mirror import ProjectDocumentMirrors
+from my_pa.application.project_document_semantic import ProjectDocumentSemanticIndex
 from my_pa.application.project_documents import ProjectDocumentAdmission
 from my_pa.application.project_reports_rederive import ProjectReportsRederiver, RederiveReport
 from my_pa.application.service import ApplicationService
@@ -387,6 +398,7 @@ from my_pa.bootstrap.gateway import local_principal
 from my_pa.bootstrap.local_model import (
     gated_purge,
     index_sweep,
+    pdi_semantic_composed,
     prep_extraction_sweep,
     prep_grading_sweep,
     prep_lessons_sweep,
@@ -416,6 +428,10 @@ from my_pa.bootstrap.project_document_extraction import (
     project_document_extraction,
 )
 from my_pa.bootstrap.project_document_mirror import PDI_MIRROR_LOCK_KEY, project_document_mirrors
+from my_pa.bootstrap.project_document_semantic import (
+    PDI_SEMANTIC_LOCK_KEY,
+    semantic_passage_index,
+)
 from my_pa.bootstrap.project_documents import PDI_ADMISSION_LOCK_KEY, project_document_admission
 from my_pa.bootstrap.project_reports import project_reports_lifecycle, rederiver
 from my_pa.bootstrap.settings import AuthMode, Settings, load_settings, parse_poll_at
@@ -1582,6 +1598,44 @@ def pdi_content_writer_step(
     )
 
 
+def pdi_semantic_step(
+    service: ProjectDocumentSemanticIndex, principal_id: str, seconds: int
+) -> IntervalStep:
+    """WP-PDI-4: one bounded passage semantic index pass per interval, under its own lock.
+
+    Never fails the plane: the model asleep is the pass outcome
+    `model_unavailable` (recorded per project, the built index kept), and an
+    unexpected error is one closed line (`pdi_semantic.run` with
+    `run_failed`), so admission and every other step carry on.
+    """
+
+    def run_once() -> bool:
+        try:
+            report = service.run(principal_id)
+        except Exception:
+            _log_line({"event": "pdi_semantic.run", "counts": {"run_failed": 1}})
+            return False
+        _log_line(
+            {
+                "event": "pdi_semantic.run",
+                "outcome": report.outcome,
+                "model": report.model,
+                "index_version": report.index_version,
+                "projects": report.projects,
+                "counts": dict(sorted(report.counts.items())),
+            }
+        )
+        return True
+
+    return IntervalStep(
+        name="pdi_semantic",
+        event="pdi_semantic",
+        lock_key=PDI_SEMANTIC_LOCK_KEY,
+        interval_seconds=seconds,
+        run_once=run_once,
+    )
+
+
 def _slots(settings: Settings, *, event: str, poll_at: str, seconds_field: str) -> _Slots | None:
     """The plane's slots, or `None` (interval mode); slot mode logs one start-up line.
 
@@ -1858,6 +1912,14 @@ def _run_cycles(args: argparse.Namespace) -> int:
                         settings.pdi_content_writer_seconds,
                     )
                 )
+        if pdi_semantic_composed(settings):
+            steps.append(
+                pdi_semantic_step(
+                    semantic_passage_index(settings, engine),
+                    local_principal().principal_id,
+                    settings.pdi_semantic_seconds,
+                )
+            )
         stop = threading.Event()
         _install_stop_handlers(stop)
         run = run_scheduler_steps(

@@ -18,6 +18,9 @@ only; source text is never interpreted.
 
 from __future__ import annotations
 
+import hashlib
+import heapq
+import operator
 from collections import Counter
 from collections.abc import Sequence
 from typing import Any, Final
@@ -60,7 +63,22 @@ from my_pa.domain.project_documents.reads import (
     VariantRow,
     parse_bound,
 )
-from my_pa.infrastructure.persistence.principal_scope import matching_partition_criterion
+from my_pa.domain.project_documents.semantic import (
+    SemanticCoverage,
+    SemanticPassage,
+    SemanticState,
+)
+from my_pa.infrastructure.persistence.embedding_chunks import pack_vector, unpack_vector
+from my_pa.infrastructure.persistence.principal_scope import (
+    capture_context,
+    matching_partition_criterion,
+    partition_criterion,
+)
+from my_pa.infrastructure.persistence.project_document_semantic import (
+    chunk_of_passage,
+    semantic_coverage,
+    semantic_state,
+)
 from my_pa.infrastructure.persistence.project_documents import (
     WITHHOLD_PRESENCE,
     SqlProjectDocumentStore,
@@ -78,6 +96,7 @@ from my_pa.infrastructure.persistence.project_documents import (
     passages,
     states,
 )
+from my_pa.infrastructure.persistence.tables import embedding_chunks
 
 __all__ = ["SqlProjectDocumentReads"]
 
@@ -558,6 +577,170 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
             )
             for row in self._connection.execute(statement)
         ]
+
+    # --- semantic (WP-PDI-4) ------------------------------------------------------
+
+    def semantic_candidates(
+        self,
+        principal_id: str,
+        project_id: str,
+        *,
+        query_vector: Sequence[float],
+        model: str,
+        drive_id: str | None,
+        item_id: str | None,
+        prefer: ParsedQuery,
+        must_match: ParsedQuery | None,
+        exclude: ParsedQuery | None = None,
+        candidate_limit: int,
+        keep: int,
+    ) -> tuple[list[SemanticPassage], bool]:
+        """The `keep` current passages closest to `query_vector`, and whether the
+        candidate bound cut the corpus.
+
+        The candidates are the guarded current passages (exact current version,
+        never withheld, CONTENT enabled, binding verified) under the structured
+        filters; with `must_match` only those containing all its groups (the
+        subject or identifier constraint), and with `exclude` none matching it
+        (hybrid's lexical tier, paged separately). They are joined to their
+        indexed chunks under `model` and the query's dimension. At most
+        `candidate_limit` chunks are decoded, in two capped phases that never rank
+        the whole project: first the chunks of passages matching any `prefer`
+        group (the GIN `@@` predicate), in key order; then the remaining chunks in
+        the index's own order (source id, chunk number). Each passage keeps its
+        best chunk; a chunk whose stored text digest no longer matches its slice
+        of the stored passage is dropped.
+        """
+        dims = len(query_vector)
+        if dims == 0 or keep < 1 or candidate_limit < 1:
+            return [], False
+        base = self._current_passage_select(
+            principal_id, project_id, drive_id=drive_id, item_id=item_id, selected_only=True
+        )
+        if base is None:
+            return [], False
+        cc = content_current
+        same = (
+            matching_partition_criterion(current, cc),
+            current.c.project_id == cc.c.project_id,
+            current.c.drive_id == cc.c.drive_id,
+            current.c.item_id == cc.c.item_id,
+            current.c.source_etag == cc.c.source_etag,
+        )
+        vector = _passage_vector()
+        base = base.add_columns(
+            select(current.c.item_name).where(*same).scalar_subquery().label("item_name"),
+            select(current.c.web_url).where(*same).scalar_subquery().label("item_web_url"),
+        )
+        if must_match is not None:
+            base = base.where(vector.op("@@")(_filter_query(must_match)))
+        if exclude is not None:
+            base = base.where(~vector.op("@@")(_filter_query(exclude)))
+        context = capture_context(principal_id)
+        ch = embedding_chunks
+
+        def chunk_rows(statement: Select[Any], *, by_chunk: bool, limit: int) -> list[Any]:
+            inner = statement.subquery()
+            order = (
+                (ch.c.source_id, ch.c.chunk_no)
+                if by_chunk
+                else (
+                    inner.c.drive_id,
+                    inner.c.item_id,
+                    inner.c.version_key,
+                    inner.c.ordinal,
+                    ch.c.chunk_no,
+                )
+            )
+            return list(
+                self._connection.execute(
+                    select(
+                        inner,
+                        ch.c.chunk_no,
+                        ch.c.dims,
+                        ch.c.vector,
+                        ch.c.locator.label("chunk_locator"),
+                        ch.c.text_digest,
+                    )
+                    .select_from(
+                        inner.join(
+                            ch,
+                            and_(
+                                partition_criterion(ch, context),
+                                chunk_of_passage(inner, model=model),
+                                ch.c.dims == dims,
+                            ),
+                        )
+                    )
+                    .order_by(*order)
+                    .limit(limit)
+                )
+            )
+
+        rows: list[Any] = []
+        truncated = False
+        if prefer.groups:
+            rows = chunk_rows(
+                base.where(vector.op("@@")(_rank_query(prefer))),
+                by_chunk=False,
+                limit=candidate_limit + 1,
+            )
+            if len(rows) > candidate_limit:
+                rows, truncated = rows[:candidate_limit], True
+        if not truncated:
+            seen = {
+                (row.drive_id, row.item_id, row.version_key, row.ordinal, row.chunk_no)
+                for row in rows
+            }
+            room = candidate_limit - len(rows)
+            rest = [
+                row
+                for row in chunk_rows(base, by_chunk=True, limit=room + len(seen) + 1)
+                if (row.drive_id, row.item_id, row.version_key, row.ordinal, row.chunk_no)
+                not in seen
+            ]
+            if len(rest) > room:
+                rest, truncated = rest[:room], True
+            rows.extend(rest)
+        query = unpack_vector(pack_vector(query_vector), dims)
+        mul = operator.mul
+        best: dict[tuple[str, str, str, int], tuple[float, Any]] = {}
+        for row in rows:
+            span = _chunk_span(row.chunk_locator, len(row.text))
+            if span is None:
+                continue
+            start, end = span
+            if hashlib.sha256(row.text[start:end].encode("utf-8")).hexdigest() != row.text_digest:
+                continue
+            cosine = sum(map(mul, query, unpack_vector(row.vector, row.dims)))
+            key = (row.drive_id, row.item_id, row.version_key, row.ordinal)
+            held = best.get(key)
+            if held is None or cosine > held[0]:
+                best[key] = (cosine, row)
+        chosen = heapq.nsmallest(keep, best.items(), key=lambda item: (-item[1][0], item[0]))
+        found: list[SemanticPassage] = []
+        for _key, (cosine, row) in chosen:
+            start, end = _chunk_span(row.chunk_locator, len(row.text)) or (0, len(row.text))
+            found.append(
+                SemanticPassage(
+                    hit=_current_passage_hit(row),
+                    cosine=float(cosine),
+                    chunk_no=row.chunk_no,
+                    start_char=start,
+                    end_char=end,
+                )
+            )
+        return found, truncated
+
+    def semantic_coverage(
+        self, principal_id: str, project_id: str, *, model: str
+    ) -> SemanticCoverage:
+        if not self._content_enabled(principal_id, project_id):
+            return SemanticCoverage(eligible=0, indexed=0)
+        return semantic_coverage(self._connection, principal_id, project_id, model=model)
+
+    def semantic_state(self, principal_id: str, project_id: str) -> SemanticState | None:
+        return semantic_state(self._connection, principal_id, project_id)
 
     # --- one item ---------------------------------------------------------------
 
@@ -1184,3 +1367,42 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
                 )
             )
         return result
+
+
+def _chunk_span(locator: object, length: int) -> tuple[int, int] | None:
+    """A chunk's `(start_char, end_char)` in its passage, if well formed and inside it."""
+    if not isinstance(locator, dict):
+        return None
+    start, end = locator.get("start_char"), locator.get("end_char")
+    if type(start) is not int or type(end) is not int or not 0 <= start < end <= length:
+        return None
+    return start, end
+
+
+def _current_passage_hit(row: Row[Any]) -> PassageHit:
+    return PassageHit(
+        score=0,
+        drive_id=row.drive_id,
+        item_id=row.item_id,
+        library_side=row.library_side,
+        item_name=row.item_name,
+        web_url=row.item_web_url,
+        source_etag=row.source_etag,
+        source_sha256=row.source_sha256,
+        version_key=row.version_key,
+        extraction_profile=row.extraction_profile,
+        extractor_version=row.extractor_version,
+        object_coverage=row.coverage,
+        inspected_units=_int(row.inspected_units),
+        total_units=_int(row.total_units),
+        source_verified_utc=row.source_verified_utc.isoformat(),
+        ordinal=row.ordinal,
+        locator=row.locator,
+        text=row.text,
+        extraction_method=row.extraction_method,
+        passage_coverage=row.passage_coverage,
+        selected_variant=bool(row.selected),
+        content_publication_id=row.content_publication_id,
+        index_publication_id=row.index_head,
+        historical=False,
+    )

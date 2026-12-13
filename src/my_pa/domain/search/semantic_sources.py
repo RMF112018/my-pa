@@ -14,6 +14,19 @@ for a content reader (their bytes live outside the database); each is one policy
 entry here plus one reader there. Which kinds a search may reach is
 `application.semantic_search.SEARCHABLE_KINDS` (`standup_item` since WP-SUS-2).
 
+**Kinds with their own step** (`OWN_STEP_KINDS`). `project_document_passage`
+(WP-PDI-4) is one admitted, current, captured PDI passage. It is indexed by its
+own cycles step (`MY_PA_PDI_SEMANTIC_ENABLED`, its own lock, budget and
+per-project enablement), never by the shared sweep, and it is not searchable
+through `knowledge.semantic_search` (no `SOURCE_KIND_READS` entry): only
+`project_documents.content_search` reads it, under the PDI reads' own guards.
+Its chunks are the passage's exact slices (`domain.project_documents.content.
+split_passage`, at most `MAX_CHUNK_CHARS`), each carrying the passage's own
+locator and ordinal plus `start_char`/`end_char` offsets into the stored text,
+never an invented page. Its chunking and normalisation version is
+`PASSAGE_INDEX_VERSION`, carried as the source version, so a change to it
+re-indexes only these passages, not every kind.
+
 **Chunking** (`CHUNKING_VERSION`). Paragraph chunking packs blank-line-separated
 paragraphs into chunks of at most `MAX_CHUNK_CHARS` characters, splitting only a
 paragraph that is itself longer (at a line, then a sentence, then a hard cut).
@@ -41,6 +54,7 @@ from types import MappingProxyType
 from typing import Final
 
 from my_pa.domain.communications.search_text import strip_quoted_chain
+from my_pa.domain.project_documents.content import split_passage
 
 __all__ = [
     "CALENDAR_MAIL_SUBJECT_PATTERN",
@@ -49,6 +63,8 @@ __all__ = [
     "INDEXED_KINDS",
     "LOCAL_ONLY_GATED_KINDS",
     "MAX_CHUNK_CHARS",
+    "OWN_STEP_KINDS",
+    "PASSAGE_INDEX_VERSION",
     "Chunk",
     "SemanticSourceKind",
     "SourceDocument",
@@ -87,6 +103,8 @@ class SemanticSourceKind(StrEnum):
     SCHEDULE_ACTIVITY = "schedule_activity"
     #: WP-SUS-1: one item of the current export of a standup tracking list.
     STANDUP_ITEM = "standup_item"
+    #: WP-PDI-4: one admitted, current, captured project document passage.
+    PROJECT_DOCUMENT_PASSAGE = "project_document_passage"
 
 
 #: Subjects of mail the owner's own automations send: the index marks them derived.
@@ -356,6 +374,30 @@ def _transcript(document: SourceDocument) -> list[tuple[str, Mapping[str, object
     return list(chunk_transcript(document.body))
 
 
+#: WP-PDI-4: the passage chunker and normalisation version (the exact slices of
+#: `split_passage` at `MAX_CHUNK_CHARS`, no rewriting). Stored as every passage
+#: chunk's source version: a change re-indexes the passages and nothing else.
+PASSAGE_INDEX_VERSION: Final = "pdi_passage_v1"
+
+
+def _passage(document: SourceDocument) -> list[tuple[str, Mapping[str, object] | None]]:
+    """A captured passage's exact slices, each with its offsets into the stored text.
+
+    The text is never rewritten (no title, no cleaning): a chunk is
+    `body[start:end]`, so a hit maps back to the passage's own locator and an
+    exact excerpt of the stored text.
+    """
+    own = dict(document.locator or {})
+    body = document.body
+    if not body.strip():
+        return []
+    return [
+        (body[start:end], {**own, "start_char": start, "end_char": end})
+        for start, end in split_passage(body, MAX_CHUNK_CHARS)
+        if body[start:end].strip()
+    ]
+
+
 #: How each indexed kind's text is cut. A kind is indexed exactly when it is here.
 _CHUNKERS: Final[Mapping[SemanticSourceKind, _Chunker]] = MappingProxyType(
     {
@@ -372,11 +414,15 @@ _CHUNKERS: Final[Mapping[SemanticSourceKind, _Chunker]] = MappingProxyType(
         SemanticSourceKind.INTELLIGENCE_ARTIFACT: _plain(_markdown),
         SemanticSourceKind.SCHEDULE_ACTIVITY: _plain(_paragraphs),
         SemanticSourceKind.STANDUP_ITEM: _plain(_paragraphs),
+        SemanticSourceKind.PROJECT_DOCUMENT_PASSAGE: _passage,
     }
 )
 
 #: The kinds the sweep indexes today, in the order it visits them.
 INDEXED_KINDS: Final = tuple(kind for kind in SemanticSourceKind if kind in _CHUNKERS)
+
+#: Kinds indexed by their own cycles step, never by the shared sweep (module docstring).
+OWN_STEP_KINDS: Final = frozenset({SemanticSourceKind.PROJECT_DOCUMENT_PASSAGE})
 
 #: Kinds indexed only when the owner opts in (`MY_PA_LOCAL_MODEL_INDEX_CAPTURES`).
 #: Capture versions carry `processing_policy=local_only` with "no model call"

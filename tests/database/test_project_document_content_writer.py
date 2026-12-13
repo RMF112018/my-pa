@@ -26,6 +26,11 @@ from my_pa.application.project_document_content_writer import (
     ContentWriterSettings,
     ProjectDocumentContentWriter,
 )
+from my_pa.application.project_document_reads import (
+    ContentSearchRequest,
+    PassageSemantics,
+    ProjectDocumentReads,
+)
 from my_pa.application.project_documents import (
     AdmissionSettings,
     ProjectDocumentAdmission,
@@ -46,6 +51,10 @@ from my_pa.infrastructure.persistence.file_workspace import workspace_lock_key
 from my_pa.infrastructure.persistence.project_document_content_writer import (
     SqlProjectDocumentContentWriterStore,
 )
+from my_pa.infrastructure.persistence.project_document_mirror import (
+    UnregisteredProjectDocumentMirror,
+)
+from my_pa.infrastructure.persistence.project_document_reads import SqlProjectDocumentReads
 from my_pa.infrastructure.persistence.tables import (
     file_workspace_versions,
     project_document_admissions,
@@ -65,6 +74,12 @@ from my_pa.infrastructure.persistence.tables import (
 from tests.database.test_project_document_classification import CWorld
 from tests.database.test_project_document_classification import cworld as cworld
 from tests.database.test_project_document_extraction import xworld as xworld
+from tests.database.test_project_document_semantic import MODEL as SEMANTIC_MODEL
+from tests.database.test_project_document_semantic import (
+    ConceptModel,
+    concept_vector,
+    semantic_index,
+)
 from tests.database.test_project_documents import PRINCIPAL
 from tests.pdi_publication_samples import SYNTHETIC_ROOT
 
@@ -483,6 +498,66 @@ def test_a_binding_conflict_invalidates_the_object_at_the_next_pass(wworld: WWor
     wworld.set_binding(item, "verified")
     wworld.run()
     assert dict(wworld.valid().values())[item] == "valid"
+
+
+def test_a_lost_binding_withdraws_native_passages_before_the_next_pass(
+    wworld: WWorld,
+) -> None:
+    """WP-PDI-4: native CONTENT is served only while its mirror binding still holds
+    the exact bytes it was built from; the read query withdraws it at once, before
+    the writer's next pass invalidates the object (PDI-PLAT-09 invalidation)."""
+    wworld.run()
+    item = wworld.items()[0]
+    served = wworld.admission().current_passages(PRINCIPAL, wworld.project_id, limit=500)
+    assert item in {p.item_id for p in served}
+    for status in ("conflict", "revoked", "candidate"):
+        wworld.set_binding(item, status)
+        served = wworld.admission().current_passages(PRINCIPAL, wworld.project_id, limit=500)
+        assert item not in {p.item_id for p in served}, status
+    wworld.set_binding(item, "verified")
+    served = wworld.admission().current_passages(PRINCIPAL, wworld.project_id, limit=500)
+    assert item in {p.item_id for p in served}
+
+
+def _scored_items(wworld: WWorld, mode: str) -> set[str]:
+    """The items a semantic or hybrid passage search answers (synthetic query)."""
+    query = "synthetic"
+    request = ContentSearchRequest.build(
+        project_id=wworld.project_id, query=query, mode=mode, limit=30
+    )
+    with wworld.engine.begin() as connection:
+        result = ProjectDocumentReads(
+            SqlProjectDocumentReads(connection),
+            principal_id=PRINCIPAL,
+            grants=None,
+            now=None,
+            mirror=UnregisteredProjectDocumentMirror(),
+            semantic=PassageSemantics(
+                model=SEMANTIC_MODEL, for_query=query, query_vector=concept_vector(query)
+            ),
+        ).content_search(request)
+    assert result["mode_applied"] == mode, result["warnings"]
+    return {hit["item_id"] for hit in result["hits"]}
+
+
+def test_a_lost_binding_withdraws_native_passages_from_semantic_and_hybrid(
+    wworld: WWorld,
+) -> None:
+    """WP-PDI-4: the binding guard holds through the semantic candidate select too."""
+    wworld.run()
+    item = wworld.items()[0]
+    index = semantic_index(wworld.engine, ConceptModel())
+    assert index.set_enabled(PRINCIPAL, wworld.project_id, enabled=True)
+    assert index.run(PRINCIPAL).outcome == "indexed"
+    for mode in ("semantic", "hybrid"):
+        assert item in _scored_items(wworld, mode), mode
+    for status in ("conflict", "revoked", "candidate"):
+        wworld.set_binding(item, status)
+        for mode in ("semantic", "hybrid"):
+            assert item not in _scored_items(wworld, mode), (status, mode)
+    wworld.set_binding(item, "verified")
+    for mode in ("semantic", "hybrid"):
+        assert item in _scored_items(wworld, mode), mode
 
 
 def test_a_binding_change_between_commit_and_promotion_admits_nothing(

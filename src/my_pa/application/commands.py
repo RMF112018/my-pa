@@ -16055,7 +16055,10 @@ class ReadProjectDocument:
 class SearchProjectDocumentContent:
     """Search a project's captured document passages; exact excerpts with locators.
 
-    Lexical today; `semantic` answers `semantic_unavailable`.
+    Lexical always. `semantic` and `hybrid` score by meaning only while the
+    WP-PDI-4 passage semantic index serves the project
+    (`MY_PA_PDI_SEMANTIC_ENABLED`, default off); otherwise `semantic`
+    answers `semantic_unavailable` and `hybrid` falls back to labelled lexical.
     """
 
     capability: ClassVar[Capability] = Capability.PROJECT_DOCUMENTS_CONTENT_SEARCH

@@ -1300,6 +1300,22 @@ class Settings(StrictModel):
     )
     #: `MY_PA_PDI_CONTENT_WRITER_MAX_SECONDS`: an object is built only within this budget.
     pdi_content_writer_max_seconds: int = Field(default=120, ge=5, le=3600)
+    #: WP-PDI-4: the PDI passage semantic index, env `MY_PA_PDI_SEMANTIC_ENABLED`.
+    #: Default off; requires `MY_PA_LOCAL_MODEL_ENABLED`. On, the `cycles` plane
+    #: embeds the current admitted passages of the projects an operator enabled
+    #: (`enable`) with the configured embed model, and `project_documents.
+    #: content_search` serves `semantic` and `hybrid`. Lexical passage search needs
+    #: no switch (it is already gated by the CONTENT kind and the reads' grants).
+    pdi_semantic_enabled: bool = False
+    #: `MY_PA_PDI_SEMANTIC_SECONDS`: how often the step runs (and at once on start).
+    pdi_semantic_seconds: int = Field(default=900, ge=60, le=86_400)
+    #: `MY_PA_PDI_SEMANTIC_MAX_PASSAGES`: the most passages one pass indexes.
+    pdi_semantic_max_passages: int = Field(default=2000, ge=1, le=100_000)
+    #: `MY_PA_PDI_SEMANTIC_MAX_CHARS`: the most characters one pass sends to the
+    #: model (the token bound: the embed API reports no tokens).
+    pdi_semantic_max_chars: int = Field(default=2_000_000, ge=10_000, le=100_000_000)
+    #: `MY_PA_PDI_SEMANTIC_MAX_SECONDS`: one pass's wall-clock budget.
+    pdi_semantic_max_seconds: int = Field(default=120, ge=10, le=3600)
     #: `MY_PA_ENTITY_LINKS_CROWDED_ORGANIZATION_PERSONS`: an organization with at
     #: least this many affiliated persons is never mentioned by name (its people
     #: link by email and name); 0 turns the rule off.
@@ -1837,6 +1853,8 @@ class Settings(StrictModel):
             raise SettingsError("MY_PA_LOCAL_MODEL_ENABLED requires MY_PA_LOCAL_MODEL_URL")
         if self.standup_signals_enabled and not self.local_model_enabled:
             raise SettingsError("MY_PA_STANDUP_SIGNALS_ENABLED requires MY_PA_LOCAL_MODEL_ENABLED")
+        if self.pdi_semantic_enabled and not self.local_model_enabled:
+            raise SettingsError("MY_PA_PDI_SEMANTIC_ENABLED requires MY_PA_LOCAL_MODEL_ENABLED")
         if self.pdi_classification_model_enabled and not self.local_model_enabled:
             raise SettingsError(
                 "MY_PA_PDI_CLASSIFICATION_MODEL_ENABLED requires MY_PA_LOCAL_MODEL_ENABLED"

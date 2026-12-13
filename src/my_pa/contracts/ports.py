@@ -205,6 +205,13 @@ from my_pa.domain.project_documents.reads import ObservedItem as ProjectDocument
 from my_pa.domain.project_documents.reads import ParsedQuery as ProjectDocumentQuery
 from my_pa.domain.project_documents.reads import PassageHit as ProjectDocumentPassageHit
 from my_pa.domain.project_documents.reads import VariantRow as ProjectDocumentVariantRow
+from my_pa.domain.project_documents.semantic import (
+    SemanticCoverage as ProjectDocumentSemanticCoverage,
+)
+from my_pa.domain.project_documents.semantic import (
+    SemanticPassage as ProjectDocumentSemanticPassage,
+)
+from my_pa.domain.project_documents.semantic import SemanticState as ProjectDocumentSemanticState
 from my_pa.domain.project_reports import model as report_model
 from my_pa.domain.record_events import (
     EntityEventShape,
@@ -6950,6 +6957,40 @@ class ProjectDocumentReadRepository(ABC):
     ) -> list[ProjectDocumentPassageHit]:
         """Captured passages matching `query`: current selected variants, or with
         `historical` only valid objects no longer current, never withheld."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def semantic_candidates(
+        self,
+        principal_id: str,
+        project_id: str,
+        *,
+        query_vector: Sequence[float],
+        model: str,
+        drive_id: str | None,
+        item_id: str | None,
+        prefer: ProjectDocumentQuery,
+        must_match: ProjectDocumentQuery | None,
+        exclude: ProjectDocumentQuery | None = None,
+        candidate_limit: int,
+        keep: int,
+    ) -> tuple[list[ProjectDocumentSemanticPassage], bool]:
+        """WP-PDI-4: the `keep` guarded current passages closest to `query_vector`
+        (best chunk each, digest-checked) and whether the candidate bound cut."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def semantic_coverage(
+        self, principal_id: str, project_id: str, *, model: str
+    ) -> ProjectDocumentSemanticCoverage:
+        """WP-PDI-4: current eligible passages and those indexed under `model` (live)."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def semantic_state(
+        self, principal_id: str, project_id: str
+    ) -> ProjectDocumentSemanticState | None:
+        """WP-PDI-4: the project's stored semantic index state, if any."""
         raise NotImplementedError
 
     @abstractmethod

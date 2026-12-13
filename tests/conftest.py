@@ -13494,6 +13494,17 @@ class _ProjectDocuments(ProjectDocumentReadRepository):
     def registration(self, *args: object, **kwargs: object) -> None:
         return None
 
+    def semantic_candidates(self, *args: object, **kwargs: object) -> tuple[list[object], bool]:
+        return [], False
+
+    def semantic_coverage(self, *args: object, **kwargs: object) -> object:
+        from my_pa.domain.project_documents.semantic import SemanticCoverage
+
+        return SemanticCoverage(eligible=0, indexed=0)
+
+    def semantic_state(self, *args: object, **kwargs: object) -> None:
+        return None
+
     def kind_states(self, *args: object, **kwargs: object) -> dict[str, object]:
         return {}
 

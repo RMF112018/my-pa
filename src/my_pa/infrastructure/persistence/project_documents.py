@@ -114,18 +114,25 @@ from my_pa.infrastructure.persistence.tables import (
     project_document_content_passages,
     project_document_content_states,
     project_document_content_withheld,
+    project_document_content_writer_items,
     project_document_content_writer_states,
     project_document_current,
     project_document_enrichment_rows,
     project_document_heads,
     project_document_items,
     project_document_kind_states,
+    project_document_mirror_bindings,
     project_document_observations,
     project_document_registrations,
     projects,
 )
 
-__all__ = ["CHECKPOINT_INTERVAL", "CheckpointCorruptError", "SqlProjectDocumentStore"]
+__all__ = [
+    "CHECKPOINT_INTERVAL",
+    "CheckpointCorruptError",
+    "SqlProjectDocumentStore",
+    "guarded_current_passages",
+]
 
 
 class CheckpointCorruptError(Exception):
@@ -150,6 +157,8 @@ checkpoints = project_document_content_checkpoints
 checkpoint_states = project_document_content_checkpoint_states
 content_current = project_document_content_current
 content_withheld = project_document_content_withheld
+content_writer_items = project_document_content_writer_items
+mirror_bindings = project_document_mirror_bindings
 
 #: Rows per insert statement.
 _BATCH: Final = 1000
@@ -1954,17 +1963,7 @@ class SqlProjectDocumentStore:
 
     def _withheld(self, objects: Table) -> ColumnElement[bool]:
         """EXISTS a producer withholding of `objects`' item (correlated)."""
-        w = content_withheld
-        return (
-            select(w.c.item_id)
-            .where(
-                matching_partition_criterion(w, objects),
-                w.c.project_id == objects.c.project_id,
-                w.c.drive_id == objects.c.drive_id,
-                w.c.item_id == objects.c.item_id,
-            )
-            .exists()
-        )
+        return _withheld_object(objects)
 
     def withhold(
         self,
@@ -2187,110 +2186,12 @@ class SqlProjectDocumentStore:
         CONTENT kind is disabled. WP-PDI-3's passage search adds its match to it."""
         if not self._content_enabled(principal_id, project_id):
             return None
-        cc, ob, p, s, o, i, h = (
-            content_current,
-            content_objects,
-            passages,
-            states,
-            observations,
-            items,
-            heads,
-        )
-        conditions: list[ColumnElement[bool]] = [
-            self._mine(cc, principal_id, project_id),
-            s.c.status == ObjectStatus.VALID.value,
-            h.c.kind == PublicationKind.INDEX.value,
-            o.c.item_kind == "file",
-            o.c.match_status == LIVE,
-            o.c.etag_conflict.is_(False),
-            i.c.presence == Presence.CURRENT.value,
-            i.c.last_seen_admission_id == o.c.admission_id,
-            ~self._withheld(ob),
-        ]
-        if selected_only:
-            conditions.append(cc.c.selected.is_(True))
-        if drive_id is not None:
-            conditions.append(cc.c.drive_id == drive_id)
-        if item_id is not None:
-            conditions.append(cc.c.item_id == item_id)
-        return (
-            select(
-                cc.c.drive_id,
-                cc.c.item_id,
-                cc.c.library_side,
-                cc.c.source_etag,
-                cc.c.version_key,
-                cc.c.extraction_profile,
-                cc.c.extractor_version,
-                cc.c.coverage,
-                cc.c.selected,
-                cc.c.content_publication_id,
-                ob.c.source_sha256,
-                ob.c.inspected_units,
-                ob.c.total_units,
-                ob.c.source_verified_utc,
-                ob.c.source_web_url,
-                p.c.ordinal,
-                p.c.locator,
-                p.c.text,
-                p.c.extraction_method,
-                p.c.coverage.label("passage_coverage"),
-                h.c.active_publication_id.label("index_head"),
-            )
-            .select_from(
-                cc.join(
-                    ob,
-                    and_(
-                        matching_partition_criterion(cc, ob),
-                        ob.c.project_id == cc.c.project_id,
-                        ob.c.version_key == cc.c.version_key,
-                    ),
-                )
-                .join(
-                    p,
-                    and_(
-                        matching_partition_criterion(ob, p),
-                        p.c.project_id == ob.c.project_id,
-                        p.c.version_key == ob.c.version_key,
-                    ),
-                )
-                .join(
-                    s,
-                    and_(
-                        matching_partition_criterion(ob, s),
-                        s.c.project_id == ob.c.project_id,
-                        s.c.version_key == ob.c.version_key,
-                    ),
-                )
-                .join(
-                    h,
-                    and_(
-                        matching_partition_criterion(cc, h),
-                        h.c.project_id == cc.c.project_id,
-                    ),
-                )
-                .join(
-                    o,
-                    and_(
-                        matching_partition_criterion(cc, o),
-                        o.c.project_id == cc.c.project_id,
-                        o.c.admission_id == h.c.active_admission_id,
-                        o.c.drive_id == ob.c.drive_id,
-                        o.c.item_id == ob.c.item_id,
-                        o.c.source_etag == ob.c.source_etag,
-                    ),
-                )
-                .join(
-                    i,
-                    and_(
-                        matching_partition_criterion(o, i),
-                        i.c.project_id == o.c.project_id,
-                        i.c.drive_id == o.c.drive_id,
-                        i.c.item_id == o.c.item_id,
-                    ),
-                )
-            )
-            .where(*conditions)
+        return guarded_current_passages(
+            principal_id,
+            project_id,
+            drive_id=drive_id,
+            item_id=item_id,
+            selected_only=selected_only,
         )
 
     def historical_passages(
@@ -2615,4 +2516,199 @@ def _enrichment_row(row: Row[Any]) -> EnrichmentRow:
         enrichment_status=row.enrichment_status,
         enriched_utc=row.enriched_utc,
         enrichment_version=row.enrichment_version,
+    )
+
+
+def _withheld_object(objects: Any) -> ColumnElement[bool]:  # noqa: ANN401
+    """EXISTS a producer withholding of `objects`' item (correlated)."""
+    w = content_withheld
+    return (
+        select(w.c.item_id)
+        .where(
+            matching_partition_criterion(w, objects),
+            w.c.project_id == objects.c.project_id,
+            w.c.drive_id == objects.c.drive_id,
+            w.c.item_id == objects.c.item_id,
+        )
+        .exists()
+    )
+
+
+def _native_binding_holds(objects: Any) -> ColumnElement[bool]:  # noqa: ANN401
+    """WP-PDI-4: a native-written object is current only while its binding verifies it.
+
+    An object the WP-PDI-12 writer built (a `built` writer item names its version
+    key) needs, at query time, its mirror binding `verified` at the object's own
+    eTag over the same stable bytes. A binding that moved to `conflict`,
+    `unbound`, another eTag or other bytes removes the object's passages from
+    every current read at once, before the writer's next invalidation pass. An
+    object no writer item names (an admitted producer publication) is unaffected.
+    """
+    wi, b = content_writer_items, mirror_bindings
+    unbound = (
+        select(wi.c.build_key)
+        .where(
+            matching_partition_criterion(wi, objects),
+            wi.c.project_id == objects.c.project_id,
+            wi.c.version_key == objects.c.version_key,
+            wi.c.status == "built",
+            # Only the writer item correlates here: naming the object's columns
+            # two levels down would add a fresh FROM (no correlation), not a guard.
+            ~select(b.c.item_id)
+            .where(
+                matching_partition_criterion(b, wi),
+                b.c.project_id == wi.c.project_id,
+                b.c.drive_id == wi.c.drive_id,
+                b.c.item_id == wi.c.item_id,
+                b.c.status == "verified",
+                b.c.source_etag == wi.c.source_etag,
+                b.c.sha256 == wi.c.sha256,
+            )
+            .correlate_except(b)
+            .exists(),
+        )
+        .exists()
+    )
+    return ~unbound
+
+
+def guarded_current_passages(
+    principal_id: str,
+    project_id: str | None,
+    *,
+    drive_id: str | None = None,
+    item_id: str | None = None,
+    selected_only: bool = True,
+) -> Select[Any]:
+    """The query-time guarded current-passage select (no order, no limit).
+
+    One project, or (`project_id=None`, WP-PDI-4's semantic index reader) every
+    project of the Principal. Each row is a passage of a `valid` object in the
+    current CONTENT projection whose exact eTag is the active INDEX head's live,
+    unconflicted observation of a `current` item, of a project whose CONTENT kind
+    is enabled, with no producer or operator withholding, and (WP-PDI-4) a
+    native-written object's binding still verified (`_native_binding_holds`).
+    Every guard is in the statement itself, independent of any projection rebuild
+    or index cleanup.
+    """
+    cc, ob, p, s, o, i, h = (
+        content_current,
+        content_objects,
+        passages,
+        states,
+        observations,
+        items,
+        heads,
+    )
+    context = capture_context(principal_id)
+    enabled = (
+        select(kind_states.c.project_id)
+        .where(
+            matching_partition_criterion(kind_states, cc),
+            kind_states.c.project_id == cc.c.project_id,
+            kind_states.c.kind == PublicationKind.CONTENT.value,
+            kind_states.c.enabled.is_(True),
+        )
+        .exists()
+    )
+    conditions: list[ColumnElement[bool]] = [
+        partition_criterion(cc, context),
+        enabled,
+        s.c.status == ObjectStatus.VALID.value,
+        h.c.kind == PublicationKind.INDEX.value,
+        o.c.item_kind == "file",
+        o.c.match_status == LIVE,
+        o.c.etag_conflict.is_(False),
+        i.c.presence == Presence.CURRENT.value,
+        i.c.last_seen_admission_id == o.c.admission_id,
+        ~_withheld_object(ob),
+        _native_binding_holds(ob),
+    ]
+    if project_id is not None:
+        conditions.append(cc.c.project_id == project_id)
+    if selected_only:
+        conditions.append(cc.c.selected.is_(True))
+    if drive_id is not None:
+        conditions.append(cc.c.drive_id == drive_id)
+    if item_id is not None:
+        conditions.append(cc.c.item_id == item_id)
+    return (
+        select(
+            cc.c.project_id,
+            cc.c.drive_id,
+            cc.c.item_id,
+            cc.c.library_side,
+            cc.c.source_etag,
+            cc.c.version_key,
+            cc.c.extraction_profile,
+            cc.c.extractor_version,
+            cc.c.coverage,
+            cc.c.selected,
+            cc.c.content_publication_id,
+            ob.c.source_sha256,
+            ob.c.inspected_units,
+            ob.c.total_units,
+            ob.c.source_verified_utc,
+            ob.c.source_web_url,
+            p.c.ordinal,
+            p.c.locator,
+            p.c.text,
+            p.c.extraction_method,
+            p.c.coverage.label("passage_coverage"),
+            h.c.active_publication_id.label("index_head"),
+        )
+        .select_from(
+            cc.join(
+                ob,
+                and_(
+                    matching_partition_criterion(cc, ob),
+                    ob.c.project_id == cc.c.project_id,
+                    ob.c.version_key == cc.c.version_key,
+                ),
+            )
+            .join(
+                p,
+                and_(
+                    matching_partition_criterion(ob, p),
+                    p.c.project_id == ob.c.project_id,
+                    p.c.version_key == ob.c.version_key,
+                ),
+            )
+            .join(
+                s,
+                and_(
+                    matching_partition_criterion(ob, s),
+                    s.c.project_id == ob.c.project_id,
+                    s.c.version_key == ob.c.version_key,
+                ),
+            )
+            .join(
+                h,
+                and_(
+                    matching_partition_criterion(cc, h),
+                    h.c.project_id == cc.c.project_id,
+                ),
+            )
+            .join(
+                o,
+                and_(
+                    matching_partition_criterion(cc, o),
+                    o.c.project_id == cc.c.project_id,
+                    o.c.admission_id == h.c.active_admission_id,
+                    o.c.drive_id == ob.c.drive_id,
+                    o.c.item_id == ob.c.item_id,
+                    o.c.source_etag == ob.c.source_etag,
+                ),
+            )
+            .join(
+                i,
+                and_(
+                    matching_partition_criterion(o, i),
+                    i.c.project_id == o.c.project_id,
+                    i.c.drive_id == o.c.drive_id,
+                    i.c.item_id == o.c.item_id,
+                ),
+            )
+        )
+        .where(*conditions)
     )

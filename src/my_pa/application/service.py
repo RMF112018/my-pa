@@ -117,6 +117,7 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass, is_dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
+from functools import partial
 from itertools import islice
 from types import MappingProxyType
 from typing import Any, Final, NoReturn, assert_never, cast
@@ -775,7 +776,7 @@ from my_pa.application.program_membership import (
     resolve_program_members,
 )
 from my_pa.application.program_work import read_program_overview, recompute_program_reference
-from my_pa.application.project_document_reads import ProjectDocumentReads
+from my_pa.application.project_document_reads import PassageSemantics, ProjectDocumentReads
 from my_pa.application.project_reports_reads import (
     ProjectReportReads,
     catalog_payload,
@@ -5063,6 +5064,9 @@ def _names_a_transfer(content: object) -> bool:
 _PREPARED_QUERY: ContextVar[PreparedQuery | None] = ContextVar(
     "my_pa_semantic_search_prepared_query", default=None
 )
+#: WP-PDI-4: the passage search query was deliberately not embedded (the
+#: project is not enabled, or its last pass indexed nothing).
+_PDI_QUERY_SKIPPED: ContextVar[bool] = ContextVar("my_pa_pdi_query_skipped", default=False)
 
 
 #: PREPLOOP WP3: the plan's topic vectors, embedded ahead of the transaction by
@@ -5081,6 +5085,9 @@ def _semantic_query_prepared(
     command: object,
     model: LocalModelPort | None,
     capability_grants: frozenset[tuple[Capability, Purpose | None]] | None,
+    *,
+    pdi_semantic: bool = False,
+    pdi_ready: Callable[[str], bool] | None = None,
 ) -> Iterator[None]:
     """Embed a semantic search query ahead of the transaction, for its handler.
 
@@ -5090,6 +5097,7 @@ def _semantic_query_prepared(
     failing or past its deadline is `unavailable` there.
     """
     prepared: PreparedQuery | None = None
+    skipped = False
     if (
         isinstance(command, SemanticSearch)
         and model is not None
@@ -5099,10 +5107,30 @@ def _semantic_query_prepared(
         )
     ):
         prepared = prepare_query(model, command.query)
+    elif (
+        # WP-PDI-4: a semantic or hybrid passage search of current versions, while
+        # the PDI semantic index is on; the read decides everything else.
+        isinstance(command, SearchProjectDocumentContent)
+        and pdi_semantic
+        and model is not None
+        and command.mode in ("semantic", "hybrid")
+        and command.versions == "current"
+        and (
+            capability_grants is None
+            or any(granted is command.capability for granted, _ in capability_grants)
+        )
+    ):
+        request = command.read_request()
+        if pdi_ready is not None and not pdi_ready(request.project_id):
+            skipped = True
+        else:
+            prepared = prepare_query(model, request.query.text)
     token = _PREPARED_QUERY.set(prepared)
+    skipped_token = _PDI_QUERY_SKIPPED.set(skipped)
     try:
         yield
     finally:
+        _PDI_QUERY_SKIPPED.reset(skipped_token)
         _PREPARED_QUERY.reset(token)
 
 
@@ -5312,8 +5340,14 @@ class ApplicationService:
         prep_review_lease_minutes: int = DEFAULT_LEASE_MINUTES,
         prep_lessons_apply: bool = False,
         citation_enforcement: CitationEnforcement = CitationEnforcement.WARN,
+        pdi_semantic_enabled: bool = False,
     ) -> None:
         self._unit_of_work = unit_of_work
+        #: WP-PDI-4: `MY_PA_PDI_SEMANTIC_ENABLED` (default off). With a local
+        #: model composed, `project_documents.content_search` scores passages
+        #: semantically; otherwise semantic answers `semantic_unavailable` and
+        #: hybrid falls back to labelled lexical.
+        self._pdi_semantic_enabled = pdi_semantic_enabled
         #: WP-CITE: what a bare record id in client-submitted content does
         #: (`MY_PA_CITATION_ENFORCEMENT`; default `warn`).
         self._citation_enforcement = CitationEnforcement(citation_enforcement)
@@ -5955,7 +5989,13 @@ class ApplicationService:
         # process-wide permit, taken before the unit of work opens.
         with (
             _report_content_decode_permit(command),
-            _semantic_query_prepared(command, self._local_model, capability_grants),
+            _semantic_query_prepared(
+                command,
+                self._local_model,
+                capability_grants,
+                pdi_semantic=self._pdi_semantic_enabled,
+                pdi_ready=partial(self._pdi_project_ready, principal.principal_id),
+            ),
             self._prep_topics_prepared(command, principal, capability_grants, at),
             self._unit_of_work() as unit_of_work,
         ):
@@ -19019,6 +19059,7 @@ class ApplicationService:
             now=authorization.at,
             mirror=unit_of_work.project_document_mirror,
             classifications=unit_of_work.project_document_classifications,
+            semantic=self._pdi_semantics(command),
         )
         if isinstance(command, SearchProjectDocuments):
             payload = reads.search(command.read_request())
@@ -19052,6 +19093,36 @@ class ApplicationService:
                 ),
             ),
         )
+
+    def _pdi_semantics(self, command: Command) -> PassageSemantics | None:
+        """WP-PDI-4: semantic scoring for this read, or `None` (switch off / no model)."""
+        if not self._pdi_semantic_enabled or self._local_model is None:
+            return None
+        prepared = (
+            _PREPARED_QUERY.get() if isinstance(command, SearchProjectDocumentContent) else None
+        )
+        return PassageSemantics(
+            model=self._local_model_embed_model,
+            for_query="" if prepared is None else prepared.for_query,
+            query_vector=None if prepared is None else prepared.vector,
+            skipped=isinstance(command, SearchProjectDocumentContent) and _PDI_QUERY_SKIPPED.get(),
+        )
+
+    def _pdi_project_ready(self, principal_id: str, project_id: str) -> bool:
+        """WP-PDI-4: whether a passage search query is worth embedding.
+
+        One key read in a short transaction of its own: the project's stored
+        state, enabled and with passages indexed by its last pass. Anything else
+        (no state, disabled, nothing indexed, a read failure) leaves the model
+        unasked and the read answers `semantic_not_enabled` or
+        `semantic_not_ready`.
+        """
+        try:
+            with self._unit_of_work() as unit_of_work:
+                state = unit_of_work.project_documents.semantic_state(principal_id, project_id)
+        except (ApplicationError, NotImplementedError):
+            return False
+        return state is not None and state.enabled and bool(state.indexed_passages)
 
     # ---- standup update signals (WP-SUS-2) -----------------------------------------
 

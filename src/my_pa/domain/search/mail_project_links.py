@@ -48,9 +48,10 @@ evidence satisfy the table's CHECKs; the pass drops (and counts) any other.
 
 **The Project filter** (`filter_projects`): a message is found under a Project only
 when that Project is among its strongest deterministic tier's Projects (all of them
-when several share that tier), and, when that tier is the participant tier, only
-when it names at most `FILTER_MAX_PARTICIPANT_PROJECTS` Projects: a subcontractor
-on a dozen Projects says nothing about which one a mail is about.
+when several share that tier). A participant link (tier 3) is a hint since `mpl-v2`:
+it is stored and visible with its method but never decides, so a message linked only
+by participants is found under no Project (a subcontractor on a dozen Projects says
+nothing about which one a mail is about; reviewed precision of the rule was ~43%).
 
 **Evidence** is a descriptor, never text: `tok:<16 hex>` (a SHA-256 prefix of the
 lower-cased token), `sig:<signal id>`, `ppt:<participation id>` or
@@ -72,7 +73,6 @@ __all__ = [
     "DETERMINISTIC_MAX_TIER",
     "DETERMINISTIC_METHODS",
     "EVIDENCE_SHAPE",
-    "FILTER_MAX_PARTICIPANT_PROJECTS",
     "METHOD_SHAPE",
     "METHOD_TIERS",
     "MIN_ALIAS_DIGITS",
@@ -88,6 +88,7 @@ __all__ = [
     "MessageFact",
     "ProjectKeys",
     "chunk_project",
+    "decides",
     "derive",
     "evidence_for_token",
     "filter_projects",
@@ -99,7 +100,7 @@ __all__ = [
 ]
 
 #: The rules' version, stored on every row: a change re-derives every row.
-RULES_VERSION: Final = "mpl-v1"
+RULES_VERSION: Final = "mpl-v2"
 
 #: The weakest tier a deterministic rule writes; only these tiers project to a chunk.
 DETERMINISTIC_MAX_TIER: Final = 4
@@ -132,11 +133,11 @@ METHOD_TIERS: Final[Mapping[LinkMethod, int]] = {
     LinkMethod.CONVERSATION: 4,
 }
 
-#: The participant method's tier (the filter caps how many Projects it may name).
+#: The participant method's tier. Since `mpl-v2` a participant link is a *hint*: it is
+#: stored and visible with its method, but it never decides a Project (no chunk Project,
+#: no Project-filter admission). Reviewed precision of the participant rule was about
+#: 43% against about 99% for the number rules (WP-MPL review SCI-PLAT-S04-MPL-R01).
 PARTICIPANT_TIER: Final = METHOD_TIERS[LinkMethod.PARTICIPANT]
-#: The most Projects a message whose strongest tier is the participant tier may be
-#: found under by the Project filter; above it, none.
-FILTER_MAX_PARTICIPANT_PROJECTS: Final = 3
 
 #: The methods the deterministic pass owns: it writes and deletes rows of these only.
 DETERMINISTIC_METHODS: Final = frozenset(method.value for method in LinkMethod)
@@ -375,9 +376,18 @@ def derive(
     return Derivation(links=tuple(links), counts=counts)
 
 
+def decides(link: Link) -> bool:
+    """Whether `link` may decide a Project: deterministic and not a participant hint."""
+    return link.tier <= DETERMINISTIC_MAX_TIER and link.tier != PARTICIPANT_TIER
+
+
 def _top_projects(links: Iterable[Link]) -> frozenset[str] | None:
-    """The Projects at the strongest deterministic tier present, or `None` without one."""
-    own = [link for link in links if link.tier <= DETERMINISTIC_MAX_TIER]
+    """The Projects at the strongest deciding tier present, or `None` without one.
+
+    Every Project linked at that tier stays (a message number-linked to two Projects
+    is a two-Project message). Participant links never count.
+    """
+    own = [link for link in links if decides(link)]
     if not own:
         return None
     best = min(link.tier for link in own)
@@ -385,12 +395,12 @@ def _top_projects(links: Iterable[Link]) -> frozenset[str] | None:
 
 
 def chunk_project(links: Iterable[Link]) -> str | None:
-    """A message's chunk Project: the one Project of its strongest deterministic tier.
+    """A message's chunk Project: the one Project of its strongest deciding tier.
 
-    `None` when it has no deterministic link or that tier names several Projects
-    (ambiguous never guesses). A suggested tier never decides it. The store's SQL
-    (`infrastructure.persistence.mail_project_links.chunk_project_of`) is the same
-    rule, pinned to this one by a database test.
+    `None` when it has no deciding link or that tier names several Projects
+    (ambiguous never guesses). A participant hint or a suggested tier never decides
+    it. The store's SQL (`embedding_chunks.message_chunk_project`) is the same rule,
+    pinned to this one by a database test.
     """
     top = _top_projects(links)
     if top is None or len(top) != 1:
@@ -402,16 +412,9 @@ def chunk_project(links: Iterable[Link]) -> str | None:
 def filter_projects(links: Iterable[Link]) -> frozenset[str]:
     """The Projects the Project filter finds a message under (module docstring).
 
-    Every Project of its strongest deterministic tier; none when that is the
-    participant tier and it names more than `FILTER_MAX_PARTICIPANT_PROJECTS`. The
-    store's SQL (`embedding_chunks._mail_linked_to`) is the same rule, pinned to this
-    one by a database test.
+    Every Project of its strongest deciding tier; none for a message whose only
+    deterministic links are participant hints. The store's SQL
+    (`embedding_chunks._mail_linked_to`) is the same rule, pinned to this one by a
+    database test.
     """
-    own = [link for link in links if link.tier <= DETERMINISTIC_MAX_TIER]
-    if not own:
-        return frozenset()
-    best = min(link.tier for link in own)
-    top = frozenset(link.project_id for link in own if link.tier == best)
-    if best == PARTICIPANT_TIER and len(top) > FILTER_MAX_PARTICIPANT_PROJECTS:
-        return frozenset()
-    return top
+    return _top_projects(links) or frozenset()

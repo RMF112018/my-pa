@@ -373,6 +373,11 @@ def test_a_revision_issued_after_a_confirmed_reliance_is_found() -> None:
     ]
 
 
+def test_a_revision_issued_at_the_reliance_instant_is_not_after_it() -> None:
+    relied = link(RelationKind.RELIES_ON, "sub-17", "dwg-r1", relied_at="2027-01-11T08:00")
+    assert [item.code for item in run(_revised(), (relied,)).findings] == [F.RELIANCE_ON_SUPERSEDED]
+
+
 def test_reliance_on_an_already_superseded_drawing_is_its_own_finding() -> None:
     relied = link(RelationKind.RELIES_ON, "sub-17", "dwg-r1", relied_at="2027-01-11T09:00")
     assert [item.code for item in run(_revised(), (relied,)).findings] == [F.RELIANCE_ON_SUPERSEDED]

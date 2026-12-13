@@ -258,6 +258,13 @@ def test_a_holiday_moves_the_latest_decision_one_working_day_earlier() -> None:
     assert window.float_minutes == 20 * DAY
 
 
+def test_at_the_latest_decision_there_is_no_float_to_defer_into() -> None:
+    assessment = decision_window(request(as_of=t("2027-02-02T08:00")))
+    assert assessment.window is not None and assessment.window.float_minutes == 0
+    assert assessment.no_action.target_missed_by_working_minutes == 0
+    assert unmet(assessment)[OptionCode.DEFER] == ("positive_float",)
+
+
 def test_past_the_latest_decision_the_no_action_comparator_misses_the_target() -> None:
     """as_of Mon 02-08 08:00 is 4 working days (02-02..02-05) past the latest decision."""
     later = "2027-02-08T08:00"

@@ -9,6 +9,7 @@ never by latest/last/largest. All data is synthetic and invented.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Final
 
 from my_pa.domain.schedule.scenario.model import parse_instant
@@ -16,6 +17,8 @@ from my_pa.domain.sci.receipt import InputRef
 from my_pa.domain.sci_design.facts import (
     AuthorityRole,
     Binding,
+    DatedFact,
+    DateKind,
     DesignItem,
     ItemKind,
     ItemStatus,
@@ -174,6 +177,18 @@ def test_two_disagreeing_records_of_one_revision_abstain_naming_both() -> None:
     )
     assert (resolved.code, resolved.detail) == (PrecedenceCode.REVISION_CONFLICT, "rev2:r2a,r2b")
     assert resolved.controlling is None
+
+
+def test_two_records_of_one_revision_with_different_dates_or_hold_points_conflict() -> None:
+    """Never silently last: which record's due date is current is not chosen."""
+    first = design("rfi7-0a", 0, S.OPEN, kind=ItemKind.RFI, number="RFI-7")
+    due = replace(
+        first, key="rfi7-0b", dates=(DatedFact(DateKind.DUE, parse_instant("2027-01-08T16:00")),)
+    )
+    dated = current_version((first, due))
+    assert (dated.code, dated.detail) == (PrecedenceCode.REVISION_CONFLICT, "rev0:rfi7-0a,rfi7-0b")
+    held = current_version((first, replace(first, key="rfi7-0c", hold_point=True)))
+    assert (held.code, held.detail) == (PrecedenceCode.REVISION_CONFLICT, "rev0:rfi7-0a,rfi7-0c")
 
 
 def test_two_agreeing_records_of_one_revision_corroborate() -> None:

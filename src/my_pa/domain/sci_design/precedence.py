@@ -13,7 +13,8 @@ Two pure resolutions, each either a controlling answer or a named abstention:
   passages are excluded (never current). Records of different kinds or native
   numbers, an identity-missing record, a missing revision or two revision
   schemes are incomparable: rejected, never ordered. Two records of one
-  revision that disagree (status or requirement) abstain naming both.
+  revision that disagree (status, requirement, hold point or dates) abstain
+  naming both.
 * `controlling_requirement` resolves the statements of one requirement
   (`attribute` of one `subject`). Agreeing statements corroborate. Disagreeing
   statements are ranked only by the caller's contractual authority order
@@ -103,12 +104,15 @@ class VersionResolution:
         }
 
 
-def _fingerprint(item: DesignItem) -> tuple[str, str, str]:
+def _fingerprint(item: DesignItem) -> tuple[object, ...]:
+    """What two records of one revision must agree on to corroborate each other."""
     requirement = item.requirement
     return (
         item.status.value,
         "" if requirement is None else requirement.attribute,
         "" if requirement is None else requirement.value,
+        item.hold_point,
+        tuple((fact.kind.value, fact.at) for fact in item.dates),
     )
 
 

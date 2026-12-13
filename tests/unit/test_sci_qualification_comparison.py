@@ -162,6 +162,25 @@ def test_a_run_against_the_old_digest_is_refused_after_a_post_freeze_change(
     assert refused(compare_methods(changed, CASES, old)) == "protocol_changed_after_freeze"
 
 
+def test_a_registration_frozen_after_a_label_was_determined_is_refused() -> None:
+    late = registration(frozen_at=T0 + 400 * DAY)
+    result = compare_methods(
+        late, CASES, ComparisonRequest(late.digest, CASES.digest, (BASELINE_RUN, CANDIDATE_RUN))
+    )
+    assert refused(result) == "registration_after_label"
+
+
+def test_the_pre_registration_ordering_rule_has_one_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from my_pa.domain.sci_qualification import comparison
+
+    late = registration(frozen_at=T0 + 400 * DAY)
+    req = ComparisonRequest(late.digest, CASES.digest, (BASELINE_RUN, CANDIDATE_RUN))
+    monkeypatch.setattr(comparison, "PRE_REGISTRATION_MUST_PRECEDE_LABELS", False)
+    assert isinstance(compare_methods(late, CASES, req), ComparisonResult)
+
+
 def test_a_missing_baseline_is_refused() -> None:
     reg = registration()
     result = compare_methods(

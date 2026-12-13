@@ -32,6 +32,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 from fractions import Fraction
+from typing import Final
 
 from my_pa.domain.sci_qualification.cases import FrozenCaseSet, LabeledCase
 from my_pa.domain.sci_qualification.exact import SignTest, ratio, sign_test
@@ -56,8 +57,15 @@ __all__ = [
 ]
 
 
+# Owner question open (relayed 2026-12-13): must pre-registration precede the
+# determination of every label? Until answered the stricter rule holds. This is
+# the one place to relax it.
+PRE_REGISTRATION_MUST_PRECEDE_LABELS: Final = True
+
+
 class ComparisonRefusalReason(StrEnum):
     PROTOCOL_CHANGED_AFTER_FREEZE = "protocol_changed_after_freeze"
+    REGISTRATION_AFTER_LABEL = "registration_after_label"
     CASE_SET_MISMATCH = "case_set_mismatch"
     BASELINE_ABSENT = "baseline_absent"
     REGISTERED_METHOD_ABSENT = "registered_method_absent"
@@ -254,6 +262,10 @@ def compare_methods(
         return _refuse(reason.PROTOCOL_CHANGED_AFTER_FREEZE, request.registration_digest)
     if request.case_set_digest != case_set.digest:
         return _refuse(reason.CASE_SET_MISMATCH, "request names another case set")
+    if PRE_REGISTRATION_MUST_PRECEDE_LABELS:
+        for case in case_set.cases:
+            if case.label_determined_at < registration.frozen_at:
+                return _refuse(reason.REGISTRATION_AFTER_LABEL, case.case_id)
     for case in case_set.cases:
         if not _outcome_fits(registration.outcome_kind, case):
             return _refuse(reason.OUTCOME_SHAPE_MISMATCH, case.case_id)

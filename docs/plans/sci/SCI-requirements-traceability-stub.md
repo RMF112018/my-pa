@@ -17,11 +17,11 @@ Machine-friendly trace of the Strategic Construction Intelligence (SCI) identifi
 | SCI-WP05 | Domain intelligence and trajectory | R028–R036 | T028–T036 | IN_PROGRESS (slice 1 on `feat/sci-wp05-uc01-slice1`: pure UC01 long-lead release only; see [SCI-WP05 evidence](#sci-wp05-evidence)) |
 | SCI-WP06 | Statistical forecast, constrained options, portfolio and workload | R037–R041 | T037–T041 | IN_PROGRESS (slice 1 on `feat/sci-wp06-forecast-slice1`: pure empirical forecast, backtest and constrained options; see [SCI-WP06 evidence](#sci-wp06-evidence)) |
 | SCI-WP07 | Scoped retrieval and database performance/integrity | R042–R043 | T042–T043 | NOT_STARTED |
-| SCI-WP08 | Local semantic task routing and validation | R044–R046 | T044–T046 | NOT_STARTED |
+| SCI-WP08 | Local semantic task routing and validation | R044–R046 | T044–T046 | IN_PROGRESS (slice 1 on `feat/sci-wp08-contracts-slice1`: pure domain only, source-free task contracts and candidate validators; no route, model call, inference, table, service or switch; see [SCI-WP08 evidence](#sci-wp08-evidence)) |
 | SCI-WP09 | Frontier dossiers, analytical interaction, authorized review | R047–R049 | T047–T049 | NOT_STARTED |
 | SCI-WP10 | Incremental orchestration, reliability, security, budgets | R050–R055 | T050–T055 | IN_PROGRESS (slice 1 on `feat/sci-wp10-invalidation-slice1`, stacked on WP03 slice 1: pure domain only, no worker step, switch, table, migration, service or model call; see [SCI-WP10 evidence](#sci-wp10-evidence)) |
 | SCI-WP11 | Integrated strategic surfaces, role review and attention | R056–R058 | T056–T058 | NOT_STARTED |
-| SCI-WP12 | Qualification, acceptance and release path | R059–R064 | T059–T064 | NOT_STARTED |
+| SCI-WP12 | Qualification, acceptance and release path | R059–R064 | T059–T064 | IN_PROGRESS (slice 1 on `feat/sci-wp12-qualification-slice1`: pure qualification protocol primitives; see [SCI-WP12 evidence](#sci-wp12-evidence)) |
 
 ## Requirements (SCI-R001 to SCI-R064)
 
@@ -70,8 +70,8 @@ Machine-friendly trace of the Strategic Construction Intelligence (SCI) identifi
 | SCI-R041 | Personal workload and cross-project decision coordination | SCI-WP06 | SCI-T041 | F005 | - | NOT_STARTED | - | - |
 | SCI-R042 | Scoped retrieval and evidence assembly | SCI-WP07 | SCI-T042 | F002 F016 | - | NOT_STARTED | - | - |
 | SCI-R043 | Database integrity and performance | SCI-WP07 | SCI-T043 | F016 | - | NOT_STARTED | - | - |
-| SCI-R044 | Function routing and local task contracts | SCI-WP08 | SCI-T044 | F007 F013 | - | NOT_STARTED | - | - |
-| SCI-R045 | Candidate validation and qualification | SCI-WP08 | SCI-T045 | F007 | AR-L10 | NOT_STARTED | - | - |
+| SCI-R044 | Function routing and local task contracts | SCI-WP08 | SCI-T044 | F007 F013 | - | PARTIAL | [SCI-WP08 evidence](#sci-wp08-evidence) | Done (unit): closed registry of five provisional task kinds, each a versioned source-free contract (opaque handles with extents, classified bounded text, closed output schema with required evidence and integer basis points, prompt template identity, task-kind-only routing hint) with a canonical digest; unknown kind and version mismatch refused; order-independent task envelope and digest; `local_only` to `cloud_eligible` flow refused at contract and envelope. Open: no function routing (the routing hint is not mapped to an LMO `Task`/profile; no SCI role qualified, F007), prompt templates not authored (placeholder digests), F013 not addressed, nothing wired |
+| SCI-R045 | Candidate validation and qualification | SCI-WP08 | SCI-T045 | F007 | AR-L10 | PARTIAL | [SCI-WP08 evidence](#sci-wp08-evidence) | Done (unit): strict candidate validator (closed keys, duplicate JSON keys, authority-claim keys at any depth, contract/version, enums, invented evidence, span bounds, counts, basis points 0..10000, no float, duplicate policy, verbatim local-only leak tripwire), sorted reasons, rejected output unusable, accepted output stamped `candidate`; validator-level qualification counts. Open: no qualification run, case set or model output (WP12); no adapter into the LMO `RoutedOutputContract`; AR-L10 not run |
 | SCI-R046 | Local runtime, resource and fallback | SCI-WP08 | SCI-T046 | F007 | AR-L08 | NOT_STARTED | - | - |
 | SCI-R047 | Frontier dossier and analysis contract | SCI-WP09 | SCI-T047 | - | - | NOT_STARTED | - | - |
 | SCI-R048 | Client capability and disclosure | SCI-WP09 | SCI-T048 | - | - | NOT_STARTED | - | - |
@@ -85,10 +85,10 @@ Machine-friendly trace of the Strategic Construction Intelligence (SCI) identifi
 | SCI-R056 | Shared strategic surfaces | SCI-WP11 | SCI-T056 | F004 F011 F013 | - | NOT_STARTED | - | - |
 | SCI-R057 | Review UX and attention | SCI-WP11 | SCI-T057 | - | - | NOT_STARTED | - | - |
 | SCI-R058 | Surface integrity and usability | SCI-WP11 | SCI-T058 | F004 F011 | - | NOT_STARTED | - | - |
-| SCI-R059 | Fair comparison and pre-registration | SCI-WP12 | SCI-T059 | F009 | AR-L09 | NOT_STARTED | - | - |
-| SCI-R060 | Leakage-safe historical and technical qualification | SCI-WP12 | SCI-T060 | F002 F009 | - | NOT_STARTED | - | - |
+| SCI-R059 | Fair comparison and pre-registration | SCI-WP12 | SCI-T059 | F009 | AR-L09 | PARTIAL | [SCI-WP12 evidence](#sci-wp12-evidence) | Done: immutable digested pre-registration, post-freeze change refused, mandatory baseline and registered candidates, one frozen case set, exact paired sign test. Open: no stored registration or run (no I/O), no real method run, AR-L09 proving cases not run, no owner sign-off of any protocol |
+| SCI-R060 | Leakage-safe historical and technical qualification | SCI-WP12 | SCI-T060 | F002 F009 | - | PARTIAL | [SCI-WP12 evidence](#sci-wp12-evidence) | Done: per-case leakage screen on supplied timestamps, rolling-origin folds with label embargo, partition check. Open: timestamps are caller-supplied, not derived from the WP02 as-known-at adapters; no historical replay over real sources; families answering `HISTORICAL_VERSION_UNAVAILABLE` are not yet excluded by construction |
 | SCI-R061 | Owner-authorized advisory evaluation | SCI-WP12 | SCI-T061 | F009 | AR-L09 | NOT_STARTED | - | - |
-| SCI-R062 | Evidence, metrics and acceptance | SCI-WP12 | SCI-T062 | F005 F009 F014 F019 | AR-L09 | NOT_STARTED | - | - |
+| SCI-R062 | Evidence, metrics and acceptance | SCI-WP12 | SCI-T062 | F005 F009 F014 F019 | AR-L09 | PARTIAL | [SCI-WP12 evidence](#sci-wp12-evidence) | Done: exact metrics (accuracy, precision, recall, F1, coverage, mean width), Wilson bound, acceptance ledger with `insufficient_sample` never passing, closed verdict, label provenance rule. Open: no persisted ledger or evidence receipt, no F014 population or F019 economics metric, no owner acceptance; a ledger is technical evidence only |
 | SCI-R063 | Engineering integration, migrations and release | SCI-WP12 | SCI-T063 | F011 | - | NOT_STARTED | - | - |
 | SCI-R064 | Operations, documentation and handoff | SCI-WP12 | SCI-T064 | F011 | - | NOT_STARTED | - | - |
 
@@ -141,8 +141,8 @@ Every test is prospective (`SPECIFIED_NOT_EXECUTED` in the crosswalk). Prior inv
 | SCI-T041 | SCI-R041 | SCI-WP06 | NOT_STARTED | - |
 | SCI-T042 | SCI-R042 | SCI-WP07 | NOT_STARTED | - |
 | SCI-T043 | SCI-R043 | SCI-WP07 | NOT_STARTED | - |
-| SCI-T044 | SCI-R044 | SCI-WP08 | NOT_STARTED | - |
-| SCI-T045 | SCI-R045 | SCI-WP08 | NOT_STARTED | - |
+| SCI-T044 | SCI-R044 | SCI-WP08 | PARTIAL | `tests/unit/test_sci_local_tasks_contracts.py`, `tests/unit/test_sci_local_tasks_envelope.py` (contracts and envelope only; no routing) |
+| SCI-T045 | SCI-R045 | SCI-WP08 | PARTIAL | `tests/unit/test_sci_local_tasks_validator.py`, `tests/unit/test_sci_local_tasks_qualification.py` (synthetic candidates; no qualification run) |
 | SCI-T046 | SCI-R046 | SCI-WP08 | NOT_STARTED | - |
 | SCI-T047 | SCI-R047 | SCI-WP09 | NOT_STARTED | - |
 | SCI-T048 | SCI-R048 | SCI-WP09 | NOT_STARTED | - |
@@ -156,10 +156,10 @@ Every test is prospective (`SPECIFIED_NOT_EXECUTED` in the crosswalk). Prior inv
 | SCI-T056 | SCI-R056 | SCI-WP11 | NOT_STARTED | - |
 | SCI-T057 | SCI-R057 | SCI-WP11 | NOT_STARTED | - |
 | SCI-T058 | SCI-R058 | SCI-WP11 | NOT_STARTED | - |
-| SCI-T059 | SCI-R059 | SCI-WP12 | NOT_STARTED | - |
-| SCI-T060 | SCI-R060 | SCI-WP12 | NOT_STARTED | - |
+| SCI-T059 | SCI-R059 | SCI-WP12 | PARTIAL | [SCI-WP12 evidence](#sci-wp12-evidence) (synthetic unit tests only; AR-L09 proving cases not run) |
+| SCI-T060 | SCI-R060 | SCI-WP12 | PARTIAL | [SCI-WP12 evidence](#sci-wp12-evidence) (synthetic unit tests only; no historical source replay) |
 | SCI-T061 | SCI-R061 | SCI-WP12 | NOT_STARTED | - |
-| SCI-T062 | SCI-R062 | SCI-WP12 | NOT_STARTED | - |
+| SCI-T062 | SCI-R062 | SCI-WP12 | PARTIAL | [SCI-WP12 evidence](#sci-wp12-evidence) (synthetic unit tests only; no real evaluation, no owner acceptance) |
 | SCI-T063 | SCI-R063 | SCI-WP12 | NOT_STARTED | - |
 | SCI-T064 | SCI-R064 | SCI-WP12 | NOT_STARTED | - |
 
@@ -180,6 +180,15 @@ Slice 1, branch `feat/sci-wp10-invalidation-slice1`, stacked on `feat/sci-wp03-d
 - Architecture guard: `tests/architecture/test_sci_incremental_scope.py` (purity, allowed imports, planted controls).
 - Prove-red: each guarded rule was mutated in place and observed red, then restored byte-identical (recorded in the WP10 slice report).
 - Not covered by this slice: R054 (security and privacy) stays `NOT_STARTED`; the package carries no Principal and assumes the caller partitions by Principal.
+
+## SCI-WP08 evidence
+
+Slice 1, branch `feat/sci-wp08-contracts-slice1` (base `origin/main` `9ca4e4eaf`). Pure domain only: `src/my_pa/domain/sci_local_tasks/` (vocabulary, contracts, registry, envelope, validator, qualification), reusing the ADR-014 canonical JSON and the WP03 question-family tokens. Technical unit status only; no LMO route is consumed yet, no model, inference client, table, service, switch or I/O exists, and nothing is stored, served, enabled, granted, qualified or deployed.
+
+- Unit tests: `tests/unit/test_sci_local_tasks_contracts.py`, `tests/unit/test_sci_local_tasks_envelope.py`, `tests/unit/test_sci_local_tasks_validator.py`, `tests/unit/test_sci_local_tasks_qualification.py`.
+- Architecture guard: `tests/architecture/test_sci_local_tasks_scope.py` (purity, no inference client or LMO import, pinned module set, planted controls).
+- Prove-red: each guarded rule was mutated in place and observed red, then restored byte-identical (recorded in the WP08 slice report).
+- Not covered by this slice: R046 (local runtime, resource and fallback) stays `NOT_STARTED`; envelope size refusals are input bounds, not runtime, resource or fallback behaviour. Task kinds, tokens, bounds and the leak window are provisional.
 
 ## Corrected AR-L mappings (SCI-SR-F006)
 
@@ -222,3 +231,13 @@ Branch `feat/sci-wp06-forecast-slice1`, unmerged. Pure domain code in `src/my_pa
 - **SCI-T038** (constrained options): `tests/unit/test_sci_forecast_options.py` (feasible/dominated/Pareto/ranking, binding constraint, ties, no-feasible minimal relaxation, exact Decimal margins, order invariance, empty set and mixed-currency refusals, options read from a WP04 comparison receipt and its refusals).
 - **SCI-T040** (positive mechanism): `tests/unit/test_sci_forecast_options.py::test_opportunity_is_a_feasible_option_that_dominates_the_reference`.
 - **Purity guard:** `tests/architecture/test_sci_forecast_scope.py` (standard library, `my_pa.domain.sci` and the schedule canonical encoder only; no clock, `datetime`, randomness, I/O, `float` or `/`; module set pinned; WP04 does not import WP06).
+
+## SCI-WP12 evidence
+
+Branch `feat/sci-wp12-qualification-slice1`, unmerged. Pure domain code in `src/my_pa/domain/sci_qualification/` (`registration.py`, `cases.py`, `exact.py`, `comparison.py`, `acceptance.py`), reusing the ADR-014 canonical JSON encoder (`my_pa.domain.lineage.canonical.canonical_json`); no migration, table, capability, grant, switch, worker step, I/O, real data or model call. Exact `Fraction` arithmetic, no `float`; oracles are hand-computed binomial sums and an independent 60-digit `Decimal` Wilson evaluation in the tests. Technical status only: no qualification, empirical utility, owner acceptance or release is claimed (F005, F009).
+
+- **SCI-T059** (pre-registration and fair comparison): `tests/unit/test_sci_qualification_registration.py` — `test_digest_is_a_stable_sha256_over_canonical_json`, `test_reordering_gives_an_identical_digest`, `test_equal_values_written_differently_give_an_identical_digest`, `test_any_change_after_freeze_changes_the_digest`, `test_a_registration_is_immutable`, `test_a_malformed_protocol_is_refused`, `test_parts_refuse_inexact_or_out_of_range_values`; `tests/unit/test_sci_qualification_comparison.py` — `test_a_run_against_the_old_digest_is_refused_after_a_post_freeze_change`, `test_a_missing_baseline_is_refused`, `test_a_registered_candidate_cannot_be_dropped`, `test_method_identity_must_match_the_registration`, `test_methods_that_saw_different_case_sets_are_refused`, `test_the_comparison_does_not_depend_on_run_or_prediction_order`; `tests/unit/test_sci_qualification_exact.py` — `test_sign_test_is_the_exact_binomial_tail`, `test_sign_test_two_sided_uses_the_smaller_tail`, `test_sign_test_balanced_and_all_ties`.
+- **SCI-T060** (leakage-safe splits, F002): `tests/unit/test_sci_qualification_cases.py` — `test_evidence_known_after_the_cutoff_is_a_future_evidence_leak`, `test_label_evidence_used_as_input_is_refused_even_when_known_in_time`, `test_an_outcome_already_known_at_the_cutoff_is_refused`, `test_a_duplicated_case_id_refuses_both_copies`, `test_a_frozen_case_set_refuses_leaky_cases`, `test_rolling_origin_folds_embargo_labels_not_yet_known`, `test_rolling_origin_folds_are_order_independent_and_leakage_safe`, `test_check_partitions_refuses_a_case_in_both_train_and_test`, `test_check_partitions_refuses_a_case_in_calibration_and_test`, `test_check_partitions_refuses_a_training_label_from_after_the_test_cutoff`.
+- **SCI-T062** (metrics and acceptance): `tests/unit/test_sci_qualification_comparison.py` — `test_exact_categorical_metrics_and_paired_sign_test`, `test_interval_coverage_and_mean_width_are_exact`, `test_interval_bounds_at_the_actual_are_covered_and_inverted_bounds_refused`; `tests/unit/test_sci_qualification_exact.py` — `test_round_half_even_at_the_edge`, `test_wilson_interval_contains_the_exact_interval_and_is_tight`; `tests/unit/test_sci_qualification_acceptance.py` — `test_all_hard_criteria_passing_is_accepted`, `test_a_failing_hard_threshold_is_rejected`, `test_a_tiny_sample_is_never_a_pass`, `test_all_ties_leave_the_baseline_criterion_inconclusive`, `test_an_unattainable_alpha_is_insufficient_not_a_failure`, `test_a_non_significant_sign_test_fails`, `test_model_assisted_labels_never_accept_a_criterion_needing_independent_labels`, `test_one_hard_independent_criterion_blocks_acceptance_on_model_assisted_labels`, `test_a_wilson_bound_is_stricter_than_the_point_estimate`, `test_a_comparison_from_another_registration_is_refused`.
+- **Purity guard:** `tests/architecture/test_sci_qualification_scope.py` (standard library, the package and the lineage canonical encoder only; no clock, randomness, I/O, `float` or `/`; module set pinned; planted controls).
+- **Not covered here:** SCI-R061 (owner-authorized advisory evaluation), SCI-R063 and SCI-R064 stay `NOT_STARTED`; the AR-L09 additions stay `NOT_STARTED`.

@@ -18,7 +18,7 @@ Machine-friendly trace of the Strategic Construction Intelligence (SCI) identifi
 | SCI-WP06 | Statistical forecast, constrained options, portfolio and workload | R037–R041 | T037–T041 | IN_PROGRESS (slice 1 on `feat/sci-wp06-forecast-slice1`: pure empirical forecast, backtest and constrained options; see [SCI-WP06 evidence](#sci-wp06-evidence)) |
 | SCI-WP07 | Scoped retrieval and database performance/integrity | R042–R043 | T042–T043 | NOT_STARTED |
 | SCI-WP08 | Local semantic task routing and validation | R044–R046 | T044–T046 | NOT_STARTED |
-| SCI-WP09 | Frontier dossiers, analytical interaction, authorized review | R047–R049 | T047–T049 | NOT_STARTED |
+| SCI-WP09 | Frontier dossiers, analytical interaction, authorized review | R047–R049 | T047–T049 | IN_PROGRESS (slice 1 on `feat/sci-wp09-dossier-slice1`: pure domain only, no capability, grant, data profile, table, service, switch, network or model call; see [SCI-WP09 evidence](#sci-wp09-evidence)) |
 | SCI-WP10 | Incremental orchestration, reliability, security, budgets | R050–R055 | T050–T055 | IN_PROGRESS (slice 1 on `feat/sci-wp10-invalidation-slice1`, stacked on WP03 slice 1: pure domain only, no worker step, switch, table, migration, service or model call; see [SCI-WP10 evidence](#sci-wp10-evidence)) |
 | SCI-WP11 | Integrated strategic surfaces, role review and attention | R056–R058 | T056–T058 | NOT_STARTED |
 | SCI-WP12 | Qualification, acceptance and release path | R059–R064 | T059–T064 | NOT_STARTED |
@@ -73,9 +73,9 @@ Machine-friendly trace of the Strategic Construction Intelligence (SCI) identifi
 | SCI-R044 | Function routing and local task contracts | SCI-WP08 | SCI-T044 | F007 F013 | - | NOT_STARTED | - | - |
 | SCI-R045 | Candidate validation and qualification | SCI-WP08 | SCI-T045 | F007 | AR-L10 | NOT_STARTED | - | - |
 | SCI-R046 | Local runtime, resource and fallback | SCI-WP08 | SCI-T046 | F007 | AR-L08 | NOT_STARTED | - | - |
-| SCI-R047 | Frontier dossier and analysis contract | SCI-WP09 | SCI-T047 | - | - | NOT_STARTED | - | - |
-| SCI-R048 | Client capability and disclosure | SCI-WP09 | SCI-T048 | - | - | NOT_STARTED | - | - |
-| SCI-R049 | Application/MCP interface and review | SCI-WP09 | SCI-T049 | F018 | - | NOT_STARTED | - | - |
+| SCI-R047 | Frontier dossier and analysis contract | SCI-WP09 | SCI-T047 | - | - | PARTIAL | [SCI-WP09 evidence](#sci-wp09-evidence) | Done (unit, synthetic): bounded schema-versioned dossier (situation ref with input-fence digest, integer as-of cutoff, consequence/window/alternatives/calculation receipt refs/coverage and gaps/evidence) with an order-independent canonical digest; every claim line has an evidence handle with a WP-CITE server-built citation and an epistemic label (`fact` only over native source kinds, `calculation` only over a reportable receipt, candidates rendered as candidates); ungrounded lines and bare ids refused; `HISTORICAL_VERSION_UNAVAILABLE` carried as an explicit gap a fact may not fill; analysis request (closed question kinds) and strict response validation stamped `client_analysis`. Open: no read path builds a dossier from stored revisions, citations are built from caller-supplied display values (no `CitationLookupRepository` call), native-source kind set and question kinds are provisional, numbers in free text are not checked |
+| SCI-R048 | Client capability and disclosure | SCI-WP09 | SCI-T048 | - | - | PARTIAL | [SCI-WP09 evidence](#sci-wp09-evidence) | Mechanism only (unit): per-section and per-item `local_only`/`cloud_eligible`/`withheld` classification, monotone redaction with typed placeholders, one shared remote policy for ChatLLM, ChatGPT, Grok and Claude with a parity test (byte-identical views). Open: no capability name, grant, data profile version or authorization derivation exists; nothing is served |
+| SCI-R049 | Application/MCP interface and review | SCI-WP09 | SCI-T049 | F018 | - | IN_PROGRESS | [SCI-WP09 evidence](#sci-wp09-evidence) | Started (unit): the domain contract an MCP analysis submission must meet (handles exist in the client's view, no authority claims, no foreign numbers, unknown keys refused, advisory stamp, no promotion path). Open: no application service, MCP tool, capability or review surface; F018 not addressed beyond citing sources through WP-CITE |
 | SCI-R050 | Change-driven orchestration | SCI-WP10 | SCI-T050 | F004 | - | PARTIAL | [SCI-WP10 evidence](#sci-wp10-evidence) | Done (unit): typed change event (fence family, native id, typed version, sequence, integer `recorded_at`) with a fail-closed parser; a batch window `(after, through]`; direct staleness when an event supersedes a fenced token; irrelevant events (`not_fenced`, `already_reflected`); watermark advance rule that never passes an unaccounted event. Open: no `IntervalStep`, advisory lock, switch or `record_events` read (ADR-025 decision 10); one merged sequence stands in for the per-source change reads; event-to-fence-key mapping per family not defined |
 | SCI-R051 | Dependency invalidation and incremental computation | SCI-WP10 | SCI-T051 | F003 F004 | - | PARTIAL | [SCI-WP10 evidence](#sci-wp10-evidence) | Done (unit): transitive invalidation through `sci_dependency` fence heads and explicit `merged_into` / `split_from` / `user_confirmed_link` edges (inferred relations are not edges), bounded depth, cycle refusal by strongly connected components (never loops), refusal taint downstream, upstream-first refresh order. Open: no re-derivation, no commit-time `FOR SHARE` re-read, no stored dependency edges |
 | SCI-R052 | Idempotency, concurrency and job control | SCI-WP10 | SCI-T052 | F003 F004 | AR-L08 AR-L10 | IN_PROGRESS | [SCI-WP10 evidence](#sci-wp10-evidence) | Done (unit): invalidation, plan and watermark advance are deterministic, order independent and equal on replay (re-delivered events fold; conflicting duplicates refused). Open: concurrency, advisory lock, retry and job control are not implemented; AR-L08 and AR-L10 not run |
@@ -144,9 +144,9 @@ Every test is prospective (`SPECIFIED_NOT_EXECUTED` in the crosswalk). Prior inv
 | SCI-T044 | SCI-R044 | SCI-WP08 | NOT_STARTED | - |
 | SCI-T045 | SCI-R045 | SCI-WP08 | NOT_STARTED | - |
 | SCI-T046 | SCI-R046 | SCI-WP08 | NOT_STARTED | - |
-| SCI-T047 | SCI-R047 | SCI-WP09 | NOT_STARTED | - |
-| SCI-T048 | SCI-R048 | SCI-WP09 | NOT_STARTED | - |
-| SCI-T049 | SCI-R049 | SCI-WP09 | NOT_STARTED | - |
+| SCI-T047 | SCI-R047 | SCI-WP09 | PARTIAL | `tests/unit/test_sci_dossier_document.py`, `tests/unit/test_sci_dossier_analysis.py` (synthetic; unmerged) |
+| SCI-T048 | SCI-R048 | SCI-WP09 | PARTIAL | `tests/unit/test_sci_dossier_disclosure.py` (mechanism and parity only; no grant exercised) |
+| SCI-T049 | SCI-R049 | SCI-WP09 | IN_PROGRESS | `tests/unit/test_sci_dossier_analysis.py` (domain contract only; no MCP/application test) |
 | SCI-T050 | SCI-R050 | SCI-WP10 | PARTIAL | `tests/unit/test_sci_incremental_events.py`, `tests/unit/test_sci_incremental_invalidation.py`, `tests/unit/test_sci_incremental_planner.py` (watermark) |
 | SCI-T051 | SCI-R051 | SCI-WP10 | PARTIAL | `tests/unit/test_sci_incremental_invalidation.py`, `tests/unit/test_sci_incremental_planner.py` |
 | SCI-T052 | SCI-R052 | SCI-WP10 | IN_PROGRESS | replay and order-independence tests in `tests/unit/test_sci_incremental_*.py`; no concurrency test |
@@ -180,6 +180,15 @@ Slice 1, branch `feat/sci-wp10-invalidation-slice1`, stacked on `feat/sci-wp03-d
 - Architecture guard: `tests/architecture/test_sci_incremental_scope.py` (purity, allowed imports, planted controls).
 - Prove-red: each guarded rule was mutated in place and observed red, then restored byte-identical (recorded in the WP10 slice report).
 - Not covered by this slice: R054 (security and privacy) stays `NOT_STARTED`; the package carries no Principal and assumes the caller partitions by Principal.
+
+## SCI-WP09 evidence
+
+Slice 1, branch `feat/sci-wp09-dossier-slice1` (base `origin/main` `fb24bb1a6`), unmerged. Pure domain only: `src/my_pa/domain/sci_dossier/` (vocabulary, document, disclosure, analysis), reusing the WP-CITE citation builder and bare-id detector (`my_pa.domain.common.citation`), ADR-014 canonical JSON, the SCI-WP03 situation types, the SCI-WP02 `HISTORICAL_VERSION_UNAVAILABLE` answer and the SCI-WP04 receipt, all read-only. No capability, grant, data profile, table, migration, service, switch, network or model call exists; nothing is stored, served, enabled, granted or deployed. Technical unit status only.
+
+- **SCI-T047**: `tests/unit/test_sci_dossier_document.py` (digest stability under reordering, ungrounded claim, unknown handle, candidate or derived evidence labelled `fact`, fact/calculation receipt rules, refused receipts carry no number, explicit gap never filled, bare ids, citable kinds and server-built citations, bounds); `tests/unit/test_sci_dossier_analysis.py` (request parsing and admission, accepted `client_analysis` stamp, invented or forged citation, hidden handle, authority claim, foreign number, unknown keys, ungrounded points).
+- **SCI-T048**: `tests/unit/test_sci_dossier_disclosure.py` (one remote policy, byte-identical views across the four remote clients, local-only and withheld placeholders, unauthorized sections, monotone redaction over every section subset, view digest differs from the full digest, candidate rendering).
+- **Purity guard:** `tests/architecture/test_sci_dossier_scope.py` (module set pinned; standard library plus the named reused domain modules only; no clock, `datetime`, randomness, I/O, `json`, network, `float` or `/`; no promote/dispose names; WP-CITE reused, not redefined; planted controls).
+- Prove-red: each guarded rule was mutated in place and observed red, then restored byte-identical (recorded in the WP09 slice report).
 
 ## Corrected AR-L mappings (SCI-SR-F006)
 

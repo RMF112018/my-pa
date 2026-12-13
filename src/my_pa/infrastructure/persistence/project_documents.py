@@ -132,6 +132,7 @@ __all__ = [
     "CheckpointCorruptError",
     "SqlProjectDocumentStore",
     "guarded_current_passages",
+    "guarded_current_versions",
 ]
 
 
@@ -2572,6 +2573,29 @@ def _native_binding_holds(objects: Any) -> ColumnElement[bool]:  # noqa: ANN401
     return ~unbound
 
 
+def guarded_current_versions(
+    principal_id: str,
+    project_id: str,
+    *,
+    selected_only: bool = True,
+) -> Select[Any]:
+    """The guarded current object versions: exactly `guarded_current_passages`'s
+    guard, one row per object version (no passage join, no text).
+
+    WP-PDI-5's change probe reads this to learn which versions' text is current
+    without reading any text. A valid object with no passage rows appears here
+    and contributes nothing when its passages are read.
+    """
+    return _guarded_current(
+        principal_id,
+        project_id,
+        drive_id=None,
+        item_id=None,
+        selected_only=selected_only,
+        passage_rows=False,
+    )
+
+
 def guarded_current_passages(
     principal_id: str,
     project_id: str | None,
@@ -2591,6 +2615,25 @@ def guarded_current_passages(
     Every guard is in the statement itself, independent of any projection rebuild
     or index cleanup.
     """
+    return _guarded_current(
+        principal_id,
+        project_id,
+        drive_id=drive_id,
+        item_id=item_id,
+        selected_only=selected_only,
+        passage_rows=True,
+    )
+
+
+def _guarded_current(
+    principal_id: str,
+    project_id: str | None,
+    *,
+    drive_id: str | None,
+    item_id: str | None,
+    selected_only: bool,
+    passage_rows: bool,
+) -> Select[Any]:
     cc, ob, p, s, o, i, h = (
         content_current,
         content_objects,
@@ -2632,49 +2675,53 @@ def guarded_current_passages(
         conditions.append(cc.c.drive_id == drive_id)
     if item_id is not None:
         conditions.append(cc.c.item_id == item_id)
-    return (
-        select(
-            cc.c.project_id,
-            cc.c.drive_id,
-            cc.c.item_id,
-            cc.c.library_side,
-            cc.c.source_etag,
-            cc.c.version_key,
-            cc.c.extraction_profile,
-            cc.c.extractor_version,
-            cc.c.coverage,
-            cc.c.selected,
-            cc.c.content_publication_id,
-            ob.c.source_sha256,
-            ob.c.inspected_units,
-            ob.c.total_units,
-            ob.c.source_verified_utc,
-            ob.c.source_web_url,
-            p.c.ordinal,
-            p.c.locator,
-            p.c.text,
-            p.c.extraction_method,
-            p.c.coverage.label("passage_coverage"),
-            h.c.active_publication_id.label("index_head"),
+    version_columns = (
+        cc.c.project_id,
+        cc.c.drive_id,
+        cc.c.item_id,
+        cc.c.library_side,
+        cc.c.source_etag,
+        cc.c.version_key,
+        cc.c.extraction_profile,
+        cc.c.extractor_version,
+        cc.c.coverage,
+        cc.c.selected,
+        cc.c.content_publication_id,
+        ob.c.source_sha256,
+        ob.c.inspected_units,
+        ob.c.total_units,
+        ob.c.source_verified_utc,
+        ob.c.source_web_url,
+    )
+    passage_columns = (
+        p.c.ordinal,
+        p.c.locator,
+        p.c.text,
+        p.c.extraction_method,
+        p.c.coverage.label("passage_coverage"),
+    )
+    columns = (*version_columns, *passage_columns) if passage_rows else version_columns
+    joined = cc.join(
+        ob,
+        and_(
+            matching_partition_criterion(cc, ob),
+            ob.c.project_id == cc.c.project_id,
+            ob.c.version_key == cc.c.version_key,
+        ),
+    )
+    if passage_rows:
+        joined = joined.join(
+            p,
+            and_(
+                matching_partition_criterion(ob, p),
+                p.c.project_id == ob.c.project_id,
+                p.c.version_key == ob.c.version_key,
+            ),
         )
+    return (
+        select(*columns, h.c.active_publication_id.label("index_head"))
         .select_from(
-            cc.join(
-                ob,
-                and_(
-                    matching_partition_criterion(cc, ob),
-                    ob.c.project_id == cc.c.project_id,
-                    ob.c.version_key == cc.c.version_key,
-                ),
-            )
-            .join(
-                p,
-                and_(
-                    matching_partition_criterion(ob, p),
-                    p.c.project_id == ob.c.project_id,
-                    p.c.version_key == ob.c.version_key,
-                ),
-            )
-            .join(
+            joined.join(
                 s,
                 and_(
                     matching_partition_criterion(ob, s),

@@ -41,9 +41,13 @@ Historical versions are never in the semantic index: semantic and hybrid over
 `semantic` block report readiness apart from content coverage and lexical
 readiness, with the actual model and index version.
 
-**Family and related (PDI-5).** Full contract, validation and scope; until
-relations are built they answer `readiness = relations_not_built` with an
-empty page. A status, not an error.
+**Family and related (WP-PDI-5, PLAT-10/11).** Served from the derived rows of
+the relation pass (`application.project_document_relations`) through
+`application.project_document_relation_reads`, which re-applies the query-time
+guard on every page (current exact versions, withholding, current content,
+digest evidence, a native record still in this project and readable by the
+caller). Before any successful pass, or without a relation store, they answer
+`readiness = relations_not_built` with an empty page: a status, not an error.
 
 Source text is untrusted: it is returned as bounded exact excerpts, never
 interpreted.
@@ -65,6 +69,14 @@ from my_pa.application.errors import (
     NotFoundError,
     SafeDetail,
 )
+from my_pa.application.project_document_relation_reads import (
+    NativeAccess,
+    RelationPages,
+    encoder,
+    member_position,
+    refuse_cursor_without_pages,
+    related_position,
+)
 from my_pa.application.project_documents import (
     KindStatus,
     ProjectStatus,
@@ -75,6 +87,7 @@ from my_pa.contracts.ports import (
     ProjectDocumentClassificationRepository,
     ProjectDocumentMirrorRepository,
     ProjectDocumentReadRepository,
+    ProjectDocumentRelationRepository,
 )
 from my_pa.domain.common.identifiers import IdKind, InvalidIdentifierError, validate_identifier
 from my_pa.domain.project_documents.catalog import CoverageCounts, PassageEvidence, PointerState
@@ -212,6 +225,10 @@ CHANGES_SCAN_KEYS: Final = 2000
 _INSTANT: Final = re.compile(
     r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]{1,6})?)?Z?)?\Z"
 )
+
+
+def _text_or_none(value: object) -> str | None:
+    return value if isinstance(value, str) else None
 
 
 def _has_control(value: str) -> bool:
@@ -552,6 +569,14 @@ class FamilyRequest:
             cursor=_cursor(cursor),
         )
 
+    def binding(self) -> dict[str, object]:
+        return {
+            "family_id": self.family_id,
+            "drive_id": self.drive_id,
+            "item_id": self.item_id,
+            "include_history": self.include_history,
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class RelatedRequest:
@@ -590,6 +615,16 @@ class RelatedRequest:
             limit=_limit(limit, MAX_PAGE_LIMIT),
             cursor=_cursor(cursor),
         )
+
+    def binding(self) -> dict[str, object]:
+        return {
+            "drive_id": self.drive_id,
+            "item_id": self.item_id,
+            "direction": self.direction,
+            "relation_types": list(self.relation_types or ()),
+            "statuses": list(self.statuses or ()),
+            "current_only": self.current_only,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -1205,9 +1240,13 @@ class ProjectDocumentReads:
         mirror: ProjectDocumentMirrorRepository,
         classifications: ProjectDocumentClassificationRepository | None = None,
         semantic: PassageSemantics | None = None,
+        relations: ProjectDocumentRelationRepository | None = None,
+        native: NativeAccess | None = None,
     ) -> None:
         held = None if grants is None else tuple(grants)
         self._semantic = semantic
+        self._relations = relations
+        self._native = native
         self._repository = repository
         self._classifications = classifications
         self._principal = principal_id
@@ -1974,48 +2013,122 @@ class ProjectDocumentReads:
             "next_cursor": next_cursor,
         }
 
-    # --- family and related ---------------------------------------------------------
+    # --- family and related (WP-PDI-5) ----------------------------------------------
 
     def _require_item(self, project_id: str, drive_id: str, item_id: str) -> None:
         record = self._repository.item_record(self._principal, project_id, drive_id, item_id)
         if record is None or record.withheld:
             raise NotFoundError(SafeDetail.ITEM_ID)
 
+    def _relation_pages(self, status: ProjectStatus) -> RelationPages | None:
+        if self._relations is None:
+            return None
+        content = _active(status, PublicationKind.CONTENT)
+        return RelationPages(
+            self._relations,
+            principal_id=self._principal,
+            project_id=status.project_id,
+            content_enabled=content is not None and content.enabled,
+            native=self._native,
+        )
+
+    def _relation_block(self, status: ProjectStatus) -> dict[str, object]:
+        pages = self._relation_pages(status)
+        if pages is None:
+            return {"readiness": RELATIONS_NOT_BUILT, "rules_version": None}
+        return pages.readiness()[1]
+
     def family(self, request: FamilyRequest) -> dict[str, object]:
         status = self._status(request.project_id)
         if request.drive_id is not None and request.item_id is not None:
             self._require_item(request.project_id, request.drive_id, request.item_id)
-        if request.cursor is not None:
-            # No page was ever issued for an unbuilt relation set.
-            raise ConflictError(SafeDetail.CURSOR)
-        return {
-            **self._envelope(status),
+        envelope = self._envelope(status)
+        base = {
+            **envelope,
             "family_id": request.family_id,
             "drive_id": request.drive_id,
             "item_id": request.item_id,
-            "readiness": RELATIONS_NOT_BUILT,
-            "readiness_owner": _RELATIONS_OWNER,
-            "members": [],
-            "explanation": RELATIONS_NOT_BUILT,
-            "next_cursor": None,
+            "authority": AUTHORITY,
         }
+        pages = self._relation_pages(status)
+        readiness, block = (RELATIONS_NOT_BUILT, {}) if pages is None else pages.readiness()
+        if pages is None or readiness == RELATIONS_NOT_BUILT:
+            if request.cursor is not None:
+                refuse_cursor_without_pages()
+            return {
+                **base,
+                "readiness": RELATIONS_NOT_BUILT,
+                "readiness_owner": _RELATIONS_OWNER,
+                "families": [],
+                "members": [],
+                "explanation": RELATIONS_NOT_BUILT,
+                "warnings": [],
+                "cursor_state": None,
+                "next_cursor": None,
+            }
+        base["readiness"] = readiness
+        base["relations"] = block
+        generations = {**_generations(status), "relations": _text_or_none(block["generation"])}
+        binding, scope, cursor, stale = self._continue(
+            FAMILY, request.project_id, request.cursor, request.binding(), generations, 5
+        )
+        if stale:
+            return {**self._stale_page(base, "members"), "families": []}
+        family_ids = pages.family_ids(request.family_id, request.drive_id, request.item_id)
+        page = pages.family(
+            family_ids,
+            include_history=request.include_history,
+            limit=request.limit,
+            after=None if cursor is None else member_position(cursor.position),
+            cursor=encoder(binding, scope),
+        )
+        return {**base, **page, "cursor_state": None}
 
     def related(self, request: RelatedRequest) -> dict[str, object]:
         status = self._status(request.project_id)
         self._require_item(request.project_id, request.drive_id, request.item_id)
-        if request.cursor is not None:
-            raise ConflictError(SafeDetail.CURSOR)
-        return {
+        base = {
             **self._envelope(status),
             "drive_id": request.drive_id,
             "item_id": request.item_id,
             "direction": request.direction,
-            "readiness": RELATIONS_NOT_BUILT,
-            "readiness_owner": _RELATIONS_OWNER,
-            "related": [],
-            "explanation": RELATIONS_NOT_BUILT,
-            "next_cursor": None,
+            "authority": AUTHORITY,
         }
+        pages = self._relation_pages(status)
+        readiness, block = (RELATIONS_NOT_BUILT, {}) if pages is None else pages.readiness()
+        if pages is None or readiness == RELATIONS_NOT_BUILT:
+            if request.cursor is not None:
+                refuse_cursor_without_pages()
+            return {
+                **base,
+                "readiness": RELATIONS_NOT_BUILT,
+                "readiness_owner": _RELATIONS_OWNER,
+                "related": [],
+                "explanation": RELATIONS_NOT_BUILT,
+                "warnings": [],
+                "cursor_state": None,
+                "next_cursor": None,
+            }
+        base["readiness"] = readiness
+        base["relations"] = block
+        generations = {**_generations(status), "relations": _text_or_none(block["generation"])}
+        binding, scope, cursor, stale = self._continue(
+            RELATED, request.project_id, request.cursor, request.binding(), generations, 3
+        )
+        if stale:
+            return self._stale_page(base, "related")
+        page = pages.related(
+            drive_id=request.drive_id,
+            item_id=request.item_id,
+            direction=request.direction,
+            relation_types=request.relation_types,
+            statuses=request.statuses,
+            current_only=request.current_only,
+            limit=request.limit,
+            after=None if cursor is None else related_position(cursor.position),
+            cursor=encoder(binding, scope),
+        )
+        return {**base, **page, "cursor_state": None}
 
     # --- changes ------------------------------------------------------------------
 
@@ -2326,7 +2439,8 @@ class ProjectDocumentReads:
             "lexical_readiness": "ready" if content and content.current_passages else "empty",
             "semantic_readiness": semantic["readiness"],
             "semantic": semantic,
-            "relation_readiness": RELATIONS_NOT_BUILT,
+            "relation_readiness": self._relation_block(status)["readiness"],
+            "relations": self._relation_block(status),
         }
 
     def _classification_coverage(self, project_id: str) -> dict[str, object] | None:
@@ -2399,7 +2513,7 @@ class ProjectDocumentReads:
                 if content is not None and content.current_passages
                 else "not_ready",
                 "semantic": semantic["readiness"],
-                "relations": RELATIONS_NOT_BUILT,
+                "relations": self._relation_block(status)["readiness"],
             },
             "semantic": semantic,
         }

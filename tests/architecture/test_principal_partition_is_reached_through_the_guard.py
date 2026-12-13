@@ -195,6 +195,10 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # select, chunks joined through `matching_partition_criterion`).
         "infrastructure/persistence/project_document_semantic.py",
         "infrastructure/persistence/project_document_reads.py",
+        # WP-PDI-5's relation, membership and state store and its read facts, in the
+        # same shape: `_mine` or `partition_criterion`, joins through
+        # `matching_partition_criterion`, inserts through `principal_bound_values`.
+        "infrastructure/persistence/project_document_relations.py",
         # WP-ELR-3a's proposal pass reads: every SELECT through `principal_scoped`
         # (both sides of the party/constraint and attendee/meeting joins, each
         # join also `matching_partition_criterion`); it inserts nothing itself
@@ -642,6 +646,14 @@ PER_MODULE_ONLY: Final = {
         "(`principal_scoped`), the dependency head's max composes `partition_criterion`, and "
         "every INSERT is stamped by `_values` (`principal_bound_values`). Per module because "
         "the predicate is composed by helpers."
+    ),
+    "infrastructure/persistence/project_document_relations.py": (
+        "WP-PDI-5: every SELECT and UPDATE over a relation, membership or state row composes "
+        "`partition_criterion` on the caller's capture context (with the project named); "
+        "the inputs reuse the guarded current select, the classification store's known "
+        "parties and the shared source registry (`principal_scoped`); every INSERT is stamped "
+        "through `principal_bound_values` with `principal_id` in its `ON CONFLICT` target. "
+        "Per module because the predicate is composed by local helpers."
     ),
     "infrastructure/persistence/project_document_semantic.py": (
         "WP-PDI-4: every SELECT and UPDATE over the semantic state composes "

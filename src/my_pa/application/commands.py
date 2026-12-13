@@ -16129,7 +16129,9 @@ class SearchProjectDocumentContent:
 class ReadProjectDocumentFamily:
     """A project document's family: revisions and alternate representations.
 
-    `relations_not_built` until document relations are built.
+    Candidate and verified memberships with evidence, competing candidates and
+    observation, issue and authority kept apart; `relations_not_built` before the
+    relation pass has run (WP-PDI-5).
     """
 
     capability: ClassVar[Capability] = Capability.PROJECT_DOCUMENTS_FAMILY
@@ -16178,7 +16180,8 @@ class ReadProjectDocumentFamily:
 class ReadRelatedProjectDocuments:
     """Documents and project records related to one project document.
 
-    `relations_not_built` until document relations are built.
+    Typed, evidenced, version-aware relations, guarded at read time;
+    `relations_not_built` before the relation pass has run (WP-PDI-5).
     """
 
     capability: ClassVar[Capability] = Capability.PROJECT_DOCUMENTS_RELATED

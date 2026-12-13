@@ -141,8 +141,8 @@ compared only by equality inside the caller's project.
 | `project_documents.search` | Ranked current items by name, path and enrichment (works for unenriched files) | `limit` 25, max 50 |
 | `project_documents.read` | One item: current metadata, enrichment, variants, named passages, optional history, mirror availability | `locators` max 20, `excerpt_chars` 80..1200, history max 20 |
 | `project_documents.content_search` | Lexical passage hits with exact excerpts and locators | `limit` 10, max 30, `excerpt_chars` 80..1200 |
-| `project_documents.family` | `readiness: relations_not_built`, an empty page (WP-PDI-5) | `limit` 25, max 50 |
-| `project_documents.related` | `readiness: relations_not_built`, an empty page (WP-PDI-5) | `limit` 25, max 50 |
+| `project_documents.family` | Families of a family id or an item: candidate/verified/rejected members with evidence, conflicts, observation vs issue vs authority (WP-PDI-5, section 12) | `limit` 25, max 50 |
+| `project_documents.related` | Typed relations of an item to documents, roles and native records, guarded at read time (WP-PDI-5, section 12) | `limit` 25, max 50 |
 | `project_documents.changes` | INDEX diff of two admitted generations (default: previous to active; `to` alone: the admission before `to`) | `limit` 25, max 50; at most 2,000 candidate keys scanned per call |
 | `project_documents.coverage` | Per library: inventory, enrichment, content and mirror coverage | none |
 | `project_documents.status` | Per kind: readiness, source observation, mirror commit and admission age (kept distinct); downstream readiness | none |
@@ -1108,3 +1108,153 @@ step lock; refuses `still_enabled`). A remaining state row (even of a
 disabled project) or chunk row blocks the downgrade of `5d8b1f3a6c92`, which
 refuses with `restrict_violation`: purge every project listed by `status`
 first.
+
+## 12. Document families, typed relations and cross-domain links (WP-PDI-5)
+
+PDI-PLAT-10 and PDI-PLAT-11, plan row REL-01. Revision `b7e3c1a9d4f2` adds
+three derived, rebuildable tables: `project_document_relations`,
+`project_document_family_members` and `project_document_relation_states`. The
+pass (`application.project_document_relations`) reads, per registered project,
+the current versions through the reads' query-time guard, their SHA-256 (a
+`verified` mirror binding at that eTag, else the CONTENT object's source
+digest), their admitted captured passages (CONTENT enabled only), the
+project's known parties and the project's native records through the shared
+vector index's source registry (messages by their WP-MPL Project, meetings,
+notes, transcripts, constraints, tasks and schedule activities by their own
+Project) and the project's commitments (`list_commitments` by Project). It runs the WP-PDI-11 deterministic rules over the passages, never a
+model, and writes only the three relation tables. Nothing it finds creates,
+updates or closes a commitment, decision, RFI, constraint or any other native
+record.
+
+### Vocabulary and status rules
+
+| Type | Derived from | Status |
+|---|---|---|
+| `duplicate_bytes` | equal SHA-256 of two exact versions (any drives) | `verified` when both digests have a basis; never a family, never "same authority" |
+| `references_document` | a safe web URL, a PDI document citation or a native record id written in the text (`explicit_*`) | `verified` |
+| `references_document` | an identifier stated in another document's body, a unique exact file name or an identifier in a native record | `candidate` |
+| `possible_same_family` | two members of one family (at most 20 members per family get pairs) | `candidate` |
+| `alternate_representation` | a PDF and a workbook/document/drawing of one family | `candidate` |
+| `revision_of` | ordered revision labels (all numbers or all single letters) in one family, newer to older | `candidate` |
+| `response_to` | a document named as a response stating an RFI number, to that RFI's family | `candidate` |
+| `package_contains_role` | two or more WP-PDI-11 roles inside one document; the target is a role, not a file | `candidate` |
+| `related_scope` | a known party (entity) or a schedule activity code in the content | `candidate` |
+| `supersedes` | never derived (a document cannot state its own authority) | - |
+
+Families: an identifier the document states as its own (drawing, RFI,
+submittal or change order number in the head passages or in the file name),
+else the normalized name stem in the same folder. A title alone in different
+folders never makes a family, but a stated identifier (drawing number, RFI
+number, ...) in the name alone does place a version in that identifier's family
+as a `candidate`, across folders. Equal bytes never make a family. Membership
+is never `verified`: an RFI, a transmittal or a markup states a drawing number
+exactly as the drawing does, so every membership is a `candidate` (reason
+`content_and_name_agree` when both agree), `rejected` when the name's identifier
+is contradicted by the content's, and competing own identifiers keep every
+membership marked `conflict`. No `latest` or `controlling` member is
+ever chosen; file modification is never an issue date.
+
+`stale`: a live row whose endpoint version, captured content, digest evidence,
+native record version or known party no longer holds now (computed on every
+read), or that a pass no longer derives although it read every endpoint of the
+row in full (`no_longer_derived`, `rules_changed`). A pass also refreshes a
+re-derived row's evidence, confidence, basis, revision, content basis, family
+and rules version, and makes a re-derived `stale` row live again.
+
+Retention: rows are never deleted. Each pass loads only the live rows of the
+project and looks up any other derived row by id, so stale and rejected rows
+cost storage, not pass time; they accumulate with every changed version. The
+pass reports `relations` and `memberships` counts in `status`; an operator who
+decides to prune stale rows does it by explicit SQL on the three tables (no
+automated deletion exists).
+
+### Read-time guard and disclosure
+
+A withheld or unknown other document hides the row. A native record is shown
+only when the caller may read its id kind (the WP-CITE `KIND_READS` rule), it
+resolves to a citation and it is still current in this very project; else the
+row is hidden and never counted. A meeting note is cited by its meeting, but
+is shown only when the caller may also read meeting notes
+(`meetings.notes.versions`), never on `meetings.read` alone. A commitment needs
+`commitments.read`. A family is resolved, and its key shown, only through a
+member the caller may see (not withheld; passage-based only while CONTENT is
+enabled): a family with no such member is `not_found` exactly as an unknown id,
+and member counts and `members_truncated` count visible members only. When the
+row scan bound (`scan_bounded`) is reached, the cursor continues after the last
+row scanned (an opaque relation id, or a visible member) so the caller can page
+past rows it may not see. Cross-project relations are not derived at
+all: the pass reads only this project's records, and a record id of another
+project in a document is dropped (`out_of_scope_reference`, a pass count only).
+While CONTENT is disabled for the project no row with passage evidence is read.
+Evidence shows passage ordinal, locator and span, never quoted text.
+
+### Settings (default off)
+
+| Env | Default | Meaning |
+|---|---|---|
+| `MY_PA_PDI_RELATIONS_ENABLED` | `false` | the cycles step; the two reads need no switch and answer `relations_not_built` until a pass ran |
+| `MY_PA_PDI_RELATIONS_SECONDS` | 3600 | step interval |
+| `MY_PA_PDI_RELATIONS_MAX_DOCUMENTS` | 20000 | current versions read per project |
+| `MY_PA_PDI_RELATIONS_MAX_CHARS_PER_DOCUMENT` | 200000 | captured characters per version |
+| `MY_PA_PDI_RELATIONS_MAX_TOTAL_CHARS` | 50000000 | captured characters per project |
+| `MY_PA_PDI_RELATIONS_MAX_NATIVE_PER_KIND` | 5000 | native records per kind per project (first in each reader's deterministic order) |
+| `MY_PA_PDI_RELATIONS_MAX_NATIVE_CHARS` | 20000 | characters read per native record (title and body, cut in SQL) |
+| `MY_PA_PDI_RELATIONS_MAX_SECONDS` | 300 | pass wall clock, checked before each project |
+
+Each pass first runs a cheap change probe: the selected current versions and
+their metadata, eTags and digests, the guarded current content object versions
+(no passage row is read), each native kind's record ids and versions, and the
+known parties, digested with the rules version and the budgets. An unchanged
+probe records `unchanged` and reads no text. Otherwise passages are read in key
+order with the budgets pushed into SQL (a window of cumulative length per
+version and in total, the text cut with `left()`), streamed in batches with an
+early stop once the total budget is spent; native text is cut to
+`MAX_NATIVE_CHARS` in SQL. The budgets bound what the pass reads and derives;
+the stored rows and the live-row load grow with the corpus.
+
+A cut input makes the project `partial` and is disclosed per component in the
+pass counts (`documents_cut`, `documents_content_cut`, `native_cut_<kind>`).
+Completeness is per component: a stored row is moved or made stale only when
+every endpoint was read in full (a document version read with uncut passages,
+or an item known to be gone; a native kind read without a cut; roles and
+parties always). A document whose passages a budget cut keeps its stored
+statuses; a cut native kind does not stop document rows from being settled.
+
+Measured (synthetic, throwaway Postgres, after `ANALYZE`): 10,002 current
+versions, 600 with captured content (3 passages each): first pass 3.3 s
+(2,898 relations, 4,856 memberships), an unchanged pass 0.13 to 0.21 s (probe
+only, no text read), a pass after one eTag change 1.0 s, the next unchanged
+pass 0.14 s. Without fresh planner statistics the unchanged pass took 5.6 s:
+keep autovacuum on for the catalog tables.
+
+### Deferred (PDI-PLAT-11 v1 scope)
+
+- Project reports and decisions as native endpoints: deferred.
+- Cross-project relations: deferred; v1 derives within one project only.
+- Activation (switch on in production): WP-PDI-8; the switch defaults off.
+
+### Operator CLI
+
+```text
+PYTHONPATH=src python -m my_pa.bootstrap.project_document_relations status [--project-id PRJ]
+PYTHONPATH=src python -m my_pa.bootstrap.project_document_relations run-once --dry-run [--project-id PRJ]
+PYTHONPATH=src python -m my_pa.bootstrap.project_document_relations run-once --expected-database NAME
+PYTHONPATH=src python -m my_pa.bootstrap.project_document_relations rebuild --project-id PRJ --expected-database NAME
+```
+
+`run-once` skips a project whose inputs digest is unchanged (`unchanged`);
+`rebuild` re-derives it anyway. Both take the step lock (`lock_held`). Output
+is ids and counts only; failures print one closed code.
+
+### Enable and rollback
+
+1. Apply `b7e3c1a9d4f2` (operator authority). 2. `run-once --dry-run` to see
+   sizes. 3. `run-once --expected-database ...`, check `status` and a
+   `project_documents.related` read. 4. Optionally set
+   `MY_PA_PDI_RELATIONS_ENABLED=true` on the cycles plane and restart.
+
+Rollback: switch off (no new derivation; the reads keep serving the stored rows
+under the read-time guard). The downgrade of `b7e3c1a9d4f2` refuses with
+`restrict_violation` while any relation, membership or state row exists; an
+operator who decides to remove them deletes the three tables' rows explicitly
+first (no automated deletion exists).

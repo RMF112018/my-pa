@@ -799,6 +799,14 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
     "7a4c2e9b5d13": frozenset(
         {"sci_situation_roots", "sci_situation_revisions", "sci_situation_dispositions"}
     ),
+    # WP-PDI-5: document families, typed relations and their per-project state.
+    "b7e3c1a9d4f2": frozenset(
+        {
+            "project_document_relations",
+            "project_document_family_members",
+            "project_document_relation_states",
+        }
+    ),
 }
 
 #: The union of the two lists above. Stated as a name because two tests compare

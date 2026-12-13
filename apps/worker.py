@@ -261,6 +261,15 @@ accept.
     (`application.project_document_semantic`), with one counts-only
     `pdi_semantic.run` line. The model asleep is a counted outcome; the
     step never fails the plane.
+  - the Project Document Intelligence family and relation pass
+    (`MY_PA_PDI_RELATIONS_ENABLED`, WP-PDI-5; no local model): every
+    `MY_PA_PDI_RELATIONS_SECONDS` (default 3600, and at once on start), under its
+    own lock (`PDI_RELATIONS_LOCK_KEY`, the one `project_document_relations
+    run-once` takes), one pass bounded by documents, characters, native records
+    and wall clock that derives each registered project's families and typed
+    relations (`application.project_document_relations`; an unchanged project is
+    skipped), with one counts-only `pdi_relations.run` line. It writes only the
+    relation tables and never fails the plane.
   - the entity proposal step (`MY_PA_ENTITY_PROPOSALS_ENABLED`, WP-ELR-3a; no
     local model needed): every `MY_PA_ENTITY_PROPOSALS_INTERVAL_SECONDS` (default
     3600, and at once on start), under its own lock (`ENTITY_PROPOSALS_LOCK_KEY`,
@@ -375,6 +384,7 @@ from my_pa.application.project_document_classification import ProjectDocumentCla
 from my_pa.application.project_document_content_writer import ProjectDocumentContentWriter
 from my_pa.application.project_document_extraction import ProjectDocumentExtraction
 from my_pa.application.project_document_mirror import ProjectDocumentMirrors
+from my_pa.application.project_document_relations import ProjectDocumentRelationPass
 from my_pa.application.project_document_semantic import ProjectDocumentSemanticIndex
 from my_pa.application.project_documents import ProjectDocumentAdmission
 from my_pa.application.project_reports_rederive import ProjectReportsRederiver, RederiveReport
@@ -428,6 +438,13 @@ from my_pa.bootstrap.project_document_extraction import (
     project_document_extraction,
 )
 from my_pa.bootstrap.project_document_mirror import PDI_MIRROR_LOCK_KEY, project_document_mirrors
+from my_pa.bootstrap.project_document_relations import (
+    PDI_RELATIONS_LOCK_KEY,
+    relation_pass,
+)
+from my_pa.bootstrap.project_document_relations import (
+    report_document as relation_report_document,
+)
 from my_pa.bootstrap.project_document_semantic import (
     PDI_SEMANTIC_LOCK_KEY,
     semantic_passage_index,
@@ -1636,6 +1653,33 @@ def pdi_semantic_step(
     )
 
 
+def pdi_relations_step(
+    service: ProjectDocumentRelationPass, principal_id: str, seconds: int
+) -> IntervalStep:
+    """WP-PDI-5: one bounded family and relation pass per interval, under its own lock.
+
+    Never fails the plane: a failing project is recorded on its state row, and an
+    unexpected error is one closed line (`pdi_relations.run` with `run_failed`).
+    """
+
+    def run_once() -> bool:
+        try:
+            report = service.run(principal_id)
+        except Exception:
+            _log_line({"event": "pdi_relations.run", "counts": {"run_failed": 1}})
+            return False
+        _log_line({"event": "pdi_relations.run", **relation_report_document(report)})
+        return True
+
+    return IntervalStep(
+        name="pdi_relations",
+        event="pdi_relations",
+        lock_key=PDI_RELATIONS_LOCK_KEY,
+        interval_seconds=seconds,
+        run_once=run_once,
+    )
+
+
 def _slots(settings: Settings, *, event: str, poll_at: str, seconds_field: str) -> _Slots | None:
     """The plane's slots, or `None` (interval mode); slot mode logs one start-up line.
 
@@ -1918,6 +1962,14 @@ def _run_cycles(args: argparse.Namespace) -> int:
                     semantic_passage_index(settings, engine),
                     local_principal().principal_id,
                     settings.pdi_semantic_seconds,
+                )
+            )
+        if settings.pdi_relations_enabled:
+            steps.append(
+                pdi_relations_step(
+                    relation_pass(settings, engine),
+                    local_principal().principal_id,
+                    settings.pdi_relations_seconds,
                 )
             )
         stop = threading.Event()

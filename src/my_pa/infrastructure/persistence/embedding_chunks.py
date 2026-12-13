@@ -77,6 +77,7 @@ from typing import Any, Final, NamedTuple, cast
 
 from sqlalchemy import (
     DateTime,
+    String,
     Table,
     Text,
     and_,
@@ -202,6 +203,8 @@ def unpack_vector(data: bytes | memoryview, dims: int) -> array[float]:
 
 
 _NO_PROJECT: Final = sql_cast(null(), Text)
+#: The registry columns a WP-PDI-5 text cap never shortens.
+_KEY_COLUMNS: Final = frozenset({"source_id", "source_version", "project_id"})
 _NO_TIME: Final = sql_cast(null(), DateTime(timezone=True))
 #: Rows per `IN (...)` when deleting or loading by identifier.
 _ID_BATCH: Final = 500
@@ -993,6 +996,62 @@ class SqlChunkRepository:
             ).all()
             documents.extend(reader.document(row) for row in rows)
         return documents
+
+    def project_sources(
+        self,
+        principal_id: str,
+        kind: SemanticSourceKind,
+        project_id: str,
+        *,
+        limit: int,
+        source_ids: Sequence[str] | None = None,
+        max_chars: int | None = None,
+    ) -> list[SourceDocument]:
+        """WP-PDI-5: up to `limit` current sources of `kind` whose own Project is `project_id`.
+
+        The reader's own Project column decides (a message's is its one strongest
+        deterministic WP-MPL link), in source id order; a source of another
+        Project, or of none, is never returned. `source_ids` narrows to those ids
+        (a read-time recheck of stored links).
+        """
+        reader = _READERS[kind]
+        inner = reader.statement(capture_context(principal_id)).subquery()
+        narrowed = () if source_ids is None else (inner.c.source_id.in_(list(source_ids)),)
+        columns = [
+            func.left(column, max_chars).label(column.name)
+            if max_chars is not None
+            and isinstance(column.type, String)
+            and column.name not in _KEY_COLUMNS
+            else column
+            for column in inner.c
+        ]
+        rows = self._connection.execute(
+            select(*columns)
+            .where(inner.c.project_id == project_id, *narrowed)
+            .order_by(inner.c.source_id)
+            .limit(limit)
+        ).all()
+        return [reader.document(row) for row in rows]
+
+    def project_source_versions(
+        self,
+        principal_id: str,
+        kind: SemanticSourceKind,
+        project_id: str,
+        *,
+        limit: int,
+    ) -> list[tuple[str, str]]:
+        """WP-PDI-5: `(source id, version)` of up to `limit` sources of `kind` whose own
+        Project is `project_id`, in source id order (no text: a change probe)."""
+        reader = _READERS[kind]
+        inner = reader.statement(capture_context(principal_id)).subquery()
+        rows = self._connection.execute(
+            select(inner.c.source_id, inner.c.source_version)
+            .where(inner.c.project_id == project_id)
+            .order_by(inner.c.source_id)
+            .limit(limit)
+        ).all()
+        return [(str(row.source_id), str(row.source_version)) for row in rows]
 
     # --- the index -----------------------------------------------------------------
 

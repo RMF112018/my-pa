@@ -11,7 +11,7 @@ Machine-friendly trace of the Strategic Construction Intelligence (SCI) identifi
 | WP | Scope | Requirements | Tests | Status |
 |---|---|---|---|---|
 | SCI-WP01 | Authority, native fit and integration foundation | R001–R004, R023 | T001–T004, T023 (+ shared T063, T064) | IN_PROGRESS (documents on feat/sci-wp01-native-fit; not accepted) |
-| SCI-WP02 | Source coverage, temporal/identity/fact and evidence projection | R005–R014 | T005–T014 | NOT_STARTED |
+| SCI-WP02 | Source coverage, temporal/identity/fact and evidence projection | R005–R014 | T005–T014 | IN_PROGRESS (slice 1 on feat/sci-wp02-asknown-slice1: family capability declaration + project-reports as-known-at adapter; not merged) |
 | SCI-WP03 | Typed dependencies, situation lifecycle, decision/outcome review | R015–R022 | T015–T022 | NOT_STARTED |
 | SCI-WP04 | Exact calculation, time/calendar, network and scenarios | R024–R027 | T024–T027 | IN_PROGRESS (first slice on `feat/sci-wp04-exact-calc`: pure receipts, planning and in-memory scenarios; see [SCI-WP04 evidence](#sci-wp04-evidence)) |
 | SCI-WP05 | Domain intelligence and trajectory | R028–R036 | T028–T036 | NOT_STARTED |
@@ -36,8 +36,8 @@ Machine-friendly trace of the Strategic Construction Intelligence (SCI) identifi
 | SCI-R007 | Stable identity and crosswalk | SCI-WP02 | SCI-T007 | - | - | NOT_STARTED | - | - |
 | SCI-R008 | Scope and role | SCI-WP02 | SCI-T008 | - | AR-L09 | NOT_STARTED | - | - |
 | SCI-R009 | Operational population | SCI-WP02 | SCI-T009 | F014 | AR-L09 | NOT_STARTED | - | - |
-| SCI-R010 | Current state projection | SCI-WP02 | SCI-T010 | F002 | - | NOT_STARTED | - | - |
-| SCI-R011 | As-known-at projection | SCI-WP02 | SCI-T011 | F002 | - | NOT_STARTED | - | - |
+| SCI-R010 | Current state projection | SCI-WP02 | SCI-T010 | F002 | - | NOT_STARTED | - | Slice 1 only declares each family's native current read separately from point-in-time (`src/my_pa/domain/sci_sources/capabilities.py`); no current-state projection is built |
+| SCI-R011 | As-known-at projection | SCI-WP02 | SCI-T011 | F002 | - | IN_PROGRESS | `tests/unit/test_sci_sources_asknown.py`, `tests/unit/test_sci_sources_capabilities.py`, `tests/database/test_sci_project_reports_asknown.py::test_as_known_at_days_one_to_four_and_before` (branch feat/sci-wp02-asknown-slice1; unmerged) | Project reports only (derivation by `derived_at`, binding revision by `recorded_at`, first-seen availability, censored when unknown). Every other family answers `HISTORICAL_VERSION_UNAVAILABLE`. Not wired to any capability or authorization path |
 | SCI-R012 | Conflict and authority | SCI-WP02 | SCI-T012 | - | - | NOT_STARTED | - | - |
 | SCI-R013 | Typed facts and deduplication | SCI-WP02 | SCI-T013 | - | - | NOT_STARTED | - | - |
 | SCI-R014 | Evidence lineage and citations | SCI-WP02 | SCI-T014 | F018 | - | NOT_STARTED | - | - |
@@ -108,7 +108,7 @@ Every test is prospective (`SPECIFIED_NOT_EXECUTED` in the crosswalk). Prior inv
 | SCI-T008 | SCI-R008 | SCI-WP02 | NOT_STARTED | - |
 | SCI-T009 | SCI-R009 | SCI-WP02 | NOT_STARTED | - |
 | SCI-T010 | SCI-R010 | SCI-WP02 | NOT_STARTED | - |
-| SCI-T011 | SCI-R011 | SCI-WP02 | NOT_STARTED | - |
+| SCI-T011 | SCI-R011 | SCI-WP02 | IN_PROGRESS | project-reports slice only: `tests/database/test_sci_project_reports_asknown.py` (synthetic, throwaway PostgreSQL); other families not executed |
 | SCI-T012 | SCI-R012 | SCI-WP02 | NOT_STARTED | - |
 | SCI-T013 | SCI-R013 | SCI-WP02 | NOT_STARTED | - |
 | SCI-T014 | SCI-R014 | SCI-WP02 | NOT_STARTED | - |

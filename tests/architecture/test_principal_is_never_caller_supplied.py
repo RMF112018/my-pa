@@ -280,6 +280,8 @@ VERIFIED_CALLER_STATEMENTS: Final = {
     "bootstrap/project_document_semantic.py": (("local_principal", "principal_id"),),
     # WP-PDI-5's relation pass operator CLI, in the same shape.
     "bootstrap/project_document_relations.py": (("local_principal", "principal_id"),),
+    # WP-PDI-7's read-only benchmark operator CLI, in the same shape.
+    "bootstrap/project_document_benchmark.py": (("local_principal", "principal_id"),),
     # WP-ELR-3a's operator CLI, in the same shape: the fixed local operator.
     "bootstrap/entity_proposals.py": (("local_principal", "principal_id"),),
     # WP-SUS-2's operator CLI, in the same shape: the fixed local operator.

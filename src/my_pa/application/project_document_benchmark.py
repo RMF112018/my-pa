@@ -1,0 +1,186 @@
+"""WP-PDI-7: the representative business benchmark runner (PDI-PLAT §13.1).
+
+Runs every case of a frozen expectations file
+(`domain.project_documents.benchmark`) through the same guarded reads the
+capabilities serve: `project_documents.search`, `project_documents.content_search`
+(lexical, hybrid or semantic as the case asks; a semantic case without a
+query vector answers its labelled fallback) and the `context.prepare` /
+meeting-prep gathering (`gather_project_evidence`, lexical as `context.prepare`
+is). Each case runs in its own read transaction (`open_reads`; the operator
+CLI's `read_only_reads` makes the database enforce it read-only), timed with a
+monotonic clock around the read only. The answer is reduced to identities and
+labels before scoring: no text leaves the runner, and the report holds ids,
+closed codes, counts and timings only.
+
+It never writes and never calls a model. The synthetic run is in
+`tests/database/test_project_document_benchmark.py`; the live run over an
+owner-verified corpus is the operator CLI `my_pa.bootstrap.project_document_benchmark`
+(runbook section 14).
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager
+
+from my_pa.application.errors import ApplicationError
+from my_pa.application.project_document_context import (
+    ContextQuery,
+    PdiAccess,
+    gather_project_evidence,
+)
+from my_pa.application.project_document_reads import (
+    ContentSearchRequest,
+    ProjectDocumentReads,
+    SearchRequest,
+    StatusRequest,
+)
+from my_pa.domain.project_documents.benchmark import (
+    BenchmarkCase,
+    Expectations,
+    Observation,
+    ObservedHit,
+    score_case,
+    summarize,
+)
+from my_pa.domain.project_documents.context_evidence import EvidenceBudget
+from my_pa.domain.project_documents.reads import SearchMode
+
+__all__ = ["OpenReads", "run_benchmark"]
+
+#: One read transaction's `ProjectDocumentReads`, for the session's own Principal.
+type OpenReads = Callable[[], AbstractContextManager[ProjectDocumentReads]]
+
+_EVERY_READ = PdiAccess(search=True, content=True, related=True, family=True, changes=True)
+_PASSAGE = "read_passage"
+
+
+def _text(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _hit(hit: Mapping[str, object]) -> ObservedHit:
+    return ObservedHit(
+        drive_id=_text(hit.get("drive_id")) or "",
+        item_id=_text(hit.get("item_id")) or "",
+        source_etag=_text(hit.get("source_etag")),
+        locator=_text(hit.get("locator")),
+        evidence_kind=_text(hit.get("evidence_kind")),
+        current_eligibility=_text(hit.get("current_eligibility")),
+        authority=_text(hit.get("authority")),
+    )
+
+
+def _context_hit(entry: Mapping[str, object]) -> ObservedHit:
+    ref = entry.get("ref")
+    ref = ref if isinstance(ref, Mapping) else {}
+    passage = entry.get("content") == _PASSAGE
+    return ObservedHit(
+        drive_id=_text(ref.get("drive_id")) or "",
+        item_id=_text(ref.get("item_id")) or "",
+        source_etag=_text(ref.get("source_etag")),
+        locator=_text(ref.get("locator")) if passage else None,
+        evidence_kind="source_passage_as_captured" if passage else "indexed_metadata",
+        current_eligibility=_text(entry.get("current_eligibility")),
+        authority=_text(entry.get("authority")),
+    )
+
+
+def _size(payload: Mapping[str, object]) -> int:
+    return len(json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str))
+
+
+def _answer(
+    reads: ProjectDocumentReads, project_id: str, case: BenchmarkCase
+) -> tuple[Mapping[str, object], Sequence[ObservedHit], str | None]:
+    if case.surface == "search":
+        found = reads.search(
+            SearchRequest.build(project_id=project_id, query=case.query, limit=case.limit)
+        )
+        hits = found.get("hits")
+        return (
+            found,
+            [_hit(h) for h in hits if isinstance(h, Mapping)] if isinstance(hits, list) else [],
+            None,
+        )
+    if case.surface == "content_search":
+        found = reads.content_search(
+            ContentSearchRequest.build(
+                project_id=project_id, query=case.query, mode=case.mode, limit=case.limit
+            )
+        )
+        hits = found.get("hits")
+        observed = (
+            [_hit(h) for h in hits if isinstance(h, Mapping)] if isinstance(hits, list) else []
+        )
+        return found, observed, _text(found.get("mode_applied"))
+    answer = gather_project_evidence(
+        lambda _key, _text_: reads,
+        project_id=project_id,
+        queries=(ContextQuery("q1", case.query),),
+        access=_EVERY_READ,
+        budget=EvidenceBudget(),
+        mode=SearchMode(case.mode),
+        changes=True,
+    )
+    evidence = answer.get("evidence")
+    observed = (
+        [_context_hit(e) for e in evidence if isinstance(e, Mapping)]
+        if isinstance(evidence, list)
+        else []
+    )
+    retrieval = answer.get("retrieval")
+    applied = retrieval.get("mode_applied") if isinstance(retrieval, Mapping) else None
+    return answer, observed[: case.limit], _text(applied)
+
+
+def _observe(
+    open_reads: OpenReads,
+    project_id: str,
+    case: BenchmarkCase,
+    clock: Callable[[], float],
+) -> Observation:
+    with open_reads() as reads:
+        started = clock()
+        try:
+            payload, hits, applied = _answer(reads, project_id, case)
+        except ApplicationError as refused:
+            return Observation(
+                case_id=case.case_id,
+                hits=(),
+                response_chars=0,
+                latency_ms=(clock() - started) * 1000,
+                error=refused.code.value,
+            )
+        elapsed = (clock() - started) * 1000
+    return Observation(
+        case_id=case.case_id,
+        hits=tuple(hits),
+        response_chars=_size(payload),
+        latency_ms=elapsed,
+        explanation=_text(payload.get("explanation")),
+        mode_applied=applied,
+    )
+
+
+def run_benchmark(
+    expectations: Expectations,
+    *,
+    open_reads: OpenReads,
+    project_id: str,
+    clock: Callable[[], float] = time.perf_counter,
+) -> dict[str, object]:
+    """Every case once, scored; the report (`domain.project_documents.benchmark.summarize`)."""
+    with open_reads() as reads:
+        status = reads.status(StatusRequest.build(project_id=project_id))
+    served = {
+        kind: _text(status.get(f"{kind}_publication_id"))
+        for kind in ("index", "enrichment", "content")
+    }
+    scores = [
+        score_case(case, _observe(open_reads, project_id, case, clock))
+        for case in expectations.cases
+    ]
+    return summarize(expectations, scores, served)

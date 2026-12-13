@@ -11,6 +11,12 @@ PYTHONPATH=src python -m my_pa.bootstrap.project_documents retry --project-id PR
     --kind index|enrichment --expected-database NAME
 PYTHONPATH=src python -m my_pa.bootstrap.project_documents run --expected-database NAME
 PYTHONPATH=src python -m my_pa.bootstrap.project_documents status --project-id PRJ
+PYTHONPATH=src python -m my_pa.bootstrap.project_documents checkpoint --project-id PRJ \\
+    --expected-database NAME
+PYTHONPATH=src python -m my_pa.bootstrap.project_documents rebuild-content --project-id PRJ \\
+    [--full] --expected-database NAME
+PYTHONPATH=src python -m my_pa.bootstrap.project_documents retention --project-id PRJ \\
+    [--policy preserve]
 ```
 
 An operator command, not a capability: no MCP client can reach it. The cycles
@@ -24,6 +30,19 @@ plane composes the same `ProjectDocumentAdmission` (`apps/worker.py`).
 * `run` is one admission pass now, under the step's lock (`lock_held` while the
   cycle step holds it). It does not need `MY_PA_PDI_ADMISSION_ENABLED`.
 * `status` prints the per-kind status and coverage: ids, states and counts only.
+* `checkpoint` (WP-PDI-7, PDI-PLAT-18 compaction) writes a native CONTENT replay
+  checkpoint at the head now, verified against a full replay. It adds a
+  checkpoint row and rewrites nothing. It prints `outcome`: `written`,
+  `already_at_head` (idempotent: nothing written) or `no_content_head`
+  (nothing to checkpoint; `checkpoint` is `null`).
+* `rebuild-content` (WP-PDI-7, recovery) replays the stored, admitted CONTENT
+  chain into the object states and rebuilds the current content projection,
+  from the last checkpoint (or the whole chain with `--full`). Both run under
+  the admission step's lock (`lock_held` while the cycle step holds it).
+* `retention` (WP-PDI-7) is the retention dry run: rows kept per native table,
+  admissions per state and the checkpoint distance. It reads only and deletes
+  nothing; `preserve` is the only approved policy (any other is refused
+  `policy_not_approved`).
 
 Every command that writes refuses `target_mismatch` unless `--expected-database`
 names the configured database. The Principal is the local operator
@@ -44,6 +63,7 @@ from typing import Final
 from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
+from my_pa.application.project_document_reads import StatusRequest
 from my_pa.application.project_documents import (
     AdmissionSettings,
     ProjectDocumentAdmission,
@@ -53,10 +73,12 @@ from my_pa.application.project_documents import (
 )
 from my_pa.bootstrap.communications_ingest import ingest_workspace_stores
 from my_pa.bootstrap.gateway import local_principal
+from my_pa.bootstrap.project_document_benchmark import read_only_reads
 from my_pa.bootstrap.settings import Settings, load_settings
 from my_pa.domain.common.time import utc_now
 from my_pa.domain.project_documents.content import ContentLimits
 from my_pa.domain.project_documents.contract import PublicationKind
+from my_pa.domain.project_documents.health import PRESERVE, RetentionRefusedError
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.jobs.cycle_scheduler import advisory_lock_key, single_flight
 from my_pa.infrastructure.persistence.project_documents import SqlProjectDocumentStore
@@ -171,6 +193,16 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--expected-database", required=True)
     status = commands.add_parser("status", help="per-kind status and coverage")
     status.add_argument("--project-id", required=True)
+    checkpoint = commands.add_parser("checkpoint", help="write a CONTENT replay checkpoint")
+    checkpoint.add_argument("--project-id", required=True)
+    checkpoint.add_argument("--expected-database", required=True)
+    rebuild = commands.add_parser("rebuild-content", help="replay the admitted CONTENT chain")
+    rebuild.add_argument("--project-id", required=True)
+    rebuild.add_argument("--full", action="store_true")
+    rebuild.add_argument("--expected-database", required=True)
+    retention = commands.add_parser("retention", help="the retention dry run (reads only)")
+    retention.add_argument("--project-id", required=True)
+    retention.add_argument("--policy", default=PRESERVE)
     return parser
 
 
@@ -185,7 +217,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     engine = create_database_engine(settings.parsed_database_url(), statement_timeout_ms=120_000)
     try:
         return _command(args, settings, engine, principal)
-    except RegistrationRefusedError as refusal:
+    except (RegistrationRefusedError, RetentionRefusedError) as refusal:
         _print({"refused": refusal.code})
         return 1
     except Exception:
@@ -228,8 +260,59 @@ def _command(args: argparse.Namespace, settings: Settings, engine: Engine, princ
             report = service.run(principal)
         _print({"counts": dict(sorted(report.counts.items()))})
         return 0
-    _print(status_payload(service.status(principal, args.project_id)))
+    if args.command in ("checkpoint", "rebuild-content"):
+        with single_flight(engine, key=PDI_ADMISSION_LOCK_KEY) as held:
+            if not held:
+                _print({"refused": "lock_held"})
+                return 1
+            if args.command == "checkpoint":
+                head, written = service.checkpoint(principal, args.project_id)
+                outcome = (
+                    "no_content_head"
+                    if head is None
+                    else "written"
+                    if written
+                    else "already_at_head"
+                )
+                _print(
+                    {
+                        "checkpoint": head,
+                        "outcome": outcome,
+                        "written": written,
+                        "project_id": args.project_id,
+                    }
+                )
+                return 0
+            objects = service.rebuild_content(
+                principal, args.project_id, from_checkpoint=not args.full
+            )
+        _print({"rebuilt_objects": objects, "project_id": args.project_id, "full": args.full})
+        return 0
+    if args.command == "retention":
+        plan = service.retention(principal, args.project_id, policy=args.policy)
+        _print({"project_id": args.project_id, **asdict(plan)})
+        return 0
+    payload = status_payload(service.status(principal, args.project_id))
+    payload["consumers"] = _consumers(engine, principal, args.project_id)
+    _print(payload)
     return 0
+
+
+def _consumers(engine: Engine, principal: str, project_id: str) -> dict[str, object]:
+    """The `consumers` block of `project_documents.status` (WP-PDI-7), read-only.
+
+    The CLI composes no embed model and no gateway switch, so `semantic` and
+    `context` are left to the gateway's status and the semantic CLI's `status`
+    (`gateway_only`), never reported from a composition that cannot see them.
+    """
+    open_reads = read_only_reads(engine, principal_id=principal, now=utc_now())
+    with open_reads() as reads:
+        found = reads.status(StatusRequest.build(project_id=project_id)).get("consumers")
+    consumers = dict(found) if isinstance(found, dict) else {}
+    for name in ("semantic", "context"):
+        consumers.pop(name, None)
+    consumers["gateway_only"] = ["context", "semantic"]
+    return consumers
 
 
 if __name__ == "__main__":

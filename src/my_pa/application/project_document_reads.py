@@ -96,6 +96,16 @@ from my_pa.domain.project_documents.classification import Method, NativeRecord
 from my_pa.domain.project_documents.classification_selection import LegacyFields, select
 from my_pa.domain.project_documents.content import HISTORICAL
 from my_pa.domain.project_documents.contract import PublicationKind
+from my_pa.domain.project_documents.health import (
+    CLASSIFICATION_WAITING,
+    EXTRACTION_WAITING,
+    JobQueueHealth,
+    JobReadiness,
+    context_readiness,
+    job_readiness,
+    model_readiness,
+    writer_readiness,
+)
 from my_pa.domain.project_documents.inventory import (
     Change,
     ChangeKind,
@@ -1227,6 +1237,24 @@ def _semantic_constraint(request: ContentSearchRequest) -> tuple[ParsedQuery | N
 # --- the reads -------------------------------------------------------------------
 
 
+def _counts(found: JobQueueHealth, name: str) -> Mapping[str, int]:
+    """One extra closed-code count of a job queue's health (empty when absent)."""
+    return found.detail.get(name, {})
+
+
+def _queue_block(found: JobQueueHealth, readiness: JobReadiness) -> dict[str, object]:
+    """One job queue consumer's health block (WP-PDI-7): counts, codes and instants."""
+    return {
+        "readiness": readiness.value,
+        "by_status": dict(sorted(found.by_status.items())),
+        "reasons": dict(sorted(found.reasons.items())),
+        "last_attempt_utc": _iso(found.last_attempt_at),
+        "last_success_utc": _iso(found.last_success_at),
+        "next_retry_utc": _iso(found.next_retry_at),
+        **{name: dict(sorted(counts.items())) for name, counts in found.detail.items()},
+    }
+
+
 class ProjectDocumentReads:
     """The eight reads for one invocation: one Principal, one unit of work, one instant."""
 
@@ -1242,8 +1270,10 @@ class ProjectDocumentReads:
         semantic: PassageSemantics | None = None,
         relations: ProjectDocumentRelationRepository | None = None,
         native: NativeAccess | None = None,
+        context_enabled: bool | None = None,
     ) -> None:
         held = None if grants is None else tuple(grants)
+        self._context_enabled = context_enabled
         self._semantic = semantic
         self._relations = relations
         self._native = native
@@ -2498,13 +2528,15 @@ class ProjectDocumentReads:
             }
         content = status.content
         semantic = self._semantic_block(request.project_id)
+        mirror = self._mirror_coverage(request.project_id)
+        relations = self._relation_block(status)
         return {
             **self._envelope(status),
             "registry_revision": status.registry_revision,
             "observed_utc": now.isoformat(),
             "kinds": kinds,
             "current_files": status.current_files,
-            "original_mirror_coverage": self._mirror_coverage(request.project_id),
+            "original_mirror_coverage": mirror,
             "downstream": {
                 "lexical_metadata": "ready"
                 if _publication(status, PublicationKind.INDEX)
@@ -2513,7 +2545,91 @@ class ProjectDocumentReads:
                 if content is not None and content.current_passages
                 else "not_ready",
                 "semantic": semantic["readiness"],
-                "relations": self._relation_block(status)["readiness"],
+                "relations": relations["readiness"],
             },
             "semantic": semantic,
+            "consumers": self._consumers(status, semantic, mirror, relations),
         }
+
+    def _consumers(
+        self,
+        status: ProjectStatus,
+        semantic: Mapping[str, object],
+        mirror: Mapping[str, object],
+        relations: Mapping[str, object],
+    ) -> dict[str, object]:
+        """WP-PDI-7 (PDI-PLAT-18): every native consumer's health, kept apart.
+
+        Readiness words, closed reason codes, counts and instants only. A
+        consumer whose state this repository cannot read says `unavailable`.
+        """
+        health = self._repository.consumer_health(self._principal, status.project_id)
+        admission = {
+            kind.value: {
+                "readiness": found.readiness,
+                "last_attempt_utc": _iso(found.last_attempt_at),
+                "last_success_utc": _iso(found.last_success_at),
+                "pending_reason": found.pending_reason,
+                "failure_code": found.failure_code,
+                "next_attempt_utc": _iso(found.next_attempt_at),
+            }
+            for kind, found in status.kinds.items()
+        }
+        consumers: dict[str, object] = {
+            "admission": admission,
+            "mirror": {"readiness": mirror.get("readiness")},
+            "semantic": {
+                key: semantic.get(key)
+                for key in ("readiness", "last_pass_utc", "last_outcome", "last_success_utc")
+            },
+            "relations": {
+                "readiness": relations.get("readiness"),
+                "last_outcome": relations.get("last_outcome"),
+                "last_success_utc": relations.get("last_success_utc"),
+            },
+            "context": {"readiness": context_readiness(self._context_enabled)},
+        }
+        if health is None:
+            unavailable = {"readiness": "unavailable"}
+            consumers.update(
+                extraction=unavailable, classification=unavailable, content_writer=unavailable
+            )
+            return consumers
+        extraction = health.extraction
+        consumers["extraction"] = _queue_block(
+            extraction,
+            job_readiness(
+                extraction.by_status,
+                EXTRACTION_WAITING,
+                blocked=sum(_counts(extraction, "blocked_by_reason").values()),
+            ),
+        )
+        classification = health.classification
+        model = model_readiness(_counts(classification, "by_model_state"))
+        consumers["classification"] = {
+            **_queue_block(
+                classification,
+                job_readiness(classification.by_status, CLASSIFICATION_WAITING, model=model),
+            ),
+            "model_readiness": model.value,
+        }
+        writer = health.writer
+        consumers["content_writer"] = {
+            "readiness": writer_readiness(writer).value,
+            **(
+                {}
+                if writer is None
+                else {
+                    "claimed": writer.claimed,
+                    "attempts": writer.attempts,
+                    "failures": writer.failures,
+                    "failure_code": writer.failure_code,
+                    "last_outcome": writer.last_outcome,
+                    "last_pass_utc": _iso(writer.last_pass_at),
+                    "next_attempt_utc": _iso(writer.next_attempt_at),
+                    "last_publication_id": writer.last_publication_id,
+                    "last_admitted_publication_id": writer.last_admitted_publication_id,
+                }
+            ),
+        }
+        return consumers

@@ -15,7 +15,7 @@ Machine-friendly trace of the Strategic Construction Intelligence (SCI) identifi
 | SCI-WP03 | Typed dependencies, situation lifecycle, decision/outcome review | R015–R022 | T015–T022 | NOT_STARTED |
 | SCI-WP04 | Exact calculation, time/calendar, network and scenarios | R024–R027 | T024–T027 | IN_PROGRESS (first slice on `feat/sci-wp04-exact-calc`: pure receipts, planning and in-memory scenarios; see [SCI-WP04 evidence](#sci-wp04-evidence)) |
 | SCI-WP05 | Domain intelligence and trajectory | R028–R036 | T028–T036 | NOT_STARTED |
-| SCI-WP06 | Statistical forecast, constrained options, portfolio and workload | R037–R041 | T037–T041 | NOT_STARTED |
+| SCI-WP06 | Statistical forecast, constrained options, portfolio and workload | R037–R041 | T037–T041 | IN_PROGRESS (slice 1 on `feat/sci-wp06-forecast-slice1`: pure empirical forecast, backtest and constrained options; see [SCI-WP06 evidence](#sci-wp06-evidence)) |
 | SCI-WP07 | Scoped retrieval and database performance/integrity | R042–R043 | T042–T043 | NOT_STARTED |
 | SCI-WP08 | Local semantic task routing and validation | R044–R046 | T044–T046 | NOT_STARTED |
 | SCI-WP09 | Frontier dossiers, analytical interaction, authorized review | R047–R049 | T047–T049 | NOT_STARTED |
@@ -63,10 +63,10 @@ Machine-friendly trace of the Strategic Construction Intelligence (SCI) identifi
 | SCI-R034 | Commissioning, turnover and closeout (UC15) | SCI-WP05 | SCI-T034 | - | - | NOT_STARTED | - | - |
 | SCI-R035 | Communications, meeting, relationship, obligation and decision intelligence (UC06/09/12) | SCI-WP05 | SCI-T035 | - | - | NOT_STARTED | - | - |
 | SCI-R036 | Trajectory, change and anomaly detection | SCI-WP05 | SCI-T036 | F008 | - | NOT_STARTED | - | - |
-| SCI-R037 | Statistical forecasting and uncertainty | SCI-WP06 | SCI-T037 | F005 | - | NOT_STARTED | - | - |
-| SCI-R038 | Constrained optimization and strategic alternative evaluation (UC05/09/10) | SCI-WP06 | SCI-T038 | F005 | - | NOT_STARTED | - | - |
+| SCI-R037 | Statistical forecasting and uncertainty | SCI-WP06 | SCI-T037 | F005 | - | PARTIAL | [SCI-WP06 evidence](#sci-wp06-evidence) | Done: seed-free empirical-quantile baseline (Hyndman-Fan def. 1) with an explicit band, sample size, minimum sample, as_of cutoff and unit; refuses insufficient sample, unresolvable band, mixed units, duplicate instants and post-cutoff observations; rolling-origin backtest (coverage, pinball loss, band width) and `uncalibrated` below 20 origins. Open: no read of real history (no I/O), no seasonality/trend/covariates, no coverage-tolerance test, no empirical utility or calibration on real data |
+| SCI-R038 | Constrained optimization and strategic alternative evaluation (UC05/09/10) | SCI-WP06 | SCI-T038 | F005 | - | PARTIAL | [SCI-WP06 evidence](#sci-wp06-evidence) | Done: exact evaluation of a small enumerated option set (budget, must-finish-by, integer resource caps): feasible and dominated sets, Pareto frontier, priority ranking with stated ties, binding constraint, minimal relaxations when nothing is feasible; finishes read from a WP04 scenario comparison receipt. Open: enumerated options only (no search or generated alternatives), two objectives, no approval/resource-calendar data, UC05/09/10 proving cases not run |
 | SCI-R039 | Portfolio ranking and exposure synthesis | SCI-WP06 | SCI-T039 | - | - | NOT_STARTED | - | - |
-| SCI-R040 | Positive opportunity and mitigation | SCI-WP06 | SCI-T040 | F005 F019 | - | NOT_STARTED | - | - |
+| SCI-R040 | Positive opportunity and mitigation | SCI-WP06 | SCI-T040 | F005 F019 | - | PARTIAL | [SCI-WP06 evidence](#sci-wp06-evidence) | Done (mechanism only, synthetic data): feasible options that dominate a named reference (e.g. no-action) are reported as opportunities, and mitigations are ranked under hard constraints. Open: no detection of opportunities from sources, F019 economics not addressed, no empirical utility |
 | SCI-R041 | Personal workload and cross-project decision coordination | SCI-WP06 | SCI-T041 | F005 | - | NOT_STARTED | - | - |
 | SCI-R042 | Scoped retrieval and evidence assembly | SCI-WP07 | SCI-T042 | F002 F016 | - | NOT_STARTED | - | - |
 | SCI-R043 | Database integrity and performance | SCI-WP07 | SCI-T043 | F016 | - | NOT_STARTED | - | - |
@@ -134,10 +134,10 @@ Every test is prospective (`SPECIFIED_NOT_EXECUTED` in the crosswalk). Prior inv
 | SCI-T034 | SCI-R034 | SCI-WP05 | NOT_STARTED | - |
 | SCI-T035 | SCI-R035 | SCI-WP05 | NOT_STARTED | - |
 | SCI-T036 | SCI-R036 | SCI-WP05 | NOT_STARTED | - |
-| SCI-T037 | SCI-R037 | SCI-WP06 | NOT_STARTED | - |
-| SCI-T038 | SCI-R038 | SCI-WP06 | NOT_STARTED | - |
+| SCI-T037 | SCI-R037 | SCI-WP06 | PARTIAL | [SCI-WP06 evidence](#sci-wp06-evidence) (synthetic series only; no real-history calibration) |
+| SCI-T038 | SCI-R038 | SCI-WP06 | PARTIAL | [SCI-WP06 evidence](#sci-wp06-evidence) (enumerated synthetic options; UC05/09/10 cases not run) |
 | SCI-T039 | SCI-R039 | SCI-WP06 | NOT_STARTED | - |
-| SCI-T040 | SCI-R040 | SCI-WP06 | NOT_STARTED | - |
+| SCI-T040 | SCI-R040 | SCI-WP06 | PARTIAL | [SCI-WP06 evidence](#sci-wp06-evidence) (opportunity mechanism on synthetic options only) |
 | SCI-T041 | SCI-R041 | SCI-WP06 | NOT_STARTED | - |
 | SCI-T042 | SCI-R042 | SCI-WP07 | NOT_STARTED | - |
 | SCI-T043 | SCI-R043 | SCI-WP07 | NOT_STARTED | - |
@@ -186,3 +186,12 @@ Branch `feat/sci-wp04-exact-calc`, unmerged. Pure domain code in `src/my_pa/doma
 - **SCI-T026** (network fidelity): `tests/unit/test_sci_planning.py` — `test_progress_after_the_as_of_instant_is_unsupported`, `test_unresolved_external_dependency_is_not_reportable`, `test_dangling_dependency_is_not_reportable_with_its_subject`, `test_cycle_is_not_reportable_with_its_keys`; `tests/unit/test_sci_scenarios.py` — `test_no_action_reports_both_tied_critical_paths_and_near_critical_float`, `test_a_partial_network_makes_no_global_criticality_claim`, `test_an_unresolved_external_dependency_is_not_reportable`, `test_a_dangling_no_action_network_is_not_reportable`, `test_missing_authority_is_unsupported`, `test_governing_variance_against_a_governing_baseline_is_exact`, `test_governing_variance_must_not_be_computed_from_a_working_schedule`, `test_governing_variance_refuses_a_scenario_as_the_current_schedule`, `test_working_comparison_is_conditional_and_says_it_is_not_governing`, `test_variance_across_different_default_calendars_is_not_reportable`.
 - **SCI-T027** (scenarios): `tests/unit/test_sci_scenarios.py` — `test_expediting_one_tied_path_moves_criticality_but_not_the_finish`, `test_expediting_both_tied_paths_gains_one_day`, `test_a_lag_on_one_branch_delays_the_finish_across_a_weekend`, `test_a_start_constraint_makes_a_third_path_critical`, `test_refused_alternatives_carry_no_number_and_do_not_block_the_others`, `test_comparison_is_deterministic_and_names_each_change_set`.
 - **Purity and reuse guard:** `tests/architecture/test_sci_calculation_scope.py` (standard library plus the schedule domain only; no clock, randomness, I/O, `float` or `/`; `run_cpm`, `advance`, `retreat`, `apply_change_set` are called, not redefined).
+
+## SCI-WP06 evidence
+
+Branch `feat/sci-wp06-forecast-slice1`, unmerged. Pure domain code in `src/my_pa/domain/sci_forecast/` (`envelope.py`, `series.py`, `baseline.py`, `backtest.py`, `options.py`), reusing the WP04 `CalculationStatus`, `InputRef` and scenario comparison receipt read-only; no migration, table, capability, grant, switch, worker step, I/O, randomness or model call. Oracles are hand-computed literals in the tests (one backtest case is checked against a naive restatement). Technical status only: no source readiness, qualification, empirical utility or release is claimed. SCI-R039 and SCI-R041 are not started.
+
+- **SCI-T037** (forecast and uncertainty): `tests/unit/test_sci_forecast_baseline.py` (quantiles and band, uncalibrated label, exact Decimal values, order invariance, reproducibility, refusals for insufficient sample, empty series, unresolvable band, mixed units, duplicate instants and post-cutoff observations, malformed requests); `tests/unit/test_sci_forecast_backtest.py` (hand-computed trend case, naive-restatement periodic case, the 20-origin calibration threshold, no-origin refusal, shared series gate, order invariance).
+- **SCI-T038** (constrained options): `tests/unit/test_sci_forecast_options.py` (feasible/dominated/Pareto/ranking, binding constraint, ties, no-feasible minimal relaxation, exact Decimal margins, order invariance, empty set and mixed-currency refusals, options read from a WP04 comparison receipt and its refusals).
+- **SCI-T040** (positive mechanism): `tests/unit/test_sci_forecast_options.py::test_opportunity_is_a_feasible_option_that_dominates_the_reference`.
+- **Purity guard:** `tests/architecture/test_sci_forecast_scope.py` (standard library, `my_pa.domain.sci` and the schedule canonical encoder only; no clock, `datetime`, randomness, I/O, `float` or `/`; module set pinned; WP04 does not import WP06).

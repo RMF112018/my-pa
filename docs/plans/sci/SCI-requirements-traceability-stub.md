@@ -17,7 +17,7 @@ Machine-friendly trace of the Strategic Construction Intelligence (SCI) identifi
 | SCI-WP05 | Domain intelligence and trajectory | R028–R036 | T028–T036 | NOT_STARTED |
 | SCI-WP06 | Statistical forecast, constrained options, portfolio and workload | R037–R041 | T037–T041 | NOT_STARTED |
 | SCI-WP07 | Scoped retrieval and database performance/integrity | R042–R043 | T042–T043 | NOT_STARTED |
-| SCI-WP08 | Local semantic task routing and validation | R044–R046 | T044–T046 | NOT_STARTED |
+| SCI-WP08 | Local semantic task routing and validation | R044–R046 | T044–T046 | IN_PROGRESS (slice 1 on `feat/sci-wp08-contracts-slice1`: pure domain only, source-free task contracts and candidate validators; no route, model call, inference, table, service or switch; see [SCI-WP08 evidence](#sci-wp08-evidence)) |
 | SCI-WP09 | Frontier dossiers, analytical interaction, authorized review | R047–R049 | T047–T049 | NOT_STARTED |
 | SCI-WP10 | Incremental orchestration, reliability, security, budgets | R050–R055 | T050–T055 | IN_PROGRESS (slice 1 on `feat/sci-wp10-invalidation-slice1`, stacked on WP03 slice 1: pure domain only, no worker step, switch, table, migration, service or model call; see [SCI-WP10 evidence](#sci-wp10-evidence)) |
 | SCI-WP11 | Integrated strategic surfaces, role review and attention | R056–R058 | T056–T058 | NOT_STARTED |
@@ -70,8 +70,8 @@ Machine-friendly trace of the Strategic Construction Intelligence (SCI) identifi
 | SCI-R041 | Personal workload and cross-project decision coordination | SCI-WP06 | SCI-T041 | F005 | - | NOT_STARTED | - | - |
 | SCI-R042 | Scoped retrieval and evidence assembly | SCI-WP07 | SCI-T042 | F002 F016 | - | NOT_STARTED | - | - |
 | SCI-R043 | Database integrity and performance | SCI-WP07 | SCI-T043 | F016 | - | NOT_STARTED | - | - |
-| SCI-R044 | Function routing and local task contracts | SCI-WP08 | SCI-T044 | F007 F013 | - | NOT_STARTED | - | - |
-| SCI-R045 | Candidate validation and qualification | SCI-WP08 | SCI-T045 | F007 | AR-L10 | NOT_STARTED | - | - |
+| SCI-R044 | Function routing and local task contracts | SCI-WP08 | SCI-T044 | F007 F013 | - | PARTIAL | [SCI-WP08 evidence](#sci-wp08-evidence) | Done (unit): closed registry of five provisional task kinds, each a versioned source-free contract (opaque handles with extents, classified bounded text, closed output schema with required evidence and integer basis points, prompt template identity, task-kind-only routing hint) with a canonical digest; unknown kind and version mismatch refused; order-independent task envelope and digest; `local_only` to `cloud_eligible` flow refused at contract and envelope. Open: no function routing (the routing hint is not mapped to an LMO `Task`/profile; no SCI role qualified, F007), prompt templates not authored (placeholder digests), F013 not addressed, nothing wired |
+| SCI-R045 | Candidate validation and qualification | SCI-WP08 | SCI-T045 | F007 | AR-L10 | PARTIAL | [SCI-WP08 evidence](#sci-wp08-evidence) | Done (unit): strict candidate validator (closed keys, duplicate JSON keys, authority-claim keys at any depth, contract/version, enums, invented evidence, span bounds, counts, basis points 0..10000, no float, duplicate policy, verbatim local-only leak tripwire), sorted reasons, rejected output unusable, accepted output stamped `candidate`; validator-level qualification counts. Open: no qualification run, case set or model output (WP12); no adapter into the LMO `RoutedOutputContract`; AR-L10 not run |
 | SCI-R046 | Local runtime, resource and fallback | SCI-WP08 | SCI-T046 | F007 | AR-L08 | NOT_STARTED | - | - |
 | SCI-R047 | Frontier dossier and analysis contract | SCI-WP09 | SCI-T047 | - | - | NOT_STARTED | - | - |
 | SCI-R048 | Client capability and disclosure | SCI-WP09 | SCI-T048 | - | - | NOT_STARTED | - | - |
@@ -141,8 +141,8 @@ Every test is prospective (`SPECIFIED_NOT_EXECUTED` in the crosswalk). Prior inv
 | SCI-T041 | SCI-R041 | SCI-WP06 | NOT_STARTED | - |
 | SCI-T042 | SCI-R042 | SCI-WP07 | NOT_STARTED | - |
 | SCI-T043 | SCI-R043 | SCI-WP07 | NOT_STARTED | - |
-| SCI-T044 | SCI-R044 | SCI-WP08 | NOT_STARTED | - |
-| SCI-T045 | SCI-R045 | SCI-WP08 | NOT_STARTED | - |
+| SCI-T044 | SCI-R044 | SCI-WP08 | PARTIAL | `tests/unit/test_sci_local_tasks_contracts.py`, `tests/unit/test_sci_local_tasks_envelope.py` (contracts and envelope only; no routing) |
+| SCI-T045 | SCI-R045 | SCI-WP08 | PARTIAL | `tests/unit/test_sci_local_tasks_validator.py`, `tests/unit/test_sci_local_tasks_qualification.py` (synthetic candidates; no qualification run) |
 | SCI-T046 | SCI-R046 | SCI-WP08 | NOT_STARTED | - |
 | SCI-T047 | SCI-R047 | SCI-WP09 | NOT_STARTED | - |
 | SCI-T048 | SCI-R048 | SCI-WP09 | NOT_STARTED | - |
@@ -180,6 +180,15 @@ Slice 1, branch `feat/sci-wp10-invalidation-slice1`, stacked on `feat/sci-wp03-d
 - Architecture guard: `tests/architecture/test_sci_incremental_scope.py` (purity, allowed imports, planted controls).
 - Prove-red: each guarded rule was mutated in place and observed red, then restored byte-identical (recorded in the WP10 slice report).
 - Not covered by this slice: R054 (security and privacy) stays `NOT_STARTED`; the package carries no Principal and assumes the caller partitions by Principal.
+
+## SCI-WP08 evidence
+
+Slice 1, branch `feat/sci-wp08-contracts-slice1` (base `origin/main` `9ca4e4eaf`). Pure domain only: `src/my_pa/domain/sci_local_tasks/` (vocabulary, contracts, registry, envelope, validator, qualification), reusing the ADR-014 canonical JSON and the WP03 question-family tokens. Technical unit status only; no LMO route is consumed yet, no model, inference client, table, service, switch or I/O exists, and nothing is stored, served, enabled, granted, qualified or deployed.
+
+- Unit tests: `tests/unit/test_sci_local_tasks_contracts.py`, `tests/unit/test_sci_local_tasks_envelope.py`, `tests/unit/test_sci_local_tasks_validator.py`, `tests/unit/test_sci_local_tasks_qualification.py`.
+- Architecture guard: `tests/architecture/test_sci_local_tasks_scope.py` (purity, no inference client or LMO import, pinned module set, planted controls).
+- Prove-red: each guarded rule was mutated in place and observed red, then restored byte-identical (recorded in the WP08 slice report).
+- Not covered by this slice: R046 (local runtime, resource and fallback) stays `NOT_STARTED`; envelope size refusals are input bounds, not runtime, resource or fallback behaviour. Task kinds, tokens, bounds and the leak window are provisional.
 
 ## Corrected AR-L mappings (SCI-SR-F006)
 

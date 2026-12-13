@@ -102,7 +102,6 @@ from sqlalchemy.sql import ColumnElement, Select
 
 from my_pa.domain.search.mail_project_links import (
     DETERMINISTIC_MAX_TIER,
-    FILTER_MAX_PARTICIPANT_PROJECTS,
     PARTICIPANT_TIER,
 )
 from my_pa.domain.search.semantic_sources import (
@@ -316,11 +315,11 @@ def _message_document(row: Row[Any]) -> SourceDocument:
 def message_chunk_project(message_id: ColumnElement[str], anchor: Table) -> ColumnElement[Any]:
     """WP-MPL: a message's chunk Project, correlated to `anchor`'s partition.
 
-    The one Project of the message's strongest deterministic tier in
-    `communication_project_links` (tiers above `DETERMINISTIC_MAX_TIER`, the
-    reserved suggestion tiers, never count); NULL with no such link or when that
-    tier names several Projects (ambiguous never guesses). The same rule as
-    `domain.search.mail_project_links.chunk_project`.
+    The one Project of the message's strongest deciding tier in
+    `communication_project_links` (a participant link is a hint and never decides;
+    tiers above `DETERMINISTIC_MAX_TIER`, the reserved suggestion tiers, never count);
+    NULL with no such link or when that tier names several Projects (ambiguous never
+    guesses). The same rule as `domain.search.mail_project_links.chunk_project`.
     """
     link = cast(Table, communication_project_links.alias("chunk_project_link"))
     best = cast(Table, communication_project_links.alias("chunk_project_best"))
@@ -332,6 +331,7 @@ def message_chunk_project(message_id: ColumnElement[str], anchor: Table) -> Colu
             matching_partition_criterion(best, link),
             best.c.message_id == link.c.message_id,
             best.c.tier <= DETERMINISTIC_MAX_TIER,
+            best.c.tier != PARTICIPANT_TIER,
         )
         .scalar_subquery()
     )
@@ -1846,15 +1846,13 @@ def _mail_linked_to(project_ids: Sequence[str]) -> ColumnElement[bool]:
 
     The rule is `domain.search.mail_project_links.filter_projects` (pinned to this by
     a database test): the Project must be among the message's strongest
-    deterministic tier's Projects (all of them when several share it, which is why
-    the filter reads the link table rather than the chunk's own column), and when
-    that is the participant tier, it may name at most
-    `FILTER_MAX_PARTICIPANT_PROJECTS`. A weaker tier never admits a message, and a
+    deciding tier's Projects (all of them when several share it, which is why the
+    filter reads the link table rather than the chunk's own column). A participant
+    link is a hint and never admits a message; a weaker tier never admits one, and a
     suggested tier never counts.
     """
     link = cast(Table, communication_project_links.alias("filter_project_link"))
     best = cast(Table, communication_project_links.alias("filter_project_best"))
-    peer = cast(Table, communication_project_links.alias("filter_project_peer"))
     best_tier = (
         select(func.min(best.c.tier))
         .where(
@@ -1862,15 +1860,7 @@ def _mail_linked_to(project_ids: Sequence[str]) -> ColumnElement[bool]:
             matching_partition_criterion(best, link),
             best.c.message_id == link.c.message_id,
             best.c.tier <= DETERMINISTIC_MAX_TIER,
-        )
-        .scalar_subquery()
-    )
-    participant_projects = (
-        select(func.count(distinct(peer.c.project_id)))
-        .where(
-            matching_partition_criterion(peer, link),
-            peer.c.message_id == link.c.message_id,
-            peer.c.tier == PARTICIPANT_TIER,
+            best.c.tier != PARTICIPANT_TIER,
         )
         .scalar_subquery()
     )
@@ -1883,10 +1873,6 @@ def _mail_linked_to(project_ids: Sequence[str]) -> ColumnElement[bool]:
             link.c.project_id.in_(list(project_ids)),
             link.c.tier <= DETERMINISTIC_MAX_TIER,
             link.c.tier == best_tier,
-            or_(
-                link.c.tier != PARTICIPANT_TIER,
-                participant_projects <= FILTER_MAX_PARTICIPANT_PROJECTS,
-            ),
         )
         .exists()
     )

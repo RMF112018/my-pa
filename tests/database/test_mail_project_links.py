@@ -11,7 +11,7 @@ another Principal is never read or written; that a chunk's `project_id` follows
 only one Project of the strongest deterministic tier, in place, without changing
 its version or vector; that the Project filter of `nearest` finds mail on any of
 its Projects under the strongest-tier rule (`filter_projects`, pinned here), with
-participant-only mail capped; that a suggested-tier row is neither touched nor
+participant-only mail never found (a hint); that a suggested-tier row is neither touched nor
 projected; that the stored cursor lets a new pass object continue a sweep to its
 tail; that a failing range is skipped without stopping the later ones and retried
 by the next sweep; and that `update` returns the rows it really changed.
@@ -696,7 +696,7 @@ FILTER_PROJECTS: Final = tuple(f"prj_mplfilter{n:04d}aaaa" for n in range(12))
 
 
 def test_the_sql_project_filter_is_the_domain_rule(mail: dict[str, str], staged: Engine) -> None:
-    """`_mail_linked_to` agrees with `filter_projects`, the participant cap included."""
+    """`_mail_linked_to` agrees with `filter_projects`: participant links are hints."""
     shapes: dict[str, list[tuple[str, str, int]]] = {
         # Two Projects at tier 1 and a weaker participant link: the two only.
         "both": [
@@ -704,9 +704,9 @@ def test_the_sql_project_filter_is_the_domain_rule(mail: dict[str, str], staged:
             (FILTER_PROJECTS[1], "number_subject", 1),
             (FILTER_PROJECTS[2], "participant", 3),
         ],
-        # A subcontractor on all twelve: participant only, above the cap.
+        # A subcontractor on all twelve: participant only, a hint.
         "plain": [(project, "participant", 3) for project in FILTER_PROJECTS],
-        # Participant only, within the cap.
+        # Participant only, even on two Projects: still a hint.
         "partner": [(project, "participant", 3) for project in FILTER_PROJECTS[:2]],
         # A title rule beats twelve participations.
         "number": [
@@ -764,6 +764,7 @@ def test_the_sql_project_filter_is_the_domain_rule(mail: dict[str, str], staged:
         for name, rows in shapes.items()
     }
     assert expected[mail["plain"]] == set()
-    assert expected[mail["partner"]] == set(FILTER_PROJECTS[:2])
+    assert expected[mail["partner"]] == set()
+    assert expected[mail["both"]] == set(FILTER_PROJECTS[:2])
     for project in FILTER_PROJECTS:
         assert found(project) == {m for m, admitted in expected.items() if project in admitted}

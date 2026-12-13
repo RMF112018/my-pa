@@ -13,7 +13,6 @@ from my_pa.domain.search.mail_project_links import (
     DETERMINISTIC_MAX_TIER,
     DETERMINISTIC_METHODS,
     EVIDENCE_SHAPE,
-    FILTER_MAX_PARTICIPANT_PROJECTS,
     METHOD_SHAPE,
     METHOD_TIERS,
     SUGGESTED_TIER,
@@ -23,6 +22,7 @@ from my_pa.domain.search.mail_project_links import (
     MessageFact,
     ProjectKeys,
     chunk_project,
+    decides,
     derive,
     evidence_for_token,
     filter_projects,
@@ -247,13 +247,37 @@ def test_the_filter_admits_only_the_strongest_tiers_projects() -> None:
     assert filter_projects([]) == set()
 
 
-def test_the_filter_caps_participant_only_messages() -> None:
-    few = _participants(FILTER_MAX_PARTICIPANT_PROJECTS)
-    assert filter_projects(few) == {link.project_id for link in few}
-    # A subcontractor on twelve Projects: found under none of them by participation.
-    assert filter_projects(_participants(12)) == set()
-    # A stronger tier still decides, whatever the participant count.
+def test_participant_links_are_hints_that_never_decide() -> None:
+    # Participant-only messages, however few Projects: no filter Project, no chunk Project.
+    for count in (1, 2, 3, 12):
+        assert filter_projects(_participants(count)) == set()
+        assert chunk_project(_participants(count)) is None
+    # A stronger tier decides, whatever the participant count.
     assert filter_projects([*_participants(12), Link("m1", A, "title_rule", 2, "sig:s1")]) == {A}
+    assert chunk_project([*_participants(12), Link("m1", A, "title_rule", 2, "sig:s1")]) == A
+
+
+def test_a_conversation_link_now_decides_over_a_participant_hint() -> None:
+    links = [Link("m1", A, "participant", 3, "ppt:p1"), Link("m1", B, "conversation", 4, "msg:m2")]
+    assert filter_projects(links) == {B}
+    assert chunk_project(links) == B
+
+
+def test_a_message_number_linked_to_two_projects_stays_two_project() -> None:
+    links = [
+        Link("m1", A, "number_subject", 1, "tok:aaaa"),
+        Link("m1", B, "number_subject", 1, "tok:bbbb"),
+        *_participants(3),
+    ]
+    assert filter_projects(links) == {A, B}  # shared site/permit items stay multi-project
+    assert chunk_project(links) is None  # ambiguous never guesses
+
+
+def test_a_participant_hint_is_decided_by_no_helper_but_still_a_link() -> None:
+    hint = Link("m1", A, "participant", 3, "ppt:p1")
+    assert not decides(hint)
+    assert decides(Link("m1", A, "conversation", 4, "msg:m2"))
+    assert not decides(Link("m1", A, "neighbour_vote", SUGGESTED_TIER, "nn:x1"))
 
 
 def test_an_unlinked_message_inherits_its_conversations_one_project() -> None:

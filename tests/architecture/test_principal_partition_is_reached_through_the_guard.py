@@ -151,6 +151,12 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # `matching_partition_criterion`, the lesson CAS UPDATE through
         # `partition_criterion`, every insert through `principal_bound_values`.
         "infrastructure/persistence/prep_lessons.py",
+        # SCI-WP03 slice 2's derived situation ledger: every read and lock (the
+        # root's FOR UPDATE / FOR SHARE, the fence heads' FOR SHARE) through
+        # `principal_scoped`, the dependency head's max through
+        # `partition_criterion`, every insert through `principal_bound_values`;
+        # nothing updates or deletes (the tables refuse both).
+        "infrastructure/persistence/sci_situation_ledger.py",
         # WP-ELR-1's source entity links: every read through `principal_scoped`
         # (the index, the directory and the mention tables), every join and
         # correlated subquery through `matching_partition_criterion` or
@@ -630,6 +636,13 @@ STATEMENT_LEVEL: Final = frozenset(
 #: modules is reached only through an application path that has already resolved
 #: the Principal, which is the same argument the `QUARANTINED` entries make.
 PER_MODULE_ONLY: Final = {
+    "infrastructure/persistence/sci_situation_ledger.py": (
+        "SCI-WP03 slice 2: every SELECT (reads, the root's FOR UPDATE / FOR SHARE locks and "
+        "the fence heads' FOR SHARE) is built by the module's `_scoped` helper "
+        "(`principal_scoped`), the dependency head's max composes `partition_criterion`, and "
+        "every INSERT is stamped by `_values` (`principal_bound_values`). Per module because "
+        "the predicate is composed by helpers."
+    ),
     "infrastructure/persistence/project_document_semantic.py": (
         "WP-PDI-4: every SELECT and UPDATE over the semantic state composes "
         "`partition_criterion` (directly or through the inherited `_mine`); the live "

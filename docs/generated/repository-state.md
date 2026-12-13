@@ -21,8 +21,8 @@ plans link here instead of restating them.
 
 | Figure | Current |
 |---|---|
-| Alembic head | `5d8b1f3a6c92` |
-| Alembic revisions | 173 |
+| Alembic head | `7a4c2e9b5d13` |
+| Alembic revisions | 174 |
 
 ## Vocabulary
 
@@ -30,7 +30,7 @@ plans link here instead of restating them.
 |---|---|
 | Capabilities | 361 |
 | Purposes | 83 |
-| IdKinds | 219 |
+| IdKinds | 222 |
 | SafeDetails | 569 |
 | ChatLLM data profile version | `chatllm-data-v36` |
 | ChatLLM policy entries | 361 |
@@ -57,10 +57,10 @@ measurable at collection and is carried (`regen --measure --fast-skipped N`).
 
 | Tier or corpus | Selection | Collected | A green execution requires |
 | --- | --- | --- | --- |
-| FAST | `pytest -m "not slow and not database and not network and not connector and not evaluation and not e2e and not recovery"` | 70,400 | 70,262 passed, 138 skipped |
-| Architecture | `pytest tests/architecture` | 12,757 | 12,757 passed, 0 skipped |
-| Database | `pytest -m "database or recovery or e2e"` | 8,934 | 8,934 passed, 0 skipped |
+| FAST | `pytest -m "not slow and not database and not network and not connector and not evaluation and not e2e and not recovery"` | 70,415 | 70,277 passed, 138 skipped |
+| Architecture | `pytest tests/architecture` | 12,766 | 12,766 passed, 0 skipped |
+| Database | `pytest -m "database or recovery or e2e"` | 8,973 | 8,973 passed, 0 skipped |
 | Evaluation | `pytest -m "evaluation"` | 58 | 58 passed |
-| mypy corpus | `mypy` (`[tool.mypy] files`) | 1,047 files | no issues found |
-| Source modules | `find src/my_pa -name "*.py"` | 808 |  |
-| Test modules | `find tests -name "test_*.py"` | 1,345 |  |
+| mypy corpus | `mypy` (`[tool.mypy] files`) | 1,049 files | no issues found |
+| Source modules | `find src/my_pa -name "*.py"` | 809 |  |
+| Test modules | `find tests -name "test_*.py"` | 1,347 |  |

@@ -14,6 +14,8 @@ Pure: no I/O.
 
 from __future__ import annotations
 
+import hashlib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final
 
@@ -40,15 +42,29 @@ from my_pa.domain.sci_situations.vocabulary import (
 )
 
 __all__ = [
+    "CONTENT_DOMAIN",
     "LABEL_SCHEMA_VERSION",
     "DispositionRecord",
     "OutcomeLabel",
     "RevisionRecord",
+    "content_digest",
     "situation_root_id",
     "typed_id",
 ]
 
 LABEL_SCHEMA_VERSION: Final = 1
+#: Domain separator of a revision's content digest (chosen by SCI-WP03 slice 2;
+#: ADR-025 names none). The digest binds the stored `content` document to the
+#: `content_digest` a live `RevisionAppend` carries in its request digest.
+CONTENT_DOMAIN: Final = b"sci-situation-content-v1\n"
+
+
+def content_digest(document: Mapping[str, object]) -> str:
+    """Lowercase hex SHA-256 of a revision's content document (ADR-014 canonical JSON)."""
+    if not isinstance(document, Mapping):
+        raise InvalidSciValueError("revision content is a JSON object")
+    encoded = canonical_json(dict(document))
+    return hashlib.sha256(CONTENT_DOMAIN + encoded.encode("utf-8")).hexdigest()
 
 
 def situation_root_id(value: object) -> str:

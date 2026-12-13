@@ -1825,6 +1825,17 @@ def test_the_span_cardinality_triggers_are_deferred_and_leave_no_residue(
             "meeting_notebook_read_pages_refuse_truncate",
             "meeting_notebook_transcriptions_are_append_only",
             "meeting_notebook_transcriptions_refuse_truncate",
+            # SCI-WP03 slice 2. `7a4c2e9b5d13` makes the three situation ledger
+            # tables append-only and refuses TRUNCATE on each.
+            *(
+                f"{table}_{guard}"
+                for table in (
+                    "sci_situation_roots",
+                    "sci_situation_revisions",
+                    "sci_situation_dispositions",
+                )
+                for guard in ("are_append_only", "refuse_truncate")
+            ),
         }
         for name in ("a_proposal_cites_at_least_one_span", "a_span_link_leaves_its_proposal_cited"):
             assert "CONSTRAINT TRIGGER" in triggers[name]

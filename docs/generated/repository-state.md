@@ -57,10 +57,10 @@ measurable at collection and is carried (`regen --measure --fast-skipped N`).
 
 | Tier or corpus | Selection | Collected | A green execution requires |
 | --- | --- | --- | --- |
-| FAST | `pytest -m "not slow and not database and not network and not connector and not evaluation and not e2e and not recovery"` | 69,269 | 69,131 passed, 138 skipped |
-| Architecture | `pytest tests/architecture` | 12,261 | 12,261 passed, 0 skipped |
+| FAST | `pytest -m "not slow and not database and not network and not connector and not evaluation and not e2e and not recovery"` | 69,402 | 69,264 passed, 138 skipped |
+| Architecture | `pytest tests/architecture` | 12,330 | 12,330 passed, 0 skipped |
 | Database | `pytest -m "database or recovery or e2e"` | 8,898 | 8,898 passed, 0 skipped |
 | Evaluation | `pytest -m "evaluation"` | 58 | 58 passed |
-| mypy corpus | `mypy` (`[tool.mypy] files`) | 1,003 files | no issues found |
-| Source modules | `find src/my_pa -name "*.py"` | 765 |  |
-| Test modules | `find tests -name "test_*.py"` | 1,310 |  |
+| mypy corpus | `mypy` (`[tool.mypy] files`) | 1,009 files | no issues found |
+| Source modules | `find src/my_pa -name "*.py"` | 771 |  |
+| Test modules | `find tests -name "test_*.py"` | 1,314 |  |

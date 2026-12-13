@@ -182,6 +182,14 @@ VERIFIED_CALLER_STATEMENTS: Final = {
     # the drafts' Principal once, to refuse a batch naming two Principals, and
     # stamps every row through `principal_bound_values` from that one value.
     "infrastructure/persistence/record_events.py": (("draft", "principal_id"),),
+    # SCI-WP03 slice 1. The pure situation domain carries the Principal as a
+    # field of its request and receipt records, built by the service from the
+    # server-resolved Authorization (no service exists yet). It reads the field
+    # only to key the idempotency digest and to refuse a replay whose stored
+    # Principal differs; it never resolves or widens a Principal.
+    "domain/sci_situations/disposition.py": (("request", "principal_id"),),
+    "domain/sci_situations/idempotency.py": (("receipt", "principal_id"),),
+    "domain/sci_situations/revision.py": (("request", "principal_id"),),
     # The binding is an operator-created credential record and the identity is
     # the result of verifying that record, never a request body field.
     "application/apple_machine.py": (("binding", "principal_id"),),

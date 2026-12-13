@@ -554,6 +554,9 @@ TABLES_ABOVE: Final[frozenset[str]] = frozenset(
         "project_document_content_writer_items",
         "project_document_content_writer_generations",
         "project_document_semantic_states",
+        "sci_situation_roots",
+        "sci_situation_revisions",
+        "sci_situation_dispositions",
     }
 )
 

@@ -255,7 +255,10 @@ from my_pa.domain.intelligence.catalog import (
     ProvenanceRelation,
     ReportTypeOrigin,
 )
-from my_pa.domain.knowledge_assertion.vocabulary import KnowledgeDecisionChannel
+from my_pa.domain.knowledge_assertion.vocabulary import (
+    KnowledgeDecisionChannel,
+    KnowledgeReviewAuthorityClass,
+)
 from my_pa.domain.lineage.model import (
     MAX_EVIDENCE_ANCHORS,
     MAX_ISSUE_DESCRIPTION_CHARACTERS,
@@ -565,6 +568,25 @@ from my_pa.domain.schedule.scenario.cpm import CpmStatus
 from my_pa.domain.schedule.scenario.model import VersionLabel
 from my_pa.domain.schedule.scenario.outputs import OutputKind
 from my_pa.domain.schedule.series_match import MatchOutcome, MatchReason
+from my_pa.domain.sci_situations.vocabulary import (
+    MAX_FENCE_TOKENS as SCI_MAX_FENCE_TOKENS,
+)
+from my_pa.domain.sci_situations.vocabulary import (
+    MAX_IDEMPOTENCY_KEY_CHARACTERS as SCI_MAX_IDEMPOTENCY_KEY_CHARACTERS,
+)
+from my_pa.domain.sci_situations.vocabulary import (
+    MAX_LABEL_EVIDENCE as SCI_MAX_LABEL_EVIDENCE,
+)
+from my_pa.domain.sci_situations.vocabulary import (
+    MAX_REASON_CHARACTERS as SCI_MAX_REASON_CHARACTERS,
+)
+from my_pa.domain.sci_situations.vocabulary import (
+    Censoring,
+    DispositionKind,
+    Outcome,
+    QuestionFamily,
+    RevisionAction,
+)
 from my_pa.domain.search.entity_links import LinkMethod, LinkRole
 from my_pa.domain.search.semantic_sources import SemanticSourceKind
 from my_pa.domain.situation.continuity import (
@@ -28673,5 +28695,324 @@ communication_project_link_cursors = Table(
     CheckConstraint(
         "rules_version ~ '^[a-z0-9][a-z0-9._-]{0,39}$'",
         name="a_communication_project_link_cursor_rules_version_is_shaped",
+    ),
+)
+
+
+# ---------------------------------------------------------------------------
+# SCI-WP03 slice 2: the derived situation ledger (ADR-025 decision 4)
+# ---------------------------------------------------------------------------
+
+#: The live actions (`domain.sci_situations.vocabulary.LIVE_ACTIONS`): a live
+#: revision carries its input fence, content and reading; no other does.
+_SCI_LIVE: Final = "action IN ('detected', 'revised', 'split_from')"
+_SCI_SHA: Final = "^[0-9a-f]{64}$"
+_SCI_CODE: Final = "^[a-z][a-z0-9_]{0,63}$"
+_SCI_KEY: Final = f"^[!-~]{{1,{SCI_MAX_IDEMPOTENCY_KEY_CHARACTERS}}}$"
+
+
+def _sci_total(expression: str) -> str:
+    """`expression` as a CHECK that a NULL (a missing JSON key, a NULL column) fails.
+
+    A CHECK passes on NULL; these rules read JSON keys and nullable columns, so
+    an absent key would otherwise satisfy them.
+    """
+    return f"COALESCE(({expression}), false)"
+
+
+#: Byte bounds of the stored documents (chosen by SCI-WP03 slice 2; ADR-025 says
+#: "bounded" without a figure).
+SCI_MAX_IDENTITY_BYTES: Final = 32768
+SCI_MAX_FENCE_BYTES: Final = 262144
+SCI_MAX_CONTENT_BYTES: Final = 131072
+
+#: One derived SCI situation root per `(principal_id, identity_digest)`
+#: (ADR-025 decisions 1 and 4). `identity_canonical` is the ASCII ADR-014
+#: canonical identity document; the server re-computes the domain-separated
+#: SHA-256 on insert, so a digest never disagrees with its document. Immutable.
+sci_situation_roots = Table(
+    "sci_situation_roots",
+    METADATA,
+    Column("situation_root_id", Text, nullable=False),
+    Column("principal_id", Text, nullable=False),
+    Column("question_family", Text, nullable=False),
+    Column("identity_digest", Text, nullable=False),
+    Column("identity_canonical", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("created_by_pass_version", Text, nullable=False),
+    PrimaryKeyConstraint("situation_root_id", name="sci_situation_roots_pkey"),
+    _is_identifier("situation_root_id", IdKind.SCI_SITUATION_ROOT),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _one_of("question_family", QuestionFamily, name="a_sci_question_family_is_known"),
+    CheckConstraint(f"identity_digest ~ '{_SCI_SHA}'", name="a_sci_identity_digest_is_sha256"),
+    CheckConstraint(
+        _sci_total(
+            f"octet_length(identity_canonical) <= {SCI_MAX_IDENTITY_BYTES} "
+            "AND identity_canonical ~ '^[ -~]+$' "
+            "AND encode(sha256(convert_to(E'sci-situation-identity-v1\\n' || identity_canonical, "
+            "'UTF8')), 'hex') = identity_digest "
+            "AND (identity_canonical::jsonb ->> 'question_family') = question_family"
+        ),
+        name="a_sci_identity_is_its_canonical_document",
+    ),
+    CheckConstraint(
+        "created_by_pass_version ~ '^[a-z0-9][a-z0-9._:-]{0,63}$'",
+        name="a_sci_root_names_its_pass_version",
+    ),
+    UniqueConstraint("principal_id", "identity_digest", name="one_sci_situation_root_per_identity"),
+    UniqueConstraint(
+        "situation_root_id",
+        "principal_id",
+        name="a_sci_situation_root_is_identified_within_its_principal",
+    ),
+)
+
+#: The immutable, gap-free revisions `1..n` of one root (ADR-025 decisions 4-6).
+#: `predecessor_revision_no` is `revision_no - 1` and references the recorded
+#: predecessor; `one_sci_revision_per_number` is the compare-and-swap backstop
+#: behind the root's `FOR UPDATE` lock. `input_fence` is never served.
+sci_situation_revisions = Table(
+    "sci_situation_revisions",
+    METADATA,
+    Column("revision_id", Text, nullable=False),
+    Column("principal_id", Text, nullable=False),
+    Column("situation_root_id", Text, nullable=False),
+    Column("revision_no", Integer, nullable=False),
+    Column("predecessor_revision_no", Integer),
+    Column("action", Text, nullable=False),
+    Column("related_root_id", Text),
+    Column("business_state", Text),
+    Column("epistemic_class", Text),
+    Column("input_fence_digest", Text),
+    Column("input_fence", JSONB),
+    Column("content_schema_version", Integer),
+    Column("content", JSONB),
+    Column("as_of_cutoff", DateTime(timezone=True)),
+    Column("computed_at", DateTime(timezone=True), nullable=False),
+    Column("recorded_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("idempotency_key", Text, nullable=False),
+    Column("request_digest", Text, nullable=False),
+    Column("review_case_id", Text),
+    PrimaryKeyConstraint("revision_id", name="sci_situation_revisions_pkey"),
+    _is_identifier("revision_id", IdKind.SCI_SITUATION_REVISION),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("situation_root_id", IdKind.SCI_SITUATION_ROOT),
+    _is_identifier("related_root_id", IdKind.SCI_SITUATION_ROOT),
+    _is_identifier("review_case_id", IdKind.REVIEW_CASE),
+    CheckConstraint(
+        _sci_total(
+            "(revision_no = 1 AND predecessor_revision_no IS NULL) OR (revision_no > 1 "
+            "AND predecessor_revision_no = revision_no - 1)"
+        ),
+        name="a_sci_revision_follows_its_predecessor",
+    ),
+    _one_of("action", RevisionAction, name="a_sci_revision_action_is_known"),
+    CheckConstraint(
+        "(revision_no = 1) = (action IN ('detected', 'split_from'))",
+        name="only_an_opening_action_opens_a_sci_root",
+    ),
+    CheckConstraint(
+        "(action IN ('merged_into', 'split_from')) = (related_root_id IS NOT NULL) "
+        "AND (related_root_id IS NULL OR related_root_id <> situation_root_id)",
+        name="a_sci_merge_or_split_names_another_root",
+    ),
+    CheckConstraint(
+        f"({_SCI_LIVE}) = (input_fence_digest IS NOT NULL) "
+        f"AND ({_SCI_LIVE}) = (input_fence IS NOT NULL) "
+        f"AND ({_SCI_LIVE}) = (content IS NOT NULL) "
+        f"AND ({_SCI_LIVE}) = (content_schema_version IS NOT NULL) "
+        f"AND (({_SCI_LIVE}) OR (business_state IS NULL AND epistemic_class IS NULL))",
+        name="a_live_sci_revision_carries_its_reading",
+    ),
+    CheckConstraint(
+        f"(business_state IS NULL OR business_state ~ '{_SCI_CODE}') "
+        f"AND (epistemic_class IS NULL OR epistemic_class ~ '{_SCI_CODE}')",
+        name="a_sci_revision_state_is_a_code",
+    ),
+    CheckConstraint(
+        _sci_total(
+            f"(input_fence_digest IS NULL OR input_fence_digest ~ '{_SCI_SHA}') "
+            "AND (input_fence IS NULL OR (jsonb_typeof(input_fence) = 'object' "
+            "AND input_fence - 'schema_version' - 'tokens' = '{}'::jsonb "
+            "AND input_fence -> 'schema_version' = '1'::jsonb "
+            "AND jsonb_typeof(input_fence -> 'tokens') = 'array' "
+            f"AND jsonb_array_length(input_fence -> 'tokens') BETWEEN 1 AND {SCI_MAX_FENCE_TOKENS} "
+            f"AND octet_length(input_fence::text) <= {SCI_MAX_FENCE_BYTES}))"
+        ),
+        name="a_sci_input_fence_is_bounded",
+    ),
+    CheckConstraint(
+        _sci_total(
+            "content IS NULL OR (jsonb_typeof(content) = 'object' AND content_schema_version >= 1 "
+            "AND content -> 'schema_version' = to_jsonb(content_schema_version) "
+            f"AND octet_length(content::text) <= {SCI_MAX_CONTENT_BYTES})"
+        ),
+        name="a_sci_revision_content_is_bounded",
+    ),
+    CheckConstraint(
+        f"idempotency_key ~ '{_SCI_KEY}' AND request_digest ~ '{_SCI_SHA}'",
+        name="a_sci_revision_names_its_request",
+    ),
+    UniqueConstraint(
+        "principal_id", "situation_root_id", "revision_no", name="one_sci_revision_per_number"
+    ),
+    UniqueConstraint(
+        "principal_id", "idempotency_key", name="one_sci_revision_per_idempotency_key"
+    ),
+    UniqueConstraint("review_case_id", name="a_sci_review_case_reviews_one_revision"),
+    UniqueConstraint(
+        "principal_id",
+        "situation_root_id",
+        "revision_no",
+        "review_case_id",
+        name="a_sci_revision_is_identified_with_its_case",
+    ),
+    ForeignKeyConstraint(
+        ["situation_root_id", "principal_id"],
+        [
+            f"{SCHEMA}.sci_situation_roots.situation_root_id",
+            f"{SCHEMA}.sci_situation_roots.principal_id",
+        ],
+        ondelete="RESTRICT",
+        name="a_sci_revision_revises_a_root_of_its_principal",
+    ),
+    ForeignKeyConstraint(
+        ["related_root_id", "principal_id"],
+        [
+            f"{SCHEMA}.sci_situation_roots.situation_root_id",
+            f"{SCHEMA}.sci_situation_roots.principal_id",
+        ],
+        ondelete="RESTRICT",
+        name="a_sci_revision_relates_a_root_of_its_principal",
+    ),
+    ForeignKeyConstraint(
+        ["principal_id", "situation_root_id", "predecessor_revision_no"],
+        [
+            f"{SCHEMA}.sci_situation_revisions.principal_id",
+            f"{SCHEMA}.sci_situation_revisions.situation_root_id",
+            f"{SCHEMA}.sci_situation_revisions.revision_no",
+        ],
+        ondelete="RESTRICT",
+        name="a_sci_revision_succeeds_a_recorded_predecessor",
+    ),
+)
+
+#: The pairing of `DispositionKind` and `Disposition`
+#: (`domain.sci_situations.disposition.ALLOWED_DISPOSITIONS`), as a CHECK.
+_SCI_DISPOSITION_PAIRS: Final = (
+    "(kind = 'review' AND disposition IN ('accept_as_advisory', 'contest', 'defer', "
+    "'needs_evidence', 'reject')) "
+    "OR (kind IN ('action_statement', 'decision_statement') AND disposition = 'recorded') "
+    "OR (kind = 'outcome_label' AND disposition = 'labelled') "
+    "OR (kind = 'adopt_issue' AND disposition = 'adopted') "
+    "OR (kind IN ('merge', 'split') AND disposition IN ('approved', 'reject'))"
+)
+
+#: Product-owned reviewed intent on one revision under its review case
+#: (ADR-025 decisions 3-5): never external approval. `UNIQUE (review_case_id,
+#: sequence)` serializes reviewers racing on one case; the server assigns
+#: `sequence`. `authority_class` and `decision_channel` are server-derived.
+sci_situation_dispositions = Table(
+    "sci_situation_dispositions",
+    METADATA,
+    Column("disposition_id", Text, nullable=False),
+    Column("principal_id", Text, nullable=False),
+    Column("review_case_id", Text, nullable=False),
+    Column("sequence", Integer, nullable=False),
+    Column("situation_root_id", Text, nullable=False),
+    Column("revision_no", Integer, nullable=False),
+    Column("kind", Text, nullable=False),
+    Column("disposition", Text, nullable=False),
+    Column("expected_revision_no", Integer, nullable=False),
+    Column("reason", Text),
+    Column("related_root_id", Text),
+    Column("adopted_situation_id", Text),
+    Column("label", JSONB),
+    Column("authority_class", Text, nullable=False),
+    Column("decision_channel", Text, nullable=False),
+    Column("decided_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("idempotency_key", Text, nullable=False),
+    Column("request_digest", Text, nullable=False),
+    PrimaryKeyConstraint("disposition_id", name="sci_situation_dispositions_pkey"),
+    _is_identifier("disposition_id", IdKind.SCI_SITUATION_DISPOSITION),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("review_case_id", IdKind.REVIEW_CASE),
+    _is_identifier("situation_root_id", IdKind.SCI_SITUATION_ROOT),
+    _is_identifier("related_root_id", IdKind.SCI_SITUATION_ROOT),
+    _is_identifier("adopted_situation_id", IdKind.SITUATION),
+    CheckConstraint("sequence >= 1 AND revision_no >= 1", name="a_sci_disposition_is_numbered"),
+    _one_of("kind", DispositionKind, name="a_sci_disposition_kind_is_known"),
+    CheckConstraint(_SCI_DISPOSITION_PAIRS, name="a_sci_disposition_belongs_to_its_kind"),
+    CheckConstraint(
+        "expected_revision_no = revision_no",
+        name="a_sci_disposition_disposes_the_expected_revision",
+    ),
+    CheckConstraint(
+        f"(reason IS NULL OR (char_length(reason) BETWEEN 1 AND {SCI_MAX_REASON_CHARACTERS} "
+        "AND reason ~ '[^[:space:]]')) "
+        "AND (kind NOT IN ('action_statement', 'decision_statement') OR reason IS NOT NULL)",
+        name="a_sci_disposition_reason_is_bounded",
+    ),
+    CheckConstraint(
+        "(kind = 'merge') = (related_root_id IS NOT NULL) "
+        "AND (related_root_id IS NULL OR related_root_id <> situation_root_id)",
+        name="only_a_sci_merge_names_the_surviving_root",
+    ),
+    CheckConstraint(
+        "(kind = 'adopt_issue') = (adopted_situation_id IS NOT NULL)",
+        name="only_a_sci_adoption_names_an_issue",
+    ),
+    CheckConstraint(
+        _sci_total(
+            "(kind = 'outcome_label') = (label IS NOT NULL) "
+            "AND (label IS NULL OR (jsonb_typeof(label) = 'object' "
+            "AND label - 'schema_version' - 'outcome' - 'censoring' - 'evidence_refs' "
+            "= '{}'::jsonb "
+            "AND label -> 'schema_version' = '1'::jsonb "
+            f"AND (label ->> 'outcome') IN ({_literals(Outcome)}) "
+            f"AND (label ->> 'censoring') IN ({_literals(Censoring)}) "
+            "AND jsonb_typeof(label -> 'evidence_refs') = 'array' "
+            f"AND jsonb_array_length(label -> 'evidence_refs') <= {SCI_MAX_LABEL_EVIDENCE}))"
+        ),
+        name="only_a_sci_outcome_label_is_labelled",
+    ),
+    CheckConstraint(
+        f"authority_class IN ({_literals(KnowledgeReviewAuthorityClass)}) "
+        f"AND decision_channel IN ({_literals(KnowledgeDecisionChannel)})",
+        name="a_sci_disposition_authority_is_known",
+    ),
+    CheckConstraint(
+        f"idempotency_key ~ '{_SCI_KEY}' AND request_digest ~ '{_SCI_SHA}'",
+        name="a_sci_disposition_names_its_request",
+    ),
+    UniqueConstraint("review_case_id", "sequence", name="one_sci_disposition_per_case_sequence"),
+    UniqueConstraint(
+        "principal_id", "idempotency_key", name="one_sci_disposition_per_idempotency_key"
+    ),
+    ForeignKeyConstraint(
+        ["principal_id", "situation_root_id", "revision_no", "review_case_id"],
+        [
+            f"{SCHEMA}.sci_situation_revisions.principal_id",
+            f"{SCHEMA}.sci_situation_revisions.situation_root_id",
+            f"{SCHEMA}.sci_situation_revisions.revision_no",
+            f"{SCHEMA}.sci_situation_revisions.review_case_id",
+        ],
+        ondelete="RESTRICT",
+        name="a_sci_disposition_disposes_a_revision_under_its_case",
+    ),
+    ForeignKeyConstraint(
+        ["related_root_id", "principal_id"],
+        [
+            f"{SCHEMA}.sci_situation_roots.situation_root_id",
+            f"{SCHEMA}.sci_situation_roots.principal_id",
+        ],
+        ondelete="RESTRICT",
+        name="a_sci_disposition_merges_into_a_root_of_its_principal",
+    ),
+    Index(
+        "sci_situation_dispositions_by_revision",
+        "principal_id",
+        "situation_root_id",
+        "revision_no",
     ),
 )

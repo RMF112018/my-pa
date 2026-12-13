@@ -480,6 +480,9 @@ def test_downgrading_one_step_removes_exactly_these_two_tables(migrated_engine: 
         "project_document_content_writer_items",
         "project_document_content_writer_generations",
         "project_document_semantic_states",
+        "sci_situation_roots",
+        "sci_situation_revisions",
+        "sci_situation_dispositions",
     }
     assert {
         "entities",

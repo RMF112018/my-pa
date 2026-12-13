@@ -49,6 +49,21 @@ still caught:
   table name), is a violation;
 * no read module uses `float`.
 
+**The one historical reader** (SCI-WP02; ADR-025 decision 7 and the WP01
+handoff item 5): `infrastructure/persistence/sci_project_report_history.py`
+reads the derivations table itself, superseded derivations included, for the
+as-known-at adapter. It is registered here, not exempted silently:
+
+* exactly three modules under `src/my_pa` name `project_report_derivations`:
+  its declaration (`tables.py`), its writer (`project_reports.py`) and the
+  historical reader; a fourth fails;
+* the historical reader is not a current read module, and the SCI historical
+  modules are imported by exactly one module (their bootstrap composition), so
+  no current read path (`project_reports.query` and its siblings) can reach
+  them;
+* the historical reader writes nothing: no `insert`/`update`/`delete` call,
+  no raw `text()` or driver SQL; and it uses no `float`.
+
 The read modules are the persistence reads and the application read service.
 Planted cases prove the scanner sees each bypass it claims to. The DB read
 suites add a runtime backstop (`tests/database/project_report_reads_backstop.py`):
@@ -1511,3 +1526,119 @@ def test_a_parameter_that_rebinds_the_view_is_caught() -> None:
         f"    return select(lines.c.x).select_from({_JOINED})\n"
     )
     assert "rebinds the view in read" in _planted(planted)
+
+
+# --- the one historical reader (SCI-WP02; ADR-025 decision 7) ---------------------
+
+HISTORICAL: Final = PACKAGE / "infrastructure" / "persistence" / "sci_project_report_history.py"
+#: Every module under `src/my_pa` that names the derivations table. Exact.
+DERIVATION_TABLE_NAMERS: Final = frozenset(
+    {
+        "infrastructure/persistence/tables.py",
+        "infrastructure/persistence/project_reports.py",
+        # SCI-WP02 slice 1: the as-known-at adapter's read-only history.
+        "infrastructure/persistence/sci_project_report_history.py",
+    }
+)
+#: The SCI historical modules, and the only module that may import any of them.
+HISTORICAL_MODULES: Final = frozenset(
+    {
+        "my_pa.infrastructure.persistence.sci_project_report_history",
+        "my_pa.application.sci_project_reports_asknown",
+        "my_pa.bootstrap.sci_project_reports_asknown",
+    }
+)
+HISTORICAL_IMPORTERS: Final = frozenset({"bootstrap/sci_project_reports_asknown.py"})
+_WRITE_CALLS: Final = frozenset({"insert", "update", "delete", "text", "exec_driver_sql"})
+
+
+def _imports_a_historical_module(source: str) -> list[int]:
+    hits: list[int] = []
+    for node in ast.walk(ast.parse(source)):
+        names: list[str] = []
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names = [node.module, *(f"{node.module}.{alias.name}" for alias in node.names)]
+        if any(name in HISTORICAL_MODULES for name in names):
+            hits.append(node.lineno)
+    return hits
+
+
+def _writes(source: str) -> list[int]:
+    """Lines calling a write builder or raw SQL, under its plain or attribute name."""
+    hits: list[int] = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call):
+            continue
+        function = node.func
+        called = (
+            function.id
+            if isinstance(function, ast.Name)
+            else function.attr
+            if isinstance(function, ast.Attribute)
+            else None
+        )
+        if called in _WRITE_CALLS:
+            hits.append(node.lineno)
+    return hits
+
+
+def _src_modules() -> list[Path]:
+    return sorted(PACKAGE.rglob("*.py"))
+
+
+def test_only_registered_modules_name_the_derivations_table() -> None:
+    found = {
+        path.relative_to(PACKAGE).as_posix()
+        for path in _src_modules()
+        if _names_the_table(path.read_text(encoding="utf-8"))
+    }
+    assert found == DERIVATION_TABLE_NAMERS
+
+
+def test_the_historical_reader_is_not_a_current_read_module() -> None:
+    assert HISTORICAL.exists()
+    assert HISTORICAL not in _read_modules()
+    assert {PERSISTENCE, SERVICE}.isdisjoint({HISTORICAL})
+
+
+def test_only_the_composition_imports_the_historical_modules() -> None:
+    importers = {
+        path.relative_to(PACKAGE).as_posix()
+        for path in _src_modules()
+        if _imports_a_historical_module(path.read_text(encoding="utf-8"))
+    }
+    assert importers == HISTORICAL_IMPORTERS
+
+
+def test_the_historical_reader_writes_nothing() -> None:
+    assert _writes(HISTORICAL.read_text(encoding="utf-8")) == []
+
+
+def test_no_float_in_the_historical_reader() -> None:
+    assert _floats(HISTORICAL.read_text(encoding="utf-8")) == []
+
+
+def test_a_planted_historical_import_is_caught() -> None:
+    assert _imports_a_historical_module(
+        "from my_pa.application.sci_project_reports_asknown import ProjectReportsAsKnownAt\n"
+    ) == [1]
+    assert _imports_a_historical_module(
+        "from my_pa.infrastructure.persistence import sci_project_report_history\n"
+    ) == [1]
+    assert _imports_a_historical_module(
+        "import my_pa.bootstrap.sci_project_reports_asknown as h\n"
+    ) == [1]
+    assert (
+        _imports_a_historical_module("from my_pa.application import project_reports_reads\n") == []
+    )
+
+
+def test_a_planted_write_in_the_historical_reader_is_caught() -> None:
+    assert _writes("insert(t).values(x=1)\n") == [1]
+    assert _writes("t.update().where(c)\n") == [1]
+    assert _writes("sa.delete(t)\n") == [1]
+    assert _writes("connection.execute(text('SELECT 1'))\n") == [1]
+    assert _writes("connection.exec_driver_sql('TRUNCATE t')\n") == [1]
+    assert _writes("connection.execute(select(t.c.x))\n") == []

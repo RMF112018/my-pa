@@ -273,6 +273,10 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # lifecycle snapshot, path and binding rows) and every correlated value
         # predicate `matching_partition_criterion`. It writes nothing.
         "infrastructure/persistence/project_report_reads.py",
+        # SCI-WP02 slice 1's project-report history (the as-known-at adapter's
+        # read): every SELECT composes `_mine` over `partition_criterion`, the
+        # lifecycle-snapshot join `matching_partition_criterion`. It writes nothing.
+        "infrastructure/persistence/sci_project_report_history.py",
         # Record lineage S1's Issue plane, in the same shape: every SELECT and
         # UPDATE composes `_mine` or `principal_scoped`, every INSERT `_bound`,
         # and every correlated predicate `matching_partition_criterion`.
@@ -913,6 +917,11 @@ PER_MODULE_ONLY: Final = {
         "project reports WP4P-S2: every SELECT composes `_mine` over `partition_criterion`, "
         "every join and correlated value predicate `matching_partition_criterion`; it "
         "writes nothing; not yet in a dedicated statement-level scanner."
+    ),
+    "infrastructure/persistence/sci_project_report_history.py": (
+        "SCI-WP02 slice 1: every SELECT composes `_mine` over `partition_criterion`, the "
+        "lifecycle-snapshot join `matching_partition_criterion`; it writes nothing; not yet "
+        "in a dedicated statement-level scanner."
     ),
     "infrastructure/persistence/issue_handoffs.py": (
         "record lineage S2: every SELECT composes `_mine` over `partition_criterion`, "

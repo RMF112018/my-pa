@@ -19,7 +19,7 @@ Machine-friendly trace of the Strategic Construction Intelligence (SCI) identifi
 | SCI-WP07 | Scoped retrieval and database performance/integrity | R042–R043 | T042–T043 | NOT_STARTED |
 | SCI-WP08 | Local semantic task routing and validation | R044–R046 | T044–T046 | NOT_STARTED |
 | SCI-WP09 | Frontier dossiers, analytical interaction, authorized review | R047–R049 | T047–T049 | NOT_STARTED |
-| SCI-WP10 | Incremental orchestration, reliability, security, budgets | R050–R055 | T050–T055 | NOT_STARTED |
+| SCI-WP10 | Incremental orchestration, reliability, security, budgets | R050–R055 | T050–T055 | IN_PROGRESS (slice 1 on `feat/sci-wp10-invalidation-slice1`, stacked on WP03 slice 1: pure domain only, no worker step, switch, table, migration, service or model call; see [SCI-WP10 evidence](#sci-wp10-evidence)) |
 | SCI-WP11 | Integrated strategic surfaces, role review and attention | R056–R058 | T056–T058 | NOT_STARTED |
 | SCI-WP12 | Qualification, acceptance and release path | R059–R064 | T059–T064 | NOT_STARTED |
 
@@ -76,12 +76,12 @@ Machine-friendly trace of the Strategic Construction Intelligence (SCI) identifi
 | SCI-R047 | Frontier dossier and analysis contract | SCI-WP09 | SCI-T047 | - | - | NOT_STARTED | - | - |
 | SCI-R048 | Client capability and disclosure | SCI-WP09 | SCI-T048 | - | - | NOT_STARTED | - | - |
 | SCI-R049 | Application/MCP interface and review | SCI-WP09 | SCI-T049 | F018 | - | NOT_STARTED | - | - |
-| SCI-R050 | Change-driven orchestration | SCI-WP10 | SCI-T050 | F004 | - | NOT_STARTED | - | - |
-| SCI-R051 | Dependency invalidation and incremental computation | SCI-WP10 | SCI-T051 | F003 F004 | - | NOT_STARTED | - | - |
-| SCI-R052 | Idempotency, concurrency and job control | SCI-WP10 | SCI-T052 | F003 F004 | AR-L08 AR-L10 | NOT_STARTED | - | - |
-| SCI-R053 | Degraded mode and failure | SCI-WP10 | SCI-T053 | F010 | AR-L08 AR-L10 | NOT_STARTED | - | - |
+| SCI-R050 | Change-driven orchestration | SCI-WP10 | SCI-T050 | F004 | - | PARTIAL | [SCI-WP10 evidence](#sci-wp10-evidence) | Done (unit): typed change event (fence family, native id, typed version, sequence, integer `recorded_at`) with a fail-closed parser; a batch window `(after, through]`; direct staleness when an event supersedes a fenced token; irrelevant events (`not_fenced`, `already_reflected`); watermark advance rule that never passes an unaccounted event. Open: no `IntervalStep`, advisory lock, switch or `record_events` read (ADR-025 decision 10); one merged sequence stands in for the per-source change reads; event-to-fence-key mapping per family not defined |
+| SCI-R051 | Dependency invalidation and incremental computation | SCI-WP10 | SCI-T051 | F003 F004 | - | PARTIAL | [SCI-WP10 evidence](#sci-wp10-evidence) | Done (unit): transitive invalidation through `sci_dependency` fence heads and explicit `merged_into` / `split_from` / `user_confirmed_link` edges (inferred relations are not edges), bounded depth, cycle refusal by strongly connected components (never loops), refusal taint downstream, upstream-first refresh order. Open: no re-derivation, no commit-time `FOR SHARE` re-read, no stored dependency edges |
+| SCI-R052 | Idempotency, concurrency and job control | SCI-WP10 | SCI-T052 | F003 F004 | AR-L08 AR-L10 | IN_PROGRESS | [SCI-WP10 evidence](#sci-wp10-evidence) | Done (unit): invalidation, plan and watermark advance are deterministic, order independent and equal on replay (re-delivered events fold; conflicting duplicates refused). Open: concurrency, advisory lock, retry and job control are not implemented; AR-L08 and AR-L10 not run |
+| SCI-R053 | Degraded mode and failure | SCI-WP10 | SCI-T053 | F010 | AR-L08 AR-L10 | IN_PROGRESS | [SCI-WP10 evidence](#sci-wp10-evidence) | Started (unit): unknown tokens and malformed events fail closed; cycle, depth and upstream refusals are recorded deferred with a reason rather than dropped. Open: no degraded-mode serving, failure handling or F010 withheld path in this package; AR-L08 and AR-L10 not run |
 | SCI-R054 | Security and privacy | SCI-WP10 | SCI-T054 | F010 | AR-L08 | NOT_STARTED | - | - |
-| SCI-R055 | Observability, budgets and economics | SCI-WP10 | SCI-T055 | F004 F019 | AR-L10 | NOT_STARTED | - | - |
+| SCI-R055 | Observability, budgets and economics | SCI-WP10 | SCI-T055 | F004 F019 | AR-L10 | PARTIAL | [SCI-WP10 evidence](#sci-wp10-evidence) | Done (unit): per-pass budget (max roots, max inputs), strict-priority selection with explicit `deferred_by_budget` / `oversized_for_budget` records, aging so a deferral outranks new arrivals (no starvation, proven over passes). Open: no metrics, cost measurement or economics; severity tokens provisional; AR-L10 not run |
 | SCI-R056 | Shared strategic surfaces | SCI-WP11 | SCI-T056 | F004 F011 F013 | - | NOT_STARTED | - | - |
 | SCI-R057 | Review UX and attention | SCI-WP11 | SCI-T057 | - | - | NOT_STARTED | - | - |
 | SCI-R058 | Surface integrity and usability | SCI-WP11 | SCI-T058 | F004 F011 | - | NOT_STARTED | - | - |
@@ -147,12 +147,12 @@ Every test is prospective (`SPECIFIED_NOT_EXECUTED` in the crosswalk). Prior inv
 | SCI-T047 | SCI-R047 | SCI-WP09 | NOT_STARTED | - |
 | SCI-T048 | SCI-R048 | SCI-WP09 | NOT_STARTED | - |
 | SCI-T049 | SCI-R049 | SCI-WP09 | NOT_STARTED | - |
-| SCI-T050 | SCI-R050 | SCI-WP10 | NOT_STARTED | - |
-| SCI-T051 | SCI-R051 | SCI-WP10 | NOT_STARTED | - |
-| SCI-T052 | SCI-R052 | SCI-WP10 | NOT_STARTED | - |
-| SCI-T053 | SCI-R053 | SCI-WP10 | NOT_STARTED | - |
+| SCI-T050 | SCI-R050 | SCI-WP10 | PARTIAL | `tests/unit/test_sci_incremental_events.py`, `tests/unit/test_sci_incremental_invalidation.py`, `tests/unit/test_sci_incremental_planner.py` (watermark) |
+| SCI-T051 | SCI-R051 | SCI-WP10 | PARTIAL | `tests/unit/test_sci_incremental_invalidation.py`, `tests/unit/test_sci_incremental_planner.py` |
+| SCI-T052 | SCI-R052 | SCI-WP10 | IN_PROGRESS | replay and order-independence tests in `tests/unit/test_sci_incremental_*.py`; no concurrency test |
+| SCI-T053 | SCI-R053 | SCI-WP10 | IN_PROGRESS | fail-closed and refusal-record tests in `tests/unit/test_sci_incremental_*.py`; no degraded-mode test |
 | SCI-T054 | SCI-R054 | SCI-WP10 | NOT_STARTED | - |
-| SCI-T055 | SCI-R055 | SCI-WP10 | NOT_STARTED | - |
+| SCI-T055 | SCI-R055 | SCI-WP10 | PARTIAL | `tests/unit/test_sci_incremental_planner.py` (budget, strict priority, aging) |
 | SCI-T056 | SCI-R056 | SCI-WP11 | NOT_STARTED | - |
 | SCI-T057 | SCI-R057 | SCI-WP11 | NOT_STARTED | - |
 | SCI-T058 | SCI-R058 | SCI-WP11 | NOT_STARTED | - |
@@ -171,6 +171,15 @@ Slice 1, branch `feat/sci-wp03-domain-slice1` (base `origin/main` `793733226`). 
 - Architecture guard: `tests/architecture/test_sci_situations_scope.py` (purity, allowed imports, planted controls).
 - Prove-red: each guarded rule was mutated in place and observed red, then restored byte-identical (recorded in the WP03 slice report).
 - Not covered by this slice: R015 to R017 (relation semantics, epistemic promotion, authority boundaries beyond the disposition record) stay `NOT_STARTED`.
+
+## SCI-WP10 evidence
+
+Slice 1, branch `feat/sci-wp10-invalidation-slice1`, stacked on `feat/sci-wp03-domain-slice1` (`d7e8722d9`, not merged). Pure domain only: `src/my_pa/domain/sci_incremental/` (events, invalidation, planner, watermark), reusing the WP03 fence, revision records and vocabulary. Technical unit status only; no worker step, switch, table, migration, service or model call exists, and nothing is stored, served, enabled, granted or deployed.
+
+- Unit tests: `tests/unit/test_sci_incremental_events.py`, `tests/unit/test_sci_incremental_invalidation.py`, `tests/unit/test_sci_incremental_planner.py`.
+- Architecture guard: `tests/architecture/test_sci_incremental_scope.py` (purity, allowed imports, planted controls).
+- Prove-red: each guarded rule was mutated in place and observed red, then restored byte-identical (recorded in the WP10 slice report).
+- Not covered by this slice: R054 (security and privacy) stays `NOT_STARTED`; the package carries no Principal and assumes the caller partitions by Principal.
 
 ## Corrected AR-L mappings (SCI-SR-F006)
 

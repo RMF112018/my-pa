@@ -2,7 +2,7 @@
 
 Machine-friendly trace of the Strategic Construction Intelligence (SCI) identifiers, created by SCI-WP01 on 2026-12-12. Later work packages update the `Status` and `Evidence` cells in place. The identifiers and their WP mapping are fixed by the SCI-PLAT v1.0.0 work-package register and the v1.0.1 crosswalk (`REQUIREMENTS_AND_ACCEPTANCE_CROSSWALK_v1.0.1.jsonl` in the `mcp` feature folder `SDCR/30-Features/Strategic Construction Intelligence/`). The normative text stays there; it is referenced by ID and not copied here. Titles are the crosswalk's short titles.
 
-**Status vocabulary:** `NOT_STARTED`, `IN_PROGRESS`, `IMPLEMENTED` (code merged, technical test green), `TECH_PASS` / `TECH_FAIL` / `NOT_IMPLEMENTED` (per amendment F005), `BLOCKED` (name the hold), `NOT_RUN`. Technical status is never source readiness, route qualification, empirical utility or release; record those separately (F005, F009). A requirement is not passed by a merge or by this document.
+**Status vocabulary:** `NOT_STARTED`, `IN_PROGRESS`, `IMPLEMENTED` (code merged, technical test green), `TECH_PASS` / `TECH_FAIL` / `NOT_IMPLEMENTED` (per amendment F005), `BLOCKED` (name the hold), `NOT_RUN`, and `PARTIAL` / `IMPLEMENTED_UNIT_TESTED` (code on an unmerged branch with its unit tests green; not merged, deployed or qualified). Technical status is never source readiness, route qualification, empirical utility or release; record those separately (F005, F009). A requirement is not passed by a merge or by this document.
 
 **Evidence cell:** a commit SHA, a pytest node ID, or a feature-folder receipt path with its SHA-256. Never private content.
 
@@ -13,7 +13,7 @@ Machine-friendly trace of the Strategic Construction Intelligence (SCI) identifi
 | SCI-WP01 | Authority, native fit and integration foundation | R001–R004, R023 | T001–T004, T023 (+ shared T063, T064) | IN_PROGRESS (documents on feat/sci-wp01-native-fit; not accepted) |
 | SCI-WP02 | Source coverage, temporal/identity/fact and evidence projection | R005–R014 | T005–T014 | NOT_STARTED |
 | SCI-WP03 | Typed dependencies, situation lifecycle, decision/outcome review | R015–R022 | T015–T022 | NOT_STARTED |
-| SCI-WP04 | Exact calculation, time/calendar, network and scenarios | R024–R027 | T024–T027 | NOT_STARTED |
+| SCI-WP04 | Exact calculation, time/calendar, network and scenarios | R024–R027 | T024–T027 | IN_PROGRESS (first slice on `feat/sci-wp04-exact-calc`: pure receipts, planning and in-memory scenarios; see [SCI-WP04 evidence](#sci-wp04-evidence)) |
 | SCI-WP05 | Domain intelligence and trajectory | R028–R036 | T028–T036 | NOT_STARTED |
 | SCI-WP06 | Statistical forecast, constrained options, portfolio and workload | R037–R041 | T037–T041 | NOT_STARTED |
 | SCI-WP07 | Scoped retrieval and database performance/integrity | R042–R043 | T042–T043 | NOT_STARTED |
@@ -50,10 +50,10 @@ Machine-friendly trace of the Strategic Construction Intelligence (SCI) identifi
 | SCI-R021 | Review and action | SCI-WP03 | SCI-T021 | F003 F018 | AR-L10 | NOT_STARTED | - | - |
 | SCI-R022 | Outcome and feedback | SCI-WP03 | SCI-T022 | - | - | NOT_STARTED | - | - |
 | SCI-R023 | Physical data design and decision | SCI-WP01 | SCI-T023 | F003 F016 | - | NOT_STARTED | - | WP01 design: ADR-025 + integration map (documents; not an executed test) |
-| SCI-R024 | Reproducible exact and conditional calculation | SCI-WP04 | SCI-T024 | - | - | NOT_STARTED | - | - |
-| SCI-R025 | Calendar-aware backward and forward planning | SCI-WP04 | SCI-T025 | F012 | AR-L09 | NOT_STARTED | - | - |
-| SCI-R026 | Native schedule and dependency fidelity | SCI-WP04 | SCI-T026 | F012 | - | NOT_STARTED | - | - |
-| SCI-R027 | Counterfactual and recovery scenarios | SCI-WP04 | SCI-T027 | - | - | NOT_STARTED | - | - |
+| SCI-R024 | Reproducible exact and conditional calculation | SCI-WP04 | SCI-T024 | F012 | - | IMPLEMENTED_UNIT_TESTED | [SCI-WP04 evidence](#sci-wp04-evidence) | Receipt contract for schedule/time calculations only; money (Decimal currency) arithmetic belongs to WP05 R030 |
+| SCI-R025 | Calendar-aware backward and forward planning | SCI-WP04 | SCI-T025 | F012 | AR-L09 | PARTIAL | [SCI-WP04 evidence](#sci-wp04-evidence) | Done: offsets and network backplan on the compiled calendar (partial minutes, holidays, lag and lag calendar, constraints, progress, branches, external dates, conflicts abstain); legacy business-time helper unchanged. Open: DST/UTC offsets are not modelled (local-minute axis); P6 calendar equivalence not qualified; AR-L09 proving cases not run |
+| SCI-R026 | Native schedule and dependency fidelity | SCI-WP04 | SCI-T026 | F012 | - | PARTIAL | [SCI-WP04 evidence](#sci-wp04-evidence) | Done: in-memory `run_cpm` over `ScenarioContent`, cycle/dangling/external/partial graph not reportable, governing variance only against a governing baseline. Open: no read from `schedule_p6_*`/publications (no I/O in this slice), no independent P6 reference oracle, publication authority not yet derived from source records |
+| SCI-R027 | Counterfactual and recovery scenarios | SCI-WP04 | SCI-T027 | F012 | - | PARTIAL | [SCI-WP04 evidence](#sci-wp04-evidence) | Done: no-action vs change-set alternatives (duration, lag, constraint, logic), finish delta, critical-path change, near-critical float, invalid or actual-altering edits refused, engine failure not reportable; no stored scenario or run. Open: resource/approval conflicts and cost tradeoffs (no capacity data; WP06 R038), uncertainty/sensitivity |
 | SCI-R028 | Long-lead procurement and release (UC01) | SCI-WP05 | SCI-T028 | - | - | NOT_STARTED | - | - |
 | SCI-R029 | Design, RFI, submittal and workfront intelligence (UC02/11/12) | SCI-WP05 | SCI-T029 | F001 | - | NOT_STARTED | - | - |
 | SCI-R030 | Commercial/buyout/change/forecast (UC04/07) | SCI-WP05 | SCI-T030 | F008 | - | NOT_STARTED | - | - |
@@ -121,10 +121,10 @@ Every test is prospective (`SPECIFIED_NOT_EXECUTED` in the crosswalk). Prior inv
 | SCI-T021 | SCI-R021 | SCI-WP03 | NOT_STARTED | - |
 | SCI-T022 | SCI-R022 | SCI-WP03 | NOT_STARTED | - |
 | SCI-T023 | SCI-R023 | SCI-WP01 | NOT_STARTED | - |
-| SCI-T024 | SCI-R024 | SCI-WP04 | NOT_STARTED | - |
-| SCI-T025 | SCI-R025 | SCI-WP04 | NOT_STARTED | - |
-| SCI-T026 | SCI-R026 | SCI-WP04 | NOT_STARTED | - |
-| SCI-T027 | SCI-R027 | SCI-WP04 | NOT_STARTED | - |
+| SCI-T024 | SCI-R024 | SCI-WP04 | IMPLEMENTED_UNIT_TESTED | [SCI-WP04 evidence](#sci-wp04-evidence) (technical unit tests only; not a qualification) |
+| SCI-T025 | SCI-R025 | SCI-WP04 | PARTIAL | [SCI-WP04 evidence](#sci-wp04-evidence) (DST/timezone and P6 reference cases not run) |
+| SCI-T026 | SCI-R026 | SCI-WP04 | PARTIAL | [SCI-WP04 evidence](#sci-wp04-evidence) (independent P6 reference fixtures and native publication reads not run) |
+| SCI-T027 | SCI-R027 | SCI-WP04 | PARTIAL | [SCI-WP04 evidence](#sci-wp04-evidence) (resource/approval conflict and unapproved-baseline scenario cases not run) |
 | SCI-T028 | SCI-R028 | SCI-WP05 | NOT_STARTED | - |
 | SCI-T029 | SCI-R029 | SCI-WP05 | NOT_STARTED | - |
 | SCI-T030 | SCI-R030 | SCI-WP05 | NOT_STARTED | - |
@@ -176,3 +176,13 @@ Added mappings from the v1.0.1 amendment, section 3. The 165 original crosswalk 
 ## Original investigation identifiers mapped to WP01
 
 From the crosswalk's `investigation_work_package` rows: SCI-01 (baseline and authority reconciliation; WP01 and WP12), SCI-03 (data quality, coverage and freshness; WP01, WP02, WP07, WP10) and SCI-13 (synthesis and production decision; WP01 and WP12). Original gates stay `NOT_ADVANCED`.
+
+## SCI-WP04 evidence
+
+Branch `feat/sci-wp04-exact-calc`, unmerged. Pure domain code in `src/my_pa/domain/sci/` (`receipt.py`, `planning.py`, `scenarios.py`) over the unchanged `CompiledCalendar` and `run_cpm`; no migration, table, capability, grant, switch, worker step, I/O or model call. Oracles are hand-computed literals in the tests. Technical status only: no source readiness, qualification, empirical utility or release is claimed.
+
+- **SCI-T024** (receipt contract): `tests/unit/test_sci_receipt.py` — `test_same_inputs_give_the_same_digest`, `test_input_order_does_not_change_the_receipt`, `test_one_minute_of_one_duration_changes_the_result_and_digest`, `test_a_source_version_change_changes_the_digest_only`, `test_an_unversioned_input_cannot_be_exact`, `test_a_calendar_identity_tracks_its_holidays`, `test_duration_conversion_is_exact_or_refused`, `test_a_duration_refuses_a_non_decimal_value`, `test_an_unsupported_receipt_cannot_carry_a_result`, `test_a_refusal_carries_its_own_status`, `test_a_reportable_receipt_needs_a_result_and_an_authority`; also `tests/unit/test_sci_planning.py` — `test_offset_refuses_days_without_a_declared_working_day_length`, `test_offset_refuses_a_fractional_minute`, `test_conflicting_duration_units_abstain`, `test_corroborating_duration_units_agree`, `test_scenario_authority_and_unsourced_steps_make_the_plan_conditional`.
+- **SCI-T025** (calendar-aware planning): `tests/unit/test_sci_planning.py` — `test_backward_offset_crosses_a_partial_day_into_the_previous_evening`, `test_forward_offset_in_hours_is_the_exact_inverse`, `test_backward_offset_skips_a_holiday`, `test_offset_without_a_calendar_or_authority_is_unsupported`, `test_offset_past_the_axis_is_not_reportable`, `test_backplan_chain_with_holiday_partial_day_and_lag`, `test_backplan_without_the_holiday_moves_the_release_date`, `test_backplan_uses_the_network_not_the_sum_of_parallel_durations`, `test_backplan_finish_no_later_than_constraint_binds_and_ties`, `test_backplan_must_finish_on_pins_the_step`, `test_backplan_counts_actual_progress`, `test_negative_lag_overlaps_the_successor`, `test_missing_calendar_authority_or_required_by_is_unsupported`, `test_step_on_an_unknown_calendar_is_unsupported`, `test_two_calendars_with_one_key_and_different_holidays_conflict`, `test_missing_duration_is_unsupported`, `test_a_nonzero_lag_needs_a_stated_lag_calendar`, `test_resolved_external_dependency_is_conditional_and_can_make_the_date_infeasible`.
+- **SCI-T026** (network fidelity): `tests/unit/test_sci_planning.py` — `test_progress_after_the_as_of_instant_is_unsupported`, `test_unresolved_external_dependency_is_not_reportable`, `test_dangling_dependency_is_not_reportable_with_its_subject`, `test_cycle_is_not_reportable_with_its_keys`; `tests/unit/test_sci_scenarios.py` — `test_no_action_reports_both_tied_critical_paths_and_near_critical_float`, `test_a_partial_network_makes_no_global_criticality_claim`, `test_an_unresolved_external_dependency_is_not_reportable`, `test_a_dangling_no_action_network_is_not_reportable`, `test_missing_authority_is_unsupported`, `test_governing_variance_against_a_governing_baseline_is_exact`, `test_governing_variance_must_not_be_computed_from_a_working_schedule`, `test_governing_variance_refuses_a_scenario_as_the_current_schedule`, `test_working_comparison_is_conditional_and_says_it_is_not_governing`, `test_variance_across_different_default_calendars_is_not_reportable`.
+- **SCI-T027** (scenarios): `tests/unit/test_sci_scenarios.py` — `test_expediting_one_tied_path_moves_criticality_but_not_the_finish`, `test_expediting_both_tied_paths_gains_one_day`, `test_a_lag_on_one_branch_delays_the_finish_across_a_weekend`, `test_a_start_constraint_makes_a_third_path_critical`, `test_refused_alternatives_carry_no_number_and_do_not_block_the_others`, `test_comparison_is_deterministic_and_names_each_change_set`.
+- **Purity and reuse guard:** `tests/architecture/test_sci_calculation_scope.py` (standard library plus the schedule domain only; no clock, randomness, I/O, `float` or `/`; `run_cpm`, `advance`, `retreat`, `apply_change_set` are called, not redefined).

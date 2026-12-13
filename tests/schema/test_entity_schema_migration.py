@@ -585,6 +585,7 @@ STACKED_ABOVE: Final[frozenset[str]] = frozenset(
         "project_document_content_writer_states",
         "project_document_content_writer_items",
         "project_document_content_writer_generations",
+        "project_document_semantic_states",
     }
 )
 

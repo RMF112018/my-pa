@@ -160,10 +160,12 @@ plural also matches its singular, and `leveling`/`levelling` match each other.
 There is no OR, quote, negation or wildcard syntax. `query.required` and
 `query.ranking_only` in the answer say exactly how a query was read.
 
-**Modes** (`content_search`). Only `lexical` is built. `semantic` answers no
-hits with `explanation: semantic_unavailable`; `hybrid` answers the lexical hits
-labelled `retrieval: lexical` and warns `semantic_unavailable_lexical_fallback`
-(semantic indexing is WP-PDI-4). Historical passages appear only with
+**Modes** (`content_search`). `lexical` always works. `semantic` and `hybrid`
+score passages by meaning only while the PDI semantic index serves the project
+(section 11); otherwise `semantic` answers no hits with `explanation:
+semantic_unavailable` and a reason warning, and `hybrid` answers the lexical
+hits labelled `retrieval: lexical` with `semantic_unavailable_lexical_fallback`
+and the reason. Historical passages appear only with
 `versions: "historical"` and are labelled `evidence_kind: historical`,
 `current_eligibility: historical`. A version is historical when its eTag is no
 longer the item's current INDEX eTag; each historical hit is named and cited by
@@ -942,3 +944,167 @@ admits the pointer as any producer's). Published generations stay valid and
 admitted; nothing is deleted. Preimages of replaced pointers accumulate in the
 workspace versions store. The downgrade refuses (`restrict_violation`) while
 any writer row or pointer preimage exists.
+
+## 11. Passage semantic index and hybrid search (WP-PDI-4)
+
+What it does. A cycles-plane step embeds the current admitted passages of the
+projects an operator enabled into the shared vector index (`knowledge.
+embedding_chunks`, source kind `project_document_passage`), with the configured
+local embed model (`MY_PA_LOCAL_MODEL_*`). There is no new vector engine and no
+cloud model. `project_documents.content_search` then serves `semantic` and
+`hybrid`:
+
+* **Corpus.** The same guarded current passages lexical search reads (valid
+  object, exact live INDEX eTag, current item, no withholding, CONTENT enabled,
+  a native object's mirror binding still verified), under the same item and
+  drive filters. A changed version, withholding, binding loss or disabled kind
+  removes a passage from every answer at once, in the read query; the stale
+  vectors are removed at the next pass.
+* **Hybrid rule.** Every lexical hit (as `lexical` mode finds it) ranks above
+  every semantic-only hit; the first 200 lexical hits are ordered by
+  reciprocal-rank fusion of their lexical and semantic ranks (k = 60). Past
+  200 the remaining lexical hits follow in lexical order (`retrieval:
+  lexical`, paged through the lexical search), and semantic-only hits by
+  cosine come only after the last lexical hit. A passage found only by meaning
+  (in `hybrid` and in `semantic` alike) must still contain any query group
+  that names a number (`E-101`, `RFI-012`); under `match: all` it must contain
+  every required group. The answer names the constraint applied
+  (`semantic_constraint`: `identifiers`, `all_required_groups` or null). Ties
+  break by drive, item, version and passage. Pages continue across small
+  differences in the query vector: the cursor binds the model, the normalized
+  query text and the index's eligible/indexed counts.
+* **Cost.** A semantic or hybrid query decodes at most 4000 chunks: first
+  those of passages matching any query group (the GIN index), then the rest in
+  the vector index's own key order; `semantic_candidates_truncated` warns when
+  the bound cut the corpus. A `lexical` search never counts the live semantic
+  coverage: its `semantic` block reports the last pass's counts (`counts:
+  last_pass`); `semantic`, `hybrid`, `coverage` and `status` count live
+  (`counts: live`), once per request. The query is embedded only for a
+  project enabled with passages indexed by its last pass; otherwise the model
+  is not asked (`semantic_not_enabled` / `semantic_not_ready`).
+* **Evidence.** Each hit is the stored passage at its own locator. A semantic
+  match's excerpt is the exact stored text at the matched chunk's offset
+  (`matched_span`); `retrieval` is `lexical`, `hybrid` or `semantic`, with
+  `lexical_rank`, `semantic_rank` and `semantic_score` (cosine).
+* **Historical versions** are never indexed: semantic over `versions:
+  historical` is refused (`semantic_current_versions_only`), hybrid falls back.
+
+Readiness (`semantic_readiness` and the `semantic` block in `content_search`,
+`coverage` and `status`, separate from content coverage and lexical readiness):
+
+| Readiness | Meaning |
+|---|---|
+| `disabled` | The switch is off or no local model is composed (no index is read) |
+| `not_enabled` | The project is not enabled for the index |
+| `empty` | No current eligible passage |
+| `not_ready` | Eligible passages, none indexed yet |
+| `partial` | Some indexed (a budget-bounded pass); `semantic_partial_coverage` warns |
+| `deferred` | Some missing and the last pass found the model unreachable |
+| `ready` | Every eligible passage indexed under the configured model |
+
+The block names the configured `model`, the `index_version`
+(`pdi_passage_v1`), `eligible_passages` / `indexed_passages` (live, or the
+last pass's for a lexical search: `counts`), and the project's own last pass
+outcome, times and model runtime version.
+
+Reason warnings when semantic cannot serve: `semantic_disabled`,
+`semantic_not_enabled`, `semantic_not_ready`, `model_unavailable` (the query
+could not be embedded in time), `semantic_current_versions_only`.
+
+Model asleep. The pass ends at once with outcome `model_unavailable`; every
+built vector is kept and still served; lexical is unaffected; only the pending
+passages are retried next pass. There is no fallback model.
+
+Changes. Only changed passages are embedded: a passage is indexed once per
+(project, version key, ordinal, index version, model). A new eTag, profile or
+variant is a new source; its chunk vectors are copied from an identical stored
+text of the same Principal and model (`chunks_reused`) instead of re-embedded.
+Changing `MY_PA_LOCAL_MODEL_EMBED_MODEL` re-embeds every enabled passage under
+the new model at the next passes (old-model PDI rows are removed by that pass;
+other kinds are untouched); readiness reads `partial` until it completes.
+`runtime_version` is the Ollama server version the last embed reported, for
+diagnosis only: the runtime exposes no model digest to this code, so a re-pull
+under the same tag is **not** detected. After re-pulling the embed model under
+the same name, rebuild: `disable`, `run-once` (removes the rows), `purge`,
+`enable`, `run-once`.
+
+Budget. Each pass takes pending passages round-robin across the enabled
+projects (one per project in turn), so a large first build never starves a
+small project. `MY_PA_PDI_SEMANTIC_MAX_CHARS` is checked before every model
+call for the whole group about to be sent, so a pass never sends more than it
+(one passage larger than the whole budget is sent alone, first in its pass).
+Each project records its own outcome: `indexed`, `idle`, `budget_exhausted`,
+`model_unavailable` (its own passages were pending when the model went away)
+or `sources_failed`.
+
+ANALYZE after a large first admission. The candidate and coverage queries
+join the passage, object, current-item, binding and vector tables; with
+statistics from before a large first CONTENT admission or first build,
+PostgreSQL can pick nested loops that run for seconds. After a first
+admission or build of more than a few thousand passages, run (operator
+authority on production):
+
+```sql
+ANALYZE knowledge.project_document_content_passages,
+        knowledge.project_document_content_objects,
+        knowledge.project_document_current,
+        knowledge.embedding_chunks;
+```
+
+### Settings (default off)
+
+Lexical passage search needs no switch: it is gated by the CONTENT kind and
+the reads' grants, and stays on.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MY_PA_PDI_SEMANTIC_ENABLED` | `false` | Run the step and serve semantic/hybrid; requires `MY_PA_LOCAL_MODEL_ENABLED` |
+| `MY_PA_PDI_SEMANTIC_SECONDS` | `900` | Interval (60..86400), and once at start |
+| `MY_PA_PDI_SEMANTIC_MAX_PASSAGES` | `2000` | Passages indexed per pass (1..100000) |
+| `MY_PA_PDI_SEMANTIC_MAX_CHARS` | `2000000` | Characters sent to the model per pass (10000..100000000) |
+| `MY_PA_PDI_SEMANTIC_MAX_SECONDS` | `120` | Wall clock per pass (10..3600) |
+
+The remote (restricted) composition never serves semantic: its role has no
+privilege on the vector index, so it answers `semantic_disabled`.
+
+### Operator CLI
+
+```sh
+X="PYTHONPATH=src python -m my_pa.bootstrap.project_document_semantic"
+$X status [--project-id prj_...]       # readiness, live counts, last pass; no model call
+$X run-once --dry-run                  # pending/planned passages, chunks, chars; writes nothing
+$X run-once --expected-database my_pa  # one real pass now, under the step lock
+$X enable  --project-id prj_... --expected-database my_pa
+$X disable --project-id prj_... --expected-database my_pa
+$X purge   --project-id prj_... --expected-database my_pa  # disabled project only
+```
+
+One JSON line; refusals `target_mismatch`, `lock_held`, `not_found`,
+`still_enabled`, `model_not_configured`, `run_failed`. `run-once` prints
+`project_outcomes` (each enabled project's own outcome). The worker logs one
+`pdi_semantic.run` line per pass (outcome, model, index version, project
+count and counts: `sources_indexed`, `chunks_written`, `chunks_reused`,
+`sources_removed`, `skipped_unavailable`, `budget_exhausted`, ...), or
+`{"run_failed": 1}`.
+
+### Enable and rollback
+
+1. Apply `5d8b1f3a6c92` (operator authority). 2. Confirm the local model is
+   enabled and reachable for the embed model. 3. `enable` the project, then
+   `run-once --dry-run` to see the size of the first build. 4. `run-once
+   --expected-database ...`, check `status`, then set
+   `MY_PA_PDI_SEMANTIC_ENABLED=true` on the gateway and the cycles plane
+   and restart.
+
+Rollback: switch off (semantic answers `semantic_disabled`, hybrid falls back
+to labelled lexical; no vector is read), or `disable` the project (its vectors
+go at the next pass, if the step still runs).
+
+With the switch off, the step does not run: every `project_document_passage`
+chunk row and every state row stays in the database, unserved. To remove one
+project's rows: `disable` it, then `purge --project-id ... --expected-database
+...` (deletes its chunk rows under every model and its state row, under the
+step lock; refuses `still_enabled`). A remaining state row (even of a
+disabled project) or chunk row blocks the downgrade of `5d8b1f3a6c92`, which
+refuses with `restrict_violation`: purge every project listed by `status`
+first.

@@ -18,6 +18,7 @@ from my_pa.domain.search.semantic_sources import (
     CHUNKING_VERSION,
     INDEXED_KINDS,
     MAX_CHUNK_CHARS,
+    OWN_STEP_KINDS,
     SemanticSourceKind,
     SourceDocument,
     chunk_markdown,
@@ -54,8 +55,10 @@ def _doc(kind: SemanticSourceKind, body: str, title: str | None = None) -> Sourc
 
 
 def test_the_vocabulary_is_the_design_set_and_the_registry_reads_what_the_domain_indexes() -> None:
-    # The design's fourteen and WP-SUS-1's `standup_item`.
-    assert len(SemanticSourceKind) == 15
+    # The design's fourteen, WP-SUS-1's `standup_item` and WP-PDI-4's
+    # `project_document_passage` (indexed by its own step).
+    assert len(SemanticSourceKind) == 16
+    assert {SemanticSourceKind.PROJECT_DOCUMENT_PASSAGE} == OWN_STEP_KINDS
     assert set(INDEXED_KINDS) == INDEXED_BY_REGISTRY
     # Waiting for a content reader (their bytes live outside the database).
     assert set(SemanticSourceKind) - set(INDEXED_KINDS) == {

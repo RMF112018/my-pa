@@ -77,7 +77,9 @@ def _request(**overrides: object) -> SemanticSearchRequest:
 
 def test_every_source_kind_names_the_read_capability_that_governs_it() -> None:
     # WP-SUS-2: `standup_item` (indexed since WP-SUS-1) is governed by the pack read.
-    assert set(SOURCE_KIND_READS) == set(SemanticSourceKind)
+    # WP-PDI-4: `project_document_passage` is read only by
+    # `project_documents.content_search`, never by this search.
+    assert set(SOURCE_KIND_READS) == set(SemanticSourceKind) - {K.PROJECT_DOCUMENT_PASSAGE}
     assert SOURCE_KIND_READS == {
         K.COMMUNICATION_MESSAGE: Capability.COMMUNICATIONS_READ,
         K.MEETING: Capability.MEETINGS_READ,
@@ -101,7 +103,10 @@ def test_every_source_kind_names_the_read_capability_that_governs_it() -> None:
 
 def test_a_local_caller_searches_every_indexed_kind_the_build_serves() -> None:
     admission = admit_kinds(None, served=ALL_SERVED, grants=None, remote=False)
-    assert admission.searched == INDEXED_KINDS
+    # WP-PDI-4: the PDI passage kind is indexed by its own step, never searched here.
+    assert admission.searched == tuple(
+        kind for kind in INDEXED_KINDS if kind is not K.PROJECT_DOCUMENT_PASSAGE
+    )
     assert set(admission.excluded) == {
         (K.MANAGED_DOCUMENT, ExclusionReason.NOT_INDEXED),
         (K.FILE, ExclusionReason.NOT_INDEXED),
@@ -221,7 +226,7 @@ def test_an_unknown_kind_lists_the_vocabulary() -> None:
     with pytest.raises(InvalidRequestError) as raised:
         _request(source_kinds=("mail",))
     assert raised.value.allowed_values[SafeDetail.SOURCE_KINDS] == tuple(
-        kind.value for kind in SemanticSourceKind
+        kind.value for kind in SemanticSourceKind if kind is not K.PROJECT_DOCUMENT_PASSAGE
     )
 
 

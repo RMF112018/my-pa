@@ -31,6 +31,15 @@ re-indexes the source):
   publication, keyed by the stable `schedule_activity_id` (else `series:activity_id`;
   `activity_id` is unique within a parser run, `a_p6_activity_id_is_unique_within_its_run`,
   and one run is accepted per publication);
+* `project_document_passage` (WP-PDI-4): one admitted, current, captured PDI
+  passage of a project whose CONTENT kind and semantic index are both enabled
+  (`project_document_semantic_states.enabled`), read through the PDI store's own
+  query-time guard (`project_documents.guarded_current_passages`: valid object,
+  exact current eTag of the active INDEX head's live observation, no withholding,
+  a native object's binding still verified), selected variant only. Keyed
+  `<project_id>:<version_key>:<ordinal>` (immutable text: the version key
+  derives from the payload), versioned by `PASSAGE_INDEX_VERSION`; a passage
+  that stops being current vanishes from the set and its rows go;
 * `standup_item` (WP-SUS-1): an item of its list's *current* snapshot (the newest
   with at least one item, by as-of date, export instant and id), keyed
   `<list_name>:<item_key>`, versioned by an MD5 of the indexed text and the item's
@@ -97,6 +106,7 @@ from my_pa.domain.search.mail_project_links import (
 )
 from my_pa.domain.search.semantic_sources import (
     CALENDAR_MAIL_SUBJECT_PATTERN,
+    PASSAGE_INDEX_VERSION,
     Chunk,
     SemanticSourceKind,
     SourceDocument,
@@ -111,6 +121,7 @@ from my_pa.infrastructure.persistence.principal_scope import (
     principal_bound_values,
     principal_scoped,
 )
+from my_pa.infrastructure.persistence.project_documents import guarded_current_passages
 from my_pa.infrastructure.persistence.tables import (
     capture_processing_text,
     capture_versions,
@@ -127,6 +138,7 @@ from my_pa.infrastructure.persistence.tables import (
     meeting_transcripts,
     meetings,
     project_constraints,
+    project_document_semantic_states,
     schedule_p6_activities,
     schedule_publications,
     source_entity_links,
@@ -239,6 +251,10 @@ class _Reader:
 
     statement: Callable[[PrincipalContext], Select[Any]]
     document: Callable[[Row[Any]], SourceDocument]
+    #: Optional: an extra predicate on the reader's subquery that narrows a
+    #: `load_sources` batch to indexable columns (the exact `source_id IN` still
+    #: applies). Without it a computed source id filters only after every join.
+    narrow: Callable[[Any, Sequence[str]], ColumnElement[bool]] | None = None
 
 
 def _joined(*parts: str | None, separator: str = "\n\n") -> str:
@@ -821,6 +837,62 @@ def _standup_item_document(row: Row[Any]) -> SourceDocument:
     )
 
 
+def _project_document_passages(context: PrincipalContext) -> Select[Any]:
+    """WP-PDI-4: current eligible passages of semantic-enabled projects (module docstring)."""
+    principal_id = context.capture_principal_id
+    if principal_id is None:  # pragma: no cover - every reader runs under capture_context
+        raise ValueError("a capture-plane Principal is required")
+    inner = guarded_current_passages(principal_id, None, selected_only=True).subquery()
+    states = project_document_semantic_states
+    enabled = (
+        select(states.c.project_id)
+        .where(
+            partition_criterion(states, context),
+            states.c.project_id == inner.c.project_id,
+            states.c.enabled.is_(True),
+        )
+        .exists()
+    )
+    return select(
+        func.concat(
+            inner.c.project_id, ":", inner.c.version_key, ":", sql_cast(inner.c.ordinal, Text)
+        ).label("source_id"),
+        literal(PASSAGE_INDEX_VERSION).label("source_version"),
+        inner.c.source_verified_utc.label("item_time"),
+        inner.c.project_id,
+        inner.c.version_key,
+        inner.c.locator,
+        inner.c.ordinal,
+        inner.c.extraction_profile,
+        inner.c.text,
+    ).where(enabled, func.length(func.btrim(inner.c.text)) > 0)
+
+
+def _project_document_passage_batch(inner: Any, source_ids: Sequence[str]) -> ColumnElement[bool]:  # noqa: ANN401
+    """Narrow a batch to its version keys (indexed), so a batch is not a full scan."""
+    keys = sorted({part[1] for part in (s.split(":") for s in source_ids) if len(part) == 3})
+    narrowed: ColumnElement[bool] = inner.c.version_key.in_(keys)
+    return narrowed
+
+
+def _project_document_passage_document(row: Row[Any]) -> SourceDocument:
+    return SourceDocument(
+        kind=SemanticSourceKind.PROJECT_DOCUMENT_PASSAGE,
+        source_id=row.source_id,
+        source_version=row.source_version,
+        title=None,
+        body=row.text,
+        derived=False,
+        project_id=row.project_id,
+        item_time=row.item_time,
+        locator={
+            "locator": row.locator,
+            "ordinal": row.ordinal,
+            "extraction_profile": row.extraction_profile,
+        },
+    )
+
+
 #: The source registry: one reader per indexed kind (see the module docstring).
 _READERS: Final[Mapping[SemanticSourceKind, _Reader]] = {
     SemanticSourceKind.COMMUNICATION_MESSAGE: _Reader(_messages, _message_document),
@@ -854,6 +926,11 @@ _READERS: Final[Mapping[SemanticSourceKind, _Reader]] = {
     SemanticSourceKind.INTELLIGENCE_ARTIFACT: _Reader(_artifacts, _artifact_document),
     SemanticSourceKind.SCHEDULE_ACTIVITY: _Reader(_activities, _activity_document),
     SemanticSourceKind.STANDUP_ITEM: _Reader(_standup_items, _standup_item_document),
+    SemanticSourceKind.PROJECT_DOCUMENT_PASSAGE: _Reader(
+        _project_document_passages,
+        _project_document_passage_document,
+        _project_document_passage_batch,
+    ),
 }
 
 #: The kinds the registry can read, for the guard that it matches the domain's list.
@@ -910,8 +987,9 @@ class SqlChunkRepository:
                     ~assertion_withheld_remote(knowledge_assertions, principal_id)
                 )
             inner = statement.subquery()
+            narrowed = () if reader.narrow is None else (reader.narrow(inner, batch),)
             rows = self._connection.execute(
-                select(inner).where(inner.c.source_id.in_(list(batch)))
+                select(inner).where(inner.c.source_id.in_(list(batch)), *narrowed)
             ).all()
             documents.extend(reader.document(row) for row in rows)
         return documents
@@ -957,15 +1035,21 @@ class SqlChunkRepository:
             removed += self._connection.execute(statement).rowcount
         return removed
 
-    def delete_other_models(self, principal_id: str, model: str) -> int:
-        """Remove every chunk under any model but `model`; returns the rows removed."""
-        result = self._connection.execute(
-            delete(chunks).where(
-                partition_criterion(chunks, capture_context(principal_id)),
-                chunks.c.model != model,
-            )
+    def delete_other_models(
+        self,
+        principal_id: str,
+        model: str,
+        *,
+        kinds: Sequence[SemanticSourceKind] | None = None,
+    ) -> int:
+        """Remove every chunk under any model but `model` (of `kinds` only, when named)."""
+        statement = delete(chunks).where(
+            partition_criterion(chunks, capture_context(principal_id)),
+            chunks.c.model != model,
         )
-        return result.rowcount
+        if kinds is not None:
+            statement = statement.where(chunks.c.source_kind.in_([kind.value for kind in kinds]))
+        return self._connection.execute(statement).rowcount
 
     def delete_kind(self, principal_id: str, kind: SemanticSourceKind) -> int:
         """Remove every chunk of `kind` under any model; returns the rows removed."""
@@ -1033,6 +1117,37 @@ class SqlChunkRepository:
             if group:
                 self._connection.execute(insert(chunks), group)
         return len(pieces)
+
+    def vectors_for_digests(
+        self, principal_id: str, kind: SemanticSourceKind, model: str, digests: Sequence[str]
+    ) -> dict[str, tuple[float, ...]]:
+        """WP-PDI-4: a stored vector of `kind` under `model` for each text digest found.
+
+        Lawful identical-byte reuse: the same Principal's chunk of exactly the same
+        text (SHA-256) under the same model already has its vector, so the sweep
+        copies it into the new source's own row instead of asking the model again.
+        Only the vector is reused; the new row keeps its own source id, version,
+        project and locator.
+        """
+        found: dict[str, tuple[float, ...]] = {}
+        for batch in _batches(sorted(set(digests))):
+            rows = self._connection.execute(
+                principal_scoped(
+                    select(chunks.c.text_digest, chunks.c.dims, chunks.c.vector)
+                    .distinct(chunks.c.text_digest)
+                    .order_by(chunks.c.text_digest, chunks.c.source_id, chunks.c.chunk_no),
+                    chunks,
+                    capture_context(principal_id),
+                ).where(
+                    chunks.c.source_kind == kind.value,
+                    chunks.c.model == model,
+                    chunks.c.text_digest.in_(list(batch)),
+                )
+            ).all()
+            found.update(
+                {row.text_digest: tuple(unpack_vector(row.vector, row.dims)) for row in rows}
+            )
+        return found
 
     def current_versions(
         self, principal_id: str, kind: SemanticSourceKind, source_ids: Sequence[str]

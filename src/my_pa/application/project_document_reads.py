@@ -23,11 +23,23 @@ apart from "nothing published", "not admitted", "stale" (the admission is
 behind or failed), "partial coverage", "permission unavailable" and "semantic
 unavailable" (`domain.project_documents.reads.Explanation`).
 
-**Semantic (PDI-4).** `content_search` accepts `mode` `lexical`, `semantic` and
-`hybrid`. Only lexical retrieval exists in this build: `semantic` answers no
-hits with `semantic_unavailable`; `hybrid` answers lexical hits labelled
-`mode_applied = lexical` with the warning `semantic_unavailable_lexical_fallback`.
-No semantic success is ever reported.
+**Semantic and hybrid (WP-PDI-4, PLAT-09/13).** `content_search` accepts `mode`
+`lexical`, `semantic` and `hybrid`. Semantic scoring runs only when the
+composition carries `PassageSemantics` (the switch on and a local model
+composed), the project is enabled for the semantic index and has indexed
+passages, and the query was embedded (before the transaction) by the configured
+model. The corpus is the same guarded current passages lexical search reads,
+under the same structured filters, so a stale, revoked, withheld or unbound
+passage is never scored, whatever rows the index still holds. The hybrid rule is
+`domain.project_documents.semantic.hybrid_order`. Every hit is the stored passage
+with its own locator and an exact excerpt (for a semantic match, from the
+matched chunk's offset), never generated text. Otherwise `semantic` answers no
+hits with `semantic_unavailable` and the reason, and `hybrid` answers lexical
+hits labelled `mode_applied = lexical` with `semantic_unavailable_lexical_fallback`.
+Historical versions are never in the semantic index: semantic and hybrid over
+`versions = historical` fall back the same way. `semantic_readiness` and the
+`semantic` block report readiness apart from content coverage and lexical
+readiness, with the actual model and index version.
 
 **Family and related (PDI-5).** Full contract, validation and scope; until
 relations are built they answer `readiness = relations_not_built` with an
@@ -39,6 +51,8 @@ interpreted.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -112,10 +126,29 @@ from my_pa.domain.project_documents.reads import (
     decode_cursor,
     encode_cursor,
     excerpt,
+    excerpt_at,
     grant_digest,
     parse_query,
     safe_web_url,
 )
+from my_pa.domain.project_documents.semantic import (
+    HYBRID_TIER,
+    LEXICAL_POOL,
+    LEXICAL_TAIL_TIER,
+    MAX_SEMANTIC_CANDIDATE_CHUNKS,
+    SEMANTIC_POOL,
+    Ranked,
+    Retrieval,
+    SemanticCoverage,
+    SemanticPassage,
+    SemanticReadiness,
+    hybrid_order,
+    identifier_query,
+    lexical_tail,
+    semantic_order,
+    semantic_readiness,
+)
+from my_pa.domain.search.semantic_sources import PASSAGE_INDEX_VERSION
 
 __all__ = [
     "CHANGE_KINDS",
@@ -126,6 +159,7 @@ __all__ = [
     "ContentSearchRequest",
     "CoverageRequest",
     "FamilyRequest",
+    "PassageSemantics",
     "ProjectDocumentReads",
     "ReadRequest",
     "RelatedRequest",
@@ -159,7 +193,6 @@ RELATION_TYPES: Final = (
     "related_scope",
 )
 RELATIONS_NOT_BUILT: Final = "relations_not_built"
-SEMANTIC_NOT_BUILT: Final = "not_built"
 #: A captured document never states an approval, commitment or decision.
 AUTHORITY: Final = "not_an_approval"
 MAX_SUMMARY_CHARS: Final = 500
@@ -916,10 +949,37 @@ def _item_payload(hit: ItemHit, content_publication_id: str | None) -> dict[str,
     }
 
 
+@dataclass(frozen=True, slots=True)
+class PassageSemantics:
+    """WP-PDI-4: what one invocation may use for semantic passage scoring.
+
+    Present only while `MY_PA_PDI_SEMANTIC_ENABLED` is on and a local model
+    is composed. `model` is the configured embed model whose rows are compared;
+    `query_vector` is the query embedded before the transaction by that model
+    (`None`: the model was absent, asleep, failing or slow) for exactly
+    `for_query`. `skipped`: the model was not asked, because the project's
+    stored state showed it not enabled or with nothing indexed by the last pass.
+    """
+
+    model: str
+    for_query: str
+    query_vector: tuple[float, ...] | None
+    skipped: bool = False
+
+
 def _passage_payload(
-    hit: PassageHit, terms: Sequence[str], chars: int, enrichment_publication_id: str | None
+    hit: PassageHit,
+    terms: Sequence[str],
+    chars: int,
+    enrichment_publication_id: str | None,
+    ranked: Ranked[tuple[str, str, str, int]] | None = None,
+    matched: SemanticPassage | None = None,
 ) -> dict[str, object]:
-    quoted = excerpt(hit.text, terms, chars)
+    quoted = (
+        excerpt_at(hit.text, matched.start_char, chars)
+        if matched is not None and (ranked is None or ranked.retrieval is Retrieval.SEMANTIC)
+        else excerpt(hit.text, terms, chars)
+    )
     return {
         "drive_id": hit.drive_id,
         "item_id": hit.item_id,
@@ -956,8 +1016,22 @@ def _passage_payload(
         "index_publication_id": hit.index_publication_id,
         "enrichment_publication_id": None if hit.historical else enrichment_publication_id,
         "content_publication_id": hit.content_publication_id,
-        "retrieval": SearchMode.LEXICAL.value,
-        "score": hit.score,
+        "retrieval": SearchMode.LEXICAL.value if ranked is None else ranked.retrieval.value,
+        "score": hit.score if ranked is None else ranked.score,
+        **(
+            {}
+            if ranked is None
+            else {
+                "lexical_rank": ranked.lexical_rank,
+                "semantic_rank": ranked.semantic_rank,
+                "semantic_score": None if ranked.cosine is None else round(ranked.cosine, 6),
+            }
+        ),
+        **(
+            {}
+            if matched is None
+            else {"matched_span": {"start_char": matched.start_char, "end_char": matched.end_char}}
+        ),
         "authority": AUTHORITY,
         "citation": _passage_citation(
             hit.web_url, hit.drive_id, hit.item_id, hit.item_name, hit.locator
@@ -1026,6 +1100,95 @@ def _version(observed: ObservedItem | None) -> dict[str, object] | None:
     }
 
 
+type _Key = tuple[str, str, str, int]
+
+
+def _key(hit: PassageHit) -> _Key:
+    return (hit.drive_id, hit.item_id, hit.version_key, hit.ordinal)
+
+
+def _position(cursor: ReadCursor) -> tuple[int, str, str, str, int]:
+    s, d, i, v, o = cursor.position
+    if not (
+        isinstance(s, int)
+        and isinstance(d, str)
+        and isinstance(i, str)
+        and isinstance(v, str)
+        and isinstance(o, int)
+    ):
+        raise InvalidRequestError(SafeDetail.CURSOR)
+    return (s, d, i, v, o)
+
+
+def _after(found: Ranked[tuple[str, str, str, int]], after: tuple[int, str, str, str, int]) -> bool:
+    """Whether `found` comes after the cursor in the order (score desc, key asc)."""
+    score, *key = after
+    return found.score < score or (found.score == score and found.key > tuple(key))
+
+
+_FUSED: Final = "fused"
+_TAIL: Final = "tail"
+_OTHERS: Final = "others"
+
+
+def _band(score: int) -> str:
+    """Which hybrid tier a cursor's score lies in (the domain's score bands)."""
+    if score >= HYBRID_TIER:
+        return _FUSED
+    return _TAIL if score >= LEXICAL_TAIL_TIER else _OTHERS
+
+
+def _distinct_texts(
+    ranked: list[Ranked[tuple[str, str, str, int]]],
+    hits: Mapping[tuple[str, str, str, int], PassageHit],
+) -> list[Ranked[tuple[str, str, str, int]]]:
+    """Drop a repeat of the same text within one item version (a repeated header).
+
+    Distinct items keep their own hits: identical text in two files is two
+    physical citations.
+    """
+    seen: set[tuple[str, str, str, str]] = set()
+    kept: list[Ranked[tuple[str, str, str, int]]] = []
+    for found in ranked:
+        hit = hits[found.key]
+        mark = (hit.drive_id, hit.item_id, hit.version_key, hit.text)
+        if mark in seen:
+            continue
+        seen.add(mark)
+        kept.append(found)
+    return kept
+
+
+def _semantic_generation(model: str, query: ParsedQuery, block: Mapping[str, object]) -> str:
+    """A digest of what a semantic ranking depends on beyond the admissions: the
+    model, the normalized query text and the index generation (live eligible and
+    indexed passage counts). Not the query vector, so a page continues while the
+    model answers the same query with a slightly different float."""
+    material = json.dumps(
+        [
+            model,
+            " ".join(query.text.lower().split()),
+            block["eligible_passages"],
+            block["indexed_passages"],
+        ],
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+
+
+def _semantic_constraint(request: ContentSearchRequest) -> tuple[ParsedQuery | None, str | None]:
+    """What a passage found only by meaning must still contain (module docstring).
+
+    `match = all`: every required group. Otherwise the groups naming a number
+    (`E-101`, `RFI-012`). Applied in semantic and hybrid alike; the name is
+    reported as `semantic_constraint`.
+    """
+    if request.match is MatchMode.ALL and request.query.required:
+        return request.query, "all_required_groups"
+    identifiers = identifier_query(request.query)
+    return identifiers, None if identifiers is None else "identifiers"
+
+
 # --- the reads -------------------------------------------------------------------
 
 
@@ -1041,8 +1204,10 @@ class ProjectDocumentReads:
         now: datetime,
         mirror: ProjectDocumentMirrorRepository,
         classifications: ProjectDocumentClassificationRepository | None = None,
+        semantic: PassageSemantics | None = None,
     ) -> None:
         held = None if grants is None else tuple(grants)
+        self._semantic = semantic
         self._repository = repository
         self._classifications = classifications
         self._principal = principal_id
@@ -1455,27 +1620,107 @@ class ProjectDocumentReads:
 
     # --- content search -------------------------------------------------------------
 
+    def _semantic_block(self, project_id: str, *, live: bool = True) -> dict[str, object]:
+        """PLAT-09: the project's semantic readiness, apart from content coverage.
+
+        `live` (semantic and hybrid search, coverage, status) counts eligible and
+        indexed passages now, through the guarded select. Otherwise (a lexical
+        search) it reports the counts the last pass recorded, at the cost of one
+        key read (`counts: last_pass`).
+        """
+        semantic = self._semantic
+        if semantic is None:
+            return {
+                "readiness": SemanticReadiness.DISABLED.value,
+                "model": None,
+                "index_version": None,
+                "eligible_passages": None,
+                "indexed_passages": None,
+                "last_pass_utc": None,
+                "last_outcome": None,
+                "last_success_utc": None,
+                "runtime_version": None,
+                "counts": None,
+            }
+        state = self._repository.semantic_state(self._principal, project_id)
+        enabled = state is not None and state.enabled
+        if live:
+            coverage = self._repository.semantic_coverage(
+                self._principal, project_id, model=semantic.model
+            )
+        else:
+            coverage = SemanticCoverage(
+                eligible=(state.eligible_passages or 0) if state is not None else 0,
+                indexed=(state.indexed_passages or 0) if state is not None else 0,
+            )
+        return {
+            "readiness": semantic_readiness(
+                switch_on=True,
+                project_enabled=enabled,
+                eligible=coverage.eligible,
+                indexed=coverage.indexed,
+                last_outcome=None if state is None else state.last_outcome,
+            ).value,
+            "model": semantic.model,
+            "index_version": PASSAGE_INDEX_VERSION,
+            "eligible_passages": coverage.eligible,
+            "indexed_passages": min(coverage.indexed, coverage.eligible),
+            "last_pass_utc": None if state is None else _iso(state.last_pass_at),
+            "last_outcome": None if state is None else state.last_outcome,
+            "last_success_utc": None if state is None else _iso(state.last_success_at),
+            "runtime_version": None if state is None else state.runtime_version,
+            "counts": "live" if live else "last_pass",
+        }
+
+    def _semantic_refusal(
+        self, request: ContentSearchRequest, block: Mapping[str, object]
+    ) -> str | None:
+        """Why semantic scoring cannot serve this request, or `None` when it can."""
+        semantic = self._semantic
+        if semantic is None:
+            return "semantic_disabled"
+        if request.versions == "historical":
+            return "semantic_current_versions_only"
+        readiness = block["readiness"]
+        if readiness == SemanticReadiness.NOT_ENABLED.value:
+            return "semantic_not_enabled"
+        if not block["indexed_passages"] or semantic.skipped:
+            return "semantic_not_ready"
+        if semantic.query_vector is None or semantic.for_query != request.query.text:
+            return "model_unavailable"
+        return None
+
     def content_search(self, request: ContentSearchRequest) -> dict[str, object]:
         status = self._status(request.project_id)
         envelope = self._envelope(status)
+        block = self._semantic_block(
+            request.project_id, live=request.mode is not SearchMode.LEXICAL
+        )
         envelope.update(
             {
                 "ranking_version": RANKING_VERSION,
                 "mode_requested": request.mode.value,
-                "semantic_readiness": SEMANTIC_NOT_BUILT,
+                "semantic_readiness": block["readiness"],
+                "semantic": block,
+                "semantic_constraint": None,
                 "versions": request.versions,
             }
         )
-        if request.mode is SearchMode.SEMANTIC:
+        refusal = (
+            None if request.mode is SearchMode.LEXICAL else self._semantic_refusal(request, block)
+        )
+        if request.mode is SearchMode.SEMANTIC and refusal is not None:
             return {
                 **envelope,
                 "mode_applied": None,
                 "hits": [],
                 "explanation": Explanation.SEMANTIC_UNAVAILABLE.value,
-                "warnings": ["semantic_unavailable"],
+                "warnings": ["semantic_unavailable", refusal],
                 "cursor_state": None,
                 "next_cursor": None,
             }
+        if request.mode is not SearchMode.LEXICAL and refusal is None:
+            return self._scored_search(request, status, envelope, block)
         generations = _generations(status)
         binding, scope, cursor, stale = self._continue(
             CONTENT_SEARCH,
@@ -1500,16 +1745,7 @@ class ProjectDocumentReads:
                 raise NotFoundError(SafeDetail.ITEM_ID)
         after = None
         if cursor is not None:
-            s, d, i, v, o = cursor.position
-            if not (
-                isinstance(s, int)
-                and isinstance(d, str)
-                and isinstance(i, str)
-                and isinstance(v, str)
-                and isinstance(o, int)
-            ):
-                raise InvalidRequestError(SafeDetail.CURSOR)
-            after = (s, d, i, v, o)
+            after = _position(cursor)
         rows = self._repository.ranked_passages(
             self._principal,
             request.project_id,
@@ -1537,8 +1773,9 @@ class ProjectDocumentReads:
             (PublicationKind.INDEX, PublicationKind.CONTENT),
             content=True,
         )
-        if request.mode is SearchMode.HYBRID:
-            warnings.insert(0, "semantic_unavailable_lexical_fallback")
+        if request.mode is not SearchMode.LEXICAL:
+            # Hybrid fallback (a refused semantic request returned above).
+            warnings[:0] = ["semantic_unavailable_lexical_fallback", refusal or "semantic_disabled"]
             if not page and explanation is Explanation.NO_MATCH:
                 explanation = Explanation.SEMANTIC_UNAVAILABLE
         terms = request.query.terms
@@ -1557,6 +1794,179 @@ class ProjectDocumentReads:
                     ),
                 }
                 for hit in page
+            ],
+            "explanation": explanation.value,
+            "warnings": warnings,
+            "cursor_state": None,
+            "next_cursor": next_cursor,
+        }
+
+    def _scored_search(
+        self,
+        request: ContentSearchRequest,
+        status: ProjectStatus,
+        envelope: dict[str, object],
+        block: Mapping[str, object],
+    ) -> dict[str, object]:
+        """Semantic or hybrid over the guarded current passages (module docstring)."""
+        semantic = self._semantic
+        assert semantic is not None and semantic.query_vector is not None  # noqa: S101
+        vector = semantic.query_vector
+        generations = _generations(status)
+        binding, scope, cursor, stale = self._continue(
+            CONTENT_SEARCH,
+            request.project_id,
+            request.cursor,
+            request.binding(),
+            {
+                "index": generations["index"],
+                "content": generations["content"],
+                "enrichment": generations["enrichment"],
+                # Pages of one ranking only: the same model, query text and index.
+                "semantic": _semantic_generation(semantic.model, request.query, block),
+            },
+            5,
+        )
+        envelope["mode_applied"] = request.mode.value
+        if stale:
+            return self._stale_page(envelope, "hits")
+        if request.drive_id is not None and request.item_id is not None:
+            record = self._repository.item_record(
+                self._principal, request.project_id, request.drive_id, request.item_id
+            )
+            if record is None:
+                raise NotFoundError(SafeDetail.ITEM_ID)
+        after = None if cursor is None else _position(cursor)
+        hybrid = request.mode is SearchMode.HYBRID
+        constraint, constraint_name = _semantic_constraint(request)
+        envelope["semantic_constraint"] = constraint_name
+        hits: dict[_Key, PassageHit] = {}
+        spans: dict[_Key, SemanticPassage] = {}
+
+        def scored(exclude: ParsedQuery | None) -> tuple[dict[_Key, float], bool]:
+            matched, cut = self._repository.semantic_candidates(
+                self._principal,
+                request.project_id,
+                query_vector=vector,
+                model=semantic.model,
+                drive_id=request.drive_id,
+                item_id=request.item_id,
+                prefer=request.query,
+                must_match=constraint,
+                exclude=exclude,
+                candidate_limit=MAX_SEMANTIC_CANDIDATE_CHUNKS,
+                keep=SEMANTIC_POOL,
+            )
+            cosines: dict[_Key, float] = {}
+            for found in matched:
+                key = _key(found.hit)
+                hits.setdefault(key, found.hit)
+                spans[key] = found
+                cosines[key] = found.cosine
+            return cosines, cut
+
+        def lexical(
+            position: tuple[int, str, str, str, int] | None, limit: int
+        ) -> list[PassageHit]:
+            found = self._repository.ranked_passages(
+                self._principal,
+                request.project_id,
+                query=request.query,
+                drive_id=request.drive_id,
+                item_id=request.item_id,
+                historical=False,
+                after=position,
+                limit=limit,
+            )
+            for hit in found:
+                hits.setdefault(_key(hit), hit)
+            return found
+
+        truncated = False
+        more = False
+        if not hybrid:
+            cosines, truncated = scored(None)
+            ranked = semantic_order(cosines, {key: key for key in cosines})
+        else:
+            pool = lexical(None, LEXICAL_POOL + 1)
+            pooled = [_key(hit) for hit in pool[:LEXICAL_POOL]]
+            if len(pool) <= LEXICAL_POOL:
+                cosines, truncated = scored(None)
+                ranked = hybrid_order(pooled, cosines, {key: key for key in hits})
+            else:
+                # Tier A outgrows the fused pool: the fused pool, then the
+                # lexical tail paged through the lexical search, then tier B
+                # (the domain rule's module docstring). Only what the page can
+                # reach is computed.
+                band = None if after is None else _band(after[0])
+                if band in (None, _FUSED):
+                    cosines, truncated = scored(None)
+                    fused = hybrid_order(pooled, cosines, {key: key for key in hits})
+                else:
+                    # Unscored, only so a repeated text is still dropped.
+                    fused = hybrid_order(pooled, {}, {key: key for key in hits})
+                ranked = [found for found in fused if found.lexical_rank is not None]
+                exhausted = True
+                if band != _OTHERS:
+                    last = pool[LEXICAL_POOL - 1]
+                    position = (
+                        (after[0] - LEXICAL_TAIL_TIER, *after[1:])
+                        if band == _TAIL and after is not None
+                        else (last.score, *_key(last))
+                    )
+                    room = request.limit + 1
+                    tail = lexical(position, room)
+                    ranked += lexical_tail([(_key(hit), hit.score) for hit in tail])
+                    exhausted = len(tail) < room
+                if exhausted:
+                    others, cut = scored(request.query)
+                    truncated = truncated or cut
+                    ranked += hybrid_order([], others, {key: key for key in others})
+                else:
+                    more = True
+        ranked = _distinct_texts(ranked, hits)
+        if after is not None:
+            ranked = [found for found in ranked if _after(found, after)]
+        page = ranked[: request.limit]
+        next_cursor = None
+        if page and (len(ranked) > request.limit or more):
+            last_found = page[-1]
+            next_cursor = encode_cursor(
+                ReadCursor(binding, scope, (last_found.score, *last_found.key))
+            )
+        explanation, warnings = _explain(
+            len(page),
+            status,
+            (PublicationKind.INDEX, PublicationKind.CONTENT),
+            content=True,
+        )
+        if block["readiness"] != SemanticReadiness.READY.value:
+            warnings.append("semantic_partial_coverage")
+        if truncated:
+            warnings.append("semantic_candidates_truncated")
+        terms = request.query.terms
+        enrichment_id = _publication(status, PublicationKind.ENRICHMENT)
+        return {
+            **envelope,
+            "hits": [
+                {
+                    **_passage_payload(
+                        hits[found.key],
+                        terms,
+                        request.excerpt_chars,
+                        enrichment_id,
+                        ranked=found,
+                        matched=spans.get(found.key),
+                    ),
+                    "original_mirror": self._original(
+                        request.project_id,
+                        found.key[0],
+                        found.key[1],
+                        current_etag=hits[found.key].source_etag,
+                        requested_etag=hits[found.key].source_etag,
+                    ),
+                }
+                for found in page
             ],
             "explanation": explanation.value,
             "warnings": warnings,
@@ -1853,6 +2263,7 @@ class ProjectDocumentReads:
                 "files_without_row": counts.files_without_row,
             }
 
+        semantic = self._semantic_block(request.project_id)
         return {
             **self._envelope(status),
             "original_mirror_coverage": self._mirror_coverage(request.project_id),
@@ -1913,7 +2324,8 @@ class ProjectDocumentReads:
             },
             "classification": self._classification_coverage(request.project_id),
             "lexical_readiness": "ready" if content and content.current_passages else "empty",
-            "semantic_readiness": SEMANTIC_NOT_BUILT,
+            "semantic_readiness": semantic["readiness"],
+            "semantic": semantic,
             "relation_readiness": RELATIONS_NOT_BUILT,
         }
 
@@ -1971,6 +2383,7 @@ class ProjectDocumentReads:
                 "next_attempt_utc": _iso(found.next_attempt_at),
             }
         content = status.content
+        semantic = self._semantic_block(request.project_id)
         return {
             **self._envelope(status),
             "registry_revision": status.registry_revision,
@@ -1985,7 +2398,8 @@ class ProjectDocumentReads:
                 "lexical_passages": "ready"
                 if content is not None and content.current_passages
                 else "not_ready",
-                "semantic": SEMANTIC_NOT_BUILT,
+                "semantic": semantic["readiness"],
                 "relations": RELATIONS_NOT_BUILT,
             },
+            "semantic": semantic,
         }

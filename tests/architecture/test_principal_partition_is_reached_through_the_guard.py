@@ -183,6 +183,12 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # `partition_criterion`, joins through `matching_partition_criterion`,
         # inserts through `principal_bound_values`.
         "infrastructure/persistence/project_document_content_writer.py",
+        # WP-PDI-4's passage semantic index: the state store (`_mine` or
+        # `partition_criterion`, inserts through `principal_bound_values`) and the
+        # reads' semantic candidates and live coverage (the guarded current-passage
+        # select, chunks joined through `matching_partition_criterion`).
+        "infrastructure/persistence/project_document_semantic.py",
+        "infrastructure/persistence/project_document_reads.py",
         # WP-ELR-3a's proposal pass reads: every SELECT through `principal_scoped`
         # (both sides of the party/constraint and attendee/meeting joins, each
         # join also `matching_partition_criterion`); it inserts nothing itself
@@ -273,6 +279,10 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # lifecycle snapshot, path and binding rows) and every correlated value
         # predicate `matching_partition_criterion`. It writes nothing.
         "infrastructure/persistence/project_report_reads.py",
+        # SCI-WP02 slice 1's project-report history (the as-known-at adapter's
+        # read): every SELECT composes `_mine` over `partition_criterion`, the
+        # lifecycle-snapshot join `matching_partition_criterion`. It writes nothing.
+        "infrastructure/persistence/sci_project_report_history.py",
         # Record lineage S1's Issue plane, in the same shape: every SELECT and
         # UPDATE composes `_mine` or `principal_scoped`, every INSERT `_bound`,
         # and every correlated predicate `matching_partition_criterion`.
@@ -620,6 +630,21 @@ STATEMENT_LEVEL: Final = frozenset(
 #: modules is reached only through an application path that has already resolved
 #: the Principal, which is the same argument the `QUARANTINED` entries make.
 PER_MODULE_ONLY: Final = {
+    "infrastructure/persistence/project_document_semantic.py": (
+        "WP-PDI-4: every SELECT and UPDATE over the semantic state composes "
+        "`partition_criterion` (directly or through the inherited `_mine`); the live "
+        "coverage reads the guarded current-passage select (every PDI join through "
+        "`matching_partition_criterion`) and its chunk EXISTS through `partition_criterion`; "
+        "the state upsert is stamped through `principal_bound_values` with `principal_id` in "
+        "its `ON CONFLICT` target. Per module because the predicate is composed by helpers."
+    ),
+    "infrastructure/persistence/project_document_reads.py": (
+        "WP-PDI-3/4: every read is the shared guarded select (`partition_criterion` on the "
+        "projection, `matching_partition_criterion` on every PDI join) or a `_mine` read; "
+        "WP-PDI-4's semantic candidates join `embedding_chunks` through "
+        "`partition_criterion` on the caller's capture context. Per module because the "
+        "predicate is composed by helpers in `persistence.project_documents`."
+    ),
     "infrastructure/persistence/project_document_content_writer.py": (
         "WP-PDI-12: every SELECT, UPDATE and DELETE over a writer, catalog, mirror, extraction "
         "or classification table composes `partition_criterion`, through the inherited `_mine` "
@@ -913,6 +938,11 @@ PER_MODULE_ONLY: Final = {
         "project reports WP4P-S2: every SELECT composes `_mine` over `partition_criterion`, "
         "every join and correlated value predicate `matching_partition_criterion`; it "
         "writes nothing; not yet in a dedicated statement-level scanner."
+    ),
+    "infrastructure/persistence/sci_project_report_history.py": (
+        "SCI-WP02 slice 1: every SELECT composes `_mine` over `partition_criterion`, the "
+        "lifecycle-snapshot join `matching_partition_criterion`; it writes nothing; not yet "
+        "in a dedicated statement-level scanner."
     ),
     "infrastructure/persistence/issue_handoffs.py": (
         "record lineage S2: every SELECT composes `_mine` over `partition_criterion`, "

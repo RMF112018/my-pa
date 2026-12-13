@@ -120,6 +120,7 @@ __all__ = [
     "decode_cursor",
     "encode_cursor",
     "excerpt",
+    "excerpt_at",
     "grant_digest",
     "parse_bound",
     "parse_observed_instant",
@@ -145,7 +146,7 @@ MAX_QUERY_CHARACTERS: Final = 200
 MAX_QUERY_GROUPS: Final = 12
 #: Raised whenever the ranking of `search` or `content_search` changes, so a
 #: cursor of the old ranking answers `stale_cursor`.
-RANKING_VERSION: Final = 2
+RANKING_VERSION: Final = 3
 
 #: The eight reads; a cursor's scope digest covers the caller's grants on them.
 PROJECT_DOCUMENT_READS: Final = frozenset(
@@ -376,6 +377,18 @@ def excerpt(text: str, terms: Iterable[str], limit: int) -> Excerpt:
     start = max(0, min(first - limit // 4, len(text) - limit))
     end = start + limit
     return Excerpt(text=text[start:end], start=start, end=end, truncated=True)
+
+
+def excerpt_at(text: str, start: int, limit: int) -> Excerpt:
+    """At most `limit` characters of `text` beginning near offset `start` (WP-PDI-4).
+
+    For a passage found by its meaning: the excerpt shows the matched chunk's
+    start, never a paraphrase. Always an exact substring of the stored passage.
+    """
+    if len(text) <= limit:
+        return Excerpt(text=text, start=0, end=len(text), truncated=False)
+    begin = max(0, min(start, len(text) - limit))
+    return Excerpt(text=text[begin : begin + limit], start=begin, end=begin + limit, truncated=True)
 
 
 # --- citations ------------------------------------------------------------------

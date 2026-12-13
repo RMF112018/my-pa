@@ -28569,6 +28569,37 @@ project_document_content_writer_generations = Table(
     _is_identifier("project_id", IdKind.PROJECT),
 )
 
+# --- WP-PDI-4: passage semantic index state (revision 5d8b1f3a6c92) ---
+
+#: Per (Principal, project): the operator's semantic index enablement and the last
+#: pass's outcome, model, runtime version and counts. The vectors themselves live
+#: in `embedding_chunks` (source kind `project_document_passage`); this row only
+#: scopes the step and reports readiness (PDI-PLAT-09).
+project_document_semantic_states = Table(
+    "project_document_semantic_states",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("enabled", Boolean, nullable=False),
+    Column("enabled_at", DateTime(timezone=True), nullable=False),
+    Column("passes", Integer, nullable=False),
+    Column("failures", Integer, nullable=False),
+    Column("last_pass_at", DateTime(timezone=True)),
+    Column("last_outcome", Text),
+    Column("last_success_at", DateTime(timezone=True)),
+    Column("model", Text),
+    Column("runtime_version", Text),
+    Column("index_version", Text),
+    Column("eligible_passages", Integer),
+    Column("indexed_passages", Integer),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id", "project_id", name="project_document_semantic_states_pkey"
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("project_id", IdKind.PROJECT),
+)
+
 
 #: WP-MPL: which Projects a mail message belongs to, one row per (Principal,
 #: message, Project, method): derived by the mail project link pass

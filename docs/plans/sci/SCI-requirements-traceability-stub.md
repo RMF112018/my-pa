@@ -12,7 +12,7 @@ Machine-friendly trace of the Strategic Construction Intelligence (SCI) identifi
 |---|---|---|---|---|
 | SCI-WP01 | Authority, native fit and integration foundation | R001–R004, R023 | T001–T004, T023 (+ shared T063, T064) | IN_PROGRESS (documents on feat/sci-wp01-native-fit; not accepted) |
 | SCI-WP02 | Source coverage, temporal/identity/fact and evidence projection | R005–R014 | T005–T014 | NOT_STARTED |
-| SCI-WP03 | Typed dependencies, situation lifecycle, decision/outcome review | R015–R022 | T015–T022 | NOT_STARTED |
+| SCI-WP03 | Typed dependencies, situation lifecycle, decision/outcome review | R015–R022 | T015–T022 | IN_PROGRESS (slice 1 on `feat/sci-wp03-domain-slice1`: pure domain only, no migration, table, service, switch or model call; see [SCI-WP03 evidence](#sci-wp03-evidence)) |
 | SCI-WP04 | Exact calculation, time/calendar, network and scenarios | R024–R027 | T024–T027 | NOT_STARTED |
 | SCI-WP05 | Domain intelligence and trajectory | R028–R036 | T028–T036 | NOT_STARTED |
 | SCI-WP06 | Statistical forecast, constrained options, portfolio and workload | R037–R041 | T037–T041 | NOT_STARTED |
@@ -44,11 +44,11 @@ Machine-friendly trace of the Strategic Construction Intelligence (SCI) identifi
 | SCI-R015 | Relation and causal semantics | SCI-WP03 | SCI-T015 | F001 F018 | - | NOT_STARTED | - | - |
 | SCI-R016 | Epistemic classes and promotion | SCI-WP03 | SCI-T016 | F001 | - | NOT_STARTED | - | - |
 | SCI-R017 | Authority boundaries | SCI-WP03 | SCI-T017 | - | - | NOT_STARTED | - | - |
-| SCI-R018 | Stable situation identity | SCI-WP03 | SCI-T018 | F003 | - | NOT_STARTED | - | - |
-| SCI-R019 | Lifecycle | SCI-WP03 | SCI-T019 | - | - | NOT_STARTED | - | - |
-| SCI-R020 | Revision, validity and invalidation | SCI-WP03 | SCI-T020 | F003 F004 | - | NOT_STARTED | - | - |
-| SCI-R021 | Review and action | SCI-WP03 | SCI-T021 | F003 F018 | AR-L10 | NOT_STARTED | - | - |
-| SCI-R022 | Outcome and feedback | SCI-WP03 | SCI-T022 | - | - | NOT_STARTED | - | - |
+| SCI-R018 | Stable situation identity | SCI-WP03 | SCI-T018 | F003 | - | PARTIAL | [SCI-WP03 evidence](#sci-wp03-evidence) | Done (unit): identity document and digest per ADR-025 decision 1 with the ADR-014 canonical JSON, ordering-independent, each component moves the digest, Principal keys but is outside the document, no version/text/revision field, unknown tokens fail closed. Open: no root table or IdKind prefix (migration not written), merge/split lineage of prior identities not stored, ambiguous-match-as-candidate not implemented |
+| SCI-R019 | Lifecycle | SCI-WP03 | SCI-T019 | - | - | PARTIAL | [SCI-WP03 evidence](#sci-wp03-evidence) | Done (unit): revision action state machine over ADR-025 decision 4 actions (opening actions, CAS on predecessor, terminal `merged_into`/`restricted`, merge/split only with an approved human disposition). Open: `business_state` and `epistemic_class` vocabularies not modelled; transitions are this slice's reading of the ADR (see open questions); nothing stored |
+| SCI-R020 | Revision, validity and invalidation | SCI-WP03 | SCI-T020 | F003 F004 | - | PARTIAL | [SCI-WP03 evidence](#sci-wp03-evidence) | Done (unit): input-fence document and digest, pure fence compare (current / stale with reasons / withheld without detail), source correction invalidates, serve-time currency (superseded, not live, stale). Open: no in-transaction `FOR SHARE` re-read or serve path (WP10), fence family tokens and digest prefix are provisional, F004 commit race not exercised against a database |
+| SCI-R021 | Review and action | SCI-WP03 | SCI-T021 | F003 F018 | AR-L10 | PARTIAL | [SCI-WP03 evidence](#sci-wp03-evidence) | Done (unit): disposition state machine (kind/disposition table, expected revision, case sequence as pure `UNIQUE (review_case_id, sequence)` validation with interleaved reviewers, superseded/stale/withheld refusal, review never carried to a newer revision, same-key replay incl. after own commit, same-key conflict), reuses the Knowledge review authority vocabulary. Open: no `review.list`/`review.decide` subject kind, no authority derivation call, no table; AR-L10 not run |
+| SCI-R022 | Outcome and feedback | SCI-WP03 | SCI-T022 | - | - | PARTIAL | [SCI-WP03 evidence](#sci-wp03-evidence) | Done (unit): bounded schema-versioned outcome label (outcome, censoring, sorted evidence refs) on an `outcome_label` disposition, allowed on a stale, invalidated or withdrawn head but not a restricted or merged one. Open: outcome and censoring tokens are provisional, no feedback loop, storage or measurement |
 | SCI-R023 | Physical data design and decision | SCI-WP01 | SCI-T023 | F003 F016 | - | NOT_STARTED | - | WP01 design: ADR-025 + integration map (documents; not an executed test) |
 | SCI-R024 | Reproducible exact and conditional calculation | SCI-WP04 | SCI-T024 | - | - | NOT_STARTED | - | - |
 | SCI-R025 | Calendar-aware backward and forward planning | SCI-WP04 | SCI-T025 | F012 | AR-L09 | NOT_STARTED | - | - |
@@ -115,11 +115,11 @@ Every test is prospective (`SPECIFIED_NOT_EXECUTED` in the crosswalk). Prior inv
 | SCI-T015 | SCI-R015 | SCI-WP03 | NOT_STARTED | - |
 | SCI-T016 | SCI-R016 | SCI-WP03 | NOT_STARTED | - |
 | SCI-T017 | SCI-R017 | SCI-WP03 | NOT_STARTED | - |
-| SCI-T018 | SCI-R018 | SCI-WP03 | NOT_STARTED | - |
-| SCI-T019 | SCI-R019 | SCI-WP03 | NOT_STARTED | - |
-| SCI-T020 | SCI-R020 | SCI-WP03 | NOT_STARTED | - |
-| SCI-T021 | SCI-R021 | SCI-WP03 | NOT_STARTED | - |
-| SCI-T022 | SCI-R022 | SCI-WP03 | NOT_STARTED | - |
+| SCI-T018 | SCI-R018 | SCI-WP03 | PARTIAL | [SCI-WP03 evidence](#sci-wp03-evidence) |
+| SCI-T019 | SCI-R019 | SCI-WP03 | PARTIAL | [SCI-WP03 evidence](#sci-wp03-evidence) |
+| SCI-T020 | SCI-R020 | SCI-WP03 | PARTIAL | [SCI-WP03 evidence](#sci-wp03-evidence) |
+| SCI-T021 | SCI-R021 | SCI-WP03 | PARTIAL | [SCI-WP03 evidence](#sci-wp03-evidence) |
+| SCI-T022 | SCI-R022 | SCI-WP03 | PARTIAL | [SCI-WP03 evidence](#sci-wp03-evidence) |
 | SCI-T023 | SCI-R023 | SCI-WP01 | NOT_STARTED | - |
 | SCI-T024 | SCI-R024 | SCI-WP04 | NOT_STARTED | - |
 | SCI-T025 | SCI-R025 | SCI-WP04 | NOT_STARTED | - |
@@ -162,6 +162,15 @@ Every test is prospective (`SPECIFIED_NOT_EXECUTED` in the crosswalk). Prior inv
 | SCI-T062 | SCI-R062 | SCI-WP12 | NOT_STARTED | - |
 | SCI-T063 | SCI-R063 | SCI-WP12 | NOT_STARTED | - |
 | SCI-T064 | SCI-R064 | SCI-WP12 | NOT_STARTED | - |
+
+## SCI-WP03 evidence
+
+Slice 1, branch `feat/sci-wp03-domain-slice1` (base `origin/main` `793733226`). Pure domain only: `src/my_pa/domain/sci_situations/` (identity, fence, idempotency, revision, disposition). Technical unit status only; nothing is migrated, stored, served, enabled, granted or deployed, and no source readiness or utility is claimed.
+
+- Unit tests: `tests/unit/test_sci_situations_identity.py`, `tests/unit/test_sci_situations_fence.py`, `tests/unit/test_sci_situations_revision.py`, `tests/unit/test_sci_situations_disposition.py`.
+- Architecture guard: `tests/architecture/test_sci_situations_scope.py` (purity, allowed imports, planted controls).
+- Prove-red: each guarded rule was mutated in place and observed red, then restored byte-identical (recorded in the WP03 slice report).
+- Not covered by this slice: R015 to R017 (relation semantics, epistemic promotion, authority boundaries beyond the disposition record) stay `NOT_STARTED`.
 
 ## Corrected AR-L mappings (SCI-SR-F006)
 

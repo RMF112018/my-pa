@@ -1316,6 +1316,15 @@ class Settings(StrictModel):
     pdi_semantic_max_chars: int = Field(default=2_000_000, ge=10_000, le=100_000_000)
     #: `MY_PA_PDI_SEMANTIC_MAX_SECONDS`: one pass's wall-clock budget.
     pdi_semantic_max_seconds: int = Field(default=120, ge=10, le=3600)
+    #: WP-PDI-6: project documents in unified retrieval, context and meeting prep,
+    #: env `MY_PA_PDI_CONTEXT_ENABLED`. Default off. On: `knowledge.semantic_search`
+    #: serves the opt-in `project_document_passage` kind, `context.prepare` the
+    #: opt-in `project_document` plane, `prep.plan.read` adds a `project_documents`
+    #: section, and `prep.run.submit` accepts `project_document` evidence refs. All
+    #: through the existing `project_documents.*` reads and the caller's own grants.
+    #: Off, each of them answers exactly as before. Needs no local model (lexical
+    #: first; semantic only where `MY_PA_PDI_SEMANTIC_ENABLED` already serves).
+    pdi_context_enabled: bool = False
     #: WP-PDI-5: the document family and relation pass, env `MY_PA_PDI_RELATIONS_ENABLED`.
     #: Default off. On, the `cycles` plane derives each registered project's families
     #: and typed relations (no model, no native record write). The two reads

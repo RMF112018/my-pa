@@ -1888,6 +1888,8 @@ def build_gateway_runtime(
             pdi_semantic_enabled=pdi_semantic_composed(
                 settings, restricted=data_engine is not None
             ),
+            # WP-PDI-6: project documents in semantic search, context and prep.
+            pdi_context_enabled=settings.pdi_context_enabled,
             semantic_index=(
                 index_reader(work_engine)
                 if settings.local_model_enabled and data_engine is None

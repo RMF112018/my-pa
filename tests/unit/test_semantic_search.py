@@ -23,6 +23,7 @@ from my_pa.application.errors import (
 )
 from my_pa.application.semantic_search import (
     MAX_LIMIT,
+    REQUESTABLE_KINDS,
     SEARCHABLE_KINDS,
     SNIPPET_CHARS,
     SOURCE_KIND_READS,
@@ -118,7 +119,8 @@ def test_a_standup_item_is_searchable_only_with_the_pack_read() -> None:
     assert K.STANDUP_ITEM in SEARCHABLE_KINDS
     enum = SemanticSearch.mcp_payload_properties["source_kinds"]["items"]["enum"]  # type: ignore[index]
     assert "standup_item" in enum
-    assert enum == [kind.value for kind in SEARCHABLE_KINDS]
+    # WP-PDI-6: the published enum is every searchable kind, then the opt-in kinds.
+    assert enum == [kind.value for kind in REQUESTABLE_KINDS]
     search = (Capability.KNOWLEDGE_SEMANTIC_SEARCH, Purpose.SEMANTIC_SEARCH_READ)
     bare = admit_kinds([K.STANDUP_ITEM], served=ALL_SERVED, grants=frozenset({search}), remote=True)
     assert bare.searched == ()
@@ -225,8 +227,9 @@ def test_a_bad_field_is_invalid_request_naming_it(
 def test_an_unknown_kind_lists_the_vocabulary() -> None:
     with pytest.raises(InvalidRequestError) as raised:
         _request(source_kinds=("mail",))
+    # WP-PDI-6: the opt-in passage kind is requestable (last), never a default.
     assert raised.value.allowed_values[SafeDetail.SOURCE_KINDS] == tuple(
-        kind.value for kind in SemanticSourceKind if kind is not K.PROJECT_DOCUMENT_PASSAGE
+        kind.value for kind in REQUESTABLE_KINDS
     )
 
 

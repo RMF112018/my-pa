@@ -8,6 +8,7 @@ the fake raises `KeyError` when an enrollment was not staged.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Final
 
@@ -38,6 +39,7 @@ from my_pa.domain.context.prepared import (
     EvidenceLifecycle,
     PreparedContextError,
     PreparedContextEvidence,
+    ProjectDocumentEvidenceRef,
     SelectionReasonCode,
     SourceAuthorityClass,
 )
@@ -61,8 +63,10 @@ __all__ = [
     "KNOWLEDGE_ASSERTION_CONTEXT_GRANT",
     "KNOWLEDGE_ASSERTION_CONTEXT_LIMIT",
     "PlaneGather",
+    "ProjectDocumentGather",
     "eligible_planes",
     "knowledge_assertion_plane_admitted",
+    "project_document_plane",
     "search_plane",
     "searchable_planes",
 ]
@@ -84,6 +88,11 @@ _PLANE_GRANT_CAPABILITIES: Final[dict[ContextPlane, frozenset[Capability]]] = {
         {Capability.DOCUMENTS_LIST, Capability.DOCUMENTS_READ}
     ),
     ContextPlane.RELATIONSHIP: frozenset(),
+    # WP-PDI-6: `ContextPlane.PROJECT_DOCUMENT` is deliberately absent. It is
+    # opt-in (never in `eligible_planes`, so this map is never consulted for
+    # it); it is admitted by the caller's own `project_documents.search` /
+    # `project_documents.content.search` grants (`ApplicationService._pdi_access`,
+    # `project_document_plane`), else it answers `not_admitted`.
 }
 
 #: KLP-WP-06 (KLP-AC-055): the one (capability, purpose) pair that admits the
@@ -1052,3 +1061,187 @@ def _search_knowledge_assertions(
         coverage=[ContextCoverage(plane=ContextPlane.KNOWLEDGE_ASSERTION, state=state)],
         incomplete=truncated,
     )
+
+
+# --- WP-PDI-6: the opt-in project document plane -------------------------------------
+
+#: Gathers one project's document evidence for one query: `(project_id, query)`
+#: to `application.project_document_context.gather_project_evidence`'s answer.
+type ProjectDocumentGather = Callable[[str, str], Mapping[str, object]]
+
+#: Query explanations that mean the plane's answer is not complete.
+_PDI_INCOMPLETE: Final = frozenset(
+    {"partial_coverage", "stale", "publication_absent", "not_admitted", "permission_unavailable"}
+)
+#: The metadata item's text prefix: it was never read.
+PDI_METADATA_TEXT: Final = "Catalog metadata only, content not read: "
+
+
+def _project_scope(subject_hints: tuple[str, ...]) -> list[str]:
+    found: list[str] = []
+    for hint in subject_hints:
+        try:
+            kind, _suffix = parse_identifier(hint)
+        except InvalidIdentifierError:
+            continue
+        if kind is IdKind.PROJECT and hint not in found:
+            found.append(hint)
+    return found
+
+
+def _pdi_not_admitted() -> PlaneGather:
+    plane = ContextPlane.PROJECT_DOCUMENT
+    return PlaneGather(
+        plane=plane,
+        coverage=[ContextCoverage(plane=plane, state=CoverageState.NOT_ADMITTED)],
+        unavailable=True,
+        attempted=False,
+    )
+
+
+def _pdi_item(
+    principal_id: str, project_id: str, entry: Mapping[str, object]
+) -> PreparedContextEvidence | None:
+    ref = entry.get("ref")
+    if not isinstance(ref, Mapping):
+        return None
+    passage = entry.get("content") == "read_passage"
+    retrieval = str(entry.get("retrieval") or "lexical")
+    try:
+        document = ProjectDocumentEvidenceRef(
+            project_id=project_id,
+            drive_id=str(ref.get("drive_id")),
+            item_id=str(ref.get("item_id")),
+            source_etag=str(ref.get("source_etag")),
+            evidence_kind=str(entry.get("evidence_kind")),
+            version_key=_opt_str(ref.get("version_key")) if passage else None,
+            locator=_opt_str(ref.get("locator")) if passage else None,
+            ordinal=ref.get("ordinal") if passage and isinstance(ref.get("ordinal"), int) else None,
+            citation=_opt_str(entry.get("citation")),
+            retrieval=retrieval if retrieval in ("lexical", "hybrid", "semantic") else "lexical",
+        )
+    except PreparedContextError:
+        return None
+    if passage:
+        text = _excerpt(str(entry.get("excerpt") or ""))
+        reasons = (
+            (SelectionReasonCode.SEMANTIC_MATCH,)
+            if retrieval == "semantic"
+            else (SelectionReasonCode.LEXICAL_STRONG,)
+        )
+    else:
+        label = " ".join(
+            part
+            for part in (
+                _opt_str(entry.get("name")),
+                f"({entry.get('library')})" if entry.get("library") else None,
+                _opt_str(entry.get("path")),
+            )
+            if part
+        )
+        text = (PDI_METADATA_TEXT + label)[:MAX_EXCERPT_CHARACTERS].rstrip()
+        reasons = (SelectionReasonCode.LEXICAL_MODERATE,)
+    if not text:
+        return None
+    return PreparedContextEvidence(
+        reference_id=document.reference_id(),
+        principal_id=principal_id,
+        plane=ContextPlane.PROJECT_DOCUMENT,
+        authority_class=SourceAuthorityClass.PROJECT_DOCUMENT_CAPTURE,
+        lifecycle=EvidenceLifecycle.SOURCE_EVIDENCE,
+        text=text,
+        classification=Classification.PRIVATE_LOCAL,
+        reason_codes=reasons,
+        project_document=document,
+    )
+
+
+def _opt_str(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def project_document_plane(
+    gather: ProjectDocumentGather | None,
+    *,
+    authorization: Authorization,
+    query: SearchQuery,
+    subject_hints: tuple[str, ...],
+) -> tuple[PlaneGather, Mapping[str, object] | None]:
+    """WP-PDI-6: one project's documents, or `not_admitted` (a safe status).
+
+    The plane needs the composition (`MY_PA_PDI_CONTEXT_ENABLED`), the caller's
+    own PDI read grants and exactly one Project in `subject_hints` (explicit
+    project scope); a project that is not the caller's, or not registered,
+    answers `not_admitted` like any other refusal. Returns the gather and the
+    plane's summary (relations, conflicts, changes, coverage), or `None`.
+    """
+    projects = _project_scope(subject_hints)
+    if gather is None or len(projects) != 1:
+        return _pdi_not_admitted(), None
+    project_id = projects[0]
+    answer = gather(project_id, query.text)
+    state = answer.get("state")
+    plane = ContextPlane.PROJECT_DOCUMENT
+    if state in {"unavailable", "internal_fault"}:
+        # F7: the gather failed (its savepoint rolled back): this plane only is
+        # unavailable, as any other plane's fault; the other planes are kept.
+        return PlaneGather(
+            plane=plane,
+            coverage=[ContextCoverage(plane=plane, state=CoverageState.UNAVAILABLE)],
+            unavailable=True,
+            internal_fault=state == "internal_fault",
+        ), None
+    if state != "searched":
+        return _pdi_not_admitted(), None
+    evidence = [
+        item
+        for entry in _pdi_items(answer.get("evidence"))
+        if isinstance(entry, Mapping)
+        and (item := _pdi_item(authorization.principal.principal_id, project_id, entry)) is not None
+    ]
+    explanations = {
+        str(row.get(key))
+        for row in _pdi_items(answer.get("queries"))
+        if isinstance(row, Mapping)
+        for key in ("metadata_explanation", "passage_explanation")
+        if row.get(key) is not None
+    }
+    counts = answer.get("counts")
+    truncated = isinstance(counts, Mapping) and bool(counts.get("truncated"))
+    incomplete = bool(explanations & _PDI_INCOMPLETE) or truncated
+    gathered = PlaneGather(
+        plane=plane,
+        evidence=evidence,
+        coverage=[
+            ContextCoverage(
+                plane=plane,
+                state=CoverageState.INCOMPLETE if incomplete else CoverageState.SEARCHED_COMPLETE,
+                limitations=(ContextLimitationCode.RESULT_TRUNCATED,) if truncated else (),
+            )
+        ],
+        incomplete=incomplete,
+    )
+    summary = {
+        key: answer.get(key)
+        for key in (
+            "rule",
+            "project_id",
+            "project_number",
+            "state",
+            "publications",
+            "retrieval",
+            "counts",
+            "budget",
+            "relations",
+            "changes",
+            "authority",
+        )
+    }
+    summary["query_explanations"] = sorted(explanations)
+    summary["classification"] = Classification.PRIVATE_LOCAL.value
+    summary["cloud_eligible"] = False
+    return gathered, summary
+
+
+def _pdi_items(value: object) -> list[object]:
+    return list(value) if isinstance(value, list | tuple) else []

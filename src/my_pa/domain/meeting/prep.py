@@ -14,6 +14,10 @@ a re-submission renders what the first did.
 caller's own partition before anything is stored (AC2.1). A SharePoint ref is
 stored exactly as reported (an `https` URL, the drive item id, title, last
 modified instant and the plan query that found it) and never fetched (D-4).
+WP-PDI-6: a `project_document` ref names one captured version of a registered
+Project's document (project, drive, item, source eTag, and optionally the
+passage locator); the application proves it is the caller's project's exact
+current version before anything is stored, and renders it by its PDI citation.
 
 **The brief (`prep_render_v2`, cited in `prep_render_v3`).** A client may also
 send `brief_markdown`, the formatted, cited brief it wrote (1..300,000 code
@@ -55,6 +59,8 @@ __all__ = [
     "MAX_ITEM_RATIONALE_CHARACTERS",
     "MAX_ITEM_TITLE_CHARACTERS",
     "MAX_PREP_ITEMS",
+    "MAX_PROJECT_DOCUMENT_ID_CHARACTERS",
+    "MAX_PROJECT_DOCUMENT_LOCATOR_CHARACTERS",
     "MAX_RUNS_READ",
     "MAX_SHAREPOINT_QUERY_ID_CHARACTERS",
     "MAX_SHAREPOINT_TITLE_CHARACTERS",
@@ -70,6 +76,7 @@ __all__ = [
     "PrepItemKind",
     "PrepPlatform",
     "PrepRunRequest",
+    "document_citation_key",
     "parse_client_platforms",
     "platform_of_client",
     "render_prep_markdown",
@@ -98,6 +105,9 @@ MAX_SHAREPOINT_URL_CHARACTERS: Final = 2048
 MAX_SHAREPOINT_TITLE_CHARACTERS: Final = 500
 MAX_SHAREPOINT_DRIVE_ITEM_ID_CHARACTERS: Final = 256
 MAX_SHAREPOINT_QUERY_ID_CHARACTERS: Final = 64
+#: WP-PDI-6: a project document ref's drive, item and eTag, and its locator.
+MAX_PROJECT_DOCUMENT_ID_CHARACTERS: Final = 512
+MAX_PROJECT_DOCUMENT_LOCATOR_CHARACTERS: Final = 300
 #: `prep.run.read` answers at most this many runs, newest first.
 MAX_RUNS_READ: Final = 20
 
@@ -131,6 +141,8 @@ class EvidenceKind(StrEnum):
     KNOWLEDGE_ASSERTION = "knowledge_assertion"
     PROJECT_REPORT = "project_report"
     SHAREPOINT = "sharepoint"
+    #: WP-PDI-6: one captured version of a registered Project's document.
+    PROJECT_DOCUMENT = "project_document"
 
 
 #: Each my-pa evidence kind and the opaque identifier kind its `record_id` has.
@@ -261,6 +273,10 @@ class EvidenceRef:
     title: str | None = None
     last_modified: datetime | None = None
     query_id: str | None = None
+    project_id: str | None = None
+    source_etag: str | None = None
+    locator: str | None = None
+    drive_id: str | None = None
 
     @classmethod
     def build(cls, raw: object) -> EvidenceRef:
@@ -271,6 +287,8 @@ class EvidenceRef:
             kind = EvidenceKind(str(raw.get("kind")))
         except ValueError:
             raise PrepInvalidError(PrepField.EVIDENCE_KIND) from None
+        if kind is EvidenceKind.PROJECT_DOCUMENT:
+            return cls._project_document(raw)
         if kind is not EvidenceKind.SHAREPOINT:
             if set(raw) - {"kind", "record_id"}:
                 raise PrepInvalidError(PrepField.EVIDENCE)
@@ -319,8 +337,54 @@ class EvidenceRef:
             query_id=query_id,
         )
 
+    @classmethod
+    def _project_document(cls, raw: Mapping[object, object]) -> EvidenceRef:
+        """WP-PDI-6: `{kind, project_id, drive_id, item_id, source_etag, locator?}`."""
+        allowed = {"kind", "project_id", "drive_id", "item_id", "source_etag", "locator"}
+        if set(raw) - allowed:
+            raise PrepInvalidError(PrepField.EVIDENCE)
+        project_id = _opaque(raw.get("project_id"), IdKind.PROJECT, PrepField.EVIDENCE_ID)
+        drive_id = _line(
+            raw.get("drive_id"), PrepField.EVIDENCE, MAX_PROJECT_DOCUMENT_ID_CHARACTERS
+        )
+        item_id = _line(raw.get("item_id"), PrepField.EVIDENCE, MAX_PROJECT_DOCUMENT_ID_CHARACTERS)
+        etag = _line(raw.get("source_etag"), PrepField.EVIDENCE, MAX_PROJECT_DOCUMENT_ID_CHARACTERS)
+        locator = raw.get("locator")
+        if locator is not None:
+            locator = _line(locator, PrepField.EVIDENCE, MAX_PROJECT_DOCUMENT_LOCATOR_CHARACTERS)
+        return cls(
+            kind=EvidenceKind.PROJECT_DOCUMENT,
+            project_id=project_id,
+            drive_id=drive_id,
+            drive_item_id=item_id,
+            source_etag=etag,
+            locator=locator,
+        )
+
+    def document_version(self) -> tuple[str, str, str, str] | None:
+        """WP-PDI-6: `(project, drive, item, eTag)` of a project document ref, else `None`."""
+        if self.kind is not EvidenceKind.PROJECT_DOCUMENT:
+            return None
+        return (
+            str(self.project_id),
+            str(self.drive_id),
+            str(self.drive_item_id),
+            str(self.source_etag),
+        )
+
     def document(self) -> dict[str, object]:
         """The canonical JSON object of this ref (absent fields omitted)."""
+        if self.kind is EvidenceKind.PROJECT_DOCUMENT:
+            found: dict[str, object] = {
+                "kind": self.kind.value,
+                "project_id": self.project_id,
+                "drive_id": self.drive_id,
+                "item_id": self.drive_item_id,
+                "source_etag": self.source_etag,
+            }
+            if self.locator is not None:
+                found["locator"] = self.locator
+            return found
         if self.kind is not EvidenceKind.SHAREPOINT:
             return {"kind": self.kind.value, "record_id": self.record_id}
         document: dict[str, object] = {"kind": self.kind.value, "url": self.url}
@@ -469,6 +533,16 @@ class PrepRunRequest:
         )
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
+    def document_refs(self) -> tuple[tuple[str, str, str, str, str | None], ...]:
+        """WP-PDI-6: every cited `(project, drive, item, eTag, locator)`, each once, sorted."""
+        found = {
+            (*version, ref.locator)
+            for item in self.items
+            for ref in item.evidence
+            if (version := ref.document_version()) is not None
+        }
+        return tuple(sorted(found, key=lambda ref: (*ref[:4], ref[4] or "")))
+
     def record_ids(self) -> dict[EvidenceKind, tuple[str, ...]]:
         """Every my-pa record id the manifest cites, by kind, each once, sorted."""
         found: dict[EvidenceKind, set[str]] = {}
@@ -496,7 +570,19 @@ def _flat(text: str) -> str:
     return _WHITESPACE.sub(" ", text).strip()
 
 
+def document_citation_key(version: tuple[str, str, str, str]) -> str:
+    """WP-PDI-6: the `citations` key a project document ref is rendered by."""
+    return "project_document:" + "\x1f".join(version)
+
+
 def _evidence_line(ref: EvidenceRef, citations: Mapping[str, str]) -> str:
+    version = ref.document_version()
+    if version is not None:
+        # WP-PDI-6: the PDI citation (a captured version, never a live read).
+        cited = citations.get(document_citation_key(version))
+        where = f" at {_flat(ref.locator)}" if ref.locator is not None else ""
+        label = cited if cited else "project document"
+        return f"{ref.kind.value} {label}{where} (captured version)"
     if ref.kind is not EvidenceKind.SHAREPOINT:
         # WP-CITE: a record is shown by its citation, never its bare id; one the
         # caller could not resolve is named by its kind alone.

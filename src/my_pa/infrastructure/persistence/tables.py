@@ -10143,6 +10143,9 @@ context_run_items = Table(
     # so lag the database's frozen literals by exactly the schema-ahead gap of
     # `tests/schema/knowledge_schema_ahead_contract.py` until KLP-WP-06.
     Column("knowledge_assertion_id", Text),
+    # WP-PDI-6: the cited project document version (ids as canonical JSON, never
+    # text), added by `e2a7c4f9b1d6`.
+    Column("project_document_ref", Text),
     PrimaryKeyConstraint(
         "context_manifest_id", "position", name="one_item_per_context_run_position"
     ),
@@ -10191,6 +10194,20 @@ context_run_items = Table(
         "'product_owned_knowledge_assertion' OR (source_id IS NULL AND knowledge_id IS NULL AND "
         "capture_id IS NULL AND product_id IS NULL AND managed_document_id IS NULL))",
         name="context_run_item_knowledge_assertion_identity",
+    ),
+    CheckConstraint(
+        "project_document_ref IS NULL OR length(project_document_ref) BETWEEN 1 AND 2048",
+        name="context_run_item_project_document_ref_is_bounded",
+    ),
+    CheckConstraint(
+        "((plane = 'project_document') = (authority_class = 'project_document_capture')) "
+        "AND ((authority_class = 'project_document_capture') = (project_document_ref IS NOT "
+        "NULL)) AND (authority_class <> 'project_document_capture' OR (source_id IS NULL AND "
+        "source_object_id IS NULL AND source_version_id IS NULL AND knowledge_id IS NULL AND "
+        "capture_id IS NULL AND capture_version_id IS NULL AND product_id IS NULL AND "
+        "managed_document_id IS NULL AND managed_document_version_id IS NULL AND "
+        "knowledge_assertion_id IS NULL))",
+        name="context_run_item_project_document_identity",
     ),
     Index("context_run_items_by_principal", "principal_id"),
     Index(

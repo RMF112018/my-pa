@@ -19,6 +19,22 @@ naming it is `invalid_request`, and an unfiltered search never reaches it.
 `standup_item` (indexed since WP-SUS-1) became searchable with WP-SUS-2, governed by
 `standup_signals.pack`.
 
+**Opt-in kinds (WP-PDI-6, PLAT-15).** `OPT_IN_KIND_READS` names kinds a request
+must name explicitly in `source_kinds`, with a `project_id`: an unfiltered
+search never reaches them, so a caller that does not ask sees exactly the
+answer it saw before. `project_document_passage` is the first: the current
+captured passages of the project's registered documents, governed by
+`project_documents.content_search` and served only while
+`MY_PA_PDI_CONTEXT_ENABLED` is on (else `not_served`). Its hits do not come from
+the shared `nearest` scan: the service answers them through the PDI passage
+read (`project_documents.content_search`, `semantic` mode), which applies the
+project scope, withholding and exact current-version guard to the corpus
+before any chunk is scored, and returns the stored passage at its own locator.
+They merge into `hits` by cosine. When that project's semantic index cannot
+score (switch, readiness, model), no PDI hit is presented as semantic: labelled
+lexical matches are listed apart in `project_document_fallback_hits`, and the
+`project_document` block names the reason.
+
 **The entity filter (WP-ELR-2a).** `entity_ids` (1 to `MAX_ENTITY_IDS` entity
 ids) keeps only sources that the derived link table (`source_entity_links`,
 WP-ELR-1) links, for the same Principal, to *any* of them under one of
@@ -64,7 +80,7 @@ import hashlib
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from types import MappingProxyType
 from typing import Final, Protocol
@@ -92,12 +108,15 @@ __all__ = [
     "MAX_ENTITY_IDS",
     "MAX_LIMIT",
     "MAX_QUERY_CHARS",
+    "OPT_IN_KIND_READS",
+    "REQUESTABLE_KINDS",
     "SEARCHABLE_KINDS",
     "SEMANTIC_SEARCH_TRUST_BASIS",
     "SNIPPET_CHARS",
     "SOURCE_KIND_READS",
     "ExclusionReason",
     "KindAdmission",
+    "PassageAnswer",
     "PreparedQuery",
     "SemanticIndex",
     "SemanticSearchRequest",
@@ -156,6 +175,18 @@ SOURCE_KIND_READS: Final[Mapping[SemanticSourceKind, Capability]] = MappingProxy
 #: The kinds a request may name and an unfiltered search considers, in enum order.
 SEARCHABLE_KINDS: Final = tuple(kind for kind in SemanticSourceKind if kind in SOURCE_KIND_READS)
 
+#: WP-PDI-6: kinds searched only when a request names them (with a `project_id`),
+#: and the read that governs each. Never in an unfiltered search.
+OPT_IN_KIND_READS: Final[Mapping[SemanticSourceKind, Capability]] = MappingProxyType(
+    {SemanticSourceKind.PROJECT_DOCUMENT_PASSAGE: Capability.PROJECT_DOCUMENTS_CONTENT_SEARCH}
+)
+
+#: Every kind a request may name: the searchable kinds, then the opt-in kinds.
+REQUESTABLE_KINDS: Final = (
+    *SEARCHABLE_KINDS,
+    *(kind for kind in SemanticSourceKind if kind in OPT_IN_KIND_READS),
+)
+
 type Grants = frozenset[tuple[Capability, Purpose | None]]
 
 
@@ -186,17 +217,21 @@ def admit_kinds(
     served: frozenset[Capability],
     grants: Grants | None,
     remote: bool,
+    opt_in_served: bool = False,
 ) -> KindAdmission:
     """Split the requested kinds (all, when `None`) into searched and excluded.
 
     `grants` is the caller's grant set (`None`: local, every served read); `remote`
-    with no grant set admits nothing.
+    with no grant set admits nothing. An opt-in kind (`OPT_IN_KIND_READS`) is
+    never in the `None` default and is `not_served` unless `opt_in_served`.
     """
     kinds = SEARCHABLE_KINDS if requested is None else tuple(dict.fromkeys(requested))
     searched: list[SemanticSourceKind] = []
     excluded: list[tuple[SemanticSourceKind, str]] = []
     for kind in kinds:
         read = SOURCE_KIND_READS.get(kind)
+        if kind in OPT_IN_KIND_READS:
+            read = OPT_IN_KIND_READS[kind] if opt_in_served else None
         if kind not in INDEXED_KINDS:
             excluded.append((kind, ExclusionReason.NOT_INDEXED))
         elif read is None or read not in served:
@@ -285,13 +320,16 @@ class SemanticSearchRequest:
                 raise InvalidRequestError(SafeDetail.SOURCE_KINDS)
             if any(not isinstance(kind, str) for kind in source_kinds):
                 raise InvalidRequestError(SafeDetail.SOURCE_KINDS)
-            allowed = {kind.value: kind for kind in SEARCHABLE_KINDS}
+            allowed = {kind.value: kind for kind in REQUESTABLE_KINDS}
             if any(str(kind) not in allowed for kind in source_kinds):
                 raise InvalidRequestError(
                     SafeDetail.SOURCE_KINDS,
                     allowed_values={SafeDetail.SOURCE_KINDS: tuple(allowed)},
                 )
             kinds = tuple(allowed[str(kind)] for kind in source_kinds)
+            if project_id is None and any(kind in OPT_IN_KIND_READS for kind in kinds):
+                # WP-PDI-6: an opt-in project kind is searched in one named project only.
+                raise InvalidRequestError(SafeDetail.PROJECT_ID)
         # Transports hand over untyped JSON, so the checks run on `object`.
         raw_project: object = project_id
         if raw_project is not None and (not isinstance(raw_project, str) or not raw_project):
@@ -548,6 +586,7 @@ def semantic_search(
     index: Callable[[], AbstractContextManager[SemanticIndex]] | None,
     remote: bool,
     prepared: PreparedQuery | None = None,
+    project_documents: PassageSearch | None = None,
 ) -> dict[str, object]:
     """The answer: best chunk per source, ordered by score, and what was searched.
 
@@ -555,6 +594,11 @@ def semantic_search(
     model or the index is not composed or the model cannot answer. With an entity
     filter, kinds that carry no links are excluded as `not_linkable` and the
     answer names the filter (`entity_filter`); without one it is unchanged.
+
+    WP-PDI-6: an admitted opt-in `project_document_passage` is answered by
+    `project_documents` (module doc), never by `nearest`; a search of only that
+    kind needs no shared index and falls back to labelled lexical matches when
+    its model or index cannot score. Without it the answer is unchanged.
     """
     filtered = request.entity_ids is not None
     if filtered:
@@ -575,6 +619,20 @@ def semantic_search(
         }
     if not admission.searched:
         return payload
+    opted = [kind for kind in admission.searched if kind in OPT_IN_KIND_READS]
+    if opted:
+        return _with_project_documents(
+            payload,
+            request,
+            principal_id=principal_id,
+            admission=admission,
+            model=model,
+            embed_model=embed_model,
+            index=index,
+            remote=remote,
+            prepared=prepared,
+            project_documents=project_documents,
+        )
     if model is None or index is None:
         raise _unavailable()
     if prepared is not None and prepared.for_query == request.query:
@@ -620,4 +678,78 @@ def semantic_search(
     fresh = [hit for hit in hits if _key(hit) in snippets]
     payload["hits"] = [_hit_payload(hit, snippets[_key(hit)]) for hit in fresh[: request.limit]]
     payload["stale_dropped"] = len(hits) - len(fresh)
+    return payload
+
+
+@dataclass(frozen=True, slots=True)
+class PassageAnswer:
+    """WP-PDI-6: the opt-in project document passages' part of one answer.
+
+    `hits` are semantically scored (each with a cosine `score`), `fallback_hits`
+    labelled lexical matches (no score) when semantic scoring could not serve,
+    and `block` the `project_document` status block.
+    """
+
+    hits: tuple[dict[str, object], ...]
+    fallback_hits: tuple[dict[str, object], ...]
+    block: dict[str, object]
+
+
+#: Answers the opt-in passages: the request, and the query vector (or `None`).
+type PassageSearch = Callable[[SemanticSearchRequest, tuple[float, ...] | None], PassageAnswer]
+
+
+def _with_project_documents(
+    payload: dict[str, object],
+    request: SemanticSearchRequest,
+    *,
+    principal_id: str,
+    admission: KindAdmission,
+    model: LocalModelPort | None,
+    embed_model: str,
+    index: Callable[[], AbstractContextManager[SemanticIndex]] | None,
+    remote: bool,
+    prepared: PreparedQuery | None,
+    project_documents: PassageSearch | None,
+) -> dict[str, object]:
+    """The answer when an opt-in kind is searched (`semantic_search` doc)."""
+    shared = tuple(kind for kind in admission.searched if kind not in OPT_IN_KIND_READS)
+    vector: tuple[float, ...] | None = None
+    if prepared is not None and prepared.for_query == request.query:
+        vector = prepared.vector
+    elif model is not None:
+        try:
+            vector = _embed_query(model, request.query)
+        except UnavailableError:
+            vector = None
+    hits: list[dict[str, object]] = []
+    if shared:
+        if model is None or index is None or vector is None:
+            raise _unavailable()
+        shared_answer = semantic_search(
+            replace(request, source_kinds=shared),
+            principal_id=principal_id,
+            admission=KindAdmission(searched=shared, excluded=()),
+            model=model,
+            embed_model=embed_model,
+            index=index,
+            remote=remote,
+            prepared=PreparedQuery(request.query, vector),
+        )
+        found = shared_answer["hits"]
+        if isinstance(found, list):
+            hits.extend(found)
+        payload["stale_dropped"] = shared_answer["stale_dropped"]
+    if project_documents is None:
+        answer = PassageAnswer(hits=(), fallback_hits=(), block={"state": "not_composed"})
+    else:
+        answer = project_documents(request, vector)
+    hits.extend(answer.hits)
+    # Stable: equal scores keep the shared index's hits first, then the passages.
+    hits.sort(
+        key=lambda hit: -float(hit["score"]) if isinstance(hit["score"], int | float) else 0.0
+    )
+    payload["hits"] = hits[: request.limit]
+    payload["project_document"] = answer.block
+    payload["project_document_fallback_hits"] = list(answer.fallback_hits)
     return payload

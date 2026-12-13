@@ -16,8 +16,11 @@ and limitation distinction, not a missing-evidence error.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import unicodedata
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -46,6 +49,7 @@ __all__ = [
     "MAX_EVIDENCE_REFERENCE_BYTES",
     "MAX_EXCERPT_CHARACTERS",
     "MAX_METADATA_CHARACTERS",
+    "MAX_PROJECT_DOCUMENT_REF_CHARACTERS",
     "MAX_SUBJECT_HINTS",
     "ContextCoverage",
     "ContextLimitationCode",
@@ -58,6 +62,7 @@ __all__ = [
     "PreparedContext",
     "PreparedContextError",
     "PreparedContextEvidence",
+    "ProjectDocumentEvidenceRef",
     "RetrievalMode",
     "SelectionReasonCode",
     "SourceAuthorityClass",
@@ -131,6 +136,10 @@ class ContextPlane(StrEnum):
     #: KLP-WP-06: accepted, product-owned Knowledge Assertions. Distinct from
     #: extraction `KNOWLEDGE` (enrolled-source evidence), which is unchanged.
     KNOWLEDGE_ASSERTION = "knowledge_assertion"
+    #: WP-PDI-6: a registered project's captured documents (catalog metadata and
+    #: captured passages of exact current versions). Opt-in: searched only when
+    #: `requested_planes` names it, with one project in `subject_hints`.
+    PROJECT_DOCUMENT = "project_document"
 
 
 class RetrievalMode(StrEnum):
@@ -149,6 +158,9 @@ class SourceAuthorityClass(StrEnum):
     PRODUCT_OWNED_RELATIONSHIP = "product_owned_relationship"
     MANAGED_DOCUMENT = "managed_document"
     PRODUCT_OWNED_KNOWLEDGE_ASSERTION = "product_owned_knowledge_assertion"
+    #: WP-PDI-6: a project document as captured by the PDI publications (never a
+    #: live SharePoint read).
+    PROJECT_DOCUMENT_CAPTURE = "project_document_capture"
 
 
 class EvidenceLifecycle(StrEnum):
@@ -230,7 +242,112 @@ _PLANE_AUTHORITY: Final[dict[ContextPlane, SourceAuthorityClass]] = {
     ContextPlane.RELATIONSHIP: SourceAuthorityClass.PRODUCT_OWNED_RELATIONSHIP,
     ContextPlane.MANAGED_DOCUMENT: SourceAuthorityClass.MANAGED_DOCUMENT,
     ContextPlane.KNOWLEDGE_ASSERTION: SourceAuthorityClass.PRODUCT_OWNED_KNOWLEDGE_ASSERTION,
+    ContextPlane.PROJECT_DOCUMENT: SourceAuthorityClass.PROJECT_DOCUMENT_CAPTURE,
 }
+
+#: WP-PDI-6: the two evidence kinds a project document item may be. Metadata is
+#: never read content: it carries no locator and no version key.
+_PDI_EVIDENCE_KINDS: Final[frozenset[str]] = frozenset(
+    {"indexed_metadata", "source_passage_as_captured"}
+)
+_PDI_VERSION_KEY: Final = re.compile(r"\Av_[0-9a-f]{64}\Z")
+_PDI_TEXT: Final = re.compile(r"\A[^\x00-\x1f\x7f]{1,512}\Z")
+#: The persisted ref's ceiling (`context_run_items.project_document_ref`).
+MAX_PROJECT_DOCUMENT_REF_CHARACTERS: Final = 2048
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectDocumentEvidenceRef:
+    """WP-PDI-6: the exact version (and locator) a project document item cites.
+
+    Ids only, never text. A `source_passage_as_captured` item names its
+    version key, locator and ordinal; an `indexed_metadata` item names none of
+    them (it was not read). Only an exact current version is ever cited.
+    """
+
+    project_id: str
+    drive_id: str
+    item_id: str
+    source_etag: str
+    evidence_kind: str
+    version_key: str | None = None
+    locator: str | None = None
+    ordinal: int | None = None
+    citation: str | None = None
+    retrieval: str = "lexical"
+    current_eligibility: str = "current_exact_version"
+
+    def __post_init__(self) -> None:
+        try:
+            validate_identifier(self.project_id, IdKind.PROJECT)
+        except InvalidIdentifierError as exc:
+            raise PreparedContextError("project_id is not a well-formed identifier") from exc
+        for name in ("drive_id", "item_id", "source_etag"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or _PDI_TEXT.fullmatch(value) is None:
+                raise PreparedContextError(f"{name} is required and bounded")
+        if self.evidence_kind not in _PDI_EVIDENCE_KINDS:
+            raise PreparedContextError("evidence_kind is indexed_metadata or a captured passage")
+        if self.current_eligibility != "current_exact_version":
+            raise PreparedContextError("only an exact current version is cited")
+        passage = self.evidence_kind == "source_passage_as_captured"
+        if passage:
+            if self.version_key is None or _PDI_VERSION_KEY.fullmatch(self.version_key) is None:
+                raise PreparedContextError("a captured passage names its version key")
+            if self.locator is None or _PDI_TEXT.fullmatch(self.locator) is None:
+                raise PreparedContextError("a captured passage names its locator")
+            if isinstance(self.ordinal, bool) or not isinstance(self.ordinal, int):
+                raise PreparedContextError("a captured passage names its ordinal")
+        elif any(value is not None for value in (self.version_key, self.locator, self.ordinal)):
+            raise PreparedContextError("metadata names no version key, locator or ordinal")
+        if self.citation is not None and not 1 <= len(self.citation) <= 2048:
+            raise PreparedContextError("citation is bounded")
+        if self.retrieval not in ("lexical", "hybrid", "semantic"):
+            raise PreparedContextError("retrieval is lexical, hybrid or semantic")
+        if len(self.persisted()) > MAX_PROJECT_DOCUMENT_REF_CHARACTERS:
+            raise PreparedContextError("the project document ref is bounded")
+
+    def to_canonical_dict(self) -> dict[str, object]:
+        return {
+            "project_id": self.project_id,
+            "drive_id": self.drive_id,
+            "item_id": self.item_id,
+            "source_etag": self.source_etag,
+            "version_key": self.version_key,
+            "locator": self.locator,
+            "ordinal": self.ordinal,
+            "evidence_kind": self.evidence_kind,
+            "content": (
+                "read_passage"
+                if self.evidence_kind == "source_passage_as_captured"
+                else "metadata_only"
+            ),
+            "current_eligibility": self.current_eligibility,
+            "retrieval": self.retrieval,
+            "citation": self.citation,
+        }
+
+    def persisted(self) -> str:
+        """The stored ref (`context_run_items.project_document_ref`): ids, never text."""
+        return json.dumps(
+            {
+                "project_id": self.project_id,
+                "drive_id": self.drive_id,
+                "item_id": self.item_id,
+                "source_etag": self.source_etag,
+                "version_key": self.version_key,
+                "locator": self.locator,
+                "ordinal": self.ordinal,
+                "evidence_kind": self.evidence_kind,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+
+    def reference_id(self) -> str:
+        """The item's stable reference: a digest of the persisted ref."""
+        return "pdiref_" + hashlib.sha256(self.persisted().encode("utf-8")).hexdigest()[:40]
 
 
 def validate_conversation_context(value: str) -> str:
@@ -382,6 +499,8 @@ class PreparedContextEvidence:
     knowledge_assertion_id: str | None = None
     limitations: tuple[ContextLimitationCode, ...] = ()
     contradictions: tuple[ContradictionCode, ...] = ()
+    #: WP-PDI-6: the cited document version, only on a project document item.
+    project_document: ProjectDocumentEvidenceRef | None = None
 
     def __post_init__(self) -> None:
         try:
@@ -459,7 +578,28 @@ class PreparedContextEvidence:
     def _validate_identity(self) -> None:
         if self.authority_class is not SourceAuthorityClass.PRODUCT_OWNED_KNOWLEDGE_ASSERTION:
             _absent(self.knowledge_assertion_id, "knowledge_assertion_id")
+        if (
+            self.authority_class is not SourceAuthorityClass.PROJECT_DOCUMENT_CAPTURE
+            and self.project_document is not None
+        ):
+            raise PreparedContextError("project_document cannot be set for this authority class")
         match self.authority_class:
+            case SourceAuthorityClass.PROJECT_DOCUMENT_CAPTURE:
+                # WP-PDI-6: the document version and nothing of another plane.
+                if not isinstance(self.project_document, ProjectDocumentEvidenceRef):
+                    raise PreparedContextError("a project document item names its version")
+                self._absent_source_and_capture()
+                _absent(self.product_id, "product_id")
+                _absent(self.managed_document_id, "managed_document_id")
+                _absent(self.managed_document_version_id, "managed_document_version_id")
+                if self.capture_lifecycle_state is not None:
+                    raise PreparedContextError(
+                        "capture_lifecycle_state cannot be set for this authority class"
+                    )
+                if self.reference_id != self.project_document.reference_id():
+                    raise PreparedContextError(
+                        "a project document item is referenced by its ref digest"
+                    )
             case SourceAuthorityClass.PRODUCT_OWNED_KNOWLEDGE_ASSERTION:
                 # R6 11.5 A6: a `kasr_` and none of the other planes' identities.
                 _required_id(
@@ -548,6 +688,9 @@ class PreparedContextEvidence:
             canonical["knowledge_assertion_id"] = self.knowledge_assertion_id
             canonical["limitations"] = [code.value for code in self.limitations]
             canonical["contradictions"] = [code.value for code in self.contradictions]
+        if self.project_document is not None:
+            # WP-PDI-6: only this plane's items gain the key (others byte-unchanged).
+            canonical["project_document"] = self.project_document.to_canonical_dict()
         return canonical
 
     def _shared_canonical_dict(self) -> dict[str, object]:
@@ -597,6 +740,9 @@ class PreparedContext:
     truncation: ContextTruncation = field(default_factory=ContextTruncation)
     applied_subjects: tuple[str, ...] = ()
     applied_preferences: tuple[str, ...] = ()
+    #: WP-PDI-6: the project document plane's summary (relations, conflicts,
+    #: changes, coverage; ids and citations, never text), only when it was searched.
+    project_document: Mapping[str, object] | None = None
 
     def __post_init__(self) -> None:
         try:
@@ -684,4 +830,10 @@ class PreparedContext:
             "total_items": self.total_items,
             "total_bytes": self.total_bytes,
             "instruction_authority": False,
+            # WP-PDI-6: present only when the plane was searched (else byte-unchanged).
+            **(
+                {}
+                if self.project_document is None
+                else {"project_document": dict(self.project_document)}
+            ),
         }

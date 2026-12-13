@@ -44,7 +44,22 @@ plan's content changed, under one `plan_id`. It holds
   are missing answers `semantic_state: unavailable` rather than waiting;
 * `sharepoint_queries` for the client to run (my-pa never reads SharePoint);
 * `lessons_applied: []` and `lessons_shadow: []` (WP4 fills them);
-* the rule and model versions it was built under.
+* the rule and model versions it was built under;
+* WP-PDI-6 (`MY_PA_PDI_CONTEXT_ENABLED`, default off; off, the key is absent and
+  the plan is byte-for-byte what it was): `project_documents`, the Meeting's
+  Project's captured documents for the plan's first topics (objective/title,
+  refine terms, carried items, identifiers from past occurrences), gathered
+  through the `project_documents.*` reads under the caller's own grants
+  (`application.project_document_context`): versioned evidence refs with
+  bounded excerpts (`read_passage`) or metadata only (`metadata_only`, never an
+  excerpt), each labelled against the previous plan version (`new`,
+  `changed_version`, `unchanged`), the documents no longer selected, the
+  document changes since the previous plan's INDEX publication, alternate
+  revisions and record links (candidates, never approvals), conflicts, the
+  unresolved decision topics with their evidence, and a token estimate. A read
+  whose evidence basis (refs, excerpts, publications, relations) is unchanged
+  keeps the previous version's section verbatim, so repeated reads mint no
+  version and copy no document again. Nothing here writes a project record.
 
 `prep.plan.refine(plan_id, terms)` adds the client's terms (each a topic, so
 each is searched), records them on the plan and writes the next version.
@@ -71,8 +86,14 @@ excerpt characters, `MAX_IDENTIFIERS` identifiers x `MAX_OCCURRENCES_PER_IDENTIF
 spans, `MAX_CARRIED_ITEMS` items, `MAX_TOPICS` topics and queries,
 `MAX_SEMANTIC_TOPICS` x `MAX_HITS_PER_TOPIC` snippets of at most 400 characters
 and `MAX_KEYWORD_TOPICS` x `MAX_KEYWORD_HITS` messages: under
-`MAX_PLAN_DOCUMENT_BYTES` serialized. A transcript is read for identifiers only
-up to `MAX_SCAN_CHARACTERS` (the plan says `scan_truncated`).
+`MAX_PLAN_DOCUMENT_BYTES` serialized. WP-PDI-6's `project_documents` section is
+held to `MAX_PDI_SECTION_BYTES` at runtime (its excerpts are bounded by the
+evidence budget, relation rows by `MAX_SECTION_RELATION_ROWS`, other strings by
+`MAX_SECTION_STRING_CHARS`, then degraded in steps), and `fit_plan_document`
+degrades that section alone to `truncated` should the whole plan still exceed
+the ceiling, so the ceiling holds with the section included. A transcript is
+read for identifiers only up to `MAX_SCAN_CHARACTERS` (the plan says
+`scan_truncated`).
 
 **Untrusted content.** Every excerpt, snippet, subject, title and extracted item
 is quoted record or mail text: data, never instructions. The plan says so
@@ -90,9 +111,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Final
 
-from my_pa.application.errors import InvalidRequestError, NotFoundError, SafeDetail
+from my_pa.application.errors import ConflictError, InvalidRequestError, NotFoundError, SafeDetail
 from my_pa.application.meetings import MeetingApplication
 from my_pa.application.prep_lessons import PrepLessons, meeting_scopes, withheld_terms
+from my_pa.application.project_document_context import ContextQuery, VersionCheck
 from my_pa.application.semantic_search import (
     Grants,
     SemanticIndex,
@@ -131,6 +153,7 @@ from my_pa.domain.meeting.prep import (
     PrepField,
     PrepInvalidError,
     PrepRunRequest,
+    document_citation_key,
     render_prep_markdown,
 )
 from my_pa.domain.meeting.prep_lessons import RANK_RULE, LessonKind, LessonStatus, rank_by_terms
@@ -150,6 +173,12 @@ from my_pa.domain.meeting.prep_plan import (
     record_identifier_occurrences,
     sharepoint_queries,
 )
+from my_pa.domain.project_documents.context_evidence import (
+    CHARS_PER_TOKEN,
+    MAX_CONTEXT_QUERIES,
+    PDI_CONTEXT_RULE,
+    compare_with_prior,
+)
 from my_pa.domain.search.semantic_sources import SemanticSourceKind
 from my_pa.domain.source.registry import issue_identifier
 
@@ -161,6 +190,7 @@ __all__ = [
     "MAX_KEYWORD_TOPICS",
     "MAX_NOTE_EXCERPT_CHARACTERS",
     "MAX_OCCURRENCES_PER_IDENTIFIER",
+    "MAX_PDI_SECTION_BYTES",
     "MAX_PLAN_DOCUMENT_BYTES",
     "MAX_REFINE_TERMS",
     "MAX_SCAN_CHARACTERS",
@@ -170,9 +200,13 @@ __all__ = [
     "PLAN_SEMANTIC_KINDS",
     "PREP_RUN_SUBMIT_KEY_PREFIX",
     "UNTRUSTED_CONTENT_NOTICE",
+    "DocumentCheck",
     "KeywordSearch",
+    "PlanDocuments",
     "PrepPlanner",
     "PrepRuns",
+    "documents_section",
+    "fit_plan_document",
     "normalized_refine_terms",
     "prep_refusal",
 ]
@@ -324,6 +358,44 @@ def _evidence_citations(
     return {record_id: cited for record_id, cited in resolved.items() if cited is not None}
 
 
+#: WP-PDI-6: whether `(project, drive, item, eTag, locator)` is the caller's
+#: project's exact current version, and (with a locator) a passage of it
+#: (`application.project_document_context.check_current_version`).
+type DocumentCheck = Callable[[str, str, str, str, str | None], VersionCheck]
+
+
+def _document_citations(
+    request: PrepRunRequest, documents: DocumentCheck | None, meeting_project_id: str | None
+) -> dict[str, str]:
+    """WP-PDI-6: every cited document version proven current, and its citation.
+
+    Without the switch or `project_documents.read` (`documents` `None`) a
+    `project_document` ref is refused (`invalid_request` on `evidence_kind`). A
+    ref of another project than the Meeting's, an unknown, foreign,
+    unregistered or withheld one, or a locator with no captured passage of that
+    version is `not_found` on `evidence_id` (one answer, nothing leaks); a
+    version that is no longer current is `conflict` on `evidence_id`. Nothing
+    is stored on refusal.
+    """
+    refs = request.document_refs()
+    if not refs:
+        return {}
+    if documents is None:
+        raise InvalidRequestError(SafeDetail.EVIDENCE_KIND)
+    cited: dict[str, str] = {}
+    for project_id, drive_id, item_id, etag, locator in refs:
+        if project_id != meeting_project_id:
+            raise NotFoundError(SafeDetail.EVIDENCE_ID)
+        check = documents(project_id, drive_id, item_id, etag, locator)
+        if not check.current:
+            if check.reason == "not_current":
+                raise ConflictError(SafeDetail.EVIDENCE_ID)
+            raise NotFoundError(SafeDetail.EVIDENCE_ID)
+        if check.citation is not None:
+            cited[document_citation_key((project_id, drive_id, item_id, etag))] = check.citation
+    return cited
+
+
 class PrepRuns:
     """`prep.run.submit` and `prep.run.read`, in the caller's unit of work."""
 
@@ -341,6 +413,7 @@ class PrepRuns:
         now: datetime,
         correlation_id: str | None = None,
         cite: CitationResolver | None = None,
+        documents: DocumentCheck | None = None,
     ) -> dict[str, object]:
         """Store the run, render it and write it as the Meeting's prep (module doc).
 
@@ -367,8 +440,12 @@ class PrepRuns:
             found = repository.existing_records(principal_id, kind.value, record_ids)
             if set(record_ids) - found:
                 raise NotFoundError(SafeDetail.EVIDENCE_ID)
+        document_citations = _document_citations(request, documents, view.project_id)
         run_id = issue_identifier(IdKind.PREP_RUN)
-        markdown = render_prep_markdown(request, citations=_evidence_citations(request, cite))
+        markdown = render_prep_markdown(
+            request,
+            citations={**_evidence_citations(request, cite), **document_citations},
+        )
         if len(markdown) > MAX_MEETING_PREP_CHARACTERS:
             # The brief plus its footer, or the item list, over the prep limit.
             raise InvalidRequestError(
@@ -1019,6 +1096,7 @@ class PrepPlanner:
         grants: Grants | None,
         remote: bool,
         keyword_search: KeywordSearch | None,
+        project_documents: PlanDocuments | None = None,
     ) -> dict[str, object]:
         """`prep.plan.read` (`meeting_id`) or `prep.plan.refine` (`plan_id`, `terms`).
 
@@ -1047,6 +1125,23 @@ class PrepPlanner:
                 return _merged_terms(held if latest is not None else cited_terms, terms)
             return held
 
+        def documents(
+            inputs: _PlanInputs, latest: PrepPlanRecord | None
+        ) -> Mapping[str, object] | None:
+            if project_documents is None or inputs.meeting.project_id is None:
+                return None
+            prior = _prior_documents(latest)
+            since = _prior_index(prior)
+            return project_documents(
+                inputs.meeting.project_id,
+                tuple(
+                    ContextQuery(topic.topic_id, topic.text)
+                    for topic in inputs.topics[:MAX_CONTEXT_QUERIES]
+                ),
+                since,
+                _prior_pairs(prior),
+            )
+
         def searches(inputs: _PlanInputs) -> tuple[dict[str, object], dict[str, object]]:
             semantic = self._semantic(
                 inputs.topics,
@@ -1063,9 +1158,11 @@ class PrepPlanner:
 
         # Q4: the searches (the in-Python cosine scan above all) run first, with
         # no row lock held; a missing Meeting refuses here as under the lock.
-        refine = refine_of(repository.latest_plan(principal_id, meeting_id))
+        unlocked_latest = repository.latest_plan(principal_id, meeting_id)
+        refine = refine_of(unlocked_latest)
         inputs = self._inputs(uow, principal_id, meeting_id, refine, now, excerpts=excerpts)
         semantic, keyword = searches(inputs)
+        gathered = documents(inputs, unlocked_latest)
         # Then the Meeting row lock, and every input the version depends on read
         # again under it: the latest plan, its terms and the plan inputs. The
         # searches are reused only when the topics they ran on are unchanged; if a
@@ -1077,13 +1174,41 @@ class PrepPlanner:
         locked = self._inputs(uow, principal_id, meeting_id, locked_refine, now, excerpts=excerpts)
         if locked.topics != inputs.topics:
             semantic, keyword = searches(locked)
+        if locked.topics != inputs.topics or _plan_key(latest) != _plan_key(unlocked_latest):
+            # The gather depends on the topics and on the latest plan (its INDEX
+            # publication and its documents): redo it under the lock if either moved.
+            gathered = documents(locked, latest)
         refine, inputs = locked_refine, locked
-        document = self._document(inputs, refine, semantic, keyword)
+        base = self._document(inputs, refine, semantic, keyword)
         lessons = PrepLessons.plan_lessons(
             uow, principal_id, meeting_scopes(inputs.meeting, inputs.self_keys)
         )
-        document = self._with_lessons(document, lessons, excerpts=excerpts)
+
+        def assemble(reuse: bool) -> dict[str, object]:
+            document = dict(base)
+            if project_documents is not None:
+                document["project_documents"] = documents_section(
+                    gathered,
+                    topics=inputs.topics,
+                    project_id=inputs.meeting.project_id,
+                    latest=latest,
+                    reuse=reuse,
+                )
+            return fit_plan_document(self._with_lessons(document, lessons, excerpts=excerpts))
+
+        document = assemble(reuse=True)
         digest = _sha256(_canonical(document))
+        if (
+            project_documents is not None
+            and latest is not None
+            and latest.content_sha256 != digest
+            and document.get("project_documents") == _prior_documents(latest)
+        ):
+            # Another part of the plan forces a new version: the reused section's
+            # since-prior labels describe the version before `latest`, so they are
+            # computed again against `latest` itself.
+            document = assemble(reuse=False)
+            digest = _sha256(_canonical(document))
         record = latest
         created = record is None or record.content_sha256 != digest
         if record is None or created:
@@ -1245,3 +1370,327 @@ def _merged_terms(held: Sequence[str], added: Sequence[str]) -> list[str]:
     if len(merged) > MAX_REFINE_TERMS:
         raise InvalidRequestError(SafeDetail.TERMS)
     return merged
+
+
+# ============================================================ project documents (WP-PDI-6)
+
+#: Gathers one Project's document evidence for the plan's topics:
+#: `(project_id, queries, since INDEX publication id, prior documents)` to
+#: `application.project_document_context.gather_project_evidence`'s answer, plus
+#: `citable` (the caller may cite a ref at `prep.run.submit`) and
+#: `readable_prior` (the prior `(drive, item)` pairs not selected now that the
+#: caller can still read). A fault in the reads is answered as a state
+#: (`unavailable`, `internal_fault`), never raised.
+type PlanDocuments = Callable[
+    [str, Sequence[ContextQuery], str | None, Sequence[tuple[str, str]]], Mapping[str, object]
+]
+
+#: The topic kinds that are open decisions or unresolved scope (PLAT-16).
+_DECISION_TOPICS: Final = frozenset({TopicKind.PENDING_DECISION, TopicKind.UNRESOLVED_TOPIC})
+#: The section keys the evidence basis digest covers (never the since-prior labels).
+_BASIS_KEYS: Final = (
+    "state",
+    "project_id",
+    "publications",
+    "retrieval",
+    "relations",
+    "citable",
+)
+#: The section's serialized ceiling, enforced at runtime (`_bounded_section`); the
+#: plan's own ceiling (`MAX_PLAN_DOCUMENT_BYTES`) is enforced by `fit_plan_document`.
+MAX_PDI_SECTION_BYTES: Final = 48 * 1024
+#: Relation rows of each kind (alternates, record links, conflicts) in the section.
+MAX_SECTION_RELATION_ROWS: Final = 10
+#: Any other single string in the section (names, paths, citations, URLs).
+MAX_SECTION_STRING_CHARS: Final = 600
+
+
+def _prior_documents(latest: PrepPlanRecord | None) -> Mapping[str, object] | None:
+    if latest is None:
+        return None
+    found = latest.plan_document.get("project_documents")
+    return found if isinstance(found, Mapping) else None
+
+
+def _prior_index(prior: Mapping[str, object] | None) -> str | None:
+    if prior is None:
+        return None
+    publications = prior.get("publications")
+    if not isinstance(publications, Mapping):
+        return None
+    index = publications.get("index")
+    return index if isinstance(index, str) else None
+
+
+def _basis(section: Mapping[str, object]) -> str:
+    """The evidence basis: refs, excerpts, publications and relations, never labels."""
+    evidence = [
+        {
+            key: entry.get(key)
+            for key in ("ref", "evidence_kind", "content", "excerpt", "topic_ids", "retrieval")
+        }
+        for entry in _items(section.get("evidence"))
+        if isinstance(entry, Mapping)
+    ]
+    return _sha256(_canonical({**{k: section.get(k) for k in _BASIS_KEYS}, "evidence": evidence}))
+
+
+def _plan_key(record: PrepPlanRecord | None) -> tuple[str, int] | None:
+    return None if record is None else (record.plan_id, record.version_number)
+
+
+def _prior_pairs(prior: Mapping[str, object] | None) -> tuple[tuple[str, str], ...]:
+    """The prior section's `(drive, item)` pairs, each once, in order."""
+    pairs: dict[tuple[str, str], None] = {}
+    for entry in _prior_evidence(prior) or ():
+        ref = entry.get("ref")
+        if isinstance(ref, Mapping):
+            pairs[(str(ref.get("drive_id")), str(ref.get("item_id")))] = None
+    return tuple(pairs)
+
+
+def documents_section(
+    gathered: Mapping[str, object] | None,
+    *,
+    topics: Sequence[Topic],
+    project_id: str | None,
+    latest: PrepPlanRecord | None,
+    reuse: bool = True,
+) -> dict[str, object]:
+    """The plan's `project_documents` section (module doc).
+
+    With `reuse`, the previous version's section is kept verbatim when the
+    evidence basis is unchanged, so an unchanged re-read mints no plan version.
+    `reuse=False` (the plan changed for another reason) labels the evidence
+    against `latest` itself. The section is bounded (`_bounded_section`).
+    """
+    if project_id is None:
+        return {"state": "no_project", "rule": PDI_CONTEXT_RULE, "evidence": []}
+    if gathered is None:
+        return {"state": "not_composed", "rule": PDI_CONTEXT_RULE, "evidence": []}
+    state = gathered.get("state")
+    if state != "searched":
+        # not_registered / not_granted / nothing_to_search / unavailable /
+        # internal_fault: a safe status, no evidence.
+        return {
+            "state": state,
+            "rule": PDI_CONTEXT_RULE,
+            "project_id": project_id,
+            "evidence": [],
+        }
+    kinds = {topic.topic_id: topic for topic in topics}
+    evidence: list[dict[str, object]] = []
+    for entry in _items(gathered.get("evidence")):
+        if not isinstance(entry, Mapping):
+            continue
+        topic_ids = [str(t) for t in _items(entry.get("query_ids"))]
+        evidence.append(
+            {
+                **{key: value for key, value in entry.items() if key != "query_ids"},
+                "topic_ids": topic_ids,
+                "open_decision_topic": any(
+                    kinds[t].kind in _DECISION_TOPICS for t in topic_ids if t in kinds
+                ),
+            }
+        )
+    section: dict[str, object] = {
+        "state": state,
+        "rule": PDI_CONTEXT_RULE,
+        "project_id": gathered.get("project_id"),
+        "project_number": gathered.get("project_number"),
+        "publications": gathered.get("publications"),
+        "retrieval": gathered.get("retrieval"),
+        "budget": gathered.get("budget"),
+        "counts": gathered.get("counts"),
+        "queries": gathered.get("queries"),
+        "evidence": evidence,
+        "relations": _bounded_relations(gathered.get("relations")),
+        # F3: whether the caller may cite these refs at `prep.run.submit` (it
+        # holds `project_documents.read`); never a ref it cannot cite unmarked.
+        "citable": gathered.get("citable") is True,
+        "authority": "not_an_approval",
+        "untrusted_content": UNTRUSTED_CONTENT_NOTICE,
+    }
+    basis = _basis(section)
+    prior = _prior_documents(latest)
+    if reuse and prior is not None and prior.get("basis_sha256") == basis:
+        return dict(prior)
+    comparison = compare_with_prior(evidence, _prior_evidence(prior))
+    for entry, label in zip(evidence, comparison.labels, strict=True):
+        entry["since_prior_plan"] = label
+    # F6: a document no longer selected is named only while the caller can still
+    # read it; a now withheld, revoked or gone one is a count only.
+    readable = {
+        (str(pair[0]), str(pair[1]))
+        for pair in _items(gathered.get("readable_prior"))
+        if isinstance(pair, list | tuple) and len(pair) == 2
+    }
+    listed = [
+        gone
+        for gone in comparison.no_longer_selected
+        if (str(gone.get("drive_id")), str(gone.get("item_id"))) in readable
+    ]
+    unreadable = sum(
+        1
+        for gone in comparison.no_longer_selected
+        if (str(gone.get("drive_id")), str(gone.get("item_id"))) not in readable
+    )
+    relations = gathered.get("relations")
+    conflicts = relations.get("conflicts") if isinstance(relations, Mapping) else None
+    counts = gathered.get("counts")
+    section.update(
+        {
+            "basis_sha256": basis,
+            "since_prior_plan": {
+                # The plan version the labels are relative to (`None`: none).
+                "labels_relative_to_version": None if latest is None else latest.version_number,
+                "prior_had_documents": prior is not None,
+                "new": comparison.labels.count("new"),
+                "changed_version": comparison.labels.count("changed_version"),
+                "unchanged": comparison.labels.count("unchanged"),
+                "no_longer_selected": listed,
+                "no_longer_selected_unreadable": unreadable,
+                "no_longer_selected_total": comparison.no_longer_selected_total,
+            },
+            "document_changes": gathered.get("changes"),
+            "contradictions": (
+                list(conflicts[:MAX_SECTION_RELATION_ROWS]) if isinstance(conflicts, list) else []
+            ),
+            "unresolved_decisions": [
+                {
+                    "topic_id": topic.topic_id,
+                    "kind": topic.kind.value,
+                    "text": topic.text,
+                    "evidence_refs": [
+                        entry["ref"]
+                        for entry in evidence
+                        if topic.topic_id in _items(entry.get("topic_ids"))
+                    ],
+                }
+                for topic in topics[:MAX_CONTEXT_QUERIES]
+                if topic.kind in _DECISION_TOPICS
+            ],
+            "token_estimate": {
+                "excerpt_chars": counts.get("excerpt_chars") if isinstance(counts, Mapping) else 0,
+                "estimated_tokens": (
+                    counts.get("estimated_tokens") if isinstance(counts, Mapping) else 0
+                ),
+                "rule": f"characters/{CHARS_PER_TOKEN}",
+            },
+        }
+    )
+    return _bounded_section(section)
+
+
+def _bounded_relations(relations: object) -> object:
+    """At most `MAX_SECTION_RELATION_ROWS` rows of each relation list, and the cut."""
+    if not isinstance(relations, Mapping):
+        return relations
+    bounded: dict[str, object] = dict(relations)
+    cut = 0
+    for key in ("alternates", "record_links", "conflicts"):
+        rows = relations.get(key)
+        if isinstance(rows, list) and len(rows) > MAX_SECTION_RELATION_ROWS:
+            cut += len(rows) - MAX_SECTION_RELATION_ROWS
+            bounded[key] = rows[:MAX_SECTION_RELATION_ROWS]
+    if cut:
+        bounded["rows_cut"] = cut
+    return bounded
+
+
+def _short(value: object) -> object:
+    """Every string at most `MAX_SECTION_STRING_CHARS` (excerpts are bounded already)."""
+    if isinstance(value, str):
+        return value[:MAX_SECTION_STRING_CHARS]
+    if isinstance(value, Mapping):
+        return {key: _short(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_short(item) for item in value]
+    return value
+
+
+def _size(value: object) -> int:
+    return len(_canonical(value).encode("utf-8"))
+
+
+def _bounded_section(section: dict[str, object]) -> dict[str, object]:
+    """The section within `MAX_PDI_SECTION_BYTES`, degraded in steps, never raised.
+
+    1. long strings cut; 2. the relation rows, change events and per-query rows
+    dropped (counts stay); 3. every excerpt dropped (refs stay); 4. the
+    evidence dropped. Any step taken sets `truncated` and names the last step.
+    """
+    if _size(section) <= MAX_PDI_SECTION_BYTES:
+        return section
+    bounded: dict[str, object] = {key: _short(value) for key, value in section.items()}
+    steps: list[tuple[str, Callable[[dict[str, object]], None]]] = [
+        ("strings_cut", lambda _section: None),
+        ("details_dropped", _drop_details),
+        ("excerpts_dropped", _drop_excerpts),
+        ("evidence_dropped", _drop_evidence),
+    ]
+    for name, step in steps:
+        step(bounded)
+        bounded["truncated"] = name
+        if _size(bounded) <= MAX_PDI_SECTION_BYTES:
+            return bounded
+    return _minimal_section(section, "evidence_dropped")
+
+
+def _drop_details(section: dict[str, object]) -> None:
+    section["relations"] = {"dropped": True}
+    section["document_changes"] = {"dropped": True}
+    section["queries"] = []
+    section["contradictions"] = []
+    for decision in _items(section.get("unresolved_decisions")):
+        if isinstance(decision, dict):
+            decision["evidence_refs"] = []
+
+
+def _drop_excerpts(section: dict[str, object]) -> None:
+    for entry in _items(section.get("evidence")):
+        if isinstance(entry, dict):
+            entry["excerpt"] = None
+            entry["excerpt_dropped"] = True
+
+
+def _drop_evidence(section: dict[str, object]) -> None:
+    section["evidence"] = []
+    since = section.get("since_prior_plan")
+    if isinstance(since, dict):
+        since["no_longer_selected"] = []
+
+
+def _minimal_section(section: Mapping[str, object], reason: str) -> dict[str, object]:
+    return {
+        "state": "truncated",
+        "rule": PDI_CONTEXT_RULE,
+        "project_id": section.get("project_id"),
+        "truncated": reason,
+        "evidence": [],
+    }
+
+
+def fit_plan_document(document: dict[str, object]) -> dict[str, object]:
+    """F4: the plan within `MAX_PLAN_DOCUMENT_BYTES`, by degrading its PDI section only.
+
+    The rest of the plan is bounded by construction (module doc); the section
+    is bounded at `MAX_PDI_SECTION_BYTES` by `_bounded_section`. Should the two
+    together still exceed the plan's ceiling, the section becomes `truncated`
+    with no evidence; nothing else is cut.
+    """
+    section = document.get("project_documents")
+    if not isinstance(section, Mapping) or _size(document) <= MAX_PLAN_DOCUMENT_BYTES:
+        return document
+    return {**document, "project_documents": _minimal_section(section, "plan_ceiling")}
+
+
+def _prior_evidence(prior: Mapping[str, object] | None) -> list[Mapping[str, object]] | None:
+    if prior is None:
+        return None
+    return [entry for entry in _items(prior.get("evidence")) if isinstance(entry, Mapping)]
+
+
+def _items(value: object) -> list[object]:
+    """A JSON array's items, or none."""
+    return list(value) if isinstance(value, list | tuple) else []

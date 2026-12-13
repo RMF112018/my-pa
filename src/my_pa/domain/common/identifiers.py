@@ -738,6 +738,15 @@ class IdKind(StrEnum):
     #: collides, none is a prefix of `pdadm` and `pdadm` is a prefix of none.
     #: Appended last: `IdKind` is append-only.
     PROJECT_DOCUMENT_ADMISSION = "pdadm"
+    #: SCI-WP03 slice 2 (ADR-025 decision 4): one derived SCI situation root
+    #: (`sci_situation_roots`), one immutable revision of it
+    #: (`sci_situation_revisions`) and one recorded disposition
+    #: (`sci_situation_dispositions`). Checked against every prior member: none
+    #: collides, none is a prefix of another. Appended last: `IdKind` is
+    #: append-only.
+    SCI_SITUATION_ROOT = "scir"
+    SCI_SITUATION_REVISION = "scrv"
+    SCI_SITUATION_DISPOSITION = "scdp"
 
 
 class InvalidIdentifierError(ValueError):

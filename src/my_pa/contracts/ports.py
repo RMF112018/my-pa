@@ -190,6 +190,9 @@ from my_pa.domain.project_documents.classification import (
     NativeRecord as ProjectDocumentNativeClassification,
 )
 from my_pa.domain.project_documents.contract import PublicationKind as ProjectDocumentKind
+from my_pa.domain.project_documents.health import (
+    ConsumerHealth as ProjectDocumentConsumerHealth,
+)
 from my_pa.domain.project_documents.mirror import MirrorBinding as ProjectDocumentMirrorBinding
 from my_pa.domain.project_documents.mirror import MirrorCoverage as ProjectDocumentMirrorCoverage
 from my_pa.domain.project_documents.reads import (
@@ -7102,6 +7105,16 @@ class ProjectDocumentReadRepository(ABC):
     ) -> ProjectDocumentSemanticState | None:
         """WP-PDI-4: the project's stored semantic index state, if any."""
         raise NotImplementedError
+
+    def consumer_health(
+        self, principal_id: str, project_id: str
+    ) -> ProjectDocumentConsumerHealth | None:
+        """WP-PDI-7: the project's extraction, classification and writer state (counts).
+
+        `None` when this repository cannot read it: the status then says
+        `unavailable` instead of inventing a readiness.
+        """
+        return None
 
     @abstractmethod
     def item_record(

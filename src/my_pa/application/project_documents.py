@@ -132,6 +132,13 @@ from my_pa.domain.project_documents.contract import (
     PublicationKind,
     Registry,
 )
+from my_pa.domain.project_documents.health import (
+    POLICY_NOT_APPROVED,
+    PRESERVE,
+    RetentionPlan,
+    RetentionRefusedError,
+    plan_retention,
+)
 from my_pa.domain.project_documents.inventory import map_change_event
 
 __all__ = [
@@ -347,7 +354,9 @@ class ProjectDocumentStore(Protocol):
 
     def content_status(self, principal_id: str, project_id: str) -> ContentStatus: ...
 
-    def checkpoint(self, principal_id: str, project_id: str, now: datetime) -> str | None: ...
+    def checkpoint(
+        self, principal_id: str, project_id: str, now: datetime
+    ) -> tuple[str | None, bool]: ...
 
     def rebuild_content(
         self, principal_id: str, project_id: str, *, from_checkpoint: bool, now: datetime
@@ -368,6 +377,10 @@ class ProjectDocumentStore(Protocol):
     def presence_counts(self, principal_id: str, project_id: str) -> dict[str, int]: ...
 
     def content_writer_claimed(self, principal_id: str, project_id: str) -> bool: ...
+
+    def retention_counts(
+        self, principal_id: str, project_id: str
+    ) -> tuple[dict[str, int], dict[str, int]]: ...
 
 
 #: A promotion policy (WP-PDI-12): evaluated inside the activation transaction,
@@ -535,6 +548,12 @@ class _Unit:
         return self.path(POINTER_PATHS[self.kind])
 
 
+#: Pointer states after which an active head is served but not `ready` (WP-PDI-7).
+_UNSETTLED_POINTER: Final = frozenset(
+    {PointerState.CHANGING, PointerState.NOT_PUBLISHED, PointerState.UNAVAILABLE}
+)
+
+
 def _readiness(state: KindState, head: Head | None) -> str:
     active = None if head is None else head.active_publication_id
     if active is None:
@@ -545,6 +564,10 @@ def _readiness(state: KindState, head: Head | None) -> str:
         state.failure_code
         or state.pending_reason
         or state.pointer_publication_id not in (None, active)
+        # WP-PDI-7: a pointer rewritten since the last stable observation may name a
+        # newer generation, and a pointer gone or unreachable since activation says
+        # nothing about the source; the active head stays served, never claimed ready.
+        or state.pointer_state in _UNSETTLED_POINTER
     ):
         return "stale"
     return "ready"
@@ -1696,8 +1719,12 @@ class ProjectDocumentAdmission:
                 principal_id, project_id, version_key, limit=max(1, min(limit, 1000))
             )
 
-    def checkpoint(self, principal_id: str, project_id: str) -> str | None:
-        """Write a native CONTENT checkpoint at the head now (operator / maintenance)."""
+    def checkpoint(self, principal_id: str, project_id: str) -> tuple[str | None, bool]:
+        """Write a native CONTENT checkpoint at the head now (operator / maintenance).
+
+        `(head, written)`: `(None, False)` without a CONTENT head; `written` is
+        `False` when a checkpoint already exists at the head (idempotent).
+        """
         with self._sessions() as session:
             if session.registration(principal_id, project_id) is None:
                 raise RegistrationRefusedError("not_found")
@@ -1713,6 +1740,34 @@ class ProjectDocumentAdmission:
             return session.rebuild_content(
                 principal_id, project_id, from_checkpoint=from_checkpoint, now=self._clock()
             )
+
+    def retention(
+        self, principal_id: str, project_id: str, *, policy: str = PRESERVE
+    ) -> RetentionPlan:
+        """WP-PDI-7 (PDI-PLAT-18): the retention dry run; reads only, deletes nothing.
+
+        `RetentionRefusedError(policy_not_approved)` for any policy but `preserve`;
+        `RegistrationRefusedError("not_found")` without a registration. The policy
+        is checked before anything is read. PDI semantic chunks live in the shared
+        embedding chunk store (source kind `project_document_passage`): they are
+        derived, rebuildable and counted by the semantic `status`, not here.
+        """
+        if policy != PRESERVE:
+            raise RetentionRefusedError(POLICY_NOT_APPROVED)
+        with self._sessions() as session:
+            if session.registration(principal_id, project_id) is None:
+                raise RegistrationRefusedError("not_found")
+            retained, by_state = session.retention_counts(principal_id, project_id)
+            content = session.content_status(principal_id, project_id)
+        return plan_retention(
+            policy=policy,
+            retained=retained,
+            admissions=by_state,
+            chain_depth=None if content.head_publication_id is None else content.chain_depth,
+            checkpoint_depth=content.checkpoint_depth,
+            stale_objects=content.stale_objects,
+            invalidated_objects=content.objects_invalidated,
+        )
 
     # --- status -------------------------------------------------------------------
 

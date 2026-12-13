@@ -9,6 +9,8 @@ passage here is SYNTHETIC.
 
 from __future__ import annotations
 
+import base64
+import json
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -21,7 +23,7 @@ import pytest
 from sqlalchemy import Engine, func, insert, select, update
 
 from my_pa.application import project_document_relation_reads as relation_reads
-from my_pa.application.errors import NotFoundError
+from my_pa.application.errors import ConflictError, InvalidRequestError, NotFoundError
 from my_pa.application.project_document_reads import (
     CoverageRequest,
     FamilyRequest,
@@ -55,6 +57,7 @@ from my_pa.infrastructure.persistence.tables import (
     project_document_relations,
     tasks,
 )
+from tests import pdi_publication_samples as samples
 from tests.database.test_commitment_entity_counterparty import seed_counterparty_entity
 from tests.database.test_project_document_reads import (
     ALL,
@@ -62,6 +65,7 @@ from tests.database.test_project_document_reads import (
     ENRICHED,
     ENRICHMENT,
     INDEX,
+    SECOND_ROOT,
     SHARED,
     SHARED_ITEMS,
     TEAM,
@@ -743,3 +747,77 @@ def test_derivation_and_read_timings_are_reported(scene: Scene) -> None:
     _related(scene, TEAM, "P-1")
     read = time.perf_counter() - started
     print(f"pdi5 small scene: derive {derived * 1000:.1f} ms, related {read * 1000:.1f} ms")
+
+
+FAMILY_TEAM: Final = (
+    *TEAM_ITEMS,
+    Item("P-2", "Team/Electrical/Panel Schedule E-101 Rev 2.pdf", "etag-p2"),
+)
+
+
+def _paged_project(scene: Scene, root: str | None = None) -> None:
+    _publish(scene, team=FAMILY_TEAM)
+    if root is None:
+        scene.register(enable=ALL)
+    else:
+        scene.service.register(PRINCIPAL, scene.project_id, workspace_id="mcp", project_root=root)
+        for kind in ALL:
+            scene.service.set_enabled(PRINCIPAL, scene.project_id, kind, enabled=True)
+    assert scene.settle()["index_admitted"] == 1
+    for n in range(3):
+        _task(scene.engine, scene.project_id, f"Check Panel Schedule E-101.pdf item {n}")
+
+
+def _rebind(token: str) -> str:
+    """The same position and check under another binding: a forged continuation."""
+    raw = json.loads(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)))
+    raw["b"] = "0" * len(raw["b"])
+    return base64.urlsafe_b64encode(json.dumps(raw).encode()).decode().rstrip("=")
+
+
+def test_family_and_related_cursors_are_bound_to_their_project(
+    scene: Scene, tmp_path: Path
+) -> None:
+    """WP-PDI-7 (PLAT-17): a family or related continuation never crosses a project,
+    and an edited or cut one is refused."""
+    _paged_project(scene)
+    del tmp_path
+    workspace = scene.workspace  # one `mcp` workspace, two roots (as `_second_scene`)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(samples, "SYNTHETIC_ROOT", SECOND_ROOT)
+        project = SyntheticProject(workspace, _project(scene.engine))
+    store = _CountingStore(FilesystemFileWorkspaceStore(workspace, disk_reserve_bytes=0))
+    clock = _Clock()
+    other = Scene(
+        scene.engine,
+        workspace,
+        project,
+        clock,
+        store,
+        _service(scene.engine, store, clock),  # type: ignore[arg-type]
+    )
+    _paged_project(other, SECOND_ROOT)
+    _pass(scene.engine).run(PRINCIPAL)
+    native = NativeAccess(frozenset({EndpointKind.TASK}), _cite)
+
+    family = _family(scene, drive_id=TEAM, item_id="P-1", limit=1)["next_cursor"]
+    related = _related(scene, TEAM, "P-1", native=native, limit=1)["next_cursor"]
+    assert family is not None and related is not None
+    # Another project of the same Principal, with the same drive and item ids.
+    with pytest.raises(ConflictError):
+        _family(other, drive_id=TEAM, item_id="P-1", limit=1, cursor=family)
+    with pytest.raises(ConflictError):
+        _related(other, TEAM, "P-1", native=native, limit=1, cursor=related)
+    # A forged binding fails the token's own check; a cut or edited token is malformed.
+    with pytest.raises(InvalidRequestError):
+        _family(scene, drive_id=TEAM, item_id="P-1", limit=1, cursor=_rebind(family))
+    with pytest.raises(InvalidRequestError):
+        _related(scene, TEAM, "P-1", native=native, limit=1, cursor=_rebind(related))
+    for cut in (family[:-3], family[:-3] + "AAA"):
+        with pytest.raises(InvalidRequestError):
+            _family(scene, drive_id=TEAM, item_id="P-1", limit=1, cursor=cut)
+    for cut in (related[:-3], related[:-3] + "AAA"):
+        with pytest.raises(InvalidRequestError):
+            _related(scene, TEAM, "P-1", native=native, limit=1, cursor=cut)
+    # The genuine continuation still works in its own project.
+    assert _family(scene, drive_id=TEAM, item_id="P-1", limit=1, cursor=family)["members"]

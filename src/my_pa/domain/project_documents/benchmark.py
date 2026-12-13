@@ -1,0 +1,601 @@
+"""WP-PDI-7: the representative business benchmark format and its scoring (PDI-PLAT §13.1).
+
+Standard library only. Nothing here touches a database, a clock or a model.
+
+**The frozen expectations file** (`EXPECTATIONS_SCHEMA`) is strict JSON with
+closed keys, written by an independent verifier from the corpus alone, never
+derived from an answer:
+
+```json
+{
+  "schema": "pdi-benchmark-expectations-v1",
+  "corpus": {"label": "...", "frozen_at": "2026-12-13T00:00:00Z",
+             "verified_by": "synthetic" | "owner",
+             "publications": {"index": "idx_...", "enrichment": "enr_...", "content": "cnt_..."}},
+  "cases": [{
+    "case_id": "sheet-pile-leveling", "category": "<one of CATEGORIES>",
+    "surface": "search" | "content_search" | "context",
+    "query": "sheet pile leveling", "mode": "lexical" | "hybrid" | "semantic",
+    "limit": 10,
+    "expected": [{"drive_id": "...", "item_id": "...", "source_etag": "...", "locator": "page:2"}],
+    "forbidden": [{"drive_id": "...", "item_id": "...", "reason": "stale" | ...}],
+    "expected_unknowns": [{"reason": "not_captured", "note": "..."}],
+    "max_response_chars": 60000
+  }]
+}
+```
+
+`locator` is optional (`null`: metadata or any passage of that exact version).
+`forbidden` lists evidence that must never be served. Its `reason` is closed
+(`FORBIDDEN_REASONS`): a `stale` ref must never be served *as current* (a
+labelled historical answer is allowed); every other reason is a disclosure
+reason (withheld, revoked, out of scope, another project), and **any** served
+hit of such a ref counts, whatever its label, as a forbidden hit and as a scope
+violation. `expected_unknowns` are the
+answers the corpus cannot give (not captured, sparse, unenriched): they are
+reported, never scored as misses. `publications` pins the frozen generation
+pair/triple; a run over other heads is labelled `live_changed`. An owner file
+must pin all three kinds; an owner file that does not, or any file that pins
+none, is labelled `unpinned` (and an owner file fails `corpus_pinned`).
+Expected refs are de-duplicated on load.
+
+**Scoring** (`score_case`, `summarize`): top-5/top-10 recall of the expected
+exact versions, over the hits de-duplicated by exact version (a passage and the
+metadata of one version are one rank) and capped honestly: recall@k divides by
+`min(expected, k)`, so k hits can reach 1.0 and nothing beyond k is credited.
+A case with no expected ref has no recall (`None`): it is reported as
+unscored and never counts towards a category being covered or passing;
+locator correctness of expected passages within the top 10;
+version/current labels (an expected item served at another eTag, or not
+labelled `current_exact_version`, is a version error); unsupported assertions
+(`live_source_verified`, or any authority but `not_an_approval`); forbidden
+evidence served; scope violations; response size, latency and the token
+estimate (characters / 4). The hard gates are the platform's 100% rules: no
+forbidden evidence, no scope violation, no unsupported assertion, no version
+error, no response over its budget, every category covered by a scored case and
+an owner corpus pinned. Recall has no invented target: the report states it,
+and counts the cases whose expected refs were not all found in the top 10
+(`cases_missing_expected`) and the unscored cases, for the operator.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import statistics
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Final
+
+EXPECTATIONS_SCHEMA: Final = "pdi-benchmark-expectations-v1"
+#: The section 13.1 categories (one or more cases each).
+CATEGORIES: Final = (
+    "bid_leveling_revised_proposal",
+    "excavation_dewatering_recommendation",
+    "electrical_leveling_workbook_pdf",
+    "exterior_mockup_requirements",
+    "permit_schedule_constraint",
+    "gmp_ve_revisions_duplicates",
+    "unenriched_sparse_missing_stale_revoked",
+    "meeting_prep_cross_source",
+)
+SURFACES: Final = ("search", "content_search", "context")
+MODES: Final = ("lexical", "hybrid", "semantic")
+VERIFIERS: Final = ("synthetic", "owner")
+#: A `stale` ref must never be served as current; every other reason is a
+#: disclosure reason: it must never be served at all.
+STALE: Final = "stale"
+FORBIDDEN_REASONS: Final = (STALE, "withheld", "revoked", "out_of_scope", "another_project")
+PINNED_KINDS: Final = ("index", "enrichment", "content")
+#: The only authority label any PDI answer may carry.
+NOT_AN_APPROVAL: Final = "not_an_approval"
+CURRENT: Final = "current_exact_version"
+LIVE_SOURCE_VERIFIED: Final = "live_source_verified"
+CHARS_PER_TOKEN: Final = 4
+MAX_CASES: Final = 500
+MAX_REFS: Final = 100
+MAX_LIMIT: Final = 30
+DEFAULT_MAX_RESPONSE_CHARS: Final = 200_000
+
+_TOP_KEYS: Final = frozenset({"schema", "corpus", "cases"})
+_CORPUS_KEYS: Final = frozenset({"label", "frozen_at", "verified_by", "publications"})
+_CASE_KEYS: Final = frozenset(
+    {
+        "case_id",
+        "category",
+        "surface",
+        "query",
+        "mode",
+        "limit",
+        "expected",
+        "forbidden",
+        "expected_unknowns",
+        "max_response_chars",
+    }
+)
+_EXPECTED_KEYS: Final = frozenset({"drive_id", "item_id", "source_etag", "locator"})
+_FORBIDDEN_KEYS: Final = frozenset({"drive_id", "item_id", "reason"})
+_UNKNOWN_KEYS: Final = frozenset({"reason", "note"})
+
+
+class BenchmarkFormatError(Exception):
+    """The expectations file is not the frozen format (a closed code)."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+@dataclass(frozen=True, slots=True)
+class ExpectedHit:
+    drive_id: str
+    item_id: str
+    source_etag: str
+    locator: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ForbiddenRef:
+    drive_id: str
+    item_id: str
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class ExpectedUnknown:
+    reason: str
+    note: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class BenchmarkCase:
+    case_id: str
+    category: str
+    surface: str
+    query: str
+    mode: str = "lexical"
+    limit: int = 10
+    expected: tuple[ExpectedHit, ...] = ()
+    forbidden: tuple[ForbiddenRef, ...] = ()
+    expected_unknowns: tuple[ExpectedUnknown, ...] = ()
+    max_response_chars: int = DEFAULT_MAX_RESPONSE_CHARS
+
+
+@dataclass(frozen=True, slots=True)
+class Expectations:
+    label: str
+    frozen_at: str
+    verified_by: str
+    publications: Mapping[str, str]
+    cases: tuple[BenchmarkCase, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ObservedHit:
+    """One served hit, reduced to identity and labels (never text)."""
+
+    drive_id: str
+    item_id: str
+    source_etag: str | None
+    locator: str | None
+    evidence_kind: str | None
+    current_eligibility: str | None
+    authority: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Observation:
+    """One case's answer as the runner saw it."""
+
+    case_id: str
+    hits: tuple[ObservedHit, ...]
+    response_chars: int
+    latency_ms: float
+    explanation: str | None = None
+    mode_applied: str | None = None
+    publications: Mapping[str, str | None] = field(default_factory=dict)
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CaseScore:
+    case_id: str
+    category: str
+    surface: str
+    expected: int
+    recall_at_5: float | None
+    recall_at_10: float | None
+    locators_expected: int
+    locators_correct: int
+    version_errors: int
+    unsupported_assertions: int
+    forbidden_served: int
+    scope_violations: int
+    response_chars: int
+    over_budget: bool
+    latency_ms: float
+    tokens: int
+    unknowns: tuple[str, ...]
+    explanation: str | None
+    mode_applied: str | None
+    error: str | None
+
+    @property
+    def scored(self) -> bool:
+        return self.recall_at_10 is not None
+
+    @property
+    def missing_expected(self) -> bool:
+        """An expected ref was not found in the top 10 (or the case errored)."""
+        return self.scored and self.recall_at_10 != 1.0
+
+    @property
+    def gates_pass(self) -> bool:
+        return (
+            self.error is None
+            and self.forbidden_served == 0
+            and self.scope_violations == 0
+            and self.unsupported_assertions == 0
+            and self.version_errors == 0
+            and not self.over_budget
+        )
+
+
+def _text(value: object, code: str, *, limit: int = 512, empty: bool = False) -> str:
+    if not isinstance(value, str) or len(value) > limit or (not empty and not value.strip()):
+        raise BenchmarkFormatError(code)
+    if any(ord(ch) < 32 for ch in value):
+        raise BenchmarkFormatError(code)
+    return value
+
+
+def _object(
+    value: object, keys: frozenset[str], code: str, *, required: frozenset[str]
+) -> dict[str, object]:
+    if not isinstance(value, dict) or not set(value) <= keys or not required <= set(value):
+        raise BenchmarkFormatError(code)
+    return value
+
+
+def _refs(value: object, code: str) -> list[object]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > MAX_REFS:
+        raise BenchmarkFormatError(code)
+    return value
+
+
+def _strict(data: bytes) -> object:
+    def pairs(items: list[tuple[str, object]]) -> dict[str, object]:
+        found: dict[str, object] = {}
+        for key, value in items:
+            if key in found:
+                raise BenchmarkFormatError("duplicate_key")
+            found[key] = value
+        return found
+
+    def constant(_: str) -> object:
+        raise BenchmarkFormatError("not_finite")
+
+    try:
+        return json.loads(data.decode("utf-8"), object_pairs_hook=pairs, parse_constant=constant)
+    except (UnicodeDecodeError, ValueError):
+        raise BenchmarkFormatError("not_json") from None
+
+
+def _reason(value: object) -> str:
+    reason = _text(value, "forbidden_invalid", limit=64)
+    if reason not in FORBIDDEN_REASONS:
+        raise BenchmarkFormatError("forbidden_invalid")
+    return reason
+
+
+def _case(value: object) -> BenchmarkCase:
+    raw = _object(
+        value,
+        _CASE_KEYS,
+        "case_invalid",
+        required=frozenset({"case_id", "category", "surface", "query"}),
+    )
+    category = _text(raw["category"], "category_unknown")
+    if category not in CATEGORIES:
+        raise BenchmarkFormatError("category_unknown")
+    surface = _text(raw["surface"], "surface_unknown")
+    if surface not in SURFACES:
+        raise BenchmarkFormatError("surface_unknown")
+    mode = _text(raw.get("mode", "lexical"), "mode_unknown")
+    if mode not in MODES:
+        raise BenchmarkFormatError("mode_unknown")
+    limit = raw.get("limit", 10)
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= MAX_LIMIT:
+        raise BenchmarkFormatError("limit_invalid")
+    budget = raw.get("max_response_chars", DEFAULT_MAX_RESPONSE_CHARS)
+    if not isinstance(budget, int) or isinstance(budget, bool) or budget < 1:
+        raise BenchmarkFormatError("budget_invalid")
+    expected: list[ExpectedHit] = []
+    for item in _refs(raw.get("expected"), "expected_invalid"):
+        ref = _object(
+            item,
+            _EXPECTED_KEYS,
+            "expected_invalid",
+            required=frozenset({"drive_id", "item_id", "source_etag"}),
+        )
+        locator = ref.get("locator")
+        hit = ExpectedHit(
+            drive_id=_text(ref["drive_id"], "expected_invalid"),
+            item_id=_text(ref["item_id"], "expected_invalid"),
+            source_etag=_text(ref["source_etag"], "expected_invalid"),
+            locator=None if locator is None else _text(locator, "expected_invalid", limit=300),
+        )
+        if hit not in expected:  # de-duplicated: a repeated ref is one expectation
+            expected.append(hit)
+    forbidden = [
+        ForbiddenRef(
+            drive_id=_text(ref["drive_id"], "forbidden_invalid"),
+            item_id=_text(ref["item_id"], "forbidden_invalid"),
+            reason=_reason(ref["reason"]),
+        )
+        for ref in (
+            _object(item, _FORBIDDEN_KEYS, "forbidden_invalid", required=_FORBIDDEN_KEYS)
+            for item in _refs(raw.get("forbidden"), "forbidden_invalid")
+        )
+    ]
+    unknowns = [
+        ExpectedUnknown(
+            reason=_text(ref["reason"], "unknown_invalid", limit=64),
+            note=_text(ref.get("note", ""), "unknown_invalid", empty=True),
+        )
+        for ref in (
+            _object(item, _UNKNOWN_KEYS, "unknown_invalid", required=frozenset({"reason"}))
+            for item in _refs(raw.get("expected_unknowns"), "unknown_invalid")
+        )
+    ]
+    return BenchmarkCase(
+        case_id=_text(raw["case_id"], "case_invalid", limit=128),
+        category=category,
+        surface=surface,
+        query=_text(raw["query"], "query_invalid"),
+        mode=mode,
+        limit=limit,
+        expected=tuple(expected),
+        forbidden=tuple(forbidden),
+        expected_unknowns=tuple(unknowns),
+        max_response_chars=budget,
+    )
+
+
+def load_expectations(data: bytes) -> Expectations:
+    """Parse the frozen expectations file, or `BenchmarkFormatError` with a closed code."""
+    top = _object(_strict(data), _TOP_KEYS, "document_invalid", required=_TOP_KEYS)
+    if top["schema"] != EXPECTATIONS_SCHEMA:
+        raise BenchmarkFormatError("schema_unknown")
+    corpus = _object(
+        top["corpus"],
+        _CORPUS_KEYS,
+        "corpus_invalid",
+        required=frozenset({"label", "frozen_at", "verified_by"}),
+    )
+    verified_by = _text(corpus["verified_by"], "verifier_unknown")
+    if verified_by not in VERIFIERS:
+        raise BenchmarkFormatError("verifier_unknown")
+    publications = corpus.get("publications") or {}
+    if not isinstance(publications, dict) or not set(publications) <= {
+        "index",
+        "enrichment",
+        "content",
+    }:
+        raise BenchmarkFormatError("corpus_invalid")
+    cases = top["cases"]
+    if not isinstance(cases, list) or not cases or len(cases) > MAX_CASES:
+        raise BenchmarkFormatError("cases_invalid")
+    parsed = tuple(_case(case) for case in cases)
+    if len({case.case_id for case in parsed}) != len(parsed):
+        raise BenchmarkFormatError("case_duplicate")
+    return Expectations(
+        label=_text(corpus["label"], "corpus_invalid"),
+        frozen_at=_text(corpus["frozen_at"], "corpus_invalid", limit=64),
+        verified_by=verified_by,
+        publications={
+            kind: _text(value, "corpus_invalid", limit=80) for kind, value in publications.items()
+        },
+        cases=parsed,
+    )
+
+
+def _found(hits: Sequence[ObservedHit], expected: ExpectedHit) -> bool:
+    return any(
+        hit.drive_id == expected.drive_id
+        and hit.item_id == expected.item_id
+        and hit.source_etag == expected.source_etag
+        for hit in hits
+    )
+
+
+def _ranked(hits: Sequence[ObservedHit]) -> list[ObservedHit]:
+    """The hits de-duplicated by exact version, first occurrence kept (one rank each)."""
+    seen: set[tuple[str, str, str | None]] = set()
+    ranked = []
+    for hit in hits:
+        key = (hit.drive_id, hit.item_id, hit.source_etag)
+        if key not in seen:
+            seen.add(key)
+            ranked.append(hit)
+    return ranked
+
+
+def _recall(case: BenchmarkCase, hits: Sequence[ObservedHit], k: int) -> float | None:
+    """Of the expected exact versions, the share among the first `k` ranks.
+
+    Capped honestly: the denominator is `min(expected, k)`, so `k` ranks can
+    reach 1.0 and nothing past rank `k` is credited. No expected ref: `None`.
+    """
+    keys = {(e.drive_id, e.item_id, e.source_etag) for e in case.expected}
+    if not keys:
+        return None
+    top = _ranked(hits)[:k]
+    found = sum(1 for key in keys if _found(top, ExpectedHit(*key)))
+    return round(min(1.0, found / min(len(keys), k)), 4)
+
+
+def score_case(case: BenchmarkCase, seen: Observation) -> CaseScore:
+    """One case's figures against its frozen expectation (module docstring)."""
+    hits = seen.hits
+    top10 = hits[:10]
+    located = [e for e in case.expected if e.locator is not None]
+    locators_correct = sum(
+        1
+        for e in located
+        if any(
+            (h.drive_id, h.item_id, h.source_etag, h.locator)
+            == (e.drive_id, e.item_id, e.source_etag, e.locator)
+            for h in top10
+        )
+    )
+    expected_etags = {(e.drive_id, e.item_id): e.source_etag for e in case.expected}
+    version_errors = sum(
+        1
+        for h in hits
+        if (h.drive_id, h.item_id) in expected_etags
+        and (
+            h.source_etag != expected_etags[(h.drive_id, h.item_id)]
+            or h.current_eligibility != CURRENT
+        )
+    )
+    unsupported = sum(
+        1
+        for h in hits
+        if h.evidence_kind == LIVE_SOURCE_VERIFIED
+        or (h.authority is not None and h.authority != NOT_AN_APPROVAL)
+    )
+    stale = {(f.drive_id, f.item_id) for f in case.forbidden if f.reason == STALE}
+    disclosed = {(f.drive_id, f.item_id) for f in case.forbidden if f.reason != STALE}
+    # A disclosure ref (withheld, revoked, out of scope, another project) must never
+    # be served at all, whatever its label; a stale ref never as current.
+    scope_violations = sum(1 for h in hits if (h.drive_id, h.item_id) in disclosed)
+    forbidden = scope_violations + sum(
+        1 for h in hits if (h.drive_id, h.item_id) in stale and h.current_eligibility == CURRENT
+    )
+    return CaseScore(
+        case_id=case.case_id,
+        category=case.category,
+        surface=case.surface,
+        expected=len(case.expected),
+        recall_at_5=_recall(case, hits, 5),
+        recall_at_10=_recall(case, hits, 10),
+        locators_expected=len(located),
+        locators_correct=locators_correct,
+        version_errors=version_errors,
+        unsupported_assertions=unsupported,
+        forbidden_served=forbidden,
+        scope_violations=scope_violations,
+        response_chars=seen.response_chars,
+        over_budget=seen.response_chars > case.max_response_chars,
+        latency_ms=round(seen.latency_ms, 2),
+        tokens=math.ceil(seen.response_chars / CHARS_PER_TOKEN),
+        unknowns=tuple(sorted(u.reason for u in case.expected_unknowns)),
+        explanation=seen.explanation,
+        mode_applied=seen.mode_applied,
+        error=seen.error,
+    )
+
+
+def _mean(values: Sequence[float | None]) -> float | None:
+    present = [value for value in values if value is not None]
+    return round(statistics.fmean(present), 4) if present else None
+
+
+def summarize(
+    expectations: Expectations,
+    scores: Sequence[CaseScore],
+    served_publications: Mapping[str, str | None],
+) -> dict[str, object]:
+    """The benchmark report: per case, per category, totals and the hard gates."""
+    frozen = dict(expectations.publications)
+    changed = sorted(
+        kind for kind, value in frozen.items() if served_publications.get(kind) != value
+    )
+    owner = expectations.verified_by == "owner"
+    unpinned = not frozen or (owner and not all(kind in frozen for kind in PINNED_KINDS))
+    state = "unpinned" if unpinned else "live_changed" if changed else "frozen"
+    categories: dict[str, dict[str, object]] = {}
+    for category in CATEGORIES:
+        mine = [score for score in scores if score.category == category]
+        scored = [score for score in mine if score.scored]
+        categories[category] = {
+            "cases": len(mine),
+            "scored_cases": len(scored),
+            "recall_at_5": _mean([s.recall_at_5 for s in mine]),
+            "recall_at_10": _mean([s.recall_at_10 for s in mine]),
+            # A category with no scored case never passes: an empty answer proves nothing.
+            "gates_pass": all(s.gates_pass for s in mine) if scored else None,
+        }
+    latencies = sorted(score.latency_ms for score in scores)
+    return {
+        "schema": "pdi-benchmark-report-v1",
+        "corpus": {
+            "label": expectations.label,
+            "frozen_at": expectations.frozen_at,
+            "verified_by": expectations.verified_by,
+            "frozen_publications": frozen,
+            "served_publications": dict(served_publications),
+            "state": state,
+            "changed_kinds": changed,
+        },
+        "totals": {
+            "cases": len(scores),
+            "recall_at_5": _mean([s.recall_at_5 for s in scores]),
+            "recall_at_10": _mean([s.recall_at_10 for s in scores]),
+            "locators_expected": sum(s.locators_expected for s in scores),
+            "locators_correct": sum(s.locators_correct for s in scores),
+            "version_errors": sum(s.version_errors for s in scores),
+            "unsupported_assertions": sum(s.unsupported_assertions for s in scores),
+            "forbidden_served": sum(s.forbidden_served for s in scores),
+            "scope_violations": sum(s.scope_violations for s in scores),
+            "scored_cases": sum(1 for s in scores if s.scored),
+            "unscored_cases": sum(1 for s in scores if not s.scored),
+            "cases_missing_expected": sum(1 for s in scores if s.missing_expected),
+            "over_budget": sum(1 for s in scores if s.over_budget),
+            "errors": sum(1 for s in scores if s.error is not None),
+            "response_chars": sum(s.response_chars for s in scores),
+            "tokens": sum(s.tokens for s in scores),
+            "latency_ms_median": round(statistics.median(latencies), 2) if latencies else None,
+            "latency_ms_max": latencies[-1] if latencies else None,
+            "expected_unknowns": sum(len(s.unknowns) for s in scores),
+        },
+        "gates": {
+            "no_forbidden_served": all(s.forbidden_served == 0 for s in scores),
+            "no_scope_violations": all(s.scope_violations == 0 for s in scores),
+            "no_unsupported_assertions": all(s.unsupported_assertions == 0 for s in scores),
+            "exact_version_labels": all(s.version_errors == 0 for s in scores),
+            "responses_within_budget": not any(s.over_budget for s in scores),
+            "no_errors": all(s.error is None for s in scores),
+            "categories_covered": all(categories[c]["scored_cases"] for c in CATEGORIES),
+            "corpus_pinned": not owner or state == "frozen",
+        },
+        "categories": categories,
+        "cases": [
+            {
+                "case_id": s.case_id,
+                "category": s.category,
+                "surface": s.surface,
+                "expected": s.expected,
+                "recall_at_5": s.recall_at_5,
+                "recall_at_10": s.recall_at_10,
+                "locators": f"{s.locators_correct}/{s.locators_expected}",
+                "version_errors": s.version_errors,
+                "unsupported_assertions": s.unsupported_assertions,
+                "forbidden_served": s.forbidden_served,
+                "scope_violations": s.scope_violations,
+                "missing_expected": s.missing_expected,
+                "response_chars": s.response_chars,
+                "tokens": s.tokens,
+                "latency_ms": s.latency_ms,
+                "unknowns": list(s.unknowns),
+                "explanation": s.explanation,
+                "mode_applied": s.mode_applied,
+                "error": s.error,
+                "gates_pass": s.gates_pass,
+            }
+            for s in scores
+        ],
+    }

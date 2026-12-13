@@ -1370,3 +1370,269 @@ section 1,040 to 1,300 tokens.
 Rollback: switch off (all four surfaces answer as before). The downgrade of
 `e2a7c4f9b1d6` refuses with `restrict_violation` while any context run item of
 the plane exists; nothing is deleted automatically.
+
+## 14. Release readiness, recovery, retention and the PDI-8 activation (WP-PDI-7)
+
+This section consolidates sections 1 to 13 for one release and adds the
+WP-PDI-7 surfaces. It is **UNEXECUTED / OPERATOR-GATED** like the rest: it
+authorizes no migration, switch, registration or grant. The requirement-to-test
+trace is `docs/plans/pdi/PDI-requirements-traceability.md`.
+
+### Versions and prerequisites
+
+* **Code:** the integrated PDI branch at the commit the Manager deploys. Record
+  `git rev-parse HEAD` and the image tag in the release note.
+* **Database:** read the deployed head first (`alembic current` on the target).
+  The PDI revisions, oldest first. Other work packages' revisions sit between
+  them in the one linear chain (for example `8775d17c3ec0`, WP-CITE). Each is
+  additive, and each downgrade refuses (`restrict_violation`) while its state
+  exists:
+
+  | Revision | WP | Adds |
+  |---|---|---|
+  | `02b6d8252972` | PDI-1 | registrations, kind states, admissions, heads, items, enrichment, current |
+  | `b6f5f28938dd` | PDI-2 | CONTENT kind, objects, passages, checkpoints |
+  | `f7c3a9d1e2b4` | PDI-3 | the eight reads and their purpose |
+  | `2f7152aa90da` | PDI-9 | mirror roots and bindings |
+  | `6a1d0c3e9b47` | PDI-10 | extraction jobs and staged passages |
+  | `8e4b2d7c1f35` | PDI-11 | classification jobs and values |
+  | `9c2e7a4d1b58` | PDI-12 | CONTENT writer state and items |
+  | `5d8b1f3a6c92` | PDI-4 | passage semantic index |
+  | `b7e3c1a9d4f2` | PDI-5 | relations, memberships, relation state |
+  | `e2a7c4f9b1d6` | PDI-6 | the `project_document` context plane |
+
+  WP-PDI-7 adds **no migration**. Take a `pg_dump` of the canonical database
+  before `alembic upgrade head`; the downgrade guards mean a rollback is a code
+  and switch rollback, not a schema rollback, once state exists.
+* **Image:** the app image must carry Tesseract (PDI-10). The local model
+  runtime is reused through `MY_PA_LOCAL_MODEL_*`; nothing here adds a service.
+
+### Switches, defaults and enable order
+
+Every switch defaults off. The order below is the safe default; it is not a
+chain in which each switch needs the one before. The real dependencies are in
+the `Needs` column: relations need only an admitted INDEX, the context switch
+needs only the granted reads, semantic needs an admitted CONTENT head (from
+switch 5 or a producer) and the local model, and the CONTENT writer needs staged
+extraction (classification values are carried only when present).
+
+| # | Switch | Default | Plane | Needs |
+|---|---|---|---|---|
+| 1 | `MY_PA_PDI_ADMISSION_ENABLED` | `false` | cycles | migration; `register` and `enable` per kind (section 3) |
+| 2 | `MY_PA_PDI_MIRROR_RECONCILE_ENABLED` | `false` | cycles | an admitted INDEX; `work` workspace; mirror `register` + `enable` (section 7) |
+| 3 | `MY_PA_PDI_EXTRACTION_ENABLED` | `false` | cycles | 2; Tesseract in the image (section 8) |
+| 4 | `MY_PA_PDI_CLASSIFICATION_ENABLED` | `false` | cycles | 3 (section 9) |
+| 4a | `MY_PA_PDI_CLASSIFICATION_MODEL_ENABLED` | `false` | cycles | 4 and `MY_PA_LOCAL_MODEL_ENABLED` with the judge model present |
+| 5 | `MY_PA_PDI_CONTENT_WRITER_ENABLED` | `false` | cycles | 2 and 3 (verified bindings, staged extraction); CONTENT kind enabled and the writer claim; 4 optional (section 10) |
+| 6 | `MY_PA_PDI_SEMANTIC_ENABLED` | `false` | gateway and cycles | an admitted CONTENT head; **`MY_PA_LOCAL_MODEL_ENABLED=true`** with the embed model present (settings refuse to load without it) (section 11) |
+| 7 | `MY_PA_PDI_RELATIONS_ENABLED` | `false` | cycles | 1 only (an admitted INDEX); CONTENT for passage evidence (section 12) |
+| 8 | `MY_PA_PDI_CONTEXT_ENABLED` | `false` | gateway | the eight reads granted (section 13); no other PDI switch |
+
+Budgets and intervals are in each section's settings table. Every step runs
+under its own advisory lock and interval, so one step's failure never stops
+another, and each pass logs one counts-only line (`pdi_admission.run`,
+`pdi_mirror.run`, `pdi_extraction.run`, `pdi_classification.run`,
+`pdi_content_writer.run`, `pdi_semantic.run`, `pdi_relations.run`). A failed
+pass logs `{"counts": {"run_failed": 1}}` and nothing else.
+
+### Status: the source pointer versus native readiness
+
+`project_documents.status` carries a `consumers` block that keeps every
+consumer apart. The CLI `status` prints the same block, except `semantic` and
+`context`, which the CLI cannot see (it composes no embed model and no gateway
+switch): it lists them in `gateway_only`; read them from the MCP status or the
+semantic CLI `status`.
+
+* `admission.<kind>`: `readiness` (`ready`, `stale`, `failed`, `not_admitted`
+  or `superseded`), `last_attempt_utc`, `last_success_utc`,
+  `pending_reason`, `failure_code`, `next_attempt_utc`. A pointer that is
+  `changing` (rewritten, not yet stable), `not_published` or `unavailable`
+  after activation reads `stale`, never `ready`: the last good head stays
+  served, and every read and the context plane add the `<kind>_stale` warning
+  (a zero-hit answer explains `stale`, never a plain `no_match`).
+* `mirror`: the mirror coverage readiness (section 7).
+* `extraction`, `classification`: job counts by status, the closed
+  reasons of unsettled jobs, `last_attempt_utc`, `last_success_utc`,
+  `next_retry_utc`, and `readiness` (`not_started`, `pending`, `blocked`,
+  `degraded`, `ready`). Counts are jobs (one per distinct bytes and profile),
+  not files. Extraction is `blocked` when the only waiting jobs are deferrals
+  no retry moves (`blocked_by_reason`: `ocr_engine_unavailable`,
+  `exceeds_file_byte_limit`, or no retry time); install the engine or raise the
+  limit. Classification also reports `model_readiness` (`not_requested`,
+  `pending`, `degraded`, `ready`) and folds it in: model work waiting or
+  retrying keeps the queue `pending`, an exhausted or bad-output model stage
+  makes it `degraded`.
+* `content_writer`: `not_claimed`, `not_started`, `retrying` (with the
+  failure code and next attempt) or `ready`, with the last publication written
+  and admitted.
+* `semantic`, `relations`: their readiness, last outcome and last success.
+* `context`: `enabled` or `disabled` from the gateway switch (`unknown` where the
+  switch is not composed).
+
+The source side (what the producer published) is `kinds.<kind>.pointer_state`.
+Native readiness is the `consumers` block. Neither one implies the other.
+
+### Replay, retry, checkpoint and rebuild
+
+```text
+PYTHONPATH=src python -m my_pa.bootstrap.project_documents retry           --project-id prj_... --kind content --expected-database my_pa
+PYTHONPATH=src python -m my_pa.bootstrap.project_documents checkpoint      --project-id prj_... --expected-database my_pa
+PYTHONPATH=src python -m my_pa.bootstrap.project_documents rebuild-content --project-id prj_... [--full] --expected-database my_pa
+```
+
+* `retry` clears a unit's backoff; the next `run` re-reads the same pointer. It
+  takes no lock (it only resets the unit's retry state) and refuses only
+  `target_mismatch`.
+* `checkpoint` writes a replay checkpoint at the active CONTENT head, verified
+  against a full replay from the admitted refs. Nothing immutable is rewritten.
+  It prints `outcome`: `written`, `already_at_head` (idempotent, nothing
+  written) or `no_content_head` (`checkpoint` is `null`).
+* `rebuild-content` rebuilds the current CONTENT projection from the admitted
+  generations (from the last checkpoint, or from the root with `--full`) and
+  prints `rebuilt_objects`. It reads only admitted, immutable refs.
+* `checkpoint` and `rebuild-content` refuse `target_mismatch` against another
+  database and `lock_held` while the admission step holds its lock. A restart resumes from durable state: backoff,
+  failure codes and the last good head survive it.
+* Semantic and relations replay with their own `run-once` (and the relations
+  `rebuild`). Extraction and classification retry by their own backoff; a
+  profile or classifier version bump requeues only that work.
+
+### Retention and revocation
+
+```text
+PYTHONPATH=src python -m my_pa.bootstrap.project_documents retention --project-id prj_... [--policy preserve]
+```
+
+This is a **dry-run only**, read-only report: rows retained per PDI table,
+admissions by state, generations since the last checkpoint (a checkpoint is
+recommended past 50), stale and invalidated objects. The only policy is
+`preserve`, and `deletable` is always empty. Any other policy refuses
+`policy_not_approved`. No PDI code deletes catalog rows, admissions, objects,
+passages, preimages or producer artifacts. A deleting policy needs an operator
+decision and a later work package. The policy is checked before anything is
+read. The counts cover every `knowledge.project_document_*` table; PDI semantic
+chunks live in the shared embedding chunk store (source kind
+`project_document_passage`), are derived and rebuildable, and are counted by the
+semantic `status`, not here.
+
+Revocation is the producer's withholding invalidation (sticky for current and
+history), a mirror root `disable` (its bindings become `revoked`), or a writer
+claim `disable`. Each one takes the evidence out of every read, search, context
+and prep surface at once, and the stored rows stay for audit. There is no
+operator withhold CLI (a tracked follow-up).
+
+### Safe suspend, re-enable and rollback per consumer
+
+| Consumer | Suspend | Effect | Re-enable |
+|---|---|---|---|
+| admission (one kind) | `project_documents disable --kind K` | the last good head stays served; nothing is re-read | `enable --kind K`; the next pass catches up |
+| admission (all) | `MY_PA_PDI_ADMISSION_ENABLED=false` | no pass runs | switch on |
+| mirror | switch off, or mirror `disable` per root | no pass; `disable` revokes the root's bindings | switch on or `enable` (re-hashes) |
+| extraction, classification | switch off (or the model stage only) | queued work stays and resumes | switch on |
+| CONTENT writer | switch off, or claim `disable` | published generations stay admitted | switch on or claim `enable` |
+| semantic | switch off, or semantic `disable` per project | hybrid falls back to labelled lexical | switch on; unchanged passages are not re-embedded |
+| relations | switch off | stored rows keep serving under the read-time guard | switch on, or `rebuild` |
+| context | switch off | all four surfaces answer as before | switch on |
+
+A code rollback is safe with every switch off: the old code ignores the new
+tables. No producer pointer is ever rolled back, and native failure never
+starts a SharePoint index or enrichment run.
+
+### Monitoring and performance
+
+* Watch the counts-only lines above and the `consumers` block. `degraded` or
+  `retrying` names its reason. A `run_failed` line names nothing; inspect
+  `status` for the code.
+* Run `ANALYZE` on the `knowledge` schema after a large first admission, mirror
+  pass or relations pass. Without fresh statistics the unchanged relations pass
+  went from 0.13 s to 5.6 s at 10,000 versions (section 12).
+* Measured synthetic costs are in the WP-PDI-7 handoff. Real costs are a PDI-8
+  output.
+
+### Benchmark (section 13.1): the PDI-8 live run
+
+The harness is `my_pa.bootstrap.project_document_benchmark`. It is read-only:
+every case runs in a transaction the database itself enforces `READ ONLY`
+(any write fails), and it is rolled back. It makes no model call, so its
+`content_search` and `context` cases answer lexically (a `hybrid` or `semantic`
+case reports its labelled lexical fallback in `mode_applied`).
+
+1. The owner writes the frozen expectations file
+   (`pdi-benchmark-expectations-v1`, same shape as
+   `tests/fixtures/pdi_benchmark_synthetic_expectations.json`) with
+   `"verified_by": "owner"`: per case, the category, surface (`search`,
+   `content_search`, `context`), query, exact expected `drive_id`, `item_id`,
+   `source_etag` and locator, forbidden refs (stale, withheld, revoked) and
+   expected unknowns. Forbidden reasons are closed: `stale` (never served *as
+   current*), and `withheld`, `revoked`, `out_of_scope`, `another_project`
+   (never served at all, whatever the label). Pin `corpus.publications` to the
+   active publication IDs of **all three kinds** at freeze time: an owner file
+   that does not is `unpinned` and fails `corpus_pinned`. Every category needs
+   at least one case with expected refs, or `categories_covered` fails. Keep the
+   file outside git (it holds real IDs).
+2. Run on the target, against the frozen heads:
+   `PYTHONPATH=src python -m my_pa.bootstrap.project_document_benchmark --expectations FILE --project-id prj_... --expected-database my_pa`
+3. The report is JSON: `corpus.state` (`frozen`, `live_changed` with the
+   kinds whose heads moved, or `unpinned`), per-case recall at 5 and 10
+   (de-duplicated by exact version, divided by `min(expected, k)`), locators,
+   version errors, unsupported assertions, forbidden served, scope violations,
+   response characters, tokens (characters / 4) and latency; totals with
+   `cases_missing_expected` and `unscored_cases`; and the gates
+   (`no_forbidden_served`, `no_scope_violations`, `no_unsupported_assertions`,
+   `exact_version_labels`, `responses_within_budget`, `no_errors`,
+   `categories_covered`, `corpus_pinned`). It holds IDs, codes, counts and
+   timings only.
+4. Recall and latency targets are set from this first baseline by the operator,
+   not in advance. The hard gates must all be `true`.
+5. **Semantic and hybrid recall, live.** The CLI cannot measure them (no embed
+   model). With switch 6 on, run each `content_search` case of the frozen file
+   in `hybrid` and in `semantic` mode through the MCP
+   `project_documents.content_search` capability (and the `context` cases
+   through `context.prepare` with `requested_planes: ["project_document"]`)
+   from one granted client. Record, per case, the returned `drive_id`,
+   `item_id`, `source_etag`, `locator`, `current_eligibility`, `authority` and
+   `mode_applied`, the response size and the latency, and score them by hand
+   against the same frozen file and rules (or feed them to
+   `domain.project_documents.benchmark.score_case`). A `mode_applied` that is
+   not the requested mode is a fallback, never a semantic result. A
+   semantic-capable runner is a tracked follow-up.
+
+### PDI-8 activation checklist
+
+1. Read `COORDINATION.md` for a HOLD; the deploy owner (claude-3f) runs every
+   step.
+2. Record the deployed alembic head, image and commit. `pg_dump` the database.
+3. Build the image (with Tesseract), `alembic upgrade head`, and confirm the
+   head is `e2a7c4f9b1d6` (or the integrated successor).
+4. `register` the TBRR project root; `enable` INDEX and ENRICHMENT; `run` twice;
+   the CLI `status` shows both kinds `ready` and `consumers.admission` the same
+   (semantic and context are `gateway_only` there). Set switch 1; run
+   `ANALYZE`.
+5. Mirror: `register`, `reconcile --dry-run`, `enable`; set switch 2. Check
+   bindings and coverage.
+6. Extraction and classification: `run-once --dry-run`, then switches 3 and 4.
+   Watch `consumers.extraction` and `consumers.classification` reach `ready`
+   or name their reasons (`blocked` extraction names an operator action). Optionally switch 4a.
+7. CONTENT: `enable --kind content`, writer claim `enable`, `run-once
+   --dry-run`, `run-once`, then switch 5. `consumers.content_writer` shows
+   `ready`, and the CONTENT kind shows `ready`.
+8. Semantic: semantic `enable`, `run-once --dry-run`, `run-once`, switch 6 on
+   the gateway and the cycles plane. Update the MCP mode-description digest
+   (PDI-4 deferral).
+9. Relations: `run-once --dry-run`, `run-once`, switch 7; `ANALYZE`.
+10. Grants: apply the same profile, `chatllm-data-v36` (the current
+    `CHATLLM_DATA_PROFILE_VERSION`, carrying the eight reads; `profile-diff`
+    first; v36 is v35 plus `records.cite`, WP-CITE) to **ChatLLM, ChatGPT, Grok and Claude**
+    identically (`profile-diff` each, then apply). No client gets a read the
+    others lack.
+11. Context: switch 8 on the gateway; restart.
+12. Live checks per client: `status`, `search`, `content_search` with a cited
+    locator, `read`, `changes`, `coverage`, `family`/`related`, a mirrored
+    original through `files.*`, `context.prepare` with
+    `requested_planes: ["project_document"]`, and a meeting prep on a TBRR
+    meeting. A foreign project and a withheld item must each be refused.
+13. Run the benchmark (above) on the owner's frozen file and keep the report.
+14. Post DONE on the board with the heads, switches and benchmark gates.
+
+Rollback at any step: switch the step off (table above), then revoke the
+grants if needed. Data stays; nothing is deleted.

@@ -388,10 +388,16 @@ def test_a_continuation_rechecks_scope(scene: Scene) -> None:
 
 
 def _second_scene(scene: Scene, tmp_path: Path) -> Scene:
-    """Another registered, admitted project of the same Principal, in its own workspace,
-    whose files reuse the first project's drive ids and the bare item id `E-1`."""
-    workspace = tmp_path / "second"
-    workspace.mkdir()
+    """Another registered, admitted project of the same Principal, at its own root in
+    the same `mcp` workspace, whose files reuse the first project's drive ids and the
+    bare item id `E-1`.
+
+    The same workspace, as in production: every admission pass walks every
+    registration of the Principal, so a second service over another directory
+    would observe the first project's pointer as `not_published` (WP-PDI-7: then
+    `stale`, never `ready`)."""
+    del tmp_path  # the shared workspace replaced a separate directory (WP-PDI-7)
+    workspace = scene.workspace
     # One registration per (Principal, workspace, root): the second project sits
     # at its own synthetic root (the sample writer reads the constant at init).
     with pytest.MonkeyPatch.context() as patch:

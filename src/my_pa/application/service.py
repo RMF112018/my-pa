@@ -19198,6 +19198,7 @@ class ApplicationService:
             semantic=semantic,
             relations=_pdi_relations(unit_of_work),
             native=self._pdi_native_access(unit_of_work, authorization),
+            context_enabled=self._pdi_context_enabled,
         )
 
     def _pdi_reads_factory(

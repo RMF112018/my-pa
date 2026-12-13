@@ -47,6 +47,12 @@ from my_pa.contracts.ports import ProjectDocumentReadRepository
 from my_pa.domain.project_documents.catalog import AdmissionRecord, PassageEvidence
 from my_pa.domain.project_documents.content import ObjectStatus
 from my_pa.domain.project_documents.contract import LIVE, PublicationKind
+from my_pa.domain.project_documents.health import (
+    EXTRACTION_BLOCKING_REASONS,
+    ConsumerHealth,
+    JobQueueHealth,
+    WriterHealth,
+)
 from my_pa.domain.project_documents.inventory import ChangeKind, Presence
 from my_pa.domain.project_documents.reads import (
     OBSERVED_INSTANT_NAIVE,
@@ -96,7 +102,12 @@ from my_pa.infrastructure.persistence.project_documents import (
     passages,
     states,
 )
-from my_pa.infrastructure.persistence.tables import embedding_chunks
+from my_pa.infrastructure.persistence.tables import (
+    embedding_chunks,
+    project_document_classification_jobs,
+    project_document_content_writer_states,
+    project_document_extraction_jobs,
+)
 
 __all__ = ["SqlProjectDocumentReads"]
 
@@ -741,6 +752,128 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
 
     def semantic_state(self, principal_id: str, project_id: str) -> SemanticState | None:
         return semantic_state(self._connection, principal_id, project_id)
+
+    # --- consumer health (WP-PDI-7, PDI-PLAT-18) -----------------------------------
+
+    def _counted(self, statement: Any) -> dict[str, int]:  # noqa: ANN401
+        return {
+            str(row[0]): int(row[1])
+            for row in self._connection.execute(statement)
+            if row[0] is not None
+        }
+
+    def _job_health(
+        self,
+        principal_id: str,
+        project_id: str,
+        table: Any,  # noqa: ANN401
+        *,
+        success: Any,  # noqa: ANN401
+        retry: Sequence[Any],
+        unsettled: Sequence[str],
+    ) -> tuple[dict[str, int], dict[str, int], Row[Any]]:
+        mine = self._mine(table, principal_id, project_id)
+        by_status = self._counted(
+            select(table.c.status, func.count()).where(mine).group_by(table.c.status)
+        )
+        reasons = self._counted(
+            select(table.c.reason, func.count())
+            .where(mine, table.c.status.in_(sorted(unsettled)))
+            .group_by(table.c.reason)
+        )
+        times = self._connection.execute(
+            select(
+                func.max(case((table.c.attempts > 0, table.c.updated_at))).label("attempt"),
+                func.max(success).label("success"),
+                *(func.min(column).label(f"retry_{n}") for n, column in enumerate(retry)),
+            ).where(mine)
+        ).one()
+        return by_status, reasons, times
+
+    def consumer_health(self, principal_id: str, project_id: str) -> ConsumerHealth:
+        def earliest(row: Row[Any], count: int) -> Any:  # noqa: ANN401
+            values = row._mapping
+            found = [values[f"retry_{n}"] for n in range(count) if values[f"retry_{n}"] is not None]
+            return min(found) if found else None
+
+        jobs = project_document_extraction_jobs
+        by_status, reasons, times = self._job_health(
+            principal_id,
+            project_id,
+            jobs,
+            success=jobs.c.staged_at,
+            retry=(jobs.c.next_attempt_at,),
+            unsettled=("deferred", "failed", "partial", "unsupported"),
+        )
+        mine = self._mine(jobs, principal_id, project_id)
+        blocked_reason = func.coalesce(jobs.c.reason, literal("no_retry_time")).label("reason")
+        extraction = JobQueueHealth(
+            by_status=by_status,
+            reasons=reasons,
+            last_attempt_at=times.attempt,
+            last_success_at=times.success,
+            next_retry_at=earliest(times, 1),
+            detail={
+                # Deferred jobs no retry moves: they wait on an operator action.
+                "blocked_by_reason": self._counted(
+                    select(blocked_reason, func.count())
+                    .where(
+                        mine,
+                        jobs.c.status == "deferred",
+                        or_(
+                            jobs.c.reason.in_(sorted(EXTRACTION_BLOCKING_REASONS)),
+                            jobs.c.next_attempt_at.is_(None),
+                        ),
+                    )
+                    .group_by(blocked_reason)
+                ),
+            },
+        )
+        jobs = project_document_classification_jobs
+        by_status, reasons, times = self._job_health(
+            principal_id,
+            project_id,
+            jobs,
+            success=jobs.c.classified_at,
+            retry=(jobs.c.next_attempt_at, jobs.c.model_next_attempt_at),
+            unsettled=("failed",),
+        )
+        mine = self._mine(jobs, principal_id, project_id)
+        classification = JobQueueHealth(
+            by_status=by_status,
+            reasons=reasons,
+            last_attempt_at=times.attempt,
+            last_success_at=times.success,
+            next_retry_at=earliest(times, 2),
+            detail={
+                "by_model_state": self._counted(
+                    select(jobs.c.model_state, func.count())
+                    .where(mine)
+                    .group_by(jobs.c.model_state)
+                ),
+            },
+        )
+        writer = project_document_content_writer_states
+        row = self._connection.execute(
+            select(writer).where(self._mine(writer, principal_id, project_id))
+        ).first()
+        return ConsumerHealth(
+            extraction=extraction,
+            classification=classification,
+            writer=None
+            if row is None
+            else WriterHealth(
+                claimed=bool(row.enabled),
+                attempts=int(row.attempts),
+                failures=int(row.failures),
+                failure_code=row.failure_code,
+                last_pass_at=row.last_pass_at,
+                last_outcome=row.last_outcome,
+                next_attempt_at=row.next_attempt_at,
+                last_publication_id=row.last_publication_id,
+                last_admitted_publication_id=row.last_admitted_publication_id,
+            ),
+        )
 
     # --- one item ---------------------------------------------------------------
 

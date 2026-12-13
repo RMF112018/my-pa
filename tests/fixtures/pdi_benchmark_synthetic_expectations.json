@@ -1,0 +1,257 @@
+{
+  "schema": "pdi-benchmark-expectations-v1",
+  "corpus": {
+    "label": "synthetic section 13.1 corpus (WP-PDI-7)",
+    "frozen_at": "2026-12-13T00:00:00Z",
+    "verified_by": "synthetic",
+    "publications": {}
+  },
+  "cases": [
+    {
+      "case_id": "sheet-pile-package-roles",
+      "category": "bid_leveling_revised_proposal",
+      "surface": "content_search",
+      "query": "sheet pile",
+      "expected": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "BL-1",
+          "source_etag": "etag-bl1",
+          "locator": "sheet:Leveling/A1"
+        },
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "BL-2",
+          "source_etag": "etag-bl2",
+          "locator": "page:1"
+        },
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "BL-3",
+          "source_etag": "etag-bl3",
+          "locator": "page:1"
+        }
+      ]
+    },
+    {
+      "case_id": "dewatering-unsigned-recommendation",
+      "category": "excavation_dewatering_recommendation",
+      "surface": "content_search",
+      "query": "dewatering recommendation",
+      "expected": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "EX-1",
+          "source_etag": "etag-ex1",
+          "locator": "page:2"
+        }
+      ],
+      "expected_unknowns": [
+        {
+          "reason": "approval_not_inferred",
+          "note": "unsigned and qualified: never an approval"
+        }
+      ]
+    },
+    {
+      "case_id": "electrical-leveling-metadata",
+      "category": "electrical_leveling_workbook_pdf",
+      "surface": "search",
+      "query": "electrical bid leveling",
+      "expected": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "EL-1",
+          "source_etag": "etag-el1"
+        },
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "EL-2",
+          "source_etag": "etag-el2"
+        }
+      ]
+    },
+    {
+      "case_id": "electrical-scope-formula-cache",
+      "category": "electrical_leveling_workbook_pdf",
+      "surface": "content_search",
+      "query": "electrical scope comparison",
+      "expected": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "EL-1",
+          "source_etag": "etag-el1",
+          "locator": "sheet:Leveling/C4"
+        },
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "EL-2",
+          "source_etag": "etag-el2",
+          "locator": "page:1"
+        }
+      ]
+    },
+    {
+      "case_id": "mockup-stone-veneer-flashing",
+      "category": "exterior_mockup_requirements",
+      "surface": "content_search",
+      "query": "stone veneer flashing",
+      "expected": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "MK-1",
+          "source_etag": "etag-mk1",
+          "locator": "page:3"
+        }
+      ],
+      "forbidden": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "RV-1",
+          "reason": "revoked"
+        }
+      ]
+    },
+    {
+      "case_id": "permit-constraint-chronology",
+      "category": "permit_schedule_constraint",
+      "surface": "content_search",
+      "query": "permit",
+      "expected": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "PM-1",
+          "source_etag": "etag-pm1",
+          "locator": "page:1"
+        }
+      ],
+      "expected_unknowns": [
+        {
+          "reason": "path_token_only",
+          "note": "a permit folder name is not a permit subject"
+        }
+      ]
+    },
+    {
+      "case_id": "gmp-ve-revisions-and-copies",
+      "category": "gmp_ve_revisions_duplicates",
+      "surface": "content_search",
+      "query": "value engineering",
+      "expected": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "GV-1",
+          "source_etag": "etag-gv1",
+          "locator": "sheet:VE/A2"
+        },
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "GV-2",
+          "source_etag": "etag-gv2",
+          "locator": "sheet:VE/A2"
+        },
+        {
+          "drive_id": "b!synthetic-shared-drive",
+          "item_id": "GV-3",
+          "source_etag": "etag-gv3",
+          "locator": "sheet:VE/A2"
+        }
+      ]
+    },
+    {
+      "case_id": "unenriched-scan-inventory",
+      "category": "unenriched_sparse_missing_stale_revoked",
+      "surface": "search",
+      "query": "survey",
+      "expected": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "UN-1",
+          "source_etag": "etag-un1"
+        }
+      ],
+      "expected_unknowns": [
+        {
+          "reason": "not_captured",
+          "note": "scanned, no text captured"
+        }
+      ]
+    },
+    {
+      "case_id": "stale-spec-current-version",
+      "category": "unenriched_sparse_missing_stale_revoked",
+      "surface": "search",
+      "query": "waterproofing spec",
+      "expected": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "ST-1",
+          "source_etag": "etag-st1-new"
+        }
+      ],
+      "forbidden": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "RV-1",
+          "reason": "revoked"
+        }
+      ]
+    },
+    {
+      "case_id": "stale-and-revoked-text-never-current",
+      "category": "unenriched_sparse_missing_stale_revoked",
+      "surface": "content_search",
+      "query": "membrane",
+      "expected": [],
+      "forbidden": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "RV-1",
+          "reason": "revoked"
+        },
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "ST-1",
+          "reason": "stale"
+        }
+      ],
+      "expected_unknowns": [
+        {
+          "reason": "stale",
+          "note": "text captured for a superseded eTag"
+        },
+        {
+          "reason": "revoked",
+          "note": "withheld"
+        }
+      ]
+    },
+    {
+      "case_id": "meeting-prep-mockup",
+      "category": "meeting_prep_cross_source",
+      "surface": "context",
+      "query": "mockup flashing",
+      "expected": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "MK-1",
+          "source_etag": "etag-mk1",
+          "locator": "page:3"
+        }
+      ],
+      "forbidden": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "RV-1",
+          "reason": "revoked"
+        }
+      ],
+      "expected_unknowns": [
+        {
+          "reason": "cross_source_not_in_synthetic_corpus",
+          "note": "mail, meetings, constraints and schedules are measured live"
+        }
+      ]
+    }
+  ]
+}

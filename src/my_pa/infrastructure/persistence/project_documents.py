@@ -103,6 +103,7 @@ from my_pa.infrastructure.persistence.principal_scope import (
     principal_scoped,
 )
 from my_pa.infrastructure.persistence.tables import (
+    METADATA,
     project_document_admissions,
     project_document_content_chain,
     project_document_content_checkpoint_states,
@@ -134,6 +135,17 @@ __all__ = [
     "guarded_current_passages",
     "guarded_current_versions",
 ]
+
+
+def _retention_tables() -> list[Table]:
+    """Every native PDI table partitioned by Principal and project (WP-PDI-7 retention)."""
+    return [
+        table
+        for table in sorted(METADATA.tables.values(), key=lambda t: t.name)
+        if table.name.startswith("project_document_")
+        and "principal_id" in table.c
+        and "project_id" in table.c
+    ]
 
 
 class CheckpointCorruptError(Exception):
@@ -2057,12 +2069,18 @@ class SqlProjectDocumentStore:
         for batch in _batches(values):
             self._connection.execute(checkpoint_states.insert(), list(batch))
 
-    def checkpoint(self, principal_id: str, project_id: str, now: datetime) -> str | None:
-        """Write a native checkpoint at the CONTENT head now (idempotent); its admission id."""
+    def checkpoint(
+        self, principal_id: str, project_id: str, now: datetime
+    ) -> tuple[str | None, bool]:
+        """Write a native checkpoint at the CONTENT head now (idempotent).
+
+        `(head, written)`: the head's admission id (`None`: no CONTENT head) and
+        whether this call wrote the checkpoint (`False`: one exists at the head).
+        """
         self._lock(principal_id, project_id)
         head = self._active(principal_id, project_id, PublicationKind.CONTENT)
         if head is None:
-            return None
+            return None, False
         position = self._chain_position(principal_id, project_id, head)
         exists = self._connection.execute(
             select(checkpoints.c.admission_id).where(
@@ -2072,7 +2090,8 @@ class SqlProjectDocumentStore:
         ).first()
         if exists is None and position is not None:
             self._write_checkpoint(principal_id, project_id, head, position, now, verify=True)
-        return head
+            return head, True
+        return head, False
 
     def _chain(self, principal_id: str, project_id: str) -> list[Row[Any]]:
         return list(
@@ -2296,6 +2315,33 @@ class SqlProjectDocumentStore:
                 ~self._withheld(ob),
             )
         )
+
+    def retention_counts(
+        self, principal_id: str, project_id: str
+    ) -> tuple[dict[str, int], dict[str, int]]:
+        """WP-PDI-7: rows kept per native table, and admissions per state (counts only).
+
+        Every `project_document_*` table that carries the Principal and the
+        project is counted inside this Principal's partition. Reads only.
+        """
+        retained: dict[str, int] = {}
+        for table in _retention_tables():
+            retained[table.name] = int(
+                self._connection.execute(
+                    select(func.count())
+                    .select_from(table)
+                    .where(self._mine(table, principal_id, project_id))
+                ).scalar_one()
+            )
+        states_by = {
+            str(row[0]): int(row[1])
+            for row in self._connection.execute(
+                select(admissions.c.state, func.count())
+                .where(self._mine(admissions, principal_id, project_id))
+                .group_by(admissions.c.state)
+            )
+        }
+        return retained, states_by
 
     def content_status(self, principal_id: str, project_id: str) -> ContentStatus:
         """CONTENT head, chain depth, object, current and coverage figures (counts only)."""

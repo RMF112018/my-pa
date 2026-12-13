@@ -1316,6 +1316,27 @@ class Settings(StrictModel):
     pdi_semantic_max_chars: int = Field(default=2_000_000, ge=10_000, le=100_000_000)
     #: `MY_PA_PDI_SEMANTIC_MAX_SECONDS`: one pass's wall-clock budget.
     pdi_semantic_max_seconds: int = Field(default=120, ge=10, le=3600)
+    #: WP-PDI-5: the document family and relation pass, env `MY_PA_PDI_RELATIONS_ENABLED`.
+    #: Default off. On, the `cycles` plane derives each registered project's families
+    #: and typed relations (no model, no native record write). The two reads
+    #: (`project_documents.family` / `.related`) need no switch: they answer
+    #: `relations_not_built` until a pass (scheduled, or the operator CLI) has run.
+    pdi_relations_enabled: bool = False
+    #: `MY_PA_PDI_RELATIONS_SECONDS`: how often the step runs (and at once on start).
+    pdi_relations_seconds: int = Field(default=3600, ge=300, le=86_400)
+    #: `MY_PA_PDI_RELATIONS_MAX_DOCUMENTS`: the most current versions read per project.
+    pdi_relations_max_documents: int = Field(default=20_000, ge=1, le=500_000)
+    #: `MY_PA_PDI_RELATIONS_MAX_CHARS_PER_DOCUMENT`: captured characters read per version.
+    pdi_relations_max_chars_per_document: int = Field(default=200_000, ge=1000, le=5_000_000)
+    #: `MY_PA_PDI_RELATIONS_MAX_TOTAL_CHARS`: captured characters read per project.
+    pdi_relations_max_total_chars: int = Field(default=50_000_000, ge=100_000, le=1_000_000_000)
+    #: `MY_PA_PDI_RELATIONS_MAX_NATIVE_PER_KIND`: native records read per kind per project.
+    pdi_relations_max_native_per_kind: int = Field(default=5000, ge=1, le=200_000)
+    #: `MY_PA_PDI_RELATIONS_MAX_NATIVE_CHARS`: characters read per native record (title and
+    #: body, capped in SQL).
+    pdi_relations_max_native_chars: int = Field(default=20_000, ge=200, le=1_000_000)
+    #: `MY_PA_PDI_RELATIONS_MAX_SECONDS`: one pass's wall-clock budget (checked per project).
+    pdi_relations_max_seconds: int = Field(default=300, ge=10, le=3600)
     #: `MY_PA_ENTITY_LINKS_CROWDED_ORGANIZATION_PERSONS`: an organization with at
     #: least this many affiliated persons is never mentioned by name (its people
     #: link by email and name); 0 turns the rule off.

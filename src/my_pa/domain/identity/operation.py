@@ -1465,9 +1465,9 @@ class Capability(StrEnum):
     PROJECT_DOCUMENTS_READ = "project_documents.read"
     #: Lexical passage search; `semantic` / `hybrid` report `semantic_unavailable`.
     PROJECT_DOCUMENTS_CONTENT_SEARCH = "project_documents.content_search"
-    #: Document families (`relations_not_built` until WP-PDI-5).
+    #: Document families and their evidenced members (WP-PDI-5).
     PROJECT_DOCUMENTS_FAMILY = "project_documents.family"
-    #: Related documents and records (`relations_not_built` until WP-PDI-5).
+    #: Related documents and project records, typed and evidenced (WP-PDI-5).
     PROJECT_DOCUMENTS_RELATED = "project_documents.related"
     #: Observed diffs between admitted INDEX generations.
     PROJECT_DOCUMENTS_CHANGES = "project_documents.changes"

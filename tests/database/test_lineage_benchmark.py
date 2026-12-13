@@ -30,6 +30,7 @@ from typing import Final
 import pytest
 from sqlalchemy import Engine, text
 
+from my_pa.application import record_lineage as lineage_module
 from tests.database.lineage_issue_harness import PRINCIPAL
 from tests.database.lineage_s3_read_harness import S3ReadRuntime
 
@@ -147,9 +148,18 @@ def _seed(engine: Engine, issue: str, records: int, links: int) -> None:
             connection.execute(text(f"ANALYZE knowledge.{table}"))
 
 
-def test_records_the_synthetic_scale_benchmark(runtime: S3ReadRuntime) -> None:
+def test_records_the_synthetic_scale_benchmark(
+    runtime: S3ReadRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
     scale = _SCALE
     records, links = _SCALES[scale]
+    if scale == "small":
+        # The default scale asserts the exact traversal below, so the per-page
+        # deadline must not cut it on a slow runner (CI pages took ~0.8 s each,
+        # and one over LINEAGE_DEADLINE_SECONDS ended paging at page 22). Freeze
+        # the clock the deadline reads; wall time is still measured with
+        # perf_counter. The deadline itself is covered by test_lineage_bounds.
+        monkeypatch.setattr(lineage_module, "_monotonic", lambda: 0.0)
     issue = runtime.issue("bench")
     seeded = time.perf_counter()
     _seed(runtime.engine, issue, records, links)
@@ -181,6 +191,7 @@ def test_records_the_synthetic_scale_benchmark(runtime: S3ReadRuntime) -> None:
         "pages": len(pages),
         "items": items,
         "complete_state": pages[0]["complete_state"],
+        "final_state": pages[-1]["complete_state"],
         "page_p50_ms": round(1000 * statistics.median(ordered), 1),
         "page_p95_ms": round(1000 * ordered[max(0, int(0.95 * len(ordered)) - 1)], 1),
         "total_ms": round(1000 * total, 1),
@@ -194,3 +205,4 @@ def test_records_the_synthetic_scale_benchmark(runtime: S3ReadRuntime) -> None:
     if scale == "small":
         assert (report["pages"], items) == (65, 650)
         assert report["complete_state"] == "complete"
+        assert report["final_state"] == "complete"

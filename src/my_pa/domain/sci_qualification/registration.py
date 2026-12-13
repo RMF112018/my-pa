@@ -7,6 +7,18 @@ thresholds, the sample-size rule, the label source and its provenance, the
 cutoff policy for rolling-origin splits, the confidence critical value and the
 `frozen_at` instant.
 
+Ordering (owner ruling, 2026-12-13): the registration must precede any
+candidate run or scoring against the cases, not the determination of the
+labels. So it also records the digest of the label set it was frozen against
+(`label_set_digest`, the `FrozenCaseSet.digest`) when the labels already
+exist, and the named fixed source of its thresholds (`threshold_source`).
+When any label predates `frozen_at` the registration must pin the label set
+and name a fixed threshold source that is not the label data;
+`comparison.compare_methods` enforces both, refuses any label change after
+the freeze (`label_set_changed`) and any run before it
+(`score_predates_registration`). A label source whose labeller saw candidate
+outputs cannot claim `independent` provenance (`labeller_not_blind`).
+
 Its `digest` is `sha256(b"sci-qualification-registration-v1\\n" +
 canonical_json(document))` over the lineage package's canonical JSON encoder
 (ADR-014 decision 6). Every collection is stored sorted, so the same protocol
@@ -53,6 +65,8 @@ __all__ = [
     "SampleSizeRule",
     "Statistic",
     "ThresholdCriterion",
+    "ThresholdSource",
+    "ThresholdSourceKind",
     "encode_fraction",
     "encode_instant",
     "is_exact",
@@ -60,9 +74,10 @@ __all__ = [
 ]
 
 REGISTRATION_DIGEST_PREFIX: Final = b"sci-qualification-registration-v1\n"
-_SCHEMA_VERSION: Final = 1
+_SCHEMA_VERSION: Final = 2
 _IDENTIFIER: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _FAMILY: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_SHA256_HEX: Final = re.compile(r"[0-9a-f]{64}")
 
 
 class InvalidRegistrationError(ValueError):
@@ -118,6 +133,21 @@ class Statistic(StrEnum):
 class LabelProvenance(StrEnum):
     INDEPENDENT = "independent"
     MODEL_ASSISTED = "model_assisted"
+
+
+class ThresholdSourceKind(StrEnum):
+    """Where the registered thresholds come from.
+
+    Every kind but `derived_from_labels` is a fixed source named before the
+    comparison; `derived_from_labels` exists so that the comparison can
+    refuse it by name.
+    """
+
+    SPEC = "spec"
+    PRIOR_REGISTERED_PROTOCOL = "prior_registered_protocol"
+    EXTERNAL_STANDARD = "external_standard"
+    OWNER_DECISION = "owner_decision"
+    DERIVED_FROM_LABELS = "derived_from_labels"
 
 
 def require_aware(value: datetime, what: str) -> datetime:
@@ -259,16 +289,46 @@ class SampleSizeRule:
 
 @dataclass(frozen=True)
 class LabelSource:
-    """Where the labels come from and the provenance the protocol expects."""
+    """Where the labels come from, the provenance expected, and labeller blindness.
+
+    `labeller_saw_candidate_outputs` has no default: blindness is recorded,
+    never assumed. A labeller who saw any candidate output is not blind, so
+    such a source cannot be `independent` (`labeller_not_blind`).
+    """
 
     source_id: str
     provenance: LabelProvenance
+    labeller_saw_candidate_outputs: bool
 
     def __post_init__(self) -> None:
         _identifier(self.source_id, "label source_id")
+        if not isinstance(self.labeller_saw_candidate_outputs, bool):
+            raise InvalidRegistrationError("labeller_blindness_unrecorded", self.source_id)
+        if self.labeller_saw_candidate_outputs and self.provenance is LabelProvenance.INDEPENDENT:
+            raise InvalidRegistrationError("labeller_not_blind", self.source_id)
 
     def canonical(self) -> dict[str, object]:
-        return {"provenance": str(self.provenance), "source_id": self.source_id}
+        return {
+            "labeller_saw_candidate_outputs": self.labeller_saw_candidate_outputs,
+            "provenance": str(self.provenance),
+            "source_id": self.source_id,
+        }
+
+
+@dataclass(frozen=True)
+class ThresholdSource:
+    """The named fixed source of the thresholds, e.g. `spec` / `spec:SCI-v1.0.1`."""
+
+    kind: ThresholdSourceKind
+    reference: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.kind, ThresholdSourceKind):
+            raise InvalidRegistrationError("invalid_threshold_source", repr(self.kind))
+        _identifier(self.reference, "threshold source reference")
+
+    def canonical(self) -> dict[str, object]:
+        return {"kind": str(self.kind), "reference": self.reference}
 
 
 @dataclass(frozen=True)
@@ -315,9 +375,20 @@ class PreRegistration:
     confidence_z: Fraction
     frozen_at: datetime
     positive_label: str | None = None
+    label_set_digest: str | None = None
+    threshold_source: ThresholdSource | None = None
 
     def __post_init__(self) -> None:
         _identifier(self.protocol_id, "protocol_id")
+        if (
+            self.label_set_digest is not None
+            and _SHA256_HEX.fullmatch(str(self.label_set_digest)) is None
+        ):
+            raise InvalidRegistrationError("invalid_label_set_digest", repr(self.label_set_digest))
+        if self.threshold_source is not None and not isinstance(
+            self.threshold_source, ThresholdSource
+        ):
+            raise InvalidRegistrationError("invalid_threshold_source", "threshold_source")
         if _FAMILY.fullmatch(self.question_family) is None:
             raise InvalidRegistrationError("invalid_question_family", self.question_family)
         require_aware(self.frozen_at, "frozen_at")
@@ -383,6 +454,7 @@ class PreRegistration:
             "criteria": [criterion.canonical() for criterion in self.criteria],
             "cutoff_policy": self.cutoff_policy.canonical(),
             "frozen_at": encode_instant(self.frozen_at),
+            "label_set_digest": self.label_set_digest,
             "label_source": self.label_source.canonical(),
             "methods": [method.canonical() for method in self.methods],
             "metrics": [str(metric) for metric in self.metrics],
@@ -392,6 +464,9 @@ class PreRegistration:
             "question_family": self.question_family,
             "sample_size": self.sample_size.canonical(),
             "schema_version": _SCHEMA_VERSION,
+            "threshold_source": None
+            if self.threshold_source is None
+            else self.threshold_source.canonical(),
         }
 
     def canonical_text(self) -> str:

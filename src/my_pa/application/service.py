@@ -131,7 +131,9 @@ from my_pa.application.citations import (
     CITED_READS,
     CONTENT_SUBMISSIONS,
     CitationEnforcement,
+    admitted_kinds,
     bare_ids_in,
+    capability_admitted,
     cite_payload,
     cite_records_payload,
     enforcement_payload,
@@ -777,6 +779,8 @@ from my_pa.application.program_membership import (
 )
 from my_pa.application.program_work import read_program_overview, recompute_program_reference
 from my_pa.application.project_document_reads import PassageSemantics, ProjectDocumentReads
+from my_pa.application.project_document_relation_reads import NativeAccess
+from my_pa.application.project_document_relation_reads import native_kinds as pdi_native_kinds
 from my_pa.application.project_reports_reads import (
     ProjectReportReads,
     catalog_payload,
@@ -888,6 +892,7 @@ from my_pa.contracts.ports import (
     PreferenceConflictError,
     ProgramReadUnavailableError,
     ProgramReadUnitOfWork,
+    ProjectDocumentRelationRepository,
     RelationshipMemoryRepository,
     ReportAssociationTargetNotFoundError,
     ReportContentPart,
@@ -1103,6 +1108,7 @@ from my_pa.domain.project_controls.read_models import (
 from my_pa.domain.project_controls.relationship import ConstraintRelationshipError
 from my_pa.domain.project_controls.settings import ConstraintProjectSettings
 from my_pa.domain.project_controls.sync import ConstraintSyncAction, NormalizedExternalConstraintRow
+from my_pa.domain.project_documents.relations import NATIVE_ID_KINDS as PDI_NATIVE_ID_KINDS
 from my_pa.domain.record_events import (
     NON_MEMORY_CLASSIFICATION,
     TASK_ACTOR_CLASSES,
@@ -3694,6 +3700,16 @@ _COMMUNICATIONS_TRUST_BASIS: Final = ("principal_partition",)
 _PROJECT_REPORTS_TRUST_BASIS: Final = ("principal_partition",)
 #: WP-PDI-3: the admitted project-document catalog of the caller's own project.
 _PROJECT_DOCUMENTS_TRUST_BASIS: Final = ("principal_partition", "admitted_publication")
+
+
+def _pdi_relations(unit_of_work: UnitOfWork) -> ProjectDocumentRelationRepository | None:
+    """WP-PDI-5: the relation store, or `None` for a unit of work without one (not built)."""
+    try:
+        return unit_of_work.project_document_relations
+    except NotImplementedError:
+        return None
+
+
 #: WP-SUS-2: standup signals are drafts the local model and the notebook rules
 #: derived from the Principal's own records.
 _STANDUP_SIGNALS_TRUST_BASIS: Final = ("local_model_draft", "principal_partition")
@@ -19060,6 +19076,8 @@ class ApplicationService:
             mirror=unit_of_work.project_document_mirror,
             classifications=unit_of_work.project_document_classifications,
             semantic=self._pdi_semantics(command),
+            relations=_pdi_relations(unit_of_work),
+            native=self._pdi_native_access(unit_of_work, authorization),
         )
         if isinstance(command, SearchProjectDocuments):
             payload = reads.search(command.read_request())
@@ -19091,6 +19109,36 @@ class ApplicationService:
                     reason="page_size_reached" if cursor is not None else None,
                     next_cursor=cursor,
                 ),
+            ),
+        )
+
+    def _pdi_native_access(
+        self, unit_of_work: UnitOfWork, authorization: Authorization
+    ) -> NativeAccess:
+        """WP-PDI-5: the native record kinds this caller may be shown, and their citations.
+
+        A kind is admitted only when the caller may read its record id kind (the
+        WP-CITE `KIND_READS` rule); a record that does not resolve to a citation
+        is not shown at all.
+        """
+        admitted = admitted_kinds(
+            set(PDI_NATIVE_ID_KINDS.values()),
+            served=self.available_capabilities,
+            grants=authorization.capability_grants,
+            remote=knowledge_is_remote(authorization),
+        )
+        # A meeting note is cited by its meeting, but reading a note is the notes
+        # read (`meetings.notes.versions`), not `meetings.read`.
+        notes_readable = capability_admitted(
+            Capability.MEETINGS_NOTES_VERSIONS,
+            served=self.available_capabilities,
+            grants=authorization.capability_grants,
+            remote=knowledge_is_remote(authorization),
+        )
+        return NativeAccess(
+            kinds=pdi_native_kinds(admitted, notes_readable=notes_readable),
+            cite=lambda record_ids: self._resolve_citations(
+                unit_of_work, authorization, record_ids
             ),
         )
 

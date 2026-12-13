@@ -41,10 +41,13 @@ from my_pa.domain.sci_qualification.registration import (
     SampleSizeRule,
     Statistic,
     ThresholdCriterion,
+    ThresholdSource,
+    ThresholdSourceKind,
 )
 
 T0 = datetime(2026, 4, 6, 12, 0, tzinfo=UTC)
 DAY = timedelta(days=1)
+RUN_AT = T0 + 400 * DAY  # after the freeze and after every label
 BASELINE = CandidateMethod("baseline-majority", "1", baseline=True)
 CANDIDATE = CandidateMethod("cand-a", "2")
 ACC = ThresholdCriterion(
@@ -54,8 +57,11 @@ BEATS = BaselineCriterion("beats", "cand-a", Fraction(1, 20))
 
 
 def registration(
-    criteria: tuple[AcceptanceCriterion, ...] = (ACC, BEATS), minimum: int = 5
+    criteria: tuple[AcceptanceCriterion, ...] = (ACC, BEATS),
+    minimum: int = 5,
+    **ordering: object,
 ) -> PreRegistration:
+    fields: dict[str, object] = {"frozen_at": T0 - 30 * DAY, **ordering}
     return PreRegistration(
         protocol_id="proto-acc",
         question_family="long_lead_release",
@@ -64,11 +70,11 @@ def registration(
         metrics=(Metric.ACCURACY, Metric.PRECISION, Metric.RECALL, Metric.F1),
         criteria=criteria,
         sample_size=SampleSizeRule(minimum),
-        label_source=LabelSource("owner-labels", LabelProvenance.INDEPENDENT),
+        label_source=LabelSource("owner-labels", LabelProvenance.INDEPENDENT, False),
         cutoff_policy=CutoffPolicy(4, 2, 2, 3),
         confidence_z=Fraction(49, 25),
-        frozen_at=T0 - 30 * DAY,
         positive_label="late",
+        **fields,  # type: ignore[arg-type]
     )
 
 
@@ -81,14 +87,42 @@ def scenario(
     neither: int = 0,
     model_assisted: int = 0,
 ) -> ComparisonResult:
-    flags = (
+    flags = _flags(both, wins, losses, neither)
+    case_set = _case_set(len(flags), model_assisted)
+
+    def run(method: CandidateMethod, position: int) -> MethodRun:
+        return MethodRun(
+            method.method_id,
+            method.version,
+            case_set.digest,
+            tuple(
+                Prediction(f"c{i:03d}", label="late" if flag[position] else "on_time")
+                for i, flag in enumerate(flags)
+            ),
+            RUN_AT,
+        )
+
+    result = compare_methods(
+        reg,
+        case_set,
+        ComparisonRequest(reg.digest, case_set.digest, (run(CANDIDATE, 0), run(BASELINE, 1))),
+    )
+    assert isinstance(result, ComparisonResult), result
+    return result
+
+
+def _flags(both: int, wins: int, losses: int, neither: int) -> list[tuple[bool, bool]]:
+    return (
         [(True, True)] * both
         + [(True, False)] * wins
         + [(False, True)] * losses
         + [(False, False)] * neither
     )
+
+
+def _case_set(size: int, model_assisted: int = 0) -> FrozenCaseSet:
     cases = []
-    for index in range(len(flags)):
+    for index in range(size):
         as_of = T0 + index * DAY
         cases.append(
             LabeledCase(
@@ -103,26 +137,7 @@ def scenario(
                 label="late",
             )
         )
-    case_set = FrozenCaseSet(tuple(cases))
-
-    def run(method: CandidateMethod, position: int) -> MethodRun:
-        return MethodRun(
-            method.method_id,
-            method.version,
-            case_set.digest,
-            tuple(
-                Prediction(f"c{i:03d}", label="late" if flag[position] else "on_time")
-                for i, flag in enumerate(flags)
-            ),
-        )
-
-    result = compare_methods(
-        reg,
-        case_set,
-        ComparisonRequest(reg.digest, case_set.digest, (run(CANDIDATE, 0), run(BASELINE, 1))),
-    )
-    assert isinstance(result, ComparisonResult), result
-    return result
+    return FrozenCaseSet(tuple(cases))
 
 
 def outcomes(reg: PreRegistration, result: ComparisonResult) -> dict[str, str]:
@@ -145,6 +160,7 @@ def test_all_hard_criteria_passing_is_accepted() -> None:
     assert (acc.observed, acc.observed_text) == (Fraction(9, 10), "0.9000")
     assert ledger.registration_digest == reg.digest
     assert ledger.label_provenance is LabelProvenance.INDEPENDENT
+    assert ledger.labels_predate_registration is False
     assert ledger.reasons == ()
 
 
@@ -289,7 +305,7 @@ def test_an_interval_width_ceiling_is_evaluated_exactly() -> None:
             ),
         ),
         sample_size=SampleSizeRule(4),
-        label_source=LabelSource("owner-labels", LabelProvenance.INDEPENDENT),
+        label_source=LabelSource("owner-labels", LabelProvenance.INDEPENDENT, False),
         cutoff_policy=CutoffPolicy(4, 2, 2, 3),
         confidence_z=Fraction(49, 25),
         frozen_at=T0 - 30 * DAY,
@@ -317,12 +333,14 @@ def test_an_interval_width_ceiling_is_evaluated_exactly() -> None:
             Prediction(f"c{i}", lower=Fraction(low), upper=Fraction(high))
             for i, (low, high) in enumerate(bounds)
         ),
+        RUN_AT,
     )
     wide = MethodRun(
         "baseline-majority",
         "1",
         cases.digest,
         tuple(Prediction(f"c{i}", lower=Fraction(0), upper=Fraction(100)) for i in range(4)),
+        RUN_AT,
     )
     result = compare_methods(
         reg, cases, ComparisonRequest(reg.digest, cases.digest, (wide, candidate))
@@ -339,3 +357,59 @@ def test_a_comparison_from_another_registration_is_refused() -> None:
     changed = registration((dataclasses.replace(ACC, threshold=Fraction(1, 2)), BEATS))
     with pytest.raises(ProtocolMismatchError, match="protocol_changed_after_freeze"):
         evaluate_acceptance(changed, result)
+
+
+SPEC = ThresholdSource(ThresholdSourceKind.SPEC, "spec:SCI-v1.0.1")
+SECOND = timedelta(seconds=1)
+
+
+def test_labels_that_predate_the_registration_are_surfaced_in_the_ledger() -> None:
+    pinned = _case_set(20).digest
+    reg = registration(frozen_at=RUN_AT, label_set_digest=pinned, threshold_source=SPEC)
+    result = scenario(reg, both=10, wins=8, neither=2)
+    assert result.labels_predate_registration is True
+    ledger = evaluate_acceptance(reg, result)
+    assert ledger.verdict is Verdict.ACCEPTED
+    assert ledger.labels_predate_registration is True
+    assert ledger.reasons == ("labels_predate_registration",)
+
+
+def test_a_score_that_predates_the_registration_refuses_an_outcome() -> None:
+    reg = registration()
+    early = dataclasses.replace(
+        scenario(reg, both=10, wins=8, neither=2), earliest_run_at=reg.frozen_at - SECOND
+    )
+    ledger = evaluate_acceptance(reg, early)
+    assert ledger.verdict is Verdict.REFUSED
+    assert ledger.results == ()
+    assert ledger.reasons == ("score_predates_registration",)
+    at_freeze = dataclasses.replace(early, earliest_run_at=reg.frozen_at)
+    assert evaluate_acceptance(reg, at_freeze).verdict is Verdict.ACCEPTED
+
+
+def test_a_ledger_refuses_a_comparison_over_another_label_set() -> None:
+    reg = registration(label_set_digest=_case_set(20).digest)
+    result = scenario(reg, both=10, wins=8, neither=2)
+    assert evaluate_acceptance(reg, result).verdict is Verdict.ACCEPTED
+    relabeled = dataclasses.replace(result, case_set_digest="cd" * 32)
+    ledger = evaluate_acceptance(reg, relabeled)
+    assert (ledger.verdict, ledger.reasons) == (Verdict.REFUSED, ("label_set_changed",))
+
+
+def test_a_ledger_refuses_labels_first_without_a_fixed_threshold_source() -> None:
+    reg = registration()
+    first = dataclasses.replace(
+        scenario(reg, both=10, wins=8, neither=2), labels_predate_registration=True
+    )
+    ledger = evaluate_acceptance(reg, first)
+    assert (ledger.verdict, ledger.reasons) == (Verdict.REFUSED, ("threshold_source_required",))
+    assert ledger.labels_predate_registration is True
+    derived = registration(
+        threshold_source=ThresholdSource(ThresholdSourceKind.DERIVED_FROM_LABELS, "labels:median")
+    )
+    from_labels = dataclasses.replace(first, registration_digest=derived.digest)
+    ledger = evaluate_acceptance(derived, from_labels)
+    assert (ledger.verdict, ledger.reasons) == (
+        Verdict.REFUSED,
+        ("threshold_source_derived_from_labels",),
+    )

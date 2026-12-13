@@ -483,6 +483,9 @@ def test_downgrading_one_step_removes_exactly_these_two_tables(migrated_engine: 
         "sci_situation_roots",
         "sci_situation_revisions",
         "sci_situation_dispositions",
+        "project_document_relations",
+        "project_document_family_members",
+        "project_document_relation_states",
     }
     assert {
         "entities",

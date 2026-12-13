@@ -551,6 +551,9 @@ def test_downgrading_one_step_removes_exactly_this_table_and_restores_the_origin
         "sci_situation_roots",
         "sci_situation_revisions",
         "sci_situation_dispositions",
+        "project_document_relations",
+        "project_document_family_members",
+        "project_document_relation_states",
     }
     # The rest of the entity plane survives the downgrade of this revision alone.
     assert {

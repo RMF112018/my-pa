@@ -27,6 +27,8 @@ from my_pa.domain.sci_qualification.registration import (
     SampleSizeRule,
     Statistic,
     ThresholdCriterion,
+    ThresholdSource,
+    ThresholdSourceKind,
 )
 
 FROZEN = datetime(2026, 1, 5, 9, 0, tzinfo=UTC)
@@ -36,6 +38,8 @@ ACCURACY = ThresholdCriterion(
     "acc-floor", "cand-a", Metric.ACCURACY, Comparator.AT_LEAST, Fraction(3, 5)
 )
 BEATS = BaselineCriterion("beats-baseline", "cand-a", Fraction(1, 20))
+LABEL_SET = "ab" * 32
+SPEC = ThresholdSource(ThresholdSourceKind.SPEC, "spec:SCI-v1.0.1")
 
 
 def make(**overrides: object) -> PreRegistration:
@@ -47,7 +51,7 @@ def make(**overrides: object) -> PreRegistration:
         "metrics": (Metric.ACCURACY, Metric.PRECISION, Metric.RECALL, Metric.F1),
         "criteria": (ACCURACY, BEATS),
         "sample_size": SampleSizeRule(5),
-        "label_source": LabelSource("owner-labels", LabelProvenance.INDEPENDENT),
+        "label_source": LabelSource("owner-labels", LabelProvenance.INDEPENDENT, False),
         "cutoff_policy": CutoffPolicy(initial_train=4, test_size=2, step=2, max_folds=3),
         "confidence_z": Fraction(49, 25),
         "frozen_at": FROZEN,
@@ -65,17 +69,28 @@ def test_digest_is_a_stable_sha256_over_canonical_json() -> None:
     assert '"frozen_at":"2026-01-05T09:00:00+00:00"' in text
     assert '"threshold":"3/5"' in text
     assert '"confidence_z":"49/25"' in text
+    assert '"label_set_digest":null' in text
+    assert '"threshold_source":null' in text
+    assert '"labeller_saw_candidate_outputs":false' in text
     assert " " not in text
+    pinned = make(label_set_digest=LABEL_SET, threshold_source=SPEC).canonical_text()
+    assert f'"label_set_digest":"{LABEL_SET}"' in pinned
+    assert '"threshold_source":{"kind":"spec","reference":"spec:SCI-v1.0.1"}' in pinned
 
 
-def test_reordering_gives_an_identical_digest() -> None:
+@pytest.mark.parametrize(
+    "ordering",
+    [{}, {"label_set_digest": LABEL_SET, "threshold_source": SPEC}],
+)
+def test_reordering_gives_an_identical_digest(ordering: dict[str, Any]) -> None:
     reordered = make(
         methods=(CANDIDATE, BASELINE),
         metrics=(Metric.F1, Metric.RECALL, Metric.ACCURACY, Metric.PRECISION),
         criteria=(BEATS, ACCURACY),
+        **ordering,
     )
-    assert reordered.digest == make().digest
-    assert reordered.canonical_text() == make().canonical_text()
+    assert reordered.digest == make(**ordering).digest
+    assert reordered.canonical_text() == make(**ordering).canonical_text()
 
 
 def test_equal_values_written_differently_give_an_identical_digest() -> None:
@@ -97,7 +112,13 @@ def test_equal_values_written_differently_give_an_identical_digest() -> None:
         {"methods": (BASELINE, CandidateMethod("cand-a", "3"))},
         {"methods": (BASELINE, CANDIDATE, CandidateMethod("cand-b", "1"))},
         {"sample_size": SampleSizeRule(6)},
-        {"label_source": LabelSource("owner-labels", LabelProvenance.MODEL_ASSISTED)},
+        {"label_source": LabelSource("owner-labels", LabelProvenance.MODEL_ASSISTED, False)},
+        {"label_source": LabelSource("owner-labels", LabelProvenance.MODEL_ASSISTED, True)},
+        {"label_set_digest": LABEL_SET},
+        {"label_set_digest": "cd" * 32},
+        {"threshold_source": SPEC},
+        {"threshold_source": ThresholdSource(ThresholdSourceKind.SPEC, "spec:SCI-v1.0.2")},
+        {"threshold_source": ThresholdSource(ThresholdSourceKind.OWNER_DECISION, "owner:2026-12")},
         {"cutoff_policy": CutoffPolicy(initial_train=5, test_size=2, step=2, max_folds=3)},
         {"frozen_at": FROZEN + timedelta(seconds=1)},
         {"confidence_z": Fraction(5, 2)},
@@ -107,6 +128,20 @@ def test_equal_values_written_differently_give_an_identical_digest() -> None:
 )
 def test_any_change_after_freeze_changes_the_digest(change: dict[str, Any]) -> None:
     assert make(**change).digest != make().digest
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"label_set_digest": "cd" * 32},
+        {"threshold_source": ThresholdSource(ThresholdSourceKind.EXTERNAL_STANDARD, "iso:9001")},
+    ],
+)
+def test_a_changed_label_set_or_threshold_source_changes_a_pinned_digest(
+    change: dict[str, Any],
+) -> None:
+    pinned = {"label_set_digest": LABEL_SET, "threshold_source": SPEC}
+    assert make(**{**pinned, **change}).digest != make(**pinned).digest
 
 
 def test_a_registration_is_immutable() -> None:
@@ -156,6 +191,9 @@ def test_a_registration_is_immutable() -> None:
         ({"confidence_z": Fraction(0)}, "confidence_z_out_of_range"),
         ({"question_family": "Bad Family"}, "invalid_question_family"),
         ({"protocol_id": " proto"}, "invalid_identifier"),
+        ({"label_set_digest": "AB" * 32}, "invalid_label_set_digest"),
+        ({"label_set_digest": "ab" * 31}, "invalid_label_set_digest"),
+        ({"threshold_source": "spec:SCI-v1.0.1"}, "invalid_threshold_source"),
     ],
 )
 def test_a_malformed_protocol_is_refused(overrides: dict[str, Any], code: str) -> None:
@@ -221,6 +259,26 @@ def test_interval_protocols_take_interval_metrics_only() -> None:
         (lambda: SampleSizeRule(0), "minimum_support_out_of_range"),
         (lambda: CutoffPolicy(0, 1, 1, 1), "cutoff_policy_out_of_range"),
         (lambda: CandidateMethod("m", ""), "invalid_identifier"),
+        (
+            lambda: LabelSource("owner-labels", LabelProvenance.INDEPENDENT, True),
+            "labeller_not_blind",
+        ),
+        (
+            lambda: LabelSource(
+                "owner-labels",
+                LabelProvenance.MODEL_ASSISTED,
+                None,  # type: ignore[arg-type]
+            ),
+            "labeller_blindness_unrecorded",
+        ),
+        (
+            lambda: ThresholdSource("spec", "spec:SCI-v1.0.1"),  # type: ignore[arg-type]
+            "invalid_threshold_source",
+        ),
+        (
+            lambda: ThresholdSource(ThresholdSourceKind.SPEC, ""),
+            "invalid_identifier",
+        ),
     ],
 )
 def test_parts_refuse_inexact_or_out_of_range_values(

@@ -557,6 +557,9 @@ TABLES_ABOVE: Final[frozenset[str]] = frozenset(
         "sci_situation_roots",
         "sci_situation_revisions",
         "sci_situation_dispositions",
+        "project_document_relations",
+        "project_document_family_members",
+        "project_document_relation_states",
     }
 )
 

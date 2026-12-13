@@ -63,6 +63,7 @@ __all__ = [
     "CitationEnforcement",
     "admitted_kinds",
     "bare_ids_in",
+    "capability_admitted",
     "cite_payload",
     "cite_records_payload",
     "enforcement_payload",
@@ -128,15 +129,27 @@ def admitted_kinds(
     admitted: set[IdKind] = set()
     for kind in kinds:
         read = KIND_READS.get(kind)
-        if kind not in CITATION_FORMATS or read is None or read not in served:
+        if kind not in CITATION_FORMATS or read is None:
             continue
-        if grants is None:
-            if remote:
-                continue
-        elif not granted_purposes(read, grants):
-            continue
-        admitted.add(kind)
+        if capability_admitted(read, served=served, grants=grants, remote=remote):
+            admitted.add(kind)
     return frozenset(admitted)
+
+
+def capability_admitted(
+    read: Capability,
+    *,
+    served: frozenset[Capability],
+    grants: Grants | None,
+    remote: bool,
+) -> bool:
+    """Whether the caller may use `read`: served here, and granted (a remote caller
+    without grants never)."""
+    if read not in served:
+        return False
+    if grants is None:
+        return not remote
+    return bool(granted_purposes(read, grants))
 
 
 def _kind_of(value: object) -> IdKind | None:

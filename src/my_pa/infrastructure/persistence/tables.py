@@ -28622,6 +28622,133 @@ project_document_semantic_states = Table(
     _is_identifier("project_id", IdKind.PROJECT),
 )
 
+# --- WP-PDI-5: document families, typed relations, cross-domain links (b7e3c1a9d4f2) ---
+#
+# Declared for runtime access; the revision's frozen DDL carries every CHECK.
+# Derived and rebuildable: no native record table is written by the pass.
+
+#: One typed relation of one project: both scoped endpoints with exact versions.
+project_document_relations = Table(
+    "project_document_relations",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("relation_id", Text, nullable=False),
+    Column("relation_type", Text, nullable=False),
+    Column("method", Text, nullable=False),
+    Column("rules_version", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("status_reason", Text, nullable=False),
+    Column("confidence", Numeric(3, 2), nullable=False),
+    Column("source_kind", Text, nullable=False),
+    Column("source_drive_id", Text),
+    Column("source_item_id", Text),
+    Column("source_version", Text),
+    Column("source_record_id", Text),
+    Column("source_sha256", Text),
+    Column("target_kind", Text, nullable=False),
+    Column("target_drive_id", Text),
+    Column("target_item_id", Text),
+    Column("target_version", Text),
+    Column("target_record_id", Text),
+    Column("target_sha256", Text),
+    Column("family_id", Text),
+    Column("content_basis", Boolean, nullable=False),
+    Column("evidence", JSONB, nullable=False),
+    Column("derived_at", DateTime(timezone=True), nullable=False),
+    Column("last_derived_at", DateTime(timezone=True), nullable=False),
+    Column("status_since", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id", "project_id", "relation_id", name="project_document_relations_pkey"
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("project_id", IdKind.PROJECT),
+    Index(
+        "project_document_relations_by_source",
+        "principal_id",
+        "project_id",
+        "source_drive_id",
+        "source_item_id",
+    ),
+    Index(
+        "project_document_relations_by_target",
+        "principal_id",
+        "project_id",
+        "target_drive_id",
+        "target_item_id",
+    ),
+)
+
+#: One exact document version's membership of one family.
+project_document_family_members = Table(
+    "project_document_family_members",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("family_id", Text, nullable=False),
+    Column("drive_id", Text, nullable=False),
+    Column("item_id", Text, nullable=False),
+    Column("source_etag", Text, nullable=False),
+    Column("key_kind", Text, nullable=False),
+    Column("key_value", Text, nullable=False),
+    Column("rules_version", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("status_reason", Text, nullable=False),
+    Column("basis", Text, nullable=False),
+    Column("conflict", Boolean, nullable=False),
+    Column("content_basis", Boolean, nullable=False),
+    Column("revision", Text),
+    Column("revision_basis", Text),
+    Column("evidence", JSONB, nullable=False),
+    Column("derived_at", DateTime(timezone=True), nullable=False),
+    Column("status_since", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id",
+        "project_id",
+        "family_id",
+        "drive_id",
+        "item_id",
+        "source_etag",
+        name="project_document_family_members_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("project_id", IdKind.PROJECT),
+    Index(
+        "project_document_family_members_by_item",
+        "principal_id",
+        "project_id",
+        "drive_id",
+        "item_id",
+    ),
+)
+
+#: Per (Principal, project): the derivation pass's counts, outcome and input digest.
+project_document_relation_states = Table(
+    "project_document_relation_states",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("passes", Integer, nullable=False),
+    Column("failures", Integer, nullable=False),
+    Column("last_pass_at", DateTime(timezone=True)),
+    Column("last_outcome", Text),
+    Column("last_success_at", DateTime(timezone=True)),
+    Column("rules_version", Text),
+    Column("input_digest", Text),
+    Column("documents", Integer),
+    Column("native_records", Integer),
+    Column("relations", Integer),
+    Column("memberships", Integer),
+    Column("truncated", Boolean, nullable=False),
+    Column("duration_ms", Integer),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id", "project_id", name="project_document_relation_states_pkey"
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("project_id", IdKind.PROJECT),
+)
+
 
 #: WP-MPL: which Projects a mail message belongs to, one row per (Principal,
 #: message, Project, method): derived by the mail project link pass

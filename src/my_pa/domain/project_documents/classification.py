@@ -96,6 +96,7 @@ __all__ = [
     "basis_of",
     "classify",
     "content_evidenced",
+    "identifiers_in",
     "input_marker",
     "model_due",
     "schedule",
@@ -1066,6 +1067,15 @@ def _identifier_values(passages: Sequence[Passage]) -> list[ClassifiedValue]:
                     "identifier.date",
                 )
     return values
+
+
+def identifiers_in(passages: Sequence[Passage]) -> tuple[ClassifiedValue, ...]:
+    """The identifier rules alone over `passages` (WP-PDI-5 reads native record text).
+
+    Exactly the values `classify` finds for its identifier rules, in the same
+    order, each a captured quote with its passage ref; nothing else runs.
+    """
+    return tuple(_identifier_values(passages))
 
 
 def _role_values(passages: Sequence[Passage]) -> list[ClassifiedValue]:

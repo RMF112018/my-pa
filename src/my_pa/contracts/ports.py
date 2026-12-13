@@ -205,6 +205,13 @@ from my_pa.domain.project_documents.reads import ObservedItem as ProjectDocument
 from my_pa.domain.project_documents.reads import ParsedQuery as ProjectDocumentQuery
 from my_pa.domain.project_documents.reads import PassageHit as ProjectDocumentPassageHit
 from my_pa.domain.project_documents.reads import VariantRow as ProjectDocumentVariantRow
+from my_pa.domain.project_documents.relations import (
+    CurrentDocument as ProjectDocumentCurrentVersion,
+)
+from my_pa.domain.project_documents.relations import EndpointKind as ProjectDocumentEndpointKind
+from my_pa.domain.project_documents.relations import RelationState as ProjectDocumentRelationState
+from my_pa.domain.project_documents.relations import StoredMember as ProjectDocumentFamilyMember
+from my_pa.domain.project_documents.relations import StoredRelation as ProjectDocumentRelation
 from my_pa.domain.project_documents.semantic import (
     SemanticCoverage as ProjectDocumentSemanticCoverage,
 )
@@ -717,6 +724,7 @@ __all__ = [
     "ProjectDocumentClassificationRepository",
     "ProjectDocumentMirrorRepository",
     "ProjectDocumentReadRepository",
+    "ProjectDocumentRelationRepository",
     "ProjectLinkEventRecord",
     "ProjectRepository",
     "ProposalAdmissionConflictError",
@@ -6833,6 +6841,108 @@ class ProjectDocumentClassificationRepository(ABC):
         """Legacy, native and overlapping coverage of the current files (`None`: not built)."""
 
 
+class ProjectDocumentRelationRepository(ABC):
+    """Document families and typed relations for project-document reads (WP-PDI-5).
+
+    Narrow and internal, read only: the stored relation and membership pages on
+    the scoped item keys, and the facts the reads' query-time guard re-checks on
+    every page (each endpoint's current exact version, withholding, current
+    captured content, byte digest evidence, a native record's current version in
+    this very project, the project's known parties). Rows are derived and
+    rebuildable; nothing here writes.
+    """
+
+    @abstractmethod
+    def relation_state(
+        self, principal_id: str, project_id: str
+    ) -> ProjectDocumentRelationState | None:
+        """The project's derivation state, `None` before any pass."""
+
+    @abstractmethod
+    def relation_page(
+        self,
+        principal_id: str,
+        project_id: str,
+        drive_id: str,
+        item_id: str,
+        *,
+        direction: str,
+        relation_types: Sequence[str] | None,
+        stored_statuses: Sequence[str],
+        target_kinds: Sequence[str],
+        content: bool,
+        after: tuple[int, int, str] | None,
+        limit: int,
+    ) -> list[tuple[int, int, ProjectDocumentRelation]]:
+        """Rows naming the item, `(rank, 100 - confidence percent, row)`, in that order."""
+
+    @abstractmethod
+    def family_ids_of_item(
+        self, principal_id: str, project_id: str, drive_id: str, item_id: str, *, content: bool
+    ) -> list[str]:
+        """Every family any version of the item was placed in, through a member the
+        caller may see (`content`: passage-based memberships readable)."""
+
+    @abstractmethod
+    def family_keys(
+        self, principal_id: str, project_id: str, family_ids: Sequence[str], *, content: bool
+    ) -> dict[str, tuple[str, str]]:
+        """Each family's key `(kind, value)`, from members the caller may see only: a
+        family with none is absent, exactly as an unknown id is."""
+
+    @abstractmethod
+    def member_page(
+        self,
+        principal_id: str,
+        project_id: str,
+        family_ids: Sequence[str],
+        *,
+        statuses: Sequence[str],
+        content: bool,
+        after: tuple[str, int, str, str, str] | None,
+        limit: int,
+    ) -> list[tuple[int, ProjectDocumentFamilyMember]]:
+        """Membership rows `(rank, row)` in `(family, rank, drive, item, eTag)` order."""
+
+    @abstractmethod
+    def current_versions(
+        self, principal_id: str, project_id: str, keys: Iterable[tuple[str, str]]
+    ) -> dict[tuple[str, str], ProjectDocumentCurrentVersion]:
+        """The current exact version of each named item the guard still serves."""
+
+    @abstractmethod
+    def withheld_items(
+        self, principal_id: str, project_id: str, keys: Iterable[tuple[str, str]]
+    ) -> set[tuple[str, str]]:
+        """The named items that are withheld, or unknown to this project."""
+
+    @abstractmethod
+    def content_versions(
+        self, principal_id: str, project_id: str, keys: Iterable[tuple[str, str]]
+    ) -> set[tuple[str, str, str]]:
+        """`(drive, item, eTag)` whose captured content is current."""
+
+    @abstractmethod
+    def digest_holds(
+        self, principal_id: str, project_id: str, keys: Iterable[tuple[str, str, str, str]]
+    ) -> set[tuple[str, str, str, str]]:
+        """The `(drive, item, eTag, sha256)` still evidenced now."""
+
+    @abstractmethod
+    def native_versions(
+        self,
+        principal_id: str,
+        project_id: str,
+        kind: ProjectDocumentEndpointKind,
+        record_ids: Sequence[str],
+    ) -> dict[str, str]:
+        """Each named record still current in this project, with its version."""
+
+    @abstractmethod
+    def known_party_ids(self, principal_id: str, project_id: str) -> set[str]:
+        """The project's known party entity ids now."""
+
+
 class CitationLookupRepository(ABC):
     """The values one record kind's citation shows, read in bulk (WP-CITE).
 
@@ -7375,6 +7485,15 @@ class UnitOfWork(ABC):
 
         A refusing default, on the `project_document_mirror` precedent; every
         unit of work overrides it.
+        """
+        raise NotImplementedError
+
+    @property
+    def project_document_relations(self) -> ProjectDocumentRelationRepository:
+        """Document families and typed relations (WP-PDI-5), read only.
+
+        A refusing default, on the `project_document_mirror` precedent; a unit of
+        work without it serves family and related reads as not built.
         """
         raise NotImplementedError
 

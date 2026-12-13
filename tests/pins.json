@@ -174,22 +174,23 @@
       "2b90b55ba8a4",
       "9c2e7a4d1b58",
       "5d8b1f3a6c92",
-      "7a4c2e9b5d13"
+      "7a4c2e9b5d13",
+      "b7e3c1a9d4f2"
     ],
     "heads": [
-      "7a4c2e9b5d13"
+      "b7e3c1a9d4f2"
     ],
-    "revision_files": 174
+    "revision_files": 175
   },
   "census": {
-    "architecture": 12766,
-    "database": 8973,
+    "architecture": 12929,
+    "database": 9006,
     "evaluation": 58,
-    "fast_collected": 70415,
+    "fast_collected": 70791,
     "fast_skipped": 138,
-    "mypy_files": 1049,
-    "src_modules": 809,
-    "test_modules": 1347
+    "mypy_files": 1064,
+    "src_modules": 823,
+    "test_modules": 1358
   },
   "chatllm": {
     "classes": {
@@ -204,7 +205,7 @@
     "version": "chatllm-data-v36"
   },
   "counts": {
-    "alembic_revisions": 174,
+    "alembic_revisions": 175,
     "capability": 361,
     "chatllm_policy_entries": 361,
     "id_kind": 222,

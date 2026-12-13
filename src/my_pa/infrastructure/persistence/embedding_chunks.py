@@ -77,6 +77,7 @@ from typing import Any, Final, NamedTuple, cast
 
 from sqlalchemy import (
     DateTime,
+    String,
     Table,
     Text,
     and_,
@@ -101,7 +102,6 @@ from sqlalchemy.sql import ColumnElement, Select
 
 from my_pa.domain.search.mail_project_links import (
     DETERMINISTIC_MAX_TIER,
-    FILTER_MAX_PARTICIPANT_PROJECTS,
     PARTICIPANT_TIER,
 )
 from my_pa.domain.search.semantic_sources import (
@@ -202,6 +202,8 @@ def unpack_vector(data: bytes | memoryview, dims: int) -> array[float]:
 
 
 _NO_PROJECT: Final = sql_cast(null(), Text)
+#: The registry columns a WP-PDI-5 text cap never shortens.
+_KEY_COLUMNS: Final = frozenset({"source_id", "source_version", "project_id"})
 _NO_TIME: Final = sql_cast(null(), DateTime(timezone=True))
 #: Rows per `IN (...)` when deleting or loading by identifier.
 _ID_BATCH: Final = 500
@@ -313,11 +315,11 @@ def _message_document(row: Row[Any]) -> SourceDocument:
 def message_chunk_project(message_id: ColumnElement[str], anchor: Table) -> ColumnElement[Any]:
     """WP-MPL: a message's chunk Project, correlated to `anchor`'s partition.
 
-    The one Project of the message's strongest deterministic tier in
-    `communication_project_links` (tiers above `DETERMINISTIC_MAX_TIER`, the
-    reserved suggestion tiers, never count); NULL with no such link or when that
-    tier names several Projects (ambiguous never guesses). The same rule as
-    `domain.search.mail_project_links.chunk_project`.
+    The one Project of the message's strongest deciding tier in
+    `communication_project_links` (a participant link is a hint and never decides;
+    tiers above `DETERMINISTIC_MAX_TIER`, the reserved suggestion tiers, never count);
+    NULL with no such link or when that tier names several Projects (ambiguous never
+    guesses). The same rule as `domain.search.mail_project_links.chunk_project`.
     """
     link = cast(Table, communication_project_links.alias("chunk_project_link"))
     best = cast(Table, communication_project_links.alias("chunk_project_best"))
@@ -329,6 +331,7 @@ def message_chunk_project(message_id: ColumnElement[str], anchor: Table) -> Colu
             matching_partition_criterion(best, link),
             best.c.message_id == link.c.message_id,
             best.c.tier <= DETERMINISTIC_MAX_TIER,
+            best.c.tier != PARTICIPANT_TIER,
         )
         .scalar_subquery()
     )
@@ -993,6 +996,62 @@ class SqlChunkRepository:
             ).all()
             documents.extend(reader.document(row) for row in rows)
         return documents
+
+    def project_sources(
+        self,
+        principal_id: str,
+        kind: SemanticSourceKind,
+        project_id: str,
+        *,
+        limit: int,
+        source_ids: Sequence[str] | None = None,
+        max_chars: int | None = None,
+    ) -> list[SourceDocument]:
+        """WP-PDI-5: up to `limit` current sources of `kind` whose own Project is `project_id`.
+
+        The reader's own Project column decides (a message's is its one strongest
+        deterministic WP-MPL link), in source id order; a source of another
+        Project, or of none, is never returned. `source_ids` narrows to those ids
+        (a read-time recheck of stored links).
+        """
+        reader = _READERS[kind]
+        inner = reader.statement(capture_context(principal_id)).subquery()
+        narrowed = () if source_ids is None else (inner.c.source_id.in_(list(source_ids)),)
+        columns = [
+            func.left(column, max_chars).label(column.name)
+            if max_chars is not None
+            and isinstance(column.type, String)
+            and column.name not in _KEY_COLUMNS
+            else column
+            for column in inner.c
+        ]
+        rows = self._connection.execute(
+            select(*columns)
+            .where(inner.c.project_id == project_id, *narrowed)
+            .order_by(inner.c.source_id)
+            .limit(limit)
+        ).all()
+        return [reader.document(row) for row in rows]
+
+    def project_source_versions(
+        self,
+        principal_id: str,
+        kind: SemanticSourceKind,
+        project_id: str,
+        *,
+        limit: int,
+    ) -> list[tuple[str, str]]:
+        """WP-PDI-5: `(source id, version)` of up to `limit` sources of `kind` whose own
+        Project is `project_id`, in source id order (no text: a change probe)."""
+        reader = _READERS[kind]
+        inner = reader.statement(capture_context(principal_id)).subquery()
+        rows = self._connection.execute(
+            select(inner.c.source_id, inner.c.source_version)
+            .where(inner.c.project_id == project_id)
+            .order_by(inner.c.source_id)
+            .limit(limit)
+        ).all()
+        return [(str(row.source_id), str(row.source_version)) for row in rows]
 
     # --- the index -----------------------------------------------------------------
 
@@ -1787,15 +1846,13 @@ def _mail_linked_to(project_ids: Sequence[str]) -> ColumnElement[bool]:
 
     The rule is `domain.search.mail_project_links.filter_projects` (pinned to this by
     a database test): the Project must be among the message's strongest
-    deterministic tier's Projects (all of them when several share it, which is why
-    the filter reads the link table rather than the chunk's own column), and when
-    that is the participant tier, it may name at most
-    `FILTER_MAX_PARTICIPANT_PROJECTS`. A weaker tier never admits a message, and a
+    deciding tier's Projects (all of them when several share it, which is why the
+    filter reads the link table rather than the chunk's own column). A participant
+    link is a hint and never admits a message; a weaker tier never admits one, and a
     suggested tier never counts.
     """
     link = cast(Table, communication_project_links.alias("filter_project_link"))
     best = cast(Table, communication_project_links.alias("filter_project_best"))
-    peer = cast(Table, communication_project_links.alias("filter_project_peer"))
     best_tier = (
         select(func.min(best.c.tier))
         .where(
@@ -1803,15 +1860,7 @@ def _mail_linked_to(project_ids: Sequence[str]) -> ColumnElement[bool]:
             matching_partition_criterion(best, link),
             best.c.message_id == link.c.message_id,
             best.c.tier <= DETERMINISTIC_MAX_TIER,
-        )
-        .scalar_subquery()
-    )
-    participant_projects = (
-        select(func.count(distinct(peer.c.project_id)))
-        .where(
-            matching_partition_criterion(peer, link),
-            peer.c.message_id == link.c.message_id,
-            peer.c.tier == PARTICIPANT_TIER,
+            best.c.tier != PARTICIPANT_TIER,
         )
         .scalar_subquery()
     )
@@ -1824,10 +1873,6 @@ def _mail_linked_to(project_ids: Sequence[str]) -> ColumnElement[bool]:
             link.c.project_id.in_(list(project_ids)),
             link.c.tier <= DETERMINISTIC_MAX_TIER,
             link.c.tier == best_tier,
-            or_(
-                link.c.tier != PARTICIPANT_TIER,
-                participant_projects <= FILTER_MAX_PARTICIPANT_PROJECTS,
-            ),
         )
         .exists()
     )

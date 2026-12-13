@@ -46,6 +46,9 @@ _PLANE_ORDER: Final[dict[ContextPlane, int]] = {
     # an assertion and enrolled-source/user-authored evidence goes to the
     # evidence the assertion was derived from.
     ContextPlane.KNOWLEDGE_ASSERTION: 5,
+    # WP-PDI-6: the opt-in project document plane, last: it never reorders two
+    # items of the existing planes.
+    ContextPlane.PROJECT_DOCUMENT: 6,
 }
 
 #: Lower is better. EXPLICIT_SUBJECT and EXACT_IDENTIFIER share first place.

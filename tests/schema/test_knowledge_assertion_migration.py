@@ -246,7 +246,7 @@ def test_no_other_revision_names_a_knowledge_table_or_a_widened_check() -> None:
         if path == MIGRATION:
             continue
         source = path.read_text(encoding="utf-8")
-        for name in names:
+        for name in names - _LATER_WIDENINGS.get(path.name, frozenset()):
             assert not re.search(rf"\b{name}\b", source), (path.name, name)
 
 
@@ -901,8 +901,12 @@ def test_tables_py_declares_the_context_item_knowledge_assertion_identity() -> N
     plane = set(_LITERAL.findall(checks["context_run_item_plane_is_known"]))
     authority = set(_LITERAL.findall(checks["context_run_item_authority_is_known"]))
     row = contract.current_gap()
-    assert plane | row["context_plane"] == set(_alters()["A4"]["after_literal"])
-    assert authority | row["source_authority_class"] == set(_alters()["A5"]["after_literal"])
+    assert plane | row["context_plane"] == (
+        set(_alters()["A4"]["after_literal"]) | _PLANES_ADMITTED_AFTER_THIS_REVISION
+    )
+    assert authority | row["source_authority_class"] == (
+        set(_alters()["A5"]["after_literal"]) | _AUTHORITIES_ADMITTED_AFTER_THIS_REVISION
+    )
     assert not plane & row["context_plane"]
     assert "a_memory_is_identified_within_its_principal" not in {
         str(constraint.name) for constraint in declared.relationship_memories.constraints
@@ -2148,6 +2152,26 @@ _PURPOSES_ADMITTED_AFTER_THIS_REVISION: Final = (
 #: Record Event families admitted by revisions above this one, in the order the
 #: chain admitted them. PREPLOOP WP1 (`7e4b1c9d2a60`): the Meeting record.
 _RECORD_FAMILIES_ADMITTED_AFTER_THIS_REVISION: Final = frozenset({"meeting_record"})
+#: WP-PDI-6 (`e2a7c4f9b1d6`) widens the two context item CHECKs after this revision
+#: (the `project_document` plane); A4/A5 stay exactly as this revision wrote them.
+#: KLP owner sign-off: approved by the owner 2026-12-13 (recorded on the
+#: coordination board).
+_PLANES_ADMITTED_AFTER_THIS_REVISION: Final = frozenset({"project_document"})
+_AUTHORITIES_ADMITTED_AFTER_THIS_REVISION: Final = frozenset({"project_document_capture"})
+#: The later revisions that name what this revision declared, by file, and exactly
+#: which names each may name (nothing else may): WP-PDI-6 restates the two CHECKs
+#: and its own identity CHECK requires `knowledge_assertion_id IS NULL`.
+#: KLP owner sign-off: approved by the owner 2026-12-13 (recorded on the
+#: coordination board).
+_LATER_WIDENINGS: Final[dict[str, frozenset[str]]] = {
+    "20261213_e2a7c4f9b1d6_pdi_context_plane.py": frozenset(
+        {
+            "context_run_item_plane_is_known",
+            "context_run_item_authority_is_known",
+            "knowledge_assertion_id",
+        }
+    ),
+}
 
 
 def _assert_alters(connection: Connection) -> None:
@@ -2179,12 +2203,19 @@ def _assert_alters(connection: Connection) -> None:
     assert "context_run_item_authority_is_known" in items
     assert "context_run_items_plane_check" not in items
     assert "context_run_items_authority_class_check" not in items
-    assert _admitted(connection, "context_run_items", "context_run_item_plane_is_known") == tuple(
-        alters["A4"]["after_literal"]
-    )
-    assert _admitted(
-        connection, "context_run_items", "context_run_item_authority_is_known"
+    planes = _admitted(connection, "context_run_items", "context_run_item_plane_is_known")
+    assert tuple(
+        name for name in planes if name not in _PLANES_ADMITTED_AFTER_THIS_REVISION
+    ) == tuple(alters["A4"]["after_literal"])
+    assert set(planes) - set(alters["A4"]["after_literal"]) == _PLANES_ADMITTED_AFTER_THIS_REVISION
+    authorities = _admitted(connection, "context_run_items", "context_run_item_authority_is_known")
+    assert tuple(
+        name for name in authorities if name not in _AUTHORITIES_ADMITTED_AFTER_THIS_REVISION
     ) == tuple(alters["A5"]["after_literal"])
+    assert (
+        set(authorities) - set(alters["A5"]["after_literal"])
+        == _AUTHORITIES_ADMITTED_AFTER_THIS_REVISION
+    )
     a6 = _revision()
     for name in ("context_run_item_knowledge_assertion_is_opaque",):
         assert items[name][1] == _canonical_check(

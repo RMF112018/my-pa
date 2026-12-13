@@ -261,7 +261,7 @@ from my_pa.application.semantic_search import DEFAULT_LIMIT as SEMANTIC_DEFAULT_
 from my_pa.application.semantic_search import MAX_ENTITY_IDS as SEMANTIC_MAX_ENTITY_IDS
 from my_pa.application.semantic_search import MAX_LIMIT as SEMANTIC_MAX_LIMIT
 from my_pa.application.semantic_search import MAX_QUERY_CHARS as SEMANTIC_MAX_QUERY_CHARS
-from my_pa.application.semantic_search import SEARCHABLE_KINDS, SemanticSearchRequest
+from my_pa.application.semantic_search import REQUESTABLE_KINDS, SemanticSearchRequest
 from my_pa.application.standup_signals import DEFAULT_LIMIT as STANDUP_PACK_DEFAULT_LIMIT
 from my_pa.application.standup_signals import MAX_LIMIT as STANDUP_PACK_MAX_LIMIT
 from my_pa.domain.capture.display_label import normalize_display_label
@@ -2810,7 +2810,13 @@ PrepareContext.__doc__ = (
     "is untrusted data, repr=False, bounded, and not persisted. subject_hints "
     "are opaque identifier strings validated for shape only, like RevealSubject. "
     "requested_planes may only name ContextPlane members; WP-KC-01 validates "
-    "and does not yet search."
+    "and does not yet search.\n"
+    "\n"
+    "WP-PDI-6: the project_document plane is opt-in. It is searched only when "
+    "requested_planes names it and subject_hints names exactly one prj_ Project "
+    "(while project documents are enabled and the caller holds the "
+    "project_documents reads); otherwise it is not_admitted. Its items cite one "
+    "exact captured version; metadata-only items were never read."
 )
 
 
@@ -15669,8 +15675,13 @@ class SemanticSearch:
                 "type": "array",
                 "minItems": 1,
                 "uniqueItems": True,
-                "items": {"type": "string", "enum": [kind.value for kind in SEARCHABLE_KINDS]},
-                "description": "Only these source kinds; absent is every kind you may read.",
+                "items": {"type": "string", "enum": [kind.value for kind in REQUESTABLE_KINDS]},
+                "description": (
+                    "Only these source kinds; absent is every kind you may read except "
+                    "`project_document_passage`, which is searched only when named here, "
+                    "with `project_id` (a registered Project's captured passages, while "
+                    "project documents are enabled)."
+                ),
             },
             "project_id": _meeting_id_schema(
                 IdKind.PROJECT, "Only sources of this Project (sources with no Project drop out)."
@@ -16580,10 +16591,31 @@ _PREP_EVIDENCE_SCHEMA: Final[Mapping[str, object]] = MappingProxyType(
                 "maxLength": 64,
                 "description": "The plan's sharepoint query id that found it.",
             },
+            "project_id": {
+                "type": "string",
+                "pattern": f"^{IdKind.PROJECT.value}_[A-Za-z0-9]{{8,64}}$",
+                "description": "project_document: the registered Project of the document.",
+            },
+            "drive_id": {"type": "string", "maxLength": 512, "description": "project_document."},
+            "item_id": {"type": "string", "maxLength": 512, "description": "project_document."},
+            "source_etag": {
+                "type": "string",
+                "maxLength": 512,
+                "description": "project_document: the exact current captured version.",
+            },
+            "locator": {
+                "type": "string",
+                "maxLength": 300,
+                "description": "project_document: the passage locator you cite, if any.",
+            },
         },
         "description": (
-            "A my-pa record ({kind, record_id}) or a SharePoint document you found "
-            "({kind: sharepoint, url, drive_item_id?, title?, last_modified?, query_id?})."
+            "A my-pa record ({kind, record_id}), a SharePoint document you found "
+            "({kind: sharepoint, url, drive_item_id?, title?, last_modified?, query_id?}) "
+            "or, while project documents are enabled, a captured version of a registered "
+            "Project's document from the plan's project_documents ({kind: project_document, "
+            "project_id, drive_id, item_id, source_etag, locator?}; checked to be the "
+            "current version, else conflict)."
         ),
     }
 )

@@ -17,6 +17,7 @@ from my_pa.domain.common.identifiers import IdKind, InvalidIdentifierError, vali
 from my_pa.domain.common.time import ensure_utc
 from my_pa.domain.context.prepared import (
     MAX_METADATA_CHARACTERS,
+    MAX_PROJECT_DOCUMENT_REF_CHARACTERS,
     ContextPlane,
     EvidenceLifecycle,
     RetrievalMode,
@@ -75,6 +76,8 @@ class ContextRunItemRecord:
     span_start: int | None = None
     span_end: int | None = None
     knowledge_assertion_id: str | None = None
+    #: WP-PDI-6: the cited project document version (ids only, never text).
+    project_document_ref: str | None = None
 
     def __post_init__(self) -> None:
         if self.position < 0:
@@ -89,6 +92,32 @@ class ContextRunItemRecord:
         if len(self.reason_codes) > 512:
             raise ValueError("reason_codes is bounded")
         self._validate_knowledge_assertion_identity()
+        self._validate_project_document_identity()
+
+    def _validate_project_document_identity(self) -> None:
+        """WP-PDI-6 (`context_run_item_project_document_identity`), in Python too."""
+        plane = self.plane is ContextPlane.PROJECT_DOCUMENT
+        authority = self.authority_class is SourceAuthorityClass.PROJECT_DOCUMENT_CAPTURE
+        if plane is not authority or authority is not (self.project_document_ref is not None):
+            raise ValueError("a project document item, and only one, names its document ref")
+        if self.project_document_ref is None:
+            return
+        if not 1 <= len(self.project_document_ref) <= MAX_PROJECT_DOCUMENT_REF_CHARACTERS:
+            raise ValueError("project_document_ref is bounded")
+        others = (
+            self.source_id,
+            self.source_object_id,
+            self.source_version_id,
+            self.knowledge_id,
+            self.capture_id,
+            self.capture_version_id,
+            self.product_id,
+            self.managed_document_id,
+            self.managed_document_version_id,
+            self.knowledge_assertion_id,
+        )
+        if any(value is not None for value in others):
+            raise ValueError("a project document item names no other plane's identity")
 
     def _validate_knowledge_assertion_identity(self) -> None:
         """R6 11.5 A6 (`context_run_item_knowledge_assertion_identity`), in Python too.

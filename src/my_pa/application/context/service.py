@@ -15,7 +15,9 @@ from dataclasses import replace
 from my_pa.application.authorization import Authorization
 from my_pa.application.commands import PrepareContext
 from my_pa.application.context.providers import (
+    ProjectDocumentGather,
     knowledge_assertion_plane_admitted,
+    project_document_plane,
     search_plane,
     searchable_planes,
 )
@@ -40,6 +42,8 @@ from my_pa.domain.context.prepared import (
     MAX_EVIDENCE_ITEMS,
     ContextCoverage,
     ContextLimitationCode,
+    ContextPlane,
+    ContradictionCode,
     CoverageState,
     PreparedContext,
     PreparedContextEvidence,
@@ -70,9 +74,17 @@ class ContextPreparationService:
     """Retrieve, rank, and pack a mixed context packet for one principal."""
 
     def __init__(
-        self, *, managed_documents_composed: bool, knowledge_assertions_composed: bool = False
+        self,
+        *,
+        managed_documents_composed: bool,
+        knowledge_assertions_composed: bool = False,
+        project_documents: ProjectDocumentGather | None = None,
     ) -> None:
         self._managed_documents_composed = managed_documents_composed
+        #: WP-PDI-6: the opt-in project document plane's gathering (`None`: the
+        #: switch is off or the caller holds no PDI read). Never in `considered`:
+        #: a request that does not name the plane is answered exactly as before.
+        self._project_documents = project_documents
         # KLP-WP-06: the Knowledge Assertion plane switch and its entity-plane
         # dependency, composed together (`ApplicationService` decides).
         self._knowledge_assertions_composed = knowledge_assertions_composed
@@ -116,6 +128,15 @@ class ContextPreparationService:
             )
             for plane in selected
         ]
+        project_document_summary = None
+        if ContextPlane.PROJECT_DOCUMENT in requested:
+            project_gather, project_document_summary = project_document_plane(
+                self._project_documents,
+                authorization=authorization,
+                query=query,
+                subject_hints=tuple(command.subject_hints),
+            )
+            gathers.append(project_gather)
         attempted = [gather for gather in gathers if gather.attempted]
         if attempted and all(gather.internal_fault for gather in attempted):
             raise InternalError()
@@ -195,6 +216,10 @@ class ContextPreparationService:
                 code for code in packed.contradictions if code not in KNOWLEDGE_ITEM_CONTRADICTIONS
             ),
         )
+        if _pdi_conflicts(project_document_summary) and (
+            ContradictionCode.CONFLICTING_EVIDENCE not in contradictions
+        ):
+            contradictions = (*contradictions, ContradictionCode.CONFLICTING_EVIDENCE)
         applied = tuple(
             hint
             for hint in command.subject_hints
@@ -216,6 +241,7 @@ class ContextPreparationService:
             truncation=packed.truncation,
             applied_subjects=applied,
             applied_preferences=applied_preferences,
+            project_document=project_document_summary,
         )
         duration_ms = max(0, round((time.monotonic() - started) * 1000))
         unit_of_work.context_runs.record(
@@ -270,6 +296,9 @@ def _run_record(
                 span_start=item.span_start,
                 span_end=item.span_end,
                 knowledge_assertion_id=item.knowledge_assertion_id,
+                project_document_ref=(
+                    None if item.project_document is None else item.project_document.persisted()
+                ),
             )
             for position, item in enumerate(prepared.evidence)
         ),
@@ -342,3 +371,11 @@ def _no_matching_evidence(
     if not any(state is CoverageState.SEARCHED_COMPLETE for state in states):
         return False
     return not any(state in _ATTEMPTED_INCOMPLETE for state in states)
+
+
+def _pdi_conflicts(summary: object) -> bool:
+    """WP-PDI-6: whether the project document plane disclosed a conflict."""
+    if not isinstance(summary, dict):
+        return False
+    relations = summary.get("relations")
+    return isinstance(relations, dict) and bool(relations.get("conflicts"))

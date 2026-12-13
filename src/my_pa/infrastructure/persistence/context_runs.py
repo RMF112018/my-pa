@@ -74,6 +74,7 @@ class SqlContextRunRepository(ContextRunRepository):
                         span_start=item.span_start,
                         span_end=item.span_end,
                         knowledge_assertion_id=item.knowledge_assertion_id,
+                        project_document_ref=item.project_document_ref,
                     )
                 )
         except SQLAlchemyError:

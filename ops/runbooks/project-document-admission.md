@@ -1258,3 +1258,115 @@ under the read-time guard). The downgrade of `b7e3c1a9d4f2` refuses with
 `restrict_violation` while any relation, membership or state row exists; an
 operator who decides to remove them deletes the three tables' rows explicitly
 first (no automated deletion exists).
+
+## 13. Project documents in retrieval, context and meeting prep (WP-PDI-6)
+
+PDI-PLAT-15, PDI-PLAT-16 and PDI-PLAT-17, plan row CTX-01. Revision
+`e2a7c4f9b1d6` widens `context_run_items` for the `project_document` plane. One
+switch, `MY_PA_PDI_CONTEXT_ENABLED`, defaults off; off, every surface below
+answers exactly as before WP-PDI-6.
+
+Every path runs the same guarded `project_documents.*` reads (owned and
+registered project, permission and disclosure checks, exact current version)
+inside the caller's unit of work, under the caller's own grants
+(`application.project_document_context`). Nothing re-implements retrieval, and
+the standalone `project_documents.*` reads are unchanged.
+
+### Opt-in surfaces
+
+| Surface | How a caller opts in | Answer |
+|---|---|---|
+| `knowledge.semantic_search` | `source_kinds: ["project_document_passage"]` and `project_id` | passages of that project's exact current versions; semantic only with `MY_PA_PDI_SEMANTIC_ENABLED` and a ready index, else a separate `project_document_fallback_hits` list labelled `lexical_fallback` (never scored, never mixed in) |
+| `context.prepare` | `requested_planes` names `project_document` and `subject_hints` names exactly one `prj_` | items of plane `project_document` (authority `project_document_capture`), and a `project_document` summary: relations (candidates only), conflicts, changes, coverage |
+| `prep.plan.read` / `.refine` | the switch (the Meeting's Project) | a `project_documents` section (below) |
+| `prep.run.submit` | evidence `{kind: project_document, project_id, drive_id, item_id, source_etag, locator?}` | stored only if it is the caller's project's exact current version |
+
+A request that does not name the kind or the plane gets today's answer: the
+default kind set never holds `project_document_passage`, and the plane is
+never in the considered set. Naming the kind without `project_id` is
+`invalid_request` (`project_id`); naming it with the switch off excludes it as
+`not_served`.
+
+### Evidence rules
+
+- A passage is `source_passage_as_captured` (`content: read_passage`) with its
+  version key, locator, ordinal and a bounded excerpt. A metadata hit is
+  `indexed_metadata` (`content: metadata_only`): no excerpt, and in a context
+  item the text starts `Catalog metadata only, content not read:`.
+- Only `current_exact_version` hits are kept; a historical or stale one is
+  dropped and counted (`not_current_dropped`).
+- One passage (drive, item, version key, ordinal) is listed once across
+  queries; identical text inside one version once; a metadata hit for a
+  version that already has a passage is dropped.
+- Bounds: 6 queries; 8 passages (max 20) and 4 metadata entries (max 10);
+  600 characters per excerpt (400 in `context.prepare`), 6,000 in total; 3
+  relation subjects of 10 relations each; 10 changes.
+- Relations and families are `candidate_only` (`not_an_approval`); conflicts are
+  `competing_versions_in_evidence` and `family_identifier_conflict`.
+- `context_run_items.project_document_ref` stores the cited version's ids as
+  canonical JSON, never text (2,048 characters at most).
+
+### Meeting prep
+
+The `project_documents` section searches the plan's first six topics (meeting
+title, refine terms, carried items, identifiers), lexical unless the PDI-4
+switch and the plan's topic vectors allow hybrid. It carries the evidence
+refs, each labelled against the previous plan version (`new`,
+`changed_version`, `unchanged`), the documents no longer selected, the document
+changes since the previous plan's INDEX publication, the unresolved decision
+topics (`pending_decision`, `unresolved_topic`) with their evidence refs,
+conflicts and a token estimate. An unchanged evidence basis keeps the
+previous section verbatim, so a repeated read mints no plan version; when
+another part of the plan forces a version, the labels are computed again
+against that previous version (`since_prior_plan.labels_relative_to_version`).
+A document no longer selected is named only while the caller can still read
+it; a withheld, revoked or gone one is counted
+(`no_longer_selected_unreadable`), never named. `citable` says whether the
+caller holds `project_documents.read` (needed to cite a ref at
+`prep.run.submit`). A caller without the reads gets `state: not_granted`; an
+unregistered project `not_registered`; a Meeting without a Project
+`no_project`; a failed read `unavailable` (a refusal) or `internal_fault` (its
+savepoint rolled back; the rest of the plan, and in `context.prepare` the
+other planes, are kept). The section is held to 48 KiB (relation rows 10 of
+each kind, strings 600 characters, then details, excerpts and finally the
+evidence dropped, named in `truncated`), and drops to `state: truncated`
+should the plan still exceed its 256 KiB ceiling. Nothing writes a project
+record.
+
+`prep.run.submit` refuses a `project_document` ref with the switch off or
+without `project_documents.read` (`invalid_request`, `evidence_kind`); a ref
+of another project than the Meeting's, an unknown, foreign or withheld one, or
+a `locator` with no captured passage of that version (`not_found`,
+`evidence_id`, one answer); and a superseded version (`conflict`,
+`evidence_id`), storing nothing. The ref renders as the PDI citation.
+
+### Disclosure
+
+PDI metadata and passages stay `private_local` and `cloud_eligible: false`;
+the context summary says so. No grant was added or redefined: a remote caller
+needs its own `project_documents.search` / `.content_search` (plane, kind and
+plan section) and `project_documents.read` (submit check) grants.
+
+### Settings (default off)
+
+| Env | Default | Meaning |
+|---|---|---|
+| `MY_PA_PDI_CONTEXT_ENABLED` | `false` | serve the opt-in kind, the context plane, the prep section and the prep evidence kind |
+
+### Measured (synthetic, throwaway Postgres, laptop)
+
+Three prep use cases (`tests/database/test_pdi_context_evaluation.py`), lexical,
+expected evidence written from the fixture: recall 1.0 and precision 1.0 in
+each; gathering median 55 to 96 ms; excerpt cost 19 to 35 tokens; whole plan
+section 1,040 to 1,300 tokens.
+
+### Enable and rollback
+
+1. Apply `e2a7c4f9b1d6` (operator authority). 2. Set
+   `MY_PA_PDI_CONTEXT_ENABLED=true` on the gateway and restart. 3. Check a
+   `context.prepare` with `requested_planes: ["project_document"]` and one
+   `prj_` hint.
+
+Rollback: switch off (all four surfaces answer as before). The downgrade of
+`e2a7c4f9b1d6` refuses with `restrict_violation` while any context run item of
+the plane exists; nothing is deleted automatically.

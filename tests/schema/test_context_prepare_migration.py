@@ -204,10 +204,16 @@ KNOWLEDGE_REVISION_PLANES: Final = GAP_ROWS["wp02"]["context_plane"]
 KNOWLEDGE_REVISION_AUTHORITIES: Final = GAP_ROWS["wp02"]["source_authority_class"]
 
 
+#: WP-PDI-6: the plane and authority class `e2a7c4f9b1d6` admitted -- never this
+#: table revision. KLP owner sign-off: approved by the owner 2026-12-13 (recorded
+#: on the coordination board).
+PDI_CONTEXT_LITERALS: Final = frozenset({"project_document", "project_document_capture"})
+
+
 def test_the_table_revision_freezes_transport_and_plane_literals() -> None:
     source = _revision_source(TABLE_REVISION)
     assert "CHECK (transport IN ('local', 'remote_client'))" in source
-    later = KNOWLEDGE_REVISION_PLANES | KNOWLEDGE_REVISION_AUTHORITIES
+    later = KNOWLEDGE_REVISION_PLANES | KNOWLEDGE_REVISION_AUTHORITIES | PDI_CONTEXT_LITERALS
     members = (
         *CaptureTransport,
         *ContextPlane,
@@ -217,7 +223,7 @@ def test_the_table_revision_freezes_transport_and_plane_literals() -> None:
     )
     for member in members:
         if member.value in later:
-            # Declared by KLP-WP-06; the 2026-08-15 literal stays frozen without it.
+            # Declared by KLP-WP-06 or WP-PDI-6; the 2026-08-15 literal stays frozen.
             assert f"'{member.value}'" not in source
         else:
             assert f"'{member.value}'" in source

@@ -569,6 +569,10 @@ EXEMPT_PROPERTIES: Final[frozenset[tuple[str, str]]] = frozenset(
         # Which way a document relation points (`outgoing`, `incoming`, `both`),
         # on exactly the `entities.relationships` precedent above.
         ("project_documents.related", "direction"),
+        # WP-PDI-6: the same opaque Graph `drive_id` in a `project_document`
+        # evidence ref on the prep run submit, checked by equality against the
+        # caller's own project's current version and never resolved or fetched.
+        ("prep.run.submit", "drive_id"),
     }
 )
 
@@ -895,7 +899,8 @@ def test_the_location_scan_would_catch_one() -> None:
     # submit, stored as reported and never fetched. Plus PREPLOOP WP5's same pair
     # on a gap report's finds. Plus WP-PDI-3's opaque Graph `drive_id` on 6
     # `project_documents.*` reads and the relation `direction` on the related read.
-    assert len(EXEMPT_PROPERTIES) == 110
+    # Plus WP-PDI-6's same `drive_id` in the prep run submit's document evidence.
+    assert len(EXEMPT_PROPERTIES) == 111
     for tool_name, property_name in EXEMPT_PROPERTIES:
         tool = next(entry for entry in TOOLS if entry.name == tool_name)
         assert property_name in set(_schema_property_names(tool.input_schema))

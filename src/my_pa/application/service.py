@@ -551,6 +551,7 @@ from my_pa.application.constraint_settings import (
 )
 from my_pa.application.constraints import ConstraintReadService
 from my_pa.application.context import ContextPreparationService
+from my_pa.application.context.providers import ProjectDocumentGather
 from my_pa.application.disclosure import (
     Limitation,
     corpus_disclosure,
@@ -745,7 +746,9 @@ from my_pa.application.meeting_notebook_reads import pages_payload as notebook_p
 from my_pa.application.meeting_notebook_reads import pending_payload as notebook_pending_payload
 from my_pa.application.meeting_notebook_reads import submit_payload as notebook_submit_payload
 from my_pa.application.meeting_prep import (
+    DocumentCheck,
     KeywordSearch,
+    PlanDocuments,
     PrepPlanner,
     PrepRuns,
     record_text_admitted,
@@ -778,6 +781,18 @@ from my_pa.application.program_membership import (
     resolve_program_members,
 )
 from my_pa.application.program_work import read_program_overview, recompute_program_reference
+from my_pa.application.project_document_context import (
+    MAX_PRIOR_READ_CHECKS,
+    ContextQuery,
+    GatherState,
+    PdiAccess,
+    ReadsFactory,
+    VersionCheck,
+    check_current_version,
+    gather_project_evidence,
+    item_readable,
+    semantic_passage_answer,
+)
 from my_pa.application.project_document_reads import PassageSemantics, ProjectDocumentReads
 from my_pa.application.project_document_relation_reads import NativeAccess
 from my_pa.application.project_document_relation_reads import native_kinds as pdi_native_kinds
@@ -828,8 +843,10 @@ from my_pa.application.schedules import (
 )
 from my_pa.application.semantic_search import (
     SEMANTIC_SEARCH_TRUST_BASIS,
+    PassageAnswer,
     PreparedQuery,
     SemanticIndex,
+    SemanticSearchRequest,
     admit_kinds,
     prepare_query,
     semantic_search,
@@ -1108,6 +1125,8 @@ from my_pa.domain.project_controls.read_models import (
 from my_pa.domain.project_controls.relationship import ConstraintRelationshipError
 from my_pa.domain.project_controls.settings import ConstraintProjectSettings
 from my_pa.domain.project_controls.sync import ConstraintSyncAction, NormalizedExternalConstraintRow
+from my_pa.domain.project_documents.context_evidence import EvidenceBudget
+from my_pa.domain.project_documents.reads import SearchMode
 from my_pa.domain.project_documents.relations import NATIVE_ID_KINDS as PDI_NATIVE_ID_KINDS
 from my_pa.domain.record_events import (
     NON_MEMORY_CLASSIFICATION,
@@ -3702,6 +3721,26 @@ _PROJECT_REPORTS_TRUST_BASIS: Final = ("principal_partition",)
 _PROJECT_DOCUMENTS_TRUST_BASIS: Final = ("principal_partition", "admitted_publication")
 
 
+def _pdi_isolated(
+    unit_of_work: UnitOfWork, project_id: str, gather: Callable[[], Mapping[str, object]]
+) -> Mapping[str, object]:
+    """WP-PDI-6 F7: one PDI gather under its own savepoint, its fault a state.
+
+    A refusal other than not-found (`ApplicationError`) is `unavailable`; any
+    other failure is `internal_fault`. Either way the savepoint rolls back the
+    gather's statements, and `context.prepare` / `prep.plan.read` keep every
+    other plane and section. Nothing about the failure is echoed.
+    """
+    try:
+        with unit_of_work.meeting_sync.savepoint():
+            return gather()
+    except ApplicationError:
+        state = GatherState.UNAVAILABLE
+    except Exception:  # any fault of this one read becomes its state
+        state = GatherState.INTERNAL_FAULT
+    return {"state": state, "project_id": project_id, "evidence": []}
+
+
 def _pdi_relations(unit_of_work: UnitOfWork) -> ProjectDocumentRelationRepository | None:
     """WP-PDI-5: the relation store, or `None` for a unit of work without one (not built)."""
     try:
@@ -5074,6 +5113,10 @@ def _names_a_transfer(content: object) -> bool:
         return True
 
 
+#: WP-PDI-6: a `context.prepare` project document excerpt, in characters (the
+#: context plane's own per-item ceiling, `MAX_EXCERPT_CHARACTERS`).
+CONTEXT_PDI_EXCERPT_CHARS: Final = 400
+
 #: WP-LMR-2: the `knowledge.semantic_search` query embedded by `invoke` before it
 #: opens the unit of work, so no pooled connection idles in a transaction while
 #: the local model answers. Set and reset around exactly one `invoke`.
@@ -5357,8 +5400,15 @@ class ApplicationService:
         prep_lessons_apply: bool = False,
         citation_enforcement: CitationEnforcement = CitationEnforcement.WARN,
         pdi_semantic_enabled: bool = False,
+        pdi_context_enabled: bool = False,
     ) -> None:
         self._unit_of_work = unit_of_work
+        #: WP-PDI-6: `MY_PA_PDI_CONTEXT_ENABLED` (default off). On, project documents
+        #: join `knowledge.semantic_search` (the opt-in `project_document_passage`
+        #: kind), `context.prepare` (the opt-in `project_document` plane) and the
+        #: prep plan (`project_documents`) and prep runs may cite a document
+        #: version. Off, every one of those answers exactly as before.
+        self._pdi_context_enabled = pdi_context_enabled
         #: WP-PDI-4: `MY_PA_PDI_SEMANTIC_ENABLED` (default off). With a local
         #: model composed, `project_documents.content_search` scores passages
         #: semantically; otherwise semantic answers `semantic_unavailable` and
@@ -14519,6 +14569,7 @@ class ApplicationService:
             knowledge_assertions_composed=(
                 self._knowledge_assertions_enabled and self._relationship_intelligence_enabled
             ),
+            project_documents=self._pdi_context_gather(unit_of_work, authorization),
         ).prepare(unit_of_work, authorization, command, query)
         truncation = Truncation(
             is_truncated=prepared.truncation.is_truncated,
@@ -18979,7 +19030,6 @@ class ApplicationService:
         serves and what the caller holds, then the search, in its own read-only
         transaction on the index.
         """
-        del unit_of_work
         grants = authorization.capability_grants
         require_read_grant(grants, command.capability)
         request = command.search_request()
@@ -18989,7 +19039,28 @@ class ApplicationService:
             served=self.available_capabilities,
             grants=grants,
             remote=remote,
+            opt_in_served=self._pdi_context_enabled,
         )
+
+        def passages(
+            searched: SemanticSearchRequest, vector: tuple[float, ...] | None
+        ) -> PassageAnswer:
+            # WP-PDI-6: the opt-in passage kind, through the PDI passage read in
+            # this invocation's unit of work (scope and version guards first).
+            hits, fallback, block = semantic_passage_answer(
+                self._pdi_reads_factory(
+                    unit_of_work,
+                    authorization,
+                    None if vector is None else {searched.query: vector},
+                ),
+                project_id=str(searched.project_id),
+                query=searched.query,
+                limit=searched.limit,
+                vector_available=vector is not None,
+                time_filtered=searched.from_utc is not None or searched.to_utc is not None,
+            )
+            return PassageAnswer(hits=tuple(hits), fallback_hits=tuple(fallback), block=block)
+
         payload = semantic_search(
             request,
             principal_id=authorization.principal.principal_id,
@@ -18999,6 +19070,7 @@ class ApplicationService:
             index=self._semantic_index,
             remote=remote,
             prepared=_PREPARED_QUERY.get(),
+            project_documents=passages if self._pdi_context_enabled else None,
         )
         # The ranking is computed by the local model and the snippets are bound to
         # the digest of the source text they were scored on: derived, not source.
@@ -19063,21 +19135,8 @@ class ApplicationService:
         """
         grants = authorization.capability_grants
         require_read_grant(grants, command.capability)
-        reads = ProjectDocumentReads(
-            unit_of_work.project_documents,
-            principal_id=authorization.principal.principal_id,
-            grants=None
-            if grants is None
-            else tuple(
-                (granted.value, None if purpose is None else purpose.value)
-                for granted, purpose in grants
-            ),
-            now=authorization.at,
-            mirror=unit_of_work.project_document_mirror,
-            classifications=unit_of_work.project_document_classifications,
-            semantic=self._pdi_semantics(command),
-            relations=_pdi_relations(unit_of_work),
-            native=self._pdi_native_access(unit_of_work, authorization),
+        reads: ProjectDocumentReads = self._pdi_reads(
+            unit_of_work, authorization, self._pdi_semantics(command)
         )
         if isinstance(command, SearchProjectDocuments):
             payload = reads.search(command.read_request())
@@ -19110,6 +19169,177 @@ class ApplicationService:
                     next_cursor=cursor,
                 ),
             ),
+        )
+
+    def _pdi_reads(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        semantic: PassageSemantics | None,
+    ) -> ProjectDocumentReads:
+        """The eight reads in this invocation's unit of work, for the session's Principal.
+
+        WP-PDI-6: also the one way `knowledge.semantic_search`, `context.prepare`
+        and the prep planner reach project documents (no parallel retrieval).
+        """
+        grants = authorization.capability_grants
+        return ProjectDocumentReads(
+            unit_of_work.project_documents,
+            principal_id=authorization.principal.principal_id,
+            grants=None
+            if grants is None
+            else tuple(
+                (granted.value, None if purpose is None else purpose.value)
+                for granted, purpose in grants
+            ),
+            now=authorization.at,
+            mirror=unit_of_work.project_document_mirror,
+            classifications=unit_of_work.project_document_classifications,
+            semantic=semantic,
+            relations=_pdi_relations(unit_of_work),
+            native=self._pdi_native_access(unit_of_work, authorization),
+        )
+
+    def _pdi_reads_factory(
+        self,
+        unit_of_work: UnitOfWork,
+        authorization: Authorization,
+        vectors: Mapping[str, Sequence[float]] | None,
+    ) -> ReadsFactory:
+        """WP-PDI-6: the reads for one query, scoring semantically with `vectors[key]`.
+
+        Semantic scoring only with the PDI-4 switch and a local model composed;
+        a key without a vector leaves the reads to answer their labelled
+        lexical fallback.
+        """
+
+        def build(key: str, parsed: str) -> ProjectDocumentReads:
+            semantic: PassageSemantics | None = None
+            if self._pdi_semantic_enabled and self._local_model is not None:
+                vector = None if vectors is None or not key else vectors.get(key)
+                semantic = PassageSemantics(
+                    model=self._local_model_embed_model,
+                    for_query=parsed,
+                    query_vector=None if vector is None else tuple(vector),
+                )
+            return self._pdi_reads(unit_of_work, authorization, semantic)
+
+        return build
+
+    def _pdi_context_gather(
+        self, unit_of_work: UnitOfWork, authorization: Authorization
+    ) -> ProjectDocumentGather | None:
+        """WP-PDI-6: `context.prepare`'s project document gathering, or `None`.
+
+        `None` (the plane answers `not_admitted`) while `MY_PA_PDI_CONTEXT_ENABLED`
+        is off or the caller holds none of the PDI reads. Lexical: no query
+        vector is embedded for `context.prepare`.
+        """
+        access = self._pdi_access(authorization)
+        if not self._pdi_context_enabled or not access.any:
+            return None
+
+        def gather(project_id: str, text: str) -> Mapping[str, object]:
+            return _pdi_isolated(
+                unit_of_work,
+                project_id,
+                lambda: gather_project_evidence(
+                    self._pdi_reads_factory(unit_of_work, authorization, None),
+                    project_id=project_id,
+                    queries=(ContextQuery("q1", text),),
+                    access=access,
+                    budget=EvidenceBudget(excerpt_chars=CONTEXT_PDI_EXCERPT_CHARS),
+                    relations=True,
+                    changes=True,
+                ),
+            )
+
+        return gather
+
+    def _pdi_plan_documents(
+        self, unit_of_work: UnitOfWork, authorization: Authorization
+    ) -> PlanDocuments | None:
+        """WP-PDI-6: the prep plan's project document gathering, or `None` (switch off).
+
+        On, the plan always carries the section (a caller without the PDI reads
+        gets `not_granted`). Hybrid only with the PDI-4 semantic switch and the
+        plan's topic vectors (embedded before the transaction); else lexical.
+        """
+        if not self._pdi_context_enabled:
+            return None
+        access = self._pdi_access(authorization)
+        vectors = _PREPARED_TOPICS.get()
+        mode = (
+            SearchMode.HYBRID
+            if vectors is not None and self._pdi_semantic_enabled and self._local_model
+            else SearchMode.LEXICAL
+        )
+
+        # F3: the section's refs are citable at `prep.run.submit` only with
+        # `project_documents.read` (the same grant `_pdi_document_check` needs).
+        citable = capability_admitted(
+            Capability.PROJECT_DOCUMENTS_READ,
+            served=self.available_capabilities,
+            grants=authorization.capability_grants,
+            remote=knowledge_is_remote(authorization),
+        )
+
+        def answer(
+            project_id: str,
+            queries: Sequence[ContextQuery],
+            since: str | None,
+            prior: Sequence[tuple[str, str]],
+        ) -> Mapping[str, object]:
+            found = gather_project_evidence(
+                self._pdi_reads_factory(unit_of_work, authorization, vectors),
+                project_id=project_id,
+                queries=queries,
+                access=access,
+                budget=EvidenceBudget(),
+                mode=mode,
+                relations=True,
+                changes=True,
+                changes_since=since,
+            )
+            readable: list[tuple[str, str]] = []
+            if citable and prior and found.get("state") == "searched":
+                reads: ProjectDocumentReads = self._pdi_reads(unit_of_work, authorization, None)
+                readable = [
+                    pair
+                    for pair in prior[:MAX_PRIOR_READ_CHECKS]
+                    if item_readable(reads, project_id, *pair)
+                ]
+            return {**found, "citable": citable, "readable_prior": readable}
+
+        def gather(
+            project_id: str,
+            queries: Sequence[ContextQuery],
+            since: str | None,
+            prior: Sequence[tuple[str, str]],
+        ) -> Mapping[str, object]:
+            return _pdi_isolated(
+                unit_of_work, project_id, lambda: answer(project_id, queries, since, prior)
+            )
+
+        return gather
+
+    def _pdi_access(self, authorization: Authorization) -> PdiAccess:
+        """WP-PDI-6: the `project_documents.*` reads this caller may use (its own grants)."""
+
+        def admitted(read: Capability) -> bool:
+            return capability_admitted(
+                read,
+                served=self.available_capabilities,
+                grants=authorization.capability_grants,
+                remote=knowledge_is_remote(authorization),
+            )
+
+        return PdiAccess(
+            search=admitted(Capability.PROJECT_DOCUMENTS_SEARCH),
+            content=admitted(Capability.PROJECT_DOCUMENTS_CONTENT_SEARCH),
+            related=admitted(Capability.PROJECT_DOCUMENTS_RELATED),
+            family=admitted(Capability.PROJECT_DOCUMENTS_FAMILY),
+            changes=admitted(Capability.PROJECT_DOCUMENTS_CHANGES),
         )
 
     def _pdi_native_access(
@@ -19468,6 +19698,7 @@ class ApplicationService:
             grants=grants,
             remote=knowledge_is_remote(authorization),
             keyword_search=self._prep_keyword_search_in(unit_of_work, authorization),
+            project_documents=self._pdi_plan_documents(unit_of_work, authorization),
         )
         # Rankings and extracted items are computed by the local model over
         # digest-checked source text: derived, not source.
@@ -19521,11 +19752,40 @@ class ApplicationService:
                 cite=lambda record_ids: self._resolve_citations(
                     unit_of_work, authorization, record_ids
                 ),
+                documents=self._pdi_document_check(unit_of_work, authorization),
             )
         return _Result(
             payload=payload,
             disclosure=unenrolled_disclosure(authorization.at, trust_basis=_MEETING_TRUST_BASIS),
         )
+
+    def _pdi_document_check(
+        self, unit_of_work: UnitOfWork, authorization: Authorization
+    ) -> DocumentCheck | None:
+        """WP-PDI-6: a prep run's document version check, or `None` (switch off, or no
+        `project_documents.read` for this caller: the ref kind is then refused)."""
+        if not self._pdi_context_enabled or not capability_admitted(
+            Capability.PROJECT_DOCUMENTS_READ,
+            served=self.available_capabilities,
+            grants=authorization.capability_grants,
+            remote=knowledge_is_remote(authorization),
+        ):
+            return None
+        reads: ProjectDocumentReads = self._pdi_reads(unit_of_work, authorization, None)
+
+        def check(
+            project_id: str, drive_id: str, item_id: str, etag: str, locator: str | None
+        ) -> VersionCheck:
+            return check_current_version(
+                reads,
+                project_id=project_id,
+                drive_id=drive_id,
+                item_id=item_id,
+                source_etag=etag,
+                locator=locator,
+            )
+
+        return check
 
     def _prep_run_read(
         self, unit_of_work: UnitOfWork, authorization: Authorization, command: ReadPrepRuns

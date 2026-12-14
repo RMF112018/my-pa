@@ -912,7 +912,24 @@ progress outcomes are not failures.
 | `MY_PA_PDI_CONTENT_WRITER_MAX_DOCUMENTS` | `100` | Objects built per pass (1..2500) |
 | `MY_PA_PDI_CONTENT_WRITER_MAX_BYTES` | `67108864` | Object bytes per pass (1 MiB..1 GiB; at most half `MY_PA_PDI_ADMISSION_MAX_UNIT_BYTES`, refused at composition) |
 | `MY_PA_PDI_CONTENT_WRITER_WORKSPACE_ID` | `mcp` | The only files workspace CONTENT is written to |
-| `MY_PA_PDI_CONTENT_WRITER_MAX_SECONDS` | `120` | Wall clock; no object starts after it |
+| `MY_PA_PDI_CONTENT_WRITER_MAX_SECONDS` | `120` | Wall clock of one pass (see below) |
+
+**Time budget (WP-PDI-13).** Object writes to a NAS workspace run about one file
+a second, and the admission then reads every written object back, so the pass
+spends at most half of `MAX_SECONDS` building and writing objects
+(`WRITE_SHARE`, 0.5). The deadline is checked before every object is written,
+not only between phases; after it, the rest of the planned objects and their
+rows are deferred to the next pass (`items_deferred`, plus one
+`write_budget_exhausted`), the generation is rebuilt over the objects already
+on disk, and the publish completes: delta, registry copy, envelope last,
+pointer compare-and-swap, readback, admission. A deferred item stays recorded
+`built`, so the next pass reuses its bytes first. A pass always writes at least
+one object, so the worst overrun is one object's files plus the publish tail.
+When the deadline passes before any row could be published, nothing is
+published and the outcome is `write_deferred` (not a failure). Size
+`MAX_SECONDS` to the cycle you can afford; `MAX_DOCUMENTS` no longer needs to
+stand in for the time budget (the PDI-8 overlay cap of 100 can be lifted once
+this release is deployed and a pass is observed within its budget).
 
 ### Operator CLI
 
@@ -927,8 +944,9 @@ $X disable --project-id prj_... --expected-database my_pa    # release it
 
 One JSON line; refusals `target_mismatch`, `lock_held`, `not_found`,
 `run_failed`. The worker logs one `pdi_content_writer.run` line per pass
-(`published`, `idle`, `recovered`, `item_built`, `items_deferred`,
-`invalidated_*`, `recovery_*`, refusal codes), or `{"run_failed": 1}`.
+(`published`, `idle`, `recovered`, `write_deferred`, `item_built`,
+`items_deferred`, `write_budget_exhausted`, `invalidated_*`, `recovery_*`,
+refusal codes), or `{"run_failed": 1}`.
 
 ### Enable and rollback
 
@@ -1084,8 +1102,36 @@ One JSON line; refusals `target_mismatch`, `lock_held`, `not_found`,
 `project_outcomes` (each enabled project's own outcome). The worker logs one
 `pdi_semantic.run` line per pass (outcome, model, index version, project
 count and counts: `sources_indexed`, `chunks_written`, `chunks_reused`,
-`sources_removed`, `skipped_unavailable`, `budget_exhausted`, ...), or
-`{"run_failed": 1}`.
+`sources_removed`, `skipped_unavailable`, `budget_exhausted`, ...).
+
+**A failed pass (WP-PDI-13).** An unexpected error is one line
+`{"event": "pdi_semantic.run", "counts": {"run_failed": 1}, "stage": ...,
+"error": ..., "cause": ..., "recorded": ...}`:
+
+* `stage`: `sweep` (indexing), `record` (live coverage and the state write
+  after the sweep) or `step` (outside the pass);
+* `error`: the exception class name only, never its message;
+* `cause`: a closed code. A database error's SQLSTATE names it:
+  `db_statement_timeout` (57014, the step's 120 s statement timeout),
+  `db_lock_timeout` (55P03), `db_deadlock` (40P01), `db_serialization_failure`
+  (40001), `db_idle_transaction_timeout` (25P03), `db_too_many_connections`
+  (53300), `db_connection_lost` (class 08), else `db_<sqlstate>`. Otherwise it
+  is `model_<code>` (a local model error's closed code), `timeout` or
+  `internal`;
+* `recorded`: whether the failure reached the state rows.
+
+The failure is recorded on every enabled project: `last_outcome` becomes
+`run_failed_<cause>` and `failures` counts up, while the eligible/indexed counts
+keep the last measured values. Both `status` (this CLI) and
+`project_documents.status` show it. `run-once` prints the same fields with
+`{"refused": "run_failed"}`.
+
+**Wall budget in flight (WP-PDI-13).** The deadline is checked before every
+embed call (the first of each batch too), and each call's timeout is the
+shorter of `MY_PA_LOCAL_MODEL_TIMEOUT_S` and the time the pass has left. A call
+cut short by the budget ends the pass `budget_exhausted` and skips nothing;
+the pending passages wait for the next pass. The live coverage count and the
+state write still run after the deadline (bounded by the statement timeout).
 
 ### Enable and rollback
 
@@ -1400,6 +1446,7 @@ trace is `docs/plans/pdi/PDI-requirements-traceability.md`.
   | `5d8b1f3a6c92` | PDI-4 | passage semantic index |
   | `b7e3c1a9d4f2` | PDI-5 | relations, memberships, relation state |
   | `e2a7c4f9b1d6` | PDI-6 | the `project_document` context plane |
+  | `3f8a6d2c9e17` | PDI-13 | stored passage `search_vector` (GIN), projection index by version |
 
   WP-PDI-7 adds **no migration**. Take a `pg_dump` of the canonical database
   before `alembic upgrade head`; the downgrade guards mean a rollback is a code
@@ -1541,8 +1588,25 @@ starts a SharePoint index or enrichment run.
 ### Monitoring and performance
 
 * Watch the counts-only lines above and the `consumers` block. `degraded` or
-  `retrying` names its reason. A `run_failed` line names nothing; inspect
-  `status` for the code.
+  `retrying` names its reason. A `pdi_semantic.run` `run_failed` line names
+  its stage, error class and cause (section 11); the other steps' `run_failed`
+  lines name nothing, so inspect `status` for the code.
+* **Lexical passage search latency (WP-PDI-13, E4).** Revision `3f8a6d2c9e17`
+  adds a stored generated `search_vector` on
+  `project_document_content_passages` (the same expression as the WP-PDI-3
+  expression index), a GIN index on it, and
+  `project_document_content_current_by_version`. The search matches in a
+  materialized CTE through that GIN index first, ranks the stored vectors and
+  seeks the projection by version. Before, it could parse every passage's
+  text per query and scan the projection's key range once per match. Synthetic
+  production scale (38,400 passages of about 2,260 characters, 50,000
+  extraction passages, 20 queries end to end): see the WP-PDI-13 handoff for
+  before/after p50/p95/max. Broad queries (a term in most passages) still rank
+  every match; expect about 1-1.5 s at that scale. The upgrade rewrites the
+  passages table once (`ACCESS EXCLUSIVE` for the rewrite; tens of seconds at
+  production size); take the dump first. The old expression index
+  `project_document_content_passages_search` is unused now and kept only
+  because the revision is additive.
 * Run `ANALYZE` on the `knowledge` schema after a large first admission, mirror
   pass or relations pass. Without fresh statistics the unchanged relations pass
   went from 0.13 s to 5.6 s at 10,000 versions (section 12).

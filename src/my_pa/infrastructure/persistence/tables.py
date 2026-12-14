@@ -27937,6 +27937,17 @@ project_document_content_passages = Table(
     Column("text", Text, nullable=False),
     Column("extraction_method", Text, nullable=False),
     Column("coverage", Text, nullable=False),
+    # WP-PDI-13 (`3f8a6d2c9e17`): the lexical passage vector, stored and GIN
+    # indexed, generated from `text` (no writer sets it); the search filters and
+    # ranks this column instead of parsing every candidate's text per query.
+    Column(
+        "search_vector",
+        TSVECTOR,
+        Computed(
+            "to_tsvector('simple'::regconfig, translate(text, './_-', '    '))",
+            persisted=True,
+        ),
+    ),
     PrimaryKeyConstraint(
         "principal_id",
         "project_id",

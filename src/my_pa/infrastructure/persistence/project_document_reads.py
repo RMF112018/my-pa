@@ -10,8 +10,12 @@ selects (`_current_passage_select`, `_historical_passage_select`).
 
 Full text is PostgreSQL `simple`: the metadata projection's generated, GIN
 indexed `search_document` (name weight A, path B, advisory metadata C), and for
-passages the `project_document_content_passages_search` GIN expression index
-(revision `f7c3a9d1e2b4`), whose exact expression `_PASSAGE_VECTOR` restates.
+passages the stored generated `search_vector` and its GIN index
+`project_document_content_passages_search_vector` (WP-PDI-13, revision
+`3f8a6d2c9e17`; the same expression as the WP-PDI-3 expression index
+`project_document_content_passages_search` of `f7c3a9d1e2b4`). A passage search
+finds its matches through that index first (`_matched_passages`), then applies
+the guards.
 The query terms are bound parameters of `plainto_tsquery` / `phraseto_tsquery`
 only; source text is never interpreted.
 """
@@ -121,7 +125,42 @@ _EXACT_BOOST: Final = 1_000_000_000
 
 
 def _passage_vector() -> ColumnElement[Any]:
-    return func.to_tsvector(_SIMPLE, func.translate(passages.c.text, _SPLIT_FROM, _SPLIT_TO))
+    """The passage's stored lexical vector (WP-PDI-13, `3f8a6d2c9e17`).
+
+    Generated from `text` by exactly the WP-PDI-3 expression
+    (`to_tsvector('simple', translate(text, './_-', '    '))`) and GIN indexed,
+    so neither a filter nor a rank parses a passage's text at query time.
+    """
+    return passages.c.search_vector
+
+
+def _matched_passages(principal_id: str, project_id: str, query: ParsedQuery) -> Any:  # noqa: ANN401 - a SQLAlchemy CTE
+    """The project's passages matching `query`, with their rank score (WP-PDI-13).
+
+    A `MATERIALIZED` CTE over the passages table alone, so PostgreSQL computes it
+    once, before any guard join, through the GIN index on the stored vector
+    (`project_document_content_passages_search_vector`), and ranks only the
+    matches' stored vectors. The guarded select then keeps the matches that are
+    current (or historical) evidence. Without this, the planner could drive
+    the guard joins first and test (and rank) every passage of the project.
+    """
+    vector = _passage_vector()
+    return (
+        select(
+            passages.c.principal_id,
+            passages.c.project_id,
+            passages.c.version_key,
+            passages.c.ordinal,
+            _score(vector, query).label("score"),
+        )
+        .where(
+            partition_criterion(passages, capture_context(principal_id)),
+            passages.c.project_id == project_id,
+            vector.op("@@")(_filter_query(query)),
+        )
+        .cte("pdi_matched_passages")
+        .prefix_with("MATERIALIZED")
+    )
 
 
 def _group_query(group: QueryGroup) -> ColumnElement[Any]:
@@ -475,9 +514,7 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
         after: tuple[int, str, str, str, int] | None,
         limit: int,
     ) -> list[PassageHit]:
-        vector = _passage_vector()
-        matched = vector.op("@@")(_filter_query(query))
-        score = _score(vector, query).label("score")
+        matched = _matched_passages(principal_id, project_id, query)
         ob = content_objects
         base: Select[Any] | None
         if historical:
@@ -531,7 +568,16 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
                 select(current.c.item_name).where(*same).scalar_subquery().label("item_name"),
                 select(current.c.web_url).where(*same).scalar_subquery().label("item_web_url"),
             )
-        inner = base.add_columns(score).where(matched).subquery()
+        inner = (
+            base.add_columns(matched.c.score)
+            .where(
+                matched.c.principal_id == passages.c.principal_id,
+                matched.c.project_id == passages.c.project_id,
+                matched.c.version_key == passages.c.version_key,
+                matched.c.ordinal == passages.c.ordinal,
+            )
+            .subquery()
+        )
         conditions: list[ColumnElement[bool]] = []
         if after is not None:
             s, d, i, v, o = after

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Final
 
 import pytest
-from sqlalchemy import Engine
+from sqlalchemy import Engine, event, text
 
 from my_pa.application import project_document_reads as reads_module
 from my_pa.application.errors import (
@@ -548,6 +548,77 @@ def test_content_search_returns_bounded_exact_cited_excerpts(scene: Scene) -> No
     assert "trenching" in long["excerpt"]
     full = E1_PASSAGES[1][1]
     assert full[long["excerpt_start"] : long["excerpt_end"]] == long["excerpt"]
+
+
+def _passage_plans(scene: Scene, query: str, **fields: object) -> list[str]:
+    """EXPLAIN (no ANALYZE) of every ranked-passage statement one content search runs.
+
+    Taken with sequential scans off, so the plan shows which index each step
+    *can* use (the synthetic corpus is too small for the costs to decide);
+    whether a passage's text is parsed per row does not depend on the costs.
+    """
+    captured: list[tuple[str, Any]] = []
+
+    def grab(conn: Any, cursor: Any, statement: str, parameters: Any, *_: Any) -> None:  # noqa: ANN401
+        if "pdi_matched_passages" in statement or "ts_rank_cd" in statement:
+            captured.append((statement, parameters))
+
+    event.listen(scene.engine, "before_cursor_execute", grab)
+    try:
+        _content(scene, query, **fields)
+    finally:
+        event.remove(scene.engine, "before_cursor_execute", grab)
+    assert captured
+    plans = []
+    for statement, parameters in captured:
+        with scene.engine.begin() as connection:
+            connection.execute(text("SET LOCAL enable_seqscan = off"))
+            cursor = connection.connection.cursor()
+            cursor.execute("EXPLAIN " + statement, parameters)
+            plans.append("\n".join(str(row[0]) for row in cursor.fetchall()))
+    return plans
+
+
+def _subplan(plan: str, header: str) -> str:
+    """The lines of `plan` under the node `header` (deeper indentation only)."""
+    lines = plan.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.strip() == header)
+    depth = len(lines[start]) - len(lines[start].lstrip())
+    body = []
+    for line in lines[start + 1 :]:
+        if len(line) - len(line.lstrip()) <= depth:
+            break
+        body.append(line)
+    return "\n".join(body)
+
+
+@pytest.mark.parametrize("versions", ["current", "historical"])
+def test_the_passage_search_matches_through_the_stored_vector_index_first(
+    scene: Scene, versions: str
+) -> None:
+    """WP-PDI-13 E4: a deterministic plan guard for the lexical passage search.
+
+    The 41-50 s tails came from plans that parsed every candidate passage's text
+    per query (`to_tsvector` in a per-row filter, and again in the rank of every
+    match) and reached the CONTENT projection by a key it could not seek. The
+    search now matches in a materialized CTE over the passages alone, on the
+    stored vector (which the GIN index of `3f8a6d2c9e17` serves; whether the
+    planner picks it is a cost decision the tiny synthetic corpus cannot make,
+    so the migration test pins the index and the handoff measures its use at
+    scale), ranks the stored vectors, and seeks the projection by version.
+    """
+    _ready(scene)
+    for plan in _passage_plans(scene, "switchgear", versions=versions):
+        assert "to_tsvector" not in plan, plan
+        assert "CTE pdi_matched_passages" in plan, plan
+        cte = _subplan(plan, "CTE pdi_matched_passages")
+        scans = [line for line in cte.splitlines() if " on " in line]
+        assert scans and all(" on project_document_content_passages " in line for line in scans), (
+            cte
+        )
+        assert "search_vector @@" in cte, cte
+        if versions == "current":
+            assert "project_document_content_current_by_version" in plan, plan
 
 
 def test_semantic_and_hybrid_without_the_switch_never_report_a_semantic_success(

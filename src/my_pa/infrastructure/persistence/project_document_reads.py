@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import heapq
 import operator
+import typing
 from collections import Counter
 from collections.abc import Sequence
 from typing import Any, Final
@@ -34,6 +35,7 @@ from sqlalchemy import (
     BigInteger,
     ColumnElement,
     Select,
+    Table,
     and_,
     case,
     cast,
@@ -571,7 +573,9 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
         inner = (
             base.add_columns(matched.c.score)
             .where(
-                matched.c.principal_id == passages.c.principal_id,
+                # The CTE carries the passages' own partition column (typed as the
+                # table it selects from, as `constraint_signals` does for an alias).
+                matching_partition_criterion(typing.cast(Table, matched), passages),
                 matched.c.project_id == passages.c.project_id,
                 matched.c.version_key == passages.c.version_key,
                 matched.c.ordinal == passages.c.ordinal,

@@ -385,7 +385,11 @@ from my_pa.application.project_document_content_writer import ProjectDocumentCon
 from my_pa.application.project_document_extraction import ProjectDocumentExtraction
 from my_pa.application.project_document_mirror import ProjectDocumentMirrors
 from my_pa.application.project_document_relations import ProjectDocumentRelationPass
-from my_pa.application.project_document_semantic import ProjectDocumentSemanticIndex
+from my_pa.application.project_document_semantic import (
+    ProjectDocumentSemanticIndex,
+    SemanticPassFailedError,
+    failure_cause,
+)
 from my_pa.application.project_documents import ProjectDocumentAdmission
 from my_pa.application.project_reports_rederive import ProjectReportsRederiver, RederiveReport
 from my_pa.application.service import ApplicationService
@@ -1623,14 +1627,39 @@ def pdi_semantic_step(
     Never fails the plane: the model asleep is the pass outcome
     `model_unavailable` (recorded per project, the built index kept), and an
     unexpected error is one closed line (`pdi_semantic.run` with
-    `run_failed`), so admission and every other step carry on.
+    `run_failed`), so admission and every other step carry on. WP-PDI-13: that
+    line names the failing `stage`, the `error` class and its closed `cause`
+    (`failure_cause`: a SQLSTATE name, a model code, `timeout` or `internal`),
+    and whether the failed pass was `recorded` on the state rows; never the
+    error's message, which may quote a value.
     """
 
     def run_once() -> bool:
         try:
             report = service.run(principal_id)
-        except Exception:
-            _log_line({"event": "pdi_semantic.run", "counts": {"run_failed": 1}})
+        except SemanticPassFailedError as failure:
+            _log_line(
+                {
+                    "event": "pdi_semantic.run",
+                    "counts": {"run_failed": 1},
+                    "stage": failure.stage,
+                    "error": failure.error,
+                    "cause": failure.cause,
+                    "recorded": failure.recorded,
+                }
+            )
+            return False
+        except Exception as exc:
+            _log_line(
+                {
+                    "event": "pdi_semantic.run",
+                    "counts": {"run_failed": 1},
+                    "stage": "step",
+                    "error": type(exc).__name__[:64],
+                    "cause": failure_cause(exc),
+                    "recorded": False,
+                }
+            )
             return False
         _log_line(
             {

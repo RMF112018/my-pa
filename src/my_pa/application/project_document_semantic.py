@@ -32,6 +32,7 @@ Counts are closed names and integers; no text or identifier is logged.
 
 from __future__ import annotations
 
+import re
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -46,6 +47,7 @@ from my_pa.contracts.local_model import (
     EmbedResult,
     JudgeRequest,
     JudgeResult,
+    LocalModelError,
     LocalModelPort,
 )
 from my_pa.domain.common.time import utc_now
@@ -71,7 +73,9 @@ __all__ = [
     "ProjectSemanticStatus",
     "SemanticIndexLockedError",
     "SemanticIndexSettings",
+    "SemanticPassFailedError",
     "SemanticPassReport",
+    "failure_cause",
     "outcome_of",
 ]
 
@@ -82,6 +86,76 @@ OUTCOMES: Final = ("indexed", "idle", "budget_exhausted", MODEL_UNAVAILABLE, "so
 
 class SemanticIndexLockedError(Exception):
     """Another pass holds the semantic index step's single-flight lock."""
+
+
+#: SQLSTATE -> closed cause of a failed pass (WP-PDI-13).
+_SQLSTATE_CAUSES: Final = {
+    "57014": "db_statement_timeout",
+    "55P03": "db_lock_timeout",
+    "40P01": "db_deadlock",
+    "40001": "db_serialization_failure",
+    "25P03": "db_idle_transaction_timeout",
+    "53300": "db_too_many_connections",
+}
+_CODE: Final = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
+
+
+def failure_cause(error: BaseException) -> str:
+    """A closed, sanitized cause of one pass failure: never a message or a value.
+
+    Duck-typed like `contracts.ports.is_transaction_conflict`, so this layer
+    imports no driver: the first SQLSTATE on the error's `orig` or its
+    cause/context chain names a database cause (`db_statement_timeout`, ...;
+    class 08 is `db_connection_lost`, any other `db_<sqlstate>`); a local model
+    error is `model_<its closed code>`; a `TimeoutError` is `timeout`; anything
+    else is `internal`. Cycle-safe.
+    """
+    seen: set[int] = set()
+    pending: list[BaseException] = [error]
+    model: str | None = None
+    timed_out = False
+    while pending:
+        current = pending.pop(0)
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        for candidate in (getattr(current, "orig", None), current):
+            state = getattr(candidate, "sqlstate", None)
+            if isinstance(state, str) and re.fullmatch(r"[0-9A-Z]{5}", state):
+                if state in _SQLSTATE_CAUSES:
+                    return _SQLSTATE_CAUSES[state]
+                return "db_connection_lost" if state.startswith("08") else f"db_{state.lower()}"
+        if model is None and isinstance(current, LocalModelError):
+            code = str(current)
+            model = f"model_{code}" if _CODE.match(code) else "model_error"
+        timed_out = timed_out or isinstance(current, TimeoutError)
+        pending.extend(
+            linked for linked in (current.__cause__, current.__context__) if linked is not None
+        )
+    if model is not None:
+        return model[:48]
+    return "timeout" if timed_out else "internal"
+
+
+class SemanticPassFailedError(Exception):
+    """A pass that failed unexpectedly: its stage, error class and closed cause only.
+
+    The message is `<stage>:<error class>:<cause>`; the original error (whose
+    message may quote a value) stays the `__cause__` and is never logged.
+    """
+
+    def __init__(self, stage: str, error: BaseException) -> None:
+        self.stage = stage
+        self.error = type(error).__name__[:64]
+        self.cause = failure_cause(error)
+        #: Whether the failed pass reached the state rows (`_record_failure`).
+        self.recorded = False
+        super().__init__(f"{self.stage}:{self.error}:{self.cause}")
+
+    @property
+    def outcome(self) -> str:
+        """The recorded `last_outcome` (`run_failed_<cause>`, a closed code)."""
+        return f"run_failed_{self.cause}"[:64]
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,7 +228,7 @@ class SemanticStateStore(Protocol):
         failed: bool,
         model: str,
         runtime_version: str | None,
-        coverage: SemanticCoverage,
+        coverage: SemanticCoverage | None,
         now: datetime,
     ) -> None: ...
 
@@ -330,32 +404,48 @@ class ProjectDocumentSemanticIndex:
             return self.run(principal_id)
 
     def run(self, principal_id: str, *, dry_run: bool = False) -> SemanticPassReport:
-        """One bounded pass (the caller holds the step lock), or its dry-run plan."""
+        """One bounded pass (the caller holds the step lock), or its dry-run plan.
+
+        WP-PDI-13: an unexpected error in the sweep or in recording the outcome
+        is recorded on every enabled project as the failed pass
+        `run_failed_<cause>` (`failure_cause`, the coverage counts kept as they
+        were), then raised as `SemanticPassFailedError` naming the stage, the
+        error class and the cause, never its message.
+        """
         if dry_run:
             return self._plan(principal_id)
         with self._states() as store:
             projects = store.enabled_projects(principal_id)
         if self._sweep is None or self._recording is None:
             raise RuntimeError("no local model is composed")
-        report = self._sweep.sweep(principal_id)
-        outcome, _ = outcome_of(report.counts)
-        now = self._clock()
-        outcomes: dict[str, str] = {}
-        with self._states() as store:
-            for project_id in projects:
-                own, failed = project_outcome(report.groups.get(project_id, {}), report.counts)
-                outcomes[project_id] = own
-                coverage = store.semantic_coverage(principal_id, project_id, model=self._model_name)
-                store.record_pass(
-                    principal_id,
-                    project_id,
-                    outcome=own,
-                    failed=failed,
-                    model=self._model_name,
-                    runtime_version=self._recording.runtime_version,
-                    coverage=coverage,
-                    now=now,
-                )
+        stage = "sweep"
+        try:
+            report = self._sweep.sweep(principal_id)
+            outcome, _ = outcome_of(report.counts)
+            now = self._clock()
+            outcomes: dict[str, str] = {}
+            stage = "record"
+            with self._states() as store:
+                for project_id in projects:
+                    own, failed = project_outcome(report.groups.get(project_id, {}), report.counts)
+                    outcomes[project_id] = own
+                    coverage = store.semantic_coverage(
+                        principal_id, project_id, model=self._model_name
+                    )
+                    store.record_pass(
+                        principal_id,
+                        project_id,
+                        outcome=own,
+                        failed=failed,
+                        model=self._model_name,
+                        runtime_version=self._recording.runtime_version,
+                        coverage=coverage,
+                        now=now,
+                    )
+        except Exception as error:
+            failure = SemanticPassFailedError(stage, error)
+            self._record_failure(principal_id, projects, failure)
+            raise failure from error
         return SemanticPassReport(
             outcome=outcome,
             model=self._model_name,
@@ -364,6 +454,37 @@ class ProjectDocumentSemanticIndex:
             projects=len(projects),
             outcomes=outcomes,
         )
+
+    def _record_failure(
+        self, principal_id: str, projects: Sequence[str], failure: SemanticPassFailedError
+    ) -> None:
+        """The failed pass on each enabled project, in a fresh transaction (best effort).
+
+        Only the failure is written: the coverage counts and the model, runtime
+        and index version that measured them stay as the last pass recorded
+        them (the store's `coverage=None` contract). When even this
+        write fails (the database itself is the cause), the error still reaches
+        the step's log line; nothing here raises.
+        """
+        try:
+            with self._states() as store:
+                for project_id in projects:
+                    store.record_pass(
+                        principal_id,
+                        project_id,
+                        outcome=failure.outcome,
+                        failed=True,
+                        model=self._model_name,
+                        runtime_version=None
+                        if self._recording is None
+                        else self._recording.runtime_version,
+                        coverage=None,
+                        now=self._clock(),
+                    )
+        except Exception:  # the original failure is what gets reported
+            failure.recorded = False
+        else:
+            failure.recorded = True
 
     def _plan(self, principal_id: str) -> SemanticPassReport:
         """What the next pass would embed, within the budget; writes and embeds nothing."""

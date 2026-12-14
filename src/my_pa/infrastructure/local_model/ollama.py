@@ -246,11 +246,15 @@ class OllamaLocalModel:
             raise LocalModelUnavailable("stock_ollama_requires_typed_request")
         truncated = tuple(len(text) > self._max_embed_chars for text in request.texts)
         inputs = [text[: self._max_embed_chars] for text in request.texts]
+        # A caller's shorter budget bounds this call (WP-PDI-13), never a longer one.
+        capped = request.timeout_s is not None and request.timeout_s < self._timeout
+        timeout = self._timeout if not capped or request.timeout_s is None else request.timeout_s
         answer = self._call(
             "POST",
             "/api/embed",
             {"model": self.embed_model, "input": inputs, "truncate": True},
-            timeout=self._timeout,
+            timeout=timeout,
+            capped=capped,
         )
         vectors = _vectors(answer.get("embeddings"), expected=len(inputs))
         return EmbedResult(
@@ -558,8 +562,20 @@ class OllamaLocalModel:
     # --- HTTP --------------------------------------------------------------------------
 
     def _call(
-        self, method: str, path: str, payload: Mapping[str, object] | None, *, timeout: float
+        self,
+        method: str,
+        path: str,
+        payload: Mapping[str, object] | None,
+        *,
+        timeout: float,
+        capped: bool = False,
     ) -> dict[str, Any]:
+        """One HTTP call; a failure marks the runtime down for the probe's TTL.
+
+        Except a timeout the caller shortened (`capped`, WP-PDI-13): the caller's
+        own budget ran out, which says nothing about the runtime, so it raises
+        `caller_timeout` and leaves the cached probe as it was.
+        """
         data = None if payload is None else json.dumps(payload).encode("utf-8")
         # The base URL is an http(s) origin (settings and `__init__` both refuse
         # anything else), so no `file:` or custom scheme can reach `open`.
@@ -575,7 +591,9 @@ class OllamaLocalModel:
         except HTTPError as error:
             self._mark_down()
             raise LocalModelUnavailable(f"http_status_{error.code}") from None
-        except (URLError, TimeoutError, ConnectionError, HTTPException, OSError):
+        except (URLError, TimeoutError, ConnectionError, HTTPException, OSError) as error:
+            if capped and _is_timeout(error):
+                raise LocalModelUnavailable("caller_timeout") from None
             self._mark_down()
             raise LocalModelUnavailable("unreachable") from None
         if len(raw) > _MAX_RESPONSE_BYTES:
@@ -591,6 +609,13 @@ class OllamaLocalModel:
     def _mark_down(self) -> None:
         with self._lock:
             self._probe = (self._clock(), False)
+
+
+def _is_timeout(error: BaseException) -> bool:
+    """A socket timeout, raised directly (a read) or wrapped by urllib (a connect)."""
+    return isinstance(error, TimeoutError) or (
+        isinstance(error, URLError) and isinstance(error.reason, TimeoutError)
+    )
 
 
 def _vectors(raw: object, *, expected: int) -> tuple[tuple[float, ...], ...]:

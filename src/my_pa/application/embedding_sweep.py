@@ -16,9 +16,11 @@ Then, only if the model answers its probe, it indexes within its budget: each ki
 first gets a fair share of `max_items` sources, and whatever is left goes to the
 kinds still waiting, in order. A source is chunked, its chunks' vectors fetched in
 batches, and its rows replaced in one transaction per batch, which deletes the
-source's older version. A pass stops when `max_seconds` has passed (checked between
-model calls too), and stops at once when the model is asleep: everything not yet
-written is simply still pending next time.
+source's older version. A pass stops when `max_seconds` has passed (checked before
+every model call, and each call's own timeout is at most the time left, so an
+in-flight call never outlives the budget: a call cut short by it ends the pass as
+`budget_exhausted` and skips nothing), and stops at once when the model is asleep:
+everything not yet written is simply still pending next time.
 
 **One bad input never stalls the index.** When a call fails, a fresh (uncached) probe
 decides: the model down ends the pass (`model_unavailable`); the model up means the
@@ -497,12 +499,27 @@ class IndexSweep:
             # takes the pass past its character budget (`_embed_and_write`).
             raise _OverBudgetError
         for start in range(0, len(texts), TEXT_BATCH):
-            if start and self._monotonic() >= deadline:
+            # Before every call, the first of a group too (a bisected group calls
+            # again): no call starts once the pass's time is spent, and the call's
+            # own timeout is at most the time left (WP-PDI-13).
+            remaining = deadline - self._monotonic()
+            if remaining <= 0:
                 raise _PassEndedError("budget_exhausted")
             self._chars += sum(len(text) for text in texts[start : start + TEXT_BATCH])
-            result = self._model.embed(
-                EmbedRequest(texts=tuple(texts[start : start + TEXT_BATCH]), purpose=_PURPOSE)
-            )
+            try:
+                result = self._model.embed(
+                    EmbedRequest(
+                        texts=tuple(texts[start : start + TEXT_BATCH]),
+                        purpose=_PURPOSE,
+                        timeout_s=remaining,
+                    )
+                )
+            except LocalModelUnavailable:
+                if self._monotonic() >= deadline:
+                    # Cut short by the pass's own budget: not the input's fault and
+                    # not the model's, so nothing is skipped; the rest waits.
+                    raise _PassEndedError("budget_exhausted") from None
+                raise
             counts["texts_truncated"] += sum(result.truncated)
             vectors.extend(result.vectors)
         return vectors

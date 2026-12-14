@@ -221,7 +221,8 @@ def test_the_time_budget_ends_a_pass() -> None:
         session=lambda: _session(repository),
         model=_Model(),
         model_name=MODEL,
-        budget=IndexBudget(max_items=1000, max_seconds=50),
+        # Ticks: the deadline (0), a batch check (30), its call's check (60).
+        budget=IndexBudget(max_items=1000, max_seconds=80),
         clock=lambda: NOW,
         monotonic=lambda: float(next(ticks)),
     )
@@ -361,7 +362,9 @@ def test_the_deadline_is_checked_between_model_calls() -> None:
     # One document whose chunks need several model calls (TEXT_BATCH texts each).
     paragraphs = "\n\n".join(f"Paragraph {n} " + "word " * 390 for n in range(TEXT_BATCH * 3))
     repository = _Repository({SemanticSourceKind.TASK: {"long": ("1", paragraphs)}})
-    ticks = iter([0.0, 0.0])  # the deadline, the batch check; then 100 s later
+    # The deadline, the batch check, the first call's check; then 100 s later
+    # (WP-PDI-13: every call is checked, the first of a group too).
+    ticks = iter([0.0, 0.0, 0.0])
     model = _Model()
     sweep = IndexSweep(
         session=lambda: _session(repository),

@@ -71,12 +71,17 @@ class EmbedRequest:
 
     texts: tuple[str, ...] = field(repr=False)
     purpose: str
+    #: WP-PDI-13: the most seconds this one call may wait, when the caller's own
+    #: budget is shorter than the runtime's configured timeout (`None`: that timeout).
+    timeout_s: float | None = None
 
     def __post_init__(self) -> None:
         if not self.texts:
             raise ValueError("an embed request carries at least one text")
         if not self.purpose:
             raise ValueError("an embed request names its purpose")
+        if self.timeout_s is not None and not self.timeout_s > 0:
+            raise ValueError("an embed request timeout is positive")
 
 
 @dataclass(frozen=True, slots=True)

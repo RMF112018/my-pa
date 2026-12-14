@@ -112,3 +112,87 @@ def test_a_downgrade_restores_the_previous_catalog(empty_engine: Engine) -> None
         _indexes(empty_engine, CURRENT),
     )
     assert after == before
+
+
+_PRN: Final = "prn_pdivectormig01"
+_PRJ: Final = "prj_pdivectormig01"
+#: Synthetic passages exercising the separators the expression splits on and non-ASCII text.
+_TEXTS: Final = (
+    "Alpha.beta_gamma-delta/epsilon synthetic passage",
+    "Zeta eta-theta: synthetic ÄÖÜ naïve façade 12.5 mm",
+)
+
+
+def _insert(engine: Engine, ordinal: int, body: str) -> None:
+    """One passage row; the object FK is out of scope here (replica role skips it)."""
+    with engine.begin() as connection:
+        connection.execute(text("SET LOCAL session_replication_role = replica"))
+        connection.execute(
+            text(
+                "INSERT INTO knowledge.project_document_content_passages (principal_id, "
+                "project_id, version_key, ordinal, locator, text, extraction_method, coverage) "
+                "VALUES (:p, :j, 'v_synthetic', :o, :l, :t, 'synthetic', 'complete_for_profile')"
+            ),
+            {"p": _PRN, "j": _PRJ, "o": ordinal, "l": f"p{ordinal}", "t": body},
+        )
+
+
+def _mismatches(engine: Engine) -> list[int]:
+    """Passages whose stored vector is null or differs from the WP-PDI-3 expression."""
+    with engine.connect() as connection:
+        rows = connection.execute(
+            text(
+                "SELECT ordinal FROM knowledge.project_document_content_passages "
+                "WHERE search_vector IS NULL OR search_vector IS DISTINCT FROM "
+                "to_tsvector('simple'::regconfig, translate(text, './_-', '    ')) "
+                "ORDER BY ordinal"
+            )
+        ).all()
+    return [row[0] for row in rows]
+
+
+def test_existing_passages_get_the_expression_s_vector_and_keep_their_rows_on_downgrade(
+    empty_engine: Engine,
+) -> None:
+    """Corrective cycle 1: a non-empty catalog. The rewrite computes every existing
+    row's vector, a row written afterwards gets one too, and the downgrade drops only
+    the derived column."""
+    command.upgrade(_config(), PARENT)
+    for ordinal, body in enumerate(_TEXTS, start=1):
+        _insert(empty_engine, ordinal, body)
+    command.upgrade(_config(), REVISION)
+    with empty_engine.connect() as connection:
+        populated = connection.execute(
+            text(
+                "SELECT count(*) FROM knowledge.project_document_content_passages "
+                "WHERE search_vector IS NOT NULL"
+            )
+        ).scalar_one()
+        found = (
+            connection.execute(
+                text(
+                    "SELECT ordinal FROM knowledge.project_document_content_passages "
+                    "WHERE search_vector @@ to_tsquery('simple', 'gamma & epsilon')"
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert populated == len(_TEXTS)
+    assert _mismatches(empty_engine) == []
+    assert found == [1]  # the separators split `beta_gamma-delta/epsilon`
+    _insert(empty_engine, len(_TEXTS) + 1, "Later synthetic.row_written-after the upgrade")
+    assert _mismatches(empty_engine) == []
+    command.downgrade(_config(), PARENT)
+    assert "search_vector" not in _columns(empty_engine, PASSAGES)
+    with empty_engine.connect() as connection:
+        kept = (
+            connection.execute(
+                text(
+                    "SELECT text FROM knowledge.project_document_content_passages ORDER BY ordinal"
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert kept[: len(_TEXTS)] == list(_TEXTS) and len(kept) == len(_TEXTS) + 1

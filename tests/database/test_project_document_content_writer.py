@@ -946,3 +946,195 @@ def test_an_equal_object_created_meanwhile_is_reused(wworld: WWorld) -> None:
     counts = wworld.run()
     assert counts["published"] == 1, counts
     assert target.read_bytes() == data
+
+
+# --- WP-PDI-13 F1: the time budget bounds object writing ------------------------------
+
+
+class FakeMonotonic:
+    """The pass's monotonic clock: only the slow store (or a test) advances it."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class SlowStore(FaultyStore):
+    """Every publish costs `write_seconds` and every download `read_seconds` (a NAS)."""
+
+    def __init__(self, inner: Any, clock: FakeMonotonic) -> None:  # noqa: ANN401
+        super().__init__(inner)
+        self.clock = clock
+        self.write_seconds = 1.0
+        self.read_seconds = 0.25
+        #: Called with each path just before it is published (after its cost).
+        self.on_publish: Callable[[str], None] | None = None
+
+    def publish_upload(self, upload_id: str, path: str, **kwargs: Any) -> Any:  # noqa: ANN401
+        self.clock.now += self.write_seconds
+        if self.on_publish is not None:
+            self.on_publish(path)
+        return super().publish_upload(upload_id, path, **kwargs)
+
+    def open_download(self, path: str, **kwargs: Any) -> Any:  # noqa: ANN401
+        self.clock.now += self.read_seconds
+        return super().open_download(path, **kwargs)
+
+
+def _timed(wworld: WWorld) -> tuple[FakeMonotonic, SlowStore]:
+    clock = FakeMonotonic()
+    store = SlowStore(wworld.c.x.world.mcp_store, clock)
+    wworld.store = store
+    return clock, store
+
+
+def _timed_run(wworld: WWorld, clock: FakeMonotonic, **overrides: Any) -> dict[str, int]:  # noqa: ANN401
+    wworld.c.x.world.clock.tick()
+    writer = ProjectDocumentContentWriter(
+        sessions=content_writer_sessions(wworld.engine),
+        stores=wworld.stores,
+        admission=wworld.admission(),
+        write_mode=lambda ws: "direct" if ws == "mcp" else "read_only",
+        settings=ContentWriterSettings(**overrides),
+        clock=wworld.c.x.world.clock,
+        monotonic=clock,
+    )
+    return dict(writer.run(PRINCIPAL, project_id=wworld.project_id).counts)
+
+
+def _object_paths(paths: list[str]) -> set[str]:
+    """The object folders among published paths (`LIBRARIES/<library>/<object>`)."""
+    found = set()
+    for path in paths:
+        tail = path.rsplit("/CONTENT/", 1)[-1]
+        if tail.startswith("LIBRARIES/"):
+            found.add(tail.rsplit("/", 1)[0])
+    return found
+
+
+def _assert_publish_integrity(wworld: WWorld) -> None:
+    """A valid publish or none: the pointer is the admitted head, every row's object exists."""
+    pointer, head = wworld.pointer(), wworld.head()
+    if pointer is None:
+        assert head is None
+        return
+    assert pointer["publication_id"] == head
+    assert set(wworld.generations().values()) == {"admitted"}
+    passages = wworld.admission().current_passages(PRINCIPAL, wworld.project_id, limit=500)
+    assert {p.item_id for p in passages} == {
+        item for item, status in wworld.valid().values() if status == "valid"
+    }
+
+
+def _resume(wworld: WWorld, clock: FakeMonotonic, **overrides: Any) -> None:  # noqa: ANN401
+    for _ in range(50):
+        counts = _timed_run(wworld, clock, **overrides)
+        _assert_publish_integrity(wworld)
+        if not counts.get("published"):
+            break
+    valid = {item for item, status in wworld.valid().values() if status == "valid"}
+    assert valid == set(wworld.items())
+
+
+def test_the_time_budget_bounds_object_writing_on_a_slow_store(wworld: WWorld) -> None:
+    """F1: the deadline is checked before every object, not only between phases."""
+    clock, store = _timed(wworld)
+    store.write_seconds, store.read_seconds = 2.0, 0.1
+    seconds = 24.0  # the write deadline (12 s) falls inside the synthetic objects
+    counts = _timed_run(wworld, clock, max_seconds=seconds)
+    built = counts["item_built"]
+    written = _object_paths(store.published)
+    assert counts["published"] == 1, counts
+    assert counts["write_budget_exhausted"] == 1
+    assert 1 <= len(written) < built
+    assert counts["items_deferred"] == built - len(written)
+    # Writes stop at the deadline (half the budget); the rest of the budget
+    # covers the delta, the envelope, the pointer and the admission's reads.
+    assert clock.now <= seconds, (clock.now, counts)
+    assert len(wworld.valid()) == len(written)
+    _assert_publish_integrity(wworld)
+    _resume(wworld, clock, max_seconds=seconds)
+
+
+def test_an_unbounded_budget_writes_everything_in_one_pass(wworld: WWorld) -> None:
+    clock, store = _timed(wworld)
+    counts = _timed_run(wworld, clock, max_seconds=10_000.0)
+    assert counts["published"] == 1 and "items_deferred" not in counts
+    assert len(_object_paths(store.published)) == counts["item_built"]
+
+
+_PHASES = ["plan", "built", "first_object", "delta", "registry", "envelope", "pointer"]
+
+
+@pytest.mark.parametrize("phase", _PHASES)
+def test_the_budget_hit_at_any_phase_leaves_a_valid_publish_or_none(
+    wworld: WWorld, phase: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F1: wherever the time runs out, the pass stops at a safe boundary and the next resumes."""
+    clock, store = _timed(wworld)
+    store.write_seconds = store.read_seconds = 0.0
+    seconds = 100.0
+    jumped: list[str] = []
+
+    def jump() -> None:
+        if not jumped:
+            jumped.append(phase)
+            # Planning and building stop at the write deadline (half the budget);
+            # every later phase is hit past the whole budget.
+            clock.now += (0.6 if phase in ("plan", "built") else 10) * seconds
+
+    suffix = {
+        "delta": "/content-delta.jsonl",
+        "registry": "/registry.json",
+        "envelope": "/publication.json",
+        "pointer": "/CONTENT/manifest.json",
+    }
+
+    def on_publish(path: str) -> None:
+        if (phase == "first_object" and "/LIBRARIES/" in path) or (
+            phase in suffix and path.endswith(suffix[phase])
+        ):
+            jump()
+
+    store.on_publish = on_publish
+    if phase == "plan":
+        real = SqlProjectDocumentContentWriterStore.candidates
+
+        def candidates(self: Any, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            jump()
+            return real(self, *args, **kwargs)
+
+        monkeypatch.setattr(SqlProjectDocumentContentWriterStore, "candidates", candidates)
+    if phase == "built":
+        # Every item is built, then the deadline passes before the first write.
+        generation = ProjectDocumentContentWriter._generation
+
+        def after_build(self: Any, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            jump()
+            return generation(self, *args, **kwargs)
+
+        monkeypatch.setattr(ProjectDocumentContentWriter, "_generation", after_build)
+    counts = _timed_run(wworld, clock, max_seconds=seconds)
+    assert jumped == [phase]
+    _assert_publish_integrity(wworld)
+    if phase == "plan":
+        # Past the write deadline before building: nothing built, nothing
+        # written; every candidate waits.
+        assert "published" not in counts and counts["items_deferred"] >= 1
+        assert wworld.pointer() is None and not store.published
+    elif phase in ("built", "first_object"):
+        # The first object is finished (a pass always progresses), the rest
+        # deferred with their rows.
+        assert counts["published"] == 1
+        assert len(_object_paths(store.published)) == 1
+        assert counts["items_deferred"] == counts["item_built"] - 1
+        assert len(wworld.valid()) == 1
+    else:
+        # Every object was already on disk: the bounded tail completes the publish.
+        assert counts["published"] == 1 and "items_deferred" not in counts
+        assert len(wworld.valid()) == counts["item_built"]
+    monkeypatch.undo()
+    store.on_publish = None
+    _resume(wworld, clock, max_seconds=seconds)

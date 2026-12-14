@@ -40,7 +40,12 @@ CONTENT head), in queue order (due first, least recently passed first):
    the eligible native classification only -- never a re-sync, re-extraction
    or re-classification. Same input, same bytes.
 6. **Commit**: objects create-only (an equal existing file is reused, any
-   other is `object_conflict`) with digest readback, the delta and the
+   other is `object_conflict`) with digest readback, each object only while
+   the pass's write deadline (`WRITE_SHARE` of `max_seconds`, checked before
+   every object, at least one object a pass) has not passed; the rows of the
+   objects not written are deferred to the next pass and the generation is
+   rebuilt over the rest (nothing is published when no row is left). Then the
+   delta and the
    registry copy, all without the lock; then, under the files workspace lock,
    the envelope *last* and the pointer compare-and-swap against the version
    observed in step 2 (create when absent, else replace with that `expected_version`, preserving the
@@ -119,6 +124,7 @@ from my_pa.domain.source.registry import issue_identifier
 __all__ = [
     "MAX_ROWS",
     "POINTER_CAUSE",
+    "WRITE_SHARE",
     "ContentWriterLockedError",
     "ContentWriterSettings",
     "ContentWriterStore",
@@ -128,6 +134,11 @@ __all__ = [
 
 #: The file-version cause of a replaced pointer's preserved preimage.
 POINTER_CAUSE: Final = "project_documents.content_pointer"
+#: The share of `max_seconds` building and object writing may use: object writes
+#: are slow on a NAS workspace (about one file a second), and the rest of the
+#: budget is the reserve for the delta, the envelope, the pointer swap and readback
+#: and the admission, which reads every written object back (WP-PDI-13, F1).
+WRITE_SHARE: Final = 0.5
 #: The most delta rows one generation carries (the consumer refuses over 10 000).
 MAX_ROWS: Final = 5_000
 _POINTER: Final = "CONTENT/manifest.json"
@@ -573,7 +584,7 @@ class ProjectDocumentContentWriter:
         plan = self._plan(context, budget, report, dry_run, corrective=corrective)
         if plan is None:
             return ("recovered" if admitted else "idle"), None, admitted
-        generation = plan
+        generation = plan.generation
         if dry_run:
             report.plan.append(
                 {
@@ -589,7 +600,12 @@ class ProjectDocumentContentWriter:
                 }
             )
             return "would_publish", None, admitted
-        version = self._commit(context, generation)
+        committed = self._commit(context, plan, budget, report)
+        if committed is None:
+            # The time budget ran out before any row could be published: nothing
+            # was named, the built items wait (recorded `built`) for the next pass.
+            return ("recovered" if admitted else "write_deferred"), None, admitted
+        generation, version = committed
         outcome = self._admit(context, version, generation.ops, generation.publication_id)
         publication = generation.publication_id
         if outcome == "admitted":
@@ -713,7 +729,7 @@ class ProjectDocumentContentWriter:
         dry_run: bool,
         *,
         corrective: bool = False,
-    ) -> BuiltGeneration | None:
+    ) -> _Planned | None:
         principal, project = context.principal, context.project_id
         limit = self._settings.max_rows
         with self._sessions() as session:
@@ -771,7 +787,7 @@ class ProjectDocumentContentWriter:
             if (
                 len(ops) + 2 * (len(built) + 1) > limit
                 or budget.exhausted_documents(len(built))
-                or budget.exhausted()
+                or budget.write_exhausted()
             ):
                 report.counts["items_deferred"] += 1
                 continue
@@ -789,6 +805,8 @@ class ProjectDocumentContentWriter:
             report.measurements.append({"project_id": project, "objects": measurements})
         fresh_keys = {obj.version_key for obj in built}
         included: set[str] = set()
+        fixed = len(ops)  # the binding invalidations: they never wait on an object write
+        groups: list[tuple[BuiltObject, tuple[DeltaOp, ...]]] = []
         for obj in built:
             if obj.version_key in valid:
                 continue
@@ -805,6 +823,7 @@ class ProjectDocumentContentWriter:
                 report.counts["rows_deferred"] += len(rows)
                 continue  # built and recorded: the next pass reuses the same bytes
             ops.extend(rows)
+            groups.append((obj, tuple(rows)))
             included.add(obj.version_key)
             report.counts["invalidated_superseded"] += len(rows) - 1
         built = [obj for obj in built if obj.version_key in included]
@@ -820,6 +839,17 @@ class ProjectDocumentContentWriter:
             for obj in built
             if obj.version_key not in stored and obj.version_key not in pending_keys
         ]
+        planned = _Planned(
+            generation=self._generation(context, ops, new_objects),
+            fixed=tuple(ops[:fixed]),
+            groups=tuple(groups),
+        )
+        return planned
+
+    def _generation(
+        self, context: _Context, ops: Sequence[DeltaOp], new_objects: Sequence[BuiltObject]
+    ) -> BuiltGeneration:
+        """One validated generation over `ops` introducing `new_objects`, within half the unit."""
         try:
             generation = build_generation(
                 context.registry,
@@ -941,15 +971,64 @@ class ProjectDocumentContentWriter:
 
     # --- commit -------------------------------------------------------------------
 
-    def _commit(self, context: _Context, generation: BuiltGeneration) -> str:
-        """Stage, publish the envelope last, CAS the pointer and read it back.
+    def _commit(
+        self, context: _Context, plan: _Planned, budget: _Budget, report: WriterReport
+    ) -> tuple[BuiltGeneration, str] | None:
+        """Write the objects within the time budget, then publish what was written.
 
-        The create-only objects, the delta and the registry copy are written
-        without the workspace lock (nothing names them until the envelope does,
-        and an equal file is reused); the lock is held only for the envelope and
-        the pointer compare-and-swap. If the session fails after the pointer was
-        replaced, its preimage and the generation's state are recorded again in
-        a fresh session, so the preserved version is never left unrecorded.
+        The create-only objects are written first, without the workspace lock
+        (nothing names them until an envelope does, and an equal file is
+        reused). Before each object the pass's write deadline is checked
+        (`_Budget.write_exhausted`, half the time budget: the other half is the
+        reserve for the delta, the envelope, the pointer and the admission's
+        read of every object). Once it has passed -- after at least one object,
+        so a pass always progresses -- the remaining objects and their rows are
+        deferred (`items_deferred`; their items stay recorded `built`, so the
+        next pass reuses them first) and the generation is rebuilt over the rows
+        whose objects are on disk. With no row left nothing is published
+        (`None`). Then the generation is recorded and published (`_publish`).
+        """
+        generation = plan.generation
+        written: set[str] = set()
+        deferred: set[str] = set()
+        try:
+            for obj in generation.objects:
+                if written and budget.write_exhausted():
+                    deferred.add(obj.version_key)
+                    continue
+                for name, data in sorted(obj.files.items()):
+                    _put_immutable(
+                        context.store, f"{context.root}/CONTENT/{obj.artifact_name(name)}", data
+                    )
+                written.add(obj.version_key)
+        except _RefusedError:
+            raise
+        except FilesRefusal as refusal:
+            raise _RefusedError(f"files_{refusal.reason.value}"[:64]) from None
+        except FilesDomainError:
+            raise _RefusedError("files_unavailable") from None
+        if deferred:
+            report.counts["items_deferred"] += len(deferred)
+            report.counts["write_budget_exhausted"] += 1
+            ops = list(plan.fixed)
+            for obj, rows in plan.groups:
+                if obj.version_key not in deferred:
+                    ops.extend(rows)
+            if not ops:
+                return None
+            kept = [obj for obj in generation.objects if obj.version_key in written]
+            generation = self._generation(context, ops, kept)
+        return generation, self._publish(context, generation)
+
+    def _publish(self, context: _Context, generation: BuiltGeneration) -> str:
+        """Record, publish the envelope last, CAS the pointer and read it back.
+
+        Every object is already on disk (`_commit`); the delta and the registry
+        copy are written without the workspace lock; the lock is held only for
+        the envelope and the pointer compare-and-swap. If the session fails
+        after the pointer was replaced, its preimage and the generation's state
+        are recorded again in a fresh session, so the preserved version is never
+        left unrecorded.
         """
         principal, project, store = context.principal, context.project_id, context.store
         generation = self._reuse_envelope(context, generation)
@@ -978,9 +1057,6 @@ class ProjectDocumentContentWriter:
         prefix = f"{context.root}/{generation.prefix}"
         swapped: list[tuple[FileWorkspaceEntry, str | None]] = []
         try:
-            for obj in generation.objects:
-                for name, data in sorted(obj.files.items()):
-                    _put_immutable(store, f"{context.root}/CONTENT/{obj.artifact_name(name)}", data)
             _put_immutable(store, f"{prefix}/{contract.CONTENT_DELTA}", generation.delta)
             _put_immutable(store, f"{prefix}/registry.json", context.registry_bytes)
             try:
@@ -1243,6 +1319,17 @@ def _known(
     return known
 
 
+@dataclass(frozen=True, slots=True)
+class _Planned:
+    """A planned generation and how its rows map to the objects it introduces."""
+
+    generation: BuiltGeneration
+    #: The rows that name no object written by this pass (binding invalidations).
+    fixed: tuple[DeltaOp, ...]
+    #: Per built object, its upsert and the `superseded_by_rebuild` rows it brings.
+    groups: tuple[tuple[BuiltObject, tuple[DeltaOp, ...]], ...]
+
+
 class _Budget:
     """The pass's document, byte and time budgets."""
 
@@ -1256,6 +1343,11 @@ class _Budget:
 
     def exhausted(self) -> bool:
         return self._monotonic() - self._started >= self._settings.max_seconds
+
+    def write_exhausted(self) -> bool:
+        """Past the build-and-write deadline: the rest of the budget is the publish reserve."""
+        elapsed = self._monotonic() - self._started
+        return elapsed >= self._settings.max_seconds * WRITE_SHARE
 
     def exhausted_documents(self, built: int) -> bool:
         return built >= self._settings.max_documents

@@ -460,7 +460,9 @@ class ProjectDocumentSemanticIndex:
     ) -> None:
         """The failed pass on each enabled project, in a fresh transaction (best effort).
 
-        The coverage counts stay as the last pass recorded them. When even this
+        Only the failure is written: the coverage counts and the model, runtime
+        and index version that measured them stay as the last pass recorded
+        them (the store's `coverage=None` contract). When even this
         write fails (the database itself is the cause), the error still reaches
         the step's log line; nothing here raises.
         """

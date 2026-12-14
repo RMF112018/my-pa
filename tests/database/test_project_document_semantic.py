@@ -123,6 +123,7 @@ def semantic_index(
     *,
     max_passages: int = 2000,
     enabled: bool = True,
+    model_name: str = MODEL,
 ) -> ProjectDocumentSemanticIndex:
     @contextmanager
     def chunks() -> Iterator[SqlChunkRepository]:
@@ -138,7 +139,7 @@ def semantic_index(
         chunk_session=chunks,
         state_session=states,
         model=model,
-        model_name=MODEL,
+        model_name=model_name,
         settings=SemanticIndexSettings(enabled=enabled, max_passages=max_passages),
         clock=lambda: NOW,
     )
@@ -530,6 +531,45 @@ def test_the_semantic_state_table_refuses_inconsistent_counts(scene: Scene) -> N
 
 
 # --- WP-PDI-13 (F2): a failed pass is recorded and shown -------------------------------------
+
+
+def test_a_failed_pass_keeps_the_identity_of_the_pass_that_measured_the_counts(
+    scene: Scene, model: ConceptModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Corrective cycle 1: the configured model changes and the next pass fails.
+
+    The failure is recorded (outcome, failures, passes), but the row keeps the
+    model, runtime and index version of the good pass whose counts it shows, so
+    status never pairs a new model's name with the old model's coverage.
+    """
+    _indexed(scene, model)
+    other = semantic_index(scene.engine, model, model_name="synthetic-other-embedder:1")
+    before = other.status(PRINCIPAL, scene.project_id)[0].state
+    assert before is not None and before.model == MODEL and before.runtime_version
+
+    def broken(self: SqlProjectDocumentSemanticStore, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        self._connection.execute(text("SET LOCAL statement_timeout = '50ms'"))
+        self._connection.execute(text("SELECT pg_sleep(1)"))
+        raise AssertionError  # pragma: no cover - cancelled above
+
+    monkeypatch.setattr(SqlProjectDocumentSemanticStore, "semantic_coverage", broken)
+    with pytest.raises(SemanticPassFailedError) as raised:
+        other.run(PRINCIPAL)
+    monkeypatch.undo()
+    assert raised.value.recorded is True
+    state = other.status(PRINCIPAL, scene.project_id)[0].state
+    assert state is not None
+    assert state.last_outcome == "run_failed_db_statement_timeout"
+    assert (state.passes, state.failures) == (before.passes + 1, 1)
+    assert (state.model, state.runtime_version, state.index_version) == (
+        before.model,
+        before.runtime_version,
+        before.index_version,
+    )
+    assert (state.eligible_passages, state.indexed_passages) == (
+        before.eligible_passages,
+        before.indexed_passages,
+    )
 
 
 def test_a_failed_pass_is_recorded_with_its_cause_and_shown_by_status(

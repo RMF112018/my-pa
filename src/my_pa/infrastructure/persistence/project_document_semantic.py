@@ -223,22 +223,24 @@ class SqlProjectDocumentSemanticStore(SqlProjectDocumentStore):
         """One pass's outcome for one enabled project (counts are the live coverage).
 
         Without `coverage` (WP-PDI-13: a pass that failed before measuring it)
-        the stored counts stay as the last pass recorded them.
+        only the failure is written: the model, runtime and index version stay
+        those of the pass that measured the stored counts, so the row never
+        pairs a new model's identity with an older model's counts.
         """
         changes: dict[str, Any] = {
             "passes": states.c.passes + 1,
             "failures": states.c.failures + 1 if failed else literal(0),
             "last_pass_at": now,
             "last_outcome": outcome,
-            "model": model,
-            "index_version": PASSAGE_INDEX_VERSION,
             "updated_at": now,
         }
         if coverage is not None:
+            changes["model"] = model
+            changes["index_version"] = PASSAGE_INDEX_VERSION
             changes["eligible_passages"] = coverage.eligible
             changes["indexed_passages"] = min(coverage.indexed, coverage.eligible)
-        if runtime_version is not None:
-            changes["runtime_version"] = runtime_version[:128]
+            if runtime_version is not None:
+                changes["runtime_version"] = runtime_version[:128]
         if not failed:
             changes["last_success_at"] = now
         self._connection.execute(

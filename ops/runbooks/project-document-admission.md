@@ -915,18 +915,35 @@ progress outcomes are not failures.
 | `MY_PA_PDI_CONTENT_WRITER_MAX_SECONDS` | `120` | Wall clock of one pass (see below) |
 
 **Time budget (WP-PDI-13).** Object writes to a NAS workspace run about one file
-a second, and the admission then reads every written object back, so the pass
-spends at most half of `MAX_SECONDS` building and writing objects
-(`WRITE_SHARE`, 0.5). The deadline is checked before every object is written,
-not only between phases; after it, the rest of the planned objects and their
-rows are deferred to the next pass (`items_deferred`, plus one
-`write_budget_exhausted`), the generation is rebuilt over the objects already
-on disk, and the publish completes: delta, registry copy, envelope last,
-pointer compare-and-swap, readback, admission. A deferred item stays recorded
-`built`, so the next pass reuses its bytes first. A pass always writes at least
-one object, so the worst overrun is one object's files plus the publish tail.
-When the deadline passes before any row could be published, nothing is
-published and the outcome is `write_deferred` (not a failure). Size
+a second, and the admission then reads every written object back at about the
+same speed, so the whole pass -- writes, publish and admission -- is charged
+against `MAX_SECONDS`:
+
+* Planning and building stop at half of it (`WRITE_SHARE`, 0.5).
+* The first built object is always written, so a pass always progresses.
+* Before each later object the pass projects what is left to spend if it is
+  written, at the measured cost of one file so far (a write with its digest
+  readback): that object's files written and read back by the admission, the
+  admission's read of every file already written, and the fixed publish tail
+  (`TAIL_FILES`, 9: the delta, registry, envelope and pointer writes, the
+  pointer readback, and the admission's reads of the pointer, envelope, delta
+  and registry). Reads are charged at the write cost (a NAS reads about as
+  slowly as it writes), which errs on deferring.
+* Once the projection passes `MAX_SECONDS`, the rest of the planned objects and
+  their rows are deferred to the next pass (`items_deferred`, plus one
+  `write_budget_exhausted`), the generation is rebuilt over the objects already
+  on disk (never empty: the first object's rows are in it), and the publish
+  completes: delta, registry copy, envelope last, pointer compare-and-swap,
+  readback, admission. A deferred item stays recorded `built`, so the next pass
+  reuses its bytes first.
+
+**Bound.** A pass ends within `MAX_SECONDS` plus at most one object's write
+and read (the mandatory first object, when the budget was already spent before
+it) plus the fixed tail, give or take the error of the per-file estimate. The
+pass-start recovery admission of an earlier commit is not charged. Synthetic
+check with reads as slow as writes (2 s each): a 40 s budget ended at 38 s, a
+60 s budget (everything fits) at 54 s, and a 20 s budget (only the first object
+fits) at 30 s; without the read charge a 24 s budget ended at 46 s. Size
 `MAX_SECONDS` to the cycle you can afford; `MAX_DOCUMENTS` no longer needs to
 stand in for the time budget (the PDI-8 overlay cap of 100 can be lifted once
 this release is deployed and a pass is observed within its budget).
@@ -944,8 +961,8 @@ $X disable --project-id prj_... --expected-database my_pa    # release it
 
 One JSON line; refusals `target_mismatch`, `lock_held`, `not_found`,
 `run_failed`. The worker logs one `pdi_content_writer.run` line per pass
-(`published`, `idle`, `recovered`, `write_deferred`, `item_built`,
-`items_deferred`, `write_budget_exhausted`, `invalidated_*`, `recovery_*`,
+(`published`, `idle`, `recovered`, `item_built`, `items_deferred`,
+`write_budget_exhausted`, `invalidated_*`, `recovery_*`,
 refusal codes), or `{"run_failed": 1}`.
 
 ### Enable and rollback
@@ -1121,8 +1138,12 @@ count and counts: `sources_indexed`, `chunks_written`, `chunks_reused`,
 * `recorded`: whether the failure reached the state rows.
 
 The failure is recorded on every enabled project: `last_outcome` becomes
-`run_failed_<cause>` and `failures` counts up, while the eligible/indexed counts
-keep the last measured values. Both `status` (this CLI) and
+`run_failed_<cause>`, and `passes` and `failures` count up. Only those failure
+fields are written: the eligible/indexed counts and the `model`,
+`runtime_version` and `index_version` that measured them stay those of the last
+good pass, so a failed pass after a model change never pairs the new model's
+name with the old model's counts. Batches the sweep committed before failing
+show in the counts at the next good pass. Both `status` (this CLI) and
 `project_documents.status` show it. `run-once` prints the same fields with
 `{"refused": "run_failed"}`.
 
@@ -1130,7 +1151,10 @@ keep the last measured values. Both `status` (this CLI) and
 embed call (the first of each batch too), and each call's timeout is the
 shorter of `MY_PA_LOCAL_MODEL_TIMEOUT_S` and the time the pass has left. A call
 cut short by the budget ends the pass `budget_exhausted` and skips nothing;
-the pending passages wait for the next pass. The live coverage count and the
+the pending passages wait for the next pass. Such a call fails inside the
+adapter as `caller_timeout`, which leaves the runtime's cached probe as it was:
+only a timeout at the adapter's own `MY_PA_LOCAL_MODEL_TIMEOUT_S` (or a
+connection or HTTP error) marks the runtime down for the probe's TTL. The live coverage count and the
 state write still run after the deadline (bounded by the statement timeout).
 
 ### Enable and rollback
@@ -1603,8 +1627,12 @@ starts a SharePoint index or enrichment run.
   extraction passages, 20 queries end to end): see the WP-PDI-13 handoff for
   before/after p50/p95/max. Broad queries (a term in most passages) still rank
   every match; expect about 1-1.5 s at that scale. The upgrade rewrites the
-  passages table once (`ACCESS EXCLUSIVE` for the rewrite; tens of seconds at
-  production size); take the dump first. The old expression index
+  passages table once under `ACCESS EXCLUSIVE` (`lock_timeout` bounds only
+  acquiring the lock, not holding it): on a 38,710-row synthetic table the
+  column took about 31 s and the GIN build about 9 s, so expect a minute or
+  more of blocked passage reads and writes. Take the dump first, stop the PDI
+  steps (CONTENT writer, semantic, relations) for the upgrade, and run
+  `ANALYZE` after it. The old expression index
   `project_document_content_passages_search` is unused now and kept only
   because the revision is additive.
 * Run `ANALYZE` on the `knowledge` schema after a large first admission, mirror

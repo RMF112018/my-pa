@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from io import BytesIO
 from typing import Any, Final
+from urllib.error import URLError
 from urllib.request import Request
 
 import pytest
@@ -451,3 +452,49 @@ def test_the_adapter_uses_the_shorter_of_its_timeout_and_the_request_s(
 def test_an_embed_request_timeout_is_positive() -> None:
     with pytest.raises(ValueError, match="positive"):
         EmbedRequest(texts=("synthetic",), purpose="index", timeout_s=0.0)
+
+
+class _TimingOutOpener:
+    """The runtime answers its version probe; every embed times out."""
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+        self.paths: list[str] = []
+
+    def open(self, request: Request, *, timeout: float) -> BytesIO:
+        self.paths.append(request.full_url.rsplit("/api/", 1)[1])
+        if request.full_url.endswith("/api/version"):
+            return BytesIO(json.dumps({"version": "0.0.0-synthetic"}).encode())
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    "error", [TimeoutError("read"), URLError(TimeoutError("connect"))], ids=["read", "connect"]
+)
+@pytest.mark.parametrize(
+    ("requested", "marked_down", "code"),
+    [(5.0, False, "caller_timeout"), (None, True, "unreachable"), (90.0, True, "unreachable")],
+    ids=["capped-by-the-caller", "own-timeout", "longer-request"],
+)
+def test_only_a_timeout_the_caller_shortened_leaves_the_runtime_up(
+    error: BaseException, requested: float | None, marked_down: bool, code: str
+) -> None:
+    """Corrective cycle 1: the pass's own budget cutting a call short says nothing
+    about the runtime, so the cached probe stays up; a timeout at the adapter's
+    own limit still marks the runtime down for the probe's TTL."""
+    opener = _TimingOutOpener(error)
+    model = OllamaLocalModel(
+        base_url="http://127.0.0.1:9",
+        embed_model=MODEL,
+        judge_model="judge:test",
+        timeout_s=60.0,
+        opener=opener,  # type: ignore[arg-type]
+        clock=lambda: 0.0,
+    )
+    assert model.available() is True
+    with pytest.raises(LocalModelUnavailable) as raised:
+        model.embed(EmbedRequest(texts=("synthetic",), purpose="index", timeout_s=requested))
+    assert str(raised.value) == code
+    # Within the probe TTL the cached answer is used: no new probe call.
+    assert model.available() is (not marked_down)
+    assert opener.paths == ["version", "embed"]

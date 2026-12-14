@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from typing import Any, Final
 
 import pytest
-from sqlalchemy import Engine, func, select
+from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import IntegrityError
 
 from my_pa.application.project_document_reads import (
@@ -30,6 +30,7 @@ from my_pa.application.project_document_reads import (
 from my_pa.application.project_document_semantic import (
     ProjectDocumentSemanticIndex,
     SemanticIndexSettings,
+    SemanticPassFailedError,
     SemanticStateStore,
 )
 from my_pa.contracts.local_model import (
@@ -526,3 +527,51 @@ def test_the_semantic_state_table_refuses_inconsistent_counts(scene: Scene) -> N
                 **{**values, "passes": 1, "failures": 0, "last_outcome": "idle"}
             )
         )
+
+
+# --- WP-PDI-13 (F2): a failed pass is recorded and shown -------------------------------------
+
+
+def test_a_failed_pass_is_recorded_with_its_cause_and_shown_by_status(
+    scene: Scene, model: ConceptModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real PostgreSQL statement timeout after the sweep: the pass is recorded as
+    failed with its closed cause, the counts the last pass measured are kept, and
+    both status surfaces show it; the next good pass clears it."""
+    service = _indexed(scene, model)
+    before = service.status(PRINCIPAL, scene.project_id)[0].state
+    assert before is not None and before.failures == 0
+    real = SqlProjectDocumentSemanticStore.semantic_coverage
+
+    def slow(self: SqlProjectDocumentSemanticStore, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        self._connection.execute(text("SET LOCAL statement_timeout = '50ms'"))
+        self._connection.execute(text("SELECT pg_sleep(1)"))
+        return real(self, *args, **kwargs)  # pragma: no cover - cancelled above
+
+    monkeypatch.setattr(SqlProjectDocumentSemanticStore, "semantic_coverage", slow)
+    with pytest.raises(SemanticPassFailedError) as raised:
+        service.run(PRINCIPAL)
+    failure = raised.value
+    assert (failure.stage, failure.error, failure.cause, failure.recorded) == (
+        "record",
+        "OperationalError",
+        "db_statement_timeout",
+        True,
+    )
+    monkeypatch.undo()
+    state = service.status(PRINCIPAL, scene.project_id)[0].state
+    assert state is not None
+    assert state.last_outcome == "run_failed_db_statement_timeout"
+    assert (state.passes, state.failures) == (before.passes + 1, 1)
+    assert (state.eligible_passages, state.indexed_passages) == (
+        before.eligible_passages,
+        before.indexed_passages,
+    )
+    assert state.last_success_at == before.last_success_at
+    shown = _reads(
+        scene, "status", StatusRequest.build(project_id=scene.project_id), _semantics("x")
+    )
+    assert shown["semantic"]["last_outcome"] == "run_failed_db_statement_timeout"
+    assert service.run(PRINCIPAL).outcome == "idle"
+    after = service.status(PRINCIPAL, scene.project_id)[0].state
+    assert after is not None and after.last_outcome == "idle" and after.failures == 0

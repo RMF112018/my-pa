@@ -55,6 +55,7 @@ from my_pa.application.project_document_semantic import (
     ProjectDocumentSemanticIndex,
     SemanticIndexLockedError,
     SemanticIndexSettings,
+    SemanticPassFailedError,
     SemanticStateStore,
 )
 from my_pa.bootstrap.gateway import local_principal
@@ -167,9 +168,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     except SemanticIndexLockedError:
         _print({"refused": "lock_held"})
         return 1
-    except Exception:
+    except SemanticPassFailedError as failure:
+        # WP-PDI-13: the stage, error class and closed cause; never the message.
+        _print(
+            {
+                "refused": "run_failed",
+                "stage": failure.stage,
+                "error": failure.error,
+                "cause": failure.cause,
+                "recorded": failure.recorded,
+            }
+        )
+        return 1
+    except Exception as exc:
         # Never a traceback: a driver error can quote a value. One closed code.
-        _print({"refused": "run_failed"})
+        _print({"refused": "run_failed", "error": type(exc).__name__[:64]})
         return 1
     finally:
         engine.dispose()

@@ -287,7 +287,14 @@ def test_a_failing_pass_is_one_closed_line(capsys: pytest.CaptureFixture[str]) -
     output = capsys.readouterr().out
     assert "private" not in output
     assert [json.loads(line) for line in output.splitlines()] == [
-        {"event": "pdi_semantic.run", "counts": {"run_failed": 1}}
+        {
+            "event": "pdi_semantic.run",
+            "counts": {"run_failed": 1},
+            "stage": "step",
+            "error": "RuntimeError",
+            "cause": "internal",
+            "recorded": False,
+        }
     ]
 
 

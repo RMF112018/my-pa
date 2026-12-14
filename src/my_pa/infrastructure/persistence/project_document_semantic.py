@@ -217,10 +217,14 @@ class SqlProjectDocumentSemanticStore(SqlProjectDocumentStore):
         failed: bool,
         model: str,
         runtime_version: str | None,
-        coverage: SemanticCoverage,
+        coverage: SemanticCoverage | None,
         now: datetime,
     ) -> None:
-        """One pass's outcome for one enabled project (counts are the live coverage)."""
+        """One pass's outcome for one enabled project (counts are the live coverage).
+
+        Without `coverage` (WP-PDI-13: a pass that failed before measuring it)
+        the stored counts stay as the last pass recorded them.
+        """
         changes: dict[str, Any] = {
             "passes": states.c.passes + 1,
             "failures": states.c.failures + 1 if failed else literal(0),
@@ -228,10 +232,11 @@ class SqlProjectDocumentSemanticStore(SqlProjectDocumentStore):
             "last_outcome": outcome,
             "model": model,
             "index_version": PASSAGE_INDEX_VERSION,
-            "eligible_passages": coverage.eligible,
-            "indexed_passages": min(coverage.indexed, coverage.eligible),
             "updated_at": now,
         }
+        if coverage is not None:
+            changes["eligible_passages"] = coverage.eligible
+            changes["indexed_passages"] = min(coverage.indexed, coverage.eligible)
         if runtime_version is not None:
             changes["runtime_version"] = runtime_version[:128]
         if not failed:

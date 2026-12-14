@@ -246,11 +246,15 @@ class OllamaLocalModel:
             raise LocalModelUnavailable("stock_ollama_requires_typed_request")
         truncated = tuple(len(text) > self._max_embed_chars for text in request.texts)
         inputs = [text[: self._max_embed_chars] for text in request.texts]
+        # A caller's shorter budget bounds this call (WP-PDI-13), never a longer one.
+        timeout = (
+            self._timeout if request.timeout_s is None else min(self._timeout, request.timeout_s)
+        )
         answer = self._call(
             "POST",
             "/api/embed",
             {"model": self.embed_model, "input": inputs, "truncate": True},
-            timeout=self._timeout,
+            timeout=timeout,
         )
         vectors = _vectors(answer.get("embeddings"), expected=len(inputs))
         return EmbedResult(

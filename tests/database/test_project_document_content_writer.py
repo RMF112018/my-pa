@@ -22,6 +22,7 @@ from sqlalchemy import Engine, func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from my_pa.application.project_document_content_writer import (
+    TAIL_FILES,
     ContentWriterLockedError,
     ContentWriterSettings,
     ProjectDocumentContentWriter,
@@ -1042,7 +1043,7 @@ def test_the_time_budget_bounds_object_writing_on_a_slow_store(wworld: WWorld) -
     """F1: the deadline is checked before every object, not only between phases."""
     clock, store = _timed(wworld)
     store.write_seconds, store.read_seconds = 2.0, 0.1
-    seconds = 24.0  # the write deadline (12 s) falls inside the synthetic objects
+    seconds = 24.0  # the projection defers the later synthetic objects
     counts = _timed_run(wworld, clock, max_seconds=seconds)
     built = counts["item_built"]
     written = _object_paths(store.published)
@@ -1050,12 +1051,42 @@ def test_the_time_budget_bounds_object_writing_on_a_slow_store(wworld: WWorld) -
     assert counts["write_budget_exhausted"] == 1
     assert 1 <= len(written) < built
     assert counts["items_deferred"] == built - len(written)
-    # Writes stop at the deadline (half the budget); the rest of the budget
-    # covers the delta, the envelope, the pointer and the admission's reads.
+    # Each object is written only while its write, its read and the publish
+    # tail (the admission's reads included) still fit the budget.
     assert clock.now <= seconds, (clock.now, counts)
     assert len(wworld.valid()) == len(written)
     _assert_publish_integrity(wworld)
     _resume(wworld, clock, max_seconds=seconds)
+
+
+@pytest.mark.parametrize("seconds", [20.0, 40.0, 60.0])
+def test_reads_as_slow_as_writes_keep_the_whole_pass_within_its_bound(
+    wworld: WWorld, seconds: float
+) -> None:
+    """Corrective cycle 1: on a NAS a read costs what a write does.
+
+    The admission reads every written object back, so the publish tail is
+    charged before each object is written. With exact per-file costs (as in
+    this fake) the pass ends within `max_seconds` whenever the projection let a
+    second object through; the documented bound otherwise is `max_seconds` plus
+    one object's write and read plus the fixed tail (`TAIL_FILES`).
+    """
+    clock, store = _timed(wworld)
+    store.write_seconds, store.read_seconds = 2.0, 2.0
+    counts = _timed_run(wworld, clock, max_seconds=seconds)
+    written = _object_paths(store.published)
+    built = counts["item_built"]
+    assert counts["published"] == 1, counts
+    assert counts.get("items_deferred", 0) == built - len(written)
+    per_file = store.write_seconds + store.read_seconds  # a write and its digest readback
+    files = 2  # every synthetic object has two files
+    bound = seconds + 2 * files * per_file + TAIL_FILES * per_file
+    assert clock.now <= bound, (clock.now, counts)
+    if len(written) > 1:
+        assert clock.now <= seconds, (clock.now, counts)
+    assert len(wworld.valid()) == len(written)
+    _assert_publish_integrity(wworld)
+    _resume(wworld, clock, max_seconds=10_000.0)
 
 
 def test_an_unbounded_budget_writes_everything_in_one_pass(wworld: WWorld) -> None:
@@ -1081,9 +1112,9 @@ def test_the_budget_hit_at_any_phase_leaves_a_valid_publish_or_none(
     def jump() -> None:
         if not jumped:
             jumped.append(phase)
-            # Planning and building stop at the write deadline (half the budget);
-            # every later phase is hit past the whole budget.
-            clock.now += (0.6 if phase in ("plan", "built") else 10) * seconds
+            # Planning stops at its share of the budget (`WRITE_SHARE`); every
+            # later phase is hit past the whole budget.
+            clock.now += (0.6 if phase == "plan" else 10) * seconds
 
     suffix = {
         "delta": "/content-delta.jsonl",
@@ -1108,7 +1139,7 @@ def test_the_budget_hit_at_any_phase_leaves_a_valid_publish_or_none(
 
         monkeypatch.setattr(SqlProjectDocumentContentWriterStore, "candidates", candidates)
     if phase == "built":
-        # Every item is built, then the deadline passes before the first write.
+        # Every item is built, then the budget is spent before the first write.
         generation = ProjectDocumentContentWriter._generation
 
         def after_build(self: Any, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401

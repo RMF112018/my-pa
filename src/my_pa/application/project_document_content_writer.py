@@ -41,11 +41,12 @@ CONTENT head), in queue order (due first, least recently passed first):
    or re-classification. Same input, same bytes.
 6. **Commit**: objects create-only (an equal existing file is reused, any
    other is `object_conflict`) with digest readback, each object only while
-   the pass's write deadline (`WRITE_SHARE` of `max_seconds`, checked before
-   every object, at least one object a pass) has not passed; the rows of the
-   objects not written are deferred to the next pass and the generation is
-   rebuilt over the rest (nothing is published when no row is left). Then the
-   delta and the
+   the pass's projected cost still fits `max_seconds` (checked before every
+   object after the first: the object's write and the admission's read of it,
+   the read of every object already written and the fixed publish tail, all
+   at the measured cost of a file); the rows of the objects not written are
+   deferred to the next pass and the generation is rebuilt over the rest.
+   Then the delta and the
    registry copy, all without the lock; then, under the files workspace lock,
    the envelope *last* and the pointer compare-and-swap against the version
    observed in step 2 (create when absent, else replace with that `expected_version`, preserving the
@@ -124,6 +125,7 @@ from my_pa.domain.source.registry import issue_identifier
 __all__ = [
     "MAX_ROWS",
     "POINTER_CAUSE",
+    "TAIL_FILES",
     "WRITE_SHARE",
     "ContentWriterLockedError",
     "ContentWriterSettings",
@@ -134,11 +136,14 @@ __all__ = [
 
 #: The file-version cause of a replaced pointer's preserved preimage.
 POINTER_CAUSE: Final = "project_documents.content_pointer"
-#: The share of `max_seconds` building and object writing may use: object writes
-#: are slow on a NAS workspace (about one file a second), and the rest of the
-#: budget is the reserve for the delta, the envelope, the pointer swap and readback
-#: and the admission, which reads every written object back (WP-PDI-13, F1).
+#: The share of `max_seconds` planning and building may use before the first
+#: object is written: the rest is for writing, publishing and admitting (WP-PDI-13).
 WRITE_SHARE: Final = 0.5
+#: The publish tail's file operations, charged at the measured cost of one object
+#: file before each object is written (WP-PDI-13 corrective cycle 1): the delta,
+#: registry, envelope and pointer writes, the pointer readback, and the
+#: admission's reads of the pointer, envelope, delta and registry.
+TAIL_FILES: Final = 9
 #: The most delta rows one generation carries (the consumer refuses over 10 000).
 MAX_ROWS: Final = 5_000
 _POINTER: Final = "CONTENT/manifest.json"
@@ -600,12 +605,7 @@ class ProjectDocumentContentWriter:
                 }
             )
             return "would_publish", None, admitted
-        committed = self._commit(context, plan, budget, report)
-        if committed is None:
-            # The time budget ran out before any row could be published: nothing
-            # was named, the built items wait (recorded `built`) for the next pass.
-            return ("recovered" if admitted else "write_deferred"), None, admitted
-        generation, version = committed
+        generation, version = self._commit(context, plan, budget, report)
         outcome = self._admit(context, version, generation.ops, generation.publication_id)
         publication = generation.publication_id
         if outcome == "admitted":
@@ -973,33 +973,45 @@ class ProjectDocumentContentWriter:
 
     def _commit(
         self, context: _Context, plan: _Planned, budget: _Budget, report: WriterReport
-    ) -> tuple[BuiltGeneration, str] | None:
+    ) -> tuple[BuiltGeneration, str]:
         """Write the objects within the time budget, then publish what was written.
 
         The create-only objects are written first, without the workspace lock
         (nothing names them until an envelope does, and an equal file is
-        reused). Before each object the pass's write deadline is checked
-        (`_Budget.write_exhausted`, half the time budget: the other half is the
-        reserve for the delta, the envelope, the pointer and the admission's
-        read of every object). Once it has passed -- after at least one object,
-        so a pass always progresses -- the remaining objects and their rows are
-        deferred (`items_deferred`; their items stay recorded `built`, so the
-        next pass reuses them first) and the generation is rebuilt over the rows
-        whose objects are on disk. With no row left nothing is published
-        (`None`). Then the generation is recorded and published (`_publish`).
+        reused). The first object is always written, so a pass always
+        progresses. Before each later one the pass projects what is left to
+        spend if it is written (`_Budget.fits`), at the measured cost of one
+        file so far (a write with its digest readback): this object's files
+        written and read back by the admission, every file already written read
+        back by the admission, and the fixed publish tail (`TAIL_FILES`). On a
+        NAS a read costs about what a write does, so that is the charge. Once
+        the projection passes `max_seconds`, the remaining objects and their
+        rows are deferred (`items_deferred`; their items stay recorded `built`,
+        so the next pass reuses them first) and the generation is rebuilt over
+        the rows whose objects are on disk -- never empty, since the first
+        object's rows are always among them. Then the generation is recorded
+        and published (`_publish`). A pass therefore ends within `max_seconds`
+        plus at most one object's write and read plus the fixed tail, give or
+        take the error of the per-file estimate.
         """
         generation = plan.generation
         written: set[str] = set()
         deferred: set[str] = set()
+        files = 0
+        started = self._monotonic()
         try:
             for obj in generation.objects:
-                if written and budget.write_exhausted():
-                    deferred.add(obj.version_key)
-                    continue
+                if written:
+                    per_file = (self._monotonic() - started) / max(files, 1)
+                    charge = files + 2 * len(obj.files) + TAIL_FILES
+                    if not budget.fits(per_file * charge):
+                        deferred.add(obj.version_key)
+                        continue
                 for name, data in sorted(obj.files.items()):
                     _put_immutable(
                         context.store, f"{context.root}/CONTENT/{obj.artifact_name(name)}", data
                     )
+                files += len(obj.files)
                 written.add(obj.version_key)
         except _RefusedError:
             raise
@@ -1014,8 +1026,6 @@ class ProjectDocumentContentWriter:
             for obj, rows in plan.groups:
                 if obj.version_key not in deferred:
                     ops.extend(rows)
-            if not ops:
-                return None
             kept = [obj for obj in generation.objects if obj.version_key in written]
             generation = self._generation(context, ops, kept)
         return generation, self._publish(context, generation)
@@ -1345,9 +1355,13 @@ class _Budget:
         return self._monotonic() - self._started >= self._settings.max_seconds
 
     def write_exhausted(self) -> bool:
-        """Past the build-and-write deadline: the rest of the budget is the publish reserve."""
+        """Past the planning deadline: the rest of the budget is for writing and publishing."""
         elapsed = self._monotonic() - self._started
         return elapsed >= self._settings.max_seconds * WRITE_SHARE
+
+    def fits(self, cost: float) -> bool:
+        """Whether `cost` more seconds still end the pass within `max_seconds`."""
+        return self._monotonic() - self._started + cost <= self._settings.max_seconds
 
     def exhausted_documents(self, built: int) -> bool:
         return built >= self._settings.max_documents

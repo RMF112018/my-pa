@@ -199,6 +199,12 @@ REACHED_THROUGH_THE_GUARD: Final = frozenset(
         # same shape: `_mine` or `partition_criterion`, joins through
         # `matching_partition_criterion`, inserts through `principal_bound_values`.
         "infrastructure/persistence/project_document_relations.py",
+        # WP-PDI-14's append-only association records and their live-head reads:
+        # `partition_criterion` / `_mine` on the caller's capture context, the
+        # successor anti-join through `matching_partition_criterion`, inserts
+        # through `principal_bound_values`.
+        "infrastructure/persistence/project_document_associations.py",
+        "infrastructure/persistence/project_document_association_store.py",
         # WP-ELR-3a's proposal pass reads: every SELECT through `principal_scoped`
         # (both sides of the party/constraint and attendee/meeting joins, each
         # join also `matching_partition_criterion`); it inserts nothing itself
@@ -654,6 +660,20 @@ PER_MODULE_ONLY: Final = {
         "parties and the shared source registry (`principal_scoped`); every INSERT is stamped "
         "through `principal_bound_values` with `principal_id` in its `ON CONFLICT` target. "
         "Per module because the predicate is composed by local helpers."
+    ),
+    "infrastructure/persistence/project_document_associations.py": (
+        "WP-PDI-14: every SELECT over an association record composes `partition_criterion` "
+        "on the caller's capture context and names the subject project (or the cross-project "
+        "names it is listed in, still inside the Principal's partition); the chain-head "
+        "anti-join reaches the successor through `matching_partition_criterion`. It writes "
+        "nothing. Per module because the predicate is composed by local helpers."
+    ),
+    "infrastructure/persistence/project_document_association_store.py": (
+        "WP-PDI-14: every INSERT is stamped through `principal_bound_values` (the table is "
+        "append-only by trigger: no UPDATE or DELETE exists); every SELECT is a `_mine` read "
+        "(which also names the project), a `principal_scoped` read of the Principal's "
+        "projects, or the inherited guarded current select. Per module because the predicate "
+        "is composed by inherited helpers."
     ),
     "infrastructure/persistence/project_document_semantic.py": (
         "WP-PDI-4: every SELECT and UPDATE over the semantic state composes "

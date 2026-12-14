@@ -1728,3 +1728,137 @@ case reports its labelled lexical fallback in `mode_applied`).
 
 Rollback at any step: switch the step off (table above), then revoke the
 grants if needed. Data stays; nothing is deleted.
+
+## 15. Project association and evidentiary authority (WP-PDI-14)
+
+Storage location is not project association, and association is not
+evidentiary authority. A file in a project's library may belong to another
+project, be a legitimate reference to one, or be unrelated. WP-PDI-14 adds a
+My PA native layer of versioned decisions over the unchanged INDEX (the PDI-PUB
+INDEX and ENRICHMENT contracts are frozen). Nothing is excluded by folder,
+file name or code constant: a path rule is a recorded decision (data).
+
+### The record
+
+`knowledge.project_document_associations` (`9c4e2a7f1b3d`), append-only (an
+UPDATE, DELETE or TRUNCATE is refused by trigger). Each record targets one
+subject project and one of:
+
+| Scope | Target | Decided by |
+|---|---|---|
+| `version` | drive, item and `source_etag` | owner, operator or proposal |
+| `item` | drive and item (every version) | owner, operator or proposal |
+| `path_rule` | drive and a whole-segment `path_prefix` | rule |
+
+Fields: `association_class` (`primary`, `multi_project`, `related`,
+`external_reference`, `unrelated`, `unresolved`), `authority` (`controlling`,
+`supporting`, `reference_only`, `none`) with an optional
+`authority_qualifier` code, `other_projects` (each with its own class and
+authority), `basis` (passage, publication, path, note or signal references),
+`decided_by` and `actor_id`, `decided_at`, `supersedes`. A reference class is
+never `controlling`; `unrelated` has authority `none`; a proposal is always
+`unresolved`/`none`. A revocation is a superseding record without a class. Every
+slot (project, decider, target) is one linear chain; the full history stays.
+
+### Precedence (deterministic)
+
+1. No live decision: the default, `primary`/`supporting`, served exactly as
+   before WP-PDI-14 and counted as `defaulted` in status.
+2. Proposals and revocations never decide.
+3. Decider: owner, then operator, then rule.
+4. A decision recorded for the subject project beats one derived from another
+   project's `other_projects` list.
+5. Scope: version, then item, then path rule (the longest prefix first).
+6. Then the latest `decided_at`, then the record id.
+
+### Serving (one policy point)
+
+`application/project_document_association_policy.py` is the only place an
+association is resolved, and every PDI read in `ProjectDocumentReads` (search,
+read, content_search lexical/semantic/hybrid, family, related, changes) applies
+it; context.prepare, meeting prep, `knowledge.semantic_search` and SCI reach PDI
+only through those reads (`tests/architecture/test_pdi_association_policy_point.py`).
+
+- `unrelated`: never served. Counted in the answer's `association_policy`
+  block (`excluded_unrelated`), never an error. A read returns
+  `explanation: association_excluded` with no item, passages or original.
+- `related`, `external_reference`, `unresolved`: served labelled, ranked after
+  every subject document, never cited as controlling. context.prepare and
+  meeting prep put them in a separate `reference_evidence` section (at most
+  four entries, in the room the subject evidence leaves).
+- `multi_project`: served for each listed project only where that project is
+  itself registered and holds the document, with that project's authority.
+- Every hit carries an `association` block (class, authority, qualifier,
+  evidence role, label, `defaulted`, decider, record id, scope). The top-level
+  `authority: not_an_approval` is unchanged. A non-default label goes in the
+  citation's human part only (`[file: url | label]`); a default hit's citation
+  is byte-identical to before.
+- Ranking hook: within one score, `controlling` < `supporting` <
+  `reference_only` < `none`, and reference classes after subject ones.
+  WP-PDI-16 tunes the ranking.
+
+Never widening: an association is read only after the project's own
+registration, kind switches, grants and withholding have admitted the document.
+Naming another project in `other_projects` gives that project nothing it does
+not already hold; another Principal's records are outside the partition.
+
+### Status (PLAT-18)
+
+`project_documents.status` gains `association`: `decisions.live_by_class`,
+`decisions.live_by_decided_by`, `decisions.revoked_slots`,
+`decisions.last_decision_utc`, `proposals_pending`, `current_items` (total,
+by class, defaulted) and `policy_exclusions.served_blocked_items`. Logs are
+counts only (logger `my_pa.pdi.association`).
+
+### Operator CLI
+
+```
+python -m my_pa.bootstrap.project_document_associations status  --project-id prj_…
+python -m my_pa.bootstrap.project_document_associations list    --project-id prj_…
+python -m my_pa.bootstrap.project_document_associations history --project-id prj_… --drive-id b!… [--item-id …]
+python -m my_pa.bootstrap.project_document_associations propose --project-id prj_… (--dry-run | --expected-database my_pa)
+python -m my_pa.bootstrap.project_document_associations decide  --project-id prj_… --scope item --drive-id b!… --item-id … \
+    --decided-by owner --actor <who> --class external_reference --authority reference_only \
+    [--qualifier code] [--other-project prj_…:class:authority] [--basis note:text] (--dry-run | --expected-database my_pa)
+python -m my_pa.bootstrap.project_document_associations revoke  --project-id prj_… --scope item --drive-id b!… --item-id … \
+    --decided-by owner --actor <who> [--note text] (--dry-run | --expected-database my_pa)
+python -m my_pa.bootstrap.project_document_associations import  --file decisions.json (--dry-run | --expected-database my_pa)
+```
+
+Every write names its mode: `--dry-run` validates and reports, writing
+nothing; `--expected-database` must name the configured database or the CLI
+refuses `target_mismatch`. A refusal is one closed JSON code. `propose` writes
+only `unresolved` proposals (signals `content_names_other_project`,
+`title_path_content_disagree`), skips items the owner or operator decided, and
+never changes serving.
+
+Decisions file (`pdi-association-decisions-v1`, strict JSON, closed keys, at
+most 5000 decisions, validated whole before anything is written, idempotent
+on re-import):
+
+```json
+{
+  "schema": "pdi-association-decisions-v1",
+  "project_id": "prj_…",
+  "decisions": [
+    {"scope": "item", "drive_id": "b!…", "item_id": "…",
+     "association_class": "external_reference", "authority": "reference_only",
+     "decided_by": "owner", "actor_id": "owner",
+     "basis": [{"kind": "note", "value": "another project's report"}]},
+    {"scope": "path_rule", "drive_id": "b!…", "path_prefix": "Team/Folder",
+     "association_class": "related", "authority": "reference_only",
+     "decided_by": "rule", "actor_id": "owner", "decided_at": "2026-12-14T10:00:00Z"}
+  ]
+}
+```
+
+Optional keys: `source_etag` (version scope), `authority_qualifier`,
+`other_projects` (`[{"project_id", "association_class", "authority"}]`),
+`basis`, `decided_at`, `revoke: true` (with no class or authority).
+
+### Enable and rollback
+
+There is no switch: with no records every document is the default and served
+as before. Recording decisions is owner work (import dry-run first). Roll back
+one decision with `revoke`; the migration's downgrade refuses while any record
+exists.

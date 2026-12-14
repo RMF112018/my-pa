@@ -13559,6 +13559,15 @@ class _ProjectDocuments(ProjectDocumentReadRepository):
     def library_coverage(self, *args: object, **kwargs: object) -> list[object]:
         return []
 
+    def association_heads(self, *args: object, **kwargs: object) -> list[object]:
+        return []
+
+    def item_paths(self, *args: object, **kwargs: object) -> dict[object, str]:
+        return {}
+
+    def current_item_versions(self, *args: object, **kwargs: object) -> list[object]:
+        return []
+
     def item_version(self, *args: object, **kwargs: object) -> None:
         return None
 

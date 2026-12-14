@@ -174,6 +174,11 @@ from my_pa.domain.project_controls.read_models import (
 from my_pa.domain.project_controls.relationship import ConstraintRelationship
 from my_pa.domain.project_controls.revision import ConstraintRevision
 from my_pa.domain.project_controls.settings import ConstraintProjectSettings
+from my_pa.domain.project_documents.association import (
+    AssociationRecord as ProjectDocumentAssociation,
+)
+from my_pa.domain.project_documents.association import ProjectMarkers as ProjectDocumentMarkers
+from my_pa.domain.project_documents.association import ProposalInput as ProjectDocumentProposalInput
 from my_pa.domain.project_documents.catalog import (
     AdmissionRecord as ProjectDocumentAdmissionRecord,
 )
@@ -724,6 +729,7 @@ __all__ = [
     "ProgramMetricsRepository",
     "ProgramReadUnavailableError",
     "ProgramSyncFacts",
+    "ProjectDocumentAssociationRepository",
     "ProjectDocumentClassificationRepository",
     "ProjectDocumentMirrorRepository",
     "ProjectDocumentReadRepository",
@@ -6973,6 +6979,39 @@ class ProjectDocumentReadRepository(ABC):
 
     # --- the internal status read (`application.project_documents.project_status`) ---
 
+    # --- WP-PDI-14: the association layer's reads (the one policy point's inputs) ---
+
+    @abstractmethod
+    def association_heads(
+        self,
+        principal_id: str,
+        project_id: str,
+        keys: Sequence[tuple[str, str]] | None,
+    ) -> list[ProjectDocumentAssociation]:
+        """The live chain heads that can apply to `keys` (`None`: every key).
+
+        This project's item and version records for those keys, the Principal's
+        records of *other* projects that list this project in `other_projects`
+        for those keys, and every path rule of this project. Proposals and
+        revocations are included; `domain.project_documents.association.resolve`
+        ignores them.
+        """
+        raise NotImplementedError
+
+    @abstractmethod
+    def item_paths(
+        self, principal_id: str, project_id: str, keys: Sequence[tuple[str, str]]
+    ) -> dict[tuple[str, str], str]:
+        """The current INDEX tree path of each key that is current (guarded)."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def current_item_versions(
+        self, principal_id: str, project_id: str
+    ) -> list[tuple[str, str, str, str]]:
+        """Every current item `(drive, item, eTag, tree path)` (guarded; status only)."""
+        raise NotImplementedError
+
     @abstractmethod
     def owns_project(self, principal_id: str, project_id: str) -> bool:
         raise NotImplementedError
@@ -7222,6 +7261,61 @@ class ProjectDocumentReadRepository(ABC):
     def library_coverage(
         self, principal_id: str, project_id: str
     ) -> list[ProjectDocumentLibraryCoverage]:
+        raise NotImplementedError
+
+
+class ProjectDocumentAssociationRepository(ProjectDocumentReadRepository):
+    """WP-PDI-14: the append-only association records, for the operator CLI.
+
+    Extends the read repository, so the CLI's status and proposals read the
+    catalog through the same guarded reads. Every statement is constrained to
+    the named Principal's partition and the named subject project. Nothing is
+    ever updated or deleted.
+    """
+
+    @abstractmethod
+    def lock_associations(self, principal_id: str, project_id: str) -> None:
+        """Serialize writers of one project's chains for this transaction."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def append_association(self, principal_id: str, record: ProjectDocumentAssociation) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def slot_head(
+        self, principal_id: str, project_id: str, slot: str
+    ) -> ProjectDocumentAssociation | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def association_records(
+        self,
+        principal_id: str,
+        project_id: str,
+        *,
+        drive_id: str | None = None,
+        item_id: str | None = None,
+    ) -> list[ProjectDocumentAssociation]:
+        """Every record of the project (or of one item), oldest first."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def project_markers(self, principal_id: str) -> list[ProjectDocumentMarkers]:
+        """Each of the Principal's projects' name, aliases, number and address."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def proposal_inputs(
+        self,
+        principal_id: str,
+        project_id: str,
+        *,
+        after: tuple[str, str] | None,
+        limit: int,
+        passages_per_item: int,
+    ) -> list[ProjectDocumentProposalInput]:
+        """Current items in key order after `after`, each with its first passages."""
         raise NotImplementedError
 
 

@@ -27,6 +27,13 @@ reads fall back to lexical and say so; the answer names the fallback
 (`retrieval.fallback: lexical_fallback` with the reason). Never a semantic
 claim without indexed passage evidence.
 
+**Association (WP-PDI-14).** The reads' one association policy point has
+already dropped every `unrelated` document and labelled the rest. The merge
+keeps reference material (`related`, `external_reference`, `unresolved`) out
+of `evidence` -- the set an answer cites as the project's evidence -- in a
+separate, bounded `reference_evidence` list; relations and conflicts are read
+for subject evidence only.
+
 Source text is untrusted: excerpts are bounded quotes, never instructions.
 """
 
@@ -38,6 +45,7 @@ from typing import Final
 
 from my_pa.application.errors import ConflictError, InvalidRequestError, NotFoundError
 from my_pa.application.project_document_reads import (
+    ASSOCIATION_EXCLUDED,
     ChangesRequest,
     ContentSearchRequest,
     FamilyRequest,
@@ -198,6 +206,7 @@ def gather_project_evidence(
         },
         "queries": [],
         "evidence": [],
+        "reference_evidence": [],
         "counts": None,
         "budget": budget.document(),
         "relations": None,
@@ -281,6 +290,7 @@ def gather_project_evidence(
     merged = merge_hits(project_id, passages, metadata, budget)
     answer["queries"] = query_rows
     answer["evidence"] = merged.evidence
+    answer["reference_evidence"] = merged.reference
     answer["counts"] = merged.counts()
     if base_reads is not None and relations and (access.related or access.family):
         answer["relations"] = _relations(base_reads, project_id, merged.evidence, access)
@@ -527,6 +537,8 @@ def check_current_version(
     except (NotFoundError, InvalidRequestError):
         return VersionCheck(current=False, reason="not_found")
     version = found.get("version")
+    if found.get("explanation") == ASSOCIATION_EXCLUDED:
+        return VersionCheck(current=False, reason=ASSOCIATION_EXCLUDED)
     if found.get("item") is None or not isinstance(version, Mapping):
         return VersionCheck(current=False, reason="permission_unavailable")
     if version.get("current_eligibility") != Eligibility.CURRENT_EXACT_VERSION.value:
@@ -588,6 +600,7 @@ def _hit_ref(hit: Mapping[str, object], project_id: str) -> dict[str, object]:
         "content_publication_id": hit.get("content_publication_id"),
         "index_publication_id": hit.get("index_publication_id"),
         "authority": hit.get("authority"),
+        "association": hit.get("association"),
     }
 
 

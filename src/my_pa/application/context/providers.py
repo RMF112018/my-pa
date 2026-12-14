@@ -1237,6 +1237,17 @@ def project_document_plane(
             "authority",
         )
     }
+    # WP-PDI-14: the context items are subject evidence only; their association
+    # labels, and the reference material kept out of them, are listed here.
+    summary["evidence_associations"] = [
+        {
+            "citation": entry.get("citation"),
+            "association": entry.get("association"),
+        }
+        for entry in _pdi_items(answer.get("evidence"))
+        if isinstance(entry, Mapping)
+    ]
+    summary["reference_evidence"] = _pdi_items(answer.get("reference_evidence"))
     summary["query_explanations"] = sorted(explanations)
     summary["classification"] = Classification.PRIVATE_LOCAL.value
     summary["cloud_eligible"] = False

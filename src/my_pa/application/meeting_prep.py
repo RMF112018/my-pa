@@ -1423,16 +1423,50 @@ def _prior_index(prior: Mapping[str, object] | None) -> str | None:
 
 
 def _basis(section: Mapping[str, object]) -> str:
-    """The evidence basis: refs, excerpts, publications and relations, never labels."""
-    evidence = [
+    """The evidence basis: refs, excerpts, publications and relations, never labels.
+
+    WP-PDI-14: the reference material's refs and associations, only when there is any
+    (so a plan without any keeps its basis).
+    """
+
+    def shown(key: str) -> list[dict[str, object]]:
+        return [
+            {
+                name: entry.get(name)
+                for name in (
+                    "ref",
+                    "evidence_kind",
+                    "content",
+                    "excerpt",
+                    "topic_ids",
+                    "retrieval",
+                    *(("association",) if key == "reference_evidence" else ()),
+                )
+            }
+            for entry in _items(section.get(key))
+            if isinstance(entry, Mapping)
+        ]
+
+    material: dict[str, object] = {
+        **{k: section.get(k) for k in _BASIS_KEYS},
+        "evidence": shown("evidence"),
+    }
+    if section.get("reference_evidence"):
+        material["reference_evidence"] = shown("reference_evidence")
+    return _sha256(_canonical(material))
+
+
+def _reference(found: object) -> list[dict[str, object]]:
+    """The labelled reference entries, each with its topic ids (never cited as evidence)."""
+    return [
         {
-            key: entry.get(key)
-            for key in ("ref", "evidence_kind", "content", "excerpt", "topic_ids", "retrieval")
+            **{key: value for key, value in entry.items() if key != "query_ids"},
+            "topic_ids": [str(t) for t in _items(entry.get("query_ids"))],
+            "reference_only": True,
         }
-        for entry in _items(section.get("evidence"))
+        for entry in _items(found)
         if isinstance(entry, Mapping)
     ]
-    return _sha256(_canonical({**{k: section.get(k) for k in _BASIS_KEYS}, "evidence": evidence}))
 
 
 def _plan_key(record: PrepPlanRecord | None) -> tuple[str, int] | None:
@@ -1504,6 +1538,13 @@ def documents_section(
         "counts": gathered.get("counts"),
         "queries": gathered.get("queries"),
         "evidence": evidence,
+        # WP-PDI-14: related, external and unresolved material, labelled and
+        # kept apart from the evidence the plan cites (present only when any).
+        **(
+            {"reference_evidence": reference}
+            if (reference := _reference(gathered.get("reference_evidence")))
+            else {}
+        ),
         "relations": _bounded_relations(gathered.get("relations")),
         # F3: whether the caller may cite these refs at `prep.run.submit` (it
         # holds `project_documents.read`); never a ref it cannot cite unmarked.
@@ -1648,7 +1689,7 @@ def _drop_details(section: dict[str, object]) -> None:
 
 
 def _drop_excerpts(section: dict[str, object]) -> None:
-    for entry in _items(section.get("evidence")):
+    for entry in [*_items(section.get("evidence")), *_items(section.get("reference_evidence"))]:
         if isinstance(entry, dict):
             entry["excerpt"] = None
             entry["excerpt_dropped"] = True
@@ -1656,6 +1697,8 @@ def _drop_excerpts(section: dict[str, object]) -> None:
 
 def _drop_evidence(section: dict[str, object]) -> None:
     section["evidence"] = []
+    if "reference_evidence" in section:
+        section["reference_evidence"] = []
     since = section.get("since_prior_plan")
     if isinstance(since, dict):
         since["no_longer_selected"] = []

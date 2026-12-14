@@ -28778,6 +28778,50 @@ project_document_relation_states = Table(
 )
 
 
+# --- WP-PDI-14: project association and evidentiary authority (9c4e2a7f1b3d) ---
+#
+# Declared for runtime access; the revision's frozen DDL carries every CHECK,
+# the chain's foreign key, its two partial unique indexes and the append-only
+# triggers (no row is ever updated or deleted).
+
+#: One append-only association decision of one subject project: its target (an
+#: item, one version of it, or a declared path rule), class, authority, other
+#: projects, basis, decider and the record it supersedes in its slot.
+project_document_associations = Table(
+    "project_document_associations",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("record_id", Text, nullable=False),
+    Column("slot_key", Text, nullable=False),
+    Column("scope", Text, nullable=False),
+    Column("drive_id", Text, nullable=False),
+    Column("item_id", Text),
+    Column("source_etag", Text),
+    Column("path_prefix", Text),
+    Column("association_class", Text),
+    Column("authority", Text),
+    Column("authority_qualifier", Text),
+    Column("other_projects", JSONB, nullable=False),
+    Column("basis", JSONB, nullable=False),
+    Column("decided_by", Text, nullable=False),
+    Column("actor_id", Text, nullable=False),
+    Column("decided_at", DateTime(timezone=True), nullable=False),
+    Column("supersedes", Text),
+    Column("recorded_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "principal_id", "project_id", "record_id", name="project_document_associations_pkey"
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+    _is_identifier("project_id", IdKind.PROJECT),
+    Index(
+        "project_document_associations_by_item",
+        "principal_id",
+        "drive_id",
+        "item_id",
+    ),
+)
+
 #: WP-MPL: which Projects a mail message belongs to, one row per (Principal,
 #: message, Project, method): derived by the mail project link pass
 #: (`application.mail_project_links`), deletable and rebuildable, never the source

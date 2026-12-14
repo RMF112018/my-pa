@@ -1836,6 +1836,10 @@ def test_the_span_cardinality_triggers_are_deferred_and_leave_no_residue(
                 )
                 for guard in ("are_append_only", "refuse_truncate")
             ),
+            # WP-PDI-14. `9c4e2a7f1b3d` makes the association records
+            # append-only and refuses TRUNCATE.
+            "project_document_associations_are_append_only",
+            "project_document_associations_refuse_truncate",
         }
         for name in ("a_proposal_cites_at_least_one_span", "a_span_link_leaves_its_proposal_cited"):
             assert "CONSTRAINT TRIGGER" in triggers[name]

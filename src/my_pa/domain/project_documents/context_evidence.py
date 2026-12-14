@@ -27,6 +27,16 @@ at most `budget.total_excerpt_chars`. The order is deterministic: round robin
 over the queries by rank, so every query contributes before any contributes
 twice.
 
+**Association (WP-PDI-14).** Every hit carries its `association` block (the
+reads' one policy point decided it; `unrelated` documents never reach here).
+Only *subject* evidence (`primary`, `multi_project`) enters `evidence`, the set
+an answer cites as the project's evidence. `related`, `external_reference` and
+`unresolved` hits go to a separate, labelled `reference` list, merged by the
+same rules after the subject evidence and bounded by `MAX_REFERENCE_ENTRIES`
+and the excerpt room the subject evidence left; what does not fit is counted
+(`reference_omitted`), never moved into `evidence`. A hit without an
+`association` block is subject evidence (the default).
+
 **Since a prior preparation.** `compare_with_prior` labels each entry `new`
 (the document was not in the prior set), `changed_version` (it was, at another
 eTag) or `unchanged`, and lists prior documents no longer selected.
@@ -36,7 +46,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Final
 
@@ -53,6 +63,7 @@ __all__ = [
     "MAX_METADATA_HITS",
     "MAX_PASSAGE_HITS",
     "MAX_PRIOR_LISTED",
+    "MAX_REFERENCE_ENTRIES",
     "MAX_RELATIONS_PER_SUBJECT",
     "MAX_RELATION_SUBJECTS",
     "PDI_CONTEXT_RULE",
@@ -64,6 +75,7 @@ __all__ = [
     "compare_with_prior",
     "document_key",
     "estimate_tokens",
+    "is_reference",
     "merge_hits",
     "passage_key",
     "ref_of",
@@ -90,6 +102,8 @@ MAX_CHANGES: Final = 10
 MAX_PRIOR_LISTED: Final = 20
 #: The token estimate's divisor (no tokenizer is composed: characters / 4, rounded up).
 CHARS_PER_TOKEN: Final = 4
+#: WP-PDI-14: reference (related, external, unresolved) entries listed apart.
+MAX_REFERENCE_ENTRIES: Final = 4
 
 
 class ContentState(StrEnum):
@@ -188,6 +202,9 @@ class Merged:
     """One merged evidence set and what the merge dropped (counts only)."""
 
     evidence: list[dict[str, object]] = field(default_factory=list)
+    reference: list[dict[str, object]] = field(default_factory=list)
+    reference_omitted: int = 0
+    budget_dropped: int = 0
     duplicates_dropped: int = 0
     metadata_covered_by_passage: int = 0
     not_current_dropped: int = 0
@@ -208,6 +225,8 @@ class Merged:
             "excerpt_chars": self.excerpt_chars,
             "estimated_tokens": estimate_tokens(self.excerpt_chars),
             "truncated": self.truncated,
+            "reference": len(self.reference),
+            "reference_omitted": self.reference_omitted,
         }
 
 
@@ -235,6 +254,11 @@ def _is_current_metadata(hit: Mapping[str, object]) -> bool:
     )
 
 
+def _association(hit: Mapping[str, object]) -> Mapping[str, object] | None:
+    found = hit.get("association")
+    return found if isinstance(found, Mapping) else None
+
+
 def _common(project_id: str, hit: Mapping[str, object], *, passage: bool) -> dict[str, object]:
     return {
         "ref": ref_of(project_id, hit, passage=passage),
@@ -244,6 +268,7 @@ def _common(project_id: str, hit: Mapping[str, object], *, passage: bool) -> dic
         "citation": _text(hit.get("citation")),
         "current_eligibility": Eligibility.CURRENT_EXACT_VERSION.value,
         "authority": _text(hit.get("authority")),
+        "association": _association(hit),
         "publications": {
             "index": _text(hit.get("index_publication_id")),
             "enrichment": _text(hit.get("enrichment_publication_id")),
@@ -265,6 +290,56 @@ def merge_hits(
     `project_documents.search`.
     """
     merged = Merged()
+    _merge(
+        merged,
+        merged.evidence,
+        project_id,
+        _split(passages, reference=False),
+        _split(metadata, reference=False),
+        budget,
+    )
+    # Reference material: the same rules, after the subject evidence, in the
+    # excerpt room it left; never in `evidence`.
+    room = Merged(excerpt_chars=merged.excerpt_chars)
+    _merge(
+        room,
+        room.reference,
+        project_id,
+        _split(passages, reference=True),
+        _split(metadata, reference=True),
+        replace(budget, passages=MAX_REFERENCE_ENTRIES, metadata=MAX_REFERENCE_ENTRIES),
+    )
+    merged.reference = room.reference[:MAX_REFERENCE_ENTRIES]
+    merged.reference_omitted = room.budget_dropped + len(room.reference) - len(merged.reference)
+    merged.duplicates_dropped += room.duplicates_dropped
+    merged.not_current_dropped += room.not_current_dropped
+    merged.excerpt_chars += sum(len(str(entry.get("excerpt") or "")) for entry in merged.reference)
+    return merged
+
+
+def is_reference(hit: Mapping[str, object]) -> bool:
+    """Whether a hit is reference material (labelled, never subject evidence)."""
+    association = hit.get("association")
+    return isinstance(association, Mapping) and association.get("evidence_role") == "reference"
+
+
+def _split(
+    lists: Sequence[tuple[str, Sequence[Mapping[str, object]]]], *, reference: bool
+) -> list[tuple[str, Sequence[Mapping[str, object]]]]:
+    return [
+        (query_id, [hit for hit in hits if is_reference(hit) == reference])
+        for query_id, hits in lists
+    ]
+
+
+def _merge(
+    merged: Merged,
+    target: list[dict[str, object]],
+    project_id: str,
+    passages: Sequence[tuple[str, Sequence[Mapping[str, object]]]],
+    metadata: Sequence[tuple[str, Sequence[Mapping[str, object]]]],
+    budget: EvidenceBudget,
+) -> None:
     by_passage: dict[tuple[str, str, str, int], dict[str, object]] = {}
     texts: set[tuple[str, str, str, str]] = set()
     documents_with_passage: set[tuple[str, str, str]] = set()
@@ -285,10 +360,12 @@ def merge_hits(
             continue
         if len(by_passage) >= budget.passages:
             merged.truncated = True
+            merged.budget_dropped += 1
             continue
         room = budget.total_excerpt_chars - merged.excerpt_chars
         if room < 80:
             merged.truncated = True
+            merged.budget_dropped += 1
             continue
         shown, cut = _cut(excerpt, min(budget.excerpt_chars, room))
         entry = {
@@ -304,7 +381,7 @@ def merge_hits(
         texts.add(text_key)
         documents_with_passage.add(document_key(hit))
         merged.excerpt_chars += len(shown)
-        merged.evidence.append(entry)
+        target.append(entry)
     shown_documents: set[tuple[str, str, str]] = set()
     metadata_count = 0
     for query_id, hit in _round_robin(metadata):
@@ -316,7 +393,7 @@ def merge_hits(
             merged.metadata_covered_by_passage += 1
             continue
         if document in shown_documents:
-            for entry in merged.evidence:
+            for entry in target:
                 if entry["content"] == ContentState.METADATA_ONLY.value and (
                     _entry_document(entry) == document
                 ):
@@ -325,10 +402,11 @@ def merge_hits(
             continue
         if metadata_count >= budget.metadata:
             merged.truncated = True
+            merged.budget_dropped += 1
             continue
         shown_documents.add(document)
         metadata_count += 1
-        merged.evidence.append(
+        target.append(
             {
                 **_common(project_id, hit, passage=False),
                 "evidence_kind": EvidenceKind.INDEXED_METADATA.value,
@@ -341,7 +419,6 @@ def merge_hits(
                 "query_ids": [query_id],
             }
         )
-    return merged
 
 
 def _add_query(entry: dict[str, object], query_id: str) -> None:

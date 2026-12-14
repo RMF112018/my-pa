@@ -69,6 +69,11 @@ from my_pa.application.errors import (
     NotFoundError,
     SafeDetail,
 )
+from my_pa.application.project_document_association_policy import (
+    AssociationPolicy,
+    association_fields,
+    association_status,
+)
 from my_pa.application.project_document_relation_reads import (
     NativeAccess,
     RelationPages,
@@ -90,6 +95,8 @@ from my_pa.contracts.ports import (
     ProjectDocumentRelationRepository,
 )
 from my_pa.domain.common.identifiers import IdKind, InvalidIdentifierError, validate_identifier
+from my_pa.domain.project_documents.association import DEFAULT as DEFAULT_ASSOCIATION
+from my_pa.domain.project_documents.association import Effective
 from my_pa.domain.project_documents.catalog import CoverageCounts, PassageEvidence, PointerState
 from my_pa.domain.project_documents.citation import document_citation, passage_citation
 from my_pa.domain.project_documents.classification import Method, NativeRecord
@@ -174,6 +181,7 @@ from my_pa.domain.project_documents.semantic import (
 from my_pa.domain.search.semantic_sources import PASSAGE_INDEX_VERSION
 
 __all__ = [
+    "ASSOCIATION_EXCLUDED",
     "CHANGE_KINDS",
     "ENRICHMENT_FILTERS",
     "RELATION_DIRECTIONS",
@@ -216,6 +224,9 @@ RELATION_TYPES: Final = (
     "related_scope",
 )
 RELATIONS_NOT_BUILT: Final = "relations_not_built"
+#: WP-PDI-14: `read` of an item whose association is `unrelated` for this
+#: project: a policy exclusion (no metadata, no passages), never an error.
+ASSOCIATION_EXCLUDED: Final = "association_excluded"
 #: A captured document never states an approval, commitment or decision.
 AUTHORITY: Final = "not_an_approval"
 MAX_SUMMARY_CHARS: Final = 500
@@ -805,15 +816,31 @@ def _generations(status: ProjectStatus) -> dict[str, str | None]:
     }
 
 
-def _document_citation(web_url: str | None, drive_id: str, item_id: str, name: str | None) -> str:
-    """The user-facing document citation (operator ruling 2026-12-11)."""
+def _document_citation(
+    web_url: str | None,
+    drive_id: str,
+    item_id: str,
+    name: str | None,
+    association: Effective = DEFAULT_ASSOCIATION,
+) -> str:
+    """The user-facing document citation (operator ruling 2026-12-11), with the
+    WP-PDI-14 association label in its human part."""
     return document_citation(
-        web_url=safe_web_url(web_url), drive_id=drive_id, item_id=item_id, name=name
+        web_url=safe_web_url(web_url),
+        drive_id=drive_id,
+        item_id=item_id,
+        name=name,
+        label=association.label,
     )
 
 
 def _passage_citation(
-    web_url: str | None, drive_id: str, item_id: str, name: str | None, locator: str
+    web_url: str | None,
+    drive_id: str,
+    item_id: str,
+    name: str | None,
+    locator: str,
+    association: Effective = DEFAULT_ASSOCIATION,
 ) -> str:
     """The user-facing passage citation: the document citation plus its locator."""
     return passage_citation(
@@ -822,6 +849,7 @@ def _passage_citation(
         item_id=item_id,
         name=name,
         locator=locator,
+        label=association.label,
     )
 
 
@@ -968,7 +996,9 @@ def _classification(
     }
 
 
-def _item_payload(hit: ItemHit, content_publication_id: str | None) -> dict[str, object]:
+def _item_payload(
+    hit: ItemHit, content_publication_id: str | None, association: Effective
+) -> dict[str, object]:
     return {
         "drive_id": hit.drive_id,
         "item_id": hit.item_id,
@@ -990,7 +1020,10 @@ def _item_payload(hit: ItemHit, content_publication_id: str | None) -> dict[str,
         },
         "enrichment": _enrichment(hit),
         "authority": AUTHORITY,
-        "citation": _document_citation(hit.web_url, hit.drive_id, hit.item_id, hit.item_name),
+        **association_fields(association),
+        "citation": _document_citation(
+            hit.web_url, hit.drive_id, hit.item_id, hit.item_name, association
+        ),
     }
 
 
@@ -1017,6 +1050,7 @@ def _passage_payload(
     terms: Sequence[str],
     chars: int,
     enrichment_publication_id: str | None,
+    association: Effective,
     ranked: Ranked[tuple[str, str, str, int]] | None = None,
     matched: SemanticPassage | None = None,
 ) -> dict[str, object]:
@@ -1078,14 +1112,20 @@ def _passage_payload(
             else {"matched_span": {"start_char": matched.start_char, "end_char": matched.end_char}}
         ),
         "authority": AUTHORITY,
+        **association_fields(association),
         "citation": _passage_citation(
-            hit.web_url, hit.drive_id, hit.item_id, hit.item_name, hit.locator
+            hit.web_url, hit.drive_id, hit.item_id, hit.item_name, hit.locator, association
         ),
     }
 
 
 def _evidence_payload(
-    passage: PassageEvidence, chars: int, *, web_url: str | None, name: str | None
+    passage: PassageEvidence,
+    chars: int,
+    *,
+    web_url: str | None,
+    name: str | None,
+    association: Effective,
 ) -> dict[str, object]:
     quoted = excerpt(passage.text, (), chars)
     historical = HISTORICAL in passage.labels
@@ -1117,20 +1157,41 @@ def _evidence_payload(
         "content_publication_id": passage.content_publication_id,
         "index_publication_id": passage.index_publication_id,
         "authority": AUTHORITY,
+        **association_fields(association),
         "citation": _passage_citation(
-            web_url, passage.drive_id, passage.item_id, name, passage.locator
+            web_url, passage.drive_id, passage.item_id, name, passage.locator, association
         ),
     }
 
 
 def _change_citation(
-    drive_id: str, item_id: str, before: ObservedItem | None, after: ObservedItem | None
+    drive_id: str,
+    item_id: str,
+    before: ObservedItem | None,
+    after: ObservedItem | None,
+    association: Effective = DEFAULT_ASSOCIATION,
 ) -> str:
     """A change event's citation: the newer observation's file (the older if removed)."""
     shown = after if after is not None else before
     if shown is None:
-        return _document_citation(None, drive_id, item_id, None)
-    return _document_citation(shown.web_url or None, drive_id, item_id, shown.item_name)
+        return _document_citation(None, drive_id, item_id, None, association)
+    return _document_citation(
+        shown.web_url or None, drive_id, item_id, shown.item_name, association
+    )
+
+
+def _change_ref(
+    event: tuple[Change, ObservedItem | None, ObservedItem | None],
+) -> tuple[str, str, str | None, str | None]:
+    """The version a change event shows (the newer one, the older if removed)."""
+    change, before, after = event
+    shown = after if after is not None else before
+    return (
+        change.drive_id,
+        change.item_id,
+        None if shown is None else shown.source_etag,
+        None if shown is None else shown.tree_path,
+    )
 
 
 def _version(observed: ObservedItem | None) -> dict[str, object] | None:
@@ -1335,6 +1396,14 @@ class ProjectDocumentReads:
             file_read_granted=self._file_read,
         )
 
+    # --- association (WP-PDI-14) ---------------------------------------------------
+
+    def _policy(self, project_id: str) -> AssociationPolicy:
+        """The one association policy point, for one call (its module doc)."""
+        return AssociationPolicy(
+            self._repository, principal_id=self._principal, project_id=project_id
+        )
+
     # --- scope ------------------------------------------------------------------
 
     def _status(self, project_id: str) -> ProjectStatus:
@@ -1431,9 +1500,18 @@ class ProjectDocumentReads:
                 ReadCursor(binding, scope, (last.score, last.drive_id, last.item_id))
             )
         content_id = _publication(status, PublicationKind.CONTENT)
-        explanation, warnings = _explain(len(page), status, (PublicationKind.INDEX,), content=False)
+        policy: AssociationPolicy = self._policy(request.project_id)
+        kept = policy.order(
+            policy.screen(
+                page, lambda hit: (hit.drive_id, hit.item_id, hit.source_etag, hit.tree_path)
+            ),
+            lambda hit: hit.score,
+        )
+        policy.log_counts(SEARCH)
+        explanation, warnings = _explain(len(kept), status, (PublicationKind.INDEX,), content=False)
         return {
             **envelope,
+            "association_policy": policy.block(),
             "query": {
                 "required": [group.phrase for group in request.query.required],
                 "ranking_only": [group.phrase for group in request.query.ranking_only],
@@ -1441,7 +1519,7 @@ class ProjectDocumentReads:
             },
             "hits": [
                 {
-                    **_item_payload(hit, content_id),
+                    **_item_payload(hit, content_id, association),
                     "score": hit.score,
                     "exact_match": hit.exact,
                     "original_mirror": self._original(
@@ -1452,7 +1530,7 @@ class ProjectDocumentReads:
                         requested_etag=None,
                     ),
                 }
-                for hit in page
+                for hit, association in kept
             ],
             "explanation": explanation.value,
             "warnings": warnings,
@@ -1488,6 +1566,48 @@ class ProjectDocumentReads:
         current = repository.current_item(
             self._principal, request.project_id, request.drive_id, request.item_id
         )
+        # WP-PDI-14: the version asked for (else the current one) decides whether
+        # the item is served for this project at all; `unrelated` never is.
+        policy: AssociationPolicy = self._policy(request.project_id)
+        current_path = None if current is None else current.tree_path
+        association = policy.admit(
+            request.drive_id,
+            request.item_id,
+            request.source_etag or (None if current is None else current.source_etag),
+            current_path,
+        )
+        if association is None:
+            policy.log_counts(READ)
+            excluded = policy.effective(
+                request.drive_id,
+                request.item_id,
+                request.source_etag or (None if current is None else current.source_etag),
+                current_path,
+            )
+            return {
+                **envelope,
+                "item": None,
+                "association": excluded.document(),
+                "association_policy": policy.block(),
+                "original_mirror": self._original(
+                    request.project_id,
+                    request.drive_id,
+                    request.item_id,
+                    withheld=True,
+                    current_etag=None,
+                    requested_etag=None,
+                ),
+                "explanation": ASSOCIATION_EXCLUDED,
+            }
+        current_association = (
+            None
+            if current is None
+            else policy.admit(
+                current.drive_id, current.item_id, current.source_etag, current.tree_path
+            )
+        )
+        if current_association is None:
+            current = None
         content_id = _publication(status, PublicationKind.CONTENT)
         history = repository.item_history(
             self._principal,
@@ -1529,8 +1649,13 @@ class ProjectDocumentReads:
                     "name": seen.item_name,
                     "path": seen.tree_path,
                     "web_url": safe_web_url(seen.web_url),
+                    **association_fields(association),
                     "citation": _document_citation(
-                        seen.web_url, request.drive_id, request.item_id, seen.item_name
+                        seen.web_url,
+                        request.drive_id,
+                        request.item_id,
+                        seen.item_name,
+                        association,
                     ),
                     "observed_modified_utc": seen.last_modified_utc or None,
                     "source_observed_utc": seen.source_observed_utc,
@@ -1564,6 +1689,11 @@ class ProjectDocumentReads:
                 observed[current.source_etag] = (current.web_url, current.item_name)
             passages = []
             for passage in located:
+                passage_association = policy.admit(
+                    passage.drive_id, passage.item_id, passage.source_etag, current_path
+                )
+                if passage_association is None:
+                    continue
                 if passage.source_etag not in observed:
                     own = repository.item_version(
                         self._principal,
@@ -1578,7 +1708,13 @@ class ProjectDocumentReads:
                 url, name = observed[passage.source_etag]
                 passages.append(
                     {
-                        **_evidence_payload(passage, request.excerpt_chars, web_url=url, name=name),
+                        **_evidence_payload(
+                            passage,
+                            request.excerpt_chars,
+                            web_url=url,
+                            name=name,
+                            association=passage_association,
+                        ),
                         "original_mirror": self._original(
                             request.project_id,
                             request.drive_id,
@@ -1589,19 +1725,24 @@ class ProjectDocumentReads:
                     }
                 )
         found_locators = {str(passage["locator"]) for passage in passages}
+        policy.log_counts(READ)
         return {
             **envelope,
+            "association_policy": policy.block(),
             "item": {
                 "drive_id": record.drive_id,
                 "item_id": record.item_id,
                 "library": record.library_side,
                 "item_kind": record.item_kind,
                 "presence": record.presence,
+                **association_fields(association),
                 "citation": _document_citation(
-                    latest[0], record.drive_id, record.item_id, latest[1]
+                    latest[0], record.drive_id, record.item_id, latest[1], association
                 ),
             },
-            "current": None if current is None else _item_payload(current, content_id),
+            "current": None
+            if current is None or current_association is None
+            else _item_payload(current, content_id, current_association),
             "classification": None
             if current is None
             else _classification(
@@ -1665,7 +1806,11 @@ class ProjectDocumentReads:
                         "path": row.tree_path,
                         "web_url": safe_web_url(row.web_url),
                         "citation": _document_citation(
-                            row.web_url, request.drive_id, request.item_id, row.item_name
+                            row.web_url,
+                            request.drive_id,
+                            request.item_id,
+                            row.item_name,
+                            association,
                         ),
                         "size_bytes": row.size_bytes,
                         "observed_modified_utc": row.last_modified_utc or None,
@@ -1836,8 +1981,14 @@ class ProjectDocumentReads:
                     (last.score, last.drive_id, last.item_id, last.version_key, last.ordinal),
                 )
             )
+        policy: AssociationPolicy = self._policy(request.project_id)
+        kept = policy.order(
+            policy.screen(page, lambda hit: (hit.drive_id, hit.item_id, hit.source_etag, None)),
+            lambda hit: hit.score,
+        )
+        policy.log_counts(CONTENT_SEARCH)
         explanation, warnings = _explain(
-            len(page),
+            len(kept),
             status,
             (PublicationKind.INDEX, PublicationKind.CONTENT),
             content=True,
@@ -1845,15 +1996,18 @@ class ProjectDocumentReads:
         if request.mode is not SearchMode.LEXICAL:
             # Hybrid fallback (a refused semantic request returned above).
             warnings[:0] = ["semantic_unavailable_lexical_fallback", refusal or "semantic_disabled"]
-            if not page and explanation is Explanation.NO_MATCH:
+            if not kept and explanation is Explanation.NO_MATCH:
                 explanation = Explanation.SEMANTIC_UNAVAILABLE
         terms = request.query.terms
         enrichment_id = _publication(status, PublicationKind.ENRICHMENT)
         return {
             **envelope,
+            "association_policy": policy.block(),
             "hits": [
                 {
-                    **_passage_payload(hit, terms, request.excerpt_chars, enrichment_id),
+                    **_passage_payload(
+                        hit, terms, request.excerpt_chars, enrichment_id, association
+                    ),
                     "original_mirror": self._original(
                         request.project_id,
                         hit.drive_id,
@@ -1862,7 +2016,7 @@ class ProjectDocumentReads:
                         requested_etag=hit.source_etag,
                     ),
                 }
-                for hit in page
+                for hit, association in kept
             ],
             "explanation": explanation.value,
             "warnings": warnings,
@@ -2003,8 +2157,17 @@ class ProjectDocumentReads:
             next_cursor = encode_cursor(
                 ReadCursor(binding, scope, (last_found.score, *last_found.key))
             )
+        policy: AssociationPolicy = self._policy(request.project_id)
+        kept = policy.order(
+            policy.screen(
+                page,
+                lambda found: (found.key[0], found.key[1], hits[found.key].source_etag, None),
+            ),
+            lambda found: found.score,
+        )
+        policy.log_counts(CONTENT_SEARCH)
         explanation, warnings = _explain(
-            len(page),
+            len(kept),
             status,
             (PublicationKind.INDEX, PublicationKind.CONTENT),
             content=True,
@@ -2017,6 +2180,7 @@ class ProjectDocumentReads:
         enrichment_id = _publication(status, PublicationKind.ENRICHMENT)
         return {
             **envelope,
+            "association_policy": policy.block(),
             "hits": [
                 {
                     **_passage_payload(
@@ -2024,6 +2188,7 @@ class ProjectDocumentReads:
                         terms,
                         request.excerpt_chars,
                         enrichment_id,
+                        association,
                         ranked=found,
                         matched=spans.get(found.key),
                     ),
@@ -2035,7 +2200,7 @@ class ProjectDocumentReads:
                         requested_etag=hits[found.key].source_etag,
                     ),
                 }
-                for found in page
+                for found, association in kept
             ],
             "explanation": explanation.value,
             "warnings": warnings,
@@ -2049,6 +2214,90 @@ class ProjectDocumentReads:
         record = self._repository.item_record(self._principal, project_id, drive_id, item_id)
         if record is None or record.withheld:
             raise NotFoundError(SafeDetail.ITEM_ID)
+
+    def _served_subject(
+        self, policy: AssociationPolicy, project_id: str, drive_id: str, item_id: str
+    ) -> Effective:
+        """WP-PDI-14: a family/related subject the policy serves, else `not_found`."""
+        current = self._repository.current_item(self._principal, project_id, drive_id, item_id)
+        found = policy.admit(
+            drive_id,
+            item_id,
+            None if current is None else current.source_etag,
+            None if current is None else current.tree_path,
+        )
+        if found is None:
+            raise NotFoundError(SafeDetail.ITEM_ID)
+        return found
+
+    @staticmethod
+    def _labelled(document: Mapping[str, object], association: Effective) -> dict[str, object]:
+        """A relation page's document endpoint with its association and label."""
+        web_url = document.get("web_url")
+        name = document.get("name")
+        return {
+            **document,
+            **association_fields(association),
+            "citation": _document_citation(
+                web_url if isinstance(web_url, str) else None,
+                str(document.get("drive_id")),
+                str(document.get("item_id")),
+                name if isinstance(name, str) else None,
+                association,
+            ),
+        }
+
+    def _screen_related(self, policy: AssociationPolicy, rows: object) -> list[dict[str, object]]:
+        """`related` rows without an `unrelated` document endpoint, the rest labelled."""
+        listed = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+        documents = [
+            row
+            for row in listed
+            if isinstance(row.get("other"), dict) and row["other"].get("kind") == "document"
+        ]
+        kept = {
+            id(row): association
+            for row, association in policy.screen(
+                documents,
+                lambda row: (
+                    str(row["other"].get("drive_id")),
+                    str(row["other"].get("item_id")),
+                    _text_or_none(row["other"].get("source_etag")),
+                    None,
+                ),
+            )
+        }
+        shown: list[dict[str, object]] = []
+        for row in listed:
+            other = row.get("other")
+            if isinstance(other, dict) and other.get("kind") == "document":
+                if id(row) not in kept:
+                    continue
+                row = {**row, "other": self._labelled(other, kept[id(row)])}
+            shown.append(row)
+        return shown
+
+    def _screen_members(
+        self, policy: AssociationPolicy, members: object
+    ) -> list[dict[str, object]]:
+        """`family` members without the `unrelated` ones, the rest labelled."""
+        listed = (
+            [member for member in members if isinstance(member, dict)]
+            if isinstance(members, list)
+            else []
+        )
+        return [
+            self._labelled(member, association)
+            for member, association in policy.screen(
+                listed,
+                lambda member: (
+                    str(member.get("drive_id")),
+                    str(member.get("item_id")),
+                    _text_or_none(member.get("source_etag")),
+                    None,
+                ),
+            )
+        ]
 
     def _relation_pages(self, status: ProjectStatus) -> RelationPages | None:
         if self._relations is None:
@@ -2070,8 +2319,10 @@ class ProjectDocumentReads:
 
     def family(self, request: FamilyRequest) -> dict[str, object]:
         status = self._status(request.project_id)
+        policy: AssociationPolicy = self._policy(request.project_id)
         if request.drive_id is not None and request.item_id is not None:
             self._require_item(request.project_id, request.drive_id, request.item_id)
+            self._served_subject(policy, request.project_id, request.drive_id, request.item_id)
         envelope = self._envelope(status)
         base = {
             **envelope,
@@ -2112,11 +2363,22 @@ class ProjectDocumentReads:
             after=None if cursor is None else member_position(cursor.position),
             cursor=encoder(binding, scope),
         )
-        return {**base, **page, "cursor_state": None}
+        page["members"] = self._screen_members(policy, page.get("members"))
+        policy.log_counts(FAMILY)
+        return {
+            **base,
+            **page,
+            "association_policy": policy.block(),
+            "cursor_state": None,
+        }
 
     def related(self, request: RelatedRequest) -> dict[str, object]:
         status = self._status(request.project_id)
         self._require_item(request.project_id, request.drive_id, request.item_id)
+        policy: AssociationPolicy = self._policy(request.project_id)
+        subject = self._served_subject(
+            policy, request.project_id, request.drive_id, request.item_id
+        )
         base = {
             **self._envelope(status),
             "drive_id": request.drive_id,
@@ -2158,7 +2420,15 @@ class ProjectDocumentReads:
             after=None if cursor is None else related_position(cursor.position),
             cursor=encoder(binding, scope),
         )
-        return {**base, **page, "cursor_state": None}
+        page["related"] = self._screen_related(policy, page.get("related"))
+        policy.log_counts(RELATED)
+        return {
+            **base,
+            **page,
+            **association_fields(subject),
+            "association_policy": policy.block(),
+            "cursor_state": None,
+        }
 
     # --- changes ------------------------------------------------------------------
 
@@ -2355,13 +2625,17 @@ class ProjectDocumentReads:
                 ).items()
                 if request.kinds is None or kind in request.kinds
             }
-        if page:
+        policy: AssociationPolicy = self._policy(request.project_id)
+        kept = policy.screen(page, _change_ref)
+        policy.log_counts(CHANGES)
+        if kept:
             explanation = Explanation.MATCHED
         elif next_cursor is not None:
             explanation = Explanation.PARTIAL_COVERAGE
         return {
             **base,
             **lineage,
+            "association_policy": policy.block(),
             "baseline_only": False,
             "events": [
                 {
@@ -2373,10 +2647,13 @@ class ProjectDocumentReads:
                     "before": _version(before),
                     "after": _version(after),
                     "evidence_kind": EvidenceKind.INDEXED_METADATA.value,
-                    "citation": _change_citation(change.drive_id, change.item_id, before, after),
+                    **association_fields(association),
+                    "citation": _change_citation(
+                        change.drive_id, change.item_id, before, after, association
+                    ),
                     **lineage,
                 }
-                for change, before, after in page
+                for (change, before, after), association in kept
             ],
             # Counted once, on the first page (continuations carry `null`).
             "counts": None if counts is None else dict(sorted(counts.items())),
@@ -2549,6 +2826,9 @@ class ProjectDocumentReads:
             },
             "semantic": semantic,
             "consumers": self._consumers(status, semantic, mirror, relations),
+            "association": association_status(
+                self._repository, principal_id=self._principal, project_id=request.project_id
+            ),
         }
 
     def _consumers(

@@ -50,6 +50,7 @@ from sqlalchemy import (
 from sqlalchemy.engine import Connection, Row
 
 from my_pa.contracts.ports import ProjectDocumentReadRepository
+from my_pa.domain.project_documents.association import AssociationRecord
 from my_pa.domain.project_documents.catalog import AdmissionRecord, PassageEvidence
 from my_pa.domain.project_documents.content import ObjectStatus
 from my_pa.domain.project_documents.contract import LIVE, PublicationKind
@@ -85,6 +86,9 @@ from my_pa.infrastructure.persistence.principal_scope import (
     capture_context,
     matching_partition_criterion,
     partition_criterion,
+)
+from my_pa.infrastructure.persistence.project_document_associations import (
+    live_association_heads,
 )
 from my_pa.infrastructure.persistence.project_document_semantic import (
     chunk_of_passage,
@@ -501,6 +505,48 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
             )
         ).first()
         return None if row is None else self._item_hit(row)
+
+    # --- WP-PDI-14: the association policy's inputs ----------------------------------
+
+    def association_heads(
+        self,
+        principal_id: str,
+        project_id: str,
+        keys: Sequence[tuple[str, str]] | None,
+    ) -> list[AssociationRecord]:
+        return live_association_heads(self._connection, principal_id, project_id, keys)
+
+    def item_paths(
+        self, principal_id: str, project_id: str, keys: Sequence[tuple[str, str]]
+    ) -> dict[tuple[str, str], str]:
+        listed = sorted(set(keys))
+        found: dict[tuple[str, str], str] = {}
+        for start in range(0, len(listed), 500):
+            batch = listed[start : start + 500]
+            statement = select(current.c.drive_id, current.c.item_id, current.c.tree_path).where(
+                *self._current_guard(principal_id, project_id),
+                tuple_(current.c.drive_id, current.c.item_id).in_(
+                    [tuple_(literal(d), literal(i)) for d, i in batch]
+                ),
+            )
+            for row in self._connection.execute(statement):
+                found[(row.drive_id, row.item_id)] = row.tree_path
+        return found
+
+    def current_item_versions(
+        self, principal_id: str, project_id: str
+    ) -> list[tuple[str, str, str, str]]:
+        statement = (
+            select(
+                current.c.drive_id, current.c.item_id, current.c.source_etag, current.c.tree_path
+            )
+            .where(*self._current_guard(principal_id, project_id))
+            .order_by(current.c.drive_id, current.c.item_id)
+        )
+        return [
+            (row.drive_id, row.item_id, row.source_etag, row.tree_path)
+            for row in self._connection.execute(statement)
+        ]
 
     # --- passage search ---------------------------------------------------------
 

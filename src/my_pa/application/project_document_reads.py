@@ -57,8 +57,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Final, TypedDict
@@ -261,6 +262,12 @@ AUTHORITY: Final = "not_an_approval"
 MAX_SUMMARY_CHARS: Final = 500
 MAX_FILTER_CHARS: Final = 256
 _RELATIONS_OWNER: Final = "WP-PDI-5"
+#: cc3 C2-1: a document whose revision judgment raised (counts and error types
+#: only, never a name or a path).
+_LOGGER: Final = logging.getLogger("my_pa.pdi.reads")
+#: The warning a page carries when one of its documents' revision state could
+#: not be judged and was served as `unknown` (cc3 C2-1).
+REVISION_UNAVAILABLE: Final = "revision_state_unavailable"
 
 _SOURCE_ID: Final = re.compile(r"\A[^\x00-\x1f\x7f]{1,512}\Z")
 _FAMILY_ID: Final = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z")
@@ -1482,6 +1489,8 @@ class ProjectDocumentReads:
         self._ranking = ranking if ranking is not None else RankingConfig()
         #: Per (project, drive, item, version key) (cc1 F8): never shared across projects.
         self._revisions: dict[tuple[str, str, str, str], Status] = {}
+        #: The keys whose judgment raised and were served `unknown` (cc3 C2-1).
+        self._unjudged: set[tuple[str, str, str, str]] = set()
         self._roles: dict[tuple[str, str, str, str], RoleInference] = {}
         self._context_enabled = context_enabled
         self._semantic = semantic
@@ -2199,6 +2208,7 @@ class ProjectDocumentReads:
         enrichment_id = _publication(status, PublicationKind.ENRICHMENT)
         # The served page's roles in one batch (the labels read them).
         self._load_roles(request.project_id, [hit for hit, _ in kept])
+        self._revision_warning(policy, request.project_id, [hit for hit, _ in kept], warnings)
         return {
             **envelope,
             "association_policy": policy.block(),
@@ -2438,7 +2448,8 @@ class ProjectDocumentReads:
                     resume = (LEXICAL_TAIL_TIER + following[0], *following[1:])
         # The lexical tail is read page by page: its repeats are dropped within
         # what this call read (copies of one text in one version score alike, so
-        # they are adjacent in the tail's order and part only at a page edge).
+        # they are adjacent in the tail's order): a walk serves one extra copy
+        # per page edge inside a run of copies (runbook section 16).
         ranked = _distinct_texts(ranked, hits)
         # Every row is already screened; this attaches each one's association.
         visible = policy.screen(
@@ -2491,6 +2502,9 @@ class ProjectDocumentReads:
         enrichment_id = _publication(status, PublicationKind.ENRICHMENT)
         # The served page's roles in one batch (the labels read them).
         self._load_roles(request.project_id, [hits[found.key] for found, _ in kept])
+        self._revision_warning(
+            policy, request.project_id, [hits[found.key] for found, _ in kept], warnings
+        )
         return {
             **envelope,
             "association_policy": policy.block(),
@@ -2567,6 +2581,22 @@ class ProjectDocumentReads:
                 text=openings.get(hit.version_key),
             )
 
+    def _revision_warning(
+        self,
+        policy: AssociationPolicy,
+        project_id: str,
+        page: Sequence[PassageHit],
+        warnings: list[str],
+    ) -> None:
+        """Judge the served page's revisions; warn when one was served `unknown`
+        because its judgment raised (cc3 C2-1)."""
+        self._revision_status(policy, project_id, page)
+        if any(
+            (project_id, hit.drive_id, hit.item_id, hit.version_key) in self._unjudged
+            for hit in page
+        ):
+            warnings.append(REVISION_UNAVAILABLE)
+
     def _revision_status(
         self, policy: AssociationPolicy, project_id: str, found: Sequence[PassageHit]
     ) -> None:
@@ -2581,9 +2611,24 @@ class ProjectDocumentReads:
         until read in full; one holding more than `REVISION_SIBLINGS` visible
         family members decides nothing (cc1 F4), and hidden ones are never
         counted (cc2 RR-4).
+
+        Defensive boundary (cc3 C2-1): a judgment that raises never fails the
+        read. The document it concerns is served `revision_state: unknown`, the
+        page warns `revision_state_unavailable` (`_revision_warning`), and one
+        log line counts the documents and names the error types (no name, no
+        path). A store failure is not a judgment and propagates.
         """
+        failures: list[str] = []
+
+        def unjudged(key: tuple[str, str, str, str], error: Exception) -> None:
+            self._revisions[key] = Status(RevisionState.UNKNOWN, None)
+            self._unjudged.add(key)
+            failures.append(type(error).__name__)
+
         wanted: dict[tuple[str, str], PassageHit] = {}
         plain: list[PassageHit] = []
+        families: set[tuple[str, str, str, str]] = set()
+        leads: dict[tuple[str, str], set[str]] = {}
         for hit in found:
             key = (project_id, hit.drive_id, hit.item_id, hit.version_key)
             if key in self._revisions:
@@ -2601,42 +2646,73 @@ class ProjectDocumentReads:
             ):
                 self._revisions[key] = Status(RevisionState.UNKNOWN, None)
                 continue
-            if revision_of(hit.item_name) is None:
-                plain.append(hit)
-            else:
-                wanted[(hit.drive_id, hit.item_id)] = hit
+            try:
+                if revision_of(hit.item_name) is None:
+                    plain.append(hit)
+                    continue
+                # Only a member of a wanted document's family can decide
+                # anything, so only those families are read (cc2 RR-1): per
+                # folder, the names keyed by a lead a wanted family's member can
+                # carry (`revisions.family_leads`).
+                family = family_key(hit.drive_id, hit.tree_path, hit.item_name)
+                carried = family_leads(hit.drive_id, hit.tree_path, hit.item_name)
+            except Exception as error:  # cc3 C2-1: judged `unknown`
+                unjudged(key, error)
+                continue
+            wanted[(hit.drive_id, hit.item_id)] = hit
+            families.add(family)
+            if "/" in hit.tree_path:
+                leads.setdefault((hit.drive_id, hit.tree_path.rsplit("/", 1)[0]), set()).update(
+                    carried
+                )
         # No token: a superseded folder is the only basis there can be (no
         # family without tokens, so one judgment for them all).
-        alone = revision_states(
-            [
-                Sibling(hit.drive_id, hit.item_id, hit.item_name or "", hit.tree_path or "")
-                for hit in plain
-            ],
-            (),
-        )
+        try:
+            alone = revision_states(
+                [
+                    Sibling(hit.drive_id, hit.item_id, hit.item_name or "", hit.tree_path or "")
+                    for hit in plain
+                ],
+                (),
+            )
+        except Exception as error:  # cc3 C2-1: judged `unknown`
+            for hit in plain:
+                unjudged((project_id, hit.drive_id, hit.item_id, hit.version_key), error)
+            plain = []
+            alone = {}
         for hit in plain:
             self._revisions[(project_id, hit.drive_id, hit.item_id, hit.version_key)] = alone.get(
                 (hit.drive_id, hit.item_id), Status(RevisionState.UNKNOWN, None)
             )
-        if not wanted:
-            return
-        # Only a member of a wanted document's family can decide anything, so
-        # only those families are read (cc2 RR-1): per folder, the names keyed
-        # by a lead a wanted family's member can carry (`revisions.family_leads`).
-        families = {
-            family_key(hit.drive_id, hit.tree_path or "", hit.item_name or "")
-            for hit in wanted.values()
-        }
-        leads: dict[tuple[str, str], set[str]] = {}
-        for hit in wanted.values():
-            path = hit.tree_path or ""
-            if "/" in path:
-                leads.setdefault((hit.drive_id, path.rsplit("/", 1)[0]), set()).update(
-                    family_leads(hit.drive_id, path, hit.item_name or "")
-                )
+        if wanted:
+            self._family_status(policy, project_id, wanted, families, leads, unjudged)
+        if failures:
+            _LOGGER.warning(
+                "pdi revision judgment degraded documents=%d errors=%s",
+                len(failures),
+                ",".join(sorted(set(failures))),
+            )
+
+    def _family_status(
+        self,
+        policy: AssociationPolicy,
+        project_id: str,
+        wanted: Mapping[tuple[str, str], PassageHit],
+        families: Collection[tuple[str, str, str, str]],
+        leads: Mapping[tuple[str, str], set[str]],
+        unjudged: Callable[[tuple[str, str, str, str], Exception], None],
+    ) -> None:
+        """The revision status of the tokened documents in `wanted` (`_revision_status`).
+
+        A store failure propagates (the transaction is lost); a judgment that
+        raises leaves the documents it concerns `unknown` (cc3 C2-1): a sibling
+        name that cannot be judged leaves every wanted document of its folder
+        `unknown` (it might have been a member).
+        """
         siblings: list[Sibling] = []
         served: dict[tuple[str, str], int] = dict.fromkeys(leads, 0)
         truncated: set[tuple[str, str]] = set()
+        broken: dict[tuple[str, str], Exception] = {}
         after: dict[tuple[str, str], str] = {}
         pending = set(leads)
         while pending:
@@ -2656,14 +2732,23 @@ class ProjectDocumentReads:
             for drive, item, etag, name, path in rows:
                 folder = (drive, path.rsplit("/", 1)[0] if "/" in path else "")
                 read.setdefault(folder, []).append(item)
-                if revision_of(name) is not None and family_key(drive, path, name) in families:
+                try:
+                    member = (
+                        revision_of(name) is not None and family_key(drive, path, name) in families
+                    )
+                except Exception as error:  # cc3 C2-1: folder undecided
+                    broken.setdefault(folder, error)
+                    continue
+                if member:
                     members.append((folder, Sibling(drive, item, name, path), etag))
             policy.prepare((m.drive_id, m.item_id, etag, m.path) for _, m, etag in members)
-            for folder, member, etag in members:
+            for folder, member_row, etag in members:
                 # Siblings the policy would not serve are left out and never
                 # counted (cc2 RR-4): a hidden sibling never flips a state.
-                if policy.effective(member.drive_id, member.item_id, etag, member.path).served:
-                    siblings.append(member)
+                if policy.effective(
+                    member_row.drive_id, member_row.item_id, etag, member_row.path
+                ).served:
+                    siblings.append(member_row)
                     served[folder] += 1
             for folder in list(pending):
                 if served[folder] > REVISION_SIBLINGS:
@@ -2679,11 +2764,20 @@ class ProjectDocumentReads:
             Sibling(hit.drive_id, hit.item_id, hit.item_name or "", hit.tree_path or "")
             for hit in wanted.values()
         ]
-        states = revision_states(documents, siblings, truncated)
+        try:
+            states = revision_states(documents, siblings, truncated)
+        except Exception as error:  # cc3 C2-1: judged `unknown`
+            for hit in wanted.values():
+                unjudged((project_id, hit.drive_id, hit.item_id, hit.version_key), error)
+            return
         for (drive, item), hit in wanted.items():
-            self._revisions[(project_id, drive, item, hit.version_key)] = states.get(
-                (drive, item), Status(RevisionState.UNKNOWN, None)
-            )
+            key = (project_id, drive, item, hit.version_key)
+            path = hit.tree_path or ""
+            failed = broken.get((drive, path.rsplit("/", 1)[0] if "/" in path else ""))
+            if failed is not None:
+                unjudged(key, failed)
+                continue
+            self._revisions[key] = states.get((drive, item), Status(RevisionState.UNKNOWN, None))
 
     def _rerank(
         self,

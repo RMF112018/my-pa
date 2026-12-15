@@ -181,14 +181,15 @@ SUPERSEDED_SEGMENTS: Final = frozenset(
     {"superseded", "supersede", "archive", "archived", "obsolete", "void", "voided", "old"}
 )
 
-_SHEET_JOINED: Final = re.compile(r"\A([a-z]{1,2})([0-9]{1,4})\Z")
-_SHEET_NUMBER: Final = re.compile(r"\A[0-9]{1,4}\Z")
-_CSI_PAIR: Final = re.compile(r"\A[0-9]{2}\Z")
-_CSI_JOINED: Final = re.compile(r"\A([0-4][0-9])([0-9]{2})([0-9]{2})\Z")
-_NUMBERED_JOINED: Final = re.compile(r"\A([a-z]{2,3})([0-9]{1,4})\Z")
+#: ASCII only (cc3 C2-1), like every revision pattern.
+_SHEET_JOINED: Final = re.compile(r"\A([a-z]{1,2})([0-9]{1,4})\Z", re.ASCII)
+_SHEET_NUMBER: Final = re.compile(r"\A[0-9]{1,4}\Z", re.ASCII)
+_CSI_PAIR: Final = re.compile(r"\A[0-9]{2}\Z", re.ASCII)
+_CSI_JOINED: Final = re.compile(r"\A([0-4][0-9])([0-9]{2})([0-9]{2})\Z", re.ASCII)
+_NUMBERED_JOINED: Final = re.compile(r"\A([a-z]{2,3})([0-9]{1,4})\Z", re.ASCII)
 #: `rev12` (a bare `r3` is a sheet number, cc1 F4).
-_REVISION_JOINED: Final = re.compile(r"\A(?:rev([0-9]{1,3}))\Z")
-_REVISION_LABEL: Final = re.compile(r"\A(?:[0-9]{1,3}|[a-z])\Z")
+_REVISION_JOINED: Final = re.compile(r"\A(?:rev([0-9]{1,3}))\Z", re.ASCII)
+_REVISION_LABEL: Final = re.compile(r"\A(?:[0-9]{1,3}|[a-z])\Z", re.ASCII)
 
 
 @dataclass(frozen=True, slots=True)

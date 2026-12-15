@@ -45,6 +45,7 @@ visible Rev 3 exists.
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
@@ -114,19 +115,23 @@ class Status:
 
 UNKNOWN: Final = Status(RevisionState.UNKNOWN, None)
 
+#: Words of a name: Unicode on purpose (`Façade` is one word, so two names that
+#: differ only in a non-ASCII letter are two families). Every *token* pattern
+#: below is `re.ASCII` (cc3 C2-1): with Unicode case folding `[A-Za-z]` under
+#: `IGNORECASE` would match dotted capital I, dotless i, long s and the Kelvin sign.
 _SPLIT: Final = re.compile(r"[\W_]+", re.UNICODE)
-_EXTENSION: Final = re.compile(r"\.([A-Za-z0-9]{1,8})\Z")
+_EXTENSION: Final = re.compile(r"\.([A-Za-z0-9]{1,8})\Z", re.ASCII)
 #: A revision word, an optional separator, and its label (one to three digits or
 #: one letter), standing alone: `Rev 3`, `Revision C`, `Rev3`, `RevC`.
 _WORD: Final = re.compile(
     r"(?<![A-Za-z0-9])(rev|revision|revised|version)\.?([\s_\-]*)([0-9]{1,3}|[A-Za-z])"
     r"(?![A-Za-z0-9])",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
 )
 #: `_R3` at the very end, after a number (a sheet or document number).
-_SUFFIX_R: Final = re.compile(r"(?<=[0-9])_[Rr]([0-9]{1,2})\Z")
+_SUFFIX_R: Final = re.compile(r"(?<=[0-9])_[Rr]([0-9]{1,2})\Z", re.ASCII)
 #: A trailing lower-case `v2` after a separator.
-_SUFFIX_V: Final = re.compile(r"(?<=[A-Za-z0-9])[\s_\-]v([0-9]{1,3})\Z")
+_SUFFIX_V: Final = re.compile(r"(?<=[A-Za-z0-9])[\s_\-]v([0-9]{1,3})\Z", re.ASCII)
 
 
 def _split(name: str) -> tuple[str, str]:
@@ -140,25 +145,46 @@ def _tokens(text: str) -> list[str]:
     return [token for token in _SPLIT.split(text.lower()) if token]
 
 
-def _token(label: str) -> RevisionToken:
-    if label.isdigit():
+def _token(label: str) -> RevisionToken | None:
+    """The token of a label: ASCII digits, or one ASCII letter; else `None`
+    (cc3 C2-1: never raises, whatever a pattern hands it)."""
+    if label.isascii() and label.isdigit():
         return RevisionToken(0, int(label), "rev " + str(int(label)))
-    return RevisionToken(1, ord(label.lower()) - ord("a"), "rev " + label.upper())
+    if len(label) == 1 and label.isascii() and label.isalpha():
+        return RevisionToken(1, ord(label.lower()) - ord("a"), "rev " + label.upper())
+    return None
+
+
+def _joined(character: str) -> bool:
+    """Whether a character next to a token makes it part of a longer word: a
+    letter, a digit or a combining mark of any script (`Rev e` + U+0301 is no
+    `Rev E`; the ASCII lookarounds of `_WORD` cannot see it)."""
+    return bool(character) and (
+        character.isalnum() or unicodedata.category(character).startswith("M")
+    )
 
 
 def _find(stem: str) -> tuple[RevisionToken, int, int] | None:
     """The last revision token in `stem` (module docstring): `(token, start, end)`."""
     found: tuple[RevisionToken, int, int] | None = None
     for match in _WORD.finditer(stem):
+        if _joined(stem[match.start() - 1 : match.start()]) or _joined(
+            stem[match.end() : match.end() + 1]
+        ):
+            continue
         label = match.group(3)
         if not match.group(2) and label.isalpha() and not label.isupper():
             # `Revs`, `reva`: a joined letter must be upper case (`RevC`).
             continue
-        found = (_token(label), match.start(), match.end())
+        token = _token(label)
+        if token is not None:
+            found = (token, match.start(), match.end())
     for pattern in (_SUFFIX_R, _SUFFIX_V):
         suffix = pattern.search(stem)
         if suffix is not None and (found is None or suffix.start() > found[1]):
-            found = (_token(suffix.group(1)), suffix.start(), suffix.end())
+            token = _token(suffix.group(1))
+            if token is not None:
+                found = (token, suffix.start(), suffix.end())
     return found
 
 
@@ -179,51 +205,71 @@ def family_key(drive_id: str, path: str, name: str) -> tuple[str, str, str, str]
     return (drive_id, folder.lower(), " ".join(_tokens(stem)), extension)
 
 
-#: A run a lead stops at: a revision word, or `r`/`v` and digits (`_R3`, `v2`).
-_LEAD_STOP: Final = re.compile(r"(?:rev|version)|[rv][0-9]+\Z")
+#: A run a lead stops at (cc3 C2-3, exact): what a revision token's first run
+#: can be -- a revision word alone or joined to its label (`rev`, `rev3`, `revc`,
+#: `version4`), or `r`/`v` and digits (`_R3`, `v2`). `review`, `revit` and
+#: `revenue` are ordinary words and keep their leads.
+_LEAD_STOP: Final = re.compile(
+    r"(?:rev|revision|revised|version)(?:[0-9]{1,3}|[a-z])?\Z|[rv][0-9]+\Z", re.ASCII
+)
 #: What separates the store's runs: anything but an ASCII letter or digit.
-_LEAD_SPLIT: Final = re.compile(r"[^a-z0-9]+")
+_LEAD_SPLIT: Final = re.compile(r"[^a-z0-9]+", re.ASCII)
+#: The characters whose `str.lower()` holds an ASCII letter (`İ` gives `i̇`, the
+#: Kelvin sign gives `k`): a name holding one is keyed `''` (always read).
+_LOWER_TO_ASCII: Final = frozenset("\u0130\u212a")
+#: ASCII-only lower-casing: the same in Python and in the store, whatever the
+#: database's locale (`knowledge.pdi_family_lead` uses `translate`).
+_ASCII_LOWER: Final = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 #: Runs a lead keeps at most.
 LEAD_RUNS: Final = 3
 
 
-def _lead(runs: Iterable[str]) -> str:
+def _runs(text: str) -> list[str]:
+    """The ASCII letter-or-digit runs of `text`, ASCII-lower-cased."""
+    return [run for run in _LEAD_SPLIT.split(text.translate(_ASCII_LOWER)) if run]
+
+
+def _lead(runs: Iterable[str]) -> list[str]:
     kept: list[str] = []
     for run in runs:
         if _LEAD_STOP.match(run) or len(kept) == LEAD_RUNS:
             break
         kept.append(run)
-    return " ".join(kept)
+    return kept
 
 
 def name_lead(name: str) -> str:
     """The store's family lead of a file name (`knowledge.pdi_family_lead`).
 
-    Corrective cycle 2 (RR-1): the lower-cased ASCII letter-or-digit runs of
-    the name up to the first revision-like run (`_LEAD_STOP`), at most
-    `LEAD_RUNS`, joined by one space; `''` for a name with any non-ASCII
-    character. The revision-family read seeks the current projection by
-    `(drive, folder, lead)` (index `project_document_current_by_family`).
+    The name's ASCII letter-or-digit runs (every other character separates,
+    ASCII letters lower-cased) up to the first revision-like run
+    (`_LEAD_STOP`), at most `LEAD_RUNS`, joined by one space; `''` for a name
+    holding a character whose lower case is ASCII (`_LOWER_TO_ASCII`). The
+    revision-family read seeks the current projection by `(drive, folder,
+    lead)` (index `project_document_current_by_family`).
     """
-    if not name.isascii():
+    if _LOWER_TO_ASCII.intersection(name):
         return ""
-    return _lead(run for run in _LEAD_SPLIT.split(name.lower()) if run)
+    return " ".join(_lead(_runs(name)))
 
 
 def family_leads(drive_id: str, path: str, name: str) -> frozenset[str]:
     """Every `name_lead` a member of this name's family can carry.
 
-    A member's name runs are `A + T + B`, where `T` is its revision token (whose
-    first run is revision-like) and `A + B` the family stem `family_key`
-    compares (on ASCII text `_tokens` splits exactly where the store's runs
-    end). Its lead is therefore the stem's first `i` words for some `i` up to
-    `LEAD_RUNS` and the stem's first revision-like word, or `''` for a
-    non-ASCII name: reading all of them reads a superset of the family.
+    A member's name is `A + T + B`: `T` its revision token (ASCII, its first
+    run revision-like) and `A + B` the family stem `family_key` compares
+    (Unicode words, lower-cased). Every character `_tokens` splits on also
+    separates runs, and every other non-ASCII character separates runs too,
+    so the member's runs are the stem's runs (`_runs` of each word) with `T`'s
+    after the first `|A|` of them -- unless it holds a `_LOWER_TO_ASCII`
+    character, whose ASCII case the stem no longer shows (keyed `''`). Its lead
+    is therefore the stem's first `i` runs for some `i` up to `LEAD_RUNS` and
+    the stem's first revision-like run, or `''`: reading all of them reads a
+    superset of the family.
     """
     stem = family_key(drive_id, path, name)[2]
-    words = stem.split(" ") if stem else []
-    longest = _lead(words).split(" ") if words else []
-    return frozenset(" ".join(longest[:size]) for size in range(len(longest) + 1)) | {""}
+    longest = _lead(run for word in stem.split(" ") for run in _runs(word))
+    return frozenset(" ".join(longest[:size]) for size in range(len(longest) + 1))
 
 
 def _superseded_folder(path: str) -> bool:

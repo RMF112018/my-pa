@@ -11,15 +11,25 @@ The one additive revision of WP-PDI-16, on the head `9c4e2a7f1b3d`
    LOCAL`), so a lock that cannot be taken aborts the whole revision with
    `55P03` and leaves the database at `9c4e2a7f1b3d`;
 2. creates `knowledge.pdi_family_lead(text)`, an `IMMUTABLE` SQL function: the
-   file name's lower-cased ASCII letter-or-digit runs, up to the first
-   revision-like run (one starting `rev` or `version`, or `r`/`v` and digits),
-   at most three, joined by one space; `''` for a name holding any non-ASCII
-   character. `COST 500` states what a call measures (about 13 us, against
-   the default 100 operator costs), so the planner seeks the index rather than
-   compute the lead over a whole small projection;
+   file name's ASCII letter-or-digit runs (every other character separates
+   runs; ASCII letters lower-cased by `translate`, so neither the database's
+   locale nor its collation changes a lead), up to the first revision-like run
+   (exactly a revision word, alone or joined to a label -- `rev`, `rev3`,
+   `revc`, `revision`, `version4` -- or `r`/`v` and digits), at most three,
+   joined by one space; `''` for a name holding U+0130 or U+212A, the two
+   characters whose lower case is ASCII. `COST 500` states what a call
+   measures (about 13 us, against the default 100 operator costs), so the
+   planner seeks the index rather than compute the lead over a whole small
+   projection;
 3. creates `project_document_current_by_family`, a b-tree expression index on
    `project_document_current (principal_id, project_id, drive_id,
-   regexp_replace(tree_path, '/[^/]*$', ''), knowledge.pdi_family_lead(item_name))`.
+   md5(regexp_replace(tree_path, '/[^/]*$', '')),
+   md5(knowledge.pdi_family_lead(item_name)))`. The folder and the lead are
+   indexed through `md5` (32 characters) so no path or name the contract admits
+   (a tree path up to 8192 characters) can exceed the b-tree's 2704-byte entry
+   limit and fail a projection insert (cc3 C2-2); the reader recomputes each
+   row's folder and family from its path and name, so a collision only adds
+   rows.
 
 Why (corrective cycle 2, RR-1): a `content_search` whose pool holds a name with
 a revision token reads the visible members of that document's revision family
@@ -32,9 +42,9 @@ members can carry (`revisions.family_leads`) and reads those rows only
 (`infrastructure.persistence.project_document_reads.folder_siblings`). The
 lead is a superset key; the exact family is still decided in Python.
 
-The function body and the expressions are frozen here as literals; the live
-side names them (`tables.PROJECT_DOCUMENT_FOLDER`,
-`tables.PROJECT_DOCUMENT_FAMILY_LEAD`) and
+The function body and the index expressions are frozen here as literals; the
+live side names them (`tables.PROJECT_DOCUMENT_FOLDER`,
+`tables.PROJECT_DOCUMENT_FAMILY_LEAD`, and the two `_KEY` forms) and
 `tests/database/test_pdi_revision_family_index_migration.py` holds the two
 equal and the SQL lead equal to `revisions.name_lead` on synthetic names.
 
@@ -70,14 +80,18 @@ _LOCK_TIMEOUT: Final = "SET LOCAL lock_timeout = '10s'"
 _FUNCTION: Final = r"""
     CREATE FUNCTION knowledge.pdi_family_lead(name text) RETURNS text
     LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE COST 500 AS $lead$
-      SELECT CASE WHEN name ~ '[^\x01-\x7f]' THEN '' ELSE coalesce((
+      SELECT CASE WHEN name ~ '[\u0130\u212a]' THEN '' ELSE coalesce((
         SELECT string_agg(run, ' ' ORDER BY position)
         FROM (
           SELECT run, position,
-                 bool_or(run ~ '^(rev|version)' OR run ~ '^[rv][0-9]+$')
+                 bool_or(run ~ '^(rev|revision|revised|version)([0-9]{1,3}|[a-z])?$'
+                         OR run ~ '^[rv][0-9]+$')
                    OVER (ORDER BY position) AS stopped,
                  row_number() OVER (ORDER BY position) AS counted
-          FROM unnest(regexp_split_to_array(lower(name), '[^a-z0-9]+'))
+          FROM unnest(regexp_split_to_array(
+                 translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+                           'abcdefghijklmnopqrstuvwxyz'),
+                 '[^a-z0-9]+'))
                WITH ORDINALITY AS runs(run, position)
           WHERE run <> ''
         ) AS lead
@@ -85,13 +99,13 @@ _FUNCTION: Final = r"""
       ), '') END
     $lead$
     """
-#: Frozen copies of `tables.PROJECT_DOCUMENT_FOLDER` and `..._FAMILY_LEAD`.
-_FOLDER: Final = "regexp_replace(tree_path, '/[^/]*$', '')"
-_LEAD: Final = "knowledge.pdi_family_lead(item_name)"
+#: Frozen copies of `tables.PROJECT_DOCUMENT_FOLDER_KEY` and `..._FAMILY_LEAD_KEY`.
+_FOLDER_KEY: Final = "md5(regexp_replace(tree_path, '/[^/]*$', ''))"
+_LEAD_KEY: Final = "md5(knowledge.pdi_family_lead(item_name))"
 _INDEX: Final = (
     "CREATE INDEX project_document_current_by_family ON "
     "knowledge.project_document_current "
-    f"(principal_id, project_id, drive_id, ({_FOLDER}), ({_LEAD}))"
+    f"(principal_id, project_id, drive_id, ({_FOLDER_KEY}), ({_LEAD_KEY}))"
 )
 _DROP_INDEX: Final = "DROP INDEX knowledge.project_document_current_by_family"
 _DROP_FUNCTION: Final = "DROP FUNCTION knowledge.pdi_family_lead(text)"

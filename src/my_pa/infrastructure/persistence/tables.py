@@ -27840,10 +27840,15 @@ PROJECT_DOCUMENT_SEARCH_DOCUMENT: Final = (
 )
 #: WP-PDI-16 (`5e1b8c3a7d24`, `project_document_current_by_family`): a file's
 #: parent path, and its revision-family lead (`knowledge.pdi_family_lead`, the
-#: SQL side of `revisions.name_lead`). Both are the index's expressions (the
-#: revision freezes copies), so the revision-family read seeks them.
+#: SQL side of `revisions.name_lead`). The index holds their `md5` (the `_KEY`
+#: forms below; the revision freezes copies), so the revision-family read seeks
+#: the digests and rechecks the values.
 PROJECT_DOCUMENT_FOLDER: Final = "regexp_replace(tree_path, '/[^/]*$', '')"
 PROJECT_DOCUMENT_FAMILY_LEAD: Final = "knowledge.pdi_family_lead(item_name)"
+#: The bounded forms `project_document_current_by_family` indexes (cc3 C2-2):
+#: an `md5` digest keeps any admitted path or name within the b-tree entry limit.
+PROJECT_DOCUMENT_FOLDER_KEY: Final = f"md5({PROJECT_DOCUMENT_FOLDER})"
+PROJECT_DOCUMENT_FAMILY_LEAD_KEY: Final = f"md5({PROJECT_DOCUMENT_FAMILY_LEAD})"
 project_document_current = Table(
     "project_document_current",
     METADATA,

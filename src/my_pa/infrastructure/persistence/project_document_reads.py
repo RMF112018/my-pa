@@ -117,8 +117,8 @@ from my_pa.infrastructure.persistence.project_documents import (
     states,
 )
 from my_pa.infrastructure.persistence.tables import (
-    PROJECT_DOCUMENT_FAMILY_LEAD,
-    PROJECT_DOCUMENT_FOLDER,
+    PROJECT_DOCUMENT_FAMILY_LEAD_KEY,
+    PROJECT_DOCUMENT_FOLDER_KEY,
     embedding_chunks,
     project_document_classification_jobs,
     project_document_content_writer_states,
@@ -724,8 +724,11 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
             )
             .alias("pdi_family_keys")
         )
-        folder: ColumnElement[str] = literal_column(PROJECT_DOCUMENT_FOLDER, Text)
-        lead: ColumnElement[str] = literal_column(PROJECT_DOCUMENT_FAMILY_LEAD, Text)
+        # The index holds digests (cc3 C2-2). A digest collision could only add
+        # rows: the caller recomputes each row's folder and family from its path
+        # and name (`revisions.family_key`), so no value recheck is needed.
+        folder_key: ColumnElement[str] = literal_column(PROJECT_DOCUMENT_FOLDER_KEY, Text)
+        lead_key: ColumnElement[str] = literal_column(PROJECT_DOCUMENT_FAMILY_LEAD_KEY, Text)
         # The keys' current rows first (one index seek per key, materialized),
         # then the guard (`_current_guard`'s live and withheld checks) on those
         # rows only: the guard's correlated checks never multiply over the project.
@@ -736,8 +739,8 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
                     wanted,
                     and_(
                         current.c.drive_id == wanted.c.drive_id,
-                        folder == wanted.c.folder,
-                        lead == wanted.c.lead,
+                        folder_key == func.md5(wanted.c.folder),
+                        lead_key == func.md5(wanted.c.lead),
                         current.c.item_id > wanted.c.after,
                     ),
                 )

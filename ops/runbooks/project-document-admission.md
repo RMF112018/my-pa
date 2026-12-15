@@ -2018,24 +2018,48 @@ exists.
 
 ## 16. Retrieval quality: ranking v4 and the construction lexicon (WP-PDI-16)
 
-`content_search` (current versions, lexical and hybrid) ranks with
-`pdi-ranking-v4` (`ranking_version: 4`; every older cursor is refused as
-stale). Semantic-only and historical searches keep their keyset order, with the
-same labels. No migration, no switch and no input-contract change: the lexicon
-is query-side, the labels are computed at read time.
+`content_search` over current versions ranks with `pdi-ranking-v4`
+(`ranking_version: 4`; every older cursor is refused as stale) in lexical,
+hybrid *and* semantic mode (semantic mode's candidates are re-ranked by v4,
+with best-passage diversification). Historical searches keep their keyset
+order, with the same labels. No migration, no switch and no input-contract
+change: the lexicon is query-side, the labels are computed at read time.
 
-### Lexicon (`pdi-lexicon-v1`, `domain/project_documents/lexicon.py`)
+Association screening happens *before* ranking (cc1): hidden documents
+(`unrelated`, withheld, excluded by another project) are removed from the
+lexical and semantic pools before ranks, normalisation and fusion, so they
+change no served score, rank or order. A run of hidden rows is screened in
+growing keyset batches (x4 up to 200, at most `MAX_POLICY_SCAN` rows); when the
+bound is reached first, the page says `association_scan_bounded` and its
+cursor continues, and an empty page with a cursor is `partial_coverage`, never
+`no_match`. A cursor's scope holds the ranking parameters' and the lexicon's
+digest, so a page never continues under a different ranking.
+
+### Lexicon (`pdi-lexicon-v3`, `domain/project_documents/lexicon.py`)
 
 Data, not code paths: synonyms and spellings (geotech/geotechnical,
 leveling/levelling, drawing/dwg, spec/specification, ...), abbreviations (RFI,
 ASI, PCO, GMP, SOV, NTP, MEP, HVAC, FDEP; `CO`, `CD`, `DD`, `SD` are ambiguous and
 expand only from the long form), sheet numbers (`E-101` = `E101` = `E 101`),
 CSI sections (`03 30 00` = `033000` = `03-30-00`), numbered documents (`RFI 7` =
-`RFI-007`) and revision tokens (`Rev 3` = `R3` = `revision 3`; `R101` is a sheet).
+`RFI-007`) and revision tokens (`Rev 3` = `Rev3` = `revision 3`; a bare `R3`
+or `R101` is a sheet number, never a revision).
 Each query group is ORed over at most `MAX_GROUP_FORMS = 8` forms; groups are
 still ANDed under `match: all`, so expansion never widens a strict query into
-an unbounded OR. A change to the lexicon bumps `LEXICON_VERSION`, reported in
-the envelope's `ranking.lexicon`.
+an unbounded OR. Merging adjacent words into one term (`change order`,
+`request for information`) is a pure expansion: the merged group also matches
+the AND of the words as typed, so expansion never drops a match the unexpanded
+query had; the 12-group bound counts the words as typed. A change to the
+lexicon bumps `LEXICON_VERSION`, reported in the envelope's `ranking.lexicon`.
+
+Trades (cc1 addendum): a trade named by its work, its tradesperson or its
+usual worksheet-tab abbreviation is one group (`electrical` = `electrician` =
+`elec`; plumbing, mechanical, roofing, painting, carpentry, masonry, glazing),
+and `scope of work` = `scope` (`SOW` from the long form only). A possessive is
+the word itself (`electrician's` = `electrician`). English function words
+(`FUNCTION_WORDS`: what, is, in, the, of, ...) still match as typed, but
+ranking v4's coverage, proximity and name features leave them out, so a
+natural question ranks by its content words.
 
 ### Ranking order (one total order; the cursor encodes it)
 
@@ -2047,8 +2071,10 @@ the envelope's `ranking.lexicon`.
 3. Relevance: `RRF(lexical rank, semantic rank; k=60, weights 1.0/1.0) x (1 +
    0.5 coverage + 0.25 proximity + 0.75 name coverage + 0.5 role match + 0.1
    section + 0.01/page)`, times `0.6` when the passage's document is
-   superseded. Quantized to 10 millionths.
-4. Authority (WP-PDI-14 `rank`): exact-tie break only.
+   superseded. Quantized to `relevance_resolution` = 10 millionths.
+4. Authority (WP-PDI-14 `rank`): breaks ties of the *quantized* relevance only
+   (two relevances within 10 millionths of each other tie), never lifting a
+   passage over one more relevant than that.
 5. Drive, item, version, ordinal (stable).
 
 Defaults are `RankingConfig` (constructor only; there is no env setting). The
@@ -2057,11 +2083,13 @@ envelope's `ranking` reports every parameter.
 ### Additive output fields
 
 - Hits: `role` and `role_basis` (`{source: name|doc_type|path|content,
-  confidence, cue}`, or `null`), `revision_state` (`current`, `superseded`,
-  `unknown`) and `revision_basis` (`{source: family|path_segment|
-  historical_version, label, family_size, superseded_by}`, or `null`: currency is
-  never claimed without a basis), and `ranking` (relevance, round, coverage,
-  name coverage, role match). Lexical hits also carry `lexical_rank`.
+  confidence, cue}`, or `null`; one role per document version: a content role
+  reads the version's opening passage, whichever passage matched),
+  `revision_state` (`current`, `superseded`, `unknown`) and `revision_basis`
+  (`{source: revision_token|path_segment|historical_version, label,
+  family_size, superseded_by}`, or `null`: currency is never claimed without a
+  basis), and `ranking` (relevance, round, coverage, name coverage, role
+  match). Lexical hits also carry `lexical_rank`.
 - Envelope: `ranking` (rules, parameters, lexicon version).
 - PDI references in context, meeting prep and `knowledge.semantic_search`:
   `role`, `revision_state`. `knowledge.semantic_search` keeps the passages'
@@ -2069,7 +2097,12 @@ envelope's `ranking` reports every parameter.
 
 A revision family is the same folder, extension and name without its revision
 token; only documents this caller is served join a family, so a hidden newer
-revision never marks a served one superseded.
+revision never marks a served one superseded. A revision token needs an
+explicit revision context: `Rev`/`Revision`/`Revised`/`Version` before it, a
+`_R3` suffix directly after a sheet or document number, or a ` v2` suffix;
+bare `R1`/`R2` words and sheet prefixes are not revisions. `unknown` (never
+`current`) when the folder's siblings were read only in part
+(`REVISION_SIBLINGS`) or the family mixes letters and numbers.
 
 ### Costs (statement budgets, tests/database/test_pdi_retrieval_costs.py)
 

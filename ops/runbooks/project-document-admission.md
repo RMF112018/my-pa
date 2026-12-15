@@ -1931,7 +1931,9 @@ only through those reads (`tests/architecture/test_pdi_association_policy_point.
   is byte-identical to before.
 - Ranking hook: within one score, `controlling` < `supporting` <
   `reference_only` < `none`, and reference classes after subject ones.
-  WP-PDI-16 tunes the ranking.
+  Since WP-PDI-16 (section 16) this is an exact-tie break after relevance in
+  `content_search`, not a lift: a more relevant reference document ranks above
+  a less relevant subject one.
 
 Never widening: an association is read only after the project's own
 registration, kind switches, grants and withholding have admitted the document.
@@ -2013,3 +2015,73 @@ There is no switch: with no records every document is the default and served
 as before. Recording decisions is owner work (import dry-run first). Roll back
 one decision with `revoke`; the migration's downgrade refuses while any record
 exists.
+
+## 16. Retrieval quality: ranking v4 and the construction lexicon (WP-PDI-16)
+
+`content_search` (current versions, lexical and hybrid) ranks with
+`pdi-ranking-v4` (`ranking_version: 4`; every older cursor is refused as
+stale). Semantic-only and historical searches keep their keyset order, with the
+same labels. No migration, no switch and no input-contract change: the lexicon
+is query-side, the labels are computed at read time.
+
+### Lexicon (`pdi-lexicon-v1`, `domain/project_documents/lexicon.py`)
+
+Data, not code paths: synonyms and spellings (geotech/geotechnical,
+leveling/levelling, drawing/dwg, spec/specification, ...), abbreviations (RFI,
+ASI, PCO, GMP, SOV, NTP, MEP, HVAC, FDEP; `CO`, `CD`, `DD`, `SD` are ambiguous and
+expand only from the long form), sheet numbers (`E-101` = `E101` = `E 101`),
+CSI sections (`03 30 00` = `033000` = `03-30-00`), numbered documents (`RFI 7` =
+`RFI-007`) and revision tokens (`Rev 3` = `R3` = `revision 3`; `R101` is a sheet).
+Each query group is ORed over at most `MAX_GROUP_FORMS = 8` forms; groups are
+still ANDed under `match: all`, so expansion never widens a strict query into
+an unbounded OR. A change to the lexicon bumps `LEXICON_VERSION`, reported in
+the envelope's `ranking.lexicon`.
+
+### Ranking order (one total order; the cursor encodes it)
+
+1. Band: fused pool (lexical top 200 plus semantic candidates), then the
+   lexical tail, then semantic-only (unchanged from v3).
+2. Round: each document's best evidence passage (round 0), its second (1), the
+   rest (2). Round 0 carries the document's strongest relevance, so a document
+   ranks by its best passage and shows its best locator first.
+3. Relevance: `RRF(lexical rank, semantic rank; k=60, weights 1.0/1.0) x (1 +
+   0.5 coverage + 0.25 proximity + 0.75 name coverage + 0.5 role match + 0.1
+   section + 0.01/page)`, times `0.6` when the passage's document is
+   superseded. Quantized to 10 millionths.
+4. Authority (WP-PDI-14 `rank`): exact-tie break only.
+5. Drive, item, version, ordinal (stable).
+
+Defaults are `RankingConfig` (constructor only; there is no env setting). The
+envelope's `ranking` reports every parameter.
+
+### Additive output fields
+
+- Hits: `role` and `role_basis` (`{source: name|doc_type|path|content,
+  confidence, cue}`, or `null`), `revision_state` (`current`, `superseded`,
+  `unknown`) and `revision_basis` (`{source: family|path_segment|
+  historical_version, label, family_size, superseded_by}`, or `null`: currency is
+  never claimed without a basis), and `ranking` (relevance, round, coverage,
+  name coverage, role match). Lexical hits also carry `lexical_rank`.
+- Envelope: `ranking` (rules, parameters, lexicon version).
+- PDI references in context, meeting prep and `knowledge.semantic_search`:
+  `role`, `revision_state`. `knowledge.semantic_search` keeps the passages'
+  v4 order when merging them with shared hits.
+
+A revision family is the same folder, extension and name without its revision
+token; only documents this caller is served join a family, so a hidden newer
+revision never marks a served one superseded.
+
+### Costs (statement budgets, tests/database/test_pdi_retrieval_costs.py)
+
+- Hidden top rows: the policy refill grows its batches x4 (to 200).
+- Change counts: SQL counts minus the hidden items' SQL counts; only decided
+  items can be hidden, so this is bounded by decisions, not items (a bounded
+  scan remains when an excluding path rule exists). 12,000 items: under 40
+  statements.
+- Association status: undecided items are counted in one query.
+- Each version is judged at its own path (moved files in history and relations).
+
+### Rollback
+
+Redeploy the previous release; cursors issued by v4 are then refused as stale
+and callers restart from the first page. Nothing is stored.

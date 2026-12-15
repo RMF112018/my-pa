@@ -5,7 +5,7 @@ v2, in any pairing) and answers `pdi-benchmark-comparison-v1`:
 
 * `key_relation`: `same_key` (both v2 reports name the same key SHA-256),
   `amendment` (B's key amends A's key: A's SHA-256 is known, from a v2 report
-  or a `baseline_sha256` checked by SHA-256), `amendment_unverified` (B amends some key
+  or a `baseline_key` checked by SHA-256), `amendment_unverified` (B amends some key
   but A's key is not known) or `unlinked`.
 * per case (`case_id` and mode; a v1 case pairs with the v2 primary run, the
   first mode of the case): both sides' figures, the deltas (B minus A), and
@@ -23,7 +23,9 @@ v2, in any pairing) and answers `pdi-benchmark-comparison-v1`:
 
 A v1 report has no passage recall@5 and no authority counter; its passage
 recall@10 is its `locators` (correct over expected, in the first 10 raw hits),
-noted in `notes`. A `baseline_sha256` is checked by SHA-256 only. Refusal codes:
+noted in `notes`. A `baseline_key` is identified by its SHA-256 only (`same_key` needs both
+reports to record the same hash, or a v1 report A beside a v1 key that amends
+nothing), and a v1 report A is cross-checked against it case by case. Refusal codes:
 `report_invalid`, `baseline_key_mismatch`.
 """
 
@@ -34,12 +36,13 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Final
 
-from my_pa.domain.project_documents.benchmark import CATEGORIES
+from my_pa.domain.project_documents.benchmark import CATEGORIES, EXPECTATIONS_SCHEMA
 from my_pa.domain.project_documents.benchmark_v2 import (
     GATES_V2,
     REPORT_SCHEMA_V1,
     REPORT_SCHEMA_V2,
     V1_GATE_MAPPING,
+    Key,
 )
 
 COMPARISON_SCHEMA: Final = "pdi-benchmark-comparison-v1"
@@ -74,6 +77,7 @@ class _Side:
     key_sha256: str | None
     amends_sha256: str | None
     changes: Mapping[str, str]
+    key_schema: str | None
     cases: Mapping[tuple[str, str], Mapping[str, object]]
     gates: Mapping[str, bool | None]
     label: str | None
@@ -169,6 +173,7 @@ def _side(report: object) -> _Side:
             key_sha256=None,
             amends_sha256=None,
             changes={},
+            key_schema=None,
             cases=paired,
             gates=mapped,
             label=_str(corpus.get("label")),
@@ -188,11 +193,21 @@ def _side(report: object) -> _Side:
             for c in (changes if isinstance(changes, list) else [])
             if isinstance(c, Mapping) and isinstance(c.get("case_id"), str)
         },
+        key_schema=_str(identity.get("schema")),
         cases=paired,
         gates={gate: _bool(gates.get(gate)) for gate in GATES_V2},
         label=_str(corpus.get("label")),
         frozen_at=_str(corpus.get("frozen_at")),
     )
+
+
+def _owner_evidence(report: object) -> dict[str, object]:
+    """Whether B's run verified each owner decision against a supplied evidence file."""
+    identity = report.get("expectations") if isinstance(report, Mapping) else None
+    listed = identity.get("owner_reclassified") if isinstance(identity, Mapping) else None
+    entries = [e for e in (listed if isinstance(listed, list) else []) if isinstance(e, Mapping)]
+    per_case = {str(e.get("case_id")): e.get("evidence_verified") is True for e in entries}
+    return {"verified": all(per_case.values()) if per_case else None, "cases": per_case}
 
 
 def _str(value: object) -> str | None:
@@ -203,24 +218,74 @@ def _bool(value: object) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
-def _relation(a: _Side, b: _Side, baseline_sha256: str | None) -> str:
+def _relation(a: _Side, b: _Side, baseline: Key | None) -> str:
     """How A's key relates to B's, by SHA-256 only (never by label, date or case ids).
 
-    A `baseline_sha256` (the SHA-256 of the key file A was run with) must equal
-    A's recorded key SHA-256 when A records one, and B's key or the key B amends.
+    `same_key` needs both reports to RECORD the same key SHA-256, with one
+    exception: a v1 report A (which records none) and a B scored from a v1 key
+    that amends nothing, whose recorded hash is the supplied baseline's. A
+    `baseline` (the key A was run with) must equal A's recorded key when A
+    records one, and B's key (only as just described) or the key B amends.
     """
     known = a.key_sha256
-    if baseline_sha256 is not None:
-        if known is not None and known != baseline_sha256:
+    if baseline is not None:
+        if known is not None and known != baseline.sha256:
             raise ComparisonError("baseline_key_mismatch")
-        if baseline_sha256 not in (b.key_sha256, b.amends_sha256):
+        if baseline.sha256 == b.key_sha256:
+            v1_unamended = b.key_schema == EXPECTATIONS_SCHEMA and b.amends_sha256 is None
+            if known is None and not v1_unamended:
+                # A v1 report was run with a v1 key: B's own amending key cannot be it.
+                raise ComparisonError("baseline_key_mismatch")
+        elif baseline.sha256 != b.amends_sha256:
             raise ComparisonError("baseline_key_mismatch")
-        known = baseline_sha256
+        known = baseline.sha256
     if known is not None and b.key_sha256 == known:
         return "same_key"
     if b.amends_sha256 is not None:
         return "amendment" if known == b.amends_sha256 else "amendment_unverified"
     return "unlinked"
+
+
+def _check_baseline(report: Mapping[str, object], baseline: Key) -> None:
+    """A v1 report A must be the run of `baseline`, case by case.
+
+    Its corpus label and freeze time, its case ids, and per case the category,
+    surface, expected count and locator denominator must all be the key's
+    (`baseline_key_mismatch` otherwise). A v2 report records its key hash instead.
+    """
+    if report.get("schema") != REPORT_SCHEMA_V1:
+        return
+    corpus = report.get("corpus")
+    rows = report.get("cases")
+    if not isinstance(corpus, Mapping) or not isinstance(rows, list):
+        raise ComparisonError("report_invalid")
+    expectations = baseline.expectations
+    if (corpus.get("label"), corpus.get("frozen_at")) != (
+        expectations.label,
+        expectations.frozen_at,
+    ):
+        raise ComparisonError("baseline_key_mismatch")
+    cases = {case.case_id: case.case for case in baseline.cases}
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, Mapping):
+            raise ComparisonError("report_invalid")
+        case = cases.get(str(row.get("case_id")))
+        if case is None or case.case_id in seen:
+            raise ComparisonError("baseline_key_mismatch")
+        seen.add(case.case_id)
+        located = sum(1 for e in case.expected if e.locator is not None)
+        locators = row.get("locators")
+        denominator = locators.rsplit("/", 1)[-1] if isinstance(locators, str) else None
+        if (
+            row.get("category") != case.category
+            or row.get("surface") != case.surface
+            or row.get("expected") != len(case.expected)
+            or (denominator is not None and denominator != str(located))
+        ):
+            raise ComparisonError("baseline_key_mismatch")
+    if seen != set(cases):
+        raise ComparisonError("baseline_key_mismatch")
 
 
 def _delta(a: object, b: object) -> float | None:
@@ -254,11 +319,17 @@ def compare_reports(
     *,
     a_sha256: str,
     b_sha256: str,
-    baseline_sha256: str | None = None,
+    baseline_key: Key | None = None,
 ) -> dict[str, object]:
-    """The comparison report (module docstring). `a`: the baseline, `b`: the new run."""
+    """The comparison report (module docstring). `a`: the baseline, `b`: the new run.
+
+    `baseline_key`: the key A was run with (already checked against its published
+    SHA-256 by the caller); a v1 report A is cross-checked against it case by case.
+    """
     left, right = _side(a), _side(b)
-    relation = _relation(left, right, baseline_sha256)
+    relation = _relation(left, right, baseline_key)
+    if baseline_key is not None and isinstance(a, Mapping):
+        _check_baseline(a, baseline_key)
     linked = relation in ("same_key", "amendment")
     cases: list[dict[str, object]] = []
     paired: list[tuple[str, str, Mapping[str, object], Mapping[str, object]]] = []
@@ -317,7 +388,7 @@ def compare_reports(
         "a": {
             "schema": left.schema,
             "report_sha256": a_sha256,
-            "key_sha256": baseline_sha256 if baseline_sha256 is not None else left.key_sha256,
+            "key_sha256": baseline_key.sha256 if baseline_key is not None else left.key_sha256,
         },
         "b": {
             "schema": right.schema,
@@ -330,6 +401,7 @@ def compare_reports(
         "owner_reclassified": sorted(
             case_id for case_id, kind in right.changes.items() if kind == "owner_reclassified"
         ),
+        "owner_evidence": _owner_evidence(b),
         "attribution_counts": dict(sorted(counts.items())),
         "totals": {
             "all": _aggregate((x, y) for _, _, x, y in paired),

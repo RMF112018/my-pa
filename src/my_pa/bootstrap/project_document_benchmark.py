@@ -3,9 +3,9 @@
 ```text
 PYTHONPATH=src python -m my_pa.bootstrap.project_document_benchmark \\
     --expectations FILE --project-id PRJ --expected-database NAME \\
-    [--parent-key FILE] [--report v1|v2]
+    [--parent-key FILE] [--owner-evidence FILE ...] [--report v1|v2]
 PYTHONPATH=src python -m my_pa.bootstrap.project_document_benchmark \\
-    --compare A.json B.json [--baseline-key FILE] [--out FILE]
+    --compare A.json B.json [--baseline-key FILE --baseline-sha256 HEX] [--out FILE]
 PYTHONPATH=src python -m my_pa.bootstrap.project_document_benchmark \\
     --freeze KEY --out FILE --project-id PRJ --expected-database NAME
 ```
@@ -30,15 +30,22 @@ lexical fallback (`fallback: true` on the run).
 
 `--compare` reads two reports and prints the comparison
 (`domain.project_documents.benchmark_compare`); it opens no database.
-`--baseline-key` names the key a v1 report A was run with: its SHA-256 must be
-A's recorded key hash (a v2 A) and B's key or the key B amends, else
-`baseline_key_mismatch`. `--freeze` reads the project's served publications and writes a
-copy of the key with `corpus.frozen_at` and `corpus.publications` set and
-nothing else changed; it refuses an existing `--out`.
+`--baseline-key` names the key report A was run with: its SHA-256 must be A's
+recorded key hash (a v2 A) and the key B amends, or B's own key only when B is
+an unamended v1 key, else `baseline_key_mismatch`. A report A that records no
+key hash (v1) needs `--baseline-key` with `--baseline-sha256`, the published
+SHA-256 of that key (`baseline_required`, `baseline_sha256_mismatch`), and
+is cross-checked case by case against the key. `--owner-evidence FILE`
+(repeatable) supplies the evidence each `owner_reclassified` decision names by
+SHA-256 (`amendment_invalid:amendment_owner_evidence_unverified`).
+`--freeze` reads the project's served publications and writes a copy of the
+key with `corpus.frozen_at` and `corpus.publications` set and nothing else
+changed; it refuses an existing `--out`.
 
 Refusals are one closed code: `target_mismatch`, `expectations_invalid:<code>`,
 `expectations_unreadable`, `amendment_invalid:<code>`, `report_invalid`,
-`baseline_key_mismatch`, `output_exists`, `publication_missing`,
+`baseline_key_mismatch`, `baseline_required`, `baseline_sha256_mismatch`,
+`owner_evidence_unreadable`, `output_exists`, `publication_missing`,
 `report_schema_unsupported`. Exit `0` done, `1` refused, `2` usage. No
 traceback, no database error text.
 """
@@ -71,6 +78,8 @@ from my_pa.domain.common.time import utc_now
 from my_pa.domain.project_documents.benchmark import EXPECTATIONS_SCHEMA, BenchmarkFormatError
 from my_pa.domain.project_documents.benchmark_compare import ComparisonError, compare_reports
 from my_pa.domain.project_documents.benchmark_v2 import (
+    REPORT_SCHEMA_V1,
+    REPORT_SCHEMA_V2,
     AmendmentError,
     Key,
     freeze,
@@ -138,6 +147,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--parent-key")
     parser.add_argument("--report", choices=("v1", "v2"))
     parser.add_argument("--baseline-key")
+    parser.add_argument("--baseline-sha256")
+    parser.add_argument("--owner-evidence", action="append", default=[])
     parser.add_argument("--out")
     return parser
 
@@ -172,6 +183,38 @@ def _write(path: str, data: bytes) -> None:
         raise _RefusedError("output_unwritable") from None
 
 
+def _records_key(report: object) -> bool:
+    """False for a report that records no key hash; a malformed one is left to the
+    comparison (`report_invalid`)."""
+    if not isinstance(report, dict) or report.get("schema") not in (
+        REPORT_SCHEMA_V1,
+        REPORT_SCHEMA_V2,
+    ):
+        return True
+    identity = report.get("expectations")
+    return isinstance(identity, dict) and isinstance(identity.get("sha256"), str)
+
+
+def _baseline(args: argparse.Namespace, report_a: object) -> Key | None:
+    """The key report A was run with, checked against its published SHA-256.
+
+    A report that records no key hash (a v1 report) needs both `--baseline-key`
+    and `--baseline-sha256` (`baseline_required`); the file's SHA-256 must be the
+    published one (`baseline_sha256_mismatch`).
+    """
+    given = args.baseline_key is not None, args.baseline_sha256 is not None
+    if given[1] and not given[0]:
+        raise _RefusedError("baseline_required")
+    if not _records_key(report_a) and not all(given):
+        raise _RefusedError("baseline_required")
+    if args.baseline_key is None:
+        return None
+    key = _key(args.baseline_key)[1]
+    if args.baseline_sha256 is not None and args.baseline_sha256 != key.sha256:
+        raise _RefusedError("baseline_sha256_mismatch")
+    return key
+
+
 def _compare(args: argparse.Namespace) -> dict[str, object]:
     a_path, b_path = args.compare
     reports = []
@@ -181,15 +224,14 @@ def _compare(args: argparse.Namespace) -> dict[str, object]:
             reports.append((data, json.loads(data.decode("utf-8"))))
         except (UnicodeDecodeError, ValueError):
             raise _RefusedError("report_invalid") from None
-    # The baseline key is identified by the SHA-256 of its bytes only (it must load).
-    baseline = None if args.baseline_key is None else _key(args.baseline_key)[1].sha256
+    baseline = _baseline(args, reports[0][1])
     try:
         comparison = compare_reports(
             reports[0][1],
             reports[1][1],
             a_sha256=sha256_of(reports[0][0]),
             b_sha256=sha256_of(reports[1][0]),
-            baseline_sha256=baseline,
+            baseline_key=baseline,
         )
     except ComparisonError as refused:
         raise _RefusedError(refused.code) from None
@@ -256,8 +298,11 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> dict[str,
     settings = _database(args, parser)
     key = _key(args.expectations)[1]
     parent = None if args.parent_key is None else _read(args.parent_key)
+    evidence = [
+        sha256_of(_read(path, refusal="owner_evidence_unreadable")) for path in args.owner_evidence
+    ]
     try:
-        validate_amendment(key, parent)
+        denominator = validate_amendment(key, parent, evidence)
     except AmendmentError as refused:
         raise _RefusedError(f"amendment_invalid:{refused.code}") from None
     report = args.report or ("v1" if key.schema == EXPECTATIONS_SCHEMA else "v2")
@@ -274,7 +319,12 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> dict[str,
     return _with_reads(
         settings,
         lambda open_reads: run_benchmark_v2(
-            key, open_reads=open_reads, project_id=args.project_id, semantics=semantics
+            key,
+            open_reads=open_reads,
+            project_id=args.project_id,
+            semantics=semantics,
+            denominator=denominator,
+            owner_evidence=evidence,
         ),
     )
 

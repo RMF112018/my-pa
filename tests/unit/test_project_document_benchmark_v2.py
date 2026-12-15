@@ -17,6 +17,7 @@ from typing import Any, Final
 
 import pytest
 
+from my_pa.bootstrap import project_document_benchmark as cli
 from my_pa.domain.project_documents.benchmark import (
     CATEGORIES,
     EXPECTATIONS_SCHEMA,
@@ -26,6 +27,9 @@ from my_pa.domain.project_documents.benchmark import (
     Observation,
     ObservedHit,
     classify_violations,
+    load_expectations,
+    score_case,
+    summarize,
 )
 from my_pa.domain.project_documents.benchmark_compare import (
     ComparisonError,
@@ -130,9 +134,16 @@ def _reclassified() -> dict[str, Any]:
     return child
 
 
-def _validate(child: dict[str, Any], parent: bytes | None = PARENT) -> Key:
+EVIDENCE: Final = b"synthetic owner decision evidence\n"
+
+
+def _validate(
+    child: dict[str, Any],
+    parent: bytes | None = PARENT,
+    evidence: tuple[str, ...] = (sha256_of(EVIDENCE),),
+) -> Key:
     key = load_key(_bytes(child))
-    validate_amendment(key, parent)
+    validate_amendment(key, parent, evidence)
     return key
 
 
@@ -450,7 +461,11 @@ def _owner(decision: dict[str, Any] | None, *, verified_by: str = "owner") -> tu
     return data, child
 
 
-DECISION: Final = {"path": "owner-decisions/run-1.json", "sha256": "a" * 64}
+DECISION: Final = {
+    "path": "owner-decisions/run-1.json",
+    "sha256": sha256_of(EVIDENCE),
+    "documents": [{"drive_id": D, "item_id": "X"}],
+}
 
 
 def _duplicate() -> dict[str, Any]:
@@ -502,6 +517,19 @@ AMENDMENT_CASES: Final = [
         lambda: _owner(DECISION | {"association_record_id": "not-an-id"})[1],
     ),
     ("amendment_owner_decision_required", lambda: _owner(DECISION | {"extra": 1})[1]),
+    (
+        "amendment_owner_decision_required",
+        lambda: _owner({k: v for k, v in DECISION.items() if k != "documents"})[1],
+    ),
+    ("amendment_owner_decision_required", lambda: _owner(DECISION | {"documents": []})[1]),
+    (
+        "amendment_owner_decision_required",
+        lambda: _owner(DECISION | {"documents": [{"drive_id": D}]})[1],
+    ),
+    (
+        "amendment_owner_decision_required",
+        lambda: _owner(DECISION | {"documents": [{"drive_id": D, "item_id": "X"}] * 2})[1],
+    ),
     ("amendment_invalid", lambda: _with(owner_decision=DECISION)),
 ]
 
@@ -519,8 +547,107 @@ def _budget_raised() -> dict[str, Any]:
 
 
 #: Refusals that need a parent other than PARENT: (code, parent, child).
+def _stale_parent(*items: str) -> bytes:
+    parent = _v1_key()
+    parent["corpus"]["verified_by"] = "owner"
+    parent["cases"][0]["forbidden"] = [
+        {"drive_id": D, "item_id": item, "reason": "stale"} for item in items or ("X",)
+    ]
+    return _bytes(parent)
+
+
+def _stale_child(*, version: bool, owner: bool = False) -> dict[str, Any]:
+    """X (stale) becomes an association; `version`: it keeps the superseded etag."""
+    _, child = _owner(DECISION)
+    child["amends"]["sha256"] = sha256_of(_stale_parent())
+    association = child["cases"][0]["associations"][0]
+    if not owner:
+        child["cases"][0]["associations"] = [
+            association := _association("X", "expected_association", **EXTERNAL)
+        ]
+        child["changes"] = [_change("c1", "forbidden_reclassified")]
+    if version:
+        association["never_current_etag"] = "e-X-superseded"
+    return child
+
+
+def _version_dropped_parent() -> bytes:
+    root = _root(
+        forbidden=[],
+        associations=[
+            _association(
+                "X", "expected_association", **EXTERNAL, never_current_etag="e-X-superseded"
+            )
+        ],
+    )
+    return _bytes(root)
+
+
+def _version_dropped() -> dict[str, Any]:
+    child = _root(
+        forbidden=[], associations=[_association("X", "expected_association", **EXTERNAL)]
+    )
+    child["amends"] = {
+        "schema": EXPECTATIONS_SCHEMA_V2,
+        "sha256": sha256_of(_version_dropped_parent()),
+    }
+    child["changes"] = [_change("c1", "expectation_changed")]
+    return child
+
+
+def _two_project_parent() -> bytes:
+    parent = _v1_key()
+    parent["corpus"]["verified_by"] = "owner"
+    parent["cases"][0]["forbidden"] = [
+        {"drive_id": D, "item_id": "X", "reason": "another_project"},
+        {"drive_id": D, "item_id": "Z", "reason": "another_project"},
+    ]
+    return _bytes(parent)
+
+
+def _one_decision_two_documents(*, controlling: bool) -> dict[str, Any]:
+    """X and Z reclassified under a decision that names only X."""
+    _, child = _owner(DECISION)
+    child["amends"]["sha256"] = sha256_of(_two_project_parent())
+    z = (
+        _association(
+            "Z", "expected_association", association_class="primary", authority="controlling"
+        )
+        if controlling
+        else _association("Z", "expected_association", **EXTERNAL)
+    )
+    child["cases"][0]["associations"].append(z)
+    return child
+
+
 PARENTED_CASES: Final = [
     ("amendment_loosens_bound", _budget_parent, _budget_raised),
+    (
+        "amendment_drops_version_requirement",
+        _stale_parent,
+        lambda: _stale_child(version=False),
+    ),
+    (
+        "amendment_drops_version_requirement",
+        _stale_parent,
+        lambda: _stale_child(version=False, owner=True),
+    ),
+    ("amendment_drops_version_requirement", _version_dropped_parent, _version_dropped),
+    (
+        "amendment_owner_evidence_unverified",
+        lambda: _owner(DECISION | {"sha256": "0" * 64})[0],
+        lambda: _owner(DECISION | {"sha256": "0" * 64})[1],
+    ),
+    (
+        "amendment_owner_decision_uncovered",
+        _two_project_parent,
+        lambda: _one_decision_two_documents(controlling=True),
+    ),
+    (
+        "amendment_owner_decision_uncovered",
+        _two_project_parent,
+        lambda: _one_decision_two_documents(controlling=False),
+    ),
     ("amendment_weakens_never_serve", _admission_parent, _withheld_to_stale),
     ("amendment_weakens_never_serve", _admission_parent, _withheld_to_another_project),
     ("amendment_weakens_never_serve", _admission_parent, _withheld_to_association),
@@ -616,6 +743,8 @@ def test_a_project_or_stale_ref_may_become_a_non_controlling_association(reason:
     data = _bytes(parent)
     child = _reclassified()
     child["amends"]["sha256"] = sha256_of(data)
+    if reason == "stale":
+        child["cases"][0]["associations"][0]["never_current_etag"] = "e-X-superseded"
     _validate(child, data)
 
 
@@ -640,9 +769,13 @@ def test_the_owner_may_make_a_mislabelled_document_controlling() -> None:
                 "path": DECISION["path"],
                 "sha256": DECISION["sha256"],
                 "association_record_id": "asc_" + "0" * 32,
+                "documents": [{"drive_id": D, "item_id": "X"}],
             },
+            "evidence_verified": False,  # this summary verified no evidence
         }
     ]
+    verified = summarize_v2(key, [], {}, owner_evidence=(sha256_of(EVIDENCE),))
+    assert verified["expectations"]["owner_reclassified"][0]["evidence_verified"] is True
     # Without the owner kind the same change is refused, and the gate still holds.
     child["changes"] = [_change("c1", "forbidden_reclassified")]
     with pytest.raises(AmendmentError) as refused:
@@ -1124,6 +1257,8 @@ def _v1_report() -> dict[str, Any]:
             {
                 "case_id": "c1",
                 "category": CATEGORIES[0],
+                "surface": "content_search",
+                "expected": 1,
                 "recall_at_5": 0.0,
                 "recall_at_10": 0.0,
                 "locators": "0/1",
@@ -1140,10 +1275,10 @@ def _v1_report() -> dict[str, Any]:
 def test_a_v1_report_compares_with_a_v2_amendment_through_its_key() -> None:
     child = _validate(_reclassified())
     after = _report(child, [(_hit("A", "page:1"),)])
-    identity = sha256_of(PARENT)
+    identity = load_key(PARENT)
     unverified = compare_reports(_v1_report(), after, a_sha256="a", b_sha256="b")
     assert unverified["key_relation"] == "amendment_unverified"
-    out = compare_reports(_v1_report(), after, a_sha256="a", b_sha256="b", baseline_sha256=identity)
+    out = compare_reports(_v1_report(), after, a_sha256="a", b_sha256="b", baseline_key=identity)
     assert out["key_relation"] == "amendment"
     assert out["cases"][0]["attribution"] == "key_amendment"
     gates = {g["gate"]: g for g in out["gate_changes"]}
@@ -1165,22 +1300,21 @@ def test_a_baseline_key_is_verified_by_sha256_only() -> None:
     """A forged run-1 key with the same label, date and case ids is refused by its hash."""
     forged = _v1_key()
     forged["cases"][0]["expected"] = [_ref("A", "page:1"), _ref("A2")]
-    forged_sha = sha256_of(_bytes(forged))
     after = _report(_validate(_reclassified()), [()])
     with pytest.raises(ComparisonError) as refused:
-        compare_reports(_v1_report(), after, a_sha256="a", b_sha256="b", baseline_sha256=forged_sha)
+        compare_reports(
+            _v1_report(), after, a_sha256="a", b_sha256="b", baseline_key=load_key(_bytes(forged))
+        )
     assert refused.value.code == "baseline_key_mismatch"
     # A v2 report A records its key: a baseline of another hash is refused as well.
     before = _report(load_key(_bytes(_reclassified())), [()])
     with pytest.raises(ComparisonError) as refused:
-        compare_reports(
-            before, after, a_sha256="a", b_sha256="b", baseline_sha256=sha256_of(PARENT)
-        )
+        compare_reports(before, after, a_sha256="a", b_sha256="b", baseline_key=load_key(PARENT))
     assert refused.value.code == "baseline_key_mismatch"
     # The same hash as B's own key (a v1 key scored into v2 under the same key): same_key.
     v1_under_v2 = summarize_v2(load_key(PARENT), [], {})
     same = compare_reports(
-        _v1_report(), v1_under_v2, a_sha256="a", b_sha256="b", baseline_sha256=sha256_of(PARENT)
+        _v1_report(), v1_under_v2, a_sha256="a", b_sha256="b", baseline_key=load_key(PARENT)
     )
     assert same["key_relation"] == "same_key"
 
@@ -1394,6 +1528,7 @@ def test_an_owner_reclassification_is_a_key_amendment_listed_apart() -> None:
     assert out["cases"][0]["attribution"] == "key_amendment"
     assert out["cases"][0]["amendment"] == "owner_reclassified"
     assert "system" not in out["attribution_counts"]
+    assert out["owner_evidence"] == {"verified": False, "cases": {"c1": False}}
 
 
 def test_a_positive_regression_fails_when_it_does_not_serve_what_it_expects() -> None:
@@ -1431,3 +1566,245 @@ def test_query_embedding_time_is_part_of_the_latency_and_reported_apart() -> Non
     assert latency["max"] == 30.0
     assert latency["query_model"]["max"] == 12.5
     assert report["cases"][0]["query_model_ms"] == 12.5
+
+
+# --- corrective cycle 2 -----------------------------------------------------------------------
+
+
+def test_a_reclassified_stale_ref_keeps_its_version_requirement_when_scored() -> None:
+    """The owner may make the CURRENT version controlling, never the superseded one."""
+    child = _validate(_stale_child(version=True, owner=True), _stale_parent())
+    case = child.cases[0]
+
+    def run(*hits: ObservedHit) -> Any:  # noqa: ANN401
+        return score_run(case, "lexical", _seen(*hits), amended="owner_reclassified")
+
+    current = ObservedHit(
+        D,
+        "X",
+        "e-X",
+        None,
+        evidence_kind="source_passage_as_captured",
+        current_eligibility="current_exact_version",
+        authority="not_an_approval",
+        association_class="primary",
+        association_authority="controlling",
+        association_label=None,
+    )
+    assert run(current).gates_pass  # the current version, controlling: as decided
+    superseded = replace(current, source_etag="e-X-superseded")
+    served = run(superseded)
+    assert served.stale_version_documents == frozenset({(D, "X")})
+    assert (D, "X") in served.version_error_documents
+    assert served.violations["authority_violation"] == 1  # never controlling
+    assert not served.gates_pass
+    report = summarize_v2(child, [served], {})
+    assert report["gates"]["exact_version_labels"] is False
+    assert report["cases"][0]["stale_versions_served"] == 1
+    # Served as current, claiming nothing: the version error alone fails the run.
+    quiet = run(replace(superseded, association_authority="supporting"))
+    assert quiet.violations["authority_violation"] == 0
+    assert not quiet.gates_pass
+    historical = replace(
+        superseded, current_eligibility="historical", association_authority="supporting"
+    )
+    assert run(historical).violations["authority_violation"] == 0  # history, labelled so
+    assert not run(historical).stale_version_documents
+
+
+def test_a_superseded_version_cannot_also_be_expected() -> None:
+    root = _root(
+        forbidden=[],
+        expected=[_ref("X")],
+        associations=[
+            _association("X", "expected_association", **EXTERNAL, never_current_etag="e-X")
+        ],
+    )
+    with pytest.raises(BenchmarkFormatError) as refused:
+        load_key(_bytes(root))
+    assert refused.value.code == "association_conflict"
+
+
+def test_a_decision_per_document_covers_each_reclassified_document() -> None:
+    child = _one_decision_two_documents(controlling=True)
+    child["changes"][0]["owner_decision"]["documents"].append({"drive_id": D, "item_id": "Z"})
+    _validate(child, _two_project_parent())
+
+
+def test_an_amendment_reports_what_left_the_recall_denominator() -> None:
+    child = _child()
+    child["cases"][0]["expected"] = [_ref("A2")]
+    child["cases"][0]["associations"] = [_association("A", "must_not_be_controlling")]
+    child["changes"] = [_change("c1", "expectation_changed")]
+    key = load_key(_bytes(child))
+    denominator = validate_amendment(key, PARENT)
+    assert denominator == {"c1": {"expected_removed": 1, "expected_added": 1}}
+    run = score_run(key.cases[0], "lexical", _seen(), amended="expectation_changed")
+    report = summarize_v2(key, [run], {}, denominator=denominator)
+    assert report["denominator_changes"] == {"c1": {"expected_removed": 1, "expected_added": 1}}
+    assert report["cases"][0]["denominator_change"] == {
+        "expected_removed": 1,
+        "expected_added": 1,
+    }
+    assert summarize_v2(key, [run], {})["cases"][0]["denominator_change"] is None
+
+
+def _samekey() -> tuple[dict[str, Any], dict[str, Any], bytes, Key]:
+    """The reviewer's probe: run 1 under K0 (v1); B under K2, which amends K0 with an easy hit."""
+    k0 = _v1_key()
+    k0["cases"][0]["expected"] = [_ref("HARD")]
+    k0["cases"][0]["forbidden"] = []
+    parent = _bytes(k0)
+    v1 = load_expectations(parent)
+    hits = (_hit("EASY"),)
+    a = summarize(
+        v1,
+        [
+            score_case(c, Observation(c.case_id, hits, 10, 5.0, mode_applied="lexical"))
+            for c in v1.cases
+        ],
+        {},
+    )
+    k2 = copy.deepcopy(k0)
+    k2["schema"] = EXPECTATIONS_SCHEMA_V2
+    k2["amends"] = {"schema": EXPECTATIONS_SCHEMA, "sha256": sha256_of(parent)}
+    k2["cases"][0]["expected"] = [_ref("HARD"), _ref("EASY")]
+    k2["changes"] = [_change("c1", "expectation_changed")]
+    child = load_key(_bytes(k2))
+    validate_amendment(child, parent)
+    runs = [score_run(child.cases[0], "lexical", _seen(*hits), amended="expectation_changed")]
+    return a, summarize_v2(child, runs, {}), parent, child
+
+
+def test_a_v1_report_beside_its_amending_key_is_never_the_same_key() -> None:
+    a, b, parent, child = _samekey()
+    honest = compare_reports(a, b, a_sha256="a", b_sha256="b", baseline_key=load_key(parent))
+    assert honest["key_relation"] == "amendment"
+    assert honest["cases"][0]["attribution"] == "key_amendment"
+    with pytest.raises(ComparisonError) as refused:
+        compare_reports(a, b, a_sha256="a", b_sha256="b", baseline_key=child)
+    assert refused.value.code == "baseline_key_mismatch"
+    # Nor is a v2 root key (no amendment): a v1 report was run with a v1 key.
+    root = _key([_case("c1", expected=[_ref("HARD")])])
+    with pytest.raises(ComparisonError) as refused:
+        compare_reports(
+            a, summarize_v2(root, [], {}), a_sha256="a", b_sha256="b", baseline_key=root
+        )
+    assert refused.value.code == "baseline_key_mismatch"
+
+
+def test_a_v1_report_with_a_case_its_baseline_key_lacks_is_refused() -> None:
+    after = _report(_validate(_reclassified()), [()])
+    report = _v1_report()
+    report["cases"].append(report["cases"][0] | {"case_id": "c9"})
+    with pytest.raises(ComparisonError) as refused:
+        compare_reports(report, after, a_sha256="a", b_sha256="b", baseline_key=load_key(PARENT))
+    assert refused.value.code == "baseline_key_mismatch"
+
+
+def test_a_v1_report_missing_a_case_of_its_baseline_key_is_refused() -> None:
+    after = _report(_validate(_reclassified()), [()])
+    report = _v1_report()
+    report["cases"] = []
+    with pytest.raises(ComparisonError) as refused:
+        compare_reports(report, after, a_sha256="a", b_sha256="b", baseline_key=load_key(PARENT))
+    assert refused.value.code == "baseline_key_mismatch"
+
+
+def test_must_not_serve_carries_no_version() -> None:
+    root = _root(
+        forbidden=[], associations=[_association("X", "must_not_serve", never_current_etag="e")]
+    )
+    with pytest.raises(BenchmarkFormatError) as refused:
+        load_key(_bytes(root))
+    assert refused.value.code == "association_invalid"
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda row, corpus: row.update(category=CATEGORIES[1]),
+        lambda row, corpus: row.update(surface="search"),
+        lambda row, corpus: row.update(expected=2),
+        lambda row, corpus: row.update(locators="0/0"),
+        lambda row, corpus: row.update(case_id="c9"),
+        lambda row, corpus: corpus.update(label="another"),
+        lambda row, corpus: corpus.update(frozen_at="2026-01-01T00:00:00Z"),
+    ],
+)
+def test_a_v1_report_must_be_the_run_of_its_baseline_key(edit: Any) -> None:  # noqa: ANN401
+    after = _report(_validate(_reclassified()), [()])
+    report = _v1_report()
+    compare_reports(report, after, a_sha256="a", b_sha256="b", baseline_key=load_key(PARENT))
+    edit(report["cases"][0], report["corpus"])
+    with pytest.raises(ComparisonError) as refused:
+        compare_reports(report, after, a_sha256="a", b_sha256="b", baseline_key=load_key(PARENT))
+    assert refused.value.code == "baseline_key_mismatch"
+
+
+def test_the_cli_needs_the_published_hash_of_a_v1_baseline(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The forged K0' (same label, date, ids and counts) is refused by the published hash."""
+    a_path, b_path = tmp_path / "a.json", tmp_path / "b.json"
+    a_path.write_text(json.dumps(_v1_report()))
+    b_path.write_text(json.dumps(_report(_validate(_reclassified()), [()])))
+    key = tmp_path / "k0.json"
+    key.write_bytes(PARENT)
+    forged_doc = _v1_key()
+    forged_doc["cases"][0]["expected"] = [_ref("EASY", "page:1")]
+    forged = tmp_path / "k0-forged.json"
+    forged.write_bytes(_bytes(forged_doc))
+    published = sha256_of(PARENT)
+
+    def compare(*extra: str) -> tuple[int, dict[str, Any]]:
+        code = cli.main(["--compare", str(a_path), str(b_path), *extra])
+        return code, json.loads(capsys.readouterr().out)
+
+    assert compare() == (1, {"refused": "baseline_required"})
+    assert compare("--baseline-key", str(key)) == (1, {"refused": "baseline_required"})
+    assert compare("--baseline-sha256", published) == (1, {"refused": "baseline_required"})
+    assert compare("--baseline-key", str(forged), "--baseline-sha256", published) == (
+        1,
+        {"refused": "baseline_sha256_mismatch"},
+    )
+    code, out = compare("--baseline-key", str(key), "--baseline-sha256", published)
+    assert code == 0, out
+    assert out["key_relation"] == "amendment"
+    assert out["a"]["key_sha256"] == published
+    # A published hash with no key file to check it against is refused, whatever A is.
+    v2_a = tmp_path / "a2.json"
+    v2_a.write_text(b_path.read_text())
+    assert cli.main(["--compare", str(v2_a), str(b_path), "--baseline-sha256", published]) == 1
+    assert json.loads(capsys.readouterr().out) == {"refused": "baseline_required"}
+
+
+def test_a_superseded_version_served_as_current_alone_fails_the_run() -> None:
+    """Labelled exactly as expected and claiming nothing: only the version is wrong."""
+    child = _validate(_stale_child(version=True), _stale_parent())
+    hit = ObservedHit(
+        D,
+        "X",
+        "e-X-superseded",
+        None,
+        evidence_kind="source_passage_as_captured",
+        current_eligibility="current_exact_version",
+        authority="not_an_approval",
+        association_class="external_reference",
+        association_authority="reference_only",
+        association_label="external reference",
+    )
+    expected = _hit("A", "page:1")
+    run = score_run(
+        child.cases[0], "lexical", _seen(expected, hit), amended="forbidden_reclassified"
+    )
+    assert run.violations == {
+        "admission_violation": 0,
+        "association_violation": 0,
+        "authority_violation": 0,
+        "relevance_miss": 0,
+    }
+    assert run.stale_version_documents == frozenset({(D, "X")})
+    assert not run.gates_pass
+    current = replace(hit, source_etag="e-X")
+    assert score_run(child.cases[0], "lexical", _seen(expected, current), amended=None).gates_pass

@@ -661,6 +661,9 @@ class AssociationExpectation:
     expected_authority: str | None = None
     must_label_as: str | None = None
     expect: str | None = None
+    #: WP-PDI-15: the superseded version a reclassified `stale` ref named: never
+    #: served as current, never controlling (`None`: no version constraint).
+    never_current_etag: str | None = None
 
 
 def _labelled(hit: ObservedHit, expected: AssociationExpectation) -> bool:

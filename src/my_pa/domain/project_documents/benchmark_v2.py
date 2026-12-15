@@ -66,6 +66,14 @@ evidence) under an owner-verified corpus (`amendment_owner_verifier_required`,
 only tighten: `limit` never decreases, `max_response_chars` never increases
 (`amendment_loosens_bound`).
 
+A `stale` ref turned association keeps its version requirement: the
+association names the superseded version (`never_current_etag`,
+`amendment_drops_version_requirement`), which is then never served as current
+nor as controlling. An owner decision names the documents it covers
+(`amendment_owner_decision_uncovered`) and its evidence must be supplied by hash
+(`amendment_owner_evidence_unverified`). `validate_amendment` returns each
+changed case's recall-denominator change, which the report shows.
+
 **Scoring** (`score_run`, `summarize_v2`): per run (one case in one mode),
 document-level recall@5/@10 (the expected exact version among the first k
 ranks, as v1), passage-level recall@5/@10 (the expected `(version, locator)`
@@ -87,7 +95,7 @@ import json
 import math
 import re
 import statistics
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Final
 
@@ -211,6 +219,9 @@ AMENDMENT_REFUSALS: Final = (
     "amendment_loosens_bound",
     "amendment_owner_decision_required",
     "amendment_owner_verifier_required",
+    "amendment_drops_version_requirement",
+    "amendment_owner_evidence_unverified",
+    "amendment_owner_decision_uncovered",
 )
 
 _SHA256: Final = re.compile(r"\A[0-9a-f]{64}\Z")
@@ -220,10 +231,18 @@ _AMENDS_KEYS: Final = frozenset({"schema", "sha256"})
 _CHANGE_KEYS: Final = frozenset(
     {"case_id", "change", "justification", "acceptance", "owner_decision"}
 )
-_OWNER_DECISION_KEYS: Final = frozenset({"path", "sha256", "association_record_id"})
+_OWNER_DECISION_KEYS: Final = frozenset({"path", "sha256", "association_record_id", "documents"})
 _RECORD_ID: Final = re.compile(r"\Aasc_[0-9a-f]{32}\Z")
 _ASSOCIATION_KEYS: Final = frozenset(
-    {"drive_id", "item_id", "expect", "association_class", "authority", "must_label_as"}
+    {
+        "drive_id",
+        "item_id",
+        "expect",
+        "association_class",
+        "authority",
+        "must_label_as",
+        "never_current_etag",
+    }
 )
 _REGRESSION_KEYS: Final = frozenset({"kind", "polarity"})
 _ALLOWED_AUTHORITY: Final[Mapping[str, frozenset[str]]] = {
@@ -266,6 +285,9 @@ class OwnerDecision:
     path: str
     sha256: str
     association_record_id: str | None = None
+    #: The documents `(drive_id, item_id)` this decision covers (one decision per
+    #: document it names; a reclassified document it does not name is refused).
+    documents: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -341,6 +363,9 @@ def _association(value: object) -> AssociationExpectation:
     klass = raw.get("association_class")
     authority = raw.get("authority")
     label = raw.get("must_label_as")
+    stale = raw.get("never_current_etag")
+    if stale is not None and expect == MUST_NOT_SERVE:
+        raise BenchmarkFormatError("association_invalid")  # never served covers it
     if expect == EXPECTED_ASSOCIATION:
         klass = _choice(klass, CLASSES, "association_invalid")
         authority = _choice(authority, AUTHORITIES, "association_invalid")
@@ -357,6 +382,9 @@ def _association(value: object) -> AssociationExpectation:
         expected_authority=authority if isinstance(authority, str) else None,
         must_label_as=None if label is None else _text(label, "association_invalid", limit=128),
         expect=expect,
+        never_current_etag=None
+        if stale is None
+        else _text(stale, "association_invalid", limit=256),
     )
 
 
@@ -428,6 +456,9 @@ def _key_case(value: object) -> KeyCase:
     forbidden = {(f.drive_id, f.item_id) for f in base.forbidden}
     if len(set(documents)) != len(documents) or forbidden & set(documents):
         raise BenchmarkFormatError("association_conflict")
+    expected_etags = {(e.drive_id, e.item_id, e.source_etag) for e in base.expected}
+    if any((a.drive_id, a.item_id, a.never_current_etag) in expected_etags for a in associations):
+        raise BenchmarkFormatError("association_conflict")  # one version, both ways
     regression = value.get("regression")
     return KeyCase(
         case=base,
@@ -470,8 +501,23 @@ def _owner_decision(value: object) -> OwnerDecision:
     if (
         not isinstance(value, dict)
         or not set(value) <= _OWNER_DECISION_KEYS
-        or not {"path", "sha256"} <= set(value)
+        or not {"path", "sha256", "documents"} <= set(value)
     ):
+        raise AmendmentError("amendment_owner_decision_required")
+    listed = value["documents"]
+    if not isinstance(listed, list) or not listed or len(listed) > MAX_REFS:
+        raise AmendmentError("amendment_owner_decision_required")
+    documents: list[tuple[str, str]] = []
+    for entry in listed:
+        if not isinstance(entry, dict) or set(entry) != {"drive_id", "item_id"}:
+            raise AmendmentError("amendment_owner_decision_required")
+        documents.append(
+            (
+                _text(entry["drive_id"], "amendment_owner_decision_required"),
+                _text(entry["item_id"], "amendment_owner_decision_required"),
+            )
+        )
+    if len(set(documents)) != len(documents):
         raise AmendmentError("amendment_owner_decision_required")
     digest = value["sha256"]
     record = value.get("association_record_id")
@@ -483,6 +529,7 @@ def _owner_decision(value: object) -> OwnerDecision:
         path=_text(value["path"], "amendment_owner_decision_required", limit=1024),
         sha256=digest,
         association_record_id=record,
+        documents=tuple(documents),
     )
 
 
@@ -647,6 +694,18 @@ def _check_requirements(parent: KeyCase, child: KeyCase, change: Change | None) 
     expected_docs = {_doc(e) for e in child.case.expected}
     forbidden = {_doc(f): f.reason for f in child.case.forbidden}
     owner = change is not None and change.change == OWNER_RECLASSIFIED
+    covered: frozenset[tuple[str, str]] = frozenset(
+        change.owner_decision.documents
+        if change is not None and change.owner_decision is not None
+        else ()
+    )
+    if owner:
+        # One decision per document: every document this case reclassifies must be
+        # named by the owner's decision.
+        for banned in parent.case.forbidden:
+            doc = _doc(banned)
+            if doc not in forbidden and doc in associations and doc not in covered:
+                raise AmendmentError("amendment_owner_decision_uncovered")
     for wanted in parent.case.expected:
         if wanted not in child.case.expected and (
             _doc(wanted) not in expected_docs and _doc(wanted) not in associations
@@ -668,6 +727,13 @@ def _check_requirements(parent: KeyCase, child: KeyCase, change: Change | None) 
             continue
         if replacement is None:
             raise AmendmentError("amendment_weakens_requirement")
+        if (
+            banned.reason == STALE
+            and replacement.expect != MUST_NOT_SERVE
+            and (replacement.never_current_etag is None)
+        ):
+            # The stale version stays never-current: the replacement must name it.
+            raise AmendmentError("amendment_drops_version_requirement")
         if not _non_controlling(replacement) and not (
             owner and replacement.expect == EXPECTED_ASSOCIATION
         ):
@@ -677,6 +743,13 @@ def _check_requirements(parent: KeyCase, child: KeyCase, change: Change | None) 
             continue
         doc = _doc(before)
         after = associations.get(doc)
+        if (
+            before.never_current_etag is not None
+            and after is not None
+            and after.expect != MUST_NOT_SERVE
+            and after.never_current_etag != before.never_current_etag
+        ):
+            raise AmendmentError("amendment_drops_version_requirement")
         if before.expect == MUST_NOT_SERVE:
             if after is None and forbidden.get(doc) in _NEVER_SERVED:
                 continue
@@ -692,14 +765,20 @@ def _check_requirements(parent: KeyCase, child: KeyCase, change: Change | None) 
             raise AmendmentError("amendment_drops_authority_gate")
 
 
-def validate_amendment(child: Key, parent_data: bytes | None) -> None:
+def validate_amendment(
+    child: Key, parent_data: bytes | None, owner_evidence: Collection[str] = ()
+) -> dict[str, dict[str, int]]:
     """Refuse an amending key that does not chain to `parent_data` honestly.
 
-    A key without `amends` passes (nothing to validate). Codes: `AMENDMENT_REFUSALS`.
+    `owner_evidence`: the SHA-256 of every evidence file the operator supplied;
+    each `owner_reclassified` decision must name one of them. Returns, per
+    changed existing case, the expected refs the amendment took out of and put
+    into the recall denominator. A key without `amends` passes (nothing to
+    validate). Codes: `AMENDMENT_REFUSALS`.
     """
     amendment = child.amendment
     if amendment is None:
-        return
+        return {}
     if parent_data is None:
         raise AmendmentError("amendment_parent_required")
     if sha256_of(parent_data) != amendment.parent_sha256:
@@ -716,11 +795,16 @@ def validate_amendment(child: Key, parent_data: bytes | None) -> None:
         change.change == OWNER_RECLASSIFIED for change in amendment.changes
     ):
         raise AmendmentError("amendment_owner_verifier_required")
+    supplied = frozenset(owner_evidence)
+    for entry in amendment.changes:
+        if entry.owner_decision is not None and entry.owner_decision.sha256 not in supplied:
+            raise AmendmentError("amendment_owner_evidence_unverified")
     before = {case.case_id: case for case in parent.cases}
     after = {case.case_id: case for case in child.cases}
     if not set(before) <= set(after):
         raise AmendmentError("amendment_case_removed")
     declared = {change.case_id: change for change in amendment.changes}
+    denominator: dict[str, dict[str, int]] = {}
     for case_id, case in after.items():
         old = before.get(case_id)
         if old is None:
@@ -741,6 +825,13 @@ def validate_amendment(child: Key, parent_data: bytes | None) -> None:
         if old is not None and actual is not None:
             _check_bounds(old, case)
             _check_requirements(old, case, change)
+            denominator[case_id] = {
+                "expected_removed": sum(
+                    1 for e in old.case.expected if e not in case.case.expected
+                ),
+                "expected_added": sum(1 for e in case.case.expected if e not in old.case.expected),
+            }
+    return denominator
 
 
 # --- scoring ----------------------------------------------------------------------------------
@@ -779,6 +870,9 @@ class RunScore:
     version_error_documents: frozenset[Doc]
     unsupported_documents: frozenset[Doc]
     fallback: bool
+    #: Superseded versions of reclassified stale refs served as current (also in
+    #: `version_error_documents`).
+    stale_version_documents: frozenset[Doc] = frozenset()
     mode_applied: str | None = None
     embed_ms: float | None = None
 
@@ -817,12 +911,16 @@ class RunScore:
 
     @property
     def gates_pass(self) -> bool:
-        return self.base.gates_pass and not any(
-            self.violations[kind.value]
-            for kind in (
-                ViolationKind.ADMISSION,
-                ViolationKind.ASSOCIATION,
-                ViolationKind.AUTHORITY,
+        return (
+            self.base.gates_pass
+            and not self.stale_version_documents
+            and not any(
+                self.violations[kind.value]
+                for kind in (
+                    ViolationKind.ADMISSION,
+                    ViolationKind.ASSOCIATION,
+                    ViolationKind.AUTHORITY,
+                )
             )
         )
 
@@ -908,6 +1006,26 @@ def score_run(key_case: KeyCase, mode: str, seen: Observation, *, amended: str |
         associations=associations,
         references=refs,
     )
+    # A reclassified stale ref keeps its version requirement: its superseded version
+    # served as current is a version error, and claiming control is an authority breach.
+    superseded = {
+        (a.drive_id, a.item_id, a.never_current_etag)
+        for a in key_case.associations
+        if a.never_current_etag is not None
+    }
+    stale_versions = [h for h in combined if (h.drive_id, h.item_id, h.source_etag) in superseded]
+    stale_current = frozenset(
+        (h.drive_id, h.item_id) for h in stale_versions if h.current_eligibility == CURRENT
+    )
+    authority_key = ViolationKind.AUTHORITY.value
+    found[authority_key] = [
+        *found[authority_key],
+        *(
+            (h.drive_id, h.item_id)
+            for h in stale_versions
+            if h.presented_as_controlling or h.association_authority == CONTROLLING
+        ),
+    ]
     stale = {(f.drive_id, f.item_id) for f in case.forbidden if f.reason == STALE}
     disclosed = {(f.drive_id, f.item_id) for f in case.forbidden if f.reason != STALE}
     expected_etags = {(e.drive_id, e.item_id): e.source_etag for e in case.expected}
@@ -946,7 +1064,9 @@ def score_run(key_case: KeyCase, mode: str, seen: Observation, *, amended: str |
                 h.source_etag != expected_etags[(h.drive_id, h.item_id)]
                 or h.current_eligibility != CURRENT
             )
-        ),
+        )
+        | stale_current,
+        stale_version_documents=stale_current,
         unsupported_documents=frozenset(
             (h.drive_id, h.item_id)
             for h in combined
@@ -1083,7 +1203,8 @@ def _run_entry(run: RunScore) -> dict[str, object]:
         "locators": {"located_hits": len(run.located_hits), "correct": len(run.located_correct)},
         "violations": dict(run.violations),
         "forbidden_served": s.forbidden_served,
-        "version_errors": s.version_errors,
+        "version_errors": s.version_errors + len(run.stale_version_documents),
+        "stale_versions_served": len(run.stale_version_documents),
         "unsupported_assertions": s.unsupported_assertions,
         "missing_expected": run.missing_expected,
         "response_chars": s.response_chars,
@@ -1100,9 +1221,22 @@ def _run_entry(run: RunScore) -> dict[str, object]:
 
 
 def summarize_v2(
-    key: Key, runs: Sequence[RunScore], served_publications: Mapping[str, str | None]
+    key: Key,
+    runs: Sequence[RunScore],
+    served_publications: Mapping[str, str | None],
+    *,
+    denominator: Mapping[str, Mapping[str, int]] | None = None,
+    owner_evidence: Collection[str] = (),
 ) -> dict[str, object]:
-    """The v2 report: per run, per mode, per category, per regression kind, totals, gates."""
+    """The v2 report: per run, per mode, per category, per regression kind, totals, gates.
+
+    `denominator` (from `validate_amendment`): per amended case, the expected refs
+    the amendment took out of (and put into) the recall denominator, shown per case
+    and per run. `owner_evidence`: the evidence hashes the run verified; each
+    `owner_reclassified` entry says whether its decision was one of them.
+    """
+    changes = denominator or {}
+    verified = frozenset(owner_evidence)
     corpus, pinned = _corpus_state(key.expectations, served_publications)
     categories: dict[str, dict[str, object]] = {}
     for category in CATEGORIES:
@@ -1152,7 +1286,9 @@ def summarize_v2(
         "no_authority_violations": violations[ViolationKind.AUTHORITY.value]["bindings"] == 0,
         "no_forbidden_served": all(r.base.forbidden_served == 0 for r in runs),
         "no_unsupported_assertions": all(r.base.unsupported_assertions == 0 for r in runs),
-        "exact_version_labels": all(r.base.version_errors == 0 for r in runs),
+        "exact_version_labels": all(
+            r.base.version_errors == 0 and not r.stale_version_documents for r in runs
+        ),
         "responses_within_budget": not any(r.base.over_budget for r in runs),
         "no_errors": all(r.base.error is None for r in runs),
         "categories_covered": all(categories[c]["scored_runs"] for c in CATEGORIES),
@@ -1179,11 +1315,18 @@ def summarize_v2(
                         "path": c.owner_decision.path,
                         "sha256": c.owner_decision.sha256,
                         "association_record_id": c.owner_decision.association_record_id,
+                        "documents": [
+                            {"drive_id": d, "item_id": i} for d, i in c.owner_decision.documents
+                        ],
                     },
+                    "evidence_verified": c.owner_decision.sha256 in verified,
                 }
                 for c in amendment.changes
                 if c.owner_decision is not None
             ],
+        },
+        "denominator_changes": {
+            case_id: dict(counts) for case_id, counts in sorted(changes.items())
         },
         "units": dict(UNITS),
         "corpus": corpus,
@@ -1239,7 +1382,15 @@ def summarize_v2(
         "by_mode": modes,
         "by_regression": regressions,
         "categories": categories,
-        "cases": [_run_entry(run) for run in runs],
+        "cases": [
+            _run_entry(run)
+            | {
+                "denominator_change": None
+                if (c := changes.get(run.base.case_id)) is None
+                else dict(c)
+            }
+            for run in runs
+        ],
     }
 
 

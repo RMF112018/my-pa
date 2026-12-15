@@ -544,3 +544,81 @@ def test_a_full_cited_list_never_pushes_the_reference_out(scene: Scene) -> None:
     assert listed["documents"] == {"expected": 1, "found_at_5": 1, "found_at_10": 1}, listed
     assert listed["violations"]["relevance_miss"] == 0, listed
     assert listed["gates_pass"], listed
+
+
+def test_the_cli_runs_an_owner_reclassification_only_with_its_evidence(
+    scene: Scene,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    _decided(scene)
+    run, database = _cli(scene, monkeypatch, capsys)
+    parent_document = _key_document()
+    parent_document["corpus"]["verified_by"] = "owner"
+    parent_document["cases"][4]["forbidden"] = [
+        {"drive_id": TEAM, "item_id": "P-1", "reason": "another_project"}
+    ]
+    parent = tmp_path / "parent.json"
+    parent.write_bytes(_bytes(parent_document))
+    evidence = tmp_path / "owner-decision.txt"
+    evidence.write_bytes(b"synthetic: the owner decided P-1 is an external reference\n")
+    child_document = json.loads(parent.read_text())
+    child_document["schema"] = EXPECTATIONS_SCHEMA_V2
+    child_document["amends"] = {
+        "schema": EXPECTATIONS_SCHEMA_V2,
+        "sha256": sha256_of(parent.read_bytes()),
+    }
+    child_document["cases"][4]["forbidden"] = []
+    child_document["cases"][4]["associations"] = [
+        _association("P-1", "expected_association", **EXTERNAL)
+    ]
+    child_document["changes"] = [
+        {
+            "case_id": "electrical-leveling-metadata",
+            "change": "owner_reclassified",
+            "justification": "synthetic owner decision",
+            "acceptance": "P-1 served labelled, never controlling",
+            "owner_decision": {
+                "path": "decisions/p-1.txt",
+                "sha256": sha256_of(evidence.read_bytes()),
+                "documents": [{"drive_id": TEAM, "item_id": "P-1"}],
+            },
+        }
+    ]
+    child = tmp_path / "child.json"
+    child.write_bytes(_bytes(child_document))
+    base = ["--project-id", scene.project_id, "--expected-database", database]
+    amending = ["--expectations", str(child), "--parent-key", str(parent), *base]
+    assert run(amending) == (
+        1,
+        {"refused": "amendment_invalid:amendment_owner_evidence_unverified"},
+    )
+    other = tmp_path / "other.txt"
+    other.write_bytes(b"not the decision\n")
+    assert run([*amending, "--owner-evidence", str(other)]) == (
+        1,
+        {"refused": "amendment_invalid:amendment_owner_evidence_unverified"},
+    )
+    code, report = run(
+        [*amending, "--owner-evidence", str(other), "--owner-evidence", str(evidence)]
+    )
+    assert code == 0, report
+    (entry,) = report["expectations"]["owner_reclassified"]
+    assert entry["evidence_verified"] is True
+    assert report["denominator_changes"] == {
+        "electrical-leveling-metadata": {"expected_removed": 0, "expected_added": 0}
+    }
+    code, before = run(["--expectations", str(parent), *base])
+    assert code == 0, before
+    a, b = tmp_path / "a.json", tmp_path / "b.json"
+    a.write_text(json.dumps(before))
+    b.write_text(json.dumps(report))
+    assert cli.main(["--compare", str(a), str(b)]) == 0
+    comparison = json.loads(capsys.readouterr().out)
+    assert comparison["key_relation"] == "amendment"
+    assert comparison["owner_reclassified"] == ["electrical-leveling-metadata"]
+    assert comparison["owner_evidence"] == {
+        "verified": True,
+        "cases": {"electrical-leveling-metadata": True},
+    }

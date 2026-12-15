@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from typing import Protocol
@@ -312,10 +312,13 @@ def run_benchmark_v2(
     project_id: str,
     clock: Callable[[], float] = time.perf_counter,
     semantics: QuerySemantics | None = None,
+    denominator: Mapping[str, Mapping[str, int]] | None = None,
+    owner_evidence: Collection[str] = (),
 ) -> dict[str, object]:
     """Every case once per mode, scored (`benchmark_v2.summarize_v2`).
 
-    The amendment must already be validated (`benchmark_v2.validate_amendment`).
+    The amendment must already be validated (`benchmark_v2.validate_amendment`,
+    which gives `denominator`, against `owner_evidence`).
     """
     served = served_publications(open_reads, project_id)
     runs = []
@@ -333,4 +336,4 @@ def run_benchmark_v2(
                 embed_ms=embed_ms,
             )
             runs.append(score_run(key_case, mode, seen, amended=key.change_of(key_case.case_id)))
-    return summarize_v2(key, runs, served)
+    return summarize_v2(key, runs, served, denominator=denominator, owner_evidence=owner_evidence)

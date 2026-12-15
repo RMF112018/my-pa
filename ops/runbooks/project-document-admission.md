@@ -1714,6 +1714,12 @@ The run-1 key and report are immutable. Never edit them; amend.
      `must_not_serve`; a `must_not_serve` may only stay, or become one of
      those (or `another_project`) forbidden refs. Only `another_project` and
      `stale` refs may become a non-controlling association expectation.
+   * `amendment_drops_version_requirement`: a `stale` ref becoming an
+     association must carry `"never_current_etag": "<the superseded eTag>"`
+     (and keep it in later amendments). The harness then counts that version
+     served as current as a version error, and claiming control with it as an
+     authority violation; the owner may make only the current version
+     controlling.
    * `amendment_case_redefined`: `surface`, `query`, `category` or `modes` of
      an existing case changed (add a new case instead).
    * `amendment_loosens_bound`: `limit` decreased or `max_response_chars`
@@ -1721,9 +1727,16 @@ The run-1 key and report are immutable. Never edit them; amend.
    * **Owner reclassification (M1).** Only the owner may correct a run-1
      mislabel to a controlling association: `"change": "owner_reclassified"`
      with `"owner_decision": {"path": "<publication path of the evidence>",
-     "sha256": "<sha256 of that file>", "association_record_id": "asc_..."
-     (optional)}`, only for a forbidden `another_project` or `stale` document
-     replaced by an `expected_association` on the same document, only when
+     "sha256": "<sha256 of that file>", "documents": [{"drive_id": ...,
+     "item_id": ...}], "association_record_id": "asc_..." (optional)}`. Every
+     document the case reclassifies must be named in `documents`
+     (`amendment_owner_decision_uncovered`). Run with `--owner-evidence FILE`
+     (repeatable) for each evidence file; a decision whose SHA-256 matches no
+     supplied file is `amendment_owner_evidence_unverified`. The report and
+     `--compare` (`owner_evidence`) say whether each decision was verified.
+     Each decision is allowed only for a forbidden `another_project` or
+     `stale` document replaced by an `expected_association` on the same
+     document, only when
      `corpus.verified_by` is `owner` (`amendment_owner_verifier_required`;
      a missing or malformed decision is
      `amendment_owner_decision_required`). Every other path to controlling
@@ -1766,11 +1779,17 @@ The run-1 key and report are immutable. Never edit them; amend.
    reported as a retrieval improvement. Under one key (`same_key`) every
    paired case is `system`; `key_amendment` (including `owner_reclassified`,
    also listed apart) applies only when the keys differ. For a v1 report A,
-   pass the key it was run with as `--baseline-key` to link B's amendment
-   (`key_relation: amendment`); the file is checked by its SHA-256 alone
-   against B's `amends.sha256` (or B's own key), else
-   `baseline_key_mismatch`. Without it the relation is
-   `amendment_unverified`.
+   pass the key it was run with as `--baseline-key` together with
+   `--baseline-sha256 <the published run-1 key SHA-256>` (both required for a
+   v1 A: `baseline_required`; a file of another hash is
+   `baseline_sha256_mismatch`). The key must be the one B amends (or B's own
+   key only when B is an unamended v1 key; `same_key` otherwise needs both
+   reports to record the same hash), else `baseline_key_mismatch`; A's corpus
+   label and freeze time, case ids, and per case category, surface, expected
+   count and locator denominator must match the key. The report's
+   `denominator_changes` (and each row's `denominator_change`) counts the
+   expected refs an amendment took out of and put into the recall
+   denominator.
 
 ### PDI-8 activation checklist
 

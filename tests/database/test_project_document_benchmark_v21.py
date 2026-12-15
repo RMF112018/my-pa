@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Final
 
 import pytest
-from sqlalchemy import delete, text, update
+from sqlalchemy import delete, insert, select, text, update
 
 from my_pa.application.project_document_benchmark import (
     OpenReads,
@@ -49,9 +49,14 @@ from my_pa.infrastructure.persistence.project_document_relations import (
 from my_pa.infrastructure.persistence.tables import (
     embedding_chunks,
     project_document_content_current,
+    project_document_content_deltas,
+    project_document_content_states,
+    project_document_content_withheld,
+    project_document_content_writer_items,
     project_document_current,
     project_document_family_members,
     project_document_items,
+    project_document_mirror_bindings,
     project_document_registrations,
     project_document_relation_states,
     project_document_relations,
@@ -70,6 +75,12 @@ from tests.database.test_project_document_benchmark_v2 import (
     _open,
     _ref,
 )
+from tests.database.test_project_document_content_writer import WWorld
+from tests.database.test_project_document_content_writer import cworld as cworld
+from tests.database.test_project_document_content_writer import wworld as wworld
+from tests.database.test_project_document_content_writer import xworld as xworld
+from tests.database.test_project_document_extraction import TEAM_ITEMS as EXTRACTION_TEAM
+from tests.database.test_project_document_mirror import SHARED
 from tests.database.test_project_document_reads import TEAM
 from tests.database.test_project_document_reads import scene as scene
 from tests.database.test_project_document_relations import _pass as _relations
@@ -721,6 +732,11 @@ COMPONENTS: Final = {
         {"registry_sha256": "0" * 64},
         "registration",
     ),
+    "object_states": (
+        project_document_content_states,
+        {"status": "invalidated", "reason": "synthetic"},
+        "served",
+    ),
 }
 
 
@@ -740,3 +756,120 @@ def test_each_served_state_component_moves_its_pin(scene: Scene, component: str)
     assert changed > 0, component
     after = _lexical_pins(scene)()
     assert after[pin] != before[pin]
+
+
+def test_a_producer_withholding_alone_moves_the_presence_pin(scene: Scene) -> None:
+    """Corrective cycle 2 (R4): kept, and isolated. A `removed` withholding sets no
+    presence, yet withdraws the item; a content fold writes it under an admission
+    (which moves `content_admission` too), so the row is written here alone."""
+    _decided(scene)
+    deltas, withheld = project_document_content_deltas, project_document_content_withheld
+    before = _lexical_pins(scene)()
+    with scene.engine.begin() as connection:
+        row = connection.execute(
+            select(deltas).where(deltas.c.project_id == scene.project_id).limit(1)
+        ).one()
+        connection.execute(
+            insert(withheld).values(
+                principal_id=row.principal_id,
+                project_id=row.project_id,
+                drive_id=TEAM,
+                item_id="E-1",
+                withholding="removed",
+                admission_id=row.admission_id,
+                row_no=row.row_no,
+                withheld_at=datetime.now(UTC),
+            )
+        )
+    after = _lexical_pins(scene)()
+    assert after["presence"] != before["presence"]
+
+
+# --- corrective cycle 2 (R1): the native-object guard ---------------------------------
+
+
+def _native_pins(wworld: WWorld) -> Any:  # noqa: ANN401
+    return cli.read_only_pins(
+        wworld.engine, principal_id=PRINCIPAL, project_id=wworld.project_id, semantic_model=None
+    )
+
+
+def _served_items(wworld: WWorld) -> set[str]:
+    passages = wworld.admission().current_passages(PRINCIPAL, wworld.project_id, limit=500)
+    return {passage.item_id for passage in passages}
+
+
+def _binding(wworld: WWorld, item_id: str) -> Any:  # noqa: ANN401
+    table = project_document_mirror_bindings
+    with wworld.engine.connect() as connection:
+        return connection.execute(select(table).where(table.c.item_id == item_id)).one()
+
+
+def _source_not_current(wworld: WWorld) -> str:
+    """The item leaves the index; the next mirror pass revokes its binding."""
+    world = wworld.c.x.world
+    world.admit(tuple(item for item in EXTRACTION_TEAM if item.item_id != "X-1"))
+    return "X-1"
+
+
+def _source_edited(wworld: WWorld) -> str:
+    """The mirrored file changes under the same eTag; the next pass re-binds it."""
+    world = wworld.c.x.world
+    target = world.work / _binding(wworld, "R-1").mirror_path
+    target.write_bytes(bytes(255 - b for b in target.read_bytes()))  # same length
+    return "R-1"
+
+
+def _root_disabled(wworld: WWorld) -> str:
+    world = wworld.c.x.world
+    world.mirrors().set_enabled(PRINCIPAL, world.project_id, SHARED, enabled=False)
+    return "S-1"
+
+
+NATIVE_ACTIONS: Final = {
+    "mirror_source_not_current": (_source_not_current, True, "revoked", "source_not_current"),
+    "mirror_source_edit": (_source_edited, True, "conflict", "same_etag_other_bytes"),
+    "set_root_enabled_false": (_root_disabled, False, "revoked", "root_disabled"),
+}
+
+
+@pytest.mark.parametrize("action", sorted(NATIVE_ACTIONS))
+def test_every_native_binding_action_moves_the_native_pin(wworld: WWorld, action: str) -> None:
+    """A binding that moves in place withdraws a native object from every answer at
+    once (`_native_binding_holds`), with no admission: only `native` sees it. Any
+    moved pin is a drift (`test_every_operator_action_is_a_drift_of_a_pinned_lexical_run`)."""
+    wworld.run()
+    act, mirror_pass, status, reason = NATIVE_ACTIONS[action]
+    pins = _native_pins(wworld)
+    if mirror_pass:
+        item = act(wworld)  # the source side moves; the mirror pass is the action
+        before = pins()
+        wworld.c.x.world.run()
+    else:
+        before = pins()
+        item = act(wworld)
+    assert (_binding(wworld, item).status, _binding(wworld, item).reason) == (status, reason)
+    assert item not in _served_items(wworld)
+    after = pins()
+    assert after["native"] != before["native"]
+    assert {kind for kind in PIN_KINDS if after[kind] != before[kind]} <= {"native"}
+
+
+@pytest.mark.parametrize("component", ["writer", "bindings"])
+def test_each_native_component_moves_the_native_pin(wworld: WWorld, component: str) -> None:
+    wworld.run()
+    table = {
+        "writer": project_document_content_writer_items,
+        "bindings": project_document_mirror_bindings,
+    }[component]
+    pins = _native_pins(wworld)
+    before = pins()
+    assert "R-1" in _served_items(wworld)
+    with wworld.engine.begin() as connection:
+        changed = connection.execute(
+            update(table).where(table.c.item_id == "R-1").values(sha256="0" * 64)
+        ).rowcount
+    assert changed == 1
+    assert "R-1" not in _served_items(wworld)  # each alone withdraws it
+    after = pins()
+    assert after["native"] != before["native"]

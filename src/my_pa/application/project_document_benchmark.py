@@ -416,7 +416,11 @@ def corpus_pins(
     - the registration (`registry_revision` and `registry_sha256`);
     - `presence`: every item's presence and every producer withholding (an
       operator withhold rewrites both in place, with no new admission);
-    - `served`: the current item and content projections (a rebuild or rejoin);
+    - `served`: the current item and content projections and each stored object's
+      status (a rebuild, a rejoin or an invalidation);
+    - `native`: the WP-PDI-12 writer's items and the mirror bindings
+      `guarded_current_passages` checks at query time (a mirror pass, a source
+      edit or a root disable withdraws a native object with no admission);
     - `semantic_enabled` and `semantic`: the semantic state's identity and counts
       and the project's stored chunk keys, whatever the run's modes;
     - `relations`: the derived relation and family rows, their rules and inputs;
@@ -448,6 +452,7 @@ def corpus_pins(
     served = repository.served_state(principal_id, project_id)
     pins["presence"] = served["presence"]
     pins["served"] = served["served"]
+    pins["native"] = served["native"]
     pins["relations"] = served["relations"]
     pins["semantic"] = f"{PASSAGE_INDEX_VERSION}/{served['semantic']}"
     state = repository.semantic_state(principal_id, project_id)

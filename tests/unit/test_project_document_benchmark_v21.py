@@ -1689,6 +1689,28 @@ def test_adding_a_regression_tag_is_allowed() -> None:
     assert validate_amendment(key, data) == {"c1": {"expected_removed": 0, "expected_added": 0}}
 
 
+@pytest.mark.parametrize(
+    "documents",
+    [[{"drive_id": D, "item_id": "A2"}], [{"drive_id": D, "item_id": "unrelated"}]],
+    ids=["another_case", "unrelated"],
+)
+def test_an_owner_retag_must_name_a_document_of_its_case(documents: list[Any]) -> None:
+    """Corrective cycle 2 (R3): a verified decision about other documents never
+    re-qualifies this case's regression tag."""
+    decision = DECISION | {"documents": documents}
+    for mutate in (_drop_tag, _flip_tag):
+        key, data = _chain(_tagged_pair(), mutate, "owner_requalified", owner_decision=decision)
+        with pytest.raises(AmendmentError) as refused:
+            validate_amendment(key, data, SUPPLIED)
+        assert refused.value.code == "amendment_owner_decision_uncovered"
+
+
+def test_an_owner_retag_naming_the_case_subject_is_accepted() -> None:
+    decision = DECISION | {"documents": [{"drive_id": D, "item_id": "A1"}]}
+    key, data = _chain(_tagged_pair(), _drop_tag, "owner_requalified", owner_decision=decision)
+    validate_amendment(key, data, SUPPLIED)
+
+
 def test_only_the_owner_requalifies_a_regression_tag() -> None:
     parent = _tagged_pair()
     decision = DECISION | {"documents": [{"drive_id": D, "item_id": "X1"}]}
@@ -1762,7 +1784,10 @@ def test_an_amendment_never_lowers_the_genuine_share_without_the_owner() -> None
     assert refused.value.code == "amendment_weakens_qualification"
 
 
-def test_the_owner_may_relax_the_genuine_share() -> None:
+def test_not_even_the_owner_lowers_a_threshold_by_amendment() -> None:
+    """Corrective cycle 2 (R2): a verified owner decision for one case never unlocks a
+    key-level relaxation; a key's thresholds are stated at its root."""
+
     def relax_and_requalify(child: dict[str, Any]) -> None:
         child["mode_thresholds"] = {"semantic": {"min_genuine_share": 0.5}}
         child["cases"][0]["expected"] = [_ref("A")]  # a weakened binding to requalify
@@ -1770,7 +1795,51 @@ def test_the_owner_may_relax_the_genuine_share() -> None:
     key, data = _chain(
         _moded_parent(), relax_and_requalify, "owner_requalified", owner_decision=DECISION
     )
+    with pytest.raises(AmendmentError) as refused:
+        validate_amendment(key, data, SUPPLIED)
+    assert refused.value.code == "amendment_weakens_qualification"
+    # The owner change alone, with the share kept, is accepted (the guard is the share).
+    key, data = _chain(
+        _moded_parent(),
+        lambda child: child["cases"][0].update(expected=[_ref("A")]),
+        "owner_requalified",
+        owner_decision=DECISION,
+    )
     validate_amendment(key, data, SUPPLIED)
+
+
+def _moded_report(document: dict[str, Any]) -> dict[str, Any]:
+    key = _load(document)
+    scored = [
+        _score(
+            key,
+            _seen(
+                *(_subject(e.item_id, e.locator or "page:1") for e in kc.case.expected),
+                case_id=kc.case_id,
+                mode_applied=mode,
+            ),
+            index=i,
+            mode=mode,
+        )
+        for i, kc in enumerate(key.cases)
+        for mode in kc.modes
+    ]
+    report: dict[str, Any] = summarize_v21(key, scored, {}, run_record=RECORD_OK)
+    return report
+
+
+def test_a_lower_share_needs_a_new_root_key_which_never_compares() -> None:
+    parent = _moded_parent()
+    root = copy.deepcopy(parent) | {"mode_thresholds": {"semantic": {"min_genuine_share": 0.5}}}
+    assert "amends" not in root
+    a, b = _moded_report(parent), _moded_report(root)
+    assert b["qualification"]["modes"]["semantic"]["relaxed"] is True
+    comparison = compare_reports(a, b, a_sha256="a", b_sha256="b")
+    assert comparison["key_relation"] == "unlinked"
+    assert {case["cohort"] for case in comparison["cases"]} == {"unverified"}
+    cohorts = comparison["cohorts"]
+    assert cohorts["inherited_unchanged"]["cases"] == 0  # nothing compares with A
+    assert cohorts["unverified"] == cohorts["unverified"] | {"comparable": False, "cases": 2}
 
 
 def test_an_unnamed_reference_used_as_subject_evidence_fails_qualification() -> None:

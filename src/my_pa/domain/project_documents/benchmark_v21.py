@@ -102,6 +102,7 @@ PIN_KINDS: Final = (
     "registration",
     "presence",
     "served",
+    "native",
     "relations",
     "associations",
     "semantic_enabled",

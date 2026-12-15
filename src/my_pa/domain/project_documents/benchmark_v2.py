@@ -1078,6 +1078,11 @@ def _weakened_bindings(parent: KeyCase, child: KeyCase) -> set[Doc]:
     return weakened
 
 
+def _case_documents(case: KeyCase) -> set[Doc]:
+    """The documents a case is about: its expected and associated ones."""
+    return {_doc(e) for e in case.case.expected} | {_doc(a) for a in case.associations}
+
+
 def _check_v21(parent: KeyCase, child: KeyCase, change: Change | None) -> None:
     """WP-PDI-17: a v2.1 child keeps every binding and assertion (`_weakened_bindings`)
     unless the owner re-qualifies them (`owner_requalified`, naming each document)."""
@@ -1090,6 +1095,10 @@ def _check_v21(parent: KeyCase, child: KeyCase, change: Change | None) -> None:
             raise AmendmentError("amendment_change_mismatch")  # nothing to re-qualify
         covered = set(change.owner_decision.documents if change.owner_decision else ())
         if weakened - covered:
+            raise AmendmentError("amendment_owner_decision_uncovered")
+        # Corrective cycle 2 (R3): a re-tag is scoped too. The decision must name at
+        # least one document the case is about (an expected or associated one).
+        if retagged and not covered & _case_documents(parent):
             raise AmendmentError("amendment_owner_decision_uncovered")
         return
     if retagged:
@@ -1120,18 +1129,21 @@ def _key_modes(key: Key) -> set[str]:
     return {mode for kc in key.cases for mode in kc.modes} | set(key.mode_thresholds)
 
 
-def _check_qualification(parent: Key, child: Key, *, owner: bool = False) -> None:
+def _check_qualification(parent: Key, child: Key) -> None:
     """WP-PDI-17: a v2.1 child keeps every required regression and every mode threshold,
     each at least as strict (`amendment_weakens_qualification`). A mode's genuine share
-    is compared as qualified (`effective_thresholds`); only an amendment that carries an
-    `owner_requalified` change (`owner`) may lower it."""
+    is compared as qualified (`effective_thresholds`, the default included).
+
+    Corrective cycle 2 (R2): no amendment lowers a threshold, the owner's included.
+    A key states its thresholds at its root; a lower one needs a new root key, which
+    amends nothing, so a comparison treats it as unlinked (never comparable)."""
     if not set(parent.required_regressions) <= set(child.required_regressions):
         raise AmendmentError("amendment_weakens_qualification")
     for mode in _key_modes(parent):
         before = effective_thresholds(parent, mode).get("min_genuine_share")
         after = effective_thresholds(child, mode).get("min_genuine_share")
-        if before is not None and (after is None or float(after) < float(before)) and not owner:
-            raise AmendmentError("amendment_weakens_qualification")  # only the owner relaxes
+        if before is not None and (after is None or float(after) < float(before)):
+            raise AmendmentError("amendment_weakens_qualification")
     for mode, limits in parent.mode_thresholds.items():
         now = child.mode_thresholds.get(mode, {})
         for name, limit in limits.items():
@@ -1191,11 +1203,7 @@ def validate_amendment(
         raise AmendmentError("amendment_case_removed")
     v21 = child.schema == EXPECTATIONS_SCHEMA_V21
     if v21:
-        _check_qualification(
-            parent,
-            child,
-            owner=any(change.change == OWNER_REQUALIFIED for change in amendment.changes),
-        )
+        _check_qualification(parent, child)
     declared = {change.case_id: change for change in amendment.changes}
     denominator: dict[str, dict[str, int]] = {}
     for case_id, case in after.items():

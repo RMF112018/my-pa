@@ -1822,23 +1822,33 @@ amend a v2.1 key.
 2. **No weakening.** A v2.1 amendment keeps every parent binding exactly
    (drive, item, eTag, locator), every stated assertion and every required
    regression and threshold (`amendment_weakens_binding`,
-   `amendment_weakens_assertion`, `amendment_weakens_qualification`). The
-   only exception is `owner_requalified`, with an `owner_decision` naming
-   every document it weakens and verified like `owner_reclassified`. It is
-   reported and compared as its own cohort.
+   `amendment_weakens_assertion`, `amendment_weakens_qualification`). It also
+   keeps each case's regression tag (`amendment_weakens_requirement`). The
+   only exception is `owner_requalified`, with an `owner_decision` verified
+   like `owner_reclassified` that names every document it weakens. A re-tag
+   needs a decision naming at least one of the case's expected or associated
+   documents. An owner decision never lowers a threshold. It is reported and
+   compared as its own cohort.
 3. **Run.** A v2.1 key needs `--commit <the deployed commit>` and
    `--receipt FILE` (a new file). The receipt is written first, refused or
    not. The run pins publications, admissions, the association-decision
    digest, the semantic generation and the ranking digest, and re-reads them
    after every observation. On drift it prints the partial report with
    `"aborted": "corpus_drift"` and exits 1. Do not change decisions,
-   admissions or the semantic index during a run. Every operator action that
+   admissions or the semantic index during a run, and run no indexer, mirror,
+   content-writer, semantic or relations pass while it runs: each can move a
+   pin and abort it. Every operator action that
    changes what is served moves a pin, without a semantic model: a withhold
    (`presence`, `served`), a kind's enable or disable (`<kind>_enabled`), a
    semantic enable, disable, pass or purge (`semantic_enabled`, `semantic`), an
    association decide, revoke, import or proposal (`associations`), an
    admission (`<kind>`, `<kind>_admission`, `served`), a relations pass
-   (`relations`). A pass that changes nothing moves none. The receipt and run
+   (`relations`), and a mirror pass, source edit or root disable that moves a
+   native object's binding, or a writer pass (`native`). A pass that changes
+   nothing moves none. Every observation re-reads every pin. On a large corpus
+   one read costs a few seconds (about 2.3 s on 12,500 items and 150,000
+   chunks, mostly the chunk digest), outside the measured latency. Budget for
+   it; it is not sampled. The receipt and run
    record carry the running build's commit (`MY_PA_BUILD_COMMIT`, else the
    checkout's `git rev-parse HEAD`) and `commit_check`; a `mismatch` is
    recorded, not refused, and means the typed `--commit` is not what ran.
@@ -1846,7 +1856,9 @@ amend a v2.1 key.
    gates alone. A mode with no genuine run (fallbacks only) is unqualified. A
    semantic or hybrid mode needs every run genuine unless the key states a lower
    `min_genuine_share`; the mode block shows `genuine_share_source` and
-   `relaxed`, and only an `owner_requalified` amendment may lower it. Any
+   `relaxed`. No amendment lowers it, the owner's included: a lower share
+   needs a new root key, which amends nothing, so `--compare` reports it
+   `unlinked` and nothing in it as comparable. Any
    authority leakage (a reference used as subject evidence or presented as
    controlling, named by the key or not) is `authority_leakage`.
    `context_authority_not_evaluable` holds until WP-PDI-18 exposes contextual

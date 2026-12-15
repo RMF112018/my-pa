@@ -123,9 +123,11 @@ from my_pa.infrastructure.persistence.tables import (
     PROJECT_DOCUMENT_FOLDER_KEY,
     embedding_chunks,
     project_document_classification_jobs,
+    project_document_content_writer_items,
     project_document_content_writer_states,
     project_document_extraction_jobs,
     project_document_family_members,
+    project_document_mirror_bindings,
     project_document_relation_states,
     project_document_relations,
     project_document_semantic_states,
@@ -1145,6 +1147,8 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
         relations = project_document_relations
         relation_states = project_document_relation_states
         semantic = project_document_semantic_states
+        writer = project_document_content_writer_items
+        bindings = project_document_mirror_bindings
         chunk_scope = (
             partition_criterion(embedding_chunks, capture_context(principal_id)),
             embedding_chunks.c.project_id == project_id,
@@ -1185,6 +1189,34 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
                     content_current.c.content_publication_id,
                 ),
                 (mine(content_current, principal_id, project_id),),
+            ),
+            "object_states": (
+                (states.c.version_key, states.c.status),
+                (mine(states, principal_id, project_id),),
+            ),
+            # Corrective cycle 2 (R1): `_native_binding_holds` reads these two at
+            # query time; either moves in place, with no admission or publication.
+            "writer": (
+                (
+                    writer.c.build_key,
+                    writer.c.drive_id,
+                    writer.c.item_id,
+                    writer.c.version_key,
+                    writer.c.status,
+                    writer.c.source_etag,
+                    writer.c.sha256,
+                ),
+                (mine(writer, principal_id, project_id),),
+            ),
+            "bindings": (
+                (
+                    bindings.c.drive_id,
+                    bindings.c.item_id,
+                    bindings.c.status,
+                    bindings.c.source_etag,
+                    bindings.c.sha256,
+                ),
+                (mine(bindings, principal_id, project_id),),
             ),
             "semantic_state": (
                 (
@@ -1243,6 +1275,9 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
             "withheld": withheld,
             "current": current,
             "content_current": content_current,
+            "object_states": states,
+            "writer": writer,
+            "bindings": bindings,
             "semantic_state": semantic,
             "chunks": embedding_chunks,
             "relation_state": relation_states,
@@ -1258,7 +1293,8 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
 
         return {
             "presence": joined("presence", "withheld"),
-            "served": joined("current", "content_current"),
+            "served": joined("current", "content_current", "object_states"),
+            "native": joined("writer", "bindings"),
             "semantic": joined("semantic_state", "chunks"),
             "relations": joined("relation_state", "relations", "families"),
         }

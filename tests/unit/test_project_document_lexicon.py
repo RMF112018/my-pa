@@ -100,3 +100,11 @@ def test_expand_bounds_every_group() -> None:
     for expansion in expand([("rfi",), ("12",)]):
         assert expansion.forms[0] == expansion.tokens
         assert len(expansion.forms) <= MAX_GROUP_FORMS
+
+
+def test_a_group_never_holds_more_than_the_form_bound() -> None:
+    from my_pa.domain.project_documents.lexicon import _bounded
+
+    forms = [(f"form{n}",) for n in range(20)]
+    bounded = _bounded(("own",), forms)
+    assert len(bounded) == MAX_GROUP_FORMS and bounded[0] == ("own",)

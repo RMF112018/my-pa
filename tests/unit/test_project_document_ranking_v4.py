@@ -285,3 +285,10 @@ def test_scores_are_one_total_order_across_rounds() -> None:
     )
     scores = [found.score for found in placed]
     assert scores == sorted(scores, reverse=True) and len(set(scores)) == 3
+
+
+def test_a_document_ranks_by_its_strongest_passage_while_showing_its_best_evidence() -> None:
+    strong = _candidate("d1-strong", "d1", 1, signals=Signals(0.5, 0.0, 0.0))
+    evidence = _candidate("d1-evidence", "d1", 20, signals=Signals(1.0, 0.0, 0.0))
+    other = _candidate("d2", "d2", 5, signals=Signals(0.5, 0.0, 0.0))
+    assert _order([strong, evidence, other]) == ["d1-evidence", "d2", "d1-strong"]

@@ -177,7 +177,7 @@ def revision_states(
             continue
         own = revision_of(document.name)
         family = families[family_key(document.drive_id, document.path, document.name)]
-        if own is None or len(family) < 2:
+        if own is None:
             found[key] = UNKNOWN
             continue
         comparable = [

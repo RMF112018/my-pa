@@ -256,10 +256,13 @@ def test_authority_and_class_break_a_relevance_tie_only(scene: Scene) -> None:
     hits = _content(scene, "riser diagram")["hits"]
     assert [hit["item_id"] for hit in hits] == ["A-2", "A-1"]
     assert hits[0]["ranking"]["relevance"] == hits[1]["ranking"]["relevance"]
-    # A reference document that is more relevant stays first.
-    first = _content(scene, "riser notes")["hits"]
-    assert first[0]["item_id"] in {"A-1", "A-2"}
-    assert {hit["item_id"] for hit in first} == {"A-1", "A-2"}
+    # Across pages too (the total order, not only the in-page hook).
+    first = _content(scene, "riser diagram", limit=1)
+    second = _content(scene, "riser diagram", limit=1, cursor=first["next_cursor"])
+    assert [first["hits"][0]["item_id"], second["hits"][0]["item_id"]] == ["A-2", "A-1"]
+    # Both stay served; authority only breaks the tie.
+    both = _content(scene, "riser notes")["hits"]
+    assert {hit["item_id"] for hit in both} == {"A-1", "A-2"}
 
 
 def test_the_lexicon_matches_every_spelling_in_content_search(scene: Scene) -> None:

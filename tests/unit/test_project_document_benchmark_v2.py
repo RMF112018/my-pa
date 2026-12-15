@@ -1429,5 +1429,5 @@ def test_query_embedding_time_is_part_of_the_latency_and_reported_apart() -> Non
     report = summarize_v2(key, [run], {})
     latency = report["latency_ms"]["by_mode"]["semantic"]
     assert latency["max"] == 30.0
-    assert latency["embed"]["max"] == 12.5
-    assert report["cases"][0]["embed_ms"] == 12.5
+    assert latency["query_model"]["max"] == 12.5
+    assert report["cases"][0]["query_model_ms"] == 12.5

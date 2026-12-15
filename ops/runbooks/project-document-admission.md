@@ -1747,7 +1747,7 @@ The run-1 key and report are immutable. Never edit them; amend.
    hybrid run that fell back is under `fallback` (with `requested` counts),
    an errored run under `error`; each case row carries `requested_mode`,
    `mode_applied` and `mode_bucket`. Semantic and hybrid latency includes the
-   query embedding, also reported alone (`embed`, `embed_ms`). A context
+   query embedding, also reported alone (`query_model`, `query_model_ms`). A context
    answer's labelled `reference_evidence` is ranked on its own list: a
    correctly served reference counts as found whatever the cited list ahead of
    it. A positive regression passes only if it serves what it expects.

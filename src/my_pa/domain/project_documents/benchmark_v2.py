@@ -996,7 +996,7 @@ def _latency(runs: Sequence[RunScore]) -> dict[str, object]:
     embedded = [run.embed_ms for run in runs if run.embed_ms is not None]
     return {
         **_spread([run.base.latency_ms for run in runs]),
-        "embed": _spread(embedded) if embedded else None,
+        "query_model": _spread(embedded) if embedded else None,
     }
 
 
@@ -1009,7 +1009,8 @@ UNITS: Final = {
     "documents": "exact versions (drive_id, item_id, source_etag)",
     "passages": "exact versions with a locator",
     "forbidden_version_unsupported": "distinct documents (drive_id, item_id)",
-    "latency_ms": "end to end per run, query embedding included; embed = that part alone",
+    "latency_ms": "end to end per run, the query model call included; query_model = that "
+    "part alone",
 }
 
 
@@ -1088,7 +1089,7 @@ def _run_entry(run: RunScore) -> dict[str, object]:
         "response_chars": s.response_chars,
         "tokens": s.tokens,
         "latency_ms": s.latency_ms,
-        "embed_ms": run.embed_ms,
+        "query_model_ms": run.embed_ms,
         "unknowns": list(s.unknowns),
         "explanation": s.explanation,
         "mode_applied": run.mode_applied,

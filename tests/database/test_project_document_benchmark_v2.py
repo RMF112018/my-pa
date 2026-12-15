@@ -519,12 +519,12 @@ def test_the_query_is_embedded_as_the_reads_parse_it_and_timed(scene: Scene) -> 
     for mode in ("semantic", "hybrid"):
         run = runs[("switchgear-scope-all-modes", mode)]
         assert run["mode_applied"] == mode and not run["fallback"], run
-        assert run["embed_ms"] == 1000.0  # one tick
+        assert run["query_model_ms"] == 1000.0  # one tick
         assert run["latency_ms"] >= 2000.0  # the embedding plus the read
-    assert runs[("switchgear-scope-all-modes", "lexical")]["embed_ms"] is None
+    assert runs[("switchgear-scope-all-modes", "lexical")]["query_model_ms"] is None
     context = runs[("context-never-cites-the-reference-as-controlling", "hybrid")]
-    assert context["mode_applied"] == "hybrid" and context["embed_ms"] == 1000.0, context
-    assert report["latency_ms"]["by_mode"]["semantic"]["embed"]["max"] == 1000.0
+    assert context["mode_applied"] == "hybrid" and context["query_model_ms"] == 1000.0, context
+    assert report["latency_ms"]["by_mode"]["semantic"]["query_model"]["max"] == 1000.0
 
 
 def test_a_full_cited_list_never_pushes_the_reference_out(scene: Scene) -> None:

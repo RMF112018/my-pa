@@ -246,10 +246,12 @@ _FIELDS: Final = (
 )
 
 
-def _served(scene: Scene) -> dict[tuple[str, str, int], list[list[dict[str, Any]]]]:
+def _served(
+    scene: Scene, queries: Sequence[tuple[str, str]] = QUERIES
+) -> dict[tuple[str, str, int], list[list[dict[str, Any]]]]:
     """Every query and mode, page by page (limit 2 and 10)."""
     found: dict[tuple[str, str, int], list[list[dict[str, Any]]]] = {}
-    for query, mode in QUERIES:
+    for query, mode in queries:
         for limit in (2, 10):
             pages: list[list[dict[str, Any]]] = []
             cursor = None
@@ -310,6 +312,50 @@ def test_a_hidden_document_changes_no_served_score_rank_or_order(
     for key, pages in absent.items():
         assert hidden[key] == pages, key
     assert any(row for pages in absent.values() for page in pages for row in page)
+
+
+#: Hidden documents whose passages say exactly what the semantic and hybrid
+#: queries say: by cosine they come before every visible passage.
+CLOSER: Final[tuple[Document, ...]] = tuple(
+    (
+        Item(f"H-{n}", f"Team/Power/Power log {n}.pdf", f"etag-h{n}"),
+        tuple(
+            (f"page:{ordinal}", f"{query.capitalize()}.")
+            for ordinal, (query, _) in enumerate(
+                (pair for pair in QUERIES if pair[1] != "lexical"), start=1
+            )
+        ),
+    )
+    for n in range(1, 9)
+)
+
+
+def test_hidden_candidates_overflowing_the_semantic_pool_change_nothing_served(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """cc2 test gap: more hidden semantic candidates than `SEMANTIC_POOL`, each
+    closer to the query than any visible one. The pool is cut after screening,
+    so the hidden ones never take the visible ones' places."""
+    from my_pa.application import project_document_reads as reads
+
+    queries = [(query, mode) for query, mode in QUERIES if mode != "lexical"]
+    _first(scene, (*VISIBLE, *CLOSER))
+    _index_semantics(scene)
+    monkeypatch.setattr(reads, "SEMANTIC_POOL", 4)
+    for query, mode in queries:
+        before = _content(scene, query, mode="semantic", limit=30)["hits"]
+        # The pool of 4 is all hidden before they are hidden.
+        assert before and all(hit["item_id"].startswith("H-") for hit in before), (query, mode)
+    for item, _ in CLOSER:
+        _decide(scene, item.item_id, A.UNRELATED, U.NONE)
+    hidden = _served(scene, queries)
+    _publish(scene, VISIBLE, "2026-12-02T00:00:00Z")
+    assert scene.settle()["index_admitted"] == 1
+    _index_semantics(scene)
+    absent = _served(scene, queries)
+    for key, pages in absent.items():
+        assert hidden[key] == pages, key
+    assert all(any(row for page in pages for row in page) for pages in absent.values())
 
 
 # --- F7: a role per document version ------------------------------------------------
@@ -389,6 +435,20 @@ def _drawings() -> tuple[Document, ...]:
             )
             for n in range(1, 5)
         ),
+        # Names that are not family members: keyed by a lead the family's
+        # members can carry (`riser plan`, or `''` for a leading revision-like
+        # run or a non-ASCII name) and read as candidates, or keyed apart.
+        *(
+            (Item(f"C-{n}", f"Team/Field/{name}", f"etag-c{n}"), (("page:1", "Site note."),))
+            for n, name in enumerate(
+                (
+                    "Riser sketch.pdf",
+                    "Revit export.pdf",
+                    "Riser plan Rev 3.dwg",
+                    "R\u00e9sum\u00e9.pdf",
+                )
+            )
+        ),
         (
             Item("W-1", "Team/Field/Riser plan Rev 1.pdf", "etag-w1"),
             (("page:1", "Riser plan: the riser climbs the north stair."),),
@@ -400,18 +460,116 @@ def _drawings() -> tuple[Document, ...]:
     )
 
 
-def test_a_truncated_folder_never_says_current(
+def _states(scene: Scene, query: str = "riser plan") -> dict[str, str]:
+    return {hit["item_id"]: hit["revision_state"] for hit in _content(scene, query)["hits"]}
+
+
+def test_a_family_larger_than_one_read_never_says_current(
     scene: Scene, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from my_pa.application import project_document_reads as reads
 
-    _first(scene, _drawings())
-    whole = {hit["item_id"]: hit for hit in _content(scene, "riser plan")["hits"]}
-    assert (whole["W-2"]["revision_state"], whole["W-1"]["revision_state"]) == (
-        "current",
-        "superseded",
+    third = (
+        Item("W-3", "Team/Field/Riser_plan-rev 3.pdf", "etag-w3"),
+        (("page:1", "Riser plan: the riser climbs the east stair."),),
     )
-    # Fewer siblings than the folder holds: the family may be missing a member.
+    _first(scene, (*_drawings(), third))
+    whole = _states(scene)
+    assert (whole["W-3"], whole["W-2"], whole["W-1"]) == ("current", "superseded", "superseded")
+    # More visible members than one read decides on: the family may be missing one.
     monkeypatch.setattr(reads, "REVISION_SIBLINGS", 2)
-    part = {hit["item_id"]: hit for hit in _content(scene, "riser plan")["hits"]}
-    assert {part[item]["revision_state"] for item in ("W-1", "W-2")} == {"unknown"}, part
+    part = _states(scene)
+    assert {part[item] for item in ("W-1", "W-2", "W-3")} == {"unknown"}, part
+
+
+def test_a_folder_is_read_in_pages_until_complete(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """cc2 RR-1: the candidates (members and other keyed names) span several
+    pages of a one-row read; the family is decided once read in full."""
+    from my_pa.application import project_document_reads as reads
+
+    _first(scene, _drawings())
+    calls: list[int] = []
+    original = SqlProjectDocumentReads.folder_siblings
+
+    def counted(
+        self: SqlProjectDocumentReads,
+        *args: Any,  # noqa: ANN401
+        **kwargs: Any,  # noqa: ANN401
+    ) -> list[tuple[str, str, str, str, str]]:
+        found = original(self, *args, **kwargs)
+        calls.append(len(found))
+        return found
+
+    monkeypatch.setattr(SqlProjectDocumentReads, "folder_siblings", counted)
+    monkeypatch.setattr(reads, "REVISION_SIBLINGS", 2)
+    states = _states(scene)
+    assert (states["W-2"], states["W-1"]) == ("current", "superseded")
+    # Five candidates at two per page: the two members, `Riser plan Rev 3.dwg`
+    # (lead `riser plan`, another extension), `Revit export.pdf` and the
+    # non-ASCII name (lead `''`). `Riser sketch.pdf` (lead `riser sketch pdf`)
+    # and the notes (`note 1 pdf`, ...) are never read.
+    assert calls == [2, 2, 1], calls
+
+
+def test_hidden_siblings_never_flip_a_served_state(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """cc2 RR-4: hidden newer revisions past the read bound neither decide nor
+    turn a served `current` into `unknown`."""
+    from my_pa.application import project_document_reads as reads
+
+    hidden = tuple(
+        (
+            Item(f"X-{n}", f"Team/Field/Riser plan Rev {n}.pdf", f"etag-x{n}"),
+            (("page:1", "Elsewhere."),),
+        )
+        for n in range(3, 7)
+    )
+    _first(scene, (*_drawings(), *hidden))
+    for item, _ in hidden:
+        _decide(scene, item.item_id, A.UNRELATED, U.NONE)
+    monkeypatch.setattr(reads, "REVISION_SIBLINGS", 2)
+    states = _states(scene)
+    assert (states["W-2"], states["W-1"]) == ("current", "superseded"), states
+
+
+# --- cc2 RR-3: a repeat behind the cursor is still a repeat ----------------------------
+
+REPEATED: Final[tuple[Document, ...]] = (
+    (
+        Item("D-1", "Team/Field/Pump datasheet.pdf", "etag-d1"),
+        (
+            ("page:1", "Pump datasheet: pump curve and pump duty point."),
+            ("page:2", "Pump datasheet: pump curve and pump duty point."),
+            ("page:3", "Pump seals and the pump base plate."),
+        ),
+    ),
+    (
+        Item("D-2", "Team/Field/Pump memo.pdf", "etag-d2"),
+        (("page:1", "The spare pump: its datasheet and its curve."),),
+    ),
+)
+
+
+def _walk(scene: Scene, query: str, mode: str, limit: int) -> list[tuple[str, str]]:
+    served: list[tuple[str, str]] = []
+    cursor = None
+    for _ in range(20):
+        page = _content(scene, query, mode=mode, limit=limit, cursor=cursor)
+        served += [(hit["item_id"], hit["locator"]) for hit in page["hits"]]
+        cursor = page["next_cursor"]
+        if cursor is None:
+            return served
+    raise AssertionError(served)
+
+
+@pytest.mark.parametrize("mode", ["lexical", "hybrid", "semantic"])
+def test_a_walk_drops_the_same_repeats_as_one_long_page(scene: Scene, mode: str) -> None:
+    _first(scene, REPEATED)
+    _index_semantics(scene)
+    whole = _walk(scene, "pump datasheet curve", mode, 30)
+    assert len({locator for item, locator in whole if item == "D-1"} & {"page:1", "page:2"}) == 1
+    for limit in (1, 2):
+        assert _walk(scene, "pump datasheet curve", mode, limit) == whole, (mode, limit)

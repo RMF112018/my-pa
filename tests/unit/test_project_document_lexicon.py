@@ -18,7 +18,7 @@ def _forms(query: str) -> list[set[tuple[str, ...]]]:
 
 
 def test_the_lexicon_is_versioned_and_every_entry_is_lower_case_tokens() -> None:
-    assert LEXICON_VERSION == "pdi-lexicon-v3"
+    assert LEXICON_VERSION == "pdi-lexicon-v4"
     for term in TERMS:
         for form in term.forms:
             assert all(token.isalnum() and token == token.lower() for token in form), form
@@ -168,6 +168,13 @@ def test_a_trade_by_its_tradesperson_or_tab_abbreviation_is_one_trade(
     query: str, form: tuple[str, ...]
 ) -> None:
     assert form in parse_query(query).required[0].forms
+
+
+def test_a_bare_mason_is_a_name_not_the_masonry_trade() -> None:
+    """cc2 RR-5: `Mason` names people and firms; only `mason contractor` is the trade."""
+    assert parse_query("mason").required[0].forms == (("mason",),)
+    assert ("masonry",) in parse_query("mason contractor").required[0].forms
+    assert ("mason", "contractor") in parse_query("masonry").required[0].forms
 
 
 def test_a_possessive_is_the_word_itself() -> None:

@@ -212,6 +212,9 @@ def family_key(drive_id: str, path: str, name: str) -> tuple[str, str, str, str]
 _LEAD_STOP: Final = re.compile(
     r"(?:rev|revision|revised|version)(?:[0-9]{1,3}|[a-z])?\Z|[rv][0-9]+\Z", re.ASCII
 )
+#: A bare revision word, and a label run after it (`_skip`).
+_LEAD_WORD: Final = re.compile(r"(?:rev|revision|revised|version)\Z", re.ASCII)
+_LEAD_LABEL: Final = re.compile(r"(?:[0-9]{1,3}|[a-z])\Z", re.ASCII)
 #: What separates the store's runs: anything but an ASCII letter or digit.
 _LEAD_SPLIT: Final = re.compile(r"[^a-z0-9]+", re.ASCII)
 #: The characters whose `str.lower()` holds an ASCII letter (`İ` gives `i̇`, the
@@ -238,38 +241,54 @@ def _lead(runs: Iterable[str]) -> list[str]:
     return kept
 
 
+def _skip(runs: list[str]) -> list[str]:
+    """`runs` without a leading revision-like run (cc3 addendum): the first run
+    if it is one (`_LEAD_STOP`), and the run after it too when the first is a
+    bare revision word and the second a label (`Rev 3`, `Version B`)."""
+    if not runs or not _LEAD_STOP.match(runs[0]):
+        return runs
+    if _LEAD_WORD.match(runs[0]) and len(runs) > 1 and _LEAD_LABEL.match(runs[1]):
+        return runs[2:]
+    return runs[1:]
+
+
 def name_lead(name: str) -> str:
     """The store's family lead of a file name (`knowledge.pdi_family_lead`).
 
     The name's ASCII letter-or-digit runs (every other character separates,
-    ASCII letters lower-cased) up to the first revision-like run
-    (`_LEAD_STOP`), at most `LEAD_RUNS`, joined by one space; `''` for a name
-    holding a character whose lower case is ASCII (`_LOWER_TO_ASCII`). The
-    revision-family read seeks the current projection by `(drive, folder,
-    lead)` (index `project_document_current_by_family`).
+    ASCII letters lower-cased), without a leading revision-like run
+    (`_skip`: `Rev 3 - Plans.pdf` leads `plans pdf`), up to the next
+    revision-like run (`_LEAD_STOP`), at most `LEAD_RUNS`, joined by one
+    space; `''` for a name holding a character whose lower case is ASCII
+    (`_LOWER_TO_ASCII`). The revision-family read seeks the current projection
+    by `(drive, folder, lead)` (index `project_document_current_by_family`).
     """
     if _LOWER_TO_ASCII.intersection(name):
         return ""
-    return " ".join(_lead(_runs(name)))
+    return " ".join(_lead(_skip(_runs(name))))
 
 
 def family_leads(drive_id: str, path: str, name: str) -> frozenset[str]:
     """Every `name_lead` a member of this name's family can carry.
 
-    A member's name is `A + T + B`: `T` its revision token (ASCII, its first
-    run revision-like) and `A + B` the family stem `family_key` compares
-    (Unicode words, lower-cased). Every character `_tokens` splits on also
-    separates runs, and every other non-ASCII character separates runs too,
-    so the member's runs are the stem's runs (`_runs` of each word) with `T`'s
-    after the first `|A|` of them -- unless it holds a `_LOWER_TO_ASCII`
-    character, whose ASCII case the stem no longer shows (keyed `''`). Its lead
-    is therefore the stem's first `i` runs for some `i` up to `LEAD_RUNS` and
-    the stem's first revision-like run, or `''`: reading all of them reads a
-    superset of the family.
+    A member's name is `A + T + B + E`: `T` its revision token (ASCII, its
+    first run revision-like, a label run after a bare word), `A + B` the
+    family stem `family_key` compares (Unicode words, lower-cased) and `E` the
+    extension. Every character `_tokens` splits on also separates runs, and
+    every other non-ASCII character separates runs too, so the member's runs
+    are the stem's runs `S` (`_runs` of each word) with `T`'s after the first
+    `|A|` of them -- unless it holds a `_LOWER_TO_ASCII` character, whose ASCII
+    case the stem no longer shows (keyed `''`). With `|A| = 0`, `_skip` drops
+    exactly `T` and the lead is `_lead(S + E)`. With `|A| >= 1`, `_skip`
+    decides on `A`'s first runs as on `S`'s (or leaves nothing before `T`), and
+    `T` stops the lead: a prefix of `_lead(_skip(S))`. Reading all of them
+    reads a superset of the family.
     """
-    stem = family_key(drive_id, path, name)[2]
-    longest = _lead(run for word in stem.split(" ") for run in _runs(word))
-    return frozenset(" ".join(longest[:size]) for size in range(len(longest) + 1))
+    _, _, stem, extension = family_key(drive_id, path, name)
+    runs = [run for word in stem.split(" ") for run in _runs(word)]
+    longest = _lead(_skip(runs))
+    leading = " ".join(_lead([*runs, *_runs(extension)]))
+    return frozenset(" ".join(longest[:size]) for size in range(len(longest) + 1)) | {leading}
 
 
 def _superseded_folder(path: str) -> bool:

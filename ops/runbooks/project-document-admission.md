@@ -2135,13 +2135,16 @@ the page warns `revision_state_unavailable`, and one log line
   drive, md5(parent path), md5(knowledge.pdi_family_lead(name)))`; digests, so
   a path of any admitted length indexes). The lead is the name's first ASCII
   letter-or-digit runs (any other character separates; ASCII-only lower case,
-  so the database's locale changes nothing) before the first revision-like run
-  (exactly `rev`, `revision`, `revised` or `version`, alone or joined to a
-  label, or `r`/`v` and digits: `Review`, `Revit` and `Revenue` names keep
-  their leads), at most three; `''` for a name whose leading run is a revision
-  word, or one holding U+0130 or U+212A. A superset key; the exact family is
-  decided in Python. The `''` lead is bounded by the folder only: a folder of
-  thousands of such names is read in full. One statement per call (more only for a folder holding
+  so the database's locale changes nothing), without a leading revision-like
+  run (and the label after a bare revision word: `Rev 3 - Plans.pdf` leads
+  `plans pdf`, `R2 Site Plan.pdf` leads `site plan pdf`), before the next
+  revision-like run (exactly `rev`, `revision`, `revised` or `version`, alone
+  or joined to a label, or `r`/`v` and digits: `Review`, `Revit` and `Revenue`
+  names keep their leads), at most three; `''` for a name holding U+0130 or
+  U+212A, or one whose runs after the skip start with another revision run
+  (`Rev 3 Rev 4 plan.pdf`). A superset key; the exact family is decided in
+  Python. The `''` lead is bounded by the folder only: a folder of thousands
+  of such names is read in full. One statement per call (more only for a folder holding
   more than `REVISION_SIBLINGS` candidates, read in pages), and the same rows
   at 1,000 and 12,000 items with the same hits. Measured (synthetic, 40
   folders, every name with a revision token, 240 text hits): the sibling read

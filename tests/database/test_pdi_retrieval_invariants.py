@@ -438,9 +438,10 @@ def _drawings() -> tuple[Document, ...]:
             for n in range(1, 5)
         ),
         # Names that are not family members: keyed by a lead the family's
-        # members can carry (`riser plan`, or `''` for a leading revision-like
-        # run or a name holding U+0130) and read as candidates, or keyed apart
-        # (cc3 C2-3: `Revit`, `Review` and `Résumé` names have real leads).
+        # members can carry (`riser plan`; `riser plan pdf`, a member's lead
+        # when it leads with its token; `''` for a name holding U+0130) and read
+        # as candidates, or keyed apart (cc3 C2-3: `Revit`, `Review` and
+        # `Résumé` names have real leads; a leading revision run is skipped).
         *(
             (Item(f"C-{n}", f"Team/Field/{name}", f"etag-c{n}"), (("page:1", "Site note."),))
             for n, name in enumerate(
@@ -452,6 +453,7 @@ def _drawings() -> tuple[Document, ...]:
                     "Review comments.pdf",
                     "\u0130stanbul.pdf",
                     "Rev 4 riser.pdf",
+                    "Riser plan.pdf",
                 )
             )
         ),
@@ -513,11 +515,11 @@ def test_a_folder_is_read_in_pages_until_complete(
     states = _states(scene)
     assert (states["W-2"], states["W-1"]) == ("current", "superseded")
     # Five candidates at two per page: the two members, `Riser plan Rev 3.dwg`
-    # (lead `riser plan`, another extension), `Rev 4 riser.pdf` (a leading
-    # revision run) and the name holding U+0130 (both lead `''`). `Riser
-    # sketch.pdf` (`riser sketch pdf`), `Revit export.pdf` (`revit export
-    # pdf`), `Review comments.pdf`, `Résumé.pdf` (`r sum pdf`) and the notes
-    # (`note 1 pdf`, ...) are never read (cc3 C2-3).
+    # (lead `riser plan`, another extension), `Riser plan.pdf` (`riser plan
+    # pdf`) and the name holding U+0130 (`''`). `Rev 4 riser.pdf` (`riser
+    # pdf`), `Riser sketch.pdf` (`riser sketch pdf`), `Revit export.pdf`
+    # (`revit export pdf`), `Review comments.pdf`, `Résumé.pdf` (`r sum pdf`)
+    # and the notes (`note 1 pdf`, ...) are never read (cc3).
     assert calls == [2, 2, 1], calls
 
 
@@ -634,6 +636,22 @@ def test_a_family_judgment_that_raises_serves_unknown_and_warns(
     found = _content(scene, "riser plan")
     assert {hit["revision_state"] for hit in found["hits"]} == {"unknown"}
     assert "revision_state_unavailable" in found["warnings"]
+
+
+def test_a_member_led_by_its_token_joins_its_family(scene: Scene) -> None:
+    """cc3 addendum: `Rev 3 - Riser plan.pdf` is keyed by `riser plan pdf`,
+    not `''`; the family read still finds it and it decides the family."""
+    leading = (
+        (
+            Item("L-3", "Team/Field/Rev 3 - Riser plan.pdf", "etag-l3"),
+            (("page:1", "Site note."),),
+        ),
+    )
+    _first(scene, (*_drawings(), *leading))
+    # `stair` finds the W sheets only: L-3 is read as a sibling, not a hit.
+    states = _states(scene, "stair")
+    assert "L-3" not in states
+    assert (states["W-2"], states["W-1"]) == ("superseded", "superseded"), states
 
 
 # --- cc3 C2-2: an admitted path of any length is indexed -------------------------------

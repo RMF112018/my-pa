@@ -38,6 +38,9 @@ _WORDS: Final = (
     "revit",
     "R101",
     "v2",
+    "R2",
+    "Rev",
+    "7",
     "Version",
     "sheet",
     "Unit",
@@ -69,6 +72,9 @@ _TOKENS: Final = (
     "Revision B",
     "Revised 2",
     "Version 4",
+    "Version B",
+    "Rev 03",
+    "REV. 12",
     "Rev \u0130",
     "Rev \u0131",
     "Rev \u017f",
@@ -79,7 +85,7 @@ _SEPARATORS: Final = (" ", "_", "-", ".", " - ", "\u2013", "  ", "\u00a0")
 _EXTENSIONS: Final = (".pdf", ".PDF", ".dwg", "")
 
 
-def lead_names(count: int = 6000, seed: int = 16) -> list[str]:
+def lead_names(count: int = 8000, seed: int = 16) -> list[str]:
     """Synthetic file names: words around a revision token at any position."""
     pick = random.Random(seed)  # noqa: S311 - a deterministic test corpus
     names: list[str] = []
@@ -87,7 +93,9 @@ def lead_names(count: int = 6000, seed: int = 16) -> list[str]:
         words = [pick.choice(_WORDS) for _ in range(pick.randint(0, 4))]
         shape = pick.random()
         if shape < 0.6:
-            words.insert(pick.randint(0, len(words)), pick.choice(_TOKENS))
+            # cc3 addendum: a third of them lead with the token.
+            at = 0 if shape < 0.2 else pick.randint(0, len(words))
+            words.insert(at, pick.choice(_TOKENS))
         separator = pick.choice(_SEPARATORS)
         stem = separator.join(words)
         if shape >= 0.6 and shape < 0.75 and stem and stem[-1].isdigit():
@@ -116,7 +124,13 @@ def test_a_lead_stops_at_a_revision_like_run_and_keeps_three_runs() -> None:
     assert name_lead("Riser plan Rev 2.pdf") == "riser plan"
     assert name_lead("M-101_R3.pdf") == "m 101"
     assert name_lead("Plan v2 north Rev 3.pdf") == "plan"
-    assert name_lead("Rev 2 Riser plan.pdf") == ""
+    # cc3 addendum: a leading revision run is skipped, not a stop.
+    assert name_lead("Rev 2 Riser plan.pdf") == "riser plan pdf"
+    assert name_lead("Rev 3 - Plans.pdf") == "plans pdf"
+    assert name_lead("R2 Site Plan.pdf") == "site plan pdf"
+    assert name_lead("Version B Plans north.pdf") == "plans north pdf"
+    assert name_lead("Rev 3.pdf") == "pdf"
+    assert name_lead("Rev 3 Rev 4 plan.pdf") == ""
     assert name_lead("Level 3 north riser plan.pdf") == "level 3 north"
     # cc3 C2-3: non-ASCII letters separate runs; the exact stop rule keeps
     # ordinary words that start like a revision word.
@@ -124,15 +138,19 @@ def test_a_lead_stops_at_a_revision_like_run_and_keeps_three_runs() -> None:
     assert name_lead("Review comments 001 Rev 2.pdf") == "review comments 001"
     assert name_lead("Revit export Rev 2.pdf") == "revit export"
     assert name_lead("Revenue plan Rev 2.pdf") == "revenue plan"
-    assert name_lead("Rev3 plan.pdf") == ""
-    assert name_lead("RevC plan.pdf") == ""
+    assert name_lead("Rev3 plan.pdf") == "plan pdf"
+    assert name_lead("RevC plan.pdf") == "plan pdf"
     assert name_lead("K\u212aey Rev 2.pdf") == ""
     assert name_lead("\u0130stanbul Rev 2.pdf") == ""
     assert family_leads("d", "T/F/Riser plan Rev 2.pdf", "Riser plan Rev 2.pdf") == {
         "",
         "riser",
         "riser plan",
+        "riser plan pdf",  # a member led by its token (`Rev 3 Riser plan.pdf`)
     }
+    assert name_lead("Rev 3 Riser plan.pdf") in family_leads(
+        "d", "T/F/Riser plan Rev 2.pdf", "Riser plan Rev 2.pdf"
+    )
 
 
 def test_sheets_of_one_folder_carry_different_leads() -> None:

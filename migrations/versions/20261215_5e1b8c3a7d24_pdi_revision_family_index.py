@@ -13,7 +13,9 @@ The one additive revision of WP-PDI-16, on the head `9c4e2a7f1b3d`
 2. creates `knowledge.pdi_family_lead(text)`, an `IMMUTABLE` SQL function: the
    file name's ASCII letter-or-digit runs (every other character separates
    runs; ASCII letters lower-cased by `translate`, so neither the database's
-   locale nor its collation changes a lead), up to the first revision-like run
+   locale nor its collation changes a lead), without a leading revision-like
+   run (and the label run after a bare revision word: `Rev 3 - Plans.pdf`
+   leads `plans pdf`), up to the next revision-like run
    (exactly a revision word, alone or joined to a label -- `rev`, `rev3`,
    `revc`, `revision`, `version4` -- or `r`/`v` and digits), at most three,
    joined by one space; `''` for a name holding U+0130 or U+212A, the two
@@ -88,12 +90,24 @@ _FUNCTION: Final = r"""
                          OR run ~ '^[rv][0-9]+$')
                    OVER (ORDER BY position) AS stopped,
                  row_number() OVER (ORDER BY position) AS counted
-          FROM unnest(regexp_split_to_array(
-                 translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
-                           'abcdefghijklmnopqrstuvwxyz'),
-                 '[^a-z0-9]+'))
-               WITH ORDINALITY AS runs(run, position)
-          WHERE run <> ''
+          FROM (
+            SELECT array_remove(regexp_split_to_array(
+                     translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+                               'abcdefghijklmnopqrstuvwxyz'),
+                     '[^a-z0-9]+'), '') AS runs
+          ) AS split,
+          LATERAL (
+            SELECT CASE
+              WHEN runs[1] ~ '^(rev|revision|revised|version)([0-9]{1,3}|[a-z])?$'
+                   OR runs[1] ~ '^[rv][0-9]+$'
+              THEN CASE
+                WHEN runs[1] ~ '^(rev|revision|revised|version)$'
+                     AND runs[2] ~ '^([0-9]{1,3}|[a-z])$'
+                THEN 2 ELSE 1 END
+              ELSE 0 END AS skipped
+          ) AS opening,
+          LATERAL unnest(split.runs[opening.skipped + 1:])
+            WITH ORDINALITY AS kept(run, position)
         ) AS lead
         WHERE NOT stopped AND counted <= 3
       ), '') END

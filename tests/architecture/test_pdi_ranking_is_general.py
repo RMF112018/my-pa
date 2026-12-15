@@ -115,6 +115,8 @@ SCOPES: Final = (
                 "_SUFFIX_V",
                 "_LEAD_STOP",
                 "_LEAD_SPLIT",
+                "_LEAD_WORD",
+                "_LEAD_LABEL",
                 "_LOWER_TO_ASCII",
                 "_ASCII_LOWER",
             }
@@ -179,7 +181,7 @@ SCOPES: Final = (
 #: The vocabulary's content (sha256 of its canonical JSON, `_vocabulary`). A
 #: change to the lexicon, the role cues or the query alternates updates this
 #: pin in the same reviewed diff.
-VOCABULARY_DIGEST: Final = "47175566505fcb01b7bb181789e792c3deaeec3259ec5ae59d4dad0141b8564b"
+VOCABULARY_DIGEST: Final = "e968ebf50a7935622f78a8885af2bd07b1bdb4152ec4347f164f5827a1f6b916"
 
 #: Identity fields a hard-coded boost or suppression would read.
 IDENTITY: Final = frozenset(

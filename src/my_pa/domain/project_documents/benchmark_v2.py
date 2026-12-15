@@ -1064,7 +1064,8 @@ def _weakened_bindings(parent: KeyCase, child: KeyCase) -> set[Doc]:
             continue
         stronger = _STRENGTH.get(now.expect or "", 0) >= _STRENGTH.get(before.expect or "", 0)
         kept = _stated(now)
-        if not stronger or any(kept.get(name) != value for name, value in _stated(before).items()):
+        stated = _stated(before).items()
+        if not stronger or any(name not in kept or kept[name] != value for name, value in stated):
             weakened.add(_doc(before))
     return weakened
 

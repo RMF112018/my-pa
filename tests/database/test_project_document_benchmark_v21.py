@@ -386,3 +386,70 @@ def test_the_cli_writes_the_receipt_of_a_refused_amendment(
     assert written["refusal"] == "amendment_invalid:amendment_weakens_binding"
     assert written["parent"]["sha256"] == sha256_of(parent.read_bytes())
     assert written["steps"][-1]["outcome"] == "refused"
+
+
+def test_a_served_ranking_other_than_the_pinned_one_is_a_drift(scene: Scene) -> None:
+    _decided(scene)
+    pins = _pins(scene)
+
+    def other_ranking() -> dict[str, str | None]:
+        return {**pins(), "ranking": "0" * 32}  # stable, but not what the reads rank with
+
+    key = load_key(_bytes(_key_document()))
+    report: dict[str, Any] = run_benchmark_v21(
+        key,
+        open_reads=_open(scene),
+        project_id=scene.project_id,
+        pins=other_ranking,
+        commit=COMMIT,
+        receipt_sha256=None,
+        now=_clock,
+        semantics=FAKE,
+    )
+    assert report["run"]["drift"]["kinds"] == ["ranking_served"]
+    assert report["run"]["drift"]["observation"] == 1
+
+
+def test_the_cli_exits_1_with_the_partial_report_on_drift(
+    scene: Scene,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    _decided(scene)
+    run, database = _cli(scene, monkeypatch, capsys)
+    real = cli.read_only_pins
+
+    def drifting(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        pins = real(*args, **kwargs)
+        calls = {"n": 0}
+
+        def read() -> Any:  # noqa: ANN401
+            calls["n"] += 1
+            found = dict(pins())
+            if calls["n"] > 2:
+                found["associations"] = "f" * 64
+            return found
+
+        return read
+
+    monkeypatch.setattr(cli, "read_only_pins", drifting)
+    key = tmp_path / "key.json"
+    key.write_bytes(_bytes(_key_document()))
+    code, report = run(
+        [
+            "--expectations",
+            str(key),
+            "--project-id",
+            scene.project_id,
+            "--expected-database",
+            database,
+            "--commit",
+            COMMIT,
+            "--receipt",
+            str(tmp_path / "receipt.json"),
+        ]
+    )
+    assert code == 1
+    assert report["aborted"] == "corpus_drift"
+    assert report["qualification"]["qualified"] is False

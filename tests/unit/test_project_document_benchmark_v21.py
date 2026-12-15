@@ -141,15 +141,14 @@ def _hit(item: str = "X", **fields: Any) -> ObservedHit:  # noqa: ANN401
 
 
 def _subject(item: str = "A", locator: str = "page:3", **fields: Any) -> ObservedHit:  # noqa: ANN401
-    return _hit(
-        item,
-        locator=locator,
-        association_class="primary",
-        association_authority="supporting",
-        association_label=None,
-        evidence_role="subject",
-        **fields,
-    )
+    subject: dict[str, Any] = {
+        "locator": locator,
+        "association_class": "primary",
+        "association_authority": "supporting",
+        "association_label": None,
+        "evidence_role": "subject",
+    }
+    return _hit(item, **(subject | fields))
 
 
 def _seen(
@@ -220,6 +219,27 @@ def test_a_v21_key_with_every_new_field_loads() -> None:
     assert key.mode_thresholds == {
         "lexical": {"max_p95_latency_ms": 900.0, "min_document_recall_at_10": 0.5}
     }
+
+
+@pytest.mark.parametrize(
+    "association",
+    [
+        {"drive_id": D, "item_id": "X", "expect": "if_served_must_be", **EXTERNAL},
+        {
+            "drive_id": D,
+            "item_id": "X",
+            "expect": "expected_association",
+            **EXTERNAL,
+            "evidence_role": "reference",
+        },
+    ],
+)
+def test_a_v2_key_has_neither_the_kind_nor_the_assertions(association: dict[str, Any]) -> None:
+    v2 = _key(_case(associations=[association]))
+    v2["schema"] = EXPECTATIONS_SCHEMA_V2
+    with pytest.raises(BenchmarkFormatError) as refused:
+        _load(v2)
+    assert refused.value.code == "association_invalid"
 
 
 def test_a_v2_key_never_takes_a_v21_field() -> None:
@@ -324,7 +344,7 @@ FORMAT_CASES: Final = [
                         "drive_id": D,
                         "item_id": "X",
                         "expect": "must_not_be_controlling",
-                        "evidence_role": "reference",
+                        "source_etag": "e-X",
                     }
                 ]
             )
@@ -940,6 +960,14 @@ def _binding_parent() -> dict[str, Any]:
                     "record_id": RECORD,
                 },
                 _if_served("W", evidence_role="reference"),
+                _if_served(
+                    "V",
+                    association_class="primary",
+                    authority="supporting",
+                    must_label_as=None,
+                    evidence_role="subject",
+                    authority_qualifier=None,
+                ),
             ],
         ),
         required_regressions=[],
@@ -1028,6 +1056,14 @@ def _drop_label(child: dict[str, Any]) -> None:
     _case_of(child)["associations"][1]["must_label_as"] = None
 
 
+def _set_label(child: dict[str, Any]) -> None:
+    _case_of(child)["associations"][2]["must_label_as"] = "primary_supporting"
+
+
+def _drop_null_qualifier(child: dict[str, Any]) -> None:
+    del _case_of(child)["associations"][2]["authority_qualifier"]
+
+
 def _drop_regression(child: dict[str, Any]) -> None:
     child["required_regressions"] = []
 
@@ -1042,6 +1078,8 @@ BINDING_MUTATIONS: Final = [
     ("amendment_weakens_assertion", _must_return_to_if_served),
     ("amendment_weakens_assertion", _must_return_to_never),
     ("amendment_weakens_assertion", _drop_label),
+    ("amendment_weakens_assertion", _set_label),
+    ("amendment_weakens_assertion", _drop_null_qualifier),
 ]
 
 
@@ -1427,3 +1465,139 @@ def test_the_v21_report_keeps_every_v2_field() -> None:
         "denominator_change",
     }
     assert all(v2_row <= set(row) for row in b["cases"])
+
+
+def test_no_runs_prove_nothing() -> None:
+    from my_pa.domain.project_documents.benchmark_v21 import qualify
+
+    key = _load(_full_key())
+    verdict = qualify(key, [], {}, commit="abcdef0", drift=False, readiness=None)
+    assert verdict["qualified"] is False
+    assert verdict["reasons"] == ["no_runs"]
+
+
+def test_a_requalification_never_stands_in_for_a_reclassification() -> None:
+    parent = _key(_case(forbidden=[{"drive_id": D, "item_id": "X", "reason": "another_project"}]))
+    data = _bytes(parent)
+    child = copy.deepcopy(parent)
+    child["amends"] = {"schema": EXPECTATIONS_SCHEMA_V21, "sha256": sha256_of(data)}
+    child["cases"][0]["forbidden"] = []
+    child["cases"][0]["associations"] = [
+        {"drive_id": D, "item_id": "X", "expect": "expected_association", **EXTERNAL}
+    ]
+    child["cases"][0]["expected"] = [_ref("A", "page:3", etag="e-A-2")]  # a binding too
+    decision = DECISION | {
+        "documents": [{"drive_id": D, "item_id": "X"}, {"drive_id": D, "item_id": "A"}]
+    }
+    child["changes"] = [
+        {
+            "case_id": "c1",
+            "change": "owner_requalified",
+            "justification": "s",
+            "acceptance": "s",
+            "owner_decision": decision,
+        }
+    ]
+    with pytest.raises(AmendmentError) as refused:
+        validate_amendment(_load(child), data, SUPPLIED)
+    assert refused.value.code == "amendment_change_mismatch"
+
+
+def test_a_subject_if_served_document_claiming_control_fails() -> None:
+    """Outside a reference class only the if-served branch sees the claim."""
+    key = _if_served_key(
+        association_class="primary",
+        authority="supporting",
+        must_label_as=None,
+        evidence_role="subject",
+    )
+    run, extras = _score(key, _seen(_subject(), _subject("X")))
+    assert not any(run.violations.values())
+    run, extras = _score(key, _seen(_subject(), _subject("X", association_authority="controlling")))
+    assert extras.assertions["controlling"] == (1, 1)
+    assert run.violations["authority_violation"] == 1
+
+
+def test_a_must_return_reference_used_as_subject_is_an_authority_breach() -> None:
+    key = _load(
+        _key(
+            _case(
+                surface="context",
+                associations=[
+                    {
+                        "drive_id": D,
+                        "item_id": "X",
+                        "expect": "expected_association",
+                        **EXTERNAL,
+                        "evidence_role": "reference",
+                    }
+                ],
+            )
+        )
+    )
+    run, extras = _score(key, _seen(_subject(listed="cited"), _hit(listed="cited")))
+    assert extras.assertions["subject_use"] == (1, 1)
+    assert run.violations["authority_violation"] == 1
+
+
+def test_a_search_hit_is_credited_only_in_the_role_it_was_served_with() -> None:
+    key = _streams_key()
+    as_reference = _subject(evidence_role="reference")  # A, served as if a reference
+    as_subject = _hit("S", evidence_role="subject")  # S, served as subject evidence
+    _, extras = _score(key, _seen(as_reference, _hit("R"), as_subject))
+    assert extras.subject.recall(10) == 0.0
+    assert extras.reference.found_at_10 == frozenset({(D, "R", "e-R", "page:1")})
+
+
+def test_a_binding_is_credited_only_at_its_version_and_as_expected() -> None:
+    key = _streams_key()
+    stale = _subject(source_etag="e-A-old")
+    unlabelled = _hit("R", association_label=None)
+    _, extras = _score(key, _seen(stale, unlabelled, _hit("S")))
+    assert extras.subject.recall(10) == 0.0  # A served at another version
+    assert extras.reference.found_at_10 == frozenset({(D, "S", None, None)})  # R unlabelled
+
+
+def test_a_mode_failing_a_threshold_or_its_gates_is_unqualified() -> None:
+    key = _moded_key(semantic={"max_p95_latency_ms": 50})
+    slow = _seen(_subject("A2"), case_id="c2", latency_ms=99.0)
+    assert (
+        _report(key, _good(key, c2=slow))["qualification"]["modes"]["semantic"]["status"]
+        == "unqualified"
+    )
+    leaking = _seen(_subject("A2"), _hit("Q", association_authority="controlling"), case_id="c2")
+    block = _report(key, _good(key, c2=leaking))["qualification"]["modes"]["semantic"]
+    assert block["failed_thresholds"] == [] and block["genuine_gates_pass"] is False
+    assert block["status"] == "unqualified"
+
+
+def test_a_threshold_without_evidence_is_missed() -> None:
+    document = _full_key(mode_thresholds={"semantic": {"min_passage_recall_at_10": 0.1}})
+    document["cases"][2]["modes"] = ["lexical", "semantic"]
+    document["cases"][2]["expected"] = [_ref("A2")]  # no locator: no passage recall
+    key = _load(document)
+    block = _report(key, _good(key))["qualification"]["modes"]["semantic"]
+    assert block["genuine_runs"] == 1 and block["passage_recall_at_10"] is None
+    assert block["failed_thresholds"] == ["min_passage_recall_at_10"]
+
+
+def test_a_requalified_case_is_its_own_cohort_in_the_report() -> None:
+    key, parent = _amend(_change_etag, "owner_requalified", owner_decision=DECISION)
+    denominator = validate_amendment(key, parent, SUPPLIED)
+    scored = [_score(key, _seen(_subject()))]
+    report = summarize_v21(
+        key, scored, {}, run_record=RECORD_OK, denominator=denominator, owner_evidence=SUPPLIED
+    )
+    assert report["cases"][0]["cohort"] == "owner_requalified"
+    assert report["cohorts"]["owner_requalified"]["runs"] == 1
+    assert report["cohorts"]["amended"]["runs"] == 0
+    assert [e["case_id"] for e in report["expectations"]["owner_requalified"]] == ["c1"]
+    assert report["expectations"]["owner_requalified"][0]["evidence_verified"] is True
+    assert report["expectations"]["owner_reclassified"] == []
+
+
+def test_inherited_bindings_count_one_run_per_case() -> None:
+    _, b, _ = _cohort_setup()
+    comparison = _compare(b, copy.deepcopy(b))
+    assert comparison["denominators"]["inherited_bindings"] == 5  # declared, not 6
+    assert comparison["denominators"]["inherited_cases"] == 3

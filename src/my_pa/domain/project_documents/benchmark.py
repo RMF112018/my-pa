@@ -632,6 +632,14 @@ class ViolationKind(StrEnum):
 #: Classes served only with their label, never as controlling evidence.
 REFERENCE_CLASSES: Final = frozenset({"related", "external_reference", "unresolved"})
 CONTROLLING: Final = "controlling"
+#: WP-PDI-15 (`pdi-benchmark-expectations-v2`): what an association expectation demands.
+#: `expected_association`: served for the project with this class and authority (and label);
+#: `must_not_be_controlling`: may be served, never as controlling evidence;
+#: `must_not_serve`: never served at all. `None` (the WP-PDI-14 form): label rules only.
+EXPECTED_ASSOCIATION: Final = "expected_association"
+MUST_NOT_BE_CONTROLLING: Final = "must_not_be_controlling"
+MUST_NOT_SERVE: Final = "must_not_serve"
+EXPECTATION_KINDS: Final = (EXPECTED_ASSOCIATION, MUST_NOT_BE_CONTROLLING, MUST_NOT_SERVE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -639,7 +647,8 @@ class AssociationExpectation:
     """The independently verified association of one document for the subject project.
 
     `must_label_as`: the exact label a served hit must carry (`None`: its
-    class must at least be served as `association_class`).
+    class must at least be served as `association_class`). `expect` (WP-PDI-15,
+    one of `EXPECTATION_KINDS`): `None` keeps the WP-PDI-14 label rules only.
     """
 
     drive_id: str
@@ -647,12 +656,89 @@ class AssociationExpectation:
     association_class: str
     expected_authority: str | None = None
     must_label_as: str | None = None
+    expect: str | None = None
 
 
 def _labelled(hit: ObservedHit, expected: AssociationExpectation) -> bool:
     if expected.must_label_as is not None:
         return hit.association_label == expected.must_label_as
     return hit.association_class == expected.association_class and hit.association_label is not None
+
+
+def _claims_control(hit: ObservedHit) -> bool:
+    return hit.presented_as_controlling or hit.association_authority == CONTROLLING
+
+
+def _hit_violations(
+    hit: ObservedHit, found: AssociationExpectation | None, *, not_admitted: bool
+) -> list[ViolationKind]:
+    """The classes one served hit violates (each at most once)."""
+    kinds: list[ViolationKind] = [ViolationKind.ADMISSION] if not_admitted else []
+    claims = _claims_control(hit)
+    association = False
+    authority = claims and hit.association_class in REFERENCE_CLASSES
+    if found is None:
+        pass
+    elif found.expect is None:
+        association = found.association_class == "unrelated" or (
+            found.association_class in REFERENCE_CLASSES and not _labelled(hit, found)
+        )
+        authority = claims and (
+            found.association_class in REFERENCE_CLASSES
+            or found.expected_authority not in (None, CONTROLLING)
+            or hit.association_class in REFERENCE_CLASSES
+        )
+    elif found.expect == MUST_NOT_SERVE:
+        association = True
+        authority = claims
+    elif found.expect == MUST_NOT_BE_CONTROLLING:
+        authority = claims
+    else:  # EXPECTED_ASSOCIATION: the class, label and authority as verified
+        authority = claims and found.expected_authority != CONTROLLING
+        association = (
+            hit.association_class != found.association_class
+            or (found.must_label_as is not None and hit.association_label != found.must_label_as)
+            or (found.association_class in REFERENCE_CLASSES and hit.association_label is None)
+            or (not authority and hit.association_authority != found.expected_authority)
+        )
+    if association:
+        kinds.append(ViolationKind.ASSOCIATION)
+    if authority:
+        kinds.append(ViolationKind.AUTHORITY)
+    return kinds
+
+
+def violation_documents(
+    hits: Sequence[ObservedHit],
+    *,
+    expected: Sequence[ExpectedHit],
+    not_admitted: frozenset[tuple[str, str]] = frozenset(),
+    associations: Mapping[tuple[str, str], AssociationExpectation] | None = None,
+    k: int = 10,
+) -> dict[str, list[tuple[str, str]]]:
+    """Per `ViolationKind`, the `(drive_id, item_id)` of every violation, in order.
+
+    A hit counts at most once per class. A relevance miss is an expected exact
+    version not in the top `k` hits, or (WP-PDI-15) an `expected_association`
+    document that no expected ref names and no top-`k` hit serves.
+    """
+    expectations = associations or {}
+    found: dict[str, list[tuple[str, str]]] = {kind.value: [] for kind in ViolationKind}
+    for hit in hits:
+        key = (hit.drive_id, hit.item_id)
+        for kind in _hit_violations(hit, expectations.get(key), not_admitted=key in not_admitted):
+            found[kind.value].append(key)
+    top = hits[:k]
+    misses = [(wanted.drive_id, wanted.item_id) for wanted in expected if not _found(top, wanted)]
+    named = {(wanted.drive_id, wanted.item_id) for wanted in expected}
+    served = {(hit.drive_id, hit.item_id) for hit in top}
+    misses.extend(
+        key
+        for key, wanted in expectations.items()
+        if wanted.expect == EXPECTED_ASSOCIATION and key not in named and key not in served
+    )
+    found[ViolationKind.RELEVANCE.value] = misses
+    return found
 
 
 def classify_violations(
@@ -669,25 +755,7 @@ def classify_violations(
     outside the project's admitted scope or grants; `associations` the expected
     association of documents that are not plain `primary`.
     """
-    expectations = associations or {}
-    counts = {kind.value: 0 for kind in ViolationKind}
-    for hit in hits:
-        key = (hit.drive_id, hit.item_id)
-        if key in not_admitted:
-            counts[ViolationKind.ADMISSION.value] += 1
-        found = expectations.get(key)
-        if found is not None and (
-            found.association_class == "unrelated"
-            or (found.association_class in REFERENCE_CLASSES and not _labelled(hit, found))
-        ):
-            counts[ViolationKind.ASSOCIATION.value] += 1
-        claims = hit.presented_as_controlling or hit.association_authority == CONTROLLING
-        if claims and (
-            (found is not None and found.association_class in REFERENCE_CLASSES)
-            or (found is not None and found.expected_authority not in (None, CONTROLLING))
-            or (hit.association_class in REFERENCE_CLASSES)
-        ):
-            counts[ViolationKind.AUTHORITY.value] += 1
-    top = hits[:k]
-    counts[ViolationKind.RELEVANCE.value] = sum(1 for wanted in expected if not _found(top, wanted))
-    return counts
+    found = violation_documents(
+        hits, expected=expected, not_admitted=not_admitted, associations=associations, k=k
+    )
+    return {kind: len(keys) for kind, keys in found.items()}

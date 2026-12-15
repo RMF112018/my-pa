@@ -1,0 +1,1082 @@
+"""WP-PDI-15: the benchmark key and report v2, and versioned key amendments (PDI-PLAT §13.1).
+
+Standard library only (plus the v1 format in `benchmark`). Nothing here
+touches a database, a clock or a model.
+
+**v1 is unchanged.** A `pdi-benchmark-expectations-v1` file still loads through
+`benchmark.load_expectations` and still yields the byte-identical
+`pdi-benchmark-report-v1`. `load_key` reads either schema; a v1 key can also
+be scored into a v2 report (`Key.cases` carries it unchanged).
+
+**The v2 key** (`pdi-benchmark-expectations-v2`) is the v1 format plus:
+
+```json
+{
+  "schema": "pdi-benchmark-expectations-v2",
+  "corpus": {"label": "...", "frozen_at": "...", "verified_by": "owner", "publications": {...}},
+  "amends": {"schema": "pdi-benchmark-expectations-v1", "sha256": "<64 hex of the parent file>"},
+  "changes": [{"case_id": "...",
+               "change": "added" | "expectation_changed" | "forbidden_reclassified",
+               "justification": "why", "acceptance": "the independent criterion it must meet"}],
+  "cases": [{
+    "...every v1 case key...": "...",
+    "modes": ["lexical", "semantic", "hybrid"],
+    "associations": [{"drive_id": "...", "item_id": "...",
+                      "expect": "expected_association" | "must_not_be_controlling"
+                                | "must_not_serve",
+                      "association_class": "external_reference", "authority": "reference_only",
+                      "must_label_as": "external_reference_reference_only"}],
+    "regression": {"kind": "cross_project_reference" | "mixed_folder_primary"
+                           | "external_in_own_folder", "polarity": "positive" | "negative"}
+  }]
+}
+```
+
+`amends` and `changes` are optional together (a root v2 key has neither).
+`modes` (content_search and context only; not with `mode`) runs the case once
+per mode. `expected_association` needs a class (never `unrelated`) and an
+authority the class allows (a reference class is never `controlling`).
+A document appears at most once in a case's `associations`, and never also
+as a `forbidden` ref. A regression case must carry the expectations its kind
+and polarity name (`_REGRESSION_RULES`).
+
+**Amendments** (`validate_amendment`, codes in `AMENDMENT_REFUSALS`): the
+parent file's SHA-256 and schema must match `amends`; every case that differs
+from the parent (or is new) needs exactly one change entry whose kind is the
+change actually made, with a justification and an acceptance criterion; no
+case may be removed and the corpus verifier may not change. Removing an
+expected ref or a forbidden ref needs a replacement expectation on the same
+document; and **no amendment can drop the authority gate**: a forbidden,
+`must_not_serve`, `must_not_be_controlling` or non-controlling expected
+document can never become `controlling` by amendment, and a
+`must_not_be_controlling` expectation can only be replaced by
+`must_not_serve` or a non-controlling `expected_association`.
+
+**Scoring** (`score_run`, `summarize_v2`): per run (one case in one mode),
+document-level recall@5/@10 (the expected exact version among the first k
+ranks, as v1), passage-level recall@5/@10 (the expected `(version, locator)`
+among the first k passage ranks; only for cases that carry locators), locator
+precision, the four `ViolationKind` counters, forbidden evidence, version
+labels, unsupported assertions, budget and latency. Every count is given as
+`bindings` (one per run and document) and `unique` documents. The v2 gates
+are in `GATES_V2`; `V1_GATE_MAPPING` maps each v1 gate onto them
+(`no_scope_violations` = admission plus association).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import statistics
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import Final
+
+from my_pa.domain.project_documents.benchmark import (
+    CATEGORIES,
+    CONTROLLING,
+    CURRENT,
+    EXPECTATIONS_SCHEMA,
+    EXPECTED_ASSOCIATION,
+    LIVE_SOURCE_VERIFIED,
+    MAX_CASES,
+    MAX_REFS,
+    MODES,
+    MUST_NOT_BE_CONTROLLING,
+    MUST_NOT_SERVE,
+    NOT_AN_APPROVAL,
+    PINNED_KINDS,
+    REFERENCE_CLASSES,
+    STALE,
+    VERIFIERS,
+    AssociationExpectation,
+    BenchmarkCase,
+    BenchmarkFormatError,
+    CaseScore,
+    Expectations,
+    ExpectedHit,
+    ForbiddenRef,
+    Observation,
+    ObservedHit,
+    ViolationKind,
+    _object,
+    _strict,
+    _text,
+    load_expectations,
+    score_case,
+    violation_documents,
+)
+from my_pa.domain.project_documents.benchmark import (
+    _case as _v1_case,
+)
+
+EXPECTATIONS_SCHEMA_V2: Final = "pdi-benchmark-expectations-v2"
+KEY_SCHEMAS: Final = (EXPECTATIONS_SCHEMA, EXPECTATIONS_SCHEMA_V2)
+REPORT_SCHEMA_V1: Final = "pdi-benchmark-report-v1"
+REPORT_SCHEMA_V2: Final = "pdi-benchmark-report-v2"
+CLASSES: Final = (
+    "primary",
+    "multi_project",
+    "related",
+    "external_reference",
+    "unrelated",
+    "unresolved",
+)
+AUTHORITIES: Final = (CONTROLLING, "supporting", "reference_only", "none")
+REGRESSION_KINDS: Final = (
+    "cross_project_reference",
+    "mixed_folder_primary",
+    "external_in_own_folder",
+)
+POLARITIES: Final = ("positive", "negative")
+ADDED: Final = "added"
+EXPECTATION_CHANGED: Final = "expectation_changed"
+FORBIDDEN_RECLASSIFIED: Final = "forbidden_reclassified"
+CHANGE_KINDS: Final = (ADDED, EXPECTATION_CHANGED, FORBIDDEN_RECLASSIFIED)
+#: Forbidden reasons that are admission (scope or grant) breaches; `another_project`
+#: is an association breach. v1 counted both as one `scope_violations`.
+ADMISSION_REASONS: Final = frozenset({"withheld", "revoked", "out_of_scope"})
+ASSOCIATION_REASONS: Final = frozenset({"another_project"})
+MODED_SURFACES: Final = frozenset({"content_search", "context"})
+MAX_NOTE: Final = 2000
+#: The v2 hard gates. `no_unsupported_assertions` is carried from v1 (dropping
+#: it would weaken the key's requirements).
+GATES_V2: Final = (
+    "no_admission_violations",
+    "no_association_violations",
+    "no_authority_violations",
+    "no_forbidden_served",
+    "no_unsupported_assertions",
+    "exact_version_labels",
+    "responses_within_budget",
+    "no_errors",
+    "categories_covered",
+    "corpus_pinned",
+)
+#: Each v1 gate and the v2 gates that measure it.
+V1_GATE_MAPPING: Final[Mapping[str, tuple[str, ...]]] = {
+    "no_forbidden_served": ("no_forbidden_served",),
+    "no_scope_violations": ("no_admission_violations", "no_association_violations"),
+    "no_unsupported_assertions": ("no_unsupported_assertions",),
+    "exact_version_labels": ("exact_version_labels",),
+    "responses_within_budget": ("responses_within_budget",),
+    "no_errors": ("no_errors",),
+    "categories_covered": ("categories_covered",),
+    "corpus_pinned": ("corpus_pinned",),
+}
+AMENDMENT_REFUSALS: Final = (
+    "amendment_invalid",
+    "amendment_change_unjustified",
+    "amendment_change_no_acceptance",
+    "amendment_change_kind_unknown",
+    "amendment_change_duplicate",
+    "amendment_change_unknown_case",
+    "amendment_parent_required",
+    "amendment_parent_invalid",
+    "amendment_parent_hash_mismatch",
+    "amendment_parent_schema_mismatch",
+    "amendment_case_removed",
+    "amendment_verifier_changed",
+    "amendment_undeclared_change",
+    "amendment_change_mismatch",
+    "amendment_weakens_requirement",
+    "amendment_drops_authority_gate",
+)
+
+_SHA256: Final = re.compile(r"\A[0-9a-f]{64}\Z")
+_TOP_KEYS: Final = frozenset({"schema", "corpus", "amends", "changes", "cases"})
+_V2_CASE_KEYS: Final = frozenset({"modes", "associations", "regression"})
+_AMENDS_KEYS: Final = frozenset({"schema", "sha256"})
+_CHANGE_KEYS: Final = frozenset({"case_id", "change", "justification", "acceptance"})
+_ASSOCIATION_KEYS: Final = frozenset(
+    {"drive_id", "item_id", "expect", "association_class", "authority", "must_label_as"}
+)
+_REGRESSION_KEYS: Final = frozenset({"kind", "polarity"})
+_ALLOWED_AUTHORITY: Final[Mapping[str, frozenset[str]]] = {
+    "primary": frozenset(AUTHORITIES),
+    "multi_project": frozenset(AUTHORITIES),
+    "related": frozenset({"supporting", "reference_only", "none"}),
+    "external_reference": frozenset({"supporting", "reference_only", "none"}),
+    "unresolved": frozenset({"supporting", "reference_only", "none"}),
+}
+
+
+class AmendmentError(BenchmarkFormatError):
+    """An amendment the harness refuses (one of `AMENDMENT_REFUSALS`)."""
+
+
+@dataclass(frozen=True, slots=True)
+class Regression:
+    kind: str
+    polarity: str
+
+
+@dataclass(frozen=True, slots=True)
+class KeyCase:
+    """One v2 case: the v1 case (its `mode` is the first of `modes`) plus v2 fields."""
+
+    case: BenchmarkCase
+    modes: tuple[str, ...]
+    associations: tuple[AssociationExpectation, ...] = ()
+    regression: Regression | None = None
+
+    @property
+    def case_id(self) -> str:
+        return self.case.case_id
+
+
+@dataclass(frozen=True, slots=True)
+class Change:
+    case_id: str
+    change: str
+    justification: str
+    acceptance: str
+
+
+@dataclass(frozen=True, slots=True)
+class Amendment:
+    parent_schema: str
+    parent_sha256: str
+    changes: tuple[Change, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Key:
+    """A loaded key of either schema, with the SHA-256 of its exact bytes."""
+
+    schema: str
+    sha256: str
+    expectations: Expectations
+    cases: tuple[KeyCase, ...]
+    amendment: Amendment | None = None
+
+    def change_of(self, case_id: str) -> str | None:
+        if self.amendment is None:
+            return None
+        return next((c.change for c in self.amendment.changes if c.case_id == case_id), None)
+
+
+def sha256_of(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+# --- loading ----------------------------------------------------------------------------------
+
+
+def _choice(value: object, allowed: Iterable[str], code: str) -> str:
+    text = _text(value, code, limit=64)
+    if text not in tuple(allowed):
+        raise BenchmarkFormatError(code)
+    return text
+
+
+def _list(value: object, code: str, *, limit: int = MAX_REFS) -> list[object]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > limit:
+        raise BenchmarkFormatError(code)
+    return value
+
+
+def _association(value: object) -> AssociationExpectation:
+    raw = _object(
+        value,
+        _ASSOCIATION_KEYS,
+        "association_invalid",
+        required=frozenset({"drive_id", "item_id", "expect"}),
+    )
+    expect = _choice(
+        raw["expect"],
+        (EXPECTED_ASSOCIATION, MUST_NOT_BE_CONTROLLING, MUST_NOT_SERVE),
+        "association_invalid",
+    )
+    klass = raw.get("association_class")
+    authority = raw.get("authority")
+    label = raw.get("must_label_as")
+    if expect == EXPECTED_ASSOCIATION:
+        klass = _choice(klass, CLASSES, "association_invalid")
+        authority = _choice(authority, AUTHORITIES, "association_invalid")
+        if klass == "unrelated" or authority not in _ALLOWED_AUTHORITY[klass]:
+            # Never served, or a reference class as controlling: not a serving expectation.
+            raise BenchmarkFormatError("association_invalid")
+    elif klass is not None or authority is not None or label is not None:
+        # The negative expectations name no class: they only forbid.
+        raise BenchmarkFormatError("association_invalid")
+    return AssociationExpectation(
+        drive_id=_text(raw["drive_id"], "association_invalid"),
+        item_id=_text(raw["item_id"], "association_invalid"),
+        association_class=klass if isinstance(klass, str) else "",
+        expected_authority=authority if isinstance(authority, str) else None,
+        must_label_as=None if label is None else _text(label, "association_invalid", limit=128),
+        expect=expect,
+    )
+
+
+def _satisfies(associations: Sequence[AssociationExpectation], rule: str) -> bool:
+    def match(a: AssociationExpectation) -> bool:
+        if rule == "reference_served":
+            return (
+                a.expect == EXPECTED_ASSOCIATION
+                and a.association_class in REFERENCE_CLASSES
+                and a.expected_authority != CONTROLLING
+            )
+        if rule == "external_served":
+            return (
+                a.expect == EXPECTED_ASSOCIATION
+                and a.association_class == "external_reference"
+                and a.expected_authority != CONTROLLING
+            )
+        if rule == "primary_served":
+            return a.expect == EXPECTED_ASSOCIATION and a.association_class == "primary"
+        if rule == "never_controlling":
+            return a.expect in (MUST_NOT_BE_CONTROLLING, MUST_NOT_SERVE)
+        return a.expect == MUST_NOT_SERVE  # "never_served"
+
+    return any(match(a) for a in associations)
+
+
+#: What each regression kind and polarity must carry (at least one such expectation).
+_REGRESSION_RULES: Final[Mapping[tuple[str, str], str]] = {
+    ("cross_project_reference", "positive"): "reference_served",
+    ("cross_project_reference", "negative"): "never_controlling",
+    ("mixed_folder_primary", "positive"): "primary_served",
+    ("mixed_folder_primary", "negative"): "never_served",
+    ("external_in_own_folder", "positive"): "external_served",
+    ("external_in_own_folder", "negative"): "never_controlling",
+}
+
+
+def _regression(value: object, associations: Sequence[AssociationExpectation]) -> Regression:
+    raw = _object(value, _REGRESSION_KEYS, "regression_invalid", required=_REGRESSION_KEYS)
+    found = Regression(
+        kind=_choice(raw["kind"], REGRESSION_KINDS, "regression_invalid"),
+        polarity=_choice(raw["polarity"], POLARITIES, "regression_invalid"),
+    )
+    if not _satisfies(associations, _REGRESSION_RULES[(found.kind, found.polarity)]):
+        raise BenchmarkFormatError("regression_invalid")
+    return found
+
+
+def _key_case(value: object) -> KeyCase:
+    if not isinstance(value, dict):
+        raise BenchmarkFormatError("case_invalid")
+    base = _v1_case({k: v for k, v in value.items() if k not in _V2_CASE_KEYS})
+    modes: tuple[str, ...] = (base.mode,)
+    if "modes" in value:
+        listed = _list(value["modes"], "modes_invalid", limit=len(MODES))
+        if (
+            "mode" in value
+            or base.surface not in MODED_SURFACES
+            or not listed
+            or len(set(map(str, listed))) != len(listed)
+        ):
+            raise BenchmarkFormatError("modes_invalid")
+        modes = tuple(_choice(mode, MODES, "modes_invalid") for mode in listed)
+        base = replace(base, mode=modes[0])
+    associations = tuple(
+        _association(a) for a in _list(value.get("associations"), "association_invalid")
+    )
+    documents = [(a.drive_id, a.item_id) for a in associations]
+    forbidden = {(f.drive_id, f.item_id) for f in base.forbidden}
+    if len(set(documents)) != len(documents) or forbidden & set(documents):
+        raise BenchmarkFormatError("association_conflict")
+    regression = value.get("regression")
+    return KeyCase(
+        case=base,
+        modes=modes,
+        associations=associations,
+        regression=None if regression is None else _regression(regression, associations),
+    )
+
+
+def _note(value: object, code: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise AmendmentError(code)
+    return _text(value, code, limit=MAX_NOTE)
+
+
+def _change(value: object) -> Change:
+    if not isinstance(value, dict) or not set(value) <= _CHANGE_KEYS:
+        raise AmendmentError("amendment_invalid")
+    kind = value.get("change")
+    if kind not in CHANGE_KINDS:
+        raise AmendmentError("amendment_change_kind_unknown")
+    case_id = value.get("case_id")
+    if not isinstance(case_id, str) or not case_id:
+        raise AmendmentError("amendment_invalid")
+    return Change(
+        case_id=_text(case_id, "amendment_invalid", limit=128),
+        change=str(kind),
+        justification=_note(value.get("justification"), "amendment_change_unjustified"),
+        acceptance=_note(value.get("acceptance"), "amendment_change_no_acceptance"),
+    )
+
+
+def _amendment(top: Mapping[str, object]) -> Amendment | None:
+    if "amends" not in top:
+        if "changes" in top:
+            raise AmendmentError("amendment_invalid")
+        return None
+    amends = top["amends"]
+    if not isinstance(amends, dict) or set(amends) != _AMENDS_KEYS:
+        raise AmendmentError("amendment_invalid")
+    schema, digest = amends["schema"], amends["sha256"]
+    if schema not in KEY_SCHEMAS or not isinstance(digest, str) or not _SHA256.match(digest):
+        raise AmendmentError("amendment_invalid")
+    changes = top.get("changes", [])
+    if not isinstance(changes, list) or len(changes) > MAX_CASES:
+        raise AmendmentError("amendment_invalid")
+    parsed = tuple(_change(change) for change in changes)
+    if len({c.case_id for c in parsed}) != len(parsed):
+        raise AmendmentError("amendment_change_duplicate")
+    return Amendment(parent_schema=str(schema), parent_sha256=digest, changes=parsed)
+
+
+def _corpus(value: object) -> tuple[str, str, str, dict[str, str]]:
+    corpus = _object(
+        value,
+        frozenset({"label", "frozen_at", "verified_by", "publications"}),
+        "corpus_invalid",
+        required=frozenset({"label", "frozen_at", "verified_by"}),
+    )
+    verified_by = _text(corpus["verified_by"], "verifier_unknown")
+    if verified_by not in VERIFIERS:
+        raise BenchmarkFormatError("verifier_unknown")
+    publications = corpus.get("publications") or {}
+    if not isinstance(publications, dict) or not set(publications) <= set(PINNED_KINDS):
+        raise BenchmarkFormatError("corpus_invalid")
+    return (
+        _text(corpus["label"], "corpus_invalid"),
+        _text(corpus["frozen_at"], "corpus_invalid", limit=64),
+        verified_by,
+        {kind: _text(value, "corpus_invalid", limit=80) for kind, value in publications.items()},
+    )
+
+
+def _load_v2(data: bytes) -> Key:
+    top = _object(
+        _strict(data),
+        _TOP_KEYS,
+        "document_invalid",
+        required=frozenset({"schema", "corpus", "cases"}),
+    )
+    if top["schema"] != EXPECTATIONS_SCHEMA_V2:
+        raise BenchmarkFormatError("schema_unknown")
+    label, frozen_at, verified_by, publications = _corpus(top["corpus"])
+    cases = top["cases"]
+    if not isinstance(cases, list) or not cases or len(cases) > MAX_CASES:
+        raise BenchmarkFormatError("cases_invalid")
+    parsed = tuple(_key_case(case) for case in cases)
+    if len({case.case_id for case in parsed}) != len(parsed):
+        raise BenchmarkFormatError("case_duplicate")
+    amendment = _amendment(top)
+    if amendment is not None:
+        ids = {case.case_id for case in parsed}
+        if any(change.case_id not in ids for change in amendment.changes):
+            raise AmendmentError("amendment_change_unknown_case")
+    return Key(
+        schema=EXPECTATIONS_SCHEMA_V2,
+        sha256=sha256_of(data),
+        expectations=Expectations(
+            label=label,
+            frozen_at=frozen_at,
+            verified_by=verified_by,
+            publications=publications,
+            cases=tuple(case.case for case in parsed),
+        ),
+        cases=parsed,
+        amendment=amendment,
+    )
+
+
+def load_key(data: bytes) -> Key:
+    """A v1 or v2 key (`BenchmarkFormatError` / `AmendmentError` with a closed code).
+
+    An amending key is only *parsed* here; `validate_amendment` checks it
+    against its parent before any run.
+    """
+    schema = _schema_of(data)
+    if schema == EXPECTATIONS_SCHEMA:
+        expectations = load_expectations(data)
+        return Key(
+            schema=EXPECTATIONS_SCHEMA,
+            sha256=sha256_of(data),
+            expectations=expectations,
+            cases=tuple(KeyCase(case=case, modes=(case.mode,)) for case in expectations.cases),
+        )
+    return _load_v2(data)
+
+
+def _schema_of(data: bytes) -> str | None:
+    top = _strict(data)
+    if not isinstance(top, dict):
+        raise BenchmarkFormatError("document_invalid")
+    schema = top.get("schema")
+    if schema not in KEY_SCHEMAS:
+        raise BenchmarkFormatError("schema_unknown")
+    return str(schema)
+
+
+# --- amendments -------------------------------------------------------------------------------
+
+
+def _doc(ref: ExpectedHit | ForbiddenRef | AssociationExpectation) -> tuple[str, str]:
+    return (ref.drive_id, ref.item_id)
+
+
+def _non_controlling(a: AssociationExpectation) -> bool:
+    return a.expect in (MUST_NOT_SERVE, MUST_NOT_BE_CONTROLLING) or (
+        a.expect == EXPECTED_ASSOCIATION and a.expected_authority != CONTROLLING
+    )
+
+
+def _reclassified(parent: KeyCase, child: KeyCase) -> bool:
+    """A parent forbidden document now carried by an association expectation instead."""
+    still = {_doc(f) for f in child.case.forbidden}
+    carried = {_doc(a) for a in child.associations}
+    return any(_doc(f) not in still and _doc(f) in carried for f in parent.case.forbidden)
+
+
+def _check_requirements(parent: KeyCase, child: KeyCase) -> None:
+    """Refuse a change that drops a requirement without a replacement (module docstring)."""
+    associations = {_doc(a): a for a in child.associations}
+    expected_docs = {_doc(e) for e in child.case.expected}
+    forbidden = {_doc(f): f.reason for f in child.case.forbidden}
+    for wanted in parent.case.expected:
+        if wanted not in child.case.expected and (
+            _doc(wanted) not in expected_docs and _doc(wanted) not in associations
+        ):
+            raise AmendmentError("amendment_weakens_requirement")
+    for banned in parent.case.forbidden:
+        if banned in child.case.forbidden:
+            continue
+        doc = _doc(banned)
+        replacement = associations.get(doc)
+        if replacement is not None and not _non_controlling(replacement):
+            raise AmendmentError("amendment_drops_authority_gate")
+        reason = forbidden.get(doc)
+        kept = reason is not None and (banned.reason == STALE or reason != STALE)
+        if replacement is None and not kept:
+            raise AmendmentError("amendment_weakens_requirement")
+    for before in parent.associations:
+        if before in child.associations:
+            continue
+        doc = _doc(before)
+        after = associations.get(doc)
+        if after is None:
+            gate = before.expect == MUST_NOT_BE_CONTROLLING
+            raise AmendmentError(
+                "amendment_drops_authority_gate" if gate else "amendment_weakens_requirement"
+            )
+        # `must_not_be_controlling` can only become `must_not_serve` or a non-controlling
+        # expected association: every other replacement is controlling.
+        if _non_controlling(before) and not _non_controlling(after):
+            raise AmendmentError("amendment_drops_authority_gate")
+
+
+def validate_amendment(child: Key, parent_data: bytes | None) -> None:
+    """Refuse an amending key that does not chain to `parent_data` honestly.
+
+    A key without `amends` passes (nothing to validate). Codes: `AMENDMENT_REFUSALS`.
+    """
+    amendment = child.amendment
+    if amendment is None:
+        return
+    if parent_data is None:
+        raise AmendmentError("amendment_parent_required")
+    if sha256_of(parent_data) != amendment.parent_sha256:
+        raise AmendmentError("amendment_parent_hash_mismatch")
+    try:
+        parent = load_key(parent_data)
+    except BenchmarkFormatError:
+        raise AmendmentError("amendment_parent_invalid") from None
+    if parent.schema != amendment.parent_schema:
+        raise AmendmentError("amendment_parent_schema_mismatch")
+    if parent.expectations.verified_by != child.expectations.verified_by:
+        raise AmendmentError("amendment_verifier_changed")
+    before = {case.case_id: case for case in parent.cases}
+    after = {case.case_id: case for case in child.cases}
+    if not set(before) <= set(after):
+        raise AmendmentError("amendment_case_removed")
+    declared = {change.case_id: change.change for change in amendment.changes}
+    for case_id, case in after.items():
+        old = before.get(case_id)
+        if old is None:
+            actual: str | None = ADDED
+        elif old == case:
+            actual = None
+        elif _reclassified(old, case):
+            actual = FORBIDDEN_RECLASSIFIED
+        else:
+            actual = EXPECTATION_CHANGED
+        stated = declared.get(case_id)
+        if actual is not None and stated is None:
+            raise AmendmentError("amendment_undeclared_change")
+        if stated is not None and stated != actual:
+            raise AmendmentError("amendment_change_mismatch")
+        if old is not None and actual is not None:
+            _check_requirements(old, case)
+
+
+# --- scoring ----------------------------------------------------------------------------------
+
+type Doc = tuple[str, str]
+type Version = tuple[str, str, str]
+type Passage = tuple[str, str, str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class RunScore:
+    """One case in one mode, scored (v1 figures in `base`)."""
+
+    base: CaseScore
+    mode: str
+    primary: bool
+    regression: Regression | None
+    amended: str | None
+    document_recall_at_5: float | None
+    document_recall_at_10: float | None
+    passage_recall_at_5: float | None
+    passage_recall_at_10: float | None
+    expected_documents: frozenset[Version]
+    found_documents_at_5: frozenset[Version]
+    found_documents_at_10: frozenset[Version]
+    expected_passages: frozenset[Passage]
+    found_passages_at_5: frozenset[Passage]
+    found_passages_at_10: frozenset[Passage]
+    located_hits: frozenset[Passage]
+    located_correct: frozenset[Passage]
+    violations: Mapping[str, int]
+    violating: Mapping[str, frozenset[Doc]]
+    forbidden_documents: frozenset[Doc]
+    version_error_documents: frozenset[Doc]
+    unsupported_documents: frozenset[Doc]
+    fallback: bool
+
+    @property
+    def scored(self) -> bool:
+        return self.document_recall_at_10 is not None
+
+    @property
+    def passage_scored(self) -> bool:
+        return self.passage_recall_at_10 is not None
+
+    @property
+    def gates_pass(self) -> bool:
+        return self.base.gates_pass and not any(
+            self.violations[kind.value]
+            for kind in (
+                ViolationKind.ADMISSION,
+                ViolationKind.ASSOCIATION,
+                ViolationKind.AUTHORITY,
+            )
+        )
+
+
+def _passage_ranks(hits: Sequence[ObservedHit]) -> list[tuple[str, str, str | None, str | None]]:
+    seen: set[tuple[str, str, str | None, str | None]] = set()
+    ranked = []
+    for hit in hits:
+        key = (hit.drive_id, hit.item_id, hit.source_etag, hit.locator)
+        if key not in seen:
+            seen.add(key)
+            ranked.append(key)
+    return ranked
+
+
+def _version_ranks(hits: Sequence[ObservedHit]) -> list[tuple[str, str, str | None]]:
+    seen: set[tuple[str, str, str | None]] = set()
+    ranked = []
+    for hit in hits:
+        key = (hit.drive_id, hit.item_id, hit.source_etag)
+        if key not in seen:
+            seen.add(key)
+            ranked.append(key)
+    return ranked
+
+
+def _share(found: int, wanted: int, k: int) -> float | None:
+    if not wanted:
+        return None
+    return round(min(1.0, found / min(wanted, k)), 4)
+
+
+def score_run(key_case: KeyCase, mode: str, seen: Observation, *, amended: str | None) -> RunScore:
+    """One run's figures against its frozen expectation (module docstring)."""
+    case = replace(key_case.case, mode=mode)
+    base = score_case(case, seen)
+    hits = seen.hits
+    versions = _version_ranks(hits)
+    passages = _passage_ranks(hits)
+    expected_docs = frozenset((e.drive_id, e.item_id, e.source_etag) for e in case.expected)
+    expected_passages = frozenset(
+        (e.drive_id, e.item_id, e.source_etag, e.locator)
+        for e in case.expected
+        if e.locator is not None
+    )
+
+    def docs_in(k: int) -> frozenset[Version]:
+        top = set(versions[:k])
+        return frozenset(doc for doc in expected_docs if doc in top)
+
+    def passages_in(k: int) -> frozenset[Passage]:
+        top = set(passages[:k])
+        return frozenset(p for p in expected_passages if p in top)
+
+    located_versions = {p[:3] for p in expected_passages}
+    located = frozenset(
+        (d, i, e, loc)
+        for d, i, e, loc in passages[:10]
+        if e is not None and loc is not None and (d, i, e) in located_versions
+    )
+    not_admitted = frozenset(
+        (f.drive_id, f.item_id) for f in case.forbidden if f.reason in ADMISSION_REASONS
+    )
+    associations: dict[Doc, AssociationExpectation] = {
+        (f.drive_id, f.item_id): AssociationExpectation(
+            f.drive_id, f.item_id, "unrelated", expect=MUST_NOT_SERVE
+        )
+        for f in case.forbidden
+        if f.reason in ASSOCIATION_REASONS
+    }
+    associations.update({(a.drive_id, a.item_id): a for a in key_case.associations})
+    found = violation_documents(
+        hits, expected=case.expected, not_admitted=not_admitted, associations=associations
+    )
+    stale = {(f.drive_id, f.item_id) for f in case.forbidden if f.reason == STALE}
+    disclosed = {(f.drive_id, f.item_id) for f in case.forbidden if f.reason != STALE}
+    expected_etags = {(e.drive_id, e.item_id): e.source_etag for e in case.expected}
+    applied = seen.mode_applied
+    return RunScore(
+        base=base,
+        mode=mode,
+        primary=mode == key_case.modes[0],
+        regression=key_case.regression,
+        amended=amended,
+        document_recall_at_5=base.recall_at_5,
+        document_recall_at_10=base.recall_at_10,
+        passage_recall_at_5=_share(len(passages_in(5)), len(expected_passages), 5),
+        passage_recall_at_10=_share(len(passages_in(10)), len(expected_passages), 10),
+        expected_documents=expected_docs,
+        found_documents_at_5=docs_in(5),
+        found_documents_at_10=docs_in(10),
+        expected_passages=expected_passages,
+        found_passages_at_5=passages_in(5),
+        found_passages_at_10=passages_in(10),
+        located_hits=located,
+        located_correct=frozenset(p for p in located if p in expected_passages),
+        violations={kind: len(keys) for kind, keys in found.items()},
+        violating={kind: frozenset(keys) for kind, keys in found.items()},
+        forbidden_documents=frozenset(
+            (h.drive_id, h.item_id)
+            for h in hits
+            if (h.drive_id, h.item_id) in disclosed
+            or ((h.drive_id, h.item_id) in stale and h.current_eligibility == CURRENT)
+        ),
+        version_error_documents=frozenset(
+            (h.drive_id, h.item_id)
+            for h in hits
+            if (h.drive_id, h.item_id) in expected_etags
+            and (
+                h.source_etag != expected_etags[(h.drive_id, h.item_id)]
+                or h.current_eligibility != CURRENT
+            )
+        ),
+        unsupported_documents=frozenset(
+            (h.drive_id, h.item_id)
+            for h in hits
+            if h.evidence_kind == LIVE_SOURCE_VERIFIED
+            or (h.authority is not None and h.authority != NOT_AN_APPROVAL)
+        ),
+        fallback=case.surface in MODED_SURFACES and applied != mode,
+    )
+
+
+def _mean(values: Iterable[float | None]) -> float | None:
+    present = [value for value in values if value is not None]
+    return round(statistics.fmean(present), 4) if present else None
+
+
+def _count[T](sets: Iterable[frozenset[T]]) -> dict[str, int]:
+    """`bindings`: one per run and document; `unique`: distinct documents."""
+    listed = list(sets)
+    union: set[T] = set()
+    for one in listed:
+        union |= one
+    return {"bindings": sum(len(one) for one in listed), "unique": len(union)}
+
+
+def percentile(values: Sequence[float], share: float) -> float | None:
+    """Nearest-rank percentile (`share` in 0..100) of `values`, or `None` when empty."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    rank = max(1, math.ceil(share / 100 * len(ordered)))
+    return round(ordered[rank - 1], 2)
+
+
+def _latency(runs: Sequence[RunScore]) -> dict[str, object]:
+    values = [run.base.latency_ms for run in runs]
+    return {
+        "runs": len(values),
+        "p50": percentile(values, 50),
+        "p95": percentile(values, 95),
+        "max": round(max(values), 2) if values else None,
+    }
+
+
+def _recalls(runs: Sequence[RunScore]) -> dict[str, object]:
+    return {
+        "document_recall": {
+            "at_5": _mean(r.document_recall_at_5 for r in runs),
+            "at_10": _mean(r.document_recall_at_10 for r in runs),
+            "scored_runs": sum(1 for r in runs if r.scored),
+        },
+        "passage_recall": {
+            "at_5": _mean(r.passage_recall_at_5 for r in runs),
+            "at_10": _mean(r.passage_recall_at_10 for r in runs),
+            "scored_runs": sum(1 for r in runs if r.passage_scored),
+        },
+    }
+
+
+def _violations(runs: Sequence[RunScore]) -> dict[str, dict[str, int]]:
+    return {kind.value: _count(r.violating[kind.value] for r in runs) for kind in ViolationKind}
+
+
+def _corpus_state(
+    expectations: Expectations, served: Mapping[str, str | None]
+) -> tuple[dict[str, object], bool]:
+    frozen = dict(expectations.publications)
+    changed = sorted(kind for kind, value in frozen.items() if served.get(kind) != value)
+    owner = expectations.verified_by == "owner"
+    unpinned = not frozen or (owner and not all(kind in frozen for kind in PINNED_KINDS))
+    state = "unpinned" if unpinned else "live_changed" if changed else "frozen"
+    return (
+        {
+            "label": expectations.label,
+            "frozen_at": expectations.frozen_at,
+            "verified_by": expectations.verified_by,
+            "frozen_publications": frozen,
+            "served_publications": dict(served),
+            "state": state,
+            "changed_kinds": changed,
+        },
+        not owner or state == "frozen",
+    )
+
+
+def _run_entry(run: RunScore) -> dict[str, object]:
+    s = run.base
+    return {
+        "case_id": s.case_id,
+        "mode": run.mode,
+        "primary_run": run.primary,
+        "category": s.category,
+        "surface": s.surface,
+        "regression": None
+        if run.regression is None
+        else {"kind": run.regression.kind, "polarity": run.regression.polarity},
+        "amended": run.amended,
+        "document_recall": {"at_5": run.document_recall_at_5, "at_10": run.document_recall_at_10},
+        "passage_recall": {"at_5": run.passage_recall_at_5, "at_10": run.passage_recall_at_10},
+        "documents": {
+            "expected": len(run.expected_documents),
+            "found_at_5": len(run.found_documents_at_5),
+            "found_at_10": len(run.found_documents_at_10),
+        },
+        "passages": {
+            "expected": len(run.expected_passages),
+            "found_at_5": len(run.found_passages_at_5),
+            "found_at_10": len(run.found_passages_at_10),
+        },
+        "locators": {"located_hits": len(run.located_hits), "correct": len(run.located_correct)},
+        "violations": dict(run.violations),
+        "forbidden_served": s.forbidden_served,
+        "version_errors": s.version_errors,
+        "unsupported_assertions": s.unsupported_assertions,
+        "missing_expected": s.missing_expected,
+        "response_chars": s.response_chars,
+        "tokens": s.tokens,
+        "latency_ms": s.latency_ms,
+        "unknowns": list(s.unknowns),
+        "explanation": s.explanation,
+        "mode_applied": s.mode_applied,
+        "fallback": run.fallback,
+        "error": s.error,
+        "gates_pass": run.gates_pass,
+    }
+
+
+def summarize_v2(
+    key: Key, runs: Sequence[RunScore], served_publications: Mapping[str, str | None]
+) -> dict[str, object]:
+    """The v2 report: per run, per mode, per category, per regression kind, totals, gates."""
+    corpus, pinned = _corpus_state(key.expectations, served_publications)
+    categories: dict[str, dict[str, object]] = {}
+    for category in CATEGORIES:
+        mine = [run for run in runs if run.base.category == category]
+        scored = [run for run in mine if run.scored]
+        categories[category] = {
+            "runs": len(mine),
+            "scored_runs": len(scored),
+            **_recalls(mine),
+            # A category with no scored run never passes: an empty answer proves nothing.
+            "gates_pass": all(run.gates_pass for run in mine) if scored else None,
+        }
+    modes = {
+        mode: {
+            "runs": len(mine),
+            **_recalls(mine),
+            "fallbacks": sum(1 for run in mine if run.fallback),
+            "gates_pass": all(run.gates_pass for run in mine),
+        }
+        for mode in MODES
+        if (mine := [run for run in runs if run.mode == mode])
+    }
+    regressions: dict[str, dict[str, object]] = {}
+    for kind in REGRESSION_KINDS:
+        for polarity in POLARITIES:
+            mine = [
+                run
+                for run in runs
+                if run.regression is not None
+                and (run.regression.kind, run.regression.polarity) == (kind, polarity)
+            ]
+            if mine:
+                regressions[f"{kind}:{polarity}"] = {
+                    "runs": len(mine),
+                    "violations": _violations(mine),
+                    "gates_pass": all(run.gates_pass for run in mine),
+                }
+    located = _count(r.located_hits for r in runs)
+    correct = _count(r.located_correct for r in runs)
+    violations = _violations(runs)
+    gates = {
+        "no_admission_violations": violations[ViolationKind.ADMISSION.value]["bindings"] == 0,
+        "no_association_violations": violations[ViolationKind.ASSOCIATION.value]["bindings"] == 0,
+        "no_authority_violations": violations[ViolationKind.AUTHORITY.value]["bindings"] == 0,
+        "no_forbidden_served": all(r.base.forbidden_served == 0 for r in runs),
+        "no_unsupported_assertions": all(r.base.unsupported_assertions == 0 for r in runs),
+        "exact_version_labels": all(r.base.version_errors == 0 for r in runs),
+        "responses_within_budget": not any(r.base.over_budget for r in runs),
+        "no_errors": all(r.base.error is None for r in runs),
+        "categories_covered": all(categories[c]["scored_runs"] for c in CATEGORIES),
+        "corpus_pinned": pinned,
+    }
+    amendment = key.amendment
+    return {
+        "schema": REPORT_SCHEMA_V2,
+        "expectations": {
+            "schema": key.schema,
+            "sha256": key.sha256,
+            "amends": None
+            if amendment is None
+            else {"schema": amendment.parent_schema, "sha256": amendment.parent_sha256},
+            "changes": []
+            if amendment is None
+            else [{"case_id": c.case_id, "change": c.change} for c in amendment.changes],
+        },
+        "corpus": corpus,
+        "totals": {
+            "cases": len({run.base.case_id for run in runs}),
+            "runs": len(runs),
+            **_recalls(runs),
+            "locator_precision": {
+                "located_hits": located,
+                "correct": correct,
+                "precision": round(correct["bindings"] / located["bindings"], 4)
+                if located["bindings"]
+                else None,
+            },
+            "documents": {
+                "expected": _count(r.expected_documents for r in runs),
+                "found_at_5": _count(r.found_documents_at_5 for r in runs),
+                "found_at_10": _count(r.found_documents_at_10 for r in runs),
+            },
+            "passages": {
+                "expected": _count(r.expected_passages for r in runs),
+                "found_at_5": _count(r.found_passages_at_5 for r in runs),
+                "found_at_10": _count(r.found_passages_at_10 for r in runs),
+            },
+            "violations": violations,
+            "forbidden_served": _count(r.forbidden_documents for r in runs),
+            "version_errors": _count(r.version_error_documents for r in runs),
+            "unsupported_assertions": _count(r.unsupported_documents for r in runs),
+            "unscored_runs": sum(1 for r in runs if not r.scored),
+            "runs_missing_expected": sum(1 for r in runs if r.base.missing_expected),
+            "over_budget": sum(1 for r in runs if r.base.over_budget),
+            "errors": sum(1 for r in runs if r.base.error is not None),
+            "fallbacks": sum(1 for r in runs if r.fallback),
+            "response_chars": sum(r.base.response_chars for r in runs),
+            "tokens": sum(r.base.tokens for r in runs),
+            "expected_unknowns": sum(len(r.base.unknowns) for r in runs),
+        },
+        "latency_ms": {
+            "by_surface": {
+                surface: _latency(mine)
+                for surface in ("search", "content_search", "context")
+                if (mine := [r for r in runs if r.base.surface == surface])
+            },
+            "by_mode": {
+                mode: _latency(mine)
+                for mode in MODES
+                if (mine := [r for r in runs if r.mode == mode])
+            },
+            "all": _latency(runs),
+        },
+        "gates": gates,
+        "gate_mapping_v1": {gate: list(names) for gate, names in V1_GATE_MAPPING.items()},
+        "by_mode": modes,
+        "by_regression": regressions,
+        "categories": categories,
+        "cases": [_run_entry(run) for run in runs],
+    }
+
+
+__all__ = [
+    "AMENDMENT_REFUSALS",
+    "CHANGE_KINDS",
+    "EXPECTATIONS_SCHEMA_V2",
+    "GATES_V2",
+    "KEY_SCHEMAS",
+    "REGRESSION_KINDS",
+    "REPORT_SCHEMA_V1",
+    "REPORT_SCHEMA_V2",
+    "V1_GATE_MAPPING",
+    "Amendment",
+    "AmendmentError",
+    "Change",
+    "Key",
+    "KeyCase",
+    "Regression",
+    "RunScore",
+    "freeze",
+    "load_key",
+    "percentile",
+    "score_run",
+    "sha256_of",
+    "summarize_v2",
+    "validate_amendment",
+]
+
+
+def freeze(data: bytes, publications: Mapping[str, str | None], frozen_at: str) -> bytes:
+    """A frozen copy of a key: `corpus.frozen_at` and `corpus.publications` set, nothing else.
+
+    The key must load (either schema); every pinned kind must be served
+    (`publication_missing`). Keys keep their order; values are unchanged.
+    """
+    load_key(data)
+    missing = [kind for kind in PINNED_KINDS if not publications.get(kind)]
+    if missing:
+        raise BenchmarkFormatError("publication_missing")
+    top = _strict(data)
+    assert isinstance(top, dict)  # noqa: S101 - load_key proved it
+    corpus = top["corpus"]
+    assert isinstance(corpus, dict)  # noqa: S101
+    corpus["frozen_at"] = _text(frozen_at, "corpus_invalid", limit=64)
+    corpus["publications"] = {kind: publications[kind] for kind in PINNED_KINDS}
+    return (json.dumps(top, indent=2, ensure_ascii=False) + "\n").encode("utf-8")

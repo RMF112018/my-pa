@@ -37,6 +37,7 @@ from my_pa.application.project_document_benchmark import OpenReads, run_benchmar
 from my_pa.application.project_document_reads import SearchRequest
 from my_pa.bootstrap import project_document_benchmark as cli
 from my_pa.domain.project_documents.benchmark import CATEGORIES, Expectations, load_expectations
+from my_pa.domain.project_documents.benchmark_v2 import load_key
 from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceStore
 from my_pa.infrastructure.persistence.project_documents import _retention_tables
 from my_pa.infrastructure.persistence.tables import project_document_current
@@ -288,3 +289,37 @@ def test_the_operator_cli_refuses_another_database_and_a_bad_file(
 
 def _project_id_unknown() -> str:
     return "prj_0123456789abcdef"
+
+
+GOLDEN: Final = EXPECTATIONS.with_name("pdi_benchmark_v1_report_golden.json")
+
+
+class _Tick:
+    """A deterministic monotonic clock: every reading 12.5 ms after the last."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        self.now += 0.0125
+        return self.now
+
+
+def test_a_v1_key_still_yields_the_byte_identical_v1_report(scene: Scene) -> None:
+    """WP-PDI-15: the v1 key, loaded through the v2 loader the CLI uses, gives the v1 report
+    the WP-PDI-7 harness gave (captured on the WP-PDI-14 base), byte for byte.
+
+    Only the served publication ids (random per synthetic corpus) are replaced by
+    placeholders of their kind; everything else, including sizes, is the same bytes.
+    """
+    _corpus(scene)
+    key = load_key(EXPECTATIONS.read_bytes())
+    assert key.schema == "pdi-benchmark-expectations-v1"
+    report = run_benchmark(
+        key.expectations, open_reads=_open(scene), project_id=scene.project_id, clock=_Tick()
+    )
+    rendered = json.dumps(report, sort_keys=True, default=str)  # the CLI's rendering
+    for kind, value in report["corpus"]["served_publications"].items():  # type: ignore[index]
+        assert rendered.count(value) == 1
+        rendered = rendered.replace(value, f"<served:{kind}>")
+    assert (rendered + "\n").encode() == GOLDEN.read_bytes()

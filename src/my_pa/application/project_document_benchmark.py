@@ -12,7 +12,14 @@ monotonic clock around the read only. The answer is reduced to identities and
 labels before scoring: no text leaves the runner, and the report holds ids,
 closed codes, counts and timings only.
 
-It never writes and never calls a model. The synthetic run is in
+WP-PDI-15 (`run_benchmark_v2`): a v1 or v2 key (`benchmark_v2.Key`), each
+case once per mode it asks for (`modes`), scored into `pdi-benchmark-report-v2`.
+A semantic or hybrid run embeds its query *before* its read transaction
+through the injected `QuerySemantics` (the CLI composes the configured local
+model; tests inject a fake); without one, the read answers its labelled
+fallback, reported per run as `fallback`. `run_benchmark` (v1) is unchanged.
+
+It never writes. The synthetic run is in
 `tests/database/test_project_document_benchmark.py`; the live run over an
 owner-verified corpus is the operator CLI `my_pa.bootstrap.project_document_benchmark`
 (runbook section 14).
@@ -24,7 +31,8 @@ import json
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from typing import Protocol
 
 from my_pa.application.errors import ApplicationError
 from my_pa.application.project_document_context import (
@@ -34,6 +42,7 @@ from my_pa.application.project_document_context import (
 )
 from my_pa.application.project_document_reads import (
     ContentSearchRequest,
+    PassageSemantics,
     ProjectDocumentReads,
     SearchRequest,
     StatusRequest,
@@ -46,13 +55,41 @@ from my_pa.domain.project_documents.benchmark import (
     score_case,
     summarize,
 )
+from my_pa.domain.project_documents.benchmark_v2 import Key, score_run, summarize_v2
 from my_pa.domain.project_documents.context_evidence import EvidenceBudget
 from my_pa.domain.project_documents.reads import SearchMode
 
-__all__ = ["OpenReads", "run_benchmark"]
+__all__ = [
+    "OpenReads",
+    "QuerySemantics",
+    "run_benchmark",
+    "run_benchmark_v2",
+    "served_publications",
+]
 
-#: One read transaction's `ProjectDocumentReads`, for the session's own Principal.
-type OpenReads = Callable[[], AbstractContextManager[ProjectDocumentReads]]
+
+class OpenReads(Protocol):
+    """One read transaction's `ProjectDocumentReads`, for the session's own Principal.
+
+    `semantic`: the query embedded ahead of the transaction (WP-PDI-15), or `None`.
+    """
+
+    def __call__(
+        self, semantic: PassageSemantics | None = None
+    ) -> AbstractContextManager[ProjectDocumentReads]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class QuerySemantics:
+    """WP-PDI-15: how a semantic or hybrid run embeds its query (before its transaction).
+
+    `embed` answers the vector, or `None` when the model is absent, asleep or
+    failing (the read then answers its labelled fallback).
+    """
+
+    model: str
+    embed: Callable[[str], tuple[float, ...] | None]
+
 
 _EVERY_READ = PdiAccess(search=True, content=True, related=True, family=True, changes=True)
 _PASSAGE = "read_passage"
@@ -115,8 +152,10 @@ def _size(payload: Mapping[str, object]) -> int:
 
 
 def _answer(
-    reads: ProjectDocumentReads, project_id: str, case: BenchmarkCase
+    reads: ProjectDocumentReads, project_id: str, case: BenchmarkCase, *, references: bool = False
 ) -> tuple[Mapping[str, object], Sequence[ObservedHit], str | None]:
+    """The answer and its observed hits. `references` (v2): a context answer's labelled
+    `reference_evidence` is observed too, after the cited evidence."""
     if case.surface == "search":
         found = reads.search(
             SearchRequest.build(project_id=project_id, query=case.query, limit=case.limit)
@@ -155,7 +194,13 @@ def _answer(
     )
     retrieval = answer.get("retrieval")
     applied = retrieval.get("mode_applied") if isinstance(retrieval, Mapping) else None
-    return answer, observed[: case.limit], _text(applied)
+    listed = answer.get("reference_evidence")
+    referenced = (
+        [_context_hit(e) for e in listed if isinstance(e, Mapping)]
+        if references and isinstance(listed, list)
+        else []
+    )
+    return answer, [*observed[: case.limit], *referenced], _text(applied)
 
 
 def _observe(
@@ -163,11 +208,14 @@ def _observe(
     project_id: str,
     case: BenchmarkCase,
     clock: Callable[[], float],
+    semantic: PassageSemantics | None = None,
+    *,
+    references: bool = False,
 ) -> Observation:
-    with open_reads() as reads:
+    with open_reads(semantic) as reads:
         started = clock()
         try:
-            payload, hits, applied = _answer(reads, project_id, case)
+            payload, hits, applied = _answer(reads, project_id, case, references=references)
         except ApplicationError as refused:
             return Observation(
                 case_id=case.case_id,
@@ -185,6 +233,16 @@ def _observe(
         explanation=_text(payload.get("explanation")),
         mode_applied=applied,
     )
+
+
+def served_publications(open_reads: OpenReads, project_id: str) -> dict[str, str | None]:
+    """The project's served publication ids, per kind (one read transaction)."""
+    with open_reads() as reads:
+        status = reads.status(StatusRequest.build(project_id=project_id))
+    return {
+        kind: _text(status.get(f"{kind}_publication_id"))
+        for kind in ("index", "enrichment", "content")
+    }
 
 
 def run_benchmark(
@@ -206,3 +264,40 @@ def run_benchmark(
         for case in expectations.cases
     ]
     return summarize(expectations, scores, served)
+
+
+def _semantic_for(case: BenchmarkCase, semantics: QuerySemantics | None) -> PassageSemantics | None:
+    if semantics is None or case.mode == "lexical" or case.surface == "search":
+        return None
+    return PassageSemantics(
+        model=semantics.model, for_query=case.query, query_vector=semantics.embed(case.query)
+    )
+
+
+def run_benchmark_v2(
+    key: Key,
+    *,
+    open_reads: OpenReads,
+    project_id: str,
+    clock: Callable[[], float] = time.perf_counter,
+    semantics: QuerySemantics | None = None,
+) -> dict[str, object]:
+    """Every case once per mode, scored (`benchmark_v2.summarize_v2`).
+
+    The amendment must already be validated (`benchmark_v2.validate_amendment`).
+    """
+    served = served_publications(open_reads, project_id)
+    runs = []
+    for key_case in key.cases:
+        for mode in key_case.modes:
+            case = replace(key_case.case, mode=mode)
+            seen = _observe(
+                open_reads,
+                project_id,
+                case,
+                clock,
+                _semantic_for(case, semantics),
+                references=True,
+            )
+            runs.append(score_run(key_case, mode, seen, amended=key.change_of(key_case.case_id)))
+    return summarize_v2(key, runs, served)

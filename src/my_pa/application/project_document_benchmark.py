@@ -39,6 +39,7 @@ from my_pa.application.project_document_context import (
     ContextQuery,
     PdiAccess,
     gather_project_evidence,
+    pdi_query_text,
 )
 from my_pa.application.project_document_reads import (
     ContentSearchRequest,
@@ -152,10 +153,10 @@ def _size(payload: Mapping[str, object]) -> int:
 
 
 def _answer(
-    reads: ProjectDocumentReads, project_id: str, case: BenchmarkCase, *, references: bool = False
-) -> tuple[Mapping[str, object], Sequence[ObservedHit], str | None]:
-    """The answer and its observed hits. `references` (v2): a context answer's labelled
-    `reference_evidence` is observed too, after the cited evidence."""
+    reads: ProjectDocumentReads, project_id: str, case: BenchmarkCase
+) -> tuple[Mapping[str, object], Sequence[ObservedHit], Sequence[ObservedHit], str | None]:
+    """The answer, its observed cited hits, a context answer's labelled
+    `reference_evidence` (its own list, observed by v2 only) and the mode applied."""
     if case.surface == "search":
         found = reads.search(
             SearchRequest.build(project_id=project_id, query=case.query, limit=case.limit)
@@ -164,6 +165,7 @@ def _answer(
         return (
             found,
             [_hit(h) for h in hits if isinstance(h, Mapping)] if isinstance(hits, list) else [],
+            [],
             None,
         )
     if case.surface == "content_search":
@@ -176,7 +178,7 @@ def _answer(
         observed = (
             [_hit(h) for h in hits if isinstance(h, Mapping)] if isinstance(hits, list) else []
         )
-        return found, observed, _text(found.get("mode_applied"))
+        return found, observed, [], _text(found.get("mode_applied"))
     answer = gather_project_evidence(
         lambda _key, _text_: reads,
         project_id=project_id,
@@ -197,10 +199,10 @@ def _answer(
     listed = answer.get("reference_evidence")
     referenced = (
         [_context_hit(e) for e in listed if isinstance(e, Mapping)]
-        if references and isinstance(listed, list)
+        if isinstance(listed, list)
         else []
     )
-    return answer, [*observed[: case.limit], *referenced], _text(applied)
+    return answer, observed[: case.limit], referenced[: case.limit], _text(applied)
 
 
 def _observe(
@@ -211,20 +213,26 @@ def _observe(
     semantic: PassageSemantics | None = None,
     *,
     references: bool = False,
+    embed_ms: float | None = None,
 ) -> Observation:
+    """One case's answer. v2 (`references`) also keeps the labelled reference list;
+    `embed_ms` (the query embedding, timed before the transaction) is added to the
+    latency and reported apart."""
+    before = embed_ms or 0.0
     with open_reads(semantic) as reads:
         started = clock()
         try:
-            payload, hits, applied = _answer(reads, project_id, case, references=references)
+            payload, hits, referenced, applied = _answer(reads, project_id, case)
         except ApplicationError as refused:
             return Observation(
                 case_id=case.case_id,
                 hits=(),
                 response_chars=0,
-                latency_ms=(clock() - started) * 1000,
+                latency_ms=before + (clock() - started) * 1000,
                 error=refused.code.value,
+                embed_ms=embed_ms,
             )
-        elapsed = (clock() - started) * 1000
+        elapsed = before + (clock() - started) * 1000
     return Observation(
         case_id=case.case_id,
         hits=tuple(hits),
@@ -232,6 +240,8 @@ def _observe(
         latency_ms=elapsed,
         explanation=_text(payload.get("explanation")),
         mode_applied=applied,
+        references=tuple(referenced) if references else (),
+        embed_ms=embed_ms,
     )
 
 
@@ -266,12 +276,33 @@ def run_benchmark(
     return summarize(expectations, scores, served)
 
 
-def _semantic_for(case: BenchmarkCase, semantics: QuerySemantics | None) -> PassageSemantics | None:
+def _query_text(project_id: str, case: BenchmarkCase) -> str:
+    """The query exactly as the read path parses it: the text a vector is embedded for.
+
+    A context answer first collapses whitespace (`pdi_query_text`); both surfaces
+    then parse it (`ContentSearchRequest`), so `for_query` equals what the reads check.
+    """
+    raw = pdi_query_text(case.query)[0] if case.surface == "context" else case.query
+    try:
+        return ContentSearchRequest.build(project_id=project_id, query=raw).query.text
+    except ApplicationError:
+        return raw  # the read refuses it anyway
+
+
+def _semantic_for(
+    case: BenchmarkCase,
+    semantics: QuerySemantics | None,
+    project_id: str,
+    clock: Callable[[], float],
+) -> tuple[PassageSemantics | None, float | None]:
+    """The query embedded ahead of the read, and how long that took (milliseconds)."""
     if semantics is None or case.mode == "lexical" or case.surface == "search":
-        return None
-    return PassageSemantics(
-        model=semantics.model, for_query=case.query, query_vector=semantics.embed(case.query)
-    )
+        return None, None
+    text = _query_text(project_id, case)
+    started = clock()
+    vector = semantics.embed(text)
+    took = (clock() - started) * 1000
+    return PassageSemantics(model=semantics.model, for_query=text, query_vector=vector), took
 
 
 def run_benchmark_v2(
@@ -291,13 +322,15 @@ def run_benchmark_v2(
     for key_case in key.cases:
         for mode in key_case.modes:
             case = replace(key_case.case, mode=mode)
+            semantic, embed_ms = _semantic_for(case, semantics, project_id, clock)
             seen = _observe(
                 open_reads,
                 project_id,
                 case,
                 clock,
-                _semantic_for(case, semantics),
+                semantic,
                 references=True,
+                embed_ms=embed_ms,
             )
             runs.append(score_run(key_case, mode, seen, amended=key.change_of(key_case.case_id)))
     return summarize_v2(key, runs, served)

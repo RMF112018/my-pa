@@ -163,7 +163,7 @@ def _run(scene: Scene, semantics: QuerySemantics | None = FAKE) -> dict[str, Any
 
 
 def _runs(report: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
-    return {(case["case_id"], case["mode"]): case for case in report["cases"]}
+    return {(case["case_id"], case["requested_mode"]): case for case in report["cases"]}
 
 
 def test_the_v2_harness_holds_association_and_authority_in_every_mode(scene: Scene) -> None:
@@ -247,7 +247,10 @@ def test_without_a_model_semantic_runs_are_labelled_fallbacks(scene: Scene) -> N
     assert runs[("switchgear-scope-all-modes", "semantic")]["fallback"] is True
     assert runs[("switchgear-scope-all-modes", "hybrid")]["fallback"] is True
     assert runs[("switchgear-scope-all-modes", "lexical")]["fallback"] is False
-    assert report["by_mode"]["semantic"]["fallbacks"] == 1
+    # A fallback's figures are never filed under the mode it asked for.
+    assert set(report["by_mode"]) == {"lexical", "fallback"}
+    assert report["by_mode"]["fallback"]["requested"] == {"hybrid": 1, "semantic": 1}
+    assert set(report["latency_ms"]["by_mode"]) == {"lexical", "fallback"}
     assert report["totals"]["fallbacks"] == 2
 
 
@@ -295,11 +298,11 @@ def test_the_cli_runs_an_amending_key_only_with_its_parent(
         {
             "case_id": "electrical-leveling-metadata",
             "change": "expectation_changed",
-            "justification": "synthetic: the query names the document type",
-            "acceptance": "E-1 in the top 10",
+            "justification": "synthetic: a wider window, nothing else",
+            "acceptance": "E-1 in the top 20",
         }
     ]
-    child_document["cases"][4]["query"] = "bid leveling"
+    child_document["cases"][4]["limit"] = 20
     child = tmp_path / "child.json"
     child.write_bytes(_bytes(child_document))
     base = ["--project-id", scene.project_id, "--expected-database", database]
@@ -360,6 +363,16 @@ def test_the_cli_compares_two_reports_without_a_database(
     assert hybrid["attribution"] == "system"
     assert cli.main(["--compare", str(before), str(after), "--out", str(out)]) == 1
     assert json.loads(capsys.readouterr().out) == {"refused": "output_exists"}
+    # A baseline key is checked by its SHA-256 alone: the key itself passes, a copy
+    # with the same label, date and case ids but other bytes is refused.
+    key_file = tmp_path / "key.json"
+    key_file.write_bytes(_bytes(_key_document()))
+    assert cli.main(["--compare", str(before), str(after), "--baseline-key", str(key_file)]) == 0
+    assert json.loads(capsys.readouterr().out)["key_relation"] == "same_key"
+    forged = tmp_path / "forged.json"
+    forged.write_bytes(_bytes(_key_document()) + b"\n")
+    assert cli.main(["--compare", str(before), str(after), "--baseline-key", str(forged)]) == 1
+    assert json.loads(capsys.readouterr().out) == {"refused": "baseline_key_mismatch"}
     bad = tmp_path / "bad.json"
     bad.write_text("{}")
     assert cli.main(["--compare", str(bad), str(after)]) == 1
@@ -476,3 +489,58 @@ def test_the_cli_embed_needs_a_fresh_probe_and_a_working_embed() -> None:
     assert cli._embed(asleep, "panel") is None
     assert asleep.texts == []  # never asked
     assert cli._embed(_SplitModel(available=True, embeds=False), "panel") is None
+
+
+def test_the_query_is_embedded_as_the_reads_parse_it_and_timed(scene: Scene) -> None:
+    """The vector is embedded for the parsed query text (so the reads accept it), and the
+    embedding's time is inside each semantic run's latency and reported apart."""
+    _decided(scene)
+    embedded: list[str] = []
+    ticks = iter(float(n) for n in range(10_000))
+
+    def embed(text: str) -> tuple[float, ...] | None:
+        embedded.append(text)
+        return concept_vector(text)
+
+    document = _key_document()
+    document["cases"][0]["query"] = "  switchgear   "
+    document["cases"][3]["query"] = " panel    schedule "
+    document["cases"][3]["modes"] = ["hybrid"]
+    key = load_key(_bytes(document))
+    report: dict[str, Any] = run_benchmark_v2(
+        key,
+        open_reads=_open(scene),
+        project_id=scene.project_id,
+        clock=lambda: next(ticks),
+        semantics=QuerySemantics(model=MODEL, embed=embed),
+    )
+    assert set(embedded) == {"switchgear", "panel schedule"}, embedded
+    runs = _runs(report)
+    for mode in ("semantic", "hybrid"):
+        run = runs[("switchgear-scope-all-modes", mode)]
+        assert run["mode_applied"] == mode and not run["fallback"], run
+        assert run["embed_ms"] == 1000.0  # one tick
+        assert run["latency_ms"] >= 2000.0  # the embedding plus the read
+    assert runs[("switchgear-scope-all-modes", "lexical")]["embed_ms"] is None
+    context = runs[("context-never-cites-the-reference-as-controlling", "hybrid")]
+    assert context["mode_applied"] == "hybrid" and context["embed_ms"] == 1000.0, context
+    assert report["latency_ms"]["by_mode"]["semantic"]["embed"]["max"] == 1000.0
+
+
+def test_a_full_cited_list_never_pushes_the_reference_out(scene: Scene) -> None:
+    """The labelled reference list is observed on its own: with the cited list cut to
+    one entry, the reference is still served and still counts for its expectation."""
+    _decided(scene)
+    document = _key_document()
+    case = document["cases"][2]
+    case["query"] = "lighting"  # cites E-1 and lists P-1 as a labelled reference
+    case["limit"] = 1
+    case["expected"] = [_ref("E-1", "etag-e1", "page:1")]
+    key = load_key(_bytes(document))
+    report: dict[str, Any] = run_benchmark_v2(
+        key, open_reads=_open(scene), project_id=scene.project_id, semantics=FAKE
+    )
+    listed = _runs(report)[("context-lists-the-reference-labelled", "lexical")]
+    assert listed["documents"] == {"expected": 1, "found_at_5": 1, "found_at_10": 1}, listed
+    assert listed["violations"]["relevance_miss"] == 0, listed
+    assert listed["gates_pass"], listed

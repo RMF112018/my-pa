@@ -1700,14 +1700,35 @@ The run-1 key and report are immutable. Never edit them; amend.
    `"amends": {"schema": ..., "sha256": "<sha256 of the exact parent file>"}`
    and one `changes` entry per changed or added case:
    `{"case_id", "change": "added" | "expectation_changed" |
-   "forbidden_reclassified", "justification", "acceptance"}`. Run it with
-   `--parent-key PARENT`. Refusals (`amendment_invalid:<code>`): wrong parent
-   hash or schema, missing parent, missing justification or acceptance, an
-   undeclared or mislabelled change, a removed case, a changed verifier, a
-   removed expected or forbidden ref without a replacement expectation on the
-   same document (`amendment_weakens_requirement`), and anything that would
-   let non-authoritative evidence become controlling
-   (`amendment_drops_authority_gate`).
+   "forbidden_reclassified" | "owner_reclassified", "justification",
+   "acceptance"}`. Run it with `--parent-key PARENT`. Refusals
+   (`amendment_invalid:<code>`): wrong parent hash or schema, missing parent,
+   missing justification or acceptance, an undeclared or mislabelled change, a
+   removed case, a changed verifier, a removed expected or forbidden ref
+   without a replacement expectation on the same document
+   (`amendment_weakens_requirement`), anything that would let
+   non-authoritative evidence become controlling
+   (`amendment_drops_authority_gate`), and:
+   * `amendment_weakens_never_serve`: a `withheld`, `revoked` or
+     `out_of_scope` forbidden ref may only become another of those or a
+     `must_not_serve`; a `must_not_serve` may only stay, or become one of
+     those (or `another_project`) forbidden refs. Only `another_project` and
+     `stale` refs may become a non-controlling association expectation.
+   * `amendment_case_redefined`: `surface`, `query`, `category` or `modes` of
+     an existing case changed (add a new case instead).
+   * `amendment_loosens_bound`: `limit` decreased or `max_response_chars`
+     increased (bounds may only tighten or stay).
+   * **Owner reclassification (M1).** Only the owner may correct a run-1
+     mislabel to a controlling association: `"change": "owner_reclassified"`
+     with `"owner_decision": {"path": "<publication path of the evidence>",
+     "sha256": "<sha256 of that file>", "association_record_id": "asc_..."
+     (optional)}`, only for a forbidden `another_project` or `stale` document
+     replaced by an `expected_association` on the same document, only when
+     `corpus.verified_by` is `owner` (`amendment_owner_verifier_required`;
+     a missing or malformed decision is
+     `amendment_owner_decision_required`). Every other path to controlling
+     stays refused; the authority gate cannot be turned off. The report lists
+     these under `expectations.owner_reclassified`.
 3. **Freeze** before the run:
    `PYTHONPATH=src python -m my_pa.bootstrap.project_document_benchmark --freeze KEY --out FROZEN --project-id prj_... --expected-database my_pa`
    writes a copy with `corpus.frozen_at` and `corpus.publications` set to the
@@ -1720,7 +1741,16 @@ The run-1 key and report are immutable. Never edit them; amend.
    recall@5/@10 and passage recall@5/@10 (passage only for cases with
    locators), locator precision, the four violation counters, and per mode,
    per surface latency p50/p95/max, per category and per regression kind.
-   Counts are `bindings` (per run and document) and `unique` documents.
+   Counts are `bindings` (per run and document) and `unique` documents
+   (`units` in the report states each unit). `by_mode` and
+   `latency_ms.by_mode` are keyed by the mode actually applied: a semantic or
+   hybrid run that fell back is under `fallback` (with `requested` counts),
+   an errored run under `error`; each case row carries `requested_mode`,
+   `mode_applied` and `mode_bucket`. Semantic and hybrid latency includes the
+   query embedding, also reported alone (`embed`, `embed_ms`). A context
+   answer's labelled `reference_evidence` is ranked on its own list: a
+   correctly served reference counts as found whatever the cited list ahead of
+   it. A positive regression passes only if it serves what it expects.
 5. **Gates (v2)**: `no_admission_violations`, `no_association_violations`,
    `no_authority_violations`, `no_forbidden_served`,
    `no_unsupported_assertions`, `exact_version_labels`,
@@ -1733,9 +1763,14 @@ The run-1 key and report are immutable. Never edit them; amend.
    (no database). Each case delta is attributed `system`, `key_amendment`,
    `key_unverified`, `added` or `removed`; `system_delta` (per category and
    in total) counts only the `system` cases, so a gain from re-keying is never
-   reported as a retrieval improvement. For a v1 report A, pass the key it was
-   run with as `--baseline-key` to link B's amendment (`key_relation:
-   amendment`); otherwise it is `amendment_unverified`.
+   reported as a retrieval improvement. Under one key (`same_key`) every
+   paired case is `system`; `key_amendment` (including `owner_reclassified`,
+   also listed apart) applies only when the keys differ. For a v1 report A,
+   pass the key it was run with as `--baseline-key` to link B's amendment
+   (`key_relation: amendment`); the file is checked by its SHA-256 alone
+   against B's `amends.sha256` (or B's own key), else
+   `baseline_key_mismatch`. Without it the relation is
+   `amendment_unverified`.
 
 ### PDI-8 activation checklist
 

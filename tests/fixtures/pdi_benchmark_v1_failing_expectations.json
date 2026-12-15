@@ -1,0 +1,98 @@
+{
+  "schema": "pdi-benchmark-expectations-v1",
+  "corpus": {
+    "label": "synthetic failing-path key (WP-PDI-15)",
+    "frozen_at": "2026-12-14T00:00:00Z",
+    "verified_by": "synthetic",
+    "publications": {}
+  },
+  "cases": [
+    {
+      "case_id": "misses-a-version-and-serves-a-forbidden-document",
+      "category": "bid_leveling_revised_proposal",
+      "surface": "content_search",
+      "query": "sheet pile",
+      "expected": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "BL-1",
+          "source_etag": "etag-bl1-superseded",
+          "locator": "sheet:Leveling/A1"
+        },
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "BL-2",
+          "source_etag": "etag-bl2",
+          "locator": "page:1"
+        },
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "ZZ-9",
+          "source_etag": "etag-zz9"
+        }
+      ],
+      "forbidden": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "BL-3",
+          "reason": "another_project"
+        }
+      ],
+      "max_response_chars": 200
+    },
+    {
+      "case_id": "serves-a-withheld-document",
+      "category": "electrical_leveling_workbook_pdf",
+      "surface": "search",
+      "query": "electrical bid leveling",
+      "expected": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "EL-1",
+          "source_etag": "etag-el1"
+        }
+      ],
+      "forbidden": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "EL-2",
+          "reason": "withheld"
+        }
+      ]
+    },
+    {
+      "case_id": "a-query-the-reads-refuse",
+      "category": "exterior_mockup_requirements",
+      "surface": "content_search",
+      "query": "!!!",
+      "expected": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "MK-1",
+          "source_etag": "etag-mk1"
+        }
+      ]
+    },
+    {
+      "case_id": "context-cites-a-revoked-document",
+      "category": "meeting_prep_cross_source",
+      "surface": "context",
+      "query": "sheet pile",
+      "expected": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "BL-2",
+          "source_etag": "etag-bl2",
+          "locator": "page:1"
+        }
+      ],
+      "forbidden": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "BL-1",
+          "reason": "revoked"
+        }
+      ]
+    }
+  ]
+}

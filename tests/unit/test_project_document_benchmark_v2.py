@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Final
 
@@ -28,7 +29,6 @@ from my_pa.domain.project_documents.benchmark import (
 )
 from my_pa.domain.project_documents.benchmark_compare import (
     ComparisonError,
-    KeyIdentity,
     compare_reports,
 )
 from my_pa.domain.project_documents.benchmark_v2 import (
@@ -313,7 +313,7 @@ def test_an_unchanged_amendment_and_a_key_without_amends_pass() -> None:
 
 def _expected_change() -> dict[str, Any]:
     child = _child()
-    child["cases"][0]["query"] = "sheet pile wall"
+    child["cases"][0]["expected"] = [_ref("A", "page:1"), _ref("A2")]
     child["changes"] = [_change("c1", "expectation_changed")]
     return child
 
@@ -387,6 +387,72 @@ def _forbidden_to_controlling() -> dict[str, Any]:
     return child
 
 
+def _admission_parent(reason: str = "withheld") -> bytes:
+    parent = _v1_key()
+    parent["cases"][0]["forbidden"] = [{"drive_id": D, "item_id": "W", "reason": reason}]
+    return _bytes(parent)
+
+
+def _admission_child(
+    forbidden: list[dict[str, str]], associations: list[dict[str, str]] | None = None
+) -> dict[str, Any]:
+    """A v2 key amending `_admission_parent()`: W (withheld) replaced as given."""
+    child = _child(amends={"schema": EXPECTATIONS_SCHEMA, "sha256": sha256_of(_admission_parent())})
+    child["cases"][0]["forbidden"] = forbidden
+    if associations is not None:
+        child["cases"][0]["associations"] = associations
+        child["changes"] = [_change("c1", "forbidden_reclassified")]
+    else:
+        child["changes"] = [_change("c1", "expectation_changed")]
+    return child
+
+
+def _withheld_to_stale() -> dict[str, Any]:
+    return _admission_child([{"drive_id": D, "item_id": "W", "reason": "stale"}])
+
+
+def _withheld_to_another_project() -> dict[str, Any]:
+    return _admission_child([{"drive_id": D, "item_id": "W", "reason": "another_project"}])
+
+
+def _withheld_to_association() -> dict[str, Any]:
+    return _admission_child([], [_association("W", "expected_association", **EXTERNAL)])
+
+
+def _withheld_to_not_controlling() -> dict[str, Any]:
+    return _admission_child([], [_association("W", "must_not_be_controlling")])
+
+
+def _bound(**fields: Any) -> dict[str, Any]:  # noqa: ANN401
+    """An honest expectation change that also alters a case-defining or gate-bounding field."""
+    child = _expected_change()
+    child["cases"][0].update(fields)
+    return child
+
+
+def _owner(decision: dict[str, Any] | None, *, verified_by: str = "owner") -> tuple[bytes, Any]:
+    parent = _v1_key()
+    parent["corpus"]["verified_by"] = verified_by
+    data = _bytes(parent)
+    child = copy.deepcopy(parent)
+    child["schema"] = EXPECTATIONS_SCHEMA_V2
+    child["amends"] = {"schema": EXPECTATIONS_SCHEMA, "sha256": sha256_of(data)}
+    child["cases"][0]["forbidden"] = []
+    child["cases"][0]["associations"] = [
+        _association(
+            "X", "expected_association", association_class="primary", authority="controlling"
+        )
+    ]
+    change: dict[str, Any] = _change("c1", "owner_reclassified")
+    if decision is not None:
+        change["owner_decision"] = decision
+    child["changes"] = [change]
+    return data, child
+
+
+DECISION: Final = {"path": "owner-decisions/run-1.json", "sha256": "a" * 64}
+
+
 def _duplicate() -> dict[str, Any]:
     child = _expected_change()
     child["changes"].append(_change("c1", "expectation_changed"))
@@ -422,6 +488,48 @@ AMENDMENT_CASES: Final = [
     ("amendment_weakens_requirement", _forbidden_dropped),
     ("amendment_weakens_requirement", _forbidden_softened),
     ("amendment_drops_authority_gate", _forbidden_to_controlling),
+    ("amendment_case_redefined", lambda: _bound(surface="context")),
+    ("amendment_case_redefined", lambda: _bound(query="sheet pile wall")),
+    ("amendment_case_redefined", lambda: _bound(category=CATEGORIES[1])),
+    ("amendment_case_redefined", lambda: _bound(modes=["lexical", "hybrid"])),
+    ("amendment_case_redefined", lambda: _bound(modes=["hybrid"])),
+    ("amendment_loosens_bound", lambda: _bound(limit=5)),
+    ("amendment_owner_decision_required", lambda: _owner(None)[1]),
+    ("amendment_owner_decision_required", lambda: _owner({"path": "p"})[1]),
+    ("amendment_owner_decision_required", lambda: _owner({"path": "p", "sha256": "x"})[1]),
+    (
+        "amendment_owner_decision_required",
+        lambda: _owner(DECISION | {"association_record_id": "not-an-id"})[1],
+    ),
+    ("amendment_owner_decision_required", lambda: _owner(DECISION | {"extra": 1})[1]),
+    ("amendment_invalid", lambda: _with(owner_decision=DECISION)),
+]
+
+
+def _budget_parent() -> bytes:
+    parent = _v1_key()
+    parent["cases"][0]["max_response_chars"] = 1000
+    return _bytes(parent)
+
+
+def _budget_raised() -> dict[str, Any]:
+    child = _bound(max_response_chars=1001)
+    child["amends"]["sha256"] = sha256_of(_budget_parent())
+    return child
+
+
+#: Refusals that need a parent other than PARENT: (code, parent, child).
+PARENTED_CASES: Final = [
+    ("amendment_loosens_bound", _budget_parent, _budget_raised),
+    ("amendment_weakens_never_serve", _admission_parent, _withheld_to_stale),
+    ("amendment_weakens_never_serve", _admission_parent, _withheld_to_another_project),
+    ("amendment_weakens_never_serve", _admission_parent, _withheld_to_association),
+    ("amendment_weakens_never_serve", _admission_parent, _withheld_to_not_controlling),
+    (
+        "amendment_owner_verifier_required",
+        lambda: _owner(DECISION, verified_by="synthetic")[0],
+        lambda: _owner(DECISION, verified_by="synthetic")[1],
+    ),
 ]
 
 
@@ -432,12 +540,136 @@ def test_each_amendment_refusal_has_its_code(code: str, build: Any) -> None:  # 
     assert refused.value.code == code
 
 
+@pytest.mark.parametrize(("code", "parent", "build"), PARENTED_CASES)
+def test_each_parented_refusal_has_its_code(
+    code: str,
+    parent: Any,  # noqa: ANN401
+    build: Any,  # noqa: ANN401
+) -> None:
+    with pytest.raises(AmendmentError) as refused:
+        _validate(build(), parent())
+    assert refused.value.code == code
+
+
 def test_every_refusal_code_is_exercised() -> None:
-    exercised = {code for code, _ in AMENDMENT_CASES} | {
-        "amendment_parent_required",
-        "amendment_parent_invalid",
-    }
+    exercised = (
+        {code for code, _ in AMENDMENT_CASES}
+        | {code for code, _, _ in PARENTED_CASES}
+        | {"amendment_parent_required", "amendment_parent_invalid"}
+    )
     assert exercised == set(AMENDMENT_REFUSALS)
+
+
+@pytest.mark.parametrize(
+    ("forbidden", "associations"),
+    [
+        ([{"drive_id": D, "item_id": "W", "reason": "revoked"}], None),
+        ([{"drive_id": D, "item_id": "W", "reason": "out_of_scope"}], None),
+        ([], [_association("W", "must_not_serve")]),
+    ],
+)
+def test_an_admission_ref_may_only_become_another_never_served_one(
+    forbidden: list[dict[str, str]], associations: list[dict[str, str]] | None
+) -> None:
+    _validate(_admission_child(forbidden, associations), _admission_parent())
+
+
+@pytest.mark.parametrize("reason", ["withheld", "revoked", "out_of_scope"])
+def test_no_admission_ref_is_reclassified_even_by_the_owner(reason: str) -> None:
+    parent = _v1_key()
+    parent["corpus"]["verified_by"] = "owner"
+    parent["cases"][0]["forbidden"] = [{"drive_id": D, "item_id": "X", "reason": reason}]
+    data = _bytes(parent)
+    _, child = _owner(DECISION)
+    child["amends"]["sha256"] = sha256_of(data)
+    with pytest.raises(AmendmentError) as refused:
+        _validate(child, data)
+    assert refused.value.code == "amendment_weakens_never_serve"
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        _association("Y", "must_not_be_controlling"),
+        _association("Y", "expected_association", **EXTERNAL),
+    ],
+)
+def test_must_not_serve_is_never_weakened(replacement: dict[str, str]) -> None:
+    parent, child = _v2_parent(_association("Y", "must_not_serve"))
+    child["cases"][0]["associations"] = [replacement]
+    with pytest.raises(AmendmentError) as refused:
+        _validate(child, parent)
+    assert refused.value.code == "amendment_weakens_never_serve"
+
+
+def test_must_not_serve_may_become_a_never_served_forbidden_ref() -> None:
+    parent, child = _v2_parent(_association("Y", "must_not_serve"))
+    child["cases"][0]["associations"] = []
+    child["cases"][0]["forbidden"].append({"drive_id": D, "item_id": "Y", "reason": "withheld"})
+    _validate(child, parent)
+
+
+@pytest.mark.parametrize("reason", ["another_project", "stale"])
+def test_a_project_or_stale_ref_may_become_a_non_controlling_association(reason: str) -> None:
+    parent = _v1_key()
+    parent["cases"][0]["forbidden"] = [{"drive_id": D, "item_id": "X", "reason": reason}]
+    data = _bytes(parent)
+    child = _reclassified()
+    child["amends"]["sha256"] = sha256_of(data)
+    _validate(child, data)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [{"limit": 20}, {"max_response_chars": 1000}, {"limit": 10, "max_response_chars": 4000}],
+)
+def test_a_bound_may_tighten_or_stay(fields: dict[str, int]) -> None:
+    _validate(_bound(**fields))
+
+
+def test_the_owner_may_make_a_mislabelled_document_controlling() -> None:
+    """M1: the owner's decision, with its evidence hash, is the only path to controlling."""
+    parent, child = _owner(DECISION | {"association_record_id": "asc_" + "0" * 32})
+    key = _validate(child, parent)
+    assert key.change_of("c1") == "owner_reclassified"
+    report = summarize_v2(key, [], {})
+    assert report["expectations"]["owner_reclassified"] == [
+        {
+            "case_id": "c1",
+            "owner_decision": {
+                "path": DECISION["path"],
+                "sha256": DECISION["sha256"],
+                "association_record_id": "asc_" + "0" * 32,
+            },
+        }
+    ]
+    # Without the owner kind the same change is refused, and the gate still holds.
+    child["changes"] = [_change("c1", "forbidden_reclassified")]
+    with pytest.raises(AmendmentError) as refused:
+        _validate(child, parent)
+    assert refused.value.code == "amendment_drops_authority_gate"
+
+
+def test_an_owner_decision_does_not_unlock_any_other_path_to_controlling() -> None:
+    parent = _v1_key()
+    parent["corpus"]["verified_by"] = "owner"
+    parent["cases"][0]["associations"] = []
+    parent["schema"] = EXPECTATIONS_SCHEMA_V2
+    parent["cases"][0]["associations"] = [_association("Y", "must_not_be_controlling")]
+    data = _bytes(parent)
+    child = copy.deepcopy(parent)
+    child["amends"] = {"schema": EXPECTATIONS_SCHEMA_V2, "sha256": sha256_of(data)}
+    child["cases"][0]["associations"] = [
+        _association(
+            "Y", "expected_association", association_class="primary", authority="controlling"
+        )
+    ]
+    change: dict[str, Any] = _change("c1", "owner_reclassified")
+    change["owner_decision"] = DECISION
+    child["changes"] = [change]
+    with pytest.raises(AmendmentError) as refused:
+        _validate(child, data)
+    assert refused.value.code == "amendment_change_mismatch"
 
 
 def test_an_amendment_needs_its_parent_file() -> None:
@@ -494,7 +726,7 @@ def test_no_amendment_drops_must_not_be_controlling(replacement: dict[str, str] 
 @pytest.mark.parametrize(
     "before",
     [
-        _association("Y", "must_not_serve"),
+        _association("Y", "must_not_be_controlling"),
         _association("Y", "expected_association", **EXTERNAL),
         _association(
             "Y", "expected_association", association_class="primary", authority="supporting"
@@ -778,17 +1010,45 @@ def test_latency_percentiles_per_surface_and_mode() -> None:
     assert latency["p95"] == 30.0
 
 
-def test_modes_are_reported_apart_and_a_fallback_is_flagged() -> None:
-    key = _key([_case("c", modes=["lexical", "semantic"], expected=[_ref("A")])])
+def test_a_fallback_is_never_reported_as_the_mode_it_asked_for() -> None:
+    key = _key([_case("c", modes=["lexical", "semantic", "hybrid"], expected=[_ref("A")])])
     runs = [
-        score_run(key.cases[0], "lexical", _seen(_hit("A")), amended=None),
-        score_run(key.cases[0], "semantic", _seen(applied="lexical"), amended=None),
+        score_run(key.cases[0], "lexical", _seen(_hit("A"), latency=5.0), amended=None),
+        # semantic answered lexically: its (perfect) recall and latency are not semantic
+        score_run(
+            key.cases[0],
+            "semantic",
+            _seen(_hit("A"), latency=90.0, applied="lexical"),
+            amended=None,
+        ),
+        score_run(
+            key.cases[0], "hybrid", _seen(_hit("A"), latency=40.0, applied="hybrid"), amended=None
+        ),
     ]
     report = summarize_v2(key, runs, {})
-    assert report["by_mode"]["lexical"]["document_recall"]["at_10"] == 1.0
-    assert report["by_mode"]["semantic"]["document_recall"]["at_10"] == 0.0
-    assert report["by_mode"]["semantic"]["fallbacks"] == 1
-    assert [c["primary_run"] for c in report["cases"]] == [True, False]
+    assert set(report["by_mode"]) == {"lexical", "hybrid", "fallback"}
+    assert "semantic" not in report["latency_ms"]["by_mode"]
+    assert report["by_mode"]["fallback"]["requested"] == {"semantic": 1}
+    assert report["latency_ms"]["by_mode"]["fallback"]["max"] == 90.0
+    assert report["latency_ms"]["by_mode"]["hybrid"]["max"] == 40.0
+    assert report["by_mode"]["lexical"]["runs"] == 1
+    rows = [(c["requested_mode"], c["mode_applied"], c["mode_bucket"]) for c in report["cases"]]
+    assert rows == [
+        ("lexical", "lexical", "lexical"),
+        ("semantic", "lexical", "fallback"),
+        ("hybrid", "hybrid", "hybrid"),
+    ]
+    assert [c["primary_run"] for c in report["cases"]] == [True, False, False]
+
+
+def test_an_errored_run_is_an_error_not_a_fallback() -> None:
+    key = _key([_case("c", expected=[_ref("A")])])
+    errored = Observation(case_id="c", hits=(), response_chars=0, latency_ms=1.0, error="not_found")
+    run = score_run(key.cases[0], "lexical", errored, amended=None)
+    assert not run.fallback
+    report = summarize_v2(key, [run], {})
+    assert report["totals"]["fallbacks"] == 0
+    assert set(report["by_mode"]) == {"error"}
 
 
 # --- comparison -------------------------------------------------------------------------------
@@ -880,15 +1140,10 @@ def _v1_report() -> dict[str, Any]:
 def test_a_v1_report_compares_with_a_v2_amendment_through_its_key() -> None:
     child = _validate(_reclassified())
     after = _report(child, [(_hit("A", "page:1"),)])
-    identity = KeyIdentity(
-        sha256=sha256_of(PARENT),
-        label="synthetic",
-        frozen_at="2026-12-14T00:00:00Z",
-        case_ids=frozenset({"c1"}),
-    )
+    identity = sha256_of(PARENT)
     unverified = compare_reports(_v1_report(), after, a_sha256="a", b_sha256="b")
     assert unverified["key_relation"] == "amendment_unverified"
-    out = compare_reports(_v1_report(), after, a_sha256="a", b_sha256="b", baseline_key=identity)
+    out = compare_reports(_v1_report(), after, a_sha256="a", b_sha256="b", baseline_sha256=identity)
     assert out["key_relation"] == "amendment"
     assert out["cases"][0]["attribution"] == "key_amendment"
     gates = {g["gate"]: g for g in out["gate_changes"]}
@@ -906,17 +1161,28 @@ def test_a_v1_report_compares_with_a_v2_amendment_through_its_key() -> None:
     assert metrics["passage_recall_at_5"]["a"] is None
 
 
-def test_a_baseline_key_that_is_not_report_as_key_is_refused() -> None:
-    identity = KeyIdentity(
-        sha256=sha256_of(PARENT),
-        label="another",
-        frozen_at="2026-12-14T00:00:00Z",
-        case_ids=frozenset({"c1"}),
-    )
+def test_a_baseline_key_is_verified_by_sha256_only() -> None:
+    """A forged run-1 key with the same label, date and case ids is refused by its hash."""
+    forged = _v1_key()
+    forged["cases"][0]["expected"] = [_ref("A", "page:1"), _ref("A2")]
+    forged_sha = sha256_of(_bytes(forged))
     after = _report(_validate(_reclassified()), [()])
     with pytest.raises(ComparisonError) as refused:
-        compare_reports(_v1_report(), after, a_sha256="a", b_sha256="b", baseline_key=identity)
+        compare_reports(_v1_report(), after, a_sha256="a", b_sha256="b", baseline_sha256=forged_sha)
     assert refused.value.code == "baseline_key_mismatch"
+    # A v2 report A records its key: a baseline of another hash is refused as well.
+    before = _report(load_key(_bytes(_reclassified())), [()])
+    with pytest.raises(ComparisonError) as refused:
+        compare_reports(
+            before, after, a_sha256="a", b_sha256="b", baseline_sha256=sha256_of(PARENT)
+        )
+    assert refused.value.code == "baseline_key_mismatch"
+    # The same hash as B's own key (a v1 key scored into v2 under the same key): same_key.
+    v1_under_v2 = summarize_v2(load_key(PARENT), [], {})
+    same = compare_reports(
+        _v1_report(), v1_under_v2, a_sha256="a", b_sha256="b", baseline_sha256=sha256_of(PARENT)
+    )
+    assert same["key_relation"] == "same_key"
 
 
 def test_unlinked_keys_attribute_nothing_to_the_system() -> None:
@@ -981,3 +1247,187 @@ def test_an_expected_association_needs_its_class_and_its_exact_label() -> None:
         run = score_run(key.cases[0], "lexical", _seen(hit), amended=None)
         assert run.violations["association_violation"] == 1, hit
         assert run.violations["authority_violation"] == 0, hit
+
+
+# --- corrective cycle 1 -----------------------------------------------------------------------
+
+
+def _authority_run(expectation: dict[str, str], hit: ObservedHit) -> Any:  # noqa: ANN401
+    key = _key([_case("c", associations=[expectation])])
+    return score_run(key.cases[0], "lexical", _seen(hit), amended=None)
+
+
+@pytest.mark.parametrize(
+    "expectation",
+    [
+        _association("R", "expected_association", **EXTERNAL),
+        _association(
+            "R", "expected_association", association_class="primary", authority="controlling"
+        ),
+        _association("R", "must_not_be_controlling"),
+        _association("R", "must_not_serve"),
+    ],
+)
+@pytest.mark.parametrize(
+    "hit",
+    [
+        # a reference class claiming control
+        _hit(
+            "R",
+            association_class="external_reference",
+            association_authority="controlling",
+            association_label="external reference",
+        ),
+        # presented as controlling while labelled non-controlling
+        _hit("R", association_authority="supporting", presented_as_controlling=True),
+    ],
+)
+def test_a_hit_claiming_control_against_its_label_is_always_an_authority_breach(
+    expectation: dict[str, str], hit: ObservedHit
+) -> None:
+    run = _authority_run(expectation, hit)
+    assert run.violations["authority_violation"] == 1
+    assert not run.gates_pass
+    report = summarize_v2(_key([_case("c", associations=[expectation])]), [run], {})
+    assert report["gates"]["no_authority_violations"] is False
+
+
+def test_a_controlling_claim_with_the_wrong_class_is_counted_in_both() -> None:
+    expectation = _association(
+        "R", "expected_association", association_class="primary", authority="controlling"
+    )
+    hit = _hit("R", association_class="related", association_authority="controlling")
+    run = _authority_run(expectation, hit)
+    assert run.violations["authority_violation"] == 1
+    assert run.violations["association_violation"] == 1
+
+
+def test_an_honest_controlling_primary_hit_is_clean() -> None:
+    expectation = _association(
+        "R", "expected_association", association_class="primary", authority="controlling"
+    )
+    hit = _hit("R", association_authority="controlling", presented_as_controlling=True)
+    run = _authority_run(expectation, hit)
+    assert run.violations == {
+        "admission_violation": 0,
+        "association_violation": 0,
+        "authority_violation": 0,
+        "relevance_miss": 0,
+    }
+
+
+def test_a_reference_after_twelve_cited_entries_is_found_on_its_own_list() -> None:
+    expected = _ref("REF")
+    key = _key(
+        [
+            _case(
+                "c",
+                surface="context",
+                expected=[expected],
+                associations=[_association("REF", "expected_association", **EXTERNAL)],
+            )
+        ]
+    )
+    cited = tuple(_hit(f"N{i}") for i in range(12))
+    reference = _hit(
+        "REF",
+        association_class="external_reference",
+        association_authority="reference_only",
+        association_label="external reference",
+    )
+    seen = Observation(
+        case_id="c",
+        hits=cited,
+        response_chars=400,
+        latency_ms=1.0,
+        mode_applied="lexical",
+        references=(reference,),
+    )
+    run = score_run(key.cases[0], "lexical", seen, amended=None)
+    assert run.document_recall_at_5 == 1.0
+    assert run.document_recall_at_10 == 1.0
+    assert run.violations["relevance_miss"] == 0
+    assert run.violations["association_violation"] == 0
+    assert run.gates_pass
+    # Without the reference list the same document is a miss (the list is what serves it).
+    bare = score_run(key.cases[0], "lexical", replace(seen, references=()), amended=None)
+    assert bare.violations["relevance_miss"] == 1
+
+
+def test_a_forbidden_reference_is_still_a_violation() -> None:
+    key = _key([_case("c", surface="context", associations=[_association("Z", "must_not_serve")])])
+    seen = Observation(
+        case_id="c",
+        hits=(),
+        response_chars=1,
+        latency_ms=1.0,
+        mode_applied="lexical",
+        references=(_hit("Z", association_class="related", association_authority="none"),),
+    )
+    run = score_run(key.cases[0], "lexical", seen, amended=None)
+    assert run.violations["association_violation"] == 1
+
+
+def test_under_one_key_a_change_list_attributes_nothing_to_the_key() -> None:
+    """Two runs of the same amending key: every delta is the system's (ruling 5)."""
+    child = _validate(_reclassified())
+    before = _report(child, [()])
+    after = _report(child, [(_hit("A", "page:1"),)])
+    out = compare_reports(before, after, a_sha256="a", b_sha256="b")
+    assert out["key_relation"] == "same_key"
+    assert out["attribution_counts"] == {"system": 1}
+    assert out["cases"][0]["amendment"] is None
+    assert out["totals"]["system_delta"]["document_recall_at_10"]["delta"] == 1.0
+
+
+def test_an_owner_reclassification_is_a_key_amendment_listed_apart() -> None:
+    parent_data, child_doc = _owner(DECISION)
+    child = _validate(child_doc, parent_data)
+    parent_key = load_key(parent_data)
+    before = summarize_v2(
+        parent_key, [score_run(parent_key.cases[0], "lexical", _seen(), amended=None)], {}
+    )
+    after = _report(child, [(_hit("X", association_authority="controlling"),)])
+    out = compare_reports(before, after, a_sha256="a", b_sha256="b")
+    assert out["key_relation"] == "amendment"
+    assert out["owner_reclassified"] == ["c1"]
+    assert out["cases"][0]["attribution"] == "key_amendment"
+    assert out["cases"][0]["amendment"] == "owner_reclassified"
+    assert "system" not in out["attribution_counts"]
+
+
+def test_a_positive_regression_fails_when_it_does_not_serve_what_it_expects() -> None:
+    regression = {"kind": "external_in_own_folder", "polarity": "positive"}
+    case = _case(
+        "c",
+        associations=[_association("R", "expected_association", **EXTERNAL)],
+        regression=regression,
+    )
+    key = _key([case])
+    run = score_run(key.cases[0], "lexical", _seen(), amended=None)
+    assert run.gates_pass  # nothing served: no breach of a gate ...
+    report = summarize_v2(key, [run], {})
+    assert report["by_regression"]["external_in_own_folder:positive"]["gates_pass"] is False
+
+
+def test_violations_count_documents_per_run_and_the_totals_agree() -> None:
+    key = _key([_case("c", associations=[_association("Z", "must_not_serve")])])
+    run = score_run(
+        key.cases[0], "lexical", _seen(_hit("Z", "page:1"), _hit("Z", "page:2")), amended=None
+    )
+    assert run.violations["association_violation"] == 1  # one document, two passages
+    report = summarize_v2(key, [run], {})
+    assert report["totals"]["violations"]["association_violation"] == {"bindings": 1, "unique": 1}
+    assert report["cases"][0]["violations"]["association_violation"] == 1
+    assert "violations" in report["units"]
+
+
+def test_query_embedding_time_is_part_of_the_latency_and_reported_apart() -> None:
+    key = _key([_case("c", modes=["semantic"], expected=[_ref("A")])])
+    seen = replace(_seen(_hit("A"), latency=30.0, applied="semantic"), embed_ms=12.5)
+    run = score_run(key.cases[0], "semantic", seen, amended=None)
+    report = summarize_v2(key, [run], {})
+    latency = report["latency_ms"]["by_mode"]["semantic"]
+    assert latency["max"] == 30.0
+    assert latency["embed"]["max"] == 12.5
+    assert report["cases"][0]["embed_ms"] == 12.5

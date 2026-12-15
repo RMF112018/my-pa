@@ -211,6 +211,10 @@ class Observation:
     mode_applied: str | None = None
     publications: Mapping[str, str | None] = field(default_factory=dict)
     error: str | None = None
+    #: WP-PDI-15: a context answer's labelled `reference_evidence` (its own ranking),
+    #: and the query-embedding milliseconds included in `latency_ms` (`None`: none).
+    references: tuple[ObservedHit, ...] = ()
+    embed_ms: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -701,6 +705,13 @@ def _hit_violations(
             or (found.association_class in REFERENCE_CLASSES and hit.association_label is None)
             or (not authority and hit.association_authority != found.expected_authority)
         )
+    # Whatever the expectation (WP-PDI-15 corrective): a reference class claiming
+    # control, or a hit presented as controlling while labelled otherwise, is always
+    # an authority breach; a class mismatch on top of it is also counted above.
+    if (claims and hit.association_class in REFERENCE_CLASSES) or (
+        hit.presented_as_controlling and hit.association_authority != CONTROLLING
+    ):
+        authority = True
     if association:
         kinds.append(ViolationKind.ASSOCIATION)
     if authority:
@@ -715,20 +726,23 @@ def violation_documents(
     not_admitted: frozenset[tuple[str, str]] = frozenset(),
     associations: Mapping[tuple[str, str], AssociationExpectation] | None = None,
     k: int = 10,
+    references: Sequence[ObservedHit] = (),
 ) -> dict[str, list[tuple[str, str]]]:
     """Per `ViolationKind`, the `(drive_id, item_id)` of every violation, in order.
 
     A hit counts at most once per class. A relevance miss is an expected exact
     version not in the top `k` hits, or (WP-PDI-15) an `expected_association`
-    document that no expected ref names and no top-`k` hit serves.
+    document that no expected ref names and no top-`k` hit serves. `references`
+    (WP-PDI-15): a context answer's labelled reference list, ranked on its own:
+    its first `k` count as served, whatever the cited list ahead of it.
     """
     expectations = associations or {}
     found: dict[str, list[tuple[str, str]]] = {kind.value: [] for kind in ViolationKind}
-    for hit in hits:
+    for hit in (*hits, *references):
         key = (hit.drive_id, hit.item_id)
         for kind in _hit_violations(hit, expectations.get(key), not_admitted=key in not_admitted):
             found[kind.value].append(key)
-    top = hits[:k]
+    top = [*hits[:k], *references[:k]]
     misses = [(wanted.drive_id, wanted.item_id) for wanted in expected if not _found(top, wanted)]
     named = {(wanted.drive_id, wanted.item_id) for wanted in expected}
     served = {(hit.drive_id, hit.item_id) for hit in top}

@@ -30,8 +30,9 @@ lexical fallback (`fallback: true` on the run).
 
 `--compare` reads two reports and prints the comparison
 (`domain.project_documents.benchmark_compare`); it opens no database.
-`--baseline-key` names the key a v1 report A was run with (to link an
-amendment). `--freeze` reads the project's served publications and writes a
+`--baseline-key` names the key a v1 report A was run with: its SHA-256 must be
+A's recorded key hash (a v2 A) and B's key or the key B amends, else
+`baseline_key_mismatch`. `--freeze` reads the project's served publications and writes a
 copy of the key with `corpus.frozen_at` and `corpus.publications` set and
 nothing else changed; it refuses an existing `--out`.
 
@@ -68,11 +69,7 @@ from my_pa.bootstrap.settings import Settings, load_settings
 from my_pa.contracts.local_model import EmbedRequest, LocalModelError, LocalModelPort
 from my_pa.domain.common.time import utc_now
 from my_pa.domain.project_documents.benchmark import EXPECTATIONS_SCHEMA, BenchmarkFormatError
-from my_pa.domain.project_documents.benchmark_compare import (
-    ComparisonError,
-    KeyIdentity,
-    compare_reports,
-)
+from my_pa.domain.project_documents.benchmark_compare import ComparisonError, compare_reports
 from my_pa.domain.project_documents.benchmark_v2 import (
     AmendmentError,
     Key,
@@ -184,22 +181,15 @@ def _compare(args: argparse.Namespace) -> dict[str, object]:
             reports.append((data, json.loads(data.decode("utf-8"))))
         except (UnicodeDecodeError, ValueError):
             raise _RefusedError("report_invalid") from None
-    baseline = None
-    if args.baseline_key is not None:
-        _data, key = _key(args.baseline_key)
-        baseline = KeyIdentity(
-            sha256=key.sha256,
-            label=key.expectations.label,
-            frozen_at=key.expectations.frozen_at,
-            case_ids=frozenset(case.case_id for case in key.cases),
-        )
+    # The baseline key is identified by the SHA-256 of its bytes only (it must load).
+    baseline = None if args.baseline_key is None else _key(args.baseline_key)[1].sha256
     try:
         comparison = compare_reports(
             reports[0][1],
             reports[1][1],
             a_sha256=sha256_of(reports[0][0]),
             b_sha256=sha256_of(reports[1][0]),
-            baseline_key=baseline,
+            baseline_sha256=baseline,
         )
     except ComparisonError as refused:
         raise _RefusedError(refused.code) from None
@@ -264,7 +254,7 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> dict[str,
         _write(args.out, frozen)
         return {"frozen": args.out, "publications": served, "sha256": sha256_of(frozen)}
     settings = _database(args, parser)
-    data, key = _key(args.expectations)
+    key = _key(args.expectations)[1]
     parent = None if args.parent_key is None else _read(args.parent_key)
     try:
         validate_amendment(key, parent)
@@ -273,7 +263,6 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> dict[str,
     report = args.report or ("v1" if key.schema == EXPECTATIONS_SCHEMA else "v2")
     if report == "v1" and key.schema != EXPECTATIONS_SCHEMA:
         raise _RefusedError("report_schema_unsupported")
-    del data
     if report == "v1":
         return _with_reads(
             settings,

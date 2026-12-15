@@ -5,14 +5,15 @@ v2, in any pairing) and answers `pdi-benchmark-comparison-v1`:
 
 * `key_relation`: `same_key` (both v2 reports name the same key SHA-256),
   `amendment` (B's key amends A's key: A's SHA-256 is known, from a v2 report
-  or a verified `baseline_key`), `amendment_unverified` (B amends some key
+  or a `baseline_sha256` checked by SHA-256), `amendment_unverified` (B amends some key
   but A's key is not known) or `unlinked`.
 * per case (`case_id` and mode; a v1 case pairs with the v2 primary run, the
   first mode of the case): both sides' figures, the deltas (B minus A), and
-  an `attribution`: `key_amendment` (B's key changed this case; never a
-  retrieval result), `system` (the same expectation on both sides: the delta
-  is the system's), `key_unverified` (the keys are not linked, so the delta
-  cannot be attributed), `added` or `removed`.
+  an `attribution`: `system` (one key on both sides, or an amendment that left
+  this case unchanged: the delta is the system's), `key_amendment` (the keys
+  differ and B's key changed this case, `owner_reclassified` included; never a
+  retrieval result), `key_unverified` (the keys are not linked), `added` or
+  `removed`. `owner_reclassified` lists the owner's corrections apart (M1).
 * per category and in total: the means on each side over all paired cases
   and, separately, over the `system` cases only (`system_delta`), so a gain
   from re-keying is never presented as a retrieval improvement.
@@ -22,7 +23,8 @@ v2, in any pairing) and answers `pdi-benchmark-comparison-v1`:
 
 A v1 report has no passage recall@5 and no authority counter; its passage
 recall@10 is its `locators` (correct over expected, in the first 10 raw hits),
-noted in `notes`. Refusal codes: `report_invalid`, `baseline_key_mismatch`.
+noted in `notes`. A `baseline_sha256` is checked by SHA-256 only. Refusal codes:
+`report_invalid`, `baseline_key_mismatch`.
 """
 
 from __future__ import annotations
@@ -64,16 +66,6 @@ class ComparisonError(Exception):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
-
-
-@dataclass(frozen=True, slots=True)
-class KeyIdentity:
-    """The key a v1 report was produced from (read by the CLI from the key file)."""
-
-    sha256: str
-    label: str
-    frozen_at: str
-    case_ids: frozenset[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +130,7 @@ def _v2_case(case: Mapping[str, object]) -> dict[str, object]:
         "version_errors": _number(case.get("version_errors")),
         "unsupported_assertions": _number(case.get("unsupported_assertions")),
         "gates_pass": case.get("gates_pass"),
+        "mode_bucket": case.get("mode_bucket"),
     }
 
 
@@ -163,7 +156,7 @@ def _side(report: object) -> _Side:
             key = (str(case["case_id"]), "primary")
             paired[key] = _v1_case(case)
         else:
-            mode = "primary" if case.get("primary_run") else str(case.get("mode"))
+            mode = "primary" if case.get("primary_run") else str(case.get("requested_mode"))
             paired[(str(case["case_id"]), mode)] = _v2_case(case)
     if schema == REPORT_SCHEMA_V1:
         mapped: dict[str, bool | None] = dict.fromkeys(GATES_V2)
@@ -210,19 +203,19 @@ def _bool(value: object) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
-def _relation(a: _Side, b: _Side, baseline: KeyIdentity | None) -> str:
+def _relation(a: _Side, b: _Side, baseline_sha256: str | None) -> str:
+    """How A's key relates to B's, by SHA-256 only (never by label, date or case ids).
+
+    A `baseline_sha256` (the SHA-256 of the key file A was run with) must equal
+    A's recorded key SHA-256 when A records one, and B's key or the key B amends.
+    """
     known = a.key_sha256
-    if baseline is not None:
-        ids = {case_id for case_id, _ in a.cases}
-        matches = (
-            baseline.label == a.label
-            and baseline.frozen_at == a.frozen_at
-            and baseline.case_ids == ids
-            and (known is None or known == baseline.sha256)
-        )
-        if not matches:
+    if baseline_sha256 is not None:
+        if known is not None and known != baseline_sha256:
             raise ComparisonError("baseline_key_mismatch")
-        known = baseline.sha256
+        if baseline_sha256 not in (b.key_sha256, b.amends_sha256):
+            raise ComparisonError("baseline_key_mismatch")
+        known = baseline_sha256
     if known is not None and b.key_sha256 == known:
         return "same_key"
     if b.amends_sha256 is not None:
@@ -261,18 +254,20 @@ def compare_reports(
     *,
     a_sha256: str,
     b_sha256: str,
-    baseline_key: KeyIdentity | None = None,
+    baseline_sha256: str | None = None,
 ) -> dict[str, object]:
     """The comparison report (module docstring). `a`: the baseline, `b`: the new run."""
     left, right = _side(a), _side(b)
-    relation = _relation(left, right, baseline_key)
+    relation = _relation(left, right, baseline_sha256)
     linked = relation in ("same_key", "amendment")
     cases: list[dict[str, object]] = []
     paired: list[tuple[str, str, Mapping[str, object], Mapping[str, object]]] = []
     for key in sorted(set(left.cases) | set(right.cases)):
         case_id, mode = key
         before, after = left.cases.get(key), right.cases.get(key)
-        change = right.changes.get(case_id)
+        # Under one key every paired case is a run-to-run comparison; a change list
+        # only attributes a delta to the key when the keys differ.
+        change = None if relation == "same_key" else right.changes.get(case_id)
         if change is not None:
             attribution = "key_amendment"
         elif before is None:
@@ -290,6 +285,11 @@ def compare_reports(
             "gates_pass": {
                 "a": None if before is None else before.get("gates_pass"),
                 "b": None if after is None else after.get("gates_pass"),
+            },
+            # The mode each side's figures belong to (`fallback`: never a semantic result).
+            "mode_bucket": {
+                "a": None if before is None else before.get("mode_bucket"),
+                "b": None if after is None else after.get("mode_bucket"),
             },
         }
         if before is not None and after is not None:
@@ -317,7 +317,7 @@ def compare_reports(
         "a": {
             "schema": left.schema,
             "report_sha256": a_sha256,
-            "key_sha256": baseline_key.sha256 if baseline_key is not None else left.key_sha256,
+            "key_sha256": baseline_sha256 if baseline_sha256 is not None else left.key_sha256,
         },
         "b": {
             "schema": right.schema,
@@ -327,6 +327,9 @@ def compare_reports(
         },
         "key_relation": relation,
         "amended_cases": sorted(right.changes),
+        "owner_reclassified": sorted(
+            case_id for case_id, kind in right.changes.items() if kind == "owner_reclassified"
+        ),
         "attribution_counts": dict(sorted(counts.items())),
         "totals": {
             "all": _aggregate((x, y) for _, _, x, y in paired),
@@ -347,4 +350,4 @@ def compare_reports(
     }
 
 
-__all__ = ["COMPARISON_SCHEMA", "ComparisonError", "KeyIdentity", "compare_reports"]
+__all__ = ["COMPARISON_SCHEMA", "ComparisonError", "compare_reports"]

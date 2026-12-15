@@ -616,7 +616,10 @@ def check_current_version(
         reason=None,
         citation=_str(citation),
         association_class=_str(block.get("association_class")),
-        authority=_str(block.get("authority")),
+        # The decision's own authority, re-judged per request by
+        # `contextual_for` (a block before corrective cycle 1 has no
+        # `stored_authority`; its `authority` was the stored one).
+        authority=_str(block.get("stored_authority")) or _str(block.get("authority")),
         evidence_role=_str(block.get("evidence_role")),
         authority_scope=tuple(str(area) for area in scope) if isinstance(scope, list) else (),
         contextual_authority=_str(block.get("contextual_authority")),

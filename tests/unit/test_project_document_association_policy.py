@@ -27,6 +27,7 @@ from my_pa.domain.project_documents.association import (
     slot_key,
     validate,
 )
+from my_pa.domain.project_documents.authority_scope import request_scope
 
 PROJECT: Final = "prj_assocpolicy0001"
 DRIVE: Final = "b!synthetic"
@@ -39,6 +40,7 @@ def _record(
     authority: Authority,
     *,
     prefix: str | None = None,
+    authority_scope: tuple[str, ...] = (),
 ) -> AssociationRecord:
     scope = Scope.PATH_RULE if prefix else Scope.ITEM
     decided_by = DecidedBy.RULE if prefix else DecidedBy.OWNER
@@ -57,6 +59,7 @@ def _record(
             actor_id="synthetic",
             decided_at=T0,
             supersedes=None,
+            authority_scope=authority_scope,
         )
     )
 
@@ -126,7 +129,7 @@ def test_screen_drops_unrelated_once_and_counts_labels() -> None:
         "excluded_unrelated": 1,
         "labelled": 1,
         "request_scope": {
-            "vocabulary": "pdi-authority-scope-v1",
+            "vocabulary": "pdi-authority-scope-v2",
             "areas": ["unknown"],
             "basis": [],
         },
@@ -192,3 +195,26 @@ def test_the_log_is_counts_only(caplog: pytest.LogCaptureFixture) -> None:
         policy.log_counts("search")
     text = " ".join(record.getMessage() for record in caplog.records)
     assert DRIVE not in text and "etag-U" not in text and PROJECT not in text
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [("dewatering wells", "controlling"), ("structural steel", "supporting")],
+)
+def test_a_repeated_lookup_keeps_the_contextual_authority(query: str, expected: str) -> None:
+    """WP-PDI-18 corrective cycle 1 (M16): the second lookup of a version comes
+    from the policy's cache and is served under the call's request scope too."""
+    scoped = _record(
+        "RAP", AssociationClass.PRIMARY, Authority.CONTROLLING, authority_scope=("dewatering",)
+    )
+    repository = _Repository([scoped], {})
+    policy = AssociationPolicy(
+        cast(ProjectDocumentReadRepository, repository),
+        principal_id="prn_x",
+        project_id=PROJECT,
+        request=request_scope(query),
+    )
+    first = policy.effective(DRIVE, "RAP", "etag-RAP")
+    second = policy.effective(DRIVE, "RAP", "etag-RAP")
+    assert repository.head_calls == 1  # the second came from the cache
+    assert first.contextual_authority.value == second.contextual_authority.value == expected

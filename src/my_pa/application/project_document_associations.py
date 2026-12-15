@@ -34,6 +34,7 @@ from typing import Final
 from my_pa.application.project_document_association_policy import association_status
 from my_pa.contracts.ports import ProjectDocumentAssociationRepository
 from my_pa.domain.project_documents.association import (
+    MIN_EQUIVALENCE_PASSAGES,
     AssociationClass,
     AssociationError,
     AssociationRecord,
@@ -490,33 +491,73 @@ class AssociationService:
         association_class: AssociationClass | None = None,
         authority: Authority | None = None,
         qualifier: str | None = None,
-        authority_scope: Sequence[str] = (),
+        authority_scope: Sequence[str] | None = None,
+        no_scope: bool = False,
+        other_projects: Sequence[OtherProject] | None = None,
         scope_note: str | None = None,
         basis: Sequence[BasisRef] = (),
         dry_run: bool,
     ) -> WriteReport:
-        """WP-PDI-18: decide a proposal by its id (the decision links to it).
+        """WP-PDI-18: decide an open proposal by its id (the decision links to it).
 
         The target is the proposal's document (its version, or with `scope` `item`
-        the whole item). The class and authority are the ones stated, else the
-        ones the proposal suggests (`proposed`), else `decision_required`.
+        the whole item). Corrective cycle 1 (B-3): the decision inherits every
+        field the proposal suggests (`proposed`: class, authority, qualifier,
+        scope and other projects). A stated field that differs from the
+        suggestion is refused (`proposal_override_conflict`), except a scope that
+        narrows: `authority_scope` a non-empty subset of the suggested scope, or
+        `no_scope` when the suggestion has none or claims no controlling
+        authority (removing a scope never widens a record that is not
+        controlling). A scope is never dropped silently. A proposal with no
+        suggestion needs a stated class and authority (`decision_required`).
+        A proposal that is superseded or already accepted is refused
+        (`proposal_not_open`, B-13).
         """
         if scope is Scope.PATH_RULE:
             raise AssociationError("proposal_target")
+        if no_scope and authority_scope:
+            raise AssociationError("proposal_override_conflict")
         with self._session() as store:
             self._require(store, principal_id, project_id)
-            proposal = _record(store, principal_id, project_id, proposal_id)
+            records = store.association_records(principal_id, project_id)
+        proposal = next((r for r in records if r.record_id == proposal_id), None)
         if proposal is None or proposal.decided_by is not DecidedBy.PROPOSAL:
             raise AssociationError("proposal_not_found")
+        if not _open(proposal, records):
+            raise AssociationError("proposal_not_open")
         suggested = proposal.proposed
-        klass = association_class or (None if suggested is None else suggested.association_class)
-        level = authority or (None if suggested is None else suggested.authority)
-        if klass is None or level is None:
-            raise AssociationError("decision_required")
-        stated = association_class is not None or authority is not None
-        if not stated and suggested is not None:
-            qualifier = qualifier or suggested.authority_qualifier
-            authority_scope = authority_scope or suggested.authority_scope
+        stated_scope = None if authority_scope is None else scope_of(authority_scope)
+        if suggested is None:
+            if association_class is None or authority is None:
+                raise AssociationError("decision_required")
+            klass, level, chosen_qualifier = association_class, authority, qualifier
+            chosen_scope = () if no_scope or stated_scope is None else stated_scope
+            others = tuple(other_projects or ())
+        else:
+            conflicts = (
+                association_class is not None
+                and association_class is not suggested.association_class,
+                authority is not None and authority is not suggested.authority,
+                qualifier is not None and qualifier != suggested.authority_qualifier,
+                other_projects is not None
+                and _others(other_projects) != _others(suggested.other_projects),
+                stated_scope is not None
+                and not (stated_scope and set(stated_scope) <= set(suggested.authority_scope)),
+                no_scope
+                and bool(suggested.authority_scope)
+                and suggested.authority is Authority.CONTROLLING,
+            )
+            if any(conflicts):
+                raise AssociationError("proposal_override_conflict")
+            klass, level = suggested.association_class, suggested.authority
+            chosen_qualifier = suggested.authority_qualifier
+            if no_scope:
+                chosen_scope = ()
+            elif stated_scope is not None:
+                chosen_scope = stated_scope
+            else:
+                chosen_scope = suggested.authority_scope
+            others = suggested.other_projects
         target = proposal.target
         decision = ImportedDecision(
             target=Target(
@@ -529,10 +570,11 @@ class AssociationService:
             authority=level,
             decided_by=decided_by,
             actor_id=actor_id,
-            authority_qualifier=qualifier,
+            authority_qualifier=chosen_qualifier,
+            other_projects=others,
             basis=tuple(basis),
-            authority_scope=scope_of(authority_scope),
-            scope_note=scope_note,
+            authority_scope=chosen_scope,
+            scope_note=scope_note if chosen_scope else None,
             proposal_id=proposal.record_id,
         )
         return self.apply(principal_id, project_id, [decision], dry_run=dry_run)
@@ -594,11 +636,14 @@ class AssociationService:
                 raise AssociationError("source_not_measurable")
             source_etag = next(iter(etags))
             wanted = {_passage_hash(passage.text) for passage in passages}
+            if len(wanted) < MIN_EQUIVALENCE_PASSAGES:
+                raise AssociationError("source_too_small")
             suggested = Proposed(
                 association_class=source.association_class,
                 authority=source.authority,
                 authority_qualifier=source.authority_qualifier,
                 authority_scope=source.authority_scope,
+                other_projects=source.other_projects,
             )
             after: tuple[str, str] | None = None
             scanned = 0
@@ -626,8 +671,13 @@ class AssociationService:
                         report.outcomes["not_measurable"] += 1
                         continue
                     held = {_passage_hash(text) for _, text in entry.passages}
+                    if len(held) < MIN_EQUIVALENCE_PASSAGES:
+                        report.outcomes["too_few_passages"] += 1
+                        continue
                     shared = len(wanted & held)
-                    coverage = round(shared / max(len(wanted), len(held)), 4)
+                    # Both directions: shared over the source's and over the
+                    # candidate's own passages; the smaller must reach the bound.
+                    coverage = round(min(shared / len(wanted), shared / len(held)), 4)
                     if coverage < bound:
                         report.outcomes["below_threshold"] += 1
                         continue
@@ -702,6 +752,18 @@ def _record(
             if r.record_id == record_id
         ),
         None,
+    )
+
+
+def _others(others: Sequence[OtherProject]) -> list[tuple[str, str, str]]:
+    return sorted((o.project_id, o.association_class.value, o.authority.value) for o in others)
+
+
+def _open(proposal: AssociationRecord, records: Sequence[AssociationRecord]) -> bool:
+    """A proposal is open while it is its slot's head and no decision accepted it."""
+    return not any(
+        record.supersedes == proposal.record_id or record.proposal_id == proposal.record_id
+        for record in records
     )
 
 

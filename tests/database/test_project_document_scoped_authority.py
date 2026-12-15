@@ -20,10 +20,15 @@ from my_pa.domain.project_documents.association import (
     AssociationError,
     Authority,
     DecidedBy,
+    ImportedDecision,
+    OtherProject,
     Proposed,
+    Scope,
+    Target,
     excerpt_hash,
 )
 from tests.database.test_project_document_associations import (
+    P2,
     A,
     U,
     _content,
@@ -33,10 +38,20 @@ from tests.database.test_project_document_associations import (
     _service,
 )
 from tests.database.test_project_document_associations import related_scene as related_scene
-from tests.database.test_project_document_reads import TEAM, _ready
+from tests.database.test_project_document_reads import (
+    CONTENT,
+    ENRICHED,
+    ENRICHMENT,
+    INDEX,
+    SHARED_ITEMS,
+    TEAM,
+    TEAM_ITEMS,
+    _ready,
+)
 from tests.database.test_project_document_reads import scene as scene
-from tests.database.test_project_document_relations import P1_TEXT
-from tests.database.test_project_documents import PRINCIPAL, Scene
+from tests.database.test_project_document_relations import SAME_BYTES, _pass
+from tests.database.test_project_documents import PRINCIPAL, Scene, _project
+from tests.pdi_publication_samples import two_libraries
 
 pytestmark = pytest.mark.database
 
@@ -67,7 +82,9 @@ def test_a_scoped_decision_is_stored_served_and_counted(scene: Scene) -> None:
     hit = _content(scene, "switchgear")["hits"][0]
     assert hit["item_id"] == "E-1"
     association = hit["association"]
-    assert association["authority"] == "controlling"
+    # Corrective cycle 1: `authority` is what is served; the decision's is stored.
+    assert association["authority"] == "supporting"
+    assert association["stored_authority"] == "controlling"
     assert association["authority_scope"] == list(SITE)
     assert association["contextual_authority"] == "supporting"
     assert association["contextual_basis"]["rule"] == "request_out_of_scope"
@@ -91,13 +108,60 @@ def test_a_scoped_decision_is_stored_served_and_counted(scene: Scene) -> None:
     assert read["item"]["association"]["contextual_authority"] == "supporting"
     status = _service(scene.engine).status(PRINCIPAL, scene.project_id)
     scopes = status["scopes"]
-    assert scopes["vocabulary"] == "pdi-authority-scope-v1"
+    assert scopes["vocabulary"] == "pdi-authority-scope-v2"
     assert scopes["live_by_area"] == {"site_environmental": 1, "dewatering": 1}
     assert scopes["scoped_records"] == 1
     assert scopes["controlling"] == {"scoped": 1, "unscoped": 0}
     _decide(scene, "P-1", A.PRIMARY, U.CONTROLLING)
     scopes = _service(scene.engine).status(PRINCIPAL, scene.project_id)["scopes"]
     assert scopes["controlling"] == {"scoped": 1, "unscoped": 1}
+
+
+def test_the_rollback_checklist_lists_and_clears_every_scoped_controlling_record(
+    scene: Scene,
+) -> None:
+    """Corrective cycle 1 (B-5): `status` lists each scoped controlling record; the
+    runbook's CLI supersedes each to `supporting`, which never widens."""
+    _ready(scene)
+    _decide(scene, "E-1", A.PRIMARY, U.CONTROLLING, authority_scope=SITE)
+    _decide(scene, "P-1", A.PRIMARY, U.SUPPORTING, authority_scope=("mep",))  # not listed
+    scopes = _service(scene.engine).status(PRINCIPAL, scene.project_id)["scopes"]
+    assert scopes["warnings"] == ["scoped_controlling_records_widen_on_rollback"]
+    (listed,) = scopes["scoped_controlling_records"]
+    assert (listed["scope"], listed["drive_id"], listed["item_id"]) == ("item", TEAM, "E-1")
+    assert (listed["decided_by"], listed["authority_scope"]) == ("owner", list(SITE))
+    _cli(
+        scene,
+        "decide",
+        "--project-id",
+        scene.project_id,
+        "--scope",
+        listed["scope"],
+        "--drive-id",
+        listed["drive_id"],
+        "--item-id",
+        listed["item_id"],
+        "--class",
+        "primary",
+        "--authority",
+        "supporting",
+        "--decided-by",
+        listed["decided_by"],
+        "--actor",
+        "synthetic-operator",
+        "--basis",
+        "note:rollback-before-pre-wp18-release",
+        "--expected-database",
+        "unused",
+    )
+    scopes = _service(scene.engine).status(PRINCIPAL, scene.project_id)["scopes"]
+    assert scopes["warnings"] == [] and scopes["scoped_controlling_records"] == []
+    assert scopes["controlling"] == {"scoped": 0, "unscoped": 0}
+    # Nothing is controlling for any question afterwards.
+    for query, context in (("switchgear", None), ("dewatering", "Dewatering plan")):
+        fields = {} if context is None else {"scope_context": context}
+        for hit in _content(scene, query, **fields)["hits"]:
+            assert hit["association"]["authority"] != "controlling"
 
 
 # --- a reviewer's proposal and its decision ----------------------------------------------------
@@ -224,14 +288,30 @@ def test_deciding_a_proposal_by_id_links_it_and_history_shows_the_chain(scene: S
     assert decision["authority_scope"] == list(SITE)  # the proposal's suggestion
     assert decision["scope"] == "version" and decision["source_etag"] == "etag-e1"
     assert chain[proposal["record_id"]]["accepted_by"] == [decision["record_id"]]
+    # Corrective cycle 1 (B-13): an accepted proposal is no longer open.
+    with pytest.raises(AssociationError, match="proposal_not_open"):
+        service.decide_proposal(
+            PRINCIPAL,
+            scene.project_id,
+            proposal_id=proposal["record_id"],
+            decided_by=DecidedBy.OWNER,
+            actor_id="synthetic-owner",
+            dry_run=True,
+        )
     # Superseding the decision (narrower scope, stated) extends the chain.
     _cli(
         scene,
         "decide",
         "--project-id",
         scene.project_id,
-        "--proposal",
-        proposal["record_id"],
+        "--scope",
+        "version",
+        "--drive-id",
+        TEAM,
+        "--item-id",
+        "E-1",
+        "--source-etag",
+        "etag-e1",
         "--decided-by",
         "owner",
         "--actor",
@@ -255,9 +335,7 @@ def test_deciding_a_proposal_by_id_links_it_and_history_shows_the_chain(scene: S
     assert chain[decision["record_id"]]["superseded_by"] == newest["record_id"]
     assert newest["authority_scope"] == ["dewatering"]
     assert newest["scope_note"] == "dewatering only"
-    assert sorted(chain[proposal["record_id"]]["accepted_by"]) == sorted(
-        [decision["record_id"], newest["record_id"]]
-    )
+    assert chain[proposal["record_id"]]["accepted_by"] == [decision["record_id"]]
     # Not a proposal, not this project's, and a decision with nothing to decide.
     for proposal_id, code in (
         (decision["record_id"], "proposal_not_found"),
@@ -354,18 +432,198 @@ def test_the_cli_refuses_an_incomplete_workflow_command(argv: list[str]) -> None
     assert stopped.value.code == 2
 
 
+# --- proposal inheritance (corrective cycle 1, B-3 and B-13) ---------------------------------
+
+
+def _open_proposal(scene: Scene, proposed: Proposed | None) -> str:
+    _ready(scene)
+    _service(scene.engine).propose_reviewed(
+        PRINCIPAL,
+        scene.project_id,
+        drive_id=TEAM,
+        item_id="E-1",
+        source_etag="etag-e1",
+        locators=["page:1"],
+        reviewer_id="synthetic-reviewer",
+        proposed=proposed,
+        note=None,
+        dry_run=False,
+    )
+    (proposal,) = _history(scene, "E-1")
+    return str(proposal["record_id"])
+
+
+def _decide_cli(scene: Scene, proposal_id: str, *extra: str) -> dict[str, Any]:
+    return _cli(
+        scene,
+        "decide",
+        "--project-id",
+        scene.project_id,
+        "--proposal",
+        proposal_id,
+        "--decided-by",
+        "owner",
+        "--actor",
+        "synthetic-owner",
+        *extra,
+        "--expected-database",
+        "unused",
+    )
+
+
+def _other(scene: Scene) -> OtherProject:
+    """A second registered project the suggestion names."""
+    return OtherProject(_project(scene.engine), A.PRIMARY, U.SUPPORTING)
+
+
+def _suggested(other: OtherProject) -> Proposed:
+    return Proposed(A.MULTI_PROJECT, U.CONTROLLING, "governing", SITE, other_projects=(other,))
+
+
+def _filled(extra: list[str], other: OtherProject) -> list[str]:
+    return [value.replace("OTHER", other.project_id) for value in extra]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--class", "primary"],
+        ["--authority", "supporting"],
+        ["--qualifier", "other_code"],
+        ["--authority-scope", "structural"],  # widens: not inside the suggestion
+        ["--authority-scope", "dewatering", "--authority-scope", "structural"],
+        ["--no-scope"],  # would make a scoped controlling suggestion unscoped
+        ["--other-project", "OTHER:primary:controlling"],
+        ["--other-project", "OTHER:primary:supporting", "--other-project", "OTHER:related:none"],
+    ],
+    ids=lambda extra: "-".join(extra),
+)
+def test_a_flag_that_differs_from_the_proposal_is_refused(scene: Scene, extra: list[str]) -> None:
+    other = _other(scene)
+    proposal_id = _open_proposal(scene, _suggested(other))
+    with pytest.raises(AssociationError, match="proposal_override_conflict"):
+        _decide_cli(scene, proposal_id, *_filled(extra, other))
+    assert [r["decided_by"] for r in _history(scene, "E-1")] == ["proposal"]
+
+
+def test_the_decision_inherits_every_proposed_field(scene: Scene) -> None:
+    other = _other(scene)
+    proposal_id = _open_proposal(scene, _suggested(other))
+    report = _decide_cli(scene, proposal_id)
+    assert report["outcomes"] == {"appended": 1}
+    (decision,) = [r for r in _history(scene, "E-1") if r["decided_by"] == "owner"]
+    assert (decision["association_class"], decision["authority"]) == (
+        "multi_project",
+        "controlling",
+    )
+    assert decision["authority_qualifier"] == "governing"
+    assert decision["authority_scope"] == list(SITE)  # never dropped silently
+    assert decision["other_projects"] == [other.document()]
+
+
+@pytest.mark.parametrize(
+    ("extra", "scope"),
+    [
+        (["--authority-scope", "dewatering"], ["dewatering"]),
+        (
+            ["--class", "multi_project", "--authority", "controlling", "--qualifier", "governing"],
+            list(SITE),
+        ),
+        (["--other-project", "OTHER:primary:supporting"], list(SITE)),
+    ],
+    ids=["narrower-scope", "restating-the-suggestion", "restating-the-other-project"],
+)
+def test_a_flag_that_narrows_or_restates_the_proposal_is_honoured(
+    scene: Scene, extra: list[str], scope: list[str]
+) -> None:
+    other = _other(scene)
+    proposal_id = _open_proposal(scene, _suggested(other))
+    _decide_cli(scene, proposal_id, *_filled(extra, other))
+    (decision,) = [r for r in _history(scene, "E-1") if r["decided_by"] == "owner"]
+    assert decision["authority_scope"] == scope
+    assert decision["other_projects"] == [other.document()]
+
+
+def test_no_scope_is_honoured_only_where_it_widens_nothing(scene: Scene) -> None:
+    proposal_id = _open_proposal(scene, Proposed(A.PRIMARY, U.SUPPORTING, None, SITE))
+    _decide_cli(scene, proposal_id, "--no-scope")
+    (decision,) = [r for r in _history(scene, "E-1") if r["decided_by"] == "owner"]
+    assert (decision["authority"], decision["authority_scope"]) == ("supporting", None)
+
+
+def test_a_superseded_proposal_is_not_open(scene: Scene) -> None:
+    proposal_id = _open_proposal(scene, _suggested(_other(scene)))
+    # A newer proposal for the same slot supersedes the first.
+    _service(scene.engine).propose_reviewed(
+        PRINCIPAL,
+        scene.project_id,
+        drive_id=TEAM,
+        item_id="E-1",
+        source_etag="etag-e1",
+        locators=["page:2"],
+        reviewer_id="synthetic-reviewer",
+        proposed=Proposed(A.PRIMARY, U.SUPPORTING),
+        note=None,
+        dry_run=False,
+    )
+    assert len(_history(scene, "E-1")) == 2
+    with pytest.raises(AssociationError, match="proposal_not_open"):
+        _decide_cli(scene, proposal_id)
+
+
 # --- propagate ----------------------------------------------------------------------------------
+
+#: Six distinct passages: P-2 holds exactly these, D-1 these and four more.
+SIX: Final = tuple((f"page:{n}", f"Synthetic panel feeder note number {n}.") for n in range(1, 7))
+TEN: Final = (*SIX, *((f"page:{n}", f"Synthetic site grading note {n}.") for n in range(7, 11)))
+
+
+@pytest.fixture
+def equivalence_scene(scene: Scene) -> Scene:
+    """P-1 and P-2 hold the same six passages; D-1 holds them and four more;
+    the SAME copies hold one passage each."""
+    project = scene.project
+    observed = "2026-12-01T00:00:00Z"
+    idx = project.index(two_libraries((*TEAM_ITEMS, P2), SHARED_ITEMS), observed=observed)
+    project.point(INDEX, idx)
+    project.point(ENRICHMENT, project.enrichment(ENRICHED, dependency=idx, observed=observed))
+    objects = [
+        project.content_object("Team", "P-1", "etag-p1", SIX),
+        project.content_object("Team", "P-2", "etag-p2", SIX),
+        project.content_object("Team", "D-1", "etag-d1", TEN),
+        project.content_object(
+            "Team", "SAME", "etag-same-team", (("page:1", "Copy."),), source_sha256=SAME_BYTES
+        ),
+        project.content_object(
+            "Shared", "SAME", "etag-same-shared", (("page:1", "Copy."),), source_sha256=SAME_BYTES
+        ),
+    ]
+    project.point(CONTENT, project.content([o.upsert() for o in objects], objects, index=idx))
+    scene.register(enable=(INDEX, ENRICHMENT, CONTENT))
+    assert scene.settle()["index_admitted"] == 1
+    _pass(scene.engine).run(PRINCIPAL)
+    return scene
 
 
 def test_propagate_proposes_for_equivalent_documents_only_and_decides_nothing(
-    related_scene: Scene,
+    equivalence_scene: Scene,
 ) -> None:
-    """P-2 holds P-1's passages exactly; D-1 and the two copies do not. Nothing
+    """P-2 holds P-1's passages exactly. D-1 holds them too but four more of its
+    own, so it is equivalent one way only (corrective cycle 1, B-10: coverage is
+    measured both ways); the one-passage copies are too small to measure. Nothing
     about the folder, the name or the path is consulted."""
-    scene = related_scene
-    _decide(scene, "P-1", A.PRIMARY, U.CONTROLLING, authority_scope=("mep",))
+    scene = equivalence_scene
+    other = _other(scene)
+    _decide(
+        scene,
+        "P-1",
+        A.MULTI_PROJECT,
+        U.CONTROLLING,
+        authority_scope=("mep",),
+        others=(other,),
+    )
     (source,) = [r for r in _history(scene, "P-1") if r["live_head"]]
-    before = _content(scene, "panel schedule")
+    before = _content(scene, "feeder")
     report = _cli(
         scene,
         "propagate",
@@ -378,7 +636,8 @@ def test_propagate_proposes_for_equivalent_documents_only_and_decides_nothing(
     )
     outcomes = report["outcomes"]
     assert outcomes["equivalent"] == 1 and outcomes["proposal_appended"] == 1
-    assert outcomes["below_threshold"] >= 2
+    assert outcomes["below_threshold"] == 1  # D-1: 6 shared of its 10
+    assert outcomes["too_few_passages"] >= 2  # the copies (and the 1-passage E-1)
     (proposal,) = _history(scene, "P-2")
     assert (proposal["decided_by"], proposal["association_class"], proposal["authority"]) == (
         "proposal",
@@ -389,35 +648,42 @@ def test_propagate_proposes_for_equivalent_documents_only_and_decides_nothing(
     assert measured["kind"] == "equivalence"
     assert measured["method"] == "passage_sha256_coverage_v1"
     assert measured["coverage"] == 1.0 and measured["threshold"] == 0.9
-    assert measured["shared_passages"] == measured["source_passages"] == len(P1_TEXT)
+    assert measured["shared_passages"] == measured["source_passages"] == len(SIX)
+    assert measured["candidate_passages"] == len(SIX)
     assert measured["source_record_id"] == source["record_id"]
     assert proposal["proposed"] == {
-        "association_class": "primary",
+        "association_class": "multi_project",
         "authority": "controlling",
         "authority_qualifier": None,
         "authority_scope": ["mep"],
+        "other_projects": [other.document()],
     }
     assert _history(scene, "D-1") == []
     # Serving is unchanged: the proposal decided nothing.
-    after = _content(scene, "panel schedule")
+    after = _content(scene, "feeder")
     assert [h["association"] for h in after["hits"]] == [h["association"] for h in before["hits"]]
     # Again: the open proposal is unchanged, nothing new appended.
     again = _service(scene.engine).propagate(
         PRINCIPAL, scene.project_id, from_record=source["record_id"], dry_run=False
     )
     assert again.outcomes["proposal_unchanged"] == 1 and again.record_ids == []
+    # Accepting it inherits the other project too (B-3).
+    decided = _decide_cli(scene, str(proposal["record_id"]))
+    assert decided["outcomes"] == {"appended": 1}
+    (decision,) = [r for r in _history(scene, "P-2") if r["decided_by"] == "owner"]
+    assert decision["other_projects"] == [other.document()]
+    assert decision["authority_scope"] == ["mep"]
     # A decided document is never proposed for.
-    _decide(scene, "P-2", A.RELATED, U.REFERENCE_ONLY)
-    decided = _service(scene.engine).propagate(
+    again = _service(scene.engine).propagate(
         PRINCIPAL, scene.project_id, from_record=source["record_id"], dry_run=True
     )
-    assert decided.outcomes["already_decided"] == 1 and decided.outcomes["equivalent"] == 0
+    assert again.outcomes["already_decided"] == 1 and again.outcomes["equivalent"] == 0
 
 
 def test_propagate_refuses_a_threshold_out_of_range_and_a_source_that_is_no_decision(
-    related_scene: Scene,
+    equivalence_scene: Scene,
 ) -> None:
-    scene = related_scene
+    scene = equivalence_scene
     service = _service(scene.engine)
     _decide(scene, "P-1", A.PRIMARY, U.CONTROLLING)
     (source,) = _history(scene, "P-1")
@@ -432,8 +698,95 @@ def test_propagate_refuses_a_threshold_out_of_range_and_a_source_that_is_no_deci
             )
     with pytest.raises(AssociationError, match="source_not_a_decision"):
         service.propagate(PRINCIPAL, scene.project_id, from_record="asc_" + "0" * 32, dry_run=True)
-    # A lower threshold is recorded as stated (a measurement, not a guess).
+    # A lower threshold is recorded as stated (a measurement, not a guess): D-1's
+    # 0.6 coverage now reaches it.
     report = service.propagate(
         PRINCIPAL, scene.project_id, from_record=source["record_id"], threshold=0.5, dry_run=True
     )
-    assert report.outcomes["equivalent"] == 1
+    assert report.outcomes["equivalent"] == 2
+
+
+def test_propagate_refuses_a_source_of_fewer_than_five_passages(related_scene: Scene) -> None:
+    """Corrective cycle 1 (B-10): P-1 of the relation scene holds one passage."""
+    scene = related_scene
+    _decide(scene, "P-1", A.PRIMARY, U.CONTROLLING)
+    (source,) = _history(scene, "P-1")
+    with pytest.raises(AssociationError, match="source_too_small"):
+        _service(scene.engine).propagate(
+            PRINCIPAL, scene.project_id, from_record=source["record_id"], dry_run=True
+        )
+
+
+# --- proposal target (corrective cycle 1, B-7) ---------------------------------------------------
+
+
+def _naming(proposal_id: str, **target: str | None) -> ImportedDecision:
+    return ImportedDecision(
+        target=Target(
+            Scope(target.get("scope") or "version"),
+            TEAM,
+            target.get("item") or "E-1",
+            target.get("etag", "etag-e1"),
+        ),
+        association_class=A.PRIMARY,
+        authority=U.SUPPORTING,
+        decided_by=DecidedBy.OWNER,
+        actor_id="synthetic-owner",
+        proposal_id=proposal_id,
+    )
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        {"item": "P-1", "etag": "etag-p1"},  # another item
+        {"etag": "etag-old"},  # another version of the same item
+        {"item": "P-1", "scope": "item", "etag": None},  # another item, item scope
+    ],
+    ids=["other-item", "other-version", "other-item-scope"],
+)
+def test_a_decision_naming_a_proposal_of_another_document_is_refused(
+    scene: Scene, target: dict[str, str | None]
+) -> None:
+    proposal_id = _open_proposal(scene, None)
+    service = _service(scene.engine)
+    with pytest.raises(AssociationError, match="proposal_target_mismatch"):
+        service.apply(PRINCIPAL, scene.project_id, [_naming(proposal_id, **target)], dry_run=True)
+    # The same decision about the proposal's own document is accepted.
+    accepted = service.apply(PRINCIPAL, scene.project_id, [_naming(proposal_id)], dry_run=True)
+    assert accepted.outcomes == {"appended": 1}
+
+
+@pytest.mark.parametrize(("item", "etag"), [("P-1", "etag-p1"), ("E-1", "etag-old")])
+def test_a_v2_decisions_file_naming_a_proposal_of_another_document_is_refused(
+    scene: Scene, item: str, etag: str
+) -> None:
+    proposal_id = _open_proposal(scene, None)
+    service = _service(scene.engine)
+
+    def file(item: str, etag: str) -> bytes:
+        return json.dumps(
+            {
+                "schema": "pdi-association-decisions-v2",
+                "project_id": scene.project_id,
+                "decisions": [
+                    {
+                        "scope": "version",
+                        "drive_id": TEAM,
+                        "item_id": item,
+                        "source_etag": etag,
+                        "association_class": "primary",
+                        "authority": "supporting",
+                        "decided_by": "owner",
+                        "actor_id": "synthetic-owner",
+                        "proposal_id": proposal_id,
+                    }
+                ],
+            }
+        ).encode()
+
+    with pytest.raises(AssociationError, match="proposal_target_mismatch"):
+        service.import_file(PRINCIPAL, file(item, etag), dry_run=True)
+    assert service.import_file(PRINCIPAL, file("E-1", "etag-e1"), dry_run=True).outcomes == {
+        "appended": 1
+    }

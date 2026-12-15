@@ -137,7 +137,9 @@ def _labels(hit: ObservedHit, found: object, *, presented: bool) -> ObservedHit:
     controlling one is then presented as controlling).
     """
     block: Mapping[str, object] = found if isinstance(found, Mapping) else {}
-    authority = _text(block.get("authority"))
+    # Corrective cycle 1: `authority` is the served (contextual) value and
+    # `stored_authority` the decision's; an older block has only `authority`.
+    authority = _text(block.get("stored_authority")) or _text(block.get("authority"))
     # WP-PDI-18: a hit is presented as controlling only by its contextual
     # authority (a scoped record out of its scope is served as supporting); a
     # block without the field is judged by its stored authority, as before.

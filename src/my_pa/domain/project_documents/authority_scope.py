@@ -35,14 +35,24 @@ by digest with the lexicon. `general` is named only by its own terms
 
 Each resolution records its basis: which source, which cue, which area.
 
+**Ambiguous terms** (`AMBIGUOUS_TERMS`, corrective cycle 1, B-6). Some cue
+words name an area only in one of their senses ("settlement" of soil or of a
+claim, "bond" of a surety or of masonry, "column" of a building or of a table).
+Such a term alone never resolves its area: the area is named only when the
+same text also holds an unambiguous cue of that area ("differential settlement
+of the soil" is `soil_geotechnical`; "settlement agreement" is not).
+
 **Contextual authority** (`contextual`, the one rule). For a record with no
 scope the contextual authority is the stored authority (`unscoped`). For a
 scoped record it is the stored authority only when the request scope is known
-and intersects the record's scope *and* the passage scope is empty or
-intersects it too (`request_in_scope`); otherwise -- the request is out of
-scope (`request_out_of_scope`), cannot be determined (`request_scope_unknown`)
-or the passage is about something else (`passage_out_of_scope`) -- it is capped
-at `supporting`: subject evidence, never controlling. A scope only ever narrows:
+and *every* requested area lies inside the record's scope (corrective cycle 1,
+B-2: a subset, not an intersection) *and* the passage scope is empty or
+intersects the scope (`request_in_scope`); otherwise -- the request is out of
+scope (`request_out_of_scope`), names an area outside it as well as one inside
+(`request_partly_out_of_scope`: a "dewatering permit" question against a
+dewatering-scoped report), cannot be determined (`request_scope_unknown`) or the
+passage is about something else (`passage_out_of_scope`) -- it is capped at
+`supporting`: subject evidence, never controlling. A scope only ever narrows:
 the cap never raises an authority below `supporting`, and no input can make a
 scoped record more than its stored authority.
 """
@@ -56,6 +66,7 @@ from typing import Final
 from my_pa.domain.project_documents.document_roles import infer_role, tokens_of
 
 __all__ = [
+    "AMBIGUOUS_TERMS",
     "AREA_TERMS",
     "CONTEXTUAL_FIELDS",
     "MAX_SCOPE_NOTE",
@@ -73,16 +84,24 @@ __all__ = [
     "scope_areas",
 ]
 
-#: Bumped with any change to the areas, their terms or the role map; reported in
-#: every contextual basis and in the ranking digest (a cursor and a benchmark
-#: pin never continue across vocabularies).
-SCOPE_VOCABULARY_VERSION: Final = "pdi-authority-scope-v1"
+#: Bumped with any change to the areas, their terms, the ambiguous terms or the
+#: role map; reported in every contextual basis and in the ranking digest (a
+#: cursor and a benchmark pin never continue across vocabularies). The guard
+#: `test_pdi_ranking_is_general.py` pins each version to its content digest, so
+#: a content change without a new version fails. v2 (corrective cycle 1): the
+#: ambiguous terms and the schedule phrases.
+SCOPE_VOCABULARY_VERSION: Final = "pdi-authority-scope-v2"
 #: The longest owner's note on a scope (free text, never served on a hit).
 MAX_SCOPE_NOTE: Final = 512
 #: The request or passage scope when nothing names an area.
 UNKNOWN: Final = "unknown"
 #: The additive output fields of every served association block (runbook section 18).
-CONTEXTUAL_FIELDS: Final = ("authority_scope", "contextual_authority", "contextual_basis")
+CONTEXTUAL_FIELDS: Final = (
+    "authority_scope",
+    "contextual_authority",
+    "contextual_basis",
+    "stored_authority",
+)
 
 #: The closed subject areas, in their canonical order.
 SCOPE_AREAS: Final = (
@@ -113,6 +132,7 @@ AREA_TERMS: Final[Mapping[str, tuple[tuple[str, ...], ...]]] = {
         ("hazardous",),
         ("asbestos",),
         ("phase", "i", "esa"),
+        ("environmental", "site", "assessment"),
         ("esa",),
         ("soil", "management", "plan"),
         ("smp",),
@@ -154,6 +174,10 @@ AREA_TERMS: Final[Mapping[str, tuple[tuple[str, ...], ...]]] = {
     "schedule": (
         ("schedule",),
         ("schedules",),
+        ("project", "schedule"),
+        ("baseline", "schedule"),
+        ("construction", "schedule"),
+        ("schedule", "update"),
         ("milestone",),
         ("milestones",),
         ("lookahead",),
@@ -251,6 +275,51 @@ AREA_TERMS: Final[Mapping[str, tuple[tuple[str, ...], ...]]] = {
     ),
 }
 
+#: Cue words that name their area in one sense only (module doc). Each one alone
+#: never resolves an area: an unambiguous cue of the same area must appear in the
+#: same text. Reviewed over the whole vocabulary (corrective cycle 1, B-6):
+#: `rap` (also reclaimed asphalt pavement), `esa` (also other statutes),
+#: `hazardous` (also safety hazards), `boring` (also the adjective), `settlement`
+#: (also a commercial settlement), `inspection(s)` (also QA/QC or environmental
+#: inspection), `variance` (also a cost or schedule variance), `municipal` (also
+#: municipal water or utilities), `schedule(s)` (also a panel, door or finish
+#: schedule), `delay(s)` (also a claim), `estimate(s)` (also a quantity or time
+#: estimate), `allowance(s)` (also an allowable load), `column(s)` (also a table
+#: column), `pile(s)` (also a stockpile), `utilities` (also utility fees or MEP
+#: services), `agreement` (any agreement), `claim(s)` (also "the report claims"),
+#: `bond(s)` (also concrete or masonry bond). Phrases are never ambiguous.
+AMBIGUOUS_TERMS: Final = frozenset(
+    {
+        ("rap",),
+        ("esa",),
+        ("hazardous",),
+        ("boring",),
+        ("settlement",),
+        ("inspection",),
+        ("inspections",),
+        ("variance",),
+        ("municipal",),
+        ("schedule",),
+        ("schedules",),
+        ("delay",),
+        ("delays",),
+        ("estimate",),
+        ("estimates",),
+        ("allowance",),
+        ("allowances",),
+        ("column",),
+        ("columns",),
+        ("pile",),
+        ("piles",),
+        ("utilities",),
+        ("agreement",),
+        ("claim",),
+        ("claims",),
+        ("bond",),
+        ("bonds",),
+    }
+)
+
 #: The areas a document role itself names (`document_roles.Role` values).
 ROLE_AREAS: Final[Mapping[str, tuple[str, ...]]] = {
     "permit": ("permits_municipal",),
@@ -267,6 +336,7 @@ _CAP: Final = "supporting"
 _UNSCOPED: Final = "unscoped"
 _IN_SCOPE: Final = "request_in_scope"
 _OUT_OF_SCOPE: Final = "request_out_of_scope"
+_PARTLY_OUT: Final = "request_partly_out_of_scope"
 _UNKNOWN_REQUEST: Final = "request_scope_unknown"
 _PASSAGE_OUT: Final = "passage_out_of_scope"
 
@@ -332,7 +402,9 @@ def _cues(tokens: Sequence[str], source: str) -> list[Cue]:
             continue
         for spot in range(at, at - negative):
             claimed[spot] = span
-        named.setdefault(area, Cue(source, " ".join(cue), area))
+        # An ambiguous term claims its words but names nothing by itself.
+        if cue not in AMBIGUOUS_TERMS:
+            named.setdefault(area, Cue(source, " ".join(cue), area))
     return [named[area] for area in SCOPE_AREAS if area in named]
 
 
@@ -401,6 +473,8 @@ def contextual(
         rule = _UNKNOWN_REQUEST
     elif not asked.areas & scoped:
         rule = _OUT_OF_SCOPE
+    elif not asked.areas <= scoped:
+        rule = _PARTLY_OUT
     elif passage is not None and passage.areas and not passage.areas & scoped:
         rule = _PASSAGE_OUT
     else:

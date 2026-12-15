@@ -164,7 +164,14 @@ SCOPES: Final = (
     Scope(
         DOMAIN / "authority_scope.py",
         vocabulary=frozenset(
-            {"SCOPE_AREAS", "AREA_TERMS", "ROLE_AREAS", "_AUTHORITY_ORDER", "CONTEXTUAL_FIELDS"}
+            {
+                "SCOPE_AREAS",
+                "AREA_TERMS",
+                "AMBIGUOUS_TERMS",
+                "ROLE_AREAS",
+                "_AUTHORITY_ORDER",
+                "CONTEXTUAL_FIELDS",
+            }
         ),
     ),
     Scope(
@@ -192,7 +199,7 @@ SCOPES: Final = (
 #: change to the lexicon, the role cues, the query alternates or (WP-PDI-18) the
 #: authority-scope areas, their terms and the role map updates this pin in the
 #: same reviewed diff.
-VOCABULARY_DIGEST: Final = "7a85b48d0a45439b1d84b6a6cf6f154bd6cbd7f9e2768753c42ebf593113e85b"
+VOCABULARY_DIGEST: Final = "90e3a2f39e99e4ec7bc7992bac1126f342532cb58c1676970b998cec2a672705"
 
 #: Identity fields a hard-coded boost or suppression would read.
 IDENTITY: Final = frozenset(
@@ -404,6 +411,7 @@ ALLOWED_STRINGS: Final[Mapping[str, str]] = {
     "authority_scope": _KEY,
     "contextual_authority": _KEY,
     "contextual_basis": _KEY,
+    "stored_authority": _KEY,
     "request_areas": _KEY,
     "passage_areas": _KEY,
     "matched_areas": _KEY,
@@ -415,13 +423,14 @@ ALLOWED_STRINGS: Final[Mapping[str, str]] = {
     "unscoped": _CODE,
     "request_in_scope": _CODE,
     "request_out_of_scope": _CODE,
+    "request_partly_out_of_scope": _CODE,
     "request_scope_unknown": _CODE,
     "passage_out_of_scope": _CODE,
     "context": _CODE,
     "passage_terms": _CODE,
     "document_role": _CODE,
     "supporting": _ENUM,
-    "pdi-authority-scope-v1": _VERSION,
+    "pdi-authority-scope-v2": _VERSION,
 }
 #: Numbers of four or more digits the scanned code may hold (bounds, not ids).
 ALLOWED_NUMBERS: Final[Mapping[int, str]] = {
@@ -817,6 +826,47 @@ def _vocabulary() -> dict[str, list[str]]:
 def vocabulary_digest() -> str:
     canonical = json.dumps(_vocabulary(), sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+#: WP-PDI-18 corrective cycle 1 (B-12): each scope vocabulary version and the
+#: digest of its content (`scope_vocabulary_digest`). A content change must come
+#: with a new version, appended here: the version is what the ranking pin, the
+#: cursors and every contextual basis carry, so a change under an old version
+#: would let a pinned benchmark or a cursor continue across vocabularies.
+SCOPE_VERSION_DIGESTS: Final[Mapping[str, str]] = {
+    "pdi-authority-scope-v1": "111c759fe43b225c97ddcea31cef4a6987785465f5d99370b86a09b402e12d20",
+    "pdi-authority-scope-v2": "25402e71ad6de90fb58d2b403c540157e6919078d55c11c4af091a484c081a00",
+}
+SCOPE_CONTENT: Final = ("SCOPE_AREAS", "AREA_TERMS", "AMBIGUOUS_TERMS", "ROLE_AREAS")
+
+
+def scope_vocabulary_digest(source: str) -> str:
+    """The digest of a scope vocabulary module's content constants (not its version)."""
+    constants = _module_constants(ast.parse(source))
+    content = {key: _strings(constants[key]) for key in SCOPE_CONTENT if key in constants}
+    canonical = json.dumps(content, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _scope_version(source: str) -> str:
+    constants = _module_constants(ast.parse(source))
+    (version,) = _strings(constants["SCOPE_VOCABULARY_VERSION"])
+    return version
+
+
+def test_the_scope_vocabulary_version_is_pinned_to_its_content() -> None:
+    source = (DOMAIN / "authority_scope.py").read_text(encoding="utf-8")
+    assert SCOPE_VERSION_DIGESTS[_scope_version(source)] == scope_vocabulary_digest(source)
+    digests = list(SCOPE_VERSION_DIGESTS.values())
+    assert len(set(digests)) == len(digests)  # no two versions share a content
+
+
+def test_a_content_change_under_the_same_version_is_caught() -> None:
+    source = (DOMAIN / "authority_scope.py").read_text(encoding="utf-8")
+    planted = source.replace('("dewatering",),', '("dewatering",),\n        ("sump",),', 1)
+    assert planted != source
+    assert _scope_version(planted) == _scope_version(source)
+    assert SCOPE_VERSION_DIGESTS[_scope_version(planted)] != scope_vocabulary_digest(planted)
 
 
 @pytest.mark.parametrize("scope", SCOPES, ids=lambda scope: scope.path.name)

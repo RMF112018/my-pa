@@ -659,6 +659,7 @@ def test_contextual_authority_is_not_evaluable_until_the_system_exposes_it() -> 
         "fail": 0,
         "not_evaluable": 1,
         "required_not_evaluable": 1,
+        "required_unevaluated": 0,
     }
     assert not any(run.violations.values())  # not a failure, and never a pass
     run, extras = _score(key, _seen(_subject(), _hit(contextual_authority="controlling")))
@@ -942,6 +943,13 @@ def test_a_required_contextual_authority_that_cannot_be_evaluated_blocks_qualifi
     report = _report(key, _good(key, c3=served))
     assert report["qualification"]["reasons"] == ["context_authority_not_evaluable"]
     assert report["context_authority"]["not_evaluable"] == 1
+    # Corrective cycle 1 (B-4): the same assertion never served is unevaluated,
+    # never a pass, and the result is unqualified too.
+    unserved = _seen(_subject("A3"), case_id="c3")
+    report = _report(key, _good(key, c3=unserved))
+    assert report["qualification"]["qualified"] is False
+    assert report["qualification"]["reasons"] == ["context_authority_unevaluated"]
+    assert report["context_authority"]["required_unevaluated"] == 1
 
 
 # --- H04: anti-weakening at binding level ----------------------------------------------------
@@ -2092,3 +2100,20 @@ def test_the_hit_predicate_itself_flags_each_authority_breach() -> None:
     )
     seen = _seen(_subject(), _hit(evidence_role="subject"))
     assert _plain(must_return, seen).violations["authority_violation"] == 1
+
+
+def test_a_required_context_assertion_never_served_is_unevaluated() -> None:
+    """Corrective cycle 1 (B-4): no served observation is not a pass."""
+    key = _if_served_key(context_authority={"expect": "not_controlling", "required": True})
+    run, extras = _score(key, _seen(_subject()))
+    assert extras.context_authority == {
+        "pass": 0,
+        "fail": 0,
+        "not_evaluable": 1,
+        "required_not_evaluable": 0,
+        "required_unevaluated": 1,
+    }
+    assert not any(run.violations.values())
+    optional = _if_served_key(context_authority={"expect": "not_controlling", "required": False})
+    _, extras = _score(optional, _seen(_subject()))
+    assert extras.context_authority["required_unevaluated"] == 0

@@ -16,8 +16,8 @@ PYTHONPATH=src python -m my_pa.bootstrap.project_document_associations decide \\
     [--other-project PRJ2:CLASS:AUTH ...] [--basis KIND:VALUE ...] \\
     --decided-by owner|operator|rule --actor ACTOR (--dry-run | --expected-database NAME)
 PYTHONPATH=src python -m my_pa.bootstrap.project_document_associations decide \\
-    --project-id PRJ --proposal ASC_ID [--scope item|version] [--class C --authority A] \\
-    [--authority-scope AREA ...] --decided-by owner|operator --actor ACTOR \\
+    --project-id PRJ --proposal ASC_ID [--scope item|version] \\
+    [--authority-scope AREA ... | --no-scope] --decided-by owner|operator --actor ACTOR \\
     (--dry-run | --expected-database NAME)
 PYTHONPATH=src python -m my_pa.bootstrap.project_document_associations propagate \\
     --project-id PRJ --from-record ASC_ID [--threshold 0.9] \\
@@ -42,8 +42,11 @@ Principal is the local operator (`local_principal`).
   lineage (never its text), optionally suggesting a decision (`--proposed-*`).
 * `decide` / `revoke`: one decision, or the revocation of one slot's decision.
   `--authority-scope` bounds the authority to subject areas (WP-PDI-18);
-  `--proposal` decides a proposal by id, linking the decision to it and its
-  evidence (the class and authority default to the proposal's suggestion).
+  `--proposal` decides an open proposal by id, linking the decision to it and
+  its evidence. It inherits every field the proposal suggests (class,
+  authority, qualifier, scope, other projects); a flag that differs is refused
+  (`proposal_override_conflict`), except `--authority-scope` narrowing the
+  suggested scope, or `--no-scope` when that widens nothing.
 * `history`: the whole chain: proposals with their evidence, the decisions that
   accepted each (`accepted_by`), and each record's successor (`superseded_by`).
 * `propagate`: proposes a decided document's decision for each equivalent
@@ -180,6 +183,7 @@ def _parser() -> argparse.ArgumentParser:
     decide.add_argument("--qualifier")
     decide.add_argument("--proposal")
     decide.add_argument("--authority-scope", action="append", default=[])
+    decide.add_argument("--no-scope", action="store_true")
     decide.add_argument("--scope-note")
     decide.add_argument("--other-project", action="append", default=[])
     decide.add_argument("--basis", action="append", default=[])
@@ -229,6 +233,8 @@ def _usage(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
             parser.error("decide needs --scope, --drive-id, --class and --authority, or --proposal")
         if args.proposal is not None and (args.drive_id or args.item_id or args.path_prefix):
             parser.error("decide --proposal takes its target from the proposal")
+        if args.no_scope and (args.proposal is None or args.authority_scope):
+            parser.error("--no-scope goes with --proposal and without --authority-scope")
     if args.command == "propose" and args.item_id is not None:
         if not (args.drive_id and args.source_etag and args.reviewer and args.locator):
             parser.error(
@@ -339,7 +345,9 @@ def _command(
             association_class=None if args.klass is None else AssociationClass(args.klass),
             authority=None if args.authority is None else Authority(args.authority),
             qualifier=args.qualifier,
-            authority_scope=args.authority_scope,
+            authority_scope=args.authority_scope or None,
+            no_scope=args.no_scope,
+            other_projects=[_other(value) for value in args.other_project] or None,
             scope_note=args.scope_note,
             basis=[_basis(value) for value in args.basis],
             dry_run=dry_run,

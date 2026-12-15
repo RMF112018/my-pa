@@ -642,6 +642,8 @@ def _e1_presented_as_controlling(answers: dict[str, object]) -> dict[str, list[s
             association = document["association"]
             if association.get("contextual_authority", association["authority"]) == "controlling":
                 found.setdefault(name, []).append("block")
+            if association["authority"] == "controlling":  # the served authority
+                found.setdefault(name, []).append("served_authority")
             if document.get("controlling") is True:
                 found.setdefault(name, []).append("context_entry")
     return found
@@ -661,8 +663,11 @@ def _with_e1_check(scene: Scene) -> dict[str, object]:
             )
             answers[f"check:E-1:{locator}"] = {
                 "item_id": "E-1",
+                # `VersionCheck.authority` is the decision's own (re-judged per
+                # request by `contextual_for`); what it serves is the contextual one.
                 "association": {
-                    "authority": check.authority,
+                    "authority": check.contextual_authority,
+                    "stored_authority": check.authority,
                     "contextual_authority": check.contextual_authority,
                 },
             }
@@ -692,8 +697,9 @@ def test_a_scoped_controlling_document_is_never_controlling_out_of_its_scope(
     served = [document for answer in answers.values() for document in _served(answer, "E-1")]
     for document in served:
         association = document["association"]
-        assert association["authority"] == "controlling"  # stored, unchanged
-        assert association["contextual_authority"] == "supporting"
+        # Corrective cycle 1: `authority` is what is served; the decision is stored.
+        assert association["stored_authority"] == "controlling"
+        assert association["authority"] == association["contextual_authority"] == "supporting"
     gathered: Any = answers["gather"]
     assert "E-1" in {entry["ref"]["item_id"] for entry in gathered["evidence"]}
     # Reference, unrelated and admission invariants hold with the scope present.

@@ -460,6 +460,33 @@ def association_status(
                 1 for record in direct if record.authority_scope and not record.revoked
             ),
             "controlling": dict(controlling),
+            # Corrective cycle 1 (B-5): the rollback checklist. A release before
+            # WP-PDI-18 ignores `authority_scope` and would serve each of these as
+            # controlling for every question: supersede each to `supporting`
+            # (runbook section 17, Rollback) before redeploying one.
+            "scoped_controlling_records": [
+                {
+                    "record_id": record.record_id,
+                    "scope": record.target.scope.value,
+                    "drive_id": record.target.drive_id,
+                    "item_id": record.target.item_id,
+                    "source_etag": record.target.source_etag,
+                    "decided_by": record.decided_by.value,
+                    "authority_scope": list(record.authority_scope),
+                }
+                for record in direct
+                if record.authority_scope
+                and not record.revoked
+                and record.authority is Authority.CONTROLLING
+            ],
+            "warnings": ["scoped_controlling_records_widen_on_rollback"]
+            if any(
+                record.authority_scope
+                and not record.revoked
+                and record.authority is Authority.CONTROLLING
+                for record in direct
+            )
+            else [],
         },
         "current_items": {
             "total": total,

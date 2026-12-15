@@ -44,6 +44,7 @@ from my_pa.domain.project_documents.association import (
     validate,
 )
 from my_pa.domain.project_documents.authority_scope import (
+    AMBIGUOUS_TERMS,
     AREA_TERMS,
     CONTEXTUAL_FIELDS,
     ROLE_AREAS,
@@ -55,6 +56,7 @@ from my_pa.domain.project_documents.authority_scope import (
     passage_scope,
     request_scope,
 )
+from my_pa.domain.project_documents.context_evidence import EvidenceBudget, merge_hits
 from my_pa.domain.project_documents.document_roles import Role
 
 PROJECT: Final = "prj_scopeunit0001"
@@ -114,7 +116,7 @@ def _effective(
 
 
 def test_the_vocabulary_is_closed_versioned_and_general() -> None:
-    assert SCOPE_VOCABULARY_VERSION == "pdi-authority-scope-v1"
+    assert SCOPE_VOCABULARY_VERSION == "pdi-authority-scope-v2"
     assert len(SCOPE_AREAS) == len(set(SCOPE_AREAS)) == 12
     assert set(AREA_TERMS) == set(SCOPE_AREAS)
     assert {area for areas in ROLE_AREAS.values() for area in areas} <= set(SCOPE_AREAS)
@@ -122,7 +124,12 @@ def test_the_vocabulary_is_closed_versioned_and_general() -> None:
     for cues in AREA_TERMS.values():
         for cue in cues:
             assert all(word.isascii() and word == word.lower() and word.isalpha() for word in cue)
-    assert CONTEXTUAL_FIELDS == ("authority_scope", "contextual_authority", "contextual_basis")
+    assert CONTEXTUAL_FIELDS == (
+        "authority_scope",
+        "contextual_authority",
+        "contextual_basis",
+        "stored_authority",
+    )
 
 
 def test_a_scope_is_canonical_and_closed() -> None:
@@ -241,16 +248,19 @@ def test_the_effective_association_serves_its_contextual_authority() -> None:
     effective = _effective()
     assert effective.authority_scope == SITE
     unknown = effective.document()
-    assert unknown["authority"] == "controlling"
-    assert unknown["contextual_authority"] == "supporting"
+    # Corrective cycle 1: `authority` is what is served, `stored_authority` the decision's.
+    assert unknown["authority"] == unknown["contextual_authority"] == "supporting"
+    assert unknown["stored_authority"] == "controlling"
     assert unknown["contextual_basis"]["rule"] == "request_scope_unknown"  # type: ignore[index]
     assert unknown["authority_scope"] == list(SITE)
     assert not effective.controlling
     served = effective.in_context(request_scope("dewatering wells"))
     assert served.controlling and served.contextual_authority is Authority.CONTROLLING
     assert rank(served) < rank(effective)  # the tie-break follows the contextual authority
+    assert served.document()["authority"] == "controlling"
     outside = effective.in_context(request_scope("permit status"))
     assert outside.document()["contextual_authority"] == "supporting"
+    assert outside.document()["authority"] == "supporting"
     assert rank(outside) == rank(DEFAULT)
     # An unscoped association is untouched by a context.
     unscoped = _effective(scope=())
@@ -406,6 +416,27 @@ def test_an_equivalence_is_a_measurement_that_met_its_threshold() -> None:
             validate(_record(evidence=(bad,)))
 
 
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"source_passages": 4, "candidate_passages": 4, "shared_passages": 4},  # too few
+        {"candidate_passages": 4, "shared_passages": 4, "coverage": 1.0, "threshold": 0.5},
+        # One direction only: 10 of the source's 10, but 10 of the candidate's 20.
+        {"candidate_passages": 20, "coverage": 1.0},
+    ],
+    ids=["both-small", "candidate-small", "one-direction-coverage"],
+)
+def test_an_equivalence_of_few_passages_or_one_direction_is_refused(
+    changes: dict[str, object],
+) -> None:
+    """Corrective cycle 1 (B-10): at least 5 passages each side, and the recorded
+    coverage is the smaller of the two directions."""
+    with pytest.raises(AssociationError, match="evidence_measurement"):
+        validate(_record(evidence=(_equivalence(**changes),)))
+    both = _equivalence(candidate_passages=20, coverage=0.5, threshold=0.5)
+    assert validate(_record(evidence=(both,))).evidence
+
+
 def test_same_decision_sees_the_scope_and_the_evidence() -> None:
     assert same_decision(_record(), _record())
     assert not same_decision(_record(), _record(scope=("dewatering",)))
@@ -527,3 +558,126 @@ def test_the_example_decision_files_load() -> None:
     assert v1.authority_scope == ()
     assert v2.authority_scope == ("site_environmental", "soil_geotechnical", "dewatering")
     assert v2.scope_note is not None
+
+
+# --- corrective cycle 1 ------------------------------------------------------------------------
+
+#: The brief's RAP/SMP ruling.
+RAP: Final = ("site_environmental", "soil_geotechnical", "dewatering")
+
+
+@pytest.mark.parametrize(
+    ("query", "context"),
+    [
+        ("Is the dewatering permit approved?", None),
+        ("building permit status for soil export", None),
+        ("status update", "Dewatering and permits"),
+        (" ".join(" ".join(cue) for terms in AREA_TERMS.values() for cue in terms), None),
+    ],
+    ids=["dewatering-permit", "soil-export-permit", "meeting-title-two-areas", "every-area"],
+)
+def test_a_request_naming_an_area_outside_the_scope_is_never_controlling(
+    query: str, context: str | None
+) -> None:
+    """B-2: in scope only when every requested area lies inside the scope."""
+    request = request_scope(query, context)
+    assert request.areas & set(RAP)  # it does name an area of the scope
+    found, basis = contextual("controlling", RAP, request, None)
+    assert (found, basis["rule"]) == ("supporting", "request_partly_out_of_scope")
+
+
+def test_a_request_wholly_inside_the_scope_stays_controlling() -> None:
+    for query in ("dewatering wells", "soil and groundwater conditions", "contaminated soil"):
+        found, basis = contextual("controlling", RAP, request_scope(query), None)
+        assert (found, basis["rule"]) == ("controlling", "request_in_scope"), query
+
+
+@pytest.mark.parametrize(
+    ("text", "area"),
+    [
+        ("Settlement agreement for the claim", "soil_geotechnical"),
+        ("the surety bond", "contract_commercial"),
+        ("masonry bond pattern", "contract_commercial"),
+        ("inspection of the formwork", "permits_municipal"),
+        ("column widths in the log", "structural"),
+        ("the topsoil pile", "structural"),
+        ("a delay of two days", "schedule"),
+        ("panel schedule", "schedule"),
+        ("cost variance", "permits_municipal"),
+        ("RAP millings", "site_environmental"),
+    ],
+)
+def test_an_ambiguous_term_alone_names_no_area(text: str, area: str) -> None:
+    """B-6: an ambiguous term never resolves its area by itself."""
+    assert area not in request_scope(text).areas
+
+
+@pytest.mark.parametrize(
+    ("text", "area"),
+    [
+        ("differential settlement of the soil", "soil_geotechnical"),
+        ("performance bond under the contract", "contract_commercial"),
+        ("building permit inspection", "permits_municipal"),
+        ("steel column base plates", "structural"),
+        ("baseline schedule delay", "schedule"),
+        ("RAP for the contaminated soil", "site_environmental"),
+    ],
+)
+def test_an_ambiguous_term_counts_with_an_unambiguous_co_term(text: str, area: str) -> None:
+    assert area in request_scope(text).areas
+
+
+def test_every_ambiguous_term_is_a_single_word_cue_of_the_vocabulary() -> None:
+    cues = {cue for terms in AREA_TERMS.values() for cue in terms}
+    assert cues >= AMBIGUOUS_TERMS
+    assert all(len(cue) == 1 for cue in AMBIGUOUS_TERMS)
+
+
+def _scoped_hit(query_id: str, authority: str) -> tuple[str, list[dict[str, Any]]]:
+    hit = {
+        "drive_id": DRIVE,
+        "item_id": "RAP-1",
+        "source_etag": "e1",
+        "version_key": "vk_rap",
+        "locator": "page:1",
+        "ordinal": 1,
+        "excerpt": "Dewatering wells and the building permit.",
+        "evidence_kind": "source_passage_as_captured",
+        "current_eligibility": "current_exact_version",
+        "retrieval": "lexical",
+        "association": {
+            "association_class": "primary",
+            "authority": "controlling",
+            "evidence_role": "subject",
+            "authority_scope": list(RAP),
+            "contextual_authority": authority,
+            "contextual_basis": {"rule": f"rule_of_{query_id}"},
+        },
+    }
+    return query_id, [hit]
+
+
+@pytest.mark.parametrize("order", ["in_first", "out_first"])
+def test_a_merged_entry_is_as_weak_as_its_weakest_query_in_either_order(order: str) -> None:
+    """B-1: one passage found by an in-scope and an out-of-scope query."""
+    inside = _scoped_hit("q_in", "controlling")
+    outside = _scoped_hit("q_out", "supporting")
+    lists = [inside, outside] if order == "in_first" else [outside, inside]
+    (entry,) = merge_hits("prj_scopeunit0001", lists, [], EvidenceBudget()).evidence
+    assert entry["controlling"] is False
+    assert entry["association"]["contextual_authority"] == "supporting"
+    assert entry["association"]["contextual_basis"] == {"rule": "rule_of_q_out"}
+    assert entry["contextual_by_query"] == {
+        "q_in": {
+            "contextual_authority": "controlling",
+            "contextual_basis": {"rule": "rule_of_q_in"},
+            "controlling": True,
+        },
+        "q_out": {
+            "contextual_authority": "supporting",
+            "contextual_basis": {"rule": "rule_of_q_out"},
+            "controlling": False,
+        },
+    }
+    alone = merge_hits("prj_scopeunit0001", [inside], [], EvidenceBudget()).evidence[0]
+    assert alone["controlling"] is True

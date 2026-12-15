@@ -110,11 +110,21 @@ def _proposed_of(value: object) -> Proposed | None:
     if not isinstance(value, Mapping):
         return None
     scope = value.get("authority_scope")
+    others = value.get("other_projects")
     return Proposed(
         association_class=AssociationClass(str(value["association_class"])),
         authority=Authority(str(value["authority"])),
         authority_qualifier=_opt(value.get("authority_qualifier")),
         authority_scope=tuple(str(area) for area in scope) if isinstance(scope, list) else (),
+        other_projects=tuple(
+            OtherProject(
+                project_id=str(other["project_id"]),
+                association_class=AssociationClass(str(other["association_class"])),
+                authority=Authority(str(other["authority"])),
+            )
+            for other in (others if isinstance(others, list) else [])
+            if isinstance(other, Mapping)
+        ),
     )
 
 

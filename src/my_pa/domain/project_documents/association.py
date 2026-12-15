@@ -68,10 +68,11 @@ record is unscoped or the request (and the passage, when it names an area)
 falls inside the scope, else capped at `supporting`: a scope never widens.
 `controlling`, `rank` and the served block use the contextual authority; the
 served block adds `authority_scope`, `contextual_authority` and
-`contextual_basis`. A decision may also link the proposal it accepts
-(`proposal_id`); a proposal carries structured `evidence` (passage locators
-with an excerpt hash, or an equivalence measurement) and the decision it
-suggests (`proposed`). No quoted text is ever stored.
+`contextual_basis`. Since corrective cycle 1 the block's `authority` is the
+contextual authority too, and `stored_authority` the decision's own. A
+decision may also link the proposal it accepts (`proposal_id`); a proposal
+carries structured `evidence` (passage locators with an excerpt hash, or an
+equivalence measurement) and the decision it suggests (`proposed`). No quoted text is ever stored.
 
 **Serving** (`Effective`). `unrelated` is never served for the subject project
 (a policy exclusion, counted, never an error). `related`,
@@ -120,6 +121,7 @@ __all__ = [
     "MAX_BASIS",
     "MAX_EVIDENCE",
     "MAX_OTHER_PROJECTS",
+    "MIN_EQUIVALENCE_PASSAGES",
     "POLICY_VERSION",
     "REFERENCE_CLASSES",
     "SUBJECT_CLASSES",
@@ -166,6 +168,9 @@ MAX_EVIDENCE: Final = 16
 MAX_LOCATOR: Final = 300
 MAX_PAGE: Final = 100_000
 MAX_OTHER_PROJECTS: Final = 8
+#: WP-PDI-18 corrective cycle 1 (B-10): the fewest distinct passages either side
+#: of a measured equivalence holds.
+MIN_EQUIVALENCE_PASSAGES: Final = 5
 MAX_IMPORT_DECISIONS: Final = 5000
 MAX_TEXT: Final = 512
 MAX_PREFIX: Final = 1024
@@ -371,6 +376,9 @@ class Proposed:
     authority: Authority
     authority_qualifier: str | None = None
     authority_scope: tuple[str, ...] = ()
+    #: Corrective cycle 1 (B-3): the other projects the suggested decision names,
+    #: so a decision accepting it inherits them too.
+    other_projects: tuple[OtherProject, ...] = ()
 
     def document(self) -> dict[str, object]:
         return {
@@ -378,6 +386,7 @@ class Proposed:
             "authority": self.authority.value,
             "authority_qualifier": self.authority_qualifier,
             "authority_scope": list(self.authority_scope) or None,
+            "other_projects": [other.document() for other in self.other_projects],
         }
 
 
@@ -626,6 +635,8 @@ def _validate_scope(record: AssociationRecord) -> None:
             _scope_of(proposed.authority_scope, "proposed_scope")
             if proposed.association_class is AssociationClass.UNRELATED:
                 raise AssociationError("proposed_scope")
+        if len(proposed.other_projects) > MAX_OTHER_PROJECTS:
+            raise AssociationError("proposed_other_projects")
 
 
 def _validate_evidence(evidence: Sequence[Evidence]) -> None:
@@ -650,6 +661,14 @@ def _validate_evidence(evidence: Sequence[Evidence]) -> None:
                 _bounded(value, "evidence_source")
             counts = (entry.source_passages, entry.candidate_passages, entry.shared_passages)
             if any(count < 0 for count in counts) or entry.shared_passages > min(counts[:2]):
+                raise AssociationError("evidence_measurement")
+            # Corrective cycle 1 (B-10): never an equivalence of a few passages
+            # (a cover page, an empty OCR page), and the coverage is the smaller
+            # of the two directions (shared over each side's own count).
+            if min(counts[:2]) < MIN_EQUIVALENCE_PASSAGES:
+                raise AssociationError("evidence_measurement")
+            both = min(entry.shared_passages / counts[0], entry.shared_passages / counts[1])
+            if abs(entry.coverage - round(both, 4)) > 1e-9:
                 raise AssociationError("evidence_measurement")
             if not (0.0 <= entry.coverage <= 1.0 and 0.0 < entry.threshold <= 1.0):
                 raise AssociationError("evidence_measurement")
@@ -745,7 +764,10 @@ class Effective:
         """The `association` block every PDI result carries."""
         return {
             "association_class": self.association_class.value,
-            "authority": self.authority.value,
+            # Corrective cycle 1: `authority` is the authority served for this
+            # request (the contextual one); `stored_authority` is the decision's.
+            # They differ only for a scoped record outside its scope.
+            "authority": self.contextual_authority.value,
             "authority_qualifier": self.authority_qualifier,
             "evidence_role": "subject" if self.subject_evidence else "reference",
             "label": self.label,
@@ -766,6 +788,7 @@ class Effective:
             "authority_scope": list(self.authority_scope) or None,
             "contextual_authority": found.value,
             "contextual_basis": basis,
+            "stored_authority": self.authority.value,
         }
 
 

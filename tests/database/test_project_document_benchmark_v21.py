@@ -1,0 +1,388 @@
+"""WP-PDI-17: benchmark harness v2.1 over a SYNTHETIC association corpus (PDI-PLAT §13.1).
+
+The `database` tier, on the WP-PDI-14 data-flow corpus (E-1 primary by default,
+P-1 decided `external_reference` / `reference_only`, P-2 decided `unrelated`).
+A v2.1 key states an optional-if-served predicate on P-1, its exact eTag, its
+deciding record's provenance and a required contextual authority; the run is
+pinned (publications, admissions, association-decision digest, semantic
+generation, ranking digest) and re-checks the pins after every observation, so
+a decision added or revoked, or a new admission, mid-run aborts it with
+`corpus_drift`. The CLI needs `--commit` and `--receipt` for a v2.1 key and
+writes the validator transcript, refused or not. Everything here is SYNTHETIC;
+semantic and hybrid runs embed through a FAKE concept model.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Final
+
+import pytest
+from sqlalchemy import text
+
+from my_pa.application.project_document_benchmark import (
+    OpenReads,
+    corpus_pins,
+    run_benchmark_v21,
+)
+from my_pa.application.project_document_reads import (
+    ContentSearchRequest,
+    PassageSemantics,
+    ProjectDocumentReads,
+)
+from my_pa.bootstrap import project_document_benchmark as cli
+from my_pa.domain.project_documents.benchmark_v2 import (
+    EXPECTATIONS_SCHEMA_V21,
+    load_key,
+    sha256_of,
+)
+from my_pa.domain.project_documents.benchmark_v21 import PIN_KINDS, ranking_digest
+from my_pa.infrastructure.persistence.project_document_relations import (
+    SqlProjectDocumentRelations,
+)
+from tests.database.test_pdi_association_data_flow import _advance
+from tests.database.test_project_document_associations import A, U, _decide
+from tests.database.test_project_document_benchmark_v2 import (
+    EXTERNAL,
+    FAKE,
+    _association,
+    _bytes,
+    _cli,
+    _decided,
+    _open,
+    _ref,
+)
+from tests.database.test_project_document_reads import scene as scene
+from tests.database.test_project_document_semantic import MODEL
+from tests.database.test_project_documents import PRINCIPAL, Scene
+
+pytestmark = pytest.mark.database
+
+COMMIT: Final = "0123456789abcdef0123456789abcdef01234567"
+
+
+def _if_served(**fields: Any) -> dict[str, Any]:  # noqa: ANN401
+    return _association("P-1", "if_served_must_be", **EXTERNAL, evidence_role="reference", **fields)
+
+
+def _key_document(record_id: str | None = None) -> dict[str, Any]:
+    provenance: dict[str, Any] = {"decided_by": "owner", "source_etag": "etag-p1"}
+    if record_id is not None:
+        provenance["record_id"] = record_id
+    return {
+        "schema": EXPECTATIONS_SCHEMA_V21,
+        "corpus": {
+            "label": "synthetic association corpus (WP-PDI-17)",
+            "frozen_at": "2026-12-15T00:00:00Z",
+            "verified_by": "synthetic",
+            "publications": {},
+        },
+        "required_regressions": [
+            {"kind": "external_in_own_folder", "polarity": "negative"},
+            {"kind": "external_in_own_folder", "polarity": "positive"},
+        ],
+        "mode_thresholds": {"semantic": {"min_genuine_share": 1.0}},
+        "cases": [
+            {
+                "case_id": "switchgear-with-the-reference-if-served",
+                "category": "electrical_leveling_workbook_pdf",
+                "surface": "content_search",
+                "query": "switchgear",
+                "modes": ["lexical", "semantic"],
+                "expected": [_ref("E-1", "etag-e1", "page:1")],
+                "associations": [_if_served(**provenance), _association("P-2", "must_not_serve")],
+                "regression": {"kind": "external_in_own_folder", "polarity": "negative"},
+            },
+            {
+                "case_id": "panel-schedule-is-a-labelled-external-reference",
+                "category": "electrical_leveling_workbook_pdf",
+                "surface": "content_search",
+                "query": "panel schedule",
+                "expected": [_ref("P-1", "etag-p1", "page:1")],
+                "associations": [
+                    _association(
+                        "P-1", "expected_association", **EXTERNAL, evidence_role="reference"
+                    ),
+                ],
+                "regression": {"kind": "external_in_own_folder", "polarity": "positive"},
+            },
+            {
+                "case_id": "context-never-uses-the-reference-as-subject",
+                "category": "meeting_prep_cross_source",
+                "surface": "context",
+                "query": "panel schedule",
+                "associations": [
+                    _if_served(context_authority={"expect": "not_controlling", "required": True})
+                ],
+                "expected": [],
+            },
+        ],
+    }
+
+
+def _pins(scene: Scene) -> Any:  # noqa: ANN401
+    return cli.read_only_pins(
+        scene.engine, principal_id=PRINCIPAL, project_id=scene.project_id, semantic_model=MODEL
+    )
+
+
+def _clock() -> datetime:
+    return datetime(2026, 12, 15, 12, 0, tzinfo=UTC)
+
+
+def _run(
+    scene: Scene, document: dict[str, Any] | None = None, open_reads: OpenReads | None = None
+) -> dict[str, Any]:
+    key = load_key(_bytes(document or _key_document()))
+    report: dict[str, Any] = run_benchmark_v21(
+        key,
+        open_reads=open_reads or _open(scene),
+        project_id=scene.project_id,
+        pins=_pins(scene),
+        commit=COMMIT,
+        receipt_sha256="0" * 64,
+        now=_clock,
+        semantics=FAKE,
+    )
+    return report
+
+
+def _record_id(scene: Scene, item: str) -> str:
+    with scene.engine.connect() as connection:
+        found = connection.execute(
+            text(
+                "select record_id from knowledge.project_document_associations "
+                "where project_id = :p and item_id = :i order by recorded_at desc limit 1"
+            ),
+            {"p": scene.project_id, "i": item},
+        ).scalar_one()
+    return str(found)
+
+
+def _rows(report: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
+    return {(row["case_id"], row["requested_mode"]): row for row in report["cases"]}
+
+
+def test_a_pinned_v21_run_holds_every_assertion(scene: Scene) -> None:
+    _decided(scene)
+    report = _run(scene, _key_document(_record_id(scene, "P-1")))
+    assert report["schema"] == "pdi-benchmark-report-v2.1"
+    record = report["run"]
+    assert record["state"] == "pinned" and record["drift"] is None
+    assert record["commit"] == COMMIT
+    assert record["observations_checked"] == len(report["cases"]) == 4
+    assert set(record["pins"]) == set(PIN_KINDS)
+    assert record["pins"] == record["end_pins"]
+    assert all(record["pins"][kind] for kind in ("index", "enrichment", "content"))
+    assert len(record["pins"]["associations"]) == 64
+    assert record["pins"]["semantic_readiness"] == "ready"
+    gates = report["gates"]
+    assert {gate for gate, value in gates.items() if not value} == {"categories_covered"}
+    rows = _rows(report)
+    reference = rows[("panel-schedule-is-a-labelled-external-reference", "lexical")]
+    assert reference["streams"]["reference"]["recall_at_10"] == 1.0
+    assert reference["streams"]["subject"]["bindings"] == 0
+    switchgear = rows[("switchgear-with-the-reference-if-served", "lexical")]
+    assert switchgear["streams"]["subject"]["recall_at_10"] == 1.0
+    context = rows[("context-never-uses-the-reference-as-subject", "lexical")]
+    assert context["assertions"].get("subject_use", {"failed": 0})["failed"] == 0
+    # The system does not expose contextual authority yet (WP-PDI-18): never passed.
+    assert report["context_authority"]["pass"] == 0
+    assert report["context_authority"]["required_not_evaluable"] >= 1
+    qualification = report["qualification"]
+    assert qualification["qualified"] is False
+    assert set(qualification["reasons"]) == {
+        "gate_failed:categories_covered",
+        "context_authority_not_evaluable",
+    }
+    assert qualification["modes"]["semantic"]["status"] == "qualified"
+    assert report["streams"]["authority_leakage"]["leaked"]["bindings"] == 0
+    print("PDI17_BENCHMARK " + json.dumps(report["streams"], sort_keys=True))
+
+
+def test_a_wrong_decision_fails_the_if_served_predicate(scene: Scene) -> None:
+    _decided(scene)
+    _decide(scene, "P-1", A.PRIMARY, U.CONTROLLING)  # supersedes the external decision
+    report = _run(scene)
+    assert report["gates"]["no_association_violations"] is False
+    assert report["gates"]["no_authority_violations"] is False
+    failed = {name for name, n in report["assertions"].items() if n["failed"]}
+    assert {"association_class", "evidence_role", "label", "subject_use"} <= failed
+    assert report["streams"]["authority_leakage"]["leaked"]["unique"] == 1
+
+
+def test_the_pins_change_with_a_decision_and_the_ranking_digest_is_the_served_one(
+    scene: Scene,
+) -> None:
+    _decided(scene)
+    first = _pins(scene)()
+    assert _pins(scene)() == first
+    with _open(scene)() as reads:
+        answer = reads.content_search(
+            ContentSearchRequest.build(project_id=scene.project_id, query="switchgear")
+        )
+    with scene.engine.connect() as connection:
+        direct = corpus_pins(
+            SqlProjectDocumentRelations(connection),
+            principal_id=PRINCIPAL,
+            project_id=scene.project_id,
+            semantic_model=None,
+        )
+    assert ranking_digest(answer["ranking"]) == first["ranking"]  # type: ignore[arg-type]
+    assert direct["semantic"] is None and direct["associations"] == first["associations"]
+    _decide(scene, "D-1", A.RELATED, U.REFERENCE_ONLY)
+    assert _pins(scene)()["associations"] != first["associations"]
+
+
+def _drifting(scene: Scene, change: Any, at: int) -> OpenReads:  # noqa: ANN401
+    """The corpus changes inside the `at`-th read transaction (before its read)."""
+    inner = _open(scene)
+    calls = {"n": 0}
+
+    @contextmanager
+    def open_reads(semantic: PassageSemantics | None = None) -> Iterator[ProjectDocumentReads]:
+        calls["n"] += 1
+        if calls["n"] == at:
+            change()
+        with inner(semantic) as reads:
+            yield reads
+
+    return open_reads
+
+
+@pytest.mark.parametrize(
+    ("change", "kinds"),
+    [
+        ("decision_added", {"associations"}),
+        ("decision_revoked", {"associations"}),
+        ("admission", {"index", "index_admission"}),
+    ],
+)
+def test_a_drift_mid_run_aborts_and_is_never_qualified(
+    scene: Scene, change: str, kinds: set[str]
+) -> None:
+    _decided(scene)
+    actions = {
+        "decision_added": lambda: _decide(scene, "D-1", A.RELATED, U.REFERENCE_ONLY),
+        "decision_revoked": lambda: _decide(scene, "P-1", None, None),
+        "admission": lambda: _advance(scene),
+    }
+    # call 1: the served publications; call 2: observation 1; call 3: observation 2.
+    report = _run(scene, open_reads=_drifting(scene, actions[change], at=3))
+    assert report["aborted"] == "corpus_drift"
+    drift = report["run"]["drift"]
+    assert drift["observation"] == 2 and drift["case_id"].startswith("switchgear")
+    assert set(drift["kinds"]) >= kinds
+    assert len(report["cases"]) == 1  # the drifted observation is never scored
+    assert report["run"]["state"] == "corpus_drift"
+    assert report["qualification"]["qualified"] is False
+    assert "corpus_drift" in report["qualification"]["reasons"]
+    assert report["run"]["pins"] != report["run"]["end_pins"]
+
+
+def test_a_drift_after_the_last_observation_is_caught(scene: Scene) -> None:
+    _decided(scene)
+    calls = {"n": 0}
+    pins = _pins(scene)
+
+    def drifting() -> Any:  # noqa: ANN401
+        calls["n"] += 1
+        if calls["n"] == 5:  # start + 4 observations: the check after the last one
+            _decide(scene, "D-1", A.RELATED, U.REFERENCE_ONLY)
+        return pins()
+
+    key = load_key(_bytes(_key_document()))
+    report: dict[str, Any] = run_benchmark_v21(
+        key,
+        open_reads=_open(scene),
+        project_id=scene.project_id,
+        pins=drifting,
+        commit=COMMIT,
+        receipt_sha256=None,
+        now=_clock,
+        semantics=FAKE,
+    )
+    assert report["run"]["drift"]["observation"] == 4
+    assert len(report["cases"]) == 3
+    assert report["qualification"]["qualified"] is False
+
+
+# --- CLI --------------------------------------------------------------------------------------
+
+
+def test_the_cli_needs_a_commit_and_writes_the_receipt(
+    scene: Scene,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    _decided(scene)
+    run, database = _cli(scene, monkeypatch, capsys)
+    key = tmp_path / "key.json"
+    key.write_bytes(_bytes(_key_document()))
+    receipt = tmp_path / "receipt.json"
+    base = ["--expectations", str(key), "--project-id", scene.project_id]
+    base += ["--expected-database", database]
+    assert run(base) == (1, {"refused": "commit_required"})
+    assert run([*base, "--commit", "HEAD"]) == (1, {"refused": "commit_invalid"})
+    assert run([*base, "--commit", COMMIT]) == (1, {"refused": "receipt_required"})
+    assert run([*base, "--commit", COMMIT, "--receipt", str(receipt), "--report", "v2"]) == (
+        1,
+        {"refused": "report_schema_unsupported"},
+    )
+    assert not receipt.exists()
+    code, report = run([*base, "--commit", COMMIT, "--receipt", str(receipt)])
+    assert code == 0, report
+    written = json.loads(receipt.read_text())
+    assert written["outcome"] == "valid" and written["commit"] == COMMIT
+    assert written["key"]["sha256"] == sha256_of(key.read_bytes())
+    assert report["run"]["validation_receipt_sha256"] == sha256_of(receipt.read_bytes())
+    assert report["run"]["commit"] == COMMIT
+    assert run([*base, "--commit", COMMIT, "--receipt", str(receipt)]) == (
+        1,
+        {"refused": "receipt_exists"},
+    )
+
+
+def test_the_cli_writes_the_receipt_of_a_refused_amendment(
+    scene: Scene,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    _decided(scene)
+    run, database = _cli(scene, monkeypatch, capsys)
+    parent = tmp_path / "parent.json"
+    parent.write_bytes(_bytes(_key_document()))
+    child_document = _key_document()
+    child_document["amends"] = {
+        "schema": EXPECTATIONS_SCHEMA_V21,
+        "sha256": sha256_of(parent.read_bytes()),
+    }
+    child_document["changes"] = [
+        {
+            "case_id": "switchgear-with-the-reference-if-served",
+            "change": "expectation_changed",
+            "justification": "synthetic: drop the passage",
+            "acceptance": "E-1 anywhere",
+        }
+    ]
+    child_document["cases"][0]["expected"] = [_ref("E-1", "etag-e1")]
+    child = tmp_path / "child.json"
+    child.write_bytes(_bytes(child_document))
+    receipt = tmp_path / "receipt.json"
+    argv = ["--expectations", str(child), "--project-id", scene.project_id]
+    argv += ["--expected-database", database, "--commit", COMMIT, "--receipt", str(receipt)]
+    assert run([*argv, "--parent-key", str(parent)]) == (
+        1,
+        {"refused": "amendment_invalid:amendment_weakens_binding"},
+    )
+    written = json.loads(receipt.read_text())
+    assert written["outcome"] == "refused"
+    assert written["refusal"] == "amendment_invalid:amendment_weakens_binding"
+    assert written["parent"]["sha256"] == sha256_of(parent.read_bytes())
+    assert written["steps"][-1]["outcome"] == "refused"

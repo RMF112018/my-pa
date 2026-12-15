@@ -27,11 +27,13 @@ owner-verified corpus is the operator CLI `my_pa.bootstrap.project_document_benc
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import Protocol
 
 from my_pa.application.errors import ApplicationError
@@ -48,7 +50,11 @@ from my_pa.application.project_document_reads import (
     SearchRequest,
     StatusRequest,
 )
+from my_pa.application.project_documents import RegistrationRefusedError, project_status
+from my_pa.contracts.ports import ProjectDocumentReadRepository
 from my_pa.domain.project_documents.benchmark import (
+    CITED,
+    REFERENCE,
     BenchmarkCase,
     Expectations,
     Observation,
@@ -56,15 +62,37 @@ from my_pa.domain.project_documents.benchmark import (
     score_case,
     summarize,
 )
-from my_pa.domain.project_documents.benchmark_v2 import Evidence, Key, score_run, summarize_v2
+from my_pa.domain.project_documents.benchmark_v2 import (
+    Evidence,
+    Key,
+    RunScore,
+    score_run,
+    summarize_v2,
+)
+from my_pa.domain.project_documents.benchmark_v21 import (
+    PinSource,
+    RunExtras,
+    association_digest,
+    pin_drift,
+    ranking_digest,
+    score_run_v21,
+    summarize_v21,
+)
 from my_pa.domain.project_documents.context_evidence import EvidenceBudget
+from my_pa.domain.project_documents.contract import PublicationKind
+from my_pa.domain.project_documents.lexicon import LEXICON_VERSION
+from my_pa.domain.project_documents.ranking import RankingConfig
 from my_pa.domain.project_documents.reads import SearchMode
+from my_pa.domain.project_documents.semantic import semantic_readiness
+from my_pa.domain.search.semantic_sources import PASSAGE_INDEX_VERSION
 
 __all__ = [
     "OpenReads",
     "QuerySemantics",
+    "corpus_pins",
     "run_benchmark",
     "run_benchmark_v2",
+    "run_benchmark_v21",
     "served_publications",
 ]
 
@@ -116,6 +144,26 @@ def _labels(hit: ObservedHit, found: object, *, presented: bool) -> ObservedHit:
         presented_as_controlling=presented
         and authority == "controlling"
         and block.get("evidence_role") == "subject",
+        evidence_role=_text(block.get("evidence_role")),
+        association_qualifier=_text(block.get("authority_qualifier")),
+        association_record_id=_text(block.get("record_id")),
+        association_decided_by=_text(block.get("decided_by")),
+        other_projects=_links(block.get("other_projects")),
+        contextual_authority=_text(block.get("contextual_authority")),
+    )
+
+
+def _links(value: object) -> tuple[tuple[str, str, str], ...]:
+    """WP-PDI-17: the block's `other_projects` as `(project_id, class, authority)`."""
+    listed = value if isinstance(value, list) else []
+    return tuple(
+        (
+            _text(link.get("project_id")) or "",
+            _text(link.get("association_class")) or "",
+            _text(link.get("authority")) or "",
+        )
+        for link in listed
+        if isinstance(link, Mapping)
     )
 
 
@@ -132,7 +180,7 @@ def _hit(hit: Mapping[str, object]) -> ObservedHit:
     return _labels(observed, hit.get("association"), presented=False)
 
 
-def _context_hit(entry: Mapping[str, object]) -> ObservedHit:
+def _context_hit(entry: Mapping[str, object], listed: str = CITED) -> ObservedHit:
     ref = entry.get("ref")
     ref = ref if isinstance(ref, Mapping) else {}
     passage = entry.get("content") == _PASSAGE
@@ -145,7 +193,7 @@ def _context_hit(entry: Mapping[str, object]) -> ObservedHit:
         current_eligibility=_text(entry.get("current_eligibility")),
         authority=_text(entry.get("authority")),
     )
-    return _labels(observed, entry.get("association"), presented=True)
+    return replace(_labels(observed, entry.get("association"), presented=True), listed=listed)
 
 
 def _size(payload: Mapping[str, object]) -> int:
@@ -198,7 +246,7 @@ def _answer(
     applied = retrieval.get("mode_applied") if isinstance(retrieval, Mapping) else None
     listed = answer.get("reference_evidence")
     referenced = (
-        [_context_hit(e) for e in listed if isinstance(e, Mapping)]
+        [_context_hit(e, REFERENCE) for e in listed if isinstance(e, Mapping)]
         if isinstance(listed, list)
         else []
     )
@@ -242,7 +290,14 @@ def _observe(
         mode_applied=applied,
         references=tuple(referenced) if references else (),
         embed_ms=embed_ms,
+        ranking_digest=_ranking_of(payload),
     )
+
+
+def _ranking_of(payload: Mapping[str, object]) -> str | None:
+    """WP-PDI-17: the digest of a content search's `ranking` envelope, if it has one."""
+    described = payload.get("ranking")
+    return ranking_digest(described) if isinstance(described, Mapping) else None
 
 
 def served_publications(open_reads: OpenReads, project_id: str) -> dict[str, str | None]:
@@ -337,3 +392,150 @@ def run_benchmark_v2(
             )
             runs.append(score_run(key_case, mode, seen, amended=key.change_of(key_case.case_id)))
     return summarize_v2(key, runs, served, denominator=denominator, owner_evidence=owner_evidence)
+
+
+# --- WP-PDI-17: v2.1, pinned runs -----------------------------------------------------------
+
+
+def corpus_pins(
+    repository: ProjectDocumentReadRepository,
+    *,
+    principal_id: str,
+    project_id: str,
+    semantic_model: str | None,
+    ranking: RankingConfig | None = None,
+) -> dict[str, str | None]:
+    """Every pinned value (`benchmark_v21.PIN_KINDS`), read cheaply in one transaction.
+
+    The active publication and admission per kind (the status read's own heads),
+    the digest of every live association head for the project (decisions,
+    supersessions and revocations included), the semantic generation (model,
+    index version, enablement, eligible and indexed passages, runtime) and its
+    readiness, and the digest of the ranking parameters and lexicon version the
+    reads rank with.
+    """
+    pins: dict[str, str | None] = dict.fromkeys(
+        (
+            "index",
+            "enrichment",
+            "content",
+            "index_admission",
+            "enrichment_admission",
+            "content_admission",
+        )
+    )
+    try:
+        status = project_status(repository, principal_id, project_id)
+    except RegistrationRefusedError:
+        status = None
+    for kind in PublicationKind:
+        found = None if status is None else status.kinds.get(kind)
+        pins[kind.value] = None if found is None else found.active_publication_id
+        pins[f"{kind.value}_admission"] = None if found is None else found.active_admission_id
+    heads = repository.association_heads(principal_id, project_id, None)
+    pins["associations"] = association_digest([(h.record_id, h.supersedes) for h in heads])
+    pins["semantic"] = None
+    pins["semantic_readiness"] = None
+    if semantic_model is not None:
+        state = repository.semantic_state(principal_id, project_id)
+        coverage = repository.semantic_coverage(principal_id, project_id, model=semantic_model)
+        enabled = state is not None and state.enabled
+        material = [
+            semantic_model,
+            PASSAGE_INDEX_VERSION,
+            enabled,
+            coverage.eligible,
+            coverage.indexed,
+            None if state is None else state.runtime_version,
+            None if state is None else state.index_version,
+        ]
+        pins["semantic"] = hashlib.sha256(
+            json.dumps(material, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        pins["semantic_readiness"] = semantic_readiness(
+            switch_on=True,
+            project_enabled=enabled,
+            eligible=coverage.eligible,
+            indexed=coverage.indexed,
+            last_outcome=None if state is None else state.last_outcome,
+        ).value
+    config = ranking if ranking is not None else RankingConfig()
+    pins["ranking"] = ranking_digest(config.describe() | {"lexicon": LEXICON_VERSION})
+    return pins
+
+
+def run_benchmark_v21(
+    key: Key,
+    *,
+    open_reads: OpenReads,
+    project_id: str,
+    pins: PinSource,
+    commit: str | None,
+    receipt_sha256: str | None,
+    now: Callable[[], datetime],
+    clock: Callable[[], float] = time.perf_counter,
+    semantics: QuerySemantics | None = None,
+    denominator: Mapping[str, Mapping[str, int]] | None = None,
+    owner_evidence: Collection[Evidence] = (),
+) -> dict[str, object]:
+    """Every case once per mode, pinned (`benchmark_v21.summarize_v21`).
+
+    The pins are read at the start and again after every observation; a content
+    search's own ranking digest must also be the pinned one. On the first drift
+    the run stops: the drifted observation is not scored, and the partial report
+    names the drift (`run.drift`) and is never qualified (`corpus_drift`).
+    """
+    started_at = now()
+    start = dict(pins())
+    served = served_publications(open_reads, project_id)
+    scored: list[tuple[RunScore, RunExtras]] = []
+    drift: dict[str, object] | None = None
+    checked = 0
+    latest = start
+    for key_case in key.cases:
+        for mode in key_case.modes:
+            case = replace(key_case.case, mode=mode)
+            semantic, embed_ms = _semantic_for(case, semantics, project_id, clock)
+            seen = _observe(
+                open_reads, project_id, case, clock, semantic, references=True, embed_ms=embed_ms
+            )
+            latest = dict(pins())
+            checked += 1
+            kinds = pin_drift(start, latest)
+            if seen.ranking_digest is not None and seen.ranking_digest != start.get("ranking"):
+                kinds = sorted({*kinds, "ranking_served"})
+            if kinds:
+                drift = {
+                    "case_id": case.case_id,
+                    "mode": mode,
+                    "observation": checked,
+                    "kinds": kinds,
+                }
+                break
+            scored.append(
+                score_run_v21(key_case, mode, seen, amended=key.change_of(key_case.case_id))
+            )
+        if drift is not None:
+            break
+    record = {
+        "commit": commit,
+        "started_at": started_at.isoformat(),
+        "ended_at": now().isoformat(),
+        "pins": start,
+        "end_pins": latest,
+        "observations_checked": checked,
+        "drift": drift,
+        "state": "corpus_drift" if drift is not None else "pinned",
+        "validation_receipt_sha256": receipt_sha256,
+    }
+    report = summarize_v21(
+        key,
+        scored,
+        served,
+        run_record=record,
+        denominator=denominator,
+        owner_evidence=owner_evidence,
+    )
+    if drift is not None:
+        report["aborted"] = "corpus_drift"
+    return report

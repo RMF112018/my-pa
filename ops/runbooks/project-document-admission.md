@@ -1797,6 +1797,51 @@ The run-1 key and report are immutable. Never edit them; amend.
    expected refs an amendment took out of and put into the recall
    denominator.
 
+### Benchmark v2.1 (WP-PDI-17): qualification, pinning, cohorts
+
+The independent review of the v2 key and harness (H01-H08) is closed by key and
+report v2.1. v1 and v2 keys load and score exactly as before; a v2 key cannot
+amend a v2.1 key.
+
+1. **Key v2.1** (`pdi-benchmark-expectations-v2.1`): the v2 key plus
+   - `associations[].expect: if_served_must_be`: optional, but wherever it is
+     served it carries exactly `association_class`, `authority`,
+     `must_label_as` (`null`: no label) and `evidence_role`, never claims
+     control, and is never subject evidence when its role is `reference`;
+   - per association, the independent assertions `source_etag`, `record_id`,
+     `decided_by`, `authority_qualifier` (present `null`: none),
+     `evidence_role`, `other_projects` and `context_authority`
+     (`{"expect": "not_controlling" | <authority>, "required": bool}`);
+   - top-level `required_regressions` (`[{kind, polarity}]`) and
+     `mode_thresholds` (`{mode: {min_genuine_share, min_document_recall_at_10,
+     min_passage_recall_at_10, min_locator_precision, max_p95_latency_ms,
+     require_semantic_ready}}`).
+   A repeated binding is refused (`expected_duplicate`), and so is a
+   regression case with no expected binding and no must-return association
+   (`regression_vacuous`).
+2. **No weakening.** A v2.1 amendment keeps every parent binding exactly
+   (drive, item, eTag, locator), every stated assertion and every required
+   regression and threshold (`amendment_weakens_binding`,
+   `amendment_weakens_assertion`, `amendment_weakens_qualification`). The
+   only exception is `owner_requalified`, with an `owner_decision` naming
+   every document it weakens and verified like `owner_reclassified`. It is
+   reported and compared as its own cohort.
+3. **Run.** A v2.1 key needs `--commit <the deployed commit>` and
+   `--receipt FILE` (a new file). The receipt is written first, refused or
+   not. The run pins publications, admissions, the association-decision
+   digest, the semantic generation and the ranking digest, and re-reads them
+   after every observation. On drift it prints the partial report with
+   `"aborted": "corpus_drift"` and exits 1. Do not change decisions,
+   admissions or the semantic index during a run.
+4. **Qualification.** Use `qualification.qualified` and its `reasons`, not the
+   gates alone. A mode with no genuine run (fallbacks only) is unqualified.
+   `context_authority_not_evaluable` holds until WP-PDI-18 exposes contextual
+   authority.
+5. **Compare.** `--compare` adds `cohorts` (`inherited_unchanged`, the only
+   cohort comparable with run 1; `amended`; `owner_requalified`; `added`;
+   `added_mode`), certified `denominators` and `a_original` (run 1's gates and
+   totals verbatim). Never quote `totals.all` as comparable with run 1.
+
 ### PDI-8 activation checklist
 
 1. Read `COORDINATION.md` for a HOLD; the deploy owner (claude-3f) runs every

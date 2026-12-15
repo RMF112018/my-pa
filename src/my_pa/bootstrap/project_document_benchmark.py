@@ -3,7 +3,8 @@
 ```text
 PYTHONPATH=src python -m my_pa.bootstrap.project_document_benchmark \\
     --expectations FILE --project-id PRJ --expected-database NAME \\
-    [--parent-key FILE] [--owner-evidence FILE ...] [--report v1|v2]
+    [--parent-key FILE] [--owner-evidence FILE ...] [--report v1|v2|v2.1] \\
+    [--commit SHA --receipt FILE]
 PYTHONPATH=src python -m my_pa.bootstrap.project_document_benchmark \\
     --compare A.json B.json [--baseline-key FILE --baseline-sha256 HEX] [--out FILE]
 PYTHONPATH=src python -m my_pa.bootstrap.project_document_benchmark \\
@@ -43,11 +44,22 @@ file's base name must be the base name of `owner_decision.path` and its SHA-256
 key with `corpus.frozen_at` and `corpus.publications` set and nothing else
 changed; it refuses an existing `--out`.
 
+WP-PDI-17: a `pdi-benchmark-expectations-v2.1` key answers
+`pdi-benchmark-report-v2.1` and needs `--commit` (the executable's commit, 7 to
+40 lower-case hex: `commit_required`, `commit_invalid`) and `--receipt FILE`
+(`receipt_required`): the validator transcript of the key and its amendment
+link (`benchmark_v21.validation_receipt`), written before any read, refused or
+not, and hashed into the report. The run pins the corpus at its start and
+re-reads the pins after every observation (`corpus_pins`); on any drift it
+stops and prints the partial, unqualified report with `"aborted":
+"corpus_drift"` (exit `1`).
+
 Refusals are one closed code: `target_mismatch`, `expectations_invalid:<code>`,
 `expectations_unreadable`, `amendment_invalid:<code>`, `report_invalid`,
 `baseline_key_mismatch`, `baseline_required`, `baseline_sha256_mismatch`,
 `owner_evidence_unreadable`, `output_exists`, `publication_missing`,
-`report_schema_unsupported`. Exit `0` done, `1` refused, `2` usage. No
+`report_schema_unsupported`, `commit_required`, `commit_invalid`,
+`receipt_required`, `receipt_exists`. Exit `0` done, `1` refused, `2` usage. No
 traceback, no database error text.
 """
 
@@ -55,10 +67,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from typing import Final
 
 from sqlalchemy import Engine
 
@@ -66,8 +80,10 @@ from my_pa.application.errors import ApplicationError
 from my_pa.application.project_document_benchmark import (
     OpenReads,
     QuerySemantics,
+    corpus_pins,
     run_benchmark,
     run_benchmark_v2,
+    run_benchmark_v21,
     served_publications,
 )
 from my_pa.application.project_document_reads import PassageSemantics, ProjectDocumentReads
@@ -79,6 +95,7 @@ from my_pa.domain.common.time import utc_now
 from my_pa.domain.project_documents.benchmark import EXPECTATIONS_SCHEMA, BenchmarkFormatError
 from my_pa.domain.project_documents.benchmark_compare import ComparisonError, compare_reports
 from my_pa.domain.project_documents.benchmark_v2 import (
+    EXPECTATIONS_SCHEMA_V21,
     REPORT_SCHEMA_V1,
     REPORT_SCHEMA_V2,
     AmendmentError,
@@ -88,13 +105,19 @@ from my_pa.domain.project_documents.benchmark_v2 import (
     sha256_of,
     validate_amendment,
 )
+from my_pa.domain.project_documents.benchmark_v21 import (
+    REPORT_SCHEMA_V21,
+    PinSource,
+    receipt_bytes,
+    validation_receipt,
+)
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.persistence.project_document_mirror import SqlProjectDocumentMirror
 from my_pa.infrastructure.persistence.project_document_relations import (
     SqlProjectDocumentRelations,
 )
 
-__all__ = ["main", "read_only_reads"]
+__all__ = ["main", "read_only_pins", "read_only_reads"]
 
 #: The largest expectations file read (a frozen corpus of at most 500 cases).
 MAX_EXPECTATIONS_BYTES = 4 * 1024 * 1024
@@ -125,6 +148,31 @@ def read_only_reads(engine: Engine, *, principal_id: str, now: datetime) -> Open
     return open_reads
 
 
+def read_only_pins(
+    engine: Engine, *, principal_id: str, project_id: str, semantic_model: str | None
+) -> PinSource:
+    """WP-PDI-17: one database-enforced READ ONLY read of every pin, rolled back."""
+    readonly = engine.execution_options(postgresql_readonly=True)
+
+    def pins() -> dict[str, str | None]:
+        with readonly.connect() as connection:
+            transaction = connection.begin()
+            try:
+                return corpus_pins(
+                    SqlProjectDocumentRelations(connection),
+                    principal_id=principal_id,
+                    project_id=project_id,
+                    semantic_model=semantic_model,
+                )
+            finally:
+                transaction.rollback()
+
+    return pins
+
+
+_COMMIT: Final = re.compile(r"\A[0-9a-f]{7,40}\Z")
+
+
 def _print(document: object) -> None:
     print(json.dumps(document, sort_keys=True, default=str), flush=True)
 
@@ -146,7 +194,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--project-id")
     parser.add_argument("--expected-database")
     parser.add_argument("--parent-key")
-    parser.add_argument("--report", choices=("v1", "v2"))
+    parser.add_argument("--report", choices=("v1", "v2", "v2.1"))
+    parser.add_argument("--commit")
+    parser.add_argument("--receipt")
     parser.add_argument("--baseline-key")
     parser.add_argument("--baseline-sha256")
     parser.add_argument("--owner-evidence", action="append", default=[])
@@ -297,12 +347,14 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> dict[str,
         _write(args.out, frozen)
         return {"frozen": args.out, "publications": served, "sha256": sha256_of(frozen)}
     settings = _database(args, parser)
-    key = _key(args.expectations)[1]
+    data, key = _key(args.expectations)
     parent = None if args.parent_key is None else _read(args.parent_key)
     evidence = [
         (Path(path).name, sha256_of(_read(path, refusal="owner_evidence_unreadable")))
         for path in args.owner_evidence
     ]
+    if key.schema == EXPECTATIONS_SCHEMA_V21 or args.report == "v2.1":
+        return _run_v21(args, settings, data, key, parent, evidence)
     try:
         denominator = validate_amendment(key, parent, evidence)
     except AmendmentError as refused:
@@ -331,11 +383,80 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> dict[str,
     )
 
 
+def _run_v21(
+    args: argparse.Namespace,
+    settings: Settings,
+    data: bytes,
+    key: Key,
+    parent: bytes | None,
+    evidence: list[tuple[str, str]],
+) -> dict[str, object]:
+    """WP-PDI-17: validate with a transcript, then run pinned (module docstring)."""
+    if key.schema != EXPECTATIONS_SCHEMA_V21 or args.report not in (None, "v2.1"):
+        raise _RefusedError("report_schema_unsupported")
+    if args.commit is None:
+        raise _RefusedError("commit_required")
+    if not _COMMIT.match(args.commit):
+        raise _RefusedError("commit_invalid")
+    if args.receipt is None:
+        raise _RefusedError("receipt_required")
+    receipt, checked, denominator = validation_receipt(
+        data,
+        key_name=args.expectations,
+        parent=None if parent is None else (args.parent_key, parent),
+        owner_evidence=evidence,
+        commit=args.commit,
+    )
+    written = receipt_bytes(receipt)
+    try:
+        _write(args.receipt, written)
+    except _RefusedError as refused:
+        raise _RefusedError(
+            "receipt_exists" if refused.code == "output_exists" else refused.code
+        ) from None
+    refusal = receipt["refusal"]
+    if checked is None or denominator is None:
+        raise _RefusedError(str(refusal))
+    semantics = _semantics(settings, checked)
+
+    def work(engine: Engine, principal: str) -> dict[str, object]:
+        return run_benchmark_v21(
+            checked,
+            open_reads=read_only_reads(engine, principal_id=principal, now=utc_now()),
+            project_id=args.project_id,
+            pins=read_only_pins(
+                engine,
+                principal_id=principal,
+                project_id=args.project_id,
+                semantic_model=None if semantics is None else semantics.model,
+            ),
+            commit=args.commit,
+            receipt_sha256=sha256_of(written),
+            now=utc_now,
+            semantics=semantics,
+            denominator=denominator,
+            owner_evidence=evidence,
+        )
+
+    report = _with_engine(settings, work)
+    assert report["schema"] == REPORT_SCHEMA_V21  # noqa: S101 - run_benchmark_v21 sets it
+    return report
+
+
 def _with_reads[T](settings: Settings, work: Callable[[OpenReads], T]) -> T:
+    return _with_engine(
+        settings,
+        lambda engine, principal: work(
+            read_only_reads(engine, principal_id=principal, now=utc_now())
+        ),
+    )
+
+
+def _with_engine[T](settings: Settings, work: Callable[[Engine, str], T]) -> T:
     principal = local_principal().principal_id
     engine = create_database_engine(settings.parsed_database_url(), statement_timeout_ms=120_000)
     try:
-        return work(read_only_reads(engine, principal_id=principal, now=utc_now()))
+        return work(engine, principal)
     except ApplicationError as refused:
         raise _RefusedError(refused.code.value) from None
     except _RefusedError:
@@ -356,7 +477,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         _print({"refused": refused.code})
         return 1
     _print(document)
-    return 0
+    return 1 if isinstance(document, dict) and document.get("aborted") else 0
 
 
 if __name__ == "__main__":

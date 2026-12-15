@@ -44,12 +44,20 @@ from my_pa.domain.project_documents.association import (
     POLICY_VERSION,
     AssociationClass,
     AssociationRecord,
+    Authority,
     DecidedBy,
     Effective,
     Scope,
     heads,
     rank,
     resolve,
+)
+from my_pa.domain.project_documents.authority_scope import (
+    NOTHING,
+    SCOPE_AREAS,
+    SCOPE_VOCABULARY_VERSION,
+    ScopeResolution,
+    passage_scope,
 )
 
 __all__ = [
@@ -68,9 +76,16 @@ class AssociationPolicy:
     """One subject project's association decisions for one read call."""
 
     def __init__(
-        self, repository: ProjectDocumentReadRepository, *, principal_id: str, project_id: str
+        self,
+        repository: ProjectDocumentReadRepository,
+        *,
+        principal_id: str,
+        project_id: str,
+        request: ScopeResolution | None = None,
     ) -> None:
         self._repository = repository
+        #: WP-PDI-18: the call's request scope (`None`: no request text, `unknown`).
+        self._request = request
         self._principal = principal_id
         self._project = project_id
         self._records: dict[_Key, list[AssociationRecord]] = {}
@@ -87,6 +102,20 @@ class AssociationPolicy:
     @property
     def project_id(self) -> str:
         return self._project
+
+    @property
+    def request(self) -> ScopeResolution | None:
+        """WP-PDI-18: the request scope every association of this call is served under."""
+        return self._request
+
+    def in_passage(
+        self, effective: Effective, text: str | None, *, name: str | None, path: str | None
+    ) -> Effective:
+        """WP-PDI-18: `effective` served with one passage (its terms and its
+        document's role narrow a scoped record further; `authority_scope`)."""
+        if not effective.authority_scope:
+            return effective
+        return effective.in_context(self._request, passage_scope(text, name=name, path=path))
 
     # --- loading -------------------------------------------------------------------
 
@@ -172,7 +201,7 @@ class AssociationPolicy:
         """The effective association of one item version (`resolve`)."""
         cached = self._resolved.get((drive_id, item_id, source_etag))
         if cached is not None:
-            return cached
+            return cached.in_context(self._request)
         key = (drive_id, item_id)
         if key not in self._records or self._rules is None:
             self.prepare([(drive_id, item_id, source_etag, path)])
@@ -191,7 +220,7 @@ class AssociationPolicy:
             )
         )
         self._resolved[(drive_id, item_id, source_etag)] = found
-        return found
+        return found.in_context(self._request)
 
     def screen[T](
         self,
@@ -298,6 +327,8 @@ class AssociationPolicy:
             "version": POLICY_VERSION,
             "excluded_unrelated": self.excluded,
             "labelled": self.labelled,
+            # WP-PDI-18: the resolved request scope and its basis (vocabulary words only).
+            "request_scope": (NOTHING if self._request is None else self._request).document(),
         }
 
     def log_counts(self, surface: str) -> None:
@@ -347,6 +378,8 @@ def association_status(
                 inherited[other.association_class.value] += 1
     by_class: Counter[str] = Counter()
     by_decider: Counter[str] = Counter()
+    by_area: Counter[str] = Counter()
+    controlling = Counter({"scoped": 0, "unscoped": 0})
     revoked = 0
     pending = 0
     decided_items = {
@@ -367,6 +400,10 @@ def association_status(
         assert record.association_class is not None  # noqa: S101
         by_class[record.association_class.value] += 1
         by_decider[record.decided_by.value] += 1
+        for area in record.authority_scope:
+            by_area[area] += 1
+        if record.authority is Authority.CONTROLLING:
+            controlling["scoped" if record.authority_scope else "unscoped"] += 1
     effective: Counter[str] = Counter()
     defaulted = 0
     via_inherited = 0
@@ -414,6 +451,16 @@ def association_status(
             "last_decision_utc": _iso(last),
         },
         "proposals_pending": pending,
+        # WP-PDI-18: live decisions by scope area, and how many controlling
+        # decisions are scoped (controlling only within their areas) or not.
+        "scopes": {
+            "vocabulary": SCOPE_VOCABULARY_VERSION,
+            "live_by_area": {area: by_area[area] for area in SCOPE_AREAS if by_area[area]},
+            "scoped_records": sum(
+                1 for record in direct if record.authority_scope and not record.revoked
+            ),
+            "controlling": dict(controlling),
+        },
         "current_items": {
             "total": total,
             "by_class": dict(sorted(effective.items())),

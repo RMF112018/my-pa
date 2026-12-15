@@ -99,6 +99,11 @@ from my_pa.contracts.ports import (
 from my_pa.domain.common.identifiers import IdKind, InvalidIdentifierError, validate_identifier
 from my_pa.domain.project_documents.association import DEFAULT as DEFAULT_ASSOCIATION
 from my_pa.domain.project_documents.association import POLICY_VERSION, Effective, rank
+from my_pa.domain.project_documents.authority_scope import (
+    SCOPE_VOCABULARY_VERSION,
+    ScopeResolution,
+    request_scope,
+)
 from my_pa.domain.project_documents.catalog import CoverageCounts, PassageEvidence, PointerState
 from my_pa.domain.project_documents.citation import document_citation, passage_citation
 from my_pa.domain.project_documents.classification import Method, NativeRecord
@@ -411,6 +416,15 @@ def _query(value: object, match: MatchMode) -> ParsedQuery:
 # --- requests --------------------------------------------------------------------
 
 
+def _scope_binding(context: str | None) -> dict[str, object]:
+    """WP-PDI-18: a cursor binds the request context too (it can change the
+    contextual authority, hence the tie-break). Absent when unset, so every
+    cursor issued without one is unchanged."""
+    if context is None:
+        return {}
+    return {"scope_context": hashlib.sha256(context.encode("utf-8")).hexdigest()[:32]}
+
+
 @dataclass(frozen=True, slots=True)
 class SearchRequest:
     project_id: str
@@ -419,6 +433,9 @@ class SearchRequest:
     filters: ItemFilters
     limit: int
     cursor: str | None
+    #: WP-PDI-18: an in-process caller's request context (a meeting topic or a prep
+    #: item's title), the fallback of the request scope. Never an MCP input.
+    scope_context: str | None = None
 
     @classmethod
     def build(
@@ -438,6 +455,7 @@ class SearchRequest:
         modified_to: object = None,
         limit: object = DEFAULT_SEARCH_LIMIT,
         cursor: object = None,
+        scope_context: str | None = None,
     ) -> SearchRequest:
         mode = MatchMode(_choice(match, tuple(MatchMode), SafeDetail.MATCH))
         ext = _text(extension, SafeDetail.EXTENSION)
@@ -462,12 +480,14 @@ class SearchRequest:
             ),
             limit=_limit(limit, MAX_SEARCH_LIMIT),
             cursor=_cursor(cursor),
+            scope_context=scope_context,
         )
 
     def binding(self) -> dict[str, object]:
         f = self.filters
         return {
             "query": self.query.text,
+            **_scope_binding(self.scope_context),
             "match": self.match.value,
             "filters": [
                 f.drive_id,
@@ -559,6 +579,8 @@ class ContentSearchRequest:
     excerpt_chars: int
     limit: int
     cursor: str | None
+    #: WP-PDI-18: as `SearchRequest.scope_context` (never an MCP input).
+    scope_context: str | None = None
 
     @classmethod
     def build(
@@ -574,6 +596,7 @@ class ContentSearchRequest:
         excerpt_chars: object = MAX_EXCERPT_CHARS,
         limit: object = DEFAULT_CONTENT_LIMIT,
         cursor: object = None,
+        scope_context: str | None = None,
     ) -> ContentSearchRequest:
         matching = MatchMode(_choice(match, tuple(MatchMode), SafeDetail.MATCH))
         drive = _source_id(drive_id, SafeDetail.DRIVE_ID, required=False)
@@ -592,11 +615,13 @@ class ContentSearchRequest:
             excerpt_chars=_excerpt_chars(excerpt_chars),
             limit=_limit(limit, MAX_CONTENT_LIMIT),
             cursor=_cursor(cursor),
+            scope_context=scope_context,
         )
 
     def binding(self) -> dict[str, object]:
         return {
             "query": self.query.text,
+            **_scope_binding(self.scope_context),
             "match": self.match.value,
             "mode": self.mode.value,
             "filters": [self.drive_id, self.item_id, self.versions],
@@ -1556,10 +1581,17 @@ class ProjectDocumentReads:
 
     # --- association (WP-PDI-14) ---------------------------------------------------
 
-    def _policy(self, project_id: str) -> AssociationPolicy:
-        """The one association policy point, for one call (its module doc)."""
+    def _policy(self, project_id: str, request: ScopeResolution | None = None) -> AssociationPolicy:
+        """The one association policy point, for one call (its module doc).
+
+        WP-PDI-18: `request` is the call's request scope (`authority_scope.request_scope`);
+        `None` (a read by id) is `unknown`, so a scoped record is never controlling there.
+        """
         return AssociationPolicy(
-            self._repository, principal_id=self._principal, project_id=project_id
+            self._repository,
+            principal_id=self._principal,
+            project_id=project_id,
+            request=request,
         )
 
     # --- scope ------------------------------------------------------------------
@@ -1642,7 +1674,9 @@ class ProjectDocumentReads:
             if not (isinstance(score, int) and isinstance(drive, str) and isinstance(item, str)):
                 raise InvalidRequestError(SafeDetail.CURSOR)
             after = (score, drive, item)
-        policy: AssociationPolicy = self._policy(request.project_id)
+        policy: AssociationPolicy = self._policy(
+            request.project_id, request_scope(request.query.text, request.scope_context)
+        )
         page, position, bounded = _fill(
             lambda at, size: self._repository.ranked_items(
                 self._principal,
@@ -1909,7 +1943,12 @@ class ProjectDocumentReads:
                             request.excerpt_chars,
                             web_url=url,
                             name=name,
-                            association=passage_association,
+                            association=policy.in_passage(
+                                passage_association,
+                                passage.text,
+                                name=name,
+                                path=paths.get(passage.source_etag),
+                            ),
                         ),
                         "original_mirror": self._original(
                             request.project_id,
@@ -2168,7 +2207,9 @@ class ProjectDocumentReads:
         after = None
         if cursor is not None:
             after = _position(cursor)
-        policy: AssociationPolicy = self._policy(request.project_id)
+        policy: AssociationPolicy = self._policy(
+            request.project_id, request_scope(request.query.text, request.scope_context)
+        )
         page, position, bounded = _fill(
             lambda at, size: self._repository.ranked_passages(
                 self._principal,
@@ -2190,7 +2231,16 @@ class ProjectDocumentReads:
         next_cursor = (
             None if position is None else encode_cursor(ReadCursor(binding, scope, position))
         )
-        kept = policy.order(page, lambda hit: hit.score)
+        kept = policy.order(
+            [
+                (
+                    hit,
+                    policy.in_passage(effective, hit.text, name=hit.item_name, path=hit.tree_path),
+                )
+                for hit, effective in page
+            ],
+            lambda hit: hit.score,
+        )
         policy.log_counts(CONTENT_SEARCH)
         explanation, warnings = _explain(
             len(kept),
@@ -2288,7 +2338,9 @@ class ProjectDocumentReads:
             envelope["semantic_constraint"] = constraint_name
         hits: dict[_Key, PassageHit] = {}
         spans: dict[_Key, SemanticPassage] = {}
-        policy: AssociationPolicy = self._policy(request.project_id)
+        policy: AssociationPolicy = self._policy(
+            request.project_id, request_scope(request.query.text, request.scope_context)
+        )
         features: dict[_Key, _Features] = {}
 
         def ref(hit: PassageHit) -> tuple[str, str, str | None, str | None]:
@@ -2472,7 +2524,21 @@ class ProjectDocumentReads:
             # The page holds every visible row before `resume` (the last row the
             # scan read, or the last pool row): continue from there.
             next_cursor = encode_cursor(ReadCursor(binding, scope, resume))
-        kept = policy.order(page, lambda found: found.score)
+        kept = policy.order(
+            [
+                (
+                    found,
+                    policy.in_passage(
+                        effective,
+                        hits[found.key].text,
+                        name=hits[found.key].item_name,
+                        path=hits[found.key].tree_path,
+                    ),
+                )
+                for found, effective in page
+            ],
+            lambda found: found.score,
+        )
         policy.log_counts(CONTENT_SEARCH)
         explanation, warnings = _explain(
             len(kept),
@@ -2497,7 +2563,10 @@ class ProjectDocumentReads:
             explanation = Explanation.PARTIAL_COVERAGE
             if "association_scan_bounded" not in warnings:
                 warnings.append("association_scan_bounded")
-        envelope["ranking"] = self._ranking.describe() | {"lexicon": LEXICON_VERSION}
+        envelope["ranking"] = self._ranking.describe() | {
+            "lexicon": LEXICON_VERSION,
+            "authority_scope": SCOPE_VOCABULARY_VERSION,
+        }
         terms = request.query.terms
         enrichment_id = _publication(status, PublicationKind.ENRICHMENT)
         # The served page's roles in one batch (the labels read them).
@@ -2540,7 +2609,10 @@ class ProjectDocumentReads:
 
     def _ranking_digest(self) -> str:
         """The ranking parameters and lexicon version a cursor was issued under (F9)."""
-        described = self._ranking.describe() | {"lexicon": LEXICON_VERSION}
+        described = self._ranking.describe() | {
+            "lexicon": LEXICON_VERSION,
+            "authority_scope": SCOPE_VOCABULARY_VERSION,
+        }
         encoded = json.dumps(described, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:32]
 
@@ -2811,7 +2883,12 @@ class ProjectDocumentReads:
             revision = self._revisions[
                 (request.project_id, hit.drive_id, hit.item_id, hit.version_key)
             ]
-            effective = policy.effective(hit.drive_id, hit.item_id, hit.source_etag, hit.tree_path)
+            effective = policy.in_passage(
+                policy.effective(hit.drive_id, hit.item_id, hit.source_etag, hit.tree_path),
+                hit.text,
+                name=hit.item_name,
+                path=hit.tree_path,
+            )
             candidates.append(
                 Candidate(
                     key=entry.key,

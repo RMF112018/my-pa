@@ -23,6 +23,7 @@ Reports are counts and closed codes only; the CLI prints them.
 
 from __future__ import annotations
 
+import hashlib
 from collections import Counter
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
@@ -39,29 +40,50 @@ from my_pa.domain.project_documents.association import (
     Authority,
     BasisRef,
     DecidedBy,
+    Equivalence,
+    EvidencePassage,
     ImportedDecision,
     OtherProject,
+    ProposalInput,
+    Proposed,
     Scope,
     Target,
+    excerpt_hash,
     heads,
     load_import,
+    page_of,
     propose,
     record_id_for,
     same_decision,
     slot_key,
     validate,
 )
+from my_pa.domain.project_documents.authority_scope import normalized_scope
+from my_pa.domain.project_documents.catalog import PassageEvidence as ProjectDocumentPassage
 
 __all__ = [
+    "DEFAULT_EQUIVALENCE_THRESHOLD",
+    "EQUIVALENCE_METHOD",
+    "PROPAGATE_ACTOR",
     "PROPOSAL_ACTOR",
     "AssociationService",
     "Placement",
     "WriteReport",
     "decision_from",
+    "scope_of",
 ]
 
 #: The actor id of every deterministic proposal.
 PROPOSAL_ACTOR: Final = "pdi-proposal-v1"
+#: WP-PDI-18: the actor id of every equivalence proposal (`propagate`).
+PROPAGATE_ACTOR: Final = "pdi-propagate-v1"
+#: WP-PDI-18: the equivalence measurement `propagate` records.
+EQUIVALENCE_METHOD: Final = "passage_sha256_coverage_v1"
+#: The default and the floor of the equivalence threshold (a share of passage hashes).
+DEFAULT_EQUIVALENCE_THRESHOLD: Final = 0.9
+MIN_EQUIVALENCE_THRESHOLD: Final = 0.5
+#: The most passages one document is measured over; a larger one is not measured.
+MAX_EQUIVALENCE_PASSAGES: Final = 2000
 APPENDED: Final = "appended"
 UNCHANGED: Final = "unchanged"
 NOTHING_TO_REVOKE: Final = "nothing_to_revoke"
@@ -127,6 +149,11 @@ def _place(
             actor_id=decision.actor_id,
             decided_at=decided_at,
             supersedes=supersedes,
+            authority_scope=decision.authority_scope,
+            scope_note=decision.scope_note,
+            proposal_id=decision.proposal_id,
+            evidence=decision.evidence,
+            proposed=decision.proposed,
         )
     )
     if head is not None and not head.revoked and same_decision(head, record):
@@ -177,6 +204,8 @@ class AssociationService:
                 store.lock_associations(principal_id, project_id)
             for decision in decisions:
                 self._require(store, principal_id, project_id, decision.other_projects)
+                if decision.proposal_id is not None:
+                    _accepted_proposal(store, principal_id, project_id, decision)
                 placed = _place(store, principal_id, project_id, decision, now)
                 report.outcomes[placed.outcome] += 1
                 if placed.record is not None:
@@ -285,6 +314,20 @@ class AssociationService:
                             *(BasisRef("signal", code) for code in signal.signals),
                             *(BasisRef("passage", locator) for locator in signal.locators),
                         ),
+                        # WP-PDI-18: each signalled passage by locator and hash only.
+                        evidence=tuple(
+                            EvidencePassage(
+                                drive_id=entry.drive_id,
+                                item_id=entry.item_id,
+                                source_etag=entry.source_etag,
+                                locator=locator,
+                                excerpt_hash=excerpt_hash(text),
+                                reviewer_id=PROPOSAL_ACTOR,
+                                page=page_of(locator),
+                                lineage=entry.version_key,
+                            )
+                            for locator, text in _first_passages(entry.passages, signal.locators)
+                        ),
                     )
                     placed = _place(store, principal_id, project_id, decision, now)
                     report.outcomes[f"proposal_{placed.outcome}"] += 1
@@ -332,8 +375,24 @@ class AssociationService:
                 ]
             )
         live = {record.record_id for record in heads(records)}
+        # WP-PDI-18: the whole chain -- each record's successor, and for a proposal
+        # the decisions that accepted it (proposal -> evidence -> decision ->
+        # supersession).
+        successor = {r.supersedes: r.record_id for r in records if r.supersedes is not None}
+        accepted: dict[str, list[str]] = {}
+        for record in records:
+            if record.proposal_id is not None:
+                accepted.setdefault(record.proposal_id, []).append(record.record_id)
         return [
-            {**record.document(), "live_head": record.record_id in live, "inherited": False}
+            {
+                **record.document(),
+                "live_head": record.record_id in live,
+                "inherited": False,
+                "superseded_by": successor.get(record.record_id),
+                "accepted_by": accepted.get(record.record_id, [])
+                if record.decided_by is DecidedBy.PROPOSAL
+                else None,
+            }
             for record in records
         ] + [
             {
@@ -345,11 +404,346 @@ class AssociationService:
             for record in inherited
         ]
 
+    def propose_reviewed(
+        self,
+        principal_id: str,
+        project_id: str,
+        *,
+        drive_id: str,
+        item_id: str,
+        source_etag: str,
+        locators: Sequence[str],
+        reviewer_id: str,
+        proposed: Proposed | None,
+        note: str | None,
+        dry_run: bool,
+    ) -> WriteReport:
+        """WP-PDI-18: a reviewer's proposal for one current version, with evidence.
+
+        Each locator must name a captured passage of exactly that current
+        version; it is recorded by locator, eTag, page, a 16-hex excerpt hash and
+        its lineage (the content version key), never by its text. The proposal is
+        `unresolved`/`none` like every proposal (it never changes serving);
+        `proposed` is the decision it suggests to the owner.
+        """
+        if not locators:
+            raise AssociationError("evidence_required")
+        report = WriteReport(dry_run=dry_run)
+        now = self._clock()
+        with self._session() as store:
+            self._require(store, principal_id, project_id)
+            if not dry_run:
+                store.lock_associations(principal_id, project_id)
+            # The item's current selected passages (the guarded current read, never a
+            # serving surface): a locator of another version is not found.
+            current = store.current_item_passages(
+                principal_id, project_id, drive_id, item_id, limit=MAX_EQUIVALENCE_PASSAGES
+            )
+            by_locator: dict[str, ProjectDocumentPassage] = {}
+            for passage in current:
+                if passage.source_etag == source_etag:
+                    by_locator.setdefault(passage.locator, passage)
+            evidence: list[EvidencePassage] = []
+            for locator in dict.fromkeys(locators):
+                cited = by_locator.get(locator)
+                if cited is None:
+                    raise AssociationError("evidence_locator_not_found")
+                evidence.append(
+                    EvidencePassage(
+                        drive_id=drive_id,
+                        item_id=item_id,
+                        source_etag=source_etag,
+                        locator=locator,
+                        excerpt_hash=excerpt_hash(cited.text),
+                        reviewer_id=reviewer_id,
+                        page=page_of(locator),
+                        lineage=cited.version_key,
+                    )
+                )
+            decision = ImportedDecision(
+                target=Target(Scope.VERSION, drive_id, item_id, source_etag),
+                association_class=AssociationClass.UNRESOLVED,
+                authority=Authority.NONE,
+                decided_by=DecidedBy.PROPOSAL,
+                actor_id=reviewer_id,
+                basis=() if note is None else (BasisRef("note", note),),
+                evidence=tuple(evidence),
+                proposed=proposed,
+            )
+            placed = _place(store, principal_id, project_id, decision, now)
+            report.outcomes[f"proposal_{placed.outcome}"] += 1
+            if placed.record is not None:
+                report.record_ids.append(placed.record.record_id)
+                if not dry_run:
+                    store.append_association(principal_id, placed.record)
+        return report
+
+    def decide_proposal(
+        self,
+        principal_id: str,
+        project_id: str,
+        *,
+        proposal_id: str,
+        decided_by: DecidedBy,
+        actor_id: str,
+        scope: Scope = Scope.VERSION,
+        association_class: AssociationClass | None = None,
+        authority: Authority | None = None,
+        qualifier: str | None = None,
+        authority_scope: Sequence[str] = (),
+        scope_note: str | None = None,
+        basis: Sequence[BasisRef] = (),
+        dry_run: bool,
+    ) -> WriteReport:
+        """WP-PDI-18: decide a proposal by its id (the decision links to it).
+
+        The target is the proposal's document (its version, or with `scope` `item`
+        the whole item). The class and authority are the ones stated, else the
+        ones the proposal suggests (`proposed`), else `decision_required`.
+        """
+        if scope is Scope.PATH_RULE:
+            raise AssociationError("proposal_target")
+        with self._session() as store:
+            self._require(store, principal_id, project_id)
+            proposal = _record(store, principal_id, project_id, proposal_id)
+        if proposal is None or proposal.decided_by is not DecidedBy.PROPOSAL:
+            raise AssociationError("proposal_not_found")
+        suggested = proposal.proposed
+        klass = association_class or (None if suggested is None else suggested.association_class)
+        level = authority or (None if suggested is None else suggested.authority)
+        if klass is None or level is None:
+            raise AssociationError("decision_required")
+        stated = association_class is not None or authority is not None
+        if not stated and suggested is not None:
+            qualifier = qualifier or suggested.authority_qualifier
+            authority_scope = authority_scope or suggested.authority_scope
+        target = proposal.target
+        decision = ImportedDecision(
+            target=Target(
+                scope,
+                target.drive_id,
+                target.item_id,
+                target.source_etag if scope is Scope.VERSION else None,
+            ),
+            association_class=klass,
+            authority=level,
+            decided_by=decided_by,
+            actor_id=actor_id,
+            authority_qualifier=qualifier,
+            basis=tuple(basis),
+            authority_scope=scope_of(authority_scope),
+            scope_note=scope_note,
+            proposal_id=proposal.record_id,
+        )
+        return self.apply(principal_id, project_id, [decision], dry_run=dry_run)
+
+    def propagate(
+        self,
+        principal_id: str,
+        project_id: str,
+        *,
+        from_record: str,
+        threshold: float = DEFAULT_EQUIVALENCE_THRESHOLD,
+        dry_run: bool,
+        max_items: int = 5000,
+        page: int = 200,
+    ) -> WriteReport:
+        """WP-PDI-18: propose a decided document's decision for equivalent documents.
+
+        Equivalence is measured, never guessed: the distinct SHA-256 hashes of
+        each document's captured passages (whitespace collapsed) are compared,
+        and `coverage = shared / max(source, candidate)` (the smaller of the two
+        shares) must reach `threshold`. Each equivalent current document of this
+        project with no live owner or operator decision gets one `unresolved`
+        proposal carrying the measurement (`Equivalence`) and the source decision
+        as its suggestion (`proposed`). Nothing is decided and serving is
+        unchanged; no folder, name or path is consulted.
+        """
+        if not MIN_EQUIVALENCE_THRESHOLD <= threshold <= 1.0:
+            raise AssociationError("threshold")
+        bound = round(threshold, 4)
+        report = WriteReport(dry_run=dry_run)
+        now = self._clock()
+        with self._session() as store:
+            self._require(store, principal_id, project_id)
+            if not dry_run:
+                store.lock_associations(principal_id, project_id)
+            source = _record(store, principal_id, project_id, from_record)
+            live = {r.record_id for r in heads(store.association_records(principal_id, project_id))}
+            if (
+                source is None
+                or source.record_id not in live
+                or source.revoked
+                or source.decided_by not in (DecidedBy.OWNER, DecidedBy.OPERATOR)
+                or source.target.scope is Scope.PATH_RULE
+                or source.association_class is None
+                or source.authority is None
+            ):
+                raise AssociationError("source_not_a_decision")
+            drive_id, item_id = source.target.drive_id, source.target.item_id or ""
+            passages = store.current_item_passages(
+                principal_id, project_id, drive_id, item_id, limit=MAX_EQUIVALENCE_PASSAGES + 1
+            )
+            etags = {passage.source_etag for passage in passages}
+            if (
+                not passages
+                or len(etags) != 1
+                or (source.target.source_etag is not None and etags != {source.target.source_etag})
+                or len(passages) > MAX_EQUIVALENCE_PASSAGES
+            ):
+                raise AssociationError("source_not_measurable")
+            source_etag = next(iter(etags))
+            wanted = {_passage_hash(passage.text) for passage in passages}
+            suggested = Proposed(
+                association_class=source.association_class,
+                authority=source.authority,
+                authority_qualifier=source.authority_qualifier,
+                authority_scope=source.authority_scope,
+            )
+            after: tuple[str, str] | None = None
+            scanned = 0
+            while scanned < max_items:
+                inputs = store.proposal_inputs(
+                    principal_id,
+                    project_id,
+                    after=after,
+                    limit=min(page, max_items - scanned),
+                    passages_per_item=MAX_EQUIVALENCE_PASSAGES + 1,
+                )
+                if not inputs:
+                    break
+                scanned += len(inputs)
+                after = (inputs[-1].drive_id, inputs[-1].item_id)
+                decided = _decided_items(store, principal_id, project_id, inputs)
+                for entry in inputs:
+                    report.outcomes["scanned"] += 1
+                    if (entry.drive_id, entry.item_id) == (drive_id, item_id):
+                        continue
+                    if (entry.drive_id, entry.item_id) in decided:
+                        report.outcomes["already_decided"] += 1
+                        continue
+                    if not entry.passages or len(entry.passages) > MAX_EQUIVALENCE_PASSAGES:
+                        report.outcomes["not_measurable"] += 1
+                        continue
+                    held = {_passage_hash(text) for _, text in entry.passages}
+                    shared = len(wanted & held)
+                    coverage = round(shared / max(len(wanted), len(held)), 4)
+                    if coverage < bound:
+                        report.outcomes["below_threshold"] += 1
+                        continue
+                    report.outcomes["equivalent"] += 1
+                    decision = ImportedDecision(
+                        target=Target(
+                            Scope.VERSION, entry.drive_id, entry.item_id, entry.source_etag
+                        ),
+                        association_class=AssociationClass.UNRESOLVED,
+                        authority=Authority.NONE,
+                        decided_by=DecidedBy.PROPOSAL,
+                        actor_id=PROPAGATE_ACTOR,
+                        basis=(BasisRef("signal", "equivalent_to_decided"),),
+                        evidence=(
+                            Equivalence(
+                                source_record_id=source.record_id,
+                                source_drive_id=drive_id,
+                                source_item_id=item_id,
+                                source_etag=source_etag,
+                                source_passages=len(wanted),
+                                candidate_passages=len(held),
+                                shared_passages=shared,
+                                coverage=coverage,
+                                threshold=bound,
+                                method=EQUIVALENCE_METHOD,
+                            ),
+                        ),
+                        proposed=suggested,
+                    )
+                    placed = _place(store, principal_id, project_id, decision, now)
+                    report.outcomes[f"proposal_{placed.outcome}"] += 1
+                    if placed.record is not None:
+                        report.record_ids.append(placed.record.record_id)
+                        if not dry_run:
+                            store.append_association(principal_id, placed.record)
+                if len(inputs) < page:
+                    break
+        return report
+
     def status(self, principal_id: str, project_id: str) -> dict[str, object]:
         """PLAT-18 counts (`association_status`)."""
         with self._session() as store:
             self._require(store, principal_id, project_id)
             return association_status(store, principal_id=principal_id, project_id=project_id)
+
+
+def _passage_hash(text: str) -> str:
+    """The full SHA-256 of a passage's text, whitespace collapsed (in memory only)."""
+    return hashlib.sha256(" ".join(text.split()).encode("utf-8")).hexdigest()
+
+
+def _first_passages(
+    passages: Sequence[tuple[str, str]], locators: Sequence[str]
+) -> list[tuple[str, str]]:
+    """The first passage at each locator, in `locators` order."""
+    found: dict[str, str] = {}
+    for locator, text in passages:
+        found.setdefault(locator, text)
+    return [(locator, found[locator]) for locator in locators if locator in found]
+
+
+def _record(
+    store: ProjectDocumentAssociationRepository,
+    principal_id: str,
+    project_id: str,
+    record_id: str,
+) -> AssociationRecord | None:
+    return next(
+        (
+            r
+            for r in store.association_records(principal_id, project_id)
+            if r.record_id == record_id
+        ),
+        None,
+    )
+
+
+def _accepted_proposal(
+    store: ProjectDocumentAssociationRepository,
+    principal_id: str,
+    project_id: str,
+    decision: ImportedDecision,
+) -> None:
+    """A decision may name only a proposal of this project about its own document."""
+    proposal_id = decision.proposal_id
+    assert proposal_id is not None  # noqa: S101
+    proposal = _record(store, principal_id, project_id, proposal_id)
+    if proposal is None or proposal.decided_by is not DecidedBy.PROPOSAL:
+        raise AssociationError("proposal_not_found")
+    target = decision.target
+    if (
+        target.scope is Scope.PATH_RULE
+        or target.drive_id != proposal.target.drive_id
+        or target.item_id != proposal.target.item_id
+        or (target.scope is Scope.VERSION and target.source_etag != proposal.target.source_etag)
+    ):
+        raise AssociationError("proposal_target_mismatch")
+
+
+def _decided_items(
+    store: ProjectDocumentAssociationRepository,
+    principal_id: str,
+    project_id: str,
+    inputs: Sequence[ProposalInput],
+) -> set[tuple[str, str | None]]:
+    return {
+        (record.target.drive_id, record.target.item_id)
+        for record in heads(
+            store.association_heads(
+                principal_id, project_id, [(entry.drive_id, entry.item_id) for entry in inputs]
+            )
+        )
+        if record.project_id == project_id
+        and record.decided_by in (DecidedBy.OWNER, DecidedBy.OPERATOR)
+        and not record.revoked
+    }
 
 
 def decision_from(
@@ -366,6 +760,8 @@ def decision_from(
     qualifier: str | None = None,
     other_projects: Sequence[OtherProject] = (),
     basis: Sequence[BasisRef] = (),
+    authority_scope: Sequence[str] = (),
+    scope_note: str | None = None,
 ) -> ImportedDecision:
     """One CLI `decide` as a decision (validated when placed)."""
     return ImportedDecision(
@@ -377,4 +773,14 @@ def decision_from(
         authority_qualifier=qualifier,
         other_projects=tuple(other_projects),
         basis=tuple(basis),
+        authority_scope=scope_of(authority_scope),
+        scope_note=scope_note,
     )
+
+
+def scope_of(values: Sequence[str]) -> tuple[str, ...]:
+    """WP-PDI-18: an operator's scope areas in canonical order, or `authority_scope`."""
+    try:
+        return normalized_scope(values)
+    except ValueError:
+        raise AssociationError("authority_scope") from None

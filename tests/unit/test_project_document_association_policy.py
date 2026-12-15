@@ -122,9 +122,14 @@ def test_screen_drops_unrelated_once_and_counts_labels() -> None:
     assert [hit["item"] for hit, _ in kept] == ["X", "P"]
     assert policy.excluded == 1 and policy.labelled == 1
     assert policy.block() == {
-        "version": "pdi-association-v2",
+        "version": "pdi-association-v3",
         "excluded_unrelated": 1,
         "labelled": 1,
+        "request_scope": {
+            "vocabulary": "pdi-authority-scope-v1",
+            "areas": ["unknown"],
+            "basis": [],
+        },
     }
     # No path rule: no path is read.
     assert repository.path_calls == 0

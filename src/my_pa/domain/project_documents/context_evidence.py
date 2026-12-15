@@ -73,6 +73,7 @@ __all__ = [
     "PriorComparison",
     "SincePrior",
     "compare_with_prior",
+    "controlling",
     "document_key",
     "estimate_tokens",
     "is_reference",
@@ -259,6 +260,18 @@ def _association(hit: Mapping[str, object]) -> Mapping[str, object] | None:
     return found if isinstance(found, Mapping) else None
 
 
+def controlling(hit: Mapping[str, object]) -> bool:
+    """WP-PDI-18: whether a hit may be cited as controlling evidence: subject
+    evidence whose *contextual* authority (for this request) is controlling. A
+    block without the contextual field (an older payload) is never controlling."""
+    association = _association(hit)
+    return (
+        association is not None
+        and association.get("evidence_role") == "subject"
+        and association.get("contextual_authority") == "controlling"
+    )
+
+
 def _common(project_id: str, hit: Mapping[str, object], *, passage: bool) -> dict[str, object]:
     return {
         "ref": ref_of(project_id, hit, passage=passage),
@@ -269,6 +282,7 @@ def _common(project_id: str, hit: Mapping[str, object], *, passage: bool) -> dic
         "current_eligibility": Eligibility.CURRENT_EXACT_VERSION.value,
         "authority": _text(hit.get("authority")),
         "association": _association(hit),
+        "controlling": controlling(hit),
         "publications": {
             "index": _text(hit.get("index_publication_id")),
             "enrichment": _text(hit.get("enrichment_publication_id")),

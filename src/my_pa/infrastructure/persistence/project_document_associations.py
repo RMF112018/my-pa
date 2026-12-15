@@ -19,7 +19,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any, Final, cast
 
-from sqlalchemy import ColumnElement, Table, and_, false, literal, or_, select, tuple_
+from sqlalchemy import ColumnElement, Table, and_, false, literal, null, or_, select, tuple_
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Connection, Row
 
@@ -29,7 +29,11 @@ from my_pa.domain.project_documents.association import (
     Authority,
     BasisRef,
     DecidedBy,
+    Equivalence,
+    Evidence,
+    EvidencePassage,
     OtherProject,
+    Proposed,
     Scope,
     Target,
 )
@@ -42,6 +46,7 @@ from my_pa.infrastructure.persistence.tables import project_document_association
 
 __all__ = [
     "associations",
+    "evidence_of",
     "live_association_heads",
     "live_head",
     "record_of",
@@ -52,6 +57,65 @@ associations: Final = project_document_associations
 _SUCCESSOR: Final = cast(Table, associations.alias("successor"))
 #: At most this many keys per `IN` list.
 _KEY_BATCH: Final = 500
+
+
+def _int(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _opt(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def evidence_of(value: object) -> tuple[Evidence, ...]:
+    """WP-PDI-18: the stored `evidence` array as domain entries (unknown kinds dropped)."""
+    found: list[Evidence] = []
+    for entry in value if isinstance(value, list) else []:
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("kind") == "passage":
+            page = entry.get("page")
+            found.append(
+                EvidencePassage(
+                    drive_id=str(entry.get("drive_id")),
+                    item_id=str(entry.get("item_id")),
+                    source_etag=str(entry.get("source_etag")),
+                    locator=str(entry.get("locator")),
+                    excerpt_hash=str(entry.get("excerpt_hash")),
+                    reviewer_id=str(entry.get("reviewer_id")),
+                    page=page if isinstance(page, int) else None,
+                    lineage=_opt(entry.get("lineage")),
+                )
+            )
+        elif entry.get("kind") == "equivalence":
+            coverage, threshold = entry.get("coverage"), entry.get("threshold")
+            found.append(
+                Equivalence(
+                    source_record_id=str(entry.get("source_record_id")),
+                    source_drive_id=str(entry.get("source_drive_id")),
+                    source_item_id=str(entry.get("source_item_id")),
+                    source_etag=str(entry.get("source_etag")),
+                    source_passages=_int(entry.get("source_passages")),
+                    candidate_passages=_int(entry.get("candidate_passages")),
+                    shared_passages=_int(entry.get("shared_passages")),
+                    coverage=float(coverage) if isinstance(coverage, int | float) else 0.0,
+                    threshold=float(threshold) if isinstance(threshold, int | float) else 0.0,
+                    method=str(entry.get("method")),
+                )
+            )
+    return tuple(found)
+
+
+def _proposed_of(value: object) -> Proposed | None:
+    if not isinstance(value, Mapping):
+        return None
+    scope = value.get("authority_scope")
+    return Proposed(
+        association_class=AssociationClass(str(value["association_class"])),
+        authority=Authority(str(value["authority"])),
+        authority_qualifier=_opt(value.get("authority_qualifier")),
+        authority_scope=tuple(str(area) for area in scope) if isinstance(scope, list) else (),
+    )
 
 
 def record_of(row: Row[Any]) -> AssociationRecord:
@@ -91,6 +155,11 @@ def record_of(row: Row[Any]) -> AssociationRecord:
         actor_id=row.actor_id,
         decided_at=row.decided_at,
         supersedes=row.supersedes,
+        authority_scope=tuple(row.authority_scope or ()),
+        scope_note=row.scope_note,
+        proposal_id=row.proposal_id,
+        evidence=evidence_of(row.evidence),
+        proposed=_proposed_of(row.proposed),
     )
 
 
@@ -117,6 +186,12 @@ def record_values(record: AssociationRecord) -> dict[str, object]:
         "actor_id": record.actor_id,
         "decided_at": record.decided_at,
         "supersedes": record.supersedes,
+        "authority_scope": list(record.authority_scope) or None,
+        "scope_note": record.scope_note,
+        "proposal_id": record.proposal_id,
+        "evidence": [entry.document() for entry in record.evidence],
+        # SQL NULL, never a JSON `null` (the column's CHECK reads SQL NULL).
+        "proposed": null() if record.proposed is None else record.proposed.document(),
     }
 
 

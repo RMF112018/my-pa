@@ -152,10 +152,20 @@ SCOPES: Final = (
         ),
     ),
     Scope(ROOT / "application" / "semantic_search.py", functions=frozenset({"_merge_in_order"})),
-    Scope(DOMAIN / "association.py", functions=frozenset({"rank"})),
+    Scope(
+        DOMAIN / "association.py",
+        functions=frozenset({"rank", "in_context", "contextual", "contextual_fields"}),
+    ),
     Scope(
         ROOT / "application" / "project_document_association_policy.py",
-        functions=frozenset({"order"}),
+        functions=frozenset({"order", "in_passage"}),
+    ),
+    # WP-PDI-18: the scope vocabulary and its resolution (whole module).
+    Scope(
+        DOMAIN / "authority_scope.py",
+        vocabulary=frozenset(
+            {"SCOPE_AREAS", "AREA_TERMS", "ROLE_AREAS", "_AUTHORITY_ORDER", "CONTEXTUAL_FIELDS"}
+        ),
     ),
     Scope(
         ROOT / "infrastructure" / "persistence" / "project_document_reads.py",
@@ -179,9 +189,10 @@ SCOPES: Final = (
 )
 
 #: The vocabulary's content (sha256 of its canonical JSON, `_vocabulary`). A
-#: change to the lexicon, the role cues or the query alternates updates this
-#: pin in the same reviewed diff.
-VOCABULARY_DIGEST: Final = "e968ebf50a7935622f78a8885af2bd07b1bdb4152ec4347f164f5827a1f6b916"
+#: change to the lexicon, the role cues, the query alternates or (WP-PDI-18) the
+#: authority-scope areas, their terms and the role map updates this pin in the
+#: same reviewed diff.
+VOCABULARY_DIGEST: Final = "7a85b48d0a45439b1d84b6a6cf6f154bd6cbd7f9e2768753c42ebf593113e85b"
 
 #: Identity fields a hard-coded boost or suppression would read.
 IDENTITY: Final = frozenset(
@@ -389,6 +400,28 @@ ALLOWED_STRINGS: Final[Mapping[str, str]] = {
     "warnings": _KEY,
     "web_url": _SQL,
     "||": _SQL,
+    # WP-PDI-18: the contextual authority's output keys, rule codes and version.
+    "authority_scope": _KEY,
+    "contextual_authority": _KEY,
+    "contextual_basis": _KEY,
+    "request_areas": _KEY,
+    "passage_areas": _KEY,
+    "matched_areas": _KEY,
+    "rule": _KEY,
+    "areas": _KEY,
+    "area": _KEY,
+    "basis": _KEY,
+    "vocabulary": _KEY,
+    "unscoped": _CODE,
+    "request_in_scope": _CODE,
+    "request_out_of_scope": _CODE,
+    "request_scope_unknown": _CODE,
+    "passage_out_of_scope": _CODE,
+    "context": _CODE,
+    "passage_terms": _CODE,
+    "document_role": _CODE,
+    "supporting": _ENUM,
+    "pdi-authority-scope-v1": _VERSION,
 }
 #: Numbers of four or more digits the scanned code may hold (bounds, not ids).
 ALLOWED_NUMBERS: Final[Mapping[int, str]] = {

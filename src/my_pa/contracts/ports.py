@@ -7377,6 +7377,15 @@ class ProjectDocumentAssociationRepository(ProjectDocumentReadRepository):
         """Current items in key order after `after`, each with its first passages."""
         raise NotImplementedError
 
+    def current_item_passages(
+        self, principal_id: str, project_id: str, drive_id: str, item_id: str, *, limit: int
+    ) -> list[ProjectDocumentPassage]:
+        """WP-PDI-18: one current item's selected passages, in order (guarded).
+
+        Not abstract: a store that cannot read them refuses (`propagate` then
+        measures nothing)."""
+        raise NotImplementedError
+
 
 class EntityLinkReadRepository(ABC):
     """WP-ELR-2a: the derived source entity links of one entity, read only.

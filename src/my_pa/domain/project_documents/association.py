@@ -42,7 +42,7 @@ evidence, by construction).
 this layer, as evidence of the project, and no controlling authority is
 claimed without a decision.
 
-**Precedence** (`resolve`, deterministic; `pdi-association-v2`). Proposals
+**Precedence** (`resolve`, deterministic; since `pdi-association-v2`). Proposals
 never decide anything. Among the live, unrevoked decisions that apply to one
 item version:
 
@@ -58,6 +58,20 @@ item version:
 
 An inherited result names its source (`Effective.via_project`); the subject's
 status counts inherited records and its history lists them, marked.
+
+**Scoped authority** (WP-PDI-18, `pdi-association-v3`). A decision may carry
+an `authority_scope` (areas of the closed vocabulary in `authority_scope`)
+and a `scope_note`. Precedence is unchanged; the resolved `Effective` carries
+the scope, and `Effective.in_context` binds it to a request (and a passage)
+scope. `Effective.contextual_authority` is then the stored authority when the
+record is unscoped or the request (and the passage, when it names an area)
+falls inside the scope, else capped at `supporting`: a scope never widens.
+`controlling`, `rank` and the served block use the contextual authority; the
+served block adds `authority_scope`, `contextual_authority` and
+`contextual_basis`. A decision may also link the proposal it accepts
+(`proposal_id`); a proposal carries structured `evidence` (passage locators
+with an excerpt hash, or an equivalence measurement) and the decision it
+suggests (`proposed`). No quoted text is ever stored.
 
 **Serving** (`Effective`). `unrelated` is never served for the subject project
 (a policy exclusion, counted, never an error). `related`,
@@ -86,15 +100,25 @@ import hashlib
 import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
 from typing import Final
 
+from my_pa.domain.project_documents.authority_scope import (
+    MAX_SCOPE_NOTE,
+    ScopeResolution,
+    contextual,
+    normalized_scope,
+)
+
 __all__ = [
     "DEFAULT",
     "IMPORT_SCHEMA",
+    "IMPORT_SCHEMAS",
+    "IMPORT_SCHEMA_V2",
     "MAX_BASIS",
+    "MAX_EVIDENCE",
     "MAX_OTHER_PROJECTS",
     "POLICY_VERSION",
     "REFERENCE_CLASSES",
@@ -106,11 +130,14 @@ __all__ = [
     "BasisRef",
     "DecidedBy",
     "Effective",
+    "Equivalence",
+    "EvidencePassage",
     "ImportedDecision",
     "OtherProject",
     "ProjectMarkers",
     "ProposalInput",
     "ProposalSignal",
+    "Proposed",
     "Scope",
     "Target",
     "heads",
@@ -126,10 +153,18 @@ __all__ = [
 ]
 
 #: Named by every answer the policy shaped (`association_policy.version`).
-POLICY_VERSION: Final = "pdi-association-v2"
-#: The decisions file's schema (`load_import`).
+#: v3 (WP-PDI-18): every served block carries the contextual authority.
+POLICY_VERSION: Final = "pdi-association-v3"
+#: The decisions file's schemas (`load_import`): v1 as before, and v2 (WP-PDI-18),
+#: which also accepts `authority_scope`, `scope_note` and `proposal_id`.
 IMPORT_SCHEMA: Final = "pdi-association-decisions-v1"
+IMPORT_SCHEMA_V2: Final = "pdi-association-decisions-v2"
+IMPORT_SCHEMAS: Final = (IMPORT_SCHEMA, IMPORT_SCHEMA_V2)
 MAX_BASIS: Final = 16
+#: WP-PDI-18: the most structured evidence entries one record carries.
+MAX_EVIDENCE: Final = 16
+MAX_LOCATOR: Final = 300
+MAX_PAGE: Final = 100_000
 MAX_OTHER_PROJECTS: Final = 8
 MAX_IMPORT_DECISIONS: Final = 5000
 MAX_TEXT: Final = 512
@@ -140,6 +175,8 @@ _PROJECT: Final = re.compile(r"\Aprj_[A-Za-z0-9]{8,64}\Z")
 _RECORD: Final = re.compile(r"\Aasc_[0-9a-f]{32}\Z")
 _ACTOR: Final = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}\Z")
 _CONTROL: Final = re.compile(r"[\x00-\x1f\x7f]")
+_EXCERPT_HASH: Final = re.compile(r"\A[0-9a-f]{16}\Z")
+_PAGE: Final = re.compile(r"\Apage:([0-9]{1,6})\Z")
 
 
 class AssociationError(ValueError):
@@ -239,6 +276,111 @@ class BasisRef:
         return {"kind": self.kind, "value": self.value}
 
 
+def page_of(locator: str) -> int | None:
+    """The page number a `page:N` locator names, else `None`."""
+    found = _PAGE.match(locator)
+    return None if found is None else int(found.group(1))
+
+
+def excerpt_hash(text: str) -> str:
+    """WP-PDI-18: the short hash of a passage's text (whitespace collapsed).
+
+    Sixteen hex digits of its SHA-256: enough to recognise the passage again,
+    never enough to carry or recover its words. Evidence stores only this.
+    """
+    flat = " ".join(text.split())
+    return hashlib.sha256(flat.encode("utf-8")).hexdigest()[:16]
+
+
+@dataclass(frozen=True, slots=True)
+class EvidencePassage:
+    """WP-PDI-18: one passage a reviewer relied on, by locator and hash only.
+
+    `lineage` is the content version key the passage was captured from (the
+    publication chain the catalog keeps), so the evidence names exactly the
+    bytes that were read. Never quoted text.
+    """
+
+    drive_id: str
+    item_id: str
+    source_etag: str
+    locator: str
+    excerpt_hash: str
+    reviewer_id: str
+    page: int | None = None
+    lineage: str | None = None
+
+    def document(self) -> dict[str, object]:
+        return {
+            "kind": "passage",
+            "drive_id": self.drive_id,
+            "item_id": self.item_id,
+            "source_etag": self.source_etag,
+            "locator": self.locator,
+            "page": self.page,
+            "excerpt_hash": self.excerpt_hash,
+            "reviewer_id": self.reviewer_id,
+            "lineage": self.lineage,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class Equivalence:
+    """WP-PDI-18: a measured equivalence of this document to a decided one.
+
+    `coverage` is the smaller of the two shares of passage hashes the
+    documents hold in common (`shared / source_passages` and `shared /
+    candidate_passages`), measured by `method`; `threshold` is the bound it met.
+    """
+
+    source_record_id: str
+    source_drive_id: str
+    source_item_id: str
+    source_etag: str
+    source_passages: int
+    candidate_passages: int
+    shared_passages: int
+    coverage: float
+    threshold: float
+    method: str
+
+    def document(self) -> dict[str, object]:
+        return {
+            "kind": "equivalence",
+            "source_record_id": self.source_record_id,
+            "source_drive_id": self.source_drive_id,
+            "source_item_id": self.source_item_id,
+            "source_etag": self.source_etag,
+            "source_passages": self.source_passages,
+            "candidate_passages": self.candidate_passages,
+            "shared_passages": self.shared_passages,
+            "coverage": self.coverage,
+            "threshold": self.threshold,
+            "method": self.method,
+        }
+
+
+type Evidence = EvidencePassage | Equivalence
+
+
+@dataclass(frozen=True, slots=True)
+class Proposed:
+    """WP-PDI-18: the decision a proposal suggests (never applied by itself)."""
+
+    association_class: AssociationClass
+    authority: Authority
+    authority_qualifier: str | None = None
+    authority_scope: tuple[str, ...] = ()
+
+    def document(self) -> dict[str, object]:
+        return {
+            "association_class": self.association_class.value,
+            "authority": self.authority.value,
+            "authority_qualifier": self.authority_qualifier,
+            "authority_scope": list(self.authority_scope) or None,
+        }
+
+
 @dataclass(frozen=True, slots=True)
 class Target:
     """What a record decides about (module doc)."""
@@ -278,6 +420,15 @@ class AssociationRecord:
     other_projects: tuple[OtherProject, ...] = ()
     basis: tuple[BasisRef, ...] = ()
     supersedes: str | None = None
+    #: WP-PDI-18: the subject areas the authority applies to (empty: every question),
+    #: the owner's note on them, the proposal a decision accepts, the structured
+    #: evidence (passage locators and hashes, equivalence measurements) and, on a
+    #: proposal only, the decision it suggests.
+    authority_scope: tuple[str, ...] = ()
+    scope_note: str | None = None
+    proposal_id: str | None = None
+    evidence: tuple[Evidence, ...] = ()
+    proposed: Proposed | None = None
 
     @property
     def revoked(self) -> bool:
@@ -288,7 +439,7 @@ class AssociationRecord:
         return slot_key(self.project_id, self.decided_by, self.target)
 
     def document(self) -> dict[str, object]:
-        """The record as listed by the CLI and the history (ids and codes only)."""
+        """The record as listed by the CLI and the history (ids, codes and hashes only)."""
         return {
             "record_id": self.record_id,
             "project_id": self.project_id,
@@ -309,6 +460,11 @@ class AssociationRecord:
             "decided_at": self.decided_at.isoformat(),
             "supersedes": self.supersedes,
             "revoked": self.revoked,
+            "authority_scope": list(self.authority_scope) or None,
+            "scope_note": self.scope_note,
+            "proposal_id": self.proposal_id,
+            "evidence": [entry.document() for entry in self.evidence],
+            "proposed": None if self.proposed is None else self.proposed.document(),
         }
 
 
@@ -423,7 +579,82 @@ def validate(record: AssociationRecord) -> AssociationRecord:
         if ref.kind not in _BASIS_KINDS:
             raise AssociationError("basis_kind")
         _bounded(ref.value, "basis_value")
+    _validate_scope(record)
+    _validate_evidence(record.evidence)
     return record
+
+
+def _scope_of(values: Sequence[str], code: str) -> tuple[str, ...]:
+    try:
+        found = normalized_scope(values)
+    except ValueError:
+        raise AssociationError(code) from None
+    if found != tuple(values):
+        # Each area once, in the vocabulary's order (one canonical form per scope).
+        raise AssociationError(code)
+    return found
+
+
+def _validate_scope(record: AssociationRecord) -> None:
+    """WP-PDI-18: scope, note, proposal link and suggested decision shapes."""
+    if record.authority_scope:
+        _scope_of(record.authority_scope, "authority_scope")
+        if record.revoked or record.decided_by is DecidedBy.PROPOSAL:
+            raise AssociationError("authority_scope_shape")
+        if record.association_class is AssociationClass.UNRELATED:
+            raise AssociationError("authority_scope_for_class")
+    if record.scope_note is not None:
+        _bounded(record.scope_note, "scope_note", limit=MAX_SCOPE_NOTE)
+        if not record.authority_scope:
+            raise AssociationError("scope_note_without_scope")
+    if record.proposal_id is not None:
+        if not _RECORD.match(record.proposal_id):
+            raise AssociationError("proposal_id")
+        if record.revoked or record.decided_by not in (DecidedBy.OWNER, DecidedBy.OPERATOR):
+            raise AssociationError("proposal_link_shape")
+    proposed = record.proposed
+    if proposed is not None:
+        if record.decided_by is not DecidedBy.PROPOSAL:
+            raise AssociationError("proposed_shape")
+        if proposed.authority not in _ALLOWED_AUTHORITY[proposed.association_class]:
+            raise AssociationError("proposed_authority")
+        if proposed.authority_qualifier is not None and not _CODE.match(
+            proposed.authority_qualifier
+        ):
+            raise AssociationError("proposed_qualifier")
+        if proposed.authority_scope:
+            _scope_of(proposed.authority_scope, "proposed_scope")
+            if proposed.association_class is AssociationClass.UNRELATED:
+                raise AssociationError("proposed_scope")
+
+
+def _validate_evidence(evidence: Sequence[Evidence]) -> None:
+    if len(evidence) > MAX_EVIDENCE:
+        raise AssociationError("evidence")
+    for entry in evidence:
+        if isinstance(entry, EvidencePassage):
+            for value in (entry.drive_id, entry.item_id, entry.source_etag):
+                _bounded(value, "evidence_target")
+            _bounded(entry.locator, "evidence_locator", limit=MAX_LOCATOR)
+            if not _EXCERPT_HASH.match(entry.excerpt_hash):
+                raise AssociationError("evidence_hash")
+            if not _ACTOR.match(entry.reviewer_id):
+                raise AssociationError("evidence_reviewer")
+            if entry.page is not None and not 1 <= entry.page <= MAX_PAGE:
+                raise AssociationError("evidence_page")
+            _bounded(entry.lineage, "evidence_lineage", limit=128)
+        else:
+            if not _RECORD.match(entry.source_record_id):
+                raise AssociationError("evidence_source")
+            for value in (entry.source_drive_id, entry.source_item_id, entry.source_etag):
+                _bounded(value, "evidence_source")
+            counts = (entry.source_passages, entry.candidate_passages, entry.shared_passages)
+            if any(count < 0 for count in counts) or entry.shared_passages > min(counts[:2]):
+                raise AssociationError("evidence_measurement")
+            if not (0.0 <= entry.coverage <= 1.0 and 0.0 < entry.threshold <= 1.0):
+                raise AssociationError("evidence_measurement")
+            if entry.coverage < entry.threshold or not _CODE.match(entry.method):
+                raise AssociationError("evidence_measurement")
 
 
 def heads(records: Iterable[AssociationRecord]) -> list[AssociationRecord]:
@@ -448,10 +679,37 @@ class Effective:
     scope: Scope | None = None
     via_project: str | None = None
     other_projects: tuple[OtherProject, ...] = ()
+    #: WP-PDI-18: the deciding record's scope (empty: unscoped), and the request
+    #: and passage scopes it is served under (`in_context`; `None`: no request
+    #: text, which is `unknown`, or no passage).
+    authority_scope: tuple[str, ...] = ()
+    request: ScopeResolution | None = None
+    passage: ScopeResolution | None = None
 
     @property
     def defaulted(self) -> bool:
         return self.record_id is None
+
+    def in_context(
+        self, request: ScopeResolution | None, passage: ScopeResolution | None = None
+    ) -> Effective:
+        """This association served for one request (and passage). An unscoped one
+        is returned as it is: its contextual authority is its authority."""
+        if not self.authority_scope:
+            return self
+        return replace(self, request=request, passage=passage)
+
+    @property
+    def contextual(self) -> tuple[Authority, dict[str, object]]:
+        """The contextual authority and its basis (`authority_scope.contextual`)."""
+        found, basis = contextual(
+            self.authority.value, self.authority_scope, self.request, self.passage
+        )
+        return Authority(found), basis
+
+    @property
+    def contextual_authority(self) -> Authority:
+        return self.contextual[0]
 
     @property
     def served(self) -> bool:
@@ -464,7 +722,9 @@ class Effective:
 
     @property
     def controlling(self) -> bool:
-        return self.subject_evidence and self.authority is Authority.CONTROLLING
+        """Controlling evidence for the request it is served under (WP-PDI-18:
+        a scoped record is controlling only where its scope applies)."""
+        return self.subject_evidence and self.contextual_authority is Authority.CONTROLLING
 
     @property
     def label(self) -> str | None:
@@ -496,6 +756,16 @@ class Effective:
             "via_project_id": self.via_project,
             "other_projects": [other.document() for other in self.other_projects],
             "policy_version": POLICY_VERSION,
+            **self.contextual_fields(),
+        }
+
+    def contextual_fields(self) -> dict[str, object]:
+        """WP-PDI-18's additive fields (`authority_scope.CONTEXTUAL_FIELDS`)."""
+        found, basis = self.contextual
+        return {
+            "authority_scope": list(self.authority_scope) or None,
+            "contextual_authority": found.value,
+            "contextual_basis": basis,
         }
 
 
@@ -557,6 +827,8 @@ def resolve(
             scope=record.target.scope,
             via_project=None if direct else record.project_id,
             other_projects=record.other_projects if direct else (),
+            # A scope only narrows, so it bounds an inherited authority too.
+            authority_scope=record.authority_scope,
         )
         if best is None or key < best[0]:
             best = (key, effective)
@@ -564,8 +836,14 @@ def resolve(
 
 
 def rank(effective: Effective) -> int:
-    """The ranking tie-break of one result (lower first; module doc)."""
-    return _AUTHORITY_RANK[effective.authority] + (0 if effective.subject_evidence else 4)
+    """The ranking tie-break of one result (lower first; module doc).
+
+    WP-PDI-18: by the *contextual* authority, so a scoped record out of its
+    scope breaks a tie as the supporting evidence it is served as.
+    """
+    return _AUTHORITY_RANK[effective.contextual_authority] + (
+        0 if effective.subject_evidence else 4
+    )
 
 
 def _canonical(record: AssociationRecord) -> tuple[object, ...]:
@@ -582,6 +860,11 @@ def _canonical(record: AssociationRecord) -> tuple[object, ...]:
         ),
         tuple(sorted((ref.kind, ref.value) for ref in record.basis)),
         record.actor_id,
+        record.authority_scope,
+        record.scope_note,
+        record.proposal_id,
+        tuple(sorted(json.dumps(entry.document(), sort_keys=True) for entry in record.evidence)),
+        record.proposed,
     )
 
 
@@ -610,6 +893,12 @@ class ImportedDecision:
     other_projects: tuple[OtherProject, ...] = ()
     basis: tuple[BasisRef, ...] = ()
     decided_at: datetime | None = None
+    #: WP-PDI-18 (decisions-file v2 and the CLI): `AssociationRecord`'s fields.
+    authority_scope: tuple[str, ...] = ()
+    scope_note: str | None = None
+    proposal_id: str | None = None
+    evidence: tuple[Evidence, ...] = ()
+    proposed: Proposed | None = None
 
 
 _TOP_KEYS: Final = frozenset({"schema", "project_id", "decisions"})
@@ -631,6 +920,8 @@ _DECISION_KEYS: Final = frozenset(
         "revoke",
     }
 )
+#: WP-PDI-18: what a v2 decision may state beyond v1.
+_DECISION_KEYS_V2: Final = _DECISION_KEYS | {"authority_scope", "scope_note", "proposal_id"}
 _OTHER_KEYS: Final = frozenset({"project_id", "association_class", "authority"})
 _BASIS_KEYS: Final = frozenset({"kind", "value"})
 
@@ -700,8 +991,19 @@ def _basis(value: object) -> BasisRef:
     return BasisRef(kind=kind, value=text)
 
 
-def _decision(value: object) -> ImportedDecision:
-    entry = _object(value, _DECISION_KEYS, "decision_keys")
+def _scope_list(value: object) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not value or not all(isinstance(v, str) for v in value):
+        raise AssociationError("authority_scope")
+    try:
+        return normalized_scope(value)
+    except ValueError:
+        raise AssociationError("authority_scope") from None
+
+
+def _decision(value: object, keys: frozenset[str] = _DECISION_KEYS) -> ImportedDecision:
+    entry = _object(value, keys, "decision_keys")
     revoke = entry.get("revoke", False)
     if not isinstance(revoke, bool):
         raise AssociationError("revoke")
@@ -734,7 +1036,15 @@ def _decision(value: object) -> ImportedDecision:
         raise AssociationError("actor_id")
     if revoke and any(
         entry.get(key) not in (None, [])
-        for key in ("association_class", "authority", "authority_qualifier", "other_projects")
+        for key in (
+            "association_class",
+            "authority",
+            "authority_qualifier",
+            "other_projects",
+            "authority_scope",
+            "scope_note",
+            "proposal_id",
+        )
     ):
         raise AssociationError("revocation_shape")
     return ImportedDecision(
@@ -749,26 +1059,34 @@ def _decision(value: object) -> ImportedDecision:
         other_projects=tuple(_other(other) for other in others),
         basis=tuple(_basis(ref) for ref in basis),
         decided_at=decided_at,
+        authority_scope=_scope_list(entry.get("authority_scope")),
+        scope_note=_opt_text(entry.get("scope_note"), "scope_note"),
+        proposal_id=_opt_text(entry.get("proposal_id"), "proposal_id"),
     )
 
 
 def load_import(data: bytes) -> tuple[str, tuple[ImportedDecision, ...]]:
-    """`(project_id, decisions)` of a decisions file (`IMPORT_SCHEMA`), strictly.
+    """`(project_id, decisions)` of a decisions file (`IMPORT_SCHEMAS`), strictly.
 
     Closed keys, no duplicate keys, no `NaN`; a proposal cannot be imported
     (proposals come only from `propose`). Each decision is validated again as a
-    record when it is placed in its chain.
+    record when it is placed in its chain. A v1 file loads exactly as before
+    (a scope key in it is `decision_keys`); a v2 file (WP-PDI-18) may also state
+    `authority_scope` (a non-empty list of `authority_scope.SCOPE_AREAS`),
+    `scope_note` and `proposal_id`.
     """
     top = _object(_strict(data), _TOP_KEYS, "top_keys")
-    if top.get("schema") != IMPORT_SCHEMA:
+    schema = top.get("schema")
+    if schema not in IMPORT_SCHEMAS:
         raise AssociationError("schema")
+    keys = _DECISION_KEYS_V2 if schema == IMPORT_SCHEMA_V2 else _DECISION_KEYS
     project_id = top.get("project_id")
     if not isinstance(project_id, str) or not _PROJECT.match(project_id):
         raise AssociationError("project_id")
     decisions = top.get("decisions")
     if not isinstance(decisions, list) or not 1 <= len(decisions) <= MAX_IMPORT_DECISIONS:
         raise AssociationError("decisions")
-    loaded = tuple(_decision(entry) for entry in decisions)
+    loaded = tuple(_decision(entry, keys) for entry in decisions)
     if any(decision.decided_by is DecidedBy.PROPOSAL for decision in loaded):
         raise AssociationError("proposal_import")
     slots = [slot_key(project_id, d.decided_by, d.target) for d in loaded]
@@ -813,6 +1131,8 @@ class ProposalInput:
     name: str
     path: str
     passages: tuple[tuple[str, str], ...] = field(default=())  # (locator, text)
+    #: WP-PDI-18: the content version key the passages were captured from (lineage).
+    version_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

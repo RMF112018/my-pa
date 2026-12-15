@@ -21,6 +21,7 @@ from my_pa.domain.project_documents.association import (
     ProjectMarkers,
     ProposalInput,
 )
+from my_pa.domain.project_documents.catalog import PassageEvidence
 from my_pa.infrastructure.persistence.principal_scope import (
     capture_context,
     principal_bound_values,
@@ -165,6 +166,21 @@ class SqlProjectDocumentAssociations(SqlProjectDocumentReads, ProjectDocumentAss
                         for passage in passages
                         if passage.source_etag == row.source_etag
                     ),
+                    version_key=next(
+                        (
+                            passage.version_key
+                            for passage in passages
+                            if passage.source_etag == row.source_etag
+                        ),
+                        None,
+                    ),
                 )
             )
         return found
+
+    def current_item_passages(
+        self, principal_id: str, project_id: str, drive_id: str, item_id: str, *, limit: int
+    ) -> list[PassageEvidence]:
+        return self.current_passages(
+            principal_id, project_id, drive_id=drive_id, item_id=item_id, limit=limit
+        )

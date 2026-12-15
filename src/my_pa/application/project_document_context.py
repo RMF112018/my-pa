@@ -54,6 +54,12 @@ from my_pa.application.project_document_reads import (
     RelatedRequest,
     SearchRequest,
 )
+from my_pa.domain.project_documents.authority_scope import (
+    UNKNOWN,
+    ScopeResolution,
+    contextual,
+    request_scope,
+)
 from my_pa.domain.project_documents.context_evidence import (
     MAX_CHANGES,
     MAX_CONTEXT_QUERIES,
@@ -129,10 +135,16 @@ class PdiAccess:
 
 @dataclass(frozen=True, slots=True)
 class ContextQuery:
-    """One query text and its id (a prep topic id, or `q1` for a single query)."""
+    """One query text and its id (a prep topic id, or `q1` for a single query).
+
+    WP-PDI-18: `context` is the request's context text (the meeting's title for a
+    prep topic): the request scope falls back to it only when the query names no
+    subject area (`authority_scope.request_scope`).
+    """
 
     query_id: str
     text: str
+    context: str | None = None
 
 
 #: Builds the reads for one query: `(vector key, parsed query text)`. The vector
@@ -244,9 +256,13 @@ def gather_project_evidence(
                     mode=mode.value,
                     excerpt_chars=budget.excerpt_chars,
                     limit=max(1, budget.passages),
+                    scope_context=query.context,
                 )
                 search_request = SearchRequest.build(
-                    project_id=project_id, query=text, limit=max(1, budget.metadata)
+                    project_id=project_id,
+                    query=text,
+                    limit=max(1, budget.metadata),
+                    scope_context=query.context,
                 )
             except InvalidRequestError:
                 row["refused"] = True
@@ -509,6 +525,28 @@ class VersionCheck:
     authority: str | None = None
     #: `subject` or `reference` (`Effective.document()["evidence_role"]`).
     evidence_role: str | None = None
+    #: WP-PDI-18: the deciding record's scope (`()`: unscoped), the contextual
+    #: authority as served by the read (no request text: `unknown`, so a scoped
+    #: record is capped), and the cited passage's own areas (`None`: no locator).
+    #: `prep.run.submit` re-judges the contextual authority with each cited
+    #: item's own text (`contextual_for`).
+    authority_scope: tuple[str, ...] = ()
+    contextual_authority: str | None = None
+    passage_areas: tuple[str, ...] | None = None
+
+    def contextual_for(
+        self, query: str | None, context: str | None
+    ) -> tuple[str | None, dict[str, object]]:
+        """The contextual authority of this version for one request (`query`, its
+        `context`), with the cited passage's areas: `authority_scope.contextual`."""
+        if self.authority is None:
+            return None, {"rule": "unscoped"}
+        passage = (
+            None if self.passage_areas is None else ScopeResolution(frozenset(self.passage_areas))
+        )
+        return contextual(
+            self.authority, self.authority_scope, request_scope(query, context), passage
+        )
 
 
 def check_current_version(
@@ -559,6 +597,20 @@ def check_current_version(
     citation = item.get("citation") if isinstance(item, Mapping) else None
     association = item.get("association") if isinstance(item, Mapping) else None
     block: Mapping[str, object] = association if isinstance(association, Mapping) else {}
+    scope = block.get("authority_scope")
+    areas: tuple[str, ...] | None = None
+    if locator is not None:
+        for passage in _list(found.get("passages")):
+            if passage.get("locator") == locator and passage.get("source_etag") == source_etag:
+                located = passage.get("association")
+                basis = located.get("contextual_basis") if isinstance(located, Mapping) else None
+                listed = basis.get("passage_areas") if isinstance(basis, Mapping) else None
+                areas = tuple(
+                    str(area)
+                    for area in (listed if isinstance(listed, list) else [])
+                    if area != UNKNOWN
+                )
+                break
     return VersionCheck(
         current=True,
         reason=None,
@@ -566,6 +618,9 @@ def check_current_version(
         association_class=_str(block.get("association_class")),
         authority=_str(block.get("authority")),
         evidence_role=_str(block.get("evidence_role")),
+        authority_scope=tuple(str(area) for area in scope) if isinstance(scope, list) else (),
+        contextual_authority=_str(block.get("contextual_authority")),
+        passage_areas=areas,
     )
 
 

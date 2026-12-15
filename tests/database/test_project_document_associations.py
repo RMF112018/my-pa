@@ -141,6 +141,7 @@ def _decide(
     project: str | None = None,
     qualifier: str | None = None,
     principal: str = PRINCIPAL,
+    authority_scope: tuple[str, ...] = (),
 ) -> dict[str, object]:
     decision = ImportedDecision(
         target=Target(scope, drive, item, etag, prefix),
@@ -151,6 +152,7 @@ def _decide(
         authority_qualifier=qualifier,
         other_projects=others,
         basis=(BasisRef("note", "synthetic decision"),),
+        authority_scope=authority_scope,
     )
     report = _service(scene.engine).apply(
         principal, project or scene.project_id, [decision], dry_run=False
@@ -465,7 +467,7 @@ def test_an_excluded_read_discloses_the_class_only(scene: Scene) -> None:
     read = _read(scene, "E-1")
     assert read["association"] == {
         "association_class": "unrelated",
-        "policy_version": "pdi-association-v2",
+        "policy_version": "pdi-association-v3",
     }
 
 

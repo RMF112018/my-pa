@@ -242,9 +242,15 @@ def test_the_relation_reads_have_serving_functions_to_guard() -> None:
     ("needle", "replacement", "expected"),
     [
         (
-            "policy: AssociationPolicy = self._policy(request.project_id)\n"
+            "policy: AssociationPolicy = self._policy(\n"
+            "            request.project_id,"
+            " request_scope(request.query.text, request.scope_context)\n"
+            "        )\n"
             "        page, position, bounded = _fill(\n",
-            "policy: AssociationPolicy = self._policy_off(request.project_id)\n"
+            "policy: AssociationPolicy = self._policy_off(\n"
+            "            request.project_id,"
+            " request_scope(request.query.text, request.scope_context)\n"
+            "        )\n"
             "        page, position, bounded = _fill(\n",
             "no_policy",
         ),

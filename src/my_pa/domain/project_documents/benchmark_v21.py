@@ -125,13 +125,15 @@ def ranking_digest(described: Mapping[str, object]) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:32]
 
 
-def association_digest(records: Sequence[tuple[str, str | None]]) -> str:
-    """The digest of a project's live association heads `(record_id, supersedes)`.
+def association_digest(records: Sequence[tuple[str | None, ...]]) -> str:
+    """The digest of a project's live association heads `(record_id, supersedes,
+    *authority_scope)` (WP-PDI-18: the scope areas follow; an unscoped head is the
+    WP-PDI-17 pair, so its digest is unchanged).
 
     Records are append-only: a decision, a supersession or a revocation adds a
     record, so any change to what applies changes this digest.
     """
-    encoded = json.dumps(sorted(records, key=lambda r: (r[0], r[1] or "")))
+    encoded = json.dumps(sorted(records, key=lambda r: (r[0] or "", r[1] or "")))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 

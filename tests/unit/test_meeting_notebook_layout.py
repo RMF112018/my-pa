@@ -42,6 +42,7 @@ from my_pa.domain.meeting.notebook import (
     standup_file_name,
     strip_source_tags,
     time_label,
+    wrap,
 )
 from my_pa.infrastructure.meeting_notebooks.render import PdfText, page_texts
 from tests.meeting_notebook_fixtures import LONG_PREP, MEETING, SHORT_PREP, notebook_pdf
@@ -453,3 +454,28 @@ def test_rendered_colours_are_the_spec_greys() -> None:
     layout = build_regular_notebook(MEETING, SHORT_PREP, fixed)
     greys = {op.gray for page in layout.pages for op in page.operations}
     assert greys <= {INK, GRAY, DARK, LIGHT, BAR}
+
+
+def _wide_bold_space(text: str, font: Font, size: float) -> float:
+    """Five points a glyph; a Bold space is wider than a Regular one, as in DejaVu."""
+    return sum(7.0 if (font is Font.BOLD and ch == " ") else 5.0 for ch in text) * size / 8.0
+
+
+@pytest.mark.parametrize("width", [150.0, 200.0, 333.0, 441.0])
+def test_wrapped_bold_lines_fit_as_drawn(width: float) -> None:
+    """A space joins the run before it, so a bold line is measured with Bold spaces.
+
+    The wrap used to budget every space as Regular; a long bold line then drew wider
+    than the width it was wrapped to and ran past the right edge (N5 text_outside_box).
+    """
+    words = " ".join(f"word{index % 7}x" for index in range(60))
+    for runs in (
+        ((words, Font.BOLD),),
+        ((words, Font.REGULAR),),
+        (("lead ", Font.REGULAR), (words, Font.BOLD), (" tail end", Font.REGULAR)),
+    ):
+        lines = wrap(runs, 8.0, width, _wide_bold_space)
+        assert len(lines) > 1
+        for line in lines:
+            drawn = sum(_wide_bold_space(text, font, 8.0) for text, font in line)
+            assert drawn <= width + 1e-9

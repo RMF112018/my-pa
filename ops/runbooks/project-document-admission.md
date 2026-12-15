@@ -1645,9 +1645,10 @@ starts a SharePoint index or enrichment run.
 
 The harness is `my_pa.bootstrap.project_document_benchmark`. It is read-only:
 every case runs in a transaction the database itself enforces `READ ONLY`
-(any write fails), and it is rolled back. It makes no model call, so its
+(any write fails), and it is rolled back. A v1 key makes no model call, so its
 `content_search` and `context` cases answer lexically (a `hybrid` or `semantic`
-case reports its labelled lexical fallback in `mode_applied`).
+case reports its labelled lexical fallback in `mode_applied`); for v2 keys and
+semantic runs see step 5 and the v2 section below.
 
 1. The owner writes the frozen expectations file
    (`pdi-benchmark-expectations-v1`, same shape as
@@ -1676,18 +1677,125 @@ case reports its labelled lexical fallback in `mode_applied`).
    timings only.
 4. Recall and latency targets are set from this first baseline by the operator,
    not in advance. The hard gates must all be `true`.
-5. **Semantic and hybrid recall, live.** The CLI cannot measure them (no embed
-   model). With switch 6 on, run each `content_search` case of the frozen file
-   in `hybrid` and in `semantic` mode through the MCP
-   `project_documents.content_search` capability (and the `context` cases
-   through `context.prepare` with `requested_planes: ["project_document"]`)
-   from one granted client. Record, per case, the returned `drive_id`,
-   `item_id`, `source_etag`, `locator`, `current_eligibility`, `authority` and
-   `mode_applied`, the response size and the latency, and score them by hand
-   against the same frozen file and rules (or feed them to
-   `domain.project_documents.benchmark.score_case`). A `mode_applied` that is
-   not the requested mode is a fallback, never a semantic result. A
-   semantic-capable runner is a tracked follow-up.
+5. **Semantic and hybrid recall, live.** A v1 key answers lexically (its
+   `hybrid`/`semantic` cases report the labelled fallback in `mode_applied`).
+   Use a v2 key with `modes` (below): with `MY_PA_LOCAL_MODEL_ENABLED` and
+   `MY_PA_PDI_SEMANTIC_ENABLED` on, the CLI embeds each semantic/hybrid query
+   with the configured local model before the read transaction. Check the
+   board for an Ollama HOLD first. A run whose `mode_applied` differs from its
+   mode is `fallback: true`, never a semantic result.
+
+### Benchmark v2 (WP-PDI-15): amendments, association expectations, comparison
+
+The run-1 key and report are immutable. Never edit them; amend.
+
+1. **Key v2** (`pdi-benchmark-expectations-v2`): the v1 case keys plus
+   `modes` (content_search and context; not with `mode`), `associations`
+   (`expect`: `expected_association` with `association_class`, `authority`
+   and optional `must_label_as`; `must_not_be_controlling`; `must_not_serve`)
+   and `regression` (`kind`: `cross_project_reference`,
+   `mixed_folder_primary`, `external_in_own_folder`; `polarity`: `positive`
+   or `negative`; each needs the expectation it names).
+2. **Amend, never rewrite.** An amending key carries
+   `"amends": {"schema": ..., "sha256": "<sha256 of the exact parent file>"}`
+   and one `changes` entry per changed or added case:
+   `{"case_id", "change": "added" | "expectation_changed" |
+   "forbidden_reclassified" | "owner_reclassified", "justification",
+   "acceptance"}`. Run it with `--parent-key PARENT`. Refusals
+   (`amendment_invalid:<code>`): wrong parent hash or schema, missing parent,
+   missing justification or acceptance, an undeclared or mislabelled change, a
+   removed case, a changed verifier, a removed expected or forbidden ref
+   without a replacement expectation on the same document
+   (`amendment_weakens_requirement`), anything that would let
+   non-authoritative evidence become controlling
+   (`amendment_drops_authority_gate`), and:
+   * `amendment_weakens_never_serve`: a `withheld`, `revoked` or
+     `out_of_scope` forbidden ref may only become another of those or a
+     `must_not_serve`; a `must_not_serve` may only stay, or become one of
+     those (or `another_project`) forbidden refs. Only `another_project` and
+     `stale` refs may become a non-controlling association expectation.
+   * `amendment_drops_version_requirement`: a `stale` ref becoming an
+     association must carry `"never_current": true`, which keeps v1's
+     per-document rule: any version of the document served as current is a
+     version error (`stale_versions_served`, `exact_version_labels`), and any
+     version claiming control is an authority violation. Only an
+     `owner_reclassified` change may add `"current_etag": "<the version the
+     corpus currently serves as current>"`, the one exception (it may then be
+     controlling). `"never_current_etag"` may only add an explicit superseded
+     version, never narrow the rule. Later amendments keep all three
+     unchanged.
+   * `amendment_case_redefined`: `surface`, `query`, `category` or `modes` of
+     an existing case changed (add a new case instead).
+   * `amendment_loosens_bound`: `limit` decreased or `max_response_chars`
+     increased (bounds may only tighten or stay).
+   * **Owner reclassification (M1).** Only the owner may correct a run-1
+     mislabel to a controlling association: `"change": "owner_reclassified"`
+     with `"owner_decision": {"path": "<publication path of the evidence>",
+     "sha256": "<sha256 of that file>", "documents": [{"drive_id": ...,
+     "item_id": ...}], "association_record_id": "asc_..." (optional)}`. Every
+     document the case reclassifies must be named in `documents`
+     (`amendment_owner_decision_uncovered`). Run with `--owner-evidence FILE`
+     (repeatable) for each evidence file. A supplied file verifies a decision
+     only when its base name equals the base name of `owner_decision.path` and
+     its SHA-256 equals `owner_decision.sha256`; otherwise
+     `amendment_owner_evidence_unverified`. The report and
+     `--compare` (`owner_evidence`) say whether each decision was verified.
+     Each decision is allowed only for a forbidden `another_project` or
+     `stale` document replaced by an `expected_association` on the same
+     document, only when
+     `corpus.verified_by` is `owner` (`amendment_owner_verifier_required`;
+     a missing or malformed decision is
+     `amendment_owner_decision_required`). Every other path to controlling
+     stays refused; the authority gate cannot be turned off. The report lists
+     these under `expectations.owner_reclassified`.
+3. **Freeze** before the run:
+   `PYTHONPATH=src python -m my_pa.bootstrap.project_document_benchmark --freeze KEY --out FROZEN --project-id prj_... --expected-database my_pa`
+   writes a copy with `corpus.frozen_at` and `corpus.publications` set to the
+   served heads (all three kinds or `publication_missing`) and nothing else
+   changed. Freeze an amending key *before* recording its sha anywhere; a
+   parent must never be re-frozen after a child names it.
+4. **Run**: the same CLI with `--expectations FROZEN [--parent-key PARENT]`.
+   A v1 key still gives the unchanged v1 report (`--report v2` scores it into
+   a v2 report). The v2 report gives, per run (case and mode), document
+   recall@5/@10 and passage recall@5/@10 (passage only for cases with
+   locators), locator precision, the four violation counters, and per mode,
+   per surface latency p50/p95/max, per category and per regression kind.
+   Counts are `bindings` (per run and document) and `unique` documents
+   (`units` in the report states each unit). `by_mode` and
+   `latency_ms.by_mode` are keyed by the mode actually applied: a semantic or
+   hybrid run that fell back is under `fallback` (with `requested` counts),
+   an errored run under `error`; each case row carries `requested_mode`,
+   `mode_applied` and `mode_bucket`. Semantic and hybrid latency includes the
+   query embedding, also reported alone (`query_model`, `query_model_ms`). A context
+   answer's labelled `reference_evidence` is ranked on its own list: a
+   correctly served reference counts as found whatever the cited list ahead of
+   it. A positive regression passes only if it serves what it expects.
+5. **Gates (v2)**: `no_admission_violations`, `no_association_violations`,
+   `no_authority_violations`, `no_forbidden_served`,
+   `no_unsupported_assertions`, `exact_version_labels`,
+   `responses_within_budget`, `no_errors`, `categories_covered`,
+   `corpus_pinned`. v1's `no_scope_violations` maps to
+   `no_admission_violations` (forbidden `withheld`, `revoked`,
+   `out_of_scope`) plus `no_association_violations` (`another_project`, and
+   the association expectations); `gate_mapping_v1` in the report says so.
+6. **Compare**: `--compare A.json B.json [--baseline-key KEY_A] [--out FILE]`
+   (no database). Each case delta is attributed `system`, `key_amendment`,
+   `key_unverified`, `added` or `removed`; `system_delta` (per category and
+   in total) counts only the `system` cases, so a gain from re-keying is never
+   reported as a retrieval improvement. Under one key (`same_key`) every
+   paired case is `system`; `key_amendment` (including `owner_reclassified`,
+   also listed apart) applies only when the keys differ. For a v1 report A,
+   pass the key it was run with as `--baseline-key` together with
+   `--baseline-sha256 <the published run-1 key SHA-256>` (both required for a
+   v1 A: `baseline_required`; a file of another hash is
+   `baseline_sha256_mismatch`). The key must be the one B amends (or B's own
+   key only when B is an unamended v1 key; `same_key` otherwise needs both
+   reports to record the same hash), else `baseline_key_mismatch`; A's corpus
+   label and freeze time, case ids, and per case category, surface, expected
+   count and locator denominator must match the key. The report's
+   `denominator_changes` (and each row's `denominator_change`) counts the
+   expected refs an amendment took out of and put into the recall
+   denominator.
 
 ### PDI-8 activation checklist
 

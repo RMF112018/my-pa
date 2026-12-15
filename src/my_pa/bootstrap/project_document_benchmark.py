@@ -1,32 +1,61 @@
-"""WP-PDI-7: the representative business benchmark, run by the operator (PDI-PLAT §13.1).
+"""WP-PDI-7 / WP-PDI-15: the representative business benchmark, operator-run (PDI-PLAT §13.1).
 
 ```text
 PYTHONPATH=src python -m my_pa.bootstrap.project_document_benchmark \\
-    --expectations FILE --project-id PRJ --expected-database NAME
+    --expectations FILE --project-id PRJ --expected-database NAME \\
+    [--parent-key FILE] [--owner-evidence FILE ...] [--report v1|v2]
+PYTHONPATH=src python -m my_pa.bootstrap.project_document_benchmark \\
+    --compare A.json B.json [--baseline-key FILE --baseline-sha256 HEX] [--out FILE]
+PYTHONPATH=src python -m my_pa.bootstrap.project_document_benchmark \\
+    --freeze KEY --out FILE --project-id PRJ --expected-database NAME
 ```
 
 An operator command, not a capability: no MCP client can reach it. It reads
-the frozen expectations file (`domain.project_documents.benchmark`, written
-and verified by the owner from the corpus, never from an answer), runs every
-case through the guarded reads as the local operator, in one transaction per
-case that the database itself enforces read-only (`postgresql_readonly`, so
-any write fails) and that is rolled back, and prints one JSON report: ids, closed codes, counts
-and timings only, never a passage or a path.
+the frozen expectations file (`pdi-benchmark-expectations-v1` or `-v2`,
+written and verified by the owner from the corpus, never from an answer), runs
+every case through the guarded reads as the local operator, in one
+transaction per case that the database itself enforces read-only
+(`postgresql_readonly`, so any write fails) and that is rolled back, and
+prints one JSON report: ids, closed codes, counts and timings only, never a
+passage or a path. A v1 key answers the unchanged `pdi-benchmark-report-v1`
+(or, with `--report v2`, a v2 report); a v2 key answers
+`pdi-benchmark-report-v2`. An amending v2 key needs `--parent-key` (the exact
+parent file) and is refused with `amendment_invalid:<code>` unless it chains
+honestly (`domain.project_documents.benchmark_v2`).
 
-It never writes, never enables anything and never calls a model: semantic
-and hybrid cases answer their labelled lexical fallback here (the semantic
-path is measured live through the MCP `project_documents.content_search` and
-`context.prepare` surfaces with the switch on; runbook section 14). Refuses
-`target_mismatch` unless `--expected-database` names the configured
-database, and `expectations_invalid:<code>` for a file outside the format.
-Exit `0` done, `1` refused, `2` usage. No traceback, no database error text.
+It never writes and never enables anything. A semantic or hybrid run embeds
+its query with the configured local model only when `MY_PA_LOCAL_MODEL_ENABLED`
+and `MY_PA_PDI_SEMANTIC_ENABLED` are both on; otherwise it answers its labelled
+lexical fallback (`fallback: true` on the run).
+
+`--compare` reads two reports and prints the comparison
+(`domain.project_documents.benchmark_compare`); it opens no database.
+`--baseline-key` names the key report A was run with: its SHA-256 must be A's
+recorded key hash (a v2 A) and the key B amends, or B's own key only when B is
+an unamended v1 key, else `baseline_key_mismatch`. A report A that records no
+key hash (v1) needs `--baseline-key` with `--baseline-sha256`, the published
+SHA-256 of that key (`baseline_required`, `baseline_sha256_mismatch`), and
+is cross-checked case by case against the key. `--owner-evidence FILE`
+(repeatable) supplies the evidence each `owner_reclassified` decision names: the
+file's base name must be the base name of `owner_decision.path` and its SHA-256
+`owner_decision.sha256` (`amendment_invalid:amendment_owner_evidence_unverified`).
+`--freeze` reads the project's served publications and writes a copy of the
+key with `corpus.frozen_at` and `corpus.publications` set and nothing else
+changed; it refuses an existing `--out`.
+
+Refusals are one closed code: `target_mismatch`, `expectations_invalid:<code>`,
+`expectations_unreadable`, `amendment_invalid:<code>`, `report_invalid`,
+`baseline_key_mismatch`, `baseline_required`, `baseline_sha256_mismatch`,
+`owner_evidence_unreadable`, `output_exists`, `publication_missing`,
+`report_schema_unsupported`. Exit `0` done, `1` refused, `2` usage. No
+traceback, no database error text.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -34,12 +63,31 @@ from pathlib import Path
 from sqlalchemy import Engine
 
 from my_pa.application.errors import ApplicationError
-from my_pa.application.project_document_benchmark import OpenReads, run_benchmark
-from my_pa.application.project_document_reads import ProjectDocumentReads
+from my_pa.application.project_document_benchmark import (
+    OpenReads,
+    QuerySemantics,
+    run_benchmark,
+    run_benchmark_v2,
+    served_publications,
+)
+from my_pa.application.project_document_reads import PassageSemantics, ProjectDocumentReads
 from my_pa.bootstrap.gateway import local_principal
-from my_pa.bootstrap.settings import load_settings
+from my_pa.bootstrap.local_model import local_model
+from my_pa.bootstrap.settings import Settings, load_settings
+from my_pa.contracts.local_model import EmbedRequest, LocalModelError, LocalModelPort
 from my_pa.domain.common.time import utc_now
-from my_pa.domain.project_documents.benchmark import BenchmarkFormatError, load_expectations
+from my_pa.domain.project_documents.benchmark import EXPECTATIONS_SCHEMA, BenchmarkFormatError
+from my_pa.domain.project_documents.benchmark_compare import ComparisonError, compare_reports
+from my_pa.domain.project_documents.benchmark_v2 import (
+    REPORT_SCHEMA_V1,
+    REPORT_SCHEMA_V2,
+    AmendmentError,
+    Key,
+    freeze,
+    load_key,
+    sha256_of,
+    validate_amendment,
+)
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.persistence.project_document_mirror import SqlProjectDocumentMirror
 from my_pa.infrastructure.persistence.project_document_relations import (
@@ -57,7 +105,7 @@ def read_only_reads(engine: Engine, *, principal_id: str, now: datetime) -> Open
     readonly = engine.execution_options(postgresql_readonly=True)
 
     @contextmanager
-    def open_reads() -> Iterator[ProjectDocumentReads]:
+    def open_reads(semantic: PassageSemantics | None = None) -> Iterator[ProjectDocumentReads]:
         with readonly.connect() as connection:
             transaction = connection.begin()
             repository = SqlProjectDocumentRelations(connection)
@@ -69,6 +117,7 @@ def read_only_reads(engine: Engine, *, principal_id: str, now: datetime) -> Open
                     now=now,
                     mirror=SqlProjectDocumentMirror(connection),
                     relations=repository,
+                    semantic=semantic,
                 )
             finally:
                 transaction.rollback()
@@ -80,50 +129,233 @@ def _print(document: object) -> None:
     print(json.dumps(document, sort_keys=True, default=str), flush=True)
 
 
+class _RefusedError(Exception):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="project_document_benchmark", description=(__doc__ or "").split("\n")[0]
     )
-    parser.add_argument("--expectations", required=True)
-    parser.add_argument("--project-id", required=True)
-    parser.add_argument("--expected-database", required=True)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--expectations")
+    action.add_argument("--compare", nargs=2, metavar=("A", "B"))
+    action.add_argument("--freeze", metavar="KEY")
+    parser.add_argument("--project-id")
+    parser.add_argument("--expected-database")
+    parser.add_argument("--parent-key")
+    parser.add_argument("--report", choices=("v1", "v2"))
+    parser.add_argument("--baseline-key")
+    parser.add_argument("--baseline-sha256")
+    parser.add_argument("--owner-evidence", action="append", default=[])
+    parser.add_argument("--out")
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+def _read(path: str, *, refusal: str = "expectations_unreadable") -> bytes:
+    file = Path(path)
+    try:
+        if file.stat().st_size > MAX_EXPECTATIONS_BYTES:
+            raise _RefusedError("expectations_invalid:too_large")
+        return file.read_bytes()
+    except OSError:
+        raise _RefusedError(refusal) from None
+
+
+def _key(path: str) -> tuple[bytes, Key]:
+    data = _read(path)
+    try:
+        return data, load_key(data)
+    except AmendmentError as refused:
+        raise _RefusedError(f"amendment_invalid:{refused.code}") from None
+    except BenchmarkFormatError as refused:
+        raise _RefusedError(f"expectations_invalid:{refused.code}") from None
+
+
+def _write(path: str, data: bytes) -> None:
+    try:
+        with Path(path).open("xb") as out:
+            out.write(data)
+    except FileExistsError:
+        raise _RefusedError("output_exists") from None
+    except OSError:
+        raise _RefusedError("output_unwritable") from None
+
+
+def _records_key(report: object) -> bool:
+    """False for a report that records no key hash; a malformed one is left to the
+    comparison (`report_invalid`)."""
+    if not isinstance(report, dict) or report.get("schema") not in (
+        REPORT_SCHEMA_V1,
+        REPORT_SCHEMA_V2,
+    ):
+        return True
+    identity = report.get("expectations")
+    return isinstance(identity, dict) and isinstance(identity.get("sha256"), str)
+
+
+def _baseline(args: argparse.Namespace, report_a: object) -> Key | None:
+    """The key report A was run with, checked against its published SHA-256.
+
+    A report that records no key hash (a v1 report) needs both `--baseline-key`
+    and `--baseline-sha256` (`baseline_required`); the file's SHA-256 must be the
+    published one (`baseline_sha256_mismatch`).
+    """
+    given = args.baseline_key is not None, args.baseline_sha256 is not None
+    if given[1] and not given[0]:
+        raise _RefusedError("baseline_required")
+    if not _records_key(report_a) and not all(given):
+        raise _RefusedError("baseline_required")
+    if args.baseline_key is None:
+        return None
+    key = _key(args.baseline_key)[1]
+    if args.baseline_sha256 is not None and args.baseline_sha256 != key.sha256:
+        raise _RefusedError("baseline_sha256_mismatch")
+    return key
+
+
+def _compare(args: argparse.Namespace) -> dict[str, object]:
+    a_path, b_path = args.compare
+    reports = []
+    for path in (a_path, b_path):
+        data = _read(path, refusal="report_unreadable")
+        try:
+            reports.append((data, json.loads(data.decode("utf-8"))))
+        except (UnicodeDecodeError, ValueError):
+            raise _RefusedError("report_invalid") from None
+    baseline = _baseline(args, reports[0][1])
+    try:
+        comparison = compare_reports(
+            reports[0][1],
+            reports[1][1],
+            a_sha256=sha256_of(reports[0][0]),
+            b_sha256=sha256_of(reports[1][0]),
+            baseline_key=baseline,
+        )
+    except ComparisonError as refused:
+        raise _RefusedError(refused.code) from None
+    if args.out is not None:
+        _write(args.out, (json.dumps(comparison, sort_keys=True, indent=2) + "\n").encode())
+    return comparison
+
+
+def _semantics(settings: Settings, key: Key) -> QuerySemantics | None:
+    """The configured local model, only when a run asks for it and both switches are on."""
+    wanted = any(mode != "lexical" for case in key.cases for mode in case.modes)
+    if not (wanted and settings.local_model_enabled and settings.pdi_semantic_enabled):
+        return None
+    model = local_model(settings, for_queries=True)
+    return QuerySemantics(
+        model=settings.local_model_embed_model, embed=lambda query: _embed(model, query)
+    )
+
+
+def _embed(model: LocalModelPort, query: str) -> tuple[float, ...] | None:
+    """The query's vector, or `None` (asleep, failing or empty): the run then falls back.
+
+    Embeds directly (as the indexers do); it never scores the vector index itself.
+    """
+    if not model.available(fresh=True):
+        return None
+    try:
+        result = model.embed(EmbedRequest(texts=(query,), purpose="search"))
+    except LocalModelError:
+        return None
+    if len(result.vectors) != 1 or not result.vectors[0]:
+        return None
+    return result.vectors[0]
+
+
+def _database(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Settings:
+    if args.project_id is None or args.expected_database is None:
+        parser.error("--project-id and --expected-database are required")
     settings = load_settings()
     if settings.parsed_database_url().database != args.expected_database:
-        _print({"refused": "target_mismatch"})
-        return 1
-    path = Path(args.expectations)
+        raise _RefusedError("target_mismatch")
+    return settings
+
+
+def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> dict[str, object] | None:
+    if args.compare is not None:
+        return _compare(args)
+    if args.freeze is not None:
+        if args.out is None:
+            parser.error("--freeze needs --out")
+        settings = _database(args, parser)
+        data = _key(args.freeze)[0]
+        if Path(args.out).exists():
+            raise _RefusedError("output_exists")
+        served = _with_reads(
+            settings, lambda open_reads: served_publications(open_reads, args.project_id)
+        )
+        try:
+            frozen = freeze(data, served, utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"))
+        except BenchmarkFormatError as refused:
+            raise _RefusedError(refused.code) from None
+        _write(args.out, frozen)
+        return {"frozen": args.out, "publications": served, "sha256": sha256_of(frozen)}
+    settings = _database(args, parser)
+    key = _key(args.expectations)[1]
+    parent = None if args.parent_key is None else _read(args.parent_key)
+    evidence = [
+        (Path(path).name, sha256_of(_read(path, refusal="owner_evidence_unreadable")))
+        for path in args.owner_evidence
+    ]
     try:
-        if path.stat().st_size > MAX_EXPECTATIONS_BYTES:
-            _print({"refused": "expectations_invalid:too_large"})
-            return 1
-        expectations = load_expectations(path.read_bytes())
-    except BenchmarkFormatError as refused:
-        _print({"refused": f"expectations_invalid:{refused.code}"})
-        return 1
-    except OSError:
-        _print({"refused": "expectations_unreadable"})
-        return 1
+        denominator = validate_amendment(key, parent, evidence)
+    except AmendmentError as refused:
+        raise _RefusedError(f"amendment_invalid:{refused.code}") from None
+    report = args.report or ("v1" if key.schema == EXPECTATIONS_SCHEMA else "v2")
+    if report == "v1" and key.schema != EXPECTATIONS_SCHEMA:
+        raise _RefusedError("report_schema_unsupported")
+    if report == "v1":
+        return _with_reads(
+            settings,
+            lambda open_reads: run_benchmark(
+                key.expectations, open_reads=open_reads, project_id=args.project_id
+            ),
+        )
+    semantics = _semantics(settings, key)
+    return _with_reads(
+        settings,
+        lambda open_reads: run_benchmark_v2(
+            key,
+            open_reads=open_reads,
+            project_id=args.project_id,
+            semantics=semantics,
+            denominator=denominator,
+            owner_evidence=evidence,
+        ),
+    )
+
+
+def _with_reads[T](settings: Settings, work: Callable[[OpenReads], T]) -> T:
     principal = local_principal().principal_id
     engine = create_database_engine(settings.parsed_database_url(), statement_timeout_ms=120_000)
-
-    open_reads = read_only_reads(engine, principal_id=principal, now=utc_now())
     try:
-        report = run_benchmark(expectations, open_reads=open_reads, project_id=args.project_id)
+        return work(read_only_reads(engine, principal_id=principal, now=utc_now()))
     except ApplicationError as refused:
-        _print({"refused": refused.code.value})
-        return 1
+        raise _RefusedError(refused.code.value) from None
+    except _RefusedError:
+        raise
     except Exception:
         # Never a traceback: a driver error can quote a value. One closed code instead.
-        _print({"refused": "run_failed"})
-        return 1
+        raise _RefusedError("run_failed") from None
     finally:
         engine.dispose()
-    _print(report)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _parser()
+    args = parser.parse_args(argv)
+    try:
+        document = _run(args, parser)
+    except _RefusedError as refused:
+        _print({"refused": refused.code})
+        return 1
+    _print(document)
     return 0
 
 

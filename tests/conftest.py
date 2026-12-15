@@ -13565,6 +13565,15 @@ class _ProjectDocuments(ProjectDocumentReadRepository):
     def item_paths(self, *args: object, **kwargs: object) -> dict[object, str]:
         return {}
 
+    def current_item_count(self, *args: object, **kwargs: object) -> int:
+        return 0
+
+    def version_paths(self, *args: object, **kwargs: object) -> dict[object, str]:
+        return {}
+
+    def folder_siblings(self, *args: object, **kwargs: object) -> list[object]:
+        return []
+
     def current_item_versions(self, *args: object, **kwargs: object) -> list[object]:
         return []
 

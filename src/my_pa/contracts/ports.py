@@ -7013,6 +7013,30 @@ class ProjectDocumentReadRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def current_item_count(self, principal_id: str, project_id: str) -> int:
+        """WP-PDI-16 (N6): how many current items the guard serves."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def version_paths(
+        self, principal_id: str, project_id: str, refs: Sequence[tuple[str, str, str]]
+    ) -> dict[tuple[str, str, str], str]:
+        """WP-PDI-16 (N3): each `(drive, item, eTag)` version's own tree path."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def folder_siblings(
+        self,
+        principal_id: str,
+        project_id: str,
+        folders: Sequence[tuple[str, str]],
+        limit: int,
+    ) -> list[tuple[str, str, str, str, str]]:
+        """WP-PDI-16: current guarded files directly in `(drive, folder)` folders:
+        `(drive, item, eTag, name, tree path)`, at most `limit`."""
+        raise NotImplementedError
+
+    @abstractmethod
     def owns_project(self, principal_id: str, project_id: str) -> bool:
         raise NotImplementedError
 

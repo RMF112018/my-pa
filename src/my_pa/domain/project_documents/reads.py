@@ -741,6 +741,11 @@ class PassageHit:
     content_publication_id: str
     index_publication_id: str | None
     historical: bool
+    #: WP-PDI-16: the version's own tree path (current: the INDEX path; historical:
+    #: its newest observation's) and the advisory enrichment `doc_type` (current
+    #: only), for document roles, revisions and per-version association paths.
+    tree_path: str | None = None
+    doc_type: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

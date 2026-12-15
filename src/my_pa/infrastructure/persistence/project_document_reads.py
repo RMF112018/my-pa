@@ -558,6 +558,99 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
             for row in self._connection.execute(statement)
         ]
 
+    def current_item_count(self, principal_id: str, project_id: str) -> int:
+        """WP-PDI-16 (N6): how many current items the guard serves (one count)."""
+        return int(
+            self._connection.execute(
+                select(func.count())
+                .select_from(current)
+                .where(*self._current_guard(principal_id, project_id))
+            ).scalar_one()
+        )
+
+    def version_paths(
+        self, principal_id: str, project_id: str, refs: Sequence[tuple[str, str, str]]
+    ) -> dict[tuple[str, str, str], str]:
+        """WP-PDI-16 (N3): each version's own tree path (its newest observation)."""
+        listed = sorted(set(refs))
+        found: dict[tuple[str, str, str], str] = {}
+        o, a = observations, admissions
+        for start in range(0, len(listed), 500):
+            batch = listed[start : start + 500]
+            statement = (
+                select(o.c.drive_id, o.c.item_id, o.c.source_etag, o.c.tree_path)
+                .select_from(
+                    o.join(
+                        a,
+                        and_(
+                            matching_partition_criterion(o, a),
+                            a.c.project_id == o.c.project_id,
+                            a.c.admission_id == o.c.admission_id,
+                        ),
+                    )
+                )
+                .where(
+                    self._mine(o, principal_id, project_id),
+                    tuple_(o.c.drive_id, o.c.item_id, o.c.source_etag).in_(
+                        [tuple_(literal(d), literal(i), literal(e)) for d, i, e in batch]
+                    ),
+                )
+                .order_by(
+                    o.c.drive_id,
+                    o.c.item_id,
+                    o.c.source_etag,
+                    a.c.source_observed_utc.desc(),
+                    a.c.admission_id.desc(),
+                )
+                .distinct(o.c.drive_id, o.c.item_id, o.c.source_etag)
+            )
+            for row in self._connection.execute(statement):
+                found[(row.drive_id, row.item_id, row.source_etag)] = row.tree_path
+        return found
+
+    def folder_siblings(
+        self,
+        principal_id: str,
+        project_id: str,
+        folders: Sequence[tuple[str, str]],
+        limit: int,
+    ) -> list[tuple[str, str, str, str, str]]:
+        """WP-PDI-16: current guarded files directly in `folders` ((drive, folder path)).
+
+        At most `limit` rows, in (drive, item) order: `(drive, item, eTag, name,
+        tree path)`. For revision families only (`domain.project_documents.revisions`).
+        """
+        listed = sorted(set(folders))
+        if not listed or limit < 1:
+            return []
+        conditions = []
+        for drive, folder in listed:
+            prefix = folder + "/"
+            rest = func.substr(current.c.tree_path, len(prefix) + 1)
+            conditions.append(
+                and_(
+                    current.c.drive_id == drive,
+                    func.left(current.c.tree_path, len(prefix)) == prefix,
+                    func.strpos(rest, "/") == 0,
+                )
+            )
+        statement = (
+            select(
+                current.c.drive_id,
+                current.c.item_id,
+                current.c.source_etag,
+                current.c.item_name,
+                current.c.tree_path,
+            )
+            .where(*self._current_guard(principal_id, project_id), or_(*conditions))
+            .order_by(current.c.drive_id, current.c.item_id)
+            .limit(limit)
+        )
+        return [
+            (row.drive_id, row.item_id, row.source_etag, row.item_name, row.tree_path)
+            for row in self._connection.execute(statement)
+        ]
+
     # --- passage search ---------------------------------------------------------
 
     def ranked_passages(
@@ -601,6 +694,8 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
                     ob.c.source_web_url,
                 ).label("item_web_url"),
                 self._version_observation(ob, "item_name").label("item_name"),
+                self._version_observation(ob, "tree_path").label("item_tree_path"),
+                literal_column("NULL").label("item_doc_type"),
                 literal_column("NULL").label("index_head"),
                 false().label("selected"),
             )
@@ -625,6 +720,8 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
             base = base.add_columns(
                 select(current.c.item_name).where(*same).scalar_subquery().label("item_name"),
                 select(current.c.web_url).where(*same).scalar_subquery().label("item_web_url"),
+                select(current.c.tree_path).where(*same).scalar_subquery().label("item_tree_path"),
+                select(current.c.doc_type).where(*same).scalar_subquery().label("item_doc_type"),
             )
         inner = (
             base.add_columns(matched.c.score)
@@ -691,6 +788,8 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
                 content_publication_id=row.content_publication_id,
                 index_publication_id=row.index_head,
                 historical=historical,
+                tree_path=row.item_tree_path,
+                doc_type=row.item_doc_type,
             )
             for row in self._connection.execute(statement)
         ]
@@ -748,6 +847,8 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
         base = base.add_columns(
             select(current.c.item_name).where(*same).scalar_subquery().label("item_name"),
             select(current.c.web_url).where(*same).scalar_subquery().label("item_web_url"),
+            select(current.c.tree_path).where(*same).scalar_subquery().label("item_tree_path"),
+            select(current.c.doc_type).where(*same).scalar_subquery().label("item_doc_type"),
         )
         if must_match is not None:
             base = base.where(vector.op("@@")(_filter_query(must_match)))
@@ -1644,4 +1745,6 @@ def _current_passage_hit(row: Row[Any]) -> PassageHit:
         content_publication_id=row.content_publication_id,
         index_publication_id=row.index_head,
         historical=False,
+        tree_path=getattr(row, "item_tree_path", None),
+        doc_type=getattr(row, "item_doc_type", None),
     )

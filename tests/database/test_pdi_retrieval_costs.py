@@ -32,10 +32,10 @@ from my_pa.application.project_document_reads import (
 from my_pa.domain.project_documents.association import DecidedBy, Scope
 from my_pa.infrastructure.persistence.project_document_reads import SqlProjectDocumentReads
 from tests.database.test_project_document_associations import A, U, _call, _decide
-from tests.database.test_project_document_reads import CONTENT, INDEX
+from tests.database.test_project_document_reads import CONTENT, ENRICHMENT, INDEX
 from tests.database.test_project_document_reads import scene as scene
 from tests.database.test_project_documents import PRINCIPAL, Scene
-from tests.pdi_publication_samples import Item, two_libraries
+from tests.pdi_publication_samples import Enrichment, Item, two_libraries
 
 pytestmark = pytest.mark.database
 
@@ -236,3 +236,81 @@ def test_the_revision_family_read_follows_the_pool_not_the_project(scene: Scene)
     # 1,000 hashing the small projection whole may be the cheaper plan).
     assert large_rows == small_rows == 2 * HITS, (small_rows, large_rows)
     assert planned == 2 * HITS, planned
+
+
+# --- The projection rewrite's plan (WP-PDI-16 A-1) -----------------------------------------
+
+#: Enough items that the quadratic plan shows (the rows a join filter discards
+#: grow with the square of this), small enough to run in seconds either way.
+PLANNED: Final = 1_500
+#: The admission tables whose statistics the rewrite's plan used to depend on.
+UNANALYZED: Final = (
+    "project_document_observations",
+    "project_document_items",
+    "project_document_enrichment_rows",
+)
+
+
+def _discarded(plan: dict[str, Any]) -> int:
+    """Every row a join filter discarded anywhere in one EXPLAIN (ANALYZE) plan."""
+    own = int(plan.get("Rows Removed by Join Filter", 0)) * int(plan.get("Actual Loops", 1))
+    return own + sum(_discarded(child) for child in plan.get("Plans", []))
+
+
+def test_the_projection_rewrite_is_linear_without_statistics(scene: Scene) -> None:
+    """A-1: the `project_document_current` rewrite of an admission finds each
+    observation's item and enrichment row by its whole key, whatever the planner
+    estimates. Autovacuum is off on the admission tables of this clone, so no
+    statistics exist (the state of a first large admission), and the plan of the
+    real statement is measured, not its wall clock: before the fix the item join
+    discarded `PLANNED * (PLANNED - 1)` rows."""
+    with scene.engine.begin() as connection:
+        for table in UNANALYZED:
+            connection.exec_driver_sql(
+                f"ALTER TABLE knowledge.{table} SET (autovacuum_enabled = false)"
+            )
+    plans: list[dict[str, Any]] = []
+
+    def explain(_conn: Any, cursor: Any, statement: str, params: Any, *_: Any) -> None:  # noqa: ANN401
+        if statement.lstrip().startswith("INSERT INTO knowledge.project_document_current"):
+            cursor.execute("SAVEPOINT a1_plan")
+            cursor.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + statement, params)
+            plans.append(cursor.fetchone()[0][0]["Plan"])
+            cursor.execute("ROLLBACK TO SAVEPOINT a1_plan")
+
+    items = tuple(
+        Item(f"I-{n:05d}", f"Team/Bulk/Doc {n:05d}.pdf", f"etag-{n}") for n in range(PLANNED)
+    )
+    index = scene.project.index(two_libraries(items, ()), observed="2026-12-01T00:00:00Z")
+    enriched = {"Team": tuple(Enrichment(item.item_id, item.etag) for item in items)}
+    scene.project.point(INDEX, index)
+    scene.project.point(
+        ENRICHMENT,
+        scene.project.enrichment(enriched, dependency=index, observed="2026-12-01T00:00:00Z"),
+    )
+    scene.register(enable=(INDEX, ENRICHMENT))
+    event.listen(scene.engine, "before_cursor_execute", explain)
+    try:
+        report = scene.settle()
+    finally:
+        event.remove(scene.engine, "before_cursor_execute", explain)
+    assert report["index_admitted"] == 1, report
+    assert plans, "the rewrite was not observed"
+    with scene.engine.connect() as connection:
+        analyzed = connection.exec_driver_sql(
+            "SELECT count(*) FROM pg_stat_user_tables WHERE schemaname = 'knowledge' "
+            "AND relname = ANY(%(t)s) AND (last_analyze IS NOT NULL "
+            "OR last_autoanalyze IS NOT NULL)",
+            {"t": list(UNANALYZED)},
+        ).scalar_one()
+        enriched_rows = connection.exec_driver_sql(
+            "SELECT count(*) FROM knowledge.project_document_current "
+            "WHERE project_id = %(p)s AND enrichment_admission_id IS NOT NULL",
+            {"p": scene.project_id},
+        ).scalar_one()
+    assert analyzed == 0  # the condition under test held
+    assert enriched_rows == PLANNED  # the enrichment join is exercised too
+    for plan in plans:
+        assert plan["Actual Rows"] == 0  # an INSERT node
+        assert _discarded(plan) <= PLANNED, _discarded(plan)
+    assert max(plan["Plans"][0]["Actual Rows"] for plan in plans) == PLANNED

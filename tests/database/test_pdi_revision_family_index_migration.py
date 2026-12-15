@@ -147,9 +147,10 @@ def test_the_revision_adds_the_function_and_the_index_and_a_downgrade_removes_th
             ).scalar_one()
         }
     assert volatility == "i"  # IMMUTABLE: an index may use it
-    # PL/pgSQL caches its plan per session; index maintenance cannot inline a SQL
-    # function and would re-plan it per row (17 s against 1 s for a 12,000-row
-    # projection rewrite, past the 30 s statement timeout on a slower host).
+    # PL/pgSQL caches its plan per session: a per-call nicety (both languages
+    # cost about 20 us a row here). The 12,000-row rewrite's timeout was the
+    # admission's item join, fixed in `_rebuild_current` and guarded by
+    # `test_the_projection_rewrite_is_linear_without_statistics`.
     assert language == "plpgsql"
     mismatched = [
         (name, found, name_lead(name))

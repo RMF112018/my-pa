@@ -59,7 +59,7 @@ measurable at collection and is carried (`regen --measure --fast-skipped N`).
 | --- | --- | --- | --- |
 | FAST | `pytest -m "not slow and not database and not network and not connector and not evaluation and not e2e and not recovery"` | 71,903 | 71,765 passed, 138 skipped |
 | Architecture | `pytest tests/architecture` | 13,310 | 13,310 passed, 0 skipped |
-| Database | `pytest -m "database or recovery or e2e"` | 9,180 | 9,180 passed, 0 skipped |
+| Database | `pytest -m "database or recovery or e2e"` | 9,181 | 9,181 passed, 0 skipped |
 | Evaluation | `pytest -m "evaluation"` | 58 | 58 passed |
 | mypy corpus | `mypy` (`[tool.mypy] files`) | 1,097 files | no issues found |
 | Source modules | `find src/my_pa -name "*.py"` | 852 |  |

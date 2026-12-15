@@ -43,6 +43,7 @@ from sqlalchemy import (
     func,
     literal,
     select,
+    true,
     tuple_,
     update,
 )
@@ -1152,16 +1153,55 @@ class SqlProjectDocumentStore:
             None if enrichment_head is None else enrichment_head.active_publication_id
         )
         o, i, e = observations, items, enrichment
-        joined = and_(
-            matching_partition_criterion(o, e),
-            e.c.project_id == o.c.project_id,
-            e.c.admission_id == literal(enrichment_id),
-            e.c.drive_id == o.c.drive_id,
-            e.c.item_id == o.c.item_id,
-            e.c.current_join.in_([c.value for c in CONTENT_CATEGORIES]),
-            e.c.current_join_index_admission_id == o.c.admission_id,
+        # Each observation finds its item row and its enrichment row by the full
+        # primary key, through a LATERAL subquery with LIMIT 1. A LATERAL with a
+        # LIMIT is never pulled up into a plain join, so the planner cannot pick
+        # a nested loop that scans the project's items for every observation
+        # with `(drive_id, item_id)` left as a join filter: freshly written
+        # rows have no statistics (estimate 1 row), and that plan is quadratic
+        # in the item count (12,000 items: 72M rows discarded, 14-24 s). Each
+        # key is unique, so LIMIT 1 changes no result.
+        item = (
+            select(i.c.item_id)
+            .where(
+                matching_partition_criterion(o, i),
+                i.c.project_id == o.c.project_id,
+                i.c.drive_id == o.c.drive_id,
+                i.c.item_id == o.c.item_id,
+                i.c.presence == Presence.CURRENT.value,
+                i.c.last_seen_admission_id == o.c.admission_id,
+            )
+            .limit(1)
+            .lateral("current_item")
         )
-        eligible = e.c.admission_id.is_not(None)
+        row = (
+            select(
+                e.c.admission_id,
+                e.c.current_join,
+                e.c.doc_type,
+                e.c.csi_division,
+                e.c.vendor,
+                e.c.keywords,
+                e.c.summary,
+                e.c.confidence,
+                e.c.classification_method,
+                e.c.enrichment_status,
+                e.c.enriched_utc,
+                e.c.enrichment_version,
+            )
+            .where(
+                matching_partition_criterion(o, e),
+                e.c.project_id == o.c.project_id,
+                e.c.admission_id == literal(enrichment_id),
+                e.c.drive_id == o.c.drive_id,
+                e.c.item_id == o.c.item_id,
+                e.c.current_join.in_([c.value for c in CONTENT_CATEGORIES]),
+                e.c.current_join_index_admission_id == o.c.admission_id,
+            )
+            .limit(1)
+            .lateral("current_enrichment")
+        )
+        eligible = row.c.admission_id.is_not(None)
         source = (
             select(
                 o.c.principal_id,
@@ -1178,39 +1218,27 @@ class SqlProjectDocumentStore:
                 o.c.last_modified_utc,
                 o.c.admission_id,
                 literal(index_head.active_publication_id),
-                e.c.admission_id,
+                row.c.admission_id,
                 case((eligible, literal(enrichment_publication)), else_=None),
-                e.c.current_join,
-                e.c.doc_type,
-                e.c.csi_division,
-                e.c.vendor,
-                e.c.keywords,
-                e.c.summary,
-                e.c.confidence,
-                e.c.classification_method,
-                e.c.enrichment_status,
-                e.c.enriched_utc,
-                e.c.enrichment_version,
+                row.c.current_join,
+                row.c.doc_type,
+                row.c.csi_division,
+                row.c.vendor,
+                row.c.keywords,
+                row.c.summary,
+                row.c.confidence,
+                row.c.classification_method,
+                row.c.enrichment_status,
+                row.c.enriched_utc,
+                row.c.enrichment_version,
             )
-            .select_from(
-                o.join(
-                    i,
-                    and_(
-                        matching_partition_criterion(o, i),
-                        i.c.project_id == o.c.project_id,
-                        i.c.drive_id == o.c.drive_id,
-                        i.c.item_id == o.c.item_id,
-                    ),
-                ).outerjoin(e, joined)
-            )
+            .select_from(o.join(item, true()).outerjoin(row, true()))
             .where(
                 self._mine(o, principal_id, project_id),
                 o.c.admission_id == index_id,
                 o.c.item_kind == "file",
                 o.c.match_status == LIVE,
                 o.c.etag_conflict.is_(False),
-                i.c.presence == Presence.CURRENT.value,
-                i.c.last_seen_admission_id == o.c.admission_id,
             )
         )
         columns = [

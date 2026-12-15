@@ -2128,6 +2128,12 @@ the page warns `revision_state_unavailable`, and one log line
   scan remains when an excluding path rule exists). 12,000 items: under 40
   statements.
 - Association status: undecided items are counted in one query.
+- Projection rewrite (every admission): each observation finds its item and
+  enrichment row by the whole key (a LATERAL subquery with LIMIT 1), so the
+  plan cannot become a quadratic nested loop when the freshly written tables
+  have no statistics (before: 12,000 items took 14-24 s and discarded 72M
+  rows; now about 1 s). `test_the_projection_rewrite_is_linear_without_statistics`
+  checks the plan with autovacuum off, not a wall clock.
 - Each version is judged at its own path (moved files in history and relations).
 - Revision families (cc2): read only when a pool hit's name carries a revision
   token, and then only the wanted families' candidates, through

@@ -22,11 +22,16 @@ The one additive revision of WP-PDI-16, on the head `9c4e2a7f1b3d`
    characters whose lower case is ASCII. `COST 500` states what a call
    measures (about 13 us, against the default 100 operator costs), so the
    planner seeks the index rather than compute the lead over a whole small
-   projection. PL/pgSQL, not SQL: index maintenance calls the function per
-   row and cannot inline it, and a non-inlined SQL function re-plans its body
-   on every call (about 1.4 ms; 17 s to rewrite a 12,000-row projection, past
-   the 30 s statement timeout on slower hosts), while PL/pgSQL caches the plan
-   per session (1.0 s for the same rewrite). The body is the same expression;
+   projection. PL/pgSQL, not SQL: a per-call nicety only (PL/pgSQL caches its
+   plan per session; neither language can be inlined into the index
+   expression). Measured directly, both cost about 20 us a row (12,000 index
+   inserts: 236 ms SQL, 250 ms PL/pgSQL), and the body is the same expression
+   with the same results. It is *not* what made a 12,000-row projection rewrite
+   slow: that was the admission's `project_document_current` INSERT, whose item
+   join a stale row estimate turned into a quadratic nested loop (14-24 s); the
+   admission now finds each item and enrichment row by its whole key through a
+   LATERAL subquery (`infrastructure/persistence/project_documents.py`,
+   `_rebuild_current`; `test_the_projection_rewrite_is_linear_without_statistics`).
 3. creates `project_document_current_by_family`, a b-tree expression index on
    `project_document_current (principal_id, project_id, drive_id,
    md5(regexp_replace(tree_path, '/[^/]*$', '')),

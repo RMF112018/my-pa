@@ -27838,6 +27838,12 @@ PROJECT_DOCUMENT_SEARCH_DOCUMENT: Final = (
     "setweight(to_tsvector('simple'::regconfig, coalesce(doc_type, '') || ' ' || "
     "coalesce(vendor, '') || ' ' || coalesce(keywords, '')), 'C')"
 )
+#: WP-PDI-16 (`5e1b8c3a7d24`, `project_document_current_by_family`): a file's
+#: parent path, and its revision-family lead (`knowledge.pdi_family_lead`, the
+#: SQL side of `revisions.name_lead`). Both are the index's expressions (the
+#: revision freezes copies), so the revision-family read seeks them.
+PROJECT_DOCUMENT_FOLDER: Final = "regexp_replace(tree_path, '/[^/]*$', '')"
+PROJECT_DOCUMENT_FAMILY_LEAD: Final = "knowledge.pdi_family_lead(item_name)"
 project_document_current = Table(
     "project_document_current",
     METADATA,

@@ -74,7 +74,7 @@ __all__ = [
     "term_index",
 ]
 
-LEXICON_VERSION: Final = "pdi-lexicon-v3"
+LEXICON_VERSION: Final = "pdi-lexicon-v4"
 #: The most forms (the group's own included) one query group may match.
 MAX_GROUP_FORMS: Final = 8
 
@@ -127,7 +127,9 @@ TERMS: Final[tuple[Term, ...]] = (
     Term(forms=(("roofing",), ("roofer",), ("roofers",))),
     Term(forms=(("painting",), ("painter",), ("painters",))),
     Term(forms=(("carpentry",), ("carpenter",), ("carpenters",))),
-    Term(forms=(("masonry",), ("mason",), ("masons",))),
+    # cc2 RR-5: a bare `mason` is also a person's or a firm's name, so the
+    # tradesperson joins the trade only as an explicit two-word form.
+    Term(forms=(("masonry",), ("mason", "contractor"), ("masonry", "contractor"))),
     Term(forms=(("glazing",), ("glazier",), ("glaziers",))),
 )
 

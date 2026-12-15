@@ -7041,12 +7041,15 @@ class ProjectDocumentReadRepository(ABC):
         self,
         principal_id: str,
         project_id: str,
-        folders: Sequence[tuple[str, str]],
+        families: Sequence[tuple[str, str, str]],
         limit: int,
+        after: Mapping[tuple[str, str], str] | None = None,
     ) -> list[tuple[str, str, str, str, str]]:
-        """WP-PDI-16: current guarded files directly in `(drive, folder)` folders:
-        `(drive, item, eTag, name, tree path)`, at most `limit + 1` per folder (a
-        folder with more than `limit` is truncated, and decides no revision)."""
+        """WP-PDI-16: current guarded files directly in each `(drive, folder)` whose
+        name carries the key's family lead (`revisions.family_lead`):
+        `(drive, item, eTag, name, tree path)`, at most `limit` per folder in item
+        order after `after[(drive, folder)]`; a folder that fills `limit` is
+        paged by the caller."""
         raise NotImplementedError
 
     @abstractmethod

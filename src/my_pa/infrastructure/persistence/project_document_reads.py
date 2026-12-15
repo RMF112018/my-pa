@@ -27,7 +27,7 @@ import heapq
 import operator
 import typing
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Final
 
 from sqlalchemy import (
@@ -36,6 +36,7 @@ from sqlalchemy import (
     ColumnElement,
     Select,
     Table,
+    Text,
     and_,
     case,
     cast,
@@ -47,7 +48,9 @@ from sqlalchemy import (
     select,
     true,
     tuple_,
+    values,
 )
+from sqlalchemy import column as sql_column
 from sqlalchemy.engine import Connection, Row
 
 from my_pa.contracts.ports import ProjectDocumentReadRepository
@@ -114,6 +117,8 @@ from my_pa.infrastructure.persistence.project_documents import (
     states,
 )
 from my_pa.infrastructure.persistence.tables import (
+    PROJECT_DOCUMENT_FAMILY_LEAD,
+    PROJECT_DOCUMENT_FOLDER,
     embedding_chunks,
     project_document_classification_jobs,
     project_document_content_writer_states,
@@ -677,19 +682,24 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
         self,
         principal_id: str,
         project_id: str,
-        folders: Sequence[tuple[str, str]],
+        families: Sequence[tuple[str, str, str]],
         limit: int,
+        after: Mapping[tuple[str, str], str] | None = None,
     ) -> list[tuple[str, str, str, str, str]]:
-        """WP-PDI-16: current guarded files directly in `folders` ((drive, folder path)).
+        """WP-PDI-16: guarded current files of `(drive, folder, family lead)` keys.
 
-        At most `limit + 1` rows *per folder*, each folder in item order, so a
-        caller sees that a folder holds more than `limit` (cc1 F4: a truncated
-        folder decides no revision): `(drive, item, eTag, name, tree path)`.
-        For revision families only (`domain.project_documents.revisions`).
+        The files directly in each folder whose name carries one of the folder's
+        leads (`revisions.family_lead`): a superset of the wanted revision
+        families, read through `project_document_current_by_family` (cc2 RR-1),
+        so the cost follows the families, not the folder or the project. At most
+        `limit` rows *per folder*, in item order after `after[(drive, folder)]`
+        (a caller pages a folder that filled its `limit`):
+        `(drive, item, eTag, name, tree path)`. For revision families only.
         """
-        listed = sorted(set(folders))
-        if not listed or limit < 1:
+        keys = sorted(set(families))
+        if not keys or limit < 1:
             return []
+        start = after or {}
         head = (
             select(heads.c.active_admission_id)
             .where(
@@ -698,18 +708,43 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
             )
             .scalar_subquery()
         )
-        folder = func.regexp_replace(current.c.tree_path, "/[^/]*$", "")
-        # The folders' current rows first (one indexed pass, materialized), then
-        # the guard (`_current_guard`'s live and withheld checks) on those rows
-        # only: the guard's correlated checks never multiply over the project.
+        wanted = (
+            values(
+                sql_column("drive_id", Text),
+                sql_column("folder", Text),
+                sql_column("lead", Text),
+                sql_column("after", Text),
+                name="pdi_family_keys",
+            )
+            .data(
+                [
+                    (drive, folder, lead, start.get((drive, folder), ""))
+                    for drive, folder, lead in keys
+                ]
+            )
+            .alias("pdi_family_keys")
+        )
+        folder: ColumnElement[str] = literal_column(PROJECT_DOCUMENT_FOLDER, Text)
+        lead: ColumnElement[str] = literal_column(PROJECT_DOCUMENT_FAMILY_LEAD, Text)
+        # The keys' current rows first (one index seek per key, materialized),
+        # then the guard (`_current_guard`'s live and withheld checks) on those
+        # rows only: the guard's correlated checks never multiply over the project.
         listed_rows = (
-            select(current, folder.label("folder"))
+            select(current, wanted.c.folder)
+            .select_from(
+                current.join(
+                    wanted,
+                    and_(
+                        current.c.drive_id == wanted.c.drive_id,
+                        folder == wanted.c.folder,
+                        lead == wanted.c.lead,
+                        current.c.item_id > wanted.c.after,
+                    ),
+                )
+            )
             .where(
                 self._mine(current, principal_id, project_id),
                 current.c.index_admission_id == head,
-                tuple_(current.c.drive_id, folder).in_(
-                    [tuple_(literal(drive), literal(path)) for drive, path in listed]
-                ),
             )
             .cte("pdi_folder_rows")
             .prefix_with("MATERIALIZED")
@@ -742,7 +777,7 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
         )
         statement = (
             select(numbered)
-            .where(numbered.c.position <= limit + 1)
+            .where(numbered.c.position <= limit)
             .order_by(numbered.c.drive_id, numbered.c.item_id)
         )
         return [

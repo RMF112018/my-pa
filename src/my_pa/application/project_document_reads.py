@@ -186,6 +186,7 @@ from my_pa.domain.project_documents.revisions import (
     Sibling,
     Status,
     family_key,
+    family_leads,
     revision_of,
     revision_states,
 )
@@ -2367,6 +2368,10 @@ class ProjectDocumentReads:
             ]
 
         def after_cursor(found: list[Ranked[_Key]]) -> list[Ranked[_Key]]:
+            # A repeat is dropped over the whole band, before the cursor (cc2
+            # RR-3): a text whose first copy lies behind the cursor stays a
+            # repeat, so a page-by-page walk serves what one long page serves.
+            found = _distinct_texts(found, hits)
             return found if after is None else [entry for entry in found if _after(entry, after)]
 
         def tier_b() -> list[Ranked[_Key]]:
@@ -2431,6 +2436,9 @@ class ProjectDocumentReads:
                         ranked += tier_b()
                 else:
                     resume = (LEXICAL_TAIL_TIER + following[0], *following[1:])
+        # The lexical tail is read page by page: its repeats are dropped within
+        # what this call read (copies of one text in one version score alike, so
+        # they are adjacent in the tail's order and part only at a page edge).
         ranked = _distinct_texts(ranked, hits)
         # Every row is already screened; this attaches each one's association.
         visible = policy.screen(
@@ -2568,8 +2576,11 @@ class ProjectDocumentReads:
         current). Current ones are judged against the visible current files of
         their folders: siblings the policy would not serve are left out, so a
         hidden newer revision is never disclosed and never decides. Only a
-        document whose name carries a revision token needs its folder read
-        (cc1 F3), and a folder read only in part decides nothing (cc1 F4).
+        document whose name carries a revision token needs a read (cc1 F3), and
+        only its family's candidates are read (cc2 RR-1). A folder is paged
+        until read in full; one holding more than `REVISION_SIBLINGS` visible
+        family members decides nothing (cc1 F4), and hidden ones are never
+        counted (cc2 RR-4).
         """
         wanted: dict[tuple[str, str], PassageHit] = {}
         plain: list[PassageHit] = []
@@ -2609,38 +2620,61 @@ class ProjectDocumentReads:
             )
         if not wanted:
             return
-        folders = sorted(
-            {
-                (hit.drive_id, path.rsplit("/", 1)[0])
-                for hit in wanted.values()
-                if (path := hit.tree_path) is not None and "/" in path
-            }
-        )
-        rows = self._repository.folder_siblings(
-            self._principal, project_id, folders, REVISION_SIBLINGS
-        )
-        held: dict[tuple[str, str], int] = {}
-        for drive, _, _, _, path in rows:
-            folder = (drive, path.rsplit("/", 1)[0] if "/" in path else "")
-            held[folder] = held.get(folder, 0) + 1
-        truncated = {folder for folder, count in held.items() if count > REVISION_SIBLINGS}
-        # Only a sibling of a wanted document's family can decide anything: the
-        # rest of the folder is not judged by the policy at all.
+        # Only a member of a wanted document's family can decide anything, so
+        # only those families are read (cc2 RR-1): per folder, the names keyed
+        # by a lead a wanted family's member can carry (`revisions.family_leads`).
         families = {
             family_key(hit.drive_id, hit.tree_path or "", hit.item_name or "")
             for hit in wanted.values()
         }
-        members = [
-            (drive, item, etag, name, path)
-            for drive, item, etag, name, path in rows
-            if family_key(drive, path, name) in families
-        ]
-        policy.prepare((drive, item, etag, path) for drive, item, etag, _, path in members)
-        siblings = [
-            Sibling(drive, item, name, path)
-            for drive, item, etag, name, path in members
-            if policy.effective(drive, item, etag, path).served
-        ]
+        leads: dict[tuple[str, str], set[str]] = {}
+        for hit in wanted.values():
+            path = hit.tree_path or ""
+            if "/" in path:
+                leads.setdefault((hit.drive_id, path.rsplit("/", 1)[0]), set()).update(
+                    family_leads(hit.drive_id, path, hit.item_name or "")
+                )
+        siblings: list[Sibling] = []
+        served: dict[tuple[str, str], int] = dict.fromkeys(leads, 0)
+        truncated: set[tuple[str, str]] = set()
+        after: dict[tuple[str, str], str] = {}
+        pending = set(leads)
+        while pending:
+            rows = self._repository.folder_siblings(
+                self._principal,
+                project_id,
+                [
+                    (drive, folder, lead)
+                    for drive, folder in pending
+                    for lead in leads[(drive, folder)]
+                ],
+                REVISION_SIBLINGS,
+                after,
+            )
+            read: dict[tuple[str, str], list[str]] = {}
+            members = []
+            for drive, item, etag, name, path in rows:
+                folder = (drive, path.rsplit("/", 1)[0] if "/" in path else "")
+                read.setdefault(folder, []).append(item)
+                if revision_of(name) is not None and family_key(drive, path, name) in families:
+                    members.append((folder, Sibling(drive, item, name, path), etag))
+            policy.prepare((m.drive_id, m.item_id, etag, m.path) for _, m, etag in members)
+            for folder, member, etag in members:
+                # Siblings the policy would not serve are left out and never
+                # counted (cc2 RR-4): a hidden sibling never flips a state.
+                if policy.effective(member.drive_id, member.item_id, etag, member.path).served:
+                    siblings.append(member)
+                    served[folder] += 1
+            for folder in list(pending):
+                if served[folder] > REVISION_SIBLINGS:
+                    # More visible members than one read decides on (cc1 F4).
+                    truncated.add(folder)
+                    pending.discard(folder)
+                elif len(read.get(folder, ())) < REVISION_SIBLINGS:
+                    pending.discard(folder)
+                else:
+                    # The store's item order: the last row read, not Python's max.
+                    after[folder] = read[folder][-1]
         documents = [
             Sibling(hit.drive_id, hit.item_id, hit.item_name or "", hit.tree_path or "")
             for hit in wanted.values()

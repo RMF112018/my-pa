@@ -169,12 +169,22 @@ def _matched_passages(principal_id: str, project_id: str, query: ParsedQuery) ->
     )
 
 
+def _form_query(form: Sequence[str]) -> ColumnElement[Any]:
+    if len(form) > 1:
+        return func.phraseto_tsquery(_SIMPLE, " ".join(form))
+    return func.plainto_tsquery(_SIMPLE, form[0])
+
+
 def _group_query(group: QueryGroup) -> ColumnElement[Any]:
-    if len(group.tokens) > 1:
-        return func.phraseto_tsquery(_SIMPLE, group.phrase)
-    expression: ColumnElement[Any] = func.plainto_tsquery(_SIMPLE, group.tokens[0])
-    for alternate in group.alternates:
-        expression = expression.op("||")(func.plainto_tsquery(_SIMPLE, alternate))
+    """One group: its own form OR each alternate (WP-PDI-16: lexicon phrases too).
+
+    Alternatives are OR'd inside the group only; groups are combined by the
+    caller (AND for the filter), so expansion never widens a query past its
+    groups.
+    """
+    expression: ColumnElement[Any] = _form_query(group.tokens)
+    for form in group.forms[1:]:
+        expression = expression.op("||")(_form_query(form))
     return expression
 
 

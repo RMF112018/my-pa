@@ -15,6 +15,7 @@ semantic and hybrid runs embed through a FAKE concept model.
 from __future__ import annotations
 
 import json
+import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -22,7 +23,7 @@ from pathlib import Path
 from typing import Any, Final
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import delete, text, update
 
 from my_pa.application.project_document_benchmark import (
     OpenReads,
@@ -44,6 +45,17 @@ from my_pa.domain.project_documents.benchmark_v21 import PIN_KINDS, ranking_dige
 from my_pa.domain.project_documents.contract import PublicationKind
 from my_pa.infrastructure.persistence.project_document_relations import (
     SqlProjectDocumentRelations,
+)
+from my_pa.infrastructure.persistence.tables import (
+    embedding_chunks,
+    project_document_content_current,
+    project_document_current,
+    project_document_family_members,
+    project_document_items,
+    project_document_registrations,
+    project_document_relation_states,
+    project_document_relations,
+    project_document_semantic_states,
 )
 from tests.database.test_pdi_association_data_flow import _advance
 from tests.database.test_project_document_associations import A, U, _decide
@@ -243,6 +255,8 @@ def test_the_pins_change_with_a_decision_and_the_ranking_digest_is_the_served_on
         k: v for k, v in first.items() if k != "semantic_readiness"
     }
     assert direct["semantic"] is not None and direct["presence"] is not None
+    # Without a model, readiness is read with the model the semantic state records.
+    assert direct["semantic_readiness"] == first["semantic_readiness"] is not None
     _decide(scene, "D-1", A.RELATED, U.REFERENCE_ONLY)
     assert _pins(scene)()["associations"] != first["associations"]
 
@@ -655,5 +669,74 @@ def test_the_build_commit_comes_from_the_environment_else_the_checkout(tmp_path:
     stated = "abcdef0123456789abcdef0123456789abcdef01"
     assert cli.build_commit({"MY_PA_BUILD_COMMIT": stated}) == (stated, "env")
     assert cli.build_commit({}, checkout=tmp_path) == (None, "unavailable")
+    # Installed inside some other repository (a site-packages under a checkout): never
+    # borrow that repository's HEAD.
+    other = tmp_path / "other"
+    other.mkdir()
+    git = ["git", "-c", "core.hooksPath=/dev/null", "-c", "user.name=s", "-c", "user.email=s@x"]
+    subprocess.run([*git, "init", "-q", str(other)], check=True)  # noqa: S603
+    subprocess.run(  # noqa: S603
+        [*git, "-C", str(other), "commit", "-q", "--allow-empty", "-m", "s"], check=True
+    )
+    installed = other / "site-packages"
+    installed.mkdir()
+    assert cli.build_commit({}, checkout=installed) == (None, "unavailable")
     found, source = cli.build_commit({})  # this checkout
     assert source == "git" and found is not None and len(found) == 40
+
+
+#: One stored column per served-state component, and the pin it must move. Written
+#: directly: each component is in its digest on its own (none masks another).
+COMPONENTS: Final = {
+    "items_presence": (
+        project_document_items,
+        {"presence": "out_of_scope"},
+        "presence",
+    ),
+    "current_projection": (
+        project_document_current,
+        {"source_etag": "etag-synthetic"},
+        "served",
+    ),
+    "content_projection": (
+        project_document_content_current,
+        None,  # a row gone from the projection (its foreign keys pin every column)
+        "served",
+    ),
+    "semantic_state": (
+        project_document_semantic_states,
+        {"runtime_version": "synthetic-runtime"},
+        "semantic",
+    ),
+    "semantic_chunks": (embedding_chunks, {"text_digest": "0" * 64}, "semantic"),
+    "relation_state": (
+        project_document_relation_states,
+        {"input_digest": "0" * 64},
+        "relations",
+    ),
+    "relation_rows": (project_document_relations, {"status_reason": "synthetic"}, "relations"),
+    "family_rows": (project_document_family_members, {"status": "stale"}, "relations"),
+    "registration": (
+        project_document_registrations,
+        {"registry_sha256": "0" * 64},
+        "registration",
+    ),
+}
+
+
+@pytest.mark.parametrize("component", sorted(COMPONENTS))
+def test_each_served_state_component_moves_its_pin(scene: Scene, component: str) -> None:
+    _decided(scene)
+    _relations(scene.engine).run(PRINCIPAL)
+    table, values, pin = COMPONENTS[component]
+    before = _lexical_pins(scene)()
+    mine = table.c.project_id == scene.project_id
+    with scene.engine.begin() as connection:
+        changed = connection.execute(
+            delete(table).where(mine, table.c.item_id == "D-1")
+            if values is None
+            else update(table).where(mine).values(**values)
+        ).rowcount
+    assert changed > 0, component
+    after = _lexical_pins(scene)()
+    assert after[pin] != before[pin]

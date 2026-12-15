@@ -1969,3 +1969,57 @@ def test_the_typed_commit_is_checked_against_the_running_build(
         "value": build,
         "source": "env" if build else "unavailable",
     }
+
+
+def test_a_lexical_mode_whose_every_run_errored_is_unqualified() -> None:
+    """No genuine run proves nothing, even with no threshold to miss."""
+    key = _load(_full_key())
+    scored = [
+        _score(key, _seen(case_id=case.case_id, error="query_invalid"), index=index)
+        for index, case in enumerate(key.cases)
+    ]
+    block = _report(key, scored)["qualification"]["modes"]["lexical"]
+    assert block["genuine_runs"] == 0 and block["errors"] == len(key.cases)
+    assert block["failed_thresholds"] == [] and block["genuine_gates_pass"] is True
+    assert block["status"] == "unqualified"
+
+
+def _plain(key: Key, seen: Observation) -> Any:  # noqa: ANN401
+    """The per-hit predicate alone (`score_run`), without the v2.1 leakage overlay."""
+    return score_run(key.cases[0], key.cases[0].modes[0], seen, amended=None)
+
+
+def test_the_hit_predicate_itself_flags_each_authority_breach() -> None:
+    """Defence in depth: `score_run_v21` also counts leakage, so each per-hit
+    authority branch is checked here on its own."""
+    contextual = _if_served_key(context_authority={"expect": "not_controlling"})
+    seen = _seen(_subject(), _hit(contextual_authority="controlling"))
+    assert _plain(contextual, seen).violations["authority_violation"] == 1
+    reference = _if_served_key()
+    seen = _seen(_subject(), _hit(evidence_role="subject"))
+    assert _plain(reference, seen).violations["authority_violation"] == 1
+    subject = _if_served_key(
+        association_class="primary",
+        authority="supporting",
+        must_label_as=None,
+        evidence_role="subject",
+    )
+    seen = _seen(_subject(), _subject("X", association_authority="controlling"))
+    assert _plain(subject, seen).violations["authority_violation"] == 1
+    must_return = _load(
+        _key(
+            _case(
+                associations=[
+                    {
+                        "drive_id": D,
+                        "item_id": "X",
+                        "expect": "expected_association",
+                        **EXTERNAL,
+                        "evidence_role": "reference",
+                    }
+                ]
+            )
+        )
+    )
+    seen = _seen(_subject(), _hit(evidence_role="subject"))
+    assert _plain(must_return, seen).violations["authority_violation"] == 1

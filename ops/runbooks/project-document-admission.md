@@ -2022,8 +2022,10 @@ exists.
 (`ranking_version: 4`; every older cursor is refused as stale) in lexical,
 hybrid *and* semantic mode (semantic mode's candidates are re-ranked by v4,
 with best-passage diversification). Historical searches keep their keyset
-order, with the same labels. No migration, no switch and no input-contract
-change: the lexicon is query-side, the labels are computed at read time.
+order, with the same labels. No switch and no input-contract change: the
+lexicon is query-side, the labels are computed at read time. One additive
+revision, `5e1b8c3a7d24` (cc2), indexes the current projection for the
+revision-family read (see Costs); nothing is stored per query.
 
 Association screening happens *before* ranking (cc1): hidden documents
 (`unrelated`, withheld, excluded by another project) are removed from the
@@ -2033,9 +2035,13 @@ growing keyset batches (x4 up to 200, at most `MAX_POLICY_SCAN` rows); when the
 bound is reached first, the page says `association_scan_bounded` and its
 cursor continues, and an empty page with a cursor is `partial_coverage`, never
 `no_match`. A cursor's scope holds the ranking parameters' and the lexicon's
-digest, so a page never continues under a different ranking.
+digest, so a page never continues under a different ranking. A repeated text
+within one version (a repeated header) is dropped over the whole band before
+the cursor, so a page-by-page walk serves what one long page serves (cc2; in
+the lexical tail, which is read page by page, the two copies part only at a
+page edge, where both may be served).
 
-### Lexicon (`pdi-lexicon-v3`, `domain/project_documents/lexicon.py`)
+### Lexicon (`pdi-lexicon-v4`, `domain/project_documents/lexicon.py`)
 
 Data, not code paths: synonyms and spellings (geotech/geotechnical,
 leveling/levelling, drawing/dwg, spec/specification, ...), abbreviations (RFI,
@@ -2055,7 +2061,9 @@ lexicon bumps `LEXICON_VERSION`, reported in the envelope's `ranking.lexicon`.
 Trades (cc1 addendum): a trade named by its work, its tradesperson or its
 usual worksheet-tab abbreviation is one group (`electrical` = `electrician` =
 `elec`; plumbing, mechanical, roofing, painting, carpentry, masonry, glazing),
-and `scope of work` = `scope` (`SOW` from the long form only). A possessive is
+and `scope of work` = `scope` (`SOW` from the long form only). A bare `mason`
+is a person's or a firm's name, so masonry's tradesperson is only the explicit
+`mason contractor` (cc2, `pdi-lexicon-v4`). A possessive is
 the word itself (`electrician's` = `electrician`). English function words
 (`FUNCTION_WORDS`: what, is, in, the, of, ...) still match as typed, but
 ranking v4's coverage, proximity and name features leave them out, so a
@@ -2101,8 +2109,9 @@ revision never marks a served one superseded. A revision token needs an
 explicit revision context: `Rev`/`Revision`/`Revised`/`Version` before it, a
 `_R3` suffix directly after a sheet or document number, or a ` v2` suffix;
 bare `R1`/`R2` words and sheet prefixes are not revisions. `unknown` (never
-`current`) when the folder's siblings were read only in part
-(`REVISION_SIBLINGS`) or the family mixes letters and numbers.
+`current`) when the family has more visible members than one read decides on
+(`REVISION_SIBLINGS`) or mixes letters and numbers. Hidden siblings are never
+counted, so they never turn a served `current` into `unknown` (cc2).
 
 ### Costs (statement budgets, tests/database/test_pdi_retrieval_costs.py)
 
@@ -2113,8 +2122,24 @@ bare `R1`/`R2` words and sheet prefixes are not revisions. `unknown` (never
   statements.
 - Association status: undecided items are counted in one query.
 - Each version is judged at its own path (moved files in history and relations).
+- Revision families (cc2): read only when a pool hit's name carries a revision
+  token, and then only the wanted families' candidates, through
+  `project_document_current_by_family` (`5e1b8c3a7d24`: `(principal, project,
+  drive, parent path, knowledge.pdi_family_lead(name))`). The lead is the
+  name's first ASCII letter-or-digit runs before any revision-like run (at
+  most three), `''` for a non-ASCII name; a superset key, the exact family is
+  decided in Python. One statement per call (more only for a folder holding
+  more than `REVISION_SIBLINGS` candidates, read in pages), and the same rows
+  at 1,000 and 12,000 items with the same hits. Measured (synthetic, 40
+  folders, every name with a revision token, 240 text hits): the sibling read
+  is 4 ms at 12,000 items, down from 218 ms; the index builds in about 150 ms
+  over 12,000 rows (`SHARE` lock: head flips wait, reads do not).
 
 ### Rollback
 
 Redeploy the previous release; cursors issued by v4 are then refused as stale
-and callers restart from the first page. Nothing is stored.
+and callers restart from the first page. Nothing is stored per query. The
+`5e1b8c3a7d24` index and function are additive and unused by the previous
+release, so they may stay; `alembic downgrade 9c4e2a7f1b3d` drops both and
+loses nothing (applying or downgrading a revision on production needs its own
+operator authority).

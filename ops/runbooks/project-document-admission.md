@@ -1760,16 +1760,25 @@ never `controlling`; `unrelated` has authority `none`; a proposal is always
 `unresolved`/`none`. A revocation is a superseding record without a class. Every
 slot (project, decider, target) is one linear chain; the full history stays.
 
-### Precedence (deterministic)
+### Precedence (deterministic, `pdi-association-v2`)
 
 1. No live decision: the default, `primary`/`supporting`, served exactly as
    before WP-PDI-14 and counted as `defaulted` in status.
 2. Proposals and revocations never decide.
-3. Decider: owner, then operator, then rule.
-4. A decision recorded for the subject project beats one derived from another
-   project's `other_projects` list.
+3. The subject project's own decisions (any decider: owner, operator or rule)
+   beat every record inherited from another project's `other_projects` list.
+   An inherited record applies only when the subject has no own live decision
+   that applies to the version (corrective cycle 1, F5): another project's
+   chain can never overturn the subject's ruling or raise its authority.
+4. Decider: owner, then operator, then rule.
 5. Scope: version, then item, then path rule (the longest prefix first).
-6. Then the latest `decided_at`, then the record id.
+6. Then the latest `decided_at`, then the record id. An imported `decided_at`
+   may not lie in the future or before the record it supersedes.
+
+Inherited records show in status (`association.inherited.live_records` and
+`live_by_class`, and `current_items.inherited`: current items decided by one)
+and in `history` (marked `inherited: true` with `source_project_id`). Import
+idempotency ignores the order of `other_projects` and `basis`.
 
 ### Serving (one policy point)
 
@@ -1781,7 +1790,26 @@ only through those reads (`tests/architecture/test_pdi_association_policy_point.
 
 - `unrelated`: never served. Counted in the answer's `association_policy`
   block (`excluded_unrelated`), never an error. A read returns
-  `explanation: association_excluded` with no item, passages or original.
+  `explanation: association_excluded` with no item, passages or original, and
+  an `association` block of the class and policy version only.
+- Screened version by version (corrective cycle 1, F1/F2): a read's history
+  rows, content variants, passages and item citation, a family's members and
+  summary (current members, revision labels, conflicts, family ids) and a
+  relation's endpoints are each judged at their own version and path; an
+  `unrelated` version contributes no row, name, path, URL, eTag or count. A
+  family whose visible members are all `unrelated` is `not_found`, exactly
+  like a withheld one.
+- Screened before the limit (F4): search, content_search (every mode) and
+  changes read on until the page is full or the source is exhausted, at most
+  2000 rows per page (`association_scan_bounded` past it, resumable by
+  cursor), so context and meeting prep get a full top-k when visible hits
+  exist.
+- Aggregates (F3): `changes.counts` counts only visible events once an
+  `unrelated` decision exists (null past 20000 changed keys, with a warning).
+  `coverage` and `status` counts are catalog inventory: `coverage` names the
+  current files the policy withholds per library
+  (`association_excluded_current_files`, `served_current_files`) and status
+  `association.policy_exclusions`.
 - `related`, `external_reference`, `unresolved`: served labelled, ranked after
   every subject document, never cited as controlling. context.prepare and
   meeting prep put them in a separate `reference_evidence` section (at most
@@ -1801,6 +1829,21 @@ Never widening: an association is read only after the project's own
 registration, kind switches, grants and withholding have admitted the document.
 Naming another project in `other_projects` gives that project nothing it does
 not already hold; another Principal's records are outside the partition.
+
+Not covered: `files.*` byte and listing access to the mirrored originals
+follows the withheld precedent (corrective cycle 1, F8). The files workspace
+serves the mirror by its own grants and handles, not through
+`ProjectDocumentReads`, so an `unrelated` decision does not hide a mirrored
+original there; it hides only the PDI reference to it (`original_mirror`).
+Withhold the item, or restrict the files grant, where that matters.
+
+Prep runs (F7): `check_current_version` returns the version's
+`association_class`, `authority` and `evidence_role`; `prep.run.submit`
+records them on each cited project document of the stored run, with
+`evidence_role: reference` for any reference class or `reference_only`/`none`
+authority (`downgraded_to_reference` when the class alone was subject
+evidence) and `controlling: true` only for subject evidence of `controlling`
+authority. `unrelated` stays `not_found`. The tool's input contract is unchanged.
 
 ### Status (PLAT-18)
 

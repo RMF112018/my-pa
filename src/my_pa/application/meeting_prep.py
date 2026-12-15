@@ -150,6 +150,7 @@ from my_pa.domain.meeting.prep import (
     PREP_ITEM_RULE,
     PREP_RENDER_RULE,
     RECORD_EVIDENCE_ID_KINDS,
+    EvidenceRef,
     PrepField,
     PrepInvalidError,
     PrepRunRequest,
@@ -364,8 +365,38 @@ def _evidence_citations(
 type DocumentCheck = Callable[[str, str, str, str, str | None], VersionCheck]
 
 
+#: WP-PDI-14 cc1 (F7): authorities that never make a document controlling evidence.
+_BELOW_SUPPORTING: Final = frozenset({"reference_only", "none"})
+
+
+def document_role(check: VersionCheck) -> dict[str, object]:
+    """WP-PDI-14 cc1 (F7): the evidence role a cited document version is recorded with.
+
+    `evidence_role` is `subject` only for the project's own evidence
+    (`primary`, `multi_project`) of at least `supporting` authority; any
+    reference class, or authority `reference_only`/`none`, is recorded as
+    `reference` (`downgraded_to_reference` says when the class alone would have
+    been subject evidence). `controlling` is true only for subject evidence
+    whose authority is `controlling`: reference material is never accepted as
+    controlling evidence. (`unrelated` never reaches here: it is `not_found`.)
+    """
+    subject = check.evidence_role == "subject"
+    below = check.authority in _BELOW_SUPPORTING
+    role = "subject" if subject and not below else "reference"
+    return {
+        "association_class": check.association_class,
+        "authority": check.authority,
+        "evidence_role": role,
+        "downgraded_to_reference": subject and below,
+        "controlling": role == "subject" and check.authority == "controlling",
+    }
+
+
 def _document_citations(
-    request: PrepRunRequest, documents: DocumentCheck | None, meeting_project_id: str | None
+    request: PrepRunRequest,
+    documents: DocumentCheck | None,
+    meeting_project_id: str | None,
+    roles: dict[str, dict[str, object]] | None = None,
 ) -> dict[str, str]:
     """WP-PDI-6: every cited document version proven current, and its citation.
 
@@ -391,9 +422,20 @@ def _document_citations(
             if check.reason == "not_current":
                 raise ConflictError(SafeDetail.EVIDENCE_ID)
             raise NotFoundError(SafeDetail.EVIDENCE_ID)
+        key = document_citation_key((project_id, drive_id, item_id, etag))
+        if roles is not None:
+            roles[key] = document_role(check)
         if check.citation is not None:
-            cited[document_citation_key((project_id, drive_id, item_id, etag))] = check.citation
+            cited[key] = check.citation
     return cited
+
+
+def _recorded(ref: EvidenceRef, roles: Mapping[str, dict[str, object]]) -> dict[str, object]:
+    """One evidence ref as stored: a project document carries its recorded role (F7)."""
+    version = ref.document_version()
+    if version is None:
+        return ref.document()
+    return {**ref.document(), **roles.get(document_citation_key(version), {})}
 
 
 class PrepRuns:
@@ -440,7 +482,8 @@ class PrepRuns:
             found = repository.existing_records(principal_id, kind.value, record_ids)
             if set(record_ids) - found:
                 raise NotFoundError(SafeDetail.EVIDENCE_ID)
-        document_citations = _document_citations(request, documents, view.project_id)
+        roles: dict[str, dict[str, object]] = {}
+        document_citations = _document_citations(request, documents, view.project_id, roles)
         run_id = issue_identifier(IdKind.PREP_RUN)
         markdown = render_prep_markdown(
             request,
@@ -488,7 +531,7 @@ class PrepRuns:
                 title=item.title,
                 rationale=item.rationale,
                 expected_discussion=item.expected_discussion,
-                evidence=tuple(ref.document() for ref in item.evidence),
+                evidence=tuple(_recorded(ref, roles) for ref in item.evidence),
             )
             for ordinal, item in enumerate(request.items, start=1)
         )

@@ -9,6 +9,7 @@ violation classes. Every id, path and name here is SYNTHETIC.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Final
 
@@ -35,6 +36,7 @@ from my_pa.domain.project_documents.association import (
     rank,
     record_id_for,
     resolve,
+    same_decision,
     slot_key,
     validate,
 )
@@ -203,6 +205,69 @@ def test_a_record_of_another_project_labels_only_the_projects_it_lists() -> None
         SIBLING, [record, own], drive_id=DRIVE, item_id="I-1", source_etag="e", path=None
     )
     assert found.association_class is A.EXTERNAL_REFERENCE and found.via_project is None
+
+
+def test_the_subjects_own_decision_beats_any_inherited_one_whatever_the_decider() -> None:
+    """F5 (cc1): own decisions of any decider beat records inherited from another project."""
+    inherited_owner = _record(
+        A.MULTI_PROJECT,
+        U.CONTROLLING,
+        others=(OtherProject(SIBLING, A.MULTI_PROJECT, U.CONTROLLING),),
+        scope=Scope.VERSION,
+        etag="e",
+    )
+    own_operator = _record(
+        A.EXTERNAL_REFERENCE, U.REFERENCE_ONLY, project=SIBLING, decided_by=DecidedBy.OPERATOR
+    )
+    own_rule = _record(
+        A.RELATED,
+        U.REFERENCE_ONLY,
+        project=SIBLING,
+        decided_by=DecidedBy.RULE,
+        scope=Scope.PATH_RULE,
+        item=None,
+        prefix="Team",
+    )
+
+    def found(records: list[AssociationRecord]) -> tuple[AssociationClass, str | None]:
+        got = resolve(
+            SIBLING, records, drive_id=DRIVE, item_id="I-1", source_etag="e", path="Team/x.pdf"
+        )
+        return got.association_class, got.via_project
+
+    # Another project's owner version record never overturns the subject's operator item one,
+    assert found([inherited_owner, own_operator]) == (A.EXTERNAL_REFERENCE, None)
+    # nor even the subject's own path rule (it cannot raise the authority either).
+    assert found([inherited_owner, own_rule]) == (A.RELATED, None)
+    # Inherited applies only with no own live decision: alone, or once the own one is revoked.
+    assert found([inherited_owner]) == (A.MULTI_PROJECT, PROJECT)
+    revoked = _record(
+        None,
+        None,
+        project=SIBLING,
+        decided_by=DecidedBy.OPERATOR,
+        supersedes=own_operator.record_id,
+        at=T0 + timedelta(hours=1),
+    )
+    assert found([inherited_owner, own_operator, revoked]) == (A.MULTI_PROJECT, PROJECT)
+
+
+def test_same_decision_ignores_the_order_of_other_projects_and_basis() -> None:
+    """N4: a reordered decisions file re-imports as unchanged."""
+    one = OtherProject(SIBLING, A.MULTI_PROJECT, U.SUPPORTING)
+    two = OtherProject(THIRD, A.RELATED, U.REFERENCE_ONLY)
+    note, path = BasisRef("note", "a"), BasisRef("path", "Team/x")
+    first = _record(A.MULTI_PROJECT, U.CONTROLLING, others=(one, two))
+    second = _record(A.MULTI_PROJECT, U.CONTROLLING, others=(two, one))
+    first = validate(_with_basis(first, (note, path)))
+    second = validate(_with_basis(second, (path, note)))
+    assert same_decision(first, second)
+    third = validate(_with_basis(_record(A.MULTI_PROJECT, U.CONTROLLING, others=(one,)), ()))
+    assert not same_decision(first, third)
+
+
+def _with_basis(record: AssociationRecord, basis: tuple[BasisRef, ...]) -> AssociationRecord:
+    return replace(record, basis=basis)
 
 
 # --- labels, ranking, citations ---------------------------------------------------------------

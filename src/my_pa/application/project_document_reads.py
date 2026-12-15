@@ -58,7 +58,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Final
@@ -73,6 +73,7 @@ from my_pa.application.project_document_association_policy import (
     AssociationPolicy,
     association_fields,
     association_status,
+    excluded_document,
 )
 from my_pa.application.project_document_relation_reads import (
     NativeAccess,
@@ -96,7 +97,7 @@ from my_pa.contracts.ports import (
 )
 from my_pa.domain.common.identifiers import IdKind, InvalidIdentifierError, validate_identifier
 from my_pa.domain.project_documents.association import DEFAULT as DEFAULT_ASSOCIATION
-from my_pa.domain.project_documents.association import Effective
+from my_pa.domain.project_documents.association import POLICY_VERSION, Effective
 from my_pa.domain.project_documents.catalog import CoverageCounts, PassageEvidence, PointerState
 from my_pa.domain.project_documents.citation import document_citation, passage_citation
 from my_pa.domain.project_documents.classification import Method, NativeRecord
@@ -242,6 +243,13 @@ _EXTENSION: Final = re.compile(r"\A[a-z0-9]{1,10}\Z")
 #: keys scanned per call; a page that reaches the bound resumes by cursor.
 CHANGES_KEY_BATCH: Final = 200
 CHANGES_SCAN_KEYS: Final = 2000
+#: WP-PDI-14 cc1: the most rows one page scans past `unrelated` documents to
+#: fill itself (`_fill`); a page that reaches it resumes by cursor with the
+#: `association_scan_bounded` warning.
+MAX_POLICY_SCAN: Final = 2000
+#: The most changed keys `changes` diffs to count only the visible events when
+#: an `unrelated` decision exists; past it the counts are `null`, said so.
+CHANGES_COUNT_SCAN_KEYS: Final = 20000
 
 _INSTANT: Final = re.compile(
     r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]{1,6})?)?Z?)?\Z"
@@ -1213,6 +1221,59 @@ def _key(hit: PassageHit) -> _Key:
     return (hit.drive_id, hit.item_id, hit.version_key, hit.ordinal)
 
 
+def _fill[R, P](
+    fetch: Callable[[P | None, int], Sequence[R]],
+    position: Callable[[R], P],
+    screen: Callable[[Sequence[R]], list[tuple[R, Effective]]],
+    *,
+    after: P | None,
+    limit: int,
+) -> tuple[list[tuple[R, Effective]], P | None, bool]:
+    """WP-PDI-14 cc1: one page of `limit` *served* rows, screened before the limit.
+
+    Keyset pages are read from `after` and screened (`AssociationPolicy.screen`)
+    until the page holds `limit + 1` served rows, the source is exhausted, or
+    `MAX_POLICY_SCAN` rows were read. Returns `(page, next position, bounded)`:
+    the page in the store's order; the next position is the last *served*
+    row's when more served rows exist, else (a bounded scan) the last row read,
+    so a continuation never repeats or skips a served row and never names an
+    excluded one as its position.
+    """
+    visible: list[tuple[R, Effective]] = []
+    at = after
+    scanned = 0
+    bounded = False
+    batch = limit + 1
+    while True:
+        rows = fetch(at, batch)
+        if not rows:
+            break
+        scanned += len(rows)
+        visible.extend(screen(rows))
+        at = position(rows[-1])
+        if len(visible) > limit or len(rows) < batch:
+            break
+        if scanned >= MAX_POLICY_SCAN:
+            bounded = True
+            break
+    page = visible[:limit]
+    if len(visible) > limit:
+        return page, position(page[-1][0]), False
+    if bounded:
+        return page, at, True
+    return page, None, False
+
+
+def _bounded_explanation(
+    explanation: Explanation, kept: Sequence[object], bounded: bool, warnings: list[str]
+) -> Explanation:
+    """A scan that stopped at `MAX_POLICY_SCAN` says so; an empty bounded page is partial."""
+    if not bounded:
+        return explanation
+    warnings.append("association_scan_bounded")
+    return Explanation.PARTIAL_COVERAGE if not kept else explanation
+
+
 def _position(cursor: ReadCursor) -> tuple[int, str, str, str, int]:
     s, d, i, v, o = cursor.position
     if not (
@@ -1484,31 +1545,31 @@ class ProjectDocumentReads:
             if not (isinstance(score, int) and isinstance(drive, str) and isinstance(item, str)):
                 raise InvalidRequestError(SafeDetail.CURSOR)
             after = (score, drive, item)
-        rows = self._repository.ranked_items(
-            self._principal,
-            request.project_id,
-            query=request.query,
-            filters=request.filters,
-            after=after,
-            limit=request.limit + 1,
-        )
-        page = rows[: request.limit]
-        next_cursor = None
-        if len(rows) > request.limit:
-            last = page[-1]
-            next_cursor = encode_cursor(
-                ReadCursor(binding, scope, (last.score, last.drive_id, last.item_id))
-            )
-        content_id = _publication(status, PublicationKind.CONTENT)
         policy: AssociationPolicy = self._policy(request.project_id)
-        kept = policy.order(
-            policy.screen(
-                page, lambda hit: (hit.drive_id, hit.item_id, hit.source_etag, hit.tree_path)
+        page, position, bounded = _fill(
+            lambda at, size: self._repository.ranked_items(
+                self._principal,
+                request.project_id,
+                query=request.query,
+                filters=request.filters,
+                after=at,
+                limit=size,
             ),
-            lambda hit: hit.score,
+            lambda hit: (hit.score, hit.drive_id, hit.item_id),
+            lambda rows: policy.screen(
+                rows, lambda hit: (hit.drive_id, hit.item_id, hit.source_etag, hit.tree_path)
+            ),
+            after=after,
+            limit=request.limit,
         )
+        next_cursor = (
+            None if position is None else encode_cursor(ReadCursor(binding, scope, position))
+        )
+        content_id = _publication(status, PublicationKind.CONTENT)
+        kept = policy.order(page, lambda hit: hit.score)
         policy.log_counts(SEARCH)
         explanation, warnings = _explain(len(kept), status, (PublicationKind.INDEX,), content=False)
+        explanation = _bounded_explanation(explanation, kept, bounded, warnings)
         return {
             **envelope,
             "association_policy": policy.block(),
@@ -1567,14 +1628,28 @@ class ProjectDocumentReads:
             self._principal, request.project_id, request.drive_id, request.item_id
         )
         # WP-PDI-14: the version asked for (else the current one) decides whether
-        # the item is served for this project at all; `unrelated` never is.
+        # the item is served for this project at all; `unrelated` never is. Each
+        # version is judged at its own path (a path rule follows a move).
         policy: AssociationPolicy = self._policy(request.project_id)
         current_path = None if current is None else current.tree_path
+        seen = (
+            None
+            if request.source_etag is None
+            or (current is not None and current.source_etag == request.source_etag)
+            else repository.item_version(
+                self._principal,
+                request.project_id,
+                request.drive_id,
+                request.item_id,
+                request.source_etag,
+            )
+        )
+        requested_path = current_path if seen is None else seen.tree_path
         association = policy.admit(
             request.drive_id,
             request.item_id,
             request.source_etag or (None if current is None else current.source_etag),
-            current_path,
+            requested_path,
         )
         if association is None:
             policy.log_counts(READ)
@@ -1582,12 +1657,13 @@ class ProjectDocumentReads:
                 request.drive_id,
                 request.item_id,
                 request.source_etag or (None if current is None else current.source_etag),
-                current_path,
+                requested_path,
             )
             return {
                 **envelope,
                 "item": None,
-                "association": excluded.document(),
+                # Its class only: no basis, decider, time or other project (N1).
+                "association": excluded_document(excluded),
                 "association_policy": policy.block(),
                 "original_mirror": self._original(
                     request.project_id,
@@ -1609,19 +1685,35 @@ class ProjectDocumentReads:
         if current_association is None:
             current = None
         content_id = _publication(status, PublicationKind.CONTENT)
-        history = repository.item_history(
+        # WP-PDI-14 cc1 (F1): every version-scoped thing served -- history rows,
+        # variants, passages, the item citation -- is screened version by
+        # version; an `unrelated` version's name, path, URL or eTag never shows.
+        all_history = repository.item_history(
             self._principal,
             request.project_id,
             request.drive_id,
             request.item_id,
             limit=MAX_HISTORY_ROWS,
         )
+        paths: dict[str, str | None] = {row.source_etag: row.tree_path for row in all_history}
+        if seen is not None:
+            paths[seen.source_etag] = seen.tree_path
+        if current is not None:
+            paths[current.source_etag] = current.tree_path
+        history = policy.screen(
+            all_history,
+            lambda row: (request.drive_id, request.item_id, row.source_etag, row.tree_path),
+        )
         current_etag = None if current is None else current.source_etag
-        # The newest observation of the item (current first): what cites it.
+        # The newest *served* observation of the item (current first): what
+        # cites it. Never an unrelated version's URL or name.
         latest: tuple[str | None, str | None] = (
             (current.web_url, current.item_name)
             if current is not None
-            else next(((row.web_url, row.item_name) for row in history), (None, None))
+            else next(
+                ((row.web_url, row.item_name) for row, _ in history),
+                (None, None) if seen is None else (seen.web_url, seen.item_name),
+            )
         )
         version: dict[str, object] | None = None
         if request.source_etag is not None:
@@ -1632,13 +1724,6 @@ class ProjectDocumentReads:
                 }
             else:
                 # Its own scoped lookup: never limited to the history window.
-                seen = repository.item_version(
-                    self._principal,
-                    request.project_id,
-                    request.drive_id,
-                    request.item_id,
-                    request.source_etag,
-                )
                 if seen is None:
                     raise NotFoundError(SafeDetail.SOURCE_ETAG)
                 version = {
@@ -1665,9 +1750,20 @@ class ProjectDocumentReads:
         content_blocked = (
             _availability(status, PublicationKind.CONTENT) is Explanation.PERMISSION_UNAVAILABLE
         )
-        variants = repository.item_variants(
-            self._principal, request.project_id, request.drive_id, request.item_id
-        )
+        variants = [
+            variant
+            for variant, _ in policy.screen(
+                repository.item_variants(
+                    self._principal, request.project_id, request.drive_id, request.item_id
+                ),
+                lambda variant: (
+                    request.drive_id,
+                    request.item_id,
+                    variant.source_etag,
+                    paths.get(variant.source_etag),
+                ),
+            )
+        ]
         passages: list[dict[str, object]] = []
         if request.locators and not content_blocked:
             if request.version_key is not None and request.version_key not in {
@@ -1690,7 +1786,10 @@ class ProjectDocumentReads:
             passages = []
             for passage in located:
                 passage_association = policy.admit(
-                    passage.drive_id, passage.item_id, passage.source_etag, current_path
+                    passage.drive_id,
+                    passage.item_id,
+                    passage.source_etag,
+                    paths.get(passage.source_etag),
                 )
                 if passage_association is None:
                     continue
@@ -1805,12 +1904,13 @@ class ProjectDocumentReads:
                         "name": row.item_name,
                         "path": row.tree_path,
                         "web_url": safe_web_url(row.web_url),
+                        **association_fields(row_association),
                         "citation": _document_citation(
                             row.web_url,
                             request.drive_id,
                             request.item_id,
                             row.item_name,
-                            association,
+                            row_association,
                         ),
                         "size_bytes": row.size_bytes,
                         "observed_modified_utc": row.last_modified_utc or None,
@@ -1818,7 +1918,7 @@ class ProjectDocumentReads:
                         "etag_conflict": row.etag_conflict,
                         "evidence_kind": EvidenceKind.HISTORICAL.value,
                     }
-                    for row in history
+                    for row, row_association in history
                 ]
                 if request.include_history
                 else None
@@ -1960,32 +2060,29 @@ class ProjectDocumentReads:
         after = None
         if cursor is not None:
             after = _position(cursor)
-        rows = self._repository.ranked_passages(
-            self._principal,
-            request.project_id,
-            query=request.query,
-            drive_id=request.drive_id,
-            item_id=request.item_id,
-            historical=request.versions == "historical",
-            after=after,
-            limit=request.limit + 1,
-        )
-        page = rows[: request.limit]
-        next_cursor = None
-        if len(rows) > request.limit:
-            last = page[-1]
-            next_cursor = encode_cursor(
-                ReadCursor(
-                    binding,
-                    scope,
-                    (last.score, last.drive_id, last.item_id, last.version_key, last.ordinal),
-                )
-            )
         policy: AssociationPolicy = self._policy(request.project_id)
-        kept = policy.order(
-            policy.screen(page, lambda hit: (hit.drive_id, hit.item_id, hit.source_etag, None)),
-            lambda hit: hit.score,
+        page, position, bounded = _fill(
+            lambda at, size: self._repository.ranked_passages(
+                self._principal,
+                request.project_id,
+                query=request.query,
+                drive_id=request.drive_id,
+                item_id=request.item_id,
+                historical=request.versions == "historical",
+                after=at,
+                limit=size,
+            ),
+            lambda hit: (hit.score, hit.drive_id, hit.item_id, hit.version_key, hit.ordinal),
+            lambda rows: policy.screen(
+                rows, lambda hit: (hit.drive_id, hit.item_id, hit.source_etag, None)
+            ),
+            after=after,
+            limit=request.limit,
         )
+        next_cursor = (
+            None if position is None else encode_cursor(ReadCursor(binding, scope, position))
+        )
+        kept = policy.order(page, lambda hit: hit.score)
         policy.log_counts(CONTENT_SEARCH)
         explanation, warnings = _explain(
             len(kept),
@@ -1993,6 +2090,7 @@ class ProjectDocumentReads:
             (PublicationKind.INDEX, PublicationKind.CONTENT),
             content=True,
         )
+        explanation = _bounded_explanation(explanation, kept, bounded, warnings)
         if request.mode is not SearchMode.LEXICAL:
             # Hybrid fallback (a refused semantic request returned above).
             warnings[:0] = ["semantic_unavailable_lexical_fallback", refusal or "semantic_disabled"]
@@ -2150,21 +2248,34 @@ class ProjectDocumentReads:
         ranked = _distinct_texts(ranked, hits)
         if after is not None:
             ranked = [found for found in ranked if _after(found, after)]
-        page = ranked[: request.limit]
+        # Screened before the limit (WP-PDI-14 cc1): the ranking is in memory,
+        # so it is screened in limit-sized slices until the page is full.
+        policy: AssociationPolicy = self._policy(request.project_id)
+        visible: list[tuple[Ranked[_Key], Effective]] = []
+        scanned = 0
+        while scanned < len(ranked) and len(visible) <= request.limit:
+            chunk = ranked[scanned : scanned + request.limit + 1]
+            scanned += len(chunk)
+            visible.extend(
+                policy.screen(
+                    chunk,
+                    lambda found: (found.key[0], found.key[1], hits[found.key].source_etag, None),
+                )
+            )
+        page = visible[: request.limit]
         next_cursor = None
-        if page and (len(ranked) > request.limit or more):
-            last_found = page[-1]
+        if len(visible) > request.limit or (more and page):
+            last_found = page[-1][0]
             next_cursor = encode_cursor(
                 ReadCursor(binding, scope, (last_found.score, *last_found.key))
             )
-        policy: AssociationPolicy = self._policy(request.project_id)
-        kept = policy.order(
-            policy.screen(
-                page,
-                lambda found: (found.key[0], found.key[1], hits[found.key].source_etag, None),
-            ),
-            lambda found: found.score,
-        )
+        elif more and ranked:
+            # Nothing visible in reach, but the lexical tail goes on: resume after it.
+            last_found = ranked[-1]
+            next_cursor = encode_cursor(
+                ReadCursor(binding, scope, (last_found.score, *last_found.key))
+            )
+        kept = policy.order(page, lambda found: found.score)
         policy.log_counts(CONTENT_SEARCH)
         explanation, warnings = _explain(
             len(kept),
@@ -2299,7 +2410,9 @@ class ProjectDocumentReads:
             )
         ]
 
-    def _relation_pages(self, status: ProjectStatus) -> RelationPages | None:
+    def _relation_pages(
+        self, status: ProjectStatus, policy: AssociationPolicy | None = None
+    ) -> RelationPages | None:
         if self._relations is None:
             return None
         content = _active(status, PublicationKind.CONTENT)
@@ -2309,6 +2422,9 @@ class ProjectDocumentReads:
             project_id=status.project_id,
             content_enabled=content is not None and content.enabled,
             native=self._native,
+            # WP-PDI-14 cc1 (F2): summaries, family ids and endpoints are
+            # computed over the policy-visible members only.
+            hidden=None if policy is None else policy.hides,
         )
 
     def _relation_block(self, status: ProjectStatus) -> dict[str, object]:
@@ -2331,7 +2447,7 @@ class ProjectDocumentReads:
             "item_id": request.item_id,
             "authority": AUTHORITY,
         }
-        pages = self._relation_pages(status)
+        pages = self._relation_pages(status, policy)
         readiness, block = (RELATIONS_NOT_BUILT, {}) if pages is None else pages.readiness()
         if pages is None or readiness == RELATIONS_NOT_BUILT:
             if request.cursor is not None:
@@ -2386,7 +2502,7 @@ class ProjectDocumentReads:
             "direction": request.direction,
             "authority": AUTHORITY,
         }
-        pages = self._relation_pages(status)
+        pages = self._relation_pages(status, policy)
         readiness, block = (RELATIONS_NOT_BUILT, {}) if pages is None else pages.readiness()
         if pages is None or readiness == RELATIONS_NOT_BUILT:
             if request.cursor is not None:
@@ -2558,7 +2674,10 @@ class ProjectDocumentReads:
         # Bounded work per page: candidate keys are keyset paged in the store
         # (at most CHANGES_SCAN_KEYS per call); only those keys' rows are loaded
         # and run through the PDI-1 diff.
-        events: list[tuple[Change, ObservedItem | None, ObservedItem | None]] = []
+        # Screened before the limit (WP-PDI-14 cc1): each batch's events pass
+        # the policy before they count toward the page.
+        policy: AssociationPolicy = self._policy(request.project_id)
+        events: list[tuple[tuple[Change, ObservedItem | None, ObservedItem | None], Effective]] = []
         at_or_after = None if resume is None else (resume[0], resume[1])
         # A key already fully emitted (or scanned) is skipped, never re-counted;
         # a cursor that stopped inside a key's events re-reads that key.
@@ -2588,6 +2707,7 @@ class ProjectDocumentReads:
             )
             target = repository.generation_items(self._principal, request.project_id, to_id, fresh)
             diff = diff_generations(versions(baseline), versions(target))
+            found_events: list[tuple[Change, ObservedItem | None, ObservedItem | None]] = []
             for change in sorted(
                 diff.changes, key=lambda found: (found.drive_id, found.item_id, rank[found.kind])
             ):
@@ -2597,7 +2717,8 @@ class ProjectDocumentReads:
                 if request.kinds is not None and change.kind.value not in request.kinds:
                     continue
                 key = (change.drive_id, change.item_id)
-                events.append((change, baseline.get(key), target.get(key)))
+                found_events.append((change, baseline.get(key), target.get(key)))
+            events.extend(policy.screen(found_events, _change_ref))
             previous_last = fresh[-1]
             at_or_after = previous_last
             if len(batch) < wanted:
@@ -2606,7 +2727,7 @@ class ProjectDocumentReads:
         page = events[: request.limit]
         next_cursor = None
         if len(events) > request.limit:
-            last = page[-1][0]
+            last = page[-1][0][0]
             next_cursor = encode_cursor(
                 ReadCursor(binding, scope, (last.drive_id, last.item_id, rank[last.kind]))
             )
@@ -2618,15 +2739,20 @@ class ProjectDocumentReads:
             warnings.append("changes_scan_bounded")
         counts: dict[str, int] | None = None
         if cursor is None:
-            counts = {
-                kind: count
-                for kind, count in repository.change_counts(
-                    self._principal, request.project_id, from_id, to_id, **filters
-                ).items()
-                if request.kinds is None or kind in request.kinds
-            }
-        policy: AssociationPolicy = self._policy(request.project_id)
-        kept = policy.screen(page, _change_ref)
+            if not policy.may_exclude():
+                counts = {
+                    kind: count
+                    for kind, count in repository.change_counts(
+                        self._principal, request.project_id, from_id, to_id, **filters
+                    ).items()
+                    if request.kinds is None or kind in request.kinds
+                }
+            else:
+                # An `unrelated` decision exists: count the visible events only.
+                counts = self._visible_change_counts(policy, request, from_id, to_id, versions)
+                if counts is None:
+                    warnings.append("change_counts_unavailable_association_scan_bounded")
+        kept = page
         policy.log_counts(CHANGES)
         if kept:
             explanation = Explanation.MATCHED
@@ -2663,6 +2789,63 @@ class ProjectDocumentReads:
             "next_cursor": next_cursor,
         }
 
+    def _visible_change_counts(
+        self,
+        policy: AssociationPolicy,
+        request: ChangesRequest,
+        from_id: str,
+        to_id: str,
+        versions: Callable[
+            [Mapping[tuple[str, str], ObservedItem]], dict[tuple[str, str], ItemVersion]
+        ],
+    ) -> dict[str, int] | None:
+        """`changes.counts` over the events the policy serves (WP-PDI-14 cc1, F3).
+
+        The same keyset scan and diff as the page, over every changed key, at
+        most `CHANGES_COUNT_SCAN_KEYS`; past it `None` (the answer says so),
+        never a count that includes an `unrelated` document.
+        """
+        repository = self._repository
+        counts: dict[str, int] = {}
+        at: tuple[str, str] | None = None
+        scanned = 0
+        while True:
+            wanted = CHANGES_KEY_BATCH + (0 if at is None else 1)
+            batch = repository.changed_item_keys(
+                self._principal,
+                request.project_id,
+                from_id,
+                to_id,
+                drive_id=request.drive_id,
+                library=request.library,
+                modified_from=request.modified_from,
+                modified_to=request.modified_to,
+                at_or_after=at,
+                limit=wanted,
+            )
+            fresh = [key for key in batch if key != at]
+            if not fresh:
+                return counts
+            scanned += len(fresh)
+            if scanned > CHANGES_COUNT_SCAN_KEYS:
+                return None
+            baseline = repository.generation_items(
+                self._principal, request.project_id, from_id, fresh
+            )
+            target = repository.generation_items(self._principal, request.project_id, to_id, fresh)
+            diff = diff_generations(versions(baseline), versions(target))
+            shown = [
+                (change, baseline.get(key), target.get(key))
+                for change in diff.changes
+                if request.kinds is None or change.kind.value in request.kinds
+                for key in [(change.drive_id, change.item_id)]
+            ]
+            for (change, _, _), _effective in policy.screen(shown, _change_ref):
+                counts[change.kind.value] = counts.get(change.kind.value, 0) + 1
+            at = fresh[-1]
+            if len(batch) < wanted:
+                return counts
+
     # --- coverage and status ----------------------------------------------------------
 
     def coverage(self, request: CoverageRequest) -> dict[str, object]:
@@ -2684,14 +2867,28 @@ class ProjectDocumentReads:
             }
 
         semantic = self._semantic_block(request.project_id)
+        # WP-PDI-14 cc1 (F3): the inventory counts below are catalog health
+        # (what was admitted), not served evidence; the current files the
+        # association policy withholds are counted beside them, per library, so
+        # `served_current_files` is the policy-visible count.
+        excluded = self._excluded_current_files(request.project_id)
         return {
             **self._envelope(status),
             "original_mirror_coverage": self._mirror_coverage(request.project_id),
+            "association_policy": {
+                "version": POLICY_VERSION,
+                "excluded_current_files": sum(excluded.values()),
+                "counts_are": "catalog_inventory_including_excluded",
+            },
             "libraries": [
                 {
                     "library": row.library_side,
                     "drive_id": row.drive_id,
-                    "inventory": {"current_files": row.current_files},
+                    "inventory": {
+                        "current_files": row.current_files,
+                        "association_excluded_current_files": excluded.get(row.drive_id, 0),
+                        "served_current_files": row.current_files - excluded.get(row.drive_id, 0),
+                    },
                     "enrichment": {
                         "enriched_files": row.enriched_files,
                         "unenriched_files": row.current_files - row.enriched_files,
@@ -2749,6 +2946,19 @@ class ProjectDocumentReads:
             "relation_readiness": self._relation_block(status)["readiness"],
             "relations": self._relation_block(status),
         }
+
+    def _excluded_current_files(self, project_id: str) -> dict[str, int]:
+        """Current files the association policy withholds, per drive (none: `{}`)."""
+        policy: AssociationPolicy = self._policy(project_id)
+        if not policy.may_exclude():
+            return {}
+        current = self._repository.current_item_versions(self._principal, project_id)
+        policy.prepare(current)
+        found: dict[str, int] = {}
+        for drive, item, etag, path in current:
+            if policy.hides(drive, item, etag, path):
+                found[drive] = found.get(drive, 0) + 1
+        return found
 
     def _classification_coverage(self, project_id: str) -> dict[str, object] | None:
         """WP-PDI-11: legacy and native coverage of the current files, kept apart."""

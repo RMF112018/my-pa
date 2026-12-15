@@ -504,6 +504,11 @@ class VersionCheck:
     current: bool
     reason: str | None
     citation: str | None = None
+    #: WP-PDI-14 cc1 (F7): the version's association for the project, as served.
+    association_class: str | None = None
+    authority: str | None = None
+    #: `subject` or `reference` (`Effective.document()["evidence_role"]`).
+    evidence_role: str | None = None
 
 
 def check_current_version(
@@ -552,7 +557,16 @@ def check_current_version(
         return VersionCheck(current=False, reason="locator_not_found")
     item = found.get("item")
     citation = item.get("citation") if isinstance(item, Mapping) else None
-    return VersionCheck(current=True, reason=None, citation=_str(citation))
+    association = item.get("association") if isinstance(item, Mapping) else None
+    block: Mapping[str, object] = association if isinstance(association, Mapping) else {}
+    return VersionCheck(
+        current=True,
+        reason=None,
+        citation=_str(citation),
+        association_class=_str(block.get("association_class")),
+        authority=_str(block.get("authority")),
+        evidence_role=_str(block.get("evidence_role")),
+    )
 
 
 #: The most prior documents a plan re-checks for readability (one read each).

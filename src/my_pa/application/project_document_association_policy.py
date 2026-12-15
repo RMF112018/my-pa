@@ -42,6 +42,7 @@ from my_pa.contracts.ports import ProjectDocumentReadRepository
 from my_pa.domain.project_documents.association import (
     DEFAULT,
     POLICY_VERSION,
+    AssociationClass,
     AssociationRecord,
     DecidedBy,
     Effective,
@@ -55,6 +56,7 @@ __all__ = [
     "AssociationPolicy",
     "association_fields",
     "association_status",
+    "excluded_document",
 ]
 
 _LOGGER: Final = logging.getLogger("my_pa.pdi.association")
@@ -77,6 +79,7 @@ class AssociationPolicy:
         self._resolved: dict[tuple[str, str, str | None], Effective] = {}
         self._excluded: set[tuple[str, str, str | None]] = set()
         self._labelled: set[tuple[str, str, str | None]] = set()
+        self._may_exclude: bool | None = None
 
     @property
     def project_id(self) -> str:
@@ -184,6 +187,36 @@ class AssociationPolicy:
             kept.append((entry, effective))
         return kept
 
+    def hides(
+        self, drive_id: str, item_id: str, source_etag: str | None, path: str | None = None
+    ) -> bool:
+        """Whether one document version is withheld from this project (`unrelated`).
+
+        For the aggregates and summaries a read computes over documents it does
+        not itself list (family summaries, relation endpoints): a hidden
+        version is counted as excluded, never labelled.
+        """
+        effective = self.effective(drive_id, item_id, source_etag, path)
+        if effective.served:
+            return False
+        self._excluded.add((drive_id, item_id, source_etag))
+        return True
+
+    def may_exclude(self) -> bool:
+        """Whether any live decision could exclude a document of this project.
+
+        `False` (the common case) lets a read keep a SQL aggregate as it is: no
+        document is `unrelated`, so the visible rows are all the rows.
+        """
+        if self._may_exclude is None:
+            self._may_exclude = any(
+                _excludes(record, self._project)
+                for record in heads(
+                    self._repository.association_heads(self._principal, self._project, None)
+                )
+            )
+        return self._may_exclude
+
     def admit(
         self, drive_id: str, item_id: str, source_etag: str | None, path: str | None = None
     ) -> Effective | None:
@@ -248,10 +281,23 @@ def association_status(
     * `current_items`: every current item by its effective class, with the
       default counted as `defaulted` (it is also `primary`);
     * `policy_exclusions`: current items the policy blocks from serving
-      (`unrelated`): exclusions, never errors.
+      (`unrelated`): exclusions, never errors;
+    * `inherited`: live records of *other* projects that list this project in
+      `other_projects` (by class, as they apply here), and how many current
+      items are decided by one (`current_items.inherited`). The subject's own
+      decisions always win over them (`association.resolve`).
     """
     live = repository.association_heads(principal_id, project_id, None)
     direct = [record for record in heads(live) if record.project_id == project_id]
+    inherited: Counter[str] = Counter()
+    for record in heads(live):
+        if record.project_id == project_id or record.revoked:
+            continue
+        if record.decided_by is DecidedBy.PROPOSAL:
+            continue
+        for other in record.other_projects:
+            if other.project_id == project_id:
+                inherited[other.association_class.value] += 1
     by_class: Counter[str] = Counter()
     by_decider: Counter[str] = Counter()
     revoked = 0
@@ -277,6 +323,7 @@ def association_status(
     current = repository.current_item_versions(principal_id, project_id)
     effective: Counter[str] = Counter()
     defaulted = 0
+    via_inherited = 0
     if live:
         policy = AssociationPolicy(repository, principal_id=principal_id, project_id=project_id)
         policy.prepare((d, i, e, p) for d, i, e, p in current)
@@ -284,6 +331,7 @@ def association_status(
             found = policy.effective(drive, item, etag, path)
             effective[found.association_class.value] += 1
             defaulted += 1 if found.defaulted else 0
+            via_inherited += 1 if found.via_project is not None else 0
     else:
         effective[DEFAULT.association_class.value] = len(current)
         defaulted = len(current)
@@ -300,8 +348,33 @@ def association_status(
             "total": len(current),
             "by_class": dict(sorted(effective.items())),
             "defaulted": defaulted,
+            "inherited": via_inherited,
+        },
+        "inherited": {
+            "live_records": sum(inherited.values()),
+            "live_by_class": dict(sorted(inherited.items())),
         },
         "policy_exclusions": {"served_blocked_items": effective.get("unrelated", 0)},
+    }
+
+
+def _excludes(record: AssociationRecord, project_id: str) -> bool:
+    """Whether a live head could make a document `unrelated` for `project_id`."""
+    if record.revoked or record.decided_by is DecidedBy.PROPOSAL:
+        return False
+    if record.project_id == project_id:
+        return record.association_class is AssociationClass.UNRELATED
+    return any(
+        other.project_id == project_id and other.association_class is AssociationClass.UNRELATED
+        for other in record.other_projects
+    )
+
+
+def excluded_document(effective: Effective) -> dict[str, object]:
+    """The minimal association an excluded read discloses (its class only)."""
+    return {
+        "association_class": effective.association_class.value,
+        "policy_version": POLICY_VERSION,
     }
 
 

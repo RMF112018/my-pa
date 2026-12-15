@@ -28,6 +28,16 @@ each with a planted control:
 
 Suppression by file name or by a code constant is not a rule here: the only
 path rule is a `path_rule` record (data), applied by `association.path_matches`.
+
+**The limit of this guard** (corrective cycle 1, F6). It proves reachability,
+not data flow: a surface that opens the policy, screens, and then serves the
+*unscreened* rows (or a field computed from them) stays green here, and claim 1
+names a fixed `SERVING` list, so a new repository method name is not caught.
+The data-flow half is `tests/database/test_pdi_association_data_flow.py`: one
+synthetic corpus with an `unrelated` and an `external_reference` document,
+every PDI surface called and serialized whole; the unrelated document appears
+in no output and the external one is never controlling (prove-red: the
+review's `search()` bypass fails it).
 """
 
 from __future__ import annotations
@@ -233,9 +243,9 @@ def test_the_relation_reads_have_serving_functions_to_guard() -> None:
     [
         (
             "policy: AssociationPolicy = self._policy(request.project_id)\n"
-            "        kept = policy.order(\n            policy.screen(\n",
+            "        page, position, bounded = _fill(\n",
             "policy: AssociationPolicy = self._policy_off(request.project_id)\n"
-            "        kept = policy.order(\n            policy.screen(\n",
+            "        page, position, bounded = _fill(\n",
             "no_policy",
         ),
     ],

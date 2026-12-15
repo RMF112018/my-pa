@@ -109,7 +109,7 @@ def test_screen_drops_unrelated_once_and_counts_labels() -> None:
     assert [hit["item"] for hit, _ in kept] == ["X", "P"]
     assert policy.excluded == 1 and policy.labelled == 1
     assert policy.block() == {
-        "version": "pdi-association-v1",
+        "version": "pdi-association-v2",
         "excluded_unrelated": 1,
         "labelled": 1,
     }

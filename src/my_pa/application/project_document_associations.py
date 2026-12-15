@@ -105,6 +105,13 @@ def _place(
     if decision.association_class is None and (head is None or head.revoked):
         return Placement(NOTHING_TO_REVOKE, None)
     decided_at = decision.decided_at or now
+    # A file-supplied time is bounded: never in the future, never before the
+    # record it supersedes (so it cannot reorder a slot's chain or win a
+    # cross-slot tie by forward-dating).
+    if decided_at > now:
+        raise AssociationError("decided_at_in_future")
+    if head is not None and decided_at < head.decided_at:
+        raise AssociationError("decided_at_before_predecessor")
     supersedes = None if head is None else head.record_id
     record = validate(
         AssociationRecord(
@@ -299,14 +306,44 @@ class AssociationService:
     def history(
         self, principal_id: str, project_id: str, drive_id: str, item_id: str | None
     ) -> list[dict[str, object]]:
-        """Every record of one item (or one drive's rules), oldest first."""
+        """Every record of one item (or one drive's rules), oldest first.
+
+        Then, for an item, the live records of *other* projects that list this
+        project in `other_projects` for it (`inherited: true`, with
+        `source_project_id`): they apply here only when this project has no
+        own decision that does (`association.resolve`).
+        """
         with self._session() as store:
             self._require(store, principal_id, project_id)
             records = store.association_records(
                 principal_id, project_id, drive_id=drive_id, item_id=item_id
             )
+            inherited = (
+                []
+                if item_id is None
+                else [
+                    record
+                    for record in heads(
+                        store.association_heads(principal_id, project_id, [(drive_id, item_id)])
+                    )
+                    if record.project_id != project_id
+                    and record.target.drive_id == drive_id
+                    and record.target.item_id == item_id
+                ]
+            )
         live = {record.record_id for record in heads(records)}
-        return [{**record.document(), "live_head": record.record_id in live} for record in records]
+        return [
+            {**record.document(), "live_head": record.record_id in live, "inherited": False}
+            for record in records
+        ] + [
+            {
+                **record.document(),
+                "live_head": True,
+                "inherited": True,
+                "source_project_id": record.project_id,
+            }
+            for record in inherited
+        ]
 
     def status(self, principal_id: str, project_id: str) -> dict[str, object]:
         """PLAT-18 counts (`association_status`)."""

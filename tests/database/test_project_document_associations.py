@@ -14,7 +14,8 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
 
@@ -407,6 +408,235 @@ def test_related_and_family_drop_unrelated_endpoints_and_label_the_rest(
     assert answer["association_policy"]["excluded_unrelated"] == 1
 
 
+# --- corrective cycle 1: every version-scoped thing a read serves (F1) ----------------------
+
+
+def _version_key(scene: Scene, etag: str) -> str:
+    variants = _read(scene, "E-1")["content"]["variants"]
+    key: str = next(v["version_key"] for v in variants if v["source_etag"] == etag)
+    return key
+
+
+def test_read_never_serves_an_unrelated_old_version(scene: Scene) -> None:
+    """Probe 1: the old `etag-e1` is `unrelated`; the renamed current one is served."""
+    _ready(scene)
+    old_key = _version_key(scene, "etag-e1")
+    _move_e1(scene, renamed=True)
+    before = _read(scene, "E-1", include_history=True)
+    assert "etag-e1" in {row["source_etag"] for row in before["history"]}
+    _decide(scene, "E-1", A.UNRELATED, U.NONE, scope=Scope.VERSION, etag="etag-e1")
+    read = _read(scene, "E-1", include_history=True)
+    assert read["current"]["source_etag"] == "etag-e1b"
+    assert {row["source_etag"] for row in read["history"]} == {"etag-e1b"}
+    assert all(row["association"]["association_class"] == "primary" for row in read["history"])
+    assert [v["source_etag"] for v in read["content"]["variants"]] == []
+    assert "E-1-v2" in read["item"]["citation"]
+    served = json.dumps(read)
+    assert "Electrical bid leveling" not in served and '"etag-e1"' not in served
+    assert old_key not in served
+    assert read["association_policy"]["excluded_unrelated"] >= 1
+    # The unrelated version's variant and passages are as unknown as a missing one.
+    with pytest.raises(NotFoundError):
+        _read(scene, "E-1", version_key=old_key, locators=["page:1"])
+    assert _read(scene, "E-1", source_etag="etag-e1")["explanation"] == "association_excluded"
+
+
+def test_read_never_cites_an_item_by_an_unrelated_current_version(scene: Scene) -> None:
+    """Probe 2: the current `etag-e1b` is `unrelated`; a read of the old one never shows it."""
+    _ready(scene)
+    _move_e1(scene, renamed=True)
+    _decide(scene, "E-1", A.UNRELATED, U.NONE, scope=Scope.VERSION, etag="etag-e1b")
+    assert _read(scene, "E-1")["explanation"] == "association_excluded"
+    read = _read(scene, "E-1", source_etag="etag-e1", include_history=True)
+    assert read["item"] is not None and read["current"] is None
+    assert read["version"]["source_etag"] == "etag-e1"
+    assert {row["source_etag"] for row in read["history"]} == {"etag-e1"}
+    assert {v["source_etag"] for v in read["content"]["variants"]} == {"etag-e1"}
+    assert read["item"]["citation"].endswith("/E-1]")  # the served old version's URL
+    served = json.dumps(read)
+    for leaked in ("E-1-v2", "Electrical leveling v2", "etag-e1b"):
+        assert leaked not in served, leaked
+
+
+def test_an_excluded_read_discloses_the_class_only(scene: Scene) -> None:
+    """N1: no record id, decider, basis or other project on an excluded read."""
+    _ready(scene)
+    _decide(scene, "E-1", A.UNRELATED, U.NONE)
+    read = _read(scene, "E-1")
+    assert read["association"] == {
+        "association_class": "unrelated",
+        "policy_version": "pdi-association-v2",
+    }
+
+
+# --- families and relations over visible members only (F2) ---------------------------------
+
+
+def test_family_summaries_and_ids_count_only_visible_members(related_scene: Scene) -> None:
+    scene = related_scene
+    by_item = FamilyRequest.build(project_id=scene.project_id, drive_id=TEAM, item_id="P-1")
+    (summary,) = _call(scene, "family", by_item)["families"]
+    assert summary["current_members"] == 2
+    family_id = summary["family_id"]
+    by_id = FamilyRequest.build(project_id=scene.project_id, family_id=family_id)
+    _decide(scene, "P-2", A.UNRELATED, U.NONE)
+    for request in (by_item, by_id):
+        answer = _call(scene, "family", request)
+        (summary,) = answer["families"]
+        assert summary["current_members"] == 1
+        assert {m["item_id"] for m in answer["members"]} == {"P-1"}
+        assert "P-2" not in json.dumps(answer)
+    # Every member unrelated: the family is as unknown as an id never issued.
+    _decide(scene, "P-1", A.UNRELATED, U.NONE)
+    with pytest.raises(NotFoundError):
+        _call(scene, "family", by_id)
+    with pytest.raises(NotFoundError):
+        _call(scene, "family", by_item)
+
+
+def test_a_family_reached_through_a_visible_item_is_unknown_when_no_member_is_visible(
+    related_scene: Scene,
+) -> None:
+    """F2: P-1 moved on; its family's members (the old P-1 and P-2) are all `unrelated`."""
+    scene = related_scene
+    moved = Item("P-1", "Team/Electrical/Panel Schedule E-101.pdf", "etag-p1b")
+    team = tuple(moved if item.item_id == "P-1" else item for item in TEAM_ITEMS)
+    newer = scene.project.index(
+        two_libraries((*team, P2), SHARED_ITEMS), observed="2026-12-05T00:00:00Z"
+    )
+    scene.project.point(INDEX, newer)
+    assert scene.settle()["index_admitted"] == 1
+    request = FamilyRequest.build(project_id=scene.project_id, drive_id=TEAM, item_id="P-1")
+    assert _call(scene, "family", request)["families"]
+    _decide(scene, "P-1", A.UNRELATED, U.NONE, scope=Scope.VERSION, etag="etag-p1")
+    _decide(scene, "P-2", A.UNRELATED, U.NONE)
+    answer = _call(scene, "family", request)
+    assert answer["families"] == [] and answer["members"] == []
+    assert "E101" not in json.dumps(answer) and "E-101" not in json.dumps(answer)
+
+
+# --- aggregates and refill (F3, F4) ----------------------------------------------------------
+
+
+def test_change_counts_count_only_visible_events(scene: Scene) -> None:
+    """Probe 3: counts never include an `unrelated` event."""
+    _ready(scene)
+    _move_e1(scene)
+    request = ChangesRequest.build(project_id=scene.project_id)
+    before = _call(scene, "changes", request)
+    assert sum(before["counts"].values()) == len(before["events"]) >= 1
+    _decide(scene, "E-1", A.UNRELATED, U.NONE)
+    after = _call(scene, "changes", request)
+    assert after["events"] == [] and after["counts"] == {}
+    # Once no decision excludes anything, the SQL counts are kept as they were.
+    _decide(scene, "E-1", A.RELATED, U.REFERENCE_ONLY)
+    assert _call(scene, "changes", request)["counts"] == before["counts"]
+
+
+def _pages(scene: Scene, method: str, build: Any, limit: int = 1) -> list[dict[str, Any]]:  # noqa: ANN401
+    pages: list[dict[str, Any]] = []
+    cursor = None
+    while True:
+        page = _call(scene, method, build(limit=limit, cursor=cursor))
+        pages.append(page)
+        cursor = page["next_cursor"]
+        if cursor is None or len(pages) > 20:
+            return pages
+
+
+def test_a_page_of_only_unrelated_hits_still_returns_the_next_visible_ones(scene: Scene) -> None:
+    """Probe 7: screened before the limit; the cursor walk is complete and repeats nothing."""
+    _ready(scene)
+    project = scene.project_id
+    surfaces = {
+        "search": lambda **f: SearchRequest.build(project_id=project, query="electrical", **f),
+        "content_search": lambda **f: ContentSearchRequest.build(
+            project_id=project, query="switchgear", **f
+        ),
+    }
+    for method, build in surfaces.items():
+        top = _call(scene, method, build(limit=1))["hits"][0]["item_id"]
+        everything = _items(_call(scene, method, build(limit=25)))
+        assert top in everything and len(everything) >= 2
+        _decide(scene, top, A.UNRELATED, U.NONE)
+        first = _call(scene, method, build(limit=1))
+        assert len(first["hits"]) == 1 and first["hits"][0]["item_id"] != top
+        assert first["explanation"] == "matched"
+        walked = [hit["item_id"] for page in _pages(scene, method, build) for hit in page["hits"]]
+        assert top not in walked and len(walked) == len(set(walked))
+        assert set(walked) == everything - {top}
+        _decide(scene, top, None, None)  # revoke, for the next surface
+    # context gets a full top-k when visible hits exist.
+    _decide(scene, "E-1", A.UNRELATED, U.NONE)
+    gathered = _gather(scene, "switchgear")
+    assert {entry["ref"]["item_id"] for entry in gathered["evidence"]} >= {"P-1"}
+
+
+# --- inherited records (F5) ------------------------------------------------------------------
+
+
+def test_the_subjects_own_decision_beats_an_inherited_one_and_both_show(
+    scene: Scene, tmp_path: Path
+) -> None:
+    """Probe 5: another project's owner record never overturns the subject's operator one."""
+    _ready(scene)
+    other = _second_scene(scene, tmp_path)
+    _decide(
+        other,
+        "E-1",
+        A.EXTERNAL_REFERENCE,
+        U.REFERENCE_ONLY,
+        decided_by=DecidedBy.OPERATOR,
+        project=other.project_id,
+    )
+    _decide(
+        scene,
+        "E-1",
+        A.MULTI_PROJECT,
+        U.CONTROLLING,
+        others=(OtherProject(other.project_id, A.PRIMARY, U.CONTROLLING),),
+    )
+    theirs = _by_item(_search(other, "electrical"))["E-1"]["association"]
+    assert (theirs["association_class"], theirs["authority"]) == (
+        "external_reference",
+        "reference_only",
+    )
+    assert theirs["decided_by"] == "operator" and theirs["via_project_id"] is None
+    status = _call(other, "status", StatusRequest.build(project_id=other.project_id))
+    inherited = status["association"]["inherited"]
+    assert inherited == {"live_records": 1, "live_by_class": {"primary": 1}}
+    assert status["association"]["current_items"]["inherited"] == 0
+    history = _service(scene.engine).history(PRINCIPAL, other.project_id, TEAM, "E-1")
+    assert [(e["inherited"], e.get("source_project_id")) for e in history] == [
+        (False, None),
+        (True, scene.project_id),
+    ]
+    # With no own decision left, the inherited record applies, and status says so.
+    _decide(other, "E-1", None, None, decided_by=DecidedBy.OPERATOR, project=other.project_id)
+    theirs = _by_item(_search(other, "electrical"))["E-1"]["association"]
+    assert theirs["via_project_id"] == scene.project_id
+    status = _call(other, "status", StatusRequest.build(project_id=other.project_id))
+    assert status["association"]["current_items"]["inherited"] == 1
+
+
+# --- the evidence role a prep run records (F7) -----------------------------------------------
+
+
+def test_check_current_version_returns_the_association(scene: Scene) -> None:
+    _ready(scene)
+    _decide(scene, "P-1", A.EXTERNAL_REFERENCE, U.REFERENCE_ONLY)
+    with _reads(scene) as reads:
+        check = check_current_version(
+            reads, project_id=scene.project_id, drive_id=TEAM, item_id="P-1", source_etag="etag-p1"
+        )
+    assert check.current
+    assert (check.association_class, check.authority, check.evidence_role) == (
+        "external_reference",
+        "reference_only",
+        "reference",
+    )
+
+
 # --- context and meeting prep -----------------------------------------------------------------
 
 
@@ -765,6 +995,34 @@ def test_an_import_is_validated_whole_dry_run_first_and_idempotent(scene: Scene)
     with pytest.raises(AssociationError, match="authority_for_class"):
         service.import_file(PRINCIPAL, bad, dry_run=False)
     assert len(service.listing(PRINCIPAL, scene.project_id)) == 2
+
+
+def test_an_imported_decided_at_is_never_in_the_future_or_before_its_predecessor(
+    scene: Scene,
+) -> None:
+    """N4: a file-supplied time cannot reorder a chain or win a tie by forward-dating."""
+    _ready(scene)
+    service = _service(scene.engine)
+
+    def decision(at: datetime) -> ImportedDecision:
+        return ImportedDecision(
+            target=Target(Scope.ITEM, TEAM, "P-1"),
+            association_class=A.RELATED,
+            authority=U.REFERENCE_ONLY,
+            decided_by=OWNER,
+            actor_id="synthetic-owner",
+            decided_at=at,
+        )
+
+    with pytest.raises(AssociationError, match="decided_at_in_future"):
+        service.apply(
+            PRINCIPAL, scene.project_id, [decision(NOW + timedelta(hours=1))], dry_run=True
+        )
+    service.apply(PRINCIPAL, scene.project_id, [decision(NOW)], dry_run=False)
+    later = replace(decision(NOW - timedelta(days=1)), association_class=A.EXTERNAL_REFERENCE)
+    with pytest.raises(AssociationError, match="decided_at_before_predecessor"):
+        service.apply(PRINCIPAL, scene.project_id, [later], dry_run=False)
+    assert len(service.history(PRINCIPAL, scene.project_id, TEAM, "P-1")) == 1
 
 
 # --- the operator CLI -------------------------------------------------------------------------

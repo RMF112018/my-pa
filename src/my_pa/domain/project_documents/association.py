@@ -42,15 +42,22 @@ evidence, by construction).
 this layer, as evidence of the project, and no controlling authority is
 claimed without a decision.
 
-**Precedence** (`resolve`, deterministic). Proposals never decide anything.
-Among the live, unrevoked decisions that apply to one item version:
+**Precedence** (`resolve`, deterministic; `pdi-association-v2`). Proposals
+never decide anything. Among the live, unrevoked decisions that apply to one
+item version:
 
-1. the decider: `owner` > `operator` > `rule`;
-2. a decision recorded for the subject project itself beats one derived from
-   another project's record that lists the subject in `other_projects`;
+1. the subject project's *own* decisions (any decider) beat every record
+   *inherited* from another project's `other_projects` list: an inherited
+   record applies only when the subject has no own decision that applies
+   (WP-PDI-14 corrective cycle 1, so another project's chain can never
+   overturn the subject's ruling or raise its authority);
+2. the decider: `owner` > `operator` > `rule`;
 3. the most specific scope: `version` > `item` > `path_rule`;
 4. among path rules, the longest prefix;
 5. the latest `decided_at`, then the smallest record id.
+
+An inherited result names its source (`Effective.via_project`); the subject's
+status counts inherited records and its history lists them, marked.
 
 **Serving** (`Effective`). `unrelated` is never served for the subject project
 (a policy exclusion, counted, never an error). `related`,
@@ -119,7 +126,7 @@ __all__ = [
 ]
 
 #: Named by every answer the policy shaped (`association_policy.version`).
-POLICY_VERSION: Final = "pdi-association-v1"
+POLICY_VERSION: Final = "pdi-association-v2"
 #: The decisions file's schema (`load_import`).
 IMPORT_SCHEMA: Final = "pdi-association-decisions-v1"
 MAX_BASIS: Final = 16
@@ -534,8 +541,8 @@ def resolve(
         klass, authority, direct = found
         prefix = len((record.target.path_prefix or "").strip("/"))
         key = (
-            _DECIDER_RANK[record.decided_by],
             0 if direct else 1,
+            _DECIDER_RANK[record.decided_by],
             _SCOPE_RANK[record.target.scope],
             -prefix,
             -record.decided_at.timestamp(),
@@ -561,23 +568,30 @@ def rank(effective: Effective) -> int:
     return _AUTHORITY_RANK[effective.authority] + (0 if effective.subject_evidence else 4)
 
 
-def same_decision(a: AssociationRecord, b: AssociationRecord) -> bool:
-    """Whether two records of one slot decide the same thing (import idempotency)."""
+def _canonical(record: AssociationRecord) -> tuple[object, ...]:
+    """What a record decides, with `other_projects` and `basis` in a fixed order."""
     return (
-        a.association_class,
-        a.authority,
-        a.authority_qualifier,
-        a.other_projects,
-        a.basis,
-        a.actor_id,
-    ) == (
-        b.association_class,
-        b.authority,
-        b.authority_qualifier,
-        b.other_projects,
-        b.basis,
-        b.actor_id,
+        record.association_class,
+        record.authority,
+        record.authority_qualifier,
+        tuple(
+            sorted(
+                (other.project_id, other.association_class.value, other.authority.value)
+                for other in record.other_projects
+            )
+        ),
+        tuple(sorted((ref.kind, ref.value) for ref in record.basis)),
+        record.actor_id,
     )
+
+
+def same_decision(a: AssociationRecord, b: AssociationRecord) -> bool:
+    """Whether two records of one slot decide the same thing (import idempotency).
+
+    The order of `other_projects` and `basis` does not matter: a reordered file
+    re-imports as `unchanged`.
+    """
+    return _canonical(a) == _canonical(b)
 
 
 # --- the decisions file ------------------------------------------------------------------

@@ -24,6 +24,7 @@ import json
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
+from dataclasses import replace
 
 from my_pa.application.errors import ApplicationError
 from my_pa.application.project_document_context import (
@@ -61,8 +62,27 @@ def _text(value: object) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _labels(hit: ObservedHit, found: object, *, presented: bool) -> ObservedHit:
+    """WP-PDI-14: the hit's association labels (`ObservedHit`'s association fields).
+
+    `presented`: the surface presents the hit as the project's evidence (a
+    controlling one is then presented as controlling).
+    """
+    block: Mapping[str, object] = found if isinstance(found, Mapping) else {}
+    authority = _text(block.get("authority"))
+    return replace(
+        hit,
+        association_class=_text(block.get("association_class")),
+        association_authority=authority,
+        association_label=_text(block.get("label")),
+        presented_as_controlling=presented
+        and authority == "controlling"
+        and block.get("evidence_role") == "subject",
+    )
+
+
 def _hit(hit: Mapping[str, object]) -> ObservedHit:
-    return ObservedHit(
+    observed = ObservedHit(
         drive_id=_text(hit.get("drive_id")) or "",
         item_id=_text(hit.get("item_id")) or "",
         source_etag=_text(hit.get("source_etag")),
@@ -71,13 +91,14 @@ def _hit(hit: Mapping[str, object]) -> ObservedHit:
         current_eligibility=_text(hit.get("current_eligibility")),
         authority=_text(hit.get("authority")),
     )
+    return _labels(observed, hit.get("association"), presented=False)
 
 
 def _context_hit(entry: Mapping[str, object]) -> ObservedHit:
     ref = entry.get("ref")
     ref = ref if isinstance(ref, Mapping) else {}
     passage = entry.get("content") == _PASSAGE
-    return ObservedHit(
+    observed = ObservedHit(
         drive_id=_text(ref.get("drive_id")) or "",
         item_id=_text(ref.get("item_id")) or "",
         source_etag=_text(ref.get("source_etag")),
@@ -86,6 +107,7 @@ def _context_hit(entry: Mapping[str, object]) -> ObservedHit:
         current_eligibility=_text(entry.get("current_eligibility")),
         authority=_text(entry.get("authority")),
     )
+    return _labels(observed, entry.get("association"), presented=True)
 
 
 def _size(payload: Mapping[str, object]) -> int:

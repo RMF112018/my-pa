@@ -560,6 +560,7 @@ TABLES_ABOVE: Final[frozenset[str]] = frozenset(
         "project_document_relations",
         "project_document_family_members",
         "project_document_relation_states",
+        "project_document_associations",
     }
 )
 

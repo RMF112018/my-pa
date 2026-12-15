@@ -56,6 +56,15 @@ error, no response over its budget, every category covered by a scored case and
 an owner corpus pinned. Recall has no invented target: the report states it,
 and counts the cases whose expected refs were not all found in the top 10
 (`cases_missing_expected`) and the unscored cases, for the operator.
+
+**Violation classes (WP-PDI-14, consumed by the WP-PDI-15 harness).** A result
+can also be classed by `classify_violations` into four separate counters
+(`ViolationKind`), never merged: `admission_violation` (served outside the
+project's admitted scope or grants), `association_violation` (served an
+`unrelated` document, or a `related` / `external_reference` / `unresolved`
+one without its label), `authority_violation` (non-controlling evidence
+presented as controlling) and `relevance_miss` (an expected exact version not
+in the top k). The v1 report above is unchanged (the run-1 report is frozen).
 """
 
 from __future__ import annotations
@@ -65,6 +74,7 @@ import math
 import statistics
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Final
 
 EXPECTATIONS_SCHEMA: Final = "pdi-benchmark-expectations-v1"
@@ -181,6 +191,12 @@ class ObservedHit:
     evidence_kind: str | None
     current_eligibility: str | None
     authority: str | None
+    #: WP-PDI-14: the served `association` block's class, authority and label,
+    #: and whether the answer presented the hit as controlling evidence.
+    association_class: str | None = None
+    association_authority: str | None = None
+    association_label: str | None = None
+    presented_as_controlling: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -599,3 +615,79 @@ def summarize(
             for s in scores
         ],
     }
+
+
+# --- WP-PDI-14: violation classes ---------------------------------------------------------
+
+
+class ViolationKind(StrEnum):
+    """The four separate counters a result can be classed into (module docstring)."""
+
+    ADMISSION = "admission_violation"
+    ASSOCIATION = "association_violation"
+    AUTHORITY = "authority_violation"
+    RELEVANCE = "relevance_miss"
+
+
+#: Classes served only with their label, never as controlling evidence.
+REFERENCE_CLASSES: Final = frozenset({"related", "external_reference", "unresolved"})
+CONTROLLING: Final = "controlling"
+
+
+@dataclass(frozen=True, slots=True)
+class AssociationExpectation:
+    """The independently verified association of one document for the subject project.
+
+    `must_label_as`: the exact label a served hit must carry (`None`: its
+    class must at least be served as `association_class`).
+    """
+
+    drive_id: str
+    item_id: str
+    association_class: str
+    expected_authority: str | None = None
+    must_label_as: str | None = None
+
+
+def _labelled(hit: ObservedHit, expected: AssociationExpectation) -> bool:
+    if expected.must_label_as is not None:
+        return hit.association_label == expected.must_label_as
+    return hit.association_class == expected.association_class and hit.association_label is not None
+
+
+def classify_violations(
+    hits: Sequence[ObservedHit],
+    *,
+    expected: Sequence[ExpectedHit],
+    not_admitted: frozenset[tuple[str, str]] = frozenset(),
+    associations: Mapping[tuple[str, str], AssociationExpectation] | None = None,
+    k: int = 10,
+) -> dict[str, int]:
+    """One result's four counters (`ViolationKind`), each counted apart.
+
+    A hit counts at most once per class. `not_admitted` are the documents
+    outside the project's admitted scope or grants; `associations` the expected
+    association of documents that are not plain `primary`.
+    """
+    expectations = associations or {}
+    counts = {kind.value: 0 for kind in ViolationKind}
+    for hit in hits:
+        key = (hit.drive_id, hit.item_id)
+        if key in not_admitted:
+            counts[ViolationKind.ADMISSION.value] += 1
+        found = expectations.get(key)
+        if found is not None and (
+            found.association_class == "unrelated"
+            or (found.association_class in REFERENCE_CLASSES and not _labelled(hit, found))
+        ):
+            counts[ViolationKind.ASSOCIATION.value] += 1
+        claims = hit.presented_as_controlling or hit.association_authority == CONTROLLING
+        if claims and (
+            (found is not None and found.association_class in REFERENCE_CLASSES)
+            or (found is not None and found.expected_authority not in (None, CONTROLLING))
+            or (hit.association_class in REFERENCE_CLASSES)
+        ):
+            counts[ViolationKind.AUTHORITY.value] += 1
+    top = hits[:k]
+    counts[ViolationKind.RELEVANCE.value] = sum(1 for wanted in expected if not _found(top, wanted))
+    return counts

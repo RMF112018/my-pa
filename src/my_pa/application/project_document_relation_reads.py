@@ -173,12 +173,21 @@ class RelationPages:
         project_id: str,
         content_enabled: bool,
         native: NativeAccess | None,
+        hidden: Callable[[str, str, str | None], bool] | None = None,
     ) -> None:
         self._repository = repository
         self._principal = principal_id
         self._project = project_id
         self._content = content_enabled
         self._native = native
+        # WP-PDI-14 cc1 (F2): the association policy's `hides`. A hidden
+        # (`unrelated`) document version is treated exactly like a withheld
+        # one: no row, member, endpoint, summary count, revision label,
+        # conflict or family id is computed from it.
+        self._hidden = hidden
+
+    def _is_hidden(self, drive_id: str, item_id: str, version: str | None) -> bool:
+        return self._hidden is not None and self._hidden(drive_id, item_id, version)
 
     def readiness(self) -> tuple[str, dict[str, object]]:
         state = self._repository.relation_state(self._principal, self._project)
@@ -252,6 +261,8 @@ class RelationPages:
             return ""
         if kind is EndpointKind.DOCUMENT:
             if (endpoint.drive_id or "", endpoint.item_id or "") in facts.withheld:
+                return None
+            if self._is_hidden(endpoint.drive_id or "", endpoint.item_id or "", endpoint.version):
                 return None
             return "" if self._document_current(facts, endpoint) else "endpoint_version_changed"
         if facts.citations.get(endpoint.record_id or "") is None:
@@ -460,17 +471,61 @@ class RelationPages:
             # family id discloses nothing.
             if not repository.family_keys(
                 self._principal, self._project, [family_id], content=self._content
-            ):
+            ) or not self._has_visible_member(family_id):
                 raise NotFoundError(SafeDetail.FAMILY_ID)
             return [family_id]
         found = repository.family_ids_of_item(
             self._principal, self._project, drive_id or "", item_id or "", content=self._content
         )
+        if self._hidden is not None:
+            found = [fid for fid in found if self._has_visible_member(fid)]
         return found[:MAX_FAMILIES]
+
+    def _has_visible_member(self, family_id: str) -> bool:
+        """Whether any member of `family_id` (any status) is neither withheld nor hidden.
+
+        Without an association policy the stored keys' guard already decided
+        it. A scan that reaches `MAX_SCAN_ROWS` without a visible member answers
+        `False`: unknown, never disclosed.
+        """
+        if self._hidden is None:
+            return True
+        statuses = [*_LIVE, RelationStatus.REJECTED.value, RelationStatus.STALE.value]
+        position: tuple[str, int, str, str, str] | None = None
+        scanned = 0
+        while scanned < MAX_SCAN_ROWS:
+            rows = self._repository.member_page(
+                self._principal,
+                self._project,
+                [family_id],
+                statuses=statuses,
+                content=self._content,
+                after=position,
+                limit=ROW_BATCH,
+            )
+            if not rows:
+                return False
+            scanned += len(rows)
+            facts = self._member_facts([member for _, member in rows])
+            for rank, member in rows:
+                if self._member_state(facts, member) is not None:
+                    return True
+                position = (
+                    member.family_id,
+                    rank,
+                    member.drive_id,
+                    member.item_id,
+                    member.source_etag,
+                )
+            if len(rows) < ROW_BATCH:
+                return False
+        return False
 
     def _member_state(self, facts: _Facts, member: StoredMember) -> tuple[str, str] | None:
         key = (member.drive_id, member.item_id)
         if key in facts.withheld:
+            return None
+        if self._is_hidden(member.drive_id, member.item_id, member.source_etag):
             return None
         endpoint = Endpoint(
             kind=EndpointKind.DOCUMENT,
@@ -512,7 +567,11 @@ class RelationPages:
             limit=SUMMARY_MEMBERS + 1,
         )
         members = [member for _, member in rows[:SUMMARY_MEMBERS]]
-        facts = self._member_facts(members)
+        facts = self._member_facts([member for _, member in rows])
+        # Truncated only by a member the caller may see (a hidden one is not counted).
+        truncated = any(
+            self._member_state(facts, member) is not None for _, member in rows[SUMMARY_MEMBERS:]
+        )
         current: list[StoredMember] = []
         for member in members:
             state = self._member_state(facts, member)
@@ -545,7 +604,7 @@ class RelationPages:
             "family_id": family_id,
             "key": {"kind": key[0], "value": key[1]},
             "current_members": len(current),
-            "members_truncated": len(rows) > SUMMARY_MEMBERS,
+            "members_truncated": truncated,
             "revision_labels": ordered if ordered is not None else labels,
             "revision_order": "label_order"
             if ordered is not None and len(labels) > 1
@@ -569,6 +628,7 @@ class RelationPages:
         keys = self._repository.family_keys(
             self._principal, self._project, family_ids, content=self._content
         )
+        # `family_ids` already kept only families with a visible member.
         families = [self._summary(fid, keys[fid]) for fid in family_ids if fid in keys]
         statuses = [*_LIVE, RelationStatus.REJECTED.value]
         if include_history:

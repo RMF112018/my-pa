@@ -807,6 +807,8 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
             "project_document_relation_states",
         }
     ),
+    # WP-PDI-14: the append-only project association and authority records.
+    "9c4e2a7f1b3d": frozenset({"project_document_associations"}),
 }
 
 #: The union of the two lists above. Stated as a name because two tests compare

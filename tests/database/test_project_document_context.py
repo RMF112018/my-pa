@@ -40,6 +40,7 @@ from my_pa.domain.capture.submission import CaptureTransport
 from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.identity.operation import Capability, permitted_purposes
 from my_pa.domain.identity.principal import Principal, PrincipalKind
+from my_pa.domain.project_documents.association import AssociationClass, Authority
 from my_pa.domain.project_documents.context_evidence import EvidenceBudget
 from my_pa.domain.source.registry import issue_identifier
 from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceStore
@@ -62,6 +63,7 @@ from my_pa.infrastructure.persistence.unit_of_work import SqlAlchemyUnitOfWork
 from tests.conftest import DEFAULT_LIMITS
 from tests.contract.test_transport_parity import document
 from tests.database.test_embedding_chunks import MODEL, FakeModel
+from tests.database.test_project_document_associations import _decide
 from tests.database.test_project_document_reads import (
     CONTENT,
     ENRICHED,
@@ -491,10 +493,19 @@ def test_meeting_prep_selects_versioned_evidence_and_flags_changes(surfaces: Sur
     }
     stored = surfaces.ok("prep.run.submit", run)
     (evidence,) = stored["run"]["items"][0]["evidence"]
-    assert evidence == current
+    # WP-PDI-14 cc1 (F7): the cited version's association is recorded with it.
+    recorded = dict(
+        current,
+        association_class="primary",
+        authority="supporting",
+        evidence_role="subject",
+        downgraded_to_reference=False,
+        controlling=False,
+    )
+    assert evidence == recorded
     with scene.engine.connect() as connection:
         (row,) = connection.execute(select(prep_items.c.evidence)).all()
-    assert row.evidence == [current]
+    assert row.evidence == [recorded]
     stale = dict(current, source_etag="etag-p1")
     assert surfaces.refused(
         "prep.run.submit", dict(run, items=[dict(run["items"][0], evidence=[stale])])
@@ -766,3 +777,41 @@ def test_a_failed_document_read_keeps_the_rest_of_prepare_and_the_plan(
     assert plan["project_documents"]["state"] == plan_state
     assert plan["project_documents"]["evidence"] == []
     assert plan["meeting"]["meeting_id"] == meeting
+
+
+# --- WP-PDI-14 corrective cycle 1 (F7) --------------------------------------------------------
+
+
+def test_a_prep_run_records_each_documents_role_and_never_reference_as_controlling(
+    surfaces: Surfaces,
+) -> None:
+    """F7: the stored run carries each cited version's association; reference is never
+    controlling; an `unrelated` version is `not_found` like any unknown one."""
+    scene = surfaces.scene
+    meeting = surfaces.meeting("Switchgear")
+    _decide(scene, "P-1", AssociationClass.EXTERNAL_REFERENCE, Authority.REFERENCE_ONLY)
+    _decide(scene, "E-1", AssociationClass.PRIMARY, Authority.CONTROLLING)
+    stored = surfaces.ok(
+        "prep.run.submit",
+        _run(meeting, _ref(scene, "P-1", "etag-p1"), _ref(scene, "E-1", "etag-e1")),
+    )
+    by_item = {entry["item_id"]: entry for entry in stored["run"]["items"][0]["evidence"]}
+    assert by_item["P-1"]["evidence_role"] == "reference"
+    assert by_item["P-1"]["association_class"] == "external_reference"
+    assert by_item["P-1"]["controlling"] is False
+    assert by_item["E-1"]["evidence_role"] == "subject" and by_item["E-1"]["controlling"] is True
+    # Subject class below supporting: recorded as reference, flagged as downgraded.
+    _decide(scene, "P-1", AssociationClass.PRIMARY, Authority.REFERENCE_ONLY)
+    again = surfaces.ok(
+        "prep.run.submit", _run(meeting, _ref(scene, "P-1", "etag-p1"), title="Panel")
+    )
+    (p1,) = again["run"]["items"][0]["evidence"]
+    assert (p1["evidence_role"], p1["downgraded_to_reference"], p1["controlling"]) == (
+        "reference",
+        True,
+        False,
+    )
+    _decide(scene, "P-1", AssociationClass.UNRELATED, Authority.NONE)
+    assert surfaces.refused(
+        "prep.run.submit", _run(meeting, _ref(scene, "P-1", "etag-p1"), title="Panel 2")
+    ) == ("not_found", ["evidence_id"])

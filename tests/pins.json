@@ -187,13 +187,13 @@
   },
   "census": {
     "architecture": 13205,
-    "database": 9108,
+    "database": 9121,
     "evaluation": 58,
-    "fast_collected": 71520,
+    "fast_collected": 71522,
     "fast_skipped": 138,
     "mypy_files": 1090,
     "src_modules": 846,
-    "test_modules": 1385
+    "test_modules": 1386
   },
   "chatllm": {
     "classes": {

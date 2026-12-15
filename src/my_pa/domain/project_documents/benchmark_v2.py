@@ -66,12 +66,13 @@ evidence) under an owner-verified corpus (`amendment_owner_verifier_required`,
 only tighten: `limit` never decreases, `max_response_chars` never increases
 (`amendment_loosens_bound`).
 
-A `stale` ref turned association keeps its version requirement: the
-association names the superseded version (`never_current_etag`,
-`amendment_drops_version_requirement`), which is then never served as current
-nor as controlling. An owner decision names the documents it covers
-(`amendment_owner_decision_uncovered`) and its evidence must be supplied by hash
-(`amendment_owner_evidence_unverified`). `validate_amendment` returns each
+A `stale` ref turned association keeps v1's per-document rule
+(`never_current`, `amendment_drops_version_requirement`): no version of the
+document is served as current or as controlling, except the `current_etag` only
+an owner decision may name; `never_current_etag` only adds a version. An owner
+decision names the documents it covers (`amendment_owner_decision_uncovered`)
+and its evidence must be supplied, matched by base name and hash
+(`amendment_owner_evidence_unverified`, `evidence_of`). `validate_amendment` returns each
 changed case's recall-denominator change, which the report shows.
 
 **Scoring** (`score_run`, `summarize_v2`): per run (one case in one mode),
@@ -97,6 +98,7 @@ import re
 import statistics
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from pathlib import PurePosixPath
 from typing import Final
 
 from my_pa.domain.project_documents.benchmark import (
@@ -242,6 +244,8 @@ _ASSOCIATION_KEYS: Final = frozenset(
         "authority",
         "must_label_as",
         "never_current_etag",
+        "never_current",
+        "current_etag",
     }
 )
 _REGRESSION_KEYS: Final = frozenset({"kind", "polarity"})
@@ -288,6 +292,17 @@ class OwnerDecision:
     #: The documents `(drive_id, item_id)` this decision covers (one decision per
     #: document it names; a reclassified document it does not name is refused).
     documents: tuple[tuple[str, str], ...] = ()
+
+
+#: An evidence file as the harness matches it: its base name and its SHA-256.
+type Evidence = tuple[str, str]
+
+
+def evidence_of(decision: OwnerDecision) -> Evidence:
+    """What a decision's evidence must match: the base name of its `path` (POSIX
+    separators) and its `sha256`. A file of the same bytes under another name, or
+    the same name with other bytes, does not verify it."""
+    return PurePosixPath(decision.path).name, decision.sha256
 
 
 @dataclass(frozen=True, slots=True)
@@ -364,8 +379,18 @@ def _association(value: object) -> AssociationExpectation:
     authority = raw.get("authority")
     label = raw.get("must_label_as")
     stale = raw.get("never_current_etag")
-    if stale is not None and expect == MUST_NOT_SERVE:
+    never_current = raw.get("never_current", False)
+    current = raw.get("current_etag")
+    if not isinstance(never_current, bool):
+        raise BenchmarkFormatError("association_invalid")
+    if (stale is not None or current is not None) and not never_current:
+        # An explicit version only adds to (or, for the owner, names the exception
+        # in) the per-document stale rule; it never stands alone.
+        raise BenchmarkFormatError("association_invalid")
+    if never_current and expect == MUST_NOT_SERVE:
         raise BenchmarkFormatError("association_invalid")  # never served covers it
+    if current is not None and current == stale:
+        raise BenchmarkFormatError("association_conflict")
     if expect == EXPECTED_ASSOCIATION:
         klass = _choice(klass, CLASSES, "association_invalid")
         authority = _choice(authority, AUTHORITIES, "association_invalid")
@@ -385,6 +410,8 @@ def _association(value: object) -> AssociationExpectation:
         never_current_etag=None
         if stale is None
         else _text(stale, "association_invalid", limit=256),
+        never_current=never_current,
+        current_etag=None if current is None else _text(current, "association_invalid", limit=256),
     )
 
 
@@ -456,8 +483,12 @@ def _key_case(value: object) -> KeyCase:
     forbidden = {(f.drive_id, f.item_id) for f in base.forbidden}
     if len(set(documents)) != len(documents) or forbidden & set(documents):
         raise BenchmarkFormatError("association_conflict")
-    expected_etags = {(e.drive_id, e.item_id, e.source_etag) for e in base.expected}
-    if any((a.drive_id, a.item_id, a.never_current_etag) in expected_etags for a in associations):
+    exempt = {(a.drive_id, a.item_id): a.current_etag for a in associations if a.never_current}
+    if any(
+        (e.drive_id, e.item_id) in exempt and e.source_etag != exempt[(e.drive_id, e.item_id)]
+        for e in base.expected
+    ):
+        # Under the stale rule only the owner-named current version may be expected.
         raise BenchmarkFormatError("association_conflict")  # one version, both ways
     regression = value.get("regression")
     return KeyCase(
@@ -727,13 +758,13 @@ def _check_requirements(parent: KeyCase, child: KeyCase, change: Change | None) 
             continue
         if replacement is None:
             raise AmendmentError("amendment_weakens_requirement")
-        if (
-            banned.reason == STALE
-            and replacement.expect != MUST_NOT_SERVE
-            and (replacement.never_current_etag is None)
-        ):
-            # The stale version stays never-current: the replacement must name it.
-            raise AmendmentError("amendment_drops_version_requirement")
+        if banned.reason == STALE and replacement.expect != MUST_NOT_SERVE:
+            # v1's per-document stale rule stays: no version served as current, but
+            # the one the owner names as the corpus's current version.
+            if not replacement.never_current:
+                raise AmendmentError("amendment_drops_version_requirement")
+            if replacement.current_etag is not None and not owner:
+                raise AmendmentError("amendment_drops_version_requirement")
         if not _non_controlling(replacement) and not (
             owner and replacement.expect == EXPECTED_ASSOCIATION
         ):
@@ -744,10 +775,11 @@ def _check_requirements(parent: KeyCase, child: KeyCase, change: Change | None) 
         doc = _doc(before)
         after = associations.get(doc)
         if (
-            before.never_current_etag is not None
+            before.never_current
             and after is not None
             and after.expect != MUST_NOT_SERVE
-            and after.never_current_etag != before.never_current_etag
+            and (after.never_current, after.never_current_etag, after.current_etag)
+            != (True, before.never_current_etag, before.current_etag)
         ):
             raise AmendmentError("amendment_drops_version_requirement")
         if before.expect == MUST_NOT_SERVE:
@@ -766,12 +798,13 @@ def _check_requirements(parent: KeyCase, child: KeyCase, change: Change | None) 
 
 
 def validate_amendment(
-    child: Key, parent_data: bytes | None, owner_evidence: Collection[str] = ()
+    child: Key, parent_data: bytes | None, owner_evidence: Collection[Evidence] = ()
 ) -> dict[str, dict[str, int]]:
     """Refuse an amending key that does not chain to `parent_data` honestly.
 
-    `owner_evidence`: the SHA-256 of every evidence file the operator supplied;
-    each `owner_reclassified` decision must name one of them. Returns, per
+    `owner_evidence`: `(basename, sha256)` of every evidence file the operator
+    supplied; each `owner_reclassified` decision must name one of them: the base
+    name of its `path` and its `sha256` (`evidence_of`). Returns, per
     changed existing case, the expected refs the amendment took out of and put
     into the recall denominator. A key without `amends` passes (nothing to
     validate). Codes: `AMENDMENT_REFUSALS`.
@@ -797,7 +830,7 @@ def validate_amendment(
         raise AmendmentError("amendment_owner_verifier_required")
     supplied = frozenset(owner_evidence)
     for entry in amendment.changes:
-        if entry.owner_decision is not None and entry.owner_decision.sha256 not in supplied:
+        if entry.owner_decision is not None and evidence_of(entry.owner_decision) not in supplied:
             raise AmendmentError("amendment_owner_evidence_unverified")
     before = {case.case_id: case for case in parent.cases}
     after = {case.case_id: case for case in child.cases}
@@ -1008,12 +1041,15 @@ def score_run(key_case: KeyCase, mode: str, seen: Observation, *, amended: str |
     )
     # A reclassified stale ref keeps its version requirement: its superseded version
     # served as current is a version error, and claiming control is an authority breach.
-    superseded = {
-        (a.drive_id, a.item_id, a.never_current_etag)
-        for a in key_case.associations
-        if a.never_current_etag is not None
+    # Per document, as v1: every version but the owner-named current one.
+    exempt = {
+        (a.drive_id, a.item_id): a.current_etag for a in key_case.associations if a.never_current
     }
-    stale_versions = [h for h in combined if (h.drive_id, h.item_id, h.source_etag) in superseded]
+    stale_versions = [
+        h
+        for h in combined
+        if (h.drive_id, h.item_id) in exempt and h.source_etag != exempt[(h.drive_id, h.item_id)]
+    ]
     stale_current = frozenset(
         (h.drive_id, h.item_id) for h in stale_versions if h.current_eligibility == CURRENT
     )
@@ -1226,7 +1262,7 @@ def summarize_v2(
     served_publications: Mapping[str, str | None],
     *,
     denominator: Mapping[str, Mapping[str, int]] | None = None,
-    owner_evidence: Collection[str] = (),
+    owner_evidence: Collection[Evidence] = (),
 ) -> dict[str, object]:
     """The v2 report: per run, per mode, per category, per regression kind, totals, gates.
 
@@ -1319,7 +1355,7 @@ def summarize_v2(
                             {"drive_id": d, "item_id": i} for d, i in c.owner_decision.documents
                         ],
                     },
-                    "evidence_verified": c.owner_decision.sha256 in verified,
+                    "evidence_verified": evidence_of(c.owner_decision) in verified,
                 }
                 for c in amendment.changes
                 if c.owner_decision is not None
@@ -1408,11 +1444,13 @@ __all__ = [
     "Amendment",
     "AmendmentError",
     "Change",
+    "Evidence",
     "Key",
     "KeyCase",
     "OwnerDecision",
     "Regression",
     "RunScore",
+    "evidence_of",
     "freeze",
     "load_key",
     "percentile",

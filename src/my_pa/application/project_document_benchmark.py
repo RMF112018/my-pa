@@ -56,7 +56,7 @@ from my_pa.domain.project_documents.benchmark import (
     score_case,
     summarize,
 )
-from my_pa.domain.project_documents.benchmark_v2 import Key, score_run, summarize_v2
+from my_pa.domain.project_documents.benchmark_v2 import Evidence, Key, score_run, summarize_v2
 from my_pa.domain.project_documents.context_evidence import EvidenceBudget
 from my_pa.domain.project_documents.reads import SearchMode
 
@@ -313,7 +313,7 @@ def run_benchmark_v2(
     clock: Callable[[], float] = time.perf_counter,
     semantics: QuerySemantics | None = None,
     denominator: Mapping[str, Mapping[str, int]] | None = None,
-    owner_evidence: Collection[str] = (),
+    owner_evidence: Collection[Evidence] = (),
 ) -> dict[str, object]:
     """Every case once per mode, scored (`benchmark_v2.summarize_v2`).
 

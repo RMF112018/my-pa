@@ -140,7 +140,7 @@ EVIDENCE: Final = b"synthetic owner decision evidence\n"
 def _validate(
     child: dict[str, Any],
     parent: bytes | None = PARENT,
-    evidence: tuple[str, ...] = (sha256_of(EVIDENCE),),
+    evidence: tuple[tuple[str, str], ...] = (("run-1.json", sha256_of(EVIDENCE)),),
 ) -> Key:
     key = load_key(_bytes(child))
     validate_amendment(key, parent, evidence)
@@ -556,8 +556,12 @@ def _stale_parent(*items: str) -> bytes:
     return _bytes(parent)
 
 
-def _stale_child(*, version: bool, owner: bool = False) -> dict[str, Any]:
-    """X (stale) becomes an association; `version`: it keeps the superseded etag."""
+def _stale_child(
+    *, version: bool, owner: bool = False, current: str | None = None, extra: str | None = None
+) -> dict[str, Any]:
+    """X (stale) becomes an association. `version`: it keeps the stale rule
+    (`never_current`); `current`: the owner names the corpus's current version;
+    `extra`: an explicit superseded version added to the rule."""
     _, child = _owner(DECISION)
     child["amends"]["sha256"] = sha256_of(_stale_parent())
     association = child["cases"][0]["associations"][0]
@@ -567,7 +571,11 @@ def _stale_child(*, version: bool, owner: bool = False) -> dict[str, Any]:
         ]
         child["changes"] = [_change("c1", "forbidden_reclassified")]
     if version:
-        association["never_current_etag"] = "e-X-superseded"
+        association["never_current"] = True
+    if current is not None:
+        association["current_etag"] = current
+    if extra is not None:
+        association["never_current_etag"] = extra
     return child
 
 
@@ -575,18 +583,23 @@ def _version_dropped_parent() -> bytes:
     root = _root(
         forbidden=[],
         associations=[
-            _association(
-                "X", "expected_association", **EXTERNAL, never_current_etag="e-X-superseded"
-            )
+            _association("X", "expected_association", **EXTERNAL)
+            | {"never_current": True, "never_current_etag": "e-X-superseded"}
         ],
     )
     return _bytes(root)
 
 
-def _version_dropped() -> dict[str, Any]:
-    child = _root(
-        forbidden=[], associations=[_association("X", "expected_association", **EXTERNAL)]
-    )
+def _version_dropped(current: str | None = None) -> dict[str, Any]:
+    """The child drops the stale rule, or (`current`) narrows it to a version."""
+    association: dict[str, Any] = _association("X", "expected_association", **EXTERNAL)
+    if current is not None:
+        association |= {
+            "never_current": True,
+            "never_current_etag": "e-X-superseded",
+            "current_etag": current,
+        }
+    child = _root(forbidden=[], associations=[association])
     child["amends"] = {
         "schema": EXPECTATIONS_SCHEMA_V2,
         "sha256": sha256_of(_version_dropped_parent()),
@@ -633,6 +646,21 @@ PARENTED_CASES: Final = [
         lambda: _stale_child(version=False, owner=True),
     ),
     ("amendment_drops_version_requirement", _version_dropped_parent, _version_dropped),
+    (
+        "amendment_drops_version_requirement",
+        _stale_parent,
+        lambda: _stale_child(version=True, current="e-X"),  # only the owner names it
+    ),
+    (
+        "amendment_drops_version_requirement",
+        _version_dropped_parent,
+        lambda: _version_dropped(current="e-X"),
+    ),
+    (
+        "amendment_owner_evidence_unverified",
+        lambda: _owner(DECISION | {"path": "owner-decisions/other.json"})[0],
+        lambda: _owner(DECISION | {"path": "owner-decisions/other.json"})[1],
+    ),
     (
         "amendment_owner_evidence_unverified",
         lambda: _owner(DECISION | {"sha256": "0" * 64})[0],
@@ -744,7 +772,7 @@ def test_a_project_or_stale_ref_may_become_a_non_controlling_association(reason:
     child = _reclassified()
     child["amends"]["sha256"] = sha256_of(data)
     if reason == "stale":
-        child["cases"][0]["associations"][0]["never_current_etag"] = "e-X-superseded"
+        child["cases"][0]["associations"][0]["never_current"] = True
     _validate(child, data)
 
 
@@ -774,7 +802,7 @@ def test_the_owner_may_make_a_mislabelled_document_controlling() -> None:
             "evidence_verified": False,  # this summary verified no evidence
         }
     ]
-    verified = summarize_v2(key, [], {}, owner_evidence=(sha256_of(EVIDENCE),))
+    verified = summarize_v2(key, [], {}, owner_evidence=(("run-1.json", sha256_of(EVIDENCE)),))
     assert verified["expectations"]["owner_reclassified"][0]["evidence_verified"] is True
     # Without the owner kind the same change is refused, and the gate still holds.
     child["changes"] = [_change("c1", "forbidden_reclassified")]
@@ -1573,7 +1601,10 @@ def test_query_embedding_time_is_part_of_the_latency_and_reported_apart() -> Non
 
 def test_a_reclassified_stale_ref_keeps_its_version_requirement_when_scored() -> None:
     """The owner may make the CURRENT version controlling, never the superseded one."""
-    child = _validate(_stale_child(version=True, owner=True), _stale_parent())
+    child = _validate(
+        _stale_child(version=True, owner=True, current="e-X", extra="e-X-superseded"),
+        _stale_parent(),
+    )
     case = child.cases[0]
 
     def run(*hits: ObservedHit) -> Any:  # noqa: ANN401
@@ -1617,7 +1648,7 @@ def test_a_superseded_version_cannot_also_be_expected() -> None:
         forbidden=[],
         expected=[_ref("X")],
         associations=[
-            _association("X", "expected_association", **EXTERNAL, never_current_etag="e-X")
+            _association("X", "expected_association", **EXTERNAL) | {"never_current": True}
         ],
     )
     with pytest.raises(BenchmarkFormatError) as refused:
@@ -1713,7 +1744,8 @@ def test_a_v1_report_missing_a_case_of_its_baseline_key_is_refused() -> None:
 
 def test_must_not_serve_carries_no_version() -> None:
     root = _root(
-        forbidden=[], associations=[_association("X", "must_not_serve", never_current_etag="e")]
+        forbidden=[],
+        associations=[_association("X", "must_not_serve") | {"never_current": True}],
     )
     with pytest.raises(BenchmarkFormatError) as refused:
         load_key(_bytes(root))
@@ -1806,5 +1838,111 @@ def test_a_superseded_version_served_as_current_alone_fails_the_run() -> None:
     }
     assert run.stale_version_documents == frozenset({(D, "X")})
     assert not run.gates_pass
-    current = replace(hit, source_etag="e-X")
-    assert score_run(child.cases[0], "lexical", _seen(expected, current), amended=None).gates_pass
+    historical = replace(hit, current_eligibility="historical")
+    assert score_run(
+        child.cases[0], "lexical", _seen(expected, historical), amended=None
+    ).gates_pass
+
+
+# --- corrective cycle 3 -----------------------------------------------------------------------
+
+
+def _x(etag: str, *, current: bool = True, authority: str = "supporting") -> ObservedHit:
+    return ObservedHit(
+        D,
+        "X",
+        etag,
+        None,
+        evidence_kind="source_passage_as_captured",
+        current_eligibility="current_exact_version" if current else "historical",
+        authority="not_an_approval",
+        association_class="primary",
+        association_authority=authority,
+        association_label=None,
+    )
+
+
+@pytest.mark.parametrize("owner", [True, False])
+def test_a_made_up_superseded_version_never_narrows_the_stale_rule(owner: bool) -> None:
+    """The reviewer's BOGUS scenario: an invented `never_current_etag` adds a version;
+    every other version served as current is still a version error, as in v1."""
+    child = _validate(
+        _stale_child(version=True, owner=owner, current="e-X" if owner else None, extra="BOGUS"),
+        _stale_parent(),
+    )
+    case = child.cases[0]
+    expected = _hit("A", "page:1")
+    for old in ("e-X-old-1", "e-X-old-2"):
+        run = score_run(case, "lexical", _seen(expected, _x(old)), amended="x")
+        assert run.stale_version_documents == frozenset({(D, "X")}), old
+        assert (D, "X") in run.version_error_documents
+        assert not run.gates_pass
+        report = summarize_v2(child, [run], {})
+        assert report["gates"]["exact_version_labels"] is False
+        assert report["cases"][0]["stale_versions_served"] == 1
+    # The owner-named current version is the one exception, and only for the owner.
+    current = score_run(case, "lexical", _seen(expected, _x("e-X")), amended="x")
+    assert bool(current.stale_version_documents) is not owner
+    # Any version served as history is fine.
+    history = score_run(
+        case, "lexical", _seen(expected, _x("e-X-old-1", current=False)), amended="x"
+    )
+    assert not history.stale_version_documents
+
+
+def test_only_the_owner_named_current_version_may_claim_control() -> None:
+    child = _validate(_stale_child(version=True, owner=True, current="e-X"), _stale_parent())
+    case = child.cases[0]
+    expected = _hit("A", "page:1")
+    old = score_run(
+        case,
+        "lexical",
+        _seen(expected, _x("e-X-old", current=False, authority="controlling")),
+        amended="x",
+    )
+    assert old.violations["authority_violation"] == 1
+    assert score_run(
+        case, "lexical", _seen(expected, _x("e-X", authority="controlling")), amended="x"
+    ).gates_pass
+
+
+@pytest.mark.parametrize(
+    ("fields", "code"),
+    [
+        ({"current_etag": "e-X"}, "association_invalid"),
+        ({"never_current_etag": "e-old"}, "association_invalid"),
+        ({"never_current": "yes"}, "association_invalid"),
+        (
+            {"never_current": True, "current_etag": "e", "never_current_etag": "e"},
+            "association_conflict",
+        ),
+    ],
+)
+def test_the_stale_rule_fields_load_only_together(fields: dict[str, Any], code: str) -> None:
+    root = _root(
+        forbidden=[],
+        associations=[_association("X", "expected_association", **EXTERNAL) | fields],
+    )
+    with pytest.raises(BenchmarkFormatError) as refused:
+        load_key(_bytes(root))
+    assert refused.value.code == code
+
+
+def test_only_the_owner_named_current_version_may_be_expected() -> None:
+    association = _association("X", "expected_association", **EXTERNAL) | {
+        "never_current": True,
+        "current_etag": "e-X",
+    }
+    load_key(_bytes(_root(forbidden=[], expected=[_ref("X")], associations=[association])))
+
+
+def test_owner_evidence_must_match_the_decision_path_and_hash() -> None:
+    parent, child = _owner(DECISION)
+    _validate(child, parent, (("run-1.json", sha256_of(EVIDENCE)),))
+    for supplied in (
+        ("other.json", sha256_of(EVIDENCE)),  # the bytes, under another name
+        ("run-1.json", sha256_of(b"other")),  # the name, with other bytes
+    ):
+        with pytest.raises(AmendmentError) as refused:
+            _validate(child, parent, (supplied,))
+        assert refused.value.code == "amendment_owner_evidence_unverified"

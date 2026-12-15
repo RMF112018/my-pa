@@ -580,7 +580,7 @@ def test_the_cli_runs_an_owner_reclassification_only_with_its_evidence(
             "justification": "synthetic owner decision",
             "acceptance": "P-1 served labelled, never controlling",
             "owner_decision": {
-                "path": "decisions/p-1.txt",
+                "path": "decisions/owner-decision.txt",  # matched by base name and hash
                 "sha256": sha256_of(evidence.read_bytes()),
                 "documents": [{"drive_id": TEAM, "item_id": "P-1"}],
             },
@@ -591,6 +591,12 @@ def test_the_cli_runs_an_owner_reclassification_only_with_its_evidence(
     base = ["--project-id", scene.project_id, "--expected-database", database]
     amending = ["--expectations", str(child), "--parent-key", str(parent), *base]
     assert run(amending) == (
+        1,
+        {"refused": "amendment_invalid:amendment_owner_evidence_unverified"},
+    )
+    renamed = tmp_path / "renamed.txt"
+    renamed.write_bytes(evidence.read_bytes())  # the right bytes under another name
+    assert run([*amending, "--owner-evidence", str(renamed)]) == (
         1,
         {"refused": "amendment_invalid:amendment_owner_evidence_unverified"},
     )

@@ -1715,11 +1715,15 @@ The run-1 key and report are immutable. Never edit them; amend.
      those (or `another_project`) forbidden refs. Only `another_project` and
      `stale` refs may become a non-controlling association expectation.
    * `amendment_drops_version_requirement`: a `stale` ref becoming an
-     association must carry `"never_current_etag": "<the superseded eTag>"`
-     (and keep it in later amendments). The harness then counts that version
-     served as current as a version error, and claiming control with it as an
-     authority violation; the owner may make only the current version
-     controlling.
+     association must carry `"never_current": true`, which keeps v1's
+     per-document rule: any version of the document served as current is a
+     version error (`stale_versions_served`, `exact_version_labels`), and any
+     version claiming control is an authority violation. Only an
+     `owner_reclassified` change may add `"current_etag": "<the version the
+     corpus currently serves as current>"`, the one exception (it may then be
+     controlling). `"never_current_etag"` may only add an explicit superseded
+     version, never narrow the rule. Later amendments keep all three
+     unchanged.
    * `amendment_case_redefined`: `surface`, `query`, `category` or `modes` of
      an existing case changed (add a new case instead).
    * `amendment_loosens_bound`: `limit` decreased or `max_response_chars`
@@ -1731,8 +1735,10 @@ The run-1 key and report are immutable. Never edit them; amend.
      "item_id": ...}], "association_record_id": "asc_..." (optional)}`. Every
      document the case reclassifies must be named in `documents`
      (`amendment_owner_decision_uncovered`). Run with `--owner-evidence FILE`
-     (repeatable) for each evidence file; a decision whose SHA-256 matches no
-     supplied file is `amendment_owner_evidence_unverified`. The report and
+     (repeatable) for each evidence file. A supplied file verifies a decision
+     only when its base name equals the base name of `owner_decision.path` and
+     its SHA-256 equals `owner_decision.sha256`; otherwise
+     `amendment_owner_evidence_unverified`. The report and
      `--compare` (`owner_evidence`) say whether each decision was verified.
      Each decision is allowed only for a forbidden `another_project` or
      `stale` document replaced by an `expected_association` on the same

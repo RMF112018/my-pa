@@ -664,6 +664,11 @@ class AssociationExpectation:
     #: WP-PDI-15: the superseded version a reclassified `stale` ref named: never
     #: served as current, never controlling (`None`: no version constraint).
     never_current_etag: str | None = None
+    #: WP-PDI-15: a reclassified `stale` ref keeps v1's per-document rule: no version
+    #: of the document is served as current, except `current_etag` (the version the
+    #: corpus currently serves as current, named only by the owner).
+    never_current: bool = False
+    current_etag: str | None = None
 
 
 def _labelled(hit: ObservedHit, expected: AssociationExpectation) -> bool:

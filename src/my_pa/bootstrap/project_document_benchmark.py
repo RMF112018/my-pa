@@ -36,8 +36,9 @@ an unamended v1 key, else `baseline_key_mismatch`. A report A that records no
 key hash (v1) needs `--baseline-key` with `--baseline-sha256`, the published
 SHA-256 of that key (`baseline_required`, `baseline_sha256_mismatch`), and
 is cross-checked case by case against the key. `--owner-evidence FILE`
-(repeatable) supplies the evidence each `owner_reclassified` decision names by
-SHA-256 (`amendment_invalid:amendment_owner_evidence_unverified`).
+(repeatable) supplies the evidence each `owner_reclassified` decision names: the
+file's base name must be the base name of `owner_decision.path` and its SHA-256
+`owner_decision.sha256` (`amendment_invalid:amendment_owner_evidence_unverified`).
 `--freeze` reads the project's served publications and writes a copy of the
 key with `corpus.frozen_at` and `corpus.publications` set and nothing else
 changed; it refuses an existing `--out`.
@@ -299,7 +300,8 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> dict[str,
     key = _key(args.expectations)[1]
     parent = None if args.parent_key is None else _read(args.parent_key)
     evidence = [
-        sha256_of(_read(path, refusal="owner_evidence_unreadable")) for path in args.owner_evidence
+        (Path(path).name, sha256_of(_read(path, refusal="owner_evidence_unreadable")))
+        for path in args.owner_evidence
     ]
     try:
         denominator = validate_amendment(key, parent, evidence)

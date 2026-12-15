@@ -115,6 +115,8 @@ SCOPES: Final = (
                 "_SUFFIX_V",
                 "_LEAD_STOP",
                 "_LEAD_SPLIT",
+                "_LOWER_TO_ASCII",
+                "_ASCII_LOWER",
             }
         ),
     ),
@@ -177,7 +179,7 @@ SCOPES: Final = (
 #: The vocabulary's content (sha256 of its canonical JSON, `_vocabulary`). A
 #: change to the lexicon, the role cues or the query alternates updates this
 #: pin in the same reviewed diff.
-VOCABULARY_DIGEST: Final = "d2b5611913a7665c07be249f1f57e8c3d73c9fd9c35d902ab055ba91d6c88f50"
+VOCABULARY_DIGEST: Final = "47175566505fcb01b7bb181789e792c3deaeec3259ec5ae59d4dad0141b8564b"
 
 #: Identity fields a hard-coded boost or suppression would read.
 IDENTITY: Final = frozenset(
@@ -205,11 +207,16 @@ _RULE: Final = (
     "a generic token of the lexicon's or the revisions' own rules"
     " (plural s, CSI bound, revision word, form kind)"
 )
+_LOG: Final = "a logger name or a log format of counts and error types (no name, no path)"
+_UNICODE: Final = "a Unicode general category prefix (M: a combining mark)"
 #: cc2 RR-2: every string literal the scanned code may hold outside the pinned
 #: vocabulary, each with its justification. A literal not listed fails `string`.
 ALLOWED_STRINGS: Final[Mapping[str, str]] = {
     "": _SEPARATOR,
     " ": _SEPARATOR,
+    "M": _UNICODE,
+    "my_pa.pdi.reads": _LOG,
+    "pdi revision judgment degraded documents=%d errors=%s": _LOG,
     "&&": _SQL,
     "'    '": _SQL,
     "'./_-'": _SQL,
@@ -408,6 +415,10 @@ _STRING_METHODS: Final = frozenset(
 )
 
 
+#: Conversions between text and bytes: on a constant, the same constant (cc3 C2-4).
+_CODEC_METHODS: Final = frozenset({"decode", "encode"})
+
+
 def _docstrings(tree: ast.AST) -> set[int]:
     found: set[int] = set()
     for node in ast.walk(tree):
@@ -438,11 +449,20 @@ def _module_constants(tree: ast.Module) -> dict[str, ast.AST]:
     return found
 
 
+def _text(value: object) -> str | None:
+    """A string constant's value; a bytes constant's, decoded (cc3 C2-4)."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "backslashreplace")
+    return None
+
+
 def _strings(node: ast.AST) -> list[str]:
     return [
-        found.value
+        text
         for found in ast.walk(node)
-        if isinstance(found, ast.Constant) and isinstance(found.value, str)
+        if isinstance(found, ast.Constant) and (text := _text(found.value)) is not None
     ]
 
 
@@ -450,10 +470,12 @@ def fold(node: ast.AST) -> str | None:
     """The value of a constant string expression, or `None` (cc2 RR-2).
 
     `"a"`, `"a" + "b"`, `"%s" % "b"`, an f-string whose fields are constants,
-    `"sep".join(<constants>)`, and `.lower()`-style methods on a constant.
+    `"sep".join(<constants>)`, and `.lower()`-style methods on a constant. A
+    bytes literal is its decoded text, and `.decode()`/`.encode()` of a constant
+    is the constant (cc3 C2-4: `b"tower crane"`, `b"01AB".decode()`).
     """
     if isinstance(node, ast.Constant):
-        return node.value if isinstance(node.value, str) else None
+        return _text(node.value)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add | ast.Mod):
         left, right = fold(node.left), fold(node.right)
         if left is None or right is None:
@@ -473,6 +495,8 @@ def fold(node: ast.AST) -> str | None:
             return None
         if node.func.attr in _STRING_METHODS and not node.args:
             return str(getattr(receiver, node.func.attr)())
+        if node.func.attr in _CODEC_METHODS and all(fold(arg) is not None for arg in node.args):
+            return receiver
         if node.func.attr == "join" and len(node.args) == 1:
             items = node.args[0]
             if isinstance(items, ast.Tuple | ast.List):
@@ -491,7 +515,7 @@ def _string_expressions(root: ast.AST, skip: set[int]) -> Iterator[tuple[ast.AST
             continue
         value = (
             fold(node)
-            if not isinstance(node, ast.Constant) or isinstance(node.value, str)
+            if not isinstance(node, ast.Constant) or isinstance(node.value, str | bytes)
             else None
         )
         if value is not None:
@@ -923,6 +947,17 @@ _BYPASSES: Final = (
         'def f(hit):\n    return hit.item_name == "Geotech Report" + "." + "pdf"\n',
         {"string", "literal", "identity_comparison"},
     ),
+    # cc3 C2-4: bytes literals, and text decoded from them.
+    ('def f(text):\n    return b"tower crane" in text.encode()\n', {"string"}),
+    (
+        'def f(hit):\n    return hit.item_id == b"01ABCXYZ".decode()\n',
+        {"string", "identity_comparison"},
+    ),
+    (
+        'def f(hit):\n    return hit.item_name.encode() in {b"Geotech Final", b"Bid Tab"}\n',
+        {"string", "identity_comparison"},
+    ),
+    ('def f(name):\n    return name == b"M-2301".decode("ascii")\n', {"project_number"}),
 )
 
 

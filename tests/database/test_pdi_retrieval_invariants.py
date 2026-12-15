@@ -18,6 +18,8 @@ Everything is synthetic; the semantic model is the fake `ConceptModel`.
 
 from __future__ import annotations
 
+import random
+import string
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Final
@@ -437,7 +439,8 @@ def _drawings() -> tuple[Document, ...]:
         ),
         # Names that are not family members: keyed by a lead the family's
         # members can carry (`riser plan`, or `''` for a leading revision-like
-        # run or a non-ASCII name) and read as candidates, or keyed apart.
+        # run or a name holding U+0130) and read as candidates, or keyed apart
+        # (cc3 C2-3: `Revit`, `Review` and `Résumé` names have real leads).
         *(
             (Item(f"C-{n}", f"Team/Field/{name}", f"etag-c{n}"), (("page:1", "Site note."),))
             for n, name in enumerate(
@@ -446,6 +449,9 @@ def _drawings() -> tuple[Document, ...]:
                     "Revit export.pdf",
                     "Riser plan Rev 3.dwg",
                     "R\u00e9sum\u00e9.pdf",
+                    "Review comments.pdf",
+                    "\u0130stanbul.pdf",
+                    "Rev 4 riser.pdf",
                 )
             )
         ),
@@ -507,9 +513,11 @@ def test_a_folder_is_read_in_pages_until_complete(
     states = _states(scene)
     assert (states["W-2"], states["W-1"]) == ("current", "superseded")
     # Five candidates at two per page: the two members, `Riser plan Rev 3.dwg`
-    # (lead `riser plan`, another extension), `Revit export.pdf` and the
-    # non-ASCII name (lead `''`). `Riser sketch.pdf` (lead `riser sketch pdf`)
-    # and the notes (`note 1 pdf`, ...) are never read.
+    # (lead `riser plan`, another extension), `Rev 4 riser.pdf` (a leading
+    # revision run) and the name holding U+0130 (both lead `''`). `Riser
+    # sketch.pdf` (`riser sketch pdf`), `Revit export.pdf` (`revit export
+    # pdf`), `Review comments.pdf`, `Résumé.pdf` (`r sum pdf`) and the notes
+    # (`note 1 pdf`, ...) are never read (cc3 C2-3).
     assert calls == [2, 2, 1], calls
 
 
@@ -532,6 +540,123 @@ def test_hidden_siblings_never_flip_a_served_state(
         _decide(scene, item.item_id, A.UNRELATED, U.NONE)
     monkeypatch.setattr(reads, "REVISION_SIBLINGS", 2)
     states = _states(scene)
+    assert (states["W-2"], states["W-1"]) == ("current", "superseded"), states
+
+
+# --- cc3 C2-1: a Unicode name never fails a search or orders a family ------------------
+
+#: Labels a Unicode-aware pattern took for revision letters or digits: dotted
+#: capital I (its lower case is two characters), dotless i, long s, the Kelvin
+#: sign, a letter and a combining mark, a full-width digit.
+UNICODE_LABELS: Final = ("\u0130", "\u0131", "\u017f", "\u212a", "e\u0301", "\uff19")
+
+
+def _unicode_names() -> tuple[Document, ...]:
+    return tuple(
+        (
+            Item(f"U-{n}", f"Team/Field/Riser plan Rev {label}.pdf", f"etag-u{n}"),
+            (("page:1", "Riser plan: a sketch."),),
+        )
+        for n, label in enumerate(UNICODE_LABELS)
+    )
+
+
+def test_a_unicode_label_in_the_folder_neither_fails_nor_decides(scene: Scene) -> None:
+    _first(scene, (*_drawings(), *_unicode_names()))
+    found = _content(scene, "riser plan")
+    states = {hit["item_id"]: hit["revision_state"] for hit in found["hits"]}
+    # No label is a revision: `Rev 2` stays current, the names are no members.
+    assert (states["W-2"], states["W-1"]) == ("current", "superseded"), states
+    assert {states[f"U-{n}"] for n in range(len(UNICODE_LABELS))} == {"unknown"}, states
+    assert "revision_state_unavailable" not in found["warnings"]
+
+
+def test_a_judgment_that_raises_serves_unknown_and_warns(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The boundary (cc3 C2-1): whatever raises while judging a name leaves the
+    documents it concerns `unknown`, warns and logs counts, and the search
+    still answers. A tokened document whose folder holds the name is undecided;
+    a document elsewhere is judged as ever."""
+    from my_pa.application import project_document_reads as reads
+    from my_pa.domain.project_documents.revisions import revision_of as original
+
+    def fragile(name: str) -> object:
+        if "\u0130" in name:
+            raise TypeError("planted")
+        return original(name)
+
+    elsewhere = (
+        (
+            Item("E-1", "Team/Other/Riser plan Rev 1.pdf", "etag-e1"),
+            (("page:1", "Riser plan: the old sheet."),),
+        ),
+        (
+            Item("E-2", "Team/Other/Riser plan Rev 2.pdf", "etag-e2"),
+            (("page:1", "Riser plan: the new sheet."),),
+        ),
+    )
+    fragile_names = (
+        # A pool hit of its own folder: its own judgment raises.
+        (
+            Item("U-0", "Team/Misc/Riser plan Rev \u0130.pdf", "etag-u0"),
+            (("page:1", "Riser plan: a sketch."),),
+        ),
+        # No hit, but a candidate of the W family's folder (lead `''`).
+        (Item("U-1", "Team/Field/\u0130nfo sheet.pdf", "etag-u1"), (("page:1", "Elsewhere."),)),
+    )
+    _first(scene, (*_drawings(), *fragile_names, *elsewhere))
+    monkeypatch.setattr(reads, "revision_of", fragile)
+    with caplog.at_level("WARNING", logger="my_pa.pdi.reads"):
+        found = _content(scene, "riser plan")
+    states = {hit["item_id"]: hit["revision_state"] for hit in found["hits"]}
+    assert "U-1" not in states
+    assert (states["U-0"], states["W-2"], states["W-1"]) == ("unknown",) * 3, states
+    assert (states["E-2"], states["E-1"]) == ("current", "superseded"), states
+    assert "revision_state_unavailable" in found["warnings"]
+    logged = [record.getMessage() for record in caplog.records]
+    # U-0 itself, and W-1 and W-2, whose folder holds U-1.
+    assert "pdi revision judgment degraded documents=3 errors=TypeError" in logged, logged
+    assert not any("Riser" in line or "Team/" in line for line in logged), logged
+
+
+def test_a_family_judgment_that_raises_serves_unknown_and_warns(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The boundary around the family and folder judgments themselves."""
+    from my_pa.application import project_document_reads as reads
+
+    def broken(*args: object, **kwargs: object) -> object:
+        raise ValueError("planted")
+
+    _first(scene, _drawings())
+    monkeypatch.setattr(reads, "revision_states", broken)
+    found = _content(scene, "riser plan")
+    assert {hit["revision_state"] for hit in found["hits"]} == {"unknown"}
+    assert "revision_state_unavailable" in found["warnings"]
+
+
+# --- cc3 C2-2: an admitted path of any length is indexed -------------------------------
+
+
+def test_a_path_of_thousands_of_characters_is_published_and_searched(scene: Scene) -> None:
+    # Incompressible (an index entry is compressed before the size check).
+    pick = random.Random(22)  # noqa: S311 - a deterministic synthetic path
+    folders = "/".join(
+        "".join(pick.choices(string.ascii_letters + string.digits, k=190)) for _ in range(22)
+    )
+    deep = tuple(
+        (
+            Item(f"D-{n}", f"Team/{folders}/Riser plan Rev {n}.pdf", f"etag-d{n}"),
+            (("page:1", "Riser plan: a deep sheet."),),
+        )
+        for n in (1, 2)
+    )
+    assert min(len(item.path) for item, _ in deep) > 4000
+    _first(scene, (*_drawings(), *deep))
+    states = _states(scene)
+    # The family two folders deep is read through the digests and decided.
+    assert (states["D-2"], states["D-1"]) == ("current", "superseded"), states
     assert (states["W-2"], states["W-1"]) == ("current", "superseded"), states
 
 

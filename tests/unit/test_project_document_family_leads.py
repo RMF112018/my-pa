@@ -16,11 +16,15 @@ import random
 from collections import defaultdict
 from typing import Final
 
+from my_pa.domain.project_documents import revisions
 from my_pa.domain.project_documents.revisions import (
+    RevisionState,
+    Sibling,
     family_key,
     family_leads,
     name_lead,
     revision_of,
+    revision_states,
 )
 
 _WORDS: Final = (
@@ -39,8 +43,20 @@ _WORDS: Final = (
     "Unit",
     "3rdFloor",
     "\u00e9tage",
+    "\u00c9TAGE",
     "K\u212aey",
     "\u0130stanbul",
+    # cc3 C2-1/C2-3: dotless i, long s, a combining mark, full-width digits,
+    # ordinary words that start like a revision word.
+    "\u0131nfo",
+    "\u017fheet",
+    "Fac\u0327ade",
+    "\uff11\uff12",
+    "Revenue",
+    "INLET",
+    "Revit",
+    "Revised",
+    "revs",
 )
 _TOKENS: Final = (
     "Rev 1",
@@ -53,12 +69,17 @@ _TOKENS: Final = (
     "Revision B",
     "Revised 2",
     "Version 4",
+    "Rev \u0130",
+    "Rev \u0131",
+    "Rev \u017f",
+    "Rev \u212a",
+    "Rev \uff13",
 )
-_SEPARATORS: Final = (" ", "_", "-", ".", " - ", "\u2013", "  ")
+_SEPARATORS: Final = (" ", "_", "-", ".", " - ", "\u2013", "  ", "\u00a0")
 _EXTENSIONS: Final = (".pdf", ".PDF", ".dwg", "")
 
 
-def lead_names(count: int = 4000, seed: int = 16) -> list[str]:
+def lead_names(count: int = 6000, seed: int = 16) -> list[str]:
     """Synthetic file names: words around a revision token at any position."""
     pick = random.Random(seed)  # noqa: S311 - a deterministic test corpus
     names: list[str] = []
@@ -97,7 +118,16 @@ def test_a_lead_stops_at_a_revision_like_run_and_keeps_three_runs() -> None:
     assert name_lead("Plan v2 north Rev 3.pdf") == "plan"
     assert name_lead("Rev 2 Riser plan.pdf") == ""
     assert name_lead("Level 3 north riser plan.pdf") == "level 3 north"
-    assert name_lead("R\u00e9sum\u00e9 Rev 2.pdf") == ""
+    # cc3 C2-3: non-ASCII letters separate runs; the exact stop rule keeps
+    # ordinary words that start like a revision word.
+    assert name_lead("R\u00e9sum\u00e9 Rev 2.pdf") == "r sum"
+    assert name_lead("Review comments 001 Rev 2.pdf") == "review comments 001"
+    assert name_lead("Revit export Rev 2.pdf") == "revit export"
+    assert name_lead("Revenue plan Rev 2.pdf") == "revenue plan"
+    assert name_lead("Rev3 plan.pdf") == ""
+    assert name_lead("RevC plan.pdf") == ""
+    assert name_lead("K\u212aey Rev 2.pdf") == ""
+    assert name_lead("\u0130stanbul Rev 2.pdf") == ""
     assert family_leads("d", "T/F/Riser plan Rev 2.pdf", "Riser plan Rev 2.pdf") == {
         "",
         "riser",
@@ -113,3 +143,44 @@ def test_sheets_of_one_folder_carry_different_leads() -> None:
     assert name_lead("M-205 Rev 4.pdf") in family_leads(
         "d", "T/F/M-205 Rev 1.pdf", "M-205 Rev 1.pdf"
     )
+
+
+# --- cc3 C2-1: Unicode labels never raise and never order a family -------------------
+
+_UNICODE_LABELS: Final = ("\u0130", "\u0131", "\u017f", "\u212a", "e\u0301", "\uff13", "\uff21")
+
+
+def test_a_unicode_label_is_no_revision_and_never_raises() -> None:
+    for label in _UNICODE_LABELS:
+        name = f"Plan Rev {label}.pdf"
+        assert revision_of(name) is None, label
+        family_key("drive", "Team/Dwg/" + name, name)
+        name_lead(name)
+        family_leads("drive", "Team/Dwg/" + name, name)
+        assert revision_of(f"Plan Rev{label}.pdf") is None, label
+
+
+def test_a_unicode_label_never_outranks_a_real_revision() -> None:
+    documents = [
+        Sibling("d", f"u{n}", f"Plan Rev {label}.pdf", f"T/D/Plan Rev {label}.pdf")
+        for n, label in enumerate(_UNICODE_LABELS)
+    ]
+    real = [
+        Sibling("d", "z", "Plan Rev Z.pdf", "T/D/Plan Rev Z.pdf"),
+        Sibling("d", "y", "Plan Rev Y.pdf", "T/D/Plan Rev Y.pdf"),
+    ]
+    states = revision_states([*documents, *real], [])
+    assert states[("d", "z")].state is RevisionState.CURRENT
+    assert states[("d", "y")].state is RevisionState.SUPERSEDED
+    assert all(states[("d", f"u{n}")].state is RevisionState.UNKNOWN for n in range(7))
+
+
+def test_a_token_is_ascii_through_and_through() -> None:
+    """Every revision pattern is `re.ASCII` and `_token` refuses what is not an
+    ASCII label (cc3 C2-1): a non-ASCII space never joins a token either."""
+    for label in (*_UNICODE_LABELS, "", "ab", "3a", "\u0661"):
+        assert revisions._token(label) is None, label
+    assert revision_of("Plan Rev\u00a03.pdf") is None
+    assert revision_of("Plan 101\u00a0v2.pdf") is None
+    assert revision_of("Plan Rev 3.pdf") is not None
+    assert revision_of("Plan 101 v2.pdf") is not None

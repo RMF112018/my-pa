@@ -19,13 +19,13 @@ from typing import Final
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import Engine, text
+from sqlalchemy import Connection, Engine, text
 
 from my_pa.domain.project_documents.revisions import name_lead
 from my_pa.infrastructure.database.engine import create_database_engine
 from my_pa.infrastructure.persistence.tables import (
-    PROJECT_DOCUMENT_FAMILY_LEAD,
-    PROJECT_DOCUMENT_FOLDER,
+    PROJECT_DOCUMENT_FAMILY_LEAD_KEY,
+    PROJECT_DOCUMENT_FOLDER_KEY,
 )
 from tests.unit.test_project_document_family_leads import lead_names
 
@@ -88,10 +88,28 @@ def _catalog(engine: Engine) -> tuple[dict[str, str], set[str]]:
     return indexes, routines
 
 
+#: Collations whose case mapping differs from ASCII's for `I` (the first that
+#: exists is compared; ICU or libc).
+COLLATIONS: Final = ("tr-TR-x-icu", "tr_TR.utf8", "tr_TR.UTF-8", "tr_TR")
+
+
+def _leads(connection: Connection, names: list[str], collate: str) -> list[str]:
+    return list(
+        connection.execute(
+            text(
+                f"SELECT knowledge.pdi_family_lead(name{collate}) "  # noqa: S608 - a fixed collation name
+                "FROM unnest(CAST(:names AS text[])) "
+                "WITH ORDINALITY AS given(name, position) ORDER BY position"
+            ),
+            {"names": names},
+        ).scalars()
+    )
+
+
 def test_the_frozen_expressions_are_the_live_ones() -> None:
     revision = _revision()
-    assert revision._FOLDER == PROJECT_DOCUMENT_FOLDER
-    assert revision._LEAD == PROJECT_DOCUMENT_FAMILY_LEAD
+    assert revision._FOLDER_KEY == PROJECT_DOCUMENT_FOLDER_KEY
+    assert revision._LEAD_KEY == PROJECT_DOCUMENT_FAMILY_LEAD_KEY
 
 
 def test_the_revision_adds_the_function_and_the_index_and_a_downgrade_removes_them(
@@ -103,24 +121,24 @@ def test_the_revision_adds_the_function_and_the_index_and_a_downgrade_removes_th
     indexes, routines = _catalog(empty_engine)
     assert set(indexes) - set(before[0]) == {INDEX}
     assert routines - before[1] == {FUNCTION}
-    assert "pdi_family_lead(item_name)" in indexes[INDEX]
-    assert "regexp_replace(tree_path" in indexes[INDEX]
+    # Bounded keys (cc3 C2-2): digests of the folder and the lead.
+    assert "md5(knowledge.pdi_family_lead(item_name))" in indexes[INDEX]
+    assert "md5(regexp_replace(tree_path" in indexes[INDEX]
     with empty_engine.connect() as connection:
         volatility = connection.execute(
             text("SELECT provolatile FROM pg_proc WHERE proname = :f"), {"f": FUNCTION}
         ).scalar_one()
         names = lead_names()
-        stored = (
-            connection.execute(
-                text(
-                    "SELECT knowledge.pdi_family_lead(name) FROM unnest(CAST(:names AS text[])) "
-                    "WITH ORDINALITY AS given(name, position) ORDER BY position"
-                ),
-                {"names": names},
-            )
-            .scalars()
-            .all()
-        )
+        stored = _leads(connection, names, "")
+        # cc3 collation: the lead is the same under any collation (Turkish
+        # lower-cases `I` to dotless i; the function lower-cases ASCII only).
+        collated = {
+            collation: _leads(connection, names, f' COLLATE "{collation}"')
+            for collation in COLLATIONS
+            if connection.execute(
+                text("SELECT count(*) FROM pg_collation WHERE collname = :c"), {"c": collation}
+            ).scalar_one()
+        }
     assert volatility == "i"  # IMMUTABLE: an index may use it
     mismatched = [
         (name, found, name_lead(name))
@@ -128,5 +146,8 @@ def test_the_revision_adds_the_function_and_the_index_and_a_downgrade_removes_th
         if found != name_lead(name)
     ]
     assert mismatched == []
+    assert collated, "no non-C collation to compare against"
+    for collation, leads in collated.items():
+        assert leads == stored, collation
     command.downgrade(_config(), PARENT)
     assert _catalog(empty_engine) == before

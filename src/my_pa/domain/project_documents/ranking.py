@@ -28,8 +28,9 @@ equal rank), semantic ranks by cosine. Every feature is in [0, 1], so features
 reorder relevant passages but the pool itself is fixed by the query.
 
 **Best passage per document** (`diversify`). Each document version's passages
-are ordered by their quality as evidence (`evidence`: coverage, proximity,
-role section and page, with the same weights; then relevance, then key). The
+are ordered by their quality as evidence (`evidence`: coverage, proximity and
+role section, with the same weights; then relevance, which also holds the page
+prior and the semantic rank; then key). The
 best is round 0, the next round 1, the rest round 2. Rounds order the pool
 (`ROUNDS`), so the first page holds each relevant document's best evidence
 passage (a precise locator) before any document's second passage. A round-0
@@ -296,7 +297,6 @@ def evidence(candidate: Candidate[Hashable], config: RankingConfig) -> float:
         config.coverage_weight * candidate.signals.coverage
         + config.proximity_weight * candidate.signals.proximity
         + config.section_weight * candidate.signals.section
-        + config.page_weight * candidate.page
     )
 
 

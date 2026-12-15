@@ -76,6 +76,9 @@ class AssociationPolicy:
         self._records: dict[_Key, list[AssociationRecord]] = {}
         self._rules: list[AssociationRecord] | None = None
         self._paths: dict[_Key, str | None] = {}
+        #: WP-PDI-16 (N3): each version's own path, so a version is judged by a
+        #: path rule at the path it had, not the item's current one.
+        self._version_paths: dict[tuple[str, str, str], str | None] = {}
         self._resolved: dict[tuple[str, str, str | None], Effective] = {}
         self._excluded: set[tuple[str, str, str | None]] = set()
         self._labelled: set[tuple[str, str, str | None]] = set()
@@ -107,9 +110,18 @@ class AssociationPolicy:
         if self._rules is None:
             self._rules = rules
 
-    def _path(self, key: _Key, path: str | None) -> str | None:
+    def _path(self, key: _Key, path: str | None, source_etag: str | None = None) -> str | None:
         if path is not None:
             return path
+        if source_etag is not None:
+            version = (key[0], key[1], source_etag)
+            if version not in self._version_paths:
+                found_version = self._repository.version_paths(
+                    self._principal, self._project, [version]
+                )
+                self._version_paths[version] = found_version.get(version)
+            if self._version_paths[version] is not None:
+                return self._version_paths[version]
         if key not in self._paths:
             found = self._repository.item_paths(self._principal, self._project, [key])
             self._paths[key] = found.get(key)
@@ -120,11 +132,28 @@ class AssociationPolicy:
         listed = list(refs)
         self._load((drive, item) for drive, item, _, _ in listed)
         if self._rules:
+            versions = sorted(
+                {
+                    (drive, item, etag)
+                    for drive, item, etag, path in listed
+                    if path is None
+                    and etag is not None
+                    and (drive, item, etag) not in self._version_paths
+                }
+            )
+            if versions:
+                found_versions = self._repository.version_paths(
+                    self._principal, self._project, versions
+                )
+                for version in versions:
+                    self._version_paths[version] = found_versions.get(version)
             missing = sorted(
                 {
                     (drive, item)
-                    for drive, item, _, path in listed
-                    if path is None and (drive, item) not in self._paths
+                    for drive, item, etag, path in listed
+                    if path is None
+                    and (drive, item) not in self._paths
+                    and (etag is None or self._version_paths.get((drive, item, etag)) is None)
                 }
             )
             if missing:
@@ -158,7 +187,7 @@ class AssociationPolicy:
                 drive_id=drive_id,
                 item_id=item_id,
                 source_etag=source_etag,
-                path=self._path(key, path) if rules else path,
+                path=self._path(key, path, source_etag) if rules else path,
             )
         )
         self._resolved[(drive_id, item_id, source_etag)] = found
@@ -216,6 +245,24 @@ class AssociationPolicy:
                 )
             )
         return self._may_exclude
+
+    def exclusion_candidates(self) -> list[tuple[str, str]] | None:
+        """WP-PDI-16 (R4): the only items a live decision could make `unrelated`.
+
+        The (drive, item) targets of the live item and version heads that could
+        exclude (this project's own, or another project's naming this one).
+        `None` when an excluding path rule exists: it can reach any item.
+        """
+        found: set[tuple[str, str]] = set()
+        for record in heads(
+            self._repository.association_heads(self._principal, self._project, None)
+        ):
+            if not _excludes(record, self._project):
+                continue
+            if record.target.scope is Scope.PATH_RULE:
+                return None
+            found.add((record.target.drive_id, record.target.item_id or ""))
+        return sorted(found)
 
     def admit(
         self, drive_id: str, item_id: str, source_etag: str | None, path: str | None = None
@@ -320,21 +367,44 @@ def association_status(
         assert record.association_class is not None  # noqa: S101
         by_class[record.association_class.value] += 1
         by_decider[record.decided_by.value] += 1
-    current = repository.current_item_versions(principal_id, project_id)
     effective: Counter[str] = Counter()
     defaulted = 0
     via_inherited = 0
+    total = repository.current_item_count(principal_id, project_id)
     if live:
         policy = AssociationPolicy(repository, principal_id=principal_id, project_id=project_id)
+        rules = any(
+            record.target.scope is Scope.PATH_RULE and record.project_id == project_id
+            for record in live
+        )
+        # WP-PDI-16 (N6): without a path rule only the items a record names can
+        # differ from the default; every other current item is counted in bulk
+        # from one indexed count. A path rule can reach any item: all are read.
+        decided = (
+            None
+            if rules
+            else sorted(
+                {
+                    (record.target.drive_id, record.target.item_id or "")
+                    for record in live
+                    if record.target.scope is not Scope.PATH_RULE
+                }
+            )
+        )
+        current = repository.current_item_versions(principal_id, project_id, decided)
         policy.prepare((d, i, e, p) for d, i, e, p in current)
         for drive, item, etag, path in current:
             found = policy.effective(drive, item, etag, path)
             effective[found.association_class.value] += 1
             defaulted += 1 if found.defaulted else 0
             via_inherited += 1 if found.via_project is not None else 0
+        rest = total - len(current)
+        if rest > 0:
+            effective[DEFAULT.association_class.value] += rest
+            defaulted += rest
     else:
-        effective[DEFAULT.association_class.value] = len(current)
-        defaulted = len(current)
+        effective[DEFAULT.association_class.value] = total
+        defaulted = total
     return {
         "policy_version": POLICY_VERSION,
         "decisions": {
@@ -345,7 +415,7 @@ def association_status(
         },
         "proposals_pending": pending,
         "current_items": {
-            "total": len(current),
+            "total": total,
             "by_class": dict(sorted(effective.items())),
             "defaulted": defaulted,
             "inherited": via_inherited,

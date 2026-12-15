@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 from typing import Any, Final
 
 import pytest
@@ -46,6 +47,9 @@ from my_pa.application.project_document_reads import (
     SearchRequest,
     StatusRequest,
 )
+from my_pa.contracts.ports import ProjectDocumentMirrorRepository
+from my_pa.domain.project_documents.association import DecidedBy, OtherProject, Scope
+from my_pa.domain.project_documents.mirror import BindingStatus, MirrorBinding, MirrorCoverage
 from my_pa.infrastructure.persistence.project_document_mirror import (
     UnregisteredProjectDocumentMirror,
 )
@@ -71,6 +75,7 @@ from tests.database.test_project_document_reads import (
     SITE,
     TEAM,
     TEAM_ITEMS,
+    _second_scene,
 )
 from tests.database.test_project_document_reads import scene as scene
 from tests.database.test_project_document_relations import D1_TEXT, P1_TEXT, _pass
@@ -364,3 +369,114 @@ def test_semantic_and_hybrid_never_score_or_serve_the_unrelated_document(scene: 
                 _external_never_controlling(found)
                 if limit == 1:
                     assert len(found["hits"]) == 1, (query, mode)
+
+
+# --- WP-PDI-16 (R1): the same contract for every way a document is hidden ---------------
+
+#: The mirrored copies a registered mirror holds, P-2's at a path naming it.
+_MIRRORED: Final = {
+    "E-1": ("Mirror/TST/Team/Bids/Electrical bid leveling.pdf", "etag-e1"),
+    "P-1": ("Mirror/TST/Team/Electrical/Panel Schedule E-101.pdf", "etag-p1"),
+    "P-2": ("Mirror/TST/Team/Electrical/Panel Schedule E-101 alternate.pdf", "etag-p2"),
+}
+
+
+class _RegisteredMirror(ProjectDocumentMirrorRepository):
+    """A registered mirror with a verified binding for E-1, P-1 and P-2."""
+
+    def mirror_registered(self, principal_id: str, project_id: str) -> bool:
+        return True
+
+    def mirror_binding(
+        self, principal_id: str, project_id: str, drive_id: str, item_id: str
+    ) -> MirrorBinding | None:
+        found = _MIRRORED.get(item_id) if drive_id == TEAM else None
+        if found is None:
+            return None
+        path, etag = found
+        return MirrorBinding(
+            status=BindingStatus.VERIFIED,
+            workspace_id="mcp",
+            path=path,
+            local_version=f"fv1_{item_id.replace('-', '').lower()}",
+            sha256="c" * 64,
+            source_etag=etag,
+            observed_utc=NOW,
+        )
+
+    def mirror_coverage(self, principal_id: str, project_id: str) -> MirrorCoverage | None:
+        return MirrorCoverage(
+            verified=len(_MIRRORED), unbound=0, conflicting=0, missing=0, last_sync_observed_utc=NOW
+        )
+
+
+def _hide(scene: Scene, how: str, tmp_path: Path) -> None:
+    """P-2 hidden from the subject project in one of four ways."""
+    if how in ("item", "item_mirrored"):
+        _decide(scene, "P-2", A.UNRELATED, U.NONE)
+    elif how == "version":
+        # Both versions the corpus will hold, each by its own version-scoped record.
+        for etag in ("etag-p2", "etag-p2b"):
+            _decide(scene, "P-2", A.UNRELATED, U.NONE, scope=Scope.VERSION, etag=etag)
+    elif how == "path_rule":
+        _decide(
+            scene,
+            None,
+            A.UNRELATED,
+            U.NONE,
+            scope=Scope.PATH_RULE,
+            prefix="Team/Electrical/Panel Schedule E-101 alternate.pdf",
+            decided_by=DecidedBy.RULE,
+        )
+    elif how == "inherited":
+        # Another project of the Principal decides P-2 and names the subject as unrelated.
+        other = _second_scene(scene, tmp_path)
+        _decide(
+            other,
+            "P-2",
+            A.EXTERNAL_REFERENCE,
+            U.REFERENCE_ONLY,
+            project=other.project_id,
+            others=(OtherProject(scene.project_id, A.UNRELATED, U.NONE),),
+        )
+    else:  # pragma: no cover - parametrization only
+        raise AssertionError(how)
+
+
+@pytest.mark.parametrize("how", ["item_mirrored", "version", "path_rule", "inherited"])
+def test_every_way_of_hiding_reaches_no_output(
+    scene: Scene, tmp_path: Path, how: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1: a registered mirror (mirrored-original resolution of an unrelated item), a
+    version-scoped decision, a path rule and an inherited exclusion: every surface,
+    every aggregate (coverage, change counts) and every mirror reference."""
+    _corpus(scene)
+    if how == "item_mirrored":
+        from tests.database import test_project_document_associations as associations
+
+        monkeypatch.setattr(associations, "UnregisteredProjectDocumentMirror", _RegisteredMirror)
+        baseline = _call(
+            scene,
+            "read",
+            ReadRequest.build(project_id=scene.project_id, drive_id=TEAM, item_id="P-2"),
+        )
+        # Before any decision the mirror serves P-2's original (so the test can fail).
+        assert baseline["original_mirror"]["status"] == "available" and _leaks(baseline)
+    _hide(scene, how, tmp_path)
+    _decide(scene, "P-1", A.EXTERNAL_REFERENCE, U.REFERENCE_ONLY)
+    answers = _surfaces(scene)
+    answers["read:P-2"] = _call(
+        scene, "read", ReadRequest.build(project_id=scene.project_id, drive_id=TEAM, item_id="P-2")
+    )
+    leaked = {name: found for name, answer in answers.items() if (found := _leaks(answer))}
+    assert leaked == {}, (how, sorted(leaked))
+    for answer in answers.values():
+        _external_never_controlling(answer)
+    coverage: Any = answers["coverage"]
+    team = next(row for row in coverage["libraries"] if row["drive_id"] == TEAM)
+    assert team["inventory"]["association_excluded_current_files"] == 1, how
+    _advance(scene)
+    changes = _call(scene, "changes", ChangesRequest.build(project_id=scene.project_id))
+    assert _leaks(changes) == [], how
+    assert {event["item_id"] for event in changes["events"]} == {"E-1"}, how
+    assert sum(changes["counts"].values()) == len(changes["events"]), (how, changes["counts"])

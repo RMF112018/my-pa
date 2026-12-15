@@ -544,19 +544,33 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
         return found
 
     def current_item_versions(
-        self, principal_id: str, project_id: str
+        self,
+        principal_id: str,
+        project_id: str,
+        keys: Sequence[tuple[str, str]] | None = None,
     ) -> list[tuple[str, str, str, str]]:
-        statement = (
-            select(
+        if keys is not None and not keys:
+            return []
+        found: list[tuple[str, str, str, str]] = []
+        listed = [None] if keys is None else sorted(set(keys))
+        for start in range(0, len(listed), 500):
+            statement = select(
                 current.c.drive_id, current.c.item_id, current.c.source_etag, current.c.tree_path
+            ).where(*self._current_guard(principal_id, project_id))
+            if keys is not None:
+                batch = [key for key in listed[start : start + 500] if key is not None]
+                statement = statement.where(
+                    tuple_(current.c.drive_id, current.c.item_id).in_(
+                        [tuple_(literal(d), literal(i)) for d, i in batch]
+                    )
+                )
+            found.extend(
+                (row.drive_id, row.item_id, row.source_etag, row.tree_path)
+                for row in self._connection.execute(
+                    statement.order_by(current.c.drive_id, current.c.item_id)
+                )
             )
-            .where(*self._current_guard(principal_id, project_id))
-            .order_by(current.c.drive_id, current.c.item_id)
-        )
-        return [
-            (row.drive_id, row.item_id, row.source_etag, row.tree_path)
-            for row in self._connection.execute(statement)
-        ]
+        return found
 
     def current_item_count(self, principal_id: str, project_id: str) -> int:
         """WP-PDI-16 (N6): how many current items the guard serves (one count)."""
@@ -1597,13 +1611,17 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
         library: str | None,
         modified_from: str | None,
         modified_to: str | None,
+        keys: Sequence[tuple[str, str]] | None = None,
     ) -> dict[str, int]:
         """Event counts per kind, aggregated in SQL (the PDI-1 diff's rules, restated).
 
         `tests/database/test_project_document_reads.py` proves these equal the
-        events every page of the diff emits.
+        events every page of the diff emits. With `keys` (WP-PDI-16, R4) only
+        those (drive, item) keys are counted.
         """
-        joined, (before, after), conditions, _, _ = self._generation_pair(
+        if keys is not None and not keys:
+            return {}
+        joined, (before, after), conditions, drive, item = self._generation_pair(
             principal_id,
             project_id,
             from_admission_id,
@@ -1616,6 +1634,12 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
         was = func.coalesce(before.c.match_status == LIVE, false())
         now = func.coalesce(after.c.match_status == LIVE, false())
         both = and_(was, now)
+        if keys is not None:
+            conditions.append(
+                tuple_(drive, item).in_(
+                    [tuple_(literal(d), literal(i)) for d, i in sorted(set(keys))]
+                )
+            )
         rules: dict[ChangeKind, ColumnElement[bool]] = {
             ChangeKind.ADDED: and_(now, ~was),
             ChangeKind.NOT_OBSERVED: and_(was, ~now),

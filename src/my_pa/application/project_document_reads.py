@@ -61,7 +61,7 @@ import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Final
+from typing import Final, TypedDict
 
 from my_pa.application.errors import (
     ConflictError,
@@ -1271,6 +1271,15 @@ def _version(observed: ObservedItem | None) -> dict[str, object] | None:
 
 
 type _Key = tuple[str, str, str, int]
+
+
+class _ChangeFilters(TypedDict):
+    """The structured filters a `changes` diff and its counts share."""
+
+    drive_id: str | None
+    library: str | None
+    modified_from: str | None
+    modified_to: str | None
 
 
 def _key(hit: PassageHit) -> _Key:
@@ -2494,7 +2503,14 @@ class ProjectDocumentReads:
             if hit.historical:
                 self._revisions[key] = Status(RevisionState.SUPERSEDED, "historical_version")
                 continue
-            if hit.tree_path is None or hit.item_name is None:
+            if (
+                hit.tree_path is None
+                or hit.item_name is None
+                # A pool passage the policy will not serve never joins a family.
+                or not policy.effective(
+                    hit.drive_id, hit.item_id, hit.source_etag, hit.tree_path
+                ).served
+            ):
                 self._revisions[key] = Status(RevisionState.UNKNOWN, None)
                 continue
             wanted[(hit.drive_id, hit.item_id)] = hit
@@ -2934,7 +2950,7 @@ class ProjectDocumentReads:
             if not (isinstance(drive, str) and isinstance(item, str) and isinstance(position, int)):
                 raise InvalidRequestError(SafeDetail.CURSOR)
             resume = (drive, item, position)
-        filters = {
+        filters: _ChangeFilters = {
             "drive_id": request.drive_id,
             "library": request.library,
             "modified_from": request.modified_from,
@@ -3086,11 +3102,52 @@ class ProjectDocumentReads:
     ) -> dict[str, int] | None:
         """`changes.counts` over the events the policy serves (WP-PDI-14 cc1, F3).
 
-        The same keyset scan and diff as the page, over every changed key, at
-        most `CHANGES_COUNT_SCAN_KEYS`; past it `None` (the answer says so),
-        never a count that includes an `unrelated` document.
+        WP-PDI-16 (R4), set-based: the SQL counts of every event minus the SQL
+        counts of the events of the items the policy hides. Only items a live
+        decision names can be hidden (`AssociationPolicy.exclusion_candidates`),
+        so only those are diffed and screened (each item's events show one
+        version, `_change_ref`); a constant number of statements whatever the
+        size of the diff. With an excluding path rule (any item can be hidden)
+        the bounded scan below is kept: the same keyset scan and diff as the
+        page, over every changed key, at most `CHANGES_COUNT_SCAN_KEYS`; past it
+        `None` (the answer says so), never a count that includes an `unrelated`
+        document.
         """
         repository = self._repository
+        filters: _ChangeFilters = {
+            "drive_id": request.drive_id,
+            "library": request.library,
+            "modified_from": request.modified_from,
+            "modified_to": request.modified_to,
+        }
+        candidates = policy.exclusion_candidates()
+        if candidates is not None:
+            hidden: list[tuple[str, str]] = []
+            for start in range(0, len(candidates), 500):
+                batch = candidates[start : start + 500]
+                baseline = repository.generation_items(
+                    self._principal, request.project_id, from_id, batch
+                )
+                target = repository.generation_items(
+                    self._principal, request.project_id, to_id, batch
+                )
+                for key in batch:
+                    version = target.get(key) or baseline.get(key)
+                    if version is not None and policy.hides(
+                        key[0], key[1], version.source_etag, version.tree_path
+                    ):
+                        hidden.append(key)
+            every = repository.change_counts(
+                self._principal, request.project_id, from_id, to_id, **filters
+            )
+            minus = repository.change_counts(
+                self._principal, request.project_id, from_id, to_id, **filters, keys=hidden
+            )
+            return {
+                kind: count - minus.get(kind, 0)
+                for kind, count in every.items()
+                if (request.kinds is None or kind in request.kinds) and count - minus.get(kind, 0)
+            }
         counts: dict[str, int] = {}
         at: tuple[str, str] | None = None
         scanned = 0

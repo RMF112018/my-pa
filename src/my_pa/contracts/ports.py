@@ -7007,9 +7007,13 @@ class ProjectDocumentReadRepository(ABC):
 
     @abstractmethod
     def current_item_versions(
-        self, principal_id: str, project_id: str
+        self,
+        principal_id: str,
+        project_id: str,
+        keys: Sequence[tuple[str, str]] | None = None,
     ) -> list[tuple[str, str, str, str]]:
-        """Every current item `(drive, item, eTag, tree path)` (guarded; status only)."""
+        """Every current item `(drive, item, eTag, tree path)` (guarded; status only),
+        or only those of `keys` (WP-PDI-16, N6)."""
         raise NotImplementedError
 
     @abstractmethod
@@ -7277,8 +7281,10 @@ class ProjectDocumentReadRepository(ABC):
         library: str | None,
         modified_from: str | None,
         modified_to: str | None,
+        keys: Sequence[tuple[str, str]] | None = None,
     ) -> dict[str, int]:
-        """Diff event counts per kind under the same filters, aggregated in the store."""
+        """Diff event counts per kind under the same filters, aggregated in the store
+        (WP-PDI-16, R4: only over `keys` when given)."""
         raise NotImplementedError
 
     @abstractmethod

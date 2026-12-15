@@ -576,6 +576,34 @@ def _hit_payload(hit: _Hit, snippet: str) -> dict[str, object]:
     }
 
 
+def _score_key(hit: Mapping[str, object]) -> float:
+    score = hit.get("score")
+    return -float(score) if isinstance(score, int | float) else 0.0
+
+
+def _merge_in_order(
+    shared: list[dict[str, object]], passages: list[dict[str, object]]
+) -> list[dict[str, object]]:
+    """WP-PDI-16 (N5): the shared hits (by score) merged with the PDI passages.
+
+    The passages arrive in PDI ranking v4's order (`project_documents.content_search`:
+    fusion, roles, revisions, authority, best passage per document), which a
+    cosine sort would undo. Their relative order is kept: a two-way merge that
+    takes the shared head while its score is at least the passage head's (equal
+    scores: the shared hit first, as before), else the passage head.
+    """
+    merged: list[dict[str, object]] = []
+    left = right = 0
+    while left < len(shared) and right < len(passages):
+        if _score_key(shared[left]) <= _score_key(passages[right]):
+            merged.append(shared[left])
+            left += 1
+        else:
+            merged.append(passages[right])
+            right += 1
+    return [*merged, *shared[left:], *passages[right:]]
+
+
 def semantic_search(
     request: SemanticSearchRequest,
     *,
@@ -744,12 +772,8 @@ def _with_project_documents(
         answer = PassageAnswer(hits=(), fallback_hits=(), block={"state": "not_composed"})
     else:
         answer = project_documents(request, vector)
-    hits.extend(answer.hits)
-    # Stable: equal scores keep the shared index's hits first, then the passages.
-    hits.sort(
-        key=lambda hit: -float(hit["score"]) if isinstance(hit["score"], int | float) else 0.0
-    )
-    payload["hits"] = hits[: request.limit]
+    hits.sort(key=_score_key)
+    payload["hits"] = _merge_in_order(hits, list(answer.hits))[: request.limit]
     payload["project_document"] = answer.block
     payload["project_document_fallback_hits"] = list(answer.fallback_hits)
     return payload

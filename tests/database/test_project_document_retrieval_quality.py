@@ -276,3 +276,31 @@ def test_the_lexicon_matches_every_spelling_in_content_search(scene: Scene) -> N
     ):
         hits = _content(scene, query)["hits"]
         assert [hit["item_id"] for hit in hits] == [item], (query, hits)
+
+
+def test_a_hidden_newer_revision_never_decides_or_discloses(scene: Scene) -> None:
+    _corpus(scene)
+    _decide(scene, "RV-3", A.UNRELATED, U.NONE)
+    hits = _content(scene, "grading drainage")["hits"]
+    assert [hit["item_id"] for hit in hits] == ["RV-2"]
+    # Its only newer sibling is not served here: no basis, so no claim.
+    assert hits[0]["revision_state"] == "unknown" and hits[0]["revision_basis"] is None
+    assert "rev 3" not in json.dumps(hits).lower()
+
+
+def test_historical_passages_are_labelled_superseded(scene: Scene) -> None:
+    _corpus(scene)
+    project = scene.project
+    newer = tuple(
+        Item(item.item_id, item.path, item.etag + "-b") if item.item_id == "L-1" else item
+        for item, _ in DOCUMENTS
+    )
+    idx = project.index(
+        two_libraries((Item("F-team", "Team/Field", "etag-folder", kind="folder"), *newer), ()),
+        observed="2026-12-05T00:00:00Z",
+    )
+    project.point(INDEX, idx)
+    assert scene.settle()["index_admitted"] == 1
+    hits = _content(scene, "feeder", versions="historical")["hits"]
+    assert [(hit["item_id"], hit["revision_state"]) for hit in hits] == [("L-1", "superseded")]
+    assert hits[0]["revision_basis"] == {"source": "historical_version"}

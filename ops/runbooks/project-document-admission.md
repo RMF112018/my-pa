@@ -2037,9 +2037,11 @@ cursor continues, and an empty page with a cursor is `partial_coverage`, never
 `no_match`. A cursor's scope holds the ranking parameters' and the lexicon's
 digest, so a page never continues under a different ranking. A repeated text
 within one version (a repeated header) is dropped over the whole band before
-the cursor, so a page-by-page walk serves what one long page serves (cc2; in
-the lexical tail, which is read page by page, the two copies part only at a
-page edge, where both may be served).
+the cursor, so a page-by-page walk serves what one long page serves (cc2). In
+the lexical tail, which is read page by page, copies of one text in one version
+score alike and sit together in the tail's order; a walk serves one extra copy
+per page edge that falls inside a run of such copies (cc3: at limit 1, a run of
+five copies is served five times).
 
 ### Lexicon (`pdi-lexicon-v4`, `domain/project_documents/lexicon.py`)
 
@@ -2111,7 +2113,12 @@ explicit revision context: `Rev`/`Revision`/`Revised`/`Version` before it, a
 bare `R1`/`R2` words and sheet prefixes are not revisions. `unknown` (never
 `current`) when the family has more visible members than one read decides on
 (`REVISION_SIBLINGS`) or mixes letters and numbers. Hidden siblings are never
-counted, so they never turn a served `current` into `unknown` (cc2).
+counted, so they never turn a served `current` into `unknown` (cc2). Revision
+tokens are ASCII only: `Rev` followed by a non-ASCII letter, a letter and a
+combining mark, or a full-width digit is no revision (cc3). A judgment that
+raises never fails a search: the documents it concerns are served `unknown`,
+the page warns `revision_state_unavailable`, and one log line
+(`my_pa.pdi.reads`) counts the documents and names the error types (cc3).
 
 ### Costs (statement budgets, tests/database/test_pdi_retrieval_costs.py)
 
@@ -2125,10 +2132,16 @@ counted, so they never turn a served `current` into `unknown` (cc2).
 - Revision families (cc2): read only when a pool hit's name carries a revision
   token, and then only the wanted families' candidates, through
   `project_document_current_by_family` (`5e1b8c3a7d24`: `(principal, project,
-  drive, parent path, knowledge.pdi_family_lead(name))`). The lead is the
-  name's first ASCII letter-or-digit runs before any revision-like run (at
-  most three), `''` for a non-ASCII name; a superset key, the exact family is
-  decided in Python. One statement per call (more only for a folder holding
+  drive, md5(parent path), md5(knowledge.pdi_family_lead(name)))`; digests, so
+  a path of any admitted length indexes). The lead is the name's first ASCII
+  letter-or-digit runs (any other character separates; ASCII-only lower case,
+  so the database's locale changes nothing) before the first revision-like run
+  (exactly `rev`, `revision`, `revised` or `version`, alone or joined to a
+  label, or `r`/`v` and digits: `Review`, `Revit` and `Revenue` names keep
+  their leads), at most three; `''` for a name whose leading run is a revision
+  word, or one holding U+0130 or U+212A. A superset key; the exact family is
+  decided in Python. The `''` lead is bounded by the folder only: a folder of
+  thousands of such names is read in full. One statement per call (more only for a folder holding
   more than `REVISION_SIBLINGS` candidates, read in pages), and the same rows
   at 1,000 and 12,000 items with the same hits. Measured (synthetic, 40
   folders, every name with a revision token, 240 text hits): the sibling read

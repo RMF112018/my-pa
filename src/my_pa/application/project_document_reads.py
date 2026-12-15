@@ -105,6 +105,8 @@ from my_pa.domain.project_documents.classification_selection import LegacyFields
 from my_pa.domain.project_documents.content import HISTORICAL
 from my_pa.domain.project_documents.contract import PublicationKind
 from my_pa.domain.project_documents.document_roles import (
+    CONTENT_WINDOW,
+    OTHER,
     RoleInference,
     infer_role,
     requested_roles,
@@ -136,6 +138,7 @@ from my_pa.domain.project_documents.ranking import (
     RankingConfig,
     Signals,
     competition_ranks,
+    content_groups,
     name_coverage,
     page_preference,
     passage_signals,
@@ -182,6 +185,8 @@ from my_pa.domain.project_documents.revisions import (
     RevisionState,
     Sibling,
     Status,
+    family_key,
+    revision_of,
     revision_states,
 )
 from my_pa.domain.project_documents.semantic import (
@@ -1474,8 +1479,9 @@ class ProjectDocumentReads:
         held = None if grants is None else tuple(grants)
         #: WP-PDI-16: ranking v4's parameters (defaults: `RankingConfig()`).
         self._ranking = ranking if ranking is not None else RankingConfig()
-        self._revisions: dict[tuple[str, str, str], Status] = {}
-        self._roles: dict[tuple[str, str, str], RoleInference] = {}
+        #: Per (project, drive, item, version key) (cc1 F8): never shared across projects.
+        self._revisions: dict[tuple[str, str, str, str], Status] = {}
+        self._roles: dict[tuple[str, str, str, str], RoleInference] = {}
         self._context_enabled = context_enabled
         self._semantic = semantic
         self._relations = relations
@@ -2136,6 +2142,7 @@ class ProjectDocumentReads:
                 "index": generations["index"],
                 "content": generations["content"],
                 "enrichment": generations["enrichment"],
+                "ranking": self._ranking_digest(),
             },
             5,
         )
@@ -2189,6 +2196,8 @@ class ProjectDocumentReads:
                 explanation = Explanation.SEMANTIC_UNAVAILABLE
         terms = request.query.terms
         enrichment_id = _publication(status, PublicationKind.ENRICHMENT)
+        # The served page's roles in one batch (the labels read them).
+        self._load_roles(request.project_id, [hit for hit, _ in kept])
         return {
             **envelope,
             "association_policy": policy.block(),
@@ -2236,6 +2245,8 @@ class ProjectDocumentReads:
             "index": generations["index"],
             "content": generations["content"],
             "enrichment": generations["enrichment"],
+            # cc1 F9: a cursor continues only the order it was issued under.
+            "ranking": self._ranking_digest(),
         }
         if semantic is not None:
             assert semantic.query_vector is not None  # noqa: S101
@@ -2269,7 +2280,11 @@ class ProjectDocumentReads:
         policy: AssociationPolicy = self._policy(request.project_id)
         features: dict[_Key, _Features] = {}
 
+        def ref(hit: PassageHit) -> tuple[str, str, str | None, str | None]:
+            return (hit.drive_id, hit.item_id, hit.source_etag, hit.tree_path)
+
         def scored(exclude: ParsedQuery | None) -> tuple[dict[_Key, float], bool]:
+            """The visible semantic candidates' cosines (screened before any rank, F2)."""
             if semantic is None or vector is None:
                 return {}, False
             matched, cut = self._repository.semantic_candidates(
@@ -2283,10 +2298,11 @@ class ProjectDocumentReads:
                 must_match=constraint,
                 exclude=exclude,
                 candidate_limit=MAX_SEMANTIC_CANDIDATE_CHUNKS,
-                keep=SEMANTIC_POOL,
+                # Every decoded candidate: the pool is cut only after screening.
+                keep=MAX_SEMANTIC_CANDIDATE_CHUNKS,
             )
             cosines: dict[_Key, float] = {}
-            for found in matched:
+            for found, _ in policy.screen(matched, lambda found: ref(found.hit))[:SEMANTIC_POOL]:
                 key = _key(found.hit)
                 hits.setdefault(key, found.hit)
                 spans[key] = found
@@ -2295,23 +2311,35 @@ class ProjectDocumentReads:
 
         def lexical(
             position: tuple[int, str, str, str, int] | None, limit: int
-        ) -> list[PassageHit]:
-            found = self._repository.ranked_passages(
-                self._principal,
-                request.project_id,
-                query=request.query,
-                drive_id=request.drive_id,
-                item_id=request.item_id,
-                historical=False,
+        ) -> tuple[list[PassageHit], tuple[int, str, str, str, int] | None, bool]:
+            """`limit` *visible* lexical matches after `position` (`_fill`: screened
+            in growing keyset batches before the limit, F1/F2), the continuation
+            position (`None`: exhausted) and whether the scan was bounded."""
+            page, following, bounded = _fill(
+                lambda at, size: self._repository.ranked_passages(
+                    self._principal,
+                    request.project_id,
+                    query=request.query,
+                    drive_id=request.drive_id,
+                    item_id=request.item_id,
+                    historical=False,
+                    after=at,
+                    limit=size,
+                ),
+                lambda hit: (hit.score, hit.drive_id, hit.item_id, hit.version_key, hit.ordinal),
+                lambda rows: policy.screen(rows, ref),
                 after=position,
                 limit=limit,
             )
-            for hit in found:
+            for hit, _ in page:
                 hits.setdefault(_key(hit), hit)
-            return found
+            return [hit for hit, _ in page], following, bounded
 
         truncated = False
-        more = False
+        bounded = False
+        #: Where the next page continues when this one is not full (a bounded
+        #: scan or the lexical tail): a cursor position in the band's own scores.
+        resume: tuple[int, str, str, str, int] | None = None
 
         def ranked_pool(
             found: list[Ranked[_Key]], lexical_keys: Sequence[_Key] = ()
@@ -2338,89 +2366,93 @@ class ProjectDocumentReads:
                 ),
             ]
 
+        def after_cursor(found: list[Ranked[_Key]]) -> list[Ranked[_Key]]:
+            return found if after is None else [entry for entry in found if _after(entry, after)]
+
+        def tier_b() -> list[Ranked[_Key]]:
+            nonlocal truncated
+            others, cut = scored(request.query)
+            truncated = truncated or cut
+            return after_cursor(ranked_pool(hybrid_order([], others, {key: key for key in others})))
+
+        def tail_page(
+            position: tuple[int, str, str, str, int], room: int
+        ) -> tuple[list[Ranked[_Key]], bool]:
+            """Up to `room` visible tail rows after `position` (raw lexical scores),
+            and whether the tail goes on (`resume` is set when it does)."""
+            nonlocal bounded, resume
+            rows, following, cut = lexical(position, room)
+            bounded = bounded or cut
+            found = lexical_tail([(_key(hit), hit.score) for hit in rows])
+            if following is None:
+                return found, False
+            resume = (LEXICAL_TAIL_TIER + following[0], *following[1:])
+            return found, True
+
+        band = None if after is None else _band(after[0])
+        ranked: list[Ranked[_Key]]
         if not hybrid:
             cosines, truncated = scored(None)
-            ranked = ranked_pool(semantic_order(cosines, {key: key for key in cosines}))
+            ranked = after_cursor(
+                ranked_pool(semantic_order(cosines, {key: key for key in cosines}))
+            )
+        elif band == _OTHERS:
+            ranked = tier_b()
+        elif band == _TAIL:
+            # The fused pool lies behind the cursor: only the tail is read (F3).
+            assert after is not None  # noqa: S101
+            ranked, more_tail = tail_page((after[0] - LEXICAL_TAIL_TIER, *after[1:]), request.limit)
+            if not more_tail and not bounded:
+                ranked += tier_b()
         else:
-            pool = lexical(None, LEXICAL_POOL + 1)
-            pooled = [_key(hit) for hit in pool[:LEXICAL_POOL]]
-            if len(pool) <= LEXICAL_POOL:
-                cosines, truncated = scored(None)
-                ranked = ranked_pool(
-                    hybrid_order(pooled, cosines, {key: key for key in hits}), pooled
-                )
+            # The visible lexical pool: screened before any rank or fusion (F2),
+            # in growing batches so a run of hidden rows never strands it (F1).
+            rows, following, cut = lexical(None, LEXICAL_POOL)
+            bounded = cut
+            pooled = [_key(hit) for hit in rows]
+            cosines, truncated = scored(None)
+            fused_order = hybrid_order(pooled, cosines, {key: key for key in hits})
+            if following is None:
+                ranked = after_cursor(ranked_pool(fused_order, pooled))
             else:
-                # Tier A outgrows the fused pool: the fused pool, then the
-                # lexical tail paged through the lexical search, then tier B
-                # (the domain rule's module docstring). Only what the page can
-                # reach is computed.
-                band = None if after is None else _band(after[0])
-                if band in (None, _FUSED):
-                    cosines, truncated = scored(None)
-                    fused = ranked_pool(
-                        [
-                            found
-                            for found in hybrid_order(pooled, cosines, {key: key for key in hits})
-                            if found.lexical_rank is not None
-                        ],
+                # Tier A outgrows the pool: the fused pool, then the lexical tail
+                # (read only when this page reaches past the pool, F3), then tier B.
+                ranked = after_cursor(
+                    ranked_pool(
+                        [found for found in fused_order if found.lexical_rank is not None],
                         pooled,
                     )
-                else:
-                    # Unscored, only so a repeated text is still dropped.
-                    fused = hybrid_order(pooled, {}, {key: key for key in hits})
-                ranked = [found for found in fused if found.lexical_rank is not None]
-                exhausted = True
-                if band != _OTHERS:
-                    last = pool[LEXICAL_POOL - 1]
-                    position = (
-                        (after[0] - LEXICAL_TAIL_TIER, *after[1:])
-                        if band == _TAIL and after is not None
-                        else (last.score, *_key(last))
-                    )
-                    room = request.limit + 1
-                    tail = lexical(position, room)
-                    ranked += lexical_tail([(_key(hit), hit.score) for hit in tail])
-                    exhausted = len(tail) < room
-                if exhausted:
-                    others, cut = scored(request.query)
-                    truncated = truncated or cut
-                    ranked += ranked_pool(hybrid_order([], others, {key: key for key in others}))
-                else:
-                    more = True
-        ranked = _distinct_texts(ranked, hits)
-        if after is not None:
-            ranked = [found for found in ranked if _after(found, after)]
-        # Screened before the limit (WP-PDI-14 cc1): the ranking is in memory,
-        # so it is screened in limit-sized slices until the page is full.
-        visible: list[tuple[Ranked[_Key], Effective]] = []
-        scanned = 0
-        while scanned < len(ranked) and len(visible) <= request.limit:
-            chunk = ranked[scanned : scanned + request.limit + 1]
-            scanned += len(chunk)
-            visible.extend(
-                policy.screen(
-                    chunk,
-                    lambda found: (
-                        found.key[0],
-                        found.key[1],
-                        hits[found.key].source_etag,
-                        hits[found.key].tree_path,
-                    ),
                 )
-            )
+                room = request.limit - len(ranked)
+                if room > 0:
+                    found, more_tail = tail_page(following, room)
+                    ranked += found
+                    if not more_tail and not bounded:
+                        ranked += tier_b()
+                else:
+                    resume = (LEXICAL_TAIL_TIER + following[0], *following[1:])
+        ranked = _distinct_texts(ranked, hits)
+        # Every row is already screened; this attaches each one's association.
+        visible = policy.screen(
+            ranked,
+            lambda found: (
+                found.key[0],
+                found.key[1],
+                hits[found.key].source_etag,
+                hits[found.key].tree_path,
+            ),
+        )
         page = visible[: request.limit]
         next_cursor = None
-        if len(visible) > request.limit or (more and page):
+        if len(visible) > request.limit:
             last_found = page[-1][0]
             next_cursor = encode_cursor(
                 ReadCursor(binding, scope, (last_found.score, *last_found.key))
             )
-        elif more and ranked:
-            # Nothing visible in reach, but the lexical tail goes on: resume after it.
-            last_found = ranked[-1]
-            next_cursor = encode_cursor(
-                ReadCursor(binding, scope, (last_found.score, *last_found.key))
-            )
+        elif resume is not None:
+            # The page holds every visible row before `resume` (the last row the
+            # scan read, or the last pool row): continue from there.
+            next_cursor = encode_cursor(ReadCursor(binding, scope, resume))
         kept = policy.order(page, lambda found: found.score)
         policy.log_counts(CONTENT_SEARCH)
         explanation, warnings = _explain(
@@ -2438,9 +2470,19 @@ class ProjectDocumentReads:
             warnings.append("semantic_partial_coverage")
         if truncated:
             warnings.append("semantic_candidates_truncated")
+        if bounded:
+            warnings.append("association_scan_bounded")
+        if next_cursor is not None and not kept:
+            # An empty page that continues is never `no_match` (F1): the scan
+            # stopped at its bound before a visible row; the cursor goes on.
+            explanation = Explanation.PARTIAL_COVERAGE
+            if "association_scan_bounded" not in warnings:
+                warnings.append("association_scan_bounded")
         envelope["ranking"] = self._ranking.describe() | {"lexicon": LEXICON_VERSION}
         terms = request.query.terms
         enrichment_id = _publication(status, PublicationKind.ENRICHMENT)
+        # The served page's roles in one batch (the labels read them).
+        self._load_roles(request.project_id, [hits[found.key] for found, _ in kept])
         return {
             **envelope,
             "association_policy": policy.block(),
@@ -2474,16 +2516,48 @@ class ProjectDocumentReads:
 
     # --- ranking v4 (WP-PDI-16) -----------------------------------------------------
 
-    def _role(self, hit: PassageHit) -> RoleInference:
-        """The role of `hit`'s document version (cached per call; `document_roles`)."""
-        key = (hit.drive_id, hit.item_id, hit.version_key)
+    def _ranking_digest(self) -> str:
+        """The ranking parameters and lexicon version a cursor was issued under (F9)."""
+        described = self._ranking.describe() | {"lexicon": LEXICON_VERSION}
+        encoded = json.dumps(described, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:32]
+
+    def _role(self, project_id: str, hit: PassageHit) -> RoleInference:
+        """The role of `hit`'s document version (`document_roles`), cached per project.
+
+        Deterministic per version (cc1 F7): the content cue is read from the
+        version's opening (its first passage, `_load_roles`), never from the
+        passage a query happened to find.
+        """
+        key = (project_id, hit.drive_id, hit.item_id, hit.version_key)
         found = self._roles.get(key)
         if found is None:
-            found = infer_role(
-                name=hit.item_name, path=hit.tree_path, doc_type=hit.doc_type, text=hit.text
-            )
-            self._roles[key] = found
+            self._load_roles(project_id, [hit])
+            found = self._roles[key]
         return found
+
+    def _load_roles(self, project_id: str, found: Sequence[PassageHit]) -> None:
+        """Infer the roles of `found`'s versions in one batch (their openings)."""
+        missing = {
+            (project_id, hit.drive_id, hit.item_id, hit.version_key): hit
+            for hit in found
+            if (project_id, hit.drive_id, hit.item_id, hit.version_key) not in self._roles
+        }
+        if not missing:
+            return
+        openings = self._repository.opening_texts(
+            self._principal,
+            project_id,
+            sorted({hit.version_key for hit in missing.values()}),
+            CONTENT_WINDOW,
+        )
+        for key, hit in missing.items():
+            self._roles[key] = infer_role(
+                name=hit.item_name,
+                path=hit.tree_path,
+                doc_type=hit.doc_type,
+                text=openings.get(hit.version_key),
+            )
 
     def _revision_status(
         self, policy: AssociationPolicy, project_id: str, found: Sequence[PassageHit]
@@ -2493,11 +2567,14 @@ class ProjectDocumentReads:
         Historical versions are `superseded` by definition (a newer version is
         current). Current ones are judged against the visible current files of
         their folders: siblings the policy would not serve are left out, so a
-        hidden newer revision is never disclosed and never decides.
+        hidden newer revision is never disclosed and never decides. Only a
+        document whose name carries a revision token needs its folder read
+        (cc1 F3), and a folder read only in part decides nothing (cc1 F4).
         """
         wanted: dict[tuple[str, str], PassageHit] = {}
+        plain: list[PassageHit] = []
         for hit in found:
-            key = (hit.drive_id, hit.item_id, hit.version_key)
+            key = (project_id, hit.drive_id, hit.item_id, hit.version_key)
             if key in self._revisions:
                 continue
             if hit.historical:
@@ -2513,7 +2590,23 @@ class ProjectDocumentReads:
             ):
                 self._revisions[key] = Status(RevisionState.UNKNOWN, None)
                 continue
-            wanted[(hit.drive_id, hit.item_id)] = hit
+            if revision_of(hit.item_name) is None:
+                plain.append(hit)
+            else:
+                wanted[(hit.drive_id, hit.item_id)] = hit
+        # No token: a superseded folder is the only basis there can be (no
+        # family without tokens, so one judgment for them all).
+        alone = revision_states(
+            [
+                Sibling(hit.drive_id, hit.item_id, hit.item_name or "", hit.tree_path or "")
+                for hit in plain
+            ],
+            (),
+        )
+        for hit in plain:
+            self._revisions[(project_id, hit.drive_id, hit.item_id, hit.version_key)] = alone.get(
+                (hit.drive_id, hit.item_id), Status(RevisionState.UNKNOWN, None)
+            )
         if not wanted:
             return
         folders = sorted(
@@ -2526,19 +2619,35 @@ class ProjectDocumentReads:
         rows = self._repository.folder_siblings(
             self._principal, project_id, folders, REVISION_SIBLINGS
         )
-        policy.prepare((drive, item, etag, path) for drive, item, etag, _, path in rows)
+        held: dict[tuple[str, str], int] = {}
+        for drive, _, _, _, path in rows:
+            folder = (drive, path.rsplit("/", 1)[0] if "/" in path else "")
+            held[folder] = held.get(folder, 0) + 1
+        truncated = {folder for folder, count in held.items() if count > REVISION_SIBLINGS}
+        # Only a sibling of a wanted document's family can decide anything: the
+        # rest of the folder is not judged by the policy at all.
+        families = {
+            family_key(hit.drive_id, hit.tree_path or "", hit.item_name or "")
+            for hit in wanted.values()
+        }
+        members = [
+            (drive, item, etag, name, path)
+            for drive, item, etag, name, path in rows
+            if family_key(drive, path, name) in families
+        ]
+        policy.prepare((drive, item, etag, path) for drive, item, etag, _, path in members)
         siblings = [
             Sibling(drive, item, name, path)
-            for drive, item, etag, name, path in rows
+            for drive, item, etag, name, path in members
             if policy.effective(drive, item, etag, path).served
         ]
         documents = [
             Sibling(hit.drive_id, hit.item_id, hit.item_name or "", hit.tree_path or "")
             for hit in wanted.values()
         ]
-        states = revision_states(documents, siblings)
+        states = revision_states(documents, siblings, truncated)
         for (drive, item), hit in wanted.items():
-            self._revisions[(drive, item, hit.version_key)] = states.get(
+            self._revisions[(project_id, drive, item, hit.version_key)] = states.get(
                 (drive, item), Status(RevisionState.UNKNOWN, None)
             )
 
@@ -2557,17 +2666,23 @@ class ProjectDocumentReads:
         """One band of the pool in ranking v4's order (`domain.project_documents.ranking`)."""
         if not found:
             return []
-        groups = [group.forms for group in request.query.groups]
-        roles = requested_roles(groups)
+        roles = requested_roles([group.forms for group in request.query.groups])
+        groups = content_groups([group.forms for group in request.query.groups])
         listed = [hits[entry.key] for entry in found]
         policy.prepare(
             (hit.drive_id, hit.item_id, hit.source_etag, hit.tree_path) for hit in listed
         )
         self._revision_status(policy, request.project_id, listed)
+        if roles:
+            # A role only ranks when the query names one (`role_match`); the
+            # served page's roles are loaded for its labels (cc1 F3).
+            self._load_roles(request.project_id, listed)
         candidates: list[Candidate[_Key]] = []
         for entry, hit in zip(found, listed, strict=True):
-            role = self._role(hit)
-            revision = self._revisions[(hit.drive_id, hit.item_id, hit.version_key)]
+            role = self._role(request.project_id, hit) if roles else OTHER
+            revision = self._revisions[
+                (request.project_id, hit.drive_id, hit.item_id, hit.version_key)
+            ]
             effective = policy.effective(hit.drive_id, hit.item_id, hit.source_etag, hit.tree_path)
             candidates.append(
                 Candidate(
@@ -2610,8 +2725,8 @@ class ProjectDocumentReads:
     ) -> dict[str, object]:
         """The additive WP-PDI-16 fields of one passage hit: role, revision, ranking."""
         self._revision_status(policy, request.project_id, [hit])
-        role = self._role(hit)
-        revision = self._revisions[(hit.drive_id, hit.item_id, hit.version_key)]
+        role = self._role(request.project_id, hit)
+        revision = self._revisions[(request.project_id, hit.drive_id, hit.item_id, hit.version_key)]
         return {
             "role": role.role.value,
             "role_basis": role.basis(),
@@ -3053,7 +3168,27 @@ class ProjectDocumentReads:
                 counts = self._visible_change_counts(policy, request, from_id, to_id, versions)
                 if counts is None:
                     warnings.append("change_counts_unavailable_association_scan_bounded")
-        kept = page
+        # An event is judged at the version it shows (`_change_ref`); its other
+        # version can be decided separately (a version-scoped `unrelated` record
+        # on the older eTag): a hidden older version's block is withheld, never
+        # served beside a visible newer row (WP-PDI-16 cc1, the WP-PDI-14
+        # invariant on `before`).
+        kept = [
+            (
+                (
+                    change,
+                    before
+                    if before is None
+                    or policy.effective(
+                        change.drive_id, change.item_id, before.source_etag, before.tree_path
+                    ).served
+                    else None,
+                    after,
+                ),
+                association,
+            )
+            for (change, before, after), association in page
+        ]
         policy.log_counts(CHANGES)
         if kept:
             explanation = Explanation.MATCHED

@@ -96,9 +96,15 @@ def test_query_roles_come_from_role_words_and_lexicon_units() -> None:
         ("Plan Rev 3.pdf", "rev 3"),
         ("Plan Rev. 3.pdf", "rev 3"),
         ("Plan_REV3.pdf", "rev 3"),
-        ("Plan R2.pdf", "rev 2"),
         ("Plan revision C.pdf", "rev C"),
+        ("Plan RevC.pdf", "rev C"),
+        ("Plan Revised 2.pdf", "rev 2"),
+        ("Plan Rev-3.pdf", "rev 3"),
         ("Plan v4.pdf", "rev 4"),
+        ("Plan_v12.pdf", "rev 12"),
+        # `_R` only after a sheet or document number, at the very end (cc1 F4).
+        ("M-101_R3.pdf", "rev 3"),
+        ("Bid 0456_R12.xlsx", "rev 12"),
     ],
 )
 def test_revision_tokens_are_read_from_names(name: str, label: str) -> None:
@@ -109,6 +115,56 @@ def test_revision_tokens_are_read_from_names(name: str, label: str) -> None:
 def test_a_name_without_a_token_has_none() -> None:
     assert revision_of("Plan final.pdf") is None
     assert revision_of("Sheet A101.pdf") is None
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        # cc1 F4: R-prefixed words are names, not revisions, outside a revision context.
+        "R1.pdf",
+        "Plan R2.pdf",
+        "Unit R1 Floor Plan.pdf",
+        "Sheet R101.pdf",
+        "M-101 R3.pdf",
+        "Plan_R3.pdf",
+        "M-101_R3 notes.pdf",
+        # A joined lower-case letter is a word (`Revs`), an upper-case V a name.
+        "Revs Summary.pdf",
+        "Unit V2 Floor Plan.pdf",
+        "Revised Drawing.pdf",
+    ],
+)
+def test_r_and_v_tokens_need_an_explicit_revision_context(name: str) -> None:
+    assert revision_of(name) is None
+
+
+def test_an_r_named_sheet_pair_is_no_revision_family() -> None:
+    states = revision_states(
+        [_sibling("a", "Unit R1 Floor Plan.pdf")], [_sibling("b", "Unit R2 Floor Plan.pdf")]
+    )
+    assert states[("drive", "a")].state is RevisionState.UNKNOWN
+    pair = revision_states([_sibling("a", "R1.pdf")], [_sibling("b", "R2.pdf")])
+    assert pair[("drive", "a")].state is RevisionState.UNKNOWN
+
+
+def test_a_family_mixing_letters_and_numbers_claims_nothing() -> None:
+    # Rev 0 commonly follows Rev C, but that is practice, not a basis (cc1 F4).
+    members = [
+        _sibling("b", "Plan Rev B.pdf"),
+        _sibling("c", "Plan Rev C.pdf"),
+        _sibling("z", "Plan Rev 0.pdf"),
+    ]
+    states = revision_states(members, [])
+    assert {state.state for state in states.values()} == {RevisionState.UNKNOWN}
+    assert all(state.basis() is None for state in states.values())
+
+
+def test_a_truncated_folder_decides_no_revision() -> None:
+    rev2 = _sibling("a", "Plan Rev 2.pdf")
+    seen = [_sibling("b", "Plan Rev 1.pdf")]  # Rev 3 lies past the read bound
+    states = revision_states([rev2], seen, {("drive", "Team/Drawings")})
+    assert states[("drive", "a")].state is RevisionState.UNKNOWN
+    assert revision_states([rev2], seen)[("drive", "a")].state is RevisionState.CURRENT
 
 
 def _sibling(item: str, name: str, folder: str = "Team/Drawings") -> Sibling:

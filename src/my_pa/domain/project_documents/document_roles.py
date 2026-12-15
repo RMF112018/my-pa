@@ -168,17 +168,22 @@ def tokens_of(text: str) -> list[str]:
 def _first_cue(
     tokens: Sequence[str], cues: Mapping[Role, tuple[tuple[str, ...], ...]]
 ) -> tuple[Role, tuple[str, ...]] | None:
-    best: tuple[int, int, Role, tuple[str, ...]] | None = None
-    for order, role in enumerate(ROLES):
+    """The first role (in `ROLES` order) with a cue in `tokens`, and its earliest cue."""
+    starts: dict[str, list[int]] = {}
+    for position, token in enumerate(tokens):
+        starts.setdefault(token, []).append(position)
+    for role in ROLES:
+        best: tuple[int, tuple[str, ...]] | None = None
         for cue in cues.get(role, ()):
             width = len(cue)
-            for start in range(len(tokens) - width + 1):
+            for start in starts.get(cue[0], ()):
                 if tuple(tokens[start : start + width]) == cue:
-                    found = (order, start, role, cue)
-                    if best is None or found[:2] < best[:2]:
-                        best = found
+                    if best is None or start < best[0]:
+                        best = (start, cue)
                     break
-    return None if best is None else (best[2], best[3])
+        if best is not None:
+            return role, best[1]
+    return None
 
 
 def infer_role(

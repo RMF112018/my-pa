@@ -13574,6 +13574,9 @@ class _ProjectDocuments(ProjectDocumentReadRepository):
     def folder_siblings(self, *args: object, **kwargs: object) -> list[object]:
         return []
 
+    def opening_texts(self, *args: object, **kwargs: object) -> dict[str, str]:
+        return {}
+
     def current_item_versions(self, *args: object, **kwargs: object) -> list[object]:
         return []
 

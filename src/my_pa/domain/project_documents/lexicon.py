@@ -36,9 +36,11 @@ the same form in an index), group by group:
 * Numbered documents (`NUMBERED_PREFIXES`): `RFI-012`, `RFI 012`, `RFI012`
   are one group with the forms `rfi 012`, `rfi012`, `rfi 12` and `rfi12` (a
   number is matched bare and zero-padded to three digits).
-* Revision tokens: `Rev 3`, `Rev. 3`, `Revision 3`, `R3` and `Rev3` (and the
-  letter forms `Rev C`, `Rev. C`) are one group with the forms `rev 3`,
-  `revision 3`, `rev3` and, for a number, `r3`.
+* Revision tokens: `Rev 3`, `Rev. 3`, `Revision 3`, `Revised 3` and `Rev3`
+  (and the letter forms `Rev C`, `Rev. C`) are one group with the forms
+  `rev 3`, `revision 3` and `rev3`. A bare `R3` is no revision (pdi-lexicon-v2,
+  WP-PDI-16 cc1 F4): it is an `R`-prefixed sheet number like `R101`, the same
+  rule `revisions.revision_of` applies to file names.
 * Plurals keep the catalog rule (`parse_query`): a single token of more than
   three characters ending in `s` (not `ss`) also matches its singular.
 
@@ -54,6 +56,7 @@ from dataclasses import dataclass
 from typing import Final
 
 __all__ = [
+    "FUNCTION_WORDS",
     "LEXICON_VERSION",
     "MAX_GROUP_FORMS",
     "NUMBERED_PREFIXES",
@@ -71,7 +74,7 @@ __all__ = [
     "term_index",
 ]
 
-LEXICON_VERSION: Final = "pdi-lexicon-v1"
+LEXICON_VERSION: Final = "pdi-lexicon-v3"
 #: The most forms (the group's own included) one query group may match.
 MAX_GROUP_FORMS: Final = 8
 
@@ -115,7 +118,32 @@ TERMS: Final[tuple[Term, ...]] = (
     Term(forms=(("notice", "to", "proceed"),), abbreviations=("ntp",)),
     Term(forms=(("schedule", "of", "values"),), abbreviations=("sov",)),
     Term(forms=(("building", "permit"),), role="permit"),
+    # cc1 addendum: a trade named by its work, its tradesperson or the usual
+    # worksheet-tab abbreviation (`ELEC`, `MECH`) is one trade.
+    Term(forms=(("scope", "of", "work"), ("scope",)), abbreviations=("sow",), ambiguous=True),
+    Term(forms=(("electrical",), ("electrician",), ("electricians",)), abbreviations=("elec",)),
+    Term(forms=(("mechanical",),), abbreviations=("mech",)),
+    Term(forms=(("plumbing",), ("plumber",), ("plumbers",))),
+    Term(forms=(("roofing",), ("roofer",), ("roofers",))),
+    Term(forms=(("painting",), ("painter",), ("painters",))),
+    Term(forms=(("carpentry",), ("carpenter",), ("carpenters",))),
+    Term(forms=(("masonry",), ("mason",), ("masons",))),
+    Term(forms=(("glazing",), ("glazier",), ("glaziers",))),
 )
+
+#: English function words (cc1 addendum). A natural question ("what is in the
+#: electrician's scope of work") is mostly these; they still match as typed,
+#: but they are no evidence of what a passage is about, so ranking v4's
+#: coverage, proximity and name features leave them out (`ranking.content_groups`).
+FUNCTION_WORDS: Final = frozenset(
+    {
+        "a", "about", "an", "and", "any", "are", "as", "at", "be", "by", "can", "did",
+        "do", "does", "for", "from", "has", "have", "how", "i", "if", "in", "into", "is",
+        "it", "its", "me", "my", "of", "on", "or", "our", "should", "so", "that", "the",
+        "their", "there", "these", "this", "those", "to", "was", "we", "were", "what",
+        "when", "where", "which", "who", "whom", "why", "will", "with", "would", "you",
+    }
+)  # fmt: skip
 
 #: Discipline sheet prefixes (US National CAD Standard designators and the
 #: usual two-letter ones). A sheet number is a prefix and 1-4 digits.
@@ -156,8 +184,8 @@ _SHEET_NUMBER: Final = re.compile(r"\A[0-9]{1,4}\Z")
 _CSI_PAIR: Final = re.compile(r"\A[0-9]{2}\Z")
 _CSI_JOINED: Final = re.compile(r"\A([0-4][0-9])([0-9]{2})([0-9]{2})\Z")
 _NUMBERED_JOINED: Final = re.compile(r"\A([a-z]{2,3})([0-9]{1,4})\Z")
-#: `rev12`, or `r` with at most two digits (`R3`; `R101` is a sheet number).
-_REVISION_JOINED: Final = re.compile(r"\A(?:rev([0-9]{1,3})|r([0-9]{1,2}))\Z")
+#: `rev12` (a bare `r3` is a sheet number, cc1 F4).
+_REVISION_JOINED: Final = re.compile(r"\A(?:rev([0-9]{1,3}))\Z")
 _REVISION_LABEL: Final = re.compile(r"\A(?:[0-9]{1,3}|[a-z])\Z")
 
 
@@ -231,18 +259,15 @@ def numbered_forms(tokens: Sequence[str]) -> tuple[tuple[str, ...], ...] | None:
 
 
 def revision_forms(tokens: Sequence[str]) -> tuple[tuple[str, ...], ...] | None:
-    """The forms of a revision token (`rev 3`, `revision 3`, `rev3`, `r3`), or `None`."""
+    """The forms of a revision token (`rev 3`, `revision 3`, `rev3`), or `None`."""
     label: str | None = None
     if len(tokens) == 2 and tokens[0] in REVISION_WORDS and _REVISION_LABEL.match(tokens[1]):
         label = tokens[1]
     elif len(tokens) == 1 and (joined := _REVISION_JOINED.match(tokens[0])) is not None:
-        label = joined.group(1) or joined.group(2)
+        label = joined.group(1)
     if label is None:
         return None
-    forms: list[tuple[str, ...]] = [("rev", label), ("revision", label), ("rev" + label,)]
-    if label.isdigit():
-        forms.append(("r" + label,))
-    return tuple(forms)
+    return (("rev", label), ("revision", label), ("rev" + label,))
 
 
 def _plural(tokens: tuple[str, ...]) -> tuple[str, ...] | None:

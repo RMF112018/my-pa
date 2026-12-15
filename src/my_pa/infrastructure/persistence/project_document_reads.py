@@ -45,6 +45,7 @@ from sqlalchemy import (
     literal_column,
     or_,
     select,
+    true,
     tuple_,
 )
 from sqlalchemy.engine import Connection, Row
@@ -175,16 +176,28 @@ def _form_query(form: Sequence[str]) -> ColumnElement[Any]:
     return func.plainto_tsquery(_SIMPLE, form[0])
 
 
+def _forms_query(forms: Sequence[Sequence[str]]) -> ColumnElement[Any]:
+    """Any of `forms` (OR)."""
+    expression: ColumnElement[Any] = _form_query(forms[0])
+    for form in forms[1:]:
+        expression = expression.op("||")(_form_query(form))
+    return expression
+
+
 def _group_query(group: QueryGroup) -> ColumnElement[Any]:
     """One group: its own form OR each alternate (WP-PDI-16: lexicon phrases too).
 
     Alternatives are OR'd inside the group only; groups are combined by the
     caller (AND for the filter), so expansion never widens a query past its
-    groups.
+    groups. A merged group (`QueryGroup.parts`, cc1 F11) also matches the AND
+    of its parts, the unexpanded query's own conjuncts.
     """
-    expression: ColumnElement[Any] = _form_query(group.tokens)
-    for form in group.forms[1:]:
-        expression = expression.op("||")(_form_query(form))
+    expression = _forms_query(group.forms)
+    if group.parts:
+        together = _forms_query(group.parts[0])
+        for part in group.parts[1:]:
+            together = together.op("&&")(_forms_query(part))
+        expression = together.op("||")(expression)
     return expression
 
 
@@ -261,7 +274,22 @@ def _phrase_within_a_field(query: ParsedQuery) -> list[ColumnElement[bool]]:
     """
     conditions: list[ColumnElement[bool]] = []
     for group in query.required:
-        if len(group.tokens) > 1:
+        if group.parts:
+            # A merged group: its forms within one field, or each part (a
+            # phrase part within one field) as the unexpanded query had it.
+            forms = _forms_query(group.forms)
+            each = [
+                or_(*(vector.op("@@")(_forms_query(part)) for vector in _field_vectors()))
+                for part in group.parts
+                if any(len(form) > 1 for form in part)
+            ]
+            conditions.append(
+                or_(
+                    *(vector.op("@@")(forms) for vector in _field_vectors()),
+                    and_(true(), *each),
+                )
+            )
+        elif len(group.tokens) > 1:
             phrase = _group_query(group)
             conditions.append(or_(*(vector.op("@@")(phrase) for vector in _field_vectors())))
     return conditions
@@ -622,6 +650,29 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
                 found[(row.drive_id, row.item_id, row.source_etag)] = row.tree_path
         return found
 
+    def opening_texts(
+        self, principal_id: str, project_id: str, version_keys: Sequence[str], chars: int
+    ) -> dict[str, str]:
+        """WP-PDI-16 cc1 (F7): each version's first passage (lowest ordinal), its
+        first `chars` characters: the document's opening, whichever passage a
+        query found."""
+        listed = sorted(set(version_keys))
+        found: dict[str, str] = {}
+        for start in range(0, len(listed), 500):
+            batch = listed[start : start + 500]
+            statement = (
+                select(passages.c.version_key, func.left(passages.c.text, chars).label("text"))
+                .where(
+                    self._mine(passages, principal_id, project_id),
+                    passages.c.version_key.in_(batch),
+                )
+                .order_by(passages.c.version_key, passages.c.ordinal)
+                .distinct(passages.c.version_key)
+            )
+            for row in self._connection.execute(statement):
+                found[row.version_key] = row.text
+        return found
+
     def folder_siblings(
         self,
         principal_id: str,
@@ -631,34 +682,68 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
     ) -> list[tuple[str, str, str, str, str]]:
         """WP-PDI-16: current guarded files directly in `folders` ((drive, folder path)).
 
-        At most `limit` rows, in (drive, item) order: `(drive, item, eTag, name,
-        tree path)`. For revision families only (`domain.project_documents.revisions`).
+        At most `limit + 1` rows *per folder*, each folder in item order, so a
+        caller sees that a folder holds more than `limit` (cc1 F4: a truncated
+        folder decides no revision): `(drive, item, eTag, name, tree path)`.
+        For revision families only (`domain.project_documents.revisions`).
         """
         listed = sorted(set(folders))
         if not listed or limit < 1:
             return []
-        conditions = []
-        for drive, folder in listed:
-            prefix = folder + "/"
-            rest = func.substr(current.c.tree_path, len(prefix) + 1)
-            conditions.append(
-                and_(
-                    current.c.drive_id == drive,
-                    func.left(current.c.tree_path, len(prefix)) == prefix,
-                    func.strpos(rest, "/") == 0,
-                )
+        head = (
+            select(heads.c.active_admission_id)
+            .where(
+                self._mine(heads, principal_id, project_id),
+                heads.c.kind == PublicationKind.INDEX.value,
             )
-        statement = (
+            .scalar_subquery()
+        )
+        folder = func.regexp_replace(current.c.tree_path, "/[^/]*$", "")
+        # The folders' current rows first (one indexed pass, materialized), then
+        # the guard (`_current_guard`'s live and withheld checks) on those rows
+        # only: the guard's correlated checks never multiply over the project.
+        listed_rows = (
+            select(current, folder.label("folder"))
+            .where(
+                self._mine(current, principal_id, project_id),
+                current.c.index_admission_id == head,
+                tuple_(current.c.drive_id, folder).in_(
+                    [tuple_(literal(drive), literal(path)) for drive, path in listed]
+                ),
+            )
+            .cte("pdi_folder_rows")
+            .prefix_with("MATERIALIZED")
+        )
+        rows = typing.cast(Table, listed_rows)
+        live = (
+            select(items.c.item_id)
+            .where(
+                matching_partition_criterion(items, rows),
+                items.c.project_id == rows.c.project_id,
+                items.c.drive_id == rows.c.drive_id,
+                items.c.item_id == rows.c.item_id,
+                items.c.presence == Presence.CURRENT.value,
+            )
+            .exists()
+        )
+        numbered = (
             select(
-                current.c.drive_id,
-                current.c.item_id,
-                current.c.source_etag,
-                current.c.item_name,
-                current.c.tree_path,
+                rows.c.drive_id,
+                rows.c.item_id,
+                rows.c.source_etag,
+                rows.c.item_name,
+                rows.c.tree_path,
+                func.row_number()
+                .over(partition_by=(rows.c.drive_id, rows.c.folder), order_by=rows.c.item_id)
+                .label("position"),
             )
-            .where(*self._current_guard(principal_id, project_id), or_(*conditions))
-            .order_by(current.c.drive_id, current.c.item_id)
-            .limit(limit)
+            .where(live, ~self._withheld(rows))
+            .subquery()
+        )
+        statement = (
+            select(numbered)
+            .where(numbered.c.position <= limit + 1)
+            .order_by(numbered.c.drive_id, numbered.c.item_id)
         )
         return [
             (row.drive_id, row.item_id, row.source_etag, row.item_name, row.tree_path)
@@ -723,20 +808,6 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
             )
             if base is None:
                 return []
-            cc = content_current
-            same = (
-                matching_partition_criterion(current, cc),
-                current.c.project_id == cc.c.project_id,
-                current.c.drive_id == cc.c.drive_id,
-                current.c.item_id == cc.c.item_id,
-                current.c.source_etag == cc.c.source_etag,
-            )
-            base = base.add_columns(
-                select(current.c.item_name).where(*same).scalar_subquery().label("item_name"),
-                select(current.c.web_url).where(*same).scalar_subquery().label("item_web_url"),
-                select(current.c.tree_path).where(*same).scalar_subquery().label("item_tree_path"),
-                select(current.c.doc_type).where(*same).scalar_subquery().label("item_doc_type"),
-            )
         inner = (
             base.add_columns(matched.c.score)
             .where(
@@ -764,7 +835,7 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
                     ),
                 )
             )
-        statement = (
+        ranked = (
             select(inner)
             .where(*conditions)
             .order_by(
@@ -776,6 +847,32 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
             )
             .limit(limit)
         )
+        if historical:
+            statement = ranked
+        else:
+            # The current file's name, URL, path and enrichment doc type for the
+            # `limit` ranked rows only (cc1 F3): looked up after the limit, not
+            # for every matched passage before the sort.
+            page = ranked.subquery()
+            same = (
+                self._mine(current, principal_id, project_id),
+                current.c.drive_id == page.c.drive_id,
+                current.c.item_id == page.c.item_id,
+                current.c.source_etag == page.c.source_etag,
+            )
+            statement = select(
+                page,
+                select(current.c.item_name).where(*same).scalar_subquery().label("item_name"),
+                select(current.c.web_url).where(*same).scalar_subquery().label("item_web_url"),
+                select(current.c.tree_path).where(*same).scalar_subquery().label("item_tree_path"),
+                select(current.c.doc_type).where(*same).scalar_subquery().label("item_doc_type"),
+            ).order_by(
+                page.c.score.desc(),
+                page.c.drive_id,
+                page.c.item_id,
+                page.c.version_key,
+                page.c.ordinal,
+            )
         return [
             PassageHit(
                 score=int(row.score),

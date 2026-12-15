@@ -4,10 +4,13 @@ Standard library only. General features only: no project, file, folder or
 query of any corpus appears here (`tests/architecture/test_pdi_ranking_is_general.py`).
 
 **Where it applies.** To the *ranking pool*: in lexical and hybrid mode the
-first `LEXICAL_POOL` lexical matches (every required group matched, so every
-pool member is relevant by the query's AND), in hybrid mode fused with their
-semantic ranks; in semantic mode the scored semantic candidates; and, below
-every tier-A hit, hybrid's semantic-only tier B. A lexical match past the pool
+first `LEXICAL_POOL` *visible* lexical matches (every required group matched,
+so every pool member is relevant by the query's AND), in hybrid mode fused
+with their semantic ranks; in semantic mode the scored semantic candidates
+(re-ranked and diversified like the others); and, below every tier-A hit,
+hybrid's semantic-only tier B. The pools are screened by the association
+policy before any rank is taken (cc1 F2), so a hidden document changes no
+served rank, normalisation or fusion. A lexical match past the pool
 keeps the lexical order (`semantic.lexical_tail`). Historical versions keep the
 lexical order with the authority tie-break inside one page.
 
@@ -39,11 +42,12 @@ document's pool passages), so documents are ordered by their strongest match
 while each shows its best evidence; later rounds carry their own relevance.
 
 **Total order and tie-breaks.** Within a band and round, by quantized relevance
-(`relevance_resolution`, in millionths), then authority and class
-(`association.rank`: controlling < supporting < reference_only < none, subject
-classes before reference classes), then the passage key (drive, item, version
-key, ordinal). Authority and class only break exact relevance ties: they never
-lift a less relevant passage over a more relevant one. All of it is encoded in
+(`relevance_resolution`, in millionths: two relevances within that step are
+a tie), then authority and class (`association.rank`: controlling <
+supporting < reference_only < none, subject classes before reference
+classes), then the passage key (drive, item, version key, ordinal). Authority
+and class only break ties of the quantized relevance: they never lift a
+passage over one more relevant than a quantization step. All of it is encoded in
 one integer score per passage (`encode`), so a cursor's `(score, key)` keyset
 continues across pages with the same total order (WP-PDI-14's deferred
 page-only tie-break is now cross-page within the pool).
@@ -55,7 +59,7 @@ default or a rule bumps `domain.project_documents.reads.RANKING_VERSION`.
 from __future__ import annotations
 
 import re
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Collection, Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final
 
@@ -65,6 +69,7 @@ from my_pa.domain.project_documents.document_roles import (
     RoleInference,
     tokens_of,
 )
+from my_pa.domain.project_documents.lexicon import FUNCTION_WORDS
 
 __all__ = [
     "RANKING_RULES",
@@ -74,6 +79,7 @@ __all__ = [
     "RankingConfig",
     "Signals",
     "competition_ranks",
+    "content_groups",
     "encode",
     "evidence",
     "name_coverage",
@@ -86,8 +92,9 @@ __all__ = [
 RANKING_RULES: Final = "pdi-ranking-v4"
 #: Best passage, second passage, the rest.
 ROUNDS: Final = 3
-#: The most characters of one passage the features read.
-MAX_FEATURE_CHARS: Final = 20000
+#: The most characters of one passage the features read (cc1 F3: a bounded
+#: window keeps the Python rerank cheap beside the SQL ranking).
+MAX_FEATURE_CHARS: Final = 4000
 #: How far into a passage a role cue counts as its section heading.
 SECTION_CHARS: Final = 160
 _PAGE: Final = re.compile(r"\Apage:([0-9]{1,6})\Z")
@@ -181,14 +188,36 @@ def competition_ranks[K: Hashable](scored: Sequence[tuple[K, int]]) -> dict[K, i
     return ranks
 
 
-def _positions(tokens: Sequence[str], forms: Sequence[tuple[str, ...]]) -> list[int]:
-    found: list[int] = []
-    for index in range(len(tokens)):
-        for form in forms:
-            if tuple(tokens[index : index + len(form)]) == form:
-                found.append(index)
-                break
-    return found
+def _positions(
+    tokens: Sequence[str],
+    forms: Sequence[tuple[str, ...]],
+    where: Mapping[str, Sequence[int]] | None = None,
+) -> list[int]:
+    """Where any of `forms` starts in `tokens` (ascending). `where` is the
+    tokens' own position index (`_index`), so a passage is read once."""
+    if where is None:
+        where = _index(tokens)
+    found: set[int] = set()
+    for form in forms:
+        if not form:
+            continue
+        width = len(form)
+        for index in where.get(form[0], ()):
+            if width == 1 or tuple(tokens[index : index + width]) == form:
+                found.add(index)
+    return sorted(found)
+
+
+def _index(tokens: Sequence[str], wanted: Collection[str] | None = None) -> dict[str, list[int]]:
+    """Each token's positions (only the `wanted` tokens', when given)."""
+    where: dict[str, list[int]] = {}
+    if wanted is None:
+        for index, token in enumerate(tokens):
+            where.setdefault(token, []).append(index)
+        return where
+    for index in [index for index, token in enumerate(tokens) if token in wanted]:
+        where.setdefault(tokens[index], []).append(index)
+    return where
 
 
 def _window(positions: Sequence[Sequence[int]]) -> int:
@@ -213,18 +242,35 @@ def _window(positions: Sequence[Sequence[int]]) -> int:
     return best
 
 
+def content_groups(
+    groups: Sequence[Sequence[tuple[str, ...]]],
+) -> list[Sequence[tuple[str, ...]]]:
+    """The query groups that say what a passage is about: every group but a
+    single function word (`lexicon.FUNCTION_WORDS`); all of them when the query
+    is nothing else (cc1 addendum)."""
+    content = [
+        forms
+        for forms in groups
+        if not (len(forms) == 1 and len(forms[0]) == 1 and forms[0][0] in FUNCTION_WORDS)
+    ]
+    return content or list(groups)
+
+
 def passage_signals(
     text: str, groups: Sequence[Sequence[tuple[str, ...]]], roles: frozenset[Role]
 ) -> Signals:
     """Coverage, proximity and section of one passage (module docstring).
 
-    `groups` is each query group's forms (`QueryGroup.forms`); `roles` the
-    roles the query names (`document_roles.requested_roles`).
+    `groups` is each query group's forms (`QueryGroup.forms`, its function
+    words left out by `content_groups`); `roles` the roles the query names
+    (`document_roles.requested_roles`).
     """
     if not groups:
         return Signals(0.0, 0.0, 0.0)
     tokens = tokens_of(text[:MAX_FEATURE_CHARS])
-    matched = [found for forms in groups if (found := _positions(tokens, forms))]
+    # Only the forms' first tokens are ever looked up.
+    where = _index(tokens, {form[0] for forms in groups for form in forms if form})
+    matched = [found for forms in groups if (found := _positions(tokens, forms, where))]
     coverage = len(matched) / len(groups)
     proximity = 0.0
     if len(matched) >= 2:

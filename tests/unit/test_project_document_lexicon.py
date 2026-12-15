@@ -10,7 +10,7 @@ from my_pa.domain.project_documents.lexicon import (
     TERMS,
     expand,
 )
-from my_pa.domain.project_documents.reads import MatchMode, parse_query
+from my_pa.domain.project_documents.reads import MatchMode, QueryRefusedError, parse_query
 
 
 def _forms(query: str) -> list[set[tuple[str, ...]]]:
@@ -18,7 +18,7 @@ def _forms(query: str) -> list[set[tuple[str, ...]]]:
 
 
 def test_the_lexicon_is_versioned_and_every_entry_is_lower_case_tokens() -> None:
-    assert LEXICON_VERSION == "pdi-lexicon-v1"
+    assert LEXICON_VERSION == "pdi-lexicon-v3"
     for term in TERMS:
         for form in term.forms:
             assert all(token.isalnum() and token == token.lower() for token in form), form
@@ -38,10 +38,17 @@ def test_csi_sections_are_one_group_in_every_spelling(query: str) -> None:
     assert {("03", "30", "00"), ("033000",)} <= forms
 
 
-@pytest.mark.parametrize("query", ["Rev 3", "Rev. 3", "revision 3", "R3", "rev3"])
+@pytest.mark.parametrize("query", ["Rev 3", "Rev. 3", "revision 3", "revised 3", "rev3"])
 def test_revision_tokens_are_one_group_in_every_spelling(query: str) -> None:
     (forms,) = _forms(query)
-    assert {("rev", "3"), ("revision", "3"), ("rev3",), ("r3",)} <= forms
+    assert {("rev", "3"), ("revision", "3"), ("rev3",)} <= forms
+    assert ("r3",) not in forms
+
+
+def test_a_bare_r_number_is_a_sheet_number_not_a_revision() -> None:
+    # cc1 F4: the same rule as `revisions.revision_of` (`R1` / `R2` are names).
+    (forms,) = _forms("R3")
+    assert ("r", "3") in forms and ("rev", "3") not in forms
 
 
 def test_letter_revisions_have_no_bare_r_form() -> None:
@@ -108,3 +115,63 @@ def test_a_group_never_holds_more_than_the_form_bound() -> None:
     forms = [(f"form{n}",) for n in range(20)]
     bounded = _bounded(("own",), forms)
     assert len(bounded) == MAX_GROUP_FORMS and bounded[0] == ("own",)
+
+
+# --- cc1 F11: merging is a pure expansion ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["change order", "request for information", "revised a schedule", "E 101 panel", "03 30 00"],
+)
+def test_a_merged_group_keeps_every_subject_group_as_a_part(query: str) -> None:
+    from my_pa.domain.project_documents.reads import ROLE_WORDS
+
+    parsed = parse_query(query)
+    chunks = [chunk.lower() for chunk in query.split()]
+    merged_groups = [group for group in parsed.required if len(group.tokens) > 1]
+    assert merged_groups, parsed  # the lexicon merges every one of these
+    for group in merged_groups:
+        assert group.parts, group
+        own = {part[0] for part in group.parts}
+        merged = [chunk for chunk in chunks if chunk in " ".join(group.tokens).split()]
+        subjects = {(chunk,) for chunk in merged if chunk not in ROLE_WORDS}
+        assert subjects <= own, (query, group)
+        # Each part is the chunk's own unexpanded form first.
+        assert all(part[0] in subjects or part[0][0] in ROLE_WORDS for part in group.parts)
+
+
+def test_the_group_bound_counts_the_query_as_typed() -> None:
+    # Fourteen words that merge into a few lexicon groups are still fourteen.
+    words = (
+        "mechanical electrical plumbing request for information change order "
+        "schedule of values notice to proceed"
+    )
+    with pytest.raises(QueryRefusedError):
+        parse_query(words)
+    assert parse_query("request for information pump").required
+
+
+# --- cc1 addendum: trades and possessives --------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("query", "form"),
+    [
+        ("electrician", ("electrical",)),
+        ("ELEC", ("electrical",)),
+        ("plumber", ("plumbing",)),
+        ("mech", ("mechanical",)),
+    ],
+)
+def test_a_trade_by_its_tradesperson_or_tab_abbreviation_is_one_trade(
+    query: str, form: tuple[str, ...]
+) -> None:
+    assert form in parse_query(query).required[0].forms
+
+
+def test_a_possessive_is_the_word_itself() -> None:
+    assert [group.tokens for group in parse_query("electrician's scope").required] == [
+        ("electrician",)
+    ]
+    assert parse_query("owner\u2019s rep").required[0].tokens == ("owner",)

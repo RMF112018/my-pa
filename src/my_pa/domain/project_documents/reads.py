@@ -283,6 +283,11 @@ class QueryGroup:
     #: `csi`, `revision`) and the document role it names, if any.
     rule: str | None = None
     names_role: str | None = None
+    #: WP-PDI-16 cc1 (F11): a group merged from several whitespace groups keeps
+    #: each merged *subject* group's own forms as a part; the group matches when
+    #: every part matches (the unexpanded query's AND) or any lexicon form does,
+    #: so merging only ever adds matches. Empty for an unmerged group.
+    parts: tuple[tuple[tuple[str, ...], ...], ...] = ()
 
     @property
     def phrase(self) -> str:
@@ -323,11 +328,19 @@ class QueryRefusedError(ValueError):
     """The query is empty, too long, holds a control character or too many groups."""
 
 
+#: An English possessive (`electrician's`, straight or curly apostrophe): the
+#: word itself, not a phrase of the word and a stray `s` (cc1 addendum).
+_POSSESSIVE: Final = re.compile(r"(?<=[a-z0-9])['\u2019]s\b")
+
+
 def _chunk_tokens(chunk: str) -> tuple[str, ...]:
-    return tuple(token for token in _SPLIT.split(chunk.lower()) if token)
+    text = _POSSESSIVE.sub("", chunk.lower())
+    return tuple(token for token in _SPLIT.split(text) if token)
 
 
-def _group(expansion: Expansion, role: bool) -> QueryGroup:
+def _group(
+    expansion: Expansion, role: bool, parts: tuple[tuple[tuple[str, ...], ...], ...] = ()
+) -> QueryGroup:
     """One query group from its lexicon expansion (`domain.project_documents.lexicon`)."""
     tokens = expansion.tokens
     singles: list[str] = []
@@ -348,6 +361,7 @@ def _group(expansion: Expansion, role: bool) -> QueryGroup:
         phrases=tuple(phrases),
         rule=expansion.rule,
         names_role=expansion.role,
+        parts=parts,
     )
 
 
@@ -359,7 +373,12 @@ def parse_query(raw: str, match: MatchMode = MatchMode.AUTO) -> ParsedQuery:
     section or revision token become one group, and each group gains its
     lexicon forms as OR alternatives inside it (never across groups). A merged
     group is a role group only when every group it merged was one, so the AND
-    of the subject groups is never loosened.
+    of the subject groups is never loosened. Merging is a pure expansion (cc1
+    F11): a merged group keeps its subject groups as `parts` and matches their
+    AND as well as its lexicon forms, so a query never loses a match it had
+    unexpanded (`change order` still matches `order` anywhere, as before, and
+    also `change order` the phrase). The group bound applies to the query's own
+    groups before merging.
     """
     text = raw.strip()
     if not text or len(text) > MAX_QUERY_CHARACTERS or _CONTROL.search(text):
@@ -375,12 +394,24 @@ def parse_query(raw: str, match: MatchMode = MatchMode.AUTO) -> ParsedQuery:
             merged.append(chunks[at + width])
             width += 1
         at += width
-        role = all(len(chunk) == 1 and chunk[0] in ROLE_WORDS for chunk in merged)
+        is_roles = [len(chunk) == 1 and chunk[0] in ROLE_WORDS for chunk in merged]
+        role = all(is_roles)
         if expansion.tokens in seen:
             continue
         seen.add(expansion.tokens)
-        groups.append(_group(expansion, role))
-    if not groups or len(groups) > MAX_QUERY_GROUPS:
+        parts: tuple[tuple[tuple[str, ...], ...], ...] = ()
+        if len(merged) > 1:
+            # Each merged group's own forms, its role words left out unless the
+            # whole group is a role group (they only ranked before merging).
+            parts = tuple(
+                _group(single, False).forms
+                for chunk, is_role in zip(merged, is_roles, strict=True)
+                if role or not is_role
+                for single in expand([chunk])
+            )
+        groups.append(_group(expansion, role, parts))
+    # The bound counts the query's own groups, before merging (cc1 F11).
+    if not groups or len(groups) > MAX_QUERY_GROUPS or len(set(chunks)) > MAX_QUERY_GROUPS:
         raise QueryRefusedError("query")
     subjects = tuple(group for group in groups if not group.role)
     roles = tuple(group for group in groups if group.role)

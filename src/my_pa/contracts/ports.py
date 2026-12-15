@@ -7029,6 +7029,14 @@ class ProjectDocumentReadRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def opening_texts(
+        self, principal_id: str, project_id: str, version_keys: Sequence[str], chars: int
+    ) -> dict[str, str]:
+        """WP-PDI-16 cc1: each version's first passage (lowest ordinal), at most
+        `chars` characters, by version key."""
+        raise NotImplementedError
+
+    @abstractmethod
     def folder_siblings(
         self,
         principal_id: str,
@@ -7037,7 +7045,8 @@ class ProjectDocumentReadRepository(ABC):
         limit: int,
     ) -> list[tuple[str, str, str, str, str]]:
         """WP-PDI-16: current guarded files directly in `(drive, folder)` folders:
-        `(drive, item, eTag, name, tree path)`, at most `limit`."""
+        `(drive, item, eTag, name, tree path)`, at most `limit + 1` per folder (a
+        folder with more than `limit` is truncated, and decides no revision)."""
         raise NotImplementedError
 
     @abstractmethod

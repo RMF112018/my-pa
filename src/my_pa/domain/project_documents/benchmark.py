@@ -721,6 +721,10 @@ class AssociationExpectation:
     other_projects: tuple[tuple[str, str, str], ...] | None = None
     context_authority: str | None = None
     context_authority_required: bool = False
+    #: Loaded from a v2.1 key: its reference role is checked whether or not the key
+    #: states `evidence_role` (corrective cycle 1; a v2 key scores as before). Not
+    #: compared: the same expectation in a v2 and a v2.1 key is the same requirement.
+    v21: bool = field(default=False, compare=False)
 
     @property
     def reference_role(self) -> bool:
@@ -764,7 +768,9 @@ def assertion_failures(hit: ObservedHit, expected: AssociationExpectation) -> tu
     ):
         failed.append("other_projects")
     used = hit.evidence_role == SUBJECT or hit.listed == CITED
-    if (full or expected.evidence_role is not None) and expected.reference_role and used:
+    if (full or expected.v21 or expected.evidence_role is not None) and (
+        expected.reference_role and used
+    ):
         failed.append("subject_use")
     if full and _claims_control(hit):
         failed.append("controlling")

@@ -515,10 +515,17 @@ def _assertions(found: AssociationExpectation, raw: Mapping[str, object]) -> Ass
     qualifier = raw.get("authority_qualifier")
     if qualifier is not None and (not isinstance(qualifier, str) or not _CODE.match(qualifier)):
         raise BenchmarkFormatError("association_invalid")
+    if (
+        expect in (IF_SERVED_MUST_BE, EXPECTED_ASSOCIATION)
+        and klass in REFERENCE_CLASSES
+        and found.must_label_as is None
+    ):
+        raise BenchmarkFormatError("association_invalid")  # a reference is always labelled
     etag = raw.get("source_etag")
     context, required = _context_authority(raw.get("context_authority"))
     return replace(
         found,
+        v21=True,
         source_etag=None if etag is None else _text(etag, "association_invalid", limit=256),
         record_id=record if isinstance(record, str) else None,
         decided_by=None if decided is None else _choice(decided, DECIDERS, "association_invalid"),
@@ -1031,7 +1038,8 @@ _STRENGTH: Final[Mapping[str, int]] = {IF_SERVED_MUST_BE: 1, EXPECTED_ASSOCIATIO
 
 def _stated(a: AssociationExpectation) -> dict[str, object]:
     """The assertions `a` states (a field it leaves unset asserts nothing)."""
-    found = {name: getattr(a, name) for name in _ASSERTED if getattr(a, name) is not None}
+    # `""`: a negative expectation's unset class and authority, which assert nothing.
+    found = {name: getattr(a, name) for name in _ASSERTED if getattr(a, name) not in (None, "")}
     if a.expect == IF_SERVED_MUST_BE or a.must_label_as is not None:
         found["must_label_as"] = a.must_label_as
     if a.asserts_qualifier:
@@ -1074,13 +1082,18 @@ def _check_v21(parent: KeyCase, child: KeyCase, change: Change | None) -> None:
     """WP-PDI-17: a v2.1 child keeps every binding and assertion (`_weakened_bindings`)
     unless the owner re-qualifies them (`owner_requalified`, naming each document)."""
     weakened = _weakened_bindings(parent, child)
+    # Corrective cycle 1 (H03/H04): a case's regression tag is part of its
+    # requirement. Dropping or changing it is a weakening; adding one is not.
+    retagged = parent.regression is not None and child.regression != parent.regression
     if change is not None and change.change == OWNER_REQUALIFIED:
-        if not weakened:
+        if not weakened and not retagged:
             raise AmendmentError("amendment_change_mismatch")  # nothing to re-qualify
         covered = set(change.owner_decision.documents if change.owner_decision else ())
         if weakened - covered:
             raise AmendmentError("amendment_owner_decision_uncovered")
         return
+    if retagged:
+        raise AmendmentError("amendment_weakens_requirement")
     if not weakened:
         return
     removed = {_doc(e) for e in parent.case.expected if e not in child.case.expected}
@@ -1089,14 +1102,41 @@ def _check_v21(parent: KeyCase, child: KeyCase, change: Change | None) -> None:
     )
 
 
-def _check_qualification(parent: Key, child: Key) -> None:
+#: A requested non-lexical mode qualifies only on full genuine coverage unless the
+#: key states a lower `min_genuine_share` (corrective cycle 1, H06).
+DEFAULT_GENUINE_SHARE: Final = 1.0
+
+
+def effective_thresholds(key: Key, mode: str) -> dict[str, float | bool]:
+    """`mode`'s thresholds as qualified: the key's, plus the default genuine share of a
+    non-lexical mode the key does not relax explicitly."""
+    limits: dict[str, float | bool] = dict(key.mode_thresholds.get(mode, {}))
+    if mode != "lexical":
+        limits.setdefault("min_genuine_share", DEFAULT_GENUINE_SHARE)
+    return limits
+
+
+def _key_modes(key: Key) -> set[str]:
+    return {mode for kc in key.cases for mode in kc.modes} | set(key.mode_thresholds)
+
+
+def _check_qualification(parent: Key, child: Key, *, owner: bool = False) -> None:
     """WP-PDI-17: a v2.1 child keeps every required regression and every mode threshold,
-    each at least as strict (`amendment_weakens_qualification`)."""
+    each at least as strict (`amendment_weakens_qualification`). A mode's genuine share
+    is compared as qualified (`effective_thresholds`); only an amendment that carries an
+    `owner_requalified` change (`owner`) may lower it."""
     if not set(parent.required_regressions) <= set(child.required_regressions):
         raise AmendmentError("amendment_weakens_qualification")
+    for mode in _key_modes(parent):
+        before = effective_thresholds(parent, mode).get("min_genuine_share")
+        after = effective_thresholds(child, mode).get("min_genuine_share")
+        if before is not None and (after is None or float(after) < float(before)) and not owner:
+            raise AmendmentError("amendment_weakens_qualification")  # only the owner relaxes
     for mode, limits in parent.mode_thresholds.items():
         now = child.mode_thresholds.get(mode, {})
         for name, limit in limits.items():
+            if name == "min_genuine_share":
+                continue  # checked above, as qualified (the default included)
             value = now.get(name)
             if value is None:
                 raise AmendmentError("amendment_weakens_qualification")
@@ -1151,7 +1191,11 @@ def validate_amendment(
         raise AmendmentError("amendment_case_removed")
     v21 = child.schema == EXPECTATIONS_SCHEMA_V21
     if v21:
-        _check_qualification(parent, child)
+        _check_qualification(
+            parent,
+            child,
+            owner=any(change.change == OWNER_REQUALIFIED for change in amendment.changes),
+        )
     declared = {change.case_id: change for change in amendment.changes}
     denominator: dict[str, dict[str, int]] = {}
     for case_id, case in after.items():
@@ -1756,6 +1800,7 @@ __all__ = [
     "BUCKETS",
     "CHANGE_KINDS",
     "CHANGE_KINDS_V21",
+    "DEFAULT_GENUINE_SHARE",
     "EXPECTATIONS_SCHEMA_V2",
     "EXPECTATIONS_SCHEMA_V21",
     "FORMAT_CODES_V21",
@@ -1775,6 +1820,7 @@ __all__ = [
     "OwnerDecision",
     "Regression",
     "RunScore",
+    "effective_thresholds",
     "evidence_of",
     "freeze",
     "load_key",

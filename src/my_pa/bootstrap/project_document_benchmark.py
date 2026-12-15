@@ -52,7 +52,11 @@ link (`benchmark_v21.validation_receipt`), written before any read, refused or
 not, and hashed into the report. The run pins the corpus at its start and
 re-reads the pins after every observation (`corpus_pins`); on any drift it
 stops and prints the partial, unqualified report with `"aborted":
-"corpus_drift"` (exit `1`).
+"corpus_drift"` (exit `1`). Beside the typed `--commit`, the receipt and the
+run record carry the running build's commit (`build_commit`: the
+`MY_PA_BUILD_COMMIT` environment value, else `git rev-parse HEAD` of this
+checkout, else unavailable) and `commit_check` (`match`, `mismatch`,
+`unavailable`); a mismatch is recorded, never refused.
 
 Refusals are one closed code: `target_mismatch`, `expectations_invalid:<code>`,
 `expectations_unreadable`, `amendment_invalid:<code>`, `report_invalid`,
@@ -67,8 +71,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
-from collections.abc import Callable, Iterator, Sequence
+import shutil
+import subprocess
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -400,12 +407,14 @@ def _run_v21(
         raise _RefusedError("commit_invalid")
     if args.receipt is None:
         raise _RefusedError("receipt_required")
+    build = build_commit()
     receipt, checked, denominator = validation_receipt(
         data,
         key_name=args.expectations,
         parent=None if parent is None else (args.parent_key, parent),
         owner_evidence=evidence,
         commit=args.commit,
+        build=build,
     )
     written = receipt_bytes(receipt)
     try:
@@ -436,11 +445,46 @@ def _run_v21(
             semantics=semantics,
             denominator=denominator,
             owner_evidence=evidence,
+            build=build,
         )
 
     report = _with_engine(settings, work)
     assert report["schema"] == REPORT_SCHEMA_V21  # noqa: S101 - run_benchmark_v21 sets it
     return report
+
+
+#: The running build's commit, when the image or the environment states it.
+BUILD_COMMIT_ENV: Final = "MY_PA_BUILD_COMMIT"
+
+
+def build_commit(
+    environ: Mapping[str, str] = os.environ, checkout: Path | None = None
+) -> tuple[str | None, str]:
+    """`(commit, source)` of the code running this CLI, to set beside `--commit`.
+
+    `MY_PA_BUILD_COMMIT` (set from the image's revision label at build or deploy) wins;
+    else `git rev-parse HEAD` of the checkout this module runs from; else
+    `(None, "unavailable")`, recorded, never refused.
+    """
+    stated = environ.get(BUILD_COMMIT_ENV, "").strip().lower()
+    if _COMMIT.match(stated):
+        return stated, "env"
+    root = checkout if checkout is not None else Path(__file__).resolve().parents[3]
+    git = shutil.which("git")
+    if git is None or not (root / ".git").exists():
+        return None, "unavailable"
+    try:
+        found = subprocess.run(  # noqa: S603 - a fixed argv, no shell
+            [git, "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, "unavailable"
+    head = found.stdout.strip().lower()
+    return (head, "git") if found.returncode == 0 and _COMMIT.match(head) else (None, "unavailable")
 
 
 def _with_reads[T](settings: Settings, work: Callable[[OpenReads], T]) -> T:

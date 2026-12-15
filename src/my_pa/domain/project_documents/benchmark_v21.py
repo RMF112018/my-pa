@@ -38,7 +38,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from typing import Final
 
@@ -57,6 +57,7 @@ from my_pa.domain.project_documents.benchmark import (
     BenchmarkFormatError,
     Observation,
     ObservedHit,
+    ViolationKind,
     _claims_control,
     _hit_violations,
     assertion_failures,
@@ -64,6 +65,7 @@ from my_pa.domain.project_documents.benchmark import (
 )
 from my_pa.domain.project_documents.benchmark_v2 import (
     ADDED,
+    DEFAULT_GENUINE_SHARE,
     OWNER_REQUALIFIED,
     POLARITIES,
     REGRESSION_KINDS,
@@ -73,6 +75,7 @@ from my_pa.domain.project_documents.benchmark_v2 import (
     Key,
     KeyCase,
     RunScore,
+    effective_thresholds,
     evidence_of,
     load_key,
     percentile,
@@ -93,7 +96,15 @@ PIN_KINDS: Final = (
     "index_admission",
     "enrichment_admission",
     "content_admission",
+    "index_enabled",
+    "enrichment_enabled",
+    "content_enabled",
+    "registration",
+    "presence",
+    "served",
+    "relations",
     "associations",
+    "semantic_enabled",
     "semantic",
     "semantic_readiness",
     "ranking",
@@ -179,7 +190,7 @@ def _checked(expected: AssociationExpectation) -> tuple[str, ...]:
         names.append("authority_qualifier")
     if expected.other_projects is not None:
         names.append("other_projects")
-    if (full or expected.evidence_role is not None) and expected.reference_role:
+    if (full or expected.v21 or expected.evidence_role is not None) and expected.reference_role:
         names.append("subject_use")
     if full:
         names.append("controlling")
@@ -301,6 +312,17 @@ def score_run_v21(
         contextual = found is not None and context_authority_outcome(hit, found) == "fail"
         if _claims_control(hit) or subject_use or contextual:
             leaked.add(doc)
+    if leaked:
+        # Corrective cycle 1 (H01/H07): a non-controlling document (a reference class,
+        # named by the key or not) used as subject evidence or presented as controlling
+        # is an authority violation of this run.
+        kind = ViolationKind.AUTHORITY.value
+        violating = {**run.violating, kind: run.violating.get(kind, frozenset()) | leaked}
+        run = replace(
+            run,
+            violating=violating,
+            violations={**run.violations, kind: len(violating[kind])},
+        )
     return run, RunExtras(
         bindings_expected=len(case.expected),
         subject=stream(subject_wanted, 0),
@@ -407,11 +429,23 @@ def qualify(
             )
     requested = {run.mode for run, _ in scored} | set(key.mode_thresholds)
     modes = {
-        mode: _mode_block(mode, scored, key.mode_thresholds.get(mode, {}), readiness)
+        mode: _mode_block(mode, scored, effective_thresholds(key, mode), readiness)
         for mode in MODES
         if mode in requested
     }
+    for mode, block in modes.items():
+        stated = key.mode_thresholds.get(mode, {})
+        share = stated.get("min_genuine_share")
+        block["genuine_share_source"] = (
+            "key" if share is not None else ("default" if mode != "lexical" else None)
+        )
+        block["relaxed"] = (
+            mode != "lexical" and share is not None and float(share) < DEFAULT_GENUINE_SHARE
+        )
     reasons += [f"mode_unqualified:{m}" for m, b in modes.items() if b["status"] != "qualified"]
+    leaked = sum(len(x.leaked) for _, x in scored)
+    if leaked:
+        reasons.append("authority_leakage")
     blind = sum(x.context_authority["required_not_evaluable"] for _, x in scored)
     if blind:
         reasons.append("context_authority_not_evaluable")
@@ -613,6 +647,20 @@ def _file(name: str, data: bytes, schema: str | None) -> dict[str, object]:
     }
 
 
+#: Where the running build's commit was read (`commit_check`).
+BUILD_SOURCES: Final = ("env", "git", "unavailable")
+
+
+def commit_check(commit: str | None, build: str | None) -> str:
+    """The operator-typed `commit` against the running build's: `match` (one is a prefix
+    of the other), `mismatch`, or `unavailable` (either unknown). Recorded, never
+    refused: the receipt shows what was typed and what was running."""
+    if commit is None or build is None:
+        return "unavailable"
+    typed, running = commit.lower(), build.lower()
+    return "match" if running.startswith(typed) or typed.startswith(running) else "mismatch"
+
+
 def validation_receipt(
     key_data: bytes,
     *,
@@ -620,6 +668,7 @@ def validation_receipt(
     parent: tuple[str, bytes] | None,
     owner_evidence: Sequence[Evidence],
     commit: str | None,
+    build: tuple[str | None, str] = (None, "unavailable"),
 ) -> tuple[dict[str, object], Key | None, dict[str, dict[str, int]] | None]:
     """The validator transcript of one key and its amendment link: the files used (name,
     hash, size, schema), each step and its outcome, and the verdict.
@@ -632,6 +681,8 @@ def validation_receipt(
     receipt: dict[str, object] = {
         "schema": RECEIPT_SCHEMA,
         "commit": commit,
+        "build_commit": {"value": build[0], "source": build[1]},
+        "commit_check": commit_check(commit, build[0]),
         "key": _file(key_name, key_data, None),
         "parent": None,
         "amends": None,
@@ -704,6 +755,7 @@ type PinSource = Callable[[], Mapping[str, str | None]]
 
 
 __all__ = [
+    "BUILD_SOURCES",
     "COHORTS",
     "CORPUS_DRIFT",
     "PIN_KINDS",
@@ -714,6 +766,7 @@ __all__ = [
     "Stream",
     "association_digest",
     "cohort_of",
+    "commit_check",
     "pin_drift",
     "qualify",
     "ranking_digest",

@@ -1832,9 +1832,23 @@ amend a v2.1 key.
    digest, the semantic generation and the ranking digest, and re-reads them
    after every observation. On drift it prints the partial report with
    `"aborted": "corpus_drift"` and exits 1. Do not change decisions,
-   admissions or the semantic index during a run.
+   admissions or the semantic index during a run. Every operator action that
+   changes what is served moves a pin, without a semantic model: a withhold
+   (`presence`, `served`), a kind's enable or disable (`<kind>_enabled`), a
+   semantic enable, disable, pass or purge (`semantic_enabled`, `semantic`), an
+   association decide, revoke, import or proposal (`associations`), an
+   admission (`<kind>`, `<kind>_admission`, `served`), a relations pass
+   (`relations`). A pass that changes nothing moves none. The receipt and run
+   record carry the running build's commit (`MY_PA_BUILD_COMMIT`, else the
+   checkout's `git rev-parse HEAD`) and `commit_check`; a `mismatch` is
+   recorded, not refused, and means the typed `--commit` is not what ran.
 4. **Qualification.** Use `qualification.qualified` and its `reasons`, not the
-   gates alone. A mode with no genuine run (fallbacks only) is unqualified.
+   gates alone. A mode with no genuine run (fallbacks only) is unqualified. A
+   semantic or hybrid mode needs every run genuine unless the key states a lower
+   `min_genuine_share`; the mode block shows `genuine_share_source` and
+   `relaxed`, and only an `owner_requalified` amendment may lower it. Any
+   authority leakage (a reference used as subject evidence or presented as
+   controlling, named by the key or not) is `authority_leakage`.
    `context_authority_not_evaluable` holds until WP-PDI-18 exposes contextual
    authority.
 5. **Compare.** `--compare` adds `cohorts` (`inherited_unchanged`, the only

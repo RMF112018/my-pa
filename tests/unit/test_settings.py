@@ -1186,3 +1186,9 @@ def test_automated_senders_are_case_folded_bounded_and_never_echoed() -> None:
         rendered = str(refused.value) + repr(refused.value)
         assert "AUTOMATED_SENDERS" in rendered
         assert "secret" not in rendered and "s50@" not in rendered
+
+
+def test_the_build_commit_is_identity_not_a_setting() -> None:
+    """WP-PDI-17: the image's revision is read by the benchmark CLI, never configuration."""
+    loaded = load_settings({DATABASE_URL: _A_URL, "MY_PA_BUILD_COMMIT": "0123abc"})
+    assert not hasattr(loaded, "build_commit")

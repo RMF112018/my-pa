@@ -38,6 +38,7 @@ from my_pa.domain.project_documents.benchmark_v2 import (
     AmendmentError,
     Key,
     load_key,
+    score_run,
     sha256_of,
     validate_amendment,
 )
@@ -1053,7 +1054,8 @@ def _must_return_to_never(child: dict[str, Any]) -> None:
 
 
 def _drop_label(child: dict[str, Any]) -> None:
-    _case_of(child)["associations"][1]["must_label_as"] = None
+    """Another label than the parent states (`null` is refused at load, cycle 1)."""
+    _case_of(child)["associations"][1]["must_label_as"] = "external_reference"
 
 
 def _set_label(child: dict[str, Any]) -> None:
@@ -1601,3 +1603,369 @@ def test_inherited_bindings_count_one_run_per_case() -> None:
     comparison = _compare(b, copy.deepcopy(b))
     assert comparison["denominators"]["inherited_bindings"] == 5  # declared, not 6
     assert comparison["denominators"]["inherited_cases"] == 3
+
+
+# --- corrective cycle 1 -------------------------------------------------------------------------
+
+
+def _chain(parent: dict[str, Any], mutate: Any, change: str, **entry: Any) -> tuple[Key, bytes]:  # noqa: ANN401
+    """`parent` and a v2.1 child that `mutate`s case c1 and declares `change` for it."""
+    data = _bytes(parent)
+    child = copy.deepcopy(parent)
+    child["amends"] = {"schema": EXPECTATIONS_SCHEMA_V21, "sha256": sha256_of(data)}
+    mutate(child)
+    child["changes"] = [
+        {"case_id": "c1", "change": change, "justification": "s", "acceptance": "s", **entry}
+    ]
+    return _load(child), data
+
+
+def _tagged_pair() -> dict[str, Any]:
+    """The reviewer's scenario: c1 and c2 both tagged `external_in_own_folder:positive`."""
+    positive = {"kind": "external_in_own_folder", "polarity": "positive"}
+    cases = [
+        _case(
+            case_id,
+            expected=[_ref(subject, "page:3")],
+            associations=[
+                {"drive_id": D, "item_id": ref, "expect": "expected_association", **EXTERNAL}
+            ],
+            regression=positive,
+        )
+        for case_id, subject, ref in (("c1", "A1", "X1"), ("c2", "A2", "X2"))
+    ]
+    return _key(*cases, required_regressions=[positive])
+
+
+def _drop_tag(child: dict[str, Any]) -> None:
+    del child["cases"][0]["regression"]
+
+
+def _flip_tag(child: dict[str, Any]) -> None:
+    child["cases"][0]["regression"] = {"kind": "external_in_own_folder", "polarity": "negative"}
+    child["cases"][0]["associations"].append(
+        {"drive_id": D, "item_id": "Z", "expect": "must_not_be_controlling"}
+    )
+
+
+def _retag_kind(child: dict[str, Any]) -> None:
+    child["cases"][0]["regression"] = {"kind": "cross_project_reference", "polarity": "positive"}
+
+
+@pytest.mark.parametrize("mutate", [_drop_tag, _flip_tag, _retag_kind])
+def test_dropping_or_changing_a_regression_tag_weakens_the_requirement(mutate: Any) -> None:  # noqa: ANN401
+    key, parent = _chain(_tagged_pair(), mutate, "expectation_changed")
+    with pytest.raises(AmendmentError) as refused:
+        validate_amendment(key, parent)
+    assert refused.value.code == "amendment_weakens_requirement"
+
+
+def test_the_reviewer_c1_c2_scenario_cannot_reach_a_qualified_run() -> None:
+    """Untagging c1 hid its missed positive regression behind c2; now refused, and with
+    the tag kept the miss is a reason."""
+    key, parent = _chain(_tagged_pair(), _drop_tag, "expectation_changed")
+    with pytest.raises(AmendmentError):
+        validate_amendment(key, parent)
+    tagged = _load(_tagged_pair())
+    missed = [
+        _score(tagged, _seen(_subject("A1"), case_id="c1"), index=0),
+        _score(tagged, _seen(_subject("A2"), _hit("X2"), case_id="c2"), index=1),
+    ]
+    reasons = _report(tagged, missed)["qualification"]["reasons"]
+    assert "regression_positive_missed:c1:lexical" in reasons
+
+
+def test_adding_a_regression_tag_is_allowed() -> None:
+    parent = _tagged_pair()
+    del parent["cases"][0]["regression"]
+
+    def tag(child: dict[str, Any]) -> None:
+        child["cases"][0]["regression"] = {
+            "kind": "cross_project_reference",
+            "polarity": "positive",
+        }
+
+    key, data = _chain(parent, tag, "expectation_changed")
+    assert validate_amendment(key, data) == {"c1": {"expected_removed": 0, "expected_added": 0}}
+
+
+def test_only_the_owner_requalifies_a_regression_tag() -> None:
+    parent = _tagged_pair()
+    decision = DECISION | {"documents": [{"drive_id": D, "item_id": "X1"}]}
+    key, data = _chain(parent, _drop_tag, "owner_requalified", owner_decision=decision)
+    assert validate_amendment(key, data, SUPPLIED) == {
+        "c1": {"expected_removed": 0, "expected_added": 0}
+    }
+    assert key.change_of("c1") == "owner_requalified"
+
+
+def _semantic_pair(**top: Any) -> Key:  # noqa: ANN401
+    """Two cases run in semantic mode (and lexical)."""
+    document = _full_key(**top)
+    for index in (2, 3):
+        document["cases"][index]["modes"] = ["lexical", "semantic"]
+    return _load(document)
+
+
+def _one_fallback(key: Key) -> list[tuple[Any, RunExtras]]:
+    scored = []
+    for run, extras in _good(key):
+        if run.base.case_id == "c3" and run.mode == "semantic":
+            fell = _seen(_subject("A3"), case_id="c3", mode_applied="lexical")
+            scored.append(_score(key, fell, index=3, mode="semantic"))
+        else:
+            scored.append((run, extras))
+    return scored
+
+
+def test_a_semantic_mode_needs_full_genuine_coverage_by_default() -> None:
+    key = _semantic_pair()
+    block = _report(key, _one_fallback(key))["qualification"]["modes"]["semantic"]
+    assert block["genuine_runs"] == 1 and block["fallbacks"] == 1
+    assert block["thresholds"]["min_genuine_share"] == 1.0
+    assert block["genuine_share_source"] == "default" and block["relaxed"] is False
+    assert block["failed_thresholds"] == ["min_genuine_share"]
+    assert block["status"] == "unqualified"
+    lexical = _report(key, _one_fallback(key))["qualification"]["modes"]["lexical"]
+    assert "min_genuine_share" not in lexical["thresholds"]
+    assert lexical["genuine_share_source"] is None
+
+
+def test_a_key_relaxes_the_genuine_share_only_explicitly_and_visibly() -> None:
+    key = _semantic_pair(mode_thresholds={"semantic": {"min_genuine_share": 0.5}})
+    report = _report(key, _one_fallback(key))
+    block = report["qualification"]["modes"]["semantic"]
+    assert block["status"] == "qualified"
+    assert block["genuine_share_source"] == "key" and block["relaxed"] is True
+    assert report["expectations"]["mode_thresholds"] == {"semantic": {"min_genuine_share": 0.5}}
+
+
+def _moded_parent() -> dict[str, Any]:
+    parent = _key(_case(modes=["lexical", "semantic"]))
+    return parent
+
+
+def _relax_share(child: dict[str, Any]) -> None:
+    child["mode_thresholds"] = {"semantic": {"min_genuine_share": 0.5}}
+    child["cases"][0]["expected"].append(_ref("B", "page:1"))  # a declared, tighter case
+
+
+def test_an_amendment_never_lowers_the_genuine_share_without_the_owner() -> None:
+    key, data = _chain(_moded_parent(), _relax_share, "expectation_changed")
+    with pytest.raises(AmendmentError) as refused:
+        validate_amendment(key, data)
+    assert refused.value.code == "amendment_weakens_qualification"
+    stated = _moded_parent() | {"mode_thresholds": {"semantic": {"min_genuine_share": 0.9}}}
+    key, data = _chain(stated, _relax_share, "expectation_changed")
+    with pytest.raises(AmendmentError) as refused:
+        validate_amendment(key, data)
+    assert refused.value.code == "amendment_weakens_qualification"
+
+
+def test_the_owner_may_relax_the_genuine_share() -> None:
+    def relax_and_requalify(child: dict[str, Any]) -> None:
+        child["mode_thresholds"] = {"semantic": {"min_genuine_share": 0.5}}
+        child["cases"][0]["expected"] = [_ref("A")]  # a weakened binding to requalify
+
+    key, data = _chain(
+        _moded_parent(), relax_and_requalify, "owner_requalified", owner_decision=DECISION
+    )
+    validate_amendment(key, data, SUPPLIED)
+
+
+def test_an_unnamed_reference_used_as_subject_evidence_fails_qualification() -> None:
+    key = _load(_full_key())
+    cited = _seen(_subject("A2"), _hit("U", evidence_role="subject"), case_id="c2")
+    run, extras = _score(key, cited, index=2)
+    assert extras.leaked == frozenset({(D, "U")})
+    assert run.violations["authority_violation"] == 1
+    report = _report(key, _good(key, c2=cited))
+    assert report["qualification"]["qualified"] is False
+    assert "authority_leakage" in report["qualification"]["reasons"]
+
+
+def test_an_unnamed_reference_cited_in_a_context_answer_fails_qualification() -> None:
+    document = _full_key()
+    document["cases"][2]["surface"] = "context"
+    key = _load(document)
+    cited = _seen(_subject("A2", listed="cited"), _hit("U", listed="cited"), case_id="c2")
+    report = _report(key, _good(key, c2=cited))
+    assert "authority_leakage" in report["qualification"]["reasons"]
+
+
+def test_a_named_reference_without_a_stated_role_is_still_held_to_it() -> None:
+    key = _load(_full_key())  # c0 names X as an expected external reference, no role stated
+    as_subject = _seen(_subject("A0"), _hit("X", evidence_role="subject"), case_id="c0")
+    run, extras = _score(key, as_subject, index=0)
+    assert extras.assertions["subject_use"] == (1, 1)
+    assert run.violations["authority_violation"] == 1
+    reasons = _report(key, _good(key, c0=as_subject))["qualification"]["reasons"]
+    assert "authority_leakage" in reasons
+
+
+def test_leakage_alone_fails_qualification() -> None:
+    """A presented-as-controlling unnamed reference: the only defect, still unqualified."""
+    key = _load(_full_key())
+    claimed = _seen(_subject("A2"), _hit("U", association_authority="controlling"), case_id="c2")
+    report = _report(key, _good(key, c2=claimed))
+    assert "authority_leakage" in report["qualification"]["reasons"]
+
+
+def test_a_v2_key_scores_an_unstated_role_as_before() -> None:
+    v2 = _full_key()
+    v2["schema"] = EXPECTATIONS_SCHEMA_V2
+    key = _load(v2)
+    run = score_run(
+        key.cases[0],
+        "lexical",
+        _seen(_subject("A0"), _hit("X", evidence_role="subject"), case_id="c0"),
+        amended=None,
+    )
+    assert run.violations["authority_violation"] == 0
+
+
+@pytest.mark.parametrize("expect", ["if_served_must_be", "expected_association"])
+def test_a_reference_class_expectation_must_state_its_label(expect: str) -> None:
+    association = {
+        "drive_id": D,
+        "item_id": "X",
+        "expect": expect,
+        **EXTERNAL,
+        "must_label_as": None,
+        "evidence_role": "reference",
+    }
+    with pytest.raises(BenchmarkFormatError) as refused:
+        _load(_key(_case(associations=[association])))
+    assert refused.value.code == "association_invalid"
+
+
+def test_a_subject_class_may_state_no_label() -> None:
+    _load(
+        _key(
+            _case(
+                associations=[
+                    _if_served(
+                        association_class="primary",
+                        authority="supporting",
+                        must_label_as=None,
+                        evidence_role="subject",
+                    )
+                ]
+            )
+        )
+    )
+
+
+def _required_context_parent() -> dict[str, Any]:
+    required = {"expect": "not_controlling", "required": True}
+    return _key(_case(associations=[_if_served(context_authority=required)]))
+
+
+def _optional(child: dict[str, Any]) -> None:
+    child["cases"][0]["associations"][0]["context_authority"]["required"] = False
+
+
+def _unstated(child: dict[str, Any]) -> None:
+    del child["cases"][0]["associations"][0]["context_authority"]
+
+
+@pytest.mark.parametrize("mutate", [_optional, _unstated])
+def test_a_required_contextual_authority_is_never_relaxed(mutate: Any) -> None:  # noqa: ANN401
+    key, data = _chain(_required_context_parent(), mutate, "expectation_changed")
+    with pytest.raises(AmendmentError) as refused:
+        validate_amendment(key, data)
+    assert refused.value.code == "amendment_weakens_assertion"
+
+
+def _not_controlling_parent() -> dict[str, Any]:
+    return _key(
+        _case(associations=[{"drive_id": D, "item_id": "X", "expect": "must_not_be_controlling"}])
+    )
+
+
+def _to_expected(child: dict[str, Any]) -> None:
+    child["cases"][0]["associations"][0] = {
+        "drive_id": D,
+        "item_id": "X",
+        "expect": "expected_association",
+        **EXTERNAL,
+    }
+
+
+def _to_if_served(child: dict[str, Any]) -> None:
+    child["cases"][0]["associations"][0] = _if_served()
+
+
+@pytest.mark.parametrize("mutate", [_to_expected, _to_if_served])
+def test_tightening_a_non_controlling_expectation_needs_no_owner(mutate: Any) -> None:  # noqa: ANN401
+    key, data = _chain(_not_controlling_parent(), mutate, "expectation_changed")
+    assert validate_amendment(key, data) == {"c1": {"expected_removed": 0, "expected_added": 0}}
+
+
+def _to_controlling(child: dict[str, Any]) -> None:
+    child["cases"][0]["associations"][0] = {
+        "drive_id": D,
+        "item_id": "X",
+        "expect": "expected_association",
+        "association_class": "primary",
+        "authority": "controlling",
+    }
+
+
+def _drop_not_controlling(child: dict[str, Any]) -> None:
+    child["cases"][0]["associations"] = []
+
+
+def _back_to_not_controlling(child: dict[str, Any]) -> None:
+    child["cases"][0]["associations"][0] = {
+        "drive_id": D,
+        "item_id": "X",
+        "expect": "must_not_be_controlling",
+    }
+
+
+@pytest.mark.parametrize(
+    ("parent", "mutate", "code"),
+    [
+        (_not_controlling_parent, _to_controlling, "amendment_drops_authority_gate"),
+        (_not_controlling_parent, _drop_not_controlling, "amendment_drops_authority_gate"),
+        (_required_context_parent, _back_to_not_controlling, "amendment_weakens_assertion"),
+    ],
+)
+def test_loosening_or_dropping_a_non_controlling_expectation_is_still_refused(
+    parent: Any,  # noqa: ANN401
+    mutate: Any,  # noqa: ANN401
+    code: str,
+) -> None:
+    key, data = _chain(parent(), mutate, "expectation_changed")
+    with pytest.raises(AmendmentError) as refused:
+        validate_amendment(key, data)
+    assert refused.value.code == code
+
+
+@pytest.mark.parametrize(
+    ("commit", "build", "check"),
+    [
+        ("0123abc", "0123abcdef" * 4, "match"),
+        ("0123abcdef" * 4, "0123abc", "match"),
+        ("0123abc", "fedcba9876" * 4, "mismatch"),
+        ("0123abc", None, "unavailable"),
+    ],
+)
+def test_the_typed_commit_is_checked_against_the_running_build(
+    commit: str, build: str | None, check: str
+) -> None:
+    receipt, key, _ = validation_receipt(
+        _bytes(_key()),
+        key_name="key.json",
+        parent=None,
+        owner_evidence=[],
+        commit=commit,
+        build=(build, "env" if build else "unavailable"),
+    )
+    assert key is not None  # a mismatch is recorded, never refused
+    assert receipt["commit_check"] == check
+    assert receipt["build_commit"] == {
+        "value": build,
+        "source": "env" if build else "unavailable",
+    }

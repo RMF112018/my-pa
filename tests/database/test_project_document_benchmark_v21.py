@@ -41,11 +41,13 @@ from my_pa.domain.project_documents.benchmark_v2 import (
     sha256_of,
 )
 from my_pa.domain.project_documents.benchmark_v21 import PIN_KINDS, ranking_digest
+from my_pa.domain.project_documents.contract import PublicationKind
 from my_pa.infrastructure.persistence.project_document_relations import (
     SqlProjectDocumentRelations,
 )
 from tests.database.test_pdi_association_data_flow import _advance
 from tests.database.test_project_document_associations import A, U, _decide
+from tests.database.test_project_document_associations import _service as _associations
 from tests.database.test_project_document_benchmark_v2 import (
     EXTERNAL,
     FAKE,
@@ -56,8 +58,10 @@ from tests.database.test_project_document_benchmark_v2 import (
     _open,
     _ref,
 )
+from tests.database.test_project_document_reads import TEAM
 from tests.database.test_project_document_reads import scene as scene
-from tests.database.test_project_document_semantic import MODEL
+from tests.database.test_project_document_relations import _pass as _relations
+from tests.database.test_project_document_semantic import MODEL, ConceptModel, semantic_index
 from tests.database.test_project_documents import PRINCIPAL, Scene
 
 pytestmark = pytest.mark.database
@@ -233,7 +237,12 @@ def test_the_pins_change_with_a_decision_and_the_ranking_digest_is_the_served_on
             semantic_model=None,
         )
     assert ranking_digest(answer["ranking"]) == first["ranking"]  # type: ignore[arg-type]
-    assert direct["semantic"] is None and direct["associations"] == first["associations"]
+    # Computed without a model: every pin but the model-measured readiness is the same.
+    assert set(direct) == set(PIN_KINDS)
+    assert {k: v for k, v in direct.items() if k != "semantic_readiness"} == {
+        k: v for k, v in first.items() if k != "semantic_readiness"
+    }
+    assert direct["semantic"] is not None and direct["presence"] is not None
     _decide(scene, "D-1", A.RELATED, U.REFERENCE_ONLY)
     assert _pins(scene)()["associations"] != first["associations"]
 
@@ -335,10 +344,15 @@ def test_the_cli_needs_a_commit_and_writes_the_receipt(
         {"refused": "report_schema_unsupported"},
     )
     assert not receipt.exists()
+    monkeypatch.setenv("MY_PA_BUILD_COMMIT", "f" * 40)  # another build is running
     code, report = run([*base, "--commit", COMMIT, "--receipt", str(receipt)])
-    assert code == 0, report
+    assert code == 0, report  # a mismatch is recorded, never refused
     written = json.loads(receipt.read_text())
     assert written["outcome"] == "valid" and written["commit"] == COMMIT
+    assert written["build_commit"] == {"value": "f" * 40, "source": "env"}
+    assert written["commit_check"] == "mismatch"
+    assert report["run"]["commit_check"] == "mismatch"
+    assert report["run"]["build_commit"] == {"value": "f" * 40, "source": "env"}
     assert written["key"]["sha256"] == sha256_of(key.read_bytes())
     assert report["run"]["validation_receipt_sha256"] == sha256_of(receipt.read_bytes())
     assert report["run"]["commit"] == COMMIT
@@ -453,3 +467,193 @@ def test_the_cli_exits_1_with_the_partial_report_on_drift(
     assert code == 1
     assert report["aborted"] == "corpus_drift"
     assert report["qualification"]["qualified"] is False
+
+
+# --- corrective cycle 1 (H05): every operator action that changes what is served ----------
+
+
+def _lexical_key() -> dict[str, Any]:
+    document = _key_document()
+    document["mode_thresholds"] = {}
+    for case in document["cases"]:
+        case["modes"] = ["lexical"]
+    return document
+
+
+def _lexical_pins(scene: Scene) -> Any:  # noqa: ANN401
+    """What the CLI reads for a lexical-only key: no semantic model at all."""
+    return cli.read_only_pins(
+        scene.engine, principal_id=PRINCIPAL, project_id=scene.project_id, semantic_model=None
+    )
+
+
+def _semantic_switch(scene: Scene, *, enabled: bool, run: bool) -> None:
+    service = semantic_index(scene.engine, ConceptModel())
+    assert service.set_enabled(PRINCIPAL, scene.project_id, enabled=enabled)
+    if run:
+        service.run(PRINCIPAL)
+
+
+def _semantic_purge(scene: Scene) -> None:
+    service = semantic_index(scene.engine, ConceptModel())
+    service.set_enabled(PRINCIPAL, scene.project_id, enabled=False)
+    assert service.purge(PRINCIPAL, scene.project_id) != "not_found"
+
+
+def _withhold(scene: Scene, presence: str) -> None:
+    scene.service.withhold(PRINCIPAL, scene.project_id, TEAM, "E-1", presence)
+
+
+def _switch(scene: Scene, kind: PublicationKind, *, enabled: bool) -> None:
+    scene.service.set_enabled(PRINCIPAL, scene.project_id, kind, enabled=enabled)
+
+
+def _import(scene: Scene) -> None:
+    """`project_document_associations import`: a decisions file, applied."""
+    decisions = (
+        b'{"schema": "pdi-association-decisions-v1", "project_id": "%s", "decisions": ['
+        b'{"scope": "item", "drive_id": "%s", "item_id": "D-1", "association_class": '
+        b'"related", "authority": "reference_only", "decided_by": "owner", '
+        b'"actor_id": "synthetic-owner", "basis": [{"kind": "note", "value": "x"}]}]}'
+    ) % (scene.project_id.encode(), TEAM.encode())
+    written = _associations(scene.engine).import_file(PRINCIPAL, decisions, dry_run=False)
+    assert written.document()["appended"] == 1
+
+
+def _nothing(scene: Scene) -> None:
+    """No setup beyond the decided corpus."""
+
+
+#: `(setup, operator action, the pins it must move)`, one per action that changes what
+#: the reads serve. Each action runs inside observation 2 of a pinned lexical run.
+OPERATOR_ACTIONS: Final[dict[str, tuple[Any, Any, set[str]]]] = {
+    "withhold_access_revoked": (
+        _nothing,
+        lambda scene: _withhold(scene, "access_revoked"),
+        {"presence", "served"},
+    ),
+    "withhold_out_of_scope": (
+        _nothing,
+        lambda scene: _withhold(scene, "out_of_scope"),
+        {"presence", "served"},
+    ),
+    "disable_content": (
+        _nothing,
+        lambda scene: _switch(scene, PublicationKind.CONTENT, enabled=False),
+        {"content_enabled"},
+    ),
+    "disable_enrichment": (
+        _nothing,
+        lambda scene: _switch(scene, PublicationKind.ENRICHMENT, enabled=False),
+        {"enrichment_enabled"},
+    ),
+    "disable_index": (
+        _nothing,
+        lambda scene: _switch(scene, PublicationKind.INDEX, enabled=False),
+        {"index_enabled"},
+    ),
+    "enable_content": (
+        lambda scene: _switch(scene, PublicationKind.CONTENT, enabled=False),
+        lambda scene: _switch(scene, PublicationKind.CONTENT, enabled=True),
+        {"content_enabled"},
+    ),
+    "semantic_disable": (
+        _nothing,
+        lambda scene: _semantic_switch(scene, enabled=False, run=False),
+        {"semantic_enabled", "semantic"},
+    ),
+    "semantic_disabled_pass": (
+        lambda scene: _semantic_switch(scene, enabled=False, run=False),
+        lambda scene: semantic_index(scene.engine, ConceptModel()).run(PRINCIPAL),
+        {"semantic"},
+    ),
+    "semantic_enable_and_index": (
+        lambda scene: _semantic_switch(scene, enabled=False, run=True),
+        lambda scene: _semantic_switch(scene, enabled=True, run=True),
+        {"semantic_enabled", "semantic"},
+    ),
+    "semantic_purge": (
+        _nothing,
+        _semantic_purge,
+        {"semantic_enabled", "semantic"},
+    ),
+    "association_decide": (
+        _nothing,
+        lambda scene: _decide(scene, "D-1", A.RELATED, U.REFERENCE_ONLY),
+        {"associations"},
+    ),
+    "association_revoke": (
+        _nothing,
+        lambda scene: _decide(scene, "P-1", None, None),
+        {"associations"},
+    ),
+    "association_import": (_nothing, _import, {"associations"}),
+    "readmit": (_nothing, _advance, {"index", "index_admission", "served"}),
+    "relations_pass": (
+        _advance,  # the inputs changed; the relations are re-derived inside the run
+        lambda scene: _relations(scene.engine).run(PRINCIPAL),
+        {"relations"},
+    ),
+}
+
+
+@pytest.mark.parametrize("action", sorted(OPERATOR_ACTIONS))
+def test_every_operator_action_is_a_drift_of_a_pinned_lexical_run(
+    scene: Scene, action: str
+) -> None:
+    setup, change, kinds = OPERATOR_ACTIONS[action]
+    _decided(scene)
+    setup(scene)
+    key = load_key(_bytes(_lexical_key()))
+    report: dict[str, Any] = run_benchmark_v21(
+        key,
+        open_reads=_drifting(scene, lambda: change(scene), at=3),
+        project_id=scene.project_id,
+        pins=_lexical_pins(scene),
+        commit=COMMIT,
+        receipt_sha256="0" * 64,
+        now=_clock,
+        semantics=None,
+    )
+    assert report["aborted"] == "corpus_drift", report["run"]
+    drift = report["run"]["drift"]
+    assert drift["observation"] == 2
+    assert set(drift["kinds"]) >= kinds, drift["kinds"]
+    assert report["qualification"]["qualified"] is False
+
+
+def test_a_lexical_run_with_no_operator_action_stays_pinned(scene: Scene) -> None:
+    _decided(scene)
+    key = load_key(_bytes(_lexical_key()))
+    report: dict[str, Any] = run_benchmark_v21(
+        key,
+        open_reads=_open(scene),
+        project_id=scene.project_id,
+        pins=_lexical_pins(scene),
+        commit=COMMIT,
+        receipt_sha256="0" * 64,
+        now=_clock,
+        semantics=None,
+    )
+    assert report["run"]["state"] == "pinned" and report["run"]["drift"] is None
+    assert report["run"]["observations_checked"] == 3
+
+
+def test_a_pass_that_changes_nothing_moves_no_pin(scene: Scene) -> None:
+    """Scheduled passes that change nothing served never abort a run."""
+    _decided(scene)
+    _relations(scene.engine).run(PRINCIPAL)
+    before = _lexical_pins(scene)()
+    semantic_index(scene.engine, ConceptModel()).run(PRINCIPAL)
+    _relations(scene.engine).run(PRINCIPAL)
+    scene.service.rebuild_content(PRINCIPAL, scene.project_id, from_checkpoint=False)
+    scene.settle()
+    assert _lexical_pins(scene)() == before
+
+
+def test_the_build_commit_comes_from_the_environment_else_the_checkout(tmp_path: Path) -> None:
+    stated = "abcdef0123456789abcdef0123456789abcdef01"
+    assert cli.build_commit({"MY_PA_BUILD_COMMIT": stated}) == (stated, "env")
+    assert cli.build_commit({}, checkout=tmp_path) == (None, "unavailable")
+    found, source = cli.build_commit({})  # this checkout
+    assert source == "git" and found is not None and len(found) == 40

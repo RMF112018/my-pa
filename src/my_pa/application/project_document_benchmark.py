@@ -27,7 +27,6 @@ owner-verified corpus is the operator CLI `my_pa.bootstrap.project_document_benc
 
 from __future__ import annotations
 
-import hashlib
 import json
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -70,9 +69,11 @@ from my_pa.domain.project_documents.benchmark_v2 import (
     summarize_v2,
 )
 from my_pa.domain.project_documents.benchmark_v21 import (
+    PIN_KINDS,
     PinSource,
     RunExtras,
     association_digest,
+    commit_check,
     pin_drift,
     ranking_digest,
     score_run_v21,
@@ -407,54 +408,58 @@ def corpus_pins(
 ) -> dict[str, str | None]:
     """Every pinned value (`benchmark_v21.PIN_KINDS`), read cheaply in one transaction.
 
-    The active publication and admission per kind (the status read's own heads),
-    the digest of every live association head for the project (decisions,
-    supersessions and revocations included), the semantic generation (model,
-    index version, enablement, eligible and indexed passages, runtime) and its
-    readiness, and the digest of the ranking parameters and lexicon version the
-    reads rank with.
+    Everything an operator action can change about what the reads serve, each
+    computable without a semantic model (WP-PDI-17 corrective cycle 1):
+
+    - the active publication and admission per kind (the status read's own heads)
+      and each kind's `enabled` switch;
+    - the registration (`registry_revision` and `registry_sha256`);
+    - `presence`: every item's presence and every producer withholding (an
+      operator withhold rewrites both in place, with no new admission);
+    - `served`: the current item and content projections (a rebuild or rejoin);
+    - `semantic_enabled` and `semantic`: the semantic state's identity and counts
+      and the project's stored chunk keys, whatever the run's modes;
+    - `relations`: the derived relation and family rows, their rules and inputs;
+    - `associations`: every live association head (decisions, supersessions,
+      revocations, proposals);
+    - `ranking`: the ranking parameters and lexicon version the reads rank with.
+
+    `semantic_readiness` is read with `semantic_model`, else with the model the
+    semantic state records, else is `None`.
     """
-    pins: dict[str, str | None] = dict.fromkeys(
-        (
-            "index",
-            "enrichment",
-            "content",
-            "index_admission",
-            "enrichment_admission",
-            "content_admission",
-        )
-    )
+    pins: dict[str, str | None] = dict.fromkeys(PIN_KINDS)
     try:
         status = project_status(repository, principal_id, project_id)
     except RegistrationRefusedError:
         status = None
+    switches = repository.kind_states(principal_id, project_id)
     for kind in PublicationKind:
         found = None if status is None else status.kinds.get(kind)
         pins[kind.value] = None if found is None else found.active_publication_id
         pins[f"{kind.value}_admission"] = None if found is None else found.active_admission_id
+        switch = switches.get(kind)
+        pins[f"{kind.value}_enabled"] = None if switch is None else str(switch.enabled).lower()
+    registration = repository.registration(principal_id, project_id)
+    pins["registration"] = (
+        None
+        if registration is None
+        else f"{registration.registry_revision}:{registration.registry_sha256}"
+    )
+    served = repository.served_state(principal_id, project_id)
+    pins["presence"] = served["presence"]
+    pins["served"] = served["served"]
+    pins["relations"] = served["relations"]
+    pins["semantic"] = f"{PASSAGE_INDEX_VERSION}/{served['semantic']}"
+    state = repository.semantic_state(principal_id, project_id)
+    pins["semantic_enabled"] = None if state is None else str(state.enabled).lower()
     heads = repository.association_heads(principal_id, project_id, None)
     pins["associations"] = association_digest([(h.record_id, h.supersedes) for h in heads])
-    pins["semantic"] = None
-    pins["semantic_readiness"] = None
-    if semantic_model is not None:
-        state = repository.semantic_state(principal_id, project_id)
-        coverage = repository.semantic_coverage(principal_id, project_id, model=semantic_model)
-        enabled = state is not None and state.enabled
-        material = [
-            semantic_model,
-            PASSAGE_INDEX_VERSION,
-            enabled,
-            coverage.eligible,
-            coverage.indexed,
-            None if state is None else state.runtime_version,
-            None if state is None else state.index_version,
-        ]
-        pins["semantic"] = hashlib.sha256(
-            json.dumps(material, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()
+    model = semantic_model or (None if state is None else state.model)
+    if model is not None:
+        coverage = repository.semantic_coverage(principal_id, project_id, model=model)
         pins["semantic_readiness"] = semantic_readiness(
             switch_on=True,
-            project_enabled=enabled,
+            project_enabled=state is not None and state.enabled,
             eligible=coverage.eligible,
             indexed=coverage.indexed,
             last_outcome=None if state is None else state.last_outcome,
@@ -477,6 +482,7 @@ def run_benchmark_v21(
     semantics: QuerySemantics | None = None,
     denominator: Mapping[str, Mapping[str, int]] | None = None,
     owner_evidence: Collection[Evidence] = (),
+    build: tuple[str | None, str] = (None, "unavailable"),
 ) -> dict[str, object]:
     """Every case once per mode, pinned (`benchmark_v21.summarize_v21`).
 
@@ -519,6 +525,8 @@ def run_benchmark_v21(
             break
     record = {
         "commit": commit,
+        "build_commit": {"value": build[0], "source": build[1]},
+        "commit_check": commit_check(commit, build[0]),
         "started_at": started_at.isoformat(),
         "ended_at": now().isoformat(),
         "pins": start,

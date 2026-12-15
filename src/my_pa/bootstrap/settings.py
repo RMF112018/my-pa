@@ -2465,7 +2465,12 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     #: store it, and a gateway must still start when only `MY_PA_DATABASE_URL`
     #: is present. The value is skipped here and read only by
     #: `bootstrap.migration_authority`.
-    not_application_settings = frozenset({f"{ENV_PREFIX}MIGRATION_DATABASE_URL"})
+    #: `MY_PA_BUILD_COMMIT` is the running image's identity, not configuration: set
+    #: from the image's revision label, read only by the benchmark CLI to check the
+    #: operator-typed `--commit` (WP-PDI-17).
+    not_application_settings = frozenset(
+        {f"{ENV_PREFIX}MIGRATION_DATABASE_URL", f"{ENV_PREFIX}BUILD_COMMIT"}
+    )
 
     for key, raw in source.items():
         if key in not_application_settings:

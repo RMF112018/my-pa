@@ -433,22 +433,29 @@ def _split_word(word: Word, size: float, width: float, measure: Measure) -> list
 def wrap(
     runs: Sequence[tuple[str, Font]], size: float, width: float, measure: Measure
 ) -> list[WrappedLine]:
-    """Word-by-word wrap at `width`, mixing fonts on one line (spaces are Regular)."""
+    """Word-by-word wrap at `width`, mixing fonts on one line.
+
+    A space is joined to the run before it (`_merge`) and so is drawn, and measured by
+    `_draw_line`, in that run's font; the wrap budgets it the same way. Counting every
+    space as Regular under-counts a bold line (a Bold space is wider), and a long bold
+    line then ran past the right edge and failed the N5 `text_outside_box` check.
+    """
     lines: list[WrappedLine] = []
     current: list[tuple[str, Font]] = []
     used = 0.0
-    space = measure(" ", Font.REGULAR, size)
     for word in _words(runs):
         pieces = [word]
         if _width(word, size, measure) > width:
             pieces = _split_word(word, size, width, measure)
         for piece in pieces:
             piece_width = _width(piece, size, measure)
+            space = measure(" ", current[-1][1], size) if current else 0.0
             if current and used + space + piece_width > width:
                 lines.append(_merge(current))
                 current, used = [], 0.0
+                space = 0.0
             if current:
-                current.append((" ", Font.REGULAR))
+                current.append((" ", current[-1][1]))
                 used += space
             current.extend(piece)
             used += piece_width

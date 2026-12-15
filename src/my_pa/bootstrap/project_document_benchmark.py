@@ -62,10 +62,10 @@ from my_pa.application.project_document_benchmark import (
     served_publications,
 )
 from my_pa.application.project_document_reads import PassageSemantics, ProjectDocumentReads
-from my_pa.application.semantic_search import prepare_query
 from my_pa.bootstrap.gateway import local_principal
 from my_pa.bootstrap.local_model import local_model
 from my_pa.bootstrap.settings import Settings, load_settings
+from my_pa.contracts.local_model import EmbedRequest, LocalModelError, LocalModelPort
 from my_pa.domain.common.time import utc_now
 from my_pa.domain.project_documents.benchmark import EXPECTATIONS_SCHEMA, BenchmarkFormatError
 from my_pa.domain.project_documents.benchmark_compare import (
@@ -215,9 +215,24 @@ def _semantics(settings: Settings, key: Key) -> QuerySemantics | None:
         return None
     model = local_model(settings, for_queries=True)
     return QuerySemantics(
-        model=settings.local_model_embed_model,
-        embed=lambda query: prepare_query(model, query).vector,
+        model=settings.local_model_embed_model, embed=lambda query: _embed(model, query)
     )
+
+
+def _embed(model: LocalModelPort, query: str) -> tuple[float, ...] | None:
+    """The query's vector, or `None` (asleep, failing or empty): the run then falls back.
+
+    Embeds directly (as the indexers do); it never scores the vector index itself.
+    """
+    if not model.available(fresh=True):
+        return None
+    try:
+        result = model.embed(EmbedRequest(texts=(query,), purpose="search"))
+    except LocalModelError:
+        return None
+    if len(result.vectors) != 1 or not result.vectors[0]:
+        return None
+    return result.vectors[0]
 
 
 def _database(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Settings:

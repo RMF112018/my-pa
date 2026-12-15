@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Final
 
 import pytest
@@ -430,3 +431,48 @@ def test_the_v1_harness_still_observes_only_the_cited_evidence(scene: Scene) -> 
     assert v1["cases"][0]["forbidden_served"] == 0  # type: ignore[index]
     v2 = run_benchmark_v2(key, open_reads=_open(scene), project_id=scene.project_id)
     assert v2["cases"][0]["forbidden_served"] == 1  # type: ignore[index]
+
+
+def test_the_cli_embeds_through_the_fake_model_only_when_both_switches_are_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = ConceptModel()
+    monkeypatch.setattr(cli, "local_model", lambda _settings, for_queries: model)
+    key = load_key(_bytes(_key_document()))
+
+    def settings(local: bool, semantic: bool) -> Any:  # noqa: ANN401
+        return SimpleNamespace(
+            local_model_enabled=local, pdi_semantic_enabled=semantic, local_model_embed_model=MODEL
+        )
+
+    assert cli._semantics(settings(True, False), key) is None
+    assert cli._semantics(settings(False, True), key) is None
+    semantics = cli._semantics(settings(True, True), key)
+    assert semantics is not None and semantics.model == MODEL
+    assert semantics.embed("switchgear") == concept_vector("switchgear")
+    assert model.texts == ["switchgear"]
+    model.up = False  # asleep: no vector, the read falls back
+    assert semantics.embed("switchgear") is None
+    lexical = _key_document()
+    lexical["cases"][0].pop("modes")
+    assert cli._semantics(settings(True, True), load_key(_bytes(lexical))) is None
+
+
+class _SplitModel(ConceptModel):
+    """Answers availability and embedding apart, to check each guard on its own."""
+
+    def __init__(self, *, available: bool, embeds: bool) -> None:
+        super().__init__()
+        self._available = available
+        self.up = embeds
+
+    def available(self, *, fresh: bool = False) -> bool:
+        return self._available
+
+
+def test_the_cli_embed_needs_a_fresh_probe_and_a_working_embed() -> None:
+    assert cli._embed(_SplitModel(available=True, embeds=True), "panel") == concept_vector("panel")
+    asleep = _SplitModel(available=False, embeds=True)
+    assert cli._embed(asleep, "panel") is None
+    assert asleep.texts == []  # never asked
+    assert cli._embed(_SplitModel(available=True, embeds=False), "panel") is None

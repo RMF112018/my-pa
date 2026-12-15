@@ -10,7 +10,7 @@ The one additive revision of WP-PDI-16, on the head `9c4e2a7f1b3d`
 1. sets `lock_timeout` to 10 s for this revision's transaction only (`SET
    LOCAL`), so a lock that cannot be taken aborts the whole revision with
    `55P03` and leaves the database at `9c4e2a7f1b3d`;
-2. creates `knowledge.pdi_family_lead(text)`, an `IMMUTABLE` SQL function: the
+2. creates `knowledge.pdi_family_lead(text)`, an `IMMUTABLE` PL/pgSQL function: the
    file name's ASCII letter-or-digit runs (every other character separates
    runs; ASCII letters lower-cased by `translate`, so neither the database's
    locale nor its collation changes a lead), without a leading revision-like
@@ -22,7 +22,11 @@ The one additive revision of WP-PDI-16, on the head `9c4e2a7f1b3d`
    characters whose lower case is ASCII. `COST 500` states what a call
    measures (about 13 us, against the default 100 operator costs), so the
    planner seeks the index rather than compute the lead over a whole small
-   projection;
+   projection. PL/pgSQL, not SQL: index maintenance calls the function per
+   row and cannot inline it, and a non-inlined SQL function re-plans its body
+   on every call (about 1.4 ms; 17 s to rewrite a 12,000-row projection, past
+   the 30 s statement timeout on slower hosts), while PL/pgSQL caches the plan
+   per session (1.0 s for the same rewrite). The body is the same expression;
 3. creates `project_document_current_by_family`, a b-tree expression index on
    `project_document_current (principal_id, project_id, drive_id,
    md5(regexp_replace(tree_path, '/[^/]*$', '')),
@@ -81,8 +85,9 @@ SCHEMA: Final = "knowledge"
 _LOCK_TIMEOUT: Final = "SET LOCAL lock_timeout = '10s'"
 _FUNCTION: Final = r"""
     CREATE FUNCTION knowledge.pdi_family_lead(name text) RETURNS text
-    LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE COST 500 AS $lead$
-      SELECT CASE WHEN name ~ '[\u0130\u212a]' THEN '' ELSE coalesce((
+    LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE COST 500 AS $lead$
+    BEGIN
+      RETURN (SELECT CASE WHEN name ~ '[\u0130\u212a]' THEN '' ELSE coalesce((
         SELECT string_agg(run, ' ' ORDER BY position)
         FROM (
           SELECT run, position,
@@ -110,7 +115,8 @@ _FUNCTION: Final = r"""
             WITH ORDINALITY AS kept(run, position)
         ) AS lead
         WHERE NOT stopped AND counted <= 3
-      ), '') END
+      ), '') END);
+    END
     $lead$
     """
 #: Frozen copies of `tables.PROJECT_DOCUMENT_FOLDER_KEY` and `..._FAMILY_LEAD_KEY`.

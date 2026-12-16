@@ -920,7 +920,7 @@ class Settings(StrictModel):
     #: Default off. On (with `local_model_enabled`), the `cycles` plane runs
     #: `prep_grading` every `MY_PA_PREP_GRADING_INTERVAL_SECONDS`: one bounded pass
     #: that grades record-ready, gradable prep runs against their transcripts
-    #: (task `prep_grade_judge`, prompt `prep-grade-v1`) and stores my-pa's grade
+    #: (task `prep_grade_judge`, prompt `prep-grade-v2`) and stores my-pa's grade
     #: in `prep_grades`. It shares the off-hours window and zone of
     #: `prep_extraction` (`MY_PA_PREP_EXTRACTION_WINDOW`, `..._TIMEZONE`).
     prep_grading_enabled: bool = False

@@ -3,7 +3,7 @@
 One bounded pass. It finds the record-ready, gradable runs that are not closed
 (`PrepReviews`' rule: no grade older than `MY_PA_PREP_REVIEW_DEADLINE_HOURS`)
 and have no local grade under the ledger key (run, current transcript version,
-judge model, `prep-grade-v1`), oldest Meeting first, and grades each against its
+judge model, `prep-grade-v2`), oldest Meeting first, and grades each against its
 transcript (Amendment LM: the local judge is my-pa's grader).
 
 **Map-reduce.** The transcript is cut on utterance boundaries into chunks of at
@@ -21,6 +21,16 @@ the run, in any group, or citing a stamp a covered or partial verdict cites
 chunk is dropped and counted (`spans_dropped`), never stored; a covered or
 partial verdict left with no span becomes not_covered (`unsupported_verdicts`).
 
+**prep-grade-v2 (JUDGEFIX).** A cited line must support its item
+(`prep_grade_support_v1`: one of the item's identifiers, or two of its title's
+words), else it is dropped (`spans_unsupported`) and a verdict left with none is
+not_covered (`support_failed`). A topic whose text names an item is anticipated
+(`topics_matched_to_items`). After the map, each item still not_covered that a
+graded line supports gets one **second look**: one call with that item alone
+and an excerpt of its supporting lines (and their neighbours) from the whole
+transcript, so evidence split across a chunk boundary is read together
+(`second_looks`, at most `SECOND_LOOK_MAX_CALLS` a run, `second_look_calls`).
+
 **When and how much.** Inside the off-hours window shared with
 `prep_extraction` (`MY_PA_PREP_EXTRACTION_WINDOW`, default 20:00-06:00
 America/New_York) a pass may make `MY_PA_PREP_GRADING_MAX_CALLS` judge calls
@@ -29,7 +39,7 @@ outside it `MY_PA_PREP_GRADING_DAYTIME_MAX_CALLS` (default 0: none). Settings
 refuse an extraction-plus-grading worst case above 500 calls per hour, and a
 `MY_PA_PREP_GRADING_MAX_CALLS` below `MAX_GRADE_CHUNKS` (60, the most any
 single-group run needs). A run is all its calls or nothing (chunks x item
-groups):
+groups, plus the second looks it reserves, `second_look_allowance`):
 
 * more than the largest allowance any pass can have (the off-hours or the
   daytime allowance, whichever is larger; D-3): recorded given up at once,
@@ -76,7 +86,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from datetime import time as day_time
@@ -104,9 +114,11 @@ from my_pa.domain.meeting.prep_review import (
     MAX_GRADE_CHUNK_CHARACTERS,
     MAX_GRADE_CHUNKS,
     MAX_GRADE_INPUT_CHARACTERS,
+    SECOND_LOOK_MAX_CALLS,
     GraderKind,
     ItemRef,
     LocalGradeDraft,
+    Terms,
     grade_items_prompt,
     grade_system_prompt,
     grade_user_prompt,
@@ -114,6 +126,8 @@ from my_pa.domain.meeting.prep_review import (
     local_useful,
     parse_grade_output,
     reduce_local_grade,
+    second_looks,
+    terms_of,
 )
 from my_pa.domain.search.semantic_sources import chunk_transcript
 from my_pa.domain.source.registry import issue_identifier
@@ -176,6 +190,25 @@ class PrepGradingReport:
 class _Chunk:
     text: str
     utterances: frozenset[int]
+
+
+@dataclass(frozen=True, slots=True)
+class _Judgement:
+    """One judge call of a run: a (chunk, item group) of the map, or a second look."""
+
+    items_block: str
+    excerpt: str
+    ordinals: tuple[int, ...]
+    utterances: frozenset[int]
+    chunk: int
+    second_look: bool
+
+
+def second_look_allowance(map_calls: int, items: int, largest_allowance: int) -> int:
+    """The second looks a run reserves: at most `SECOND_LOOK_MAX_CALLS`, one per
+    item, and never more than the largest allowance leaves after the map (so a
+    run the map alone fits is never made over budget by them)."""
+    return max(0, min(SECOND_LOOK_MAX_CALLS, items, largest_allowance - map_calls))
 
 
 def grading_chunks(text: str) -> tuple[tuple[_Chunk, ...], bool]:
@@ -267,7 +300,9 @@ class PrepGradingSweep:
                 items, titles, text = inputs
                 chunks, truncated = grading_chunks(text)
                 groups = group_items(titles)
-                calls = len(chunks) * len(groups)
+                map_calls = len(chunks) * len(groups)
+                looks = second_look_allowance(map_calls, len(items), budget.largest_allowance)
+                calls = map_calls + looks
                 if calls > budget.largest_allowance:
                     # B-4: no pass can grade it; record it, visibly, as given up.
                     self._fail(
@@ -282,7 +317,9 @@ class PrepGradingSweep:
                     # B-1: skip it, not the pass: a smaller run behind may still fit.
                     report.add("budget_exhausted")
                     continue
-                self._grade(principal_id, item, items, groups, chunks, truncated, report, state)
+                self._grade(
+                    principal_id, item, items, groups, chunks, truncated, looks, report, state
+                )
         except _PassEnded:
             pass
         if state.deferred and not state.systemic:
@@ -368,72 +405,118 @@ class PrepGradingSweep:
         groups: tuple[tuple[tuple[int, str, str], ...], ...],
         chunks: tuple[_Chunk, ...],
         truncated: bool,
+        looks: int,
         report: PrepGradingReport,
         state: _Pass,
     ) -> None:
         candidate = item.candidate
-        draft = LocalGradeDraft(ordinals={ref.ordinal: ref.item_id for ref in items})
-        started = False
-        answered = bad = 0
-        runtime_version = ""
-        for chunk_index, chunk in enumerate(chunks):
-            for group in groups:
-                if self._monotonic() - state.started > self._budget.max_seconds:
-                    report.add("deadline_reached")
-                    # D2-1: a run counts as started only once it made a judge call,
-                    # and only the pass's sole started run is charged the deadline.
-                    if started and state.runs_started == 1:
-                        self._fail(principal_id, candidate, "deadline", report)
-                    raise _PassEnded
-                if not started:
-                    started = True
-                    state.runs_started += 1
-                report.add("judge_calls")
-                try:
-                    result = self._model.judge(
-                        JudgeRequest(
-                            task=GRADE_TASK,
-                            prompt_version=GRADE_PROMPT_VERSION,
-                            system=grade_system_prompt(),
-                            user=grade_user_prompt(
-                                candidate.meeting_title, grade_items_prompt(group), chunk.text
-                            ),
-                            json_schema=GRADE_JUDGE_SCHEMA,
-                            max_input_chars=MAX_GRADE_INPUT_CHARACTERS,
-                        )
+        lines = [
+            (int(str(locator["start_seconds"])), line.rstrip("\n"))
+            for chunk in chunks
+            for line, locator in chunk_transcript(chunk.text, limit=1)
+        ]
+        titles = {
+            ordinal: (ordinal, kind, title) for group in groups for ordinal, kind, title in group
+        }
+        line_terms: dict[int, Terms] = {}
+        for seconds, line in lines:
+            found, held = terms_of(line), line_terms.get(seconds)
+            line_terms[seconds] = (
+                found  # two utterances on one stamp: the union of their terms
+                if held is None
+                else Terms(held.words | found.words, held.anchors | found.anchors)
+            )
+        draft = LocalGradeDraft(
+            ordinals={ref.ordinal: ref.item_id for ref in items},
+            item_terms={ordinal: terms_of(title) for ordinal, (_o, _k, title) in titles.items()},
+            line_terms=line_terms,
+        )
+
+        def judgements() -> Iterator[_Judgement]:
+            for chunk_index, chunk in enumerate(chunks):
+                for group in groups:
+                    yield _Judgement(
+                        grade_items_prompt(group),
+                        chunk.text,
+                        tuple(ordinal for ordinal, _kind, _title in group),
+                        chunk.utterances,
+                        chunk_index,
+                        second_look=False,
                     )
-                except LocalModelUnavailable:
-                    if not self._model.available(fresh=True):
-                        # The model itself is down: end the pass, count nothing.
-                        report.add("model_unavailable")
-                        raise _PassEnded from None
-                    # B-1: the model answers, so this call failed (a per-call
-                    # timeout). Counted once the pass proved the judge answers
-                    # (this run's earlier calls included); held otherwise.
-                    report.add("model_call_failed")
-                    if state.answered:
-                        self._fail(principal_id, candidate, "model_call_failed", report)
-                        return
-                    state.deferred.append(candidate)
-                    if len(state.deferred) >= SYSTEMIC_FAILURE_RUNS:
-                        self._check_systemic(principal_id, state, report)
-                    return
-                except LocalModelBadOutput:
-                    bad += 1
-                    report.add("bad_output_calls")
-                    self._answered(principal_id, state, report)
-                    continue
-                self._answered(principal_id, state, report)
-                answered += 1
-                runtime_version = result.runtime_version or runtime_version
-                parse_grade_output(
-                    result.output,
-                    draft,
-                    group=[ordinal for ordinal, _kind, _title in group],
-                    utterances=chunk.utterances,
-                    with_topics=True,
-                    chunk=chunk_index,
+            # Computed once the map is folded: the items it left not_covered.
+            for look in second_looks(draft, lines, limit=looks):
+                yield _Judgement(
+                    grade_items_prompt([titles[look.ordinal]]),
+                    look.excerpt,
+                    (look.ordinal,),
+                    look.utterances,
+                    -1,
+                    second_look=True,
                 )
+
+        started = False
+        answered = bad = second = 0
+        runtime_version = ""
+        for judgement in judgements():
+            if self._monotonic() - state.started > self._budget.max_seconds:
+                report.add("deadline_reached")
+                # D2-1: a run counts as started only once it made a judge call,
+                # and only the pass's sole started run is charged the deadline.
+                if started and state.runs_started == 1:
+                    self._fail(principal_id, candidate, "deadline", report)
+                raise _PassEnded
+            if not started:
+                started = True
+                state.runs_started += 1
+            report.add("judge_calls")
+            if judgement.second_look:
+                second += 1
+                report.add("second_look_calls")
+            try:
+                result = self._model.judge(
+                    JudgeRequest(
+                        task=GRADE_TASK,
+                        prompt_version=GRADE_PROMPT_VERSION,
+                        system=grade_system_prompt(),
+                        user=grade_user_prompt(
+                            candidate.meeting_title, judgement.items_block, judgement.excerpt
+                        ),
+                        json_schema=GRADE_JUDGE_SCHEMA,
+                        max_input_chars=MAX_GRADE_INPUT_CHARACTERS,
+                    )
+                )
+            except LocalModelUnavailable:
+                if not self._model.available(fresh=True):
+                    # The model itself is down: end the pass, count nothing.
+                    report.add("model_unavailable")
+                    raise _PassEnded from None
+                # B-1: the model answers, so this call failed (a per-call
+                # timeout). Counted once the pass proved the judge answers
+                # (this run's earlier calls included); held otherwise.
+                report.add("model_call_failed")
+                if state.answered:
+                    self._fail(principal_id, candidate, "model_call_failed", report)
+                    return
+                state.deferred.append(candidate)
+                if len(state.deferred) >= SYSTEMIC_FAILURE_RUNS:
+                    self._check_systemic(principal_id, state, report)
+                return
+            except LocalModelBadOutput:
+                bad += 1
+                report.add("bad_output_calls")
+                self._answered(principal_id, state, report)
+                continue
+            self._answered(principal_id, state, report)
+            answered += 1
+            runtime_version = result.runtime_version or runtime_version
+            parse_grade_output(
+                result.output,
+                draft,
+                group=judgement.ordinals,
+                utterances=judgement.utterances,
+                with_topics=not judgement.second_look,
+                chunk=judgement.chunk,
+            )
         if answered == 0:
             self._fail(principal_id, candidate, "all_chunks_bad", report)
             return
@@ -475,6 +558,10 @@ class PrepGradingSweep:
                 "spans_dropped": draft.spans_dropped,
                 "unsupported_verdicts": draft.unsupported_verdicts,
                 "truncated": int(truncated),
+                "second_look_calls": second,
+                "support_failed": draft.support_failed,
+                "spans_unsupported": draft.spans_unsupported,
+                "topics_matched_to_items": draft.topics_matched_to_items,
             },
             created_at=self._clock(),
         )
@@ -482,6 +569,8 @@ class PrepGradingSweep:
             stored = uow.prep_reviews.insert_grade(principal_id, record)
         report.add("runs_graded" if stored else "runs_already_graded")
         report.add("spans_dropped", draft.spans_dropped)
+        report.add("support_failed", draft.support_failed)
+        report.add("topics_matched_to_items", draft.topics_matched_to_items)
 
     def _answered(self, principal_id: str, state: _Pass, report: PrepGradingReport) -> None:
         """A judge call answered (usable or not): the judge works; count held failures."""

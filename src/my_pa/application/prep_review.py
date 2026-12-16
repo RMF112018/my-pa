@@ -97,6 +97,7 @@ from my_pa.domain.meeting.prep_review import (
     StoredGrade,
     Unanticipated,
     Verdict,
+    dispute_evidence,
     is_unsealed,
     reconcile,
     ruling_verdicts,
@@ -702,6 +703,13 @@ class PrepReviews:
         found["sealed"] = not unsealed
         if unsealed:
             found["grades"] = [_grade_payload(grade) for grade in run.grades]
+        if document["state"] == ReconciliationState.DISPUTED.value:
+            # JUDGEFIX E: both graders' spans per disputed item, stamps only.
+            found["evidence"] = dispute_evidence(
+                items,
+                [_stored(grade) for grade in run.grades],
+                transcript_id=run.candidate.transcript_id,
+            )
         return found
 
     def read(

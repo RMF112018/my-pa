@@ -15,6 +15,7 @@ from typing import Any, Final
 import pytest
 
 from my_pa.domain.meeting.prep_review import (
+    MAX_GRADE_CHUNK_CHARACTERS,
     MAX_GRADE_INPUT_CHARACTERS,
     GradeField,
     GradeInvalidError,
@@ -27,6 +28,7 @@ from my_pa.domain.meeting.prep_review import (
     StoredGrade,
     Unanticipated,
     Verdict,
+    dispute_evidence,
     grade_items_prompt,
     grade_system_prompt,
     grade_user_prompt,
@@ -38,6 +40,9 @@ from my_pa.domain.meeting.prep_review import (
     parse_grade_output,
     reconcile,
     reduce_local_grade,
+    second_looks,
+    supports,
+    terms_of,
     transcript_stamps,
 )
 
@@ -541,3 +546,188 @@ def test_a_phrasing_at_a_stamp_another_group_matched_is_anticipated() -> None:
             chunk=0,
         )
     assert reduce_local_grade(draft)[1] == ()
+
+
+# --------------------------------------------- JUDGEFIX (prep-grade-v2): support
+
+
+def test_support_needs_an_anchor_or_two_of_the_items_words() -> None:
+    item = terms_of("Crane pad decision")
+    assert supports(item, terms_of("the crane pad is poured"))
+    assert not supports(item, terms_of("the crane is late"))  # one word: a collision
+    assert supports(terms_of("RFI 174 answer"), terms_of("about RFI-174 then"))  # anchor
+    assert supports(terms_of("Commissioning"), terms_of("commissioning starts"))  # 1 of 1
+    assert not supports(terms_of("Commissioning"), terms_of("the crane"))
+    assert supports(terms_of("The update"), terms_of("anything"))  # nothing to check
+    assert not supports(terms_of("RFI 174"), terms_of("RFI 175 then"))
+
+
+def _supported_draft() -> LocalGradeDraft:
+    lines = {
+        5: "[00:00:05] Speaker A: opening",
+        70: "[00:01:10] Speaker B: submittal 03 30 00 is pending",
+        140: "[00:02:20] Speaker A: the crane pad decision is pending",
+    }
+    return LocalGradeDraft(
+        ordinals={1: A, 2: B},
+        item_terms={1: terms_of("Crane pad decision"), 2: terms_of("Pending submittal log")},
+        line_terms={seconds: terms_of(line) for seconds, line in lines.items()},
+    )
+
+
+def test_a_verdict_citing_no_supporting_line_is_not_covered_and_counted() -> None:
+    draft = _supported_draft()
+    parse_grade_output(
+        {
+            "items": [
+                # Item 1 cites a line sharing no word of it, and one that is about it.
+                {"ordinal": 1, "verdict": "covered", "stamps": ["00:00:05", "00:02:20"]},
+                # Item 2 cites only the crane line, which shares one word ("pending").
+                {"ordinal": 2, "verdict": "covered", "stamps": ["00:02:20"], "confidence": 0.3},
+            ],
+            "topics": [],
+        },
+        draft,
+        group=[1, 2],
+        utterances=STAMPS,
+        with_topics=False,
+    )
+    assert (draft.support_failed, draft.spans_unsupported, draft.unsupported_verdicts) == (1, 1, 0)
+    verdicts, _ = reduce_local_grade(draft)
+    assert [(v.verdict, v.spans) for v in verdicts] == [
+        (Verdict.COVERED, (Span(140, 140),)),
+        (Verdict.NOT_COVERED, ()),
+    ]
+
+
+def test_a_topic_naming_an_item_is_anticipated_and_counted() -> None:
+    draft = _supported_draft()
+    parse_grade_output(
+        {
+            "items": [{"ordinal": 1, "verdict": "not_covered"}],
+            "topics": [
+                {"topic": "Crane pad decision timing", "stamp": "00:02:20"},
+                {"topic": "crane pad decision timing", "stamp": "00:02:20"},
+                {"topic": "Weather delay", "stamp": "00:00:05"},
+                {"topic": "Submittal log backlog", "stamp": "00:01:10"},
+            ],
+        },
+        draft,
+        group=[1],
+        utterances=STAMPS,
+        with_topics=True,
+    )
+    _, unanticipated = reduce_local_grade(draft)
+    assert [u.topic for u in unanticipated] == ["Weather delay"]
+    assert draft.topics_matched_to_items == 2  # distinct texts, case folded
+
+
+def test_second_looks_gather_an_items_lines_across_the_transcript() -> None:
+    lines = [
+        (0, "[00:00:00] Speaker A: hello"),
+        (10, "[00:00:10] Speaker B: the crane pad decision is next"),
+        (20, "[00:00:20] Speaker A: filler one"),
+        (30, "[00:00:30] Speaker B: filler two"),
+        (40, "[00:00:40] Speaker A: filler three"),
+        (50, "[00:00:50] Speaker B: crane pad is decided, pour Monday"),
+        (60, "[00:01:00] Speaker A: the crane is late"),
+        (70, "[00:01:10] Speaker B: submittal log reviewed"),
+    ]
+    draft = LocalGradeDraft(
+        ordinals={1: A, 2: B, 3: C},
+        item_terms={
+            1: terms_of("Crane pad decision"),
+            2: terms_of("Submittal log"),
+            3: terms_of("Roof drain"),
+        },
+        line_terms={seconds: terms_of(line) for seconds, line in lines},
+    )
+    # Item 2 is already covered by the map: no second look for it.
+    parse_grade_output(
+        {"items": [{"ordinal": 2, "verdict": "covered", "stamps": ["00:01:10"]}]},
+        draft,
+        group=[2],
+        utterances=frozenset(seconds for seconds, _ in lines),
+        with_topics=False,
+    )
+    looks = second_looks(draft, lines, limit=8)
+    assert [look.ordinal for look in looks] == [1]  # item 3 has no supporting line
+    (look,) = looks
+    # Both supporting lines, each with a neighbour on either side; not 00:00:30.
+    assert sorted(look.utterances) == [0, 10, 20, 40, 50, 60]
+    assert look.excerpt.splitlines()[1].startswith("[00:00:10]")
+    assert second_looks(draft, lines, limit=0) == ()
+
+
+def test_second_looks_rank_by_supporting_lines_and_stay_within_a_chunk() -> None:
+    long = "x" * 200
+    lines = [(i * 10, f"[{i // 6:02d}:{i % 6 * 10:02d}] crane pad {long}") for i in range(60)]
+    lines.append((600, "[00:10:00] roof drain moves"))
+    draft = LocalGradeDraft(
+        ordinals={1: A, 2: B},
+        item_terms={1: terms_of("Roof drain"), 2: terms_of("Crane pad")},
+        line_terms={seconds: terms_of(line) for seconds, line in lines},
+    )
+    looks = second_looks(draft, lines, limit=1)
+    assert [look.ordinal for look in looks] == [2]  # 60 supporting lines beat 1
+    assert len(looks[0].excerpt) <= MAX_GRADE_CHUNK_CHARACTERS
+    assert [look.ordinal for look in second_looks(draft, lines, limit=2)] == [2, 1]
+
+
+# ------------------------------------------------ JUDGEFIX E: dispute evidence
+
+
+def _graded(kind: GraderKind, *, verdicts: tuple[ItemVerdict, ...]) -> StoredGrade:
+    return StoredGrade(
+        grade_id=f"pgrd_synthetic{kind.value.replace('_', '')}",
+        grader_kind=kind,
+        grader_platform=None if kind is GraderKind.LOCAL_JUDGE else "chatgpt",
+        verdicts=verdicts,
+        unanticipated=(),
+        useful=3,
+        created_at=T0,
+    )
+
+
+def test_dispute_evidence_sets_both_graders_spans_side_by_side() -> None:
+    local = _graded(
+        GraderKind.LOCAL_JUDGE,
+        verdicts=(
+            ItemVerdict(A, Verdict.COVERED, (Span(70, 70),), 0.9),
+            ItemVerdict(B, Verdict.NOT_COVERED, (), 0.8),
+            ItemVerdict(C, Verdict.COVERED, (Span(140, 140),), 0.35),
+        ),
+    )
+    client = _graded(
+        GraderKind.CLIENT,
+        verdicts=(
+            ItemVerdict(A, Verdict.COVERED, (Span(70, 70),), 1.0),
+            ItemVerdict(B, Verdict.COVERED, (Span(5, 70),), 1.0),
+            ItemVerdict(C, Verdict.NOT_COVERED, (), 1.0),
+        ),
+    )
+    evidence = dispute_evidence(ITEMS, [local, client])
+    assert [entry["item_id"] for entry in evidence] == [B, C]  # A agrees
+    first, second = evidence
+    assert first["local"] == {"verdict": "not_covered", "confidence": 0.8, "spans": []}
+    assert first["client"]["spans"][0]["start"] == "00:00:05"  # type: ignore[index]
+    assert (first["overlap"], first["gap_seconds"]) == (False, None)  # one side cites none
+    assert (second["overlap"], second["gap_seconds"]) == (False, None)
+    assert dispute_evidence(ITEMS, [local]) == []
+
+
+def test_dispute_evidence_measures_the_gap_between_the_nearest_spans() -> None:
+    local = _graded(
+        GraderKind.LOCAL_JUDGE,
+        verdicts=(ItemVerdict(A, Verdict.PARTIAL, (Span(140, 140), Span(400, 400)), 0.5),),
+    )
+    client = _graded(
+        GraderKind.CLIENT, verdicts=(ItemVerdict(A, Verdict.COVERED, (Span(5, 70),), 1.0),)
+    )
+    (entry,) = dispute_evidence(ITEMS[:1], [local, client])
+    assert (entry["overlap"], entry["gap_seconds"]) == (False, 70)
+    client = _graded(
+        GraderKind.CLIENT, verdicts=(ItemVerdict(A, Verdict.COVERED, (Span(5, 140),), 1.0),)
+    )
+    (entry,) = dispute_evidence(ITEMS[:1], [local, client])
+    assert (entry["overlap"], entry["gap_seconds"]) == (True, 0)

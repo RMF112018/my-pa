@@ -383,7 +383,7 @@ class EvalResult:
     genuine_topics_found: int
 
 
-def run_eval(fixture: Fixture) -> EvalResult:
+def run_eval(fixture: Fixture, *, max_calls: int = 90) -> EvalResult:
     store = _Store(fixture.text)
 
     @contextmanager
@@ -396,7 +396,7 @@ def run_eval(fixture: Fixture) -> EvalResult:
         model=judge,
         judge_model=JUDGE,
         budget=PrepGradingBudget(
-            max_calls=90,
+            max_calls=max_calls,
             daytime_max_calls=0,
             max_seconds=900,
             window=(time(20), time(6)),
@@ -461,20 +461,64 @@ def test_the_fixture_places_each_case_where_it_says() -> None:
     assert chunks(1) == {1, 13}  # discussed in chunk 1, recapped in chunk 13
 
 
-def test_baseline_v1_path_measured() -> None:
-    """Gate A: what the map-reduce does on the fixture (the numbers in the report)."""
+#: Gate A, measured at 0b81eb2e0 (`prep-grade-v1`, this fixture and judge): 15
+#: calls; recall 4/9 (every brief and split item missed); false positives 2/3
+#: (items 10 and 11, each credited `covered` at confidence 0.35 from one
+#: collision line, over chunks that answered `not_covered` at 0.8); 6 topic
+#: mislabels (the five missed items and item 1's late recap); both genuine
+#: topics found. Kept as figures: v1 is no longer the code's version.
+V1_BASELINE: Final = {"calls": 15, "recall": 0.4444, "fpr": 0.6667, "mislabels": 6}
+
+
+def test_v2_recovers_brief_and_split_items_and_drops_collisions() -> None:
+    """Gates B-D together: the figures the report quotes."""
     result = run_eval(build_fixture())
-    assert result.record.prompt_version == GRADE_PROMPT_VERSION
-    assert result.calls == 15  # 15 chunks x 1 item group
-    assert result.recall == round(4 / 9, 4)  # the four substantive items only
-    assert {o for o, v in result.verdicts.items() if v != "not_covered"} == {1, 2, 3, 4, 10, 11}
-    # The brief and split items are all missed.
-    assert all(result.verdicts[o] == "not_covered" for o in (5, 6, 7, 8, 9))
-    # Two of three undiscussed items are credited from one collision line each,
-    # and the reduce keeps the low-confidence covered over the chunks that
-    # answered not_covered with more confidence.
-    assert result.false_positive_rate == round(2 / 3, 4)
-    assert result.confidences[10] == result.confidences[11] == 0.35
-    # Every missed item, and item 1's late recap, comes back as an unanticipated topic.
-    assert result.topic_mislabels == 6
+    assert result.record.prompt_version == GRADE_PROMPT_VERSION == "prep-grade-v2"
+    # B: five second looks (the five items the map left not_covered with a
+    # supporting line), within the eight reserved: 20 calls, not 15 x n.
+    assert result.calls == 20
+    assert result.counts["second_look_calls"] == 5
+    assert result.recall == 1.0
+    assert result.recall > V1_BASELINE["recall"]
+    # C: the two collision verdicts fail the support check.
+    assert result.counts["support_failed"] == 2
+    assert result.false_positive_rate == 0.0
+    assert result.verdicts[10] == result.verdicts[11] == result.verdicts[12] == "not_covered"
+    # D: no item comes back as an unanticipated topic; the genuine ones stay.
+    assert result.topic_mislabels == 0
     assert result.genuine_topics_found == 2
+    assert len(result.record.unanticipated) == 2
+    # The split items' spans are on both sides of their chunk boundary.
+    by_ordinal = {
+        int(str(v["item_id"])[-4:]): {int(s["start_seconds"]) for s in v["spans"]}
+        for v in result.record.verdicts
+    }
+    fixture = build_fixture()
+    assert by_ordinal[8] == fixture.truth_seconds[8]
+    assert by_ordinal[9] == fixture.truth_seconds[9]
+
+
+def test_without_second_looks_the_support_check_and_topic_match_still_hold() -> None:
+    """An allowance with no room past the map reserves no second look (15 calls,
+    as v1): recall stays v1's, but C and D alone remove every false positive and
+    every mislabel -- here the topic match by item text does all of D's work
+    (six distinct topics), since no second look cites the missed items' stamps."""
+    result = run_eval(build_fixture(), max_calls=15)
+    assert result.calls == 15
+    assert result.counts["second_look_calls"] == 0
+    assert result.recall == V1_BASELINE["recall"]
+    assert result.false_positive_rate == 0.0
+    assert result.counts["support_failed"] == 2
+    assert result.topic_mislabels == 0
+    assert result.counts["topics_matched_to_items"] == 6
+    assert result.genuine_topics_found == 2
+
+
+def test_second_looks_never_push_a_run_over_the_largest_allowance() -> None:
+    from my_pa.application.prep_grading import second_look_allowance
+
+    assert second_look_allowance(15, 12, 90) == 8  # the cap
+    assert second_look_allowance(15, 3, 90) == 3  # one per item
+    assert second_look_allowance(86, 12, 90) == 4  # what the allowance leaves
+    assert second_look_allowance(90, 12, 90) == 0
+    assert second_look_allowance(120, 12, 90) == 0  # over budget on the map alone

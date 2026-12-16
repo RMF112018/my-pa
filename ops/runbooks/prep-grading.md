@@ -79,7 +79,8 @@ One bounded pass per interval, under its own advisory lock
 1. **Eligible runs:** record-ready, gradable (the run's prep is still the
    Meeting's current prep), not closed (no grade older than the deadline), no
    local grade under the ledger key (run, current transcript version, judge
-   model, `prep-grade-v1`), not given up, and not already paired or ruled: a
+   model, `prep-grade-v2`; `prep-grade-v1` grades are kept, and a run graded
+   only under v1 is graded again under v2 while it is not closed), not given up, and not already paired or ruled: a
    run with a local and a client grade on one transcript version, or with an
    operator ruling, is never regraded, so a new transcript version (or a new
    model or prompt) never displaces a settled or disputed pair. These exclusions are applied in the
@@ -91,7 +92,7 @@ One bounded pass per interval, under its own advisory lock
    `counts.truncated` is 1) and the items into groups whose block fits 2,000
    code points, so every prompt fits the 8,000-code-point judge input. Each
    (chunk, group) is one judge call, task `prep_grade_judge`, prompt
-   `prep-grade-v1`: a verdict per item with the `[hh:mm:ss]` stamps that show it,
+   `prep-grade-v2` (v1's prompts, unchanged): a verdict per item with the `[hh:mm:ss]` stamps that show it,
    and, from every group, the chunk's topics. The reduce keeps each item's best
    verdict over the chunks; a topic is anticipated (dropped from the
    unanticipated list) when any group matched it to an item, when another group
@@ -99,12 +100,27 @@ One bounded pass per interval, under its own advisory lock
    item was graded `covered` or `partial` on. Because each group phrases a
    topic on its own, unmatched topics are deduplicated on (chunk, stamp) as well
    as on text, and a topic at a (chunk, stamp) any group matched to an item is
-   anticipated whatever its wording. `useful` is
+   anticipated whatever its wording. A topic whose own text names an item of
+   the run (one of its identifiers, or two of its title's words: rule
+   `prep_grade_support_v1`) is anticipated too (`topics_matched_to_items`, the
+   distinct ones). **Second look** (v2): after the map, each item still
+   `not_covered` that some graded line supports (same rule) gets one more call
+   with that item alone and an excerpt of its supporting lines, each with one
+   neighbour either side, gathered across the whole transcript (so evidence on
+   both sides of a chunk boundary is read together), at most 4,500 code points;
+   the items with the most supporting lines first, at most 8 a run
+   (`second_look_calls`). An item no line supports gets none. `useful` is
    `prep_grade_useful_v1`: 1 + 4 x the mean of precision and recall, rounded half
    up.
 3. **Spans.** A stamp that is not an utterance line of its chunk is dropped and
    counted (`spans_dropped`) and never stored; a `covered` or `partial` verdict
    left with no span becomes `not_covered` (`unsupported_verdicts`).
+   **Support** (v2, `prep_grade_support_v1`): a `covered` or `partial` verdict
+   keeps only the cited lines that name one of the item's identifiers or hold
+   two of its title's words (all when it has fewer); dropped stamps are counted
+   (`spans_unsupported`), and a verdict left with none becomes `not_covered`
+   (`support_failed`), so a line that shares one word of an item never credits
+   it.
 4. **Failure** (the extraction step's held-failure pattern). On
    `LocalModelUnavailable` the run in hand stays ungraded; a fresh availability
    check ends the pass when the model is down (`model_unavailable`, nothing
@@ -121,7 +137,10 @@ One bounded pass per interval, under its own advisory lock
    is a counted failure; after `MY_PA_PREP_GRADING_MAX_ATTEMPTS` the key gives
    up. A new model or prompt version is a new key.
 5. **Allowance.** A run is all its calls or nothing. Its calls are chunks x item
-   groups. One needing more than the largest allowance any pass can have
+   groups, plus the second looks it reserves: at most 8, at most one per item,
+   and never more than the largest allowance leaves after the map (so a run the
+   map alone fits is never made over budget by them; unused reservations are
+   not spent). One needing more than the largest allowance any pass can have
    (`MY_PA_PREP_GRADING_MAX_CALLS` or `MY_PA_PREP_GRADING_DAYTIME_MAX_CALLS`,
    whichever is larger) is recorded given up at once with reason `over_budget`
    and the calls it needs (`runs_over_budget`); each pass reopens those that now
@@ -220,6 +239,15 @@ single grader's, or the ruling's when given).
 
 `prep.review.disputes {}` lists up to 25 disputed runs with both grades.
 
+**Dispute evidence** (JUDGEFIX). A disputed run's answer, in
+`prep.review.read` and in each `prep.review.disputes` entry, carries
+`evidence`: one entry per item the two reconciled grades disagree on, in
+ordinal order -- `item_id`, `ordinal`, `local` and `client` (each `verdict`,
+`confidence` and `spans`, the spans as stamps and seconds), `overlap` (any
+local span meets any client span) and `gap_seconds` (between the nearest two;
+0 when they overlap, `null` when either side cites none). Stamp ranges only:
+no transcript text. A settled or sealed run has no `evidence`.
+
 **Ruling (operator only).** `prep.review.rule {run_id, verdicts, useful?}` from
 the local operator CLI (`apps/cli/invoke.py`), attested to the local operator
 surface: a remote client, or a local caller without that surface, is `denied`.
@@ -244,7 +272,8 @@ lease expires in 45 minutes and the run returns to the queue.
 3. Apply `chatllm-data-v29` to the four clients (grant parity).
 4. Turn on the step: `MY_PA_PREP_GRADING_ENABLED=true` (with the local model on)
    on the cycles plane; restart it; watch `prep_grading.sweep` (`runs_graded`,
-   `spans_dropped`, `model_unavailable`, `runs_failed`).
+   `spans_dropped`, `support_failed`, `topics_matched_to_items`,
+   `second_look_calls`, `model_unavailable`, `runs_failed`).
 5. Verify: `prep.review.read` on a graded run answers `sealed`; a client on
    another platform sees it in `prep.reviews.due`, leases it, reads the packet
    and submits; `prep.review.read` then answers `settled` or `disputed`.
@@ -255,9 +284,17 @@ grade, lease, ruling, failure or audit event of the new names exists,
 
 ## 9. Known limitations
 
-- A topic matched to an item by no group, on a stamp no item cites, stays
+- A topic matched to an item by no group, on a stamp no item cites, whose text
+  shares no identifier and fewer than two title words with any item, stays
   unanticipated even if a human would match it; the anticipation test is the
-  judge's match or a shared stamp, not semantic comparison.
+  judge's match, a shared stamp or that lexical match, not semantic comparison.
+- The support check and the second look are lexical: an item discussed only in
+  words its title does not use is neither supported nor second-looked, and a
+  title of one distinctive word is supported by any line holding it.
+- The accuracy figures behind v2 come from a synthetic eval
+  (`tests/unit/test_prep_grade_eval.py`) with a scripted judge that reproduces
+  the failure shapes seen in production; they measure the grading path, not the
+  real judge model.
 - A run whose call fails while the model answers is counted once the judge has
   answered in the pass and gives up after `MAX_ATTEMPTS`; until then it costs up
   to its calls once a pass, behind every untried run.

@@ -17,6 +17,8 @@ or balloons in memory cannot stall the cycles plane or the pass:
   (`resource_limit`); `RLIMIT_CORE` is 0; `RLIMIT_FSIZE` (`file_size_limit`)
   bounds every file the child or its OCR engine writes (an engine stopped by
   `SIGXFSZ`, or a child whose write fails with `EFBIG`, is `resource_limit`);
+* a paged document is run one page window (checkpoint batch, WP-PDI-20) per
+  child, so a kill loses at most that batch;
 * the child stops starting OCR pages `ocr timeout + CHILD_MARGIN_SECONDS`
   before its wall clock (or at the pass deadline, if earlier): a slow scan ends
   `partial` with a retryable `pass_deadline` gap and keeps the pages it
@@ -188,8 +190,9 @@ class IsolatedExtractors:
         limits: ExtractionLimits,
         allowance: PassAllowance,
         deadline: float | None = None,
+        window: tuple[int, int] | None = None,
     ) -> ExtractionResult:
-        """One document in a child, in its own scratch directory, removed afterwards.
+        """One document (or page `window`) in a child, in its own scratch directory, removed.
 
         The child's deadline is the earlier of the pass's and the last moment it may
         start an OCR page (`ChildLimits.ocr_window`). A failure to start the child or
@@ -201,7 +204,7 @@ class IsolatedExtractors:
             left = min(left, max(0.0, deadline - time.monotonic()))
         with self._scratch.document_directory() as directory:
             try:
-                return self._run(path, extractor_id, limits, allowance, left, directory)
+                return self._run(path, extractor_id, limits, allowance, left, directory, window)
             except OSError:
                 return ExtractionResult(JobStatus.DEFERRED, "extractor_error")
 
@@ -213,6 +216,7 @@ class IsolatedExtractors:
         allowance: PassAllowance,
         seconds_left: float,
         directory: Path,
+        window: tuple[int, int] | None = None,
     ) -> ExtractionResult:
         result = directory / "result.json"
         os.close(create_private_file(result))
@@ -227,6 +231,7 @@ class IsolatedExtractors:
                 "used_ocr_pages": allowance.used_ocr_pages,
             },
             "seconds_left": seconds_left,
+            "window": None if window is None else [window[0], window[1]],
             "scratch": str(directory),
             "result": str(result),
             "tesseract": self._tesseract,
@@ -303,6 +308,7 @@ def _decode(payload: bytes, allowance: PassAllowance) -> ExtractionResult:
             pages=int(document["pages"]),
             ocr_pages=int(document["ocr_pages"]),
             retry=bool(document["retry"]),
+            done_through=_optional_int(document.get("done_through")),
         )
     except BudgetWaitError:
         raise

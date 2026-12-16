@@ -12,7 +12,8 @@ plane composes the same `ProjectDocumentExtraction` (`apps/worker.py`).
 
 * `status` prints, per enabled mirror library, the files observed, those
   awaiting a stable hash, and the files by extraction job status under the
-  current profiles; then the totals and the budgets (including whether an OCR
+  current profiles; then the totals, the resumable documents and their pending
+  pages (WP-PDI-20), and the budgets (including whether an OCR
   engine is installed, and its version). Ids and counts only.
 * `run-once --dry-run` prints what one pass would enqueue (by status) and
   extract (in pick order, up to `MAX_FILES`: project, drive, extractor, size,
@@ -101,6 +102,8 @@ def extraction_settings(settings: Settings) -> ExtractionSettings:
         max_ocr_pages=settings.pdi_extraction_max_ocr_pages,
         max_seconds=float(settings.pdi_extraction_max_seconds),
         max_file_bytes=settings.pdi_extraction_max_file_bytes,
+        checkpoint_pages=settings.pdi_extraction_checkpoint_pages,
+        resumable_ocr_share=settings.pdi_extraction_resumable_ocr_share,
         limits=ExtractionLimits(
             max_document_pages=settings.pdi_extraction_max_document_pages,
             max_document_ocr_pages=settings.pdi_extraction_max_document_ocr_pages,
@@ -108,6 +111,8 @@ def extraction_settings(settings: Settings) -> ExtractionSettings:
             max_passage_chars=settings.pdi_extraction_max_passage_chars,
             max_document_chars=settings.pdi_extraction_max_document_chars,
             ocr_dpi=settings.pdi_extraction_ocr_dpi,
+            max_page_pixels=settings.pdi_extraction_max_page_pixels,
+            ocr_tile_pixels=settings.pdi_extraction_ocr_tile_pixels,
         ),
     )
 

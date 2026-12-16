@@ -583,8 +583,30 @@ size, compression ratio), `xml_dtd_refused`, `content_type_mismatch`,
 | `MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS` | `120` | Per document: its child process is killed after this (`extraction_timeout`, counted); must exceed `OCR_TIMEOUT_SECONDS` + 2 |
 | `MY_PA_PDI_EXTRACTION_CHILD_MEMORY_MB` | `2048` | Per document: the child's `RLIMIT_AS` (Linux enforces it) |
 | `MY_PA_PDI_EXTRACTION_OCR_DPI` | `200` | Render resolution (lowered to stay under 40 MP) |
+| `MY_PA_PDI_EXTRACTION_MAX_PAGE_PIXELS` | `100000000` | Largest page raster OCR'd (as tiles); a larger image is a `page_too_large` gap, a larger PDF page is rendered smaller |
+| `MY_PA_PDI_EXTRACTION_OCR_TILE_PIXELS` | `16000000` | Per-tile cap for a page over 40 MP (each tile is one unit of the OCR allowance) |
+| `MY_PA_PDI_EXTRACTION_CHECKPOINT_PAGES` | `25` | Pages per checkpointed window of a resumable PDF or image |
+| `MY_PA_PDI_EXTRACTION_RESUMABLE_OCR_SHARE` | `0.5` | Share of the pass's remaining OCR allowance one document that already has content may take |
 | `MY_PA_PDI_EXTRACTION_TESSERACT` | `tesseract` | Engine binary (`eng` must be installed) |
 | `MY_PA_PDI_EXTRACTION_SCRATCH_DIR` | system temp `/my-pa-pdi-extraction` | Private scratch; leftovers from a crash are purged on the next pass |
+
+**Resumable extraction (WP-PDI-20).** PDFs and images are extracted in page
+windows (`CHECKPOINT_PAGES`), each in its own child and saved to
+`knowledge.project_document_extraction_checkpoints` in its own transaction, so a
+crash loses at most one window. While pages remain the job is `partial`
+`pages_pending` with the gap `pages N-M: pending` and is due at the next pass;
+a later pass resumes at the first unfinished page and never re-extracts a
+finished one. Checkpoints are keyed by the job (sha, extractor, version) and
+page range, and carry the drive, path, local version and a limits profile: a
+new local version (eTag) or profile discards them; new bytes are a new job,
+and checkpoints no observation names are pruned. Staged `inspected_units`
+never decrease, and the checkpoints are dropped once the job is settled.
+Documents with no content yet are scheduled first. A page over 40 MP and at
+most `MAX_PAGE_PIXELS` is OCR'd as overlapping tiles merged in reading order.
+`status` reports `resumable_documents` and `pending_pages`; the CONTENT writer
+republishes a growing partial only every
+`MY_PA_PDI_CONTENT_WRITER_PARTIAL_REPUBLISH_PAGES` (default `100`) inspected
+pages, or on completion.
 
 A document whose remaining page or OCR need exceeds what is left of the pass
 waits for a later pass (`deferred_page_budget`): unread and released when the

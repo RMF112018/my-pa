@@ -47,12 +47,33 @@ real parser here gets an `unsupported` job with its reason and is never read.
 5. *Release* the claims the pass did not start (still `queued`) to the status
    each was claimed from (a `partial` or `deferred` job stays so).
 
+**Resumable paged extraction** (WP-PDI-20). A PDF or image is extracted in page
+windows of `checkpoint_pages`, each in its own child, and every settled window
+is persisted at once as a checkpoint (`..._extraction_checkpoints`, its own
+transaction) keyed by the job, the observation read (drive, path, local
+version) and the extraction profile digest (`checkpoint_profile`). A later
+pass resumes at the first unsettled page; a checkpoint of another source
+version or profile is dropped first (`checkpoints_invalidated`), and the
+checkpoints of jobs no current observation names are pruned. A crash loses at
+most the window in flight. The job's result is assembled from its checkpoints
+(`extraction.assemble`): while pages remain it is `partial` (`pages_pending`,
+gap `pages N-M: pending`), due again at the next pass when this one made
+progress; inspected units never decrease (a re-extraction that has not yet
+caught up with the staged passages keeps them). Completion stages one
+`complete_for_profile` result and drops the checkpoints.
+
+**Fair OCR** (WP-PDI-20). Documents with no staged content at all are served
+first (`Candidate.tier`); a resumable document then gets at most
+`resumable_ocr_share` of the OCR allowance left when it starts (and never more
+than `max_document_ocr_pages`). A tiled page costs one unit per tile.
+
 `run(dry_run=True)` reads the queue and prints what would be enqueued and
 extracted, with the budgets; it writes nothing and reads no file.
 """
 
 from __future__ import annotations
 
+import math
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -69,9 +90,11 @@ from my_pa.domain.files.vocabulary import FilesReason
 from my_pa.domain.project_documents.extraction import (
     COUNTED_FAILURES,
     EXTRACTORS,
+    PAGED_EXTRACTORS,
     SOURCE_RETRY,
     BudgetWaitError,
     Candidate,
+    CheckpointSource,
     ExtractionLimits,
     ExtractionResult,
     JobKey,
@@ -80,13 +103,19 @@ from my_pa.domain.project_documents.extraction import (
     JobStatus,
     NewJob,
     ObservedFile,
+    PageCheckpoint,
     PassAllowance,
     ScratchUnavailableError,
     StagedDocument,
+    assemble,
     backoff,
+    checkpoint_of,
+    checkpoint_profile,
     due,
+    pending_pages,
     schedule,
     select_extractor,
+    settled_through,
     stage,
 )
 
@@ -130,6 +159,16 @@ class ExtractionSettings:
     max_file_bytes: int = 256 * 1024**2
     max_enqueue: int = 20_000
     limits: ExtractionLimits = field(default_factory=ExtractionLimits)
+    #: Pages per checkpoint window of a paged document (WP-PDI-20).
+    checkpoint_pages: int = 25
+    #: The most of the OCR allowance left that one resumable document may take.
+    resumable_ocr_share: float = 0.5
+
+    def __post_init__(self) -> None:
+        if self.checkpoint_pages < 1:
+            raise ValueError("checkpoint_pages must be positive")
+        if not 0.0 < self.resumable_ocr_share <= 1.0:
+            raise ValueError("resumable_ocr_share must be in (0, 1]")
 
     @property
     def document_limits(self) -> ExtractionLimits:
@@ -182,6 +221,27 @@ class ExtractionStore(Protocol):
         self, principal_id: str, profiles: Sequence[tuple[str, str]], project_id: str | None
     ) -> list[dict[str, object]]: ...
 
+    def checkpoints(
+        self, principal_id: str, key: JobKey
+    ) -> list[tuple[CheckpointSource, PageCheckpoint]]: ...
+
+    def save_checkpoint(
+        self,
+        principal_id: str,
+        key: JobKey,
+        source: CheckpointSource,
+        checkpoint: PageCheckpoint,
+        now: datetime,
+    ) -> bool: ...
+
+    def drop_checkpoints(self, principal_id: str, key: JobKey) -> int: ...
+
+    def prune_checkpoints(self, principal_id: str, live: Iterable[JobKey]) -> int: ...
+
+    def resumable_gaps(
+        self, principal_id: str, profiles: Sequence[tuple[str, str]], project_id: str | None
+    ) -> list[list[str]]: ...
+
 
 class CapturedFile(Protocol):
     @property
@@ -225,6 +285,7 @@ class DocumentExtractors(Protocol):
         limits: ExtractionLimits,
         allowance: PassAllowance,
         deadline: float | None = None,
+        window: tuple[int, int] | None = None,
     ) -> ExtractionResult: ...
 
 
@@ -239,6 +300,10 @@ class ExtractionReport:
 
 class _ChangedError(Exception):
     """The bytes read are not the observation's stable bytes."""
+
+
+class _ClaimLostError(Exception):
+    """The job is no longer this pass's (`extracting`): its checkpoint was not kept."""
 
 
 class ProjectDocumentExtraction:
@@ -281,6 +346,10 @@ class ProjectDocumentExtraction:
             "max_passages": limits.max_passages,
             "max_passage_chars": limits.max_passage_chars,
             "max_document_chars": limits.max_document_chars,
+            "max_page_pixels": limits.max_page_pixels,
+            "ocr_tile_pixels": limits.ocr_tile_pixels,
+            "checkpoint_pages": settings.checkpoint_pages,
+            "resumable_ocr_share": settings.resumable_ocr_share,
             "ocr_engine": versions.get("ocr") or "unavailable",
             "pdf_engine": versions.get("pdf"),
             "profiles": dict(sorted(CURRENT_PROFILES)),
@@ -290,6 +359,7 @@ class ProjectDocumentExtraction:
         """Counts by job status per library (current profiles only), and the budgets."""
         with self._sessions() as session:
             libraries = session.library_counts(principal_id, CURRENT_PROFILES, project_id)
+            resumable = session.resumable_gaps(principal_id, CURRENT_PROFILES, project_id)
         total: Counter[str] = Counter()
         earlier = 0
         for library in libraries:
@@ -301,6 +371,9 @@ class ProjectDocumentExtraction:
             "by_status": dict(sorted(total.items())),
             # Files whose kept passages came from an earlier attempt (`JobRow.passages`).
             "earlier_attempt_passages": earlier,
+            # Paged documents still being extracted over passes (WP-PDI-20).
+            "resumable_documents": len(resumable),
+            "pending_pages": sum(pending_pages(gaps) for gaps in resumable),
             "libraries": libraries,
             "budgets": self.budgets(),
         }
@@ -338,6 +411,12 @@ class ProjectDocumentExtraction:
         if new and not dry_run:
             with self._sessions() as session:
                 session.insert_jobs(principal_id, new, now)
+        if not dry_run:
+            # Checkpoints of bytes no current observation names (a new SHA-256).
+            with self._sessions() as session:
+                pruned = session.prune_checkpoints(principal_id, groups)
+            if pruned:
+                report.counts["checkpoints_pruned"] += pruned
         for job in new:
             jobs.setdefault(job.key, JobRow(job.key, job.size, job.status, job.reason, None, 0, 0))
         ordered = self._candidates(jobs, groups, now, ocr, report)
@@ -449,6 +528,8 @@ class ProjectDocumentExtraction:
                     seen_at=min(f.seen_at for f in files),
                     failures=job.failures,
                     attempts=job.attempts,
+                    has_content=job.passages > 0,
+                    inspected_units=job.inspected_units,
                 )
             )
         return schedule(found)
@@ -521,12 +602,16 @@ class ProjectDocumentExtraction:
                 report.counts["claim_lost"] += 1
                 return
         try:
-            self._started(candidate, allowance, report, read, deadline, started, finish)
+            self._started(
+                principal_id, candidate, allowance, report, read, deadline, started, finish
+            )
         except ScratchUnavailableError:
             finish(
                 JobStatus.DEFERRED, "scratch_unavailable", next_attempt_at=started + SOURCE_RETRY
             )
             raise
+        except _ClaimLostError:
+            report.counts["claim_lost"] += 1
         except Exception:
             # The extractor, staging or recording raised after `start`: a counted failure.
             report.counts["extractor_raised"] += 1
@@ -539,6 +624,7 @@ class ProjectDocumentExtraction:
 
     def _started(
         self,
+        principal_id: str,
         candidate: Candidate,
         allowance: PassAllowance,
         report: ExtractionReport,
@@ -563,16 +649,22 @@ class ProjectDocumentExtraction:
                 ):
                     raise _ChangedError
                 limits = self._settings.document_limits
+                progressed = False
                 try:
-                    result = self._extractors.extract(
-                        captured.path, candidate.extractor_id, limits, allowance, deadline
-                    )
+                    if candidate.extractor_id in PAGED_EXTRACTORS:
+                        result, progressed = self._paged(
+                            principal_id, candidate, captured.path, allowance, report, deadline
+                        )
+                    else:
+                        result = self._extractors.extract(
+                            captured.path, candidate.extractor_id, limits, allowance, deadline
+                        )
                 except BudgetWaitError:
                     # Started, so not released: deferred (uncounted), due at the next pass.
                     report.counts["deferred_page_budget"] += 1
                     finish(JobStatus.DEFERRED, "page_budget", next_attempt_at=started)
                     return
-        except ScratchUnavailableError:
+        except (ScratchUnavailableError, _ClaimLostError):
             raise
         except _ChangedError:
             finish(JobStatus.DEFERRED, "bytes_changed", next_attempt_at=started + SOURCE_RETRY)
@@ -589,13 +681,32 @@ class ProjectDocumentExtraction:
             finish(JobStatus.DEFERRED, "bytes_changed", next_attempt_at=started + SOURCE_RETRY)
             return
         if result.status in (JobStatus.STAGED, JobStatus.PARTIAL):
-            staged = stage(result, self._settings.document_limits)
-            status = JobStatus.PARTIAL if staged.coverage == "partial" else JobStatus.STAGED
+            built = stage(result, self._settings.document_limits)
+            staged: StagedDocument | None = built
+            status = JobStatus.PARTIAL if built.coverage == "partial" else JobStatus.STAGED
             retry = backoff(candidate.attempts + 1, started) if result.retry else None
+            paged = candidate.extractor_id in PAGED_EXTRACTORS
+            if paged and result.retry and result.reason == "pages_pending":
+                # Resumable: due at the next pass, or a little later if this one made no way.
+                retry = started if progressed else started + SOURCE_RETRY
             reason = result.reason if status is JobStatus.PARTIAL else None
             if status is JobStatus.PARTIAL and reason is None:
                 reason = "document_limit"
+            if (
+                paged
+                and candidate.has_content
+                and (result.inspected_units or 0) < (candidate.inspected_units or 0)
+            ):
+                # Monotonic coverage: the staged passages inspected more; keep them
+                # until the checkpoints catch up (the result is recorded, not staged).
+                report.counts["kept_more_complete_passages"] += 1
+                status, staged = JobStatus.PARTIAL, None
+                reason = reason or "document_limit"
             finish(status, reason, next_attempt_at=retry, result=result, staged=staged)
+            if paged and not result.retry:
+                # Settled: the staged passages hold everything the checkpoints did.
+                with self._sessions() as session:
+                    session.drop_checkpoints(principal_id, _key(candidate))
             return
         if result.status is JobStatus.DEFERRED:
             counted = result.reason in COUNTED_FAILURES
@@ -614,6 +725,99 @@ class ProjectDocumentExtraction:
             failure=result.status is JobStatus.FAILED,
             result=result,
         )
+
+    def _ocr_share(self, candidate: Candidate, allowance: PassAllowance) -> int:
+        """The OCR units this document may spend in this pass (fair scheduling)."""
+        left = allowance.ocr_pages_left
+        share = min(self._settings.document_limits.max_document_ocr_pages, left)
+        if candidate.has_content:
+            share = min(share, max(1, math.ceil(self._settings.resumable_ocr_share * left)))
+        return share
+
+    def _paged(
+        self,
+        principal_id: str,
+        candidate: Candidate,
+        path: Path,
+        allowance: PassAllowance,
+        report: ExtractionReport,
+        deadline: float | None,
+    ) -> tuple[ExtractionResult, bool]:
+        """A paged document resumed window by window; `(assembled result, progressed)`.
+
+        Each settled window is checkpointed in its own transaction before the next
+        starts. A window that is not extracted (a counted failure, `failed`,
+        `unsupported`) ends the attempt with that result; its earlier windows are
+        kept. `BudgetWaitError` when nothing was ever settled and nothing could be.
+        """
+        key = _key(candidate)
+        limits = self._settings.document_limits
+        source = CheckpointSource(
+            candidate.drive_id, candidate.path, candidate.version, checkpoint_profile(limits)
+        )
+        with self._sessions() as session:
+            stored = session.checkpoints(principal_id, key)
+        if any(found != source for found, _checkpoint in stored):
+            with self._sessions() as session:
+                session.drop_checkpoints(principal_id, key)
+            report.counts["checkpoints_invalidated"] += 1
+            stored = []
+        checkpoints = [checkpoint for _source, checkpoint in stored]
+        total = checkpoints[0].total_pages if checkpoints else None
+        share = self._ocr_share(candidate, allowance)
+        mine = PassAllowance(pages=allowance.pages_left, ocr_pages=share)
+        pages = ocr_pages = 0
+        stopped: str | None = None
+        try:
+            while True:
+                first = settled_through(checkpoints) + 1
+                if total is not None and first > min(total, limits.max_document_pages):
+                    break
+                units = sum(len(c.units) for c in checkpoints)
+                chars = sum(len(u.text) for c in checkpoints for u in c.units)
+                if units >= limits.max_passages or chars >= limits.max_document_chars:
+                    break
+                if checkpoints and deadline is not None and time.monotonic() >= deadline:
+                    break
+                window = (first, first + self._settings.checkpoint_pages - 1)
+                bounded = replace(
+                    limits,
+                    max_passages=limits.max_passages - units,
+                    max_document_chars=limits.max_document_chars - chars,
+                )
+                result = self._extractors.extract(
+                    path, candidate.extractor_id, bounded, mine, deadline, window
+                )
+                if result.done_through is None:
+                    return result, False
+                total = result.total_units
+                checkpoint = checkpoint_of(result, first)
+                if checkpoint is not None:
+                    with self._sessions() as session:
+                        if not session.save_checkpoint(
+                            principal_id, key, source, checkpoint, self._clock()
+                        ):
+                            raise _ClaimLostError
+                    checkpoints.append(checkpoint)
+                    pages += checkpoint.last_page - checkpoint.first_page + 1
+                    ocr_pages += checkpoint.ocr_pages
+                    report.counts["checkpoints_saved"] += 1
+                if result.reason == "ocr_engine_unavailable":
+                    stopped = result.reason
+                    break
+                if checkpoint is None or checkpoint.last_page < min(window[1], total or 0):
+                    break  # deadline, allowance or document limit: a later pass goes on
+        finally:
+            allowance.used_pages = min(allowance.pages, allowance.used_pages + mine.used_pages)
+            allowance.used_ocr_pages = min(
+                allowance.ocr_pages, allowance.used_ocr_pages + mine.used_ocr_pages
+            )
+        if total is None or (not checkpoints and total > 0):
+            if stopped is not None:
+                return ExtractionResult(JobStatus.DEFERRED, stopped, retry=True), False
+            raise BudgetWaitError
+        assembled = assemble(checkpoints, total=total, limits=limits, stopped=stopped)
+        return replace(assembled, pages=pages, ocr_pages=ocr_pages), pages > 0
 
 
 def _key(candidate: Candidate) -> JobKey:

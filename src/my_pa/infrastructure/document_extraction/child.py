@@ -91,12 +91,21 @@ def _extract(request: dict[str, object]) -> int:
     if version is None:
         # The parent found no engine: never probe or run one here.
         ocr = TesseractOcr("", timeout_seconds=1.0)
+    pages = request.get("window")
+    window = None
+    if isinstance(pages, list) and len(pages) == 2:
+        window = (int(pages[0]), int(pages[1]))
     native = NativeExtractors(
         ocr=ocr, scratch=ProtectedScratch(Path(str(request["scratch"])), purge=False)
     )
     try:
         result = native.extract(
-            Path(str(request["path"])), str(request["extractor_id"]), limits, allowance, deadline
+            Path(str(request["path"])),
+            str(request["extractor_id"]),
+            limits,
+            allowance,
+            deadline,
+            window,
         )
     except BudgetWaitError:
         document: dict[str, object] = {"wait": True}

@@ -371,15 +371,16 @@ def test_a_page_budget_too_small_for_a_document_leaves_it_for_a_later_pass(
     counts = xworld.run(
         max_pages=2, limits=ExtractionLimits(max_document_pages=2, max_document_ocr_pages=0)
     )
-    # One PDF uses the pass's pages; the other fits a later pass and waits: unread and
-    # released (`eligible`) when no page is left, or, once read, deferred uncounted and
-    # due at the next pass (`page_budget`).
-    assert counts["deferred_page_budget"] == 1
+    # One PDF uses the pass's pages; the other waits: unread and released (`eligible`)
+    # when no page is left, deferred uncounted (`page_budget`) when read with none,
+    # or (WP-PDI-20) resumed from the pages it got: `partial`, `pages_pending`.
+    assert counts["deferred_page_budget"] >= 1
     jobs = xworld.jobs()
     pair = sorted(jobs[(_sha(sha), "pdf")][:2] for sha in (SHARED_PDF, REPORT))
     assert pair in (
         [("eligible", None), ("staged", None)],
         [("deferred", "page_budget"), ("staged", None)],
+        [("partial", "pages_pending"), ("staged", None)],
     )
     xworld.run(max_pages=2, limits=ExtractionLimits(max_document_pages=2))
     jobs = xworld.jobs()

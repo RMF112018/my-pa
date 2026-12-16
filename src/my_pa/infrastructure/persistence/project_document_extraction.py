@@ -16,7 +16,7 @@ the project, or directly for the Principal's whole queue), joins through
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import datetime
 from typing import Any, Final
 
@@ -29,13 +29,17 @@ from my_pa.domain.project_documents.extraction import (
     COVERAGE_METADATA_ONLY,
     COVERAGE_UNAVAILABLE,
     MAX_FAILURES,
+    PAGES_PENDING,
     Candidate,
+    CheckpointSource,
     JobKey,
     JobOutcome,
     JobRow,
     JobStatus,
     NewJob,
     ObservedFile,
+    PageCheckpoint,
+    Unit,
     backoff,
     select_extractor,
 )
@@ -50,6 +54,7 @@ from my_pa.infrastructure.persistence.principal_scope import (
 from my_pa.infrastructure.persistence.project_documents import SqlProjectDocumentStore
 from my_pa.infrastructure.persistence.tables import (
     project_document_extraction_attempts,
+    project_document_extraction_checkpoints,
     project_document_extraction_jobs,
     project_document_extraction_passages,
     project_document_mirror_bindings,
@@ -62,6 +67,7 @@ __all__ = ["SqlProjectDocumentExtractionStore"]
 jobs = project_document_extraction_jobs
 attempts = project_document_extraction_attempts
 passages = project_document_extraction_passages
+checkpoints = project_document_extraction_checkpoints
 observations = project_document_mirror_observations
 roots = project_document_mirror_roots
 bindings = project_document_mirror_bindings
@@ -191,6 +197,7 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                 failures=row.failures,
                 passages=row.passages,
                 staged_attempt=row.staged_attempt,
+                inspected_units=row.inspected_units,
             )
             for row in rows
         }
@@ -595,3 +602,154 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
             .order_by(passages.c.ordinal)
         ).all()
         return [dict(row._mapping) for row in rows]
+
+    # --- resumable page-range checkpoints (WP-PDI-20) -------------------------------
+
+    def _checkpoints_of(self, principal_id: str, key: JobKey) -> ColumnElement[bool]:
+        project, sha, extractor, version = key
+        return and_(
+            self._mine(checkpoints, principal_id, project),
+            checkpoints.c.sha256 == sha,
+            checkpoints.c.extractor_id == extractor,
+            checkpoints.c.extractor_version == version,
+        )
+
+    def checkpoints(
+        self, principal_id: str, key: JobKey
+    ) -> list[tuple[CheckpointSource, PageCheckpoint]]:
+        """The job's checkpoints in page order, each with the source it was read from."""
+        rows = self._connection.execute(
+            select(checkpoints)
+            .where(self._checkpoints_of(principal_id, key))
+            .order_by(checkpoints.c.first_page)
+        ).all()
+        return [
+            (
+                CheckpointSource(
+                    row.source_drive_id, row.source_path, row.source_version, row.profile
+                ),
+                PageCheckpoint(
+                    first_page=row.first_page,
+                    last_page=row.last_page,
+                    total_pages=row.total_pages,
+                    units=tuple(
+                        Unit(
+                            str(locator),
+                            str(text),
+                            str(method),
+                            None if score is None else float(score),
+                        )
+                        for locator, text, method, score in row.units
+                    ),
+                    inspected=row.inspected,
+                    ocr_pages=row.ocr_pages,
+                    gaps=tuple(str(gap) for gap in row.gaps),
+                    truncated=row.truncated,
+                ),
+            )
+            for row in rows
+        ]
+
+    def save_checkpoint(
+        self,
+        principal_id: str,
+        key: JobKey,
+        source: CheckpointSource,
+        checkpoint: PageCheckpoint,
+        now: datetime,
+    ) -> bool:
+        """Persist one settled range while this pass holds the job (`extracting`).
+
+        `False` (nothing written) when the job is no longer `extracting`: its lease
+        was recovered, so another attempt owns it.
+        """
+        held = self._connection.execute(
+            select(jobs.c.status)
+            .where(self._job(principal_id, key), jobs.c.status == JobStatus.EXTRACTING.value)
+            .with_for_update()
+        ).first()
+        if held is None:
+            return False
+        values = principal_bound_values(
+            {
+                "project_id": key[0],
+                "sha256": key[1],
+                "extractor_id": key[2],
+                "extractor_version": key[3],
+                "first_page": checkpoint.first_page,
+                "last_page": checkpoint.last_page,
+                "total_pages": checkpoint.total_pages,
+                "source_drive_id": source.drive_id,
+                "source_path": source.path,
+                "source_version": source.version,
+                "profile": source.profile,
+                "units": [
+                    [unit.locator, unit.text, unit.method, unit.confidence]
+                    for unit in checkpoint.units
+                ],
+                "inspected": checkpoint.inspected,
+                "ocr_pages": checkpoint.ocr_pages,
+                "gaps": list(checkpoint.gaps),
+                "truncated": checkpoint.truncated,
+                "created_at": now,
+            },
+            checkpoints,
+            capture_context(principal_id),
+        )
+        statement = pg_insert(checkpoints).values(values)
+        self._connection.execute(
+            statement.on_conflict_do_update(
+                constraint="project_document_extraction_checkpoints_pkey",
+                set_={
+                    name: statement.excluded[name]
+                    for name in values
+                    if name not in {"principal_id", "project_id", "sha256", "first_page"}
+                    and not name.startswith("extractor_")
+                },
+            )
+        )
+        return True
+
+    def drop_checkpoints(self, principal_id: str, key: JobKey) -> int:
+        return self._connection.execute(
+            delete(checkpoints).where(self._checkpoints_of(principal_id, key))
+        ).rowcount
+
+    def prune_checkpoints(self, principal_id: str, live: Iterable[JobKey]) -> int:
+        """Drop the checkpoints of jobs no current observation names (new bytes)."""
+        current = set(live)
+        held = self._connection.execute(
+            select(
+                checkpoints.c.project_id,
+                checkpoints.c.sha256,
+                checkpoints.c.extractor_id,
+                checkpoints.c.extractor_version,
+            )
+            .where(partition_criterion(checkpoints, capture_context(principal_id)))
+            .distinct()
+        ).all()
+        dropped = 0
+        for row in held:
+            key = (row.project_id, row.sha256, row.extractor_id, row.extractor_version)
+            if key not in current:
+                dropped += self.drop_checkpoints(principal_id, key)
+        return dropped
+
+    def resumable_gaps(
+        self, principal_id: str, profiles: Sequence[tuple[str, str]], project_id: str | None
+    ) -> list[list[str]]:
+        """The gaps of every job still resumably `partial` (`pages_pending`)."""
+        criterion = (
+            self._all(principal_id)
+            if project_id is None
+            else self._mine(jobs, principal_id, project_id)
+        )
+        rows = self._connection.execute(
+            select(jobs.c.gaps).where(
+                criterion,
+                tuple_(jobs.c.extractor_id, jobs.c.extractor_version).in_(list(profiles)),
+                jobs.c.status == JobStatus.PARTIAL.value,
+                jobs.c.reason == PAGES_PENDING,
+            )
+        ).all()
+        return [[str(gap) for gap in row.gaps] for row in rows]

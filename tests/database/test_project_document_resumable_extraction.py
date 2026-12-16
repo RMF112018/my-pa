@@ -1,0 +1,225 @@
+"""WP-PDI-20: resumable page-range extraction against a live server.
+
+The `database` tier, on a disposable head-migrated clone, through the real
+`SqlProjectDocumentExtractionStore`: the WP-PDI-10 synthetic mirror world with
+its report replaced by a SYNTHETIC scanned PDF (no text layer; every page has
+its own width, so the fake OCR engine knows which page it saw). A fake
+monotonic clock only OCR advances, so a pass's deadline allows exactly three
+pages. Checkpoints are persisted per window, resumed from, invalidated by a new
+local version and pruned when no observation names their bytes.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Final
+
+import pytest
+from sqlalchemy import Engine, select, update
+
+from my_pa.application import project_document_extraction as service_module
+from my_pa.application.project_document_extraction import (
+    ExtractionSettings,
+    ProjectDocumentExtraction,
+)
+from my_pa.bootstrap.project_document_extraction import extraction_sessions
+from my_pa.infrastructure.document_extraction import pdf as pdf_module
+from my_pa.infrastructure.document_extraction.extractors import NativeExtractors
+from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
+from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceStore
+from my_pa.infrastructure.persistence.tables import (
+    project_document_extraction_checkpoints,
+    project_document_extraction_jobs,
+    project_document_extraction_passages,
+    project_document_mirror_observations,
+)
+from tests.database.test_project_document_extraction import SHARED, TEAM, TEAM_ITEMS
+from tests.database.test_project_document_mirror import (
+    MIRROR,
+    SHARED_DIR,
+    TEAM_DIR,
+    World,
+    _Clock,
+    _put_receipt,
+    _receipt,
+    _write,
+    g,
+)
+from tests.database.test_project_documents import PRINCIPAL, _CountingStore, _project, _service
+from tests.pdi_publication_samples import SyntheticProject
+from tests.unit.test_project_document_resumable_extraction import (
+    WIDTHS,
+    FakeMonotonic,
+    PageOcr,
+    scanned_pdf,
+)
+
+pytestmark = pytest.mark.database
+
+SCANNED: Final = scanned_pdf(WIDTHS)
+THREE_PAGES: Final = {"max_seconds": 2.5, "checkpoint_pages": 2}
+jobs = project_document_extraction_jobs
+checkpoints = project_document_extraction_checkpoints
+
+
+@dataclass
+class RWorld:
+    world: World
+    scratch: ProtectedScratch
+    clock: FakeMonotonic
+    ocr: PageOcr
+
+    @property
+    def engine(self) -> Engine:
+        return self.world.engine
+
+    def run(self, **overrides: Any) -> dict[str, int]:  # noqa: ANN401
+        self.world.clock.tick()
+        service = ProjectDocumentExtraction(
+            stores=self.world.stores,
+            sessions=extraction_sessions(self.engine),
+            extractors=NativeExtractors(ocr=self.ocr, scratch=self.scratch),
+            scratch=self.scratch,
+            settings=ExtractionSettings(**{**THREE_PAGES, **overrides}),
+            clock=self.world.clock,
+        )
+        return dict(service.run(PRINCIPAL).counts)
+
+    def job(self) -> Any:  # noqa: ANN401
+        with self.engine.connect() as connection:
+            return connection.execute(
+                select(jobs).where(jobs.c.extractor_id == "pdf", jobs.c.total_units == 7)
+            ).one()
+
+    def ranges(self) -> list[tuple[int, int]]:
+        with self.engine.connect() as connection:
+            rows = connection.execute(
+                select(checkpoints.c.first_page, checkpoints.c.last_page).order_by(
+                    checkpoints.c.first_page
+                )
+            ).all()
+        return [(row.first_page, row.last_page) for row in rows]
+
+    def widths(self) -> list[int]:
+        return [size[0] for size in self.ocr.calls]
+
+
+@pytest.fixture
+def rworld(
+    migrated_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[RWorld]:
+    mcp = tmp_path / "mcp"
+    work = tmp_path / "work"
+    mcp.mkdir()
+    work.mkdir()
+    team = {
+        **TEAM,
+        "A/report.pdf": (SCANNED, g(21, 1), SCANNED),
+        "B/copy.pdf": (SCANNED, g(24, 1), SCANNED),
+    }
+    project = SyntheticProject(mcp, _project(migrated_engine))
+    mcp_store = _CountingStore(FilesystemFileWorkspaceStore(mcp, disk_reserve_bytes=0))
+    work_store = _CountingStore(FilesystemFileWorkspaceStore(work, disk_reserve_bytes=0))
+    clock = _Clock()
+    _write(work / MIRROR / TEAM_DIR, team)
+    _write(work / MIRROR / SHARED_DIR, SHARED)
+    _put_receipt(work, "Team Lib", _receipt(team))
+    _put_receipt(work, "Nested Shared", _receipt(SHARED))
+    admission = _service(migrated_engine, mcp_store, clock)  # type: ignore[arg-type]
+    world = World(migrated_engine, project, work, mcp_store, work_store, clock, admission)
+    world.register_pdi()
+    world.admit(TEAM_ITEMS)
+    world.register_mirrors()
+    world.run()
+    fake = FakeMonotonic()
+    namespace = SimpleNamespace(monotonic=fake.monotonic)
+    monkeypatch.setattr(service_module, "time", namespace)
+    monkeypatch.setattr(pdf_module, "time", namespace)
+    ocr = PageOcr(fake)
+    yield RWorld(world, ProtectedScratch(tmp_path / "scratch"), fake, ocr)
+
+
+def test_passes_resume_from_persisted_checkpoints_and_complete(rworld: RWorld) -> None:
+    rworld.run()
+    first = rworld.job()
+    assert (first.status, first.reason, list(first.gaps)) == (
+        "partial",
+        "pages_pending",
+        ["pages 4-7: pending"],
+    )
+    assert first.inspected_units == 3 and first.passages == 3
+    assert rworld.ranges() == [(1, 2), (3, 3)]
+    rworld.run()
+    second = rworld.job()
+    assert second.inspected_units == 6 and list(second.gaps) == ["pages 7: pending"]
+    assert rworld.ranges() == [(1, 2), (3, 3), (4, 5), (6, 6)]
+    rworld.run()
+    done = rworld.job()
+    assert (done.status, done.coverage, done.inspected_units) == (
+        "staged",
+        "complete_for_profile",
+        7,
+    )
+    assert rworld.ranges() == []
+    with rworld.engine.connect() as connection:
+        locators = connection.execute(
+            select(project_document_extraction_passages.c.locator)
+            .where(project_document_extraction_passages.c.sha256 == done.sha256)
+            .order_by(project_document_extraction_passages.c.ordinal)
+        ).scalars()
+        assert list(locators) == [f"page {n}" for n in range(1, 8)]
+    assert len(rworld.widths()) == len(set(rworld.widths())) == 7
+
+
+def test_a_crashed_pass_resumes_after_its_last_checkpoint(rworld: RWorld) -> None:
+    rworld.run()
+    assert rworld.ranges() == [(1, 2), (3, 3)]
+    # The worker dies mid-document: the job is left `extracting` with its lease.
+    with rworld.engine.begin() as connection:
+        connection.execute(
+            update(jobs)
+            .where(jobs.c.extractor_id == "pdf", jobs.c.total_units == 7)
+            .values(
+                status="extracting",
+                claimed_from="partial",
+                lease_until=rworld.world.clock.now - timedelta(seconds=1),
+            )
+        )
+    counts = rworld.run()
+    assert counts.get("lease_lease_expired") == 1
+    with rworld.engine.begin() as connection:
+        connection.execute(
+            update(jobs)
+            .where(jobs.c.extractor_id == "pdf", jobs.c.total_units == 7)
+            .values(next_attempt_at=rworld.world.clock.now)
+        )
+    rworld.run()
+    assert rworld.job().inspected_units == 6
+    assert len(rworld.widths()) == len(set(rworld.widths())) == 6
+
+
+def test_a_new_version_invalidates_and_new_bytes_prune_checkpoints(rworld: RWorld) -> None:
+    rworld.run()
+    assert rworld.ranges() == [(1, 2), (3, 3)]
+    # The checkpoints were read from another local version (a new source eTag).
+    with rworld.engine.begin() as connection:
+        connection.execute(update(checkpoints).values(source_version="fv1_" + "9" * 64))
+    counts = rworld.run()
+    assert counts.get("checkpoints_invalidated") == 1
+    assert rworld.ranges() == [(1, 2), (3, 3)]
+    assert rworld.job().inspected_units == 3  # never fewer for the same bytes
+    assert rworld.widths().count(rworld.widths()[0]) == 2
+    # No observation names these bytes any more: the checkpoints are pruned.
+    with rworld.engine.begin() as connection:
+        connection.execute(
+            update(project_document_mirror_observations)
+            .where(project_document_mirror_observations.c.sha256 == rworld.job().sha256)
+            .values(sha256="e" * 64)
+        )
+    counts = rworld.run()
+    assert counts.get("checkpoints_pruned") == 2
+    assert rworld.ranges() == []

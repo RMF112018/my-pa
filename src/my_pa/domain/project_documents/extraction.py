@@ -56,13 +56,20 @@ __all__ = [
     "COVERAGE_PARTIAL",
     "COVERAGE_UNAVAILABLE",
     "EXTRACTORS",
+    "LEGACY_RESUMABLE",
     "MAX_FAILURES",
+    "MAX_TILES",
     "NO_EXTRACTOR",
     "OCR_METHOD",
+    "PAGED_EXTRACTORS",
+    "PAGES_PENDING",
+    "PAGE_TOO_LARGE",
+    "PENDING",
     "SETTLED",
     "SOURCE_RETRY",
     "BudgetWaitError",
     "Candidate",
+    "CheckpointSource",
     "ExtractionLimits",
     "ExtractionResult",
     "Extractor",
@@ -74,22 +81,36 @@ __all__ = [
     "ObservedFile",
     "OcrEngine",
     "OcrPage",
+    "OcrWord",
+    "PageCheckpoint",
     "PassAllowance",
     "ScratchUnavailableError",
     "StagedDocument",
     "StagedPassage",
+    "Tile",
     "UndecodableError",
     "Unit",
     "UnitCollector",
+    "assemble",
     "backoff",
+    "checkpoint_of",
+    "checkpoint_profile",
     "clean_text",
     "decode_text",
     "due",
+    "merge_tiles",
+    "ocr_cost",
+    "ocr_plan",
     "page_ranges",
     "partial_reason",
+    "pending_pages",
+    "plan_tiles",
     "schedule",
     "select_extractor",
+    "settled_through",
     "stage",
+    "unit_page",
+    "words_text",
 ]
 
 COVERAGE_COMPLETE: Final = "complete_for_profile"
@@ -228,11 +249,28 @@ class Unit:
 
 
 @dataclass(frozen=True, slots=True)
+class OcrWord:
+    """One recognised word with its box in the image and its line (WP-PDI-20)."""
+
+    text: str
+    left: int
+    top: int
+    width: int
+    height: int
+    #: `(block, paragraph, line)`: the engine's reading-order line key.
+    line: tuple[int, int, int]
+    confidence: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class OcrPage:
     """One recognised page: its text and the engine's mean word confidence."""
 
     text: str
     confidence: float | None
+    #: The words with their boxes, when the engine reports them (Tesseract's TSV
+    #: does): tiled OCR keeps each word once, by where its centre falls.
+    words: tuple[OcrWord, ...] = ()
 
 
 class OcrEngine(Protocol):
@@ -258,9 +296,19 @@ class ExtractionLimits:
     max_document_chars: int = 2_000_000
     #: Below this many visible characters a PDF page is treated as having no text layer.
     min_page_text_chars: int = 16
-    #: OCR rendering: DPI, scaled down to stay within the pixel cap.
+    #: OCR rendering: DPI. A page (or image) of at most `max_ocr_pixels` is
+    #: recognised whole; a larger one (WP-PDI-20) is rendered at `ocr_dpi` and
+    #: recognised in overlapping tiles of at most `ocr_tile_pixels` each
+    #: (`plan_tiles`), up to `max_page_pixels` in all. A larger image is a gap
+    #: (`page_too_large`); a larger PDF page is rendered down to `max_page_pixels`.
     ocr_dpi: int = 200
     max_ocr_pixels: int = 40_000_000
+    #: Covers an Arch-E sheet (36 x 48 in, about 69 MP at 200 dpi) with margin.
+    max_page_pixels: int = 100_000_000
+    ocr_tile_pixels: int = 16_000_000
+    #: Pixels each tile reaches into its neighbour (the overlap band, about 0.6 in
+    #: at 200 dpi: a line of drawing text cut by one tile is whole in the other).
+    ocr_tile_overlap: int = 128
     #: Archive (OOXML) bounds: entries, decompressed bytes in all and per part, ratio.
     max_archive_entries: int = 10_000
     max_archive_bytes: int = 512 * 1024 * 1024
@@ -286,6 +334,10 @@ class ExtractionResult:
     ocr_pages: int = 0
     #: Whether a `partial`/`deferred` result should be retried (OCR engine absent).
     retry: bool = False
+    #: Paged extraction of a page window (WP-PDI-20): the last page settled, every
+    #: page from the window's first to here extracted or a settled gap (`None`
+    #: when not windowed). Pages after it are not checkpointed.
+    done_through: int | None = None
 
 
 #: Seconds a document's child keeps in hand beyond its last OCR page: the child
@@ -330,6 +382,19 @@ class PassAllowance:
             raise BudgetWaitError
         self.used_ocr_pages += need
         return need
+
+    def grant_pages_upto(self, wanted: int) -> int:
+        """Up to `wanted` pages of what is left, never waiting (resumable extraction)."""
+        granted = max(0, min(wanted, self.pages - self.used_pages))
+        self.used_pages += granted
+        return granted
+
+    def take_ocr(self, units: int) -> bool:
+        """Spend `units` OCR units (a page's tiles) if they are all left."""
+        if units > self.ocr_pages - self.used_ocr_pages:
+            return False
+        self.used_ocr_pages += units
+        return True
 
     def refund_ocr_pages(self, unused: int) -> None:
         self.used_ocr_pages = max(0, self.used_ocr_pages - unused)
@@ -413,6 +478,401 @@ def page_ranges(numbers: Iterable[int]) -> str:
     if start is not None:
         parts.append(f"{start}" if start == previous else f"{start}-{previous}")
     return ", ".join(parts)
+
+
+# --- tiled OCR of large rasters (WP-PDI-20) ---------------------------------------
+
+#: The most tiles one page is cut into (a guard; `max_page_pixels` over
+#: `ocr_tile_pixels` keeps real pages far below it).
+MAX_TILES: Final = 256
+#: A page or image over `max_page_pixels` (or one that cannot be tiled).
+PAGE_TOO_LARGE: Final = "page_too_large"
+
+
+@dataclass(frozen=True, slots=True)
+class Tile:
+    """One tile of a page raster: the extent recognised and the core it owns.
+
+    Both are half-open pixel rectangles of the page raster. Cores partition the
+    page; an extent reaches `overlap // 2` pixels past each inner edge of its
+    core, so neighbours share an `overlap` band and a word cut by one tile's edge
+    is whole in the other. A word is kept by the one tile whose core holds the
+    centre of its box (`merge_tiles`).
+    """
+
+    row: int
+    column: int
+    left: int
+    top: int
+    right: int
+    bottom: int
+    core_left: int
+    core_top: int
+    core_right: int
+    core_bottom: int
+
+    @property
+    def width(self) -> int:
+        return self.right - self.left
+
+    @property
+    def height(self) -> int:
+        return self.bottom - self.top
+
+    @property
+    def pixels(self) -> int:
+        return self.width * self.height
+
+    def owns(self, x: int, y: int) -> bool:
+        return self.core_left <= x < self.core_right and self.core_top <= y < self.core_bottom
+
+
+def _span(size: int, parts: int, half: int) -> int:
+    """The widest extent of `parts` cores over `size` pixels, each grown by `half` inside."""
+    core = -(-size // parts)
+    return min(size, core + (2 * half if parts > 2 else half if parts == 2 else 0))
+
+
+def plan_tiles(width: int, height: int, *, tile_pixels: int, overlap: int) -> tuple[Tile, ...]:
+    """The tiles of a `width x height` raster, row by row, each within `tile_pixels`.
+
+    The fewest tiles that fit, then the squarest; deterministic. `ValueError`
+    when no grid of at most `MAX_TILES` fits (the caller's `page_too_large`).
+    """
+    if width < 1 or height < 1 or tile_pixels < 1:
+        raise ValueError("raster_invalid")
+    half = max(0, overlap // 2)
+    best: tuple[int, int, int, int] | None = None
+    for columns in range(1, min(width, MAX_TILES) + 1):
+        if best is not None and columns > best[0]:
+            break
+        tile_width = _span(width, columns, half)
+        room = tile_pixels // tile_width
+        if room < 1:
+            continue
+        rows = next(
+            (
+                count
+                for count in range(1, min(height, MAX_TILES // columns) + 1)
+                if _span(height, count, half) <= room
+            ),
+            None,
+        )
+        if rows is None:
+            continue
+        key = (columns * rows, abs(tile_width - _span(height, rows, half)), columns, rows)
+        if best is None or key < best:
+            best = key
+    if best is None:
+        raise ValueError("tiles_exceed_limit")
+    _total, _shape, columns, rows = best
+    xs = [width * k // columns for k in range(columns + 1)]
+    ys = [height * k // rows for k in range(rows + 1)]
+    return tuple(
+        Tile(
+            row=row,
+            column=column,
+            left=max(0, xs[column] - half),
+            top=max(0, ys[row] - half),
+            right=min(width, xs[column + 1] + half),
+            bottom=min(height, ys[row + 1] + half),
+            core_left=xs[column],
+            core_top=ys[row],
+            core_right=xs[column + 1],
+            core_bottom=ys[row + 1],
+        )
+        for row in range(rows)
+        for column in range(columns)
+    )
+
+
+def ocr_plan(width: int, height: int, limits: ExtractionLimits) -> tuple[Tile, ...] | None:
+    """How a `width x height` raster is recognised: `()` whole, its tiles, or `None` (a gap).
+
+    At most `max_ocr_pixels`: whole, as before WP-PDI-20. Up to `max_page_pixels`:
+    tiles of at most `min(ocr_tile_pixels, max_ocr_pixels)` each. Larger, or
+    untileable: `None` (`page_too_large`).
+    """
+    if width < 1 or height < 1:
+        return None
+    pixels = width * height
+    if pixels <= limits.max_ocr_pixels:
+        return ()
+    if pixels > limits.max_page_pixels:
+        return None
+    cap = min(limits.ocr_tile_pixels, limits.max_ocr_pixels)
+    try:
+        return plan_tiles(width, height, tile_pixels=cap, overlap=limits.ocr_tile_overlap)
+    except ValueError:
+        return None
+
+
+def ocr_cost(tiles: Sequence[Tile], limits: ExtractionLimits) -> int:
+    """The OCR allowance one page spends: one unit per recognition (each tile counts).
+
+    Never above the per-document cap, so a single sheet always fits a document's
+    first share of a pass and can never take a whole pass alone.
+    """
+    return max(1, min(len(tiles) or 1, max(1, limits.max_document_ocr_pages)))
+
+
+def words_text(words: Sequence[OcrWord]) -> str:
+    """Words as text: each line's words in order, a blank line between paragraphs."""
+    lines: dict[tuple[int, int, int], list[str]] = {}
+    for word in words:
+        lines.setdefault(word.line, []).append(word.text)
+    paragraphs: list[str] = []
+    previous: tuple[int, int] | None = None
+    for key in sorted(lines):
+        if previous is not None and key[:2] != previous:
+            paragraphs.append("")
+        paragraphs.append(" ".join(lines[key]))
+        previous = key[:2]
+    return "\n".join(paragraphs)
+
+
+def merge_tiles(pieces: Sequence[tuple[Tile, OcrPage]]) -> OcrPage:
+    """The tiles' text in reading order, the overlap band kept once (`Tile`).
+
+    Tiles top to bottom, each row left to right; within a tile the engine's own
+    reading order. A word is kept only by the tile whose core holds its centre
+    (in page coordinates). A tile whose engine reported no word boxes
+    contributes its text whole. The confidence is the mean over the kept words.
+    """
+    texts: list[str] = []
+    confidences: list[float] = []
+    kept_words: list[OcrWord] = []
+    for index, (tile, page) in enumerate(
+        sorted(pieces, key=lambda piece: (piece[0].row, piece[0].column))
+    ):
+        if not page.words:
+            if page.text.strip():
+                texts.append(page.text)
+            if page.confidence is not None:
+                confidences.append(page.confidence)
+            continue
+        kept = [
+            word
+            for word in page.words
+            if tile.owns(
+                tile.left + word.left + word.width // 2, tile.top + word.top + word.height // 2
+            )
+        ]
+        for word in kept:
+            if word.confidence is not None and word.confidence >= 0:
+                confidences.append(word.confidence)
+            kept_words.append(
+                OcrWord(
+                    word.text,
+                    tile.left + word.left,
+                    tile.top + word.top,
+                    word.width,
+                    word.height,
+                    # Lines keyed by tile first: page reading order is tile order.
+                    (index * 1_000_000 + word.line[0], word.line[1], word.line[2]),
+                    word.confidence,
+                )
+            )
+        text = words_text(kept)
+        if text.strip():
+            texts.append(text)
+    mean = round(sum(confidences) / len(confidences), 2) if confidences else None
+    return OcrPage(text="\n\n".join(texts), confidence=mean, words=tuple(kept_words))
+
+
+# --- resumable page-range extraction (WP-PDI-20) -----------------------------------
+
+#: The paged extractors: resumed from page-range checkpoints.
+PAGED_EXTRACTORS: Final = frozenset({"pdf", "image"})
+#: The gap code of pages a later pass will extract (`pages N-M: pending`).
+PENDING: Final = "pending"
+#: The reason of a `partial` job with pages still pending (replaces `pass_deadline`).
+PAGES_PENDING: Final = "pages_pending"
+#: Reasons recorded before WP-PDI-20 for gaps that are now resumable: such a
+#: `partial` job is due again once, and resumes (`due`).
+LEGACY_RESUMABLE: Final = frozenset({"pass_deadline", "image_too_large", "ocr_page_limit"})
+#: The extraction parameters a checkpoint's units depend on (`checkpoint_profile`).
+_PROFILE_FIELDS: Final = (
+    "min_page_text_chars",
+    "ocr_dpi",
+    "max_ocr_pixels",
+    "max_page_pixels",
+    "ocr_tile_pixels",
+    "ocr_tile_overlap",
+)
+_GAP: Final = re.compile(r"^pages ([0-9][0-9, -]*): ([a-z][a-z0-9_]{0,63})$")
+
+
+@dataclass(frozen=True, slots=True)
+class PageCheckpoint:
+    """One settled page range of a paged document (`..._extraction_checkpoints`).
+
+    Every page from `first_page` to `last_page` was extracted (its units) or is a
+    settled gap (`ocr_failed`, `page_too_large`, in `gaps`). Keyed, with the
+    job, by its source (drive, path, local version) and `checkpoint_profile`: a
+    checkpoint of another source version or profile is never resumed from.
+    Units keep their `page N` (`image page N`) locators, so a later profile can
+    add sheet labels per page without re-extracting.
+    """
+
+    first_page: int
+    last_page: int
+    total_pages: int
+    units: tuple[Unit, ...]
+    inspected: int
+    ocr_pages: int
+    gaps: tuple[str, ...] = ()
+    #: The batch stopped at the per-document passage or character limit.
+    truncated: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointSource:
+    """What a checkpoint was extracted from: the observation and the profile digest.
+
+    With the job key (project, SHA-256, extractor id and version) this is the
+    checkpoint's key: a checkpoint is resumed from only while the job is read
+    from the same drive, path (the item's mirror path) and local version (which
+    a new source eTag replaces) under the same `checkpoint_profile`.
+    """
+
+    drive_id: str
+    path: str
+    version: str
+    profile: str
+
+
+def checkpoint_profile(limits: ExtractionLimits) -> str:
+    """A digest of the parameters a checkpoint's units depend on."""
+    values = ",".join(f"{name}={getattr(limits, name)}" for name in _PROFILE_FIELDS)
+    return "cp1-" + hashlib.sha256(values.encode("ascii")).hexdigest()[:16]
+
+
+def unit_page(locator: str) -> int:
+    """The page of a paged unit's locator (`page 7`, `image page 7`, `image` is 1)."""
+    parts = locator.split()
+    if len(parts) >= 2 and parts[-2] == "page" and parts[-1].isdigit():
+        return int(parts[-1])
+    return 1
+
+
+def checkpoint_of(result: ExtractionResult, first_page: int) -> PageCheckpoint | None:
+    """A windowed result's settled pages as a checkpoint, or `None` if none settled."""
+    last = result.done_through
+    if last is None or last < first_page or result.total_units is None:
+        return None
+    return PageCheckpoint(
+        first_page=first_page,
+        last_page=last,
+        total_pages=result.total_units,
+        units=tuple(u for u in result.units if first_page <= unit_page(u.locator) <= last),
+        inspected=result.inspected_units or 0,
+        ocr_pages=result.ocr_pages,
+        gaps=result.gaps,
+        truncated=result.status is JobStatus.PARTIAL and result.reason == "document_limit",
+    )
+
+
+def settled_through(checkpoints: Iterable[PageCheckpoint]) -> int:
+    """The last page settled contiguously from page 1 (0 when none)."""
+    last = 0
+    for checkpoint in sorted(checkpoints, key=lambda c: c.first_page):
+        if checkpoint.first_page > last + 1:
+            break
+        last = max(last, checkpoint.last_page)
+    return last
+
+
+def _pages_of(text: str) -> list[int]:
+    pages: list[int] = []
+    for part in text.split(","):
+        bounds = part.strip().split("-")
+        if len(bounds) == 1:
+            pages.append(int(bounds[0]))
+        else:
+            pages.extend(range(int(bounds[0]), int(bounds[1]) + 1))
+    return pages
+
+
+def pending_pages(gaps: Iterable[str]) -> int:
+    """How many pages the gaps list as `pending` (a later pass extracts them)."""
+    count = 0
+    for gap in gaps:
+        found = _GAP.match(gap)
+        if found is not None and found.group(2) == PENDING:
+            count += len(_pages_of(found.group(1)))
+    return count
+
+
+def assemble(
+    checkpoints: Sequence[PageCheckpoint],
+    *,
+    total: int,
+    limits: ExtractionLimits,
+    stopped: str | None = None,
+) -> ExtractionResult:
+    """A paged document's result from its checkpoints (monotonic, WP-PDI-20).
+
+    Units are every contiguous checkpoint's, in page order; settled gaps are
+    merged by code; the pages not yet settled are one `pages N-M: pending` gap
+    (`partial`, `pages_pending`, retried) -- or, when `stopped` names a reason a
+    later pass cannot fix by itself (`ocr_engine_unavailable`), that code. Pages
+    past `max_document_pages` are a `page_limit` gap; once the document's
+    passage or character limit is reached the rest is `document_limit`. With
+    nothing pending the result is `staged` (`complete_for_profile`) or a settled
+    `partial`.
+    """
+    ordered: list[PageCheckpoint] = []
+    reached = 0
+    for checkpoint in sorted(checkpoints, key=lambda c: c.first_page):
+        if checkpoint.first_page != reached + 1:
+            break
+        ordered.append(checkpoint)
+        reached = checkpoint.last_page
+    units = tuple(
+        unit
+        for checkpoint in ordered
+        for unit in sorted(checkpoint.units, key=lambda u: unit_page(u.locator))
+    )
+    by_code: dict[str, list[int]] = {}
+    for checkpoint in ordered:
+        for gap in checkpoint.gaps:
+            found = _GAP.match(gap)
+            if found is not None:
+                by_code.setdefault(found.group(2), []).extend(_pages_of(found.group(1)))
+    gaps = [f"pages {page_ranges(pages)}: {code}" for code, pages in by_code.items()]
+    chars = sum(len(unit.text) for unit in units)
+    full = (
+        any(c.truncated for c in ordered)
+        or len(units) >= limits.max_passages
+        or chars >= limits.max_document_chars
+    )
+    cap = min(total, limits.max_document_pages)
+    pending = False
+    reason: str | None = None
+    if reached < cap:
+        if full:
+            gaps.append(f"pages {page_ranges(range(reached + 1, cap + 1))}: document_limit")
+        else:
+            code = stopped or PENDING
+            gaps.append(f"pages {page_ranges(range(reached + 1, cap + 1))}: {code}")
+            pending = True
+            reason = PAGES_PENDING if stopped is None else stopped
+    if cap < total:
+        gaps.append(f"pages {page_ranges(range(cap + 1, total + 1))}: page_limit")
+    partial = bool(gaps) or full
+    return ExtractionResult(
+        status=JobStatus.PARTIAL if partial else JobStatus.STAGED,
+        reason=reason or partial_reason(gaps, truncated=full),
+        units=units,
+        total_units=total,
+        inspected_units=sum(c.inspected for c in ordered),
+        gaps=tuple(gaps),
+        pages=reached,
+        ocr_pages=sum(c.ocr_pages for c in ordered),
+        retry=pending,
+        done_through=reached,
+    )
 
 
 # --- staging ----------------------------------------------------------------------
@@ -536,6 +996,8 @@ class JobRow:
     #: them as `earlier_attempt_passages`.
     passages: int = 0
     staged_attempt: int | None = None
+    #: The units inspected by the staged passages (monotonic for paged extraction).
+    inspected_units: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -584,6 +1046,9 @@ def due(
     """Whether a job may be picked now."""
     if status in (JobStatus.ELIGIBLE, JobStatus.QUEUED):
         return True
+    if status is JobStatus.PARTIAL and reason in LEGACY_RESUMABLE:
+        # A gap recorded before resumable extraction (WP-PDI-20): resumed once, now.
+        return True
     if status not in (JobStatus.DEFERRED, JobStatus.PARTIAL) or next_attempt_at is None:
         return False
     if reason == "ocr_engine_unavailable":
@@ -619,6 +1084,10 @@ class Candidate:
     failures: int = 0
     attempts: int = 0
     extra: Mapping[str, object] = field(default_factory=dict)
+    #: The job already holds staged passages (a resumable document, WP-PDI-20).
+    has_content: bool = False
+    #: The units its staged passages inspected (`JobRow.inspected_units`).
+    inspected_units: int | None = None
 
     @property
     def library(self) -> tuple[str, str]:
@@ -629,13 +1098,24 @@ class Candidate:
         return self.status in (JobStatus.DEFERRED, JobStatus.PARTIAL)
 
     @property
-    def tier(self) -> tuple[int, int, int]:
-        return (0 if self.verified else 1, 0 if self.fresh else 1, 1 if self.retry else 0)
+    def tier(self) -> tuple[int, int, int, int]:
+        """Documents with no content at all first (WP-PDI-20), then as before."""
+        return (
+            1 if self.has_content else 0,
+            0 if self.verified else 1,
+            0 if self.fresh else 1,
+            1 if self.retry else 0,
+        )
 
 
 def schedule(candidates: Sequence[Candidate]) -> list[Candidate]:
-    """Candidates in pick order: by tier, round-robin across libraries within a tier."""
-    tiers: dict[tuple[int, int, int], OrderedDict[tuple[str, str], list[Candidate]]] = {}
+    """Candidates in pick order: by tier, round-robin across libraries within a tier.
+
+    Deterministic. A document with no staged content at all is served before any
+    resumable one (`Candidate.tier`), so one large drawing set cannot starve the
+    small documents behind it.
+    """
+    tiers: dict[tuple[int, int, int, int], OrderedDict[tuple[str, str], list[Candidate]]] = {}
     for candidate in sorted(
         candidates, key=lambda c: (c.tier, c.library, c.seen_at, c.path, c.sha256)
     ):

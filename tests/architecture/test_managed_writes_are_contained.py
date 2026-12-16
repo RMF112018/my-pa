@@ -242,10 +242,11 @@ REGISTERED_WRITERS: Final[dict[str, str]] = {
         "to an extractor and deletes it; it also purges copies a crash left behind. No "
         "workspace, managed or source bytes: the workspace is read only."
     ),
-    "src/my_pa/infrastructure/document_extraction/pdf.py": (
-        "WP-PDI-10 PDF extractor: writes one rendered page image (a grayscale PGM) for "
-        "OCR to a scratch work file the private extraction scratch names, and deletes "
-        "it after the engine has read it. No workspace, managed or source bytes."
+    "src/my_pa/infrastructure/document_extraction/raster.py": (
+        "WP-PDI-20 page raster OCR: writes one rendered page image, or one tile of a "
+        "page over the OCR pixel limit (a grayscale PGM), to a scratch work file the "
+        "private extraction scratch names (opened O_NOFOLLOW), and deletes it after the "
+        "engine has read it. No workspace, managed or source bytes."
     ),
     "src/my_pa/infrastructure/document_extraction/child.py": (
         "WP-PDI-10 per-document extraction child: writes its result (JSON, bounded by "

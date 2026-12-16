@@ -593,6 +593,7 @@ STACKED_ABOVE: Final[frozenset[str]] = frozenset(
         "project_document_family_members",
         "project_document_relation_states",
         "project_document_associations",
+        "project_document_extraction_checkpoints",
     }
 )
 

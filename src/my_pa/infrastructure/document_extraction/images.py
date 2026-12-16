@@ -11,11 +11,14 @@ from __future__ import annotations
 
 import struct
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import BinaryIO, Final
 
 from my_pa.domain.project_documents.extraction import (
     OCR_METHOD,
+    OCR_TILE_LIMIT,
+    OCR_TIME_LIMIT,
     PAGE_TOO_LARGE,
     ExtractionLimits,
     ExtractionResult,
@@ -26,12 +29,14 @@ from my_pa.domain.project_documents.extraction import (
     Tile,
     UnitCollector,
     ocr_cost,
+    ocr_fits_child,
+    ocr_may_start,
     ocr_plan,
     page_ranges,
     partial_reason,
 )
 from my_pa.infrastructure.document_extraction.image_raster import image_pdf, render_image
-from my_pa.infrastructure.document_extraction.raster import recognize_raster
+from my_pa.infrastructure.document_extraction.raster import PageUnfinishedError, recognize_raster
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
 from my_pa.infrastructure.document_extraction.tesseract import OcrFailedError
 
@@ -152,9 +157,12 @@ def _recognize(
     tiles: tuple[Tile, ...],
     ocr: OcrEngine,
     scratch: ProtectedScratch | None,
+    may_start: Callable[[int], bool] | None = None,
 ) -> OcrPage:
     """Page `number` (1-based): the file itself when whole, else wrapped, rendered, tiled."""
     if not tiles:
+        if may_start is not None and not may_start(1):
+            raise PageUnfinishedError
         return ocr.recognize(path, page=number - 1 if kind == "tiff" else None)
     wrapped = image_pdf(path, kind, number - 1)
     if wrapped is None or scratch is None:
@@ -165,7 +173,7 @@ def _recognize(
         raise _TooLargeError from None
     if (columns, rows) != size:
         raise _TooLargeError
-    return recognize_raster(columns, rows, pixels, tiles, ocr, scratch)
+    return recognize_raster(columns, rows, pixels, tiles, ocr, scratch, may_start)
 
 
 def extract_image(
@@ -176,6 +184,7 @@ def extract_image(
     deadline: float | None = None,
     scratch: ProtectedScratch | None = None,
     window: tuple[int, int] | None = None,
+    hard_deadline: float | None = None,
 ) -> ExtractionResult:
     """One captured image, OCR'd page by page (module docstring)."""
     found = image_pages(path)
@@ -187,7 +196,9 @@ def extract_image(
             JobStatus.DEFERRED, "ocr_engine_unavailable", total_units=len(pages), retry=True
         )
     if window is not None:
-        return _extract_window(path, kind, pages, window, limits, allowance, ocr, deadline, scratch)
+        return _extract_window(
+            path, kind, pages, window, limits, allowance, ocr, deadline, scratch, hard_deadline
+        )
     plans = [ocr_plan(width, height, limits) for width, height in pages]
     costs = [1 if plan is None else ocr_cost(plan, limits) for plan in plans]
     units = allowance.grant_ocr_pages(sum(costs), limits.max_document_ocr_pages)
@@ -254,16 +265,28 @@ def _extract_window(
     ocr: OcrEngine,
     deadline: float | None,
     scratch: ProtectedScratch | None,
+    hard_deadline: float | None = None,
 ) -> ExtractionResult:
-    """Pages `window` in order, stopping where a later pass must go on (as for a PDF)."""
+    """Pages `window` in order, stopping where a later pass must go on (as for a PDF).
+
+    Only settled pages are counted, and a page's recognitions are gated and
+    bounded as `pdf._extract_window` describes.
+    """
     total = len(pages)
     first = max(1, window[0])
     last = min(window[1], total)
     collector = UnitCollector(limits)
     large: list[int] = []
     failed: list[int] = []
+    slow: list[int] = []
+    costly: list[int] = []
     done = first - 1
     recognised = 0
+    may_start = (
+        None
+        if hard_deadline is None
+        else lambda remaining: ocr_may_start(time.monotonic(), hard_deadline, remaining, limits)
+    )
     for number in range(first, last + 1):
         size = pages[number - 1]
         plan = ocr_plan(*size, limits)
@@ -271,12 +294,24 @@ def _extract_window(
             large.append(number)
             done = number
             continue
+        cost = ocr_cost(plan, limits)
+        if cost > limits.max_document_ocr_pages:
+            costly.append(number)
+            done = number
+            continue
+        if not ocr_fits_child(cost, limits):
+            slow.append(number)
+            done = number
+            continue
         if deadline is not None and time.monotonic() >= deadline:
             break
-        if not allowance.take_ocr(ocr_cost(plan, limits)):
+        if not allowance.take_ocr(cost):
             break
         try:
-            result = _recognize(path, kind, number, size, plan, ocr, scratch)
+            result = _recognize(path, kind, number, size, plan, ocr, scratch, may_start)
+        except PageUnfinishedError:
+            allowance.refund_ocr_pages(cost)
+            break
         except _TooLargeError:
             large.append(number)
             done = number
@@ -285,16 +320,21 @@ def _extract_window(
             failed.append(number)
             done = number
             continue
-        recognised += 1
         locator = f"image page {number}" if kind == "tiff" else "image"
         if not collector.add(locator, result.text, OCR_METHOD, result.confidence):
             break
+        recognised += 1
         done = number
-    gaps: list[str] = []
-    if large:
-        gaps.append(f"pages {page_ranges(large)}: {PAGE_TOO_LARGE}")
-    if failed:
-        gaps.append(f"pages {page_ranges(failed)}: ocr_failed")
+    gaps = [
+        f"pages {page_ranges(numbers)}: {code}"
+        for numbers, code in (
+            (large, PAGE_TOO_LARGE),
+            (failed, "ocr_failed"),
+            (slow, OCR_TIME_LIMIT),
+            (costly, OCR_TILE_LIMIT),
+        )
+        if numbers
+    ]
     partial = bool(gaps) or collector.truncated or done < last
     return ExtractionResult(
         status=JobStatus.PARTIAL if partial else JobStatus.STAGED,

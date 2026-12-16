@@ -12,13 +12,21 @@ is never published with a hole in it.
 from __future__ import annotations
 
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from my_pa.domain.project_documents.extraction import OcrEngine, OcrPage, Tile, merge_tiles
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
 
-__all__ = ["pgm", "recognize_raster", "render_gray"]
+__all__ = ["PageUnfinishedError", "pgm", "recognize_raster", "render_gray"]
+
+
+class PageUnfinishedError(Exception):
+    """A page's next recognition may not start (`may_start`): the page is not settled.
+
+    Raised before any recognition that could not finish in time; the window stops
+    there and keeps the pages it settled, and a later pass recognises this one.
+    """
 
 
 def render_gray(page: Any, scale: float) -> tuple[int, int, bytes]:  # noqa: ANN401 - a pdfium page
@@ -70,14 +78,23 @@ def recognize_raster(
     tiles: Sequence[Tile],
     ocr: OcrEngine,
     scratch: ProtectedScratch,
+    may_start: Callable[[int], bool] | None = None,
 ) -> OcrPage:
-    """The raster's text: whole when `tiles` is empty, else tile by tile, merged."""
+    """The raster's text: whole when `tiles` is empty, else tile by tile, merged.
+
+    `may_start(remaining)` is asked before each recognition, with the number of
+    recognitions of this page still to run; `False` raises `PageUnfinishedError`.
+    """
     if not tiles:
+        if may_start is not None and not may_start(1):
+            raise PageUnfinishedError
         return _recognize(pgm(columns, rows, pixels), ocr, scratch)
     pieces: list[tuple[Tile, OcrPage]] = []
-    for tile in tiles:
+    for index, tile in enumerate(tiles):
         if tile.right > columns or tile.bottom > rows:
             raise ValueError("tile_outside_raster")
+        if may_start is not None and not may_start(len(tiles) - index):
+            raise PageUnfinishedError
         image = pgm(tile.width, tile.height, _crop(columns, pixels, tile))
         pieces.append((tile, _recognize(image, ocr, scratch)))
     return merge_tiles(pieces)

@@ -657,15 +657,23 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
         source: CheckpointSource,
         checkpoint: PageCheckpoint,
         now: datetime,
+        *,
+        lease_until: datetime,
     ) -> bool:
-        """Persist one settled range while this pass holds the job (`extracting`).
+        """Persist one settled range while this attempt holds the job.
 
-        `False` (nothing written) when the job is no longer `extracting`: its lease
-        was recovered, so another attempt owns it.
+        The attempt is named by its lease (`start` set `lease_until`, distinct per
+        pass). `False` (nothing written) when the job is no longer `extracting` or
+        is held under another lease: its lease was recovered and another attempt
+        owns it, so a stale writer never adds a range.
         """
         held = self._connection.execute(
             select(jobs.c.status)
-            .where(self._job(principal_id, key), jobs.c.status == JobStatus.EXTRACTING.value)
+            .where(
+                self._job(principal_id, key),
+                jobs.c.status == JobStatus.EXTRACTING.value,
+                jobs.c.lease_until == lease_until,
+            )
             .with_for_update()
         ).first()
         if held is None:

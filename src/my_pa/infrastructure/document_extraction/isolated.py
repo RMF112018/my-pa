@@ -22,7 +22,11 @@ or balloons in memory cannot stall the cycles plane or the pass:
 * the child stops starting OCR pages `ocr timeout + CHILD_MARGIN_SECONDS`
   before its wall clock (or at the pass deadline, if earlier): a slow scan ends
   `partial` with a retryable `pass_deadline` gap and keeps the pages it
-  recognised, instead of being killed on every attempt;
+  recognised, instead of being killed on every attempt. A tiled page (WP-PDI-20)
+  of `n` recognitions starts only with `(n - 1)` more OCR timeouts to spare,
+  every tile is gated on the child's clock, and a page that could never fit a
+  child is a settled `ocr_time_limit` gap (the limits carry `ocr_seconds` and
+  `ocr_window_seconds` to the child);
 * a child that cannot be started, or whose result cannot be read (`OSError`),
   is `extractor_error`;
 * both are counted failures (`COUNTED_FAILURES`): retried with backoff, then
@@ -47,13 +51,14 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import signal
 import subprocess
 import sys
 import time
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Final
 
@@ -202,6 +207,13 @@ class IsolatedExtractors:
         left = self._window
         if deadline is not None:
             left = min(left, max(0.0, deadline - time.monotonic()))
+        # Whole seconds, rounded to the safe side: a recognition is bounded by at
+        # most `ocr_seconds`, and may start at most `ocr_window_seconds` in.
+        limits = replace(
+            limits,
+            ocr_seconds=math.ceil(self._ocr_timeout),
+            ocr_window_seconds=max(1, math.floor(self._window)),
+        )
         with self._scratch.document_directory() as directory:
             try:
                 return self._run(path, extractor_id, limits, allowance, left, directory, window)

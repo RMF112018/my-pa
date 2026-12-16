@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from dataclasses import replace as dc_replace
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +28,7 @@ from my_pa.application.project_document_extraction import (
     ProjectDocumentExtraction,
 )
 from my_pa.bootstrap.project_document_extraction import extraction_sessions
+from my_pa.domain.project_documents.extraction import ExtractionLimits
 from my_pa.infrastructure.document_extraction import pdf as pdf_module
 from my_pa.infrastructure.document_extraction.extractors import NativeExtractors
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
@@ -116,7 +118,7 @@ def rworld(
     work = tmp_path / "work"
     mcp.mkdir()
     work.mkdir()
-    team = {
+    team: dict[str, tuple[bytes | None, str | None, bytes | None]] = {
         **TEAM,
         "A/report.pdf": (SCANNED, g(21, 1), SCANNED),
         "B/copy.pdf": (SCANNED, g(24, 1), SCANNED),
@@ -223,3 +225,51 @@ def test_a_new_version_invalidates_and_new_bytes_prune_checkpoints(rworld: RWorl
     counts = rworld.run()
     assert counts.get("checkpoints_pruned") == 2
     assert rworld.ranges() == []
+
+
+def test_a_window_truncated_mid_way_checkpoints_and_stages_its_settled_pages(
+    rworld: RWorld,
+) -> None:
+    """Two passages at most, four-page windows: page 3 is recognised but not settled.
+
+    The checkpoint's OCR pages stay within its range (the table's CHECK), and the
+    truncated document is staged `partial` `document_limit` at once.
+    """
+    counts = rworld.run(
+        max_seconds=100.0,
+        checkpoint_pages=4,
+        limits=dc_replace(ExtractionLimits(), max_passages=2),
+    )
+    assert counts.get("extractor_raised") is None, counts
+    job = rworld.job()
+    assert (job.status, job.reason, job.failures) == ("partial", "document_limit", 0)
+    assert (job.passages, job.inspected_units) == (2, 2)
+    assert list(job.gaps) == ["pages 3-7: document_limit"]
+    assert rworld.ranges() == []  # settled: the staged passages hold them
+
+
+def test_only_the_attempt_holding_the_lease_writes_a_checkpoint(rworld: RWorld) -> None:
+    rworld.run()
+    held = rworld.world.clock.now + timedelta(hours=2)
+    with rworld.engine.begin() as connection:
+        connection.execute(
+            update(jobs)
+            .where(jobs.c.extractor_id == "pdf", jobs.c.total_units == 7)
+            .values(status="extracting", claimed_from="partial", lease_until=held)
+        )
+    job = rworld.job()
+    key = (job.project_id, job.sha256, job.extractor_id, job.extractor_version)
+    sessions = extraction_sessions(rworld.engine)
+    with sessions() as store:
+        source, checkpoint = store.checkpoints(PRINCIPAL, key)[-1]
+    late = dc_replace(checkpoint, first_page=4, last_page=4, inspected=1, ocr_pages=1, units=())
+    now = rworld.world.clock.now
+    with sessions() as store:
+        stale = store.save_checkpoint(
+            PRINCIPAL, key, source, late, now, lease_until=held - timedelta(hours=1)
+        )
+    assert not stale
+    assert rworld.ranges() == [(1, 2), (3, 3)]
+    with sessions() as store:
+        assert store.save_checkpoint(PRINCIPAL, key, source, late, now, lease_until=held)
+    assert rworld.ranges() == [(1, 2), (3, 3), (4, 4)]

@@ -80,8 +80,12 @@ def _extract(request: dict[str, object]) -> int:
         raise TypeError("request_invalid")
     limits = ExtractionLimits(**{key: int(value) for key, value in limits_fields.items()})
     allowance = PassAllowance(**{key: int(value) for key, value in allowance_fields.items()})
+    started = time.monotonic()
     seconds = request.get("seconds_left")
-    deadline = None if seconds is None else time.monotonic() + float(str(seconds))
+    deadline = None if seconds is None else started + float(str(seconds))
+    # The last moment any recognition may start in this child (its wall clock
+    # less one OCR timeout and the margin): every tile of a page is gated on it.
+    hard_deadline = started + limits.ocr_window_seconds if limits.ocr_window_seconds > 0 else None
     version = request.get("ocr_version")
     ocr = TesseractOcr(
         str(request["tesseract"]),
@@ -106,6 +110,7 @@ def _extract(request: dict[str, object]) -> int:
             allowance,
             deadline,
             window,
+            hard_deadline,
         )
     except BudgetWaitError:
         document: dict[str, object] = {"wait": True}

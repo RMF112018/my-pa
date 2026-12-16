@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Final
 
@@ -36,6 +37,8 @@ import pypdfium2.raw as pdfium_c  # type: ignore[import-untyped]
 from my_pa.domain.project_documents.extraction import (
     EXTRACTORS,
     OCR_METHOD,
+    OCR_TILE_LIMIT,
+    OCR_TIME_LIMIT,
     BudgetWaitError,
     ExtractionLimits,
     ExtractionResult,
@@ -46,11 +49,18 @@ from my_pa.domain.project_documents.extraction import (
     Tile,
     UnitCollector,
     ocr_cost,
+    ocr_fits_child,
+    ocr_may_start,
     ocr_plan,
     page_ranges,
     partial_reason,
 )
-from my_pa.infrastructure.document_extraction.raster import pgm, recognize_raster, render_gray
+from my_pa.infrastructure.document_extraction.raster import (
+    PageUnfinishedError,
+    pgm,
+    recognize_raster,
+    render_gray,
+)
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
 from my_pa.infrastructure.document_extraction.tesseract import OcrFailedError
 
@@ -142,6 +152,7 @@ def _recognize_page(
     limits: ExtractionLimits,
     ocr: OcrEngine,
     scratch: ProtectedScratch,
+    may_start: Callable[[int], bool] | None = None,
 ) -> OcrPage:
     page = document[index]
     try:
@@ -154,7 +165,7 @@ def _recognize_page(
         if planned is None:
             raise ValueError("page_too_large")
         tiles = planned or tiles
-    return recognize_raster(columns, rows, pixels, tiles, ocr, scratch)
+    return recognize_raster(columns, rows, pixels, tiles, ocr, scratch, may_start)
 
 
 def extract_pdf(
@@ -165,10 +176,13 @@ def extract_pdf(
     scratch: ProtectedScratch,
     deadline: float | None = None,
     window: tuple[int, int] | None = None,
+    hard_deadline: float | None = None,
 ) -> ExtractionResult:
     """One captured PDF (module docstring); `deadline` is the pass's, in `time.monotonic`.
 
-    `window` (1-based, inclusive) extracts only those pages, resumably.
+    `window` (1-based, inclusive) extracts only those pages, resumably;
+    `hard_deadline` is the last moment any recognition may start (the child's
+    wall clock less one OCR timeout), checked before every tile.
     """
     if not has_pdf_magic(path):
         return ExtractionResult(JobStatus.FAILED, "content_type_mismatch")
@@ -183,7 +197,9 @@ def extract_pdf(
         if int(pdfium_c.FPDF_GetSecurityHandlerRevision(document.raw)) != -1:
             return ExtractionResult(JobStatus.UNSUPPORTED, "encrypted")
         if window is not None:
-            return _extract_window(document, window, limits, allowance, ocr, scratch, deadline)
+            return _extract_window(
+                document, window, limits, allowance, ocr, scratch, deadline, hard_deadline
+            )
         return _extract_whole(document, limits, allowance, ocr, scratch, deadline)
     finally:
         document.close()
@@ -317,8 +333,19 @@ def _extract_window(
     ocr: OcrEngine,
     scratch: ProtectedScratch,
     deadline: float | None,
+    hard_deadline: float | None = None,
 ) -> ExtractionResult:
-    """Pages `window` in order, stopping (never a gap) where a later pass must go on."""
+    """Pages `window` in order, stopping (never a gap) where a later pass must go on.
+
+    Only settled pages are counted: a page recognised but refused by the
+    document limits is neither inspected nor an OCR page of this window. A page
+    starts before the pass `deadline` (as any OCR page), and each of its
+    recognitions only while all those left could still start before the child's
+    `hard_deadline` (`ocr_may_start`), so a slow tile stops the window before the
+    child is killed and its settled pages are kept. A page that could never fit
+    a child (`ocr_fits_child`) or costs more OCR than a document may spend in a
+    pass is a settled gap, never retried for ever.
+    """
     total = len(document)
     first = max(1, window[0])
     last = min(window[1], total, limits.max_document_pages)
@@ -326,6 +353,8 @@ def _extract_window(
     last = first + granted - 1
     collector = UnitCollector(limits)
     failed: list[int] = []
+    slow: list[int] = []
+    costly: list[int] = []
     inspected = ocr_done = 0
     done = first - 1
     stopped: str | None = None
@@ -349,22 +378,44 @@ def _extract_window(
             failed.append(number)
             done = number
             continue
-        if not allowance.take_ocr(ocr_cost(plan[1], limits)):
+        cost = ocr_cost(plan[1], limits)
+        if cost > limits.max_document_ocr_pages:
+            costly.append(number)
+            done = number
+            continue
+        if not ocr_fits_child(cost, limits):
+            slow.append(number)
+            done = number
+            continue
+        if not allowance.take_ocr(cost):
             break
         try:
-            result = _recognize_page(document, index, *plan, limits, ocr, scratch)
+            result = _recognize_page(
+                document, index, *plan, limits, ocr, scratch, _may_start(hard_deadline, limits)
+            )
+        except PageUnfinishedError:
+            allowance.refund_ocr_pages(cost)
+            break
         except (ValueError, pdfium.PdfiumError, OcrFailedError):
             failed.append(number)
             done = number
             continue
-        ocr_done += 1
         if not collector.add(f"page {number}", result.text, OCR_METHOD, result.confidence):
             break
+        ocr_done += 1
         inspected += 1
         done = number
     # Pages granted but not settled are read again by the pass that settles them.
     allowance.refund_pages(last - done)
-    gaps = (f"pages {page_ranges(failed)}: ocr_failed",) if failed else ()
+    gaps = tuple(
+        f"pages {page_ranges(pages)}: {code}"
+        for pages, code in (
+            (failed, "ocr_failed"),
+            (slow, OCR_TIME_LIMIT),
+            (costly, OCR_TILE_LIMIT),
+        )
+        if pages
+    )
     partial = bool(gaps) or collector.truncated or done < last or stopped is not None
     reason = stopped or ("document_limit" if collector.truncated else None)
     return ExtractionResult(
@@ -379,3 +430,12 @@ def _extract_window(
         retry=stopped is not None,
         done_through=done,
     )
+
+
+def _may_start(
+    hard_deadline: float | None, limits: ExtractionLimits
+) -> Callable[[int], bool] | None:
+    """The per-recognition gate of one page against the child's wall clock."""
+    if hard_deadline is None:
+        return None
+    return lambda remaining: ocr_may_start(time.monotonic(), hard_deadline, remaining, limits)

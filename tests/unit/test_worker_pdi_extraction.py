@@ -118,7 +118,7 @@ def test_each_document_runs_in_a_bounded_child_process(tmp_path: Path) -> None:
     from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
 
     fields = Settings.model_fields
-    assert fields["pdi_extraction_document_seconds"].default == 120
+    assert fields["pdi_extraction_document_seconds"].default == 480
     assert fields["pdi_extraction_child_memory_mb"].default == 2048
     settings = Settings(
         database_url=DATABASE,

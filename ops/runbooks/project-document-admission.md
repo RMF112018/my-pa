@@ -507,6 +507,9 @@ What a pass does, under its own advisory lock (`my-pa-pdi-extraction`):
    OCR_TIMEOUT_SECONDS − 2 s` (or the pass deadline, if earlier): a slow scan
    ends `partial` with a retryable `pass_deadline` gap and keeps the pages it
    recognised. Settings refuse `DOCUMENT_SECONDS ≤ OCR_TIMEOUT_SECONDS + 2`.
+   A tiled page is gated on its tile count and every tile on the child's
+   clock (WP-PDI-20): a page that cannot finish is not started, so the window
+   keeps its settled pages and a later pass recognises it.
    On expiry the group (with any `tesseract`) is killed: `deferred`
    `extraction_timeout`; a memory, CPU or file-size kill is `resource_limit`;
    a child that cannot be started, and anything else that raises after the job
@@ -575,12 +578,12 @@ size, compression ratio), `xml_dtd_refused`, `content_type_mismatch`,
 | `MY_PA_PDI_EXTRACTION_MAX_SECONDS` | `120` | Wall clock; no file starts after it (one file may overrun to its own caps) |
 | `MY_PA_PDI_EXTRACTION_MAX_FILE_BYTES` | `268435456` | Larger files are `deferred` `exceeds_file_byte_limit` |
 | `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_PAGES` | `2000` | Per document (clamped to the pass cap); the rest is a `page_limit` gap |
-| `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_OCR_PAGES` | `50` | Per document (clamped); the rest is an `ocr_page_limit` gap |
+| `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_OCR_PAGES` | `50` | OCR units per document per pass (clamped; one unit per tile); a resumable document's other pages wait for a later pass, and a single page whose tiles cost more is an `ocr_tile_limit` gap |
 | `MY_PA_PDI_EXTRACTION_MAX_PASSAGES` | `5000` | Passages per document |
 | `MY_PA_PDI_EXTRACTION_MAX_PASSAGE_CHARS` | `20000` | 100..20000 (the CONTENT contract's limit) |
 | `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_CHARS` | `2000000` | Characters per document; beyond it `partial` `document_limit` |
 | `MY_PA_PDI_EXTRACTION_OCR_TIMEOUT_SECONDS` | `60` | Per OCR page |
-| `MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS` | `120` | Per document: its child process is killed after this (`extraction_timeout`, counted); must exceed `OCR_TIMEOUT_SECONDS` + 2 |
+| `MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS` | `480` | Per document (one page window): its child process is killed after this (`extraction_timeout`, counted); must exceed `OCR_TIMEOUT_SECONDS` + 2. A page of `n` OCR tiles starts only with `(n - 1) x OCR_TIMEOUT_SECONDS` to spare; at 480 s and the default limits every tiled page (at most 7 tiles) fits, and a page that could never fit is an `ocr_time_limit` gap |
 | `MY_PA_PDI_EXTRACTION_CHILD_MEMORY_MB` | `2048` | Per document: the child's `RLIMIT_AS` (Linux enforces it) |
 | `MY_PA_PDI_EXTRACTION_OCR_DPI` | `200` | Render resolution (lowered to stay under 40 MP) |
 | `MY_PA_PDI_EXTRACTION_MAX_PAGE_PIXELS` | `100000000` | Largest page raster OCR'd (as tiles); a larger image is a `page_too_large` gap, a larger PDF page is rendered smaller |

@@ -1270,8 +1270,12 @@ class Settings(StrictModel):
     #: `MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS`: one document's hard wall clock (its
     #: child process is killed on expiry: `extraction_timeout`, a counted failure).
     #: Must exceed the OCR timeout plus `CHILD_MARGIN_SECONDS`: no OCR page starts
-    #: later than that before the wall clock.
-    pdi_extraction_document_seconds: int = Field(default=120, ge=5, le=3600)
+    #: later than that before the wall clock. WP-PDI-20: a page tiled into `n`
+    #: recognitions starts only with `(n - 1)` more OCR timeouts to spare, so the
+    #: default (480) fits the 7 tiles of the largest page at the default limits
+    #: (6 x 60 s < 480 - 60 - 2); a page that could never fit is an
+    #: `ocr_time_limit` gap.
+    pdi_extraction_document_seconds: int = Field(default=480, ge=5, le=3600)
     #: `MY_PA_PDI_EXTRACTION_CHILD_MEMORY_MB`: one document's child process address
     #: space (`RLIMIT_AS`; enforced on Linux).
     pdi_extraction_child_memory_mb: int = Field(default=2048, ge=256, le=65_536)

@@ -112,11 +112,11 @@ from my_pa.domain.project_documents.extraction import (
     checkpoint_of,
     checkpoint_profile,
     due,
-    pending_pages,
     schedule,
     select_extractor,
     settled_through,
     stage,
+    unsettled_pages,
 )
 
 __all__ = [
@@ -232,6 +232,8 @@ class ExtractionStore(Protocol):
         source: CheckpointSource,
         checkpoint: PageCheckpoint,
         now: datetime,
+        *,
+        lease_until: datetime,
     ) -> bool: ...
 
     def drop_checkpoints(self, principal_id: str, key: JobKey) -> int: ...
@@ -373,7 +375,9 @@ class ProjectDocumentExtraction:
             "earlier_attempt_passages": earlier,
             # Paged documents still being extracted over passes (WP-PDI-20).
             "resumable_documents": len(resumable),
-            "pending_pages": sum(pending_pages(gaps) for gaps in resumable),
+            # Pages the staged passages do not yet hold: `pending`, or the legacy gap
+            # a job kept on its more complete legacy passages still lists.
+            "pending_pages": sum(unsettled_pages(gaps) for gaps in resumable),
             "libraries": libraries,
             "budgets": self.budgets(),
         }
@@ -603,7 +607,7 @@ class ProjectDocumentExtraction:
                 return
         try:
             self._started(
-                principal_id, candidate, allowance, report, read, deadline, started, finish
+                principal_id, candidate, allowance, report, read, deadline, started, finish, lease
             )
         except ScratchUnavailableError:
             finish(
@@ -632,6 +636,7 @@ class ProjectDocumentExtraction:
         deadline: float | None,
         started: datetime,
         finish: Callable[..., None],
+        lease: datetime,
     ) -> None:
         try:
             store = self._stores(candidate.workspace_id)
@@ -653,7 +658,13 @@ class ProjectDocumentExtraction:
                 try:
                     if candidate.extractor_id in PAGED_EXTRACTORS:
                         result, progressed = self._paged(
-                            principal_id, candidate, captured.path, allowance, report, deadline
+                            principal_id,
+                            candidate,
+                            captured.path,
+                            allowance,
+                            report,
+                            deadline,
+                            lease,
                         )
                     else:
                         result = self._extractors.extract(
@@ -692,18 +703,23 @@ class ProjectDocumentExtraction:
             reason = result.reason if status is JobStatus.PARTIAL else None
             if status is JobStatus.PARTIAL and reason is None:
                 reason = "document_limit"
-            if (
+            kept = (
                 paged
                 and candidate.has_content
                 and (result.inspected_units or 0) < (candidate.inspected_units or 0)
-            ):
+            )
+            if kept:
                 # Monotonic coverage: the staged passages inspected more; keep them
                 # until the checkpoints catch up (the result is recorded, not staged).
+                # The checkpoints are kept and the job stays due (a settled result
+                # with backoff), so resumption goes on past the legacy coverage.
                 report.counts["kept_more_complete_passages"] += 1
                 status, staged = JobStatus.PARTIAL, None
                 reason = reason or "document_limit"
+                if retry is None:
+                    retry = backoff(candidate.attempts + 1, started)
             finish(status, reason, next_attempt_at=retry, result=result, staged=staged)
-            if paged and not result.retry:
+            if paged and not result.retry and not kept:
                 # Settled: the staged passages hold everything the checkpoints did.
                 with self._sessions() as session:
                     session.drop_checkpoints(principal_id, _key(candidate))
@@ -742,6 +758,7 @@ class ProjectDocumentExtraction:
         allowance: PassAllowance,
         report: ExtractionReport,
         deadline: float | None,
+        lease: datetime,
     ) -> tuple[ExtractionResult, bool]:
         """A paged document resumed window by window; `(assembled result, progressed)`.
 
@@ -795,7 +812,7 @@ class ProjectDocumentExtraction:
                 if checkpoint is not None:
                     with self._sessions() as session:
                         if not session.save_checkpoint(
-                            principal_id, key, source, checkpoint, self._clock()
+                            principal_id, key, source, checkpoint, self._clock(), lease_until=lease
                         ):
                             raise _ClaimLostError
                     checkpoints.append(checkpoint)

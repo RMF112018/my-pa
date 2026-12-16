@@ -61,6 +61,8 @@ __all__ = [
     "MAX_TILES",
     "NO_EXTRACTOR",
     "OCR_METHOD",
+    "OCR_TILE_LIMIT",
+    "OCR_TIME_LIMIT",
     "PAGED_EXTRACTORS",
     "PAGES_PENDING",
     "PAGE_TOO_LARGE",
@@ -96,10 +98,13 @@ __all__ = [
     "checkpoint_of",
     "checkpoint_profile",
     "clean_text",
+    "contiguous",
     "decode_text",
     "due",
     "merge_tiles",
     "ocr_cost",
+    "ocr_fits_child",
+    "ocr_may_start",
     "ocr_plan",
     "page_ranges",
     "partial_reason",
@@ -110,6 +115,7 @@ __all__ = [
     "settled_through",
     "stage",
     "unit_page",
+    "unsettled_pages",
     "words_text",
 ]
 
@@ -306,9 +312,19 @@ class ExtractionLimits:
     #: Covers an Arch-E sheet (36 x 48 in, about 69 MP at 200 dpi) with margin.
     max_page_pixels: int = 100_000_000
     ocr_tile_pixels: int = 16_000_000
-    #: Pixels each tile reaches into its neighbour (the overlap band, about 0.6 in
-    #: at 200 dpi: a line of drawing text cut by one tile is whole in the other).
+    #: Pixels neighbouring tiles share (the overlap band, about 0.6 in at 200
+    #: dpi). A word cut by one tile's edge is whole in its neighbour only when it
+    #: reaches at most `ocr_tile_overlap // 2` pixels past their core boundary.
     ocr_tile_overlap: int = 128
+    #: The time bounds of OCR in an extraction child (WP-PDI-20; set by the
+    #: isolation adapter, `0` in process: unbounded). One recognition (a page or a
+    #: tile) takes at most `ocr_seconds`; a recognition may start at most
+    #: `ocr_window_seconds` after the child starts, or the child is killed. A page
+    #: of `n` recognitions therefore starts only with `(n - 1) * ocr_seconds` to
+    #: spare (`ocr_may_start`), and one that could never fit is a gap
+    #: (`ocr_time_limit`, `ocr_fits_child`).
+    ocr_seconds: int = 0
+    ocr_window_seconds: int = 0
     #: Archive (OOXML) bounds: entries, decompressed bytes in all and per part, ratio.
     max_archive_entries: int = 10_000
     max_archive_bytes: int = 512 * 1024 * 1024
@@ -487,6 +503,10 @@ def page_ranges(numbers: Iterable[int]) -> str:
 MAX_TILES: Final = 256
 #: A page or image over `max_page_pixels` (or one that cannot be tiled).
 PAGE_TOO_LARGE: Final = "page_too_large"
+#: A page whose recognitions could never finish in one extraction child.
+OCR_TIME_LIMIT: Final = "ocr_time_limit"
+#: A page whose recognitions cost more than one document may spend in a pass.
+OCR_TILE_LIMIT: Final = "ocr_tile_limit"
 
 
 @dataclass(frozen=True, slots=True)
@@ -495,9 +515,10 @@ class Tile:
 
     Both are half-open pixel rectangles of the page raster. Cores partition the
     page; an extent reaches `overlap // 2` pixels past each inner edge of its
-    core, so neighbours share an `overlap` band and a word cut by one tile's edge
-    is whole in the other. A word is kept by the one tile whose core holds the
-    centre of its box (`merge_tiles`).
+    core, so neighbours share an `overlap` band. A word cut by one tile's edge is
+    whole in the neighbour only if it reaches at most `overlap // 2` pixels past
+    their core boundary; a longer word is cut in both. A word is kept by the one
+    tile whose core holds the centre of its box (`merge_tiles`).
     """
 
     row: int
@@ -610,10 +631,31 @@ def ocr_plan(width: int, height: int, limits: ExtractionLimits) -> tuple[Tile, .
 def ocr_cost(tiles: Sequence[Tile], limits: ExtractionLimits) -> int:
     """The OCR allowance one page spends: one unit per recognition (each tile counts).
 
-    Never above the per-document cap, so a single sheet always fits a document's
-    first share of a pass and can never take a whole pass alone.
+    A page costing more than `max_document_ocr_pages` never fits a document's
+    share of a pass; the extractors make it an `ocr_tile_limit` gap.
     """
-    return max(1, min(len(tiles) or 1, max(1, limits.max_document_ocr_pages)))
+    return max(1, len(tiles))
+
+
+def ocr_fits_child(recognitions: int, limits: ExtractionLimits) -> bool:
+    """Whether a page of `recognitions` can ever finish in one extraction child."""
+    if limits.ocr_window_seconds <= 0:
+        return True
+    return (recognitions - 1) * limits.ocr_seconds < limits.ocr_window_seconds
+
+
+def ocr_may_start(
+    now: float, deadline: float | None, remaining: int, limits: ExtractionLimits
+) -> bool:
+    """Whether the next of `remaining` recognitions of a page may start before `deadline`.
+
+    Each recognition takes at most `ocr_seconds`, so the next one may start only
+    if the ones after it still could before `deadline` (the last moment one may
+    start). With `remaining == 1` this is the plain `now < deadline`.
+    """
+    if deadline is None:
+        return True
+    return now + (remaining - 1) * limits.ocr_seconds < deadline
 
 
 def words_text(words: Sequence[OcrWord]) -> str:
@@ -773,14 +815,30 @@ def checkpoint_of(result: ExtractionResult, first_page: int) -> PageCheckpoint |
     )
 
 
-def settled_through(checkpoints: Iterable[PageCheckpoint]) -> int:
-    """The last page settled contiguously from page 1 (0 when none)."""
-    last = 0
-    for checkpoint in sorted(checkpoints, key=lambda c: c.first_page):
-        if checkpoint.first_page > last + 1:
+def contiguous(checkpoints: Iterable[PageCheckpoint]) -> list[PageCheckpoint]:
+    """The chain of checkpoints from page 1, each starting where the last one ended.
+
+    The one definition of what is settled (`settled_through`, `assemble`). A
+    checkpoint that overlaps the chain (a stale writer's) is not part of it; the
+    next window starts after the chain and replaces nothing it holds.
+    """
+    by_first: dict[int, PageCheckpoint] = {}
+    for held in checkpoints:
+        by_first.setdefault(held.first_page, held)
+    chain: list[PageCheckpoint] = []
+    reached = 0
+    while (checkpoint := by_first.get(reached + 1)) is not None:
+        if checkpoint.last_page <= reached:
             break
-        last = max(last, checkpoint.last_page)
-    return last
+        chain.append(checkpoint)
+        reached = checkpoint.last_page
+    return chain
+
+
+def settled_through(checkpoints: Iterable[PageCheckpoint]) -> int:
+    """The last page settled contiguously from page 1 (0 when none; `contiguous`)."""
+    chain = contiguous(checkpoints)
+    return chain[-1].last_page if chain else 0
 
 
 def _pages_of(text: str) -> list[int]:
@@ -796,10 +854,23 @@ def _pages_of(text: str) -> list[int]:
 
 def pending_pages(gaps: Iterable[str]) -> int:
     """How many pages the gaps list as `pending` (a later pass extracts them)."""
+    return _pages_coded(gaps, {PENDING})
+
+
+def unsettled_pages(gaps: Iterable[str]) -> int:
+    """Pages a later pass still extracts: `pending`, or a pre-WP-PDI-20 resumable gap.
+
+    A job kept on its more complete legacy passages (`kept_more_complete_passages`)
+    still lists them by their legacy code (`pass_deadline`, ...).
+    """
+    return _pages_coded(gaps, {PENDING, *LEGACY_RESUMABLE})
+
+
+def _pages_coded(gaps: Iterable[str], codes: set[str]) -> int:
     count = 0
     for gap in gaps:
         found = _GAP.match(gap)
-        if found is not None and found.group(2) == PENDING:
+        if found is not None and found.group(2) in codes:
             count += len(_pages_of(found.group(1)))
     return count
 
@@ -822,13 +893,8 @@ def assemble(
     nothing pending the result is `staged` (`complete_for_profile`) or a settled
     `partial`.
     """
-    ordered: list[PageCheckpoint] = []
-    reached = 0
-    for checkpoint in sorted(checkpoints, key=lambda c: c.first_page):
-        if checkpoint.first_page != reached + 1:
-            break
-        ordered.append(checkpoint)
-        reached = checkpoint.last_page
+    ordered = contiguous(checkpoints)
+    reached = ordered[-1].last_page if ordered else 0
     units = tuple(
         unit
         for checkpoint in ordered

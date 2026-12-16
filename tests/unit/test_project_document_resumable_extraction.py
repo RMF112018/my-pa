@@ -51,6 +51,7 @@ from my_pa.domain.project_documents.extraction import (
     Unit,
     assemble,
     checkpoint_profile,
+    contiguous,
     merge_tiles,
     ocr_cost,
     ocr_plan,
@@ -58,11 +59,13 @@ from my_pa.domain.project_documents.extraction import (
     plan_tiles,
     schedule,
     settled_through,
+    unsettled_pages,
 )
 from my_pa.infrastructure.document_extraction import pdf as pdf_module
 from my_pa.infrastructure.document_extraction.extractors import NativeExtractors
 from my_pa.infrastructure.document_extraction.image_raster import image_pdf, render_image
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
+from my_pa.infrastructure.document_extraction.tesseract import OcrFailedError
 from tests.unit.test_project_document_extraction import png
 
 NOW: Final = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
@@ -185,10 +188,10 @@ def test_an_arch_e_sheet_at_the_defaults_is_tiled_and_a_larger_image_is_a_gap() 
     assert all(tile.pixels <= DEFAULTS.ocr_tile_pixels for tile in tiles)
     assert ocr_plan(2000, 2000, DEFAULTS) == ()
     assert ocr_plan(11_000, 10_000, DEFAULTS) is None
-    # Each tile is one unit of the OCR allowance, never more than a document's cap.
+    # Each tile is one unit of the OCR allowance: the true count, whatever the cap.
     assert ocr_cost(tiles, DEFAULTS) == len(tiles)
     assert ocr_cost((), DEFAULTS) == 1
-    assert ocr_cost(tiles, replace(DEFAULTS, max_document_ocr_pages=2)) == 2
+    assert ocr_cost(tiles, replace(DEFAULTS, max_document_ocr_pages=2)) == len(tiles)
 
 
 def test_tiles_merge_in_reading_order_and_the_overlap_band_is_kept_once() -> None:
@@ -591,8 +594,11 @@ class MemoryStore:
         source: CheckpointSource,
         checkpoint: PageCheckpoint,
         now: datetime,
+        *,
+        lease_until: datetime,
     ) -> bool:
-        if self.rows[key]["status"] != "extracting":
+        row = self.rows[key]
+        if row["status"] != "extracting" or row["lease_until"] != lease_until:
             return False
         self.saved.setdefault(key, {})[checkpoint.first_page] = (source, checkpoint)
         return True
@@ -872,3 +878,265 @@ def test_tiles_are_named_by_their_place() -> None:
     tile = Tile(0, 1, 90, 0, 200, 100, 100, 0, 200, 100)
     assert (tile.width, tile.height, tile.pixels) == (110, 100, 11_000)
     assert tile.owns(100, 0) and not tile.owns(99, 0)
+
+
+# --- review fixes: settled counts, tile timing, kept legacy coverage, contiguity ----------
+
+
+def test_a_window_truncated_by_the_document_limits_counts_only_its_settled_pages(
+    tmp_path: Path,
+) -> None:
+    """Page 3 is recognised but refused (two passages at most): not settled, not counted."""
+    path = tmp_path / "scan.pdf"
+    path.write_bytes(scanned_pdf(WIDTHS))
+    native = NativeExtractors(ocr=PageOcr(), scratch=ProtectedScratch(tmp_path / "s"))
+    limits = replace(DEFAULTS, max_passages=2)
+    result = native.extract(path, "pdf", limits, PassAllowance(100, 100), None, (1, 4))
+    assert (result.done_through, result.inspected_units, result.ocr_pages) == (2, 2, 2)
+    assert (result.status, result.reason) == (JobStatus.PARTIAL, "document_limit")
+    checkpoint = checkpoint_of_window(result, 1)
+    assert checkpoint.ocr_pages <= checkpoint.last_page - checkpoint.first_page + 1
+
+
+def checkpoint_of_window(result: Any, first: int) -> PageCheckpoint:  # noqa: ANN401
+    from my_pa.domain.project_documents.extraction import checkpoint_of
+
+    checkpoint = checkpoint_of(result, first)
+    assert checkpoint is not None
+    return checkpoint
+
+
+class SlowOcr:
+    """Each recognition takes `seconds` on the fake clock (or the next of `durations`)."""
+
+    def __init__(
+        self, clock: FakeMonotonic, seconds: float, durations: Sequence[float] = ()
+    ) -> None:
+        self.clock, self.seconds, self.durations = clock, seconds, list(durations)
+        self.calls = 0
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def version(self) -> str | None:
+        return "slow-ocr 1.0"
+
+    def recognize(self, image: Path, *, page: int | None = None) -> OcrPage:
+        self.calls += 1
+        self.clock.now += self.durations.pop(0) if self.durations else self.seconds
+        return OcrPage(f"SLOW {_pgm_size(image)[0]}", 80.0)
+
+
+#: Pages of `WIDTHS` at 200 dpi are about 0.9 MP: four tiles each at these limits.
+TILED: Final = replace(
+    DEFAULTS,
+    max_ocr_pixels=400_000,
+    ocr_tile_pixels=400_000,
+    max_page_pixels=2_000_000,
+    ocr_seconds=10,
+    ocr_window_seconds=100,
+)
+
+
+def _tiled_window(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ocr_factory: Any,  # noqa: ANN401
+    limits: ExtractionLimits,
+    hard_after: float | None,
+) -> tuple[Any, Any, PassAllowance]:
+    clock = FakeMonotonic()
+    monkeypatch.setattr(pdf_module, "time", SimpleNamespace(monotonic=clock.monotonic))
+    path = tmp_path / "scan.pdf"
+    path.write_bytes(scanned_pdf(WIDTHS[:3]))
+    ocr = ocr_factory(clock)
+    native = NativeExtractors(ocr=ocr, scratch=ProtectedScratch(tmp_path / "s"))
+    allowance = PassAllowance(100, 100)
+    hard = None if hard_after is None else clock.now + hard_after
+    result = native.extract(path, "pdf", limits, allowance, None, (1, 3), hard)
+    return result, ocr, allowance
+
+
+def test_a_slow_tile_stops_the_window_before_the_child_clock_and_keeps_settled_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Page 2's first tile takes 45 s: three more could not start in time, so it stops."""
+    result, ocr, allowance = _tiled_window(
+        tmp_path,
+        monkeypatch,
+        lambda clock: SlowOcr(clock, 10, durations=[10, 10, 10, 10, 45]),
+        TILED,
+        hard_after=100,
+    )
+    assert ocr.calls == 5  # page 1's four tiles, then page 2's first only
+    assert (result.done_through, result.gaps, result.ocr_pages) == (1, (), 1)
+    assert [unit.locator for unit in result.units] == ["page 1"]
+    assert allowance.used_ocr_pages == 4  # page 2's units are given back
+
+
+def test_a_page_starts_only_with_time_for_all_its_tiles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """45 s of start window: page 1 (4 tiles, 3 x 10 s to spare) runs; page 2 does not.
+
+    At 40 s one recognition could still start, but not all four of page 2's.
+    """
+    result, ocr, _allowance = _tiled_window(
+        tmp_path, monkeypatch, lambda clock: SlowOcr(clock, 10), TILED, hard_after=45
+    )
+    assert ocr.calls == 4
+    assert (result.done_through, result.gaps) == (1, ())
+
+
+def test_a_page_that_never_fits_a_child_is_a_settled_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    limits = replace(TILED, ocr_window_seconds=30)  # 3 x 10 s to spare is not < 30
+    result, ocr, _allowance = _tiled_window(
+        tmp_path, monkeypatch, lambda clock: SlowOcr(clock, 10), limits, hard_after=30
+    )
+    assert ocr.calls == 0
+    assert (result.done_through, result.gaps) == (3, ("pages 1-3: ocr_time_limit",))
+    assert (result.status, result.reason, result.retry) == (
+        JobStatus.PARTIAL,
+        "ocr_time_limit",
+        False,
+    )
+
+
+def test_a_page_costing_more_than_a_document_may_spend_is_a_settled_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    limits = replace(TILED, max_document_ocr_pages=3)  # four tiles a page
+    result, ocr, _allowance = _tiled_window(
+        tmp_path, monkeypatch, lambda clock: SlowOcr(clock, 10), limits, hard_after=None
+    )
+    assert ocr.calls == 0
+    assert (result.done_through, result.gaps) == (3, ("pages 1-3: ocr_tile_limit",))
+
+
+def test_contiguity_is_one_definition_for_resume_and_assembly() -> None:
+    """A stale writer's overlapping range never makes the job look further than it is."""
+    stale = [_checkpoint(1, 10, 50), _checkpoint(11, 35, 50), _checkpoint(26, 50, 50)]
+    assert [c.first_page for c in contiguous(stale)] == [1, 11]
+    assert settled_through(stale) == 35
+    assembled = assemble(stale, total=50, limits=DEFAULTS)
+    assert assembled.gaps == ("pages 36-50: pending",)
+    assert assembled.done_through == settled_through(stale)
+    done = assemble([*stale, _checkpoint(36, 50, 50)], total=50, limits=DEFAULTS)
+    assert (done.status, done.gaps) == (JobStatus.STAGED, ())
+    assert [unit.locator for unit in done.units] == [f"page {n}" for n in range(1, 51)]
+
+
+def test_a_stale_writer_cannot_add_a_checkpoint(passes: Passes) -> None:
+    key = passes.add("A/scan.pdf", scanned_pdf(WIDTHS))
+    passes.run(**THREE_PAGES)
+    row = passes.store.rows[key]
+    row.update(status="extracting", lease_until=NOW + timedelta(hours=2))
+    source, checkpoint = passes.store.checkpoints(PRINCIPAL, key)[0]
+    late = replace(checkpoint, first_page=4, last_page=4)
+    assert not passes.store.save_checkpoint(
+        PRINCIPAL, key, source, late, NOW, lease_until=NOW + timedelta(hours=1)
+    )
+    assert passes.store.save_checkpoint(
+        PRINCIPAL, key, source, late, NOW, lease_until=NOW + timedelta(hours=2)
+    )
+
+
+class FailingOcr(PageOcr):
+    """Fails the pages whose raster width is listed (a transient engine failure)."""
+
+    def __init__(self, failing: set[int]) -> None:
+        super().__init__()
+        self.failing = failing
+
+    def recognize(self, image: Path, *, page: int | None = None) -> OcrPage:
+        if _pgm_size(image)[0] in self.failing:
+            raise OcrFailedError("ocr_timeout")
+        return super().recognize(image, page=page)
+
+
+def _legacy(passes: Passes, inspected: int, gaps: list[str]) -> tuple[JobKey, list[Any]]:
+    data = scanned_pdf(WIDTHS)
+    key = passes.add("A/scan.pdf", data)
+    passes.store.insert_jobs(PRINCIPAL, [NewJob(key, len(data), JobStatus.ELIGIBLE, None)], NOW)
+    legacy = [(f"page {n}", "LEGACY") for n in range(1, inspected + 1)]
+    passes.store.rows[key].update(
+        status="partial",
+        reason="pass_deadline",
+        passages=legacy,
+        inspected_units=inspected,
+        gaps=gaps,
+    )
+    return key, legacy
+
+
+def test_kept_legacy_coverage_keeps_its_checkpoints_and_stays_due(passes: Passes) -> None:
+    """A settled result inspecting fewer pages than the legacy partial: kept, still due."""
+    key, legacy = _legacy(passes, 5, ["pages 6-7: pass_deadline"])
+    widths = [int(width * 200 / 72) + 1 for width in WIDTHS[1:5]]
+    passes.ocr = FailingOcr({*widths, *(w - 1 for w in widths)})
+    counts = passes.run(max_seconds=100.0, checkpoint_pages=25)
+    row = passes.store.rows[key]
+    assert counts["kept_more_complete_passages"] == 1
+    assert (row["status"], row["passages"]) == ("partial", legacy)
+    assert row["next_attempt_at"] is not None and row["next_attempt_at"] > NOW
+    assert sorted(passes.store.saved[key]) == [1]  # the checkpoints are kept
+    # Due again once its backoff has passed: resumed from the checkpoints.
+    passes.now = row["next_attempt_at"]
+    passes.ocr = PageOcr(passes.clock)
+    counts = passes.run(max_seconds=100.0, checkpoint_pages=25)
+    assert counts["due"] == 1
+
+
+def test_status_counts_the_pages_a_kept_legacy_partial_still_lacks(passes: Passes) -> None:
+    key, _legacy_passages = _legacy(passes, 5, ["pages 6-7: pass_deadline"])
+    passes.run(**THREE_PAGES)
+    assert passes.store.rows[key]["reason"] == "pages_pending"
+    status = passes.service(**THREE_PAGES).status(PRINCIPAL)
+    assert (status["resumable_documents"], status["pending_pages"]) == (1, 2)
+    assert unsettled_pages(["pages 6-7: pass_deadline", "pages 9: pending"]) == 3
+
+
+def test_an_image_refused_by_the_document_limits_is_not_counted(tmp_path: Path) -> None:
+    """The collector is already full: the image is recognised but not settled."""
+    path = tmp_path / "scan.png"
+    path.write_bytes(gray_png(40, 30))
+    ocr = SlowOcr(FakeMonotonic(), 1)
+    ocr.recognize = lambda image, *, page=None: OcrPage("SYNTHETIC IMAGE", 90.0)  # type: ignore[method-assign]
+    native = NativeExtractors(ocr=ocr, scratch=ProtectedScratch(tmp_path / "s"))
+    limits = replace(DEFAULTS, max_document_chars=0)
+    result = native.extract(path, "image", limits, PassAllowance(10, 10), None, (1, 1))
+    assert (result.done_through, result.inspected_units, result.ocr_pages) == (0, 0, 0)
+
+
+def test_the_child_is_told_its_ocr_time_bounds(tmp_path: Path) -> None:
+    """The isolation adapter puts one recognition's bound and the start window in the limits."""
+    import json
+
+    from my_pa.infrastructure.document_extraction.isolated import ChildLimits, IsolatedExtractors
+    from my_pa.infrastructure.document_extraction.tesseract import TesseractOcr
+
+    scratch = ProtectedScratch(tmp_path / "s")
+    scratch.prepare()
+    isolated = IsolatedExtractors(
+        ocr=TesseractOcr("definitely-not-a-real-ocr-binary", timeout_seconds=60.0),
+        tesseract="definitely-not-a-real-ocr-binary",
+        ocr_timeout_seconds=60.0,
+        scratch=scratch,
+        child=ChildLimits(seconds=480.0),
+    )
+    sent: list[dict[str, Any]] = []
+
+    def spawn(request: bytes) -> str:
+        sent.append(json.loads(request))
+        return "extraction_timeout"
+
+    isolated._spawn = spawn  # type: ignore[method-assign]
+    path = tmp_path / "scan.pdf"
+    path.write_bytes(scanned_pdf(WIDTHS[:1]))
+    isolated.extract(path, "pdf", DEFAULTS, PassAllowance(10, 10), None, (1, 1))
+    (request,) = sent
+    assert (request["limits"]["ocr_seconds"], request["limits"]["ocr_window_seconds"]) == (60, 418)

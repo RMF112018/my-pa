@@ -142,7 +142,7 @@ from my_pa.domain.project_documents.content_writer import (
     validate_generation,
 )
 from my_pa.domain.project_documents.contract import ContractError, PublicationKind, Registry
-from my_pa.domain.project_documents.extraction import pending_pages
+from my_pa.domain.project_documents.extraction import pending_pages, unsettled_pages
 from my_pa.domain.source.registry import issue_identifier
 
 __all__ = [
@@ -1816,7 +1816,7 @@ def _put_immutable(store: FileWorkspaceStore, path: str, data: bytes) -> None:
 
 def _resumable(candidates: Sequence[Candidate]) -> dict[str, int]:
     """Eligible items still being extracted over passes, and their pending pages."""
-    pending = [pending_pages(candidate.gaps) for candidate in candidates]
+    pending = [unsettled_pages(candidate.gaps) for candidate in candidates]
     return {
         "resumable_documents": sum(1 for count in pending if count),
         "pending_pages": sum(pending),

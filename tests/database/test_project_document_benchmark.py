@@ -311,6 +311,9 @@ def test_a_v1_key_still_yields_the_byte_identical_v1_report(scene: Scene) -> Non
 
     Only the served publication ids (random per synthetic corpus) are replaced by
     placeholders of their kind; everything else, including sizes, is the same bytes.
+    WP-PDI-16 regenerated the golden once: the additive passage-hit fields (`role`,
+    `revision_state`, `ranking`, ...) change only `response_chars` and `tokens`;
+    every other byte (recall, gates, verdicts) is the WP-PDI-14 base's.
     """
     _corpus(scene)
     key = load_key(EXPECTATIONS.read_bytes())

@@ -1,0 +1,168 @@
+{
+  "schema": "pdi-benchmark-expectations-v2",
+  "corpus": {
+    "label": "synthetic retrieval-quality corpus (WP-PDI-16)",
+    "frozen_at": "2026-12-14T00:00:00Z",
+    "verified_by": "synthetic",
+    "publications": {}
+  },
+  "cases": [
+    {
+      "case_id": "lexicon-sheet-number-spelling",
+      "category": "electrical_leveling_workbook_pdf",
+      "surface": "content_search",
+      "query": "E-101 feeder",
+      "modes": [
+        "lexical",
+        "hybrid"
+      ],
+      "expected": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "L-1",
+          "source_etag": "etag-l1",
+          "locator": "page:1"
+        }
+      ]
+    },
+    {
+      "case_id": "lexicon-csi-section-spelling",
+      "category": "exterior_mockup_requirements",
+      "surface": "content_search",
+      "query": "03 30 00 curing",
+      "modes": [
+        "lexical"
+      ],
+      "expected": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "L-2",
+          "source_etag": "etag-l2",
+          "locator": "page:1"
+        }
+      ]
+    },
+    {
+      "case_id": "lexicon-synonym",
+      "category": "excavation_dewatering_recommendation",
+      "surface": "content_search",
+      "query": "geotech bearing",
+      "modes": [
+        "lexical"
+      ],
+      "expected": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "L-3",
+          "source_etag": "etag-l3",
+          "locator": "page:1"
+        }
+      ]
+    },
+    {
+      "case_id": "lexicon-numbered-document",
+      "category": "meeting_prep_cross_source",
+      "surface": "content_search",
+      "query": "RFI 7 footing",
+      "modes": [
+        "lexical"
+      ],
+      "expected": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "L-4",
+          "source_etag": "etag-l4",
+          "locator": "page:1"
+        }
+      ]
+    },
+    {
+      "case_id": "role-report-among-logs",
+      "category": "excavation_dewatering_recommendation",
+      "surface": "content_search",
+      "query": "dewatering report",
+      "modes": [
+        "lexical",
+        "hybrid"
+      ],
+      "expected": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "RL-1",
+          "source_etag": "etag-rl1",
+          "locator": "page:1"
+        }
+      ]
+    },
+    {
+      "case_id": "revision-current-first",
+      "category": "gmp_ve_revisions_duplicates",
+      "surface": "content_search",
+      "query": "grading drainage",
+      "modes": [
+        "lexical"
+      ],
+      "expected": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "RV-3",
+          "source_etag": "etag-rv3",
+          "locator": "page:1"
+        }
+      ]
+    },
+    {
+      "case_id": "best-passage-per-document",
+      "category": "permit_schedule_constraint",
+      "surface": "content_search",
+      "query": "pump control",
+      "modes": [
+        "lexical",
+        "hybrid"
+      ],
+      "expected": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "LC-1",
+          "source_etag": "etag-lc1",
+          "locator": "page:3"
+        },
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "N-01",
+          "source_etag": "etag-n01",
+          "locator": "page:1"
+        },
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "N-02",
+          "source_etag": "etag-n02",
+          "locator": "page:1"
+        },
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "N-03",
+          "source_etag": "etag-n03",
+          "locator": "page:1"
+        }
+      ]
+    },
+    {
+      "case_id": "bid-leveling-by-role",
+      "category": "bid_leveling_revised_proposal",
+      "surface": "content_search",
+      "query": "roofing leveling",
+      "modes": [
+        "lexical"
+      ],
+      "expected": [
+        {
+          "drive_id": "b!synthetic-team-drive",
+          "item_id": "BL-1",
+          "source_etag": "etag-bl1",
+          "locator": "sheet:Summary"
+        }
+      ]
+    }
+  ]
+}

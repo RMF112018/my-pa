@@ -27,7 +27,7 @@ import heapq
 import operator
 import typing
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Final
 
 from sqlalchemy import (
@@ -36,6 +36,7 @@ from sqlalchemy import (
     ColumnElement,
     Select,
     Table,
+    Text,
     and_,
     case,
     cast,
@@ -45,8 +46,11 @@ from sqlalchemy import (
     literal_column,
     or_,
     select,
+    true,
     tuple_,
+    values,
 )
+from sqlalchemy import column as sql_column
 from sqlalchemy.engine import Connection, Row
 
 from my_pa.contracts.ports import ProjectDocumentReadRepository
@@ -113,6 +117,8 @@ from my_pa.infrastructure.persistence.project_documents import (
     states,
 )
 from my_pa.infrastructure.persistence.tables import (
+    PROJECT_DOCUMENT_FAMILY_LEAD_KEY,
+    PROJECT_DOCUMENT_FOLDER_KEY,
     embedding_chunks,
     project_document_classification_jobs,
     project_document_content_writer_states,
@@ -169,12 +175,34 @@ def _matched_passages(principal_id: str, project_id: str, query: ParsedQuery) ->
     )
 
 
+def _form_query(form: Sequence[str]) -> ColumnElement[Any]:
+    if len(form) > 1:
+        return func.phraseto_tsquery(_SIMPLE, " ".join(form))
+    return func.plainto_tsquery(_SIMPLE, form[0])
+
+
+def _forms_query(forms: Sequence[Sequence[str]]) -> ColumnElement[Any]:
+    """Any of `forms` (OR)."""
+    expression: ColumnElement[Any] = _form_query(forms[0])
+    for form in forms[1:]:
+        expression = expression.op("||")(_form_query(form))
+    return expression
+
+
 def _group_query(group: QueryGroup) -> ColumnElement[Any]:
-    if len(group.tokens) > 1:
-        return func.phraseto_tsquery(_SIMPLE, group.phrase)
-    expression: ColumnElement[Any] = func.plainto_tsquery(_SIMPLE, group.tokens[0])
-    for alternate in group.alternates:
-        expression = expression.op("||")(func.plainto_tsquery(_SIMPLE, alternate))
+    """One group: its own form OR each alternate (WP-PDI-16: lexicon phrases too).
+
+    Alternatives are OR'd inside the group only; groups are combined by the
+    caller (AND for the filter), so expansion never widens a query past its
+    groups. A merged group (`QueryGroup.parts`, cc1 F11) also matches the AND
+    of its parts, the unexpanded query's own conjuncts.
+    """
+    expression = _forms_query(group.forms)
+    if group.parts:
+        together = _forms_query(group.parts[0])
+        for part in group.parts[1:]:
+            together = together.op("&&")(_forms_query(part))
+        expression = together.op("||")(expression)
     return expression
 
 
@@ -251,7 +279,22 @@ def _phrase_within_a_field(query: ParsedQuery) -> list[ColumnElement[bool]]:
     """
     conditions: list[ColumnElement[bool]] = []
     for group in query.required:
-        if len(group.tokens) > 1:
+        if group.parts:
+            # A merged group: its forms within one field, or each part (a
+            # phrase part within one field) as the unexpanded query had it.
+            forms = _forms_query(group.forms)
+            each = [
+                or_(*(vector.op("@@")(_forms_query(part)) for vector in _field_vectors()))
+                for part in group.parts
+                if any(len(form) > 1 for form in part)
+            ]
+            conditions.append(
+                or_(
+                    *(vector.op("@@")(forms) for vector in _field_vectors()),
+                    and_(true(), *each),
+                )
+            )
+        elif len(group.tokens) > 1:
             phrase = _group_query(group)
             conditions.append(or_(*(vector.op("@@")(phrase) for vector in _field_vectors())))
     return conditions
@@ -534,17 +577,214 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
         return found
 
     def current_item_versions(
-        self, principal_id: str, project_id: str
+        self,
+        principal_id: str,
+        project_id: str,
+        keys: Sequence[tuple[str, str]] | None = None,
     ) -> list[tuple[str, str, str, str]]:
-        statement = (
-            select(
+        if keys is not None and not keys:
+            return []
+        found: list[tuple[str, str, str, str]] = []
+        listed = [None] if keys is None else sorted(set(keys))
+        for start in range(0, len(listed), 500):
+            statement = select(
                 current.c.drive_id, current.c.item_id, current.c.source_etag, current.c.tree_path
+            ).where(*self._current_guard(principal_id, project_id))
+            if keys is not None:
+                batch = [key for key in listed[start : start + 500] if key is not None]
+                statement = statement.where(
+                    tuple_(current.c.drive_id, current.c.item_id).in_(
+                        [tuple_(literal(d), literal(i)) for d, i in batch]
+                    )
+                )
+            found.extend(
+                (row.drive_id, row.item_id, row.source_etag, row.tree_path)
+                for row in self._connection.execute(
+                    statement.order_by(current.c.drive_id, current.c.item_id)
+                )
             )
-            .where(*self._current_guard(principal_id, project_id))
-            .order_by(current.c.drive_id, current.c.item_id)
+        return found
+
+    def current_item_count(self, principal_id: str, project_id: str) -> int:
+        """WP-PDI-16 (N6): how many current items the guard serves (one count)."""
+        return int(
+            self._connection.execute(
+                select(func.count())
+                .select_from(current)
+                .where(*self._current_guard(principal_id, project_id))
+            ).scalar_one()
+        )
+
+    def version_paths(
+        self, principal_id: str, project_id: str, refs: Sequence[tuple[str, str, str]]
+    ) -> dict[tuple[str, str, str], str]:
+        """WP-PDI-16 (N3): each version's own tree path (its newest observation)."""
+        listed = sorted(set(refs))
+        found: dict[tuple[str, str, str], str] = {}
+        o, a = observations, admissions
+        for start in range(0, len(listed), 500):
+            batch = listed[start : start + 500]
+            statement = (
+                select(o.c.drive_id, o.c.item_id, o.c.source_etag, o.c.tree_path)
+                .select_from(
+                    o.join(
+                        a,
+                        and_(
+                            matching_partition_criterion(o, a),
+                            a.c.project_id == o.c.project_id,
+                            a.c.admission_id == o.c.admission_id,
+                        ),
+                    )
+                )
+                .where(
+                    self._mine(o, principal_id, project_id),
+                    tuple_(o.c.drive_id, o.c.item_id, o.c.source_etag).in_(
+                        [tuple_(literal(d), literal(i), literal(e)) for d, i, e in batch]
+                    ),
+                )
+                .order_by(
+                    o.c.drive_id,
+                    o.c.item_id,
+                    o.c.source_etag,
+                    a.c.source_observed_utc.desc(),
+                    a.c.admission_id.desc(),
+                )
+                .distinct(o.c.drive_id, o.c.item_id, o.c.source_etag)
+            )
+            for row in self._connection.execute(statement):
+                found[(row.drive_id, row.item_id, row.source_etag)] = row.tree_path
+        return found
+
+    def opening_texts(
+        self, principal_id: str, project_id: str, version_keys: Sequence[str], chars: int
+    ) -> dict[str, str]:
+        """WP-PDI-16 cc1 (F7): each version's first passage (lowest ordinal), its
+        first `chars` characters: the document's opening, whichever passage a
+        query found."""
+        listed = sorted(set(version_keys))
+        found: dict[str, str] = {}
+        for start in range(0, len(listed), 500):
+            batch = listed[start : start + 500]
+            statement = (
+                select(passages.c.version_key, func.left(passages.c.text, chars).label("text"))
+                .where(
+                    self._mine(passages, principal_id, project_id),
+                    passages.c.version_key.in_(batch),
+                )
+                .order_by(passages.c.version_key, passages.c.ordinal)
+                .distinct(passages.c.version_key)
+            )
+            for row in self._connection.execute(statement):
+                found[row.version_key] = row.text
+        return found
+
+    def folder_siblings(
+        self,
+        principal_id: str,
+        project_id: str,
+        families: Sequence[tuple[str, str, str]],
+        limit: int,
+        after: Mapping[tuple[str, str], str] | None = None,
+    ) -> list[tuple[str, str, str, str, str]]:
+        """WP-PDI-16: guarded current files of `(drive, folder, family lead)` keys.
+
+        The files directly in each folder whose name carries one of the folder's
+        leads (`revisions.family_lead`): a superset of the wanted revision
+        families, read through `project_document_current_by_family` (cc2 RR-1),
+        so the cost follows the families, not the folder or the project. At most
+        `limit` rows *per folder*, in item order after `after[(drive, folder)]`
+        (a caller pages a folder that filled its `limit`):
+        `(drive, item, eTag, name, tree path)`. For revision families only.
+        """
+        keys = sorted(set(families))
+        if not keys or limit < 1:
+            return []
+        start = after or {}
+        head = (
+            select(heads.c.active_admission_id)
+            .where(
+                self._mine(heads, principal_id, project_id),
+                heads.c.kind == PublicationKind.INDEX.value,
+            )
+            .scalar_subquery()
+        )
+        wanted = (
+            values(
+                sql_column("drive_id", Text),
+                sql_column("folder", Text),
+                sql_column("lead", Text),
+                sql_column("after", Text),
+                name="pdi_family_keys",
+            )
+            .data(
+                [
+                    (drive, folder, lead, start.get((drive, folder), ""))
+                    for drive, folder, lead in keys
+                ]
+            )
+            .alias("pdi_family_keys")
+        )
+        # The index holds digests (cc3 C2-2). A digest collision could only add
+        # rows: the caller recomputes each row's folder and family from its path
+        # and name (`revisions.family_key`), so no value recheck is needed.
+        folder_key: ColumnElement[str] = literal_column(PROJECT_DOCUMENT_FOLDER_KEY, Text)
+        lead_key: ColumnElement[str] = literal_column(PROJECT_DOCUMENT_FAMILY_LEAD_KEY, Text)
+        # The keys' current rows first (one index seek per key, materialized),
+        # then the guard (`_current_guard`'s live and withheld checks) on those
+        # rows only: the guard's correlated checks never multiply over the project.
+        listed_rows = (
+            select(current, wanted.c.folder)
+            .select_from(
+                current.join(
+                    wanted,
+                    and_(
+                        current.c.drive_id == wanted.c.drive_id,
+                        folder_key == func.md5(wanted.c.folder),
+                        lead_key == func.md5(wanted.c.lead),
+                        current.c.item_id > wanted.c.after,
+                    ),
+                )
+            )
+            .where(
+                self._mine(current, principal_id, project_id),
+                current.c.index_admission_id == head,
+            )
+            .cte("pdi_folder_rows")
+            .prefix_with("MATERIALIZED")
+        )
+        rows = typing.cast(Table, listed_rows)
+        live = (
+            select(items.c.item_id)
+            .where(
+                matching_partition_criterion(items, rows),
+                items.c.project_id == rows.c.project_id,
+                items.c.drive_id == rows.c.drive_id,
+                items.c.item_id == rows.c.item_id,
+                items.c.presence == Presence.CURRENT.value,
+            )
+            .exists()
+        )
+        numbered = (
+            select(
+                rows.c.drive_id,
+                rows.c.item_id,
+                rows.c.source_etag,
+                rows.c.item_name,
+                rows.c.tree_path,
+                func.row_number()
+                .over(partition_by=(rows.c.drive_id, rows.c.folder), order_by=rows.c.item_id)
+                .label("position"),
+            )
+            .where(live, ~self._withheld(rows))
+            .subquery()
+        )
+        statement = (
+            select(numbered)
+            .where(numbered.c.position <= limit)
+            .order_by(numbered.c.drive_id, numbered.c.item_id)
         )
         return [
-            (row.drive_id, row.item_id, row.source_etag, row.tree_path)
+            (row.drive_id, row.item_id, row.source_etag, row.item_name, row.tree_path)
             for row in self._connection.execute(statement)
         ]
 
@@ -591,6 +831,8 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
                     ob.c.source_web_url,
                 ).label("item_web_url"),
                 self._version_observation(ob, "item_name").label("item_name"),
+                self._version_observation(ob, "tree_path").label("item_tree_path"),
+                literal_column("NULL").label("item_doc_type"),
                 literal_column("NULL").label("index_head"),
                 false().label("selected"),
             )
@@ -604,18 +846,6 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
             )
             if base is None:
                 return []
-            cc = content_current
-            same = (
-                matching_partition_criterion(current, cc),
-                current.c.project_id == cc.c.project_id,
-                current.c.drive_id == cc.c.drive_id,
-                current.c.item_id == cc.c.item_id,
-                current.c.source_etag == cc.c.source_etag,
-            )
-            base = base.add_columns(
-                select(current.c.item_name).where(*same).scalar_subquery().label("item_name"),
-                select(current.c.web_url).where(*same).scalar_subquery().label("item_web_url"),
-            )
         inner = (
             base.add_columns(matched.c.score)
             .where(
@@ -643,7 +873,7 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
                     ),
                 )
             )
-        statement = (
+        ranked = (
             select(inner)
             .where(*conditions)
             .order_by(
@@ -655,6 +885,32 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
             )
             .limit(limit)
         )
+        if historical:
+            statement = ranked
+        else:
+            # The current file's name, URL, path and enrichment doc type for the
+            # `limit` ranked rows only (cc1 F3): looked up after the limit, not
+            # for every matched passage before the sort.
+            page = ranked.subquery()
+            same = (
+                self._mine(current, principal_id, project_id),
+                current.c.drive_id == page.c.drive_id,
+                current.c.item_id == page.c.item_id,
+                current.c.source_etag == page.c.source_etag,
+            )
+            statement = select(
+                page,
+                select(current.c.item_name).where(*same).scalar_subquery().label("item_name"),
+                select(current.c.web_url).where(*same).scalar_subquery().label("item_web_url"),
+                select(current.c.tree_path).where(*same).scalar_subquery().label("item_tree_path"),
+                select(current.c.doc_type).where(*same).scalar_subquery().label("item_doc_type"),
+            ).order_by(
+                page.c.score.desc(),
+                page.c.drive_id,
+                page.c.item_id,
+                page.c.version_key,
+                page.c.ordinal,
+            )
         return [
             PassageHit(
                 score=int(row.score),
@@ -681,6 +937,8 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
                 content_publication_id=row.content_publication_id,
                 index_publication_id=row.index_head,
                 historical=historical,
+                tree_path=row.item_tree_path,
+                doc_type=row.item_doc_type,
             )
             for row in self._connection.execute(statement)
         ]
@@ -738,6 +996,8 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
         base = base.add_columns(
             select(current.c.item_name).where(*same).scalar_subquery().label("item_name"),
             select(current.c.web_url).where(*same).scalar_subquery().label("item_web_url"),
+            select(current.c.tree_path).where(*same).scalar_subquery().label("item_tree_path"),
+            select(current.c.doc_type).where(*same).scalar_subquery().label("item_doc_type"),
         )
         if must_match is not None:
             base = base.where(vector.op("@@")(_filter_query(must_match)))
@@ -1486,13 +1746,17 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
         library: str | None,
         modified_from: str | None,
         modified_to: str | None,
+        keys: Sequence[tuple[str, str]] | None = None,
     ) -> dict[str, int]:
         """Event counts per kind, aggregated in SQL (the PDI-1 diff's rules, restated).
 
         `tests/database/test_project_document_reads.py` proves these equal the
-        events every page of the diff emits.
+        events every page of the diff emits. With `keys` (WP-PDI-16, R4) only
+        those (drive, item) keys are counted.
         """
-        joined, (before, after), conditions, _, _ = self._generation_pair(
+        if keys is not None and not keys:
+            return {}
+        joined, (before, after), conditions, drive, item = self._generation_pair(
             principal_id,
             project_id,
             from_admission_id,
@@ -1505,6 +1769,12 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
         was = func.coalesce(before.c.match_status == LIVE, false())
         now = func.coalesce(after.c.match_status == LIVE, false())
         both = and_(was, now)
+        if keys is not None:
+            conditions.append(
+                tuple_(drive, item).in_(
+                    [tuple_(literal(d), literal(i)) for d, i in sorted(set(keys))]
+                )
+            )
         rules: dict[ChangeKind, ColumnElement[bool]] = {
             ChangeKind.ADDED: and_(now, ~was),
             ChangeKind.NOT_OBSERVED: and_(was, ~now),
@@ -1634,4 +1904,6 @@ def _current_passage_hit(row: Row[Any]) -> PassageHit:
         content_publication_id=row.content_publication_id,
         index_publication_id=row.index_head,
         historical=False,
+        tree_path=getattr(row, "item_tree_path", None),
+        doc_type=getattr(row, "item_doc_type", None),
     )

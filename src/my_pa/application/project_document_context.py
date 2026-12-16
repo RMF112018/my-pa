@@ -615,6 +615,9 @@ def _hit_ref(hit: Mapping[str, object], project_id: str) -> dict[str, object]:
         "index_publication_id": hit.get("index_publication_id"),
         "authority": hit.get("authority"),
         "association": hit.get("association"),
+        # WP-PDI-16: the document's role and revision state (additive).
+        "role": hit.get("role"),
+        "revision_state": hit.get("revision_state"),
     }
 
 

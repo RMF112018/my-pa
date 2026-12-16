@@ -1931,7 +1931,9 @@ only through those reads (`tests/architecture/test_pdi_association_policy_point.
   is byte-identical to before.
 - Ranking hook: within one score, `controlling` < `supporting` <
   `reference_only` < `none`, and reference classes after subject ones.
-  WP-PDI-16 tunes the ranking.
+  Since WP-PDI-16 (section 16) this is an exact-tie break after relevance in
+  `content_search`, not a lift: a more relevant reference document ranks above
+  a less relevant subject one.
 
 Never widening: an association is read only after the project's own
 registration, kind switches, grants and withholding have admitted the document.
@@ -2013,3 +2015,153 @@ There is no switch: with no records every document is the default and served
 as before. Recording decisions is owner work (import dry-run first). Roll back
 one decision with `revoke`; the migration's downgrade refuses while any record
 exists.
+
+## 16. Retrieval quality: ranking v4 and the construction lexicon (WP-PDI-16)
+
+`content_search` over current versions ranks with `pdi-ranking-v4`
+(`ranking_version: 4`; every older cursor is refused as stale) in lexical,
+hybrid *and* semantic mode (semantic mode's candidates are re-ranked by v4,
+with best-passage diversification). Historical searches keep their keyset
+order, with the same labels. No switch and no input-contract change: the
+lexicon is query-side, the labels are computed at read time. One additive
+revision, `5e1b8c3a7d24` (cc2), indexes the current projection for the
+revision-family read (see Costs); nothing is stored per query.
+
+Association screening happens *before* ranking (cc1): hidden documents
+(`unrelated`, withheld, excluded by another project) are removed from the
+lexical and semantic pools before ranks, normalisation and fusion, so they
+change no served score, rank or order. A run of hidden rows is screened in
+growing keyset batches (x4 up to 200, at most `MAX_POLICY_SCAN` rows); when the
+bound is reached first, the page says `association_scan_bounded` and its
+cursor continues, and an empty page with a cursor is `partial_coverage`, never
+`no_match`. A cursor's scope holds the ranking parameters' and the lexicon's
+digest, so a page never continues under a different ranking. A repeated text
+within one version (a repeated header) is dropped over the whole band before
+the cursor, so a page-by-page walk serves what one long page serves (cc2). In
+the lexical tail, which is read page by page, copies of one text in one version
+score alike and sit together in the tail's order; a walk serves one extra copy
+per page edge that falls inside a run of such copies (cc3: at limit 1, a run of
+five copies is served five times).
+
+### Lexicon (`pdi-lexicon-v4`, `domain/project_documents/lexicon.py`)
+
+Data, not code paths: synonyms and spellings (geotech/geotechnical,
+leveling/levelling, drawing/dwg, spec/specification, ...), abbreviations (RFI,
+ASI, PCO, GMP, SOV, NTP, MEP, HVAC, FDEP; `CO`, `CD`, `DD`, `SD` are ambiguous and
+expand only from the long form), sheet numbers (`E-101` = `E101` = `E 101`),
+CSI sections (`03 30 00` = `033000` = `03-30-00`), numbered documents (`RFI 7` =
+`RFI-007`) and revision tokens (`Rev 3` = `Rev3` = `revision 3`; a bare `R3`
+or `R101` is a sheet number, never a revision).
+Each query group is ORed over at most `MAX_GROUP_FORMS = 8` forms; groups are
+still ANDed under `match: all`, so expansion never widens a strict query into
+an unbounded OR. Merging adjacent words into one term (`change order`,
+`request for information`) is a pure expansion: the merged group also matches
+the AND of the words as typed, so expansion never drops a match the unexpanded
+query had; the 12-group bound counts the words as typed. A change to the
+lexicon bumps `LEXICON_VERSION`, reported in the envelope's `ranking.lexicon`.
+
+Trades (cc1 addendum): a trade named by its work, its tradesperson or its
+usual worksheet-tab abbreviation is one group (`electrical` = `electrician` =
+`elec`; plumbing, mechanical, roofing, painting, carpentry, masonry, glazing),
+and `scope of work` = `scope` (`SOW` from the long form only). A bare `mason`
+is a person's or a firm's name, so masonry's tradesperson is only the explicit
+`mason contractor` (cc2, `pdi-lexicon-v4`). A possessive is
+the word itself (`electrician's` = `electrician`). English function words
+(`FUNCTION_WORDS`: what, is, in, the, of, ...) still match as typed, but
+ranking v4's coverage, proximity and name features leave them out, so a
+natural question ranks by its content words.
+
+### Ranking order (one total order; the cursor encodes it)
+
+1. Band: fused pool (lexical top 200 plus semantic candidates), then the
+   lexical tail, then semantic-only (unchanged from v3).
+2. Round: each document's best evidence passage (round 0), its second (1), the
+   rest (2). Round 0 carries the document's strongest relevance, so a document
+   ranks by its best passage and shows its best locator first.
+3. Relevance: `RRF(lexical rank, semantic rank; k=60, weights 1.0/1.0) x (1 +
+   0.5 coverage + 0.25 proximity + 0.75 name coverage + 0.5 role match + 0.1
+   section + 0.01/page)`, times `0.6` when the passage's document is
+   superseded. Quantized to `relevance_resolution` = 10 millionths.
+4. Authority (WP-PDI-14 `rank`): breaks ties of the *quantized* relevance only
+   (two relevances within 10 millionths of each other tie), never lifting a
+   passage over one more relevant than that.
+5. Drive, item, version, ordinal (stable).
+
+Defaults are `RankingConfig` (constructor only; there is no env setting). The
+envelope's `ranking` reports every parameter.
+
+### Additive output fields
+
+- Hits: `role` and `role_basis` (`{source: name|doc_type|path|content,
+  confidence, cue}`, or `null`; one role per document version: a content role
+  reads the version's opening passage, whichever passage matched),
+  `revision_state` (`current`, `superseded`, `unknown`) and `revision_basis`
+  (`{source: revision_token|path_segment|historical_version, label,
+  family_size, superseded_by}`, or `null`: currency is never claimed without a
+  basis), and `ranking` (relevance, round, coverage, name coverage, role
+  match). Lexical hits also carry `lexical_rank`.
+- Envelope: `ranking` (rules, parameters, lexicon version).
+- PDI references in context, meeting prep and `knowledge.semantic_search`:
+  `role`, `revision_state`. `knowledge.semantic_search` keeps the passages'
+  v4 order when merging them with shared hits.
+
+A revision family is the same folder, extension and name without its revision
+token; only documents this caller is served join a family, so a hidden newer
+revision never marks a served one superseded. A revision token needs an
+explicit revision context: `Rev`/`Revision`/`Revised`/`Version` before it, a
+`_R3` suffix directly after a sheet or document number, or a ` v2` suffix;
+bare `R1`/`R2` words and sheet prefixes are not revisions. `unknown` (never
+`current`) when the family has more visible members than one read decides on
+(`REVISION_SIBLINGS`) or mixes letters and numbers. Hidden siblings are never
+counted, so they never turn a served `current` into `unknown` (cc2). Revision
+tokens are ASCII only: `Rev` followed by a non-ASCII letter, a letter and a
+combining mark, or a full-width digit is no revision (cc3). A judgment that
+raises never fails a search: the documents it concerns are served `unknown`,
+the page warns `revision_state_unavailable`, and one log line
+(`my_pa.pdi.reads`) counts the documents and names the error types (cc3).
+
+### Costs (statement budgets, tests/database/test_pdi_retrieval_costs.py)
+
+- Hidden top rows: the policy refill grows its batches x4 (to 200).
+- Change counts: SQL counts minus the hidden items' SQL counts; only decided
+  items can be hidden, so this is bounded by decisions, not items (a bounded
+  scan remains when an excluding path rule exists). 12,000 items: under 40
+  statements.
+- Association status: undecided items are counted in one query.
+- Projection rewrite (every admission): each observation finds its item and
+  enrichment row by the whole key (a LATERAL subquery with LIMIT 1), so the
+  plan cannot become a quadratic nested loop when the freshly written tables
+  have no statistics (before: 12,000 items took 14-24 s and discarded 72M
+  rows; now about 1 s). `test_the_projection_rewrite_is_linear_without_statistics`
+  checks the plan with autovacuum off, not a wall clock.
+- Each version is judged at its own path (moved files in history and relations).
+- Revision families (cc2): read only when a pool hit's name carries a revision
+  token, and then only the wanted families' candidates, through
+  `project_document_current_by_family` (`5e1b8c3a7d24`: `(principal, project,
+  drive, md5(parent path), md5(knowledge.pdi_family_lead(name)))`; digests, so
+  a path of any admitted length indexes). The lead is the name's first ASCII
+  letter-or-digit runs (any other character separates; ASCII-only lower case,
+  so the database's locale changes nothing), without a leading revision-like
+  run (and the label after a bare revision word: `Rev 3 - Plans.pdf` leads
+  `plans pdf`, `R2 Site Plan.pdf` leads `site plan pdf`), before the next
+  revision-like run (exactly `rev`, `revision`, `revised` or `version`, alone
+  or joined to a label, or `r`/`v` and digits: `Review`, `Revit` and `Revenue`
+  names keep their leads), at most three; `''` for a name holding U+0130 or
+  U+212A, or one whose runs after the skip start with another revision run
+  (`Rev 3 Rev 4 plan.pdf`). A superset key; the exact family is decided in
+  Python. The `''` lead is bounded by the folder only: a folder of thousands
+  of such names is read in full. One statement per call (more only for a folder holding
+  more than `REVISION_SIBLINGS` candidates, read in pages), and the same rows
+  at 1,000 and 12,000 items with the same hits. Measured (synthetic, 40
+  folders, every name with a revision token, 240 text hits): the sibling read
+  is 4 ms at 12,000 items, down from 218 ms; the index builds in about 150 ms
+  over 12,000 rows (`SHARE` lock: head flips wait, reads do not).
+
+### Rollback
+
+Redeploy the previous release; cursors issued by v4 are then refused as stale
+and callers restart from the first page. Nothing is stored per query. The
+`5e1b8c3a7d24` index and function are additive and unused by the previous
+release, so they may stay; `alembic downgrade 9c4e2a7f1b3d` drops both and
+loses nothing (applying or downgrading a revision on production needs its own
+operator authority).

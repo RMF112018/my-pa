@@ -66,8 +66,11 @@ def test_subjects_are_required_and_role_words_only_rank() -> None:
 def test_codes_are_phrases_and_plurals_and_spellings_alternate() -> None:
     (code,) = parse_query("E-101").required
     assert code.tokens == ("e", "101") and code.phrase == "e 101"
-    (plural,) = parse_query("drawings").required
-    assert plural.alternates == ("drawing",)
+    (plural,) = parse_query("reports").required
+    assert plural.alternates == ("report",)
+    # WP-PDI-16: a lexicon term keeps the plural rule beside its own forms.
+    (drawings,) = parse_query("drawings").required
+    assert "drawing" in drawings.alternates
     (spelling,) = parse_query("levelling").required
     assert "leveling" in spelling.alternates
 

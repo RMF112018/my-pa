@@ -76,6 +76,8 @@ from enum import StrEnum
 from typing import Final
 from urllib.parse import unquote, urlsplit, urlunsplit
 
+from my_pa.domain.project_documents.lexicon import Expansion, expand
+
 __all__ = [
     "ALTERNATES",
     "CURSOR_VERSION",
@@ -146,7 +148,7 @@ MAX_QUERY_CHARACTERS: Final = 200
 MAX_QUERY_GROUPS: Final = 12
 #: Raised whenever the ranking of `search` or `content_search` changes, so a
 #: cursor of the old ranking answers `stale_cursor`.
-RANKING_VERSION: Final = 3
+RANKING_VERSION: Final = 4
 
 #: The eight reads; a cursor's scope digest covers the caller's grants on them.
 PROJECT_DOCUMENT_READS: Final = frozenset(
@@ -272,12 +274,29 @@ class QueryGroup:
 
     tokens: tuple[str, ...]
     role: bool
-    #: Single-token alternates (plural stem, spelling) matched as OR.
+    #: Single-token alternates (plural stem, spelling, lexicon) matched as OR.
     alternates: tuple[str, ...] = ()
+    #: WP-PDI-16: multi-token alternates (lexicon phrases), each an adjacency
+    #: phrase, matched as OR inside this group only.
+    phrases: tuple[tuple[str, ...], ...] = ()
+    #: WP-PDI-16: the lexicon rule that expanded this group (`term`, `sheet`,
+    #: `csi`, `revision`) and the document role it names, if any.
+    rule: str | None = None
+    names_role: str | None = None
+    #: WP-PDI-16 cc1 (F11): a group merged from several whitespace groups keeps
+    #: each merged *subject* group's own forms as a part; the group matches when
+    #: every part matches (the unexpanded query's AND) or any lexicon form does,
+    #: so merging only ever adds matches. Empty for an unmerged group.
+    parts: tuple[tuple[tuple[str, ...], ...], ...] = ()
 
     @property
     def phrase(self) -> str:
         return " ".join(self.tokens)
+
+    @property
+    def forms(self) -> tuple[tuple[str, ...], ...]:
+        """Every form this group matches: its tokens, then each alternate."""
+        return (self.tokens, *((token,) for token in self.alternates), *self.phrases)
 
 
 @dataclass(frozen=True, slots=True)
@@ -299,8 +318,9 @@ class ParsedQuery:
         """Every distinct token, for excerpt anchoring."""
         seen: dict[str, None] = {}
         for group in self.groups:
-            for token in (*group.tokens, *group.alternates):
-                seen.setdefault(token, None)
+            for form in group.forms:
+                for token in form:
+                    seen.setdefault(token, None)
         return tuple(seen)
 
 
@@ -308,33 +328,90 @@ class QueryRefusedError(ValueError):
     """The query is empty, too long, holds a control character or too many groups."""
 
 
-def _group(chunk: str) -> QueryGroup | None:
-    tokens = tuple(token for token in _SPLIT.split(chunk.lower()) if token)
-    if not tokens:
-        return None
-    if len(tokens) > 1:
-        return QueryGroup(tokens=tokens, role=False)
-    token = tokens[0]
-    alternates = list(ALTERNATES.get(token, ()))
-    if len(token) > 3 and token.endswith("s") and not token.endswith("ss"):
-        alternates.append(token[:-1])
-    return QueryGroup(tokens=tokens, role=token in ROLE_WORDS, alternates=tuple(alternates))
+#: An English possessive (`electrician's`, straight or curly apostrophe): the
+#: word itself, not a phrase of the word and a stray `s` (cc1 addendum).
+_POSSESSIVE: Final = re.compile(r"(?<=[a-z0-9])['\u2019]s\b")
+
+
+def _chunk_tokens(chunk: str) -> tuple[str, ...]:
+    text = _POSSESSIVE.sub("", chunk.lower())
+    return tuple(token for token in _SPLIT.split(text) if token)
+
+
+def _group(
+    expansion: Expansion, role: bool, parts: tuple[tuple[tuple[str, ...], ...], ...] = ()
+) -> QueryGroup:
+    """One query group from its lexicon expansion (`domain.project_documents.lexicon`)."""
+    tokens = expansion.tokens
+    singles: list[str] = []
+    phrases: list[tuple[str, ...]] = []
+    for form in expansion.forms[1:]:
+        if len(form) == 1:
+            singles.append(form[0])
+        else:
+            phrases.append(form)
+    if len(tokens) == 1:
+        for alternate in ALTERNATES.get(tokens[0], ()):
+            if alternate not in singles:
+                singles.append(alternate)
+    return QueryGroup(
+        tokens=tokens,
+        role=role,
+        alternates=tuple(singles),
+        phrases=tuple(phrases),
+        rule=expansion.rule,
+        names_role=expansion.role,
+        parts=parts,
+    )
 
 
 def parse_query(raw: str, match: MatchMode = MatchMode.AUTO) -> ParsedQuery:
-    """The query's groups (module docstring); `QueryRefusedError` when unusable."""
+    """The query's groups (module docstring); `QueryRefusedError` when unusable.
+
+    WP-PDI-16: the whitespace groups pass through the construction lexicon
+    (`lexicon.expand`): adjacent groups that spell one term, sheet number, CSI
+    section or revision token become one group, and each group gains its
+    lexicon forms as OR alternatives inside it (never across groups). A merged
+    group is a role group only when every group it merged was one, so the AND
+    of the subject groups is never loosened. Merging is a pure expansion (cc1
+    F11): a merged group keeps its subject groups as `parts` and matches their
+    AND as well as its lexicon forms, so a query never loses a match it had
+    unexpanded (`change order` still matches `order` anywhere, as before, and
+    also `change order` the phrase). The group bound applies to the query's own
+    groups before merging.
+    """
     text = raw.strip()
     if not text or len(text) > MAX_QUERY_CHARACTERS or _CONTROL.search(text):
         raise QueryRefusedError("query")
+    chunks = [tokens for chunk in text.split() if (tokens := _chunk_tokens(chunk))]
     groups: list[QueryGroup] = []
     seen: set[tuple[str, ...]] = set()
-    for chunk in text.split():
-        group = _group(chunk)
-        if group is None or group.tokens in seen:
+    at = 0
+    for expansion in expand(chunks):
+        width = 0
+        merged: list[tuple[str, ...]] = []
+        while sum(len(chunk) for chunk in merged) < len(expansion.tokens):
+            merged.append(chunks[at + width])
+            width += 1
+        at += width
+        is_roles = [len(chunk) == 1 and chunk[0] in ROLE_WORDS for chunk in merged]
+        role = all(is_roles)
+        if expansion.tokens in seen:
             continue
-        seen.add(group.tokens)
-        groups.append(group)
-    if not groups or len(groups) > MAX_QUERY_GROUPS:
+        seen.add(expansion.tokens)
+        parts: tuple[tuple[tuple[str, ...], ...], ...] = ()
+        if len(merged) > 1:
+            # Each merged group's own forms, its role words left out unless the
+            # whole group is a role group (they only ranked before merging).
+            parts = tuple(
+                _group(single, False).forms
+                for chunk, is_role in zip(merged, is_roles, strict=True)
+                if role or not is_role
+                for single in expand([chunk])
+            )
+        groups.append(_group(expansion, role, parts))
+    # The bound counts the query's own groups, before merging (cc1 F11).
+    if not groups or len(groups) > MAX_QUERY_GROUPS or len(set(chunks)) > MAX_QUERY_GROUPS:
         raise QueryRefusedError("query")
     subjects = tuple(group for group in groups if not group.role)
     roles = tuple(group for group in groups if group.role)
@@ -695,6 +772,11 @@ class PassageHit:
     content_publication_id: str
     index_publication_id: str | None
     historical: bool
+    #: WP-PDI-16: the version's own tree path (current: the INDEX path; historical:
+    #: its newest observation's) and the advisory enrichment `doc_type` (current
+    #: only), for document roles, revisions and per-version association paths.
+    tree_path: str | None = None
+    doc_type: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 from typing import Any, Final
 
 import pytest
@@ -46,6 +47,10 @@ from my_pa.application.project_document_reads import (
     SearchRequest,
     StatusRequest,
 )
+from my_pa.contracts.ports import ProjectDocumentMirrorRepository
+from my_pa.domain.project_documents.association import DecidedBy, OtherProject, Scope
+from my_pa.domain.project_documents.mirror import BindingStatus, MirrorBinding, MirrorCoverage
+from my_pa.domain.project_documents.reads import PassageHit
 from my_pa.infrastructure.persistence.project_document_mirror import (
     UnregisteredProjectDocumentMirror,
 )
@@ -71,6 +76,7 @@ from tests.database.test_project_document_reads import (
     SITE,
     TEAM,
     TEAM_ITEMS,
+    _second_scene,
 )
 from tests.database.test_project_document_reads import scene as scene
 from tests.database.test_project_document_relations import D1_TEXT, P1_TEXT, _pass
@@ -90,6 +96,14 @@ P2_TEXT: Final = (
     ("page:1", "Sheet E-101 alternate generator tie-in: switchgear power circuits, panel conduit."),
 )
 P2_LATER: Final = Item("P-2", "Team/Electrical/Panel Schedule E-101 alternate.pdf", "etag-p2b")
+#: WP-PDI-16 cc1 (F6): a revision family, V-2 the newer revision of V-1. Hidden
+#: with P-2 in every way `_hide` knows, V-2 must decide no revision of V-1.
+R1: Final = Item("V-1", "Team/Electrical/Riser diagram Rev 1.pdf", "etag-v1")
+R1_TEXT: Final = (("page:1", "Riser diagram: the fire alarm riser climbs the north stair."),)
+R2: Final = Item("V-2", "Team/Electrical/Riser diagram Rev 2.pdf", "etag-v2")
+R2_TEXT: Final = (("page:1", "Riser diagram: the fire alarm riser now climbs the south stair."),)
+#: What would disclose V-2 (or a revision basis derived from it).
+R2_FORBIDDEN: Final = ('"V-2"', "etag-v2", "Riser diagram Rev 2", "south stair", '"rev 2"')
 #: What would disclose P-2 anywhere in a serialized answer.
 FORBIDDEN: Final = (
     '"P-2"',
@@ -103,7 +117,7 @@ _P2_URL: Final = re.compile(re.escape(f"{SITE}/P-2") + r"(?![\w-])")
 def _corpus(scene: Scene) -> None:
     project = scene.project
     observed = "2026-12-01T00:00:00Z"
-    idx = project.index(two_libraries((*TEAM_ITEMS, P2), SHARED_ITEMS), observed=observed)
+    idx = project.index(two_libraries((*TEAM_ITEMS, P2, R1, R2), SHARED_ITEMS), observed=observed)
     project.point(INDEX, idx)
     project.point(ENRICHMENT, project.enrichment(ENRICHED, dependency=idx, observed=observed))
     objects = [
@@ -111,6 +125,8 @@ def _corpus(scene: Scene) -> None:
         project.content_object("Team", "P-1", "etag-p1", P1_TEXT),
         project.content_object("Team", "P-2", "etag-p2", P2_TEXT),
         project.content_object("Team", "D-1", "etag-d1", D1_TEXT),
+        project.content_object("Team", "V-1", "etag-v1", R1_TEXT),
+        project.content_object("Team", "V-2", "etag-v2", R2_TEXT),
     ]
     project.point(CONTENT, project.content([o.upsert() for o in objects], objects, index=idx))
     scene.register(enable=(INDEX, ENRICHMENT, CONTENT))
@@ -123,7 +139,7 @@ def _advance(scene: Scene) -> None:
     e1 = Item("E-1", "Team/Bids/Electrical bid leveling.pdf", "etag-e1b")
     team = tuple(e1 if item.item_id == "E-1" else item for item in TEAM_ITEMS)
     newer = scene.project.index(
-        two_libraries((*team, P2_LATER), SHARED_ITEMS), observed="2026-12-05T00:00:00Z"
+        two_libraries((*team, P2_LATER, R1, R2), SHARED_ITEMS), observed="2026-12-05T00:00:00Z"
     )
     scene.project.point(INDEX, newer)
     assert scene.settle()["index_admitted"] == 1
@@ -364,3 +380,226 @@ def test_semantic_and_hybrid_never_score_or_serve_the_unrelated_document(scene: 
                 _external_never_controlling(found)
                 if limit == 1:
                     assert len(found["hits"]) == 1, (query, mode)
+
+
+# --- WP-PDI-16 (R1): the same contract for every way a document is hidden ---------------
+
+#: The mirrored copies a registered mirror holds, P-2's at a path naming it.
+_MIRRORED: Final = {
+    "E-1": ("Mirror/TST/Team/Bids/Electrical bid leveling.pdf", "etag-e1"),
+    "P-1": ("Mirror/TST/Team/Electrical/Panel Schedule E-101.pdf", "etag-p1"),
+    "P-2": ("Mirror/TST/Team/Electrical/Panel Schedule E-101 alternate.pdf", "etag-p2"),
+}
+
+
+class _RegisteredMirror(ProjectDocumentMirrorRepository):
+    """A registered mirror with a verified binding for E-1, P-1 and P-2."""
+
+    def mirror_registered(self, principal_id: str, project_id: str) -> bool:
+        return True
+
+    def mirror_binding(
+        self, principal_id: str, project_id: str, drive_id: str, item_id: str
+    ) -> MirrorBinding | None:
+        found = _MIRRORED.get(item_id) if drive_id == TEAM else None
+        if found is None:
+            return None
+        path, etag = found
+        return MirrorBinding(
+            status=BindingStatus.VERIFIED,
+            workspace_id="mcp",
+            path=path,
+            local_version=f"fv1_{item_id.replace('-', '').lower()}",
+            sha256="c" * 64,
+            source_etag=etag,
+            observed_utc=NOW,
+        )
+
+    def mirror_coverage(self, principal_id: str, project_id: str) -> MirrorCoverage | None:
+        return MirrorCoverage(
+            verified=len(_MIRRORED), unbound=0, conflicting=0, missing=0, last_sync_observed_utc=NOW
+        )
+
+
+def _hide(scene: Scene, how: str, tmp_path: Path) -> None:
+    """P-2 and V-2 hidden from the subject project in one of five ways."""
+    if how in ("item", "item_mirrored"):
+        _decide(scene, "P-2", A.UNRELATED, U.NONE)
+        _decide(scene, "V-2", A.UNRELATED, U.NONE)
+    elif how == "version":
+        # Every version the corpus will hold, each by its own version-scoped record.
+        for etag in ("etag-p2", "etag-p2b"):
+            _decide(scene, "P-2", A.UNRELATED, U.NONE, scope=Scope.VERSION, etag=etag)
+        _decide(scene, "V-2", A.UNRELATED, U.NONE, scope=Scope.VERSION, etag="etag-v2")
+    elif how == "path_rule":
+        for path in (P2.path, R2.path):
+            _decide(
+                scene,
+                None,
+                A.UNRELATED,
+                U.NONE,
+                scope=Scope.PATH_RULE,
+                prefix=path,
+                decided_by=DecidedBy.RULE,
+            )
+    elif how == "inherited":
+        # Another project of the Principal decides them and names the subject as unrelated.
+        other = _second_scene(scene, tmp_path)
+        for item in ("P-2", "V-2"):
+            _decide(
+                other,
+                item,
+                A.EXTERNAL_REFERENCE,
+                U.REFERENCE_ONLY,
+                project=other.project_id,
+                others=(OtherProject(scene.project_id, A.UNRELATED, U.NONE),),
+            )
+    elif how == "withheld":
+        for item in ("P-2", "V-2"):
+            scene.service.withhold(PRINCIPAL, scene.project_id, TEAM, item, "access_revoked")
+    else:  # pragma: no cover - parametrization only
+        raise AssertionError(how)
+
+
+def _riser(scene: Scene) -> dict[str, Any]:
+    found: dict[str, Any] = _call(
+        scene,
+        "content_search",
+        ContentSearchRequest.build(project_id=scene.project_id, query="riser diagram"),
+    )
+    return found
+
+
+@pytest.mark.parametrize("how", ["item_mirrored", "version", "path_rule", "inherited", "withheld"])
+def test_every_way_of_hiding_reaches_no_output(
+    scene: Scene, tmp_path: Path, how: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1: a registered mirror (mirrored-original resolution of an unrelated item), a
+    version-scoped decision, a path rule and an inherited exclusion: every surface,
+    every aggregate (coverage, change counts) and every mirror reference."""
+    _corpus(scene)
+    if how == "item_mirrored":
+        from tests.database import test_project_document_associations as associations
+
+        monkeypatch.setattr(associations, "UnregisteredProjectDocumentMirror", _RegisteredMirror)
+        baseline = _call(
+            scene,
+            "read",
+            ReadRequest.build(project_id=scene.project_id, drive_id=TEAM, item_id="P-2"),
+        )
+        # Before any decision the mirror serves P-2's original (so the test can fail).
+        assert baseline["original_mirror"]["status"] == "available" and _leaks(baseline)
+    service = semantic_index(scene.engine, ConceptModel())
+    assert service.set_enabled(PRINCIPAL, scene.project_id, enabled=True)
+    assert service.run(PRINCIPAL).outcome == "indexed"
+    # Before any decision V-2 supersedes V-1 (so the revision checks can fail).
+    before = {hit["item_id"]: hit for hit in _riser(scene)["hits"]}
+    assert before["V-1"]["revision_basis"]["superseded_by"] == "rev 2"
+    _hide(scene, how, tmp_path)
+    _decide(scene, "P-1", A.EXTERNAL_REFERENCE, U.REFERENCE_ONLY)
+    answers = _surfaces(scene)
+    answers["content:riser"] = _riser(scene)
+    for mode in ("hybrid", "semantic"):
+        answers[f"content:riser:{mode}"] = _scored(scene, "riser diagram fire alarm", mode, 10)
+    answers["gather:riser"] = _gather(scene, "riser diagram")
+    answers["read:P-2"] = _call(
+        scene, "read", ReadRequest.build(project_id=scene.project_id, drive_id=TEAM, item_id="P-2")
+    )
+    leaked = {name: found for name, answer in answers.items() if (found := _leaks(answer))}
+    assert leaked == {}, (how, sorted(leaked))
+    revealed = {
+        name: found
+        for name, answer in answers.items()
+        if (found := [token for token in R2_FORBIDDEN if token in json.dumps(answer, default=str)])
+    }
+    assert revealed == {}, (how, revealed)
+    # No revision basis derives from the hidden newer revision.
+    riser = {hit["item_id"]: hit for hit in answers["content:riser"]["hits"]}  # type: ignore[index]
+    assert (riser["V-1"]["revision_state"], riser["V-1"]["revision_basis"]) == ("unknown", None)
+    for answer in answers.values():
+        _external_never_controlling(answer)
+    coverage: Any = answers["coverage"]
+    team = next(row for row in coverage["libraries"] if row["drive_id"] == TEAM)
+    # A withheld item is no current file at all; the other ways exclude by association.
+    excluded = 0 if how == "withheld" else 2
+    assert team["inventory"]["association_excluded_current_files"] == excluded, how
+    _advance(scene)
+    changes = _call(scene, "changes", ChangesRequest.build(project_id=scene.project_id))
+    assert _leaks(changes) == [], how
+    assert {event["item_id"] for event in changes["events"]} == {"E-1"}, how
+    assert sum(changes["counts"].values()) == len(changes["events"]), (how, changes["counts"])
+
+
+def test_a_hidden_older_version_is_never_the_before_block_of_a_change(scene: Scene) -> None:
+    """WP-PDI-16 cc1 (the WP-PDI-14 invariant on `changes`): P-2's `etag-p2` is
+    decided `unrelated` at version scope; in the next generation P-2 is a
+    non-LIVE row (`etag-p2b`). The event is judged at the version it shows (the
+    non-LIVE `after` row, not hidden), and its `before` block, the hidden
+    version, is withheld: no eTag, name, path or modified time of it."""
+    _corpus(scene)
+    _decide(scene, "P-2", A.UNRELATED, U.NONE, scope=Scope.VERSION, etag="etag-p2")
+    gone = Item(P2.item_id, P2.path, "etag-p2b", status="NOT_FOUND")
+    newer = scene.project.index(
+        two_libraries((*TEAM_ITEMS, gone, R1, R2), SHARED_ITEMS), observed="2026-12-05T00:00:00Z"
+    )
+    scene.project.point(INDEX, newer)
+    assert scene.settle()["index_admitted"] == 1
+    changes = _call(scene, "changes", ChangesRequest.build(project_id=scene.project_id))
+    shown = [event for event in changes["events"] if event["item_id"] == "P-2"]
+    assert shown, changes["events"]
+    for event in shown:
+        assert event["before"] is None, event
+        assert "etag-p2" not in json.dumps({**event, "after": None}, default=str), event
+    assert sum(changes["counts"].values()) == len(changes["events"]), changes["counts"]
+
+
+def _pool_hit(item: Item) -> PassageHit:
+    """A pool passage of `item` as the ranked SQL returns it (the fields the
+    revision judgment reads; the rest are placeholders)."""
+    return PassageHit(
+        score=1,
+        drive_id=TEAM,
+        item_id=item.item_id,
+        library_side="Team",
+        item_name=item.path.rsplit("/", 1)[1],
+        web_url=None,
+        source_etag=item.etag,
+        source_sha256="0" * 64,
+        version_key=f"vk-{item.item_id}",
+        extraction_profile="synthetic",
+        extractor_version="synthetic",
+        object_coverage="complete",
+        inspected_units=None,
+        total_units=None,
+        source_verified_utc=NOW,
+        ordinal=0,
+        locator="page:1",
+        text="",
+        extraction_method="synthetic",
+        passage_coverage="complete",
+        selected_variant=True,
+        content_publication_id="synthetic",
+        index_publication_id=None,
+        historical=False,
+        tree_path=item.path,
+    )
+
+
+@pytest.mark.parametrize("how", ["version", "path_rule"])
+def test_a_hidden_pool_hit_never_joins_a_revision_family(
+    scene: Scene, tmp_path: Path, how: str
+) -> None:
+    """cc1 F6 (P2): the revision judgment of a ranked pool that still holds a
+    hidden version (the pool is screened before ranking, F2, so this is the
+    judgment's own defence) gives the hidden version no family and lets it
+    decide nothing about its visible sibling."""
+    _corpus(scene)
+    _hide(scene, how, tmp_path)
+    with _reads(scene) as reads:
+        policy = reads._policy(scene.project_id)
+        reads._revision_status(policy, scene.project_id, [_pool_hit(R1), _pool_hit(R2)])
+        judged = reads._revisions
+        visible = judged[(scene.project_id, TEAM, "V-1", "vk-V-1")]
+        hidden = judged[(scene.project_id, TEAM, "V-2", "vk-V-2")]
+    assert (visible.state.value, visible.superseded_by) == ("unknown", None), visible
+    assert (hidden.state.value, hidden.source) == ("unknown", None), hidden

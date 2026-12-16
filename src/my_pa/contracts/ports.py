@@ -7007,9 +7007,49 @@ class ProjectDocumentReadRepository(ABC):
 
     @abstractmethod
     def current_item_versions(
-        self, principal_id: str, project_id: str
+        self,
+        principal_id: str,
+        project_id: str,
+        keys: Sequence[tuple[str, str]] | None = None,
     ) -> list[tuple[str, str, str, str]]:
-        """Every current item `(drive, item, eTag, tree path)` (guarded; status only)."""
+        """Every current item `(drive, item, eTag, tree path)` (guarded; status only),
+        or only those of `keys` (WP-PDI-16, N6)."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def current_item_count(self, principal_id: str, project_id: str) -> int:
+        """WP-PDI-16 (N6): how many current items the guard serves."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def version_paths(
+        self, principal_id: str, project_id: str, refs: Sequence[tuple[str, str, str]]
+    ) -> dict[tuple[str, str, str], str]:
+        """WP-PDI-16 (N3): each `(drive, item, eTag)` version's own tree path."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def opening_texts(
+        self, principal_id: str, project_id: str, version_keys: Sequence[str], chars: int
+    ) -> dict[str, str]:
+        """WP-PDI-16 cc1: each version's first passage (lowest ordinal), at most
+        `chars` characters, by version key."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def folder_siblings(
+        self,
+        principal_id: str,
+        project_id: str,
+        families: Sequence[tuple[str, str, str]],
+        limit: int,
+        after: Mapping[tuple[str, str], str] | None = None,
+    ) -> list[tuple[str, str, str, str, str]]:
+        """WP-PDI-16: current guarded files directly in each `(drive, folder)` whose
+        name carries the key's family lead (`revisions.family_lead`):
+        `(drive, item, eTag, name, tree path)`, at most `limit` per folder in item
+        order after `after[(drive, folder)]`; a folder that fills `limit` is
+        paged by the caller."""
         raise NotImplementedError
 
     @abstractmethod
@@ -7253,8 +7293,10 @@ class ProjectDocumentReadRepository(ABC):
         library: str | None,
         modified_from: str | None,
         modified_to: str | None,
+        keys: Sequence[tuple[str, str]] | None = None,
     ) -> dict[str, int]:
-        """Diff event counts per kind under the same filters, aggregated in the store."""
+        """Diff event counts per kind under the same filters, aggregated in the store
+        (WP-PDI-16, R4: only over `keys` when given)."""
         raise NotImplementedError
 
     @abstractmethod

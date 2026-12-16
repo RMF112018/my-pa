@@ -62,11 +62,24 @@ def _record(
 
 
 class _Repository:
-    def __init__(self, records: list[AssociationRecord], paths: dict[str, str]) -> None:
+    def __init__(
+        self,
+        records: list[AssociationRecord],
+        paths: dict[str, str],
+        versions: dict[tuple[str, str], str] | None = None,
+    ) -> None:
         self.records = records
         self.paths = paths
+        self.versions = versions or {}
         self.path_calls = 0
+        self.version_calls = 0
         self.head_calls = 0
+
+    def version_paths(
+        self, principal_id: str, project_id: str, refs: list[tuple[str, str, str]]
+    ) -> dict[tuple[str, str, str], str]:
+        self.version_calls += 1
+        return {ref: self.versions[ref[1:]] for ref in refs if ref[1:] in self.versions}
 
     def association_heads(
         self, principal_id: str, project_id: str, keys: object
@@ -148,6 +161,22 @@ def test_a_path_rule_reads_the_current_path_once_per_item() -> None:
     kept = policy.screen(_hits(("A", 1.0), ("B", 1.0), ("A", 0.5)), _ref)
     assert [hit["item"] for hit, _ in kept] == ["B"]
     assert repository.path_calls == 1
+
+
+def test_each_version_is_judged_at_its_own_path() -> None:
+    """WP-PDI-16 (N3): a moved file's old version keeps the path rule of its old path."""
+    repository = _Repository(
+        [_record(None, AssociationClass.UNRELATED, Authority.NONE, prefix="Team/Other")],
+        {"A": "Team/Own/a.pdf"},
+        {("A", "etag-old"): "Team/Other/a.pdf", ("A", "etag-A"): "Team/Own/a.pdf"},
+    )
+    policy = _policy(repository)
+    old = (DRIVE, "A", "etag-old", None)
+    now = (DRIVE, "A", "etag-A", None)
+    kept = policy.screen([old, now], lambda ref: ref)
+    assert [ref for ref, _ in kept] == [now]
+    # One batched version-path read for both versions; the current path is not needed.
+    assert (repository.version_calls, repository.path_calls) == (1, 0)
 
 
 def test_the_log_is_counts_only(caplog: pytest.LogCaptureFixture) -> None:

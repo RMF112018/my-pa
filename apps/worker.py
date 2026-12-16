@@ -181,6 +181,16 @@ accept.
     as an immutable snapshot (`application.standup_snapshots`), with one
     counts-only `standup_snapshots.run` line. A misconfigured workspace disables
     this step only (`standup_snapshots.disabled`, `workspace_misconfigured`);
+  - the transcript publication retry step (`MY_PA_TRANSCRIPT_RETRY_ENABLED`,
+    FFX; no model): every `MY_PA_TRANSCRIPT_RETRY_INTERVAL_SECONDS` (default
+    900, and at once on start), under its own lock (`TRANSCRIPT_RETRY_LOCK_KEY`),
+    one bounded pass over the Meetings folders dated within
+    `MY_PA_TRANSCRIPT_RETRY_LOOKBACK_DAYS` that attaches each complete, not yet
+    attached transcript through `meetings.transcript.attach` with the one-time
+    backfill's planner (`application.meeting_transcript_retry`), with one
+    counts-only `transcript_retry.run` line. A misconfigured transcripts
+    workspace disables this step only (`transcript_retry.disabled`,
+    `workspace_misconfigured`);
   - the entity link step (`MY_PA_ENTITY_LINKS_ENABLED`, WP-ELR-1; no local model
     needed): every `MY_PA_ENTITY_LINKS_INTERVAL_SECONDS` (default 900, and at
     once on start), under its own lock (`ENTITY_LINKS_LOCK_KEY`, the one
@@ -377,6 +387,7 @@ from my_pa.application.meeting_notebook_delivery import (
 from my_pa.application.meeting_notebook_reads import NotebookReadsPull, PullReport
 from my_pa.application.meeting_notebook_writes import NotebookWriter, WriteReport
 from my_pa.application.meeting_sync_apply import MeetingSyncApplier, MeetingSyncApplyReport
+from my_pa.application.meeting_transcript_retry import TranscriptRetrySweep
 from my_pa.application.prep_extraction import PrepExtractionReport, PrepExtractionSweep
 from my_pa.application.prep_grading import PrepGradingReport, PrepGradingSweep
 from my_pa.application.prep_lessons import PrepLessonsReport, PrepLessonsSweep
@@ -428,6 +439,10 @@ from my_pa.bootstrap.meeting_notebooks import (
     MEETING_NOTEBOOKS_LOCK_KEY,
     NotebookCompositionError,
     meeting_notebook_delivery,
+)
+from my_pa.bootstrap.meeting_transcript_retry import (
+    TRANSCRIPT_RETRY_LOCK_KEY,
+    transcript_retry_sweep,
 )
 from my_pa.bootstrap.project_document_classification import (
     PDI_CLASSIFICATION_LOCK_KEY,
@@ -1477,6 +1492,32 @@ def standup_snapshots_step(
     )
 
 
+def transcript_retry_step(sweep: TranscriptRetrySweep, seconds: int) -> IntervalStep:
+    """FFX: one bounded transcript retry pass per interval, under its own lock.
+
+    Never fails the plane: a folder's refusal is a count inside the pass, and an
+    unexpected error is one closed line (`transcript_retry.run` with `run_failed`).
+    The line carries outcome counts only: no folder name, title, path or text.
+    """
+
+    def run_once() -> bool:
+        try:
+            report = sweep.run()
+        except Exception:
+            _log_line({"event": "transcript_retry.run", "counts": {"run_failed": 1}})
+            return False
+        _log_line({"event": "transcript_retry.run", "counts": dict(sorted(report.counts.items()))})
+        return True
+
+    return IntervalStep(
+        name="transcript_retry",
+        event="transcript_retry",
+        lock_key=TRANSCRIPT_RETRY_LOCK_KEY,
+        interval_seconds=seconds,
+        run_once=run_once,
+    )
+
+
 def pdi_admission_step(
     service: ProjectDocumentAdmission, principal_id: str, seconds: int
 ) -> IntervalStep:
@@ -1745,7 +1786,8 @@ def _run_cycles(args: argparse.Namespace) -> int:
     `MY_PA_LOCAL_MODEL_ENABLED`, `MY_PA_MEETING_NOTEBOOKS_ENABLED`,
     `MY_PA_NOTEBOOK_READS_ENABLED`, `MY_PA_NOTEBOOK_APPEND_ENABLED`,
     `MY_PA_NOTEBOOK_SUMMARY_INSERT_ENABLED`,
-    `MY_PA_STANDUP_SNAPSHOTS_ENABLED`, `MY_PA_ENTITY_LINKS_ENABLED`,
+    `MY_PA_STANDUP_SNAPSHOTS_ENABLED`, `MY_PA_TRANSCRIPT_RETRY_ENABLED`,
+    `MY_PA_ENTITY_LINKS_ENABLED`,
     `MY_PA_MAIL_PROJECT_LINKS_ENABLED`,
     `MY_PA_PDI_ADMISSION_ENABLED`, `MY_PA_PDI_MIRROR_RECONCILE_ENABLED`,
     `MY_PA_PDI_EXTRACTION_ENABLED`, `MY_PA_PDI_CLASSIFICATION_ENABLED`,
@@ -1770,6 +1812,7 @@ def _run_cycles(args: argparse.Namespace) -> int:
         or settings.notebook_append_enabled
         or settings.notebook_summary_insert_enabled
         or settings.standup_snapshots_enabled
+        or settings.transcript_retry_enabled
         or settings.entity_links_enabled
         or settings.mail_project_links_enabled
         or settings.pdi_admission_enabled
@@ -1922,6 +1965,17 @@ def _run_cycles(args: argparse.Namespace) -> int:
                         local_principal().principal_id,
                         settings.standup_snapshots_interval_seconds,
                     )
+                )
+        if settings.transcript_retry_enabled:
+            try:
+                retry = transcript_retry_sweep(settings, engine)
+            except FileWorkspaceRootError:
+                _log_line(
+                    {"event": "transcript_retry.disabled", "reason": "workspace_misconfigured"}
+                )
+            else:
+                steps.append(
+                    transcript_retry_step(retry, settings.transcript_retry_interval_seconds)
                 )
         if settings.pdi_admission_enabled:
             try:

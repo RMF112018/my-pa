@@ -31,7 +31,7 @@ plans link here instead of restating them.
 | Capabilities | 361 |
 | Purposes | 83 |
 | IdKinds | 222 |
-| SafeDetails | 569 |
+| SafeDetails | 570 |
 | ChatLLM data profile version | `chatllm-data-v36` |
 | ChatLLM policy entries | 361 |
 | ChatLLM `CHATLLM_COMPATIBILITY_ONLY` entries | 2 |
@@ -47,7 +47,7 @@ plans link here instead of restating them.
 |---|---|
 | Published tools with an accepted payload digest | 361 |
 | v1 view models with an accepted field digest | 40 |
-| Acceptance ledger entries | 53 |
+| Acceptance ledger entries | 54 |
 
 ## Test tiers and corpora
 
@@ -57,10 +57,10 @@ measurable at collection and is carried (`regen --measure --fast-skipped N`).
 
 | Tier or corpus | Selection | Collected | A green execution requires |
 | --- | --- | --- | --- |
-| FAST | `pytest -m "not slow and not database and not network and not connector and not evaluation and not e2e and not recovery"` | 72,148 | 72,010 passed, 138 skipped |
-| Architecture | `pytest tests/architecture` | 13,335 | 13,335 passed, 0 skipped |
-| Database | `pytest -m "database or recovery or e2e"` | 9,295 | 9,295 passed, 0 skipped |
+| FAST | `pytest -m "not slow and not database and not network and not connector and not evaluation and not e2e and not recovery"` | 72,213 | 72,075 passed, 138 skipped |
+| Architecture | `pytest tests/architecture` | 13,356 | 13,356 passed, 0 skipped |
+| Database | `pytest -m "database or recovery or e2e"` | 9,297 | 9,297 passed, 0 skipped |
 | Evaluation | `pytest -m "evaluation"` | 58 | 58 passed |
-| mypy corpus | `mypy` (`[tool.mypy] files`) | 1,100 files | no issues found |
-| Source modules | `find src/my_pa -name "*.py"` | 854 |  |
-| Test modules | `find tests -name "test_*.py"` | 1,403 |  |
+| mypy corpus | `mypy` (`[tool.mypy] files`) | 1,102 files | no issues found |
+| Source modules | `find src/my_pa -name "*.py"` | 856 |  |
+| Test modules | `find tests -name "test_*.py"` | 1,405 |  |

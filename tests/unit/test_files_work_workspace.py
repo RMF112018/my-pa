@@ -16,6 +16,7 @@ import json
 import os
 from collections.abc import Iterator
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -469,6 +470,32 @@ def test_a_replace_preserves_the_preimage_and_records_its_version(world: _Work) 
         "files.write_text",
     )
     assert decided["result"]["preimage_version_id"] == version.version_id
+
+
+def test_an_append_pends_as_the_whole_new_file_and_applies_as_a_replace(world: _Work) -> None:
+    # FFX: the operator approves exactly the bytes the apply publishes.
+    (world.work_root / "t.md").write_text("first ")
+    current = world.run(StatFile(workspace_id="work", path="t.md"))["version"]
+    command = WriteFileText(
+        workspace_id="work",
+        path="t.md",
+        text="second",
+        append_to_version=current,
+        idempotency_key=_key("app1"),
+    )
+    answer = world.run(command)
+    assert (world.work_root / "t.md").read_text() == "first "
+    record = json.loads(
+        next((world.state_root / ".my-pa" / "pending").glob("fwpnd_*.json")).read_text()
+    )
+    assert record["sha256"] == hashlib.sha256(b"first second").hexdigest()
+    assert record["arguments"]["expected_version"] == current
+    again = world.run(replace(command, idempotency_key=_key("app2")))
+    assert again == {**answer, "replayed": True}
+    assert world.approve(answer["pending_change_id"])["status"] == "applied"
+    assert (world.work_root / "t.md").read_text() == "first second"
+    (version,) = world.rows.versions.values()
+    assert (version.version, version.cause) == (current, "files.write_text")
 
 
 def test_an_uploaded_ticket_is_staged_in_the_state_directory_then_approved(

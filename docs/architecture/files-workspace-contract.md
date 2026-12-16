@@ -1,6 +1,6 @@
 # Files workspace contract (`files.*`)
 
-- **Status:** Frozen by WP1 under [ADR-019](../decisions/ADR-019-nas-mcp-file-workspace.md) (Accepted by operator directive 2026-11-13). Later work packages implement this text; a change to a name, rule or limit here is a contract change made in this file first. PR1 (WP1–3) and PR2 (WP4–5) are merged on `main`; PR3 (WP6–7, `feat/files-workspace-pr3`) delivers the byte routes, the reference client and the closure recorded in §10, §11 and T14. ADR-019 Amendment 1 (2026-11-15) adds native file handles and MCP resource delivery (§17, `feat/files-native-handles`); it changes §6, §7, §9, §11 and §15 here first. ADR-019 Amendment 2 (2026-11-18) adds a second workspace, `work`, whose writes apply only after a per-operation operator approval (§18, `feat/files-work-workspace`); it changes §2, §6, §7, §9 and §15 here first. Deployment stays operator-gated (§16).
+- **Status:** Frozen by WP1 under [ADR-019](../decisions/ADR-019-nas-mcp-file-workspace.md) (Accepted by operator directive 2026-11-13). Later work packages implement this text; a change to a name, rule or limit here is a contract change made in this file first. PR1 (WP1–3) and PR2 (WP4–5) are merged on `main`; PR3 (WP6–7, `feat/files-workspace-pr3`) delivers the byte routes, the reference client and the closure recorded in §10, §11 and T14. ADR-019 Amendment 1 (2026-11-15) adds native file handles and MCP resource delivery (§17, `feat/files-native-handles`); it changes §6, §7, §9, §11 and §15 here first. ADR-019 Amendment 2 (2026-11-18) adds a second workspace, `work`, whose writes apply only after a per-operation operator approval (§18, `feat/files-work-workspace`); it changes §2, §6, §7, §9 and §15 here first. Deployment stays operator-gated (§16). FFX (2026-12-16, `feat/files-append-text-transcript-retry`) adds the optional `append_to_version` argument of `files.write_text` (§5.1): no new name, purpose, grant, profile, table or route.
 - **Base:** `main@57d5b1399d59d7afe9fe08063d9bb842c9062dd2`, branch `feat/files-workspace`.
 - **Not authorized here:** deployment, NAS mounts or ACLs, tunnel changes, grants, production migration.
 
@@ -92,7 +92,23 @@ Resolution walks one component at a time from a root directory fd. It uses `open
 - **Trash.** `files.trash` renames the entry (file or whole directory) into `<root>/.my-pa/trash/<fwtrs id>` and records its original path, kind and fingerprint. `files.restore` renames it back to the original path, or to an optional `to_path`, without overwriting. If the trashed object's fingerprint no longer matches the record, restore is refused `external_change_detected`. There is no purge capability. Retention is set by the operator later (FW-D05).
 - **Staging.** Upload and copy content is staged in `<root>/.my-pa/staging/` and published by `rename`. The control directory sits inside the root because a rename across bind mounts fails with `EXDEV`. It is created lazily at mode 0700 and is never addressable through the API.
 - **Locking.** A per-workspace PostgreSQL advisory lock serializes product mutations only. Immediately before every rename, the store re-reads the target's fingerprint. A change by an external writer since the request's check is `external_change_detected`. The remaining check-to-rename window against external writers cannot be closed with the standard library and is documented, not claimed atomic.
+- **Append (FFX, §5.1).** `files.write_text` with `append_to_version` adds its `text` to the end of an existing file; it is a replace at that version, so CAS, preimage and receipt apply as above.
 - **Upload tickets** bind `(Principal, client reference, workspace, path, expected_version or "absent", declared size and sha256 if given)`. At finalize, the length and SHA-256 of the staged bytes must equal the finalize arguments and any declared values, or the call is refused `digest_mismatch` and the target is untouched. Expired staging is reaped in-process on `upload.begin` (trim T6).
+
+### 5.1 Chunked text: `files.write_text` with `append_to_version` (FFX)
+
+A file larger than one `write_text` (120 KiB) is built inline with several calls, with no byte route and no Base64 (T7, T16): create it with the first chunk, then call again with `append_to_version` set to the previous answer's `entry.version` and the next chunk as `text`.
+
+- **Atomic and version-checked.** The file at exactly `append_to_version`, followed by `text`, is staged as one new file (read through a reader bound to that version) and published by `rename` as a replace at that version, with the previous content preserved as a preimage (`preimage_version_id`, cause `files.write_text`). The answer is the replace's: `entry` (the new `version` and `size`) and `preimage_version_id`. A version that is not the current one is `version_conflict` and nothing is written; a change by another writer while the copy is read is `external_change_detected`. Two appends never interleave: each names the version the other replaces.
+- **`append_to_version` with `expected_version`** is `invalid_request` on `append_to_version`; so is a malformed token. A missing file is `not_found`; a directory or `other` entry `unsupported_entry`.
+- **Bounded.** `text` is at most 120 KiB as before; the whole file after the append is at most the workspace's upload cap (`max_upload_bytes`, §8 and §18.1), else `too_large` and nothing is written. The free-space reserve is checked for the whole new file. The meeting transcript attach's own cap (8,000,000 bytes) is the practical target.
+- **Idempotent on replay.** A remote caller's `idempotency_key` is a fresh server stamp per call (§17.4), so an append's receipt is also kept under a key derived from its intent digest (workspace, path, `append_to_version`, the text's SHA-256), and a retry of the same append from the same Principal and client answers that receipt with `replayed: true` -- it never appends twice. This is safe for an append, unlike other `files.*` writes, because the intent names a version token, which a file holds once. Another client's identical append is not a replay: it meets the version check.
+- **Text only.** `text` is a JSON string, so a chunk always ends on a code-point boundary and the file stays valid UTF-8 if every chunk is. The integrity check of the result is `files.stat` with `include_sha256`.
+- **Cost.** Each append rewrites the whole file and keeps the previous one as a preimage, so building an N-byte file in chunks of C bytes writes about N²/2C bytes and keeps that much in `.my-pa/versions` until retention (T3). At 8,000,000 bytes in 120 KiB chunks that is about 67 calls and about 260 MB of preimages; a client that can reach the ticket route (§10) should use it for large files.
+- **`approval` workspace (§18).** An append is a pending change carrying the whole new file, bound to `append_to_version`, applied by the operator as a replace.
+- **Known gap.** WP-CITE scans each call's `text`; a bare record id split exactly across two chunks is not seen.
+
+A client that publishes a Meeting transcript this way writes a completion marker last (`transcript.complete.json`, `{"sha256": "<hex>", "bytes": <n>}` of the whole file) so that the scheduled transcript retry never attaches a partial file (`ops/runbooks/meeting-record.md` section 7).
 
 ## 6. Capability arguments and results
 
@@ -116,7 +132,7 @@ Every call takes `workspace_id`. Writes also take `idempotency_key`. Optional ar
 | `files.trash` | `path`, `expected_version?` | `trash_item_id`, original entry |
 | `files.restore` | `trash_item_id`, `to_path?` | entry |
 | `files.upload.finalize` | `upload_id`, `length`, `sha256` | entry, `preimage_version_id?` |
-| `files.write_text` | `path`, `text` (≤ 120 KiB as UTF-8), `expected_version?` (required to replace) | entry, `preimage_version_id?` |
+| `files.write_text` | `path`, `text` (≤ 120 KiB as UTF-8), `expected_version?` (required to replace), `append_to_version?` (append instead, §5.1; not with `expected_version`) | entry, `preimage_version_id?` |
 
 - A directory copy is staged and then renamed into place. It is bounded by the search walk caps (20,000 entries, depth 32) and by the disk reserve; exceeding them is `too_large`.
 - Trashing a directory moves the whole subtree as one item.
@@ -154,7 +170,7 @@ The set is minimal. Expired and invalid tickets share one token because the clie
 | Ticket TTL | default 3600 s, max 86400 s |
 | Upload request body | ≤ 32 MiB per PATCH (under the tunnel's 100 MB request cap) |
 | Preview | ≤ 256 KiB per call, continued by `offset` |
-| `write_text` | ≤ 120 KiB (122,880 bytes) UTF-8 (trim T13) |
+| `write_text` | ≤ 120 KiB (122,880 bytes) UTF-8 per call (trim T13); a file built by appends is bounded by the upload cap (§5.1) |
 | List / search / history page | 200 entries; `after` cursor for list and history |
 | Search walk | 20,000 entries, depth 32 |
 | Byte-route concurrency | its own per-process cap, default 4, outside the `/mcp` semaphore |
@@ -264,7 +280,7 @@ Bounded by `test_the_audit_records_the_decision_and_nothing_about_the_file` and 
 - **T4:** tree-wide quota accounting. "Quota" means the max upload size plus the `statvfs` free-space reserve.
 - **T5:** content search and any index. `files.search` is a bounded name walk.
 - **T6:** a separate garbage-collection task. Expired staging is reaped in-process on `upload.begin`.
-- **T7 (amended):** inline Base64 bytes over MCP. Inline content is limited to `files.write_text` (UTF-8, ≤ 120 KiB; see T13).
+- **T7 (amended):** inline Base64 bytes over MCP. Inline content is limited to `files.write_text` (UTF-8, ≤ 120 KiB per call; see T13; a larger text file is built by appends, §5.1).
 - **T8 (amended by §18):** multiple roots are configured only by the operator (`MY_PA_FILES_WORKSPACES`); a client never chooses or creates a root.
 - **T9:** persistent per-file ids. Files are addressed by alias, path and version token.
 - **T10:** any sole-writer or atomicity claim against external writers (FW-D04).

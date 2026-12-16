@@ -500,9 +500,18 @@
       "reason": "WP-PDI-6 (PDI-PLAT-15/16/17): additive opt-in; knowledge.semantic_search source_kinds gains project_document_passage (searched only when named with project_id, while MY_PA_PDI_CONTEXT_ENABLED), context.prepare requested_planes gains project_document (searched only when named), prep.run.submit evidence gains kind project_document; absent is unchanged and a request naming them was invalid_request before",
       "section": "tools",
       "to": "82bd5cfd5fb655c9f6214fa9bb68eb3d3bc4d0e292d2ff3088580668cc30f7e9"
+    },
+    {
+      "date": "2026-12-16",
+      "from": "37658f583ed148db172967a0001fa87c4601a1df1aebbdc1f6b4dd5ec7cee52e",
+      "kind": "changed",
+      "name": "files.write_text",
+      "reason": "ADR-019 / files contract 5.1: optional append_to_version (FFX)",
+      "section": "tools",
+      "to": "f2528df48c2094bcbfc334e31933866cb80c111dcd636819b0aa02a8e671b484"
     }
   ],
-  "seal": "a7f74dab72eb630bc7b127e60cd168d176b306843357a4accbb5fc264061f178",
+  "seal": "3394ea229b9a9e8d80b3b17e3223205c730362a74416b0afe9e69ede8e159137",
   "tools": {
     "canvas.workspace.get": "65876ad8f7197a4e8465b3a9019dd234b782f605dfda37d10c1026b660941fb3",
     "canvas.workspace.put": "985bbd6cd28bbaffe0520daa1883b0503a592f4369171a366ca14de8b43a5a8b",
@@ -654,7 +663,7 @@
     "files.upload.begin": "e99aaf7d5c4ab4f7c4e1f16dcb93920a25262de9e42d85f731d9922148848af3",
     "files.upload.finalize": "15017523cbb0898376a99387c3a6af94e46f5d02448fefdc3ac918db7a7fb542",
     "files.workspaces.list": "d746974fa9afd5e951f76f9af38954b0ad7f436f2120dc974da65e5ee39f856f",
-    "files.write_text": "37658f583ed148db172967a0001fa87c4601a1df1aebbdc1f6b4dd5ec7cee52e",
+    "files.write_text": "f2528df48c2094bcbfc334e31933866cb80c111dcd636819b0aa02a8e671b484",
     "goodnotes.complete": "c079c14172546ac4025d22b81e7a1213aa472f7ee016131d39693559abf4f567",
     "goodnotes.content": "99351c0e381589e432bac6a188a4a9343f977c78d34208062f1b96b5b173851b",
     "goodnotes.correct": "826b05f08c18d55256b901002e7f4302c814991d374e2edef73bb07a5bcee6d3",

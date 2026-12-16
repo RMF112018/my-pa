@@ -57,6 +57,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from itertools import chain
 from typing import Any, Final
 
 from my_pa.application.authorization import Authorization
@@ -784,8 +785,17 @@ class FileWorkspaceApplication:
         command: Command,
         arguments: Mapping[str, object],
         perform: Callable[[], dict[str, Any]],
+        *,
+        by_intent: bool = False,
     ) -> dict[str, Any]:
-        """Lock, then replay or refuse a taken key, else perform and keep the receipt."""
+        """Lock, then replay or refuse a taken key, else perform and keep the receipt.
+
+        `by_intent` (an append, FFX) also keeps the receipt under a key derived
+        from the intent digest, and replays a receipt found there: a remote
+        caller's key is a fresh server stamp, so only the intent can recognize
+        its retry. Safe only for an intent that names a version token, which a
+        file holds once -- the same append can never be meant twice.
+        """
         capability = command.capability.value
         key: str = getattr(command, "idempotency_key")  # noqa: B009 - every write has one
         call.rows.lock_workspace(call.workspace_id)
@@ -800,20 +810,33 @@ class FileWorkspaceApplication:
             if existing.intent_digest != intent:
                 raise ConflictError(SafeDetail.IDEMPOTENCY_KEY)
             return {**existing.result, "replayed": True}
+        alias = _INTENT_KEY_PREFIX + intent if by_intent else None
+        if alias is not None and alias != key:
+            aliased = call.rows.get_receipt(
+                principal_id=call.owner,
+                client_ref=call.client_ref,
+                capability=capability,
+                idempotency_key=alias,
+            )
+            if aliased is not None:
+                if aliased.intent_digest == intent:
+                    return {**aliased.result, "replayed": True}
+                alias = None  # the caller spent that key on another intent: keep only its own
         answer = perform()
         kept = {name: value for name, value in answer.items() if not name.endswith("_token")}
-        _, inserted = call.rows.insert_receipt(
-            receipt_id=issue_identifier(IdKind.FILE_RECEIPT),
-            principal_id=call.owner,
-            client_ref=call.client_ref,
-            capability=capability,
-            idempotency_key=key,
-            intent_digest=intent,
-            result=kept,
-            created_at=call.at,
-        )
-        if not inserted:  # pragma: no cover - the workspace lock serializes the key
-            raise ConflictError(SafeDetail.IDEMPOTENCY_KEY)
+        for receipt_key in (key,) if alias is None or alias == key else (key, alias):
+            _, inserted = call.rows.insert_receipt(
+                receipt_id=issue_identifier(IdKind.FILE_RECEIPT),
+                principal_id=call.owner,
+                client_ref=call.client_ref,
+                capability=capability,
+                idempotency_key=receipt_key,
+                intent_digest=intent,
+                result=kept,
+                created_at=call.at,
+            )
+            if not inserted:  # pragma: no cover - the workspace lock serializes the key
+                raise ConflictError(SafeDetail.IDEMPOTENCY_KEY)
         return {**answer, "replayed": False}
 
     def _mkdir(self, call: _Call, command: MakeFileDirectory) -> dict[str, Any]:
@@ -942,6 +965,8 @@ class FileWorkspaceApplication:
         return self._write(call, command, arguments, perform)
 
     def _write_text(self, call: _Call, command: WriteFileText) -> dict[str, Any]:
+        if command.append_to_version is not None:
+            return self._append_text(call, command, command.append_to_version)
         arguments = {
             "workspace_id": call.workspace_id,
             "path": command.path,
@@ -965,6 +990,46 @@ class FileWorkspaceApplication:
             return self._published(call, published.entry, published.preimage_version_id)
 
         return self._write(call, command, arguments, perform)
+
+    def _append_text(
+        self, call: _Call, command: WriteFileText, base_version: str
+    ) -> dict[str, Any]:
+        """FFX: `text` added to the end of the file at exactly `base_version` (section 5.1).
+
+        The file at `base_version` and `text` are staged as one new file, which
+        is then published as a replace at `base_version` (preimage kept), so an
+        append is atomic, never interleaves and is `version_conflict` once the
+        file has moved on. The total is bounded by the workspace's upload cap.
+        """
+        data = command.text.encode("utf-8")
+        arguments = append_intent(call.workspace_id, command.path, base_version, data)
+
+        def perform() -> dict[str, Any]:
+            replaced = self._replaced(call, command.path, base_version)
+            total = _appended_total(call, replaced, len(data))
+            upload_id = issue_identifier(IdKind.FILE_UPLOAD)
+            length, sha256, staged_version = _stage_append(
+                call, upload_id, command.path, base_version, data, total
+            )
+            try:
+                published = call.store.publish_upload(
+                    upload_id,
+                    command.path,
+                    length=length,
+                    sha256=sha256,
+                    expected_version=base_version,
+                    preimage_version_id=issue_identifier(IdKind.FILE_VERSION),
+                    staged_version=staged_version,
+                )
+            finally:
+                # Published bytes were renamed out of staging; anything left is a
+                # refused publication's, and is never needed.
+                with suppress(FilesRefusal, FileWorkspaceUnavailableError):
+                    call.staging.discard_upload(upload_id)
+            self._record_preimage(call, published.preimage_version_id, replaced, "write_text")
+            return self._published(call, published.entry, published.preimage_version_id)
+
+        return self._write(call, command, arguments, perform, by_intent=True)
 
     # ---- uploads --------------------------------------------------------------------
 
@@ -1495,7 +1560,46 @@ class PendingWrites:
 
         return self._app._write(call, command, arguments, perform)
 
+    def _append_text(
+        self, call: _Call, command: WriteFileText, base_version: str
+    ) -> dict[str, Any]:
+        """FFX: an append pends as the equivalent replace at `base_version`.
+
+        The whole new file (the file at `base_version`, then `text`) is staged
+        in the state directory, so the operator approves exactly the bytes the
+        apply publishes, and the apply's bound version refuses a moved file.
+        """
+        data = command.text.encode("utf-8")
+        arguments = append_intent(call.workspace_id, command.path, base_version, data)
+
+        def perform() -> dict[str, Any]:
+            current = self._app._replaced(call, command.path, base_version)
+            total = _appended_total(call, current, len(data))
+            self._check_room(call, total)
+            upload_id = issue_identifier(IdKind.FILE_UPLOAD)
+            length, sha256, _ = _stage_append(
+                call, upload_id, command.path, base_version, data, total
+            )
+            try:
+                return self._pend(
+                    call,
+                    command,
+                    {"path": command.path, "expected_version": base_version},
+                    size=length,
+                    sha256=sha256,
+                    staged_upload_id=upload_id,
+                    checked=True,
+                )
+            except BaseException:
+                with suppress(FilesRefusal, FileWorkspaceUnavailableError):
+                    call.staging.discard_upload(upload_id)
+                raise
+
+        return self._app._write(call, command, arguments, perform, by_intent=True)
+
     def _write_text(self, call: _Call, command: WriteFileText) -> dict[str, Any]:
+        if command.append_to_version is not None:
+            return self._append_text(call, command, command.append_to_version)
         data = command.text.encode("utf-8")
         sha256 = hashlib.sha256(data).hexdigest()
         arguments = {
@@ -1732,6 +1836,59 @@ def expire_change(
     return decide_change(
         space, change, status=FilePendingStatus.EXPIRED, now=now, decision="expired"
     )
+
+
+#: FFX: an append's receipt is also kept under this prefix and its intent digest
+#: (`_write`'s `by_intent`), within the 128-character receipt key bound.
+_INTENT_KEY_PREFIX: Final = "append:"
+
+
+def append_intent(
+    workspace_id: str, path: str, base_version: str, data: bytes
+) -> dict[str, object]:
+    """An append's normalized arguments: the text by its SHA-256 only (section 5)."""
+    return {
+        "workspace_id": workspace_id,
+        "path": path,
+        "text_sha256": hashlib.sha256(data).hexdigest(),
+        "append_to_version": base_version,
+    }
+
+
+def _appended_total(call: _Call, current: FileWorkspaceEntry, added: int) -> int:
+    """The file's size after the append; `too_large` past the workspace's upload cap."""
+    total = (current.size or 0) + added
+    if total > call.space.max_upload_bytes:
+        raise _refusal(FilesReason.TOO_LARGE)
+    return total
+
+
+def _stage_append(
+    call: _Call, upload_id: str, path: str, base_version: str, data: bytes, total: int
+) -> tuple[int, str, str]:
+    """Stage the file at `base_version` followed by `data`: its length, SHA-256 and version.
+
+    Read through a reader bound to `base_version` (any change while copying is
+    `external_change_detected`) into the workspace's staging; the staging is
+    discarded on any failure.
+    """
+    call.staging.ensure_free_space(total)
+    call.staging.begin_upload(upload_id)
+    try:
+        reader = call.store.open_download(path, expected_version=base_version)
+        try:
+            copied = reader.read_range(0, reader.size)
+            call.staging.append_upload(upload_id, 0, chain(copied, (data,)), limit=total)
+        finally:
+            reader.close()
+        length, sha256, staged_version = call.staging.upload_digest(upload_id)
+        if length != total:
+            raise _refusal(FilesReason.EXTERNAL_CHANGE_DETECTED)
+    except BaseException:
+        with suppress(FilesRefusal, FileWorkspaceUnavailableError):
+            call.staging.discard_upload(upload_id)
+        raise
+    return length, sha256, staged_version
 
 
 #: The service's WP-CITE enforcement over assembled text: `(capability, texts)`

@@ -1094,6 +1094,24 @@ class Settings(StrictModel):
     #: `MY_PA_STANDUP_SNAPSHOTS_SETTLE_SECONDS`: a file modified more recently than
     #: this may still be being written; it is read on a later pass.
     standup_snapshots_settle_seconds: int = Field(default=120, ge=0, le=86_400)
+    #: FFX: the transcript publication retry step, env `MY_PA_TRANSCRIPT_RETRY_ENABLED`.
+    #: Default off. On (with `MY_PA_MEETING_TRANSCRIPTS_WORKSPACE_ID` set), the
+    #: `cycles` plane attaches the complete, not yet attached transcripts of the
+    #: recent Meetings folders through `meetings.transcript.attach`, with the
+    #: one-time backfill's planner (`application.meeting_transcript_retry`).
+    transcript_retry_enabled: bool = False
+    #: `MY_PA_TRANSCRIPT_RETRY_INTERVAL_SECONDS`: how often the step runs.
+    transcript_retry_interval_seconds: int = Field(default=900, ge=60, le=86_400)
+    #: `MY_PA_TRANSCRIPT_RETRY_LOOKBACK_DAYS`: only folders dated within this many days.
+    transcript_retry_lookback_days: int = Field(default=14, ge=1, le=90)
+    #: `MY_PA_TRANSCRIPT_RETRY_MAX_FOLDERS`: the most transcript files one pass reads.
+    transcript_retry_max_folders: int = Field(default=50, ge=1, le=500)
+    #: `MY_PA_TRANSCRIPT_RETRY_QUIET_SECONDS`: a file with no completion marker (and
+    #: no product history) is attached only once unmodified this long.
+    transcript_retry_quiet_seconds: int = Field(default=1_800, ge=0, le=86_400)
+    #: `MY_PA_TRANSCRIPT_RETRY_PLAUD_STATE`: the client's `state.json`, relative
+    #: to the Meetings folder; empty reads none.
+    transcript_retry_plaud_state: str = "_Plaud Sync/state.json"
     #: WP-SUS-2: the standup signal pass, env `MY_PA_STANDUP_SIGNALS_ENABLED`.
     #: Default off; requires `MY_PA_LOCAL_MODEL_ENABLED`. On, the `cycles` plane
     #: follows each vector index pass with one bounded pass that drafts an update
@@ -1839,6 +1857,18 @@ class Settings(StrictModel):
             raise SettingsError(
                 "MY_PA_MEETING_TRANSCRIPTS_WORKSPACE_ID names no configured files workspace"
             )
+        # FFX: the retry step attaches through that source, and reads `state.json` in it.
+        if self.transcript_retry_enabled and not workspace_id:
+            raise SettingsError(
+                "MY_PA_TRANSCRIPT_RETRY_ENABLED needs MY_PA_MEETING_TRANSCRIPTS_WORKSPACE_ID"
+            )
+        if self.transcript_retry_plaud_state:
+            try:
+                parse_path(self.transcript_retry_plaud_state, "transcript_retry_plaud_state")
+            except FilesDomainError:
+                raise SettingsError(
+                    "MY_PA_TRANSCRIPT_RETRY_PLAUD_STATE must be a relative files-workspace path"
+                ) from None
 
     def _check_files_workspaces(self) -> None:
         """Contract section 18.1: one source of truth, a well-formed list, known apply aliases."""

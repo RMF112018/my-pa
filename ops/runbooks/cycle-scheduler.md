@@ -16,6 +16,8 @@ When the process starts, it runs at once for the current local date. That is the
 
 The same plane also runs the communications ingestion poll when `MY_PA_COMMUNICATIONS_INGEST_ENABLED` is on ([`communications-ingestion.md`](communications-ingestion.md)) and the project-reports ingestion poll when `MY_PA_PROJECT_REPORTS_INGEST_ENABLED` is on ([`project-reports-ingestion.md`](project-reports-ingestion.md)), each as a separate step with its own lock and interval. The plane has three switches (these two and `MY_PA_CYCLE_SCHEDULER_ENABLED`): any one of them alone starts the plane, and only the steps whose switch is on run; with all three off it exits 2.
 
+Later steps follow the same rule with their own switch; one of them is the transcript publication retry (`MY_PA_TRANSCRIPT_RETRY_ENABLED`, [`meeting-record.md`](meeting-record.md) section 7).
+
 A new `reports.commit` or `reports.record_run_state` to a closed cycle is refused with `conflict` and the details `cycle_run_id` and `cycle_closed`. ChatLLM producers should call `reports.begin_cycle` for the new date and use the `cycle_run_id` it returns.
 
 ## 2. Configuration

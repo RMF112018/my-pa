@@ -23240,19 +23240,37 @@ class FinalizeFileUpload:
 
 @dataclass(frozen=True, slots=True)
 class WriteFileText:
-    """Create a UTF-8 text file in a workspace, or replace via `expected_version` (max 120 KiB).
+    """Create, replace or append to a workspace UTF-8 text file (max 120 KiB per call).
 
     Without `expected_version` an existing file is `exists`; a replace
-    preserves the previous content (`preimage_version_id`).
+    preserves the previous content (`preimage_version_id`). With
+    `append_to_version` instead, `text` is added to the end of the existing file
+    whose current version equals it, so several calls build a larger file.
     """
 
     capability: ClassVar[Capability] = Capability.FILES_WRITE_TEXT
+
+    mcp_payload_properties: ClassVar[Mapping[str, object]] = MappingProxyType(
+        {
+            "append_to_version": {
+                "description": (
+                    "Optional; append instead of create or replace. The file's current "
+                    "`version`: `text` (at most 120 KiB) is added to its end and the "
+                    "answer's `entry.version` is what the next append names. A stale "
+                    "version is `version_conflict` and nothing is written; repeating "
+                    "the same append answers `replayed: true`. Not with "
+                    "`expected_version`."
+                )
+            },
+        }
+    )
 
     workspace_id: str
     path: str
     text: str = field(repr=False)
     idempotency_key: str
     expected_version: str | None = None
+    append_to_version: str | None = None
 
     def __post_init__(self) -> None:
         _files_workspace(self.workspace_id)
@@ -23268,6 +23286,10 @@ class WriteFileText:
             raise InvalidRequestError(SafeDetail.TOO_LARGE, SafeDetail.TEXT)
         _idempotency_key(self.idempotency_key)
         _files_version(self.expected_version)
+        _files_version(self.append_to_version, SafeDetail.APPEND_TO_VERSION)
+        if self.append_to_version is not None and self.expected_version is not None:
+            # One write is a replace or an append, never both.
+            raise InvalidRequestError(SafeDetail.APPEND_TO_VERSION)
 
 
 # --- Record citations (WP-CITE) ----------------------------------------------------

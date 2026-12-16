@@ -796,3 +796,204 @@ def test_a_refused_text_upload_is_not_published(world: _World) -> None:
         _finalize_checked(world, _finalize(upload, note, "k-cite-6"), refuse)
     assert not (world.root / "refused.md").exists()
     assert world.rows.transfers[upload].state is FileTransferState.OPEN
+
+
+# ---- FFX: chunked appends (contract section 5.1) ----------------------------------------
+
+
+def _append(world: _World, path: str, text: str, key: str, version: str, **auth: Any) -> Any:  # noqa: ANN401
+    return world.run(
+        WriteFileText(
+            workspace_id=WORKSPACE,
+            path=path,
+            text=text,
+            idempotency_key=key,
+            append_to_version=version,
+        ),
+        **auth,
+    )
+
+
+def _staging_names(world: _World) -> list[str]:
+    staging = world.root / ".my-pa" / "staging"
+    return sorted(path.name for path in staging.iterdir()) if staging.exists() else []
+
+
+def test_appends_build_one_file_and_each_keeps_its_preimage(world: _World) -> None:
+    first = _write(world, "t.md", "un ", "k-ap1")
+    second = _append(world, "t.md", "deux é ", "k-ap2", first["entry"]["version"])
+    third = _append(world, "t.md", "trois 🎙", "k-ap3", second["entry"]["version"])
+    whole = "un deux é trois 🎙".encode()
+    assert (world.root / "t.md").read_bytes() == whole
+    assert third["entry"]["size"] == len(whole) and third["replayed"] is False
+    stat = world.run(StatFile(workspace_id=WORKSPACE, path="t.md", include_sha256=True))
+    assert stat["sha256"] == hashlib.sha256(whole).hexdigest()
+    preimages = [second["preimage_version_id"], third["preimage_version_id"]]
+    rows = [world.rows.versions[version_id] for version_id in preimages]
+    assert [(row.version, row.size, row.cause) for row in rows] == [
+        (first["entry"]["version"], 3, "files.write_text"),
+        (second["entry"]["version"], len("un deux é ".encode()), "files.write_text"),
+    ]
+    assert _staging_names(world) == []
+
+
+def test_a_stale_append_is_a_version_conflict_and_writes_nothing(world: _World) -> None:
+    first = _write(world, "t.md", "base", "k-st1")
+    _append(world, "t.md", "+1", "k-st2", first["entry"]["version"])
+    error = _refused(
+        world,
+        WriteFileText(
+            workspace_id=WORKSPACE,
+            path="t.md",
+            text="+2",
+            idempotency_key="k-st3",
+            append_to_version=first["entry"]["version"],
+        ),
+        ConflictError,
+    )
+    assert error.safe_details == (SafeDetail.VERSION_CONFLICT,)
+    assert (world.root / "t.md").read_bytes() == b"base+1"
+    assert _staging_names(world) == []
+
+
+def test_a_replayed_append_with_a_fresh_key_does_not_append_twice(world: _World) -> None:
+    # A remote caller's key is a fresh server stamp per call: only the intent
+    # (path, base version, text digest) can recognize its retry.
+    client = "synthetic-plaud-client"
+    first = world.run(
+        WriteFileText(workspace_id=WORKSPACE, path="t.md", text="base", idempotency_key="k-rp1"),
+        client=client,
+    )
+    version = first["entry"]["version"]
+    appended = _append(world, "t.md", "+chunk", "stamp-1", version, client=client)
+    again = _append(world, "t.md", "+chunk", "stamp-2", version, client=client)
+    assert again == {**appended, "replayed": True}
+    assert (world.root / "t.md").read_bytes() == b"base+chunk"
+    same_key = _append(world, "t.md", "+chunk", "stamp-1", version, client=client)
+    assert same_key == {**appended, "replayed": True}
+
+
+def test_another_client_never_replays_an_append_it_did_not_make(world: _World) -> None:
+    first = world.run(
+        WriteFileText(workspace_id=WORKSPACE, path="t.md", text="base", idempotency_key="k-pp1"),
+        client="synthetic-client-a",
+    )
+    version = first["entry"]["version"]
+    _append(world, "t.md", "+a", "stamp-a", version, client="synthetic-client-a")
+    with pytest.raises(ConflictError) as caught:
+        _append(world, "t.md", "+a", "stamp-b", version, client="synthetic-client-b")
+    assert caught.value.safe_details == (SafeDetail.VERSION_CONFLICT,)
+    assert (world.root / "t.md").read_bytes() == b"base+a"
+
+
+def test_a_key_spent_on_another_append_is_a_conflict_on_the_key(world: _World) -> None:
+    first = _write(world, "t.md", "base", "k-kc1")
+    _append(world, "t.md", "+1", "k-kc2", first["entry"]["version"])
+    error = _refused(
+        world,
+        WriteFileText(
+            workspace_id=WORKSPACE,
+            path="t.md",
+            text="+other",
+            idempotency_key="k-kc2",
+            append_to_version=first["entry"]["version"],
+        ),
+        ConflictError,
+    )
+    assert error.safe_details == (SafeDetail.IDEMPOTENCY_KEY,)
+
+
+def test_an_append_past_the_workspace_cap_is_too_large_and_writes_nothing(
+    world: _World,
+) -> None:
+    first = _write(world, "t.md", "x" * 1000, "k-cap1")
+    error = _refused(
+        world,
+        WriteFileText(
+            workspace_id=WORKSPACE,
+            path="t.md",
+            text="y" * 25,
+            idempotency_key="k-cap2",
+            append_to_version=first["entry"]["version"],
+        ),
+        InvalidRequestError,
+    )
+    assert error.safe_details == (SafeDetail.TOO_LARGE,)
+    assert (world.root / "t.md").read_bytes() == b"x" * 1000
+    assert world.rows.versions == {} and _staging_names(world) == []
+    exact = _append(world, "t.md", "y" * 24, "k-cap3", first["entry"]["version"])
+    assert exact["entry"]["size"] == 1024
+
+
+def test_an_append_needs_an_existing_file(world: _World) -> None:
+    absent = _refused(
+        world,
+        WriteFileText(
+            workspace_id=WORKSPACE,
+            path="absent.md",
+            text="x",
+            idempotency_key="k-ab1",
+            append_to_version="fv1_" + "0" * 64,
+        ),
+        NotFoundError,
+    )
+    assert absent.safe_details == (SafeDetail.NOT_FOUND,)
+    folder = world.run(MakeFileDirectory(workspace_id=WORKSPACE, path="d", idempotency_key="k-ab2"))
+    directory = _refused(
+        world,
+        WriteFileText(
+            workspace_id=WORKSPACE,
+            path="d",
+            text="x",
+            idempotency_key="k-ab3",
+            append_to_version=folder["version"],
+        ),
+        UnsupportedError,
+    )
+    assert directory.safe_details == (SafeDetail.UNSUPPORTED_ENTRY,)
+
+
+@pytest.mark.parametrize(
+    ("extra", "detail"),
+    [
+        ({"append_to_version": "fv1_short"}, SafeDetail.APPEND_TO_VERSION),
+        (
+            {"append_to_version": "fv1_" + "0" * 64, "expected_version": "fv1_" + "1" * 64},
+            SafeDetail.APPEND_TO_VERSION,
+        ),
+    ],
+)
+def test_a_malformed_or_doubled_append_is_refused_on_its_field(
+    extra: dict[str, str], detail: SafeDetail
+) -> None:
+    with pytest.raises(InvalidRequestError) as caught:
+        WriteFileText(workspace_id=WORKSPACE, path="t.md", text="x", idempotency_key="k", **extra)
+    assert caught.value.safe_details == (detail,)
+
+
+def test_an_append_whose_base_changes_while_copying_is_refused(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = _write(world, "t.md", "base", "k-ch1")
+    real = store_module._HeldFile.read_range
+
+    def touched(self: Any, start: int, length: int) -> Iterator[bytes]:  # noqa: ANN401
+        chunks = real(self, start, length)
+        os.utime(world.root / "t.md", ns=(1, 1))  # an external writer, mid-copy
+        return chunks
+
+    monkeypatch.setattr(store_module._HeldFile, "read_range", touched)
+    error = _refused(
+        world,
+        WriteFileText(
+            workspace_id=WORKSPACE,
+            path="t.md",
+            text="+x",
+            idempotency_key="k-ch2",
+            append_to_version=first["entry"]["version"],
+        ),
+        ConflictError,
+    )
+    assert error.safe_details == (SafeDetail.EXTERNAL_CHANGE_DETECTED,)
+    assert (world.root / "t.md").read_bytes() == b"base"
+    assert world.rows.versions == {} and _staging_names(world) == []

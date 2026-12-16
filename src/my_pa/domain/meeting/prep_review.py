@@ -121,6 +121,21 @@ DEFAULT_LEASE_MINUTES: Final = 45
 #: The platforms a client reviewer may be (Q-2 parity among the four).
 REVIEWER_PLATFORMS: Final = ("chatgpt", "chatllm", "claude", "grok")
 
+
+def parse_self_review_platforms(raw: str) -> frozenset[str]:
+    """`MY_PA_PREP_REVIEW_SELF_PLATFORMS`: comma-separated reviewer platforms.
+
+    A listed platform may also review a run it prepared itself (the owner's
+    ruling of 2026-12-16 relaxing Q-2 for it); every other platform still reviews
+    only another platform's run. Empty (the default) keeps Q-2 for all. Raises
+    `ValueError` (naming no value) for anything but a reviewer platform.
+    """
+    platforms = {part.strip() for part in raw.split(",") if part.strip()}
+    if not platforms <= set(REVIEWER_PLATFORMS):
+        raise ValueError("a self-review platform is chatllm, chatgpt, grok or claude")
+    return frozenset(platforms)
+
+
 #: A grading chunk of the transcript, in code points, and the most per run.
 MAX_GRADE_CHUNK_CHARACTERS: Final = 4500
 MAX_GRADE_CHUNKS: Final = 60

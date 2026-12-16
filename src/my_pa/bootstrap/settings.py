@@ -90,7 +90,7 @@ from my_pa.domain.meeting.context import parse_automated_senders
 from my_pa.domain.meeting.prep import parse_client_platforms
 from my_pa.domain.meeting.prep_lessons import MAX_GAP_SUBJECTS
 from my_pa.domain.meeting.prep_plan import parse_daily_window
-from my_pa.domain.meeting.prep_review import MAX_GRADE_CHUNKS
+from my_pa.domain.meeting.prep_review import MAX_GRADE_CHUNKS, parse_self_review_platforms
 from my_pa.domain.meeting.standup_notebook import parse_project_map
 from my_pa.domain.project_documents.extraction import CHILD_MARGIN_SECONDS
 from my_pa.domain.source.enrollment import MAX_ENROLLMENT_DEPTH
@@ -950,6 +950,10 @@ class Settings(StrictModel):
     #: A reviewer lease's lifetime, env `MY_PA_PREP_REVIEW_LEASE_MINUTES`,
     #: 5..240, default 45.
     prep_review_lease_minutes: int = Field(default=45, ge=5, le=240)
+    #: Reviewer platforms that may also review a run they prepared themselves
+    #: (the owner's 2026-12-16 relaxation of Q-2), env
+    #: `MY_PA_PREP_REVIEW_SELF_PLATFORMS`, comma-separated, default empty (Q-2 for all).
+    prep_review_self_platforms: str = ""
     #: PREPLOOP WP5: the `prep_lessons` step, env `MY_PA_PREP_LESSONS_ENABLED`.
     #: Default off. On, the `cycles` plane runs it every
     #: `MY_PA_PREP_LESSONS_INTERVAL_SECONDS`: gap search of settled runs (one
@@ -1094,6 +1098,33 @@ class Settings(StrictModel):
     #: `MY_PA_STANDUP_SNAPSHOTS_SETTLE_SECONDS`: a file modified more recently than
     #: this may still be being written; it is read on a later pass.
     standup_snapshots_settle_seconds: int = Field(default=120, ge=0, le=86_400)
+    #: FFX: the transcript publication retry step, env `MY_PA_TRANSCRIPT_RETRY_ENABLED`.
+    #: Default off. On (with `MY_PA_MEETING_TRANSCRIPTS_WORKSPACE_ID` set), the
+    #: `cycles` plane attaches the complete, not yet attached transcripts of the
+    #: recent Meetings folders through `meetings.transcript.attach`, with the
+    #: one-time backfill's planner (`application.meeting_transcript_retry`).
+    transcript_retry_enabled: bool = False
+    #: `MY_PA_TRANSCRIPT_RETRY_INTERVAL_SECONDS`: how often the step runs.
+    transcript_retry_interval_seconds: int = Field(default=900, ge=60, le=86_400)
+    #: `MY_PA_TRANSCRIPT_RETRY_LOOKBACK_DAYS`: only folders dated within this many days.
+    transcript_retry_lookback_days: int = Field(default=14, ge=1, le=90)
+    #: `MY_PA_TRANSCRIPT_RETRY_MAX_FOLDERS`: the most transcript files one pass reads.
+    transcript_retry_max_folders: int = Field(default=50, ge=1, le=200)
+    #: `MY_PA_TRANSCRIPT_RETRY_QUIET_SECONDS`: a file with no completion marker (and
+    #: no product history) is attached only once unmodified this long.
+    transcript_retry_quiet_seconds: int = Field(default=1_800, ge=0, le=86_400)
+    #: `MY_PA_TRANSCRIPT_RETRY_MARKERLESS_ENABLED`: whether such a marker-less,
+    #: history-less file may be attached at all. Default OFF (owner decision,
+    #: 2026-12-16): every transcript needs its completion marker
+    #: (`transcript.complete.json`, written first), else it is `awaiting_marker`
+    #: -- a partial file can then never be attached. On is an explicit,
+    #: transition-only opt-in for publishers that do not write markers yet; it
+    #: reopens one residual (a chunking client that skipped the marker and
+    #: stopped after its first call looks like a single-shot write).
+    transcript_retry_markerless_enabled: bool = False
+    #: `MY_PA_TRANSCRIPT_RETRY_PLAUD_STATE`: the client's `state.json`, relative
+    #: to the Meetings folder; empty reads none.
+    transcript_retry_plaud_state: str = "_Plaud Sync/state.json"
     #: WP-SUS-2: the standup signal pass, env `MY_PA_STANDUP_SIGNALS_ENABLED`.
     #: Default off; requires `MY_PA_LOCAL_MODEL_ENABLED`. On, the `cycles` plane
     #: follows each vector index pass with one bounded pass that drafts an update
@@ -1839,6 +1870,18 @@ class Settings(StrictModel):
             raise SettingsError(
                 "MY_PA_MEETING_TRANSCRIPTS_WORKSPACE_ID names no configured files workspace"
             )
+        # FFX: the retry step attaches through that source, and reads `state.json` in it.
+        if self.transcript_retry_enabled and not workspace_id:
+            raise SettingsError(
+                "MY_PA_TRANSCRIPT_RETRY_ENABLED needs MY_PA_MEETING_TRANSCRIPTS_WORKSPACE_ID"
+            )
+        if self.transcript_retry_plaud_state:
+            try:
+                parse_path(self.transcript_retry_plaud_state, "transcript_retry_plaud_state")
+            except FilesDomainError:
+                raise SettingsError(
+                    "MY_PA_TRANSCRIPT_RETRY_PLAUD_STATE must be a relative files-workspace path"
+                ) from None
 
     def _check_files_workspaces(self) -> None:
         """Contract section 18.1: one source of truth, a well-formed list, known apply aliases."""
@@ -1925,6 +1968,10 @@ class Settings(StrictModel):
                 parse_poll_at(raw)
             except ValueError as error:
                 raise SettingsError(f"{env}: {error}") from None
+        try:
+            parse_self_review_platforms(self.prep_review_self_platforms)
+        except ValueError as error:
+            raise SettingsError(f"MY_PA_PREP_REVIEW_SELF_PLATFORMS: {error}") from None
         try:
             parse_client_platforms(self.prep_client_platforms)
         except ValueError as error:

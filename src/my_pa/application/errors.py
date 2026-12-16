@@ -879,6 +879,9 @@ class SafeDetail(StrEnum):
     INCLUDE_SHA256 = "include_sha256"
     SIZE = "size"
     AFTER = "after"
+    #: Files workspace (contract section 6, FFX): `files.write_text`'s append
+    #: field -- malformed, or given together with `expected_version`.
+    APPEND_TO_VERSION = "append_to_version"
     #: P6 XER import S7-3 (schedule XER import contract sections 9.1, 10.3 and
     #: 10.6): the admitted bytes' digest did not equal `expected_sha256`; the
     #: bytes are not a P6 export the build reads; the Series holds another

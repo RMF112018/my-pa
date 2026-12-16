@@ -215,6 +215,58 @@ def test_cas_no_overwrite_and_the_preimage_row(runtime: _Runtime) -> None:
     assert [item["version_id"] for item in history["items"]] == [preimage]
 
 
+def test_appends_keep_preimages_and_an_intent_receipt_under_the_stored_checks(
+    runtime: _Runtime,
+) -> None:
+    # FFX: each append is a replace at its base version (preimage row), and its
+    # receipt is also kept under the intent-derived key the CHECKs must admit.
+    created = _write(runtime, "t.md", "chunk-1 ", "db-a1")
+    appended = runtime.ok(
+        WriteFileText(
+            workspace_id=WORKSPACE,
+            path="t.md",
+            text="chunk-2",
+            idempotency_key="db-a2",
+            append_to_version=created["entry"]["version"],
+        )
+    )
+    retried = runtime.ok(
+        WriteFileText(
+            workspace_id=WORKSPACE,
+            path="t.md",
+            text="chunk-2",
+            idempotency_key="db-a3",
+            append_to_version=created["entry"]["version"],
+        )
+    )
+    assert retried == {**appended, "replayed": True}
+    assert runtime.root is not None
+    assert (runtime.root / "t.md").read_bytes() == b"chunk-1 chunk-2"
+    assert runtime.refused(
+        WriteFileText(
+            workspace_id=WORKSPACE,
+            path="t.md",
+            text="chunk-3",
+            idempotency_key="db-a4",
+            append_to_version=created["entry"]["version"],
+        )
+    ) == ("conflict", ["version_conflict"])
+    with runtime.engine.connect() as connection:
+        keys = sorted(
+            connection.execute(
+                text("SELECT idempotency_key FROM knowledge.file_workspace_receipts")
+            ).scalars()
+        )
+        cause = connection.execute(
+            text("SELECT cause FROM knowledge.file_workspace_versions WHERE version_id = :id"),
+            {"id": appended["preimage_version_id"]},
+        ).scalar_one()
+    (alias,) = (key for key in keys if key.startswith("append:"))
+    assert len(alias) == len("append:") + 64
+    assert sorted(set(keys) - {alias}) == ["db-a1", "db-a2"]
+    assert cause == "files.write_text"
+
+
 def test_trash_restore_and_history_come_from_rows(runtime: _Runtime) -> None:
     _write(runtime, "t.txt", TEXT, "db-t1")
     trashed = runtime.ok(TrashFile(workspace_id=WORKSPACE, path="t.txt", idempotency_key="db-t2"))

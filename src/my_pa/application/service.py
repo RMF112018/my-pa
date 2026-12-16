@@ -5397,6 +5397,7 @@ class ApplicationService:
         prep_extraction_enabled: bool = False,
         prep_review_deadline_hours: int = DEFAULT_REVIEW_DEADLINE_HOURS,
         prep_review_lease_minutes: int = DEFAULT_LEASE_MINUTES,
+        prep_review_self_platforms: frozenset[str] = frozenset(),
         prep_lessons_apply: bool = False,
         citation_enforcement: CitationEnforcement = CitationEnforcement.WARN,
         pdi_semantic_enabled: bool = False,
@@ -5428,6 +5429,7 @@ class ApplicationService:
         self._prep_reviews = PrepReviews(
             deadline=timedelta(hours=prep_review_deadline_hours),
             lease_ttl=timedelta(minutes=prep_review_lease_minutes),
+            self_review_platforms=prep_review_self_platforms,
         )
         #: PREPLOOP WP5/WP6: gaps, lessons and trends (reads of the cycle step's
         #: output; nothing here calls a model).

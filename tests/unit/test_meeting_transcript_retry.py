@@ -76,7 +76,9 @@ class _World:
         self.history: set[str] = set()
         self.attached: list[Mapping[str, object]] = []
         self.outcome = AttachOutcome("applied", transcript_id="mtr_synthetic", version_number=1)
-        self.settings = TranscriptRetrySettings(prefix=PREFIX)
+        # The binding-rule tests below use marker-less files: they run with the
+        # transition opt-in on. The default (off) is covered on its own.
+        self.settings = TranscriptRetrySettings(prefix=PREFIX, markerless=True)
         self.sweep = self.build()
 
     def build(self) -> TranscriptRetrySweep:
@@ -166,11 +168,9 @@ def test_a_marker_first_build_stalled_after_its_first_chunk_is_never_attached(
     assert world.attached == []
 
 
-def test_without_the_markerless_rule_a_created_only_file_is_never_attached(
-    world: _World,
-) -> None:
-    # The no-marker rule, closed: no marker, no history, old -- still waits.
-    world.settings = TranscriptRetrySettings(prefix=PREFIX, markerless=False)
+def test_by_default_a_created_only_file_is_never_attached(world: _World) -> None:
+    # The default closes the hole: no marker, no history, old -- still waits.
+    world.settings = TranscriptRetrySettings(prefix=PREFIX)
     world.sweep = world.build()
     world.put(FOLDER, "transcript.md", BODY[:30], age=timedelta(days=1))
     assert world.run()["awaiting_marker"] == 1
@@ -195,7 +195,23 @@ def test_a_marker_first_build_attaches_only_once_complete(world: _World) -> None
     assert payload["meeting_id"] == M1
 
 
-def test_a_legacy_file_waits_out_the_quiet_period(world: _World) -> None:
+def test_by_default_a_marker_less_single_shot_file_waits_for_its_marker(
+    world: _World,
+) -> None:
+    # Owner decision 2026-12-16: nothing is attached without its marker by default.
+    assert TranscriptRetrySettings(prefix=PREFIX).markerless is False
+    world.settings = TranscriptRetrySettings(prefix=PREFIX)
+    world.sweep = world.build()
+    world.put(FOLDER, "transcript.md", BODY, age=timedelta(days=2))  # complete, quiet, no marker
+    assert world.run()["awaiting_marker"] == 1
+    world.now = NOW + timedelta(days=5)
+    assert world.run()["incomplete_unchanged"] == 1 and world.attached == []
+    world.put(FOLDER, COMPLETION_MARKER, _marker(BODY), age=OLD)  # the marker attaches it
+    assert world.run()["applied"] == 1 and len(world.attached) == 1
+
+
+def test_with_the_opt_in_on_a_legacy_file_waits_out_the_quiet_period(world: _World) -> None:
+    assert world.settings.markerless is True
     path = world.put(FOLDER, "transcript.md", BODY, age=FRESH)
     assert world.run()["awaiting_quiet"] == 1 and world.attached == []
     del path
@@ -295,7 +311,7 @@ def test_only_the_look_back_window_is_considered(world: _World) -> None:
 
 
 def test_one_pass_reads_at_most_max_folders(world: _World) -> None:
-    world.settings = TranscriptRetrySettings(prefix=PREFIX, max_folders=2)
+    world.settings = TranscriptRetrySettings(prefix=PREFIX, max_folders=2, markerless=True)
     world.sweep = world.build()
     for day in range(5, 10):
         world.put(f"202612{day:02d}-Synthetic {day}", "transcript.md", BODY + bytes([day]), age=OLD)
@@ -474,6 +490,7 @@ def test_the_switch_defaults_off_and_needs_the_transcripts_workspace() -> None:
     assert fields["transcript_retry_enabled"].default is False
     assert fields["transcript_retry_lookback_days"].default == 14
     assert fields["transcript_retry_quiet_seconds"].default == 1800
+    assert fields["transcript_retry_markerless_enabled"].default is False
     with pytest.raises((SettingsError, ValidationError)):
         Settings(database_url=DATABASE, transcript_retry_enabled=True)
     with pytest.raises((SettingsError, ValidationError)):

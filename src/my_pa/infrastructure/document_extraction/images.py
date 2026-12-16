@@ -2,13 +2,28 @@
 
 The format is read from the magic bytes and each page's pixel size from its
 header (PNG `IHDR`, JPEG `SOFn`, TIFF IFD chain, bounded and loop-checked)
-with the standard library only; nothing is decoded here. An image page over
-`max_ocr_pixels` is a gap (`image_too_large`), never down-sampled by guess.
+with the standard library only; nothing is decoded here. A page up to
+`max_ocr_pixels` is recognised from the file itself; a larger one is wrapped
+and rendered by pdfium (`image_raster`) and recognised in tiles (WP-PDI-20).
+
+WP-PDI-20b. A page over `max_page_pixels` is no longer a gap: as a PDF page
+is, it is rendered scaled down to just under the cap, aspect ratio kept
+(`image_scale`). pdfium renders the wrapped image straight at the reduced size,
+so the full-size raster never exists in memory, and with its image smoothing
+(area averaging when it shrinks an image) a one-pixel line of a bilevel drawing
+scan survives as a gray line instead of vanishing between samples, as it would
+under nearest-neighbour sampling. Only a page that cannot be rendered at all (an
+encoding the wrapper does not carry, a raster pdfium refuses, a degenerate size)
+is a gap, `image_unrenderable`; so is one whose render would need more than
+`image_raster.MAX_RENDER_BYTES` (`render_cost`: the decode of its largest image
+XObject, the wrapper's copies of its data and the output raster), refused
+before its data is read, and one that cannot be fitted under the cap at all.
 Locators: `image` for a single image, `image page N` for a TIFF page.
 """
 
 from __future__ import annotations
 
+import math
 import struct
 import time
 from collections.abc import Callable
@@ -16,10 +31,10 @@ from pathlib import Path
 from typing import BinaryIO, Final
 
 from my_pa.domain.project_documents.extraction import (
+    IMAGE_UNRENDERABLE,
     OCR_METHOD,
     OCR_TILE_LIMIT,
     OCR_TIME_LIMIT,
-    PAGE_TOO_LARGE,
     ExtractionLimits,
     ExtractionResult,
     JobStatus,
@@ -34,7 +49,12 @@ from my_pa.domain.project_documents.extraction import (
     page_ranges,
     partial_reason,
 )
-from my_pa.infrastructure.document_extraction.image_raster import image_pdf, render_image
+from my_pa.infrastructure.document_extraction.image_raster import (
+    MAX_RENDER_BYTES,
+    render_cost,
+    render_image,
+    wrap_image,
+)
 from my_pa.infrastructure.document_extraction.raster import (
     PageUnfinishedError,
     recognition_gate,
@@ -43,7 +63,7 @@ from my_pa.infrastructure.document_extraction.raster import (
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
 from my_pa.infrastructure.document_extraction.tesseract import OcrFailedError
 
-__all__ = ["extract_image", "image_pages"]
+__all__ = ["extract_image", "image_pages", "image_plan", "image_scale"]
 
 MAX_TIFF_PAGES: Final = 2048
 _SOF: Final = frozenset(range(0xC0, 0xD0)) - {0xC4, 0xC8, 0xCC}
@@ -148,8 +168,53 @@ def image_pages(path: Path) -> tuple[str, list[tuple[int, int]]] | None:
     return None
 
 
-class _TooLargeError(ValueError):
-    """The page cannot be recognised at its size (`page_too_large`)."""
+class _UnrenderableError(ValueError):
+    """The page cannot be rendered for recognition (`image_unrenderable`)."""
+
+
+def image_scale(width: int, height: int, limits: ExtractionLimits) -> float | None:
+    """The factor a `width x height` image is rendered at: 1, just under `max_page_pixels`,
+    or `None` when no factor tried fits it (`image_unrenderable`).
+
+    The same fit as a PDF page's (`pdf.page_plan`): both sides scaled by one
+    factor, so the aspect ratio is kept, with a 0.1% margin for rounding,
+    narrowed further (bounded) until the rounded-up raster fits.
+    """
+    pixels = width * height
+    if pixels <= limits.max_page_pixels:
+        return 1.0
+    scale = math.sqrt(limits.max_page_pixels / pixels) * 0.999
+    for _ in range(64):
+        columns, rows = _scaled(width, height, scale)
+        if columns * rows <= limits.max_page_pixels:
+            return scale
+        scale *= 0.99
+    return None
+
+
+def image_plan(
+    width: int, height: int, limits: ExtractionLimits
+) -> tuple[float, tuple[Tile, ...]] | None:
+    """`(scale, tiles)` for OCR of one image page, or `None` (`image_unrenderable`).
+
+    `scale` is `image_scale`; the tiles are planned on the scaled raster
+    (`ocr_plan`), `()` meaning whole. At scale 1 with no tiles the file itself
+    is recognised; otherwise the page is rendered.
+    """
+    if width < 1 or height < 1:
+        return None
+    scale = image_scale(width, height, limits)
+    if scale is None:
+        return None
+    columns, rows = _scaled(width, height, scale)
+    tiles = ocr_plan(columns, rows, limits)
+    return None if tiles is None else (scale, tiles)
+
+
+def _scaled(width: int, height: int, scale: float) -> tuple[int, int]:
+    if scale == 1.0:
+        return width, height
+    return max(1, math.ceil(width * scale)), max(1, math.ceil(height * scale))
 
 
 def _recognize(
@@ -157,25 +222,39 @@ def _recognize(
     kind: str,
     number: int,
     size: tuple[int, int],
-    tiles: tuple[Tile, ...],
+    plan: tuple[float, tuple[Tile, ...]],
+    limits: ExtractionLimits,
     ocr: OcrEngine,
     scratch: ProtectedScratch | None,
     may_start: Callable[[int], bool] | None = None,
 ) -> OcrPage:
     """Page `number` (1-based): the file itself when whole, else wrapped, rendered, tiled."""
-    if not tiles:
+    scale, tiles = plan
+    if scale == 1.0 and not tiles:
         if may_start is not None and not may_start(1):
             raise PageUnfinishedError
         return ocr.recognize(path, page=number - 1 if kind == "tiff" else None)
-    wrapped = image_pdf(path, kind, number - 1)
-    if wrapped is None or scratch is None:
-        raise _TooLargeError
+    if scratch is None:
+        raise _UnrenderableError
+    # The output raster's share of the budget first; the wrapper refuses before
+    # it reads any data when the decode and its copies would not fit the rest.
+    output = render_cost(0, 0, math.prod(_scaled(*size, scale)))
+    wrapped = wrap_image(path, kind, number - 1, budget=MAX_RENDER_BYTES - output)
+    if wrapped is None:
+        raise _UnrenderableError
     try:
-        columns, rows, pixels = render_image(wrapped, *size)
+        columns, rows, pixels = render_image(wrapped.document, *size, scale=scale)
     except ValueError:
-        raise _TooLargeError from None
-    if (columns, rows) != size:
-        raise _TooLargeError
+        raise _UnrenderableError from None
+    if scale == 1.0:
+        if (columns, rows) != size:
+            raise _UnrenderableError
+    else:
+        # Scaled: pdfium rounds the raster's size; re-planned on it (same grid in practice).
+        replanned = ocr_plan(columns, rows, limits)
+        if replanned is None:
+            raise _UnrenderableError
+        tiles = replanned
     return recognize_raster(columns, rows, pixels, tiles, ocr, scratch, may_start)
 
 
@@ -202,8 +281,8 @@ def extract_image(
         return _extract_window(
             path, kind, pages, window, limits, allowance, ocr, deadline, scratch, hard_deadline
         )
-    plans = [ocr_plan(width, height, limits) for width, height in pages]
-    costs = [1 if plan is None else ocr_cost(plan, limits) for plan in plans]
+    plans = [image_plan(width, height, limits) for width, height in pages]
+    costs = [1 if plan is None else ocr_cost(plan[1], limits) for plan in plans]
     units = allowance.grant_ocr_pages(sum(costs), limits.max_document_ocr_pages)
     granted, spent = 0, 0
     while granted < len(pages) and spent + costs[granted] <= units:
@@ -213,7 +292,7 @@ def extract_image(
     gaps: list[str] = []
     if granted < len(pages):
         gaps.append(f"pages {page_ranges(range(granted + 1, len(pages) + 1))}: ocr_page_limit")
-    large: list[int] = []
+    unrenderable: list[int] = []
     failed: list[int] = []
     late: list[int] = []
     done = used = 0
@@ -223,13 +302,13 @@ def extract_image(
             break
         plan = plans[number - 1]
         if plan is None:
-            large.append(number)
+            unrenderable.append(number)
             continue
         used += costs[number - 1]
         try:
-            result = _recognize(path, kind, number, size, plan, ocr, scratch)
-        except _TooLargeError:
-            large.append(number)
+            result = _recognize(path, kind, number, size, plan, limits, ocr, scratch)
+        except _UnrenderableError:
+            unrenderable.append(number)
             continue
         except OcrFailedError:
             failed.append(number)
@@ -239,8 +318,8 @@ def extract_image(
         if not collector.add(locator, result.text, OCR_METHOD, result.confidence):
             break
     allowance.refund_ocr_pages(units - used)
-    if large:
-        gaps.append(f"pages {page_ranges(large)}: {PAGE_TOO_LARGE}")
+    if unrenderable:
+        gaps.append(f"pages {page_ranges(unrenderable)}: {IMAGE_UNRENDERABLE}")
     if failed:
         gaps.append(f"pages {page_ranges(failed)}: ocr_failed")
     if late:
@@ -279,7 +358,7 @@ def _extract_window(
     first = max(1, window[0])
     last = min(window[1], total)
     collector = UnitCollector(limits)
-    large: list[int] = []
+    unrenderable: list[int] = []
     failed: list[int] = []
     slow: list[int] = []
     costly: list[int] = []
@@ -288,12 +367,12 @@ def _extract_window(
     may_start = recognition_gate(deadline, hard_deadline, limits, lambda: time.monotonic())
     for number in range(first, last + 1):
         size = pages[number - 1]
-        plan = ocr_plan(*size, limits)
+        plan = image_plan(*size, limits)
         if plan is None:
-            large.append(number)
+            unrenderable.append(number)
             done = number
             continue
-        cost = ocr_cost(plan, limits)
+        cost = ocr_cost(plan[1], limits)
         if cost > limits.max_document_ocr_pages:
             costly.append(number)
             done = number
@@ -307,12 +386,12 @@ def _extract_window(
         if not allowance.take_ocr(cost):
             break
         try:
-            result = _recognize(path, kind, number, size, plan, ocr, scratch, may_start)
+            result = _recognize(path, kind, number, size, plan, limits, ocr, scratch, may_start)
         except PageUnfinishedError:
             allowance.refund_ocr_pages(cost)
             break
-        except _TooLargeError:
-            large.append(number)
+        except _UnrenderableError:
+            unrenderable.append(number)
             done = number
             continue
         except OcrFailedError:
@@ -327,7 +406,7 @@ def _extract_window(
     gaps = [
         f"pages {page_ranges(numbers)}: {code}"
         for numbers, code in (
-            (large, PAGE_TOO_LARGE),
+            (unrenderable, IMAGE_UNRENDERABLE),
             (failed, "ocr_failed"),
             (slow, OCR_TIME_LIMIT),
             (costly, OCR_TILE_LIMIT),

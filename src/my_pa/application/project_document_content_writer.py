@@ -142,7 +142,11 @@ from my_pa.domain.project_documents.content_writer import (
     validate_generation,
 )
 from my_pa.domain.project_documents.contract import ContractError, PublicationKind, Registry
-from my_pa.domain.project_documents.extraction import pending_pages, unsettled_pages
+from my_pa.domain.project_documents.extraction import (
+    ResumableDocument,
+    pending_pages,
+    resumable_counts,
+)
 from my_pa.domain.source.registry import issue_identifier
 
 __all__ = [
@@ -280,6 +284,10 @@ class ContentWriterStore(ProjectDocumentStore, Protocol):
     ) -> dict[tuple[str, str], BindingFact]: ...
 
     def candidates(self, principal_id: str, project_id: str) -> list[Candidate]: ...
+
+    def resumable_documents(self, principal_id: str, project_id: str) -> list[ResumableDocument]:
+        """The project's documents still being extracted over passes (`resumable_counts`)."""
+        ...
 
     def staged_text(
         self, principal_id: str, project_id: str, candidate: Candidate
@@ -533,7 +541,9 @@ class ProjectDocumentContentWriter:
                             None if head is None else head.active_publication_id
                         ),
                         **session.writer_counts(principal_id, state.project_id),
-                        **_resumable(session.candidates(principal_id, state.project_id)),
+                        **resumable_counts(
+                            session.resumable_documents(principal_id, state.project_id)
+                        ),
                     }
                 )
         return {
@@ -1812,12 +1822,3 @@ def _put_immutable(store: FileWorkspaceStore, path: str, data: bytes) -> None:
     back = store.stat(path, include_sha256=True)
     if (back.size, back.sha256) != (len(data), digest):
         raise _RefusedError("readback_mismatch")
-
-
-def _resumable(candidates: Sequence[Candidate]) -> dict[str, int]:
-    """Eligible items still being extracted over passes, and their pending pages."""
-    pending = [unsettled_pages(candidate.gaps) for candidate in candidates]
-    return {
-        "resumable_documents": sum(1 for count in pending if count),
-        "pending_pages": sum(pending),
-    }

@@ -65,6 +65,7 @@ from my_pa.domain.project_documents.content_writer import (
     WriterState,
 )
 from my_pa.domain.project_documents.contract import PublicationKind
+from my_pa.domain.project_documents.extraction import ResumableDocument
 from my_pa.domain.project_documents.mirror import BindingStatus
 from my_pa.domain.project_documents.mirror_sync import LocalState
 from my_pa.infrastructure.persistence.file_workspace import SqlFileWorkspaceRepository
@@ -78,6 +79,7 @@ from my_pa.infrastructure.persistence.project_document_classification import (
     CURRENT_PROFILES,
     _marker_sql,
 )
+from my_pa.infrastructure.persistence.project_document_extraction import resumable_documents
 from my_pa.infrastructure.persistence.project_document_reads import SqlProjectDocumentReads
 from my_pa.infrastructure.persistence.tables import (
     project_document_admissions,
@@ -467,6 +469,10 @@ class SqlProjectDocumentContentWriterStore(SqlProjectDocumentReads):
         return facts
 
     # --- the eligibility join -------------------------------------------------------
+
+    def resumable_documents(self, principal_id: str, project_id: str) -> list[ResumableDocument]:
+        """The project's documents still being extracted over passes (WP-PDI-20b)."""
+        return resumable_documents(self._connection, principal_id, CURRENT_PROFILES, project_id)
 
     def candidates(self, principal_id: str, project_id: str) -> list[Candidate]:
         """Current items with verified bytes and staged text (module docstring)."""

@@ -105,6 +105,7 @@ from my_pa.domain.project_documents.extraction import (
     ObservedFile,
     PageCheckpoint,
     PassAllowance,
+    ResumableDocument,
     ScratchUnavailableError,
     StagedDocument,
     assemble,
@@ -112,11 +113,11 @@ from my_pa.domain.project_documents.extraction import (
     checkpoint_of,
     checkpoint_profile,
     due,
+    resumable_counts,
     schedule,
     select_extractor,
     settled_through,
     stage,
-    unsettled_pages,
 )
 
 __all__ = [
@@ -248,9 +249,13 @@ class ExtractionStore(Protocol):
 
     def prune_checkpoints(self, principal_id: str, live: Iterable[JobKey]) -> int: ...
 
-    def resumable_gaps(
-        self, principal_id: str, profiles: Sequence[tuple[str, str]], project_id: str | None
-    ) -> list[list[str]]: ...
+    def resumable_documents(
+        self,
+        principal_id: str,
+        profiles: Sequence[tuple[str, str]],
+        project_id: str | None,
+        checkpoint_profiles: Mapping[str, str] | None = None,
+    ) -> list[ResumableDocument]: ...
 
 
 class CapturedFile(Protocol):
@@ -369,7 +374,16 @@ class ProjectDocumentExtraction:
         """Counts by job status per library (current profiles only), and the budgets."""
         with self._sessions() as session:
             libraries = session.library_counts(principal_id, CURRENT_PROFILES, project_id)
-            resumable = session.resumable_gaps(principal_id, CURRENT_PROFILES, project_id)
+            limits = self._settings.document_limits
+            resumable = session.resumable_documents(
+                principal_id,
+                CURRENT_PROFILES,
+                project_id,
+                {
+                    extractor: checkpoint_profile(limits, extractor)
+                    for extractor in PAGED_EXTRACTORS
+                },
+            )
         total: Counter[str] = Counter()
         earlier = 0
         for library in libraries:
@@ -381,11 +395,11 @@ class ProjectDocumentExtraction:
             "by_status": dict(sorted(total.items())),
             # Files whose kept passages came from an earlier attempt (`JobRow.passages`).
             "earlier_attempt_passages": earlier,
-            # Paged documents still being extracted over passes (WP-PDI-20).
-            "resumable_documents": len(resumable),
-            # Pages the staged passages do not yet hold: `pending`, or the legacy gap
-            # a job kept on its more complete legacy passages still lists.
-            "pending_pages": sum(unsettled_pages(gaps) for gaps in resumable),
+            # Paged documents still being extracted over passes (WP-PDI-20, 20b): those
+            # holding checkpoints (mid-resume, whatever their status) and the `partial`
+            # ones with pages pending or a legacy-resumable reason; and the pages a
+            # later pass still extracts from them (`pending_of`).
+            **resumable_counts(resumable),
             "libraries": libraries,
             "budgets": self.budgets(),
         }
@@ -778,12 +792,17 @@ class ProjectDocumentExtraction:
         Each settled window is checkpointed in its own transaction before the next
         starts. A window that is not extracted (a counted failure, `failed`,
         `unsupported`) ends the attempt with that result; its earlier windows are
-        kept. `BudgetWaitError` when nothing was ever settled and nothing could be.
+        kept while the job may be resumed (a `failed` or `unsupported` job's
+        checkpoints are dropped by the store). `BudgetWaitError` when nothing was
+        ever settled and nothing could be.
         """
         key = _key(candidate)
         limits = self._settings.document_limits
         source = CheckpointSource(
-            candidate.drive_id, candidate.path, candidate.version, checkpoint_profile(limits)
+            candidate.drive_id,
+            candidate.path,
+            candidate.version,
+            checkpoint_profile(limits, candidate.extractor_id),
         )
         with self._sessions() as session:
             stored = session.checkpoints(principal_id, key)

@@ -17,7 +17,7 @@ import math
 import struct
 import zlib
 from collections import Counter
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -34,6 +34,7 @@ from my_pa.application.project_document_extraction import (
 )
 from my_pa.domain.project_documents.extraction import (
     COVERAGE_COMPLETE,
+    LEGACY_RESUMABLE,
     Candidate,
     CheckpointSource,
     ExtractionLimits,
@@ -47,6 +48,7 @@ from my_pa.domain.project_documents.extraction import (
     OcrWord,
     PageCheckpoint,
     PassAllowance,
+    ResumableDocument,
     Tile,
     Unit,
     assemble,
@@ -55,12 +57,15 @@ from my_pa.domain.project_documents.extraction import (
     merge_tiles,
     ocr_cost,
     ocr_plan,
+    pending_of,
     pending_pages,
     plan_tiles,
+    resumable_counts,
     schedule,
     settled_through,
     unsettled_pages,
 )
+from my_pa.infrastructure.document_extraction import images as images_module
 from my_pa.infrastructure.document_extraction import pdf as pdf_module
 from my_pa.infrastructure.document_extraction.extractors import NativeExtractors
 from my_pa.infrastructure.document_extraction.image_raster import image_pdf, render_image
@@ -241,10 +246,10 @@ def test_assembly_is_monotonic_and_lists_the_pending_pages() -> None:
 
 
 def test_the_checkpoint_profile_changes_with_what_the_units_depend_on() -> None:
-    base = checkpoint_profile(DEFAULTS)
-    assert base == checkpoint_profile(replace(DEFAULTS, max_passages=7))
-    assert base != checkpoint_profile(replace(DEFAULTS, ocr_dpi=300))
-    assert base != checkpoint_profile(replace(DEFAULTS, ocr_tile_pixels=8_000_000))
+    base = checkpoint_profile(DEFAULTS, "pdf")
+    assert base == checkpoint_profile(replace(DEFAULTS, max_passages=7), "pdf")
+    assert base != checkpoint_profile(replace(DEFAULTS, ocr_dpi=300), "pdf")
+    assert base != checkpoint_profile(replace(DEFAULTS, ocr_tile_pixels=8_000_000), "pdf")
 
 
 # --- large rasters (infrastructure) --------------------------------------------------------
@@ -284,7 +289,7 @@ def gray_png(width: int, height: int, value: int = 255) -> bytes:
     )
 
 
-def test_a_large_image_is_tiled_and_one_over_the_page_cap_stays_a_gap(tmp_path: Path) -> None:
+def test_a_large_image_is_tiled_and_one_over_the_page_cap_is_scaled_down(tmp_path: Path) -> None:
     limits = replace(
         DEFAULTS, max_ocr_pixels=100_000, ocr_tile_pixels=60_000, max_page_pixels=400_000
     )
@@ -297,13 +302,15 @@ def test_a_large_image_is_tiled_and_one_over_the_page_cap_stays_a_gap(tmp_path: 
     assert len(ocr.sizes) > 1 and all(w * h <= 60_000 for w, h in ocr.sizes)
     huge = tmp_path / "huge.png"
     huge.write_bytes(gray_png(700, 600))
-    gap = native.extract(huge, "image", limits, PassAllowance(10, 100))
-    assert (gap.status, gap.gaps) == (JobStatus.PARTIAL, ("pages 1: page_too_large",))
-    # At the default limits: a header over `max_page_pixels` is a gap, never decoded.
+    # Over `max_page_pixels` (WP-PDI-20b): rendered scaled down to the cap, then tiled.
+    scaled = native.extract(huge, "image", limits, PassAllowance(10, 100))
+    assert (scaled.status, scaled.gaps, scaled.inspected_units) == (JobStatus.STAGED, (), 1)
+    # At the default limits: a header over `max_page_pixels` with no image data
+    # cannot be rendered; it stays a gap, never guessed.
     claimed = tmp_path / "claimed.png"
     claimed.write_bytes(png(11_000, 10_000)[:33] + b"\x00\x00\x00\x00IEND\xaeB`\x82")
     refused = native.extract(claimed, "image", DEFAULTS, PassAllowance(10, 100))
-    assert refused.gaps == ("pages 1: page_too_large",)
+    assert refused.gaps == ("pages 1: image_unrenderable",)
 
 
 def tiff(
@@ -567,6 +574,8 @@ class MemoryStore:
             row["gaps"] = list(outcome.staged.gaps)
             row["coverage"] = outcome.staged.coverage
         self.inspected.setdefault(key, []).append(row["inspected_units"])
+        if row["status"] in ("failed", "unsupported"):
+            self.saved.pop(key, None)
 
     def release(self, principal_id: str, keys: Sequence[JobKey], now: datetime) -> int:
         released = 0
@@ -614,14 +623,34 @@ class MemoryStore:
             if key not in current
         )
 
-    def resumable_gaps(
-        self, principal_id: str, profiles: Sequence[tuple[str, str]], project_id: str | None
-    ) -> list[list[str]]:
-        return [
-            list(row["gaps"])
-            for row in self.rows.values()
-            if row["status"] == "partial" and row["reason"] == "pages_pending"
-        ]
+    def resumable_documents(
+        self,
+        principal_id: str,
+        profiles: Sequence[tuple[str, str]],
+        project_id: str | None,
+        checkpoint_profiles: Mapping[str, str] | None = None,
+    ) -> list[ResumableDocument]:
+        found: list[ResumableDocument] = []
+        for key, row in self.rows.items():
+            held = [
+                checkpoint
+                for source, checkpoint in self.saved.get(key, {}).values()
+                if row["status"] not in ("failed", "unsupported")
+                and (not checkpoint_profiles or source.profile == checkpoint_profiles.get(key[2]))
+            ]
+            resumable = row["status"] == "partial" and row["reason"] in {
+                "pages_pending",
+                *LEGACY_RESUMABLE,
+            }
+            if held or resumable:
+                found.append(
+                    ResumableDocument(
+                        gaps=tuple(row["gaps"]),
+                        ranges=tuple((c.first_page, c.last_page) for c in held),
+                        total_pages=held[0].total_pages if held else None,
+                    )
+                )
+        return found
 
 
 @dataclass
@@ -1107,12 +1136,21 @@ def test_a_kept_result_with_every_page_settled_is_parked(passes: Passes) -> None
     assert counts["due"] == 0
 
 
-def test_status_counts_the_pages_a_kept_legacy_partial_still_lacks(passes: Passes) -> None:
+def test_status_counts_the_pages_a_kept_legacy_partial_still_extracts(passes: Passes) -> None:
+    """Before it resumes, the legacy gap's pages; once it holds checkpoints, the pages after them.
+
+    WP-PDI-20b: `pending_pages` is the work a later pass still does. A kept job
+    resumes after its checkpoints (pages 1-3), so pages 4-7 are still extracted
+    even though the staged legacy passages lack only 6-7.
+    """
     key, _legacy_passages = _legacy(passes, 5, ["pages 6-7: pass_deadline"])
-    passes.run(**THREE_PAGES)
-    assert passes.store.rows[key]["reason"] == "pages_pending"
     status = passes.service(**THREE_PAGES).status(PRINCIPAL)
     assert (status["resumable_documents"], status["pending_pages"]) == (1, 2)
+    passes.run(**THREE_PAGES)
+    assert passes.store.rows[key]["reason"] == "pages_pending"
+    assert sorted(passes.store.saved[key]) == [1, 3]
+    status = passes.service(**THREE_PAGES).status(PRINCIPAL)
+    assert (status["resumable_documents"], status["pending_pages"]) == (1, 4)
     assert unsettled_pages(["pages 6-7: pass_deadline", "pages 9: pending"]) == 3
 
 
@@ -1212,3 +1250,91 @@ def test_a_page_no_pass_share_could_afford_is_a_settled_gap(passes: Passes) -> N
     )
     assert row["gaps"] == ["pages 1-7: ocr_tile_limit"]
     assert passes.ocr.calls == []
+
+
+# --- WP-PDI-20b: legacy page_too_large images and the status counts ----------------------
+
+
+def test_a_legacy_page_too_large_image_is_due_again_and_ocred_scaled_down(
+    passes: Passes,
+) -> None:
+    """A job left `partial` / `page_too_large` by WP-PDI-20 is re-extracted, not parked."""
+    data = gray_png(900, 700)
+    _pdf_key = passes.add("A/sheet.png", data)
+    key: JobKey = (PROJECT, hashlib.sha256(data).hexdigest(), "image", "pdi-image-v1")
+    passes.store.insert_jobs(PRINCIPAL, [NewJob(key, len(data), JobStatus.ELIGIBLE, None)], NOW)
+    passes.store.rows[key].update(
+        status="partial", reason="page_too_large", gaps=["pages 1: page_too_large"]
+    )
+    status = passes.service().status(PRINCIPAL)
+    assert (status["resumable_documents"], status["pending_pages"]) == (1, 1)
+    passes.ocr = TileOcr()  # type: ignore[assignment]
+    limits = replace(
+        DEFAULTS, max_ocr_pixels=100_000, ocr_tile_pixels=60_000, max_page_pixels=400_000
+    )
+    # The image extractor reads the same (fake) clock as the pass.
+    passes.monkeypatch.setattr(
+        images_module, "time", SimpleNamespace(monotonic=passes.clock.monotonic)
+    )
+    passes.run(limits=limits)
+    row = passes.store.rows[key]
+    assert (row["status"], row["reason"], row["gaps"]) == ("staged", None, [])
+    assert row["inspected_units"] == 1
+    status = passes.service().status(PRINCIPAL)
+    assert (status["resumable_documents"], status["pending_pages"]) == (0, 0)
+
+
+def test_status_counts_documents_mid_resume_and_legacy_partials(passes: Passes) -> None:
+    """Checkpoints count whatever the job's status; so do legacy-resumable partials."""
+    key = passes.add("A/scan.pdf", scanned_pdf(WIDTHS))
+    passes.run(**THREE_PAGES)
+    assert sorted(passes.store.saved[key]) == [1, 3]
+    # Another pass has claimed it and is extracting: no pending gap recorded yet.
+    passes.store.rows[key].update(status="extracting", reason=None, gaps=[])
+    for number, (reason, gaps) in enumerate(
+        [
+            ("image_too_large", ["pages 1: image_too_large"]),
+            ("pass_deadline", ["pages 4-9: pass_deadline"]),
+            ("ocr_failed", ["pages 2: ocr_failed"]),  # settled: not counted
+        ]
+    ):
+        legacy: JobKey = (PROJECT, f"{number:064x}", "pdf", "pdi-pdf-v1")
+        passes.store.insert_jobs(PRINCIPAL, [NewJob(legacy, 10, JobStatus.ELIGIBLE, None)], NOW)
+        passes.store.rows[legacy].update(status="partial", reason=reason, gaps=gaps)
+    status = passes.service(**THREE_PAGES).status(PRINCIPAL)
+    assert (status["resumable_documents"], status["pending_pages"]) == (3, 4 + 1 + 6)
+
+
+def test_the_pending_pages_of_a_resumable_document() -> None:
+    assert pending_of(ResumableDocument(("pages 3-5: pending", "pages 7: pass_deadline"))) == 4
+    # Checkpoints are the truth once held: the pages after the contiguous chain.
+    held = ResumableDocument((), ((1, 25), (26, 50), (76, 100)), 120)
+    assert pending_of(held) == 70
+    # Pages listed as never extracted (`page_limit`) are not pending.
+    capped = ResumableDocument(("pages 101-120: page_limit",), ((1, 50),), 120)
+    assert pending_of(capped) == 50
+    assert resumable_counts([held, capped, ResumableDocument(())]) == {
+        "resumable_documents": 3,
+        "pending_pages": 120,
+    }
+
+
+def test_checkpoints_written_before_images_were_scaled_down_are_discarded() -> None:
+    """WP-PDI-20b changed the units of images over the page cap: their profile moved on.
+
+    A PDF's units did not change: its profile, and so its checkpoints, are kept.
+    """
+    fields = (
+        "min_page_text_chars",
+        "ocr_dpi",
+        "max_ocr_pixels",
+        "max_page_pixels",
+        "ocr_tile_pixels",
+        "ocr_tile_overlap",
+    )
+    values = ",".join(f"{name}={getattr(DEFAULTS, name)}" for name in fields)
+    earlier = "cp1-" + hashlib.sha256(values.encode("ascii")).hexdigest()[:16]
+    image = checkpoint_profile(DEFAULTS, "image")
+    assert image != earlier
+    assert image.startswith("cp2-") and image[4:] == earlier[4:]
+    assert checkpoint_profile(DEFAULTS, "pdf") == earlier

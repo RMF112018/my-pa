@@ -60,7 +60,7 @@ def test_a_pass_logs_one_closed_line(capsys: pytest.CaptureFixture[str]) -> None
         {
             "event": "prep_grading.sweep",
             "model": "judge:1",
-            "prompt_version": "prep-grade-v1",
+            "prompt_version": "prep-grade-v2",
             "counts": {"runs_graded": 2},
         }
     ]

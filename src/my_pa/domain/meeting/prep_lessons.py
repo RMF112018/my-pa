@@ -77,10 +77,13 @@ from my_pa.domain.common.time import format_rfc3339
 from my_pa.domain.meeting.prep import PrepItemKind
 from my_pa.domain.meeting.prep_plan import RecordSource, record_identifier_occurrences
 from my_pa.domain.meeting.prep_review import (
+    TERM_PATTERN,
     GraderKind,
     Span,
     StoredGrade,
     Verdict,
+    normalized_tokens,
+    valid_term,
 )
 from my_pa.domain.search.semantic_sources import chunk_transcript
 
@@ -175,21 +178,6 @@ LOW_USEFULNESS: Final = 2
 GLOBAL_SCOPE_KEY: Final = "global"
 #: The actor of every event the cycle step appends.
 LESSONS_WRITER: Final = "my_pa:prep_lessons"
-#: A term: a lower-case token, at most 64 characters (the DB CHECKs the same).
-TERM_PATTERN: Final = r"^[a-z0-9][a-z0-9._:#/-]{0,63}$"
-_TERM: Final = re.compile(TERM_PATTERN)
-_TOKEN: Final = re.compile(r"[a-z0-9][a-z0-9._:#/-]*")
-_STOPWORDS: Final = frozenset(
-    {
-        "the", "and", "for", "are", "was", "were", "but", "not", "you", "your", "our",
-        "with", "this", "that", "from", "have", "has", "had", "will", "would", "can",
-        "could", "should", "about", "into", "onto", "over", "under", "they", "them",
-        "their", "there", "then", "than", "what", "when", "where", "which", "who",
-        "how", "all", "any", "its", "it's", "also", "just", "out", "off", "too", "very",
-        "some", "more", "most", "such", "one", "two", "get", "got", "yes", "okay",
-        "speaker", "meeting", "discussion", "discussed", "topic", "update", "status",
-    }
-)  # fmt: skip
 
 
 class LessonScope(StrEnum):
@@ -247,27 +235,8 @@ def _digest(*parts: str) -> str:
 
 # --------------------------------------------------------------------- terms
 
-
-def valid_term(value: object) -> bool:
-    """A normalized token: lower case, no space, at most 64 characters."""
-    return isinstance(value, str) and _TERM.match(value) is not None
-
-
-def normalized_tokens(text: str) -> list[str]:
-    """The distinct normalized tokens of `text`, in order (stopwords and short words out)."""
-    found: list[str] = []
-    seen: set[str] = set()
-    for match in _TOKEN.finditer(text.casefold()):
-        token = match.group(0).rstrip("._:#/-")
-        if not token or token in _STOPWORDS or token in seen:
-            continue
-        if len(token) < 3 and not token.isdigit():
-            continue
-        if not valid_term(token):
-            continue
-        seen.add(token)
-        found.append(token)
-    return found
+# `TERM_PATTERN`, `valid_term` and `normalized_tokens` live in `prep_review`
+# (JUDGEFIX: the grading support check uses them too) and are re-exported here.
 
 
 def _span_tokens(transcript_text: str, spans: Sequence[Span]) -> frozenset[str]:

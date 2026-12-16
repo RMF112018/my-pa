@@ -423,7 +423,7 @@ def test_the_local_judge_grades_a_ready_run_and_drops_invented_spans(world: Grad
     assert (grade["model"], grade["runtime_version"], grade["prompt_version"]) == (
         JUDGE,
         "runtime-test",
-        "prep-grade-v1",
+        "prep-grade-v2",
     )
     assert grade["writer_ref"] == "my_pa:prep_grading"
     stamps = transcript_stamps(TRANSCRIPT)
@@ -436,6 +436,11 @@ def test_the_local_judge_grades_a_ready_run_and_drops_invented_spans(world: Grad
     # The crane topic matched an item; the budget topic is the miss.
     assert [u["topic"] for u in grade["unanticipated"]] == ["Budget overrun"]
     assert grade["counts"]["spans_dropped"] == 1
+    # prep-grade-v2's counts: nothing failed support, no second look was needed.
+    assert {
+        name: grade["counts"][name]
+        for name in ("second_look_calls", "support_failed", "topics_matched_to_items")
+    } == {"second_look_calls": 0, "support_failed": 0, "topics_matched_to_items": 0}
     # precision 1.0, recall 2/3: 1 + floor(4 x 0.8333 + 0.5) = 4.
     assert grade["useful"] == 4
     # The ledger key holds: the same pass again makes no call.
@@ -459,15 +464,15 @@ def test_the_ledger_key_includes_the_prompt_version_and_the_model(
 ) -> None:
     world.ready("2026-12-01T15:00:00Z")
     world.grade()
-    monkeypatch.setattr(prep_grading_module, "GRADE_PROMPT_VERSION", "prep-grade-v2")
+    monkeypatch.setattr(prep_grading_module, "GRADE_PROMPT_VERSION", "prep-grade-v3")
     assert world.grade()["runs_graded"] == 1
     world.judge_model = "judge:other"
     assert world.grade()["runs_graded"] == 1
     keys = {(g["model"], g["prompt_version"]) for g in world.grades()}
     assert keys == {
-        (JUDGE, "prep-grade-v1"),
         (JUDGE, "prep-grade-v2"),
-        ("judge:other", "prep-grade-v2"),
+        (JUDGE, "prep-grade-v3"),
+        ("judge:other", "prep-grade-v3"),
     }
 
 
@@ -976,6 +981,7 @@ def test_grades_stay_sealed_at_the_capability_boundary_until_both_answer(
         assert unsealed["sealed"] is False
         assert {g["grader_kind"] for g in unsealed["grades"]} == {"local_judge", "client"}
         assert (unsealed["state"], unsealed["settled_by"]) == ("settled", "agreement")
+        assert "evidence" not in unsealed
         metrics = unsealed["metrics"]
         assert (metrics["precision"], metrics["recall"], metrics["usefulness"]) == (
             1.0,
@@ -1014,6 +1020,15 @@ def test_a_disagreement_is_disputed_until_the_operator_rules(world: GradeWorld) 
     assert [entry["agree"] for entry in agreement] == [True, False, True]
     disputes = world.ok("prep.review.disputes", {}, client=CHATGPT_CLIENT)
     assert [entry["run_id"] for entry in disputes["disputes"]] == [run_id]
+    # JUDGEFIX E: the disputed item's spans side by side, stamps only.
+    (evidence,) = disputed["evidence"]
+    assert (evidence["item_id"], evidence["ordinal"]) == (items[1], 2)
+    assert (evidence["local"]["verdict"], evidence["client"]["verdict"]) == ("covered", "partial")
+    assert [s["start"] for s in evidence["local"]["spans"]] == ["00:02:20"]
+    assert [s["start"] for s in evidence["client"]["spans"]] == ["00:02:20"]
+    assert (evidence["overlap"], evidence["gap_seconds"]) == (True, 0)
+    assert "crane" not in repr(disputed["evidence"]).casefold()  # no transcript text
+    assert disputes["disputes"][0]["evidence"] == disputed["evidence"]
 
     ruling = {
         "run_id": run_id,
@@ -1037,6 +1052,7 @@ def test_a_disagreement_is_disputed_until_the_operator_rules(world: GradeWorld) 
         "operator_ruling",
     )
     assert ruled["metrics"]["precision"] == 0.75  # (1 + 0.5) / 2
+    assert "evidence" not in _review(world, run_id)  # settled: no dispute evidence
     assert world.ruled(ruling)["outcome"] == "replayed"
     assert world.ok("prep.review.disputes", {})["disputes"] == []
 

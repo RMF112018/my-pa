@@ -6,9 +6,10 @@ the grading step (`application.prep_grading`) calls the local judge.
 
 **Two graders** (Amendment LM, operator ruling 2026-12-05). my-pa's own grade
 comes from the local judge (`GraderKind.LOCAL_JUDGE`, task `prep_grade_judge`,
-prompt `prep-grade-v1`); the second opinion is one connected client's grade
-(`GraderKind.CLIENT`), from a platform other than the one that wrote the prep
-(Q-2: `reviewer_platform != prep_platform`, enforced by the server). A grade
+prompt `prep-grade-v2` since JUDGEFIX; `prep-grade-v1` grades are kept); the
+second opinion is one connected client's grade (`GraderKind.CLIENT`), from a
+platform other than the one that wrote the prep (Q-2: `reviewer_platform !=
+prep_platform`, enforced by the server). A grade
 judges every item of the run (`covered`, `partial` or `not_covered`, with
 transcript spans and a confidence), lists the topics discussed that the prep
 did not anticipate (`unanticipated`: topic, spans, importance) and scores the
@@ -56,6 +57,7 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Final
 
+from my_pa.domain.meeting.prep_plan import RecordSource, record_identifier_occurrences
 from my_pa.domain.search.semantic_sources import chunk_transcript
 
 __all__ = [
@@ -73,6 +75,9 @@ __all__ = [
     "MAX_UNANTICIPATED",
     "RECONCILE_RULE",
     "REVIEWER_PLATFORMS",
+    "SECOND_LOOK_MAX_CALLS",
+    "SUPPORT_RULE",
+    "TERM_PATTERN",
     "USEFUL_RULE",
     "GradeField",
     "GradeInvalidError",
@@ -83,11 +88,14 @@ __all__ = [
     "ItemVerdict",
     "LocalGradeDraft",
     "ReconciliationState",
+    "SecondLook",
     "SettledBy",
     "Span",
     "StoredGrade",
+    "Terms",
     "Unanticipated",
     "Verdict",
+    "dispute_evidence",
     "grade_items_prompt",
     "grade_system_prompt",
     "grade_user_prompt",
@@ -96,18 +104,28 @@ __all__ = [
     "item_groups_fit",
     "local_useful",
     "metrics",
+    "normalized_tokens",
     "parse_grade_output",
     "parse_stamp",
     "reconcile",
     "reduce_local_grade",
     "ruling_verdicts",
+    "second_looks",
     "stamp_of",
+    "supports",
+    "terms_of",
     "transcript_stamps",
+    "valid_term",
 ]
 
 #: The judge's task label and prompt version (WP-LMR: the caller owns both).
 GRADE_TASK: Final = "prep_grade_judge"
-GRADE_PROMPT_VERSION: Final = "prep-grade-v1"
+#: `prep-grade-v2` (JUDGEFIX): v1's map-reduce plus the item-aware second look,
+#: the support check and topic matching by item text. A new version is a new
+#: ledger key: v1 grades are kept, never rewritten.
+GRADE_PROMPT_VERSION: Final = "prep-grade-v2"
+#: The deterministic rule a cited line must meet to support a covered or partial verdict.
+SUPPORT_RULE: Final = "prep_grade_support_v1"
 #: The deterministic usefulness rule of a local grade.
 USEFUL_RULE: Final = "prep_grade_useful_v1"
 #: The reconciliation rule.
@@ -139,6 +157,10 @@ def parse_self_review_platforms(raw: str) -> frozenset[str]:
 #: A grading chunk of the transcript, in code points, and the most per run.
 MAX_GRADE_CHUNK_CHARACTERS: Final = 4500
 MAX_GRADE_CHUNKS: Final = 60
+#: The most second-look judgements one run may make (`second_looks`), and the
+#: neighbouring lines kept on either side of a supporting line.
+SECOND_LOOK_MAX_CALLS: Final = 8
+SECOND_LOOK_NEIGHBOURS: Final = 1
 #: The whole prompt (system, items, framing and chunk), in code points.
 MAX_GRADE_INPUT_CHARACTERS: Final = 8000
 #: The items block of one judgement, in code points (items are split into groups).
@@ -159,6 +181,21 @@ _MAX_TOPICS_PER_JUDGEMENT: Final = 8
 _STAMP: Final = re.compile(r"\A(?:(?P<h>\d{1,4}):)?(?P<m>[0-5]?\d):(?P<s>[0-5]\d)\Z")
 _CONTROL: Final = re.compile(r"[\x00-\x1f\x7f]")
 _WHITESPACE: Final = re.compile(r"\s+")
+#: A term: a lower-case token, at most 64 characters (the lessons DB CHECKs the same).
+TERM_PATTERN: Final = r"^[a-z0-9][a-z0-9._:#/-]{0,63}$"
+_TERM: Final = re.compile(TERM_PATTERN)
+_TOKEN: Final = re.compile(r"[a-z0-9][a-z0-9._:#/-]*")
+_STOPWORDS: Final = frozenset(
+    {
+        "the", "and", "for", "are", "was", "were", "but", "not", "you", "your", "our",
+        "with", "this", "that", "from", "have", "has", "had", "will", "would", "can",
+        "could", "should", "about", "into", "onto", "over", "under", "they", "them",
+        "their", "there", "then", "than", "what", "when", "where", "which", "who",
+        "how", "all", "any", "its", "it's", "also", "just", "out", "off", "too", "very",
+        "some", "more", "most", "such", "one", "two", "get", "got", "yes", "okay",
+        "speaker", "meeting", "discussion", "discussed", "topic", "update", "status",
+    }
+)  # fmt: skip
 
 
 class GraderKind(StrEnum):
@@ -306,6 +343,61 @@ def _spans(raw: object, stamps: frozenset[int], *, required: bool) -> tuple[Span
 
 def _flat(text: str) -> str:
     return _WHITESPACE.sub(" ", text).strip()
+
+
+# ---------------------------------------------------------------------- terms
+
+
+def valid_term(value: object) -> bool:
+    """A normalized token: lower case, no space, at most 64 characters."""
+    return isinstance(value, str) and _TERM.match(value) is not None
+
+
+def normalized_tokens(text: str) -> list[str]:
+    """The distinct normalized tokens of `text`, in order (stopwords and short words out)."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in _TOKEN.finditer(text.casefold()):
+        token = match.group(0).rstrip("._:#/-")
+        if not token or token in _STOPWORDS or token in seen:
+            continue
+        if len(token) < 3 and not token.isdigit():
+            continue
+        if not valid_term(token):
+            continue
+        seen.add(token)
+        found.append(token)
+    return found
+
+
+@dataclass(frozen=True, slots=True)
+class Terms:
+    """A text's distinctive terms (`normalized_tokens`) and its anchors (record identifiers)."""
+
+    words: frozenset[str]
+    anchors: frozenset[str]
+
+
+def terms_of(text: str) -> Terms:
+    """The terms and anchors of an item title, a topic or one utterance line."""
+    return Terms(
+        frozenset(normalized_tokens(text)),
+        frozenset(o.identifier for o in record_identifier_occurrences(text, RecordSource.NOTES)),
+    )
+
+
+def supports(item: Terms, text: Terms) -> bool:
+    """`prep_grade_support_v1`: `text` is about `item`.
+
+    It names one of the item's anchors, or holds two of the item's words (all
+    of them when the item has fewer). An item with no word and no anchor is
+    supported by anything (nothing to check against).
+    """
+    if item.anchors & text.anchors:
+        return True
+    if not item.words:
+        return not item.anchors
+    return len(item.words & text.words) >= min(2, len(item.words))
 
 
 def _line(value: object, field: GradeField, ceiling: int) -> str:
@@ -748,6 +840,70 @@ def reconcile(
     return {**document, "state": ReconciliationState.DISPUTED.value}
 
 
+def dispute_evidence(
+    items: Sequence[ItemRef],
+    grades: Sequence[StoredGrade],
+    *,
+    transcript_id: str | None = None,
+) -> list[dict[str, object]]:
+    """The evidence of every item the two reconciled grades disagree on (JUDGEFIX E).
+
+    The same pair `reconcile` compares (`reconciled_grades`, the newest of each
+    kind). Per disagreeing item, in ordinal order: each grader's verdict,
+    confidence and spans (stamps and seconds only, never transcript text),
+    whether any local span overlaps any client span (`overlap`), and the gap in
+    seconds between the nearest two (`gap_seconds`: 0 when they overlap, `None`
+    when either side cites none). Empty without both kinds.
+    """
+    current = reconciled_grades(grades, transcript_id)
+    local = _newest(current, GraderKind.LOCAL_JUDGE)
+    client = _newest(current, GraderKind.CLIENT)
+    if local is None or client is None:
+        return []
+    local_by = {verdict.item_id: verdict for verdict in local.verdicts}
+    client_by = {verdict.item_id: verdict for verdict in client.verdicts}
+    found: list[dict[str, object]] = []
+    for item in sorted(items, key=lambda entry: entry.ordinal):
+        mine, theirs = local_by.get(item.item_id), client_by.get(item.item_id)
+        if mine is not None and theirs is not None and mine.verdict == theirs.verdict:
+            continue
+        gap = _gap(
+            mine.spans if mine is not None else (), theirs.spans if theirs is not None else ()
+        )
+        found.append(
+            {
+                "item_id": item.item_id,
+                "ordinal": item.ordinal,
+                "local": _side(mine),
+                "client": _side(theirs),
+                "overlap": gap == 0,
+                "gap_seconds": gap,
+            }
+        )
+    return found
+
+
+def _side(verdict: ItemVerdict | None) -> dict[str, object] | None:
+    if verdict is None:
+        return None
+    return {
+        "verdict": verdict.verdict.value,
+        "confidence": verdict.confidence,
+        "spans": [span.document() for span in verdict.spans],
+    }
+
+
+def _gap(first: Sequence[Span], second: Sequence[Span]) -> int | None:
+    """The seconds between the nearest spans of two sides; 0 when any overlap."""
+    if not first or not second:
+        return None
+    return min(
+        max(0, a.start_seconds - b.end_seconds, b.start_seconds - a.end_seconds)
+        for a in first
+        for b in second
+    )
+
+
 def _value(verdict: Verdict | None) -> str | None:
     return None if verdict is None else verdict.value
 
@@ -817,7 +973,7 @@ _SYSTEM_PROMPT: Final = (
 
 
 def grade_system_prompt() -> str:
-    """The system prompt of `prep-grade-v1`."""
+    """The system prompt of `prep-grade-v1` and `-v2` (unchanged)."""
     return _SYSTEM_PROMPT
 
 
@@ -855,7 +1011,7 @@ def item_groups_fit() -> bool:
 
 
 def grade_user_prompt(meeting_title: str, items_block: str, excerpt: str) -> str:
-    """The user prompt of `prep-grade-v1`: the items and the excerpt fenced as data."""
+    """The user prompt of `prep-grade-v1` and `-v2`: the items and the excerpt fenced as data."""
     title = _flat(meeting_title)[:200]
     return (
         f"Meeting title: {title}\n<prep_items>\n{items_block}\n</prep_items>\n"
@@ -880,6 +1036,20 @@ class LocalGradeDraft:
     topics: list[tuple[str, int, Importance, int | None, int]] = field(default_factory=list)
     spans_dropped: int = 0
     unsupported_verdicts: int = 0
+    #: `prep-grade-v2`: each item's terms (ordinal -> `terms_of(title)`); empty
+    #: (the default) checks no support.
+    item_terms: Mapping[int, Terms] = field(default_factory=dict)
+    #: The terms of every graded utterance line, by its stamp (seconds).
+    line_terms: Mapping[int, Terms] = field(default_factory=dict)
+    #: Covered or partial verdicts none of whose cited lines supports the item.
+    support_failed: int = 0
+    #: Cited stamps dropped from a verdict that kept a supporting one.
+    spans_unsupported: int = 0
+    #: Distinct topics anticipated because their text names an item (set by the reduce).
+    topics_matched_to_items: int = 0
+
+
+_NO_TERMS: Final = Terms(frozenset(), frozenset())
 
 
 def parse_grade_output(
@@ -892,6 +1062,11 @@ def parse_grade_output(
     chunk: int = 0,
 ) -> None:
     """Fold one judgement into `draft`; an invented stamp is dropped and counted.
+
+    With `draft.item_terms` (`prep-grade-v2`), a covered or partial verdict
+    keeps only the cited lines that support the item (`supports`, rule
+    `prep_grade_support_v1`); one left with none becomes `not_covered`
+    (`support_failed`), so a line that merely shares a word never credits it.
 
     `group` is the ordinals the judgement was asked about, `utterances` the
     stamps (seconds) of the chunk's utterance lines, `chunk` the chunk's index
@@ -921,6 +1096,20 @@ def parse_grade_output(
         if verdict is not Verdict.NOT_COVERED and not spans:
             draft.unsupported_verdicts += 1
             verdict = Verdict.NOT_COVERED
+        item = draft.item_terms.get(ordinal)
+        if item is not None and verdict is not Verdict.NOT_COVERED:
+            # `prep_grade_support_v1`: a cited line must be about the item.
+            kept = [
+                span
+                for span in spans
+                if supports(item, draft.line_terms.get(span.start_seconds, _NO_TERMS))
+            ]
+            if not kept:
+                draft.support_failed += 1
+                verdict, spans = Verdict.NOT_COVERED, []
+            else:
+                draft.spans_unsupported += len(spans) - len(kept)
+                spans = kept
         confidence = raw.get("confidence")
         value = (
             min(max(float(confidence), 0.0), 1.0)
@@ -973,9 +1162,14 @@ def reduce_local_grade(
     phrasing at a stamp another topic of the same chunk already holds is the
     same topic, and a topic at a (chunk, stamp) any group matched to an item is
     anticipated whatever its wording.
+
+    D (`prep-grade-v2`): a topic whose own text names an item of the run
+    (`supports` against the item's terms: an anchor, or two of its words) is
+    anticipated too; the distinct ones are counted (`topics_matched_to_items`).
     """
     order = [_RANK_VERDICT[rank] for rank in range(3)]
     verdicts: list[ItemVerdict] = []
+    named: set[str] = set()
     for ordinal, item_id in sorted(draft.ordinals.items()):
         answer = draft.answers.get(ordinal)
         if answer is None or answer.rank < 0:
@@ -1013,6 +1207,9 @@ def reduce_local_grade(
             or seconds in cited
         ):
             continue  # anticipated by an item of the run, not a miss
+        if _names_an_item(draft, topic):
+            named.add(key)  # D (prep-grade-v2): its text names an item of the run
+            continue
         key = stamped.get((chunk, seconds), key)  # another phrasing of a held topic
         stamped.setdefault((chunk, seconds), key)
         held = topics.get(key)
@@ -1022,7 +1219,77 @@ def reduce_local_grade(
             continue
         spans = tuple(sorted({*held.spans, Span(seconds, seconds)}))[:MAX_SPANS_PER_ENTRY]
         topics[key] = Unanticipated(held.topic, spans, held.importance)
+    draft.topics_matched_to_items = len(named)
     return tuple(verdicts), tuple(topics.values())
+
+
+def _names_an_item(draft: LocalGradeDraft, topic: str) -> bool:
+    found = terms_of(topic)
+    return any(supports(item, found) for item in draft.item_terms.values())
+
+
+@dataclass(frozen=True, slots=True)
+class SecondLook:
+    """One item-aware re-judgement: the item, and the excerpt of its likeliest lines."""
+
+    ordinal: int
+    excerpt: str
+    utterances: frozenset[int]
+    lines: int
+
+
+def second_looks(
+    draft: LocalGradeDraft, lines: Sequence[tuple[int, str]], *, limit: int
+) -> tuple[SecondLook, ...]:
+    """`prep-grade-v2`'s second look at the items the map left `not_covered`.
+
+    `lines` is every graded utterance line, `(seconds, text)`, in transcript
+    order. An item gets one when some line supports it (`supports`): its
+    excerpt is those lines, each with its neighbour on either side, gathered
+    from the whole transcript (so evidence on both sides of a chunk boundary
+    is read together), in order, cut at `MAX_GRADE_CHUNK_CHARACTERS`. The
+    items with the most supporting lines come first; at most `limit`.
+    """
+    found: list[tuple[int, int, SecondLook]] = []
+    for ordinal, item in sorted(draft.item_terms.items()):
+        answer = draft.answers.get(ordinal)
+        if answer is not None and answer.rank > _RANK[Verdict.NOT_COVERED]:
+            continue
+        hits = [
+            index
+            for index, (seconds, _text) in enumerate(lines)
+            if supports(item, draft.line_terms.get(seconds, _NO_TERMS))
+        ]
+        if not hits:
+            continue
+        wanted = sorted(
+            {
+                near
+                for index in hits
+                for near in range(
+                    index - SECOND_LOOK_NEIGHBOURS, index + SECOND_LOOK_NEIGHBOURS + 1
+                )
+                if 0 <= near < len(lines)
+            }
+        )
+        kept: list[int] = []
+        size = 0
+        for index in wanted:
+            line = len(lines[index][1]) + 1
+            if size + line > MAX_GRADE_CHUNK_CHARACTERS:
+                break
+            kept.append(index)
+            size += line
+        if not kept:
+            continue
+        look = SecondLook(
+            ordinal,
+            "\n".join(lines[index][1] for index in kept),
+            frozenset(lines[index][0] for index in kept),
+            len(kept),
+        )
+        found.append((-len(hits), ordinal, look))
+    return tuple(look for _score, _ordinal, look in sorted(found)[: max(limit, 0)])
 
 
 _RANK_VERDICT: Final[Mapping[int, Verdict]] = MappingProxyType(

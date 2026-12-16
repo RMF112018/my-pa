@@ -247,6 +247,7 @@ from my_pa.domain.identity.webauthn_relying_party import (
     WebAuthnRelyingParty,
 )
 from my_pa.domain.meeting.prep import parse_client_platforms
+from my_pa.domain.meeting.prep_review import parse_self_review_platforms
 from my_pa.domain.policy.decision import POLICY_VERSION
 from my_pa.domain.schedule.p6_import import P6AdmissionLimits
 from my_pa.domain.schedule.p6_reads import MAX_P6_IMPORTS_PER_DAY, MAX_P6_IMPORTS_PER_HOUR
@@ -1923,6 +1924,9 @@ def build_gateway_runtime(
             # reviewer lease lifetime.
             prep_review_deadline_hours=settings.prep_review_deadline_hours,
             prep_review_lease_minutes=settings.prep_review_lease_minutes,
+            prep_review_self_platforms=parse_self_review_platforms(
+                settings.prep_review_self_platforms
+            ),
             prep_lessons_apply=settings.prep_lessons_apply,
             citation_enforcement=settings.citation_enforcement,
         ),

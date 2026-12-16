@@ -90,7 +90,7 @@ from my_pa.domain.meeting.context import parse_automated_senders
 from my_pa.domain.meeting.prep import parse_client_platforms
 from my_pa.domain.meeting.prep_lessons import MAX_GAP_SUBJECTS
 from my_pa.domain.meeting.prep_plan import parse_daily_window
-from my_pa.domain.meeting.prep_review import MAX_GRADE_CHUNKS
+from my_pa.domain.meeting.prep_review import MAX_GRADE_CHUNKS, parse_self_review_platforms
 from my_pa.domain.meeting.standup_notebook import parse_project_map
 from my_pa.domain.project_documents.extraction import CHILD_MARGIN_SECONDS
 from my_pa.domain.source.enrollment import MAX_ENROLLMENT_DEPTH
@@ -950,6 +950,10 @@ class Settings(StrictModel):
     #: A reviewer lease's lifetime, env `MY_PA_PREP_REVIEW_LEASE_MINUTES`,
     #: 5..240, default 45.
     prep_review_lease_minutes: int = Field(default=45, ge=5, le=240)
+    #: Reviewer platforms that may also review a run they prepared themselves
+    #: (the owner's 2026-12-16 relaxation of Q-2), env
+    #: `MY_PA_PREP_REVIEW_SELF_PLATFORMS`, comma-separated, default empty (Q-2 for all).
+    prep_review_self_platforms: str = ""
     #: PREPLOOP WP5: the `prep_lessons` step, env `MY_PA_PREP_LESSONS_ENABLED`.
     #: Default off. On, the `cycles` plane runs it every
     #: `MY_PA_PREP_LESSONS_INTERVAL_SECONDS`: gap search of settled runs (one
@@ -1925,6 +1929,10 @@ class Settings(StrictModel):
                 parse_poll_at(raw)
             except ValueError as error:
                 raise SettingsError(f"{env}: {error}") from None
+        try:
+            parse_self_review_platforms(self.prep_review_self_platforms)
+        except ValueError as error:
+            raise SettingsError(f"MY_PA_PREP_REVIEW_SELF_PLATFORMS: {error}") from None
         try:
             parse_client_platforms(self.prep_client_platforms)
         except ValueError as error:

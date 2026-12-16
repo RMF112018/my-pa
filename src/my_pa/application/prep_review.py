@@ -15,7 +15,9 @@ independence from the preparing platform cannot be shown.
 record-ready (its Meeting has a current transcript), gradable (its prep is the
 Meeting's current prep), has no client grade, is not closed (no grade yet, or
 the first grade younger than the deadline), and was prepared on another
-platform than the caller's (Q-2). A run prepared by an unmapped client
+platform than the caller's (Q-2) -- unless the owner listed the caller's platform
+in `MY_PA_PREP_REVIEW_SELF_PLATFORMS`, when its own runs are due too (each due entry
+then says `self_review`). A run prepared by an unmapped client
 (`other`) or locally is never due: its platform is unknown, so independence is
 unprovable; it settles on the local grade alone. Runs the caller can never
 review (its own platform's, unmapped ones) are left out before the candidate
@@ -213,9 +215,22 @@ class _Run:
 class PrepReviews:
     """The `prep.review.*` use cases, over the caller's unit of work (module doc)."""
 
-    def __init__(self, *, deadline: timedelta, lease_ttl: timedelta) -> None:
+    def __init__(
+        self,
+        *,
+        deadline: timedelta,
+        lease_ttl: timedelta,
+        self_review_platforms: frozenset[str] = frozenset(),
+    ) -> None:
         self._deadline = deadline
         self._lease_ttl = lease_ttl
+        #: Reviewer platforms the owner lets review a run they prepared themselves
+        #: (`MY_PA_PREP_REVIEW_SELF_PLATFORMS`; empty keeps Q-2 for every platform).
+        self._self_review = self_review_platforms
+
+    def _own_ok(self, platform: str) -> bool:
+        """The owner allowed `platform` to review a run prepared on `platform`."""
+        return platform in self._self_review
 
     # ---------------------------------------------------------------- helpers
 
@@ -236,6 +251,7 @@ class PrepReviews:
         without_client_grade: bool = False,
         disputable: bool = False,
         reviewable_by: str | None = None,
+        own_platform_reviewable: bool = False,
     ) -> list[_Run]:
         reviews = uow.prep_reviews
         candidates = reviews.review_candidates(
@@ -247,6 +263,7 @@ class PrepReviews:
             without_client_grade=without_client_grade,
             disputable=disputable,
             reviewable_by=reviewable_by,
+            own_platform_reviewable=own_platform_reviewable,
         )
         grades = reviews.grades(principal_id, [candidate.run_id for candidate in candidates])
         by_run: dict[str, list[PrepGradeRecord]] = {}
@@ -260,7 +277,7 @@ class PrepReviews:
         prep = run.candidate.prep_platform
         return (
             prep in REVIEWER_PLATFORMS
-            and prep != platform
+            and (prep != platform or self._own_ok(platform))
             and not any(grade.grader_kind == GraderKind.CLIENT.value for grade in run.grades)
             and not self._closed(run.grades, now)
         )
@@ -302,7 +319,12 @@ class PrepReviews:
                 if lease.expires_at > now
             }
             for run in self._runs(
-                uow, principal_id, open_at=now, without_client_grade=True, reviewable_by=platform
+                uow,
+                principal_id,
+                open_at=now,
+                without_client_grade=True,
+                reviewable_by=platform,
+                own_platform_reviewable=self._own_ok(platform),
             ):
                 if not self._is_due(run, platform, now):
                     continue
@@ -321,8 +343,11 @@ class PrepReviews:
                         "meeting_start_at": format_rfc3339(candidate.meeting_start_at),
                         "prep_platform": candidate.prep_platform,
                         "eligible_reviewer_platforms": [
-                            name for name in REVIEWER_PLATFORMS if name != candidate.prep_platform
+                            name
+                            for name in REVIEWER_PLATFORMS
+                            if name != candidate.prep_platform or self._own_ok(name)
                         ],
+                        "self_review": candidate.prep_platform == platform,
                         "item_count": candidate.item_count,
                         "transcript": {
                             "transcript_id": candidate.transcript_id,
@@ -380,7 +405,7 @@ class PrepReviews:
             if not runs:
                 raise NotFoundError(SafeDetail.RUN_ID)
             run = runs[0]
-            if run.candidate.prep_platform == platform:
+            if run.candidate.prep_platform == platform and not self._own_ok(platform):
                 raise ConflictError(SafeDetail.OWN_PLATFORM)
             if not self._is_due(run, platform, now):
                 raise ConflictError(SafeDetail.NOT_DUE)
@@ -396,6 +421,7 @@ class PrepReviews:
                         open_at=now,
                         without_client_grade=True,
                         reviewable_by=platform,
+                        own_platform_reviewable=self._own_ok(platform),
                     )
                     if self._is_due(entry, platform, now) and entry.candidate.run_id not in taken
                 ),
@@ -593,7 +619,7 @@ class PrepReviews:
             raise ended(SafeDetail.ALREADY_GRADED)
         if lease.state != "active" or lease.expires_at <= now:
             raise ConflictError(SafeDetail.LEASE_EXPIRED)
-        if run.candidate.prep_platform == platform:
+        if run.candidate.prep_platform == platform and not self._own_ok(platform):
             raise ended(SafeDetail.OWN_PLATFORM)
         if self._closed(run.grades, now):
             raise ended(SafeDetail.REVIEW_CLOSED)

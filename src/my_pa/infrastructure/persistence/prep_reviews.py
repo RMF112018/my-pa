@@ -142,6 +142,7 @@ class SqlPrepReviewRepository(PrepReviewRepository):
         without_client_grade: bool = False,
         disputable: bool = False,
         reviewable_by: str | None = None,
+        own_platform_reviewable: bool = False,
         ungraded_locally: tuple[str, str] | None = None,
     ) -> tuple[PrepReviewCandidate, ...]:
         columns: list[Column[Any]] = [
@@ -217,7 +218,11 @@ class SqlPrepReviewRepository(PrepReviewRepository):
         if reviewable_by is not None:
             # B-3: the caller's own platform and unmapped preparers are never due,
             # so they are left out before the limit, never filling the window.
-            others = sorted(name for name in REVIEWER_PLATFORMS if name != reviewable_by)
+            others = sorted(
+                name
+                for name in REVIEWER_PLATFORMS
+                if name != reviewable_by or own_platform_reviewable
+            )
             statement = statement.where(prep_runs.c.prep_platform.in_(others))
         if ungraded_locally is not None:
             # B-3: a run already graded, or given up, under the ledger key on the

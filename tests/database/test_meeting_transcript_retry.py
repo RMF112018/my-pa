@@ -12,7 +12,8 @@ Proved here: a legacy complete file is attached through the capability (a
 transcript row and an audit row); a marker-first chunked build stalled after
 its first chunk is `marker_mismatch` and attached only once its last append
 makes the file equal the marker; a chunked build without a marker is
-`awaiting_marker` (its appends left files history); a same-titled pair is
+`awaiting_marker` (its appends left files history), and so, by default, is a
+complete marker-less single-shot file; a same-titled pair is
 `ambiguous` and a folder whose only same-titled Meeting belongs to another
 Principal is `unmatched` -- neither is bound; a restarted step finds both
 attached digests `already_attached` and writes no row. Every name, title and
@@ -139,8 +140,12 @@ def _meeting(engine: Engine, title: str, start: datetime, principal_id: str | No
     return meeting_id
 
 
-def _put(folder: Path, data: bytes, *, age: timedelta) -> None:
+def _put(folder: Path, data: bytes, *, age: timedelta, marker: bool = True) -> None:
+    """A single-shot publication; by default with its completion marker (written first)."""
     folder.mkdir(parents=True, exist_ok=True)
+    if marker:
+        document = {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+        (folder / COMPLETION_MARKER).write_text(json.dumps(document), encoding="utf-8")
     path = folder / "transcript.md"
     path.write_bytes(data)
     moment = (datetime.now(UTC) - age).timestamp()
@@ -201,6 +206,13 @@ def test_complete_files_are_attached_and_partial_or_ambiguous_ones_never(
         LEGACY + b"[00:00:09] S: f\n",
         age=timedelta(hours=2),
     )
+    # Marker-less, complete and long quiet: waits for its marker by default.
+    _put(
+        scene.meetings_dir / f"{day}-Synthetic Bare",
+        LEGACY + b"[00:00:09] S: b\n",
+        age=timedelta(days=1),
+        marker=False,
+    )
     whole = "".join(CHUNKS).encode()
     marker = {"sha256": hashlib.sha256(whole).hexdigest(), "bytes": len(whole)}
     # The marker-first build: the marker, then a create, then appends.
@@ -219,7 +231,7 @@ def test_complete_files_are_attached_and_partial_or_ambiguous_ones_never(
     first = dict(sweep.run().counts)
     assert first["applied"] == 1, first
     assert first["marker_mismatch"] == 1  # stalled after chunk 0: never attached
-    assert first["awaiting_marker"] == 1
+    assert first["awaiting_marker"] == 2  # the unmarked build and the bare file
     assert first["ambiguous"] == 1 and first["unmatched"] == 1
     assert [path for _m, path, _s in scene.transcripts()] == [
         f"{PREFIX}/{day}-Synthetic Legacy/transcript.md"
@@ -235,7 +247,7 @@ def test_complete_files_are_attached_and_partial_or_ambiguous_ones_never(
     assert (scene.meetings_dir / f"{day}-Synthetic Chunked" / "transcript.md").read_bytes() == whole
     second = dict(sweep.run().counts)
     assert second["applied"] == 1 and second["settled"] == 1, second
-    assert second["incomplete_unchanged"] == 1
+    assert second["incomplete_unchanged"] == 2
     attached = {path: sha for _m, path, sha in scene.transcripts()}
     assert attached[chunked] == hashlib.sha256(whole).hexdigest()
     assert unmarked not in attached
@@ -244,6 +256,6 @@ def test_complete_files_are_attached_and_partial_or_ambiguous_ones_never(
     restarted = transcript_retry_sweep(load_settings(), scene.engine)
     third = dict(restarted.run().counts)
     assert third["already_attached"] == 2 and third["ambiguous"] == 1, third
-    assert third["awaiting_marker"] == 1
+    assert third["awaiting_marker"] == 2
     assert scene.attach_audits() == 2
     assert len(scene.transcripts()) == 2

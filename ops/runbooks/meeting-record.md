@@ -117,6 +117,10 @@ Plaud client's `state.json`, writes a JSON report, and only with `--apply`
 attaches the proposed folders through `meetings.transcript.attach` itself
 (the operator CLI transport), so every check in section 2 applies.
 
+It needs no completion marker, and it remains the way to attach old legacy
+transcripts published before markers existed: the scheduled retry (section 7)
+attaches nothing without a marker by default.
+
 ```text
 PYTHONPATH=src python -m my_pa.bootstrap.meeting_transcript_backfill \
     --expected-database my_pa --expected-alembic-head 7e4b1c9d2a60 \
@@ -211,11 +215,13 @@ same `meetings.transcript.attach` call (audit row, path and digest checks,
 lineage, record-ready event) as the local operator Principal. A digest already
 attached to its Meeting is `already_attached` and never sent. It writes no file.
 
-**Never a partial file: the marker comes FIRST.** A publisher knows the whole
-transcript's SHA-256 and size before it sends a byte, so it writes the
-completion marker `transcript.complete.json`,
-`{"sha256": "<64 lowercase hex>", "bytes": <n>}`, **before** the transcript's
-first chunk. The rules:
+**Never a partial file: every publisher writes the marker FIRST.** Every
+transcript -- chunked or a small single-shot file alike -- is published with
+its completion marker `transcript.complete.json`,
+`{"sha256": "<64 lowercase hex>", "bytes": <n>}`, written **before** the
+transcript's first byte (the publisher knows the whole digest and size
+beforehand). By default (owner decision, 2026-12-16) **nothing is attached
+without its marker**. The rules:
 
 - **Marker present:** the file is attached only when its size and SHA-256
   equal the marker's (`marker_mismatch` otherwise; an unreadable or
@@ -227,21 +233,24 @@ first chunk. The rules:
   was ever replaced or appended to through `files.*`) is `awaiting_marker`
   **for as long as it has no marker** -- a chunked build that skipped the
   marker is caught from its first append. Such a file is attached only by
-  writing its marker. Version retention can purge that history inside the
-  look-back, after which the file falls to the next rule; marker-first
-  publishing removes that hazard, because the marker, not the history, then
-  decides.
-- **No marker, no history** (a legacy single-shot writer: Drive sync or one
-  `files.write_text`, published whole): attached only while
-  `MY_PA_TRANSCRIPT_RETRY_MARKERLESS_ENABLED` is on (the default) and after the
-  file has not changed for `MY_PA_TRANSCRIPT_RETRY_QUIET_SECONDS` (default 1800,
-  `awaiting_quiet`). Half an hour is well past any single-shot write or sync
-  settle on the NAS and well inside a same-day prep window. **Residual:** a
-  chunking publisher that breaks the marker-first rule and stops after its
-  first call (or after history retention) is indistinguishable from a legacy
-  single-shot write, and its partial file would be attached after the quiet
-  period. Turn `MY_PA_TRANSCRIPT_RETRY_MARKERLESS_ENABLED` off once every
-  publisher writes markers: every marker-less file is then `awaiting_marker`.
+  writing its marker. (Version retention can purge that history; with the
+  default below that changes nothing, because the marker, not the history,
+  decides.)
+- **No marker, no history** (a single-shot writer: Drive sync or one
+  `files.write_text`): **`awaiting_marker` by default**, however old -- the
+  retry never attaches it. Write its marker to have it attached.
+  `MY_PA_TRANSCRIPT_RETRY_MARKERLESS_ENABLED=true` is an explicit,
+  **transition-only** opt-in for a publisher that does not write markers yet:
+  such a file is then attached after it has not changed for
+  `MY_PA_TRANSCRIPT_RETRY_QUIET_SECONDS` (default 1800, `awaiting_quiet`). The
+  opt-in reopens one hole -- a chunking publisher that skipped the marker and
+  stopped after its first call (a create, which leaves no history), or one whose
+  history retention purged, is indistinguishable from a complete single-shot
+  file, and its partial file would be attached after the quiet period -- so
+  leave it off once the publisher writes markers.
+- **Old unattached legacy files** (published before markers existed) are not
+  this step's job: the one-time operator backfill (section 6, dry run, review,
+  then `--apply`) still attaches them, with its own reviewed report.
 
 A folder that is not attached (ambiguous, unmatched, an attach refusal, a
 mismatch, or `error:unexpected` -- anything raised while handling that one
@@ -265,7 +274,7 @@ disables only this step.
 | `MY_PA_TRANSCRIPT_RETRY_LOOKBACK_DAYS` | `14` | 1..90 |
 | `MY_PA_TRANSCRIPT_RETRY_MAX_FOLDERS` | `50` | 1..200 transcripts read per pass (and at most 64 MiB) |
 | `MY_PA_TRANSCRIPT_RETRY_QUIET_SECONDS` | `1800` | 0..86400 |
-| `MY_PA_TRANSCRIPT_RETRY_MARKERLESS_ENABLED` | `true` | off: every transcript needs its marker |
+| `MY_PA_TRANSCRIPT_RETRY_MARKERLESS_ENABLED` | `false` | default: every transcript needs its marker; `true` is a transition-only opt-in (attach marker-less, history-less files after the quiet period) |
 | `MY_PA_TRANSCRIPT_RETRY_PLAUD_STATE` | `_Plaud Sync/state.json` | relative to the prefix; empty to skip; read at most 8,000,000 bytes (the backfill cap), an invalid file is counted and ignored |
 
 The cycles worker needs the same files workspace env as the gateway
@@ -273,7 +282,9 @@ The cycles worker needs the same files workspace env as the gateway
 access to the workspace root. No capability, grant, profile or migration.
 Rollback: unset the switch and recreate the worker.
 
-**Publisher instruction (Plaud client over remote MCP), marker first.**
+**Publisher instruction (Plaud client over remote MCP), marker first, for
+EVERY transcript** (a small single-shot file too: steps 1, 2 and one
+`files.write_text` of the whole text).
 
 1. Encode the whole transcript as UTF-8 and compute its SHA-256 and byte count.
 2. Write `<folder>/transcript.complete.json` with `files.write_text`:

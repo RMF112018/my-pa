@@ -24,17 +24,16 @@ and `meeting_missing` folders are reported and **never bound**.
 * Without a marker, a file the product ever replaced or appended to (it has a
   preserved preimage in the files history) is `awaiting_marker`, however old:
   a chunked build that skipped the marker is caught from its first append.
-* Without a marker and without that history -- a legacy single-call
-  `files.write_text` (published whole by `rename`, so complete when it
-  appears) or a file copied in by another writer -- the file is attached only
-  when `markerless` is on (the default) and once it has not been modified for
-  `quiet_seconds` (default 1,800 s), the stability rule the ingestion polls
-  use against a writer still copying in place (`awaiting_quiet` until then).
-  The residual: a chunking client that breaks the marker-first contract and
-  stops after its FIRST call (a create, which leaves no history) looks exactly
-  like a legacy single-call write. Turning `markerless` off
-  (`MY_PA_TRANSCRIPT_RETRY_MARKERLESS_ENABLED=false`) closes it once every
-  publisher writes markers; such files then stay `awaiting_marker`.
+* Without a marker and without that history -- a single-call
+  `files.write_text` or a file copied in by another writer -- the file is
+  `awaiting_marker` by default: nothing is attached without its marker. Only
+  when `markerless` is explicitly on
+  (`MY_PA_TRANSCRIPT_RETRY_MARKERLESS_ENABLED=true`, a transition-only opt-in
+  for publishers that do not write markers yet) is it attached once it has not
+  been modified for `quiet_seconds` (default 1,800 s; `awaiting_quiet` until
+  then). That opt-in reopens one residual: a chunking client that breaks the
+  marker-first contract and stops after its FIRST call (a create, which leaves
+  no history) looks exactly like a single-call write.
 
 **Bounded and idempotent.** A pass lists the Meetings folder from the oldest
 in-window date onward (`after=YYYYMMDD`: names sort by their UTF-8 bytes, so
@@ -184,8 +183,9 @@ class TranscriptRetrySettings:
     lookback_days: int = 14
     max_folders: int = 50
     quiet_seconds: int = DEFAULT_QUIET_SECONDS
-    #: Whether a marker-less, history-less file may be attached after the quiet period.
-    markerless: bool = True
+    #: Whether a marker-less, history-less file may be attached after the quiet
+    #: period (default off: every transcript needs its marker).
+    markerless: bool = False
     #: The client's `state.json`, relative to `prefix`; `None` reads none.
     plaud_state_path: str | None = "_Plaud Sync/state.json"
 

@@ -1114,11 +1114,14 @@ class Settings(StrictModel):
     #: no product history) is attached only once unmodified this long.
     transcript_retry_quiet_seconds: int = Field(default=1_800, ge=0, le=86_400)
     #: `MY_PA_TRANSCRIPT_RETRY_MARKERLESS_ENABLED`: whether such a marker-less,
-    #: history-less file may be attached at all. Off: every transcript needs its
-    #: completion marker (`awaiting_marker`), which closes the one residual (a
-    #: chunking client that skipped the marker-first contract and stopped after
-    #: its first call); turn it off once every publisher writes markers.
-    transcript_retry_markerless_enabled: bool = True
+    #: history-less file may be attached at all. Default OFF (owner decision,
+    #: 2026-12-16): every transcript needs its completion marker
+    #: (`transcript.complete.json`, written first), else it is `awaiting_marker`
+    #: -- a partial file can then never be attached. On is an explicit,
+    #: transition-only opt-in for publishers that do not write markers yet; it
+    #: reopens one residual (a chunking client that skipped the marker and
+    #: stopped after its first call looks like a single-shot write).
+    transcript_retry_markerless_enabled: bool = False
     #: `MY_PA_TRANSCRIPT_RETRY_PLAUD_STATE`: the client's `state.json`, relative
     #: to the Meetings folder; empty reads none.
     transcript_retry_plaud_state: str = "_Plaud Sync/state.json"

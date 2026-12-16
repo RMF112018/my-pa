@@ -56,6 +56,7 @@ __all__ = [
     "COVERAGE_PARTIAL",
     "COVERAGE_UNAVAILABLE",
     "EXTRACTORS",
+    "IMAGE_UNRENDERABLE",
     "LEGACY_RESUMABLE",
     "MAX_FAILURES",
     "MAX_TILES",
@@ -86,6 +87,7 @@ __all__ = [
     "OcrWord",
     "PageCheckpoint",
     "PassAllowance",
+    "ResumableDocument",
     "ScratchUnavailableError",
     "StagedDocument",
     "StagedPassage",
@@ -108,8 +110,10 @@ __all__ = [
     "ocr_plan",
     "page_ranges",
     "partial_reason",
+    "pending_of",
     "pending_pages",
     "plan_tiles",
+    "resumable_counts",
     "schedule",
     "select_extractor",
     "settled_through",
@@ -501,8 +505,15 @@ def page_ranges(numbers: Iterable[int]) -> str:
 #: The most tiles one page is cut into (a guard; `max_page_pixels` over
 #: `ocr_tile_pixels` keeps real pages far below it).
 MAX_TILES: Final = 256
-#: A page or image over `max_page_pixels` (or one that cannot be tiled).
+#: An image over `max_page_pixels` before WP-PDI-20b (or one that could not be
+#: tiled). No longer recorded: such an image is rendered scaled down to the cap,
+#: and one that cannot be rendered is `image_unrenderable`. A `partial` job with
+#: this reason is legacy-resumable (`LEGACY_RESUMABLE`).
 PAGE_TOO_LARGE: Final = "page_too_large"
+#: An image page that cannot be rendered for OCR: an encoding the wrapper does
+#: not carry (`image_raster`), a raster pdfium refuses, or a degenerate size.
+#: Settled: the same bytes would fail the same way again.
+IMAGE_UNRENDERABLE: Final = "image_unrenderable"
 #: A page whose recognitions could never finish in one extraction child.
 OCR_TIME_LIMIT: Final = "ocr_time_limit"
 #: A page whose recognitions cost more than one document may spend in a pass.
@@ -612,7 +623,8 @@ def ocr_plan(width: int, height: int, limits: ExtractionLimits) -> tuple[Tile, .
 
     At most `max_ocr_pixels`: whole, as before WP-PDI-20. Up to `max_page_pixels`:
     tiles of at most `min(ocr_tile_pixels, max_ocr_pixels)` each. Larger, or
-    untileable: `None` (`page_too_large`).
+    untileable: `None` (the caller renders a larger raster scaled down to
+    `max_page_pixels` first, WP-PDI-20b).
     """
     if width < 1 or height < 1:
         return None
@@ -731,8 +743,17 @@ PENDING: Final = "pending"
 #: The reason of a `partial` job with pages still pending (replaces `pass_deadline`).
 PAGES_PENDING: Final = "pages_pending"
 #: Reasons recorded before WP-PDI-20 for gaps that are now resumable: such a
-#: `partial` job is due again once, and resumes (`due`).
-LEGACY_RESUMABLE: Final = frozenset({"pass_deadline", "image_too_large", "ocr_page_limit"})
+#: `partial` job is due again once, and resumes (`due`). `page_too_large` joined
+#: in WP-PDI-20b: images over `max_page_pixels` are now scaled down and OCR'd,
+#: and the code is never recorded again (`IMAGE_UNRENDERABLE` replaced it), so a
+#: job is due on it only until it is re-extracted.
+LEGACY_RESUMABLE: Final = frozenset(
+    {"pass_deadline", "image_too_large", "ocr_page_limit", PAGE_TOO_LARGE}
+)
+#: The digest revision of `checkpoint_profile`: raised when the units extracted
+#: under the same limits change (2, WP-PDI-20b: images over `max_page_pixels`
+#: are scaled down, no longer a settled gap), so older checkpoints are dropped.
+_PROFILE_REVISION: Final = 2
 #: The extraction parameters a checkpoint's units depend on (`checkpoint_profile`).
 _PROFILE_FIELDS: Final = (
     "min_page_text_chars",
@@ -787,7 +808,8 @@ class CheckpointSource:
 def checkpoint_profile(limits: ExtractionLimits) -> str:
     """A digest of the parameters a checkpoint's units depend on."""
     values = ",".join(f"{name}={getattr(limits, name)}" for name in _PROFILE_FIELDS)
-    return "cp1-" + hashlib.sha256(values.encode("ascii")).hexdigest()[:16]
+    digest = hashlib.sha256(values.encode("ascii")).hexdigest()[:16]
+    return f"cp{_PROFILE_REVISION}-{digest}"
 
 
 def unit_page(locator: str) -> int:
@@ -867,12 +889,58 @@ def unsettled_pages(gaps: Iterable[str]) -> int:
 
 
 def _pages_coded(gaps: Iterable[str], codes: set[str]) -> int:
-    count = 0
+    return len(_coded(gaps, codes))
+
+
+def _coded(gaps: Iterable[str], codes: set[str]) -> list[int]:
+    pages: list[int] = []
     for gap in gaps:
         found = _GAP.match(gap)
         if found is not None and found.group(2) in codes:
-            count += len(_pages_of(found.group(1)))
-    return count
+            pages.extend(_pages_of(found.group(1)))
+    return pages
+
+
+@dataclass(frozen=True, slots=True)
+class ResumableDocument:
+    """A paged job still being extracted over passes, for the status counts.
+
+    Either it holds checkpoints (`ranges`, each `(first_page, last_page)` of a
+    stored checkpoint, and the document's `total_pages`), whatever its status
+    (`extracting` mid-resume, `partial`, `deferred` on the page budget), or it is
+    `partial` with pages pending or a legacy-resumable reason (`LEGACY_RESUMABLE`).
+    `gaps` are the job's recorded gaps.
+    """
+
+    gaps: tuple[str, ...]
+    ranges: tuple[tuple[int, int], ...] = ()
+    total_pages: int | None = None
+
+
+def pending_of(document: ResumableDocument) -> int:
+    """The pages a later pass still extracts from `document`.
+
+    With checkpoints: every page after the contiguous settled chain
+    (`settled_through`), except pages the job lists as `page_limit` (never
+    extracted). Without: the pages its gaps list as `pending` or by a legacy
+    resumable code (`unsettled_pages`).
+    """
+    if document.ranges and document.total_pages is not None:
+        reached = settled_through(
+            PageCheckpoint(first, last, document.total_pages, (), 0, 0)
+            for first, last in document.ranges
+        )
+        limited = {page for page in _coded(document.gaps, {"page_limit"}) if page > reached}
+        return max(0, document.total_pages - reached - len(limited))
+    return unsettled_pages(document.gaps)
+
+
+def resumable_counts(documents: Sequence[ResumableDocument]) -> dict[str, int]:
+    """`resumable_documents` and `pending_pages` for the status of both CLIs."""
+    return {
+        "resumable_documents": len(documents),
+        "pending_pages": sum(pending_of(document) for document in documents),
+    }
 
 
 def assemble(

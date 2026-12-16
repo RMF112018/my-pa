@@ -542,8 +542,9 @@ def test_an_image_without_an_engine_is_deferred_and_too_large_is_a_gap(extract: 
         limits=ExtractionLimits(max_ocr_pixels=10, max_page_pixels=100),
     )
     assert large.status is JobStatus.PARTIAL
-    # Over `max_page_pixels` (WP-PDI-20; between the two caps it would be tiled).
-    assert large.gaps == ("pages 1: page_too_large",)
+    # Over `max_page_pixels` it is scaled down (WP-PDI-20b); this one is too small
+    # to be tiled at a 10-pixel tile cap, so it cannot be rendered for OCR.
+    assert large.gaps == ("pages 1: image_unrenderable",)
     assert extract("x.jpg", b"not an image", ocr=FakeOcr()).reason == "content_type_mismatch"
 
 
@@ -668,7 +669,7 @@ def test_what_is_due() -> None:
     assert not due(JobStatus.PARTIAL, NOW, "ocr_engine_unavailable", now=NOW, ocr_available=False)
     assert not due(JobStatus.PARTIAL, None, "document_limit", now=NOW, ocr_available=True)
     # WP-PDI-20: a gap recorded before resumable extraction is resumed at once.
-    for legacy in ("ocr_page_limit", "image_too_large", "pass_deadline"):
+    for legacy in ("ocr_page_limit", "image_too_large", "pass_deadline", "page_too_large"):
         assert due(JobStatus.PARTIAL, None, legacy, now=NOW, ocr_available=True)
 
 

@@ -592,7 +592,7 @@ size, compression ratio), `xml_dtd_refused`, `content_type_mismatch`,
 | `MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS` | `480` | Per document (one page window): its child process is killed after this (`extraction_timeout`, counted); must exceed `OCR_TIMEOUT_SECONDS` + 2. A page of `n` OCR tiles starts only with `(n - 1) x OCR_TIMEOUT_SECONDS` to spare; at 480 s and the default limits every tiled page (at most 7 tiles) fits, and a page that could never fit is an `ocr_time_limit` gap. That gap is settled under the value in force when the page was reached: raising `DOCUMENT_SECONDS` later does not reopen it (only new bytes or a new extractor profile re-extract the document) |
 | `MY_PA_PDI_EXTRACTION_CHILD_MEMORY_MB` | `2048` | Per document: the child's `RLIMIT_AS` (Linux enforces it) |
 | `MY_PA_PDI_EXTRACTION_OCR_DPI` | `200` | Render resolution (lowered to stay under 40 MP) |
-| `MY_PA_PDI_EXTRACTION_MAX_PAGE_PIXELS` | `100000000` | Largest page raster OCR'd (as tiles); a larger image is a `page_too_large` gap, a larger PDF page is rendered smaller |
+| `MY_PA_PDI_EXTRACTION_MAX_PAGE_PIXELS` | `100000000` | Largest page raster OCR'd (as tiles); a larger PDF page or image is rendered scaled down to just under it (WP-PDI-20b) |
 | `MY_PA_PDI_EXTRACTION_OCR_TILE_PIXELS` | `16000000` | Per-tile cap for a page over 40 MP (each tile is one unit of the OCR allowance) |
 | `MY_PA_PDI_EXTRACTION_CHECKPOINT_PAGES` | `25` | Pages per checkpointed window of a resumable PDF or image |
 | `MY_PA_PDI_EXTRACTION_RESUMABLE_OCR_SHARE` | `0.5` | Share of the pass's remaining OCR allowance one document that already has content may take |
@@ -616,7 +616,23 @@ it stays due and keeps its checkpoints; once every page is settled it is
 parked (`kept_settled_parked`, not due again for these bytes and profile).
 Documents with no content yet are scheduled first. A page over 40 MP and at
 most `MAX_PAGE_PIXELS` is OCR'd as overlapping tiles merged in reading order.
-`status` reports `resumable_documents` and `pending_pages`; the CONTENT writer
+A larger page or image is rendered scaled down (aspect ratio kept) to just under
+`MAX_PAGE_PIXELS` and then tiled (WP-PDI-20b). pdfium draws the image straight at
+the reduced size with image smoothing (an area average, so the one-pixel lines of
+a bilevel drawing scan stay visible as gray) and a limited image cache, so the
+full-size raster is never held: a synthetic 280 MP bilevel scan adds about
+330 MiB to the child. An image that cannot be rendered (an encoding the wrapper
+does not carry, or a largest image strip estimated to need more than 1 GiB to
+decode) is an `image_unrenderable` gap, settled. Jobs left `partial` with
+`page_too_large` by WP-PDI-20 are legacy-resumable, like `image_too_large`: due
+at once and re-extracted. The checkpoint profile digest moved to `cp2-`, so
+checkpoints written before are discarded once (`checkpoints_invalidated`).
+`status` (extraction and CONTENT writer alike) reports `resumable_documents`
+(per extracted document: every job holding checkpoints, whatever its status,
+and every `partial` job with pages pending or a legacy-resumable reason) and
+`pending_pages` (the pages a later pass still extracts: after the settled
+checkpoints when it holds any, else the pages its pending or legacy gaps list).
+The CONTENT writer
 republishes a growing partial only every
 `MY_PA_PDI_CONTENT_WRITER_PARTIAL_REPUBLISH_PAGES` (default `100`) inspected
 pages, or on completion.

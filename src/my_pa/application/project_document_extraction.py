@@ -105,6 +105,7 @@ from my_pa.domain.project_documents.extraction import (
     ObservedFile,
     PageCheckpoint,
     PassAllowance,
+    ResumableDocument,
     ScratchUnavailableError,
     StagedDocument,
     assemble,
@@ -112,11 +113,11 @@ from my_pa.domain.project_documents.extraction import (
     checkpoint_of,
     checkpoint_profile,
     due,
+    resumable_counts,
     schedule,
     select_extractor,
     settled_through,
     stage,
-    unsettled_pages,
 )
 
 __all__ = [
@@ -248,9 +249,9 @@ class ExtractionStore(Protocol):
 
     def prune_checkpoints(self, principal_id: str, live: Iterable[JobKey]) -> int: ...
 
-    def resumable_gaps(
+    def resumable_documents(
         self, principal_id: str, profiles: Sequence[tuple[str, str]], project_id: str | None
-    ) -> list[list[str]]: ...
+    ) -> list[ResumableDocument]: ...
 
 
 class CapturedFile(Protocol):
@@ -369,7 +370,7 @@ class ProjectDocumentExtraction:
         """Counts by job status per library (current profiles only), and the budgets."""
         with self._sessions() as session:
             libraries = session.library_counts(principal_id, CURRENT_PROFILES, project_id)
-            resumable = session.resumable_gaps(principal_id, CURRENT_PROFILES, project_id)
+            resumable = session.resumable_documents(principal_id, CURRENT_PROFILES, project_id)
         total: Counter[str] = Counter()
         earlier = 0
         for library in libraries:
@@ -381,11 +382,11 @@ class ProjectDocumentExtraction:
             "by_status": dict(sorted(total.items())),
             # Files whose kept passages came from an earlier attempt (`JobRow.passages`).
             "earlier_attempt_passages": earlier,
-            # Paged documents still being extracted over passes (WP-PDI-20).
-            "resumable_documents": len(resumable),
-            # Pages the staged passages do not yet hold: `pending`, or the legacy gap
-            # a job kept on its more complete legacy passages still lists.
-            "pending_pages": sum(unsettled_pages(gaps) for gaps in resumable),
+            # Paged documents still being extracted over passes (WP-PDI-20, 20b): those
+            # holding checkpoints (mid-resume, whatever their status) and the `partial`
+            # ones with pages pending or a legacy-resumable reason; and the pages a
+            # later pass still extracts from them (`pending_of`).
+            **resumable_counts(resumable),
             "libraries": libraries,
             "budgets": self.budgets(),
         }

@@ -28,11 +28,14 @@ from my_pa.application.project_document_extraction import (
     ProjectDocumentExtraction,
 )
 from my_pa.bootstrap.project_document_extraction import extraction_sessions
-from my_pa.domain.project_documents.extraction import ExtractionLimits
+from my_pa.domain.project_documents.extraction import ExtractionLimits, resumable_counts
 from my_pa.infrastructure.document_extraction import pdf as pdf_module
 from my_pa.infrastructure.document_extraction.extractors import NativeExtractors
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
 from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceStore
+from my_pa.infrastructure.persistence.project_document_content_writer import (
+    SqlProjectDocumentContentWriterStore,
+)
 from my_pa.infrastructure.persistence.tables import (
     project_document_extraction_checkpoints,
     project_document_extraction_jobs,
@@ -273,3 +276,68 @@ def test_only_the_attempt_holding_the_lease_writes_a_checkpoint(rworld: RWorld) 
     with sessions() as store:
         assert store.save_checkpoint(PRINCIPAL, key, source, late, now, lease_until=held)
     assert rworld.ranges() == [(1, 2), (3, 3), (4, 4)]
+
+
+def test_both_statuses_count_documents_mid_resume_and_legacy_partials(rworld: RWorld) -> None:
+    """WP-PDI-20b: a job holding checkpoints counts whatever its status, and so does a
+    `partial` job with a legacy-resumable reason; a settled partial does not."""
+    rworld.run()
+    assert rworld.ranges() == [(1, 2), (3, 3)]
+    resumed = rworld.job()
+    with rworld.engine.begin() as connection:
+        # Production 2026-12-16: mid-resume jobs are `extracting`, gaps not yet pending.
+        connection.execute(
+            update(jobs)
+            .where(jobs.c.sha256 == resumed.sha256)
+            .values(
+                status="extracting",
+                reason=None,
+                gaps=[],
+                claimed_from="partial",
+                lease_until=rworld.world.clock.now + timedelta(hours=1),
+            )
+        )
+        others = connection.execute(
+            select(jobs.c.sha256)
+            .where(jobs.c.sha256 != resumed.sha256)
+            .order_by(jobs.c.sha256)
+            .limit(3)
+        ).scalars()
+        for sha, (reason, gaps) in zip(
+            list(others),
+            [
+                ("page_too_large", ["pages 1: page_too_large"]),
+                ("pass_deadline", ["pages 4-9: pass_deadline"]),
+                ("ocr_failed", ["pages 2: ocr_failed"]),
+            ],
+            strict=True,
+        ):
+            connection.execute(
+                update(jobs)
+                .where(jobs.c.sha256 == sha)
+                .values(
+                    status="partial",
+                    reason=reason,
+                    gaps=gaps,
+                    coverage="partial",
+                    staged_at=rworld.world.clock.now,
+                )
+            )
+    service = ProjectDocumentExtraction(
+        stores=rworld.world.stores,
+        sessions=extraction_sessions(rworld.engine),
+        extractors=NativeExtractors(ocr=rworld.ocr, scratch=rworld.scratch),
+        scratch=rworld.scratch,
+        settings=ExtractionSettings(**THREE_PAGES),
+        clock=rworld.world.clock,
+    )
+    status = service.status(PRINCIPAL)
+    assert (status["resumable_documents"], status["pending_pages"]) == (3, 4 + 1 + 6)
+    project = resumed.project_id
+    assert service.status(PRINCIPAL, "prj_" + "0" * 26)["resumable_documents"] == 0
+    with rworld.engine.connect() as connection:
+        writer = SqlProjectDocumentContentWriterStore(connection)
+        assert resumable_counts(writer.resumable_documents(PRINCIPAL, project)) == {
+            "resumable_documents": 3,
+            "pending_pages": 11,
+        }

@@ -20,7 +20,7 @@ from collections.abc import Iterable, Sequence
 from datetime import datetime
 from typing import Any, Final
 
-from sqlalchemy import and_, delete, exists, func, select, tuple_, update
+from sqlalchemy import and_, delete, exists, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection, Row
 from sqlalchemy.sql.elements import ColumnElement
@@ -28,6 +28,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from my_pa.domain.project_documents.extraction import (
     COVERAGE_METADATA_ONLY,
     COVERAGE_UNAVAILABLE,
+    LEGACY_RESUMABLE,
     MAX_FAILURES,
     PAGES_PENDING,
     Candidate,
@@ -39,6 +40,7 @@ from my_pa.domain.project_documents.extraction import (
     NewJob,
     ObservedFile,
     PageCheckpoint,
+    ResumableDocument,
     Unit,
     backoff,
     select_extractor,
@@ -62,7 +64,7 @@ from my_pa.infrastructure.persistence.tables import (
     project_document_mirror_roots,
 )
 
-__all__ = ["SqlProjectDocumentExtractionStore"]
+__all__ = ["SqlProjectDocumentExtractionStore", "resumable_documents"]
 
 jobs = project_document_extraction_jobs
 attempts = project_document_extraction_attempts
@@ -743,21 +745,88 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                 dropped += self.drop_checkpoints(principal_id, key)
         return dropped
 
-    def resumable_gaps(
+    def resumable_documents(
         self, principal_id: str, profiles: Sequence[tuple[str, str]], project_id: str | None
-    ) -> list[list[str]]:
-        """The gaps of every job still resumably `partial` (`pages_pending`)."""
-        criterion = (
-            self._all(principal_id)
-            if project_id is None
-            else self._mine(jobs, principal_id, project_id)
+    ) -> list[ResumableDocument]:
+        return resumable_documents(self._connection, principal_id, profiles, project_id)
+
+
+def resumable_documents(
+    connection: Connection,
+    principal_id: str,
+    profiles: Sequence[tuple[str, str]],
+    project_id: str | None,
+) -> list[ResumableDocument]:
+    """Every job of `profiles` still being extracted over passes (`ResumableDocument`).
+
+    A job holding checkpoints, whatever its status (`extracting` mid-resume,
+    `deferred` on the page budget, `partial`), or a `partial` job whose reason
+    is `pages_pending` or legacy-resumable (`LEGACY_RESUMABLE`). Shared by the
+    extraction and the CONTENT writer status (WP-PDI-20b).
+    """
+    context = capture_context(principal_id)
+    job_scope = partition_criterion(jobs, context)
+    held_scope = partition_criterion(checkpoints, context)
+    if project_id is not None:
+        job_scope = and_(job_scope, jobs.c.project_id == project_id)
+        held_scope = and_(held_scope, checkpoints.c.project_id == project_id)
+    profile_list = list(profiles)
+    held = (
+        select(checkpoints.c.first_page)
+        .where(
+            matching_partition_criterion(checkpoints, jobs),
+            checkpoints.c.project_id == jobs.c.project_id,
+            checkpoints.c.sha256 == jobs.c.sha256,
+            checkpoints.c.extractor_id == jobs.c.extractor_id,
+            checkpoints.c.extractor_version == jobs.c.extractor_version,
         )
-        rows = self._connection.execute(
-            select(jobs.c.gaps).where(
-                criterion,
-                tuple_(jobs.c.extractor_id, jobs.c.extractor_version).in_(list(profiles)),
-                jobs.c.status == JobStatus.PARTIAL.value,
-                jobs.c.reason == PAGES_PENDING,
-            )
-        ).all()
-        return [[str(gap) for gap in row.gaps] for row in rows]
+        .exists()
+    )
+    rows = connection.execute(
+        select(
+            jobs.c.project_id,
+            jobs.c.sha256,
+            jobs.c.extractor_id,
+            jobs.c.extractor_version,
+            jobs.c.gaps,
+        ).where(
+            job_scope,
+            tuple_(jobs.c.extractor_id, jobs.c.extractor_version).in_(profile_list),
+            or_(
+                and_(
+                    jobs.c.status == JobStatus.PARTIAL.value,
+                    jobs.c.reason.in_(sorted({PAGES_PENDING, *LEGACY_RESUMABLE})),
+                ),
+                held,
+            ),
+        )
+    ).all()
+    ranges: dict[JobKey, list[tuple[int, int]]] = defaultdict(list)
+    totals: dict[JobKey, int] = {}
+    for row in connection.execute(
+        select(
+            checkpoints.c.project_id,
+            checkpoints.c.sha256,
+            checkpoints.c.extractor_id,
+            checkpoints.c.extractor_version,
+            checkpoints.c.first_page,
+            checkpoints.c.last_page,
+            checkpoints.c.total_pages,
+        )
+        .where(
+            held_scope,
+            tuple_(checkpoints.c.extractor_id, checkpoints.c.extractor_version).in_(profile_list),
+        )
+        .order_by(checkpoints.c.first_page)
+    ):
+        key = _key_of(row)
+        ranges[key].append((row.first_page, row.last_page))
+        totals[key] = row.total_pages
+    return [
+        ResumableDocument(
+            gaps=tuple(str(gap) for gap in row.gaps or ()),
+            ranges=tuple(ranges.get(_key_of(row), ())),
+            total_pages=totals.get(_key_of(row)),
+        )
+        for row in rows
+    ]

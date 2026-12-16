@@ -60,10 +60,24 @@ def recognition_gate(
     return may_start
 
 
-def render_gray(page: Any, scale: float) -> tuple[int, int, bytes]:  # noqa: ANN401 - a pdfium page
-    """`(columns, rows, pixels)`: the page at `scale` as packed 8-bit grayscale, row by row."""
+def render_gray(
+    page: Any,  # noqa: ANN401 - a pdfium page
+    scale: float,
+    *,
+    limit_image_cache: bool = False,
+) -> tuple[int, int, bytes]:
+    """`(columns, rows, pixels)`: the page at `scale` as packed 8-bit grayscale, row by row.
+
+    Image smoothing stays on (pdfium averages when it shrinks an image).
+    `limit_image_cache` lets pdfium release each image once it is drawn
+    (`FPDF_RENDER_LIMITEDIMAGECACHE`), bounding a scaled-down render's memory.
+    """
     bitmap = page.render(
-        scale=scale, grayscale=True, fill_color=(255, 255, 255, 255), draw_annots=True
+        scale=scale,
+        grayscale=True,
+        fill_color=(255, 255, 255, 255),
+        draw_annots=True,
+        limit_image_cache=limit_image_cache,
     )
     try:
         columns, rows = int(bitmap.width), int(bitmap.height)

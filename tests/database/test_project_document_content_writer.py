@@ -1673,9 +1673,18 @@ def test_a_growing_partial_publishes_every_k_pages_and_its_completion_supersedes
 
 
 def test_writer_status_counts_resumable_documents_and_pending_pages(wworld: WWorld) -> None:
+    """Counted per extracted document (its bytes), as the extraction status counts them.
+
+    WP-PDI-20b: the `shared` items bound to the same bytes are one document.
+    """
     stager = Restager(wworld)
     stager.stage(stager.full - 1, gaps=("pages 3-9: pending",), inspected=2)
+    jobs = project_document_extraction_jobs
+    with wworld.engine.begin() as connection:
+        connection.execute(
+            update(jobs).where(*stager._key(jobs)).values(status="partial", reason="pages_pending")
+        )
     projects = wworld.writer().status(PRINCIPAL, wworld.project_id)["projects"]
     assert isinstance(projects, list)
-    assert projects[0]["resumable_documents"] == stager.shared
-    assert projects[0]["pending_pages"] == 7 * stager.shared
+    assert stager.shared > 1
+    assert (projects[0]["resumable_documents"], projects[0]["pending_pages"]) == (1, 7)

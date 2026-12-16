@@ -17,12 +17,23 @@ it to 8-bit grayscale at exactly the image's pixel size:
 
 Any other layout (tiled TIFF, planar, Group 3, old-style JPEG, alpha, a fill
 order other than 1) is `None`: the caller keeps the page a gap
-(`page_too_large`), never guesses. Every read is bounded by the file's own size.
+(`image_unrenderable`), never guesses. Every read is bounded by the file's own size.
+
+`render_image` renders at the image's own size or, for an image over
+`max_page_pixels` (WP-PDI-20b), straight at a reduced `scale`: pdfium shrinks the
+image while it draws it (with image smoothing on, an area average, so the thin
+lines of a bilevel scan stay visible as gray), and only the reduced raster is
+ever allocated as a bitmap. pdfium's image cache is limited for these renders
+(`FPDF_RENDER_LIMITEDIMAGECACHE`), so a TIFF's strips are decoded and released
+one by one; the one image XObject that must be decoded whole bounds the memory a
+render needs, and `WrappedImage.decode_bytes` estimates it so the caller can
+refuse an image that would not fit the extraction child (`MAX_DECODE_BYTES`).
 """
 
 from __future__ import annotations
 
 import struct
+from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Final
 
@@ -30,7 +41,7 @@ import pypdfium2 as pdfium  # type: ignore[import-untyped]
 
 from my_pa.infrastructure.document_extraction.raster import render_gray
 
-__all__ = ["image_pdf", "render_image"]
+__all__ = ["MAX_DECODE_BYTES", "WrappedImage", "image_pdf", "render_image", "wrap_image"]
 
 #: The most strips (image XObjects) one wrapped TIFF page may have.
 MAX_STRIPS: Final = 65_536
@@ -38,6 +49,42 @@ MAX_STRIPS: Final = 65_536
 #: drawn this many pixels per unit, a power of two so the size stays exact.
 _MAX_UNITS: Final = 14_400
 _SOF: Final = frozenset(range(0xC0, 0xD0)) - {0xC4, 0xC8, 0xCC}
+#: The most memory (bytes, estimated by `WrappedImage.decode_bytes`) pdfium may
+#: need to decode the largest image XObject of one render: half of the default
+#: 2 GiB extraction child (`isolated.ChildLimits`), leaving room for the output
+#: raster (at most `max_page_pixels` bytes, held twice while it is copied out).
+MAX_DECODE_BYTES: Final = 1024 * 1024 * 1024
+#: Bytes pdfium holds per pixel while it decodes and draws one image XObject,
+#: measured with pdfium 153.0.7999 on 280 MP single-strip images (WP-PDI-20b:
+#: bilevel about 0.85, 8-bit gray about 2.7, RGB about 4.6) and rounded up.
+_BILEVEL_COST: Final = 1
+_GRAY_COST: Final = 3
+_COLOR_COST: Final = 5
+
+
+@dataclass(frozen=True, slots=True)
+class WrappedImage:
+    """One image page wrapped as a one-page PDF (`document`).
+
+    `decode_bytes` estimates the memory pdfium needs to decode its largest
+    image XObject (a TIFF strip, or the whole PNG or JPEG) while rendering.
+    """
+
+    document: bytes
+    decode_bytes: int
+
+
+def _cost(width: int, rows: int, components: int, depth: int) -> int:
+    """`decode_bytes` of one XObject: bilevel, other gray, or colour (palette included)."""
+    if components == 1 and depth == 1:
+        per_pixel = _BILEVEL_COST
+    elif components == 1:
+        per_pixel = _GRAY_COST
+    else:
+        per_pixel = _COLOR_COST
+    return width * rows * per_pixel
+
+
 _TYPE_SIZE: Final = {1: 1, 2: 1, 3: 2, 4: 4, 6: 1, 7: 1, 8: 2, 9: 4}
 
 
@@ -95,7 +142,7 @@ def _hex(data: bytes) -> bytes:
 # --- PNG --------------------------------------------------------------------------------
 
 
-def _png(handle: BinaryIO, size: int) -> bytes:
+def _png(handle: BinaryIO, size: int) -> WrappedImage:
     handle.seek(8)
     header: tuple[int, ...] | None = None
     palette = b""
@@ -134,13 +181,16 @@ def _png(handle: BinaryIO, size: int) -> bytes:
         b"/DecodeParms << /Predictor 15 /Colors %d /BitsPerComponent %d /Columns %d >>"
         % (width, height, depth, space, colors, depth, width)
     )
-    return _pdf(width, height, [(dictionary, bytes(data), 0, height)])
+    return WrappedImage(
+        _pdf(width, height, [(dictionary, bytes(data), 0, height)]),
+        _cost(width, height, 3 if color == 3 else colors, depth),
+    )
 
 
 # --- JPEG -------------------------------------------------------------------------------
 
 
-def _jpeg(handle: BinaryIO, size: int) -> bytes:
+def _jpeg(handle: BinaryIO, size: int) -> WrappedImage:
     handle.seek(2)
     for _ in range(10_000):
         marker = handle.read(2)
@@ -173,7 +223,9 @@ def _jpeg(handle: BinaryIO, size: int) -> bytes:
         height,
         space[components],
     )
-    return _pdf(width, height, [(dictionary, data, 0, height)])
+    return WrappedImage(
+        _pdf(width, height, [(dictionary, data, 0, height)]), _cost(width, height, components, 8)
+    )
 
 
 # --- TIFF -------------------------------------------------------------------------------
@@ -213,7 +265,7 @@ def _first(tags: dict[int, list[int]], tag: int, default: int) -> int:
     return values[0] if values else default
 
 
-def _tiff(handle: BinaryIO, size: int, order: str, page: int) -> bytes:
+def _tiff(handle: BinaryIO, size: int, order: str, page: int) -> WrappedImage:
     handle.seek(4)
     (offset,) = struct.unpack(f"{order}I", handle.read(4))
     seen: set[int] = set()
@@ -315,11 +367,19 @@ def _tiff(handle: BinaryIO, size: int, order: str, page: int) -> bytes:
         else:
             raise _UnsupportedError
         images.append((dictionary, data, top, rows))
-    return _pdf(width, height, images)
+    components = 3 if photometric == 3 else samples
+    largest = max(rows for _dictionary, _data, _top, rows in images)
+    return WrappedImage(_pdf(width, height, images), _cost(width, largest, components, depth))
 
 
 def image_pdf(path: Path, kind: str, page: int) -> bytes | None:
     """Page `page` (0-based; TIFF only) of the image as a one-page PDF, or `None`."""
+    wrapped = wrap_image(path, kind, page)
+    return None if wrapped is None else wrapped.document
+
+
+def wrap_image(path: Path, kind: str, page: int) -> WrappedImage | None:
+    """Page `page` (0-based; TIFF only) wrapped (`image_pdf`) with its decode estimate."""
     try:
         size = path.stat().st_size
         with path.open("rb") as handle:
@@ -335,26 +395,31 @@ def image_pdf(path: Path, kind: str, page: int) -> bytes | None:
     return None
 
 
-def render_image(document_bytes: bytes, width: int, height: int) -> tuple[int, int, bytes]:
-    """The wrapped image rendered at its own pixel size, packed 8-bit grayscale.
+def render_image(
+    document_bytes: bytes, width: int, height: int, *, scale: float = 1.0
+) -> tuple[int, int, bytes]:
+    """The wrapped image rendered at `scale` times its pixel size, packed 8-bit grayscale.
 
+    At `scale` 1 the raster is exactly `width x height`; below it pdfium rounds.
     Raises `ValueError` when pdfium cannot open or render it.
     """
+    if not 0.0 < scale <= 1.0:
+        raise ValueError("scale_invalid")
     units = 4
     while max(width, height) / units > _MAX_UNITS:
         units *= 2
     try:
-        return _render(document_bytes, float(units))
+        return _render(document_bytes, units * scale, limited=scale < 1.0)
     except pdfium.PdfiumError as error:
         raise ValueError(str(error)) from None
 
 
-def _render(document_bytes: bytes, units: float) -> tuple[int, int, bytes]:
+def _render(document_bytes: bytes, units: float, *, limited: bool) -> tuple[int, int, bytes]:
     document = pdfium.PdfDocument(document_bytes)
     try:
         page = document[0]
         try:
-            return render_gray(page, units)
+            return render_gray(page, units, limit_image_cache=limited)
         finally:
             page.close()
     finally:

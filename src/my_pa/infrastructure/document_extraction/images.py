@@ -30,13 +30,16 @@ from my_pa.domain.project_documents.extraction import (
     UnitCollector,
     ocr_cost,
     ocr_fits_child,
-    ocr_may_start,
     ocr_plan,
     page_ranges,
     partial_reason,
 )
 from my_pa.infrastructure.document_extraction.image_raster import image_pdf, render_image
-from my_pa.infrastructure.document_extraction.raster import PageUnfinishedError, recognize_raster
+from my_pa.infrastructure.document_extraction.raster import (
+    PageUnfinishedError,
+    recognition_gate,
+    recognize_raster,
+)
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
 from my_pa.infrastructure.document_extraction.tesseract import OcrFailedError
 
@@ -282,11 +285,7 @@ def _extract_window(
     costly: list[int] = []
     done = first - 1
     recognised = 0
-    may_start = (
-        None
-        if hard_deadline is None
-        else lambda remaining: ocr_may_start(time.monotonic(), hard_deadline, remaining, limits)
-    )
+    may_start = recognition_gate(deadline, hard_deadline, limits, lambda: time.monotonic())
     for number in range(first, last + 1):
         size = pages[number - 1]
         plan = ocr_plan(*size, limits)

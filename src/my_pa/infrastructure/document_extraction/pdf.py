@@ -50,7 +50,6 @@ from my_pa.domain.project_documents.extraction import (
     UnitCollector,
     ocr_cost,
     ocr_fits_child,
-    ocr_may_start,
     ocr_plan,
     page_ranges,
     partial_reason,
@@ -58,6 +57,7 @@ from my_pa.domain.project_documents.extraction import (
 from my_pa.infrastructure.document_extraction.raster import (
     PageUnfinishedError,
     pgm,
+    recognition_gate,
     recognize_raster,
     render_gray,
 )
@@ -340,11 +340,12 @@ def _extract_window(
     Only settled pages are counted: a page recognised but refused by the
     document limits is neither inspected nor an OCR page of this window. A page
     starts before the pass `deadline` (as any OCR page), and each of its
-    recognitions only while all those left could still start before the child's
-    `hard_deadline` (`ocr_may_start`), so a slow tile stops the window before the
-    child is killed and its settled pages are kept. A page that could never fit
-    a child (`ocr_fits_child`) or costs more OCR than a document may spend in a
-    pass is a settled gap, never retried for ever.
+    recognitions only before it too (`recognition_gate`: a pass overruns by at
+    most one OCR timeout) and while all those left could still start before the
+    child's `hard_deadline` (`ocr_may_start`), so a slow tile stops the window
+    before the pass runs long or the child is killed; its settled pages are kept.
+    A page that could never fit a child (`ocr_fits_child`) or costs more OCR
+    than a document may spend in a pass is a settled gap, never retried for ever.
     """
     total = len(document)
     first = max(1, window[0])
@@ -391,7 +392,13 @@ def _extract_window(
             break
         try:
             result = _recognize_page(
-                document, index, *plan, limits, ocr, scratch, _may_start(hard_deadline, limits)
+                document,
+                index,
+                *plan,
+                limits,
+                ocr,
+                scratch,
+                recognition_gate(deadline, hard_deadline, limits, lambda: time.monotonic()),
             )
         except PageUnfinishedError:
             allowance.refund_ocr_pages(cost)
@@ -430,12 +437,3 @@ def _extract_window(
         retry=stopped is not None,
         done_through=done,
     )
-
-
-def _may_start(
-    hard_deadline: float | None, limits: ExtractionLimits
-) -> Callable[[int], bool] | None:
-    """The per-recognition gate of one page against the child's wall clock."""
-    if hard_deadline is None:
-        return None
-    return lambda remaining: ocr_may_start(time.monotonic(), hard_deadline, remaining, limits)

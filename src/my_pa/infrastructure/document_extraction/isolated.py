@@ -243,6 +243,9 @@ class IsolatedExtractors:
                 "used_ocr_pages": allowance.used_ocr_pages,
             },
             "seconds_left": seconds_left,
+            # The child measures its deadlines from here, before its own start-up
+            # (the kill timer starts with the process, just after this).
+            "spawned_at": time.monotonic(),
             "window": None if window is None else [window[0], window[1]],
             "scratch": str(directory),
             "result": str(result),

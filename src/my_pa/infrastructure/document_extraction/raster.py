@@ -15,10 +15,17 @@ import os
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from my_pa.domain.project_documents.extraction import OcrEngine, OcrPage, Tile, merge_tiles
+from my_pa.domain.project_documents.extraction import (
+    ExtractionLimits,
+    OcrEngine,
+    OcrPage,
+    Tile,
+    merge_tiles,
+    ocr_may_start,
+)
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
 
-__all__ = ["PageUnfinishedError", "pgm", "recognize_raster", "render_gray"]
+__all__ = ["PageUnfinishedError", "pgm", "recognition_gate", "recognize_raster", "render_gray"]
 
 
 class PageUnfinishedError(Exception):
@@ -27,6 +34,30 @@ class PageUnfinishedError(Exception):
     Raised before any recognition that could not finish in time; the window stops
     there and keeps the pages it settled, and a later pass recognises this one.
     """
+
+
+def recognition_gate(
+    deadline: float | None,
+    hard_deadline: float | None,
+    limits: ExtractionLimits,
+    clock: Callable[[], float],
+) -> Callable[[int], bool] | None:
+    """The gate asked before each recognition of a page (`recognize_raster`'s `may_start`).
+
+    A recognition starts only before the pass `deadline` (so a pass overruns it
+    by at most one OCR timeout), and only while all of the page's remaining ones
+    could still start before the child's `hard_deadline` (`ocr_may_start`).
+    """
+    if deadline is None and hard_deadline is None:
+        return None
+
+    def may_start(remaining: int) -> bool:
+        now = clock()
+        if deadline is not None and now >= deadline:
+            return False
+        return ocr_may_start(now, hard_deadline, remaining, limits)
+
+    return may_start
 
 
 def render_gray(page: Any, scale: float) -> tuple[int, int, bytes]:  # noqa: ANN401 - a pdfium page

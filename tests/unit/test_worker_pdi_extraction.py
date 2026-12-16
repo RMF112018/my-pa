@@ -108,7 +108,8 @@ def test_the_budgets_reach_the_service_and_document_caps_never_exceed_the_pass()
     built = extraction_settings(settings)
     assert (built.max_files, built.max_pages, built.max_ocr_pages) == (3, 40, 5)
     limits = built.document_limits
-    assert (limits.max_document_pages, limits.max_document_ocr_pages) == (40, 5)
+    # OCR: never above a resumable document's share of a whole pass (ceil(0.5 * 5)).
+    assert (limits.max_document_pages, limits.max_document_ocr_pages) == (40, 3)
     assert limits.max_passages == 7
 
 

@@ -946,6 +946,7 @@ def _tiled_window(
     ocr_factory: Any,  # noqa: ANN401
     limits: ExtractionLimits,
     hard_after: float | None,
+    pass_after: float | None = None,
 ) -> tuple[Any, Any, PassAllowance]:
     clock = FakeMonotonic()
     monkeypatch.setattr(pdf_module, "time", SimpleNamespace(monotonic=clock.monotonic))
@@ -955,7 +956,8 @@ def _tiled_window(
     native = NativeExtractors(ocr=ocr, scratch=ProtectedScratch(tmp_path / "s"))
     allowance = PassAllowance(100, 100)
     hard = None if hard_after is None else clock.now + hard_after
-    result = native.extract(path, "pdf", limits, allowance, None, (1, 3), hard)
+    deadline = None if pass_after is None else clock.now + pass_after
+    result = native.extract(path, "pdf", limits, allowance, deadline, (1, 3), hard)
     return result, ocr, allowance
 
 
@@ -1073,22 +1075,36 @@ def _legacy(passes: Passes, inspected: int, gaps: list[str]) -> tuple[JobKey, li
     return key, legacy
 
 
-def test_kept_legacy_coverage_keeps_its_checkpoints_and_stays_due(passes: Passes) -> None:
-    """A settled result inspecting fewer pages than the legacy partial: kept, still due."""
+def test_a_kept_result_with_pages_unsettled_keeps_its_checkpoints_and_stays_due(
+    passes: Passes,
+) -> None:
+    """Three pages a pass, fewer than the legacy five: kept, checkpoints kept, due again."""
+    key, legacy = _legacy(passes, 5, ["pages 6-7: pass_deadline"])
+    counts = passes.run(**THREE_PAGES)
+    row = passes.store.rows[key]
+    assert counts["kept_more_complete_passages"] == 1
+    assert (row["status"], row["reason"], row["passages"]) == ("partial", "pages_pending", legacy)
+    assert row["next_attempt_at"] is not None
+    assert sorted(passes.store.saved[key]) == [1, 3]
+
+
+def test_a_kept_result_with_every_page_settled_is_parked(passes: Passes) -> None:
+    """Fewer pages inspected than the legacy partial, none left to extract: parked for good.
+
+    Never due again for these bytes and this profile (re-reading the file could
+    extract nothing more), and its checkpoints are dropped.
+    """
     key, legacy = _legacy(passes, 5, ["pages 6-7: pass_deadline"])
     widths = [int(width * 200 / 72) + 1 for width in WIDTHS[1:5]]
     passes.ocr = FailingOcr({*widths, *(w - 1 for w in widths)})
     counts = passes.run(max_seconds=100.0, checkpoint_pages=25)
     row = passes.store.rows[key]
-    assert counts["kept_more_complete_passages"] == 1
-    assert (row["status"], row["passages"]) == ("partial", legacy)
-    assert row["next_attempt_at"] is not None and row["next_attempt_at"] > NOW
-    assert sorted(passes.store.saved[key]) == [1]  # the checkpoints are kept
-    # Due again once its backoff has passed: resumed from the checkpoints.
-    passes.now = row["next_attempt_at"]
-    passes.ocr = PageOcr(passes.clock)
+    assert (counts["kept_more_complete_passages"], counts["kept_settled_parked"]) == (1, 1)
+    assert (row["status"], row["passages"], row["next_attempt_at"]) == ("partial", legacy, None)
+    assert key not in passes.store.saved
+    passes.now = NOW + timedelta(days=30)
     counts = passes.run(max_seconds=100.0, checkpoint_pages=25)
-    assert counts["due"] == 1
+    assert counts["due"] == 0
 
 
 def test_status_counts_the_pages_a_kept_legacy_partial_still_lacks(passes: Passes) -> None:
@@ -1140,3 +1156,59 @@ def test_the_child_is_told_its_ocr_time_bounds(tmp_path: Path) -> None:
     isolated.extract(path, "pdf", DEFAULTS, PassAllowance(10, 10), None, (1, 1))
     (request,) = sent
     assert (request["limits"]["ocr_seconds"], request["limits"]["ocr_window_seconds"]) == (60, 418)
+    # Its deadlines are measured from just before the parent started it (and its kill timer).
+    assert isinstance(request["spawned_at"], float)
+
+
+def test_no_tile_starts_after_the_pass_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pass ends 15 s in: page 1's third tile would start after it, so the page stops.
+
+    The child's own clock (1000 s) would allow all four; the pass overruns its
+    deadline by less than one recognition (10 s), and the page is given back.
+    """
+    started: list[float] = []
+
+    def factory(clock: FakeMonotonic) -> SlowOcr:
+        started.append(clock.now)
+        return SlowOcr(clock, 10)
+
+    result, ocr, allowance = _tiled_window(
+        tmp_path, monkeypatch, factory, TILED, hard_after=1000, pass_after=15
+    )
+    assert ocr.calls == 2
+    assert ocr.clock.now - (started[0] + 15) <= TILED.ocr_seconds
+    assert (result.done_through, result.gaps, result.units) == (0, (), ())
+    assert allowance.used_ocr_pages == 0
+
+
+def test_the_child_measures_its_deadlines_from_the_parents_spawn() -> None:
+    from my_pa.infrastructure.document_extraction.child import deadlines
+
+    request: dict[str, object] = {"seconds_left": 30, "spawned_at": 100.0}
+    # Started 1.5 s after the parent's kill timer: both deadlines from the spawn.
+    assert deadlines(request, 50, 101.5) == (130.0, 150.0)
+    # Not a plausible reading of the same clock: measured from the child's own start.
+    for spawned in (105.0, -5000.0):
+        assert deadlines({**request, "spawned_at": spawned}, 50, 101.5) == (131.5, 151.5)
+    assert deadlines({"seconds_left": None}, 0, 7.0) == (None, None)
+
+
+def test_a_page_no_pass_share_could_afford_is_a_settled_gap(passes: Passes) -> None:
+    """Five OCR units a pass: a resumable document's share is at most 3, a page costs 4.
+
+    Every page is an `ocr_tile_limit` gap at once (no OCR), never a page that
+    waits for a share no pass can give.
+    """
+    key = passes.add("A/scan.pdf", scanned_pdf(WIDTHS))
+    limits = replace(TILED, ocr_seconds=0, ocr_window_seconds=0)
+    passes.run(max_ocr_pages=5, max_seconds=100.0, limits=limits)
+    row = passes.store.rows[key]
+    assert (row["status"], row["reason"], row["next_attempt_at"]) == (
+        "partial",
+        "ocr_tile_limit",
+        None,
+    )
+    assert row["gaps"] == ["pages 1-7: ocr_tile_limit"]
+    assert passes.ocr.calls == []

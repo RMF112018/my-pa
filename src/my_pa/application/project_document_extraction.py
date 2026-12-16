@@ -172,11 +172,19 @@ class ExtractionSettings:
 
     @property
     def document_limits(self) -> ExtractionLimits:
-        """Per-document caps never above the pass budgets (so nothing waits forever)."""
+        """Per-document caps never above the pass budgets (so nothing waits forever).
+
+        The OCR cap is also never above what a resumable document's share of a
+        whole pass can afford (`resumable_ocr_share`), so a page whose tiles cost
+        more is a settled `ocr_tile_limit` gap, not a page no pass can ever pay.
+        """
+        share = max(1, math.ceil(self.resumable_ocr_share * self.max_ocr_pages))
         return replace(
             self.limits,
             max_document_pages=min(self.limits.max_document_pages, self.max_pages),
-            max_document_ocr_pages=min(self.limits.max_document_ocr_pages, self.max_ocr_pages),
+            max_document_ocr_pages=min(
+                self.limits.max_document_ocr_pages, self.max_ocr_pages, share
+            ),
         )
 
     @property
@@ -710,17 +718,20 @@ class ProjectDocumentExtraction:
             )
             if kept:
                 # Monotonic coverage: the staged passages inspected more; keep them
-                # until the checkpoints catch up (the result is recorded, not staged).
-                # The checkpoints are kept and the job stays due (a settled result
-                # with backoff), so resumption goes on past the legacy coverage.
+                # (the result is recorded, not staged). While pages are unsettled the
+                # checkpoints are kept and the job stays due, so resumption goes on
+                # past the legacy coverage. Once every page is settled nothing more
+                # can be extracted from these bytes under this profile: parked (not
+                # due; new bytes or a new profile are another job), checkpoints dropped.
                 report.counts["kept_more_complete_passages"] += 1
                 status, staged = JobStatus.PARTIAL, None
                 reason = reason or "document_limit"
-                if retry is None:
-                    retry = backoff(candidate.attempts + 1, started)
+                if not result.retry:
+                    report.counts["kept_settled_parked"] += 1
             finish(status, reason, next_attempt_at=retry, result=result, staged=staged)
-            if paged and not result.retry and not kept:
-                # Settled: the staged passages hold everything the checkpoints did.
+            if paged and not result.retry:
+                # Settled: the staged passages hold everything the checkpoints did
+                # (or, kept, more than the settled checkpoints ever will).
                 with self._sessions() as session:
                     session.drop_checkpoints(principal_id, _key(candidate))
             return
@@ -747,6 +758,8 @@ class ProjectDocumentExtraction:
         left = allowance.ocr_pages_left
         share = min(self._settings.document_limits.max_document_ocr_pages, left)
         if candidate.has_content:
+            # A page costs at most `document_limits.max_document_ocr_pages`, which a
+            # whole pass's share affords: reached early enough, every page fits.
             share = min(share, max(1, math.ceil(self._settings.resumable_ocr_share * left)))
         return share
 

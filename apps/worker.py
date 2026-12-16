@@ -1495,16 +1495,23 @@ def standup_snapshots_step(
 def transcript_retry_step(sweep: TranscriptRetrySweep, seconds: int) -> IntervalStep:
     """FFX: one bounded transcript retry pass per interval, under its own lock.
 
-    Never fails the plane: a folder's refusal is a count inside the pass, and an
-    unexpected error is one closed line (`transcript_retry.run` with `run_failed`).
+    Never fails the plane: a folder's refusal or surprise is a count inside the
+    pass, and an unexpected error is one closed line (`transcript_retry.run` with
+    `run_failed` and the exception class name, never its message).
     The line carries outcome counts only: no folder name, title, path or text.
     """
 
     def run_once() -> bool:
         try:
             report = sweep.run()
-        except Exception:
-            _log_line({"event": "transcript_retry.run", "counts": {"run_failed": 1}})
+        except Exception as error:  # the class name only: never the message
+            _log_line(
+                {
+                    "event": "transcript_retry.run",
+                    "counts": {"run_failed": 1},
+                    "error": type(error).__name__,
+                }
+            )
             return False
         _log_line({"event": "transcript_retry.run", "counts": dict(sorted(report.counts.items()))})
         return True

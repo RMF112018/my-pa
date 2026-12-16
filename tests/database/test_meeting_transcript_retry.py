@@ -9,12 +9,14 @@ the local operator Principal. The chunked file is built through
 its preimages are real `file_workspace_versions` rows.
 
 Proved here: a legacy complete file is attached through the capability (a
-transcript row and an audit row); a chunk-built file is `awaiting_marker`
-until its completion marker is written, then attached with the digest of the
-whole file; a same-titled pair is `ambiguous` and a folder whose only
-same-titled Meeting belongs to another Principal is `unmatched` -- neither is
-bound; a restarted step finds both attached digests `already_attached` and
-writes no row. Every name, title and transcript is synthetic.
+transcript row and an audit row); a marker-first chunked build stalled after
+its first chunk is `marker_mismatch` and attached only once its last append
+makes the file equal the marker; a chunked build without a marker is
+`awaiting_marker` (its appends left files history); a same-titled pair is
+`ambiguous` and a folder whose only same-titled Meeting belongs to another
+Principal is `unmatched` -- neither is bound; a restarted step finds both
+attached digests `already_attached` and writes no row. Every name, title and
+transcript is synthetic.
 """
 
 from __future__ import annotations
@@ -199,20 +201,24 @@ def test_complete_files_are_attached_and_partial_or_ambiguous_ones_never(
         LEGACY + b"[00:00:09] S: f\n",
         age=timedelta(hours=2),
     )
-    # The chunked build: a create and two appends, each at the previous version.
-    chunked = f"{PREFIX}/{day}-Synthetic Chunked/transcript.md"
-    (scene.meetings_dir / f"{day}-Synthetic Chunked").mkdir()
-    version = scene.write(chunked, CHUNKS[0], "ffx-c0")["entry"]["version"]
-    for index, chunk in enumerate(CHUNKS[1:], start=1):
-        version = scene.write(chunked, chunk, f"ffx-c{index}", append_to_version=version)["entry"][
-            "version"
-        ]
     whole = "".join(CHUNKS).encode()
-    assert (scene.meetings_dir / f"{day}-Synthetic Chunked" / "transcript.md").read_bytes() == whole
+    marker = {"sha256": hashlib.sha256(whole).hexdigest(), "bytes": len(whole)}
+    # The marker-first build: the marker, then a create, then appends.
+    folder = f"{PREFIX}/{day}-Synthetic Chunked"
+    chunked = f"{folder}/transcript.md"
+    (scene.meetings_dir / f"{day}-Synthetic Chunked").mkdir()
+    scene.write(f"{folder}/{COMPLETION_MARKER}", json.dumps(marker), "ffx-m")
+    version = scene.write(chunked, CHUNKS[0], "ffx-c0")["entry"]["version"]
+    # A build that skipped the marker: its appends leave files history.
+    unmarked = f"{PREFIX}/{day}-Synthetic Unmarked/transcript.md"
+    (scene.meetings_dir / f"{day}-Synthetic Unmarked").mkdir()
+    other = scene.write(unmarked, CHUNKS[0], "ffx-u0")["entry"]["version"]
+    scene.write(unmarked, CHUNKS[1], "ffx-u1", append_to_version=other)
 
     sweep = transcript_retry_sweep(load_settings(), scene.engine)
     first = dict(sweep.run().counts)
     assert first["applied"] == 1, first
+    assert first["marker_mismatch"] == 1  # stalled after chunk 0: never attached
     assert first["awaiting_marker"] == 1
     assert first["ambiguous"] == 1 and first["unmatched"] == 1
     assert [path for _m, path, _s in scene.transcripts()] == [
@@ -222,18 +228,22 @@ def test_complete_files_are_attached_and_partial_or_ambiguous_ones_never(
     rendered = json.dumps(first)
     assert "Synthetic" not in rendered and day not in rendered
 
-    marker = {"sha256": hashlib.sha256(whole).hexdigest(), "bytes": len(whole)}
-    scene.write(
-        f"{PREFIX}/{day}-Synthetic Chunked/{COMPLETION_MARKER}", json.dumps(marker), "ffx-m"
-    )
+    for index, chunk in enumerate(CHUNKS[1:], start=1):
+        version = scene.write(chunked, chunk, f"ffx-c{index}", append_to_version=version)["entry"][
+            "version"
+        ]
+    assert (scene.meetings_dir / f"{day}-Synthetic Chunked" / "transcript.md").read_bytes() == whole
     second = dict(sweep.run().counts)
     assert second["applied"] == 1 and second["settled"] == 1, second
+    assert second["incomplete_unchanged"] == 1
     attached = {path: sha for _m, path, sha in scene.transcripts()}
     assert attached[chunked] == hashlib.sha256(whole).hexdigest()
+    assert unmarked not in attached
     assert scene.attach_audits() == 2
 
     restarted = transcript_retry_sweep(load_settings(), scene.engine)
     third = dict(restarted.run().counts)
     assert third["already_attached"] == 2 and third["ambiguous"] == 1, third
+    assert third["awaiting_marker"] == 1
     assert scene.attach_audits() == 2
     assert len(scene.transcripts()) == 2

@@ -1105,10 +1105,16 @@ class Settings(StrictModel):
     #: `MY_PA_TRANSCRIPT_RETRY_LOOKBACK_DAYS`: only folders dated within this many days.
     transcript_retry_lookback_days: int = Field(default=14, ge=1, le=90)
     #: `MY_PA_TRANSCRIPT_RETRY_MAX_FOLDERS`: the most transcript files one pass reads.
-    transcript_retry_max_folders: int = Field(default=50, ge=1, le=500)
+    transcript_retry_max_folders: int = Field(default=50, ge=1, le=200)
     #: `MY_PA_TRANSCRIPT_RETRY_QUIET_SECONDS`: a file with no completion marker (and
     #: no product history) is attached only once unmodified this long.
     transcript_retry_quiet_seconds: int = Field(default=1_800, ge=0, le=86_400)
+    #: `MY_PA_TRANSCRIPT_RETRY_MARKERLESS_ENABLED`: whether such a marker-less,
+    #: history-less file may be attached at all. Off: every transcript needs its
+    #: completion marker (`awaiting_marker`), which closes the one residual (a
+    #: chunking client that skipped the marker-first contract and stopped after
+    #: its first call); turn it off once every publisher writes markers.
+    transcript_retry_markerless_enabled: bool = True
     #: `MY_PA_TRANSCRIPT_RETRY_PLAUD_STATE`: the client's `state.json`, relative
     #: to the Meetings folder; empty reads none.
     transcript_retry_plaud_state: str = "_Plaud Sync/state.json"

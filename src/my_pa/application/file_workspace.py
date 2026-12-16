@@ -1595,7 +1595,11 @@ class PendingWrites:
                     call.staging.discard_upload(upload_id)
                 raise
 
-        return self._app._write(call, command, arguments, perform, by_intent=True)
+        # No intent alias here (FFX R1 N1): a pending change can be denied or
+        # expire while the file stays at `base_version`, and an alias would then
+        # replay the dead change forever. A retry with a fresh key pends again;
+        # the apply's bound version lets at most one of the twins apply.
+        return self._app._write(call, command, arguments, perform)
 
     def _write_text(self, call: _Call, command: WriteFileText) -> dict[str, Any]:
         if command.append_to_version is not None:

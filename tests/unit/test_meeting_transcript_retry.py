@@ -27,6 +27,7 @@ from my_pa.application import meeting_transcript_retry as retry_module
 from my_pa.application.meeting_transcript_backfill import AttachOutcome
 from my_pa.application.meeting_transcript_retry import (
     COMPLETION_MARKER,
+    MAX_LISTED_ENTRIES,
     RetryReport,
     TranscriptRetrySettings,
     TranscriptRetrySweep,
@@ -153,12 +154,38 @@ def test_an_invalid_marker_is_skipped(world: _World) -> None:
     assert world.run()["marker_invalid"] == 1 and world.attached == []
 
 
-def test_the_completing_marker_makes_the_partial_file_attachable(world: _World) -> None:
-    world.put(FOLDER, "transcript.md", BODY[:30], age=OLD)
-    world.history.add(f"{PREFIX}/{FOLDER}/transcript.md")
+def test_a_marker_first_build_stalled_after_its_first_chunk_is_never_attached(
+    world: _World,
+) -> None:
+    # FFX R1 B1: the create leaves no files history, so only the marker guards it.
+    world.put(FOLDER, COMPLETION_MARKER, _marker(BODY), age=timedelta(days=1))
+    world.put(FOLDER, "transcript.md", BODY[:30], age=timedelta(days=1))  # chunk 0 only
+    assert world.run()["marker_mismatch"] == 1
+    world.now = NOW + timedelta(days=3)  # long past any quiet period
+    assert world.run()["incomplete_unchanged"] == 1
+    assert world.attached == []
+
+
+def test_without_the_markerless_rule_a_created_only_file_is_never_attached(
+    world: _World,
+) -> None:
+    # The no-marker rule, closed: no marker, no history, old -- still waits.
+    world.settings = TranscriptRetrySettings(prefix=PREFIX, markerless=False)
+    world.sweep = world.build()
+    world.put(FOLDER, "transcript.md", BODY[:30], age=timedelta(days=1))
     assert world.run()["awaiting_marker"] == 1
+    world.now = NOW + timedelta(days=3)
+    assert world.run()["incomplete_unchanged"] == 1 and world.attached == []
+
+
+def test_a_marker_first_build_attaches_only_once_complete(world: _World) -> None:
+    world.put(FOLDER, COMPLETION_MARKER, _marker(BODY), age=OLD)  # marker first
+    world.put(FOLDER, "transcript.md", BODY[:30], age=FRESH)  # chunk 0
+    world.history.add(f"{PREFIX}/{FOLDER}/transcript.md")  # appends follow
+    assert world.run()["marker_mismatch"] == 1
+    world.put(FOLDER, "transcript.md", BODY[:50], age=FRESH)  # chunk 1
+    assert world.run()["marker_mismatch"] == 1 and world.attached == []
     world.put(FOLDER, "transcript.md", BODY, age=FRESH)  # the last chunk lands
-    world.put(FOLDER, COMPLETION_MARKER, _marker(BODY), age=FRESH)  # then the marker
     counts = world.run()
     assert counts["applied"] == 1
     (payload,) = world.attached
@@ -277,6 +304,92 @@ def test_one_pass_reads_at_most_max_folders(world: _World) -> None:
     assert counts["folders_in_window"] == 5
 
 
+def test_old_folders_past_the_listing_bound_never_crowd_out_the_window(world: _World) -> None:
+    # FFX R1 B2: names sort by bytes, oldest dated first; listing starts at the window.
+    for index in range(MAX_LISTED_ENTRIES + 100):
+        (world.root / PREFIX / f"2025{1 + index % 12:02d}{1 + index % 28:02d}-Old {index}").mkdir()
+    world.put(FOLDER, "transcript.md", BODY, age=OLD)
+    counts = world.run()
+    assert counts["applied"] == 1 and counts["folders_in_window"] == 1
+    assert "listing_truncated" not in counts
+
+
+def test_one_pass_holds_at_most_max_pass_bytes(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(retry_module, "MAX_PASS_BYTES", 2 * len(BODY) + 10)
+    for day in (5, 6, 7):
+        world.put(f"202612{day:02d}-Synthetic {day}", "transcript.md", BODY + bytes([day]), age=OLD)
+    counts = world.run()
+    assert counts["read"] == 2 and counts["byte_budget_reached"] == 1
+
+
+# ---- one folder's surprise (FFX R1 N2) ---------------------------------------------------
+
+
+def test_an_attach_that_raises_is_one_folders_error_and_backs_off(world: _World) -> None:
+    world.meetings.append(_meeting(M2, "Synthetic Other", DAY))
+    world.put(FOLDER, "transcript.md", BODY, age=OLD)
+    world.put("20261209-Synthetic Other", "transcript.md", BODY + b"o", age=OLD)
+    sent: list[Mapping[str, object]] = []
+
+    def attach(payload: Mapping[str, object]) -> AttachOutcome:
+        sent.append(payload)
+        if payload["meeting_id"] == M1:
+            raise RuntimeError("synthetic driver failure")
+        return AttachOutcome("applied")
+
+    world.sweep = TranscriptRetrySweep(
+        store=world.store,
+        settings=world.settings,
+        meetings=lambda: world.meetings,
+        attached=lambda _m, _s: False,
+        product_history=lambda _p: False,
+        attach=attach,
+        clock=lambda: world.now,
+    )
+    counts = world.run()
+    assert counts["error:unexpected"] == 1 and counts["applied"] == 1
+    assert world.run()["backoff"] == 1 and len(sent) == 2
+
+
+def test_a_meetings_read_that_raises_backs_every_folder_off(world: _World) -> None:
+    def broken() -> list[MeetingMatchCandidate]:
+        raise RuntimeError("synthetic")
+
+    world.put(FOLDER, "transcript.md", BODY, age=OLD)
+    world.sweep = TranscriptRetrySweep(
+        store=world.store,
+        settings=world.settings,
+        meetings=broken,
+        attached=lambda _m, _s: False,
+        product_history=lambda _p: False,
+        attach=lambda _p: AttachOutcome("applied"),
+        clock=lambda: world.now,
+    )
+    assert world.run()["error:unexpected"] == 1
+    assert world.run()["backoff"] == 1
+
+
+def test_a_gate_that_raises_is_counted_and_backs_off(world: _World) -> None:
+    def broken(_path: str) -> bool:
+        raise RuntimeError("synthetic")
+
+    world.put(FOLDER, "transcript.md", BODY, age=OLD)
+    world.put("20261208-Synthetic Weekly", "transcript.md", BODY + b"z", age=OLD)
+    world.sweep = TranscriptRetrySweep(
+        store=world.store,
+        settings=world.settings,
+        meetings=lambda: world.meetings,
+        attached=lambda _m, _s: False,
+        product_history=broken,
+        attach=lambda _p: AttachOutcome("applied"),
+        clock=lambda: world.now,
+    )
+    assert world.run()["error:unexpected"] == 2
+    assert world.run()["backoff"] == 2
+
+
 def test_a_missing_meetings_folder_is_one_count(tmp_path: Path) -> None:
     root = tmp_path / "empty"
     root.mkdir()
@@ -352,7 +465,7 @@ def test_a_failing_pass_is_one_closed_line(capsys: pytest.CaptureFixture[str]) -
     output = capsys.readouterr().out
     assert "private" not in output
     assert [json.loads(line) for line in output.splitlines()] == [
-        {"event": "transcript_retry.run", "counts": {"run_failed": 1}}
+        {"event": "transcript_retry.run", "counts": {"run_failed": 1}, "error": "RuntimeError"}
     ]
 
 
@@ -393,3 +506,54 @@ def test_with_the_switch_off_the_plane_composes_no_retry_step(
     monkeypatch.setattr(worker, "create_database_engine", no_engine)
     with pytest.raises(_BuiltError):  # the switch alone admits the plane
         worker._run_cycles(None)  # type: ignore[arg-type]
+
+
+def test_with_another_switch_on_the_step_follows_its_own_switch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # FFX R1 N5: with the plane admitted by another switch, the retry step is
+    # composed exactly when its own switch is on.
+    import argparse
+
+    from sqlalchemy import create_engine
+
+    class _StepsError(Exception):
+        def __init__(self, names: list[str]) -> None:
+            super().__init__("captured")
+            self.names = names
+
+    def capture(_engine: object, *, steps: list[Any], **_kwargs: object) -> None:
+        raise _StepsError([step.name for step in steps])
+
+    def composed(*_args: object, **_kwargs: object) -> _Sweep:
+        return _Sweep(RetryReport({}))
+
+    monkeypatch.setattr(
+        worker,
+        "create_database_engine",
+        lambda *_a, **_k: create_engine("postgresql+psycopg://synthetic@127.0.0.1:1/none"),
+    )
+    monkeypatch.setattr(worker, "run_scheduler_steps", capture)
+    monkeypatch.setattr(worker, "transcript_retry_sweep", composed)
+    args = argparse.Namespace(
+        poll_seconds=worker.DEFAULT_POLL_SECONDS, once=True, max_iterations=None
+    )
+    base = {
+        "database_url": DATABASE,
+        "files_workspace_root": str(tmp_path),
+        "meeting_transcripts_workspace_id": "mcp",
+        "cycle_scheduler_enabled": True,
+    }
+    names: dict[bool, list[str]] = {}
+    for switch in (False, True):
+        monkeypatch.setattr(
+            worker,
+            "load_settings",
+            lambda switch=switch: Settings(**base, transcript_retry_enabled=switch),  # type: ignore[arg-type]
+        )
+        with pytest.raises(_StepsError) as captured:
+            worker._run_cycles(args)
+        names[switch] = captured.value.names
+    assert "transcript_retry" not in names[False] and names[False]
+    assert set(names[True]) - set(names[False]) == {"transcript_retry"}
+    assert len(names[True]) == len(names[False]) + 1

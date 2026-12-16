@@ -199,39 +199,62 @@ no longer needs a manual backfill. **Default OFF; UNEXECUTED / OPERATOR-GATED.**
 
 Each pass (every `MY_PA_TRANSCRIPT_RETRY_INTERVAL_SECONDS`, and once at start,
 under its own advisory lock) lists `MY_PA_MEETING_TRANSCRIPTS_PREFIX` in the
-transcripts workspace, keeps the `YYYYMMDD-` folders dated within the look-back,
-newest first, reads at most `MY_PA_TRANSCRIPT_RETRY_MAX_FOLDERS` transcripts, and
-runs the one-time backfill's planner and apply over them (section 6): the same
-matcher, `state.json` bindings, SHA-256 dedupe, ambiguity refusal, and the same
-`meetings.transcript.attach` call (audit row, path and digest checks, lineage,
-record-ready event) as the local operator Principal. A digest already attached
-to its Meeting is `already_attached` and never sent. It writes no file.
+transcripts workspace starting at the oldest in-window date (names sort by
+their bytes, so older dated folders are never listed and cannot crowd the
+window out; at most 2,000 names from there), keeps the `YYYYMMDD-` folders
+dated within the look-back, newest first, reads at most
+`MY_PA_TRANSCRIPT_RETRY_MAX_FOLDERS` transcripts and at most 64 MiB
+(`budget_reached` / `byte_budget_reached`; the rest waits for the next pass),
+and runs the one-time backfill's planner and apply over them (section 6): the
+same matcher, `state.json` bindings, SHA-256 dedupe, ambiguity refusal, and the
+same `meetings.transcript.attach` call (audit row, path and digest checks,
+lineage, record-ready event) as the local operator Principal. A digest already
+attached to its Meeting is `already_attached` and never sent. It writes no file.
 
-**Never a partial file.** A transcript is attached only when it is complete:
+**Never a partial file: the marker comes FIRST.** A publisher knows the whole
+transcript's SHA-256 and size before it sends a byte, so it writes the
+completion marker `transcript.complete.json`,
+`{"sha256": "<64 lowercase hex>", "bytes": <n>}`, **before** the transcript's
+first chunk. The rules:
 
-- With a completion marker `transcript.complete.json` in the folder,
-  `{"sha256": "<64 lowercase hex>", "bytes": <n>}` of the whole transcript: the
-  file's size and SHA-256 must equal it (`marker_mismatch` otherwise; an
-  unreadable or wrong-shaped marker is `marker_invalid`). The bytes hashed are
-  the bytes sent, and the attach re-checks that digest against the file.
-- Without a marker, a file the files plane has a preimage of (it was replaced
-  or appended to through `files.*`) is `awaiting_marker`: a chunked build is
-  never attached without its marker.
-- A marker-less file with no such history (a legacy single-shot writer: Drive
-  sync or one `files.write_text`) is attached only after it has not changed for
-  `MY_PA_TRANSCRIPT_RETRY_QUIET_SECONDS` (default 1800, `awaiting_quiet`). Half
-  an hour is well past any single-shot write or sync settle on the NAS and well
-  inside a same-day prep window; a writer that pauses longer must use the marker.
+- **Marker present:** the file is attached only when its size and SHA-256
+  equal the marker's (`marker_mismatch` otherwise; an unreadable or
+  wrong-shaped marker is `marker_invalid`). A build that stalls after any chunk
+  -- including after its first call, a create that leaves no files history --
+  never matches and is never attached, however long it sits. The bytes hashed
+  are the bytes sent, and the attach re-checks that digest against the file.
+- **No marker, files history:** a file the files plane has a preimage of (it
+  was ever replaced or appended to through `files.*`) is `awaiting_marker`
+  **for as long as it has no marker** -- a chunked build that skipped the
+  marker is caught from its first append. Such a file is attached only by
+  writing its marker. Version retention can purge that history inside the
+  look-back, after which the file falls to the next rule; marker-first
+  publishing removes that hazard, because the marker, not the history, then
+  decides.
+- **No marker, no history** (a legacy single-shot writer: Drive sync or one
+  `files.write_text`, published whole): attached only while
+  `MY_PA_TRANSCRIPT_RETRY_MARKERLESS_ENABLED` is on (the default) and after the
+  file has not changed for `MY_PA_TRANSCRIPT_RETRY_QUIET_SECONDS` (default 1800,
+  `awaiting_quiet`). Half an hour is well past any single-shot write or sync
+  settle on the NAS and well inside a same-day prep window. **Residual:** a
+  chunking publisher that breaks the marker-first rule and stops after its
+  first call (or after history retention) is indistinguishable from a legacy
+  single-shot write, and its partial file would be attached after the quiet
+  period. Turn `MY_PA_TRANSCRIPT_RETRY_MARKERLESS_ENABLED` off once every
+  publisher writes markers: every marker-less file is then `awaiting_marker`.
 
 A folder that is not attached (ambiguous, unmatched, an attach refusal, a
-mismatch) is retried with a per-folder backoff of one hour doubling to 24 hours,
-reset at once when its file changes. A settled folder is not reread while its
-file is unchanged. That memory is per process; a restart rereads the window,
-and the attach's own `(meeting_id, sha256)` idempotency makes that a no-op.
+mismatch, or `error:unexpected` -- anything raised while handling that one
+folder) is retried with a per-folder backoff of one hour doubling to 24 hours,
+reset at once when its file changes; the rest of the pass goes on. A settled
+folder is not reread while its file is unchanged. That memory is per process; a
+restart rereads the window, and the attach's own `(meeting_id, sha256)`
+idempotency makes that a no-op.
 
 Each pass logs one line, counts only, no folder, title, path or text:
-`{"event": "transcript_retry.run", "counts": {...}}` (`run_failed` on an
-unexpected error; the plane keeps running). A misconfigured transcripts
+`{"event": "transcript_retry.run", "counts": {...}}` (on an error outside any
+folder, `{"counts": {"run_failed": 1}, "error": "<exception class name>"}`,
+never its message; the plane keeps running). A misconfigured transcripts
 workspace logs `transcript_retry.disabled` / `workspace_misconfigured` and
 disables only this step.
 
@@ -240,8 +263,9 @@ disables only this step.
 | `MY_PA_TRANSCRIPT_RETRY_ENABLED` | `false` | needs `MY_PA_MEETING_TRANSCRIPTS_WORKSPACE_ID` or startup fails; alone it starts the cycles plane |
 | `MY_PA_TRANSCRIPT_RETRY_INTERVAL_SECONDS` | `900` | 60..86400 |
 | `MY_PA_TRANSCRIPT_RETRY_LOOKBACK_DAYS` | `14` | 1..90 |
-| `MY_PA_TRANSCRIPT_RETRY_MAX_FOLDERS` | `50` | 1..500 transcripts read per pass |
+| `MY_PA_TRANSCRIPT_RETRY_MAX_FOLDERS` | `50` | 1..200 transcripts read per pass (and at most 64 MiB) |
 | `MY_PA_TRANSCRIPT_RETRY_QUIET_SECONDS` | `1800` | 0..86400 |
+| `MY_PA_TRANSCRIPT_RETRY_MARKERLESS_ENABLED` | `true` | off: every transcript needs its marker |
 | `MY_PA_TRANSCRIPT_RETRY_PLAUD_STATE` | `_Plaud Sync/state.json` | relative to the prefix; empty to skip; read at most 8,000,000 bytes (the backfill cap), an invalid file is counted and ignored |
 
 The cycles worker needs the same files workspace env as the gateway
@@ -249,12 +273,19 @@ The cycles worker needs the same files workspace env as the gateway
 access to the workspace root. No capability, grant, profile or migration.
 Rollback: unset the switch and recreate the worker.
 
-**Publisher instruction (Plaud client over remote MCP).** Cut the transcript
-into chunks of at most 120 KiB (122,880 UTF-8 bytes) at code-point boundaries.
-Create the file with `files.write_text` and the first chunk; then for each next
-chunk call `files.write_text` with `append_to_version` set to the previous
-answer's `entry.version` (a repeat of the same call answers `replayed: true`
-and does not append twice; `version_conflict` means reconcile with `files.stat`
-before going on). Check the result with `files.stat` (`include_sha256`), then
-write `transcript.complete.json` with that digest and size, last. Whole file at
-most the workspace upload cap and the attach's 8,000,000 bytes.
+**Publisher instruction (Plaud client over remote MCP), marker first.**
+
+1. Encode the whole transcript as UTF-8 and compute its SHA-256 and byte count.
+2. Write `<folder>/transcript.complete.json` with `files.write_text`:
+   `{"sha256": "<64 lowercase hex>", "bytes": <n>}`. (Replacing a transcript:
+   rewrite the marker first, with `expected_version`, then the file.)
+3. Cut the transcript into chunks of at most 120 KiB (122,880 UTF-8 bytes) at
+   code-point boundaries. Create `<folder>/transcript.md` with `files.write_text`
+   and the first chunk; then for each next chunk call `files.write_text` with
+   `append_to_version` set to the previous answer's `entry.version`. A repeat
+   of the same call answers `replayed: true` and does not append twice;
+   `version_conflict` means reconcile with `files.stat` before going on.
+4. Check the result with `files.stat` (`include_sha256`): it must equal the
+   marker. Until it does, the retry never attaches the file.
+
+Whole file at most the workspace upload cap and the attach's 8,000,000 bytes.

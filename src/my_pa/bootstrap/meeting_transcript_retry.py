@@ -109,6 +109,7 @@ def transcript_retry_sweep(
             lookback_days=settings.transcript_retry_lookback_days,
             max_folders=settings.transcript_retry_max_folders,
             quiet_seconds=settings.transcript_retry_quiet_seconds,
+            markerless=settings.transcript_retry_markerless_enabled,
             plaud_state_path=settings.transcript_retry_plaud_state or None,
         ),
         meetings=lambda: read_match_candidates(engine, principal_id),

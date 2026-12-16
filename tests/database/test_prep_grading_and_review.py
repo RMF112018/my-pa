@@ -172,6 +172,7 @@ class GradeModel(PrepModel):
 @dataclass
 class GradeWorld(World):
     now: datetime = NOW
+    self_review: frozenset[str] = frozenset()
 
     def service(self, *, composed: bool = True) -> ApplicationService:
         audit = SqlAlchemyAuditSink(self.audit_engine)
@@ -194,6 +195,7 @@ class GradeWorld(World):
                 GROK_CLIENT: PrepPlatform.GROK,
             },
             prep_extraction_enabled=True,
+            prep_review_self_platforms=self.self_review,
         )
 
     def grade(self, **budget: Any) -> dict[str, int]:  # noqa: ANN401
@@ -715,6 +717,47 @@ def test_a_reviewer_leases_reads_a_blind_packet_and_submits(world: GradeWorld) -
     with world.engine.connect() as connection:
         assert connection.execute(select(prep_review_leases.c.state)).scalar_one() == "submitted"
     assert world.ok("prep.reviews.due", {}, client=CHATGPT_CLIENT)["due"] == []
+
+
+def test_an_owner_listed_platform_reviews_its_own_prep_and_no_other_platform_does(
+    world: GradeWorld,
+) -> None:
+    """The owner's 2026-12-16 ruling: `chatgpt` may second-opinion a prep it wrote."""
+    world.self_review = frozenset({"chatgpt"})
+    own = world.ready("2026-12-01T15:00:00Z", client=CHATGPT_CLIENT)
+    claude_run = world.ready("2026-12-02T15:00:00Z", client=CLAUDE_CLIENT)
+    due = world.ok("prep.reviews.due", {}, client=CHATGPT_CLIENT)
+    by_run = {entry["run_id"]: entry for entry in due["due"]}
+    assert set(by_run) == {own, claude_run}
+    assert (by_run[own]["self_review"], by_run[claude_run]["self_review"]) == (True, False)
+    assert "chatgpt" in by_run[own]["eligible_reviewer_platforms"]
+
+    lease = _lease(world, CHATGPT_CLIENT, own)
+    assert lease["outcome"] == "leased"
+    receipt = _submit(
+        world, CHATGPT_CLIENT, lease["lease"]["lease_id"], _client_grade(world.items(own))
+    )
+    assert receipt["outcome"] == "submitted"
+    (grade,) = (g for g in world.grades() if g["run_id"] == own)
+    assert grade["grader_platform"] == "chatgpt"
+
+    # Every platform the owner did not list keeps Q-2.
+    other = world.ready("2026-12-03T15:00:00Z", client=CHATGPT_CLIENT)
+    claude_due = world.ok("prep.reviews.due", {}, client=CLAUDE_CLIENT)["due"]
+    assert [entry["run_id"] for entry in claude_due] == [other]
+    assert claude_due[0]["self_review"] is False
+    code, details = world.refused("prep.review.lease", {"run_id": claude_run}, client=CLAUDE_CLIENT)
+    assert (code, details) == ("conflict", ["own_platform"])
+
+
+def test_the_self_review_allowance_is_off_by_default_and_validated() -> None:
+    from my_pa.domain.meeting.prep_review import parse_self_review_platforms
+
+    assert parse_self_review_platforms("") == frozenset()
+    assert parse_self_review_platforms(" chatgpt , claude,") == frozenset({"chatgpt", "claude"})
+    for bad in ("other", "local", "chatgpt=1", "gpt"):
+        with pytest.raises(ValueError, match="self-review platform"):
+            parse_self_review_platforms(bad)
 
 
 def test_a_span_outside_the_transcript_is_refused_and_nothing_stored(world: GradeWorld) -> None:

@@ -6616,6 +6616,7 @@ class PrepReviewRepository(ABC):
         without_client_grade: bool = False,
         disputable: bool = False,
         reviewable_by: str | None = None,
+        own_platform_reviewable: bool = False,
         ungraded_locally: tuple[str, str] | None = None,
     ) -> tuple[PrepReviewCandidate, ...]:
         """Record-ready runs (all, or of `run_ids`), oldest Meeting first.
@@ -6624,7 +6625,8 @@ class PrepReviewRepository(ABC):
         `open_since`: only runs with no grade at or before it (not closed);
         `without_client_grade`: only runs no client has graded; `disputable`: only
         runs with both kinds of grade and no ruling; `reviewable_by` (a reviewer
-        platform): only runs prepared on another reviewer platform;
+        platform): only runs prepared on another reviewer platform (its own too when
+        `own_platform_reviewable`: the owner allowed that platform to self-review);
         `ungraded_locally` (model, prompt version): only runs with neither a local
         grade nor a given-up failure under that key on the current transcript.
         Every filter is applied before the limit (B-3: nothing starves the window).

@@ -11801,6 +11801,7 @@ class _PrepReviews(PrepReviewRepository):
         without_client_grade: bool = False,
         disputable: bool = False,
         reviewable_by: str | None = None,
+        own_platform_reviewable: bool = False,
         ungraded_locally: tuple[str, str] | None = None,
     ) -> tuple[PrepReviewCandidate, ...]:
         return ()

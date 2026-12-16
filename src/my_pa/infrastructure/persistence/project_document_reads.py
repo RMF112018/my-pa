@@ -27,7 +27,7 @@ import heapq
 import operator
 import typing
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Final
 
 from sqlalchemy import (
@@ -51,6 +51,7 @@ from sqlalchemy import (
     values,
 )
 from sqlalchemy import column as sql_column
+from sqlalchemy.dialects.postgresql import aggregate_order_by as _aggregate_order_by
 from sqlalchemy.engine import Connection, Row
 
 from my_pa.contracts.ports import ProjectDocumentReadRepository
@@ -85,6 +86,7 @@ from my_pa.domain.project_documents.semantic import (
     SemanticPassage,
     SemanticState,
 )
+from my_pa.domain.search.semantic_sources import SemanticSourceKind
 from my_pa.infrastructure.persistence.embedding_chunks import pack_vector, unpack_vector
 from my_pa.infrastructure.persistence.principal_scope import (
     capture_context,
@@ -121,11 +123,20 @@ from my_pa.infrastructure.persistence.tables import (
     PROJECT_DOCUMENT_FOLDER_KEY,
     embedding_chunks,
     project_document_classification_jobs,
+    project_document_content_writer_items,
     project_document_content_writer_states,
     project_document_extraction_jobs,
+    project_document_family_members,
+    project_document_mirror_bindings,
+    project_document_relation_states,
+    project_document_relations,
+    project_document_semantic_states,
 )
 
 __all__ = ["SqlProjectDocumentReads"]
+
+#: `aggregate_order_by`, typed: untyped at the declared SQLAlchemy floor.
+aggregate_order_by = typing.cast("Callable[..., ColumnElement[Any]]", _aggregate_order_by)
 
 _SIMPLE: Final[ColumnElement[Any]] = literal_column("'simple'::regconfig")
 #: Restates the passage GIN expression index exactly (constants, never parameters).
@@ -1108,6 +1119,185 @@ class SqlProjectDocumentReads(SqlProjectDocumentStore, ProjectDocumentReadReposi
 
     def semantic_state(self, principal_id: str, project_id: str) -> SemanticState | None:
         return semantic_state(self._connection, principal_id, project_id)
+
+    # --- WP-PDI-17: the served-state pins --------------------------------------------
+
+    def _digest(
+        self,
+        table: Table,
+        columns: Sequence[ColumnElement[Any]],
+        where: Sequence[ColumnElement[bool]],
+    ) -> str:
+        """`<rows>:<md5>` of `columns` over the rows `where` selects, in column order."""
+        line = func.concat_ws(
+            "|", *(func.coalesce(cast(column, Text), literal("\\N")) for column in columns)
+        )
+        ordered = aggregate_order_by(literal_column("E'\\n'"), *columns)
+        row = self._connection.execute(
+            select(func.count(), func.md5(func.coalesce(func.string_agg(line, ordered), "")))
+            .select_from(table)
+            .where(*where)
+        ).one()
+        return f"{int(row[0])}:{row[1]}"
+
+    def served_state(self, principal_id: str, project_id: str) -> dict[str, str]:
+        mine = SqlProjectDocumentStore._mine
+        withheld = content_withheld
+        members = project_document_family_members
+        relations = project_document_relations
+        relation_states = project_document_relation_states
+        semantic = project_document_semantic_states
+        writer = project_document_content_writer_items
+        bindings = project_document_mirror_bindings
+        chunk_scope = (
+            partition_criterion(embedding_chunks, capture_context(principal_id)),
+            embedding_chunks.c.project_id == project_id,
+            embedding_chunks.c.source_kind == SemanticSourceKind.PROJECT_DOCUMENT_PASSAGE.value,
+        )
+        found = {
+            "presence": (
+                (items.c.drive_id, items.c.item_id, items.c.presence),
+                (mine(items, principal_id, project_id),),
+            ),
+            "withheld": (
+                (
+                    withheld.c.drive_id,
+                    withheld.c.item_id,
+                    withheld.c.withholding,
+                    withheld.c.admission_id,
+                    withheld.c.row_no,
+                ),
+                (mine(withheld, principal_id, project_id),),
+            ),
+            "current": (
+                (
+                    current.c.drive_id,
+                    current.c.item_id,
+                    current.c.source_etag,
+                    current.c.index_publication_id,
+                    current.c.enrichment_publication_id,
+                    current.c.enrichment_join,
+                ),
+                (mine(current, principal_id, project_id),),
+            ),
+            "content_current": (
+                (
+                    content_current.c.drive_id,
+                    content_current.c.item_id,
+                    content_current.c.version_key,
+                    content_current.c.selected,
+                    content_current.c.content_publication_id,
+                ),
+                (mine(content_current, principal_id, project_id),),
+            ),
+            "object_states": (
+                (states.c.version_key, states.c.status),
+                (mine(states, principal_id, project_id),),
+            ),
+            # Corrective cycle 2 (R1): `_native_binding_holds` reads these two at
+            # query time; either moves in place, with no admission or publication.
+            "writer": (
+                (
+                    writer.c.build_key,
+                    writer.c.drive_id,
+                    writer.c.item_id,
+                    writer.c.version_key,
+                    writer.c.status,
+                    writer.c.source_etag,
+                    writer.c.sha256,
+                ),
+                (mine(writer, principal_id, project_id),),
+            ),
+            "bindings": (
+                (
+                    bindings.c.drive_id,
+                    bindings.c.item_id,
+                    bindings.c.status,
+                    bindings.c.source_etag,
+                    bindings.c.sha256,
+                ),
+                (mine(bindings, principal_id, project_id),),
+            ),
+            "semantic_state": (
+                (
+                    semantic.c.project_id,
+                    semantic.c.enabled,
+                    semantic.c.model,
+                    semantic.c.runtime_version,
+                    semantic.c.index_version,
+                    semantic.c.eligible_passages,
+                    semantic.c.indexed_passages,
+                ),
+                (mine(semantic, principal_id, project_id),),
+            ),
+            "chunks": (
+                (
+                    embedding_chunks.c.source_id,
+                    embedding_chunks.c.source_version,
+                    embedding_chunks.c.chunk_no,
+                    embedding_chunks.c.model,
+                    embedding_chunks.c.text_digest,
+                    embedding_chunks.c.chunking_version,
+                ),
+                chunk_scope,
+            ),
+            "relation_state": (
+                (
+                    relation_states.c.project_id,
+                    relation_states.c.rules_version,
+                    relation_states.c.input_digest,
+                ),
+                (mine(relation_states, principal_id, project_id),),
+            ),
+            "relations": (
+                (
+                    relations.c.relation_id,
+                    relations.c.status,
+                    relations.c.status_reason,
+                    relations.c.source_version,
+                    relations.c.target_version,
+                ),
+                (mine(relations, principal_id, project_id),),
+            ),
+            "families": (
+                (
+                    members.c.family_id,
+                    members.c.drive_id,
+                    members.c.item_id,
+                    members.c.source_etag,
+                    members.c.status,
+                ),
+                (mine(members, principal_id, project_id),),
+            ),
+        }
+        tables: dict[str, Table] = {
+            "presence": items,
+            "withheld": withheld,
+            "current": current,
+            "content_current": content_current,
+            "object_states": states,
+            "writer": writer,
+            "bindings": bindings,
+            "semantic_state": semantic,
+            "chunks": embedding_chunks,
+            "relation_state": relation_states,
+            "relations": relations,
+            "families": members,
+        }
+        digests = {
+            name: self._digest(tables[name], cols, where) for name, (cols, where) in found.items()
+        }
+
+        def joined(*names: str) -> str:
+            return "/".join(digests[name] for name in names)
+
+        return {
+            "presence": joined("presence", "withheld"),
+            "served": joined("current", "content_current", "object_states"),
+            "native": joined("writer", "bindings"),
+            "semantic": joined("semantic_state", "chunks"),
+            "relations": joined("relation_state", "relations", "families"),
+        }
 
     # --- consumer health (WP-PDI-7, PDI-PLAT-18) -----------------------------------
 

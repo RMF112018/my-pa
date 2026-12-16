@@ -87,6 +87,16 @@ and its latency are keyed by the mode actually applied (`RunScore.bucket`):
 fallbacks and errors are never counted as the mode they asked for. The v2 gates
 are in `GATES_V2`; `V1_GATE_MAPPING` maps each v1 gate onto them
 (`no_scope_violations` = admission plus association).
+
+**WP-PDI-17: the v2.1 key** (`pdi-benchmark-expectations-v2.1`, loaded here;
+scored by `benchmark_v21`) adds `if_served_must_be`, the per-association
+assertions (`source_etag`, `record_id`, `decided_by`, `authority_qualifier`,
+`evidence_role`, `other_projects`, `context_authority`), `required_regressions`
+and `mode_thresholds` (`FORMAT_CODES_V21`). Its amendments keep every parent
+binding exactly, every stated assertion and the qualification
+(`AMENDMENT_REFUSALS_V21`), unless the owner re-qualifies them
+(`owner_requalified`, verified like `owner_reclassified`). A v2 key loads,
+amends and scores exactly as before and never amends a v2.1 key.
 """
 
 from __future__ import annotations
@@ -97,7 +107,7 @@ import math
 import re
 import statistics
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath
 from typing import Final
 
@@ -107,6 +117,7 @@ from my_pa.domain.project_documents.benchmark import (
     CURRENT,
     EXPECTATIONS_SCHEMA,
     EXPECTED_ASSOCIATION,
+    IF_SERVED_MUST_BE,
     LIVE_SOURCE_VERIFIED,
     MAX_CASES,
     MAX_REFS,
@@ -114,9 +125,12 @@ from my_pa.domain.project_documents.benchmark import (
     MUST_NOT_BE_CONTROLLING,
     MUST_NOT_SERVE,
     NOT_AN_APPROVAL,
+    NOT_CONTROLLING,
     PINNED_KINDS,
+    REFERENCE,
     REFERENCE_CLASSES,
     STALE,
+    SUBJECT,
     VERIFIERS,
     AssociationExpectation,
     BenchmarkCase,
@@ -140,7 +154,12 @@ from my_pa.domain.project_documents.benchmark import (
 )
 
 EXPECTATIONS_SCHEMA_V2: Final = "pdi-benchmark-expectations-v2"
+#: The schemas a v2 key may amend (unchanged by WP-PDI-17: a v2 key never amends a
+#: v2.1 key, which would drop its v2.1 requirements).
 KEY_SCHEMAS: Final = (EXPECTATIONS_SCHEMA, EXPECTATIONS_SCHEMA_V2)
+#: WP-PDI-17: the v2.1 key (`load_key` reads all three; a v2.1 key amends any of them).
+EXPECTATIONS_SCHEMA_V21: Final = "pdi-benchmark-expectations-v2.1"
+ALL_KEY_SCHEMAS: Final = (*KEY_SCHEMAS, EXPECTATIONS_SCHEMA_V21)
 REPORT_SCHEMA_V1: Final = "pdi-benchmark-report-v1"
 REPORT_SCHEMA_V2: Final = "pdi-benchmark-report-v2"
 CLASSES: Final = (
@@ -166,6 +185,12 @@ FORBIDDEN_RECLASSIFIED: Final = "forbidden_reclassified"
 #: controlling included, backed by an `owner_decision` evidence reference.
 OWNER_RECLASSIFIED: Final = "owner_reclassified"
 CHANGE_KINDS: Final = (ADDED, EXPECTATION_CHANGED, FORBIDDEN_RECLASSIFIED, OWNER_RECLASSIFIED)
+#: WP-PDI-17 (v2.1 only): the owner re-qualifies an expectation, the one way to weaken
+#: a binding or an assertion (an `owner_decision` verified as `owner_reclassified`'s);
+#: reported and compared as its own isolated cohort.
+OWNER_REQUALIFIED: Final = "owner_requalified"
+CHANGE_KINDS_V21: Final = (*CHANGE_KINDS, OWNER_REQUALIFIED)
+OWNER_KINDS: Final = frozenset({OWNER_RECLASSIFIED, OWNER_REQUALIFIED})
 #: Forbidden reasons that are admission (scope or grant) breaches; `another_project`
 #: is an association breach. v1 counted both as one `scope_violations`.
 ADMISSION_REASONS: Final = frozenset({"withheld", "revoked", "out_of_scope"})
@@ -225,9 +250,35 @@ AMENDMENT_REFUSALS: Final = (
     "amendment_owner_evidence_unverified",
     "amendment_owner_decision_uncovered",
 )
+#: WP-PDI-17: the refusals only a v2.1 key's amendment can meet.
+AMENDMENT_REFUSALS_V21: Final = (
+    "amendment_weakens_binding",
+    "amendment_weakens_assertion",
+    "amendment_weakens_qualification",
+)
+#: WP-PDI-17: the v2.1 load codes added to the v2 ones.
+FORMAT_CODES_V21: Final = (
+    "expected_duplicate",
+    "regression_vacuous",
+    "required_regressions_invalid",
+    "mode_thresholds_invalid",
+)
+#: WP-PDI-17: per-mode thresholds a v2.1 key may set (`min_*` floors, `max_*` ceilings,
+#: `require_*` switches). `min_genuine_share`: genuine runs over eligible runs.
+THRESHOLD_FLOORS: Final = (
+    "min_genuine_share",
+    "min_document_recall_at_10",
+    "min_passage_recall_at_10",
+    "min_locator_precision",
+)
+THRESHOLD_CEILINGS: Final = ("max_p95_latency_ms",)
+THRESHOLD_SWITCHES: Final = ("require_semantic_ready",)
+DECIDERS: Final = ("owner", "operator", "rule")
+ROLES: Final = (SUBJECT, REFERENCE)
 
 _SHA256: Final = re.compile(r"\A[0-9a-f]{64}\Z")
 _TOP_KEYS: Final = frozenset({"schema", "corpus", "amends", "changes", "cases"})
+_TOP_KEYS_V21: Final = _TOP_KEYS | {"required_regressions", "mode_thresholds"}
 _V2_CASE_KEYS: Final = frozenset({"modes", "associations", "regression"})
 _AMENDS_KEYS: Final = frozenset({"schema", "sha256"})
 _CHANGE_KEYS: Final = frozenset(
@@ -248,6 +299,21 @@ _ASSOCIATION_KEYS: Final = frozenset(
         "current_etag",
     }
 )
+_ASSOCIATION_KEYS_V21: Final = _ASSOCIATION_KEYS | {
+    "source_etag",
+    "record_id",
+    "decided_by",
+    "authority_qualifier",
+    "evidence_role",
+    "other_projects",
+    "context_authority",
+}
+#: The v2.1 assertion fields (a negative expectation states none but `context_authority`
+#: on `must_not_be_controlling`).
+_ASSERTION_FIELDS: Final = _ASSOCIATION_KEYS_V21 - _ASSOCIATION_KEYS
+_LINK_KEYS: Final = frozenset({"project_id", "association_class", "authority"})
+_CONTEXT_KEYS: Final = frozenset({"expect", "required"})
+_CODE: Final = re.compile(r"\A[a-z][a-z0-9_]{0,63}\Z")
 _REGRESSION_KEYS: Final = frozenset({"kind", "polarity"})
 _ALLOWED_AUTHORITY: Final[Mapping[str, frozenset[str]]] = {
     "primary": frozenset(AUTHORITIES),
@@ -330,6 +396,10 @@ class Key:
     expectations: Expectations
     cases: tuple[KeyCase, ...]
     amendment: Amendment | None = None
+    #: WP-PDI-17 (v2.1): the regression kinds and polarities the key requires, and
+    #: its per-mode thresholds (`THRESHOLD_*`).
+    required_regressions: tuple[Regression, ...] = ()
+    mode_thresholds: Mapping[str, Mapping[str, float | bool]] = field(default_factory=dict)
 
     def change_of(self, case_id: str) -> str | None:
         found = self.change_entry(case_id)
@@ -363,17 +433,16 @@ def _list(value: object, code: str, *, limit: int = MAX_REFS) -> list[object]:
     return value
 
 
-def _association(value: object) -> AssociationExpectation:
+def _association(value: object, *, v21: bool = False) -> AssociationExpectation:
     raw = _object(
         value,
-        _ASSOCIATION_KEYS,
+        _ASSOCIATION_KEYS_V21 if v21 else _ASSOCIATION_KEYS,
         "association_invalid",
         required=frozenset({"drive_id", "item_id", "expect"}),
     )
+    kinds = (EXPECTED_ASSOCIATION, MUST_NOT_BE_CONTROLLING, MUST_NOT_SERVE)
     expect = _choice(
-        raw["expect"],
-        (EXPECTED_ASSOCIATION, MUST_NOT_BE_CONTROLLING, MUST_NOT_SERVE),
-        "association_invalid",
+        raw["expect"], (*kinds, IF_SERVED_MUST_BE) if v21 else kinds, "association_invalid"
     )
     klass = raw.get("association_class")
     authority = raw.get("authority")
@@ -391,7 +460,7 @@ def _association(value: object) -> AssociationExpectation:
         raise BenchmarkFormatError("association_invalid")  # never served covers it
     if current is not None and current == stale:
         raise BenchmarkFormatError("association_conflict")
-    if expect == EXPECTED_ASSOCIATION:
+    if expect in (EXPECTED_ASSOCIATION, IF_SERVED_MUST_BE):
         klass = _choice(klass, CLASSES, "association_invalid")
         authority = _choice(authority, AUTHORITIES, "association_invalid")
         if klass == "unrelated" or authority not in _ALLOWED_AUTHORITY[klass]:
@@ -400,7 +469,7 @@ def _association(value: object) -> AssociationExpectation:
     elif klass is not None or authority is not None or label is not None:
         # The negative expectations name no class: they only forbid.
         raise BenchmarkFormatError("association_invalid")
-    return AssociationExpectation(
+    found = AssociationExpectation(
         drive_id=_text(raw["drive_id"], "association_invalid"),
         item_id=_text(raw["item_id"], "association_invalid"),
         association_class=klass if isinstance(klass, str) else "",
@@ -413,6 +482,88 @@ def _association(value: object) -> AssociationExpectation:
         never_current=never_current,
         current_etag=None if current is None else _text(current, "association_invalid", limit=256),
     )
+    return _assertions(found, raw) if v21 else found
+
+
+def _assertions(found: AssociationExpectation, raw: Mapping[str, object]) -> AssociationExpectation:
+    """WP-PDI-17: the v2.1 assertion fields of one association expectation, validated.
+
+    `if_served_must_be` states its exact label (`null`: none) and evidence role,
+    which must agree with its class, and is never controlling. A negative
+    expectation states no assertion but `context_authority` on
+    `must_not_be_controlling`.
+    """
+    expect, klass, authority = found.expect, found.association_class, found.expected_authority
+    present = set(raw) & _ASSERTION_FIELDS
+    if expect == MUST_NOT_SERVE and present:
+        raise BenchmarkFormatError("association_invalid")
+    if expect == MUST_NOT_BE_CONTROLLING and present - {"context_authority"}:
+        raise BenchmarkFormatError("association_invalid")
+    role = raw.get("evidence_role")
+    if expect == IF_SERVED_MUST_BE and (
+        "must_label_as" not in raw or role is None or authority == CONTROLLING
+    ):
+        raise BenchmarkFormatError("association_invalid")
+    if role is not None:
+        role = _choice(role, ROLES, "association_invalid")
+        if (role == REFERENCE) != (klass in REFERENCE_CLASSES):
+            raise BenchmarkFormatError("association_invalid")  # the role follows the class
+    record = raw.get("record_id")
+    if record is not None and (not isinstance(record, str) or not _RECORD_ID.match(record)):
+        raise BenchmarkFormatError("association_invalid")
+    decided = raw.get("decided_by")
+    qualifier = raw.get("authority_qualifier")
+    if qualifier is not None and (not isinstance(qualifier, str) or not _CODE.match(qualifier)):
+        raise BenchmarkFormatError("association_invalid")
+    if (
+        expect in (IF_SERVED_MUST_BE, EXPECTED_ASSOCIATION)
+        and klass in REFERENCE_CLASSES
+        and found.must_label_as is None
+    ):
+        raise BenchmarkFormatError("association_invalid")  # a reference is always labelled
+    etag = raw.get("source_etag")
+    context, required = _context_authority(raw.get("context_authority"))
+    return replace(
+        found,
+        v21=True,
+        source_etag=None if etag is None else _text(etag, "association_invalid", limit=256),
+        record_id=record if isinstance(record, str) else None,
+        decided_by=None if decided is None else _choice(decided, DECIDERS, "association_invalid"),
+        asserts_qualifier="authority_qualifier" in raw,
+        authority_qualifier=qualifier if isinstance(qualifier, str) else None,
+        evidence_role=None if role is None else str(role),
+        other_projects=_links(raw["other_projects"]) if "other_projects" in raw else None,
+        context_authority=context,
+        context_authority_required=required,
+    )
+
+
+def _links(value: object) -> tuple[tuple[str, str, str], ...]:
+    listed = _list(value, "association_invalid", limit=8)
+    links: list[tuple[str, str, str]] = []
+    for entry in listed:
+        link = _object(entry, _LINK_KEYS, "association_invalid", required=_LINK_KEYS)
+        links.append(
+            (
+                _text(link["project_id"], "association_invalid", limit=128),
+                _choice(link["association_class"], CLASSES, "association_invalid"),
+                _choice(link["authority"], AUTHORITIES, "association_invalid"),
+            )
+        )
+    if len(set(links)) != len(links):
+        raise BenchmarkFormatError("association_invalid")
+    return tuple(sorted(links))
+
+
+def _context_authority(value: object) -> tuple[str | None, bool]:
+    if value is None:
+        return None, False
+    raw = _object(value, _CONTEXT_KEYS, "association_invalid", required=frozenset({"expect"}))
+    required = raw.get("required", False)
+    if not isinstance(required, bool):
+        raise BenchmarkFormatError("association_invalid")
+    wanted = _choice(raw["expect"], (*AUTHORITIES, NOT_CONTROLLING), "association_invalid")
+    return wanted, required
 
 
 def _satisfies(associations: Sequence[AssociationExpectation], rule: str) -> bool:
@@ -431,8 +582,8 @@ def _satisfies(associations: Sequence[AssociationExpectation], rule: str) -> boo
             )
         if rule == "primary_served":
             return a.expect == EXPECTED_ASSOCIATION and a.association_class == "primary"
-        if rule == "never_controlling":
-            return a.expect in (MUST_NOT_BE_CONTROLLING, MUST_NOT_SERVE)
+        if rule == "never_controlling":  # `if_served_must_be` only exists in v2.1
+            return a.expect in (MUST_NOT_BE_CONTROLLING, MUST_NOT_SERVE, IF_SERVED_MUST_BE)
         return a.expect == MUST_NOT_SERVE  # "never_served"
 
     return any(match(a) for a in associations)
@@ -460,10 +611,13 @@ def _regression(value: object, associations: Sequence[AssociationExpectation]) -
     return found
 
 
-def _key_case(value: object) -> KeyCase:
+def _key_case(value: object, *, v21: bool = False) -> KeyCase:
     if not isinstance(value, dict):
         raise BenchmarkFormatError("case_invalid")
     base = _v1_case({k: v for k, v in value.items() if k not in _V2_CASE_KEYS})
+    if v21 and len(base.expected) != len(value.get("expected") or []):
+        # A repeated binding would be counted once: the denominator must be exact.
+        raise BenchmarkFormatError("expected_duplicate")
     modes: tuple[str, ...] = (base.mode,)
     if "modes" in value:
         listed = _list(value["modes"], "modes_invalid", limit=len(MODES))
@@ -477,7 +631,7 @@ def _key_case(value: object) -> KeyCase:
         modes = tuple(_choice(mode, MODES, "modes_invalid") for mode in listed)
         base = replace(base, mode=modes[0])
     associations = tuple(
-        _association(a) for a in _list(value.get("associations"), "association_invalid")
+        _association(a, v21=v21) for a in _list(value.get("associations"), "association_invalid")
     )
     documents = [(a.drive_id, a.item_id) for a in associations]
     forbidden = {(f.drive_id, f.item_id) for f in base.forbidden}
@@ -490,7 +644,22 @@ def _key_case(value: object) -> KeyCase:
     ):
         # Under the stale rule only the owner-named current version may be expected.
         raise BenchmarkFormatError("association_conflict")  # one version, both ways
+    etags = {(a.drive_id, a.item_id): a.source_etag for a in associations if a.source_etag}
+    if any(
+        (e.drive_id, e.item_id) in etags and e.source_etag != etags[(e.drive_id, e.item_id)]
+        for e in base.expected
+    ):
+        raise BenchmarkFormatError("association_conflict")  # two versions asserted
     regression = value.get("regression")
+    if (
+        v21
+        and regression is not None
+        and not base.expected
+        and not any(a.expect == EXPECTED_ASSOCIATION for a in associations)
+    ):
+        # A regression case must have a denominator that scores: an expected binding
+        # or an association it must return. An empty answer never passes it.
+        raise BenchmarkFormatError("regression_vacuous")
     return KeyCase(
         case=base,
         modes=modes,
@@ -505,19 +674,19 @@ def _note(value: object, code: str) -> str:
     return _text(value, code, limit=MAX_NOTE)
 
 
-def _change(value: object) -> Change:
+def _change(value: object, kinds: tuple[str, ...] = CHANGE_KINDS) -> Change:
     if not isinstance(value, dict) or not set(value) <= _CHANGE_KEYS:
         raise AmendmentError("amendment_invalid")
     kind = value.get("change")
-    if kind not in CHANGE_KINDS:
+    if kind not in kinds:
         raise AmendmentError("amendment_change_kind_unknown")
     case_id = value.get("case_id")
     if not isinstance(case_id, str) or not case_id:
         raise AmendmentError("amendment_invalid")
     decision = value.get("owner_decision")
-    if kind == OWNER_RECLASSIFIED and decision is None:
+    if kind in OWNER_KINDS and decision is None:
         raise AmendmentError("amendment_owner_decision_required")
-    if kind != OWNER_RECLASSIFIED and decision is not None:
+    if kind not in OWNER_KINDS and decision is not None:
         raise AmendmentError("amendment_invalid")
     return Change(
         case_id=_text(case_id, "amendment_invalid", limit=128),
@@ -564,7 +733,7 @@ def _owner_decision(value: object) -> OwnerDecision:
     )
 
 
-def _amendment(top: Mapping[str, object]) -> Amendment | None:
+def _amendment(top: Mapping[str, object], *, v21: bool = False) -> Amendment | None:
     if "amends" not in top:
         if "changes" in top:
             raise AmendmentError("amendment_invalid")
@@ -573,12 +742,14 @@ def _amendment(top: Mapping[str, object]) -> Amendment | None:
     if not isinstance(amends, dict) or set(amends) != _AMENDS_KEYS:
         raise AmendmentError("amendment_invalid")
     schema, digest = amends["schema"], amends["sha256"]
-    if schema not in KEY_SCHEMAS or not isinstance(digest, str) or not _SHA256.match(digest):
+    parents = ALL_KEY_SCHEMAS if v21 else KEY_SCHEMAS
+    if schema not in parents or not isinstance(digest, str) or not _SHA256.match(digest):
         raise AmendmentError("amendment_invalid")
     changes = top.get("changes", [])
     if not isinstance(changes, list) or len(changes) > MAX_CASES:
         raise AmendmentError("amendment_invalid")
-    parsed = tuple(_change(change) for change in changes)
+    kinds = CHANGE_KINDS_V21 if v21 else CHANGE_KINDS
+    parsed = tuple(_change(change, kinds) for change in changes)
     if len({c.case_id for c in parsed}) != len(parsed):
         raise AmendmentError("amendment_change_duplicate")
     return Amendment(parent_schema=str(schema), parent_sha256=digest, changes=parsed)
@@ -605,29 +776,32 @@ def _corpus(value: object) -> tuple[str, str, str, dict[str, str]]:
     )
 
 
-def _load_v2(data: bytes) -> Key:
+def _load_v2(data: bytes, schema: str = EXPECTATIONS_SCHEMA_V2) -> Key:
+    v21 = schema == EXPECTATIONS_SCHEMA_V21
     top = _object(
         _strict(data),
-        _TOP_KEYS,
+        _TOP_KEYS_V21 if v21 else _TOP_KEYS,
         "document_invalid",
         required=frozenset({"schema", "corpus", "cases"}),
     )
-    if top["schema"] != EXPECTATIONS_SCHEMA_V2:
+    if top["schema"] != schema:
         raise BenchmarkFormatError("schema_unknown")
     label, frozen_at, verified_by, publications = _corpus(top["corpus"])
     cases = top["cases"]
     if not isinstance(cases, list) or not cases or len(cases) > MAX_CASES:
         raise BenchmarkFormatError("cases_invalid")
-    parsed = tuple(_key_case(case) for case in cases)
+    parsed = tuple(_key_case(case, v21=v21) for case in cases)
     if len({case.case_id for case in parsed}) != len(parsed):
         raise BenchmarkFormatError("case_duplicate")
-    amendment = _amendment(top)
+    required = _required_regressions(top.get("required_regressions")) if v21 else ()
+    thresholds = _mode_thresholds(top.get("mode_thresholds")) if v21 else {}
+    amendment = _amendment(top, v21=v21)
     if amendment is not None:
         ids = {case.case_id for case in parsed}
         if any(change.case_id not in ids for change in amendment.changes):
             raise AmendmentError("amendment_change_unknown_case")
     return Key(
-        schema=EXPECTATIONS_SCHEMA_V2,
+        schema=schema,
         sha256=sha256_of(data),
         expectations=Expectations(
             label=label,
@@ -638,7 +812,54 @@ def _load_v2(data: bytes) -> Key:
         ),
         cases=parsed,
         amendment=amendment,
+        required_regressions=required,
+        mode_thresholds=thresholds,
     )
+
+
+def _required_regressions(value: object) -> tuple[Regression, ...]:
+    """WP-PDI-17: the `{kind, polarity}` pairs a qualified run must cover (distinct)."""
+    found: list[Regression] = []
+    for entry in _list(value, "required_regressions_invalid", limit=2 * len(REGRESSION_KINDS)):
+        raw = _object(
+            entry, _REGRESSION_KEYS, "required_regressions_invalid", required=_REGRESSION_KEYS
+        )
+        found.append(
+            Regression(
+                kind=_choice(raw["kind"], REGRESSION_KINDS, "required_regressions_invalid"),
+                polarity=_choice(raw["polarity"], POLARITIES, "required_regressions_invalid"),
+            )
+        )
+    if len(set(found)) != len(found):
+        raise BenchmarkFormatError("required_regressions_invalid")
+    return tuple(found)
+
+
+def _mode_thresholds(value: object) -> dict[str, dict[str, float | bool]]:
+    """WP-PDI-17: per requested mode, its floors, ceilings and switches (`THRESHOLD_*`)."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or not set(value) <= set(MODES):
+        raise BenchmarkFormatError("mode_thresholds_invalid")
+    parsed: dict[str, dict[str, float | bool]] = {}
+    names = frozenset((*THRESHOLD_FLOORS, *THRESHOLD_CEILINGS, *THRESHOLD_SWITCHES))
+    for mode, raw in value.items():
+        if not isinstance(raw, dict) or not raw or not set(raw) <= names:
+            raise BenchmarkFormatError("mode_thresholds_invalid")
+        one: dict[str, float | bool] = {}
+        for name, limit in raw.items():
+            if name in THRESHOLD_SWITCHES:
+                if not isinstance(limit, bool):
+                    raise BenchmarkFormatError("mode_thresholds_invalid")
+                one[name] = limit
+                continue
+            if isinstance(limit, bool) or not isinstance(limit, int | float) or limit < 0:
+                raise BenchmarkFormatError("mode_thresholds_invalid")
+            if name in THRESHOLD_FLOORS and limit > 1:
+                raise BenchmarkFormatError("mode_thresholds_invalid")  # shares, 0..1
+            one[name] = float(limit)
+        parsed[mode] = dict(sorted(one.items()))
+    return dict(sorted(parsed.items()))
 
 
 def load_key(data: bytes) -> Key:
@@ -656,15 +877,15 @@ def load_key(data: bytes) -> Key:
             expectations=expectations,
             cases=tuple(KeyCase(case=case, modes=(case.mode,)) for case in expectations.cases),
         )
-    return _load_v2(data)
+    return _load_v2(data, schema)
 
 
-def _schema_of(data: bytes) -> str | None:
+def _schema_of(data: bytes) -> str:
     top = _strict(data)
     if not isinstance(top, dict):
         raise BenchmarkFormatError("document_invalid")
     schema = top.get("schema")
-    if schema not in KEY_SCHEMAS:
+    if schema not in ALL_KEY_SCHEMAS:
         raise BenchmarkFormatError("schema_unknown")
     return str(schema)
 
@@ -677,7 +898,8 @@ def _doc(ref: ExpectedHit | ForbiddenRef | AssociationExpectation) -> tuple[str,
 
 
 def _non_controlling(a: AssociationExpectation) -> bool:
-    return a.expect in (MUST_NOT_SERVE, MUST_NOT_BE_CONTROLLING) or (
+    # `if_served_must_be` (v2.1 only) is never controlling: its load refuses it.
+    return a.expect in (MUST_NOT_SERVE, MUST_NOT_BE_CONTROLLING, IF_SERVED_MUST_BE) or (
         a.expect == EXPECTED_ASSOCIATION and a.expected_authority != CONTROLLING
     )
 
@@ -797,6 +1019,149 @@ def _check_requirements(parent: KeyCase, child: KeyCase, change: Change | None) 
             raise AmendmentError("amendment_drops_authority_gate")
 
 
+#: WP-PDI-17: the assertions an association expectation states, compared field by field.
+_ASSERTED: Final = (
+    "association_class",
+    "expected_authority",
+    "must_label_as",
+    "source_etag",
+    "record_id",
+    "decided_by",
+    "authority_qualifier",
+    "evidence_role",
+    "other_projects",
+    "context_authority",
+)
+#: How much an expectation demands of a served document (`if_served_must_be` < must return).
+_STRENGTH: Final[Mapping[str, int]] = {IF_SERVED_MUST_BE: 1, EXPECTED_ASSOCIATION: 2}
+
+
+def _stated(a: AssociationExpectation) -> dict[str, object]:
+    """The assertions `a` states (a field it leaves unset asserts nothing)."""
+    # `""`: a negative expectation's unset class and authority, which assert nothing.
+    found = {name: getattr(a, name) for name in _ASSERTED if getattr(a, name) not in (None, "")}
+    if a.expect == IF_SERVED_MUST_BE or a.must_label_as is not None:
+        found["must_label_as"] = a.must_label_as
+    if a.asserts_qualifier:
+        found["authority_qualifier"] = a.authority_qualifier
+    if a.context_authority_required:
+        found["context_authority_required"] = True
+    return found
+
+
+def _weakened_bindings(parent: KeyCase, child: KeyCase) -> set[Doc]:
+    """WP-PDI-17 (H04): the documents whose exact bindings or assertions the child weakens.
+
+    Every parent expected binding (drive, item, eTag, locator) must stay exactly: a
+    dropped locator, a changed eTag, an association-only substitute, or a second
+    binding of the same document left to mask the loss all weaken it. A parent
+    association that must return or must be (if served) keeps its kind or grows
+    stronger (`must_not_serve` aside) and keeps every assertion it states, value for
+    value; `must_not_be_controlling` keeps its contextual authority.
+    """
+    weakened = {_doc(e) for e in parent.case.expected if e not in child.case.expected}
+    after = {_doc(a): a for a in child.associations}
+    for before in parent.associations:
+        now = after.get(_doc(before))
+        if now is None or now == before:
+            continue  # a dropped one is refused by `_check_requirements`
+        if before.expect == EXPECTED_ASSOCIATION and now.expect == MUST_NOT_SERVE:
+            weakened.add(_doc(before))  # a must-return replaced by a prohibition
+            continue
+        if now.expect == MUST_NOT_SERVE:
+            continue
+        stronger = _STRENGTH.get(now.expect or "", 0) >= _STRENGTH.get(before.expect or "", 0)
+        kept = _stated(now)
+        stated = _stated(before).items()
+        if not stronger or any(name not in kept or kept[name] != value for name, value in stated):
+            weakened.add(_doc(before))
+    return weakened
+
+
+def _case_documents(case: KeyCase) -> set[Doc]:
+    """The documents a case is about: its expected and associated ones."""
+    return {_doc(e) for e in case.case.expected} | {_doc(a) for a in case.associations}
+
+
+def _check_v21(parent: KeyCase, child: KeyCase, change: Change | None) -> None:
+    """WP-PDI-17: a v2.1 child keeps every binding and assertion (`_weakened_bindings`)
+    unless the owner re-qualifies them (`owner_requalified`, naming each document)."""
+    weakened = _weakened_bindings(parent, child)
+    # Corrective cycle 1 (H03/H04): a case's regression tag is part of its
+    # requirement. Dropping or changing it is a weakening; adding one is not.
+    retagged = parent.regression is not None and child.regression != parent.regression
+    if change is not None and change.change == OWNER_REQUALIFIED:
+        if not weakened and not retagged:
+            raise AmendmentError("amendment_change_mismatch")  # nothing to re-qualify
+        covered = set(change.owner_decision.documents if change.owner_decision else ())
+        if weakened - covered:
+            raise AmendmentError("amendment_owner_decision_uncovered")
+        # Corrective cycle 2 (R3): a re-tag is scoped too. The decision must name at
+        # least one document the case is about (an expected or associated one).
+        if retagged and not covered & _case_documents(parent):
+            raise AmendmentError("amendment_owner_decision_uncovered")
+        return
+    if retagged:
+        raise AmendmentError("amendment_weakens_requirement")
+    if not weakened:
+        return
+    removed = {_doc(e) for e in parent.case.expected if e not in child.case.expected}
+    raise AmendmentError(
+        "amendment_weakens_binding" if weakened & removed else "amendment_weakens_assertion"
+    )
+
+
+#: A requested non-lexical mode qualifies only on full genuine coverage unless the
+#: key states a lower `min_genuine_share` (corrective cycle 1, H06).
+DEFAULT_GENUINE_SHARE: Final = 1.0
+
+
+def effective_thresholds(key: Key, mode: str) -> dict[str, float | bool]:
+    """`mode`'s thresholds as qualified: the key's, plus the default genuine share of a
+    non-lexical mode the key does not relax explicitly."""
+    limits: dict[str, float | bool] = dict(key.mode_thresholds.get(mode, {}))
+    if mode != "lexical":
+        limits.setdefault("min_genuine_share", DEFAULT_GENUINE_SHARE)
+    return limits
+
+
+def _key_modes(key: Key) -> set[str]:
+    return {mode for kc in key.cases for mode in kc.modes} | set(key.mode_thresholds)
+
+
+def _check_qualification(parent: Key, child: Key) -> None:
+    """WP-PDI-17: a v2.1 child keeps every required regression and every mode threshold,
+    each at least as strict (`amendment_weakens_qualification`). A mode's genuine share
+    is compared as qualified (`effective_thresholds`, the default included).
+
+    Corrective cycle 2 (R2): no amendment lowers a threshold, the owner's included.
+    A key states its thresholds at its root; a lower one needs a new root key, which
+    amends nothing, so a comparison treats it as unlinked (never comparable)."""
+    if not set(parent.required_regressions) <= set(child.required_regressions):
+        raise AmendmentError("amendment_weakens_qualification")
+    for mode in _key_modes(parent):
+        before = effective_thresholds(parent, mode).get("min_genuine_share")
+        after = effective_thresholds(child, mode).get("min_genuine_share")
+        if before is not None and (after is None or float(after) < float(before)):
+            raise AmendmentError("amendment_weakens_qualification")
+    for mode, limits in parent.mode_thresholds.items():
+        now = child.mode_thresholds.get(mode, {})
+        for name, limit in limits.items():
+            if name == "min_genuine_share":
+                continue  # checked above, as qualified (the default included)
+            value = now.get(name)
+            if value is None:
+                raise AmendmentError("amendment_weakens_qualification")
+            if name in THRESHOLD_SWITCHES:
+                looser = bool(limit) and not value
+            elif name in THRESHOLD_CEILINGS:
+                looser = float(value) > float(limit)
+            else:
+                looser = float(value) < float(limit)
+            if looser:
+                raise AmendmentError("amendment_weakens_qualification")
+
+
 def validate_amendment(
     child: Key, parent_data: bytes | None, owner_evidence: Collection[Evidence] = ()
 ) -> dict[str, dict[str, int]]:
@@ -825,7 +1190,7 @@ def validate_amendment(
     if parent.expectations.verified_by != child.expectations.verified_by:
         raise AmendmentError("amendment_verifier_changed")
     if child.expectations.verified_by != "owner" and any(
-        change.change == OWNER_RECLASSIFIED for change in amendment.changes
+        change.change in OWNER_KINDS for change in amendment.changes
     ):
         raise AmendmentError("amendment_owner_verifier_required")
     supplied = frozenset(owner_evidence)
@@ -836,6 +1201,9 @@ def validate_amendment(
     after = {case.case_id: case for case in child.cases}
     if not set(before) <= set(after):
         raise AmendmentError("amendment_case_removed")
+    v21 = child.schema == EXPECTATIONS_SCHEMA_V21
+    if v21:
+        _check_qualification(parent, child)
     declared = {change.case_id: change for change in amendment.changes}
     denominator: dict[str, dict[str, int]] = {}
     for case_id, case in after.items():
@@ -853,11 +1221,14 @@ def validate_amendment(
         if actual is not None and stated is None:
             raise AmendmentError("amendment_undeclared_change")
         owner_reclassified = actual == FORBIDDEN_RECLASSIFIED and stated == OWNER_RECLASSIFIED
-        if stated is not None and stated != actual and not owner_reclassified:
+        requalified = actual == EXPECTATION_CHANGED and stated == OWNER_REQUALIFIED
+        if stated is not None and stated != actual and not (owner_reclassified or requalified):
             raise AmendmentError("amendment_change_mismatch")
         if old is not None and actual is not None:
             _check_bounds(old, case)
             _check_requirements(old, case, change)
+            if v21:
+                _check_v21(old, case, change)
             denominator[case_id] = {
                 "expected_removed": sum(
                     1 for e in old.case.expected if e not in case.case.expected
@@ -1358,7 +1729,7 @@ def summarize_v2(
                     "evidence_verified": evidence_of(c.owner_decision) in verified,
                 }
                 for c in amendment.changes
-                if c.owner_decision is not None
+                if c.owner_decision is not None and c.change == OWNER_RECLASSIFIED
             ],
         },
         "denominator_changes": {
@@ -1431,12 +1802,19 @@ def summarize_v2(
 
 
 __all__ = [
+    "ALL_KEY_SCHEMAS",
     "AMENDMENT_REFUSALS",
+    "AMENDMENT_REFUSALS_V21",
     "BUCKETS",
     "CHANGE_KINDS",
+    "CHANGE_KINDS_V21",
+    "DEFAULT_GENUINE_SHARE",
     "EXPECTATIONS_SCHEMA_V2",
+    "EXPECTATIONS_SCHEMA_V21",
+    "FORMAT_CODES_V21",
     "GATES_V2",
     "KEY_SCHEMAS",
+    "OWNER_REQUALIFIED",
     "REGRESSION_KINDS",
     "REPORT_SCHEMA_V1",
     "REPORT_SCHEMA_V2",
@@ -1450,6 +1828,7 @@ __all__ = [
     "OwnerDecision",
     "Regression",
     "RunScore",
+    "effective_thresholds",
     "evidence_of",
     "freeze",
     "load_key",

@@ -197,6 +197,17 @@ class ObservedHit:
     association_authority: str | None = None
     association_label: str | None = None
     presented_as_controlling: bool = False
+    #: WP-PDI-17 (v2.1 assertions): the rest of the served `association` block, and
+    #: the list a context answer placed the hit in (`cited`: its subject `evidence`;
+    #: `reference`: its `reference_evidence`; `None`: a search surface's one list).
+    evidence_role: str | None = None
+    association_qualifier: str | None = None
+    association_record_id: str | None = None
+    association_decided_by: str | None = None
+    other_projects: tuple[tuple[str, str, str], ...] = ()
+    #: `contextual_authority` when the block exposes it (WP-PDI-18), else `None`.
+    contextual_authority: str | None = None
+    listed: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,6 +226,8 @@ class Observation:
     #: and the query-embedding milliseconds included in `latency_ms` (`None`: none).
     references: tuple[ObservedHit, ...] = ()
     embed_ms: float | None = None
+    #: WP-PDI-17: the digest of the answer's `ranking` envelope (content search), if any.
+    ranking_digest: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -644,6 +657,30 @@ EXPECTED_ASSOCIATION: Final = "expected_association"
 MUST_NOT_BE_CONTROLLING: Final = "must_not_be_controlling"
 MUST_NOT_SERVE: Final = "must_not_serve"
 EXPECTATION_KINDS: Final = (EXPECTED_ASSOCIATION, MUST_NOT_BE_CONTROLLING, MUST_NOT_SERVE)
+#: WP-PDI-17 (`pdi-benchmark-expectations-v2.1`): optional if served. Never required to
+#: be returned, but wherever it is served (any surface, any list) it carries exactly
+#: the stated class, authority, label and evidence role, never claims control and is
+#: never used as subject evidence when its role is `reference`.
+IF_SERVED_MUST_BE: Final = "if_served_must_be"
+SUBJECT: Final = "subject"
+REFERENCE: Final = "reference"
+#: The list a context answer cites subject evidence in (`ObservedHit.listed`).
+CITED: Final = "cited"
+#: WP-PDI-17: the separately checked assertions of an association expectation.
+ASSERTIONS: Final = (
+    "association_class",
+    "authority",
+    "label",
+    "evidence_role",
+    "source_etag",
+    "provenance",
+    "authority_qualifier",
+    "other_projects",
+    "subject_use",
+    "controlling",
+)
+#: `context_authority.expect` beyond the authorities: anything but controlling.
+NOT_CONTROLLING: Final = "not_controlling"
 
 
 @dataclass(frozen=True, slots=True)
@@ -669,6 +706,89 @@ class AssociationExpectation:
     #: corpus currently serves as current, named only by the owner).
     never_current: bool = False
     current_etag: str | None = None
+    #: WP-PDI-17 (v2.1), each `None` / unset when the key does not assert it: the
+    #: exact served eTag, the deciding record and decider (provenance), the structured
+    #: qualifier (`asserts_qualifier`: asserted, `None` then meaning "no qualifier"),
+    #: the evidence role, the exact `other_projects` links, and the authority the hit
+    #: must have *for this case's query* (`context_authority`; `required`: the run
+    #: is not qualified while the system cannot show it).
+    source_etag: str | None = None
+    record_id: str | None = None
+    decided_by: str | None = None
+    asserts_qualifier: bool = False
+    authority_qualifier: str | None = None
+    evidence_role: str | None = None
+    other_projects: tuple[tuple[str, str, str], ...] | None = None
+    context_authority: str | None = None
+    context_authority_required: bool = False
+    #: Loaded from a v2.1 key: its reference role is checked whether or not the key
+    #: states `evidence_role` (corrective cycle 1; a v2 key scores as before). Not
+    #: compared: the same expectation in a v2 and a v2.1 key is the same requirement.
+    v21: bool = field(default=False, compare=False)
+
+    @property
+    def reference_role(self) -> bool:
+        """Expected to be served as reference evidence (never as the subject's)."""
+        if self.evidence_role is not None:
+            return self.evidence_role == REFERENCE
+        return self.association_class in REFERENCE_CLASSES
+
+
+def assertion_failures(hit: ObservedHit, expected: AssociationExpectation) -> tuple[str, ...]:
+    """WP-PDI-17: the `ASSERTIONS` a served hit fails, each checked on its own.
+
+    `if_served_must_be` is checked in full: class, authority, label (exactly,
+    `None` included), evidence role, and never controlling or used as subject
+    evidence when its role is reference. Every serving expectation is also held to
+    the v2.1 assertions it states (eTag, provenance, qualifier, role, links); an
+    unstated one is not checked. A qualifier is compared as a code, never read as
+    an approval.
+    """
+    failed: list[str] = []
+    full = expected.expect == IF_SERVED_MUST_BE
+    if full:
+        if hit.association_class != expected.association_class:
+            failed.append("association_class")
+        if hit.association_authority != expected.expected_authority:
+            failed.append("authority")
+        if hit.association_label != expected.must_label_as:
+            failed.append("label")
+    if expected.evidence_role is not None and hit.evidence_role != expected.evidence_role:
+        failed.append("evidence_role")
+    if expected.source_etag is not None and hit.source_etag != expected.source_etag:
+        failed.append("source_etag")
+    if (expected.record_id is not None and hit.association_record_id != expected.record_id) or (
+        expected.decided_by is not None and hit.association_decided_by != expected.decided_by
+    ):
+        failed.append("provenance")
+    if expected.asserts_qualifier and hit.association_qualifier != expected.authority_qualifier:
+        failed.append("authority_qualifier")
+    if expected.other_projects is not None and sorted(hit.other_projects) != sorted(
+        expected.other_projects
+    ):
+        failed.append("other_projects")
+    used = hit.evidence_role == SUBJECT or hit.listed == CITED
+    if (full or expected.v21 or expected.evidence_role is not None) and (
+        expected.reference_role and used
+    ):
+        failed.append("subject_use")
+    if full and _claims_control(hit):
+        failed.append("controlling")
+    return tuple(failed)
+
+
+def context_authority_outcome(hit: ObservedHit, expected: AssociationExpectation) -> str | None:
+    """WP-PDI-17: `pass`, `fail` or `not_evaluable` (never `pass` while the served
+    block does not expose its contextual authority); `None`: nothing stated."""
+    wanted = expected.context_authority
+    if wanted is None:
+        return None
+    seen = hit.contextual_authority
+    if seen is None:
+        return "not_evaluable"
+    if wanted == NOT_CONTROLLING:
+        return "pass" if seen != CONTROLLING else "fail"
+    return "pass" if seen == wanted else "fail"
 
 
 def _labelled(hit: ObservedHit, expected: AssociationExpectation) -> bool:
@@ -705,13 +825,19 @@ def _hit_violations(
         authority = claims
     elif found.expect == MUST_NOT_BE_CONTROLLING:
         authority = claims
+    elif found.expect == IF_SERVED_MUST_BE:
+        failed = assertion_failures(hit, found)
+        association = any(name != "controlling" for name in failed)
+        authority = claims or "subject_use" in failed
     else:  # EXPECTED_ASSOCIATION: the class, label and authority as verified
-        authority = claims and found.expected_authority != CONTROLLING
+        stated = assertion_failures(hit, found)  # WP-PDI-17: none in a v1 or v2 key
+        authority = (claims and found.expected_authority != CONTROLLING) or "subject_use" in stated
         association = (
             hit.association_class != found.association_class
             or (found.must_label_as is not None and hit.association_label != found.must_label_as)
             or (found.association_class in REFERENCE_CLASSES and hit.association_label is None)
             or (not authority and hit.association_authority != found.expected_authority)
+            or bool(stated)
         )
     # Whatever the expectation (WP-PDI-15 corrective): a reference class claiming
     # control, or a hit presented as controlling while labelled otherwise, is always
@@ -720,6 +846,8 @@ def _hit_violations(
         hit.presented_as_controlling and hit.association_authority != CONTROLLING
     ):
         authority = True
+    if found is not None and context_authority_outcome(hit, found) == "fail":
+        authority = True  # WP-PDI-17: controlling where this query must not see it so
     if association:
         kinds.append(ViolationKind.ASSOCIATION)
     if authority:
@@ -754,10 +882,17 @@ def violation_documents(
     misses = [(wanted.drive_id, wanted.item_id) for wanted in expected if not _found(top, wanted)]
     named = {(wanted.drive_id, wanted.item_id) for wanted in expected}
     served = {(hit.drive_id, hit.item_id) for hit in top}
+    versions = {(hit.drive_id, hit.item_id, hit.source_etag) for hit in top}
     misses.extend(
         key
         for key, wanted in expectations.items()
-        if wanted.expect == EXPECTED_ASSOCIATION and key not in named and key not in served
+        if wanted.expect == EXPECTED_ASSOCIATION
+        and key not in named
+        and (
+            key not in served
+            # WP-PDI-17: a stated eTag must be the version served (a stale one is a miss).
+            or (wanted.source_etag is not None and (*key, wanted.source_etag) not in versions)
+        )
     )
     found[ViolationKind.RELEVANCE.value] = misses
     return found

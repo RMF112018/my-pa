@@ -6979,6 +6979,23 @@ class ProjectDocumentReadRepository(ABC):
 
     # --- the internal status read (`application.project_documents.project_status`) ---
 
+    # --- WP-PDI-17: what a pinned benchmark run holds still ---
+
+    def served_state(self, principal_id: str, project_id: str) -> dict[str, str]:
+        """Digests of the state every read consults, beyond the publication heads.
+
+        `presence`: each item's presence and every producer withholding (an
+        operator withhold changes it, with no new admission). `served`: the current
+        item and content projections a rebuild or rejoin rewrites in place.
+        `semantic`: the semantic state's identity and counts and the project's
+        stored chunk keys, read without a model. `relations`: the derived relation
+        and family rows and their rules and input digest. Each is `<rows>:<md5>`;
+        a pass that changes nothing leaves every one unchanged. Not abstract: a
+        repository that cannot compute them refuses (`NotImplementedError`), so a
+        pinned run never proceeds unpinned.
+        """
+        raise NotImplementedError("served_state")
+
     # --- WP-PDI-14: the association layer's reads (the one policy point's inputs) ---
 
     @abstractmethod

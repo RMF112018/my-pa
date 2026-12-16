@@ -27,6 +27,20 @@ noted in `notes`. A `baseline_key` is identified by its SHA-256 only (`same_key`
 reports to record the same hash, or a v1 report A beside a v1 key that amends
 nothing), and a v1 report A is cross-checked against it case by case. Refusal codes:
 `report_invalid`, `baseline_key_mismatch`.
+
+**Cohorts (WP-PDI-17, H08), additive.** Every case entry also names its
+`cohort`, and `cohorts` reports each apart: `inherited_unchanged` (paired,
+`system`: the only cohort comparable with A), `amended` (B's key changed it),
+`owner_requalified` (isolated: the owner re-qualified its expectation), `added`
+(a case A never had), `added_mode` (a mode of a case A had, which A never ran),
+`removed` and `unverified` (keys not linked). The cohorts B alone has carry B's
+figures only and `comparable: false`. `denominators` certifies the exact
+expected binding counts: A's inherited bindings (a v1 report's per-case
+`expected`; a v2.1 report's `bindings_expected` on its primary runs), the same
+over the inherited unchanged cohort on both sides (equal, or not certified),
+and B's declared and mode-expanded totals (from a v2.1 report). `a_original`
+keeps A's own gates and totals verbatim. `comparability` states that only the
+inherited unchanged cohort compares with A; an expanded aggregate never does.
 """
 
 from __future__ import annotations
@@ -34,16 +48,19 @@ from __future__ import annotations
 import statistics
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Final
 
 from my_pa.domain.project_documents.benchmark import CATEGORIES, EXPECTATIONS_SCHEMA
 from my_pa.domain.project_documents.benchmark_v2 import (
     GATES_V2,
+    OWNER_REQUALIFIED,
     REPORT_SCHEMA_V1,
     REPORT_SCHEMA_V2,
     V1_GATE_MAPPING,
     Key,
 )
+from my_pa.domain.project_documents.benchmark_v21 import REPORT_SCHEMA_V21
 
 COMPARISON_SCHEMA: Final = "pdi-benchmark-comparison-v1"
 METRICS: Final = (
@@ -82,6 +99,9 @@ class _Side:
     gates: Mapping[str, bool | None]
     label: str | None
     frozen_at: str | None
+    #: WP-PDI-17: per paired key, the exact expected bindings (None: not recorded).
+    bindings: Mapping[tuple[str, str], int | None] = MappingProxyType({})
+    declared: Mapping[str, object] | None = None
 
 
 def _number(value: object) -> float | None:
@@ -146,22 +166,25 @@ def _side(report: object) -> _Side:
     gates = report.get("gates")
     corpus = report.get("corpus")
     if (
-        schema not in (REPORT_SCHEMA_V1, REPORT_SCHEMA_V2)
+        schema not in (REPORT_SCHEMA_V1, REPORT_SCHEMA_V2, REPORT_SCHEMA_V21)
         or not isinstance(cases, list)
         or not isinstance(gates, Mapping)
         or not isinstance(corpus, Mapping)
     ):
         raise ComparisonError("report_invalid")
     paired: dict[tuple[str, str], Mapping[str, object]] = {}
+    bindings: dict[tuple[str, str], int | None] = {}
     for case in cases:
         if not isinstance(case, Mapping) or not isinstance(case.get("case_id"), str):
             raise ComparisonError("report_invalid")
         if schema == REPORT_SCHEMA_V1:
             key = (str(case["case_id"]), "primary")
             paired[key] = _v1_case(case)
+            bindings[key] = _count(case.get("expected"))
         else:
             mode = "primary" if case.get("primary_run") else str(case.get("requested_mode"))
             paired[(str(case["case_id"]), mode)] = _v2_case(case)
+            bindings[(str(case["case_id"]), mode)] = _count(case.get("bindings_expected"))
     if schema == REPORT_SCHEMA_V1:
         mapped: dict[str, bool | None] = dict.fromkeys(GATES_V2)
         for old, names in V1_GATE_MAPPING.items():
@@ -178,14 +201,16 @@ def _side(report: object) -> _Side:
             gates=mapped,
             label=_str(corpus.get("label")),
             frozen_at=_str(corpus.get("frozen_at")),
+            bindings=bindings,
         )
     identity = report.get("expectations")
     if not isinstance(identity, Mapping):
         raise ComparisonError("report_invalid")
     amends = identity.get("amends")
     changes = identity.get("changes")
+    declared = report.get("denominators")
     return _Side(
-        schema=REPORT_SCHEMA_V2,
+        schema=str(schema),
         key_sha256=_str(identity.get("sha256")),
         amends_sha256=_str(amends.get("sha256")) if isinstance(amends, Mapping) else None,
         changes={
@@ -198,14 +223,24 @@ def _side(report: object) -> _Side:
         gates={gate: _bool(gates.get(gate)) for gate in GATES_V2},
         label=_str(corpus.get("label")),
         frozen_at=_str(corpus.get("frozen_at")),
+        bindings=bindings,
+        declared=declared if isinstance(declared, Mapping) else None,
     )
+
+
+def _count(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def _owner_evidence(report: object) -> dict[str, object]:
     """Whether B's run verified each owner decision against a supplied evidence file."""
     identity = report.get("expectations") if isinstance(report, Mapping) else None
-    listed = identity.get("owner_reclassified") if isinstance(identity, Mapping) else None
-    entries = [e for e in (listed if isinstance(listed, list) else []) if isinstance(e, Mapping)]
+    entries: list[Mapping[str, object]] = []
+    for name in ("owner_reclassified", OWNER_REQUALIFIED):  # the second only in v2.1
+        listed = identity.get(name) if isinstance(identity, Mapping) else None
+        entries += [
+            e for e in (listed if isinstance(listed, list) else []) if isinstance(e, Mapping)
+        ]
     per_case = {str(e.get("case_id")): e.get("evidence_verified") is True for e in entries}
     return {"verified": all(per_case.values()) if per_case else None, "cases": per_case}
 
@@ -333,6 +368,9 @@ def compare_reports(
     linked = relation in ("same_key", "amendment")
     cases: list[dict[str, object]] = []
     paired: list[tuple[str, str, Mapping[str, object], Mapping[str, object]]] = []
+    a_ids = {case_id for case_id, _ in left.cases}
+    grouped: dict[str, list[tuple[tuple[str, str], Mapping[str, object], Mapping[str, object]]]]
+    grouped = {cohort: [] for cohort in COHORTS}
     for key in sorted(set(left.cases) | set(right.cases)):
         case_id, mode = key
         before, after = left.cases.get(key), right.cases.get(key)
@@ -362,7 +400,9 @@ def compare_reports(
                 "a": None if before is None else before.get("mode_bucket"),
                 "b": None if after is None else after.get("mode_bucket"),
             },
+            "cohort": (cohort := _cohort(attribution, change, case_id in a_ids, before)),
         }
+        grouped[cohort].append((key, before or {}, after or {}))
         if before is not None and after is not None:
             entry["metrics"] = {
                 metric: {
@@ -383,6 +423,14 @@ def compare_reports(
     for entry in cases:
         name = str(entry["attribution"])
         counts[name] = counts.get(name, 0) + 1
+    cohorts = {
+        cohort: {
+            "comparable": cohort == "inherited_unchanged",
+            "keys": len(rows),
+            **_aggregate((x, y) for _, x, y in rows),
+        }
+        for cohort, rows in grouped.items()
+    }
     return {
         "schema": COMPARISON_SCHEMA,
         "a": {
@@ -419,6 +467,89 @@ def compare_reports(
         "categories": categories,
         "cases": cases,
         "notes": [V1_NOTE] if REPORT_SCHEMA_V1 in (left.schema, right.schema) else [],
+        # WP-PDI-17 (H08), additive: cohorts, certified denominators, A verbatim.
+        "owner_requalified": sorted(
+            case_id for case_id, kind in right.changes.items() if kind == OWNER_REQUALIFIED
+        ),
+        "cohorts": cohorts,
+        "denominators": _denominators(
+            left, right, [key for key, _, _ in grouped["inherited_unchanged"]]
+        ),
+        "a_original": {
+            "schema": left.schema,
+            "gates": a.get("gates") if isinstance(a, Mapping) else None,
+            "totals": a.get("totals") if isinstance(a, Mapping) else None,
+        },
+        "comparability": {
+            "comparable_cohort": "inherited_unchanged",
+            "expanded_aggregate_comparable": False,
+            "note": "only the inherited unchanged cohort compares with A; totals.all, the "
+            "amended, owner_requalified, added and added_mode cohorts and B's mode-expanded "
+            "denominator are not comparable with A's aggregate",
+        },
+    }
+
+
+#: WP-PDI-17: the cohorts of a comparison (module docstring).
+COHORTS: Final = (
+    "inherited_unchanged",
+    "amended",
+    OWNER_REQUALIFIED,
+    "added",
+    "added_mode",
+    "removed",
+    "unverified",
+)
+
+
+def _cohort(
+    attribution: str, change: str | None, case_in_a: bool, before: Mapping[str, object] | None
+) -> str:
+    if change == OWNER_REQUALIFIED:
+        return OWNER_REQUALIFIED  # isolated, whatever else holds
+    if attribution in ("key_amendment", "added"):
+        if not case_in_a:
+            return "added"
+        return "added_mode" if before is None else "amended"
+    if attribution == "removed":
+        return "removed"
+    return "inherited_unchanged" if attribution == "system" else "unverified"
+
+
+def _sum(values: Iterable[int | None]) -> int | None:
+    listed = list(values)
+    if any(value is None for value in listed):
+        return None
+    return sum(value for value in listed if value is not None)
+
+
+def _denominators(left: _Side, right: _Side, unchanged: list[tuple[str, str]]) -> dict[str, object]:
+    """The exact expected binding denominators, certified only when every count is
+    recorded and the inherited unchanged cohort binds the same on both sides."""
+    primary = [key for key in left.cases if key[1] == "primary"]  # one per case, as declared
+    inherited = _sum(left.bindings.get(key) for key in primary)
+    a_unchanged = _sum(left.bindings.get(key) for key in unchanged)
+    b_unchanged = _sum(right.bindings.get(key) for key in unchanged)
+    declared = right.declared or {}
+    b_declared = _count(declared.get("declared_bindings"))
+    b_expanded = _count(declared.get("mode_expanded_bindings"))
+    reasons = []
+    if inherited is None or a_unchanged is None:
+        reasons.append("a_bindings_unrecorded")
+    if b_unchanged is None:
+        reasons.append("b_bindings_unrecorded")
+    elif a_unchanged is not None and a_unchanged != b_unchanged:
+        reasons.append("inherited_bindings_differ")
+    if b_declared is None or b_expanded is None:
+        reasons.append("b_declared_unrecorded")
+    return {
+        "inherited_bindings": inherited,
+        "inherited_cases": len(primary),
+        "inherited_unchanged": {"cases": len(unchanged), "a": a_unchanged, "b": b_unchanged},
+        "declared_bindings": b_declared,
+        "mode_expanded_bindings": b_expanded,
+        "certified": not reasons,
+        "reasons": reasons,
     }
 
 

@@ -146,6 +146,7 @@ __all__ = [
     "load_import",
     "path_matches",
     "path_rule_excludes",
+    "path_rule_grants_control",
     "propose",
     "rank",
     "record_id_for",
@@ -690,6 +691,19 @@ def path_rule_excludes(
     return association_class not in SUBJECT_CLASSES or authority in (
         Authority.REFERENCE_ONLY,
         Authority.NONE,
+    )
+
+
+def path_rule_grants_control(
+    authority: Authority | None, other_projects: Sequence[OtherProject] = ()
+) -> bool:
+    """D1 clarification (Manager ruling, 2026-12-15): whether a path rule would
+    grant `controlling`, directly or through `other_projects`. A folder-wide
+    controlling grant would cover misfiled and later-added documents too;
+    controlling is decided per document only. No new such rule is accepted
+    (`path_rule_controlling_refused`); a stored one is reported by `status`."""
+    return authority is Authority.CONTROLLING or any(
+        other.authority is Authority.CONTROLLING for other in other_projects
     )
 
 

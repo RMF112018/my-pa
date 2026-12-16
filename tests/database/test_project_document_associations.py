@@ -57,6 +57,7 @@ from my_pa.domain.project_documents.association import (
     Scope,
     Target,
     path_rule_excludes,
+    path_rule_grants_control,
 )
 from my_pa.domain.project_documents.context_evidence import EvidenceBudget
 from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceStore
@@ -155,7 +156,9 @@ def _decide(
         basis=(BasisRef("note", "synthetic decision"),),
         authority_scope=authority_scope,
     )
-    if scope is Scope.PATH_RULE and path_rule_excludes(klass, authority):
+    if scope is Scope.PATH_RULE and (
+        path_rule_excludes(klass, authority) or path_rule_grants_control(authority, others)
+    ):
         return _legacy_path_rule(scene, decision, principal, project or scene.project_id)
     report = _service(scene.engine).apply(
         principal, project or scene.project_id, [decision], dry_run=False

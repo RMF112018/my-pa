@@ -52,6 +52,7 @@ from my_pa.domain.project_documents.association import (
     heads,
     path_matches,
     path_rule_excludes,
+    path_rule_grants_control,
     rank,
     resolve,
 )
@@ -418,6 +419,13 @@ def association_status(
         and not record.revoked
         and path_rule_excludes(record.association_class, record.authority)
     ]
+    controlling_rules = [
+        record
+        for record in direct
+        if record.target.scope is Scope.PATH_RULE
+        and not record.revoked
+        and path_rule_grants_control(record.authority, record.other_projects)
+    ]
     last: datetime | None = None
     for record in direct:
         last = record.decided_at if last is None else max(last, record.decided_at)
@@ -515,7 +523,11 @@ def association_status(
         "path_rules": {
             "live": sum(1 for r in direct if r.target.scope is Scope.PATH_RULE and not r.revoked),
             "live_exclusions": [r.record_id for r in exclusions],
-            "warnings": ["path_rule_exclusions_live"] if exclusions else [],
+            "live_controlling": [r.record_id for r in controlling_rules],
+            "warnings": [
+                *(["path_rule_exclusions_live"] if exclusions else []),
+                *(["path_rule_controlling_live"] if controlling_rules else []),
+            ],
         },
         "current_items": {
             "total": total,

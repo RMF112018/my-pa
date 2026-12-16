@@ -49,7 +49,9 @@ Principal is the local operator (`local_principal`).
 * `decide` / `revoke`: one decision, or the revocation of one slot's decision.
   A path rule that would hide or downgrade documents (a class that is not
   subject evidence, or `reference_only`/`none`) is refused
-  (`path_rule_exclusion_refused`, owner decision D1), from a file too.
+  (`path_rule_exclusion_refused`, owner decision D1), from a file too, and so
+  is a path rule granting `controlling` (`path_rule_controlling_refused`):
+  controlling is decided per document only.
   `--authority-scope` bounds the authority to subject areas (WP-PDI-18);
   `--proposal` decides an open proposal by id, linking the decision to it and
   its evidence. It inherits every field the proposal suggests (class,

@@ -860,6 +860,52 @@ def test_a_path_rule_that_hides_or_downgrades_is_refused(
     assert _service(scene.engine).listing(PRINCIPAL, scene.project_id) == []
 
 
+@pytest.mark.parametrize("klass", ["primary", "multi_project"])
+def test_a_path_rule_never_grants_controlling(scene: Scene, klass: str) -> None:
+    """D1 clarification: controlling is per document only, never folder-wide."""
+    _ready(scene)
+    with pytest.raises(AssociationError, match="path_rule_controlling_refused"):
+        _cli(scene, *_path_rule_argv(scene, klass, "controlling"))
+    data = json.dumps(
+        {
+            "schema": "pdi-association-decisions-v1",
+            "project_id": scene.project_id,
+            "decisions": [
+                {
+                    "scope": "path_rule",
+                    "drive_id": TEAM,
+                    "path_prefix": "Team/Bids",
+                    "association_class": klass,
+                    "authority": "controlling",
+                    "decided_by": "rule",
+                    "actor_id": "synthetic-operator",
+                }
+            ],
+        }
+    ).encode()
+    with pytest.raises(AssociationError, match="path_rule_controlling_refused"):
+        _service(scene.engine).import_file(PRINCIPAL, data, dry_run=True)
+    assert _service(scene.engine).listing(PRINCIPAL, scene.project_id) == []
+    # The same grant per document is accepted.
+    assert _decide(scene, "E-1", A.PRIMARY, U.CONTROLLING)["outcomes"] == {"appended": 1}
+
+
+def test_status_warns_of_a_stored_controlling_path_rule(scene: Scene) -> None:
+    _ready(scene)
+    _decide(  # stored as before the clarification (the helper writes it so)
+        scene,
+        None,
+        A.PRIMARY,
+        U.CONTROLLING,
+        decided_by=DecidedBy.RULE,
+        scope=Scope.PATH_RULE,
+        prefix="Team/Bids",
+    )
+    rules = _service(scene.engine).status(PRINCIPAL, scene.project_id)["path_rules"]
+    assert len(rules["live_controlling"]) == 1 and rules["live_exclusions"] == []
+    assert rules["warnings"] == ["path_rule_controlling_live"]
+
+
 def test_a_path_rule_that_neither_hides_nor_downgrades_is_still_accepted(scene: Scene) -> None:
     _ready(scene)
     report = _cli(scene, *_path_rule_argv(scene, "primary", "supporting"))
@@ -916,7 +962,12 @@ def test_a_path_prefix_only_proposes_per_document(scene: Scene) -> None:
 def test_status_warns_of_a_stored_path_rule_exclusion(scene: Scene) -> None:
     _ready(scene)
     status = _service(scene.engine).status(PRINCIPAL, scene.project_id)
-    assert status["path_rules"] == {"live": 0, "live_exclusions": [], "warnings": []}
+    assert status["path_rules"] == {
+        "live": 0,
+        "live_exclusions": [],
+        "live_controlling": [],
+        "warnings": [],
+    }
     # A rule stored before D1 (the helper writes it as such) is still served...
     _decide(
         scene,

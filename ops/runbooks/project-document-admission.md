@@ -1926,15 +1926,21 @@ D1, 2026-12-15). A new path rule that would hide or downgrade the documents
 under it is refused (`path_rule_exclusion_refused`), from `decide` and from a
 decisions file alike: a class that is not subject evidence (`related`,
 `external_reference`, `unresolved`, `unrelated`) or an authority below
-`supporting`. A prefix may only *propose*: `propose --drive-id D --path-prefix
+`supporting`. Nor may a path rule grant `controlling`, directly or through
+`other_projects` (`path_rule_controlling_refused`, the Manager's D1
+clarification): a folder-wide controlling grant would also cover misfiled and
+later-added documents. A path rule may still set `primary` or `multi_project`
+at `supporting`; `controlling` comes only from a per-document (item or
+version) decision. A prefix may only *propose*: `propose --drive-id D --path-prefix
 P --reviewer R [--proposed-class C --proposed-authority A …]` appends one
 `unresolved` proposal per undecided current document under the prefix (the
 prefix as its `path` basis), which the owner decides document by document; no
 path rule is written and serving is unchanged. A path rule stored before D1
 stays readable and served (production had none on 2026-12-15: 17 live
 records, all item-scoped); `status.path_rules` reports `live`,
-`live_exclusions` (record ids) and the warning `path_rule_exclusions_live`
-until each is revoked (`revoke --scope path_rule …`, never refused).
+`live_exclusions` and `live_controlling` (record ids) and the warnings
+`path_rule_exclusions_live` and `path_rule_controlling_live` until each is
+revoked (`revoke --scope path_rule …`, never refused).
 
 ### The record
 

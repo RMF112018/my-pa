@@ -57,6 +57,7 @@ from my_pa.domain.project_documents.association import (
     load_import,
     page_of,
     path_rule_excludes,
+    path_rule_grants_control,
     propose,
     record_id_for,
     same_decision,
@@ -215,6 +216,11 @@ class AssociationService:
                     # Owner decision D1: no folder-level exclusion; a path rule
                     # may only propose (`propose_by_prefix`).
                     raise AssociationError("path_rule_exclusion_refused")
+                if decision.target.scope is Scope.PATH_RULE and path_rule_grants_control(
+                    decision.authority, decision.other_projects
+                ):
+                    # D1 clarification: controlling is per document only.
+                    raise AssociationError("path_rule_controlling_refused")
                 placed = _place(store, principal_id, project_id, decision, now)
                 if decision.proposal_id is not None:
                     _accepted_proposal(

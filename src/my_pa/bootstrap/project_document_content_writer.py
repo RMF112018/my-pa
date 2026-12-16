@@ -113,6 +113,7 @@ def content_writer_settings(settings: Settings) -> ContentWriterSettings:
         max_documents=settings.pdi_content_writer_max_documents,
         max_bytes=settings.pdi_content_writer_max_bytes,
         max_seconds=float(settings.pdi_content_writer_max_seconds),
+        partial_republish_pages=settings.pdi_content_writer_partial_republish_pages,
         retry_base_seconds=settings.pdi_content_writer_seconds,
         workspace_id=settings.pdi_content_writer_workspace_id,
         max_unit_bytes=admission.max_unit_bytes,

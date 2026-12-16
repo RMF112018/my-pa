@@ -142,6 +142,7 @@ from my_pa.domain.project_documents.content_writer import (
     validate_generation,
 )
 from my_pa.domain.project_documents.contract import ContractError, PublicationKind, Registry
+from my_pa.domain.project_documents.extraction import pending_pages, unsettled_pages
 from my_pa.domain.source.registry import issue_identifier
 
 __all__ = [
@@ -388,6 +389,10 @@ class ContentWriterSettings:
     max_unit_bytes: int = DEFAULT_MAX_UNIT_BYTES
     max_generations: int = content.ContentLimits().generations_per_pass
     max_delta_rows: int = content.ContentLimits().max_delta_rows
+    #: WP-PDI-20: a growing partial (pages still `pending` in a resumable
+    #: extraction) replaces the valid object of its own source version only once
+    #: this many more units are inspected; its completion always does.
+    partial_republish_pages: int = 100
 
     def __post_init__(self) -> None:
         if not 1 <= self.max_rows < self.max_delta_rows:
@@ -398,6 +403,8 @@ class ContentWriterSettings:
             raise ValueError("max_documents must leave room for an upsert and a supersede each")
         if self.max_generations < 1:
             raise ValueError("max_generations must be positive")
+        if self.partial_republish_pages < 1:
+            raise ValueError("partial_republish_pages must be positive")
 
 
 @dataclass(slots=True)
@@ -526,6 +533,7 @@ class ProjectDocumentContentWriter:
                             None if head is None else head.active_publication_id
                         ),
                         **session.writer_counts(principal_id, state.project_id),
+                        **_resumable(session.candidates(principal_id, state.project_id)),
                     }
                 )
         return {
@@ -980,6 +988,7 @@ class ProjectDocumentContentWriter:
             # changed since; the next pass re-runs the recovery admission.
             raise _RefusedError(_POLICY_REFUSAL)
         has_valid = {(o.drive_id, o.item_id) for o in valid.values()}
+        published = self._published_units(principal, project, candidates, valid)
         queue: dict[str, list[Candidate]] = defaultdict(list)
         reuse: list[Candidate] = []
         for candidate in candidates:
@@ -1002,6 +1011,16 @@ class ProjectDocumentContentWriter:
                 and context.now < record.next_attempt_at
             ):
                 report.counts["item_retry_wait"] += 1
+                continue
+            shown = published.get(candidate.build_key)
+            if (
+                shown is not None
+                and pending_pages(candidate.gaps)
+                and (candidate.inspected_units or 0) - shown
+                < self._settings.partial_republish_pages
+            ):
+                # A growing partial: republished every K pages, or on completion.
+                report.counts["item_republish_throttled"] += 1
                 continue
             if record is not None and record.status == "built":
                 reuse.append(candidate)  # built earlier, not yet valid: same bytes again
@@ -1107,6 +1126,48 @@ class ProjectDocumentContentWriter:
             groups=tuple(groups),
         )
         return planned
+
+    def _published_units(
+        self,
+        principal: str,
+        project: str,
+        candidates: Sequence[Candidate],
+        valid: Mapping[str, NativeObject],
+    ) -> dict[str, int]:
+        """`build key -> inspected units` of the valid object of each growing partial's
+        own source version (drive, item, eTag, SHA-256, profile), when there is one."""
+        growing = [c for c in candidates if pending_pages(c.gaps)]
+        if not growing:
+            return {}
+        held: dict[str, str] = {}
+        for candidate in growing:
+            for old in valid.values():
+                if (
+                    old.drive_id,
+                    old.item_id,
+                    old.source_etag,
+                    old.source_sha256,
+                    old.extraction_profile,
+                ) == (
+                    candidate.drive_id,
+                    candidate.item_id,
+                    candidate.source_etag,
+                    candidate.sha256,
+                    candidate.profile,
+                ):
+                    held[candidate.build_key] = old.version_key
+                    break
+        if not held:
+            return {}
+        with self._sessions() as session:
+            completeness = session.object_completeness(
+                principal, project, sorted(set(held.values()))
+            )
+        return {
+            key: completeness[version].inspected_units or 0
+            for key, version in held.items()
+            if version in completeness
+        }
 
     def _generation(
         self, context: _Context, ops: Sequence[DeltaOp], new_objects: Sequence[BuiltObject]
@@ -1751,3 +1812,12 @@ def _put_immutable(store: FileWorkspaceStore, path: str, data: bytes) -> None:
     back = store.stat(path, include_sha256=True)
     if (back.size, back.sha256) != (len(data), digest):
         raise _RefusedError("readback_mismatch")
+
+
+def _resumable(candidates: Sequence[Candidate]) -> dict[str, int]:
+    """Eligible items still being extracted over passes, and their pending pages."""
+    pending = [unsettled_pages(candidate.gaps) for candidate in candidates]
+    return {
+        "resumable_documents": sum(1 for count in pending if count),
+        "pending_pages": sum(pending),
+    }

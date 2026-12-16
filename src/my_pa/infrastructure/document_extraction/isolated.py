@@ -17,10 +17,16 @@ or balloons in memory cannot stall the cycles plane or the pass:
   (`resource_limit`); `RLIMIT_CORE` is 0; `RLIMIT_FSIZE` (`file_size_limit`)
   bounds every file the child or its OCR engine writes (an engine stopped by
   `SIGXFSZ`, or a child whose write fails with `EFBIG`, is `resource_limit`);
+* a paged document is run one page window (checkpoint batch, WP-PDI-20) per
+  child, so a kill loses at most that batch;
 * the child stops starting OCR pages `ocr timeout + CHILD_MARGIN_SECONDS`
   before its wall clock (or at the pass deadline, if earlier): a slow scan ends
   `partial` with a retryable `pass_deadline` gap and keeps the pages it
-  recognised, instead of being killed on every attempt;
+  recognised, instead of being killed on every attempt. A tiled page (WP-PDI-20)
+  of `n` recognitions starts only with `(n - 1)` more OCR timeouts to spare,
+  every tile is gated on the child's clock, and a page that could never fit a
+  child is a settled `ocr_time_limit` gap (the limits carry `ocr_seconds` and
+  `ocr_window_seconds` to the child);
 * a child that cannot be started, or whose result cannot be read (`OSError`),
   is `extractor_error`;
 * both are counted failures (`COUNTED_FAILURES`): retried with backoff, then
@@ -45,13 +51,14 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import signal
 import subprocess
 import sys
 import time
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Final
 
@@ -188,8 +195,9 @@ class IsolatedExtractors:
         limits: ExtractionLimits,
         allowance: PassAllowance,
         deadline: float | None = None,
+        window: tuple[int, int] | None = None,
     ) -> ExtractionResult:
-        """One document in a child, in its own scratch directory, removed afterwards.
+        """One document (or page `window`) in a child, in its own scratch directory, removed.
 
         The child's deadline is the earlier of the pass's and the last moment it may
         start an OCR page (`ChildLimits.ocr_window`). A failure to start the child or
@@ -199,9 +207,16 @@ class IsolatedExtractors:
         left = self._window
         if deadline is not None:
             left = min(left, max(0.0, deadline - time.monotonic()))
+        # Whole seconds, rounded to the safe side: a recognition is bounded by at
+        # most `ocr_seconds`, and may start at most `ocr_window_seconds` in.
+        limits = replace(
+            limits,
+            ocr_seconds=math.ceil(self._ocr_timeout),
+            ocr_window_seconds=max(1, math.floor(self._window)),
+        )
         with self._scratch.document_directory() as directory:
             try:
-                return self._run(path, extractor_id, limits, allowance, left, directory)
+                return self._run(path, extractor_id, limits, allowance, left, directory, window)
             except OSError:
                 return ExtractionResult(JobStatus.DEFERRED, "extractor_error")
 
@@ -213,6 +228,7 @@ class IsolatedExtractors:
         allowance: PassAllowance,
         seconds_left: float,
         directory: Path,
+        window: tuple[int, int] | None = None,
     ) -> ExtractionResult:
         result = directory / "result.json"
         os.close(create_private_file(result))
@@ -227,6 +243,10 @@ class IsolatedExtractors:
                 "used_ocr_pages": allowance.used_ocr_pages,
             },
             "seconds_left": seconds_left,
+            # The child measures its deadlines from here, before its own start-up
+            # (the kill timer starts with the process, just after this).
+            "spawned_at": time.monotonic(),
+            "window": None if window is None else [window[0], window[1]],
             "scratch": str(directory),
             "result": str(result),
             "tesseract": self._tesseract,
@@ -303,6 +323,7 @@ def _decode(payload: bytes, allowance: PassAllowance) -> ExtractionResult:
             pages=int(document["pages"]),
             ocr_pages=int(document["ocr_pages"]),
             retry=bool(document["retry"]),
+            done_through=_optional_int(document.get("done_through")),
         )
     except BudgetWaitError:
         raise

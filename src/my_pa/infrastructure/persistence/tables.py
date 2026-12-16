@@ -28408,6 +28408,38 @@ project_document_extraction_passages = Table(
 )
 
 
+#: WP-PDI-20 (revision a4c7e2b9d150): one settled page range of a paged job (PDF or
+#: image), keyed by the job and its first page; the source read (drive, path,
+#: local version) and the extraction profile digest are checked on every resume.
+project_document_extraction_checkpoints = Table(
+    "project_document_extraction_checkpoints",
+    METADATA,
+    Column("principal_id", Text, nullable=False),
+    Column("project_id", Text, nullable=False),
+    Column("sha256", Text, nullable=False),
+    Column("extractor_id", Text, nullable=False),
+    Column("extractor_version", Text, nullable=False),
+    Column("first_page", Integer, nullable=False),
+    Column("last_page", Integer, nullable=False),
+    Column("total_pages", Integer, nullable=False),
+    Column("source_drive_id", Text, nullable=False),
+    Column("source_path", Text, nullable=False),
+    Column("source_version", Text, nullable=False),
+    Column("profile", Text, nullable=False),
+    Column("units", JSONB, nullable=False),
+    Column("inspected", Integer, nullable=False),
+    Column("ocr_pages", Integer, nullable=False),
+    Column("gaps", JSONB, nullable=False),
+    Column("truncated", Boolean, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        *_EXTRACTION_JOB_KEY,
+        "first_page",
+        name="project_document_extraction_checkpoints_pkey",
+    ),
+    _is_identifier("principal_id", IdKind.PRINCIPAL),
+)
+
 # --- WP-PDI-11: native classification of staged documents (revision 8e4b2d7c1f35) ---
 
 #: The job key: one extraction job's exact version under one classifier version.

@@ -809,6 +809,8 @@ KNOWLEDGE_TABLES_BY_REVISION: Final[dict[str, frozenset[str]]] = {
     ),
     # WP-PDI-14: the append-only project association and authority records.
     "9c4e2a7f1b3d": frozenset({"project_document_associations"}),
+    # WP-PDI-20: resumable page-range extraction checkpoints.
+    "a4c7e2b9d150": frozenset({"project_document_extraction_checkpoints"}),
 }
 
 #: The union of the two lists above. Stated as a name because two tests compare

@@ -265,6 +265,9 @@ CONFINED_IMPORT_ROOTS: dict[str, str | tuple[str, ...]] = {
         # WP-PDI-10: the native extractor reads PDF text layers and renders
         # pages for OCR in this one module; the service consumes its results.
         "infrastructure/document_extraction/pdf.py",
+        # WP-PDI-20: a large PNG, JPEG or TIFF page is wrapped as a one-page PDF
+        # in memory and rendered by pdfium for tiled OCR, here alone.
+        "infrastructure/document_extraction/image_raster.py",
     ),
     "reportlab": "infrastructure/meeting_notebooks",
     "webauthn": "infrastructure/security",

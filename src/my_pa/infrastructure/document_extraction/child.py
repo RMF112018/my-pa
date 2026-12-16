@@ -18,10 +18,35 @@ import time
 from dataclasses import asdict
 from typing import Final
 
-__all__ = ["main"]
+__all__ = ["deadlines", "main"]
 
 _MAX_REQUEST: Final = 1024 * 1024
 _RESOURCE_EXIT: Final = 3
+#: The most a parent's `spawned_at` may precede this child's own clock reading
+#: (interpreter, import and pdfium start-up) to be trusted as the same clock.
+_MAX_START_SECONDS: Final = 60.0
+
+
+def deadlines(
+    request: dict[str, object], window_seconds: int, now: float
+) -> tuple[float | None, float | None]:
+    """`(deadline, hard_deadline)` in this process's `time.monotonic`.
+
+    Both are measured from the parent's `spawned_at` (read just before it
+    started this child and its kill timer), so the child's own start-up counts
+    against them; from `now` only when `spawned_at` is missing or not a plausible
+    reading of the same clock. `deadline` is the pass's (or the last moment one
+    recognition may start); `hard_deadline` the last moment any may start before
+    the kill timer, `None` without a bound.
+    """
+    origin = now
+    spawned = request.get("spawned_at")
+    if isinstance(spawned, int | float) and 0.0 <= now - float(spawned) <= _MAX_START_SECONDS:
+        origin = float(spawned)
+    seconds = request.get("seconds_left")
+    deadline = None if seconds is None else origin + float(str(seconds))
+    hard_deadline = origin + window_seconds if window_seconds > 0 else None
+    return deadline, hard_deadline
 
 
 def _limit(memory_bytes: int, cpu_seconds: int, file_bytes: int) -> None:
@@ -50,7 +75,9 @@ def _limit(memory_bytes: int, cpu_seconds: int, file_bytes: int) -> None:
 
 
 def main() -> int:
+    started = time.monotonic()
     request = json.loads(sys.stdin.buffer.read(_MAX_REQUEST))
+    request["child_started"] = started
     _limit(int(request["memory_bytes"]), int(request["cpu_seconds"]), int(request["file_bytes"]))
     try:
         return _extract(request)
@@ -80,8 +107,14 @@ def _extract(request: dict[str, object]) -> int:
         raise TypeError("request_invalid")
     limits = ExtractionLimits(**{key: int(value) for key, value in limits_fields.items()})
     allowance = PassAllowance(**{key: int(value) for key, value in allowance_fields.items()})
-    seconds = request.get("seconds_left")
-    deadline = None if seconds is None else time.monotonic() + float(str(seconds))
+    # The last moment any recognition may start in this child (its wall clock
+    # less one OCR timeout and the margin): every tile of a page is gated on it.
+    started = request.get("child_started")
+    deadline, hard_deadline = deadlines(
+        request,
+        limits.ocr_window_seconds,
+        float(started) if isinstance(started, int | float) else time.monotonic(),
+    )
     version = request.get("ocr_version")
     ocr = TesseractOcr(
         str(request["tesseract"]),
@@ -91,12 +124,22 @@ def _extract(request: dict[str, object]) -> int:
     if version is None:
         # The parent found no engine: never probe or run one here.
         ocr = TesseractOcr("", timeout_seconds=1.0)
+    pages = request.get("window")
+    window = None
+    if isinstance(pages, list) and len(pages) == 2:
+        window = (int(pages[0]), int(pages[1]))
     native = NativeExtractors(
         ocr=ocr, scratch=ProtectedScratch(Path(str(request["scratch"])), purge=False)
     )
     try:
         result = native.extract(
-            Path(str(request["path"])), str(request["extractor_id"]), limits, allowance, deadline
+            Path(str(request["path"])),
+            str(request["extractor_id"]),
+            limits,
+            allowance,
+            deadline,
+            window,
+            hard_deadline,
         )
     except BudgetWaitError:
         document: dict[str, object] = {"wait": True}

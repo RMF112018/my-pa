@@ -24,7 +24,7 @@ import subprocess
 from pathlib import Path
 from typing import Final
 
-from my_pa.domain.project_documents.extraction import OcrPage
+from my_pa.domain.project_documents.extraction import OcrPage, OcrWord, words_text
 
 __all__ = ["OcrFailedError", "OcrResourceLimitError", "TesseractOcr", "parse_tsv"]
 
@@ -166,31 +166,28 @@ class TesseractOcr:
 
 
 def parse_tsv(output: str) -> OcrPage:
-    """Tesseract's TSV as text (a line per recognised line) and mean word confidence."""
-    lines: dict[tuple[int, int, int, int], list[str]] = {}
+    """Tesseract's TSV as text (a line per recognised line), mean word confidence, words.
+
+    Each word keeps its box (pixels of the recognised image) and its line key, so
+    tiled OCR can keep a word from the overlap band once (`merge_tiles`).
+    """
+    words: list[OcrWord] = []
     confidences: list[float] = []
     for number, row in enumerate(output.splitlines()):
         fields = row.split("\t")
         if number == 0 or len(fields) < 12 or fields[0] != "5":
             continue
-        word = "\t".join(fields[11:]).strip()
-        if not word:
+        text = "\t".join(fields[11:]).strip()
+        if not text:
             continue
         try:
-            key = (int(fields[1]), int(fields[2]), int(fields[3]), int(fields[4]))
+            line = (int(fields[2]), int(fields[3]), int(fields[4]))
+            left, top, width, height = (int(fields[index]) for index in (6, 7, 8, 9))
             confidence = float(fields[10])
         except ValueError:
             continue
-        lines.setdefault(key, []).append(word)
+        words.append(OcrWord(text, left, top, width, height, line, confidence))
         if confidence >= 0:
             confidences.append(confidence)
-    paragraphs: list[str] = []
-    previous: tuple[int, int, int] | None = None
-    for key in sorted(lines):
-        text = " ".join(lines[key])
-        if previous is not None and key[:3] != previous:
-            paragraphs.append("")
-        paragraphs.append(text)
-        previous = key[:3]
     mean = round(sum(confidences) / len(confidences), 2) if confidences else None
-    return OcrPage(text="\n".join(paragraphs), confidence=mean)
+    return OcrPage(text=words_text(words), confidence=mean, words=tuple(words))

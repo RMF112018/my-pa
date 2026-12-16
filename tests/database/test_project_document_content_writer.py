@@ -1629,3 +1629,53 @@ def test_a_refused_record_never_moves_back_to_committed_or_admitted(
             select(table.c.state, table.c.failure_code).where(table.c.publication_id == refused)
         ).one()
     assert (row.state, row.failure_code) == ("refused", "object_mismatch")
+
+
+# --- WP-PDI-20: a growing resumable partial republishes every K pages ---------------------
+
+
+def test_a_growing_partial_publishes_every_k_pages_and_its_completion_supersedes(
+    wworld: WWorld,
+) -> None:
+    """Pages still `pending`: the object is replaced only K pages on, or on completion."""
+    stager = Restager(wworld)
+    every = 5
+    total = 40
+    worse = stager.full - 1
+    stager.stage(worse, gaps=(f"pages 2-{total}: pending",), inspected=1)
+    assert wworld.run(partial_republish_pages=every).get("published") == 1
+    (first,) = stager.valid()
+    head = wworld.head()
+    # Growing, but fewer than K more pages inspected: nothing is published.
+    for inspected in (2, 3, 5):
+        stager.stage(
+            stager.full, gaps=(f"pages {inspected + 1}-{total}: pending",), inspected=inspected
+        )
+        counts = wworld.run(partial_republish_pages=every)
+        assert counts.get("item_republish_throttled") == stager.shared, counts
+        assert "published" not in counts and "item_built" not in counts, counts
+        assert stager.valid() == [first] and wworld.head() == head
+    # K pages more than the published object: replaced (strictly more complete).
+    stager.stage(stager.full, gaps=(f"pages 7-{total}: pending",), inspected=6)
+    assert wworld.run(partial_republish_pages=every).get("published") == 1
+    (grown,) = stager.valid()
+    assert grown != first
+    # Completion: published whatever K, and it supersedes.
+    stager.stage(stager.full, coverage="complete_for_profile", inspected=total, extra=True)
+    counts = wworld.run(partial_republish_pages=10_000)
+    assert counts.get("published") == 1, counts
+    (complete,) = stager.valid()
+    assert complete not in (first, grown)
+    status = wworld.writer().status(PRINCIPAL, wworld.project_id)
+    projects = status["projects"]
+    assert isinstance(projects, list)
+    assert (projects[0]["resumable_documents"], projects[0]["pending_pages"]) == (0, 0)
+
+
+def test_writer_status_counts_resumable_documents_and_pending_pages(wworld: WWorld) -> None:
+    stager = Restager(wworld)
+    stager.stage(stager.full - 1, gaps=("pages 3-9: pending",), inspected=2)
+    projects = wworld.writer().status(PRINCIPAL, wworld.project_id)["projects"]
+    assert isinstance(projects, list)
+    assert projects[0]["resumable_documents"] == stager.shared
+    assert projects[0]["pending_pages"] == 7 * stager.shared

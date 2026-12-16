@@ -64,10 +64,26 @@ class NativeExtractors:
         limits: ExtractionLimits,
         allowance: PassAllowance,
         deadline: float | None = None,
+        window: tuple[int, int] | None = None,
+        hard_deadline: float | None = None,
     ) -> ExtractionResult:
+        """One file; `window` (paged extractors) extracts only those pages, resumably.
+
+        `hard_deadline` (an extraction child's) is the last moment any single
+        recognition may start; a page's tiles are gated against it one by one.
+        """
         try:
             if extractor_id == "pdf":
-                return pdf.extract_pdf(path, limits, allowance, self._ocr, self._scratch, deadline)
+                return pdf.extract_pdf(
+                    path,
+                    limits,
+                    allowance,
+                    self._ocr,
+                    self._scratch,
+                    deadline,
+                    window,
+                    hard_deadline,
+                )
             if extractor_id == "docx":
                 return ooxml.extract_docx(path, limits)
             if extractor_id == "xlsx":
@@ -79,7 +95,16 @@ class NativeExtractors:
             if extractor_id == "eml":
                 return textfiles.extract_eml(path, limits)
             if extractor_id == "image":
-                return images.extract_image(path, limits, allowance, self._ocr, deadline)
+                return images.extract_image(
+                    path,
+                    limits,
+                    allowance,
+                    self._ocr,
+                    deadline,
+                    self._scratch,
+                    window,
+                    hard_deadline,
+                )
         except (BudgetWaitError, ScratchUnavailableError):
             raise
         except (MemoryError, RecursionError, OcrResourceLimitError):

@@ -536,10 +536,14 @@ def test_an_image_without_an_engine_is_deferred_and_too_large_is_a_gap(extract: 
         True,
     )
     large = extract(
-        "big.png", png(40, 20), ocr=FakeOcr(), limits=ExtractionLimits(max_ocr_pixels=10)
+        "big.png",
+        png(40, 20),
+        ocr=FakeOcr(),
+        limits=ExtractionLimits(max_ocr_pixels=10, max_page_pixels=100),
     )
     assert large.status is JobStatus.PARTIAL
-    assert large.gaps == ("pages 1: image_too_large",)
+    # Over `max_page_pixels` (WP-PDI-20; between the two caps it would be tiled).
+    assert large.gaps == ("pages 1: page_too_large",)
     assert extract("x.jpg", b"not an image", ocr=FakeOcr()).reason == "content_type_mismatch"
 
 
@@ -662,7 +666,10 @@ def test_what_is_due() -> None:
     assert due(JobStatus.DEFERRED, NOW, "bytes_changed", now=NOW, ocr_available=True)
     assert due(JobStatus.PARTIAL, later, "ocr_engine_unavailable", now=NOW, ocr_available=True)
     assert not due(JobStatus.PARTIAL, NOW, "ocr_engine_unavailable", now=NOW, ocr_available=False)
-    assert not due(JobStatus.PARTIAL, None, "ocr_page_limit", now=NOW, ocr_available=True)
+    assert not due(JobStatus.PARTIAL, None, "document_limit", now=NOW, ocr_available=True)
+    # WP-PDI-20: a gap recorded before resumable extraction is resumed at once.
+    for legacy in ("ocr_page_limit", "image_too_large", "pass_deadline"):
+        assert due(JobStatus.PARTIAL, None, legacy, now=NOW, ocr_available=True)
 
 
 def test_page_ranges() -> None:
@@ -1284,7 +1291,10 @@ def test_an_engine_writing_past_the_file_size_limit_is_a_resource_limit(tmp_path
         file_size_limit,
     )
 
-    limits = ExtractionLimits(max_document_chars=1000, max_passages=1, max_ocr_pixels=400_000)
+    # 50 dpi keeps the letter page under `max_ocr_pixels`: one whole-page recognition.
+    limits = ExtractionLimits(
+        max_document_chars=1000, max_passages=1, max_ocr_pixels=400_000, ocr_dpi=50
+    )
     too_much = file_size_limit(limits) * 2
     engine = _engine(tmp_path, "big-tesseract", f"exec head -c {too_much} /dev/zero\n")
     isolated = _isolated(tmp_path, 60.0, engine=engine)

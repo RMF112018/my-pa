@@ -1270,13 +1270,28 @@ class Settings(StrictModel):
     #: `MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS`: one document's hard wall clock (its
     #: child process is killed on expiry: `extraction_timeout`, a counted failure).
     #: Must exceed the OCR timeout plus `CHILD_MARGIN_SECONDS`: no OCR page starts
-    #: later than that before the wall clock.
-    pdi_extraction_document_seconds: int = Field(default=120, ge=5, le=3600)
+    #: later than that before the wall clock. WP-PDI-20: a page tiled into `n`
+    #: recognitions starts only with `(n - 1)` more OCR timeouts to spare, so the
+    #: default (480) fits the 7 tiles of the largest page at the default limits
+    #: (6 x 60 s < 480 - 60 - 2); a page that could never fit is an
+    #: `ocr_time_limit` gap.
+    pdi_extraction_document_seconds: int = Field(default=480, ge=5, le=3600)
     #: `MY_PA_PDI_EXTRACTION_CHILD_MEMORY_MB`: one document's child process address
     #: space (`RLIMIT_AS`; enforced on Linux).
     pdi_extraction_child_memory_mb: int = Field(default=2048, ge=256, le=65_536)
     #: `MY_PA_PDI_EXTRACTION_OCR_DPI`: the PDF page rendering resolution for OCR.
     pdi_extraction_ocr_dpi: int = Field(default=200, ge=72, le=600)
+    #: `MY_PA_PDI_EXTRACTION_MAX_PAGE_PIXELS` (WP-PDI-20): the most pixels one page
+    #: or image is recognised at (in tiles). The default covers an Arch-E sheet at
+    #: 200 dpi with margin; a larger image is a gap, a larger PDF page is scaled down.
+    pdi_extraction_max_page_pixels: int = Field(default=100_000_000, ge=1_000_000, le=1_000_000_000)
+    #: `MY_PA_PDI_EXTRACTION_OCR_TILE_PIXELS`: the most pixels in one OCR tile.
+    pdi_extraction_ocr_tile_pixels: int = Field(default=16_000_000, ge=1_000_000, le=100_000_000)
+    #: `MY_PA_PDI_EXTRACTION_CHECKPOINT_PAGES`: pages per resumable checkpoint window.
+    pdi_extraction_checkpoint_pages: int = Field(default=25, ge=1, le=1000)
+    #: `MY_PA_PDI_EXTRACTION_RESUMABLE_OCR_SHARE`: the most of the OCR allowance left
+    #: that one resumable (already partly extracted) document may take in a pass.
+    pdi_extraction_resumable_ocr_share: float = Field(default=0.5, gt=0.0, le=1.0)
     #: `MY_PA_PDI_EXTRACTION_TESSERACT`: the OCR binary (absent: OCR work is deferred).
     pdi_extraction_tesseract: str = Field(default="tesseract", min_length=1, max_length=256)
     #: `MY_PA_PDI_EXTRACTION_SCRATCH_DIR`: the private scratch directory (default:
@@ -1331,6 +1346,10 @@ class Settings(StrictModel):
     )
     #: `MY_PA_PDI_CONTENT_WRITER_MAX_SECONDS`: an object is built only within this budget.
     pdi_content_writer_max_seconds: int = Field(default=120, ge=5, le=3600)
+    #: `MY_PA_PDI_CONTENT_WRITER_PARTIAL_REPUBLISH_PAGES` (WP-PDI-20): a document still
+    #: being extracted over passes (`pages_pending`) replaces its published object
+    #: only once at least this many more pages are inspected, or on completion.
+    pdi_content_writer_partial_republish_pages: int = Field(default=100, ge=1, le=100_000)
     #: WP-PDI-4: the PDI passage semantic index, env `MY_PA_PDI_SEMANTIC_ENABLED`.
     #: Default off; requires `MY_PA_LOCAL_MODEL_ENABLED`. On, the `cycles` plane
     #: embeds the current admitted passages of the projects an operator enabled

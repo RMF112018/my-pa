@@ -928,14 +928,15 @@ class SqlProjectDocumentContentWriterStore(SqlProjectDocumentReads):
             values.update(pointer_version=pointer_version, committed_at=now)
         if state == "admitted":
             values["admitted_at"] = now
-        self._connection.execute(
-            update(generations)
-            .where(
-                self._mine(generations, principal_id, project_id),
-                generations.c.publication_id == publication_id,
-            )
-            .values(**values)
+        query = update(generations).where(
+            self._mine(generations, principal_id, project_id),
+            generations.c.publication_id == publication_id,
         )
+        if state != "refused":
+            # An abandoned generation stays `refused` with its code (WP-PDI-19):
+            # it is never committed, admitted or staged again.
+            query = query.where(generations.c.state != "refused")
+        self._connection.execute(query.values(**values))
 
     def drop_unreached(
         self, principal_id: str, project_id: str, publication_ids: Sequence[str]

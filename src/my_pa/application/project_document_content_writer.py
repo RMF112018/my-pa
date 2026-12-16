@@ -113,6 +113,7 @@ from my_pa.domain.common.identifiers import IdKind
 from my_pa.domain.files.errors import FilesDomainError, FilesRefusal
 from my_pa.domain.files.vocabulary import FilesReason
 from my_pa.domain.project_documents import content, contract
+from my_pa.domain.project_documents.catalog import KindState
 from my_pa.domain.project_documents.content_writer import (
     PRODUCER_NAME,
     BindingFact,
@@ -432,6 +433,23 @@ class _Context:
     abandoned: tuple[str, ...] = ()
     #: The admission's recorded terminal refusal of this pointer version, if any.
     refusal: str | None = None
+    #: Every generation id the writer ever abandoned: never published again.
+    refused: frozenset[str] = frozenset()
+
+
+def _refusal_of(
+    kind: KindState | None, pointer_id: str | None, entry: FileWorkspaceEntry | None
+) -> str | None:
+    """A terminal refusal the admission recorded against this pointer id and version."""
+    if (
+        kind is not None
+        and entry is not None
+        and kind.failure_code in ABANDONABLE_REFUSALS
+        and kind.failure_publication_id == pointer_id
+        and kind.failure_pointer_version == entry.version
+    ):
+        return kind.failure_code
+    return None
 
 
 def _abandoned(context: _Context, publications: Sequence[str]) -> _Context:
@@ -665,6 +683,10 @@ class ProjectDocumentContentWriter:
                         raise _RefusedError("chain_too_long")
                     corrective = True
                 elif outcome in ABANDONABLE_REFUSALS:
+                    # Only a refusal recorded against this very pointer version
+                    # and generation is abandoned (the dry run's check, too).
+                    if self._refusal(context) != outcome:
+                        raise _RefusedError(outcome)
                     context = self._abandon(context, outcome)
                     report.counts["head_abandoned"] += 1
                 else:
@@ -676,6 +698,16 @@ class ProjectDocumentContentWriter:
                 return restored, None, (context.active if restored == "head_restored" else None)
             return ("recovered" if admitted else "idle"), None, admitted
         generation = plan.generation
+        if generation.publication_id in context.refused:
+            # The same rows over the same predecessor are the refused generation
+            # itself (the id covers both): never pointed at or admitted again. The
+            # pointer goes back to the admitted head and the project backs off
+            # until its inputs change (new staging, bindings or items).
+            if dry_run:
+                return "would_repeat_refused", None, admitted
+            if context.abandoned:
+                self._restore_head(context)
+            raise _RefusedError("refused_repeat")
         if dry_run:
             report.plan.append(
                 {
@@ -776,14 +808,7 @@ class ProjectDocumentContentWriter:
         if cursor != active:
             raise _RefusedError("chain_broken")
         pending.reverse()
-        refusal = None
-        if (
-            pointer_entry is not None
-            and kind.failure_code in ABANDONABLE_REFUSALS
-            and kind.failure_publication_id == pointer_id
-            and kind.failure_pointer_version == pointer_entry.version
-        ):
-            refusal = kind.failure_code
+        refusal = _refusal_of(kind, pointer_id, pointer_entry)
         if not dry_run:
             # A record the head and the pointer no longer reach (staged and never
             # committed, or committed or refused off the current chain) is
@@ -815,11 +840,20 @@ class ProjectDocumentContentWriter:
             pending=pending,
             base=pointer_id,
             refusal=refusal,
+            refused=frozenset(r.publication_id for r in records if r.state == _REFUSED),
         )
         if any(record.state == _REFUSED for record in pending):
             # An abandoned chain is never admitted: plan over the last admitted head.
             return _abandoned(context, [record.publication_id for record in pending])
         return context
+
+    def _refusal(self, context: _Context) -> str | None:
+        """The admission's terminal refusal of exactly this pointer version, read now."""
+        with self._sessions() as session:
+            kind = session.kind_states(context.principal, context.project_id).get(
+                PublicationKind.CONTENT
+            )
+        return _refusal_of(kind, context.pointer_id, context.pointer_entry)
 
     def _abandon(self, context: _Context, code: str) -> _Context:
         """Mark the refused chain `refused` with its code; plan over the active head."""
@@ -834,7 +868,9 @@ class ProjectDocumentContentWriter:
                     self._clock(),
                     failure_code=code,
                 )
-        return _abandoned(context, abandoned)
+        return replace(
+            _abandoned(context, abandoned), refused=context.refused | frozenset(abandoned)
+        )
 
     def _restore_head(self, context: _Context) -> str:
         """Nothing to publish over an abandoned chain: point back at the active head.
@@ -1007,7 +1043,7 @@ class ProjectDocumentContentWriter:
                 == (obj.drive_id, obj.item_id, obj.source_etag, obj.extraction_profile)
             ]
 
-        compared = sorted({old.version_key for obj in built for old in replaced(obj)})
+        compared = sorted({old.version_key for obj in built for old in replaced(obj)} | fresh_keys)
         with self._sessions() as session:
             stored = session.stored_objects(principal, project, sorted(fresh_keys))
             completeness = session.object_completeness(principal, project, compared)
@@ -1025,7 +1061,13 @@ class ProjectDocumentContentWriter:
                 old.source_sha256 == obj.source_sha256
                 and (
                     old.version_key not in completeness
-                    or not more_complete(obj.completeness, completeness[old.version_key])
+                    or not more_complete(
+                        # A stored key is the stored object, whatever this build says.
+                        completeness.get(obj.version_key, obj.completeness)
+                        if obj.version_key in stored
+                        else obj.completeness,
+                        completeness[old.version_key],
+                    )
                 )
                 for old in olds
             ):
@@ -1122,6 +1164,7 @@ class ProjectDocumentContentWriter:
             obj = build_object(context.registry, candidate.source(), staged, values)
             with self._sessions() as session:
                 recorded = session.recorded_object(principal, project, obj.version_key)
+                stored = session.stored_objects(principal, project, [obj.version_key])
             if recorded is not None and (recorded.verified_utc, recorded.web_url) != (
                 obj.verified_utc,
                 obj.web_url,
@@ -1135,9 +1178,11 @@ class ProjectDocumentContentWriter:
                     recorded_web_url=recorded.web_url,
                     reuse_recorded=True,
                 )
-            if recorded is not None:
-                # Built before: its folder may already be written (write-once).
-                # Adopt that metadata; a row never cites other metadata.
+            if obj.version_key not in stored:
+                # Not in the catalog: its write-once folder may still be on disk
+                # (an abandoned or interrupted generation, with or without a build
+                # record). Adopt that metadata; a row never cites other metadata.
+                # A stored key's row cites the catalog (`_plan`).
                 path = f"{context.root}/{obj.metadata_path}"
                 if _stat(context.store, path) is not None:
                     existing = _read_file(context.store, path, contract.MAX_JSON_BYTES)
@@ -1277,6 +1322,8 @@ class ProjectDocumentContentWriter:
         left unrecorded.
         """
         principal, project, store = context.principal, context.project_id, context.store
+        if generation.publication_id in context.refused:
+            raise _RefusedError("refused_repeat")  # never recorded, pointed at or admitted
         generation = self._reuse_envelope(context, generation)
         size = sum(o.size for o in generation.objects) + len(generation.delta)
         with self._sessions() as session:

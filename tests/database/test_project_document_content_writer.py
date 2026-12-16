@@ -1227,9 +1227,13 @@ class Restager:
         gaps: tuple[str, ...] = (),
         inspected: int | None = None,
         extra: bool = False,
+        variant: str = "",
     ) -> None:
         passages, jobs = project_document_extraction_passages, project_document_extraction_jobs
         rows = [dict(r) for r in self.rows[:count]]
+        for row in rows:  # other text at the same locators (another payload)
+            row["text"] += variant
+            row["char_count"] = len(row["text"])
         if extra:
             rows.append(
                 {
@@ -1317,8 +1321,13 @@ def test_a_rebuild_of_a_stored_key_cites_the_stored_metadata(wworld: WWorld, fol
     assert set(wworld.generations().values()) == {"admitted"}
 
 
-def test_a_rebuild_over_a_written_folder_adopts_its_metadata(wworld: WWorld) -> None:
-    """Written but never stored (no envelope yet): the rebuild adopts the folder's metadata."""
+@pytest.mark.parametrize("record", ["kept", "forgotten"])
+def test_a_rebuild_over_a_written_folder_adopts_its_metadata(wworld: WWorld, record: str) -> None:
+    """Written but never stored (no envelope yet): the rebuild adopts the folder's metadata.
+
+    `forgotten`: no build record names the folder any more (review R1 N1); the
+    folder alone is enough to adopt it, never a per-pass `object_conflict`.
+    """
     stager = Restager(wworld)
     worse = stager.full - 1
     stager.stage(worse, gaps=("pages 9-10",), inspected=worse)
@@ -1335,6 +1344,13 @@ def test_a_rebuild_over_a_written_folder_adopts_its_metadata(wworld: WWorld) -> 
         if stager.item in str(path)
     }
     assert written
+    if record == "forgotten":
+        with wworld.engine.begin() as connection:
+            connection.execute(
+                project_document_content_writer_items.delete().where(
+                    project_document_content_writer_items.c.version_key.in_(list(written))
+                )
+            )
     # The same passages, re-staged with other deadline gaps: same keys, other metadata.
     stager.stage(worse, gaps=("pages 8-10",), inspected=worse - 1)
     counts = wworld.run()
@@ -1413,7 +1429,7 @@ def test_a_strictly_more_complete_rebuild_supersedes_and_a_regression_never_does
 
 
 def _commit_the_production_refusal(
-    wworld: WWorld, monkeypatch: pytest.MonkeyPatch
+    wworld: WWorld, monkeypatch: pytest.MonkeyPatch, *, keep_defect: bool = False
 ) -> tuple[Restager, str, str]:
     """Reproduce cnt_5ffb59: a committed generation re-upserting a stored key with new metadata.
 
@@ -1447,7 +1463,8 @@ def _commit_the_production_refusal(
 
     monkeypatch.setattr(ProjectDocumentContentWriter, "_generation", legacy)
     counts = wworld.run()
-    monkeypatch.undo()
+    if not keep_defect:
+        monkeypatch.undo()
     assert counts.get("object_mismatch") == 1, counts
     refused = wworld.pointer()["publication_id"]  # type: ignore[index]
     assert refused != head and wworld.head() == head
@@ -1517,3 +1534,98 @@ def test_an_abandoned_head_with_nothing_to_publish_points_back_at_the_admitted_h
     assert failure is None  # the admission's recorded refusal is cleared
     again = wworld.run()
     assert again.get("idle") == 1 and "head_abandoned" not in again, again
+
+
+def test_a_refused_generation_planned_again_is_never_published_or_admitted(
+    wworld: WWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review R1 B1: the same rows over the same head are the refused generation's id."""
+    stager, head, refused = _commit_the_production_refusal(wworld, monkeypatch, keep_defect=True)
+    published = list(wworld.store.published)
+    counts = wworld.run()  # the writer defect persists: it plans the refused rows again
+    monkeypatch.undo()
+    assert counts.get("refused_repeat") == 1 and "published" not in counts, counts
+    assert wworld.head() == head
+    assert wworld.pointer()["publication_id"] == head  # type: ignore[index]
+    assert not any(refused in path for path in wworld.store.published[len(published) :])
+    table = project_document_content_writer_generations
+    with wworld.engine.connect() as connection:
+        row = connection.execute(
+            select(table.c.state, table.c.failure_code).where(table.c.publication_id == refused)
+        ).one()
+    assert (row.state, row.failure_code) == ("refused", "object_mismatch")
+    (state,) = wworld.writer().status(PRINCIPAL)["projects"]  # type: ignore[misc]
+    assert state["failure_code"] == "refused_repeat"
+    dry = wworld.writer().run(PRINCIPAL, dry_run=True, project_id=wworld.project_id)
+    assert "would_repeat_refused" not in dry.counts  # the defect is gone: kept, nothing to do
+    again = wworld.run()
+    assert "published" not in again and "refused_repeat" not in again, again
+    assert wworld.generations()[refused] == "refused" and wworld.head() == head
+    assert len(stager.valid()) == 1
+
+
+def test_a_refusal_recorded_for_another_pointer_is_never_abandoned(
+    wworld: WWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review R1 N2: live abandonment needs the failure of this pointer version."""
+    _, head, refused = _commit_the_production_refusal(wworld, monkeypatch)
+    writer = wworld.writer()
+    real = writer._admission.admit_written
+    table = project_document_kind_states
+
+    def elsewhere(*args: Any, **kwargs: Any) -> str:  # noqa: ANN401
+        outcome = real(*args, **kwargs)
+        with wworld.engine.begin() as connection:  # another pass's failure, meanwhile
+            connection.execute(
+                update(table)
+                .where(table.c.kind == PublicationKind.CONTENT.value)
+                .values(failure_publication_id="cnt_" + "9" * 64)
+            )
+        return outcome
+
+    writer._admission.admit_written = elsewhere  # type: ignore[method-assign]
+    wworld.c.x.world.clock.tick()
+    counts = writer.run(PRINCIPAL, project_id=wworld.project_id).counts
+    assert counts.get("object_mismatch") == 1 and "head_abandoned" not in counts, counts
+    assert wworld.generations()[refused] == "committed"
+    assert wworld.pointer()["publication_id"] == refused and wworld.head() == head  # type: ignore[index]
+
+
+def test_a_stored_key_is_compared_as_stored_not_as_rebuilt(wworld: WWorld) -> None:
+    """Review R1 N1: a stored key's completeness is the stored object's, not the rebuild's."""
+    stager = Restager(wworld)
+    stager.stage(stager.full, inspected=1, variant=" (a)")
+    wworld.run()
+    (first,) = stager.valid()
+    stager.stage(stager.full, inspected=2, variant=" (b)")
+    assert wworld.run().get("published") == 1  # same locators, one more page inspected
+    (second,) = stager.valid()
+    assert second != first
+    # The first payload again, now claiming three pages; its folder is gone, so
+    # nothing on disk says it was stored with one.
+    for path in (wworld.root / "CONTENT").rglob(f"{first}/metadata.json"):
+        path.unlink()
+    stager.stage(stager.full, inspected=3, variant=" (a)")
+    counts = wworld.run()
+    assert counts.get("items_kept") == stager.shared and "published" not in counts, counts
+    assert stager.valid() == [second]
+
+
+def test_a_refused_record_never_moves_back_to_committed_or_admitted(
+    wworld: WWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review R1 B1(b): the store itself keeps `refused` and its code."""
+    _, _, refused = _commit_the_production_refusal(wworld, monkeypatch)
+    assert wworld.run().get("head_restored") == 1
+    now = wworld.c.x.world.clock.now
+    with content_writer_sessions(wworld.engine)() as session:
+        for state in ("committed", "admitted", "staged"):
+            session.set_generation_state(
+                PRINCIPAL, wworld.project_id, refused, state, now, pointer_version="fv1_synthetic"
+            )
+    table = project_document_content_writer_generations
+    with wworld.engine.connect() as connection:
+        row = connection.execute(
+            select(table.c.state, table.c.failure_code).where(table.c.publication_id == refused)
+        ).one()
+    assert (row.state, row.failure_code) == ("refused", "object_mismatch")

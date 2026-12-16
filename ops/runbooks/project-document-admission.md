@@ -997,6 +997,20 @@ other gaps. Three rules keep that from stalling the head:
   `head_abandoned`; a dry run shows `would_abandon` and the plan's
   `predecessor` and `abandoned` ids. Other refusals keep their backoff.
 
+A generation id already recorded `refused` is never pointed at or admitted
+again: the id covers the rows and the predecessor, so a pass that plans the
+same rows over the same head reproduces it. That pass fails `refused_repeat`
+(after pointing the pointer back at the head) and backs off until the inputs
+change. Abandonment also requires the admission's recorded failure to name this
+very pointer version and generation.
+
+Readers of `CONTENT/manifest.json` other than the admission must tolerate the
+pointer moving *back* to an older publication: `head_restored` re-points it at
+the admitted head after abandoning a newer, refused generation (the replaced
+pointer is preserved as a file version). Recovery runs at the project's next
+due pass, after its backoff (up to `retry_max_seconds`, 24 h by default),
+unless `run-once --project-id P` forces a pass now.
+
 To clear a stalled project after deploying WP-PDI-19: apply `e3a91c6f2b47`
 (operator authority), `run-once --dry-run --project-id P` (expect
 `would_abandon`, `predecessor` = the active head), then

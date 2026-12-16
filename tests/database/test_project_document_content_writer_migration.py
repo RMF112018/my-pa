@@ -18,6 +18,7 @@ from typing import Final
 import pytest
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import Engine, inspect, text
 from sqlalchemy.exc import DBAPIError
 
@@ -214,8 +215,13 @@ def test_the_frozen_checks_refuse_what_the_store_never_writes(
 
 # --- WP-PDI-19 `e3a91c6f2b47`: an abandoned (`refused`) record leaves the chain linear ----
 
-ABANDON: Final = "e3a91c6f2b47"
 ABANDON_PARENT: Final = "b7d41e9c2a58"
+#: Resolved as the child edge of its parent, so the head is not pinned as a literal here.
+ABANDON: Final = next(
+    rev.revision
+    for rev in ScriptDirectory.from_config(_config()).walk_revisions()
+    if rev.down_revision == ABANDON_PARENT and rev.revision.startswith("e3a91c6f")
+)
 _SECOND: Final = "'cnt_" + "e" * 64 + "'"
 _THIRD: Final = "'cnt_" + "f" * 64 + "'"
 _REFUSED: Final = "'refused'"

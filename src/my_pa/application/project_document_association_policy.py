@@ -47,8 +47,11 @@ from my_pa.domain.project_documents.association import (
     Authority,
     DecidedBy,
     Effective,
+    ProposalInput,
     Scope,
     heads,
+    path_matches,
+    path_rule_excludes,
     rank,
     resolve,
 )
@@ -65,6 +68,7 @@ __all__ = [
     "association_fields",
     "association_status",
     "excluded_document",
+    "under_prefix",
 ]
 
 _LOGGER: Final = logging.getLogger("my_pa.pdi.association")
@@ -387,6 +391,33 @@ def association_status(
         for record in direct
         if record.decided_by in (DecidedBy.OWNER, DecidedBy.OPERATOR) and not record.revoked
     }
+    # Corrective cycle 1 (B-5) and 2: the rollback checklist. A release before
+    # WP-PDI-18 ignores `authority_scope`, so every live scoped record granting
+    # `controlling` (to this project, or to another through `other_projects`)
+    # would be controlling for every question. Records of other projects that
+    # grant this project controlling are listed too.
+    checklist = [
+        record
+        for record in heads(live)
+        if record.authority_scope
+        and not record.revoked
+        and record.decided_by is not DecidedBy.PROPOSAL
+        and (
+            (record.project_id == project_id and record.authority is Authority.CONTROLLING)
+            or any(
+                other.authority is Authority.CONTROLLING
+                and (record.project_id == project_id or other.project_id == project_id)
+                for other in record.other_projects
+            )
+        )
+    ]
+    exclusions = [
+        record
+        for record in direct
+        if record.target.scope is Scope.PATH_RULE
+        and not record.revoked
+        and path_rule_excludes(record.association_class, record.authority)
+    ]
     last: datetime | None = None
     for record in direct:
         last = record.decided_at if last is None else max(last, record.decided_at)
@@ -467,6 +498,7 @@ def association_status(
             "scoped_controlling_records": [
                 {
                     "record_id": record.record_id,
+                    "project_id": record.project_id,
                     "scope": record.target.scope.value,
                     "drive_id": record.target.drive_id,
                     "item_id": record.target.item_id,
@@ -474,19 +506,16 @@ def association_status(
                     "decided_by": record.decided_by.value,
                     "authority_scope": list(record.authority_scope),
                 }
-                for record in direct
-                if record.authority_scope
-                and not record.revoked
-                and record.authority is Authority.CONTROLLING
+                for record in checklist
             ],
-            "warnings": ["scoped_controlling_records_widen_on_rollback"]
-            if any(
-                record.authority_scope
-                and not record.revoked
-                and record.authority is Authority.CONTROLLING
-                for record in direct
-            )
-            else [],
+            "warnings": ["scoped_controlling_records_widen_on_rollback"] if checklist else [],
+        },
+        # Corrective cycle 2 (owner decision D1): no new path rule may hide or
+        # downgrade documents; one stored before is still served and reported.
+        "path_rules": {
+            "live": sum(1 for r in direct if r.target.scope is Scope.PATH_RULE and not r.revoked),
+            "live_exclusions": [r.record_id for r in exclusions],
+            "warnings": ["path_rule_exclusions_live"] if exclusions else [],
         },
         "current_items": {
             "total": total,
@@ -525,3 +554,14 @@ def excluded_document(effective: Effective) -> dict[str, object]:
 def association_fields(effective: Effective) -> Mapping[str, object]:
     """The fields every served PDI result carries (`association` block)."""
     return {"association": effective.document()}
+
+
+def under_prefix[T: ProposalInput](entries: Iterable[T], drive_id: str, prefix: str) -> list[T]:
+    """Corrective cycle 2 (owner decision D1): the entries on `drive_id` whose path
+    lies under `prefix`, matched exactly as a path rule matches (`path_matches`),
+    for `propose --path-prefix`, which only proposes per document."""
+    return [
+        entry
+        for entry in entries
+        if entry.drive_id == drive_id and path_matches(prefix, entry.path)
+    ]

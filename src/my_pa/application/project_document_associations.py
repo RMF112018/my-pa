@@ -31,7 +31,10 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Final
 
-from my_pa.application.project_document_association_policy import association_status
+from my_pa.application.project_document_association_policy import (
+    association_status,
+    under_prefix,
+)
 from my_pa.contracts.ports import ProjectDocumentAssociationRepository
 from my_pa.domain.project_documents.association import (
     MIN_EQUIVALENCE_PASSAGES,
@@ -53,6 +56,7 @@ from my_pa.domain.project_documents.association import (
     heads,
     load_import,
     page_of,
+    path_rule_excludes,
     propose,
     record_id_for,
     same_decision,
@@ -205,9 +209,21 @@ class AssociationService:
                 store.lock_associations(principal_id, project_id)
             for decision in decisions:
                 self._require(store, principal_id, project_id, decision.other_projects)
-                if decision.proposal_id is not None:
-                    _accepted_proposal(store, principal_id, project_id, decision)
+                if decision.target.scope is Scope.PATH_RULE and path_rule_excludes(
+                    decision.association_class, decision.authority
+                ):
+                    # Owner decision D1: no folder-level exclusion; a path rule
+                    # may only propose (`propose_by_prefix`).
+                    raise AssociationError("path_rule_exclusion_refused")
                 placed = _place(store, principal_id, project_id, decision, now)
+                if decision.proposal_id is not None:
+                    _accepted_proposal(
+                        store,
+                        principal_id,
+                        project_id,
+                        decision,
+                        changes=placed.record is not None,
+                    )
                 report.outcomes[placed.outcome] += 1
                 if placed.record is not None:
                     report.record_ids.append(placed.record.record_id)
@@ -477,6 +493,83 @@ class AssociationService:
                 report.record_ids.append(placed.record.record_id)
                 if not dry_run:
                     store.append_association(principal_id, placed.record)
+        return report
+
+    def propose_by_prefix(
+        self,
+        principal_id: str,
+        project_id: str,
+        *,
+        drive_id: str,
+        path_prefix: str,
+        reviewer_id: str,
+        proposed: Proposed | None,
+        note: str | None,
+        dry_run: bool,
+        max_items: int = 5000,
+        page: int = 200,
+    ) -> WriteReport:
+        """Corrective cycle 2 (owner decision D1): a path prefix only *proposes*.
+
+        Every current document of the project under `path_prefix` on `drive_id`
+        with no live owner or operator decision gets its own `unresolved`
+        proposal (the prefix recorded as its basis, `proposed` the suggestion),
+        which the owner decides document by document. Nothing is decided and
+        serving is unchanged: no path rule is written.
+        """
+        prefix = path_prefix.strip("/")
+        if not prefix:
+            raise AssociationError("path_prefix")
+        report = WriteReport(dry_run=dry_run)
+        now = self._clock()
+        with self._session() as store:
+            self._require(store, principal_id, project_id)
+            if not dry_run:
+                store.lock_associations(principal_id, project_id)
+            after: tuple[str, str] | None = None
+            scanned = 0
+            while scanned < max_items:
+                inputs = store.proposal_inputs(
+                    principal_id,
+                    project_id,
+                    after=after,
+                    limit=min(page, max_items - scanned),
+                    passages_per_item=1,
+                )
+                if not inputs:
+                    break
+                scanned += len(inputs)
+                after = (inputs[-1].drive_id, inputs[-1].item_id)
+                # The policy point is the one place a prefix is matched.
+                under = under_prefix(inputs, drive_id, prefix)
+                decided = _decided_items(store, principal_id, project_id, under)
+                for entry in under:
+                    report.outcomes["under_prefix"] += 1
+                    if (entry.drive_id, entry.item_id) in decided:
+                        report.outcomes["already_decided"] += 1
+                        continue
+                    decision = ImportedDecision(
+                        target=Target(
+                            Scope.VERSION, entry.drive_id, entry.item_id, entry.source_etag
+                        ),
+                        association_class=AssociationClass.UNRESOLVED,
+                        authority=Authority.NONE,
+                        decided_by=DecidedBy.PROPOSAL,
+                        actor_id=reviewer_id,
+                        basis=(
+                            BasisRef("path", prefix),
+                            *(() if note is None else (BasisRef("note", note),)),
+                        ),
+                        proposed=proposed,
+                    )
+                    placed = _place(store, principal_id, project_id, decision, now)
+                    report.outcomes[f"proposal_{placed.outcome}"] += 1
+                    if placed.record is not None:
+                        report.record_ids.append(placed.record.record_id)
+                        if not dry_run:
+                            store.append_association(principal_id, placed.record)
+                if len(inputs) < page:
+                    break
         return report
 
     def decide_proposal(
@@ -772,11 +865,20 @@ def _accepted_proposal(
     principal_id: str,
     project_id: str,
     decision: ImportedDecision,
+    *,
+    changes: bool,
 ) -> None:
-    """A decision may name only a proposal of this project about its own document."""
+    """A decision may name only a proposal of this project about its own document.
+
+    Corrective cycle 2: a decision that changes anything (not an unchanged
+    re-import) must also name an open proposal (`proposal_not_open`) and follow
+    its suggestion with the rules of `decide --proposal`
+    (`proposal_override_conflict`), from a decisions file as from the CLI.
+    """
     proposal_id = decision.proposal_id
     assert proposal_id is not None  # noqa: S101
-    proposal = _record(store, principal_id, project_id, proposal_id)
+    records = store.association_records(principal_id, project_id)
+    proposal = next((r for r in records if r.record_id == proposal_id), None)
     if proposal is None or proposal.decided_by is not DecidedBy.PROPOSAL:
         raise AssociationError("proposal_not_found")
     target = decision.target
@@ -787,6 +889,28 @@ def _accepted_proposal(
         or (target.scope is Scope.VERSION and target.source_etag != proposal.target.source_etag)
     ):
         raise AssociationError("proposal_target_mismatch")
+    if not changes:
+        return
+    if not _open(proposal, records):
+        raise AssociationError("proposal_not_open")
+    if proposal.proposed is not None and not _follows(proposal.proposed, decision):
+        raise AssociationError("proposal_override_conflict")
+
+
+def _follows(suggested: Proposed, decision: ImportedDecision) -> bool:
+    """Whether `decision` is the suggestion, or narrows only its scope."""
+    scope = set(decision.authority_scope)
+    if decision.authority_scope:
+        scope_ok = scope <= set(suggested.authority_scope)
+    else:
+        scope_ok = not suggested.authority_scope or suggested.authority is not Authority.CONTROLLING
+    return (
+        decision.association_class is suggested.association_class
+        and decision.authority is suggested.authority
+        and decision.authority_qualifier == suggested.authority_qualifier
+        and _others(decision.other_projects) == _others(suggested.other_projects)
+        and scope_ok
+    )
 
 
 def _decided_items(

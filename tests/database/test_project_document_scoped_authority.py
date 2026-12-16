@@ -10,6 +10,7 @@ the CLI's own argument handling. Every name, id, eTag and passage is SYNTHETIC.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any, Final
 
 import pytest
@@ -47,6 +48,7 @@ from tests.database.test_project_document_reads import (
     TEAM,
     TEAM_ITEMS,
     _ready,
+    _second_scene,
 )
 from tests.database.test_project_document_reads import scene as scene
 from tests.database.test_project_document_relations import SAME_BYTES, _pass
@@ -790,3 +792,236 @@ def test_a_v2_decisions_file_naming_a_proposal_of_another_document_is_refused(
     assert service.import_file(PRINCIPAL, file("E-1", "etag-e1"), dry_run=True).outcomes == {
         "appended": 1
     }
+
+
+# --- corrective cycle 2: no folder-level exclusion (owner decision D1) -------------------------
+
+
+def _path_rule_argv(scene: Scene, klass: str, authority: str) -> list[str]:
+    return [
+        "decide",
+        "--project-id",
+        scene.project_id,
+        "--scope",
+        "path_rule",
+        "--drive-id",
+        TEAM,
+        "--path-prefix",
+        "Team/Bids",
+        "--class",
+        klass,
+        "--authority",
+        authority,
+        "--decided-by",
+        "rule",
+        "--actor",
+        "synthetic-operator",
+        "--expected-database",
+        "unused",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("klass", "authority"),
+    [
+        ("unrelated", "none"),
+        ("external_reference", "reference_only"),
+        ("related", "supporting"),
+        ("unresolved", "none"),
+        ("primary", "reference_only"),
+        ("multi_project", "none"),
+    ],
+)
+def test_a_path_rule_that_hides_or_downgrades_is_refused(
+    scene: Scene, klass: str, authority: str
+) -> None:
+    _ready(scene)
+    with pytest.raises(AssociationError, match="path_rule_exclusion_refused"):
+        _cli(scene, *_path_rule_argv(scene, klass, authority))
+    data = json.dumps(
+        {
+            "schema": "pdi-association-decisions-v1",
+            "project_id": scene.project_id,
+            "decisions": [
+                {
+                    "scope": "path_rule",
+                    "drive_id": TEAM,
+                    "path_prefix": "Team/Bids",
+                    "association_class": klass,
+                    "authority": authority,
+                    "decided_by": "rule",
+                    "actor_id": "synthetic-operator",
+                }
+            ],
+        }
+    ).encode()
+    with pytest.raises(AssociationError, match="path_rule_exclusion_refused"):
+        _service(scene.engine).import_file(PRINCIPAL, data, dry_run=True)
+    assert _service(scene.engine).listing(PRINCIPAL, scene.project_id) == []
+
+
+def test_a_path_rule_that_neither_hides_nor_downgrades_is_still_accepted(scene: Scene) -> None:
+    _ready(scene)
+    report = _cli(scene, *_path_rule_argv(scene, "primary", "supporting"))
+    assert report["outcomes"] == {"appended": 1}
+    # Revoking a path rule is never refused.
+    revoked = _service(scene.engine).revoke(
+        PRINCIPAL,
+        scene.project_id,
+        decided_by=DecidedBy.RULE,
+        target=Target(Scope.PATH_RULE, TEAM, None, None, "Team/Bids"),
+        actor_id="synthetic-operator",
+        note=None,
+        dry_run=True,
+    )
+    assert revoked.outcomes == {"appended": 1}
+
+
+def test_a_path_prefix_only_proposes_per_document(scene: Scene) -> None:
+    _ready(scene)
+    _decide(scene, "G-1", A.PRIMARY, U.SUPPORTING)  # decided: never proposed for
+    before = _content(scene, "switchgear")
+    report = _cli(
+        scene,
+        "propose",
+        "--project-id",
+        scene.project_id,
+        "--drive-id",
+        TEAM,
+        "--path-prefix",
+        "Team/Bids",
+        "--reviewer",
+        "synthetic-reviewer",
+        "--proposed-class",
+        "external_reference",
+        "--proposed-authority",
+        "reference_only",
+        "--expected-database",
+        "unused",
+    )
+    assert report["outcomes"]["under_prefix"] == 2
+    assert report["outcomes"]["already_decided"] == 1
+    assert report["outcomes"]["proposal_appended"] == 1
+    listed = _service(scene.engine).listing(PRINCIPAL, scene.project_id)
+    assert all(record["scope"] != "path_rule" for record in listed)
+    (proposal,) = [r for r in listed if r["decided_by"] == "proposal"]
+    assert (proposal["item_id"], proposal["scope"]) == ("E-1", "version")
+    assert (proposal["association_class"], proposal["authority"]) == ("unresolved", "none")
+    assert proposal["proposed"]["association_class"] == "external_reference"
+    # Serving is unchanged: the prefix decided nothing.
+    after = _content(scene, "switchgear")
+    assert [h["association"] for h in after["hits"]] == [h["association"] for h in before["hits"]]
+
+
+def test_status_warns_of_a_stored_path_rule_exclusion(scene: Scene) -> None:
+    _ready(scene)
+    status = _service(scene.engine).status(PRINCIPAL, scene.project_id)
+    assert status["path_rules"] == {"live": 0, "live_exclusions": [], "warnings": []}
+    # A rule stored before D1 (the helper writes it as such) is still served...
+    _decide(
+        scene,
+        None,
+        A.EXTERNAL_REFERENCE,
+        U.REFERENCE_ONLY,
+        decided_by=DecidedBy.RULE,
+        scope=Scope.PATH_RULE,
+        prefix="Team/Bids",
+    )
+    rules = _service(scene.engine).status(PRINCIPAL, scene.project_id)["path_rules"]
+    assert rules["live"] == 1 and len(rules["live_exclusions"]) == 1
+    assert rules["warnings"] == ["path_rule_exclusions_live"]
+    # ...and reported until revoked.
+    _service(scene.engine).revoke(
+        PRINCIPAL,
+        scene.project_id,
+        decided_by=DecidedBy.RULE,
+        target=Target(Scope.PATH_RULE, TEAM, None, None, "Team/Bids"),
+        actor_id="synthetic-operator",
+        note=None,
+        dry_run=False,
+    )
+    rules = _service(scene.engine).status(PRINCIPAL, scene.project_id)["path_rules"]
+    assert rules["warnings"] == [] and rules["live"] == 0
+
+
+# --- corrective cycle 2: low residuals ---------------------------------------------------------
+
+
+def test_the_rollback_checklist_lists_a_scoped_grant_of_controlling_to_another_project(
+    scene: Scene, tmp_path: Path
+) -> None:
+    _ready(scene)
+    second = _second_scene(scene, tmp_path)  # registered: it has a status of its own
+    granted = OtherProject(second.project_id, A.PRIMARY, U.CONTROLLING)
+    _decide(scene, "E-1", A.MULTI_PROJECT, U.SUPPORTING, authority_scope=SITE, others=(granted,))
+    for project in (scene.project_id, granted.project_id):
+        scopes = _service(scene.engine).status(PRINCIPAL, project)["scopes"]
+        assert scopes["warnings"] == ["scoped_controlling_records_widen_on_rollback"], project
+        (listed,) = scopes["scoped_controlling_records"]
+        assert (listed["item_id"], listed["project_id"]) == ("E-1", scene.project_id)
+    # Supporting everywhere: nothing to list.
+    plain = OtherProject(granted.project_id, A.PRIMARY, U.SUPPORTING)
+    _decide(scene, "E-1", A.MULTI_PROJECT, U.SUPPORTING, authority_scope=SITE, others=(plain,))
+    scopes = _service(scene.engine).status(PRINCIPAL, scene.project_id)["scopes"]
+    assert scopes["scoped_controlling_records"] == [] and scopes["warnings"] == []
+
+
+def _file_naming(scene: Scene, proposal_id: str, **fields: object) -> bytes:
+    decision: dict[str, object] = {
+        "scope": "version",
+        "drive_id": TEAM,
+        "item_id": "E-1",
+        "source_etag": "etag-e1",
+        "decided_by": "owner",
+        "actor_id": "synthetic-owner",
+        "proposal_id": proposal_id,
+        **fields,
+    }
+    return json.dumps(
+        {
+            "schema": "pdi-association-decisions-v2",
+            "project_id": scene.project_id,
+            "decisions": [decision],
+        }
+    ).encode()
+
+
+def test_an_imported_decision_naming_a_proposal_follows_it_and_needs_it_open(
+    scene: Scene,
+) -> None:
+    other = _other(scene)
+    proposal_id = _open_proposal(scene, _suggested(other))
+    service = _service(scene.engine)
+    suggestion: dict[str, object] = {
+        "association_class": "multi_project",
+        "authority": "controlling",
+        "authority_qualifier": "governing",
+        "authority_scope": list(SITE),
+        "other_projects": [other.document()],
+    }
+    for changed in (
+        {"authority": "supporting"},
+        {"authority_scope": ["structural"]},
+        {"authority_scope": None},  # unscoped controlling: wider than the suggestion
+        {"authority_qualifier": None},
+        {
+            "other_projects": [
+                {
+                    "project_id": other.project_id,
+                    "association_class": "primary",
+                    "authority": "controlling",
+                }
+            ]
+        },
+    ):
+        fields = {k: v for k, v in {**suggestion, **changed}.items() if v is not None}
+        with pytest.raises(AssociationError, match="proposal_override_conflict"):
+            service.import_file(PRINCIPAL, _file_naming(scene, proposal_id, **fields), dry_run=True)
+    accepted = _file_naming(scene, proposal_id, **suggestion)
+    assert service.import_file(PRINCIPAL, accepted, dry_run=False).outcomes == {"appended": 1}
+    # The same file again is an idempotent no-op...
+    assert service.import_file(PRINCIPAL, accepted, dry_run=False).outcomes == {"unchanged": 1}
+    # ...but a new decision naming the accepted proposal is refused.
+    narrower = _file_naming(scene, proposal_id, **{**suggestion, "authority_scope": ["dewatering"]})
+    with pytest.raises(AssociationError, match="proposal_not_open"):
+        service.import_file(PRINCIPAL, narrower, dry_run=True)

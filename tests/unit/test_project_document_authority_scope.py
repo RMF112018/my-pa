@@ -150,6 +150,7 @@ def test_the_request_scope_is_the_query_s_terms_with_their_basis() -> None:
     assert found.document() == {
         "vocabulary": SCOPE_VOCABULARY_VERSION,
         "areas": ["dewatering"],
+        "possible_areas": [],
         "basis": [{"source": "query", "cue": "dewatering", "area": "dewatering"}],
     }
     permit = request_scope("Has the building permit been issued?")
@@ -681,3 +682,87 @@ def test_a_merged_entry_is_as_weak_as_its_weakest_query_in_either_order(order: s
     }
     alone = merge_hits("prj_scopeunit0001", [inside], [], EvidenceBudget()).evidence[0]
     assert alone["controlling"] is True
+
+
+# --- corrective cycle 2 (RR-1): an ambiguous term never widens --------------------------------
+
+
+@pytest.mark.parametrize(
+    ("query", "context", "passage", "rule"),
+    [
+        ("schedule", "Dewatering meeting", None, "request_scope_unknown"),
+        ("inspection", "Dewatering meeting", None, "request_scope_unknown"),
+        ("dewatering", None, "Schedule of inspections and delays", "passage_out_of_scope"),
+        ("dewatering", None, "Variance granted by the municipal board", "passage_out_of_scope"),
+        ("Is the dewatering schedule on track?", None, None, "request_partly_out_of_scope"),
+        ("dewatering inspection", None, None, "request_partly_out_of_scope"),
+        ("municipal approval for dewatering discharge", None, None, "request_partly_out_of_scope"),
+        ("dewatering delay claim", None, None, "request_partly_out_of_scope"),
+        ("soil boring inspections schedule", None, None, "request_partly_out_of_scope"),
+        ("groundwater variance", None, None, "request_partly_out_of_scope"),
+        ("dewatering bond", None, None, "request_partly_out_of_scope"),
+        ("contaminated soil disposal estimate", None, None, "request_partly_out_of_scope"),
+        # A passage of ambiguous terms only cannot certify in scope, even when
+        # its possible area lies inside the scope.
+        ("soil conditions", None, "Settlement readings this week", "passage_out_of_scope"),
+    ],
+)
+def test_an_ambiguous_term_is_a_possible_area_that_never_widens(
+    query: str, context: str | None, passage: str | None, rule: str
+) -> None:
+    """Every case of the re-review: capped at `supporting`."""
+    served = None if passage is None else passage_scope(passage, name=None, path=None)
+    found, basis = contextual("controlling", RAP, request_scope(query, context), served)
+    assert (found, basis["rule"]) == ("supporting", rule)
+
+
+def test_a_query_of_ambiguous_terms_only_is_unknown_without_the_context() -> None:
+    asked = request_scope("schedule", "Dewatering meeting")
+    assert asked.unknown and asked.possible == {"schedule"}
+    assert {cue.source for cue in asked.basis} == set()  # no context fallback
+    assert asked.document()["possible_areas"] == ["schedule"]
+
+
+def test_unambiguous_in_scope_text_stays_controlling() -> None:
+    wells = passage_scope("Dewatering wells and pumps", name=None, path=None)
+    for request, passage in (
+        (request_scope("dewatering"), wells),
+        (request_scope("dewatering wells"), None),
+        (request_scope("open items", "Dewatering meeting"), wells),
+    ):
+        found, basis = contextual("controlling", RAP, request, passage)
+        assert (found, basis["rule"]) == ("controlling", "request_in_scope")
+    # A possible area inside the scope narrows nothing.
+    found, _ = contextual("controlling", RAP, request_scope("dewatering settlement"), None)
+    assert found == "controlling"
+
+
+def test_prep_re_judges_a_cited_passage_with_its_possible_areas() -> None:
+    """`check_current_version` carries the cited passage's possible areas, so
+    `prep.run.submit` re-judges a passage of ambiguous terms only as capped."""
+    from my_pa.application.project_document_context import VersionCheck
+
+    check = VersionCheck(
+        current=True,
+        reason=None,
+        authority="controlling",
+        authority_scope=RAP,
+        passage_areas=(),
+        passage_possible_areas=("schedule", "permits_municipal"),
+    )
+    found, basis = check.contextual_for("dewatering", None)
+    assert (found, basis["rule"]) == ("supporting", "passage_out_of_scope")
+    plain = VersionCheck(
+        current=True, reason=None, authority="controlling", authority_scope=RAP, passage_areas=()
+    )
+    assert plain.contextual_for("dewatering", None)[0] == "controlling"
+
+
+def test_a_located_passage_carries_its_possible_areas_to_prep() -> None:
+    from my_pa.application.project_document_context import located_passage_areas
+
+    served = passage_scope("Schedule of inspections and delays", name=None, path=None)
+    _, basis = contextual("controlling", RAP, request_scope("dewatering"), served)
+    areas, possible = located_passage_areas({"association": {"contextual_basis": basis}})
+    assert (areas, possible) == ((), ("permits_municipal", "schedule"))
+    assert located_passage_areas({}) == ((), ())

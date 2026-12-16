@@ -131,6 +131,7 @@ def test_screen_drops_unrelated_once_and_counts_labels() -> None:
         "request_scope": {
             "vocabulary": "pdi-authority-scope-v2",
             "areas": ["unknown"],
+            "possible_areas": [],
             "basis": [],
         },
     }

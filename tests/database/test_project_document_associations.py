@@ -25,7 +25,7 @@ from sqlalchemy.exc import DBAPIError
 
 from my_pa.application.errors import NotFoundError
 from my_pa.application.meeting_prep import documents_section
-from my_pa.application.project_document_associations import AssociationService
+from my_pa.application.project_document_associations import AssociationService, _place
 from my_pa.application.project_document_context import (
     ContextQuery,
     PdiAccess,
@@ -56,6 +56,7 @@ from my_pa.domain.project_documents.association import (
     OtherProject,
     Scope,
     Target,
+    path_rule_excludes,
 )
 from my_pa.domain.project_documents.context_evidence import EvidenceBudget
 from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceStore
@@ -154,10 +155,27 @@ def _decide(
         basis=(BasisRef("note", "synthetic decision"),),
         authority_scope=authority_scope,
     )
+    if scope is Scope.PATH_RULE and path_rule_excludes(klass, authority):
+        return _legacy_path_rule(scene, decision, principal, project or scene.project_id)
     report = _service(scene.engine).apply(
         principal, project or scene.project_id, [decision], dry_run=False
     )
     return report.document()
+
+
+def _legacy_path_rule(
+    scene: Scene, decision: ImportedDecision, principal: str, project: str
+) -> dict[str, object]:
+    """A path rule that hides or downgrades its subtree, stored as one written
+    before WP-PDI-18 corrective cycle 2 (owner decision D1) would be: the
+    service now refuses such a rule (`path_rule_exclusion_refused`), but a
+    stored one is still read and served, which these tests exercise."""
+    with scene.engine.begin() as connection:
+        store = SqlProjectDocumentAssociations(connection)
+        placed = _place(store, principal, project, decision, NOW)
+        assert placed.record is not None
+        store.append_association(principal, placed.record)
+    return {"dry_run": False, "outcomes": {"appended": 1}, "appended": 1}
 
 
 @contextmanager
@@ -979,7 +997,7 @@ def test_an_import_is_validated_whole_dry_run_first_and_idempotent(scene: Scene)
         b'"external_reference", "authority": "reference_only", "decided_by": "owner", '
         b'"actor_id": "synthetic-owner", "basis": [{"kind": "note", "value": "x"}]},'
         b'{"scope": "path_rule", "drive_id": "%s", "path_prefix": "Team/Bids", '
-        b'"association_class": "related", "authority": "supporting", "decided_by": "rule", '
+        b'"association_class": "primary", "authority": "supporting", "decided_by": "rule", '
         b'"actor_id": "synthetic-owner"}]}'
     ) % (scene.project_id.encode(), TEAM.encode(), TEAM.encode())
     dry = service.import_file(PRINCIPAL, decisions, dry_run=True).document()

@@ -9,6 +9,10 @@ PYTHONPATH=src python -m my_pa.bootstrap.project_document_associations propose \
     --project-id PRJ [--drive-id D --item-id I --source-etag E --locator L ... \\
     --reviewer R [--proposed-class C --proposed-authority A [--proposed-qualifier Q] \\
     [--proposed-scope AREA ...]] [--note TEXT]] (--dry-run | --expected-database NAME)
+PYTHONPATH=src python -m my_pa.bootstrap.project_document_associations propose \\
+    --project-id PRJ --drive-id D --path-prefix P --reviewer R \\
+    [--proposed-class C --proposed-authority A ...] [--note TEXT] \\
+    (--dry-run | --expected-database NAME)
 PYTHONPATH=src python -m my_pa.bootstrap.project_document_associations decide \\
     --project-id PRJ --scope item|version|path_rule --drive-id D [--item-id I] \\
     [--source-etag E] [--path-prefix P] --class CLASS --authority AUTH [--qualifier CODE] \\
@@ -39,8 +43,13 @@ Principal is the local operator (`local_principal`).
 * `propose`: deterministic `unresolved` proposals (never change serving); with
   `--item-id` a reviewer's proposal for one current version, whose evidence is
   each `--locator`'s passage by locator, eTag, page, a 16-hex excerpt hash and
-  lineage (never its text), optionally suggesting a decision (`--proposed-*`).
+  lineage (never its text), optionally suggesting a decision (`--proposed-*`);
+  with `--path-prefix` one proposal per undecided current document under the
+  prefix (corrective cycle 2, owner decision D1: a path prefix only proposes).
 * `decide` / `revoke`: one decision, or the revocation of one slot's decision.
+  A path rule that would hide or downgrade documents (a class that is not
+  subject evidence, or `reference_only`/`none`) is refused
+  (`path_rule_exclusion_refused`, owner decision D1), from a file too.
   `--authority-scope` bounds the authority to subject areas (WP-PDI-18);
   `--proposal` decides an open proposal by id, linking the decision to it and
   its evidence. It inherits every field the proposal suggests (class,
@@ -168,6 +177,7 @@ def _parser() -> argparse.ArgumentParser:
     propose.add_argument("--drive-id")
     propose.add_argument("--item-id")
     propose.add_argument("--source-etag")
+    propose.add_argument("--path-prefix")
     propose.add_argument("--locator", action="append", default=[])
     propose.add_argument("--reviewer")
     propose.add_argument("--proposed-class", choices=[c.value for c in AssociationClass])
@@ -235,6 +245,11 @@ def _usage(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
             parser.error("decide --proposal takes its target from the proposal")
         if args.no_scope and (args.proposal is None or args.authority_scope):
             parser.error("--no-scope goes with --proposal and without --authority-scope")
+    if args.command == "propose" and args.path_prefix is not None:
+        if args.item_id is not None or not (args.drive_id and args.reviewer):
+            parser.error("a prefix proposal needs --drive-id and --reviewer, never --item-id")
+        if (args.proposed_class is None) != (args.proposed_authority is None):
+            parser.error("--proposed-class and --proposed-authority go together")
     if args.command == "propose" and args.item_id is not None:
         if not (args.drive_id and args.source_etag and args.reviewer and args.locator):
             parser.error(
@@ -281,17 +296,30 @@ def _command(
         return {"records": service.history(principal, args.project_id, args.drive_id, args.item_id)}
     dry_run = bool(getattr(args, "dry_run", False))
     if command == "propose":
-        if args.item_id is not None:
-            proposed = (
-                None
-                if args.proposed_class is None
-                else Proposed(
-                    association_class=AssociationClass(args.proposed_class),
-                    authority=Authority(args.proposed_authority),
-                    authority_qualifier=args.proposed_qualifier,
-                    authority_scope=scope_of(args.proposed_scope),
-                )
+        proposed = (
+            None
+            if args.proposed_class is None
+            else Proposed(
+                association_class=AssociationClass(args.proposed_class),
+                authority=Authority(args.proposed_authority),
+                authority_qualifier=args.proposed_qualifier,
+                authority_scope=scope_of(args.proposed_scope),
             )
+        )
+        if args.path_prefix is not None:
+            # Owner decision D1: a path prefix only proposes, per document.
+            return service.propose_by_prefix(
+                principal,
+                args.project_id,
+                drive_id=args.drive_id,
+                path_prefix=args.path_prefix,
+                reviewer_id=args.reviewer,
+                proposed=proposed,
+                note=args.note,
+                dry_run=dry_run,
+                max_items=args.max_items,
+            ).document()
+        if args.item_id is not None:
             return service.propose_reviewed(
                 principal,
                 args.project_id,

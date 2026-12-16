@@ -87,6 +87,7 @@ __all__ = [
     "check_current_version",
     "gather_project_evidence",
     "item_readable",
+    "located_passage_areas",
     "pdi_query_text",
     "semantic_passage_answer",
 ]
@@ -533,6 +534,9 @@ class VersionCheck:
     authority_scope: tuple[str, ...] = ()
     contextual_authority: str | None = None
     passage_areas: tuple[str, ...] | None = None
+    #: Corrective cycle 2 (RR-1): the areas the cited passage names only by an
+    #: ambiguous term (they count against the scope, never for it).
+    passage_possible_areas: tuple[str, ...] = ()
 
     def contextual_for(
         self, query: str | None, context: str | None
@@ -542,11 +546,30 @@ class VersionCheck:
         if self.authority is None:
             return None, {"rule": "unscoped"}
         passage = (
-            None if self.passage_areas is None else ScopeResolution(frozenset(self.passage_areas))
+            None
+            if self.passage_areas is None
+            else ScopeResolution(
+                frozenset(self.passage_areas), possible=frozenset(self.passage_possible_areas)
+            )
         )
         return contextual(
             self.authority, self.authority_scope, request_scope(query, context), passage
         )
+
+
+def located_passage_areas(
+    passage: Mapping[str, object],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """A served passage's areas and possible areas, from its contextual basis
+    (corrective cycle 2, RR-1: the possible ones count against a scope)."""
+    located = passage.get("association")
+    basis = located.get("contextual_basis") if isinstance(located, Mapping) else None
+    listed = basis.get("passage_areas") if isinstance(basis, Mapping) else None
+    maybe = basis.get("passage_possible_areas") if isinstance(basis, Mapping) else None
+    areas = tuple(
+        str(area) for area in (listed if isinstance(listed, list) else []) if area != UNKNOWN
+    )
+    return areas, tuple(str(area) for area in (maybe if isinstance(maybe, list) else []))
 
 
 def check_current_version(
@@ -599,17 +622,11 @@ def check_current_version(
     block: Mapping[str, object] = association if isinstance(association, Mapping) else {}
     scope = block.get("authority_scope")
     areas: tuple[str, ...] | None = None
+    possible: tuple[str, ...] = ()
     if locator is not None:
         for passage in _list(found.get("passages")):
             if passage.get("locator") == locator and passage.get("source_etag") == source_etag:
-                located = passage.get("association")
-                basis = located.get("contextual_basis") if isinstance(located, Mapping) else None
-                listed = basis.get("passage_areas") if isinstance(basis, Mapping) else None
-                areas = tuple(
-                    str(area)
-                    for area in (listed if isinstance(listed, list) else [])
-                    if area != UNKNOWN
-                )
+                areas, possible = located_passage_areas(passage)
                 break
     return VersionCheck(
         current=True,
@@ -624,6 +641,7 @@ def check_current_version(
         authority_scope=tuple(str(area) for area in scope) if isinstance(scope, list) else (),
         contextual_authority=_str(block.get("contextual_authority")),
         passage_areas=areas,
+        passage_possible_areas=possible,
     )
 
 

@@ -50,6 +50,7 @@ from my_pa.domain.project_documents.benchmark import (
     IF_SERVED_MUST_BE,
     MODES,
     MUST_NOT_BE_CONTROLLING,
+    NOT_CONTROLLING,
     REFERENCE,
     REFERENCE_CLASSES,
     SUBJECT,
@@ -172,7 +173,8 @@ class RunExtras:
     #: Per assertion name: (checked, failed), one per served hit it applied to.
     assertions: Mapping[str, tuple[int, int]]
     #: `pass`, `fail`, `not_evaluable`, `required_not_evaluable` and
-    #: `required_unevaluated` (a required assertion whose document was never served).
+    #: `required_unevaluated` (a required assertion whose document was never served),
+    #: `not_served` (a `not_controlling` assertion on a document never served).
     context_authority: Mapping[str, int]
     no_answer: bool
     ranking_digest: str | None
@@ -299,6 +301,7 @@ def score_run_v21(
         "not_evaluable": 0,
         "required_not_evaluable": 0,
         "required_unevaluated": 0,
+        "not_served": 0,
     }
     observed: set[Doc] = set()
     for hit in (*seen.hits, *seen.references):
@@ -326,8 +329,15 @@ def score_run_v21(
             leaked.add(doc)
     # WP-PDI-18 corrective cycle 1 (B-4): a required context assertion whose
     # document this run never served was not evaluated, which is never a pass.
+    # Corrective cycle 2: a `not_controlling` assertion is satisfied by a
+    # document that is never served (it cannot be presented as controlling):
+    # counted `not_served`, never a disqualifier.
     for doc, a in associations.items():
-        if a.context_authority is not None and a.context_authority_required and doc not in observed:
+        if a.context_authority is None or doc in observed:
+            continue
+        if a.context_authority == NOT_CONTROLLING:
+            context["not_served"] += 1
+        elif a.context_authority_required:
             context["not_evaluable"] += 1
             context["required_unevaluated"] += 1
     if leaked:
@@ -543,7 +553,14 @@ def _assertion_totals(extras: Sequence[RunExtras]) -> dict[str, dict[str, int]]:
 
 
 def _context_totals(extras: Sequence[RunExtras]) -> dict[str, int]:
-    keys = ("pass", "fail", "not_evaluable", "required_not_evaluable", "required_unevaluated")
+    keys = (
+        "pass",
+        "fail",
+        "not_evaluable",
+        "required_not_evaluable",
+        "required_unevaluated",
+        "not_served",
+    )
     return {k: sum(x.context_authority[k] for x in extras) for k in keys}
 
 

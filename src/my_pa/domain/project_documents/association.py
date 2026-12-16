@@ -145,6 +145,7 @@ __all__ = [
     "heads",
     "load_import",
     "path_matches",
+    "path_rule_excludes",
     "propose",
     "rank",
     "record_id_for",
@@ -674,6 +675,22 @@ def _validate_evidence(evidence: Sequence[Evidence]) -> None:
                 raise AssociationError("evidence_measurement")
             if entry.coverage < entry.threshold or not _CODE.match(entry.method):
                 raise AssociationError("evidence_measurement")
+
+
+def path_rule_excludes(
+    association_class: AssociationClass | None, authority: Authority | None
+) -> bool:
+    """WP-PDI-18 corrective cycle 2 (owner decision D1): whether a path rule with
+    this class and authority would hide or downgrade the documents under it (a
+    class that is not subject evidence, or an authority below `supporting`).
+    No new such rule is accepted (`path_rule_exclusion_refused`); one already
+    stored stays readable and is reported by `status`."""
+    if association_class is None:
+        return False  # a revocation
+    return association_class not in SUBJECT_CLASSES or authority in (
+        Authority.REFERENCE_ONLY,
+        Authority.NONE,
+    )
 
 
 def heads(records: Iterable[AssociationRecord]) -> list[AssociationRecord]:

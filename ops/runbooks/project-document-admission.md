@@ -1862,7 +1862,11 @@ amend a v2.1 key.
    authority leakage (a reference used as subject evidence or presented as
    controlling, named by the key or not) is `authority_leakage`.
    `context_authority_not_evaluable` holds until WP-PDI-18 exposes contextual
-   authority.
+   authority. A required context assertion whose document no run served is
+   `context_authority_unevaluated` (unqualified; `required_unevaluated`),
+   except `expect: not_controlling`, which a document never served satisfies:
+   it is counted `not_served` and never disqualifies (WP-PDI-18 corrective
+   cycles 1 and 2).
 5. **Compare.** `--compare` adds `cohorts` (`inherited_unchanged`, the only
    cohort comparable with run 1; `amended`; `owner_requalified`; `added`;
    `added_mode`), certified `denominators` and `a_original` (run 1's gates and
@@ -1916,6 +1920,21 @@ project, be a legitimate reference to one, or be unrelated. WP-PDI-14 adds a
 My PA native layer of versioned decisions over the unchanged INDEX (the PDI-PUB
 INDEX and ENRICHMENT contracts are frozen). Nothing is excluded by folder,
 file name or code constant: a path rule is a recorded decision (data).
+
+**No folder-level exclusion** (WP-PDI-18 corrective cycle 2, owner decision
+D1, 2026-12-15). A new path rule that would hide or downgrade the documents
+under it is refused (`path_rule_exclusion_refused`), from `decide` and from a
+decisions file alike: a class that is not subject evidence (`related`,
+`external_reference`, `unresolved`, `unrelated`) or an authority below
+`supporting`. A prefix may only *propose*: `propose --drive-id D --path-prefix
+P --reviewer R [--proposed-class C --proposed-authority A …]` appends one
+`unresolved` proposal per undecided current document under the prefix (the
+prefix as its `path` basis), which the owner decides document by document; no
+path rule is written and serving is unchanged. A path rule stored before D1
+stays readable and served (production had none on 2026-12-15: 17 live
+records, all item-scoped); `status.path_rules` reports `live`,
+`live_exclusions` (record ids) and the warning `path_rule_exclusions_live`
+until each is revoked (`revoke --scope path_rule …`, never refused).
 
 ### The record
 
@@ -2274,28 +2293,46 @@ unambiguous phrases); `estimate(s)`, `allowance(s)` (cost); `column(s)`,
 `pile(s)` (structural); `utilities` (civil); `agreement`, `claim(s)`, `bond(s)`
 (contract). Every phrase, and every other single word, is unambiguous.
 
+An ambiguous term never widens (corrective cycle 2, RR-1). Alone it names a
+*possible* area (`possible_areas` in `request_scope` and
+`request_possible_areas` / `passage_possible_areas` in `contextual_basis`):
+
+- possible areas count against a scope, never for it: every named *and* every
+  possible area of the request must lie inside the scope, so `dewatering
+  schedule`, `dewatering inspection` or `groundwater variance` against a
+  dewatering-scoped record are `request_partly_out_of_scope`;
+- a query of ambiguous terms only (`schedule`, `inspection`) is `unknown`
+  (capped) and never falls back to the meeting title or context purpose;
+- a passage that names or possibly names any area must name an in-scope area
+  by an unambiguous cue: `Schedule of inspections and delays` cited for a
+  dewatering question is `passage_out_of_scope`.
+
+A possible area inside the scope narrows nothing (`dewatering settlement`
+against a scope holding soil stays in scope).
+
 ### Resolution (deterministic, no model)
 
 - Request scope: the areas named by the query's own words (each area has a
   fixed list of generic construction cue words and phrases; the longest phrase
   claims its words first, so `schedule of values` is `cost_budget`, not also
-  `schedule`). When the query names none, the meeting title (meeting prep) or
-  the context purpose (context.prepare, `ContextQuery.context`) is the
-  fallback; it is never added to a query that names an area. Neither:
-  `unknown`.
+  `schedule`). When the query names no area, not even possibly (an ambiguous
+  term), the meeting title (meeting prep) or the context purpose
+  (context.prepare, `ContextQuery.context`) is the fallback; it is never added
+  to a query that names an area. Neither: `unknown`.
 - Passage scope: the passage's own words, else its document's role
   (`infer_role` of the name and path: permit, schedule, change order,
   contract, leveling, bid, proposal map to areas).
 - Every answer's `association_policy.request_scope` records `{vocabulary,
-  areas, basis}`, the basis being each matched cue as `{source: query |
+  areas, possible_areas, basis}`, the basis being each matched cue as `{source: query |
   context | passage_terms | document_role, cue, area}`.
 
 ### The contextual authority (one rule, never widening)
 
 - No scope: `contextual_authority` = the stored authority (`rule: unscoped`).
-- Every requested area lies inside `authority_scope` (a subset, not merely an
-  overlap; corrective cycle 1), and the cited passage's own areas (when it
-  names any) intersect it: the stored authority (`request_in_scope`).
+- Every requested area, named or possible, lies inside `authority_scope` (a
+  subset, not merely an overlap; corrective cycles 1 and 2), and the cited
+  passage, when it names or possibly names any area, names an in-scope area by
+  an unambiguous cue: the stored authority (`request_in_scope`).
 - Otherwise capped at `supporting`: `request_out_of_scope` (no requested area
   inside), `request_partly_out_of_scope` (some inside, some not: a
   `dewatering permit` question against a dewatering-scoped report, or a
@@ -2319,14 +2356,29 @@ every mode, family, related, changes, context evidence, meeting prep):
 - `authority_scope`: the list, or `null` for an unscoped decision or the
   default;
 - `contextual_authority`: as above;
-- `contextual_basis`: `{rule, vocabulary, request_areas, passage_areas,
+- `contextual_basis`: `{rule, vocabulary, request_areas,
+  request_possible_areas, passage_areas, passage_possible_areas,
   matched_areas}`, or `{rule: unscoped}`;
-- `stored_authority` (corrective cycle 1): the decision's own authority. The
-  block's `authority` is now the authority served for this request (equal to
-  `contextual_authority`); the two differ from `stored_authority` only for a
-  scoped record outside its scope. MCP payload schemas are unchanged (the v1
-  payload digests cover inputs); a client that read `authority` as the stored
-  value reads `stored_authority`.
+- `stored_authority` (corrective cycle 1): the decision's own authority.
+
+#### Reading `authority` and `stored_authority` (for every client)
+
+Owner decision D2 (2026-12-15) keeps these semantics; every MCP client and
+consumer reads them so:
+
+| Field | Meaning | Use it to |
+|---|---|---|
+| `authority` | the authority served *for this request*: equal to `contextual_authority` | decide whether to treat the document as controlling for the question asked |
+| `contextual_authority` | the same value, with its reason in `contextual_basis` | explain why |
+| `stored_authority` | the owner's or operator's recorded ruling, whatever the request | show or audit the ruling; never to present the document as controlling |
+
+They differ only for a scoped record (`authority_scope` not null) outside its
+scope, where `authority` is at most `supporting` and `stored_authority` may be
+`controlling`. A context evidence entry's `controlling` and a prep run's
+`controlling` follow `authority`. Before WP-PDI-18 corrective cycle 1 the
+block had no `stored_authority`, and `authority` was the stored ruling; a
+block without `stored_authority` is read that way. MCP input schemas did not
+change (the v1 payload digests are unchanged); only output values did.
 
 Also: `association_policy.request_scope`; `ranking.authority_scope` (the
 vocabulary version, inside the ranking pin); context evidence entries'
@@ -2409,7 +2461,11 @@ All writes take `--dry-run` or `--expected-database`.
    accepted proposal is refused (`proposal_not_open`); change an accepted
    decision with a plain `decide` of the same target. A decision (or a v2
    file entry) naming a proposal about another item or version is refused
-   (`proposal_target_mismatch`). Target: the proposal's version, or
+   (`proposal_target_mismatch`). A decisions-file entry naming a
+   `proposal_id` follows the same rules (corrective cycle 2): the proposal
+   must be open (`proposal_not_open`) and the decision must be its suggestion
+   or narrow only its scope (`proposal_override_conflict`); an identical
+   re-import stays `unchanged`. Target: the proposal's version, or
    `--scope item`.
 3. `history --project-id P --drive-id D --item-id I`: the full chain, each
    record with `superseded_by` and, for a proposal, `accepted_by`.
@@ -2448,12 +2504,16 @@ controlling decision: an unscoped `controlling` is controlling for every
 question, which is wider than any scope.
 
 Before redeploying a release older than WP-PDI-18 (it ignores
-`authority_scope`, so every scoped controlling record would be served as
-controlling for every question):
+`authority_scope`, so every scoped record granting `controlling` would be
+served as controlling for every question):
 
-1. List the checklist: `status --project-id P`; `scopes.warnings` holds
-   `scoped_controlling_records_widen_on_rollback` and
-   `scopes.scoped_controlling_records` lists each record.
+1. List the checklist: `status --project-id P` for every project;
+   `scopes.warnings` holds `scoped_controlling_records_widen_on_rollback` and
+   `scopes.scoped_controlling_records` lists each record (with its
+   `project_id`): the project's own scoped controlling records, its scoped
+   records whose `other_projects` grant another project `controlling`, and
+   other projects' scoped records granting *this* project `controlling`
+   (corrective cycle 2). Supersede each in its own project.
 2. Supersede each one to `supporting`, at the same target and decider
    (dry-run first, then `--expected-database NAME`):
 
@@ -2465,7 +2525,8 @@ controlling for every question):
    ```
 
    (`SCOPE`, `D`, `I`, `E` and `DECIDED_BY` as listed; `CLASS` the record's
-   class; a `multi_project` record restates its `--other-project` list.)
+   class; a `multi_project` record restates its `--other-project` list with
+   every `controlling` grant lowered to `supporting`.)
 3. Re-run `status`: `scopes.scoped_controlling_records` is empty and
    `scopes.warnings` is `[]`. Only then redeploy the older release.
 

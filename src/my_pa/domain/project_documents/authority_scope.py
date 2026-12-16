@@ -359,10 +359,22 @@ class ScopeResolution:
 
     areas: frozenset[str]
     basis: tuple[Cue, ...] = ()
+    #: Corrective cycle 2 (RR-1): areas only an ambiguous term names (no
+    #: unambiguous cue of the same area in the same text). Never evidence of an
+    #: area, always a possible one: the out-of-scope checks count them.
+    possible: frozenset[str] = frozenset()
 
     @property
     def unknown(self) -> bool:
         return not self.areas
+
+    @property
+    def mentions(self) -> bool:
+        """Whether the text names or possibly names any area."""
+        return bool(self.areas or self.possible)
+
+    def possible_listed(self) -> list[str]:
+        return [area for area in SCOPE_AREAS if area in self.possible]
 
     def listed(self) -> list[str]:
         """The areas in canonical order, or `[unknown]`."""
@@ -372,6 +384,7 @@ class ScopeResolution:
         return {
             "vocabulary": SCOPE_VOCABULARY_VERSION,
             "areas": self.listed(),
+            "possible_areas": self.possible_listed(),
             "basis": [cue.document() for cue in self.basis],
         }
 
@@ -380,7 +393,7 @@ class ScopeResolution:
 NOTHING: Final = ScopeResolution(frozenset())
 
 
-def _cues(tokens: Sequence[str], source: str) -> list[Cue]:
+def _cues(tokens: Sequence[str], source: str) -> tuple[list[Cue], frozenset[str]]:
     """Every area a cue names, longest cue first: words a longer cue spans name
     only that cue's areas ("schedule of values" is cost, not also schedule); one
     span may name several areas ("groundwater")."""
@@ -396,30 +409,39 @@ def _cues(tokens: Sequence[str], source: str) -> list[Cue]:
                     matches.append((-width, at, order, area, cue))
     claimed: dict[int, tuple[int, int]] = {}
     named: dict[str, Cue] = {}
+    maybe: set[str] = set()
     for negative, at, _, area, cue in sorted(matches):
         span = (at, -negative)
         if any(claimed.get(spot, span) != span for spot in range(at, at - negative)):
             continue
         for spot in range(at, at - negative):
             claimed[spot] = span
-        # An ambiguous term claims its words but names nothing by itself.
-        if cue not in AMBIGUOUS_TERMS:
+        # An ambiguous term claims its words but names its area only as a
+        # possibility (corrective cycle 2, RR-1): never as evidence.
+        if cue in AMBIGUOUS_TERMS:
+            maybe.add(area)
+        else:
             named.setdefault(area, Cue(source, " ".join(cue), area))
-    return [named[area] for area in SCOPE_AREAS if area in named]
+    cues = [named[area] for area in SCOPE_AREAS if area in named]
+    return cues, frozenset(maybe - set(named))
 
 
 def scope_areas(text: str | None, source: str) -> ScopeResolution:
     """The areas `text` names (each area once, by its first listed cue)."""
     if not text:
         return NOTHING
-    cues = _cues(tokens_of(text), source)
-    return ScopeResolution(frozenset(cue.area for cue in cues), tuple(cues))
+    cues, possible = _cues(tokens_of(text), source)
+    return ScopeResolution(frozenset(cue.area for cue in cues), tuple(cues), possible)
 
 
 def request_scope(query: str | None, context: str | None = None) -> ScopeResolution:
-    """The request's areas: the query's, else the context's (a fallback only)."""
+    """The request's areas: the query's, else the context's (a fallback only).
+
+    A query that names an area only through ambiguous terms is `unknown`
+    (capped) and never falls back to the context (corrective cycle 2, RR-1).
+    """
     asked = scope_areas(query, "query")
-    if not asked.unknown:
+    if asked.mentions:
         return asked
     return scope_areas(context, "context")
 
@@ -431,7 +453,8 @@ def passage_scope(text: str | None, *, name: str | None, path: str | None) -> Sc
     cues = list(own.basis)
     for area in ROLE_AREAS.get(role, ()):
         cues.append(Cue("document_role", role, area))
-    return ScopeResolution(frozenset(cue.area for cue in cues), tuple(cues))
+    areas = frozenset(cue.area for cue in cues)
+    return ScopeResolution(areas, tuple(cues), own.possible - areas)
 
 
 def normalized_scope(values: Iterable[str]) -> tuple[str, ...]:
@@ -473,9 +496,12 @@ def contextual(
         rule = _UNKNOWN_REQUEST
     elif not asked.areas & scoped:
         rule = _OUT_OF_SCOPE
-    elif not asked.areas <= scoped:
+    elif not (asked.areas | asked.possible) <= scoped:
+        # Every named and every possible area must lie inside the scope.
         rule = _PARTLY_OUT
-    elif passage is not None and passage.areas and not passage.areas & scoped:
+    elif passage is not None and passage.mentions and not passage.areas & scoped:
+        # A passage about anything must certify an in-scope area by an
+        # unambiguous cue; a possible area never certifies one.
         rule = _PASSAGE_OUT
     else:
         rule = _IN_SCOPE
@@ -483,7 +509,9 @@ def contextual(
         "rule": rule,
         "vocabulary": SCOPE_VOCABULARY_VERSION,
         "request_areas": asked.listed(),
+        "request_possible_areas": asked.possible_listed(),
         "passage_areas": None if passage is None else passage.listed(),
+        "passage_possible_areas": None if passage is None else passage.possible_listed(),
         "matched_areas": [area for area in SCOPE_AREAS if area in asked.areas & scoped],
     }
     return (authority if rule == _IN_SCOPE else _capped(authority)), basis

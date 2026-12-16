@@ -313,7 +313,15 @@ def test_a_v1_key_still_yields_the_byte_identical_v1_report(scene: Scene) -> Non
     placeholders of their kind; everything else, including sizes, is the same bytes.
     WP-PDI-16 regenerated the golden once: the additive passage-hit fields (`role`,
     `revision_state`, `ranking`, ...) change only `response_chars` and `tokens`;
-    every other byte (recall, gates, verdicts) is the WP-PDI-14 base's.
+    every other byte (recall, gates, verdicts) is the WP-PDI-14 base's. WP-PDI-18
+    regenerated both goldens once more for the same reason (each association block's
+    `authority_scope`, `contextual_authority` and `contextual_basis`, and the policy
+    block's `request_scope`): again only `response_chars` and `tokens` moved. Its
+    corrective cycle 1 regenerated them a third time (each block's
+    `stored_authority`): again only `response_chars` and `tokens` moved. Its
+    corrective cycle 2 regenerated them a fourth time (`possible_areas` in the
+    request scope and the possible areas in each contextual basis): again only
+    `response_chars` and `tokens` moved.
     """
     _corpus(scene)
     key = load_key(EXPECTATIONS.read_bytes())

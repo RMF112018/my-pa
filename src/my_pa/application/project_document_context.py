@@ -54,6 +54,12 @@ from my_pa.application.project_document_reads import (
     RelatedRequest,
     SearchRequest,
 )
+from my_pa.domain.project_documents.authority_scope import (
+    UNKNOWN,
+    ScopeResolution,
+    contextual,
+    request_scope,
+)
 from my_pa.domain.project_documents.context_evidence import (
     MAX_CHANGES,
     MAX_CONTEXT_QUERIES,
@@ -81,6 +87,7 @@ __all__ = [
     "check_current_version",
     "gather_project_evidence",
     "item_readable",
+    "located_passage_areas",
     "pdi_query_text",
     "semantic_passage_answer",
 ]
@@ -129,10 +136,16 @@ class PdiAccess:
 
 @dataclass(frozen=True, slots=True)
 class ContextQuery:
-    """One query text and its id (a prep topic id, or `q1` for a single query)."""
+    """One query text and its id (a prep topic id, or `q1` for a single query).
+
+    WP-PDI-18: `context` is the request's context text (the meeting's title for a
+    prep topic): the request scope falls back to it only when the query names no
+    subject area (`authority_scope.request_scope`).
+    """
 
     query_id: str
     text: str
+    context: str | None = None
 
 
 #: Builds the reads for one query: `(vector key, parsed query text)`. The vector
@@ -244,9 +257,13 @@ def gather_project_evidence(
                     mode=mode.value,
                     excerpt_chars=budget.excerpt_chars,
                     limit=max(1, budget.passages),
+                    scope_context=query.context,
                 )
                 search_request = SearchRequest.build(
-                    project_id=project_id, query=text, limit=max(1, budget.metadata)
+                    project_id=project_id,
+                    query=text,
+                    limit=max(1, budget.metadata),
+                    scope_context=query.context,
                 )
             except InvalidRequestError:
                 row["refused"] = True
@@ -509,6 +526,50 @@ class VersionCheck:
     authority: str | None = None
     #: `subject` or `reference` (`Effective.document()["evidence_role"]`).
     evidence_role: str | None = None
+    #: WP-PDI-18: the deciding record's scope (`()`: unscoped), the contextual
+    #: authority as served by the read (no request text: `unknown`, so a scoped
+    #: record is capped), and the cited passage's own areas (`None`: no locator).
+    #: `prep.run.submit` re-judges the contextual authority with each cited
+    #: item's own text (`contextual_for`).
+    authority_scope: tuple[str, ...] = ()
+    contextual_authority: str | None = None
+    passage_areas: tuple[str, ...] | None = None
+    #: Corrective cycle 2 (RR-1): the areas the cited passage names only by an
+    #: ambiguous term (they count against the scope, never for it).
+    passage_possible_areas: tuple[str, ...] = ()
+
+    def contextual_for(
+        self, query: str | None, context: str | None
+    ) -> tuple[str | None, dict[str, object]]:
+        """The contextual authority of this version for one request (`query`, its
+        `context`), with the cited passage's areas: `authority_scope.contextual`."""
+        if self.authority is None:
+            return None, {"rule": "unscoped"}
+        passage = (
+            None
+            if self.passage_areas is None
+            else ScopeResolution(
+                frozenset(self.passage_areas), possible=frozenset(self.passage_possible_areas)
+            )
+        )
+        return contextual(
+            self.authority, self.authority_scope, request_scope(query, context), passage
+        )
+
+
+def located_passage_areas(
+    passage: Mapping[str, object],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """A served passage's areas and possible areas, from its contextual basis
+    (corrective cycle 2, RR-1: the possible ones count against a scope)."""
+    located = passage.get("association")
+    basis = located.get("contextual_basis") if isinstance(located, Mapping) else None
+    listed = basis.get("passage_areas") if isinstance(basis, Mapping) else None
+    maybe = basis.get("passage_possible_areas") if isinstance(basis, Mapping) else None
+    areas = tuple(
+        str(area) for area in (listed if isinstance(listed, list) else []) if area != UNKNOWN
+    )
+    return areas, tuple(str(area) for area in (maybe if isinstance(maybe, list) else []))
 
 
 def check_current_version(
@@ -559,13 +620,28 @@ def check_current_version(
     citation = item.get("citation") if isinstance(item, Mapping) else None
     association = item.get("association") if isinstance(item, Mapping) else None
     block: Mapping[str, object] = association if isinstance(association, Mapping) else {}
+    scope = block.get("authority_scope")
+    areas: tuple[str, ...] | None = None
+    possible: tuple[str, ...] = ()
+    if locator is not None:
+        for passage in _list(found.get("passages")):
+            if passage.get("locator") == locator and passage.get("source_etag") == source_etag:
+                areas, possible = located_passage_areas(passage)
+                break
     return VersionCheck(
         current=True,
         reason=None,
         citation=_str(citation),
         association_class=_str(block.get("association_class")),
-        authority=_str(block.get("authority")),
+        # The decision's own authority, re-judged per request by
+        # `contextual_for` (a block before corrective cycle 1 has no
+        # `stored_authority`; its `authority` was the stored one).
+        authority=_str(block.get("stored_authority")) or _str(block.get("authority")),
         evidence_role=_str(block.get("evidence_role")),
+        authority_scope=tuple(str(area) for area in scope) if isinstance(scope, list) else (),
+        contextual_authority=_str(block.get("contextual_authority")),
+        passage_areas=areas,
+        passage_possible_areas=possible,
     )
 
 

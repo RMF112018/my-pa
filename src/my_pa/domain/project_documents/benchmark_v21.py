@@ -50,6 +50,7 @@ from my_pa.domain.project_documents.benchmark import (
     IF_SERVED_MUST_BE,
     MODES,
     MUST_NOT_BE_CONTROLLING,
+    NOT_CONTROLLING,
     REFERENCE,
     REFERENCE_CLASSES,
     SUBJECT,
@@ -125,13 +126,15 @@ def ranking_digest(described: Mapping[str, object]) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:32]
 
 
-def association_digest(records: Sequence[tuple[str, str | None]]) -> str:
-    """The digest of a project's live association heads `(record_id, supersedes)`.
+def association_digest(records: Sequence[tuple[str | None, ...]]) -> str:
+    """The digest of a project's live association heads `(record_id, supersedes,
+    *authority_scope)` (WP-PDI-18: the scope areas follow; an unscoped head is the
+    WP-PDI-17 pair, so its digest is unchanged).
 
     Records are append-only: a decision, a supersession or a revocation adds a
     record, so any change to what applies changes this digest.
     """
-    encoded = json.dumps(sorted(records, key=lambda r: (r[0], r[1] or "")))
+    encoded = json.dumps(sorted(records, key=lambda r: (r[0] or "", r[1] or "")))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
@@ -169,7 +172,9 @@ class RunExtras:
     leaked: frozenset[Doc]
     #: Per assertion name: (checked, failed), one per served hit it applied to.
     assertions: Mapping[str, tuple[int, int]]
-    #: `pass`, `fail`, `not_evaluable` and `required_not_evaluable` counts.
+    #: `pass`, `fail`, `not_evaluable`, `required_not_evaluable` and
+    #: `required_unevaluated` (a required assertion whose document was never served),
+    #: `not_served` (a `not_controlling` assertion on a document never served).
     context_authority: Mapping[str, int]
     no_answer: bool
     ranking_digest: str | None
@@ -290,7 +295,15 @@ def score_run_v21(
     served_nc: set[Doc] = set()
     leaked: set[Doc] = set()
     checks: dict[str, list[int]] = {name: [0, 0] for name in ASSERTIONS}
-    context = {"pass": 0, "fail": 0, "not_evaluable": 0, "required_not_evaluable": 0}
+    context = {
+        "pass": 0,
+        "fail": 0,
+        "not_evaluable": 0,
+        "required_not_evaluable": 0,
+        "required_unevaluated": 0,
+        "not_served": 0,
+    }
+    observed: set[Doc] = set()
     for hit in (*seen.hits, *seen.references):
         doc = (hit.drive_id, hit.item_id)
         found = associations.get(doc)
@@ -301,6 +314,7 @@ def score_run_v21(
                 checks[name][1] += name in failed
             outcome = context_authority_outcome(hit, found)
             if outcome is not None:
+                observed.add(doc)
                 context[outcome] += 1
                 if outcome == "not_evaluable" and found.context_authority_required:
                     context["required_not_evaluable"] += 1
@@ -313,6 +327,19 @@ def score_run_v21(
         contextual = found is not None and context_authority_outcome(hit, found) == "fail"
         if _claims_control(hit) or subject_use or contextual:
             leaked.add(doc)
+    # WP-PDI-18 corrective cycle 1 (B-4): a required context assertion whose
+    # document this run never served was not evaluated, which is never a pass.
+    # Corrective cycle 2: a `not_controlling` assertion is satisfied by a
+    # document that is never served (it cannot be presented as controlling):
+    # counted `not_served`, never a disqualifier.
+    for doc, a in associations.items():
+        if a.context_authority is None or doc in observed:
+            continue
+        if a.context_authority == NOT_CONTROLLING:
+            context["not_served"] += 1
+        elif a.context_authority_required:
+            context["not_evaluable"] += 1
+            context["required_unevaluated"] += 1
     if leaked:
         # Corrective cycle 1 (H01/H07): a non-controlling document (a reference class,
         # named by the key or not) used as subject evidence or presented as controlling
@@ -450,6 +477,9 @@ def qualify(
     blind = sum(x.context_authority["required_not_evaluable"] for _, x in scored)
     if blind:
         reasons.append("context_authority_not_evaluable")
+    unserved = sum(x.context_authority["required_unevaluated"] for _, x in scored)
+    if unserved:
+        reasons.append("context_authority_unevaluated")
     return {
         "qualified": not reasons,
         "reasons": reasons,
@@ -523,7 +553,14 @@ def _assertion_totals(extras: Sequence[RunExtras]) -> dict[str, dict[str, int]]:
 
 
 def _context_totals(extras: Sequence[RunExtras]) -> dict[str, int]:
-    keys = ("pass", "fail", "not_evaluable", "required_not_evaluable")
+    keys = (
+        "pass",
+        "fail",
+        "not_evaluable",
+        "required_not_evaluable",
+        "required_unevaluated",
+        "not_served",
+    )
     return {k: sum(x.context_authority[k] for x in extras) for k in keys}
 
 

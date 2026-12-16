@@ -28820,6 +28820,12 @@ project_document_associations = Table(
     Column("decided_at", DateTime(timezone=True), nullable=False),
     Column("supersedes", Text),
     Column("recorded_at", DateTime(timezone=True), nullable=False),
+    # WP-PDI-18 (b7d41e9c2a58): scoped authority and the adjudication workflow.
+    Column("authority_scope", ARRAY(Text)),
+    Column("scope_note", Text),
+    Column("proposal_id", Text),
+    Column("evidence", JSONB, nullable=False, server_default=text("'[]'::jsonb")),
+    Column("proposed", JSONB),
     PrimaryKeyConstraint(
         "principal_id", "project_id", "record_id", name="project_document_associations_pkey"
     ),

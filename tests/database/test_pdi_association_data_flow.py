@@ -603,3 +603,110 @@ def test_a_hidden_pool_hit_never_joins_a_revision_family(
         hidden = judged[(scene.project_id, TEAM, "V-2", "vk-V-2")]
     assert (visible.state.value, visible.superseded_by) == ("unknown", None), visible
     assert (hidden.state.value, hidden.source) == ("unknown", None), hidden
+
+
+# --- WP-PDI-18: a scoped controlling document out of its scope ------------------------------
+
+#: E-1 is the subject's controlling evidence *for site environmental and dewatering
+#: conditions only*; every query of `_surfaces` is about electrical work, a panel
+#: schedule, a generator or names no area at all.
+_E1_SCOPE: Final = ("site_environmental", "dewatering")
+
+
+def _served(answer: object, item: str) -> list[dict[str, Any]]:
+    """Every block serving `item` with an association: hits (`item_id`) and context
+    and prep entries (`ref.item_id`)."""
+    found: list[dict[str, Any]] = []
+
+    def walk(value: object) -> None:
+        if isinstance(value, dict):
+            ref = value.get("ref")
+            named = value.get("item_id") or (ref.get("item_id") if isinstance(ref, dict) else None)
+            if isinstance(value.get("association"), dict) and named == item:
+                found.append(value)
+            for entry in value.values():
+                walk(entry)
+        elif isinstance(value, list):
+            for entry in value:
+                walk(entry)
+
+    walk(answer)
+    return found
+
+
+def _e1_presented_as_controlling(answers: dict[str, object]) -> dict[str, list[str]]:
+    """Every surface that serves E-1 as controlling (block, context entry or check)."""
+    found: dict[str, list[str]] = {}
+    for name, answer in answers.items():
+        for document in _served(answer, "E-1"):
+            association = document["association"]
+            if association.get("contextual_authority", association["authority"]) == "controlling":
+                found.setdefault(name, []).append("block")
+            if association["authority"] == "controlling":  # the served authority
+                found.setdefault(name, []).append("served_authority")
+            if document.get("controlling") is True:
+                found.setdefault(name, []).append("context_entry")
+    return found
+
+
+def _with_e1_check(scene: Scene) -> dict[str, object]:
+    answers = _surfaces(scene)
+    with _reads(scene) as reads:
+        for locator in (None, "page:1"):
+            check = check_current_version(
+                reads,
+                project_id=scene.project_id,
+                drive_id=TEAM,
+                item_id="E-1",
+                source_etag="etag-e1",
+                locator=locator,
+            )
+            answers[f"check:E-1:{locator}"] = {
+                "item_id": "E-1",
+                # `VersionCheck.authority` is the decision's own (re-judged per
+                # request by `contextual_for`); what it serves is the contextual one.
+                "association": {
+                    "authority": check.contextual_authority,
+                    "stored_authority": check.authority,
+                    "contextual_authority": check.contextual_authority,
+                },
+            }
+    return answers
+
+
+def test_a_scoped_controlling_document_is_never_controlling_out_of_its_scope(
+    scene: Scene,
+) -> None:
+    """WP-PDI-18: the scope only narrows, on every surface. Unscoped, E-1 is served
+    as controlling (so the test can fail); scoped to site environmental and
+    dewatering, no surface serves it as controlling for these questions, and it is
+    still served (subject evidence, contextual authority `supporting`)."""
+    _corpus(scene)
+    _decide(scene, "E-1", A.PRIMARY, U.CONTROLLING)
+    before = _with_e1_check(scene)
+    serving = {name for name, answer in before.items() if _served(answer, "E-1")}
+    baseline = _e1_presented_as_controlling(before)
+    assert {"search:electrical", "gather", "prep", "read:E-1", "check:E-1:None"} <= set(baseline), (
+        sorted(baseline)
+    )
+    _decide(scene, "E-1", A.PRIMARY, U.CONTROLLING, authority_scope=_E1_SCOPE)
+    answers = _with_e1_check(scene)
+    assert _e1_presented_as_controlling(answers) == {}
+    # Still served on every surface it was (the scope only labels its authority).
+    assert {name for name, answer in answers.items() if _served(answer, "E-1")} == serving
+    served = [document for answer in answers.values() for document in _served(answer, "E-1")]
+    for document in served:
+        association = document["association"]
+        # Corrective cycle 1: `authority` is what is served; the decision is stored.
+        assert association["stored_authority"] == "controlling"
+        assert association["authority"] == association["contextual_authority"] == "supporting"
+    gathered: Any = answers["gather"]
+    assert "E-1" in {entry["ref"]["item_id"] for entry in gathered["evidence"]}
+    # Reference, unrelated and admission invariants hold with the scope present.
+    _decide(scene, "P-2", A.UNRELATED, U.NONE)
+    _decide(scene, "P-1", A.EXTERNAL_REFERENCE, U.REFERENCE_ONLY)
+    answers = _with_e1_check(scene)
+    assert {name: found for name, answer in answers.items() if (found := _leaks(answer))} == {}
+    assert _e1_presented_as_controlling(answers) == {}
+    for answer in answers.values():
+        _external_never_controlling(answer)

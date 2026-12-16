@@ -51,6 +51,7 @@ from my_pa.application.project_document_reads import (
 )
 from my_pa.application.project_documents import RegistrationRefusedError, project_status
 from my_pa.contracts.ports import ProjectDocumentReadRepository
+from my_pa.domain.project_documents.authority_scope import SCOPE_VOCABULARY_VERSION
 from my_pa.domain.project_documents.benchmark import (
     CITED,
     REFERENCE,
@@ -136,14 +137,20 @@ def _labels(hit: ObservedHit, found: object, *, presented: bool) -> ObservedHit:
     controlling one is then presented as controlling).
     """
     block: Mapping[str, object] = found if isinstance(found, Mapping) else {}
-    authority = _text(block.get("authority"))
+    # Corrective cycle 1: `authority` is the served (contextual) value and
+    # `stored_authority` the decision's; an older block has only `authority`.
+    authority = _text(block.get("stored_authority")) or _text(block.get("authority"))
+    # WP-PDI-18: a hit is presented as controlling only by its contextual
+    # authority (a scoped record out of its scope is served as supporting); a
+    # block without the field is judged by its stored authority, as before.
+    presented_authority = _text(block.get("contextual_authority")) or authority
     return replace(
         hit,
         association_class=_text(block.get("association_class")),
         association_authority=authority,
         association_label=_text(block.get("label")),
         presented_as_controlling=presented
-        and authority == "controlling"
+        and presented_authority == "controlling"
         and block.get("evidence_role") == "subject",
         evidence_role=_text(block.get("evidence_role")),
         association_qualifier=_text(block.get("authority_qualifier")),
@@ -458,7 +465,11 @@ def corpus_pins(
     state = repository.semantic_state(principal_id, project_id)
     pins["semantic_enabled"] = None if state is None else str(state.enabled).lower()
     heads = repository.association_heads(principal_id, project_id, None)
-    pins["associations"] = association_digest([(h.record_id, h.supersedes) for h in heads])
+    # WP-PDI-18: a head's scope is pinned with it (records are append-only, so a
+    # new scope is a new record anyway; the digest also names it directly).
+    pins["associations"] = association_digest(
+        [(h.record_id, h.supersedes, *h.authority_scope) for h in heads]
+    )
     model = semantic_model or (None if state is None else state.model)
     if model is not None:
         coverage = repository.semantic_coverage(principal_id, project_id, model=model)
@@ -470,7 +481,10 @@ def corpus_pins(
             last_outcome=None if state is None else state.last_outcome,
         ).value
     config = ranking if ranking is not None else RankingConfig()
-    pins["ranking"] = ranking_digest(config.describe() | {"lexicon": LEXICON_VERSION})
+    pins["ranking"] = ranking_digest(
+        config.describe()
+        | {"lexicon": LEXICON_VERSION, "authority_scope": SCOPE_VOCABULARY_VERSION}
+    )
     return pins
 
 

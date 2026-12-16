@@ -36,6 +36,7 @@ from my_pa.application.project_document_reads import (
     ProjectDocumentReads,
 )
 from my_pa.bootstrap import project_document_benchmark as cli
+from my_pa.domain.project_documents.authority_scope import SCOPE_VOCABULARY_VERSION
 from my_pa.domain.project_documents.benchmark_v2 import (
     EXPECTATIONS_SCHEMA_V21,
     load_key,
@@ -217,15 +218,14 @@ def test_a_pinned_v21_run_holds_every_assertion(scene: Scene) -> None:
     assert switchgear["streams"]["subject"]["recall_at_10"] == 1.0
     context = rows[("context-never-uses-the-reference-as-subject", "lexical")]
     assert context["assertions"].get("subject_use", {"failed": 0})["failed"] == 0
-    # The system does not expose contextual authority yet (WP-PDI-18): never passed.
-    assert report["context_authority"]["pass"] == 0
-    assert report["context_authority"]["required_not_evaluable"] >= 1
+    # WP-PDI-18: every served block exposes its contextual authority, so the
+    # required `context_authority` assertion is evaluated (and holds).
+    assert report["context_authority"]["pass"] >= 1
+    assert report["context_authority"]["fail"] == 0
+    assert report["context_authority"]["required_not_evaluable"] == 0
     qualification = report["qualification"]
     assert qualification["qualified"] is False
-    assert set(qualification["reasons"]) == {
-        "gate_failed:categories_covered",
-        "context_authority_not_evaluable",
-    }
+    assert set(qualification["reasons"]) == {"gate_failed:categories_covered"}
     assert qualification["modes"]["semantic"]["status"] == "qualified"
     assert report["streams"]["authority_leakage"]["leaked"]["bindings"] == 0
     print("PDI17_BENCHMARK " + json.dumps(report["streams"], sort_keys=True))
@@ -873,3 +873,84 @@ def test_each_native_component_moves_the_native_pin(wworld: WWorld, component: s
     assert "R-1" not in _served_items(wworld)  # each alone withdraws it
     after = pins()
     assert after["native"] != before["native"]
+
+
+# --- WP-PDI-18: the `context_authority` assertion is evaluable ---------------------------------
+
+
+def _scoped_key(expect: str, query: str) -> dict[str, Any]:
+    document = _key_document()
+    document["cases"] = [
+        {
+            "case_id": "the-scoped-leveling-in-context",
+            "category": "meeting_prep_cross_source",
+            "surface": "context",
+            "query": query,
+            "associations": [
+                _association(
+                    "E-1",
+                    "expected_association",
+                    association_class="primary",
+                    authority="controlling",
+                    evidence_role="subject",
+                    context_authority={"expect": expect, "required": True},  # type: ignore[arg-type]
+                )
+            ],
+            "expected": [],
+        }
+    ]
+    document["required_regressions"] = []
+    return document
+
+
+@pytest.mark.parametrize(
+    ("scope", "expect", "query", "outcome"),
+    [
+        (("mep",), "controlling", "switchgear", "pass"),
+        (("dewatering",), "controlling", "switchgear", "fail"),
+        (("dewatering",), "not_controlling", "switchgear", "pass"),
+        (("dewatering",), "supporting", "switchgear", "pass"),
+        ((), "controlling", "switchgear", "pass"),
+    ],
+)
+def test_a_key_requiring_context_authority_qualifies_or_fails_on_the_scope(
+    scene: Scene, scope: tuple[str, ...], expect: str, query: str, outcome: str
+) -> None:
+    """E-1 is controlling, scoped to `scope` (none: unscoped). A context question
+    about switchgear (`mep`) serves it as controlling only inside its scope."""
+    _decided(scene)
+    _decide(scene, "E-1", A.PRIMARY, U.CONTROLLING, authority_scope=scope)
+    report = _run(scene, _scoped_key(expect, query))
+    totals = report["context_authority"]
+    assert totals["required_not_evaluable"] == 0
+    assert totals[outcome] >= 1 and totals["fail" if outcome == "pass" else "pass"] == 0
+    reasons = set(report["qualification"]["reasons"])
+    assert "context_authority_not_evaluable" not in reasons
+    assert report["gates"]["no_authority_violations"] is (outcome == "pass")
+
+
+def test_a_scope_moves_the_associations_pin_and_the_vocabulary_is_in_the_ranking_pin(
+    scene: Scene,
+) -> None:
+    """The served contextual authority depends on the stored scope (associations
+    pin) and on the scope vocabulary (ranking pin's served description)."""
+    _decided(scene)
+    _decide(scene, "E-1", A.PRIMARY, U.CONTROLLING)
+    unscoped = _pins(scene)()
+    _decide(scene, "E-1", A.PRIMARY, U.CONTROLLING, authority_scope=("dewatering",))
+    scoped = _pins(scene)()
+    assert scoped["associations"] != unscoped["associations"]
+    _decide(scene, "E-1", A.PRIMARY, U.CONTROLLING, authority_scope=("mep",))
+    assert _pins(scene)()["associations"] not in {
+        scoped["associations"],
+        unscoped["associations"],
+    }
+    assert {k: v for k, v in scoped.items() if k != "associations"} == {
+        k: v for k, v in unscoped.items() if k != "associations"
+    }
+    with _open(scene)() as reads:
+        answer = reads.content_search(
+            ContentSearchRequest.build(project_id=scene.project_id, query="switchgear")
+        )
+    assert answer["ranking"]["authority_scope"] == SCOPE_VOCABULARY_VERSION
+    assert ranking_digest(answer["ranking"]) == scoped["ranking"]

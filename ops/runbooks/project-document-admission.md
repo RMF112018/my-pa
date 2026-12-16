@@ -1862,7 +1862,11 @@ amend a v2.1 key.
    authority leakage (a reference used as subject evidence or presented as
    controlling, named by the key or not) is `authority_leakage`.
    `context_authority_not_evaluable` holds until WP-PDI-18 exposes contextual
-   authority.
+   authority. A required context assertion whose document no run served is
+   `context_authority_unevaluated` (unqualified; `required_unevaluated`),
+   except `expect: not_controlling`, which a document never served satisfies:
+   it is counted `not_served` and never disqualifies (WP-PDI-18 corrective
+   cycles 1 and 2).
 5. **Compare.** `--compare` adds `cohorts` (`inherited_unchanged`, the only
    cohort comparable with run 1; `amended`; `owner_requalified`; `added`;
    `added_mode`), certified `denominators` and `a_original` (run 1's gates and
@@ -1917,6 +1921,27 @@ My PA native layer of versioned decisions over the unchanged INDEX (the PDI-PUB
 INDEX and ENRICHMENT contracts are frozen). Nothing is excluded by folder,
 file name or code constant: a path rule is a recorded decision (data).
 
+**No folder-level exclusion** (WP-PDI-18 corrective cycle 2, owner decision
+D1, 2026-12-15). A new path rule that would hide or downgrade the documents
+under it is refused (`path_rule_exclusion_refused`), from `decide` and from a
+decisions file alike: a class that is not subject evidence (`related`,
+`external_reference`, `unresolved`, `unrelated`) or an authority below
+`supporting`. Nor may a path rule grant `controlling`, directly or through
+`other_projects` (`path_rule_controlling_refused`, the Manager's D1
+clarification): a folder-wide controlling grant would also cover misfiled and
+later-added documents. A path rule may still set `primary` or `multi_project`
+at `supporting`; `controlling` comes only from a per-document (item or
+version) decision. A prefix may only *propose*: `propose --drive-id D --path-prefix
+P --reviewer R [--proposed-class C --proposed-authority A …]` appends one
+`unresolved` proposal per undecided current document under the prefix (the
+prefix as its `path` basis), which the owner decides document by document; no
+path rule is written and serving is unchanged. A path rule stored before D1
+stays readable and served (production had none on 2026-12-15: 17 live
+records, all item-scoped); `status.path_rules` reports `live`,
+`live_exclusions` and `live_controlling` (record ids) and the warnings
+`path_rule_exclusions_live` and `path_rule_controlling_live` until each is
+revoked (`revoke --scope path_rule …`, never refused).
+
 ### The record
 
 `knowledge.project_document_associations` (`9c4e2a7f1b3d`), append-only (an
@@ -1939,7 +1964,7 @@ never `controlling`; `unrelated` has authority `none`; a proposal is always
 `unresolved`/`none`. A revocation is a superseding record without a class. Every
 slot (project, decider, target) is one linear chain; the full history stays.
 
-### Precedence (deterministic, `pdi-association-v2`)
+### Precedence (deterministic, since `pdi-association-v2`; policy version `pdi-association-v3` from WP-PDI-18, section 17)
 
 1. No live decision: the default, `primary`/`supporting`, served exactly as
    before WP-PDI-14 and counted as `defaulted` in status.
@@ -2236,3 +2261,282 @@ and callers restart from the first page. Nothing is stored per query. The
 release, so they may stay; `alembic downgrade 9c4e2a7f1b3d` drops both and
 loses nothing (applying or downgrading a revision on production needs its own
 operator authority).
+
+## 17. Scoped authority and adjudication (WP-PDI-18)
+
+An owner's authority ruling may hold for some subjects only: a site
+environmental report can be controlling *for site environmental, soil and
+dewatering conditions* and still be plain subject evidence for a building-permit
+question. A decision may therefore carry an `authority_scope`. With no scope a
+decision behaves exactly as before. The policy version is `pdi-association-v3`;
+migration `b7d41e9c2a58` (on `5e1b8c3a7d24`) adds the columns.
+
+### The scope vocabulary (`pdi-authority-scope-v2`)
+
+Closed and versioned (`domain/project_documents/authority_scope.py`; the
+migration freezes the same list): `site_environmental`, `soil_geotechnical`,
+`dewatering`, `permits_municipal`, `schedule`, `cost_budget`, `structural`,
+`mep`, `civil_site`, `life_safety`, `contract_commercial`, `general`. A scope is
+a non-empty list of these, stored once each in vocabulary order, plus an
+optional `scope_note` (1..512 characters, no control character). Only an owner,
+operator or rule decision of a serving class (not `unrelated`, never a
+proposal or a revocation) carries one. A new area, or a change to an area's
+cue terms, the ambiguous terms or the role map, is a new vocabulary version: it
+moves the ranking pin and the generality guard's `VOCABULARY_DIGEST`
+(`tests/architecture/test_pdi_ranking_is_general.py`), whose
+`SCOPE_VERSION_DIGESTS` ledger pins each version to its content digest, so a
+content change under an unchanged version fails the guard. v2 (corrective
+cycle 1) adds the ambiguous terms and the schedule phrases.
+
+**Ambiguous terms** (`AMBIGUOUS_TERMS`). A cue word with a second, unrelated
+sense never resolves its area alone; it counts only beside an unambiguous cue
+of the same area in the same text (`differential settlement of the soil` is
+`soil_geotechnical`; `settlement agreement` names nothing). The reviewed list:
+`rap`, `esa`, `hazardous` (site environmental); `boring`, `settlement` (soil);
+`inspection(s)`, `variance`, `municipal` (permits); `schedule(s)`, `delay(s)`
+(schedule; `project/baseline/construction schedule` and `schedule update` are
+unambiguous phrases); `estimate(s)`, `allowance(s)` (cost); `column(s)`,
+`pile(s)` (structural); `utilities` (civil); `agreement`, `claim(s)`, `bond(s)`
+(contract). Every phrase, and every other single word, is unambiguous.
+
+An ambiguous term never widens (corrective cycle 2, RR-1). Alone it names a
+*possible* area (`possible_areas` in `request_scope` and
+`request_possible_areas` / `passage_possible_areas` in `contextual_basis`):
+
+- possible areas count against a scope, never for it: every named *and* every
+  possible area of the request must lie inside the scope, so `dewatering
+  schedule`, `dewatering inspection` or `groundwater variance` against a
+  dewatering-scoped record are `request_partly_out_of_scope`;
+- a query of ambiguous terms only (`schedule`, `inspection`) is `unknown`
+  (capped) and never falls back to the meeting title or context purpose;
+- a passage that names or possibly names any area must name an in-scope area
+  by an unambiguous cue: `Schedule of inspections and delays` cited for a
+  dewatering question is `passage_out_of_scope`.
+
+A possible area inside the scope narrows nothing (`dewatering settlement`
+against a scope holding soil stays in scope).
+
+### Resolution (deterministic, no model)
+
+- Request scope: the areas named by the query's own words (each area has a
+  fixed list of generic construction cue words and phrases; the longest phrase
+  claims its words first, so `schedule of values` is `cost_budget`, not also
+  `schedule`). When the query names no area, not even possibly (an ambiguous
+  term), the meeting title (meeting prep) or the context purpose
+  (context.prepare, `ContextQuery.context`) is the fallback; it is never added
+  to a query that names an area. Neither: `unknown`.
+- Passage scope: the passage's own words, else its document's role
+  (`infer_role` of the name and path: permit, schedule, change order,
+  contract, leveling, bid, proposal map to areas).
+- Every answer's `association_policy.request_scope` records `{vocabulary,
+  areas, possible_areas, basis}`, the basis being each matched cue as `{source: query |
+  context | passage_terms | document_role, cue, area}`.
+
+### The contextual authority (one rule, never widening)
+
+- No scope: `contextual_authority` = the stored authority (`rule: unscoped`).
+- Every requested area, named or possible, lies inside `authority_scope` (a
+  subset, not merely an overlap; corrective cycles 1 and 2), and the cited
+  passage, when it names or possibly names any area, names an in-scope area by
+  an unambiguous cue: the stored authority (`request_in_scope`).
+- Otherwise capped at `supporting`: `request_out_of_scope` (no requested area
+  inside), `request_partly_out_of_scope` (some inside, some not: a
+  `dewatering permit` question against a dewatering-scoped report, or a
+  meeting title naming two areas), `request_scope_unknown`,
+  `passage_out_of_scope`.
+- Merged evidence (context and prep, corrective cycle 1): an entry found by
+  several queries keeps each query's judgment (`contextual_by_query`) and is,
+  as a whole, as weak as the weakest: `controlling` only when every query found
+  it controlling, and its association block carries the weakest contextual
+  authority and that query's basis, whatever the query order.
+
+A scope only narrows: no request, passage or scope raises an authority, and
+an authority below `supporting` is never changed. The ranking tie-break
+(`association.rank`) uses the contextual authority.
+
+### Additive output fields (declared)
+
+On every association block (search, read and its passages, content_search in
+every mode, family, related, changes, context evidence, meeting prep):
+
+- `authority_scope`: the list, or `null` for an unscoped decision or the
+  default;
+- `contextual_authority`: as above;
+- `contextual_basis`: `{rule, vocabulary, request_areas,
+  request_possible_areas, passage_areas, passage_possible_areas,
+  matched_areas}`, or `{rule: unscoped}`;
+- `stored_authority` (corrective cycle 1): the decision's own authority.
+
+#### Reading `authority` and `stored_authority` (for every client)
+
+Owner decision D2 (2026-12-15) keeps these semantics; every MCP client and
+consumer reads them so:
+
+| Field | Meaning | Use it to |
+|---|---|---|
+| `authority` | the authority served *for this request*: equal to `contextual_authority` | decide whether to treat the document as controlling for the question asked |
+| `contextual_authority` | the same value, with its reason in `contextual_basis` | explain why |
+| `stored_authority` | the owner's or operator's recorded ruling, whatever the request | show or audit the ruling; never to present the document as controlling |
+
+They differ only for a scoped record (`authority_scope` not null) outside its
+scope, where `authority` is at most `supporting` and `stored_authority` may be
+`controlling`. A context evidence entry's `controlling` and a prep run's
+`controlling` follow `authority`. Before WP-PDI-18 corrective cycle 1 the
+block had no `stored_authority`, and `authority` was the stored ruling; a
+block without `stored_authority` is read that way. MCP input schemas did not
+change (the v1 payload digests are unchanged); only output values did.
+
+Also: `association_policy.request_scope`; `ranking.authority_scope` (the
+vocabulary version, inside the ranking pin); context evidence entries'
+`controlling` (true only for subject evidence whose contextual authority is
+controlling); `check_current_version` returns `authority_scope`,
+`contextual_authority` and the located passage's areas; a stored prep run
+records per cited document `authority_scope`, `contextual_authority`,
+`contextual_basis` and `downgraded_by_scope`, and `controlling` follows the
+contextual authority of the item that cites it (its title, else the meeting
+title), never the stored one. The status command adds `scopes: {vocabulary,
+live_by_area, scoped_records, controlling: {scoped, unscoped},
+scoped_controlling_records, warnings}`: every live scoped controlling record
+(id, target, decider, scope) and, while there is one, the warning
+`scoped_controlling_records_widen_on_rollback` (the rollback checklist below). No MCP input
+changed: the request scope comes from the query and the context already given.
+
+### Decisions file v2
+
+`pdi-association-decisions-v2` accepts everything v1 does plus
+`authority_scope`, `scope_note` and `proposal_id`. A v1 file still loads
+exactly as before; a scope key in a v1 file is refused (`decision_keys`).
+
+The two examples below are also kept as
+`tests/fixtures/pdi_association_decisions_v1_example.json` and
+`tests/fixtures/pdi_association_decisions_v2_example.json`, which the unit tests
+load.
+
+v1 (unchanged):
+
+```json
+{
+  "schema": "pdi-association-decisions-v1",
+  "project_id": "prj_syntheticexample1",
+  "decisions": [
+    {"scope": "item", "drive_id": "b!synthetic-drive", "item_id": "ITEM-REPORT",
+     "association_class": "external_reference", "authority": "reference_only",
+     "decided_by": "owner", "actor_id": "owner"}
+  ]
+}
+```
+
+v2 (a scoped ruling):
+
+```json
+{
+  "schema": "pdi-association-decisions-v2",
+  "project_id": "prj_syntheticexample1",
+  "decisions": [
+    {"scope": "item", "drive_id": "b!synthetic-drive", "item_id": "ITEM-RAP",
+     "association_class": "primary", "authority": "controlling",
+     "authority_scope": ["site_environmental", "soil_geotechnical", "dewatering"],
+     "scope_note": "controlling for site environmental, soil and dewatering conditions",
+     "decided_by": "owner", "actor_id": "owner"}
+  ]
+}
+```
+
+### Adjudication workflow (CLI)
+
+All writes take `--dry-run` or `--expected-database`.
+
+1. `propose --project-id P --drive-id D --item-id I --source-etag E --locator
+   page:4 [--locator …] --reviewer R [--proposed-class C --proposed-authority A
+   --proposed-scope AREA …] [--note …]`: a reviewer's proposal for one current
+   version. Each locator must be a captured passage of exactly that version; it
+   is stored as `{locator, page, source_etag, excerpt_hash (16 hex of the
+   whitespace-collapsed SHA-256), reviewer_id, lineage (content version key)}`,
+   never the text. A proposal never changes serving.
+   `propose --project-id P` alone is the WP-PDI-14 deterministic sweep (it now
+   records the first matching passages' hashes as evidence).
+2. `decide --project-id P --proposal asc_… --decided-by owner --actor A`:
+   accepts an open proposal by id (the decision links `proposal_id`). The
+   decision inherits every field the proposal suggests: class, authority,
+   qualifier, scope and other projects. A flag that differs from the
+   suggestion is refused (`proposal_override_conflict`); the exceptions narrow
+   only: `--authority-scope` a non-empty subset of the suggested scope, or
+   `--no-scope` when the suggestion has no scope or is not controlling. A
+   scope is never dropped silently. A proposal with no suggestion needs
+   `--class` and `--authority` (`decision_required`). A superseded or already
+   accepted proposal is refused (`proposal_not_open`); change an accepted
+   decision with a plain `decide` of the same target. A decision (or a v2
+   file entry) naming a proposal about another item or version is refused
+   (`proposal_target_mismatch`). A decisions-file entry naming a
+   `proposal_id` follows the same rules (corrective cycle 2): the proposal
+   must be open (`proposal_not_open`) and the decision must be its suggestion
+   or narrow only its scope (`proposal_override_conflict`); an identical
+   re-import stays `unchanged`. Target: the proposal's version, or
+   `--scope item`.
+3. `history --project-id P --drive-id D --item-id I`: the full chain, each
+   record with `superseded_by` and, for a proposal, `accepted_by`.
+4. `propagate --project-id P --from-record asc_… [--threshold 0.9]`: proposes
+   (never decides) the source decision for every current document of the
+   project whose captured passages are equivalent: the distinct SHA-256 hashes
+   of the passages, measured both ways, `coverage = min(shared / source,
+   shared / candidate)` at or above the threshold (0.5..1.0). Each side needs
+   at least 5 distinct passages (`MIN_EQUIVALENCE_PASSAGES`): a smaller source
+   is refused (`source_too_small`), a smaller candidate is counted
+   `too_few_passages` and never proposed for. The measurement is recorded on
+   the proposal (`kind: equivalence`, method `passage_sha256_coverage_v1`),
+   whose suggestion carries the source's class, authority, qualifier, scope and
+   other projects. Documents the
+   owner or operator already decided are skipped. No folder, name or path is
+   consulted anywhere; there is no folder-level exclusion.
+
+### Migration `b7d41e9c2a58`
+
+Adds `authority_scope TEXT[]`, `scope_note TEXT`, `proposal_id TEXT` (composite
+foreign key onto the same project's record), `evidence JSONB NOT NULL DEFAULT
+'[]'` and `proposed JSONB`, with CHECKs mirroring the domain. No rewrite (a
+constant default is a catalog change), no index, no grant. Expected production
+runtime: about 20 association rows; the constraint validation reads only this
+table (the 12.5k items are not touched): measured 0.03 s for the whole revision
+over 20 synthetic rows. `SET LOCAL lock_timeout '10s'`. The downgrade refuses
+while any row uses a new column. Applying it in production needs its own
+operator authority.
+
+### Rollback (never widens)
+
+A rollback must never make a scoped authority wider. Undoing one scope means a
+narrower scope (`decide … --authority-scope AREA` with fewer areas) or a lower
+authority (`--authority supporting` or `reference_only`), never an unscoped
+controlling decision: an unscoped `controlling` is controlling for every
+question, which is wider than any scope.
+
+Before redeploying a release older than WP-PDI-18 (it ignores
+`authority_scope`, so every scoped record granting `controlling` would be
+served as controlling for every question):
+
+1. List the checklist: `status --project-id P` for every project;
+   `scopes.warnings` holds `scoped_controlling_records_widen_on_rollback` and
+   `scopes.scoped_controlling_records` lists each record (with its
+   `project_id`): the project's own scoped controlling records, its scoped
+   records whose `other_projects` grant another project `controlling`, and
+   other projects' scoped records granting *this* project `controlling`
+   (corrective cycle 2). Supersede each in its own project.
+2. Supersede each one to `supporting`, at the same target and decider
+   (dry-run first, then `--expected-database NAME`):
+
+   ```
+   PYTHONPATH=src python -m my_pa.bootstrap.project_document_associations decide \
+     --project-id P --scope SCOPE --drive-id D --item-id I [--source-etag E] \
+     --class CLASS --authority supporting --decided-by DECIDED_BY \
+     --actor ACTOR --basis note:rollback-before-pre-wp18-release --dry-run
+   ```
+
+   (`SCOPE`, `D`, `I`, `E` and `DECIDED_BY` as listed; `CLASS` the record's
+   class; a `multi_project` record restates its `--other-project` list with
+   every `controlling` grant lowered to `supporting`.)
+3. Re-run `status`: `scopes.scoped_controlling_records` is empty and
+   `scopes.warnings` is `[]`. Only then redeploy the older release.
+
+After rolling forward again, restore the scoped rulings with a decide that
+names the scope (`--authority controlling --authority-scope …`).
+`alembic downgrade 5e1b8c3a7d24` only succeeds while no row uses the new
+columns.

@@ -201,6 +201,39 @@ def test_the_gatherer_cites_exact_current_passages_and_labels_metadata_as_unread
     assert answer["relations"]["note"] == "candidates_only_never_an_approval_or_controlling_version"
 
 
+def test_evidence_found_by_an_in_scope_and_an_out_of_scope_query_is_never_controlling(
+    scene: Scene,
+) -> None:
+    """WP-PDI-18 corrective cycle 1 (B-1): E-1 is controlling for `mep`. The same
+    text (no area of its own) is asked for two topics: one whose context is
+    inside that scope and one whose context is outside it. The merged entry is as
+    weak as its weakest query, in either query order."""
+    _ready(scene)
+    _decide(scene, "E-1", AssociationClass.PRIMARY, Authority.CONTROLLING, authority_scope=("mep",))
+    inside = ContextQuery("q_in", "bid leveling", context="Switchgear room")
+    outside = ContextQuery("q_out", "bid leveling", context="Dewatering plan")
+
+    def e1(*queries: ContextQuery) -> dict[str, Any]:
+        evidence = _gather(scene, queries=queries)["evidence"]
+        (entry,) = [e for e in evidence if e["ref"]["item_id"] == "E-1"]
+        return dict(entry)
+
+    alone = e1(inside)
+    assert alone["controlling"] is True
+    assert alone["association"]["authority"] == "controlling"
+    for order in ((inside, outside), (outside, inside)):
+        entry = e1(*order)
+        assert sorted(entry["query_ids"]) == ["q_in", "q_out"]
+        assert entry["controlling"] is False
+        block = entry["association"]
+        assert block["authority"] == block["contextual_authority"] == "supporting"
+        assert block["stored_authority"] == "controlling"
+        assert block["contextual_basis"]["rule"] == "request_out_of_scope"
+        judged = entry["contextual_by_query"]
+        assert judged["q_in"]["contextual_authority"] == "controlling"
+        assert judged["q_out"]["contextual_authority"] == "supporting"
+
+
 def test_an_unknown_or_foreign_project_is_one_safe_answer(scene: Scene) -> None:
     _ready(scene)
     unknown = _gather(scene, project_id=issue_identifier(IdKind.PROJECT))
@@ -501,6 +534,11 @@ def test_meeting_prep_selects_versioned_evidence_and_flags_changes(surfaces: Sur
         evidence_role="subject",
         downgraded_to_reference=False,
         controlling=False,
+        # WP-PDI-18: the contextual authority (unscoped: the stored one).
+        authority_scope=None,
+        contextual_authority="supporting",
+        contextual_basis={"rule": "unscoped"},
+        downgraded_by_scope=False,
     )
     assert evidence == recorded
     with scene.engine.connect() as connection:
@@ -815,3 +853,48 @@ def test_a_prep_run_records_each_documents_role_and_never_reference_as_controlli
     assert surfaces.refused(
         "prep.run.submit", _run(meeting, _ref(scene, "P-1", "etag-p1"), title="Panel 2")
     ) == ("not_found", ["evidence_id"])
+
+
+# --- WP-PDI-18: the contextual authority a prep run records -----------------------------------
+
+
+def test_a_prep_run_records_the_contextual_authority_of_each_cited_document(
+    surfaces: Surfaces,
+) -> None:
+    """A scoped controlling document is recorded as controlling only by an item whose
+    subject (its title, else the Meeting's) is inside the scope and whose cited
+    passage is not about something else; otherwise as subject evidence with
+    `contextual_authority: supporting` and `downgraded_by_scope`. `page:1` of E-1 is
+    about switchgear and conduit (`mep`)."""
+    scene = surfaces.scene
+    meeting = surfaces.meeting("Weekly coordination")
+
+    def recorded(title: str) -> dict[str, Any]:
+        stored = surfaces.ok(
+            "prep.run.submit", _run(meeting, _ref(scene, "E-1", "etag-e1"), title=title)
+        )
+        (entry,) = stored["run"]["items"][0]["evidence"]
+        return dict(entry)
+
+    _decide(scene, "E-1", AssociationClass.PRIMARY, Authority.CONTROLLING, authority_scope=("mep",))
+    inside = recorded("Switchgear room")
+    assert (inside["controlling"], inside["contextual_authority"]) == (True, "controlling")
+    assert inside["authority_scope"] == ["mep"] and not inside["downgraded_by_scope"]
+    outside = recorded("Dewatering plan")
+    assert (outside["controlling"], outside["contextual_authority"]) == (False, "supporting")
+    assert outside["evidence_role"] == "subject" and outside["downgraded_by_scope"] is True
+    assert outside["contextual_basis"]["rule"] == "request_out_of_scope"
+    unknown = recorded("Open items")
+    assert unknown["contextual_basis"]["rule"] == "request_scope_unknown"
+    assert unknown["controlling"] is False
+    # In scope by the question, out of scope by the cited passage itself.
+    _decide(
+        scene,
+        "E-1",
+        AssociationClass.PRIMARY,
+        Authority.CONTROLLING,
+        authority_scope=("dewatering",),
+    )
+    appendix = recorded("Dewatering wells")
+    assert appendix["contextual_basis"]["rule"] == "passage_out_of_scope"
+    assert appendix["controlling"] is False

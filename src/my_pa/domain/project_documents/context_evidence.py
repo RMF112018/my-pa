@@ -73,6 +73,7 @@ __all__ = [
     "PriorComparison",
     "SincePrior",
     "compare_with_prior",
+    "controlling",
     "document_key",
     "estimate_tokens",
     "is_reference",
@@ -259,6 +260,18 @@ def _association(hit: Mapping[str, object]) -> Mapping[str, object] | None:
     return found if isinstance(found, Mapping) else None
 
 
+def controlling(hit: Mapping[str, object]) -> bool:
+    """WP-PDI-18: whether a hit may be cited as controlling evidence: subject
+    evidence whose *contextual* authority (for this request) is controlling. A
+    block without the contextual field (an older payload) is never controlling."""
+    association = _association(hit)
+    return (
+        association is not None
+        and association.get("evidence_role") == "subject"
+        and association.get("contextual_authority") == "controlling"
+    )
+
+
 def _common(project_id: str, hit: Mapping[str, object], *, passage: bool) -> dict[str, object]:
     return {
         "ref": ref_of(project_id, hit, passage=passage),
@@ -269,6 +282,7 @@ def _common(project_id: str, hit: Mapping[str, object], *, passage: bool) -> dic
         "current_eligibility": Eligibility.CURRENT_EXACT_VERSION.value,
         "authority": _text(hit.get("authority")),
         "association": _association(hit),
+        "controlling": controlling(hit),
         "publications": {
             "index": _text(hit.get("index_publication_id")),
             "enrichment": _text(hit.get("enrichment_publication_id")),
@@ -350,7 +364,7 @@ def _merge(
         key = passage_key(hit)
         held = by_passage.get(key)
         if held is not None:
-            _add_query(held, query_id)
+            _add_query(held, query_id, hit)
             merged.duplicates_dropped += 1
             continue
         excerpt = str(hit.get("excerpt") or "")
@@ -377,6 +391,7 @@ def _merge(
             "retrieval": _text(hit.get("retrieval")) or "lexical",
             "query_ids": [query_id],
         }
+        _add_query(entry, query_id, hit)
         by_passage[key] = entry
         texts.add(text_key)
         documents_with_passage.add(document_key(hit))
@@ -397,7 +412,7 @@ def _merge(
                 if entry["content"] == ContentState.METADATA_ONLY.value and (
                     _entry_document(entry) == document
                 ):
-                    _add_query(entry, query_id)
+                    _add_query(entry, query_id, hit)
             merged.duplicates_dropped += 1
             continue
         if metadata_count >= budget.metadata:
@@ -406,25 +421,64 @@ def _merge(
             continue
         shown_documents.add(document)
         metadata_count += 1
-        target.append(
-            {
-                **_common(project_id, hit, passage=False),
-                "evidence_kind": EvidenceKind.INDEXED_METADATA.value,
-                "content": ContentState.METADATA_ONLY.value,
-                "excerpt": None,
-                "path": _text(hit.get("path")),
-                "observed_modified_utc": _text(hit.get("observed_modified_utc")),
-                "coverage": hit.get("coverage"),
-                "retrieval": "lexical",
-                "query_ids": [query_id],
-            }
-        )
+        entry = {
+            **_common(project_id, hit, passage=False),
+            "evidence_kind": EvidenceKind.INDEXED_METADATA.value,
+            "content": ContentState.METADATA_ONLY.value,
+            "excerpt": None,
+            "path": _text(hit.get("path")),
+            "observed_modified_utc": _text(hit.get("observed_modified_utc")),
+            "coverage": hit.get("coverage"),
+            "retrieval": "lexical",
+            "query_ids": [query_id],
+        }
+        _add_query(entry, query_id, hit)
+        target.append(entry)
 
 
-def _add_query(entry: dict[str, object], query_id: str) -> None:
+#: The authorities from strongest to weakest; a missing one is weaker than all.
+_STRENGTH: Final = ("controlling", "supporting", "reference_only", "none")
+
+
+def _strength(authority: object) -> int:
+    return _STRENGTH.index(authority) if authority in _STRENGTH else len(_STRENGTH)
+
+
+def _add_query(entry: dict[str, object], query_id: str, hit: Mapping[str, object]) -> None:
+    """Attribute `entry` to one more query, with that query's contextual authority.
+
+    WP-PDI-18 corrective cycle 1 (B-1): each query judged the same evidence under
+    its own request scope. The entry keeps every query's judgment
+    (`contextual_by_query`) and is, as a whole, as weak as its weakest one: its
+    `controlling` holds only when every query it is attributed to found it
+    controlling, and its association block carries the weakest contextual
+    authority and that query's basis. The fold does not depend on query order.
+    """
     ids = entry.get("query_ids")
     if isinstance(ids, list) and query_id not in ids:
         ids.append(query_id)
+    association = _association(hit) or {}
+    judged = entry.setdefault("contextual_by_query", {})
+    assert isinstance(judged, dict)  # noqa: S101 - set just above or by this function
+    if query_id in judged:
+        return
+    judged[query_id] = {
+        "contextual_authority": association.get("contextual_authority"),
+        "contextual_basis": association.get("contextual_basis"),
+        "controlling": controlling(hit),
+    }
+    entry["contextual_by_query"] = dict(sorted(judged.items()))
+    weakest_id = max(sorted(judged), key=lambda one: _strength(judged[one]["contextual_authority"]))
+    weakest = judged[weakest_id]
+    entry["controlling"] = all(bool(one["controlling"]) for one in judged.values())
+    block = entry.get("association")
+    if isinstance(block, Mapping) and "contextual_authority" in block:
+        entry["association"] = {
+            **block,
+            "authority": weakest["contextual_authority"],
+            "contextual_authority": weakest["contextual_authority"],
+            "contextual_basis": weakest["contextual_basis"],
+        }
 
 
 def _entry_document(entry: Mapping[str, object]) -> tuple[str, str, str]:

@@ -1,0 +1,9 @@
+{
+  "schema": "pdi-association-decisions-v1",
+  "project_id": "prj_syntheticexample1",
+  "decisions": [
+    {"scope": "item", "drive_id": "b!synthetic-drive", "item_id": "ITEM-REPORT",
+     "association_class": "external_reference", "authority": "reference_only",
+     "decided_by": "owner", "actor_id": "owner"}
+  ]
+}

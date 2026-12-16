@@ -1,0 +1,11 @@
+{
+  "schema": "pdi-association-decisions-v2",
+  "project_id": "prj_syntheticexample1",
+  "decisions": [
+    {"scope": "item", "drive_id": "b!synthetic-drive", "item_id": "ITEM-RAP",
+     "association_class": "primary", "authority": "controlling",
+     "authority_scope": ["site_environmental", "soil_geotechnical", "dewatering"],
+     "scope_note": "controlling for site environmental, soil and dewatering conditions",
+     "decided_by": "owner", "actor_id": "owner"}
+  ]
+}

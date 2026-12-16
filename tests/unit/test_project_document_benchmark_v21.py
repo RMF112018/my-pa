@@ -659,6 +659,8 @@ def test_contextual_authority_is_not_evaluable_until_the_system_exposes_it() -> 
         "fail": 0,
         "not_evaluable": 1,
         "required_not_evaluable": 1,
+        "required_unevaluated": 0,
+        "not_served": 0,
     }
     assert not any(run.violations.values())  # not a failure, and never a pass
     run, extras = _score(key, _seen(_subject(), _hit(contextual_authority="controlling")))
@@ -942,6 +944,22 @@ def test_a_required_contextual_authority_that_cannot_be_evaluated_blocks_qualifi
     report = _report(key, _good(key, c3=served))
     assert report["qualification"]["reasons"] == ["context_authority_not_evaluable"]
     assert report["context_authority"]["not_evaluable"] == 1
+    # Corrective cycle 2: the same `not_controlling` assertion never served is
+    # satisfied (`not_served`) and does not unqualify the result.
+    unserved = _seen(_subject("A3"), case_id="c3")
+    report = _report(key, _good(key, c3=unserved))
+    assert report["qualification"]["reasons"] == []
+    assert report["context_authority"]["not_served"] == 1
+    # Corrective cycle 1 (B-4): an assertion that needs an observation, never
+    # served, is unevaluated, never a pass, and the result is unqualified.
+    document["cases"][3]["associations"] = [
+        _if_served(context_authority={"expect": "supporting", "required": True})
+    ]
+    key = _load(document)
+    report = _report(key, _good(key, c3=unserved))
+    assert report["qualification"]["qualified"] is False
+    assert report["qualification"]["reasons"] == ["context_authority_unevaluated"]
+    assert report["context_authority"]["required_unevaluated"] == 1
 
 
 # --- H04: anti-weakening at binding level ----------------------------------------------------
@@ -2092,3 +2110,33 @@ def test_the_hit_predicate_itself_flags_each_authority_breach() -> None:
     )
     seen = _seen(_subject(), _hit(evidence_role="subject"))
     assert _plain(must_return, seen).violations["authority_violation"] == 1
+
+
+def test_a_required_context_assertion_never_served_is_unevaluated() -> None:
+    """Corrective cycle 1 (B-4): no served observation is not a pass, for an
+    assertion that needs one (`supporting` here)."""
+    key = _if_served_key(context_authority={"expect": "supporting", "required": True})
+    run, extras = _score(key, _seen(_subject()))
+    assert extras.context_authority == {
+        "pass": 0,
+        "fail": 0,
+        "not_evaluable": 1,
+        "required_not_evaluable": 0,
+        "required_unevaluated": 1,
+        "not_served": 0,
+    }
+    assert not any(run.violations.values())
+    optional = _if_served_key(context_authority={"expect": "supporting", "required": False})
+    _, extras = _score(optional, _seen(_subject()))
+    assert extras.context_authority["required_unevaluated"] == 0
+
+
+def test_a_not_controlling_assertion_never_served_is_satisfied_as_not_served() -> None:
+    """Corrective cycle 2: a document never served cannot be presented as
+    controlling, so the assertion is `not_served`, never a disqualifier."""
+    key = _if_served_key(context_authority={"expect": "not_controlling", "required": True})
+    run, extras = _score(key, _seen(_subject()))
+    assert extras.context_authority["not_served"] == 1
+    assert extras.context_authority["required_unevaluated"] == 0
+    assert extras.context_authority["not_evaluable"] == 0
+    assert not any(run.violations.values())

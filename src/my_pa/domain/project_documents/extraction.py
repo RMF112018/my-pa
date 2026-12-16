@@ -750,10 +750,12 @@ PAGES_PENDING: Final = "pages_pending"
 LEGACY_RESUMABLE: Final = frozenset(
     {"pass_deadline", "image_too_large", "ocr_page_limit", PAGE_TOO_LARGE}
 )
-#: The digest revision of `checkpoint_profile`: raised when the units extracted
-#: under the same limits change (2, WP-PDI-20b: images over `max_page_pixels`
-#: are scaled down, no longer a settled gap), so older checkpoints are dropped.
-_PROFILE_REVISION: Final = 2
+#: The digest revision of `checkpoint_profile` per paged extractor: raised when
+#: the units it extracts under the same limits change, so its older checkpoints
+#: are dropped. `image` is 2 since WP-PDI-20b (images over `max_page_pixels` are
+#: scaled down, no longer a settled `page_too_large` gap); PDF units did not
+#: change, so a PDF's checkpoints are kept.
+_PROFILE_REVISIONS: Final = {"pdf": 1, "image": 2}
 #: The extraction parameters a checkpoint's units depend on (`checkpoint_profile`).
 _PROFILE_FIELDS: Final = (
     "min_page_text_chars",
@@ -805,11 +807,11 @@ class CheckpointSource:
     profile: str
 
 
-def checkpoint_profile(limits: ExtractionLimits) -> str:
-    """A digest of the parameters a checkpoint's units depend on."""
+def checkpoint_profile(limits: ExtractionLimits, extractor_id: str) -> str:
+    """A digest of the parameters a checkpoint's units depend on, for one paged extractor."""
     values = ",".join(f"{name}={getattr(limits, name)}" for name in _PROFILE_FIELDS)
     digest = hashlib.sha256(values.encode("ascii")).hexdigest()[:16]
-    return f"cp{_PROFILE_REVISION}-{digest}"
+    return f"cp{_PROFILE_REVISIONS.get(extractor_id, 1)}-{digest}"
 
 
 def unit_page(locator: str) -> int:

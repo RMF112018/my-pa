@@ -16,7 +16,7 @@ the project, or directly for the Principal's whole queue), joins through
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Final
 
@@ -76,6 +76,8 @@ bindings = project_document_mirror_bindings
 
 _BATCH: Final = 1000
 _HOLDS_CURRENT_PASSAGES: Final = frozenset({JobStatus.STAGED, JobStatus.PARTIAL})
+#: The statuses no later pass resumes: a job in one holds no checkpoints.
+_TERMINAL: Final = (JobStatus.FAILED.value, JobStatus.UNSUPPORTED.value)
 #: The resting statuses a pass may claim; the claim remembers which (`claimed_from`).
 _CLAIMABLE: Final = (
     JobStatus.ELIGIBLE.value,
@@ -385,6 +387,8 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                     )
                 )
             )
+            if exhausted:
+                self.drop_checkpoints(principal_id, key)
             recovered[f"lease_{reason}"] += 1
         return recovered
 
@@ -397,7 +401,8 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
         earlier attempt staged, with that attempt's coverage, counts and gaps:
         `staged_attempt` (below `attempts`) marks them as from the earlier attempt.
         A counted failure that is the `MAX_FAILURES`-th becomes `failed`
-        (`retries_exhausted`).
+        (`retries_exhausted`). A job that ends `failed` or `unsupported` drops its
+        checkpoints (WP-PDI-20b): no later pass resumes it.
         """
         context = capture_context(principal_id)
         row = self._connection.execute(
@@ -482,6 +487,9 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                 gaps=list(result.gaps) if result is not None else [],
             )
         self._connection.execute(update(jobs).where(self._job(principal_id, key)).values(values))
+        if status.value in _TERMINAL:
+            # Never resumed: a later version or extractor is another job.
+            self.drop_checkpoints(principal_id, key)
         self._connection.execute(
             attempts.insert().values(
                 principal_bound_values(
@@ -746,9 +754,15 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
         return dropped
 
     def resumable_documents(
-        self, principal_id: str, profiles: Sequence[tuple[str, str]], project_id: str | None
+        self,
+        principal_id: str,
+        profiles: Sequence[tuple[str, str]],
+        project_id: str | None,
+        checkpoint_profiles: Mapping[str, str] | None = None,
     ) -> list[ResumableDocument]:
-        return resumable_documents(self._connection, principal_id, profiles, project_id)
+        return resumable_documents(
+            self._connection, principal_id, profiles, project_id, checkpoint_profiles
+        )
 
 
 def resumable_documents(
@@ -756,32 +770,47 @@ def resumable_documents(
     principal_id: str,
     profiles: Sequence[tuple[str, str]],
     project_id: str | None,
+    checkpoint_profiles: Mapping[str, str] | None = None,
 ) -> list[ResumableDocument]:
     """Every job of `profiles` still being extracted over passes (`ResumableDocument`).
 
-    A job holding checkpoints, whatever its status (`extracting` mid-resume,
-    `deferred` on the page budget, `partial`), or a `partial` job whose reason
-    is `pages_pending` or legacy-resumable (`LEGACY_RESUMABLE`). Shared by the
-    extraction and the CONTENT writer status (WP-PDI-20b).
+    A job holding current checkpoints while not terminal (`extracting` mid-resume,
+    `deferred` on the page budget, `partial`, ...; never `failed` or
+    `unsupported`), or a `partial` job whose reason is `pages_pending` or
+    legacy-resumable (`LEGACY_RESUMABLE`). A checkpoint is current when it was
+    read from the job's source (drive, path, local version) and, when
+    `checkpoint_profiles` names the extractor's `checkpoint_profile`, under that
+    profile: a stale one is discarded by the next pass, never resumed from.
+    Shared by the extraction and the CONTENT writer status (WP-PDI-20b).
     """
     context = capture_context(principal_id)
-    job_scope = partition_criterion(jobs, context)
-    held_scope = partition_criterion(checkpoints, context)
+    job_scope = and_(
+        partition_criterion(jobs, context),
+        tuple_(jobs.c.extractor_id, jobs.c.extractor_version).in_(list(profiles)),
+    )
     if project_id is not None:
         job_scope = and_(job_scope, jobs.c.project_id == project_id)
-        held_scope = and_(held_scope, checkpoints.c.project_id == project_id)
-    profile_list = list(profiles)
-    held = (
-        select(checkpoints.c.first_page)
-        .where(
-            matching_partition_criterion(checkpoints, jobs),
-            checkpoints.c.project_id == jobs.c.project_id,
-            checkpoints.c.sha256 == jobs.c.sha256,
-            checkpoints.c.extractor_id == jobs.c.extractor_id,
-            checkpoints.c.extractor_version == jobs.c.extractor_version,
-        )
-        .exists()
+    current = and_(
+        matching_partition_criterion(checkpoints, jobs),
+        checkpoints.c.project_id == jobs.c.project_id,
+        checkpoints.c.sha256 == jobs.c.sha256,
+        checkpoints.c.extractor_id == jobs.c.extractor_id,
+        checkpoints.c.extractor_version == jobs.c.extractor_version,
+        checkpoints.c.source_drive_id == jobs.c.source_drive_id,
+        checkpoints.c.source_path == jobs.c.source_path,
+        checkpoints.c.source_version == jobs.c.source_version,
+        jobs.c.status.not_in(_TERMINAL),
     )
+    if checkpoint_profiles:
+        current = and_(
+            current,
+            or_(
+                *(
+                    and_(checkpoints.c.extractor_id == extractor, checkpoints.c.profile == profile)
+                    for extractor, profile in sorted(checkpoint_profiles.items())
+                )
+            ),
+        )
     rows = connection.execute(
         select(
             jobs.c.project_id,
@@ -791,13 +820,12 @@ def resumable_documents(
             jobs.c.gaps,
         ).where(
             job_scope,
-            tuple_(jobs.c.extractor_id, jobs.c.extractor_version).in_(profile_list),
             or_(
                 and_(
                     jobs.c.status == JobStatus.PARTIAL.value,
                     jobs.c.reason.in_(sorted({PAGES_PENDING, *LEGACY_RESUMABLE})),
                 ),
-                held,
+                select(checkpoints.c.first_page).where(current).exists(),
             ),
         )
     ).all()
@@ -813,10 +841,8 @@ def resumable_documents(
             checkpoints.c.last_page,
             checkpoints.c.total_pages,
         )
-        .where(
-            held_scope,
-            tuple_(checkpoints.c.extractor_id, checkpoints.c.extractor_version).in_(profile_list),
-        )
+        .select_from(checkpoints.join(jobs, current))
+        .where(job_scope)
         .order_by(checkpoints.c.first_page)
     ):
         key = _key_of(row)

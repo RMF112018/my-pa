@@ -250,7 +250,11 @@ class ExtractionStore(Protocol):
     def prune_checkpoints(self, principal_id: str, live: Iterable[JobKey]) -> int: ...
 
     def resumable_documents(
-        self, principal_id: str, profiles: Sequence[tuple[str, str]], project_id: str | None
+        self,
+        principal_id: str,
+        profiles: Sequence[tuple[str, str]],
+        project_id: str | None,
+        checkpoint_profiles: Mapping[str, str] | None = None,
     ) -> list[ResumableDocument]: ...
 
 
@@ -370,7 +374,16 @@ class ProjectDocumentExtraction:
         """Counts by job status per library (current profiles only), and the budgets."""
         with self._sessions() as session:
             libraries = session.library_counts(principal_id, CURRENT_PROFILES, project_id)
-            resumable = session.resumable_documents(principal_id, CURRENT_PROFILES, project_id)
+            limits = self._settings.document_limits
+            resumable = session.resumable_documents(
+                principal_id,
+                CURRENT_PROFILES,
+                project_id,
+                {
+                    extractor: checkpoint_profile(limits, extractor)
+                    for extractor in PAGED_EXTRACTORS
+                },
+            )
         total: Counter[str] = Counter()
         earlier = 0
         for library in libraries:
@@ -779,12 +792,17 @@ class ProjectDocumentExtraction:
         Each settled window is checkpointed in its own transaction before the next
         starts. A window that is not extracted (a counted failure, `failed`,
         `unsupported`) ends the attempt with that result; its earlier windows are
-        kept. `BudgetWaitError` when nothing was ever settled and nothing could be.
+        kept while the job may be resumed (a `failed` or `unsupported` job's
+        checkpoints are dropped by the store). `BudgetWaitError` when nothing was
+        ever settled and nothing could be.
         """
         key = _key(candidate)
         limits = self._settings.document_limits
         source = CheckpointSource(
-            candidate.drive_id, candidate.path, candidate.version, checkpoint_profile(limits)
+            candidate.drive_id,
+            candidate.path,
+            candidate.version,
+            checkpoint_profile(limits, candidate.extractor_id),
         )
         with self._sessions() as session:
             stored = session.checkpoints(principal_id, key)

@@ -17,7 +17,7 @@ import math
 import struct
 import zlib
 from collections import Counter
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -246,10 +246,10 @@ def test_assembly_is_monotonic_and_lists_the_pending_pages() -> None:
 
 
 def test_the_checkpoint_profile_changes_with_what_the_units_depend_on() -> None:
-    base = checkpoint_profile(DEFAULTS)
-    assert base == checkpoint_profile(replace(DEFAULTS, max_passages=7))
-    assert base != checkpoint_profile(replace(DEFAULTS, ocr_dpi=300))
-    assert base != checkpoint_profile(replace(DEFAULTS, ocr_tile_pixels=8_000_000))
+    base = checkpoint_profile(DEFAULTS, "pdf")
+    assert base == checkpoint_profile(replace(DEFAULTS, max_passages=7), "pdf")
+    assert base != checkpoint_profile(replace(DEFAULTS, ocr_dpi=300), "pdf")
+    assert base != checkpoint_profile(replace(DEFAULTS, ocr_tile_pixels=8_000_000), "pdf")
 
 
 # --- large rasters (infrastructure) --------------------------------------------------------
@@ -574,6 +574,8 @@ class MemoryStore:
             row["gaps"] = list(outcome.staged.gaps)
             row["coverage"] = outcome.staged.coverage
         self.inspected.setdefault(key, []).append(row["inspected_units"])
+        if row["status"] in ("failed", "unsupported"):
+            self.saved.pop(key, None)
 
     def release(self, principal_id: str, keys: Sequence[JobKey], now: datetime) -> int:
         released = 0
@@ -622,11 +624,20 @@ class MemoryStore:
         )
 
     def resumable_documents(
-        self, principal_id: str, profiles: Sequence[tuple[str, str]], project_id: str | None
+        self,
+        principal_id: str,
+        profiles: Sequence[tuple[str, str]],
+        project_id: str | None,
+        checkpoint_profiles: Mapping[str, str] | None = None,
     ) -> list[ResumableDocument]:
         found: list[ResumableDocument] = []
         for key, row in self.rows.items():
-            held = [checkpoint for _source, checkpoint in self.saved.get(key, {}).values()]
+            held = [
+                checkpoint
+                for source, checkpoint in self.saved.get(key, {}).values()
+                if row["status"] not in ("failed", "unsupported")
+                and (not checkpoint_profiles or source.profile == checkpoint_profiles.get(key[2]))
+            ]
             resumable = row["status"] == "partial" and row["reason"] in {
                 "pages_pending",
                 *LEGACY_RESUMABLE,
@@ -1309,7 +1320,10 @@ def test_the_pending_pages_of_a_resumable_document() -> None:
 
 
 def test_checkpoints_written_before_images_were_scaled_down_are_discarded() -> None:
-    """WP-PDI-20b changed the units of images over the page cap: the profile moved on."""
+    """WP-PDI-20b changed the units of images over the page cap: their profile moved on.
+
+    A PDF's units did not change: its profile, and so its checkpoints, are kept.
+    """
     fields = (
         "min_page_text_chars",
         "ocr_dpi",
@@ -1320,6 +1334,7 @@ def test_checkpoints_written_before_images_were_scaled_down_are_discarded() -> N
     )
     values = ",".join(f"{name}={getattr(DEFAULTS, name)}" for name in fields)
     earlier = "cp1-" + hashlib.sha256(values.encode("ascii")).hexdigest()[:16]
-    current = checkpoint_profile(DEFAULTS)
-    assert current != earlier
-    assert current.startswith("cp2-") and current[4:] == earlier[4:]
+    image = checkpoint_profile(DEFAULTS, "image")
+    assert image != earlier
+    assert image.startswith("cp2-") and image[4:] == earlier[4:]
+    assert checkpoint_profile(DEFAULTS, "pdf") == earlier

@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import json
 import os
+import struct
 import subprocess
 import sys
+import zlib
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Final
@@ -22,7 +24,11 @@ import my_pa
 from my_pa.domain.project_documents.extraction import ExtractionLimits, JobStatus, PassAllowance
 from my_pa.infrastructure.document_extraction import image_raster, images, raster
 from my_pa.infrastructure.document_extraction.extractors import NativeExtractors
-from my_pa.infrastructure.document_extraction.image_raster import image_pdf, render_image
+from my_pa.infrastructure.document_extraction.image_raster import (
+    image_pdf,
+    render_cost,
+    render_image,
+)
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
 from tests.unit.test_project_document_resumable_extraction import TileOcr, gray_png, tiff
 
@@ -102,7 +108,7 @@ def _write(path: Path, data: bytes) -> Path:
     return path
 
 
-def test_an_image_too_costly_to_decode_stays_unrenderable(
+def test_an_image_too_costly_to_render_stays_unrenderable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = _write(tmp_path / "sheet.png", gray_png(900, 700))
@@ -110,14 +116,194 @@ def test_an_image_too_costly_to_decode_stays_unrenderable(
     wrapped = image_raster.wrap_image(path, "png", 0)
     assert wrapped is not None
     assert wrapped.decode_bytes == 900 * 700 * 3  # 8-bit gray: 3 bytes a pixel
-    monkeypatch.setattr(images, "MAX_DECODE_BYTES", wrapped.decode_bytes - 1)
+    planned = images.image_plan(900, 700, SMALL)
+    assert planned is not None
+    output = max(t.core_right for t in planned[1]) * max(t.core_bottom for t in planned[1])
+    cost = render_cost(wrapped.decode_bytes, wrapped.data_bytes, output)
+    monkeypatch.setattr(images, "MAX_RENDER_BYTES", cost - 1)
     refused = native.extract(path, "image", SMALL, PassAllowance(10, 100))
     assert (refused.status, refused.gaps) == (
         JobStatus.PARTIAL,
         ("pages 1: image_unrenderable",),
     )
-    monkeypatch.setattr(images, "MAX_DECODE_BYTES", wrapped.decode_bytes)
+    monkeypatch.setattr(images, "MAX_RENDER_BYTES", cost)
     assert native.extract(path, "image", SMALL, PassAllowance(10, 100)).status is (JobStatus.STAGED)
+
+
+def _png(width: int, height: int, color: int, depth: int) -> bytes:
+    """A white PNG: gray (0), RGB (2) or palette (3) at `depth` bits a sample."""
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    samples = {0: 1, 2: 3, 3: 1}[color]
+    row = b"\x00" + b"\xff" * ((width * samples * depth + 7) // 8)
+    palette = chunk(b"PLTE", b"\xff\xff\xff" * 2) if color == 3 else b""
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, depth, color, 0, 0, 0))
+        + palette
+        + chunk(b"IDAT", zlib.compress(row * height))
+        + chunk(b"IEND", b"")
+    )
+
+
+@pytest.mark.parametrize(
+    ("color", "depth", "per_pixel"),
+    [(0, 1, 1), (0, 8, 3), (0, 16, 6), (2, 8, 6), (2, 16, 12), (3, 8, 6)],
+    ids=["bilevel", "gray 8", "gray 16", "rgb 8", "rgb 16", "palette"],
+)
+def test_the_decode_estimate_scales_with_bytes_a_sample(
+    tmp_path: Path, color: int, depth: int, per_pixel: int
+) -> None:
+    """A 16-bit sample costs twice an 8-bit one; a palette is decoded to colour."""
+    path = _write(tmp_path / "a.png", _png(30, 20, color, depth))
+    wrapped = image_raster.wrap_image(path, "png", 0)
+    assert wrapped is not None
+    assert wrapped.decode_bytes == 30 * 20 * per_pixel
+
+
+def test_an_uncompressed_tiff_too_large_to_wrap_is_refused_before_it_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """120 MP of uncompressed RGB (a 363 MB file, sparse here): a gap, its strips never read.
+
+    Wrapping alone would hold about five copies of the strips (the review
+    measured 1.4 GiB for this size), so the wrapper refuses on the strip byte
+    counts before it reads any.
+    """
+    width = height = 11_000
+    strip_rows = 64
+    count = -(-height // strip_rows)
+    strip = width * 3 * strip_rows
+    data_at = 8
+    arrays = data_at + strip * count
+    ifd = arrays + 8 * count
+    entries = [
+        (256, 4, 1, width),
+        (257, 4, 1, height),
+        (258, 3, 3, ifd + 2 + 12 * 9 + 4),
+        (259, 3, 1, 1),
+        (262, 3, 1, 2),
+        (273, 4, count, arrays),
+        (277, 3, 1, 3),
+        (278, 4, 1, strip_rows),
+        (279, 4, count, arrays + 4 * count),
+    ]
+    path = tmp_path / "raw.tif"
+    with path.open("wb") as handle:
+        handle.write(b"II*\x00" + struct.pack("<I", ifd))
+        handle.seek(arrays)  # the strips themselves stay a hole: never written, never read
+        handle.write(struct.pack(f"<{count}I", *(data_at + n * strip for n in range(count))))
+        handle.write(struct.pack(f"<{count}I", *([strip] * count)))
+        handle.write(struct.pack("<H", len(entries)))
+        for tag, kind, number, value in entries:
+            packed = (
+                struct.pack("<I", value)
+                if kind == 4 or number > 1
+                else struct.pack("<HH", value, 0)
+            )
+            handle.write(struct.pack("<HHI", tag, kind, number) + packed)
+        handle.write(struct.pack("<I", 0) + struct.pack("<3H", 8, 8, 8))
+    assert path.stat().st_size > 360_000_000
+
+    def never(*_args: object) -> bytes:
+        raise AssertionError("the wrapper built a PDF of a refused image")
+
+    monkeypatch.setattr(image_raster, "_pdf", never)
+    native = NativeExtractors(ocr=TileOcr(), scratch=ProtectedScratch(tmp_path / "s"))
+    refused = native.extract(path, "image", ExtractionLimits(), PassAllowance(10, 100))
+    assert (refused.status, refused.gaps) == (
+        JobStatus.PARTIAL,
+        ("pages 1: image_unrenderable",),
+    )
+
+
+_ESTIMATE: Final = r"""
+import json, resource, struct, sys, zlib
+from pathlib import Path
+
+if sys.platform.startswith("linux"):  # the extraction child's own address-space limit
+    resource.setrlimit(resource.RLIMIT_AS, (2048 * 1024 * 1024, 2048 * 1024 * 1024))
+from my_pa.domain.project_documents.extraction import ExtractionLimits, OcrPage, PassAllowance
+from my_pa.infrastructure.document_extraction import image_raster, images
+from my_pa.infrastructure.document_extraction.extractors import NativeExtractors
+from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
+
+work, side = Path(sys.argv[1]), int(sys.argv[2])
+row = b"\xff" * (side * 3)
+packer = zlib.compressobj(1)
+data = b"".join(packer.compress(row) for _ in range(side)) + packer.flush()
+entries = [(256, 4, 1, side), (257, 4, 1, side), (258, 3, 3, 0), (259, 3, 1, 8),
+           (262, 3, 1, 2), (273, 4, 1, 8), (277, 3, 1, 3), (278, 4, 1, side),
+           (279, 4, 1, len(data))]
+ifd = 8 + len(data) + len(data) % 2
+depths = ifd + 2 + 12 * len(entries) + 4
+body = bytearray(b"II*\x00" + struct.pack("<I", ifd) + data + b"\x00" * (len(data) % 2))
+body += struct.pack("<H", len(entries))
+for tag, kind, number, value in entries:
+    value = depths if tag == 258 else value
+    packed = struct.pack("<I", value) if kind == 4 or number > 1 else struct.pack("<HH", value, 0)
+    body += struct.pack("<HHI", tag, kind, number) + packed
+body += struct.pack("<I", 0) + struct.pack("<3H", 8, 8, 8)
+path = work / "colour.tif"
+path.write_bytes(bytes(body))
+del body, data
+limits = ExtractionLimits()
+scale, tiles = images.image_plan(side, side, limits)
+wrapped = image_raster.wrap_image(path, "tiff", 0)
+columns, rows = images._scaled(side, side, scale)
+estimate = image_raster.render_cost(wrapped.decode_bytes, wrapped.data_bytes, columns * rows)
+del wrapped
+
+
+class Ocr:
+    available, version = True, "fake 1"
+    def recognize(self, image, *, page=None):
+        return OcrPage("SHEET", 90.0)
+
+
+unit = 1 if sys.platform == "darwin" else 1024  # ru_maxrss: bytes on macOS, KiB on Linux
+before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit
+native = NativeExtractors(ocr=Ocr(), scratch=ProtectedScratch(work / "s"))
+result = native.extract(path, "image", limits, PassAllowance(10, 100))
+peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit
+print(json.dumps({"status": result.status.value, "gaps": list(result.gaps),
+                  "estimate": estimate, "budget": image_raster.MAX_RENDER_BYTES,
+                  "before": before, "peak": peak}))
+"""
+
+
+def _run(script: str, *args: str) -> dict[str, Any]:
+    source = str(Path(my_pa.__file__).resolve().parent.parent)
+    done = subprocess.run(  # noqa: S603 - this interpreter, a fixed script
+        [sys.executable, "-c", script, *args],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={**os.environ, "PYTHONPATH": source},
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+    measured: dict[str, Any] = json.loads(done.stdout.strip().splitlines()[-1])
+    return measured
+
+
+@pytest.mark.parametrize("side", [8000, 10500], ids=["64 MP whole size", "110 MP scaled"])
+def test_a_single_strip_colour_scan_stays_within_its_render_estimate(
+    tmp_path: Path, side: int
+) -> None:
+    """A real estimate against a real render: RGB in one strip, at scale 1 and scaled down.
+
+    The decode of one colour XObject is the costliest case per pixel. Its
+    resident peak must not exceed `render_cost`, which must fit the budget (on
+    Linux the child runs under the extraction child's 2 GiB `RLIMIT_AS`).
+    """
+    measured = _run(_ESTIMATE, str(tmp_path), str(side))
+    assert (measured["status"], measured["gaps"]) == ("staged", [])
+    added = measured["peak"] - measured["before"]
+    print(f"estimate {measured['estimate'] / 2**20:.0f} MiB, measured {added / 2**20:.0f} MiB")
+    assert added <= measured["estimate"] <= measured["budget"], measured
 
 
 _MEASURE: Final = r"""
@@ -204,3 +390,17 @@ def test_a_280_megapixel_bilevel_scan_is_ocred_within_bounded_memory(tmp_path: P
     added = measured["peak"] - measured["before"]
     print(f"peak RSS {measured['peak'] / 2**20:.0f} MiB, added {added / 2**20:.0f} MiB")
     assert added < PEAK_BOUND, added
+
+
+def test_an_image_no_scale_can_fit_under_the_cap_has_no_scale(tmp_path: Path) -> None:
+    """A sliver: every side keeps at least one pixel, so no factor fits it; a gap."""
+    tiny = replace(SMALL, max_ocr_pixels=10, ocr_tile_pixels=10, max_page_pixels=100)
+    assert images.image_scale(1, 5000, tiny) is None
+    assert images.image_plan(1, 5000, tiny) is None
+    assert images.image_scale(5000, 1, tiny) is None
+    fitted = images.image_scale(200, 100, tiny)
+    assert fitted is not None and 0.0 < fitted < 1.0
+    path = _write(tmp_path / "sliver.png", gray_png(1, 5000))
+    native = NativeExtractors(ocr=TileOcr(), scratch=ProtectedScratch(tmp_path / "s"))
+    refused = native.extract(path, "image", tiny, PassAllowance(10, 100))
+    assert refused.gaps == ("pages 1: image_unrenderable",)

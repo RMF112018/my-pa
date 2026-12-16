@@ -14,8 +14,10 @@ so the full-size raster never exists in memory, and with its image smoothing
 scan survives as a gray line instead of vanishing between samples, as it would
 under nearest-neighbour sampling. Only a page that cannot be rendered at all (an
 encoding the wrapper does not carry, a raster pdfium refuses, a degenerate size)
-is a gap, `image_unrenderable`; so is one whose largest image XObject would
-need more than `image_raster.MAX_DECODE_BYTES` to decode (the child's memory).
+is a gap, `image_unrenderable`; so is one whose render would need more than
+`image_raster.MAX_RENDER_BYTES` (`render_cost`: the decode of its largest image
+XObject, the wrapper's copies of its data and the output raster), refused
+before its data is read, and one that cannot be fitted under the cap at all.
 Locators: `image` for a single image, `image page N` for a TIFF page.
 """
 
@@ -48,7 +50,8 @@ from my_pa.domain.project_documents.extraction import (
     partial_reason,
 )
 from my_pa.infrastructure.document_extraction.image_raster import (
-    MAX_DECODE_BYTES,
+    MAX_RENDER_BYTES,
+    render_cost,
     render_image,
     wrap_image,
 )
@@ -169,8 +172,9 @@ class _UnrenderableError(ValueError):
     """The page cannot be rendered for recognition (`image_unrenderable`)."""
 
 
-def image_scale(width: int, height: int, limits: ExtractionLimits) -> float:
-    """The factor a `width x height` image is rendered at: 1, or just under `max_page_pixels`.
+def image_scale(width: int, height: int, limits: ExtractionLimits) -> float | None:
+    """The factor a `width x height` image is rendered at: 1, just under `max_page_pixels`,
+    or `None` when no factor tried fits it (`image_unrenderable`).
 
     The same fit as a PDF page's (`pdf.page_plan`): both sides scaled by one
     factor, so the aspect ratio is kept, with a 0.1% margin for rounding,
@@ -183,9 +187,9 @@ def image_scale(width: int, height: int, limits: ExtractionLimits) -> float:
     for _ in range(64):
         columns, rows = _scaled(width, height, scale)
         if columns * rows <= limits.max_page_pixels:
-            break
+            return scale
         scale *= 0.99
-    return scale
+    return None
 
 
 def image_plan(
@@ -200,6 +204,8 @@ def image_plan(
     if width < 1 or height < 1:
         return None
     scale = image_scale(width, height, limits)
+    if scale is None:
+        return None
     columns, rows = _scaled(width, height, scale)
     tiles = ocr_plan(columns, rows, limits)
     return None if tiles is None else (scale, tiles)
@@ -228,8 +234,13 @@ def _recognize(
         if may_start is not None and not may_start(1):
             raise PageUnfinishedError
         return ocr.recognize(path, page=number - 1 if kind == "tiff" else None)
-    wrapped = wrap_image(path, kind, number - 1)
-    if wrapped is None or scratch is None or wrapped.decode_bytes > MAX_DECODE_BYTES:
+    if scratch is None:
+        raise _UnrenderableError
+    # The output raster's share of the budget first; the wrapper refuses before
+    # it reads any data when the decode and its copies would not fit the rest.
+    output = render_cost(0, 0, math.prod(_scaled(*size, scale)))
+    wrapped = wrap_image(path, kind, number - 1, budget=MAX_RENDER_BYTES - output)
+    if wrapped is None:
         raise _UnrenderableError
     try:
         columns, rows, pixels = render_image(wrapped.document, *size, scale=scale)

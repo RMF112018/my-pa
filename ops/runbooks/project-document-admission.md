@@ -621,15 +621,23 @@ A larger page or image is rendered scaled down (aspect ratio kept) to just under
 the reduced size with image smoothing (an area average, so the one-pixel lines of
 a bilevel drawing scan stay visible as gray) and a limited image cache, so the
 full-size raster is never held: a synthetic 280 MP bilevel scan adds about
-330 MiB to the child. An image that cannot be rendered (an encoding the wrapper
-does not carry, or a largest image strip estimated to need more than 1 GiB to
-decode) is an `image_unrenderable` gap, settled. Jobs left `partial` with
-`page_too_large` by WP-PDI-20 are legacy-resumable, like `image_too_large`: due
-at once and re-extracted. The checkpoint profile digest moved to `cp2-`, so
-checkpoints written before are discarded once (`checkpoints_invalidated`).
+330 MiB to the child. Before it reads any image data the wrapper estimates the
+render's working set (the decode of its largest image strip, by bytes a sample,
+the wrapper's copies of the compressed data and the output raster) and refuses
+one over 1 GiB, half the child's 2 GiB `RLIMIT_AS`: at the default cap that
+admits single-strip RGB up to about 110 MP and bilevel well past 280 MP;
+measured peaks stay at or below the estimate. A refused image, one the wrapper
+cannot carry, or one no scale fits is an `image_unrenderable` gap, settled.
+Jobs left `partial` with `page_too_large` by WP-PDI-20 are legacy-resumable,
+like `image_too_large`: due at once and re-extracted. The image extractor's
+checkpoint profile moved to `cp2-`, so image checkpoints written before are
+discarded once (`checkpoints_invalidated`); PDF checkpoints are kept. A job
+that ends `failed` or `unsupported` drops its checkpoints.
 `status` (extraction and CONTENT writer alike) reports `resumable_documents`
-(per extracted document: every job holding checkpoints, whatever its status,
-and every `partial` job with pages pending or a legacy-resumable reason) and
+(per extracted document: every job not `failed` or `unsupported` holding
+checkpoints of its current source (and, for the extraction status, profile),
+and every `partial` job with
+pages pending or a legacy-resumable reason) and
 `pending_pages` (the pages a later pass still extracts: after the settled
 checkpoints when it holds any, else the pages its pending or legacy gaps list).
 The CONTENT writer

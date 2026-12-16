@@ -28,7 +28,14 @@ from my_pa.application.project_document_extraction import (
     ProjectDocumentExtraction,
 )
 from my_pa.bootstrap.project_document_extraction import extraction_sessions
-from my_pa.domain.project_documents.extraction import ExtractionLimits, resumable_counts
+from my_pa.domain.project_documents.extraction import (
+    MAX_FAILURES,
+    ExtractionLimits,
+    JobOutcome,
+    JobStatus,
+    checkpoint_profile,
+    resumable_counts,
+)
 from my_pa.infrastructure.document_extraction import pdf as pdf_module
 from my_pa.infrastructure.document_extraction.extractors import NativeExtractors
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
@@ -341,3 +348,96 @@ def test_both_statuses_count_documents_mid_resume_and_legacy_partials(rworld: RW
             "resumable_documents": 3,
             "pending_pages": 11,
         }
+
+
+def _status(rworld: RWorld) -> tuple[int, int]:
+    service = ProjectDocumentExtraction(
+        stores=rworld.world.stores,
+        sessions=extraction_sessions(rworld.engine),
+        extractors=NativeExtractors(ocr=rworld.ocr, scratch=rworld.scratch),
+        scratch=rworld.scratch,
+        settings=ExtractionSettings(**THREE_PAGES),
+        clock=rworld.world.clock,
+    )
+    status = service.status(PRINCIPAL)
+    return int(str(status["resumable_documents"])), int(str(status["pending_pages"]))
+
+
+def test_a_failed_or_unsupported_job_drops_its_checkpoints_and_is_not_resumable(
+    rworld: RWorld,
+) -> None:
+    """WP-PDI-20b review: terminal jobs are never counted resumable, and hold no checkpoints."""
+    rworld.run()
+    assert rworld.ranges() == [(1, 2), (3, 3)]
+    assert _status(rworld) == (1, 4)
+    job = rworld.job()
+    key = (job.project_id, job.sha256, job.extractor_id, job.extractor_version)
+    # Checkpoints left behind by an older release under a terminal job: not counted.
+    with rworld.engine.begin() as connection:
+        connection.execute(update(jobs).where(jobs.c.sha256 == job.sha256).values(status="failed"))
+    assert _status(rworld) == (0, 0)
+    # The store drops them when a job ends `unsupported` (or `failed`).
+    with rworld.engine.begin() as connection:
+        connection.execute(update(jobs).where(jobs.c.sha256 == job.sha256).values(status="partial"))
+    now = rworld.world.clock.now
+    outcome = JobOutcome(
+        JobStatus.UNSUPPORTED, "encrypted", None, False, None, None, 0, None, now, now, 0
+    )
+    with extraction_sessions(rworld.engine)() as store:
+        store.finish(PRINCIPAL, key, None, outcome)
+    assert rworld.ranges() == []
+    assert _status(rworld) == (0, 0)
+
+
+def test_a_job_whose_lease_exhausts_its_retries_drops_its_checkpoints(rworld: RWorld) -> None:
+    rworld.run()
+    assert rworld.ranges() == [(1, 2), (3, 3)]
+    with rworld.engine.begin() as connection:
+        connection.execute(
+            update(jobs)
+            .where(jobs.c.extractor_id == "pdf", jobs.c.total_units == 7)
+            .values(
+                status="extracting",
+                claimed_from="partial",
+                attempts=MAX_FAILURES - 1,
+                failures=MAX_FAILURES - 1,
+                lease_until=rworld.world.clock.now - timedelta(seconds=1),
+            )
+        )
+    counts = rworld.run()
+    assert counts.get("lease_retries_exhausted") == 1
+    assert rworld.job().status == "failed"
+    assert rworld.ranges() == []
+    assert _status(rworld) == (0, 0)
+
+
+def test_only_current_checkpoints_count(rworld: RWorld) -> None:
+    """Read from another source version, or under another profile: discarded next pass."""
+    rworld.run()
+    assert _status(rworld) == (1, 4)
+    with rworld.engine.begin() as connection:
+        connection.execute(update(checkpoints).values(profile="cp1-" + "0" * 16))
+    # Still `partial` / `pages_pending`, so resumable; its pending pages come from its gap.
+    assert _status(rworld) == (1, 4)
+    with rworld.engine.begin() as connection:
+        connection.execute(
+            update(jobs)
+            .where(jobs.c.extractor_id == "pdf", jobs.c.total_units == 7)
+            .values(
+                status="extracting",
+                claimed_from="partial",
+                lease_until=rworld.world.clock.now + timedelta(hours=1),
+            )
+        )
+    assert _status(rworld) == (0, 0)
+    with rworld.engine.begin() as connection:
+        connection.execute(update(checkpoints).values(profile=_current_pdf_profile()))
+    assert _status(rworld) == (1, 4)
+    with rworld.engine.begin() as connection:
+        connection.execute(update(checkpoints).values(source_version="fv1_" + "9" * 64))
+    assert _status(rworld) == (0, 0)
+
+
+def _current_pdf_profile() -> str:
+    limits = ExtractionSettings(**THREE_PAGES).document_limits
+    return checkpoint_profile(limits, "pdf")

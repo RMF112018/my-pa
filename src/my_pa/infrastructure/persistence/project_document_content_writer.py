@@ -55,6 +55,7 @@ from my_pa.domain.project_documents.content_writer import (
     BindingFact,
     Candidate,
     ClassificationValue,
+    Completeness,
     DeltaOp,
     GenerationRecord,
     IndexDependency,
@@ -83,6 +84,7 @@ from my_pa.infrastructure.persistence.tables import (
     project_document_classification_jobs,
     project_document_classification_values,
     project_document_content_objects,
+    project_document_content_passages,
     project_document_content_states,
     project_document_content_writer_generations,
     project_document_content_writer_items,
@@ -112,6 +114,7 @@ values_ = project_document_classification_values
 admissions = project_document_admissions
 heads = project_document_heads
 objects = project_document_content_objects
+object_passages = project_document_content_passages
 object_states = project_document_content_states
 
 _BATCH: Final = 500
@@ -381,6 +384,41 @@ class SqlProjectDocumentContentWriterStore(SqlProjectDocumentReads):
                     extraction_profile=row.extraction_profile,
                     metadata_path=row.metadata_path,
                     metadata_sha256=row.metadata_sha256,
+                )
+        return found
+
+    def object_completeness(
+        self, principal_id: str, project_id: str, version_keys: Iterable[str]
+    ) -> dict[str, Completeness]:
+        """What a supersession compares, of stored objects (WP-PDI-19 `more_complete`)."""
+        wanted = sorted(set(version_keys))
+        found: dict[str, Completeness] = {}
+        for start in range(0, len(wanted), _BATCH):
+            batch = wanted[start : start + _BATCH]
+            locators: dict[str, set[str]] = {key: set() for key in batch}
+            for row in self._connection.execute(
+                select(object_passages.c.version_key, object_passages.c.locator).where(
+                    self._mine(object_passages, principal_id, project_id),
+                    object_passages.c.version_key.in_(batch),
+                )
+            ):
+                locators[row.version_key].add(row.locator)
+            for row in self._connection.execute(
+                select(
+                    objects.c.version_key,
+                    objects.c.coverage,
+                    objects.c.inspected_units,
+                    objects.c.passage_count,
+                ).where(
+                    self._mine(objects, principal_id, project_id),
+                    objects.c.version_key.in_(batch),
+                )
+            ):
+                found[row.version_key] = Completeness(
+                    coverage=row.coverage,
+                    inspected_units=row.inspected_units,
+                    passages=row.passage_count,
+                    locators=frozenset(locators[row.version_key]),
                 )
         return found
 
@@ -765,6 +803,20 @@ class SqlProjectDocumentContentWriterStore(SqlProjectDocumentReads):
             )
         )
 
+    def keep_item(
+        self, principal_id: str, project_id: str, build_key: str, reason: str, now: datetime
+    ) -> None:
+        """Record that a built object was kept out of the delta (WP-PDI-19), with why."""
+        self._connection.execute(
+            update(items)
+            .where(
+                self._mine(items, principal_id, project_id),
+                items.c.build_key == build_key,
+                items.c.status == "built",
+            )
+            .values(reason=reason, updated_at=now)
+        )
+
     def mark_published(
         self, principal_id: str, project_id: str, version_keys: Sequence[str], publication: str
     ) -> None:
@@ -891,12 +943,13 @@ class SqlProjectDocumentContentWriterStore(SqlProjectDocumentReads):
         """Forget generation records the chain no longer reaches (never admitted ones).
 
         Their immutable files stay; a retry of the same generation reuses them.
+        An admitted or a `refused` (abandoned, WP-PDI-19) record is never forgotten.
         """
         self._connection.execute(
             delete(generations).where(
                 self._mine(generations, principal_id, project_id),
                 generations.c.publication_id.in_(list(publication_ids)),
-                generations.c.state != "admitted",
+                generations.c.state.not_in(["admitted", "refused"]),
             )
         )
 

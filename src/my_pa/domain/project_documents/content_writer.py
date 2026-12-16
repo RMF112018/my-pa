@@ -44,6 +44,16 @@ lexical-rule-only classification has no faithful wire method, so no
 extractor profile as the object). Roles and captured identifiers/observations
 ride along only with passage evidence inside this object.
 
+**Completeness** (`Completeness`, `more_complete`, WP-PDI-19). Extraction of
+one unchanged source version is not deterministic under a pass deadline: the
+same bytes can stage more or fewer passages, or the same passages with other
+gaps. A rebuild therefore supersedes a valid object of the *same source
+identity* (drive, item, eTag, source SHA-256 and extraction profile) only when
+it is strictly more complete (`more_complete`); otherwise the valid object is
+kept. A rebuild whose version key already exists (same payload) never cites
+metadata other than the object's own: the stored or written metadata is
+adopted (`adopt_metadata`), never re-stamped.
+
 **Delta and replay.** `DeltaOp` is one row; `compact` removes rows whose effect
 a later row in the same delta overrides (it never changes the fold result:
 `fold(compact(ops)) == fold(ops)`, tested), and `fold` replays rows over a
@@ -56,7 +66,7 @@ from __future__ import annotations
 import struct
 import zlib
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Final
 
@@ -84,6 +94,7 @@ __all__ = [
     "BuiltObject",
     "Candidate",
     "ClassificationValue",
+    "Completeness",
     "DeltaOp",
     "GenerationRecord",
     "IndexDependency",
@@ -94,6 +105,7 @@ __all__ = [
     "StagedText",
     "UnboundSourceError",
     "WriterState",
+    "adopt_metadata",
     "binding_violation",
     "build_generation",
     "build_object",
@@ -103,6 +115,7 @@ __all__ = [
     "document_bytes",
     "fold",
     "format_utc",
+    "more_complete",
     "object_coverage",
     "pointer_bytes",
     "strict_binding_violation",
@@ -239,6 +252,18 @@ class BuiltObject:
     files: Mapping[str, bytes] = field(repr=False)
     verified_utc: datetime = field(default=datetime.min.replace(tzinfo=UTC))
     web_url: str | None = None
+    inspected_units: int | None = None
+    #: The passage locators, in order (what a supersession must not lose).
+    locators: tuple[str, ...] = field(default=(), repr=False)
+
+    @property
+    def completeness(self) -> Completeness:
+        return Completeness(
+            coverage=self.coverage,
+            inspected_units=self.inspected_units,
+            passages=self.passages,
+            locators=frozenset(self.locators),
+        )
 
     @property
     def metadata_path(self) -> str:
@@ -404,9 +429,88 @@ def build_object(
         files=files,
         verified_utc=verified,
         web_url=web_url,
+        inspected_units=staged.inspected_units,
+        locators=tuple(passage.locator for passage in staged.passages),
     )
     validate_object(registry, built)
     return built
+
+
+def adopt_metadata(registry: Registry, built: BuiltObject, existing: bytes) -> BuiltObject:
+    """`built` carrying the metadata already written for its version key.
+
+    The version key covers the payload, so an existing folder of that key holds
+    the same passages and classification; only metadata fields outside the
+    payload (gaps, inspected units, verification time) can differ between two
+    builds. The folder is write-once and the catalog cites the metadata first
+    written, so a rebuild adopts those bytes instead of citing new ones. Refused
+    (`ContractError`, `object_mismatch`) unless `existing` is valid metadata of
+    this very object: same folder, identity, version key and payload files.
+    """
+    if existing == built.files[content.METADATA]:
+        return built
+    meta = content.metadata(existing, registry, directory=built.directory)
+    payload = {name: data for name, data in built.files.items() if name != content.METADATA}
+    declared = {a.name: (a.bytes, a.sha256) for a in meta.artifacts}
+    if (
+        (meta.drive_id, meta.item_id, meta.source_etag, meta.source_sha256)
+        != (built.drive_id, built.item_id, built.source_etag, built.source_sha256)
+        or (meta.version_key, meta.extraction_profile, meta.extractor_version)
+        != (built.version_key, built.extraction_profile, built.extractor_version)
+        or declared != {name: (len(data), sha256_hex(data)) for name, data in payload.items()}
+    ):
+        raise ContractError(contract.ContractFailure.OBJECT_MISMATCH)
+    adopted = replace(
+        built,
+        files={**payload, content.METADATA: existing},
+        coverage=meta.coverage,
+        inspected_units=meta.inspected_units,
+        verified_utc=meta.source_verified_utc,
+        web_url=meta.source_web_url,
+    )
+    validate_object(registry, adopted)
+    return adopted
+
+
+@dataclass(frozen=True, slots=True)
+class Completeness:
+    """What a supersession compares: coverage, inspected units, passages, locators."""
+
+    coverage: str
+    inspected_units: int | None
+    passages: int
+    locators: frozenset[str]
+
+
+def more_complete(new: Completeness, old: Completeness) -> bool:
+    """Whether a rebuild of the same source version is strictly more complete.
+
+    Deterministic and antisymmetric (two builds can never each supersede the
+    other, so an unchanged source version cannot flap):
+
+    1. a better coverage rank (`content.COVERAGE_RANK`, `complete_for_profile`
+       best) is more complete on its own -- a later extraction without a
+       deadline gap always supersedes a partial one;
+    2. a worse coverage rank never is;
+    3. at an equal rank the rebuild must lose nothing -- every locator of the
+       old object is kept, and neither its passages nor its inspected units
+       (a missing count is 0) are fewer -- and must gain something: more
+       passages or more inspected units.
+
+    Anything else (fewer pages inspected, a passage lost, or only gaps or other
+    metadata changed) is not more complete, and the valid object is kept.
+    """
+    rank = content.COVERAGE_RANK
+    worst = len(rank)
+    new_rank, old_rank = rank.get(new.coverage, worst), rank.get(old.coverage, worst)
+    if new_rank != old_rank:
+        return new_rank < old_rank
+    new_units, old_units = new.inspected_units or 0, old.inspected_units or 0
+    if not old.locators <= new.locators:
+        return False
+    if new.passages < old.passages or new_units < old_units:
+        return False
+    return new.passages > old.passages or new_units > old_units
 
 
 def validate_object(
@@ -603,6 +707,20 @@ class NativeObject:
     extraction_profile: str
     metadata_path: str
     metadata_sha256: str
+
+    def upsert(self) -> DeltaOp:
+        """Make this stored object valid again, citing its own stored metadata."""
+        return DeltaOp(
+            "upsert",
+            self.library,
+            self.drive_id,
+            self.item_id,
+            self.source_etag,
+            self.version_key,
+            self.metadata_path,
+            self.metadata_sha256,
+            None,
+        )
 
     def invalidate(self, reason: str) -> DeltaOp:
         return DeltaOp(

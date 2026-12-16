@@ -12,13 +12,13 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import Engine, func, select, update
+from sqlalchemy import Engine, func, insert, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from my_pa.application.project_document_content_writer import (
@@ -453,11 +453,17 @@ def test_an_existing_unequal_object_is_never_overwritten(wworld: WWorld) -> None
     assert wworld.run()["object_conflict"] == 1
     assert planted and planted[0].read_bytes() == b"not ours\n"
     assert wworld.head() is None
-    # Found by the stat on the retry: refused again, never overwritten.
+    # Found by the stat on the retry (WP-PDI-19: the rebuild reads the written
+    # folder's metadata): that one item fails `object_conflict`, its folder is
+    # never overwritten nor cited, and the other items publish.
     counts = wworld.run()
-    assert counts.get("object_conflict") == 1
+    assert counts.get("item_failed_object_conflict") == 1
     assert planted[0].read_bytes() == b"not ours\n"
-    assert wworld.head() is None
+    assert wworld.head() == wworld.pointer()["publication_id"]  # type: ignore[index]
+    folder = planted[0].parent.name
+    with wworld.engine.connect() as connection:
+        cited = connection.execute(select(project_document_content_objects.c.metadata_path)).all()
+    assert all(folder not in row.metadata_path for row in cited)
 
 
 # --- bindings, eligibility and the promotion policy --------------------------------------
@@ -1169,3 +1175,345 @@ def test_the_budget_hit_at_any_phase_leaves_a_valid_publish_or_none(
     monkeypatch.undo()
     store.on_publish = None
     _resume(wworld, clock, max_seconds=seconds)
+
+
+# --- WP-PDI-19: the CONTENT writer stall (unadmissible generation) ------------------------
+
+
+class Restager:
+    """Re-stages one item's extraction as a new attempt (the pass-deadline flapping).
+
+    A synthetic stand-in for WP-PDI-10 re-extracting the same unchanged bytes:
+    each `stage` is a new staged attempt with the first `count` of the item's
+    original passages (plus, with `extra`, one more synthetic passage), and the
+    given coverage, inspected units and gaps. Its classification job follows
+    the attempt (its input marker), so only the passages change the payload.
+    Every item bound to the same bytes follows (`shared` of them).
+    """
+
+    EXTRA = "synthetic-extra-passage"
+
+    def __init__(self, wworld: WWorld) -> None:
+        self.w = wworld
+        jobs, bindings = project_document_extraction_jobs, project_document_mirror_bindings
+        with wworld.engine.connect() as connection:
+            found = connection.execute(
+                select(bindings.c.item_id, jobs.c.sha256, jobs.c.extractor_id, jobs.c.passages)
+                .join(jobs, jobs.c.sha256 == bindings.c.sha256)
+                .where(jobs.c.staged_attempt.is_not(None))
+                .order_by(jobs.c.passages.desc(), bindings.c.item_id)
+            ).all()
+            row = next(r for r in found if r.passages >= 2)
+            self.item, self.sha, self.extractor = row.item_id, row.sha256, row.extractor_id
+            #: Every item bound to the same bytes is re-staged with it.
+            self.shared = len({r.item_id for r in found if r.sha256 == self.sha})
+            passages = project_document_extraction_passages
+            self.rows = [
+                dict(r._mapping)
+                for r in connection.execute(
+                    select(passages).where(*self._key(passages)).order_by(passages.c.ordinal)
+                )
+            ]
+        self.full = len(self.rows)
+
+    def _key(self, table: Any) -> tuple[Any, ...]:  # noqa: ANN401
+        return (table.c.sha256 == self.sha, table.c.extractor_id == self.extractor)
+
+    def stage(
+        self,
+        count: int,
+        *,
+        coverage: str = "partial",
+        gaps: tuple[str, ...] = (),
+        inspected: int | None = None,
+        extra: bool = False,
+    ) -> None:
+        passages, jobs = project_document_extraction_passages, project_document_extraction_jobs
+        rows = [dict(r) for r in self.rows[:count]]
+        if extra:
+            rows.append(
+                {
+                    **self.rows[-1],
+                    "ordinal": len(self.rows) + 1,
+                    "locator": self.EXTRA,
+                    "text": "SYNTHETIC LATER PAGE",
+                    "char_count": 20,
+                }
+            )
+        with self.w.engine.begin() as connection:
+            attempt = (
+                connection.execute(select(jobs.c.attempts).where(*self._key(jobs))).scalar_one() + 1
+            )
+            connection.execute(passages.delete().where(*self._key(passages)))
+            connection.execute(insert(passages), rows)
+            connection.execute(
+                update(jobs)
+                .where(*self._key(jobs))
+                .values(
+                    attempts=attempt,
+                    staged_attempt=attempt,
+                    passages=len(rows),
+                    coverage=coverage,
+                    gaps=list(gaps),
+                    inspected_units=inspected,
+                )
+            )
+            classification = project_document_classification_jobs
+            connection.execute(
+                update(classification)
+                .where(*self._key(classification))
+                .values(input_marker=f"content:{attempt}")
+            )
+
+    def valid(self) -> list[str]:
+        """This item's stored objects that are valid now."""
+        return sorted(
+            key
+            for key, (item, status) in self.w.valid().items()
+            if item == self.item and status == "valid"
+        )
+
+
+def _delta_rows(wworld: WWorld, publication: str) -> list[dict[str, Any]]:
+    path = wworld.root / contract.publication_prefix(PublicationKind.CONTENT, publication)
+    lines = (path / contract.CONTENT_DELTA).read_text().splitlines()
+    return [json.loads(line) for line in lines]
+
+
+@pytest.mark.parametrize("folder", ["written", "lost"])
+def test_a_rebuild_of_a_stored_key_cites_the_stored_metadata(wworld: WWorld, folder: str) -> None:
+    """Same payload, other gaps: the upsert cites the stored metadata, never the rebuild's.
+
+    `lost`: the stored object's metadata file is gone from the workspace, so
+    nothing can be adopted from it; the catalog's own record is still cited.
+    """
+    stager = Restager(wworld)
+    worse = stager.full - 1
+    stager.stage(worse, gaps=("pages 9-10",), inspected=worse)
+    wworld.run()
+    (key,) = stager.valid()
+    with wworld.engine.connect() as connection:
+        stored = connection.execute(
+            select(project_document_content_objects.c.metadata_sha256).where(
+                project_document_content_objects.c.version_key == key
+            )
+        ).scalar_one()
+    wworld.set_binding(stager.item, "conflict")
+    assert wworld.run()["published"] == 1
+    assert stager.valid() == []
+    wworld.set_binding(stager.item, "verified")
+    if folder == "lost":
+        for path in (wworld.root / "CONTENT").rglob(f"{key}/metadata.json"):
+            path.unlink()
+    # The same passages again, under another attempt with other deadline gaps.
+    stager.stage(worse, gaps=("pages 8-10",), inspected=worse - 1)
+    counts = wworld.run()
+    assert counts.get("published") == 1, counts
+    assert stager.valid() == [key]
+    head = wworld.head()
+    assert head is not None and wworld.pointer()["publication_id"] == head  # type: ignore[index]
+    (row,) = [r for r in _delta_rows(wworld, head) if r["item_id"] == stager.item]
+    assert (row["operation"], row["metadata_sha256"]) == ("upsert", stored)
+    assert set(wworld.generations().values()) == {"admitted"}
+
+
+def test_a_rebuild_over_a_written_folder_adopts_its_metadata(wworld: WWorld) -> None:
+    """Written but never stored (no envelope yet): the rebuild adopts the folder's metadata."""
+    stager = Restager(wworld)
+    worse = stager.full - 1
+    stager.stage(worse, gaps=("pages 9-10",), inspected=worse)
+
+    def stop(_: str) -> None:
+        raise RuntimeError("synthetic stop before the envelope")
+
+    wworld.store.before_publish["/publication.json"] = stop
+    wworld.run()
+    assert wworld.head() is None
+    written = {
+        path.parent.name: path.read_bytes()
+        for path in (wworld.root / "CONTENT").rglob("metadata.json")
+        if stager.item in str(path)
+    }
+    assert written
+    # The same passages, re-staged with other deadline gaps: same keys, other metadata.
+    stager.stage(worse, gaps=("pages 8-10",), inspected=worse - 1)
+    counts = wworld.run()
+    assert counts.get("published") == 1, counts
+    for folder, data in written.items():
+        (path,) = (wworld.root / "CONTENT").rglob(f"{folder}/metadata.json")
+        assert path.read_bytes() == data  # never rewritten
+    with wworld.engine.connect() as connection:
+        cited = {
+            row.metadata_path.rsplit("/", 2)[-2]: row.metadata_sha256
+            for row in connection.execute(
+                select(
+                    project_document_content_objects.c.metadata_path,
+                    project_document_content_objects.c.metadata_sha256,
+                )
+            )
+        }
+    for folder, data in written.items():
+        assert cited[folder] == contract.sha256_hex(data)
+
+
+def test_a_flapping_partial_extraction_never_supersedes(wworld: WWorld) -> None:
+    """A rebuild that loses a passage and a page keeps the valid object; no delta, no rebuild."""
+    stager = Restager(wworld)
+    wworld.run()
+    (better,) = stager.valid()
+    head = wworld.head()
+    worse = stager.full - 1
+    stager.stage(worse, gaps=(f"pages {stager.full}-{stager.full}",), inspected=worse)
+    counts = wworld.run()
+    assert counts.get("items_kept") == stager.shared, counts
+    assert "published" not in counts
+    assert stager.valid() == [better]
+    assert wworld.head() == head
+    # Recorded once: the same staged input is never rebuilt while the item has a valid object.
+    counts = wworld.run()
+    assert counts.get("item_kept") == stager.shared and "item_built" not in counts, counts
+    assert stager.valid() == [better] and wworld.head() == head
+    with wworld.engine.connect() as connection:
+        reasons = connection.execute(
+            select(project_document_content_writer_items.c.reason).where(
+                project_document_content_writer_items.c.item_id == stager.item
+            )
+        ).scalars()
+        assert "kept_not_more_complete" in set(reasons)
+
+
+def test_a_strictly_more_complete_rebuild_supersedes_and_a_regression_never_does(
+    wworld: WWorld,
+) -> None:
+    """The production flap (2 -> 3 -> 2 passages), then a later, better extraction."""
+    stager = Restager(wworld)
+    worse = stager.full - 1
+    stager.stage(worse, gaps=("pages 3-5",), inspected=worse)
+    wworld.run()
+    (partial,) = stager.valid()
+    stager.stage(stager.full, gaps=("pages 5-5",), inspected=stager.full)
+    assert wworld.run().get("published") == 1
+    (fuller,) = stager.valid()
+    assert fuller != partial
+    # The regression rebuilds the stored key with other gaps: kept, nothing written.
+    stager.stage(worse, gaps=("pages 3-6",), inspected=worse)
+    counts = wworld.run()
+    assert counts.get("items_kept") == stager.shared and "published" not in counts, counts
+    assert stager.valid() == [fuller]
+    # A later extraction with no deadline gap and one more passage supersedes.
+    stager.stage(
+        stager.full, coverage="complete_for_profile", inspected=stager.full + 1, extra=True
+    )
+    counts = wworld.run()
+    assert counts.get("published") == 1, counts
+    (complete,) = stager.valid()
+    assert complete not in (partial, fuller)
+    assert set(wworld.generations().values()) == {"admitted"}
+    assert wworld.head() == wworld.pointer()["publication_id"]  # type: ignore[index]
+
+
+def _commit_the_production_refusal(
+    wworld: WWorld, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Restager, str, str]:
+    """Reproduce cnt_5ffb59: a committed generation re-upserting a stored key with new metadata.
+
+    The writer before WP-PDI-19 wrote it; here the old behaviour is forced for
+    one pass (supersede on any rebuild, cite the rebuild's metadata). Returns
+    the restager, the admitted head and the refused generation id.
+    """
+    import my_pa.application.project_document_content_writer as module
+
+    stager = Restager(wworld)
+    worse = stager.full - 1
+    stager.stage(worse, gaps=("pages 3-5",), inspected=worse)
+    wworld.run()
+    (stale,) = stager.valid()
+    stager.stage(stager.full, inspected=stager.full)
+    wworld.run()
+    head = wworld.head()
+    assert head is not None
+    stager.stage(worse, gaps=("pages 3-4",), inspected=worse + 1)
+    monkeypatch.setattr(module, "more_complete", lambda new, old: True, raising=False)
+    original = ProjectDocumentContentWriter._generation
+
+    def legacy(self: Any, context: Any, ops: Any, new_objects: Any) -> Any:  # noqa: ANN401
+        forged = [
+            replace(op, metadata_sha256="b" * 64)
+            if op.operation == "upsert" and op.version_key == stale
+            else op
+            for op in ops
+        ]
+        return original(self, context, forged, new_objects)
+
+    monkeypatch.setattr(ProjectDocumentContentWriter, "_generation", legacy)
+    counts = wworld.run()
+    monkeypatch.undo()
+    assert counts.get("object_mismatch") == 1, counts
+    refused = wworld.pointer()["publication_id"]  # type: ignore[index]
+    assert refused != head and wworld.head() == head
+    assert wworld.generations()[refused] == "committed"
+    # Before WP-PDI-19 every later pass refused it again: a permanent block.
+    return stager, head, refused
+
+
+def test_a_refused_committed_head_is_abandoned_and_the_next_generation_chains_on_the_admitted_head(
+    wworld: WWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stager, head, refused = _commit_the_production_refusal(wworld, monkeypatch)
+    # More work waits (as the ~2,095 items in production): another item's binding broke.
+    other = next(item for item in wworld.items() if item != stager.item)
+    wworld.set_binding(other, "conflict")
+    dry = wworld.writer().run(PRINCIPAL, dry_run=True, project_id=wworld.project_id)
+    assert dry.counts["would_abandon"] == 1, dry.counts
+    (plan,) = dry.plan
+    assert (plan["predecessor"], plan["abandoned"]) == (head, [refused])
+    counts = wworld.run()
+    assert counts.get("published") == 1 and counts.get("head_abandoned") == 1, counts
+    new = wworld.head()
+    assert new == plan["publication_id"]
+    pointer = wworld.pointer()
+    assert pointer is not None
+    assert (pointer["publication_id"], pointer["previous_publication_id"]) == (new, head)
+    assert wworld.generations() == {
+        **{k: "admitted" for k, v in wworld.generations().items() if v == "admitted"},
+        refused: "refused",
+    }
+    with wworld.engine.connect() as connection:
+        code = connection.execute(
+            select(project_document_content_writer_generations.c.failure_code).where(
+                project_document_content_writer_generations.c.publication_id == refused
+            )
+        ).scalar_one()
+        preserved = connection.execute(
+            select(func.count())
+            .select_from(file_workspace_versions)
+            .where(file_workspace_versions.c.cause == "project_documents.content_pointer")
+        ).scalar_one()
+    assert code == "object_mismatch" and preserved >= 1
+    assert dict(wworld.valid().values())[other] == "invalidated"
+    assert len(stager.valid()) == 1
+    (state,) = wworld.writer().status(PRINCIPAL)["projects"]  # type: ignore[misc]
+    assert (state["failures"], state["failure_code"]) == (0, None)
+    # The refused generation is never re-admitted and never wedges the chain.
+    again = wworld.run()
+    assert again.get("idle") == 1 and "head_abandoned" not in again, again
+    assert wworld.generations()[refused] == "refused"
+
+
+def test_an_abandoned_head_with_nothing_to_publish_points_back_at_the_admitted_head(
+    wworld: WWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, head, refused = _commit_the_production_refusal(wworld, monkeypatch)
+    counts = wworld.run()
+    assert counts.get("head_restored") == 1, counts
+    assert wworld.head() == head
+    assert wworld.pointer()["publication_id"] == head  # type: ignore[index]
+    assert wworld.generations()[refused] == "refused"
+    table = project_document_kind_states
+    with wworld.engine.connect() as connection:
+        failure = connection.execute(
+            select(table.c.failure_code).where(table.c.kind == PublicationKind.CONTENT.value)
+        ).scalar_one()
+    assert failure is None  # the admission's recorded refusal is cleared
+    again = wworld.run()
+    assert again.get("idle") == 1 and "head_abandoned" not in again, again

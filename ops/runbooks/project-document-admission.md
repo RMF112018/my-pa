@@ -965,6 +965,53 @@ One JSON line; refusals `target_mismatch`, `lock_held`, `not_found`,
 `write_budget_exhausted`, `invalidated_*`, `recovery_*`,
 refusal codes), or `{"run_failed": 1}`.
 
+### Stalls from unadmissible generations (WP-PDI-19)
+
+Extraction of an unchanged source version is not deterministic under a pass
+deadline, so a rebuild can produce fewer passages, or the same passages with
+other gaps. Three rules keep that from stalling the head:
+
+- **A row cites only the object's own metadata.** A rebuild whose version key
+  is already stored is upserted with the stored `metadata_sha256`; one whose
+  write-once folder is already on disk adopts that folder's `metadata.json`.
+  A folder holding another object's metadata is the item's
+  `item_failed_object_conflict` (never overwritten, never cited); the rest of
+  the pass still publishes.
+- **No regression supersession.** For the same drive, item, eTag, source
+  SHA-256 and profile, a rebuild supersedes the valid object only when it is
+  strictly more complete: a better coverage rank on its own; at an equal rank,
+  no locator lost, no fewer passages or inspected units, and more of either.
+  Otherwise the valid object stays (`items_kept`), no row is written and the
+  build key is recorded `kept_not_more_complete` (`item_kept` on later passes;
+  a new staged extraction is a new build key and is compared again).
+- **Abandonment.** When the recovery admission of the writer's committed
+  chain is refused with a terminal contract code (`object_mismatch`,
+  `object_unknown`, `artifact_unreferenced`, `count_mismatch`, ...;
+  `ABANDONABLE_REFUSALS`), the chain is marked `refused` in
+  `project_document_content_writer_generations` (with the code; kept for
+  audit, never admitted, never forgotten) and the pass plans over the active
+  head: the next generation's predecessor is the last admitted publication and
+  the pointer is compare-and-swapped over the refused one (the preimage is
+  preserved as a file version). With nothing to publish the pointer is set
+  back to the active head (`head_restored`). Counts: `recovery_<code>`,
+  `head_abandoned`; a dry run shows `would_abandon` and the plan's
+  `predecessor` and `abandoned` ids. Other refusals keep their backoff.
+
+To clear a stalled project after deploying WP-PDI-19: apply `e3a91c6f2b47`
+(operator authority), `run-once --dry-run --project-id P` (expect
+`would_abandon`, `predecessor` = the active head), then
+`run-once --project-id P --expected-database NAME` (bypasses the project's
+backoff) and `status` (generations show one `refused`).
+
+Migration `e3a91c6f2b47` recreates the two linearity indexes of the writer's
+generations (one successor per predecessor, one first generation) with
+`state <> 'refused'` added, so an abandoned record and its replacement can
+share a predecessor. No column, no grant, no backfill; `SET LOCAL lock_timeout
+'10s'`; the table holds tens of rows. The downgrade refuses while any `refused`
+record exists. A release older than WP-PDI-19 forgets an unreached `refused`
+record (its audit is then only the preserved pointer preimage) and, on its
+next refusal of this kind, stalls again.
+
 ### Enable and rollback
 
 1. Apply `9c2e7a4d1b58` (operator authority). 2. Confirm the project's CONTENT

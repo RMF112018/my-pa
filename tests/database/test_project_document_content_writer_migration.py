@@ -4,7 +4,9 @@ Drives the revision directly on an empty catalog: it adds exactly its three
 tables and admits exactly one file-version cause; a downgrade refuses while any
 writer state, item or generation, or a preserved pointer preimage, exists, and
 otherwise removes exactly those tables and that cause; the frozen CHECKs refuse
-what the store never writes. Synthetic.
+what the store never writes. `e3a91c6f2b47` (WP-PDI-19) then exempts an
+abandoned (`refused`) generation record from the two linearity indexes, and
+its downgrade refuses while one exists. Synthetic.
 """
 
 from __future__ import annotations
@@ -208,3 +210,46 @@ def test_the_frozen_checks_refuse_what_the_store_never_writes(
     command.upgrade(_config(), REVISION)
     with pytest.raises(DBAPIError, match=constraint):
         _execute(empty_engine, statement)
+
+
+# --- WP-PDI-19 `e3a91c6f2b47`: an abandoned (`refused`) record leaves the chain linear ----
+
+ABANDON: Final = "e3a91c6f2b47"
+ABANDON_PARENT: Final = "b7d41e9c2a58"
+_SECOND: Final = "'cnt_" + "e" * 64 + "'"
+_THIRD: Final = "'cnt_" + "f" * 64 + "'"
+_REFUSED: Final = "'refused'"
+
+
+def test_a_refused_record_does_not_count_toward_linearity(empty_engine: Engine) -> None:
+    command.upgrade(_config(), ABANDON)
+    # A refused first generation, then the first generation written over the same (no) head.
+    _execute(empty_engine, _generation(publication=_THIRD, state=_REFUSED))
+    _execute(empty_engine, _generation())
+    # A refused successor and the next generation over the same predecessor.
+    _execute(empty_engine, _generation(publication=_SECOND, predecessor=_CNT, state=_REFUSED))
+    fourth = "'cnt_" + "1" * 64 + "'"
+    _execute(empty_engine, _generation(publication=fourth, predecessor=_CNT))
+    # Two live successors (or two live first generations) are still refused.
+    with pytest.raises(DBAPIError, match="project_document_content_writer_generations_successor"):
+        _execute(empty_engine, _generation(publication="'cnt_" + "2" * 64 + "'", predecessor=_CNT))
+    with pytest.raises(DBAPIError, match="project_document_content_writer_generations_first"):
+        _execute(empty_engine, _generation(publication="'cnt_" + "3" * 64 + "'"))
+
+
+def test_the_abandon_revision_downgrade_refuses_while_a_refused_record_exists(
+    empty_engine: Engine,
+) -> None:
+    command.upgrade(_config(), ABANDON)
+    _execute(empty_engine, _generation(state=_REFUSED))
+    with pytest.raises(DBAPIError, match="refusing to downgrade e3a91c6f2b47"):
+        command.downgrade(_config(), ABANDON_PARENT)
+    _execute(
+        empty_engine,
+        "DELETE FROM knowledge.project_document_content_writer_generations",
+    )
+    command.downgrade(_config(), ABANDON_PARENT)
+    # Restored: the stricter indexes of 9c2e7a4d1b58 count every record again.
+    _execute(empty_engine, _generation(publication=_THIRD, state=_REFUSED))
+    with pytest.raises(DBAPIError, match="project_document_content_writer_generations_first"):
+        _execute(empty_engine, _generation())

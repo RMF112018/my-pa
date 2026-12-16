@@ -24,6 +24,17 @@ CONTENT head), in queue order (due first, least recently passed first):
    Generation records the chain no longer reaches (never admitted) are
    forgotten; their immutable files are reused byte-identically by the retry.
    A live lease of another pass on the project is never taken over.
+   **Abandonment** (WP-PDI-19): a recovery refused with a code in
+   `ABANDONABLE_REFUSALS` (a contract failure of the chain's own bytes against
+   the admitted catalog, which no retry and no stacked generation can cure) is
+   never retried and never re-admitted. Every generation from the head to the
+   pointer is marked `refused` with that code in the writer's own records (kept
+   for audit, never forgotten), and the pass plans from the last *admitted*
+   publication: the next generation's predecessor is the active head, and the
+   pointer is compare-and-swapped over the refused one (its preimage
+   preserved). With nothing to publish, the pointer is set back to the active
+   head itself. A dry run plans the same when the admission's recorded failure
+   is such a refusal of this very pointer version.
 4. **Plan.** Every eligible current item (the store's join: current in the
    active INDEX, binding `verified` at its current eTag over hashed local
    bytes, staged extraction text under a current profile) whose built object is
@@ -32,7 +43,14 @@ CONTENT head), in queue order (due first, least recently passed first):
    Failed builds back off per build key. Every valid object of ours whose exact
    version is still current but whose binding no longer verifies those bytes
    is invalidated (`binding_<status>`); a rebuild of the same version and
-   profile invalidates its predecessor (`superseded_by_rebuild`). Neither reason
+   profile invalidates its predecessor (`superseded_by_rebuild`) only when it
+   is strictly more complete (`domain...content_writer.more_complete`, WP-PDI-19);
+   otherwise the valid object is kept, no row is written and the build is
+   recorded `kept_not_more_complete` (not rebuilt while the item has a valid
+   object; a new staged extraction is a new build key). A rebuild whose version
+   key is already stored is upserted citing the *stored* metadata, and one whose
+   folder is already written adopts that folder's metadata
+   (`adopt_metadata`): a row never cites metadata other than the object's own. Neither reason
    withholds the item (they are not `WITHHOLDING_REASONS`). A generation
    carries at most `max_rows` delta rows, invalidations first; the rest waits.
    Its bytes stay within half the admission unit budget.
@@ -102,6 +120,7 @@ from my_pa.domain.project_documents.content_writer import (
     BuiltObject,
     Candidate,
     ClassificationValue,
+    Completeness,
     DeltaOp,
     GenerationRecord,
     IndexDependency,
@@ -111,10 +130,12 @@ from my_pa.domain.project_documents.content_writer import (
     StagedText,
     UnboundSourceError,
     WriterState,
+    adopt_metadata,
     binding_violation,
     build_generation,
     build_object,
     fold,
+    more_complete,
     pointer_bytes,
     strict_binding_violation,
     validate_generation,
@@ -123,6 +144,8 @@ from my_pa.domain.project_documents.contract import ContractError, PublicationKi
 from my_pa.domain.source.registry import issue_identifier
 
 __all__ = [
+    "ABANDONABLE_REFUSALS",
+    "KEPT_REASON",
     "MAX_ROWS",
     "POINTER_CAUSE",
     "TAIL_FILES",
@@ -152,10 +175,42 @@ _DIRECT: Final = "direct"
 _POLICY_REFUSAL: Final = "binding_changed"
 #: Admission outcomes that moved the head (no failure, no backoff).
 _PROGRESS: Final = frozenset({"admitted", "admitted_pointer_advanced", "advanced"})
+#: The writer's record state of an abandoned (refused, never re-admitted) generation.
+_REFUSED: Final = "refused"
+#: Admission refusals of the writer's own committed chain that are terminal
+#: (WP-PDI-19): contract failures of the chain's own delta and object bytes
+#: against the admitted catalog. The bytes are immutable, so no retry and no
+#: stacked generation admits them; the chain is abandoned instead. Refusals that
+#: may pass later (files, budgets, dependencies, bindings, pointer moves) are
+#: not here and keep their backoff.
+ABANDONABLE_REFUSALS: Final = frozenset(
+    {
+        "object_mismatch",
+        "object_unknown",
+        "artifact_unreferenced",
+        "count_mismatch",
+        "delta_invalid",
+        "metadata_invalid",
+        "passage_invalid",
+        "classification_invalid",
+        "duplicate_locator",
+        "evidence_unlocated",
+        "version_key_mismatch",
+        "payload_mismatch",
+        "source_version_conflict",
+    }
+)
+#: The item reason of a build kept out of the delta: not more complete than the
+#: valid object of the same source version (WP-PDI-19).
+KEPT_REASON: Final = "kept_not_more_complete"
 
 
 class ContentWriterLockedError(Exception):
     """Another pass holds the writer's single-flight lock."""
+
+
+class _ObjectConflictError(ValueError):
+    """The version key's written folder holds metadata of another object."""
 
 
 class _RefusedError(Exception):
@@ -209,6 +264,10 @@ class ContentWriterStore(ProjectDocumentStore, Protocol):
         self, principal_id: str, project_id: str, version_keys: Sequence[str]
     ) -> dict[str, NativeObject]: ...
 
+    def object_completeness(
+        self, principal_id: str, project_id: str, version_keys: Sequence[str]
+    ) -> dict[str, Completeness]: ...
+
     def binding_facts(
         self,
         principal_id: str,
@@ -251,6 +310,10 @@ class ContentWriterStore(ProjectDocumentStore, Protocol):
         reason: str | None = None,
         next_attempt_at: datetime | None = None,
         built: dict[str, object] | None = None,
+    ) -> None: ...
+
+    def keep_item(
+        self, principal_id: str, project_id: str, build_key: str, reason: str, now: datetime
     ) -> None: ...
 
     def mark_published(
@@ -362,6 +425,18 @@ class _Context:
     now: datetime
     #: Committed generations of ours from the active head to the pointer, oldest first.
     pending: list[GenerationRecord] = field(default_factory=list)
+    #: The next generation's predecessor: the pointer's, or after an abandonment
+    #: the active head (the last admitted publication).
+    base: str | None = None
+    #: The abandoned (`refused`) generations from the head to the pointer.
+    abandoned: tuple[str, ...] = ()
+    #: The admission's recorded terminal refusal of this pointer version, if any.
+    refusal: str | None = None
+
+
+def _abandoned(context: _Context, publications: Sequence[str]) -> _Context:
+    """`context` planned over the active head, the chain to the pointer abandoned."""
+    return replace(context, pending=[], base=context.active, abandoned=tuple(publications))
 
 
 def _backoff(base: int, cap: int, failures: int) -> int:
@@ -561,8 +636,13 @@ class ProjectDocumentContentWriter:
         context = self._context(principal, project, now, dry_run)
         admitted: str | None = None
         corrective = False
-        if context.pointer_id is not None and context.pointer_id != context.active:
-            if dry_run or context.pointer_entry is None:
+        if context.abandoned:
+            report.counts["head_abandoned"] += 1  # never re-admitted: planned over the head
+        elif context.pointer_id is not None and context.pointer_id != context.active:
+            if dry_run and context.refusal is not None:
+                report.counts["would_abandon"] += 1
+                context = _abandoned(context, [r.publication_id for r in context.pending])
+            elif dry_run or context.pointer_entry is None:
                 report.counts["would_recover"] += 1
             else:
                 outcome = self._admit(context, context.pointer_entry.version, ())
@@ -584,10 +664,16 @@ class ProjectDocumentContentWriter:
                     if len(context.pending) >= self._settings.max_generations:
                         raise _RefusedError("chain_too_long")
                     corrective = True
+                elif outcome in ABANDONABLE_REFUSALS:
+                    context = self._abandon(context, outcome)
+                    report.counts["head_abandoned"] += 1
                 else:
                     raise _RefusedError(outcome)
         plan = self._plan(context, budget, report, dry_run, corrective=corrective)
         if plan is None:
+            if context.abandoned and not dry_run:
+                restored = self._restore_head(context)
+                return restored, None, (context.active if restored == "head_restored" else None)
             return ("recovered" if admitted else "idle"), None, admitted
         generation = plan.generation
         if dry_run:
@@ -596,6 +682,7 @@ class ProjectDocumentContentWriter:
                     "project_id": project,
                     "publication_id": generation.publication_id,
                     "predecessor": generation.predecessor,
+                    "abandoned": list(context.abandoned),
                     "rows": len(generation.ops),
                     "objects": len(generation.objects),
                     "bytes": sum(o.size for o in generation.objects)
@@ -689,6 +776,14 @@ class ProjectDocumentContentWriter:
         if cursor != active:
             raise _RefusedError("chain_broken")
         pending.reverse()
+        refusal = None
+        if (
+            pointer_entry is not None
+            and kind.failure_code in ABANDONABLE_REFUSALS
+            and kind.failure_publication_id == pointer_id
+            and kind.failure_pointer_version == pointer_entry.version
+        ):
+            refusal = kind.failure_code
         if not dry_run:
             # A record the head and the pointer no longer reach (staged and never
             # committed, or committed or refused off the current chain) is
@@ -698,12 +793,13 @@ class ProjectDocumentContentWriter:
             unreached = [
                 record.publication_id
                 for record in records
-                if record.state != "admitted" and record.publication_id not in reached
+                if record.state not in ("admitted", _REFUSED)
+                and record.publication_id not in reached
             ]
             if unreached:
                 with self._sessions() as session:
                     session.drop_unreached(principal, project, unreached)
-        return _Context(
+        context = _Context(
             principal=principal,
             project_id=project,
             registry=registry,
@@ -717,7 +813,93 @@ class ProjectDocumentContentWriter:
             active=active,
             now=now,
             pending=pending,
+            base=pointer_id,
+            refusal=refusal,
         )
+        if any(record.state == _REFUSED for record in pending):
+            # An abandoned chain is never admitted: plan over the last admitted head.
+            return _abandoned(context, [record.publication_id for record in pending])
+        return context
+
+    def _abandon(self, context: _Context, code: str) -> _Context:
+        """Mark the refused chain `refused` with its code; plan over the active head."""
+        abandoned = [record.publication_id for record in context.pending]
+        with self._sessions() as session:
+            for publication in abandoned:
+                session.set_generation_state(
+                    context.principal,
+                    context.project_id,
+                    publication,
+                    _REFUSED,
+                    self._clock(),
+                    failure_code=code,
+                )
+        return _abandoned(context, abandoned)
+
+    def _restore_head(self, context: _Context) -> str:
+        """Nothing to publish over an abandoned chain: point back at the active head.
+
+        The pointer is compare-and-swapped (its preimage preserved) to name the
+        last admitted publication again, read back, and admitted (`unchanged`,
+        which clears the admission's recorded failure). With no admitted head at
+        all the refused pointer stays (`abandoned_idle`): it is never admitted.
+        """
+        active = context.active
+        if active is None or context.pointer_entry is None:
+            return "abandoned_idle"
+        prefix = contract.publication_prefix(PublicationKind.CONTENT, active)
+        envelope = _read_file(
+            context.store, f"{context.root}/{prefix}/publication.json", MAX_POINTER_BYTES * 16
+        )
+        if envelope is None:
+            raise _RefusedError("head_envelope_unavailable")
+        try:
+            parsed = contract.envelope(
+                envelope,
+                PublicationKind.CONTENT,
+                context.registry,
+                contract.sha256_hex(context.registry_bytes),
+                expected_publication_id=active,
+            )
+        except ContractError as error:
+            raise _RefusedError(f"head_{error.code.value}"[:64]) from None
+        previous = next((d for d in parsed.dependencies if d.startswith("cnt_")), None)
+        pointer = pointer_bytes(
+            context.registry,
+            active,
+            envelope,
+            committed=self._clock(),
+            source_observed=parsed.source_observed_utc,
+            previous=previous,
+        )
+        observed = context.pointer_entry
+        try:
+            with self._sessions() as session:
+                session.file_workspace.lock_workspace(context.workspace_id)
+                entry, preimage = self._swap_pointer(context, pointer)
+                if preimage is not None:
+                    session.file_workspace.record_version(
+                        version_id=preimage,
+                        principal_id=context.principal,
+                        workspace_id=context.workspace_id,
+                        path=observed.path,
+                        version=observed.version,
+                        size=0 if observed.size is None else observed.size,
+                        sha256=observed.sha256,
+                        cause=POINTER_CAUSE,
+                        captured_at=self._clock(),
+                    )
+        except FilesRefusal as refusal:
+            raise _RefusedError(f"files_{refusal.reason.value}"[:64]) from None
+        except FilesDomainError:
+            raise _RefusedError("files_unavailable") from None
+        back = _read_file(context.store, f"{context.root}/{_POINTER}", MAX_POINTER_BYTES, entry)
+        if back != pointer:
+            raise _RefusedError("readback_mismatch")
+        outcome = self._admit(context, entry.version, (), active)
+        if outcome != "admitted":
+            raise _RefusedError(outcome if outcome != "failed" else "admission_failed")
+        return "head_restored"
 
     # --- planning and building ------------------------------------------------------
 
@@ -770,6 +952,15 @@ class ProjectDocumentContentWriter:
                 continue
             if (
                 record is not None
+                and record.status == "built"
+                and record.reason == KEPT_REASON
+                and (candidate.drive_id, candidate.item_id) in has_valid
+            ):
+                # Kept out once: the same staged input builds the same object.
+                report.counts["item_kept"] += 1
+                continue
+            if (
+                record is not None
                 and record.status == "failed"
                 and record.next_attempt_at is not None
                 and context.now < record.next_attempt_at
@@ -782,6 +973,7 @@ class ProjectDocumentContentWriter:
             queue[candidate.drive_id].append(candidate)
         ordered = reuse + _round_robin(queue, has_valid)
         built: list[BuiltObject] = []
+        sources: dict[str, Candidate] = {}
         measurements: list[dict[str, object]] = []
         for candidate in ordered:
             if (
@@ -799,26 +991,51 @@ class ProjectDocumentContentWriter:
                 report.counts["items_deferred"] += 1
                 continue
             built.append(obj)
+            sources.setdefault(obj.version_key, candidate)
             elapsed = int((self._monotonic() - started) * 1000)
             measurements.append({"build_ms": elapsed, "bytes": obj.size, "passages": obj.passages})
         if measurements:
             report.measurements.append({"project_id": project, "objects": measurements})
         fresh_keys = {obj.version_key for obj in built}
+
+        def replaced(obj: BuiltObject) -> list[NativeObject]:
+            return [
+                old
+                for old in valid.values()
+                if old.version_key not in fresh_keys
+                and (old.drive_id, old.item_id, old.source_etag, old.extraction_profile)
+                == (obj.drive_id, obj.item_id, obj.source_etag, obj.extraction_profile)
+            ]
+
+        compared = sorted({old.version_key for obj in built for old in replaced(obj)})
+        with self._sessions() as session:
+            stored = session.stored_objects(principal, project, sorted(fresh_keys))
+            completeness = session.object_completeness(principal, project, compared)
         included: set[str] = set()
+        kept: list[Candidate] = []
         fixed = len(ops)  # the binding invalidations: they never wait on an object write
         groups: list[tuple[BuiltObject, tuple[DeltaOp, ...]]] = []
         for obj in built:
             if obj.version_key in valid:
                 continue
-            rows = [obj.upsert()]
-            for old in valid.values():
-                if old.version_key not in fresh_keys and (
-                    old.drive_id,
-                    old.item_id,
-                    old.source_etag,
-                    old.extraction_profile,
-                ) == (obj.drive_id, obj.item_id, obj.source_etag, obj.extraction_profile):
-                    rows.append(old.invalidate("superseded_by_rebuild"))
+            olds = replaced(obj)
+            # The same source version (bytes included) is superseded only by a
+            # strictly more complete build; an unknown completeness never is.
+            if any(
+                old.source_sha256 == obj.source_sha256
+                and (
+                    old.version_key not in completeness
+                    or not more_complete(obj.completeness, completeness[old.version_key])
+                )
+                for old in olds
+            ):
+                report.counts["items_kept"] += 1
+                kept.append(sources[obj.version_key])
+                continue
+            # A stored object is upserted with its own stored metadata, never a rebuild's.
+            prior = stored.get(obj.version_key)
+            rows = [obj.upsert() if prior is None else prior.upsert()]
+            rows.extend(old.invalidate("superseded_by_rebuild") for old in olds)
             if len(ops) + len(rows) > limit:
                 report.counts["rows_deferred"] += len(rows)
                 continue  # built and recorded: the next pass reuses the same bytes
@@ -826,12 +1043,15 @@ class ProjectDocumentContentWriter:
             groups.append((obj, tuple(rows)))
             included.add(obj.version_key)
             report.counts["invalidated_superseded"] += len(rows) - 1
+        if kept and not dry_run:
+            with self._sessions() as session:
+                for candidate in kept:
+                    session.keep_item(
+                        principal, project, candidate.build_key, KEPT_REASON, context.now
+                    )
         built = [obj for obj in built if obj.version_key in included]
-        fresh_keys = {obj.version_key for obj in built}
         if not ops:
             return None
-        with self._sessions() as session:
-            stored = session.stored_objects(principal, project, sorted(fresh_keys))
         # An object a pending generation already introduced is listed by its envelope.
         pending_keys = {op.version_key for record in context.pending for op in record.ops}
         new_objects = [
@@ -855,7 +1075,7 @@ class ProjectDocumentContentWriter:
                 context.registry,
                 context.registry_bytes,
                 context.index,
-                context.pointer_id,
+                context.base,
                 ops,
                 new_objects,
                 created=context.now,
@@ -915,9 +1135,25 @@ class ProjectDocumentContentWriter:
                     recorded_web_url=recorded.web_url,
                     reuse_recorded=True,
                 )
+            if recorded is not None:
+                # Built before: its folder may already be written (write-once).
+                # Adopt that metadata; a row never cites other metadata.
+                path = f"{context.root}/{obj.metadata_path}"
+                if _stat(context.store, path) is not None:
+                    existing = _read_file(context.store, path, contract.MAX_JSON_BYTES)
+                    if existing is None:
+                        report.counts["item_existing_unreadable"] += 1
+                        return None
+                    try:
+                        obj = adopt_metadata(context.registry, obj, existing)
+                    except ContractError:
+                        # Not this object's metadata: never overwritten, never cited.
+                        raise _ObjectConflictError from None
         except (UnboundSourceError, ContractError, ValueError) as error:
             code = (
-                "unbound"
+                "object_conflict"
+                if isinstance(error, _ObjectConflictError)
+                else "unbound"
                 if isinstance(error, UnboundSourceError)
                 else (
                     f"contract_{error.code.value}"[:64]

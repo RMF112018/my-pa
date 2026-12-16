@@ -28600,6 +28600,8 @@ project_document_content_writer_items = Table(
 )
 
 #: Every generation the writer staged, committed and admitted (its own linear chain).
+#: WP-PDI-19 (`e3a91c6f2b47`): an abandoned (`refused`) record is kept and does not
+#: count toward the chain's linearity indexes.
 project_document_content_writer_generations = Table(
     "project_document_content_writer_generations",
     METADATA,

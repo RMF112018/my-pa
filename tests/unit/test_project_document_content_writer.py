@@ -545,3 +545,93 @@ def test_new_items_come_first_alternating_libraries() -> None:
     }
     order = [(c.drive_id, c.item_id) for c in _round_robin(queue, {("d1", "a")})]
     assert order == [("d1", "b"), ("d2", "x"), ("d1", "c"), ("d2", "y"), ("d1", "a")]
+
+
+# --- WP-PDI-19: completeness and adopted metadata ---------------------------------------
+
+
+def _done(
+    coverage: str = "partial", units: int | None = 2, passages: int = 2, *locators: str
+) -> w.Completeness:
+    return w.Completeness(
+        coverage=coverage,
+        inspected_units=units,
+        passages=passages,
+        locators=frozenset(locators or ("page 1", "page 2")),
+    )
+
+
+@pytest.mark.parametrize(
+    ("new", "old", "expected"),
+    [
+        # 1. a better coverage rank alone supersedes (even with other locators)
+        (_done("complete_for_profile", 1, 1, "p1"), _done(), True),
+        # 2. a worse coverage rank never does
+        (
+            _done("partial", 9, 9, *(f"page {i}" for i in range(1, 10))),
+            _done("complete_for_profile"),
+            False,
+        ),
+        # 3. equal rank: more passages, nothing lost
+        (_done("partial", 2, 3, "page 1", "page 2", "page 3"), _done(), True),
+        # 3. equal rank: more inspected units, nothing lost
+        (_done("partial", 3, 2), _done(), True),
+        # the production flap: 3 passages back to 2, one page fewer inspected
+        (_done("partial", 2, 2), _done("partial", 3, 3, "page 1", "page 2", "page 3"), False),
+        # coverage going backwards: 13 pages inspected -> 12
+        (_done("partial", 12, 2), _done("partial", 13, 2), False),
+        # only gaps or other metadata changed: not more complete
+        (_done(), _done(), False),
+        # more passages but a locator lost
+        (_done("partial", 2, 3, "page 1", "page 3", "page 4"), _done(), False),
+        # more passages but fewer pages inspected
+        (_done("partial", 1, 3, "page 1", "page 2", "page 3"), _done(), False),
+        # a missing count is 0
+        (_done("partial", None, 2), _done("partial", 1, 2), False),
+        (_done("partial", 1, 2), _done("partial", None, 2), True),
+    ],
+)
+def test_more_complete_is_strict_and_deterministic(
+    new: w.Completeness, old: w.Completeness, expected: bool
+) -> None:
+    assert w.more_complete(new, old) is expected
+    # Antisymmetric: two builds never each supersede the other (no flapping).
+    assert not (w.more_complete(new, old) and w.more_complete(old, new))
+
+
+def test_a_built_object_carries_its_completeness(registry: contract.Registry) -> None:
+    built = w.build_object(registry, source(), staged(coverage="partial"))
+    assert built.completeness == w.Completeness(
+        coverage="partial", inspected_units=2, passages=2, locators=frozenset({"page 1", "page 2"})
+    )
+
+
+def test_a_rebuild_adopts_the_written_metadata_of_its_version_key(
+    registry: contract.Registry,
+) -> None:
+    first = w.build_object(registry, source(), staged(coverage="partial"))
+    regapped = w.StagedExtraction(
+        **{
+            **{f: getattr(staged(coverage="partial"), f) for f in w.StagedExtraction.__slots__},
+            "gaps": ("pages 3-5",),
+            "inspected_units": 1,
+        }
+    )
+    rebuilt = w.build_object(registry, source(verified_utc=T0 + timedelta(days=1)), regapped)
+    assert rebuilt.version_key == first.version_key
+    assert rebuilt.metadata_sha256 != first.metadata_sha256
+    adopted = w.adopt_metadata(registry, rebuilt, first.files[content.METADATA])
+    assert dict(adopted.files) == dict(first.files)
+    assert adopted.upsert() == first.upsert()
+    assert adopted.inspected_units == 2 and adopted.verified_utc == T0
+    assert w.adopt_metadata(registry, first, first.files[content.METADATA]) is first
+
+
+def test_metadata_of_another_object_is_never_adopted(registry: contract.Registry) -> None:
+    built = w.build_object(registry, source(), staged())
+    other = w.build_object(registry, source(item_id="01SYNTHETICITEM0002"), staged())
+    with pytest.raises(ContractError) as refused:
+        w.adopt_metadata(registry, built, other.files[content.METADATA])
+    assert refused.value.code in (ContractFailure.OBJECT_MISMATCH, ContractFailure.METADATA_INVALID)
+    with pytest.raises(ContractError):
+        w.adopt_metadata(registry, built, b"not metadata\n")

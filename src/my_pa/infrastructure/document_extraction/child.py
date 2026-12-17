@@ -131,8 +131,34 @@ def _die_with_parent() -> None:
         raise SystemExit(_RESOURCE_EXIT)
 
 
+#: Linux: this process's OOM-killer preference (`1000`: killed first).
+_OOM_SCORE_ADJ: Final = "/proc/self/oom_score_adj"
+
+
+def _oom_first() -> None:
+    """Linux: make this child the cgroup OOM killer's first choice (corrective 4).
+
+    The child shares the pass process's cgroup; a page too large for it must
+    take the child down (`SIGKILL`: the page is held, `held_memory`), never the
+    pass. Best effort: a refusal (no `/proc`, a hardened container) is ignored.
+    """
+    if not str(sys.platform).startswith("linux"):  # not narrowed per platform by mypy
+        return
+    try:
+        descriptor = os.open(_OOM_SCORE_ADJ, os.O_WRONLY)
+    except OSError:
+        return
+    try:
+        os.write(descriptor, b"1000")
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
+
+
 def main() -> int:
     _die_with_parent()
+    _oom_first()
     started = time.monotonic()
     request = json.loads(sys.stdin.buffer.read(_MAX_REQUEST + 1)[:_MAX_REQUEST])
     request["child_started"] = started

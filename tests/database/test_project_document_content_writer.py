@@ -1940,7 +1940,11 @@ def test_a_held_pages_placeholder_is_never_published_as_a_passage(wworld: WWorld
     import gzip
 
     stager = Restager(wworld)
-    stager.stage(stager.full, gaps=("pages 900-901: pending",), inspected=stager.full)
+    # The job lists the held page `pending` (`assemble`); corrective 4: the store
+    # never reads its placeholder (`staged_text`).
+    stager.stage(
+        stager.full, gaps=("pages 900-901: pending", "pages 999: pending"), inspected=stager.full
+    )
     passages, jobs = project_document_extraction_passages, project_document_extraction_jobs
     marker = "[page 999: not yet extracted]"
     with wworld.engine.begin() as connection:
@@ -1962,6 +1966,14 @@ def test_a_held_pages_placeholder_is_never_published_as_a_passage(wworld: WWorld
             ],
         )
         connection.execute(update(jobs).where(*stager._key(jobs)).values(passages=stager.full + 1))
+    with wworld.engine.connect() as connection:
+        store = SqlProjectDocumentContentWriterStore(connection)
+        read = [
+            text
+            for candidate in store.candidates(PRINCIPAL, wworld.project_id)
+            for text in store.staged_text(PRINCIPAL, wworld.project_id, candidate) or ()
+        ]
+    assert read and all(t.extraction_method != "page_pending" for t in read)
     counts = wworld.run()
     assert counts.get("published") == 1, counts
     (key,) = stager.valid()

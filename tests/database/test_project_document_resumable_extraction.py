@@ -31,18 +31,22 @@ from my_pa.bootstrap.project_document_extraction import extraction_sessions
 from my_pa.domain.project_documents.extraction import (
     LEASE_SUSPECTED,
     MAX_FAILURES,
+    PAGE_PENDING_METHOD,
     ExtractionLimits,
+    ExtractionResult,
     JobOutcome,
     JobStatus,
     OcrPage,
     PageProgress,
     Tile,
+    Unit,
     backoff,
     checkpoint_profile,
     pending_of,
     progress_checkpoint,
     resumable_counts,
     split_progress,
+    stage,
 )
 from my_pa.infrastructure.document_extraction import pdf as pdf_module
 from my_pa.infrastructure.document_extraction.extractors import NativeExtractors
@@ -84,6 +88,7 @@ SCANNED: Final = scanned_pdf(WIDTHS)
 THREE_PAGES: Final = {"max_seconds": 2.5, "checkpoint_pages": 2}
 jobs = project_document_extraction_jobs
 checkpoints = project_document_extraction_checkpoints
+passages = project_document_extraction_passages
 
 
 @dataclass
@@ -355,6 +360,7 @@ def test_both_statuses_count_documents_mid_resume_and_legacy_partials(rworld: RW
         assert resumable_counts(writer.resumable_documents(PRINCIPAL, project)) == {
             "resumable_documents": 3,
             "pending_pages": 11,
+            "held_memory_pages": 0,
         }
 
 
@@ -518,20 +524,22 @@ def test_lease_expiries_in_a_row_back_off_to_a_day_and_never_fail(rworld: RWorld
     assert rworld.ranges() == [(1, 2), (3, 3)]
 
 
-def test_progress_or_a_finish_resets_the_lease_expiries(rworld: RWorld) -> None:
+def test_only_a_finish_resets_the_lease_expiries(rworld: RWorld) -> None:
+    """Corrective 4: a document that saves progress and then kills the pass is still counted."""
     rworld.run()
     _expire(rworld)
     _recovered, job = _expire(rworld)
     assert job.lease_expiries == 2
-    key, source, held = _claimed(rworld)
+    key, source, held = _claimed(rworld, failures=1)
     with extraction_sessions(rworld.engine)() as store:
         stored = store.checkpoints(PRINCIPAL, key)[-1][1]
         assert store.save_checkpoint(
             PRINCIPAL, key, source, stored, rworld.world.clock.now, lease_until=held
         )
-    assert rworld.job().lease_expiries == 0
+    job = rworld.job()
+    assert (job.failures, job.lease_expiries) == (0, 2)  # progress resets failures only
     _expire(rworld)
-    assert rworld.job().lease_expiries == 1
+    assert rworld.job().lease_expiries == 3
     key, _source, _held = _claimed(rworld)
     now = rworld.world.clock.now
     outcome = JobOutcome(
@@ -613,6 +621,68 @@ def test_a_held_page_is_stepped_over_by_the_pending_count(rworld: RWorld) -> Non
         (document,) = writer.resumable_documents(PRINCIPAL, job.project_id)
     assert document.held == (4,)
     assert pending_of(document) == 2  # page 4 (held) and page 7
+
+
+def test_a_page_held_for_memory_is_counted_apart(rworld: RWorld) -> None:
+    """WP-PDI-20d corrective 4: SQL tells a page held for memory from other holds."""
+    rworld.run()
+    key, source, held = _claimed(rworld)
+    with extraction_sessions(rworld.engine)() as store:
+        for checkpoint in (
+            progress_checkpoint(PageProgress(page=4, held="held_memory", crashes=2), 7),
+            progress_checkpoint(PageProgress(page=7, held="work_stalled"), 7),
+        ):
+            assert store.save_checkpoint(
+                PRINCIPAL, key, source, checkpoint, rworld.world.clock.now, lease_until=held
+            )
+    job = rworld.job()
+    with rworld.engine.connect() as connection:
+        writer = SqlProjectDocumentContentWriterStore(connection)
+        (document,) = writer.resumable_documents(PRINCIPAL, job.project_id)
+    assert (document.held, document.held_memory) == ((4, 7), (4,))
+    assert resumable_counts([document])["held_memory_pages"] == 1
+
+
+def test_a_placeholder_is_staged_but_never_counted_or_read_as_a_passage(
+    rworld: RWorld,
+) -> None:
+    """Corrective 4: `jobs.passages` and the staged-passage readers leave placeholders out."""
+    rworld.run()
+    key, _source, _held = _claimed(rworld)
+    marker = Unit("page 2", "[page 2: not yet extracted]", PAGE_PENDING_METHOD, None)
+    result = ExtractionResult(
+        JobStatus.PARTIAL,
+        "pages_pending",
+        units=(Unit("page 1", "SYNTHETIC first page", "pdf_text", None), marker),
+        total_units=7,
+        gaps=("pages 2: pending",),
+        retry=True,
+    )
+    now = rworld.world.clock.now
+    outcome = JobOutcome(
+        JobStatus.PARTIAL,
+        "pages_pending",
+        now,
+        False,
+        result,
+        stage(result, ExtractionLimits()),
+        0,
+        None,
+        now,
+        now,
+        0,
+    )
+    with extraction_sessions(rworld.engine)() as store:
+        store.finish(PRINCIPAL, key, None, outcome)
+    with extraction_sessions(rworld.engine)() as store:
+        read = store.staged_passages(PRINCIPAL, key)
+    assert rworld.job().passages == 1
+    assert [row["locator"] for row in read] == ["page 1"]
+    with rworld.engine.connect() as connection:
+        stored = connection.execute(
+            select(passages.c.locator).where(passages.c.sha256 == key[1])
+        ).all()
+    assert sorted(row.locator for row in stored) == ["page 1", "page 2"]  # staged, as a marker
 
 
 def test_only_current_checkpoints_count(rworld: RWorld) -> None:

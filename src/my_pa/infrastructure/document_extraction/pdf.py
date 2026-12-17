@@ -154,6 +154,7 @@ def render_pgm(document: Any, index: int, limits: ExtractionLimits) -> bytes:  #
     finally:
         page.close()
         heartbeat.beat()
+    heartbeat.measure()  # the render's peak, journalled (corrective 4)
     return pgm(columns, rows, pixels)
 
 
@@ -183,6 +184,7 @@ def _recognize_page(
     finally:
         page.close()
         heartbeat.beat()
+    heartbeat.measure()  # the render's peak, journalled (corrective 4)
     if tiles:
         # Re-planned on the rendered size (pdfium rounds); same grid in practice.
         planned = ocr_plan(columns, rows, limits)

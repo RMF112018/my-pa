@@ -11,6 +11,7 @@ from __future__ import annotations
 import gzip
 import json
 import random
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -192,6 +193,24 @@ def test_an_object_without_text_is_refused(registry: contract.Registry) -> None:
     empty = w.StagedExtraction("pdf", "pdi-pdf-v1", None, "metadata_only", 0, 1, (), False, ())
     with pytest.raises(ContractError):
         w.build_object(registry, source(), empty)
+
+
+def test_a_held_pages_placeholder_is_never_built_into_the_object(
+    registry: contract.Registry,
+) -> None:
+    """WP-PDI-20d corrective 4: `build_object` itself drops placeholders (`page_pending`)."""
+    base = staged()
+    marker = w.StagedText("page 3", "[page 3: not yet extracted]", "page_pending", "partial", False)
+    built = w.build_object(registry, source(), replace(base, passages=(*base.passages, marker)))
+    rows = gzip.decompress(built.files[content.PASSAGES]).decode().splitlines()
+    assert [json.loads(row)["locator"] for row in rows] == ["page 1", "page 2"]
+    assert all("not yet extracted" not in row for row in rows)
+    meta = json.loads(built.files[content.METADATA])
+    assert meta["coverage"] == "partial"
+    assert "pages 3: pending" in meta["gaps"]
+    alone = replace(base, passages=(marker,))
+    with pytest.raises(ContractError):
+        w.build_object(registry, source(), alone)
 
 
 def test_a_library_outside_the_registry_is_refused(registry: contract.Registry) -> None:

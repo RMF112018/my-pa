@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import select
+import signal
 import subprocess
 import sys
 import time
@@ -254,12 +255,21 @@ def test_the_window_allowance_reaches_every_journal(tmp_path: Path) -> None:
 def test_a_child_stopped_outside_a_recognition_resumes_the_page_fresh(tmp_path: Path) -> None:
     directory = tmp_path / "doc"
     _journalled(directory, {"kind": "page", "total": 5, "page": 3})
-    for outcome in ("extraction_stalled", "extraction_timeout", "resource_limit"):
-        result = _journal(directory, DEFAULTS, (2, 5), None, outcome)
+    # Corrective 4: a memory death there (an OOM kill, a `MemoryError`, or an
+    # unknown exit) is `held_memory`; a CPU or file-size signal is `work_stalled`.
+    for outcome, returncode, held in (
+        ("extraction_stalled", None, "work_stalled"),
+        ("extraction_timeout", None, "work_stalled"),
+        ("resource_limit", None, "held_memory"),
+        ("resource_limit", -signal.SIGKILL, "held_memory"),
+        ("resource_limit", 3, "held_memory"),
+        ("resource_limit", -signal.SIGXCPU, "work_stalled"),
+    ):
+        result = _journal(directory, DEFAULTS, (2, 5), None, outcome, returncode=returncode)
         assert result is not None
         assert (result.status, result.reason, result.done_through) == (
             JobStatus.PARTIAL,
-            "work_stalled",
+            held,
             1,
         )
         assert result.progress == PageProgress(page=3) and result.progress.fresh

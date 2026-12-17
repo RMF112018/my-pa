@@ -75,6 +75,7 @@ from typing import Final
 import my_pa
 from my_pa.domain.project_documents.extraction import (
     CHILD_MARGIN_SECONDS,
+    HELD_MEMORY,
     PAGE_CRASHED,
     BudgetWaitError,
     ExtractionLimits,
@@ -91,7 +92,13 @@ from my_pa.infrastructure.document_extraction.scratch import (
 )
 from my_pa.infrastructure.document_extraction.tesseract import TesseractOcr
 
-__all__ = ["CHILD_STALL_MARGIN_SECONDS", "ChildLimits", "IsolatedExtractors", "child_failure"]
+__all__ = [
+    "CHILD_STALL_MARGIN_SECONDS",
+    "ChildLimits",
+    "IsolatedExtractors",
+    "cgroup_memory_limit",
+    "child_failure",
+]
 
 #: The child watchdog's stall window beyond the engine's own (`ocr_stall_seconds`):
 #: a monitored recognition is cancelled cleanly first; only one stuck where it
@@ -109,6 +116,19 @@ _ENVIRONMENT: Final = ("PATH", "TESSDATA_PREFIX", "LANG", "LC_ALL")
 _RESOURCE_SIGNALS: Final = frozenset(
     {signal.SIGKILL, signal.SIGXCPU, getattr(signal, "SIGXFSZ", signal.SIGKILL)}
 )
+#: The faults a page itself can cause (corrective 4): an elevated child's crash is
+#: settled only on one of these, never on a kill or a limit's signal.
+_FAULT_SIGNALS: Final = frozenset(
+    {signal.SIGSEGV, signal.SIGABRT, signal.SIGBUS, signal.SIGILL, signal.SIGFPE}
+)
+#: The container's memory limit (cgroup v2, then v1), read by the pass process,
+#: which shares the extraction child's cgroup.
+_CGROUP_LIMITS: Final = (
+    Path("/sys/fs/cgroup/memory.max"),
+    Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+)
+#: A cgroup v1 limit at or above this is "unlimited" (the kernel's page-rounded max).
+_UNLIMITED: Final = 1 << 60
 _CODE: Final = 64
 #: OCR recovery counts a child may report (`ExtractionResult.ocr_events`).
 _MAX_EVENTS: Final = 64
@@ -133,17 +153,14 @@ class ChildLimits:
     #: keeps the command line (and the blanket clock's ceiling, `seconds`).
     ocr_ceiling_seconds: float = 0.0
     #: WP-PDI-20d corrective 3: `RLIMIT_AS` of a page's elevated retry after it
-    #: crashed twice (`None`: twice `memory_bytes`; `0`: unset, the container's
-    #: cgroup still bounds it).
-    elevated_memory_bytes: int | None = None
+    #: crashed twice. Corrective 4: `0` (the default) leaves it unset; the
+    #: container's cgroup bounds it, and an OOM kill there takes the child
+    #: (`oom_score_adj`), never the pass.
+    elevated_memory_bytes: int = 0
 
     def memory_for(self, *, elevated: bool) -> int:
         """The child's `RLIMIT_AS` (`0`: none set)."""
-        if not elevated:
-            return self.memory_bytes
-        if self.elevated_memory_bytes is None:
-            return 2 * self.memory_bytes
-        return self.elevated_memory_bytes
+        return self.elevated_memory_bytes if elevated else self.memory_bytes
 
     def ocr_window(self, ocr_timeout_seconds: float) -> float:
         """Seconds after the child starts in which it may still begin an OCR page.
@@ -177,6 +194,25 @@ class ChildLimits:
     @property
     def cpu_seconds(self) -> int:
         return int(self.ceiling) + 1
+
+
+def cgroup_memory_limit() -> int | None:
+    """The container's memory limit in bytes (cgroup v2 `memory.max`, else v1), or `None`.
+
+    `None` when neither file can be read or parsed, or the limit is unlimited
+    (`max`): an elevated crash is then held, never settled (corrective 4).
+    """
+    for path in _CGROUP_LIMITS:
+        try:
+            text = path.read_text(encoding="ascii").strip()
+        except (OSError, UnicodeDecodeError):
+            continue
+        try:  # `max` (unlimited) does not parse: `None`
+            value = int(text)
+        except ValueError:
+            return None
+        return value if 0 < value < _UNLIMITED else None
+    return None
 
 
 def child_failure(returncode: int) -> str:
@@ -232,6 +268,8 @@ class IsolatedExtractors:
         self._child = child
         self._python = python or sys.executable
         self._window = child.ocr_window(ocr_timeout_seconds)
+        #: The last child's exit status (`_spawn`); `None` when it was stopped.
+        self._exit: int | None = None
         if child.stall_seconds is not None and (
             child.stall_seconds <= ocr_timeout_seconds + CHILD_MARGIN_SECONDS
         ):
@@ -297,6 +335,7 @@ class IsolatedExtractors:
                     window,
                     progress,
                     self._child.memory_for(elevated=elevated),
+                    elevated=elevated,
                 )
             except OSError:
                 return ExtractionResult(JobStatus.DEFERRED, "extractor_error")
@@ -312,6 +351,8 @@ class IsolatedExtractors:
         window: tuple[int, int] | None = None,
         progress: PageProgress | None = None,
         memory_bytes: int | None = None,
+        *,
+        elevated: bool = False,
     ) -> ExtractionResult:
         memory = self._child.memory_bytes if memory_bytes is None else memory_bytes
         result = directory / "result.json"
@@ -344,6 +385,7 @@ class IsolatedExtractors:
             "cpu_seconds": self._child.cpu_seconds,
             "file_bytes": file_size_limit(limits),
         }
+        self._exit = None
         outcome = self._spawn(json.dumps(request).encode("utf-8"))
         if outcome is not None:
             if _journal_kind(directory, limits) == "done":
@@ -357,7 +399,16 @@ class IsolatedExtractors:
                 return ExtractionResult(
                     JobStatus.DEFERRED, TEARDOWN_CRASHED, retry=True, ocr_events=(event,)
                 )
-            stopped = _journal(directory, limits, window, allowance, outcome, memory)
+            stopped = _journal(
+                directory,
+                limits,
+                window,
+                allowance,
+                outcome,
+                memory,
+                elevated=elevated,
+                returncode=self._exit,
+            )
             if stopped is not None:
                 return stopped
             return ExtractionResult(
@@ -398,6 +449,7 @@ class IsolatedExtractors:
             os.close(reader)
             if process.returncode is None:
                 _kill_group(process)
+        self._exit = process.returncode
         if process.returncode != 0:
             return child_failure(process.returncode)
         return None
@@ -463,6 +515,11 @@ TEARDOWN_CRASHED: Final = "child_teardown"
 #: A crash with the child's peak address space within this share of its limit
 #: is taken for a memory limit (corrective 3): the page is held, never struck.
 RESOURCE_SUSPECTED_SHARE: Final = 0.9
+_SUSPECTED: Final = RESOURCE_SUSPECTED_SHARE
+#: An elevated child's fault is settled only with its last journalled peak under
+#: this share of the container's memory (corrective 4): with no address-space
+#: limit, a failed allocation under cgroup pressure can abort pdfium as well.
+ELEVATED_SETTLE_SHARE: Final = 0.5
 
 
 def _journal_kind(directory: Path, limits: ExtractionLimits) -> str | None:
@@ -502,6 +559,9 @@ def _journal(
     allowance: PassAllowance | None = None,
     outcome: str = "extraction_stalled",
     memory_bytes: int | None = None,
+    *,
+    elevated: bool = False,
+    returncode: int | None = None,
 ) -> ExtractionResult | None:
     """A stopped child's journal as a resumable result, or `None` (its failure stands).
 
@@ -513,7 +573,17 @@ def _journal(
     (`kind: page`), after a stall or a limit, the page resumes read fresh
     (`work_stalled`, uncounted); after any other death it is a strike on that
     page (`page_crashed`: the application holds the page, and settles it alone
-    as `page_render_failed` on a repeat). Pages the child settled before it are not in
+    as `page_render_failed` on a repeat).
+
+    Corrective 4: a page's memory is never a verdict on it. A child killed
+    (`SIGKILL`: the cgroup's OOM killer) or out of memory (`MemoryError`) there,
+    or a crash at its address-space limit, holds the page as `held_memory`; a
+    CPU or file-size signal is `work_stalled`. In an `elevated` child a crash is
+    `page_crashed` (settled by the application) only when it is a fault signal
+    (`_FAULT_SIGNALS`) and the last journalled peak is under
+    `ELEVATED_SETTLE_SHARE` of a readable cgroup limit
+    (`cgroup_memory_limit`); anything else is `held_memory`
+    (`page_crash_elevated_held_memory`). Pages the child settled before it are not in
     the journal; the next window reads them again (`application`: a window ends
     before a page read in part). `None` without a window or a valid journal.
     """
@@ -534,20 +604,25 @@ def _journal(
             allowance.used_ocr_pages = min(
                 allowance.ocr_pages, max(allowance.used_ocr_pages, ocr_pages)
             )
-        suspected = False
+        suspected = starved = False
         if document.get("kind") == "page":
             progress = PageProgress(page=int(document["page"]))
-            reason = "work_stalled" if outcome in _PAGE_RESUMES else PAGE_CRASHED
             peak = document.get("vm_peak")
-            if (
-                reason == PAGE_CRASHED
-                and memory_bytes
-                and isinstance(peak, int)
-                and peak >= RESOURCE_SUSPECTED_SHARE * memory_bytes
-            ):
-                # Its address space was at its limit: an allocation failure, held
-                # like `resource_limit`, never a strike (corrective 3).
-                reason, suspected = "work_stalled", True
+            peak = peak if isinstance(peak, int) and not isinstance(peak, bool) else None
+            if outcome == "resource_limit":
+                reason = HELD_MEMORY if _memory_death(returncode) else "work_stalled"
+                starved = elevated and reason == HELD_MEMORY
+            elif outcome in _PAGE_RESUMES:
+                reason = "work_stalled"
+            elif memory_bytes and peak is not None and peak >= _SUSPECTED * memory_bytes:
+                # Its address space was at its limit: an allocation failure, held,
+                # never a strike (corrective 3; `held_memory`, corrective 4).
+                reason, suspected = HELD_MEMORY, True
+                starved = elevated
+            elif elevated and not _settles(returncode, peak):
+                reason, starved = HELD_MEMORY, True
+            else:
+                reason = PAGE_CRASHED
         else:
             progress = PageProgress.from_json(document["progress"])
             reason = "ocr_stalled" if outcome == "extraction_stalled" else "ocr_interrupted"
@@ -568,9 +643,25 @@ def _journal(
             ("child_stopped", 1),
             (f"child_{outcome}", 1),
             *((("page_crash_resource_suspected", 1),) if suspected else ()),
+            *((("page_crash_elevated_held_memory", 1),) if starved else ()),
         ),
         progress=progress,
     )
+
+
+def _memory_death(returncode: int | None) -> bool:
+    """A `resource_limit` exit that is memory's: an OOM kill or a `MemoryError` (or unknown)."""
+    if returncode is None or returncode == EXIT_RESOURCE:
+        return True
+    return returncode < 0 and -returncode == signal.SIGKILL
+
+
+def _settles(returncode: int | None, peak: int | None) -> bool:
+    """Whether an elevated child's crash is the page's own fault (corrective 4)."""
+    if returncode is None or returncode >= 0 or -returncode not in _FAULT_SIGNALS:
+        return False
+    limit = cgroup_memory_limit()
+    return limit is not None and peak is not None and peak < ELEVATED_SETTLE_SHARE * limit
 
 
 def _kill_group(process: subprocess.Popen[bytes]) -> None:

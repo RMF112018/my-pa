@@ -10,8 +10,9 @@ pass process killed) is never a counted failure, so a document that itself
 kills the pass process needs its own count: this revision adds
 `knowledge.project_document_extraction_jobs.lease_expiries`, the job's lease
 expiries in a row. The store sets it when it recovers an expired lease, bases
-that deferral's backoff on it (capped at 24 h) and resets it to 0 when a pass
-saves progress or the job finishes; from 2 the job is scheduled after every
+that deferral's backoff on it (capped at 24 h) and resets it to 0 only when
+an attempt finishes (a checkpoint saved mid-attempt does not: a document that
+reads a page and then kills the pass is still counted); from 2 the job is scheduled after every
 other due job of its pass. It is never a failure: the job stays `deferred`
 and keeps its checkpoints. In order this revision:
 

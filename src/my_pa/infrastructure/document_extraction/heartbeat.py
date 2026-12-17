@@ -22,6 +22,12 @@ crashed in native code) is the page's progress up to the region that never
 returned: resumed by a later child, which splits that region instead of reading
 it again whole, so a hang always moves the page forward and drops nothing.
 
+Every page journal carries the child's peak address space (`vm_peak`, Linux
+`VmPeak`), rewritten after each render or decode (`measure`) and after each
+recognition (`after`), so the last journal before a crash is near the peak
+(WP-PDI-20d corrective 4: the parent reads it to tell a failed allocation from
+the page's own fault).
+
 When the window's pages are done the journal says so (`kind: done`, WP-PDI-20d
 corrective 3), before the result is written and before any native teardown
 (`release`: a pdfium document is closed only after the result is written), so a
@@ -55,6 +61,7 @@ __all__ = [
     "before",
     "done",
     "install",
+    "measure",
     "release",
     "stage",
     "teardown",
@@ -69,7 +76,7 @@ EVERY_SECONDS: Final = 1.0
 RECOGNITION: Final = b"o"
 WORK: Final = b"w"
 JOURNAL_NAME: Final = "journal.json"
-#: Linux: the process's peak virtual size (`VmPeak`), journalled at each page stage.
+#: Linux: the process's peak virtual size (`VmPeak`), journalled with each page stage.
 _STATUS: Final = Path("/proc/self/status")
 
 
@@ -135,6 +142,11 @@ class Heartbeat:
             document["vm_peak"] = peak
         self._journal(document)
         self.beat(force=True)
+
+    def measure(self) -> None:
+        """After a render or decode: the page's journal again, with the peak it reached."""
+        if self._page is not None and self._mode == WORK:
+            self.stage(self._page)
 
     def done(self) -> None:
         """The window's pages are done: a death from here on is no page's (`kind: done`)."""
@@ -203,6 +215,11 @@ def teardown() -> None:
 def stage(page: int) -> None:
     if _current is not None:
         _current.stage(page)
+
+
+def measure() -> None:
+    if _current is not None:
+        _current.measure()
 
 
 def before(progress: PageProgress) -> None:

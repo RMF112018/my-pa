@@ -128,6 +128,7 @@ def test_a_page_crashing_in_two_children_is_settled_alone_and_the_rest_staged(
     assert made[-1].elevated == [(2, 2)]
     assert second["page_crash_elevated_retry"] == 1
     assert (second["page_render_failed_strike"], second["page_render_failed_settled"]) == (2, 1)
+    assert second["page_crash_elevated_settled"] == 1
     assert row["status"] == "partial" and row["failures"] == 0
     assert row["gaps"] == ["pages 2: page_render_failed"]
     assert _locators(passes, key) == ["page 1", "page 3"]

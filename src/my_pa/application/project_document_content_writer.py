@@ -1306,12 +1306,13 @@ class ProjectDocumentContentWriter:
         with self._sessions() as session:
             passages = session.staged_text(principal, project, candidate)
             values = session.classification_values(principal, project, candidate)
-        if passages is None or not passages:
+        if passages is None:
             report.counts["item_restaged"] += 1
             return None
         if all(placeholder_page(p.locator, p.extraction_method) is not None for p in passages):
-            # Only held pages' placeholders (WP-PDI-20d corrective 3): nothing to
-            # publish yet; the job is still being extracted.
+            # Nothing but held pages' placeholders (WP-PDI-20d corrective 3; the
+            # store reads none since corrective 4): nothing to publish yet, the
+            # job is still being extracted.
             report.counts["item_only_pending_pages"] += 1
             return None
         staged = StagedExtraction(

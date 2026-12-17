@@ -57,6 +57,7 @@ __all__ = [
     "COVERAGE_PARTIAL",
     "COVERAGE_UNAVAILABLE",
     "EXTRACTORS",
+    "HELD_MEMORY",
     "HOLD_REASONS",
     "IMAGE_UNDECODABLE",
     "IMAGE_UNRENDERABLE",
@@ -929,10 +930,14 @@ STOP_CAUSES: Final = frozenset({"ocr_stalled", "ocr_interrupted"})
 #: Why a page is held for a later attempt while the rest of its document is read
 #: (`PageProgress.held`): a child interrupted in a recognition, regions held at
 #: the deepest level, a child stopped outside any recognition, a child that died
-#: on the page outside any recognition (`page_crashed`, settled on a repeat).
+#: on the page outside any recognition (`page_crashed`, settled on a repeat), a
+#: child that ran out of memory on it (`held_memory`, WP-PDI-20d corrective 4:
+#: a cgroup OOM kill, a `MemoryError`, or a crash that may have been a failed
+#: allocation; held, never settled, listed as a `held_memory` gap).
 PAGE_CRASHED: Final = "page_crashed"
+HELD_MEMORY: Final = "held_memory"
 HOLD_REASONS: Final = frozenset(
-    {"ocr_interrupted", "ocr_regions_deferred", "work_stalled", PAGE_CRASHED}
+    {"ocr_interrupted", "ocr_regions_deferred", "work_stalled", PAGE_CRASHED, HELD_MEMORY}
 )
 #: The method of the placeholder unit that marks a held page in staged text.
 PAGE_PENDING_METHOD: Final = "page_pending"
@@ -1345,13 +1350,15 @@ class ResumableDocument:
     (`extracting` mid-resume, `partial`, `deferred` on the page budget), or it is
     `partial` with pages pending or a legacy-resumable reason (`LEGACY_RESUMABLE`).
     `gaps` are the job's recorded gaps; `held` the pages held for a later
-    attempt (`PageProgress.held`), stepped over by the settled chain.
+    attempt (`PageProgress.held`), stepped over by the settled chain;
+    `held_memory` those of them held for memory (`HELD_MEMORY`, corrective 4).
     """
 
     gaps: tuple[str, ...]
     ranges: tuple[tuple[int, int], ...] = ()
     total_pages: int | None = None
     held: tuple[int, ...] = ()
+    held_memory: tuple[int, ...] = ()
 
 
 def pending_of(document: ResumableDocument) -> int:
@@ -1382,10 +1389,16 @@ def pending_of(document: ResumableDocument) -> int:
 
 
 def resumable_counts(documents: Sequence[ResumableDocument]) -> dict[str, int]:
-    """`resumable_documents` and `pending_pages` for the status of both CLIs."""
+    """`resumable_documents` and `pending_pages` for the status of both CLIs.
+
+    `held_memory_pages` (corrective 4): pages held because a child ran out of
+    memory on them, every attempt (`HELD_MEMORY`): pending until the container
+    can afford them, shown so they are never silently waiting.
+    """
     return {
         "resumable_documents": len(documents),
         "pending_pages": sum(pending_of(document) for document in documents),
+        "held_memory_pages": sum(len(set(document.held_memory)) for document in documents),
     }
 
 
@@ -1396,12 +1409,16 @@ def assemble(
     limits: ExtractionLimits,
     stopped: str | None = None,
     holes: Iterable[int] = (),
+    memory: Iterable[int] = (),
 ) -> ExtractionResult:
     """A paged document's result from its checkpoints (monotonic, WP-PDI-20).
 
     WP-PDI-20d corrective 2: a held page (`holes`) is stepped over; the pages
     settled after it are staged, the page itself is `pending` and marked in the
     text by a placeholder unit (`PAGE_PENDING_METHOD`), never joined across.
+    Corrective 4: a held page also in `memory` (held because a child ran out of
+    memory on it, `HELD_MEMORY`) is listed again as a `pages N: held_memory` gap,
+    so why it waits is visible on the job and the version.
 
     Units are every contiguous checkpoint's, in page order; settled gaps are
     merged by code; the pages not yet settled are one `pages N-M: pending` gap
@@ -1440,6 +1457,9 @@ def assemble(
     gaps = [f"pages {page_ranges(pages)}: {code}" for code, pages in by_code.items()]
     if waiting:
         gaps.append(f"pages {page_ranges(waiting)}: {PENDING}")
+        starved = sorted(set(waiting) & set(memory))
+        if starved:
+            gaps.append(f"pages {page_ranges(starved)}: {HELD_MEMORY}")
     chars = sum(len(unit.text) for unit in units if unit.method != PAGE_PENDING_METHOD)
     full = (
         any(c.truncated for c in ordered)

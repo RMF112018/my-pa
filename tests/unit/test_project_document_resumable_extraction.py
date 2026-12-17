@@ -509,7 +509,10 @@ class MemoryStore:
                 row["next_attempt_at"],
                 row["attempts"],
                 row["failures"],
-                passages=len(row["passages"]),
+                # As the SQL store: a held page's placeholder is never a passage.
+                passages=sum(
+                    1 for loc, text in row["passages"] if text != f"[{loc}: not yet extracted]"
+                ),
                 staged_attempt=row.get("staged_attempt"),
                 inspected_units=row["inspected_units"],
                 gaps=tuple(row["gaps"]),
@@ -626,8 +629,9 @@ class MemoryStore:
             return False
         self.saved.setdefault(key, {})[checkpoint.first_page] = (source, checkpoint)
         if progressed:
-            row["failures"] = 0  # as the SQL store: progress resets counted failures
-            row["lease_expiries"] = 0
+            # As the SQL store: progress resets counted failures, never the lease
+            # expiries (corrective 4: only a finish does).
+            row["failures"] = 0
         return True
 
     def drop_checkpoints(self, principal_id: str, key: JobKey) -> int:
@@ -673,6 +677,11 @@ class MemoryStore:
                             page
                             for page, progress in split_progress(held)[1].items()
                             if progress.held is not None
+                        ),
+                        held_memory=tuple(
+                            page
+                            for page, progress in split_progress(held)[1].items()
+                            if progress.held == "held_memory"
                         ),
                         total_pages=held[0].total_pages if held else None,
                     )
@@ -1435,6 +1444,7 @@ def test_the_pending_pages_of_a_resumable_document() -> None:
     assert resumable_counts([held, capped, ResumableDocument(())]) == {
         "resumable_documents": 3,
         "pending_pages": 120,
+        "held_memory_pages": 0,
     }
 
 

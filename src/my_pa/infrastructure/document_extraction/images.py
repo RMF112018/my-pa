@@ -298,6 +298,7 @@ def _recognize(
         except ValueError:
             raise _UndecodableError from None
     heartbeat.beat()
+    heartbeat.measure()  # the decode's peak, journalled (corrective 4)
     if scale == 1.0:
         if (columns, rows) != size:
             raise _UndecodableError

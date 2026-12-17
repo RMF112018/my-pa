@@ -160,8 +160,8 @@ def _page_journal(directory: Path, **extra: Any) -> None:  # noqa: ANN401
 @pytest.mark.parametrize(
     ("peak", "limit", "reason", "suspected"),
     [
-        (int(0.95 * LIMIT), LIMIT, "work_stalled", True),
-        (int(0.90 * LIMIT) + 1, LIMIT, "work_stalled", True),
+        (int(0.95 * LIMIT), LIMIT, "held_memory", True),
+        (int(0.90 * LIMIT) + 1, LIMIT, "held_memory", True),
         (int(0.80 * LIMIT), LIMIT, "page_crashed", False),
         (int(0.95 * LIMIT), None, "page_crashed", False),
         (None, LIMIT, "page_crashed", False),
@@ -177,11 +177,12 @@ def test_a_crash_at_the_address_space_limit_is_a_limit_not_a_strike(
     assert (("page_crash_resource_suspected", 1) in result.ocr_events) is suspected
 
 
-def test_the_elevated_limit_is_twice_the_limit_or_as_configured() -> None:
+def test_the_elevated_limit_is_unset_by_default_or_as_configured() -> None:
     limits = ChildLimits(memory_bytes=LIMIT)
     assert limits.memory_for(elevated=False) == LIMIT
-    assert limits.memory_for(elevated=True) == 2 * LIMIT
-    assert ChildLimits(memory_bytes=LIMIT, elevated_memory_bytes=0).memory_for(elevated=True) == 0
+    assert limits.memory_for(elevated=True) == 0  # corrective 4: the cgroup bounds it
+    configured = ChildLimits(memory_bytes=LIMIT, elevated_memory_bytes=3 * LIMIT)
+    assert configured.memory_for(elevated=True) == 3 * LIMIT
 
 
 def test_an_unset_elevated_limit_sets_no_address_space_limit(
@@ -212,11 +213,11 @@ def test_the_elevated_setting_is_validated_and_reaches_the_child() -> None:
 
     database = "postgresql+psycopg://user@db.invalid/my_pa"
     limits = child_limits(Settings(database_url=database))
-    assert limits.memory_for(elevated=True) == 4096 * 1024 * 1024
+    assert limits.memory_for(elevated=True) == 0  # corrective 4: unset by default
     with pytest.raises(ValidationError, match="ELEVATED_MEMORY_MB must be 0"):
         Settings(database_url=database, pdi_extraction_elevated_memory_mb=1024)
-    unset = child_limits(Settings(database_url=database, pdi_extraction_elevated_memory_mb=0))
-    assert unset.memory_for(elevated=True) == 0
+    set_ = child_limits(Settings(database_url=database, pdi_extraction_elevated_memory_mb=4096))
+    assert set_.memory_for(elevated=True) == 4096 * 1024 * 1024
 
 
 def test_the_elevated_retry_and_the_suspicion_are_counted_by_name(passes: Passes) -> None:

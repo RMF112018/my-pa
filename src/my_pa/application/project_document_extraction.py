@@ -91,6 +91,7 @@ from my_pa.domain.files.vocabulary import FilesReason
 from my_pa.domain.project_documents.extraction import (
     COUNTED_FAILURES,
     EXTRACTORS,
+    HELD_MEMORY,
     HOLD_REASONS,
     LEASE_SUSPECTED,
     MAX_FAILURES,
@@ -727,6 +728,7 @@ class ProjectDocumentExtraction:
                 limits=self._settings.document_limits,
                 stopped="retries_exhausted",
                 holes=held,
+                memory=_held_memory(partial, held),
             )
             result = replace(
                 assembled, status=JobStatus.PARTIAL, reason="retries_exhausted", retry=False
@@ -968,8 +970,26 @@ class ProjectDocumentExtraction:
                     max_passages=limits.max_passages - units,
                     max_document_chars=limits.max_document_chars - chars,
                 )
+                # A PDF pdfium could not open last attempt, with nothing read: opened
+                # again in an elevated child, so a limit is never judged `malformed`.
+                reopen = (
+                    candidate.extractor_id == "pdf"
+                    and candidate.reason == PDF_OPEN_FAILED
+                    and not (checkpoints or partial or tried or state.advanced)
+                )
+                if reopen:
+                    report.counts["pdf_open_elevated_retry"] += 1
+                    state.open_elevated = True
                 result = self._window(
-                    path, candidate, bounded, mine, deadline, window, partial, report
+                    path,
+                    candidate,
+                    bounded,
+                    mine,
+                    deadline,
+                    window,
+                    partial,
+                    report,
+                    elevated=reopen,
                 )
                 if result.done_through is None:
                     return self._unextracted(candidate, result, state, total)
@@ -1050,6 +1070,11 @@ class ProjectDocumentExtraction:
                 allowance.ocr_pages, allowance.used_ocr_pages + mine.used_ocr_pages
             )
         retry_at = _held_retry(partial, held, self._clock())
+        memory = _held_memory(partial, held)
+        if memory:
+            # Pages a child ran out of memory on, every time (corrective 4): held
+            # (never settled) until the container affords them; watched by this count.
+            report.counts["pages_held_memory"] += len(memory)
         if total is None or (not checkpoints and total > 0 and not state.advanced):
             if held and total is not None:
                 # Nothing settled, only held pages: deferred (never counted) until the
@@ -1061,7 +1086,9 @@ class ProjectDocumentExtraction:
             if stopped is not None:
                 return _Paged(ExtractionResult(JobStatus.DEFERRED, stopped, retry=True), False)
             raise BudgetWaitError
-        assembled = assemble(checkpoints, total=total, limits=limits, stopped=stopped, holes=held)
+        assembled = assemble(
+            checkpoints, total=total, limits=limits, stopped=stopped, holes=held, memory=memory
+        )
         frontier = settled_through(checkpoints, held)
         only_held = bool(held) and frontier >= min(total, limits.max_document_pages)
         return _Paged(
@@ -1173,6 +1200,10 @@ class ProjectDocumentExtraction:
         child holds it, due at once, and returns `True`: the caller retries it so
         (`page_crash_elevated_retry`). A limit in the elevated child (a resource
         signal, the cgroup's OOM kill) holds it, never settles it.
+
+        Corrective 4: the child (`isolated._journal`) reports an elevated crash
+        as `page_crashed` only for a fault signal with its peak well under the
+        container's memory; anything else there is `held_memory`.
         """
         found: PageProgress | None = result.progress  # typed: `.page` is its field
         if found is None or total is None or result.reason is None:
@@ -1205,6 +1236,7 @@ class ProjectDocumentExtraction:
                 state.partial.pop(page, None)
                 state.held.discard(page)
                 report.counts["page_render_failed_settled"] += 1
+                report.counts["page_crash_elevated_settled"] += 1
                 return False
         if not attempt and not progressed:
             return False  # nothing more read and no attempt made: the row stands
@@ -1246,7 +1278,9 @@ class ProjectDocumentExtraction:
         progress it is an uncounted `resource_limit` deferral (an allocation
         failure at open looks the same). With none it is judged `malformed`
         only when the previous attempt failed to open it too
-        (`PDF_OPEN_FAILED`, uncounted, first).
+        (`PDF_OPEN_FAILED`, uncounted, first) and this one, in an elevated child
+        (corrective 4: `open_elevated`), failed to open it again: a clean
+        verdict, not a resource death (which is a `resource_limit` deferral).
         """
         if candidate.extractor_id == "pdf" and (
             result.status is JobStatus.FAILED and result.reason == "malformed"
@@ -1256,7 +1290,7 @@ class ProjectDocumentExtraction:
                 state.report.counts["pdf_open_failed_deferred"] += 1
                 deferred = ExtractionResult(JobStatus.DEFERRED, "resource_limit", retry=True)
                 return _Paged(deferred, False, retry_at)
-            if candidate.reason != PDF_OPEN_FAILED:
+            if candidate.reason != PDF_OPEN_FAILED or not state.open_elevated:
                 state.report.counts["pdf_open_failed_deferred"] += 1
                 deferred = ExtractionResult(JobStatus.DEFERRED, PDF_OPEN_FAILED, retry=True)
                 return _Paged(deferred, False, retry_at)
@@ -1272,6 +1306,7 @@ class ProjectDocumentExtraction:
             limits=self._settings.document_limits,
             stopped=reason,
             holes=state.held,
+            memory=_held_memory(state.partial, state.held),
         )
         state.report.counts["kept_checkpoints_on_failure"] += 1
         return _Paged(
@@ -1342,7 +1377,13 @@ PAGE_CRASH_SETTLES: Final = 2
 #: The deferral reason of a document whose only unfinished pages are held.
 PAGES_HELD: Final = "pages_held"
 #: Child events also counted by their own name (WP-PDI-20d corrective 3).
-_BARE_EVENTS: Final = frozenset({"page_crash_resource_suspected", "child_teardown_crashed"})
+_BARE_EVENTS: Final = frozenset(
+    {
+        "page_crash_resource_suspected",
+        "page_crash_elevated_held_memory",
+        "child_teardown_crashed",
+    }
+)
 #: A PDF pdfium could not open, deferred once before it is judged `malformed`.
 PDF_OPEN_FAILED: Final = "pdf_open_failed"
 
@@ -1365,6 +1406,8 @@ class _PagedState:
     pages: int = 0
     ocr_pages: int = 0
     advanced: bool = False
+    #: This attempt opened the PDF in an elevated child (`PDF_OPEN_FAILED`, corrective 4).
+    open_elevated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1394,6 +1437,11 @@ def _held_retry(
     """When the first held page is due again (now when one is due already)."""
     times = [partial[page].not_before or now for page in held if page in partial]
     return min(times) if times else None
+
+
+def _held_memory(partial: Mapping[int, PageProgress], held: Iterable[int]) -> set[int]:
+    """The held pages a child ran out of memory on (`HELD_MEMORY`, corrective 4)."""
+    return {page for page in held if page in partial and partial[page].held == HELD_MEMORY}
 
 
 def _key(candidate: Candidate) -> JobKey:

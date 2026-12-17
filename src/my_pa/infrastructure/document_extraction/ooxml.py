@@ -99,6 +99,13 @@ MAX_ROW: Final = 1_048_576
 _CELL_REFERENCE: Final = re.compile(r"([A-Z]{1,3})([0-9]{1,7})")
 
 
+#: An archive past its safety bounds (entries, bytes, part size, compression
+#: ratio, shared strings). WP-PDI-20e: a bound, not the content, so `deferred`
+#: (retried with backoff, never counted, `LIMIT_DEFERRALS`), never settled
+#: `failed`: the document waits, visibly, for the bounds to change.
+ARCHIVE_LIMITS: Final = "archive_limits_exceeded"
+
+
 class _RefusedError(Exception):
     """A closed reason the package cannot be extracted (`code`, `status`)."""
 
@@ -133,7 +140,7 @@ class _Package:
         infos = self._zip.infolist()
         if len(infos) > limits.max_archive_entries:
             self.close()
-            raise _RefusedError("archive_limits_exceeded")
+            raise _RefusedError(ARCHIVE_LIMITS, JobStatus.DEFERRED)
         declared = 0
         self._infos: dict[str, zipfile.ZipInfo] = {}
         for info in infos:
@@ -147,11 +154,11 @@ class _Package:
             )
             if info.file_size > limits.max_part_bytes or ratio_bad:
                 self.close()
-                raise _RefusedError("archive_limits_exceeded")
+                raise _RefusedError(ARCHIVE_LIMITS, JobStatus.DEFERRED)
             self._infos[info.filename] = info
         if declared > limits.max_archive_bytes:
             self.close()
-            raise _RefusedError("archive_limits_exceeded")
+            raise _RefusedError(ARCHIVE_LIMITS, JobStatus.DEFERRED)
         #: Bytes actually read across every part and every re-read of a part.
         self.read_bytes = 0
 
@@ -172,7 +179,7 @@ class _Package:
                 while chunk := stream.read(_CHUNK):
                     self.read_bytes += len(chunk)
                     if self.read_bytes > self._limits.max_archive_bytes:
-                        raise _RefusedError("archive_limits_exceeded")
+                        raise _RefusedError(ARCHIVE_LIMITS, JobStatus.DEFERRED)
                     yield chunk
         except (zipfile.BadZipFile, OSError, EOFError, RuntimeError):
             raise _RefusedError("malformed") from None
@@ -356,8 +363,9 @@ def _run(
     path: Path,
     limits: ExtractionLimits,
     body: Callable[[_Package, UnitCollector, _Gaps], int],
+    window: tuple[int, int] | None = None,
 ) -> ExtractionResult:
-    collector = UnitCollector(limits)
+    collector = UnitCollector.of(limits, window)
     gaps = _Gaps()
     try:
         package = _Package(path, limits)
@@ -371,16 +379,18 @@ def _run(
         return ExtractionResult(refused.status, refused.code)
     finally:
         package.close()
-    truncated = collector.truncated
+    more = collector.more
     rendered = tuple(gaps.render())
-    partial = truncated or bool(rendered)
+    partial = more or bool(rendered)
     return ExtractionResult(
         status=JobStatus.PARTIAL if partial else JobStatus.STAGED,
-        reason=partial_reason(rendered, truncated=truncated),
+        reason=partial_reason(rendered, more=more),
         units=tuple(collector.units),
         total_units=total,
-        inspected_units=None if truncated else total,
+        inspected_units=None if more else total,
         gaps=rendered,
+        retry=more,
+        done_through=collector.done_through,
     )
 
 
@@ -443,8 +453,10 @@ def _run_markup(tag: str, paragraphs: _Paragraphs) -> None:
         paragraphs.append("\n")
 
 
-def extract_docx(path: Path, limits: ExtractionLimits) -> ExtractionResult:
-    return _run(path, limits, _docx)
+def extract_docx(
+    path: Path, limits: ExtractionLimits, window: tuple[int, int] | None = None
+) -> ExtractionResult:
+    return _run(path, limits, _docx, window)
 
 
 def _docx(package: _Package, collector: UnitCollector, gaps: _Gaps) -> int:
@@ -638,15 +650,19 @@ def _quoted(sheet: str) -> str:
     return "'" + sheet.replace("'", "''") + "'"
 
 
-def extract_xlsx(path: Path, limits: ExtractionLimits) -> ExtractionResult:
-    return _run(path, limits, _xlsx)
+def extract_xlsx(
+    path: Path, limits: ExtractionLimits, window: tuple[int, int] | None = None
+) -> ExtractionResult:
+    return _run(path, limits, _xlsx, window)
 
 
 def _shared_strings(package: _Package, part: str, collector: UnitCollector) -> list[str]:
     strings: list[str] = []
     current: list[str] = []
     depth = {"phonetic": 0, "text": 0}
-    budget = [collector.limits.max_document_chars * 4]
+    # Bounded by the part's own size (WP-PDI-20e: never by a pass's share of
+    # the document, which only paces; a table larger than a share is read whole).
+    budget = [collector.limits.max_part_bytes]
 
     def start(tag: str, _attrs: dict[str, str]) -> None:
         if tag == _qname(S, "si"):
@@ -661,7 +677,7 @@ def _shared_strings(package: _Package, part: str, collector: UnitCollector) -> l
             strings.append("".join(current))
             budget[0] -= len(strings[-1])
             if budget[0] < 0 or len(strings) > 5_000_000:
-                raise _RefusedError("archive_limits_exceeded")
+                raise _RefusedError(ARCHIVE_LIMITS, JobStatus.DEFERRED)
         elif tag == _qname(S, "rPh"):
             depth["phonetic"] -= 1
         elif tag == _qname(S, "t"):
@@ -948,8 +964,10 @@ def _cell_line(cell: dict[str, str | None], reference: str, strings: list[str]) 
 # --- pptx ---------------------------------------------------------------------------
 
 
-def extract_pptx(path: Path, limits: ExtractionLimits) -> ExtractionResult:
-    return _run(path, limits, _pptx)
+def extract_pptx(
+    path: Path, limits: ExtractionLimits, window: tuple[int, int] | None = None
+) -> ExtractionResult:
+    return _run(path, limits, _pptx, window)
 
 
 def _slide_text(package: _Package, part: str) -> str:

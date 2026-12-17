@@ -591,11 +591,11 @@ size, compression ratio), `xml_dtd_refused`, `content_type_mismatch`,
 | `MY_PA_PDI_EXTRACTION_MAX_OCR_PAGES` | `100` | OCR pages per pass |
 | `MY_PA_PDI_EXTRACTION_MAX_SECONDS` | `120` | Wall clock; no file starts after it (one file may overrun to its own caps) |
 | `MY_PA_PDI_EXTRACTION_MAX_FILE_BYTES` | `268435456` | Larger files are `deferred` `exceeds_file_byte_limit` |
-| `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_PAGES` | `2000` | Per document (clamped to the pass cap); the rest is a `page_limit` gap |
+| `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_PAGES` | `2000` | Pages of one document read in one pass (clamped to the pass cap); WP-PDI-20e: pacing, the rest is `pending` and read by later passes, never a gap |
 | `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_OCR_PAGES` | `50` | OCR units per document per pass (one unit per tile), clamped to `MAX_OCR_PAGES` and to a resumable document's share of a whole pass (`ceil(RESUMABLE_OCR_SHARE x MAX_OCR_PAGES)`); a resumable document's other pages wait for a later pass, and a single page whose tiles cost more than the clamped cap is charged that cap and read (WP-PDI-20d corrective: never an `ocr_tile_limit` gap) |
-| `MY_PA_PDI_EXTRACTION_MAX_PASSAGES` | `5000` | Passages per document |
+| `MY_PA_PDI_EXTRACTION_MAX_PASSAGES` | `5000` | Units of one document read in one pass (WP-PDI-20e: pacing; every unit is staged in the end) |
 | `MY_PA_PDI_EXTRACTION_MAX_PASSAGE_CHARS` | `20000` | 100..20000 (the CONTENT contract's limit) |
-| `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_CHARS` | `2000000` | Characters per document; beyond it `partial` `document_limit` |
+| `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_CHARS` | `2000000` | Characters of one document read in one pass (WP-PDI-20e: pacing, never a cut) |
 | `MY_PA_PDI_EXTRACTION_OCR_TIMEOUT_SECONDS` | `60` | Per OCR page, command-line engine only (the library engine is progress-monitored) |
 | `MY_PA_PDI_EXTRACTION_OCR_STALL_SECONDS` | `120` | WP-PDI-20d B: a library recognition is stopped (split, retried) only after this long without progress; a child whose heartbeats stop for this plus 30 s is stopped and its page resumed from its journal; must exceed `OCR_TIMEOUT_SECONDS` + 2 |
 | `MY_PA_PDI_EXTRACTION_OCR_CEILING_SECONDS` | `1800` | WP-PDI-20d B: the most one library recognition may take however it advances; the child's absolute ceiling is `DOCUMENT_SECONDS` plus this, and every lease covers it; `0` keeps the command line |
@@ -887,6 +887,37 @@ is settled, and only for the page or region it affects.
     settled `page_render_failed`.
   - The whole-document reads (no window: not the pass, which always reads in
     windows) still settle these as before.
+- WP-PDI-20e (maximal capture; revision `7e3c5a91d2f4`): a cap, truncation or
+  limit only paces work across passes; it never cuts content.
+  - **Caps pace.** `MAX_DOCUMENT_PAGES`, `MAX_PASSAGES` and
+    `MAX_DOCUMENT_CHARS` bound what one pass reads of one document. The rest
+    is `pages N-M: pending` (paged) or `units N+: pending` (documents of
+    units), reason `pages_pending`, due at the next pass; what is read is
+    staged at once, and the final staged result holds everything. Staging
+    never truncates. Counts: `documents_paced`, `pages_pending_paced`,
+    `units_paced`.
+  - **Documents of units** (`docx`, `xlsx`, `pptx`, `text`, `eml`) are read
+    in unit windows and checkpointed by unit ordinals in the checkpoints table
+    (the revision widens its CHECK). Each window parses the document from the
+    start and skips the units already read. A unit over 16 Mi characters is
+    kept as consecutive units, `(part N)`, never cut.
+  - **Fair share.** A document that already holds content takes at most the
+    resumable share (`MY_PA_PDI_EXTRACTION_RESUMABLE_OCR_SHARE`) of the pass's
+    pages left, as for OCR. Documents with no content are scheduled first.
+  - **Reopened once:** a `partial` job a cap cut before (reason `page_limit` or
+    `document_limit`, a `pages N: page_limit` gap, or the staging's
+    `document_limit: ...` gap) is read on to the end.
+  - **Archive bounds** (entries, bytes, part size, compression ratio, shared
+    strings) are `deferred` `archive_limits_exceeded`: retried with backoff,
+    never counted and never `failed`. Jobs that failed on them before this
+    revision are not reopened.
+  - **Other bounds:** the TIFF page count has no cap. A page recognised below
+    full resolution carries the method `ocr_tesseract@NNdpi` (PDF) or
+    `ocr_tesseract@NNpct` (image; `page_ocr_reduced_dpi`,
+    `page_ocr_reduced_scale`). An image over an elevated render cap above 0
+    is held again (`image_over_budget_elevated_held`), never settled.
+  - **Downgrade** of `7e3c5a91d2f4` refuses (`restrict_violation`) while any
+    unit checkpoint exists. It never discards read progress.
 - Watch after a deploy: `ocr_child_extraction_timeout`,
   `ocr_child_resource_limit`, `ocr_interrupted`, `ocr_region_held`,
   `work_stalled`, `page_render_failed_strike`, `page_render_failed_settled`,

@@ -129,6 +129,15 @@ class RWorld:
             ).all()
         return [(row.first_page, row.last_page) for row in rows]
 
+    def ranges_of(self, extractors: list[str]) -> list[tuple[int, int]]:
+        with self.engine.connect() as connection:
+            rows = connection.execute(
+                select(checkpoints.c.first_page, checkpoints.c.last_page).where(
+                    checkpoints.c.extractor_id.in_(extractors)
+                )
+            ).all()
+        return [(row.first_page, row.last_page) for row in rows]
+
     def widths(self) -> list[int]:
         return [size[0] for size in self.ocr.calls]
 
@@ -250,25 +259,91 @@ def test_a_new_version_invalidates_and_new_bytes_prune_checkpoints(rworld: RWorl
     assert rworld.ranges() == []
 
 
-def test_a_window_truncated_mid_way_checkpoints_and_stages_its_settled_pages(
+def test_a_window_paced_mid_way_checkpoints_and_stages_its_settled_pages(
     rworld: RWorld,
 ) -> None:
-    """Two passages at most, four-page windows: page 3 is recognised but not settled.
+    """Two passages a pass, four-page windows (WP-PDI-20e): pages 3-7 are pending.
 
-    The checkpoint's OCR pages stay within its range (the table's CHECK), and the
-    truncated document is staged `partial` `document_limit` at once.
+    The checkpoint's OCR pages stay within its range (the table's CHECK); what is
+    read is staged at once and the rest is read by the next passes, never cut.
     """
-    counts = rworld.run(
-        max_seconds=100.0,
-        checkpoint_pages=4,
-        limits=dc_replace(ExtractionLimits(), max_passages=2),
-    )
+    paced: dict[str, Any] = {
+        "max_seconds": 100.0,
+        "checkpoint_pages": 4,
+        "limits": dc_replace(ExtractionLimits(), max_passages=2),
+    }
+    counts = rworld.run(**paced)
     assert counts.get("extractor_raised") is None, counts
+    assert counts["pages_pending_paced"] >= 5
     job = rworld.job()
-    assert (job.status, job.reason, job.failures) == ("partial", "document_limit", 0)
+    assert (job.status, job.reason, job.failures) == ("partial", "pages_pending", 0)
     assert (job.passages, job.inspected_units) == (2, 2)
-    assert list(job.gaps) == ["pages 3-7: document_limit"]
-    assert rworld.ranges() == []  # settled: the staged passages hold them
+    assert list(job.gaps) == ["pages 3-7: pending"]
+    assert (1, 2) in rworld.ranges()
+    for _ in range(6):
+        if rworld.job().status == "staged":
+            break
+        rworld.world.clock.now = rworld.job().next_attempt_at
+        rworld.run(**paced)
+    job = rworld.job()
+    assert (job.status, job.passages, list(job.gaps)) == ("staged", 7, [])
+
+
+def test_a_document_of_units_resumes_from_its_stored_unit_checkpoint(
+    rworld: RWorld,
+) -> None:
+    """WP-PDI-20e: a `docx` checkpoint by unit ordinals is resumed past, then dropped.
+
+    The letter's one unit is stored as a checkpoint (ordinals 1-1) holding a
+    marker text; the next pass skips ordinal 1 (already read) and stages the
+    checkpoint's unit, so the staged text is the checkpoint's, then settles.
+    """
+    rworld.run(max_seconds=100.0)
+    with rworld.engine.begin() as connection:
+        job = connection.execute(select(jobs).where(jobs.c.extractor_id == "docx")).one()
+        connection.execute(
+            update(jobs)
+            .where(jobs.c.extractor_id == "docx")
+            .values(
+                status="partial",
+                reason="pages_pending",
+                next_attempt_at=rworld.world.clock.now,
+            )
+        )
+        connection.execute(
+            checkpoints.insert().values(
+                principal_id=job.principal_id,
+                project_id=job.project_id,
+                sha256=job.sha256,
+                extractor_id="docx",
+                extractor_version=job.extractor_version,
+                first_page=1,
+                last_page=1,
+                total_pages=1,
+                source_drive_id=job.source_drive_id,
+                source_path=job.source_path,
+                source_version=job.source_version,
+                profile=checkpoint_profile(ExtractionLimits(), "docx"),
+                units=[["paragraph 1", "SYNTHETIC CHECKPOINTED UNIT", "docx_paragraphs", None]],
+                inspected=1,
+                ocr_pages=0,
+                gaps=[],
+                truncated=False,
+                created_at=rworld.world.clock.now,
+            )
+        )
+    assert rworld.ranges_of(["docx"]) == [(1, 1)]
+    rworld.run(max_seconds=100.0)
+    with rworld.engine.connect() as connection:
+        after = connection.execute(select(jobs).where(jobs.c.extractor_id == "docx")).one()
+        texts = (
+            connection.execute(select(passages.c.text).where(passages.c.extractor_id == "docx"))
+            .scalars()
+            .all()
+        )
+    assert (after.status, list(after.gaps)) == ("staged", [])
+    assert texts == ["SYNTHETIC CHECKPOINTED UNIT"]
+    assert rworld.ranges_of(["docx"]) == []  # settled: checkpoints dropped
 
 
 def test_only_the_attempt_holding_the_lease_writes_a_checkpoint(rworld: RWorld) -> None:

@@ -556,6 +556,7 @@ def test_no_limit_is_a_counted_failure() -> None:
         "extraction_timeout",
         "extraction_stalled",
         "lease_expired",
+        "archive_limits_exceeded",  # WP-PDI-20e
     } == LIMIT_DEFERRALS
 
 

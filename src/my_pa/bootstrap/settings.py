@@ -1258,15 +1258,19 @@ class Settings(StrictModel):
     pdi_extraction_max_seconds: int = Field(default=120, ge=5, le=3600)
     #: `MY_PA_PDI_EXTRACTION_MAX_FILE_BYTES`: a larger file waits (`exceeds_file_byte_limit`).
     pdi_extraction_max_file_bytes: int = Field(default=256 * 1024**2, ge=1024 * 1024, le=1024**4)
-    #: `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_PAGES`: pages read per PDF (the rest are a gap).
+    #: `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_PAGES`: pages of one paged document read in
+    #: one pass (WP-PDI-20e: pacing; the rest are `pending`, read by later passes).
     pdi_extraction_max_document_pages: int = Field(default=2000, ge=1, le=1_000_000)
-    #: `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_OCR_PAGES`: pages OCR'd per document.
+    #: `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_OCR_PAGES`: OCR units one document spends in
+    #: one pass (pacing since WP-PDI-20d).
     pdi_extraction_max_document_ocr_pages: int = Field(default=50, ge=0, le=100_000)
-    #: `MY_PA_PDI_EXTRACTION_MAX_PASSAGES`: staged passages per document.
+    #: `MY_PA_PDI_EXTRACTION_MAX_PASSAGES`: units of one document read in one pass
+    #: (WP-PDI-20e: pacing, never a cut; every unit is staged in the end).
     pdi_extraction_max_passages: int = Field(default=5000, ge=1, le=1_000_000)
     #: `MY_PA_PDI_EXTRACTION_MAX_PASSAGE_CHARS`: characters per passage (longer units split).
     pdi_extraction_max_passage_chars: int = Field(default=20_000, ge=100, le=20_000)
-    #: `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_CHARS`: staged characters per document.
+    #: `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_CHARS`: characters of one document read in
+    #: one pass (WP-PDI-20e: pacing, never a cut).
     pdi_extraction_max_document_chars: int = Field(default=2_000_000, ge=1000, le=100_000_000)
     #: `MY_PA_PDI_EXTRACTION_OCR_TIMEOUT_SECONDS`: one page's OCR process timeout.
     pdi_extraction_ocr_timeout_seconds: int = Field(default=60, ge=5, le=600)

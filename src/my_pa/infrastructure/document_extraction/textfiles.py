@@ -6,6 +6,9 @@ and packed by whole lines into passages located `lines A-B`. An `.eml` file
 yields its subject (`subject`) and its first `text/plain` body (`body lines
 A-B`) only: no HTML is rendered, no attachment is opened, nothing is fetched;
 a message without a plain body is `unsupported` (`no_plain_text_body`).
+
+WP-PDI-20e: read in unit windows (`window`, `UnitCollector`): a pass keeps its
+share of the units and a later pass resumes after them; nothing is cut.
 """
 
 from __future__ import annotations
@@ -61,27 +64,33 @@ def pack_lines(
 
 
 def _finish(collector: UnitCollector, total: int, inspected: int) -> ExtractionResult:
-    truncated = collector.truncated
+    more = collector.more
     return ExtractionResult(
-        status=JobStatus.PARTIAL if truncated else JobStatus.STAGED,
-        reason=partial_reason((), truncated=truncated),
+        status=JobStatus.PARTIAL if more else JobStatus.STAGED,
+        reason=partial_reason((), more=more),
         units=tuple(collector.units),
         total_units=total,
         inspected_units=inspected,
+        retry=more,
+        done_through=collector.done_through,
     )
 
 
-def extract_text(path: Path, limits: ExtractionLimits) -> ExtractionResult:
+def extract_text(
+    path: Path, limits: ExtractionLimits, window: tuple[int, int] | None = None
+) -> ExtractionResult:
     try:
         text, _encoding = decode_text(path.read_bytes())
     except UndecodableError as error:
         return ExtractionResult(JobStatus.FAILED, str(error))
-    collector = UnitCollector(limits)
+    collector = UnitCollector.of(limits, window)
     total, inspected = pack_lines(collector, text, EXTRACTORS["text"].method)
     return _finish(collector, total, inspected)
 
 
-def extract_eml(path: Path, limits: ExtractionLimits) -> ExtractionResult:
+def extract_eml(
+    path: Path, limits: ExtractionLimits, window: tuple[int, int] | None = None
+) -> ExtractionResult:
     method = EXTRACTORS["eml"].method
     try:
         message = BytesParser(policy=policy.default).parsebytes(path.read_bytes())
@@ -98,7 +107,7 @@ def extract_eml(path: Path, limits: ExtractionLimits) -> ExtractionResult:
         return ExtractionResult(JobStatus.FAILED, "undecodable")
     if not isinstance(content, str):
         return ExtractionResult(JobStatus.UNSUPPORTED, "no_plain_text_body")
-    collector = UnitCollector(limits)
+    collector = UnitCollector.of(limits, window)
     subject = str(message.get("subject") or "")
     if subject.strip():
         collector.add("subject", subject, method)

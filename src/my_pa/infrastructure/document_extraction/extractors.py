@@ -78,6 +78,10 @@ class NativeExtractors:
     ) -> ExtractionResult:
         """One file; `window` (paged extractors) extracts only those pages, resumably.
 
+        For the other extractors (WP-PDI-20e) `window` is the unit ordinals a
+        pass reads (`UnitCollector`): the units before it are skipped, the pass
+        stops at its share, a later one resumes after it.
+
         `progress` (WP-PDI-20d) is the window's first page as a previous window
         left it unfinished: resumed from there, never read again from the start.
 
@@ -98,15 +102,15 @@ class NativeExtractors:
                     progress,
                 )
             if extractor_id == "docx":
-                return ooxml.extract_docx(path, limits)
+                return ooxml.extract_docx(path, limits, window)
             if extractor_id == "xlsx":
-                return ooxml.extract_xlsx(path, limits)
+                return ooxml.extract_xlsx(path, limits, window)
             if extractor_id == "pptx":
-                return ooxml.extract_pptx(path, limits)
+                return ooxml.extract_pptx(path, limits, window)
             if extractor_id == "text":
-                return textfiles.extract_text(path, limits)
+                return textfiles.extract_text(path, limits, window)
             if extractor_id == "eml":
-                return textfiles.extract_eml(path, limits)
+                return textfiles.extract_eml(path, limits, window)
             if extractor_id == "image":
                 return images.extract_image(
                     path,

@@ -54,6 +54,8 @@ from my_pa.domain.project_documents.extraction import (
     OCR_METHOD,
     OCR_REGION_FAILED,
     PAGE_RENDER_FAILED,
+    PAGES_PENDING,
+    PENDING,
     BudgetWaitError,
     ExtractionLimits,
     ExtractionResult,
@@ -67,6 +69,8 @@ from my_pa.domain.project_documents.extraction import (
     ocr_plan,
     page_ranges,
     partial_reason,
+    pending_pages,
+    reduced_ocr_method,
 )
 from my_pa.infrastructure.document_extraction import heartbeat
 from my_pa.infrastructure.document_extraction.raster import (
@@ -317,6 +321,8 @@ def _extract_whole(
     total = len(document)
     granted = allowance.grant_pages(total, limits.max_document_pages)
     collector = UnitCollector(limits)
+    # WP-PDI-20e: what this call does not read is `pending` (never a limit gap).
+    # The service never reads a PDF whole (always in windows, `_extract_window`).
     gaps: list[str] = []
     needs_ocr: list[int] = []
     inspected = 0
@@ -329,7 +335,7 @@ def _extract_whole(
         else:
             needs_ocr.append(index)
     if granted < total:
-        gaps.append(f"pages {page_ranges(range(granted + 1, total + 1))}: page_limit")
+        gaps.append(f"pages {page_ranges(range(granted + 1, total + 1))}: {PENDING}")
     ocr_done, retry, reason = 0, False, None
     events: Counter[str] = Counter()
     if needs_ocr and not collector.full:
@@ -352,11 +358,14 @@ def _extract_whole(
             raise
         inspected += ocr_done
     elif needs_ocr:
-        gaps.append(f"pages {page_ranges(i + 1 for i in needs_ocr)}: document_limit")
-    partial = bool(gaps) or collector.truncated
+        gaps.append(f"pages {page_ranges(i + 1 for i in needs_ocr)}: {PENDING}")
+        collector.more = True
+    if collector.more or pending_pages(gaps):
+        retry, reason = True, reason or PAGES_PENDING
+    partial = bool(gaps) or collector.more
     return ExtractionResult(
         status=JobStatus.PARTIAL if partial else JobStatus.STAGED,
-        reason=reason or partial_reason(gaps, truncated=collector.truncated),
+        reason=reason or partial_reason(gaps, more=collector.more),
         units=tuple(sorted(collector.units, key=lambda unit: int(unit.locator.split()[1]))),
         total_units=total,
         inspected_units=inspected,
@@ -401,7 +410,7 @@ def _ocr_pages(
         spent += costs[count]
         count += 1
     if count < len(pages):
-        gaps.append(f"pages {page_ranges(numbers[count:])}: ocr_page_limit")
+        gaps.append(f"pages {page_ranges(numbers[count:])}: {PENDING}")  # WP-PDI-20e
     done = 0
     used = 0
     unrendered: list[int] = []
@@ -483,10 +492,12 @@ def _extract_window(
     total = len(document)
     heartbeat.total(total, allowance)
     first = max(1, window[0])
-    last = min(window[1], total, limits.max_document_pages)
+    # WP-PDI-20e: the window is the pass's share (the service bounds it by
+    # `max_document_pages`); no page past a cap is left unread.
+    last = min(window[1], total)
     granted = allowance.grant_pages_upto(max(0, last - first + 1))
     last = first + granted - 1
-    collector = UnitCollector(limits)
+    collector = UnitCollector(limits, gate=False)
     unrendered: list[int] = []
     failed: list[int] = []
     events: Counter[str] = Counter()
@@ -495,13 +506,14 @@ def _extract_window(
     stopped: str | None = None
     unfinished_page: PageProgress | None = None
     for number in range(first, last + 1):
+        if collector.full:
+            break  # the pass's share is read (WP-PDI-20e): a later pass reads on
         index = number - 1
         heartbeat.stage(number)
         text = _page_text(document, index)
         heartbeat.beat()
         if _visible(text) >= limits.min_page_text_chars:
-            if not collector.add(f"page {number}", text, _METHOD):
-                break
+            collector.add(f"page {number}", text, _METHOD)
             inspected += 1
             done = number
             continue
@@ -560,8 +572,11 @@ def _extract_window(
             failed.append(number)
             done = number
             continue
-        if not collector.add(f"page {number}", read.page.text, OCR_METHOD, read.page.confidence):
-            break
+        dpi = round(plan[0] * 72)
+        method = OCR_METHOD if dpi >= limits.ocr_dpi else reduced_ocr_method(dpi=dpi)
+        if method != OCR_METHOD:
+            events["page_ocr_reduced_dpi"] += 1
+        collector.add(f"page {number}", read.page.text, method, read.page.confidence)
         if read.lost_pixels:
             failed.append(number)
         ocr_done += 1
@@ -578,11 +593,10 @@ def _extract_window(
         )
         if pages
     )
-    partial = bool(gaps) or collector.truncated or done < last or stopped is not None
-    reason = stopped or ("document_limit" if collector.truncated else None)
+    partial = bool(gaps) or done < last or stopped is not None
     return ExtractionResult(
         status=JobStatus.PARTIAL if partial else JobStatus.STAGED,
-        reason=reason or partial_reason(gaps, truncated=False),
+        reason=stopped or partial_reason(gaps),
         units=tuple(collector.units),
         total_units=total,
         inspected_units=inspected,

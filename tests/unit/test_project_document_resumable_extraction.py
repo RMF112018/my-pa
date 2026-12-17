@@ -246,8 +246,9 @@ def test_assembly_is_monotonic_and_lists_the_pending_pages() -> None:
     assert [u.locator for u in done.units] == [f"page {n}" for n in range(1, 11)]
     # A range after a hole is not resumed from.
     assert settled_through([_checkpoint(1, 2), _checkpoint(5, 6)]) == 2
+    # WP-PDI-20e: a cap paces; the pages past it are pending, never `page_limit`.
     capped = assemble([_checkpoint(1, 4)], total=10, limits=replace(DEFAULTS, max_document_pages=4))
-    assert capped.gaps == ("pages 5-10: page_limit",) and not capped.retry
+    assert capped.gaps == ("pages 5-10: pending",) and capped.retry
 
 
 def test_the_checkpoint_profile_changes_with_what_the_units_depend_on() -> None:
@@ -948,17 +949,17 @@ def test_tiles_are_named_by_their_place() -> None:
 # --- review fixes: settled counts, tile timing, kept legacy coverage, contiguity ----------
 
 
-def test_a_window_truncated_by_the_document_limits_counts_only_its_settled_pages(
+def test_a_window_paced_by_the_document_limits_stops_before_its_next_page(
     tmp_path: Path,
 ) -> None:
-    """Page 3 is recognised but refused (two passages at most): not settled, not counted."""
+    """Two passages a pass (WP-PDI-20e): page 3 is not read, never refused or cut."""
     path = tmp_path / "scan.pdf"
     path.write_bytes(scanned_pdf(WIDTHS))
     native = NativeExtractors(ocr=PageOcr(), scratch=ProtectedScratch(tmp_path / "s"))
     limits = replace(DEFAULTS, max_passages=2)
     result = native.extract(path, "pdf", limits, PassAllowance(100, 100), None, (1, 4))
     assert (result.done_through, result.inspected_units, result.ocr_pages) == (2, 2, 2)
-    assert (result.status, result.reason) == (JobStatus.PARTIAL, "document_limit")
+    assert (result.status, result.reason, result.gaps) == (JobStatus.PARTIAL, None, ())
     checkpoint = checkpoint_of_window(result, 1)
     assert checkpoint.ocr_pages <= checkpoint.last_page - checkpoint.first_page + 1
 
@@ -1209,8 +1210,8 @@ def test_status_counts_the_pages_a_kept_legacy_partial_still_extracts(passes: Pa
     assert unsettled_pages(["pages 6-7: pass_deadline", "pages 9: pending"]) == 3
 
 
-def test_an_image_refused_by_the_document_limits_is_not_counted(tmp_path: Path) -> None:
-    """The collector is already full: the image is recognised but not settled."""
+def test_a_pass_reads_at_least_one_page_whatever_its_share(tmp_path: Path) -> None:
+    """WP-PDI-20e: a share of nothing still reads one page, so every pass makes way."""
     path = tmp_path / "scan.png"
     path.write_bytes(gray_png(40, 30))
     ocr = SlowOcr(FakeMonotonic(), 1)
@@ -1218,7 +1219,8 @@ def test_an_image_refused_by_the_document_limits_is_not_counted(tmp_path: Path) 
     native = NativeExtractors(ocr=ocr, scratch=ProtectedScratch(tmp_path / "s"))
     limits = replace(DEFAULTS, max_document_chars=0)
     result = native.extract(path, "image", limits, PassAllowance(10, 10), None, (1, 1))
-    assert (result.done_through, result.inspected_units, result.ocr_pages) == (0, 0, 0)
+    assert (result.done_through, result.inspected_units, result.ocr_pages) == (1, 1, 1)
+    assert result.status is JobStatus.STAGED
 
 
 def test_the_child_is_told_its_ocr_time_bounds(tmp_path: Path) -> None:
@@ -1438,12 +1440,13 @@ def test_the_pending_pages_of_a_resumable_document() -> None:
     # Checkpoints are the truth once held: the pages after the contiguous chain.
     held = ResumableDocument((), ((1, 25), (26, 50), (76, 100)), 120)
     assert pending_of(held) == 70
-    # Pages listed as never extracted (`page_limit`) are not pending.
+    # WP-PDI-20e: pages a cap left (`page_limit`) are read now: pending too.
     capped = ResumableDocument(("pages 101-120: page_limit",), ((1, 50),), 120)
-    assert pending_of(capped) == 50
+    assert pending_of(capped) == 70
+    assert pending_of(ResumableDocument(("pages 101-120: page_limit",))) == 20
     assert resumable_counts([held, capped, ResumableDocument(())]) == {
         "resumable_documents": 3,
-        "pending_pages": 120,
+        "pending_pages": 140,
         "held_memory_pages": 0,
     }
 

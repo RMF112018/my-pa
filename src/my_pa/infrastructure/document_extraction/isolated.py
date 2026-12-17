@@ -132,6 +132,18 @@ class ChildLimits:
     #: The most one monitored recognition may take however it advances; `0`
     #: keeps the command line (and the blanket clock's ceiling, `seconds`).
     ocr_ceiling_seconds: float = 0.0
+    #: WP-PDI-20d corrective 3: `RLIMIT_AS` of a page's elevated retry after it
+    #: crashed twice (`None`: twice `memory_bytes`; `0`: unset, the container's
+    #: cgroup still bounds it).
+    elevated_memory_bytes: int | None = None
+
+    def memory_for(self, *, elevated: bool) -> int:
+        """The child's `RLIMIT_AS` (`0`: none set)."""
+        if not elevated:
+            return self.memory_bytes
+        if self.elevated_memory_bytes is None:
+            return 2 * self.memory_bytes
+        return self.elevated_memory_bytes
 
     def ocr_window(self, ocr_timeout_seconds: float) -> float:
         """Seconds after the child starts in which it may still begin an OCR page.
@@ -251,8 +263,12 @@ class IsolatedExtractors:
         window: tuple[int, int] | None = None,
         *,
         progress: PageProgress | None = None,
+        elevated: bool = False,
     ) -> ExtractionResult:
         """One document (or page `window`) in a child, in its own scratch directory, removed.
+
+        `elevated`: the child's `RLIMIT_AS` is `ChildLimits.memory_for(elevated=True)`
+        (a page's retry after it crashed twice, corrective 3).
 
         The child's deadline is the earlier of the pass's and the last moment it may
         start an OCR page (`ChildLimits.ocr_window`). A failure to start the child or
@@ -272,7 +288,15 @@ class IsolatedExtractors:
         with self._scratch.document_directory() as directory:
             try:
                 return self._run(
-                    path, extractor_id, limits, allowance, left, directory, window, progress
+                    path,
+                    extractor_id,
+                    limits,
+                    allowance,
+                    left,
+                    directory,
+                    window,
+                    progress,
+                    self._child.memory_for(elevated=elevated),
                 )
             except OSError:
                 return ExtractionResult(JobStatus.DEFERRED, "extractor_error")
@@ -287,7 +311,9 @@ class IsolatedExtractors:
         directory: Path,
         window: tuple[int, int] | None = None,
         progress: PageProgress | None = None,
+        memory_bytes: int | None = None,
     ) -> ExtractionResult:
+        memory = self._child.memory_bytes if memory_bytes is None else memory_bytes
         result = directory / "result.json"
         os.close(create_private_file(result))
         request = {
@@ -314,13 +340,24 @@ class IsolatedExtractors:
             "ocr_library": self._child.library,
             "ocr_stall_seconds": self._child.ocr_stall_seconds,
             "ocr_ceiling_seconds": self._child.ocr_ceiling_seconds,
-            "memory_bytes": self._child.memory_bytes,
+            "memory_bytes": memory,
             "cpu_seconds": self._child.cpu_seconds,
             "file_bytes": file_size_limit(limits),
         }
         outcome = self._spawn(json.dumps(request).encode("utf-8"))
         if outcome is not None:
-            stopped = _journal(directory, limits, window, allowance, outcome)
+            if _journal_kind(directory, limits) == "done":
+                # The window's pages were done (WP-PDI-20d corrective 3): a death in
+                # teardown (a pdfium close) or the result write is no page's. A
+                # complete result is kept; otherwise the window is re-run, uncounted.
+                kept = _complete_result(result, limits, allowance)
+                event = ("child_teardown_crashed", 1)
+                if kept is not None:
+                    return replace(kept, ocr_events=(*kept.ocr_events, event))
+                return ExtractionResult(
+                    JobStatus.DEFERRED, TEARDOWN_CRASHED, retry=True, ocr_events=(event,)
+                )
+            stopped = _journal(directory, limits, window, allowance, outcome, memory)
             if stopped is not None:
                 return stopped
             return ExtractionResult(
@@ -421,12 +458,50 @@ def _watch(
 _PAGE_RESUMES: Final = frozenset({"extraction_stalled", "extraction_timeout", "resource_limit"})
 
 
+#: A child that died after its window's pages were done (`heartbeat.done`).
+TEARDOWN_CRASHED: Final = "child_teardown"
+#: A crash with the child's peak address space within this share of its limit
+#: is taken for a memory limit (corrective 3): the page is held, never struck.
+RESOURCE_SUSPECTED_SHARE: Final = 0.9
+
+
+def _journal_kind(directory: Path, limits: ExtractionLimits) -> str | None:
+    journal = directory / heartbeat.JOURNAL_NAME
+    try:
+        size = journal.stat().st_size
+        if size == 0 or size > _result_bound(limits):
+            return None
+        kind = json.loads(journal.read_bytes()).get("kind")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return kind if isinstance(kind, str) else None
+
+
+def _complete_result(
+    result: Path, limits: ExtractionLimits, allowance: PassAllowance
+) -> ExtractionResult | None:
+    """The child's result if it was written whole before it died, else `None`."""
+    try:
+        size = result.stat().st_size
+        if size == 0 or size > _result_bound(limits):
+            return None
+        with result.open("rb") as handle:
+            payload = handle.read(size)
+        decoded = _decode(payload, allowance)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if decoded.status is JobStatus.DEFERRED and decoded.reason == "extractor_error":
+        return None  # an undecodable result (`_decode`)
+    return decoded
+
+
 def _journal(
     directory: Path,
     limits: ExtractionLimits,
     window: tuple[int, int] | None,
     allowance: PassAllowance | None = None,
     outcome: str = "extraction_stalled",
+    memory_bytes: int | None = None,
 ) -> ExtractionResult | None:
     """A stopped child's journal as a resumable result, or `None` (its failure stands).
 
@@ -459,9 +534,20 @@ def _journal(
             allowance.used_ocr_pages = min(
                 allowance.ocr_pages, max(allowance.used_ocr_pages, ocr_pages)
             )
+        suspected = False
         if document.get("kind") == "page":
             progress = PageProgress(page=int(document["page"]))
             reason = "work_stalled" if outcome in _PAGE_RESUMES else PAGE_CRASHED
+            peak = document.get("vm_peak")
+            if (
+                reason == PAGE_CRASHED
+                and memory_bytes
+                and isinstance(peak, int)
+                and peak >= RESOURCE_SUSPECTED_SHARE * memory_bytes
+            ):
+                # Its address space was at its limit: an allocation failure, held
+                # like `resource_limit`, never a strike (corrective 3).
+                reason, suspected = "work_stalled", True
         else:
             progress = PageProgress.from_json(document["progress"])
             reason = "ocr_stalled" if outcome == "extraction_stalled" else "ocr_interrupted"
@@ -478,7 +564,11 @@ def _journal(
         total_units=total,
         retry=True,
         done_through=window[0] - 1,
-        ocr_events=(("child_stopped", 1), (f"child_{outcome}", 1)),
+        ocr_events=(
+            ("child_stopped", 1),
+            (f"child_{outcome}", 1),
+            *((("page_crash_resource_suspected", 1),) if suspected else ()),
+        ),
         progress=progress,
     )
 

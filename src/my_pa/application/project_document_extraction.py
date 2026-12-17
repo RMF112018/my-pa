@@ -92,6 +92,7 @@ from my_pa.domain.project_documents.extraction import (
     COUNTED_FAILURES,
     EXTRACTORS,
     HOLD_REASONS,
+    LEASE_SUSPECTED,
     MAX_FAILURES,
     PAGE_CRASHED,
     PAGE_RENDER_FAILED,
@@ -320,6 +321,7 @@ class DocumentExtractors(Protocol):
         window: tuple[int, int] | None = None,
         *,
         progress: PageProgress | None = None,
+        elevated: bool = False,
     ) -> ExtractionResult: ...
 
 
@@ -592,8 +594,11 @@ class ProjectDocumentExtraction:
                     attempts=job.attempts,
                     has_content=job.passages > 0,
                     inspected_units=job.inspected_units,
+                    lease_expiries=job.lease_expiries,
                 )
             )
+            if job.lease_expiries >= LEASE_SUSPECTED:
+                report.counts["scheduled_last_lease_suspected"] += 1
         return schedule(found)
 
     # --- one job ------------------------------------------------------------------
@@ -973,7 +978,8 @@ class ProjectDocumentExtraction:
                 stopped_in: PageProgress | None = result.progress  # typed: `.page`
                 if result.reason in HOLD_REASONS and stopped_in is not None:
                     tried.add(stopped_in.page)
-                    self._hold(state, result, total)
+                    if self._hold(state, result, total):
+                        tried.discard(stopped_in.page)  # its elevated retry, below
                     continue  # the pages after it are read on
                 moved = self._keep_progress(
                     principal_id, key, source, result, partial, total, lease, report
@@ -987,21 +993,40 @@ class ProjectDocumentExtraction:
                 )
                 if not settled_all and not moved:
                     break  # deadline, allowance or document limit: a later pass goes on
-            # Then each held page that is due, on its own, once a pass.
-            for page in sorted(held - tried):
-                progress = partial[page]
+            # Then each held page that is due, on its own, once a pass; a page that
+            # crashed twice is retried with the elevated memory limit first
+            # (corrective 3), at once if its second crash was in this pass.
+            queue = sorted(held - tried)
+            while queue:
+                page = queue.pop(0)
+                progress = partial.get(page)
+                if progress is None or page not in held:
+                    continue
                 if stopped is not None or total is None:
                     break
                 if progress.not_before is not None and progress.not_before > self._clock():
                     continue
                 if deadline is not None and time.monotonic() >= deadline:
                     break
+                elevated = progress.crashes >= PAGE_CRASH_SETTLES
                 tried.add(page)
-                report.counts["pages_held_retried"] += 1
+                report.counts[
+                    "page_crash_elevated_retry" if elevated else "pages_held_retried"
+                ] += 1
                 result = self._window(
-                    path, candidate, limits, mine, deadline, (page, page), partial, report
+                    path,
+                    candidate,
+                    limits,
+                    mine,
+                    deadline,
+                    (page, page),
+                    partial,
+                    report,
+                    elevated=elevated,
                 )
                 if result.done_through is None:
+                    if elevated:
+                        continue  # the elevated child died with no journal: still held
                     return self._unextracted(candidate, result, state, total)
                 total = result.total_units
                 if self._settle(state, result, page) is not None:
@@ -1009,7 +1034,8 @@ class ProjectDocumentExtraction:
                     report.counts["pages_held_settled"] += 1
                     continue
                 if result.reason in HOLD_REASONS and result.progress is not None:
-                    self._hold(state, result, total)
+                    if self._hold(state, result, total, elevated=elevated):
+                        queue.append(page)  # its second crash: now the elevated retry
                     continue
                 if result.reason == "ocr_engine_unavailable":
                     stopped = result.reason
@@ -1054,10 +1080,27 @@ class ProjectDocumentExtraction:
         window: tuple[int, int],
         partial: dict[int, PageProgress],
         report: ExtractionReport,
+        *,
+        elevated: bool = False,
     ) -> ExtractionResult:
-        """One window in its child, resuming its first page when it was read in part."""
+        """One window in its child, resuming its first page when it was read in part.
+
+        `elevated`: in a child with the elevated memory limit (a page that
+        crashed twice, corrective 3).
+        """
         resumed = partial.get(window[0])
-        if resumed is None:
+        if elevated:
+            result = self._extractors.extract(
+                path,
+                candidate.extractor_id,
+                limits,
+                allowance,
+                deadline,
+                window,
+                progress=resumed,
+                elevated=True,
+            )
+        elif resumed is None:
             result = self._extractors.extract(
                 path, candidate.extractor_id, limits, allowance, deadline, window
             )
@@ -1113,7 +1156,8 @@ class ProjectDocumentExtraction:
         total: int | None,
         *,
         attempt: bool = True,
-    ) -> None:
+        elevated: bool = False,
+    ) -> bool:
         """Hold a page for a later attempt, or settle it alone after a repeated crash.
 
         WP-PDI-20d corrective 2. The page keeps every region it read (a stop
@@ -1123,10 +1167,16 @@ class ProjectDocumentExtraction:
         second is settled as a `page_render_failed` gap of that page alone; the
         document's other pages are never affected. `attempt=False`: a held page
         stopped by the deadline or the allowance keeps its reason, uncounted.
+
+        Corrective 3: a page is settled only when a child with the elevated
+        memory limit (`elevated`) crashed on it too; its second crash in a normal
+        child holds it, due at once, and returns `True`: the caller retries it so
+        (`page_crash_elevated_retry`). A limit in the elevated child (a resource
+        signal, the cgroup's OOM kill) holds it, never settles it.
         """
         found: PageProgress | None = result.progress  # typed: `.page` is its field
         if found is None or total is None or result.reason is None:
-            return
+            return False
         page, reason, report = found.page, result.reason, state.report
         prior = state.partial.get(page)
         newer = not found.fresh and (prior is None or found.reads >= prior.reads)
@@ -1140,7 +1190,7 @@ class ProjectDocumentExtraction:
         if attempt and reason == PAGE_CRASHED:
             crashes += 1
             report.counts["page_render_failed_strike"] += 1
-            if crashes >= PAGE_CRASH_SETTLES:
+            if crashes >= PAGE_CRASH_SETTLES and elevated:
                 gone = PageCheckpoint(
                     first_page=page,
                     last_page=page,
@@ -1155,16 +1205,18 @@ class ProjectDocumentExtraction:
                 state.partial.pop(page, None)
                 state.held.discard(page)
                 report.counts["page_render_failed_settled"] += 1
-                return
+                return False
         if not attempt and not progressed:
-            return  # nothing more read and no attempt made: the row stands
+            return False  # nothing more read and no attempt made: the row stands
         idle = 0 if progressed else (0 if prior is None else prior.idle) + 1
+        # A second crash outside the elevated child: due at once, retried elevated.
+        elevate = attempt and reason == PAGE_CRASHED and crashes >= PAGE_CRASH_SETTLES
         kept = replace(
             base,
             held=reason,
             idle=idle,
             crashes=crashes,
-            not_before=None if progressed else backoff(idle, self._clock()),
+            not_before=None if progressed or elevate else backoff(idle, self._clock()),
         )
         self._save(state, progress_checkpoint(kept, total), progressed=progressed)
         state.partial[page] = kept
@@ -1172,6 +1224,7 @@ class ProjectDocumentExtraction:
         state.advanced = state.advanced or progressed
         if attempt:
             report.counts["pages_held"] += 1
+        return elevate and not elevated
 
     def _unextracted(
         self,
@@ -1187,7 +1240,26 @@ class ProjectDocumentExtraction:
         would make the job `failed` (a refusal, or the `MAX_FAILURES`-th counted
         failure) stages what was read `partial` and keeps the checkpoints
         (WP-PDI-20d corrective 2): settled pages are never discarded.
+
+        A PDF pdfium could not open (`malformed`) is no verdict on bytes it
+        already read pages of (corrective 3): with checkpoints or a page's
+        progress it is an uncounted `resource_limit` deferral (an allocation
+        failure at open looks the same). With none it is judged `malformed`
+        only when the previous attempt failed to open it too
+        (`PDF_OPEN_FAILED`, uncounted, first).
         """
+        if candidate.extractor_id == "pdf" and (
+            result.status is JobStatus.FAILED and result.reason == "malformed"
+        ):
+            retry_at = self._clock() + SOURCE_RETRY
+            if state.checkpoints or state.partial:
+                state.report.counts["pdf_open_failed_deferred"] += 1
+                deferred = ExtractionResult(JobStatus.DEFERRED, "resource_limit", retry=True)
+                return _Paged(deferred, False, retry_at)
+            if candidate.reason != PDF_OPEN_FAILED:
+                state.report.counts["pdf_open_failed_deferred"] += 1
+                deferred = ExtractionResult(JobStatus.DEFERRED, PDF_OPEN_FAILED, retry=True)
+                return _Paged(deferred, False, retry_at)
         counted = result.status is JobStatus.DEFERRED and result.reason in COUNTED_FAILURES
         exhausting = counted and self._exhausts(candidate)
         ending = result.status in (JobStatus.FAILED, JobStatus.UNSUPPORTED) or exhausting
@@ -1269,6 +1341,10 @@ class ProjectDocumentExtraction:
 PAGE_CRASH_SETTLES: Final = 2
 #: The deferral reason of a document whose only unfinished pages are held.
 PAGES_HELD: Final = "pages_held"
+#: Child events also counted by their own name (WP-PDI-20d corrective 3).
+_BARE_EVENTS: Final = frozenset({"page_crash_resource_suspected", "child_teardown_crashed"})
+#: A PDF pdfium could not open, deferred once before it is judged `malformed`.
+PDF_OPEN_FAILED: Final = "pdf_open_failed"
 
 
 @dataclass(slots=True)
@@ -1338,6 +1414,8 @@ def _count_ocr(report: ExtractionReport, result: ExtractionResult) -> None:
     """
     for name, count in result.ocr_events:
         report.counts[f"ocr_{name}"] += count
+        if name in _BARE_EVENTS:
+            report.counts[name] += count  # a code the deploy watches by its own name
         if name == "engine_cli" and count:
             _LOGGER.warning(
                 "PDI extraction read with the tesseract command line, not libtesseract: "

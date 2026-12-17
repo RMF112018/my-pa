@@ -20,7 +20,20 @@ from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Final
 
-from sqlalchemy import Text, and_, cast, delete, exists, func, or_, select, tuple_, update
+from sqlalchemy import (
+    Text,
+    and_,
+    case,
+    cast,
+    delete,
+    exists,
+    func,
+    or_,
+    select,
+    tuple_,
+    update,
+)
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection, Row
 from sqlalchemy.sql.elements import ColumnElement
@@ -28,6 +41,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from my_pa.domain.project_documents.extraction import (
     COVERAGE_METADATA_ONLY,
     COVERAGE_UNAVAILABLE,
+    LEASE_SUSPECTED,
     LEGACY_GAP_PATTERN,
     LEGACY_RESUMABLE,
     MAX_FAILURES,
@@ -205,6 +219,7 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                 staged_attempt=row.staged_attempt,
                 inspected_units=row.inspected_units,
                 gaps=tuple(str(gap) for gap in row.gaps or ()),
+                lease_expiries=row.lease_expiries,
             )
             for row in rows
         }
@@ -345,10 +360,13 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
         for row in stuck:
             # WP-PDI-20d corrective 2: a lease that ran out (a restart, a deploy, the
             # pass process killed) is infrastructure, never a counted failure: the
-            # job is deferred with its checkpoints kept, never `failed`.
+            # job is deferred with its checkpoints kept, never `failed`. Corrective
+            # 3: its expiries in a row back it off (capped at `BACKOFF_CAP`), so a
+            # document that kills the pass process is not retried every pass.
             status = JobStatus.DEFERRED
             reason = "lease_expired"
             key = _key_of(row)
+            expiries = row.lease_expiries + 1
             self._connection.execute(
                 update(jobs)
                 .where(self._job(principal_id, key))
@@ -356,7 +374,8 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                     status=status.value,
                     reason=reason,
                     attempts=row.attempts + 1,
-                    next_attempt_at=backoff(row.failures + 1, now),
+                    lease_expiries=expiries,
+                    next_attempt_at=backoff(expiries, now),
                     lease_until=None,
                     claimed_from=None,
                     coverage=COVERAGE_UNAVAILABLE if row.coverage is None else row.coverage,
@@ -391,6 +410,8 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                 )
             )
             recovered[f"lease_{reason}"] += 1
+            if expiries >= LEASE_SUSPECTED:
+                recovered["lease_expired_suspected"] += 1
         return recovered
 
     def finish(
@@ -426,6 +447,7 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
             "reason": reason,
             "attempts": attempt,
             "failures": failures,
+            "lease_expiries": 0,  # finished: no lease ran out
             "next_attempt_at": retry_at,
             "lease_until": None,
             "claimed_from": None,
@@ -735,7 +757,9 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
         )
         if progressed:
             self._connection.execute(
-                update(jobs).where(self._job(principal_id, key)).values(failures=0)
+                update(jobs)
+                .where(self._job(principal_id, key))
+                .values(failures=0, lease_expiries=0)
             )
         return True
 
@@ -860,11 +884,18 @@ def resumable_documents(
                 False,
             ).label("in_part"),
             cast(checkpoints.c.gaps, Text).op("~")(LEGACY_GAP_PATTERN).label("legacy"),
-            # A page held for a later attempt (corrective 2): its progress JSON
-            # (compact) names why; the settled chain steps over it.
-            func.coalesce(
-                func.jsonb_extract_path_text(checkpoints.c.units, "0", "1").like('%"held":"%'),
-                False,
+            # A page held for a later attempt (corrective 2): its progress JSON names
+            # why (`held`); the settled chain steps over it. Parsed only for a
+            # progress row (`CASE` evaluates the chosen branch alone): a settled
+            # range's first unit is page text, not JSON.
+            case(
+                (
+                    func.jsonb_extract_path_text(checkpoints.c.units, "0", "0") == PROGRESS_LOCATOR,
+                    cast(func.jsonb_extract_path_text(checkpoints.c.units, "0", "1"), JSONB)
+                    .op("->>")("held")
+                    .is_not(None),
+                ),
+                else_=False,
             ).label("held"),
         )
         .select_from(checkpoints.join(jobs, current))

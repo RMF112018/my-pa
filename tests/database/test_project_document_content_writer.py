@@ -1928,3 +1928,49 @@ def test_the_stalled_production_state_recovers_on_the_next_pass(
     assert state["items_set_aside"] == {SAME_VERSION: 1}
     again = wworld.run()
     assert again == {SET_ASIDE: 1, "idle": 1}, again
+
+
+# --- WP-PDI-20d corrective 3: a held page's placeholder is never content -----------------
+
+
+def test_a_held_pages_placeholder_is_never_published_as_a_passage(wworld: WWorld) -> None:
+    """The placeholder marks the held page in the staged text only: the published
+    object has no passage for it (never embedded, never cited), lists the page as a
+    `pending` gap and stays partial."""
+    import gzip
+
+    stager = Restager(wworld)
+    stager.stage(stager.full, gaps=("pages 900-901: pending",), inspected=stager.full)
+    passages, jobs = project_document_extraction_passages, project_document_extraction_jobs
+    marker = "[page 999: not yet extracted]"
+    with wworld.engine.begin() as connection:
+        connection.execute(
+            insert(passages),
+            [
+                {
+                    **stager.rows[-1],
+                    "ordinal": stager.full + 1,
+                    "locator": "page 999",
+                    "text": marker,
+                    "char_count": len(marker),
+                    "char_start": 0,
+                    "extraction_method": "page_pending",
+                    "coverage": "partial",
+                    "truncated": False,
+                    "ocr_confidence": None,
+                }
+            ],
+        )
+        connection.execute(update(jobs).where(*stager._key(jobs)).values(passages=stager.full + 1))
+    counts = wworld.run()
+    assert counts.get("published") == 1, counts
+    (key,) = stager.valid()
+    (metadata_path,) = (wworld.root / "CONTENT").rglob(f"{key}/metadata.json")
+    metadata = json.loads(metadata_path.read_text())
+    assert metadata["coverage"] == "partial"
+    assert "pages 999: pending" in metadata["gaps"]
+    (stream,) = (wworld.root / "CONTENT").rglob(f"{key}/passages.jsonl.gz")
+    records = [json.loads(line) for line in gzip.decompress(stream.read_bytes()).splitlines()]
+    assert len(records) == stager.full
+    assert all(r["extraction_method"] != "page_pending" for r in records)
+    assert all(marker not in r["text"] for r in records)

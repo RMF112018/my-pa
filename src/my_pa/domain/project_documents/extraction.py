@@ -60,6 +60,7 @@ __all__ = [
     "HOLD_REASONS",
     "IMAGE_UNDECODABLE",
     "IMAGE_UNRENDERABLE",
+    "LEASE_SUSPECTED",
     "LEGACY_GAP_CODES",
     "LEGACY_GAP_PATTERN",
     "LEGACY_RESUMABLE",
@@ -130,8 +131,10 @@ __all__ = [
     "ocr_plan",
     "page_ranges",
     "partial_reason",
+    "pending_gap_pages",
     "pending_of",
     "pending_pages",
+    "placeholder_page",
     "plan_tiles",
     "progress_checkpoint",
     "resumable_counts",
@@ -153,6 +156,9 @@ COVERAGE_UNAVAILABLE: Final = "unavailable"
 #: A retry waits `BACKOFF_BASE * 2**(n-1)`, at most `BACKOFF_CAP`.
 BACKOFF_BASE: Final = timedelta(minutes=15)
 BACKOFF_CAP: Final = timedelta(hours=24)
+#: Lease expiries in a row after which a job is suspected of killing the pass
+#: process: scheduled after every other due job of a pass (WP-PDI-20d corrective 3).
+LEASE_SUSPECTED: Final = 2
 #: Counted failures before a job is `failed` (`retries_exhausted`). A counted
 #: failure is one of `COUNTED_FAILURES` (the extractor or the pass raised after
 #: `start`; never a limit, `LIMIT_DEFERRALS`) or a
@@ -173,6 +179,7 @@ LIMIT_DEFERRALS: Final = frozenset(
 SOURCE_RETRY: Final = timedelta(minutes=15)
 
 _CONTROL: Final = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_PLACEHOLDER: Final = re.compile(r"page ([1-9][0-9]{0,6})")
 
 
 class JobStatus(StrEnum):
@@ -1289,6 +1296,19 @@ def _pages_of(text: str) -> list[int]:
     return pages
 
 
+def placeholder_page(locator: str, method: str) -> int | None:
+    """The page a held page's placeholder stands for (`assemble`), else `None`."""
+    if method != PAGE_PENDING_METHOD:
+        return None
+    found = _PLACEHOLDER.fullmatch(locator)
+    return None if found is None else int(found.group(1))
+
+
+def pending_gap_pages(gaps: Iterable[str]) -> set[int]:
+    """The pages the gaps list as `pending`."""
+    return set(_coded(gaps, {PENDING}))
+
+
 def pending_pages(gaps: Iterable[str]) -> int:
     """How many pages the gaps list as `pending` (a later pass extracts them)."""
     return _pages_coded(gaps, {PENDING})
@@ -1423,7 +1443,8 @@ def assemble(
     chars = sum(len(unit.text) for unit in units if unit.method != PAGE_PENDING_METHOD)
     full = (
         any(c.truncated for c in ordered)
-        or len(units) >= limits.max_passages
+        # A held page's placeholder is a marker, never content (corrective 3).
+        or sum(1 for unit in units if unit.method != PAGE_PENDING_METHOD) >= limits.max_passages
         or chars >= limits.max_document_chars
     )
     cap = min(total, limits.max_document_pages)
@@ -1496,11 +1517,31 @@ def stage(result: ExtractionResult, limits: ExtractionLimits) -> StagedDocument:
     truncated = False
     partial = result.status is JobStatus.PARTIAL or bool(result.gaps)
     seen: set[str] = set()
+    markers = 0  # held pages' placeholders: never counted against the limits
     for unit in result.units:
         text = clean_text(unit.text)
+        if unit.method == PAGE_PENDING_METHOD and text:
+            locator = _bounded_locator(unit.locator)
+            if locator in seen:
+                raise ValueError("duplicate_locator")
+            seen.add(locator)
+            markers += 1
+            passages.append(
+                StagedPassage(
+                    ordinal=len(passages) + 1,
+                    locator=locator,
+                    text=text,
+                    extraction_method=unit.method,
+                    coverage=COVERAGE_PARTIAL,
+                    char_start=0,
+                    truncated=False,
+                    confidence=None,
+                )
+            )
+            continue
         spans = split_passage(text, width) if text else ()
         for part, (start, end) in enumerate(spans, start=1):
-            if len(passages) >= limits.max_passages or chars >= limits.max_document_chars:
+            if len(passages) - markers >= limits.max_passages or chars >= limits.max_document_chars:
                 truncated = True
                 break
             piece = text[start:end]
@@ -1579,6 +1620,8 @@ class JobRow:
     inspected_units: int | None = None
     #: Its recorded gaps (`due`: a legacy-resumable gap reopens a `partial` job).
     gaps: tuple[str, ...] = ()
+    #: Its lease expiries in a row (`LEASE_SUSPECTED`).
+    lease_expiries: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -1677,6 +1720,8 @@ class Candidate:
     has_content: bool = False
     #: The units its staged passages inspected (`JobRow.inspected_units`).
     inspected_units: int | None = None
+    #: Its lease expiries in a row (`JobRow.lease_expiries`).
+    lease_expiries: int = 0
 
     @property
     def library(self) -> tuple[str, str]:
@@ -1687,9 +1732,14 @@ class Candidate:
         return self.status in (JobStatus.DEFERRED, JobStatus.PARTIAL)
 
     @property
-    def tier(self) -> tuple[int, int, int, int]:
-        """Documents with no content at all first (WP-PDI-20), then as before."""
+    def tier(self) -> tuple[int, int, int, int, int]:
+        """Documents with no content at all first (WP-PDI-20), then as before.
+
+        A job whose lease ran out `LEASE_SUSPECTED` times in a row (it may kill
+        the pass process) comes after every other (WP-PDI-20d corrective 3).
+        """
         return (
+            1 if self.lease_expiries >= LEASE_SUSPECTED else 0,
             1 if self.has_content else 0,
             0 if self.verified else 1,
             0 if self.fresh else 1,
@@ -1704,7 +1754,7 @@ def schedule(candidates: Sequence[Candidate]) -> list[Candidate]:
     resumable one (`Candidate.tier`), so one large drawing set cannot starve the
     small documents behind it.
     """
-    tiers: dict[tuple[int, int, int, int], OrderedDict[tuple[str, str], list[Candidate]]] = {}
+    tiers: dict[tuple[int, int, int, int, int], OrderedDict[tuple[str, str], list[Candidate]]] = {}
     for candidate in sorted(
         candidates, key=lambda c: (c.tier, c.library, c.seen_at, c.path, c.sha256)
     ):

@@ -1298,6 +1298,11 @@ class Settings(StrictModel):
     #: `MY_PA_PDI_EXTRACTION_CHILD_MEMORY_MB`: one document's child process address
     #: space (`RLIMIT_AS`; enforced on Linux).
     pdi_extraction_child_memory_mb: int = Field(default=2048, ge=256, le=65_536)
+    #: `MY_PA_PDI_EXTRACTION_ELEVATED_MEMORY_MB` (WP-PDI-20d corrective 3): the
+    #: `RLIMIT_AS` of a page's one-page retry after it crashed twice, before it may
+    #: be settled as `page_render_failed`; at least `CHILD_MEMORY_MB`, or `0` for
+    #: no address-space limit (the container's cgroup still bounds it).
+    pdi_extraction_elevated_memory_mb: int = Field(default=4096, ge=0, le=131_072)
     #: `MY_PA_PDI_EXTRACTION_OCR_DPI`: the PDF page rendering resolution for OCR.
     pdi_extraction_ocr_dpi: int = Field(default=200, ge=72, le=600)
     #: `MY_PA_PDI_EXTRACTION_MAX_PAGE_PIXELS` (WP-PDI-20): the most pixels one page
@@ -2002,6 +2007,14 @@ class Settings(StrictModel):
                 "MY_PA_PDI_EXTRACTION_OCR_STALL_SECONDS must exceed "
                 "MY_PA_PDI_EXTRACTION_OCR_TIMEOUT_SECONDS plus "
                 f"{CHILD_MARGIN_SECONDS:g} s (a command-line recognition does not beat)"
+            )
+        if (
+            self.pdi_extraction_elevated_memory_mb
+            and self.pdi_extraction_elevated_memory_mb < self.pdi_extraction_child_memory_mb
+        ):
+            raise SettingsError(
+                "MY_PA_PDI_EXTRACTION_ELEVATED_MEMORY_MB must be 0 (no limit) or at least "
+                "MY_PA_PDI_EXTRACTION_CHILD_MEMORY_MB"
             )
         if self.pdi_extraction_work_stall_seconds < self.pdi_extraction_ocr_stall_seconds:
             raise SettingsError(

@@ -83,6 +83,12 @@ from my_pa.domain.project_documents.contract import (
     canonical_json,
     sha256_hex,
 )
+from my_pa.domain.project_documents.extraction import (
+    PENDING,
+    page_ranges,
+    pending_gap_pages,
+    placeholder_page,
+)
 
 __all__ = [
     "MAX_GAPS",
@@ -294,6 +300,31 @@ class BuiltObject:
         )
 
 
+def without_placeholders(staged: StagedExtraction) -> StagedExtraction:
+    """`staged` without its held pages' placeholders, each a `pending` gap instead.
+
+    WP-PDI-20d corrective 3: a placeholder (`[page N: not yet extracted]`,
+    `PAGE_PENDING_METHOD`) marks a page held for a later attempt in the staged
+    text; it is never published as a passage (never embedded, never cited). Its
+    page is recorded as a `pages N: pending` gap of the version, if the
+    extraction's gaps do not already list it, and the coverage is partial.
+    """
+    held = [
+        page
+        for page in (placeholder_page(p.locator, p.extraction_method) for p in staged.passages)
+        if page is not None
+    ]
+    kept = tuple(
+        p for p in staged.passages if placeholder_page(p.locator, p.extraction_method) is None
+    )
+    if len(kept) == len(staged.passages):
+        return staged
+    missing = sorted(set(held) - pending_gap_pages(staged.gaps))
+    gaps = (*staged.gaps, f"pages {page_ranges(missing)}: {PENDING}") if missing else staged.gaps
+    coverage = "partial" if staged.coverage == "complete_for_profile" else staged.coverage
+    return replace(staged, passages=kept, gaps=gaps, coverage=coverage)
+
+
 def object_coverage(staged: StagedExtraction) -> tuple[str, tuple[str, ...]]:
     """The object's coverage and gaps: the extraction's, never better than its text."""
     coverage = staged.coverage if staged.coverage in content.COVERAGE_RANK else "unavailable"
@@ -332,6 +363,7 @@ def build_object(
         raise UnboundSourceError("the source version is not bound verified to these bytes")
     if source.library not in registry.libraries:
         raise ContractError(contract.ContractFailure.LIBRARY_SCOPE_MISMATCH)
+    staged = without_placeholders(staged)
     if not staged.passages:
         raise ContractError(contract.ContractFailure.PASSAGE_INVALID)
     coverage, gaps = object_coverage(staged)

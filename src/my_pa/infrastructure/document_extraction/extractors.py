@@ -70,6 +70,7 @@ class NativeExtractors:
         hard_deadline: float | None = None,
         *,
         progress: PageProgress | None = None,
+        elevated: bool = False,
     ) -> ExtractionResult:
         """One file; `window` (paged extractors) extracts only those pages, resumably.
 

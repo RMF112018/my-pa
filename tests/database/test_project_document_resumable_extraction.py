@@ -29,6 +29,7 @@ from my_pa.application.project_document_extraction import (
 )
 from my_pa.bootstrap.project_document_extraction import extraction_sessions
 from my_pa.domain.project_documents.extraction import (
+    LEASE_SUSPECTED,
     MAX_FAILURES,
     ExtractionLimits,
     JobOutcome,
@@ -36,6 +37,7 @@ from my_pa.domain.project_documents.extraction import (
     OcrPage,
     PageProgress,
     Tile,
+    backoff,
     checkpoint_profile,
     pending_of,
     progress_checkpoint,
@@ -482,6 +484,62 @@ def test_a_lease_that_ran_out_is_never_counted_and_keeps_its_checkpoints(
     assert (job.status, job.reason, job.failures) == ("deferred", "lease_expired", MAX_FAILURES - 1)
     assert job.next_attempt_at is not None
     assert rworld.ranges() == [(1, 2), (3, 3)]
+
+
+def _expire(rworld: RWorld) -> Any:  # noqa: ANN401
+    """Claim the 7-page job and let its lease run out; the store recovers it."""
+    with rworld.engine.begin() as connection:
+        connection.execute(
+            update(jobs)
+            .where(jobs.c.extractor_id == "pdf", jobs.c.total_units == 7)
+            .values(
+                status="extracting",
+                claimed_from="partial",
+                lease_until=rworld.world.clock.now - timedelta(seconds=1),
+            )
+        )
+    with extraction_sessions(rworld.engine)() as store:
+        recovered = store.recover_leases(PRINCIPAL, rworld.world.clock.now)
+    return recovered, rworld.job()
+
+
+def test_lease_expiries_in_a_row_back_off_to_a_day_and_never_fail(rworld: RWorld) -> None:
+    """WP-PDI-20d corrective 3: a document that kills the pass process is not retried
+    every pass: its expiries in a row back it off (capped at 24 h); it stays
+    deferred with its checkpoints."""
+    rworld.run()
+    now = rworld.world.clock.now
+    for expiries in range(1, 10):
+        recovered, job = _expire(rworld)
+        assert (job.status, job.failures, job.lease_expiries) == ("deferred", 0, expiries)
+        assert job.next_attempt_at == backoff(expiries, now)
+        assert bool(recovered.get("lease_expired_suspected")) is (expiries >= LEASE_SUSPECTED)
+    assert job.next_attempt_at == now + timedelta(hours=24)
+    assert rworld.ranges() == [(1, 2), (3, 3)]
+
+
+def test_progress_or_a_finish_resets_the_lease_expiries(rworld: RWorld) -> None:
+    rworld.run()
+    _expire(rworld)
+    _recovered, job = _expire(rworld)
+    assert job.lease_expiries == 2
+    key, source, held = _claimed(rworld)
+    with extraction_sessions(rworld.engine)() as store:
+        stored = store.checkpoints(PRINCIPAL, key)[-1][1]
+        assert store.save_checkpoint(
+            PRINCIPAL, key, source, stored, rworld.world.clock.now, lease_until=held
+        )
+    assert rworld.job().lease_expiries == 0
+    _expire(rworld)
+    assert rworld.job().lease_expiries == 1
+    key, _source, _held = _claimed(rworld)
+    now = rworld.world.clock.now
+    outcome = JobOutcome(
+        JobStatus.DEFERRED, "page_budget", now, False, None, None, 0, None, now, now, 0
+    )
+    with extraction_sessions(rworld.engine)() as store:
+        store.finish(PRINCIPAL, key, None, outcome)  # a finish with no progress saved
+    assert rworld.job().lease_expiries == 0
 
 
 def test_a_job_that_runs_out_of_retries_keeps_its_checkpoints(rworld: RWorld) -> None:

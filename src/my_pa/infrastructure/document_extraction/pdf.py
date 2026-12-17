@@ -256,7 +256,9 @@ def extract_pdf(
             )
         return _extract_whole(document, limits, allowance, ocr, scratch, deadline)
     finally:
-        document.close()
+        # In a child, closed only after its result is written (`heartbeat.release`):
+        # an abort in `FPDF_CloseDocument` must not strike the last page read.
+        heartbeat.release(document.close)
 
 
 def _visible(text: str) -> int:
@@ -516,6 +518,7 @@ def _extract_window(
         ocr_done += 1
         inspected += 1
         done = number
+    heartbeat.done()  # no page is blamed for a death from here (teardown, result write)
     # Pages granted but not settled are read again by the pass that settles them.
     allowance.refund_pages(last - done)
     gaps = tuple(

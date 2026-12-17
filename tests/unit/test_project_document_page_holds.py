@@ -54,6 +54,7 @@ class _OnPage:
     def __init__(self, native: Any, page: int, outcome: Any) -> None:  # noqa: ANN401
         self.native, self.page, self.outcome = native, page, outcome
         self.windows: list[tuple[int, int] | None] = []
+        self.elevated: list[tuple[int, int] | None] = []
 
     def __getattr__(self, name: str) -> Any:  # noqa: ANN401
         return getattr(self.native, name)
@@ -61,6 +62,8 @@ class _OnPage:
     def extract(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         window = args[5] if len(args) > 5 else kwargs.get("window")
         self.windows.append(window)
+        if kwargs.get("elevated"):
+            self.elevated.append(window)
         if window is not None and window[0] <= self.page <= window[1]:
             found = self.outcome(window)
             if found is not None:
@@ -106,7 +109,7 @@ def test_a_page_crashing_in_two_children_is_settled_alone_and_the_rest_staged(
     passes: Passes,
 ) -> None:
     key = passes.add("A/scan.pdf", scanned_pdf(WIDTHS[:3]))
-    _wrap(passes, 2, _crash(2, 3))
+    made = _wrap(passes, 2, _crash(2, 3))
     first = passes.run(**ONE_PAGE)
     row = passes.store.rows[key]
     # Page 2 is struck and held; pages 1 and 3 are read and staged around it.
@@ -119,7 +122,12 @@ def test_a_page_crashing_in_two_children_is_settled_alone_and_the_rest_staged(
     passes.now = row["next_attempt_at"]
     second = passes.run(**ONE_PAGE)
     row = passes.store.rows[key]
-    assert (second["page_render_failed_strike"], second["page_render_failed_settled"]) == (1, 1)
+    # Its second crash (a normal child) holds it and retries it at once, alone, with
+    # the elevated memory limit; only that crash settles it (corrective 3).
+    assert made[-1].windows == [(2, 2), (2, 2)]
+    assert made[-1].elevated == [(2, 2)]
+    assert second["page_crash_elevated_retry"] == 1
+    assert (second["page_render_failed_strike"], second["page_render_failed_settled"]) == (2, 1)
     assert row["status"] == "partial" and row["failures"] == 0
     assert row["gaps"] == ["pages 2: page_render_failed"]
     assert _locators(passes, key) == ["page 1", "page 3"]

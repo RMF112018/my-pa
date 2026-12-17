@@ -22,6 +22,11 @@ crashed in native code) is the page's progress up to the region that never
 returned: resumed by a later child, which splits that region instead of reading
 it again whole, so a hang always moves the page forward and drops nothing.
 
+When the window's pages are done the journal says so (`kind: done`, WP-PDI-20d
+corrective 3), before the result is written and before any native teardown
+(`release`: a pdfium document is closed only after the result is written), so a
+crash in teardown never strikes the last page read.
+
 Process-wide by design: one child extracts one document window, single
 threaded. Outside a child (tests, in-process extraction) nothing is installed
 and every call is a no-op.
@@ -48,9 +53,13 @@ __all__ = [
     "after",
     "beat",
     "before",
+    "done",
     "install",
+    "release",
     "stage",
+    "teardown",
     "total",
+    "vm_peak_bytes",
 ]
 
 #: At most one beat a second: a monitored recognition reports every text line.
@@ -60,6 +69,21 @@ EVERY_SECONDS: Final = 1.0
 RECOGNITION: Final = b"o"
 WORK: Final = b"w"
 JOURNAL_NAME: Final = "journal.json"
+#: Linux: the process's peak virtual size (`VmPeak`), journalled at each page stage.
+_STATUS: Final = Path("/proc/self/status")
+
+
+def vm_peak_bytes() -> int | None:
+    """This process's peak address space in bytes (Linux `VmPeak`), else `None`."""
+    try:
+        with _STATUS.open("rb") as handle:
+            for line in handle:
+                if line.startswith(b"VmPeak:"):
+                    fields = line.split()
+                    return int(fields[1]) * 1024 if len(fields) >= 2 else None
+    except (OSError, ValueError):
+        return None
+    return None
 
 
 class Heartbeat:
@@ -79,6 +103,8 @@ class Heartbeat:
         self._page: int | None = None
         self.total: int | None = None
         self.allowance: PassAllowance | None = None
+        #: Native teardown run only after the result is written (`release`).
+        self.teardowns: list[Callable[[], object]] = []
 
     def beat(self, *, force: bool = False) -> None:
         now = self._clock()
@@ -103,7 +129,18 @@ class Heartbeat:
         """Work outside any recognition on `page` (its text, plan, render, decode)."""
         self._page = page
         self._mode = WORK
-        self._journal({"kind": "page", "total": self.total, "page": page})
+        document: dict[str, object] = {"kind": "page", "total": self.total, "page": page}
+        peak = vm_peak_bytes()
+        if peak is not None:
+            document["vm_peak"] = peak
+        self._journal(document)
+        self.beat(force=True)
+
+    def done(self) -> None:
+        """The window's pages are done: a death from here on is no page's (`kind: done`)."""
+        self._page = None
+        self._mode = WORK
+        self._journal({"kind": "done", "total": self.total})
         self.beat(force=True)
 
     def before(self, progress: PageProgress) -> None:
@@ -139,6 +176,28 @@ def total(pages: int | None, allowance: PassAllowance | None = None) -> None:
     if _current is not None:
         _current.total = pages
         _current.allowance = allowance
+
+
+def done() -> None:
+    if _current is not None:
+        _current.done()
+
+
+def release(close: Callable[[], object]) -> None:
+    """Run `close` now, or in a child only after its result is written (`teardown`)."""
+    if _current is None:
+        close()
+    else:
+        _current.teardowns.append(close)
+
+
+def teardown() -> None:
+    """The child's deferred native teardown, after its result is written."""
+    if _current is None:
+        return
+    pending, _current.teardowns = _current.teardowns, []
+    for close in pending:
+        close()
 
 
 def stage(page: int) -> None:

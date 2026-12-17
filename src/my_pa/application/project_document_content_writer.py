@@ -156,6 +156,7 @@ from my_pa.domain.project_documents.contract import ContractError, PublicationKi
 from my_pa.domain.project_documents.extraction import (
     ResumableDocument,
     pending_pages,
+    placeholder_page,
     resumable_counts,
 )
 from my_pa.domain.source.registry import issue_identifier
@@ -1307,6 +1308,11 @@ class ProjectDocumentContentWriter:
             values = session.classification_values(principal, project, candidate)
         if passages is None or not passages:
             report.counts["item_restaged"] += 1
+            return None
+        if all(placeholder_page(p.locator, p.extraction_method) is not None for p in passages):
+            # Only held pages' placeholders (WP-PDI-20d corrective 3): nothing to
+            # publish yet; the job is still being extracted.
+            report.counts["item_only_pending_pages"] += 1
             return None
         staged = StagedExtraction(
             extractor_id=candidate.extractor_id,

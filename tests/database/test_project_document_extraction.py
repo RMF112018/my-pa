@@ -413,7 +413,7 @@ def test_a_crashed_extraction_is_recovered_and_never_counted(xworld: XWorld) -> 
                 )
             )
         counts = xworld.run(max_files=1)
-        assert sum(v for k, v in counts.items() if k.startswith("lease_")) == 1
+        assert counts.get("lease_lease_expired") == 1
         status, reason, _ = xworld.jobs()[(_sha(SHEET), "xlsx")]
         assert (status, reason) == ("deferred", "lease_expired")
     with xworld.engine.connect() as connection:

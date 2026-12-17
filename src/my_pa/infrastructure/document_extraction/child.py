@@ -102,8 +102,8 @@ def _limit(memory_bytes: int, cpu_seconds: int, file_bytes: int) -> None:
         ("RLIMIT_AS", memory_bytes, memory_bytes),
     ):
         limit = getattr(resource, name, None)
-        if limit is None:
-            continue
+        if limit is None or (name == "RLIMIT_AS" and memory_bytes <= 0):
+            continue  # `0`: an elevated retry with no address-space limit (the cgroup's)
         try:
             resource.setrlimit(limit, (soft, hard))
         except (ValueError, OSError):
@@ -224,8 +224,12 @@ def _extract(request: dict[str, object]) -> int:
             "used_pages": allowance.used_pages,
             "used_ocr_pages": allowance.used_ocr_pages,
         }
+    heartbeat.done()  # WP-PDI-20d corrective 3: no page is blamed from here on
     flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(str(request["result"]), flags)
     with os.fdopen(descriptor, "wb") as handle:
         handle.write(json.dumps(document, ensure_ascii=False).encode("utf-8"))
+    # Native teardown (a pdfium document's close) only now: a crash here leaves a
+    # complete result the parent keeps (`isolated`, `kind: done`).
+    heartbeat.teardown()
     return 0

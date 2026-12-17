@@ -53,6 +53,7 @@ from my_pa.domain.project_documents.extraction import (
     Tile,
     Unit,
     assemble,
+    backoff,
     checkpoint_profile,
     contiguous,
     holds_legacy_ocr_failure,
@@ -486,10 +487,12 @@ class MemoryStore:
         recovered: Counter[str] = Counter()
         for row in self.rows.values():
             if row["status"] == "extracting" and row["lease_until"] < now:
-                # As the SQL store (corrective 2): never counted, never `failed`.
+                # As the SQL store (corrective 2): never counted, never `failed`;
+                # backed off by its expiries in a row (corrective 3).
                 row.update(status="deferred", reason="lease_expired", lease_until=None)
                 row["attempts"] += 1
-                row["next_attempt_at"] = now + timedelta(minutes=15)
+                row["lease_expiries"] = row.get("lease_expiries", 0) + 1
+                row["next_attempt_at"] = backoff(row["lease_expiries"], now)
                 recovered["lease_lease_expired"] += 1
         return recovered
 
@@ -510,6 +513,7 @@ class MemoryStore:
                 staged_attempt=row.get("staged_attempt"),
                 inspected_units=row["inspected_units"],
                 gaps=tuple(row["gaps"]),
+                lease_expiries=row.get("lease_expiries", 0),
             )
             for key, row in self.rows.items()
         }
@@ -573,6 +577,7 @@ class MemoryStore:
             claimed_from=None,
         )
         row["attempts"] += 1
+        row["lease_expiries"] = 0
         row["failures"] += 1 if outcome.failure else 0
         if outcome.failure and row["status"] == "deferred" and row["failures"] >= MAX_FAILURES:
             row.update(status="failed", reason="retries_exhausted", next_attempt_at=None)
@@ -622,6 +627,7 @@ class MemoryStore:
         self.saved.setdefault(key, {})[checkpoint.first_page] = (source, checkpoint)
         if progressed:
             row["failures"] = 0  # as the SQL store: progress resets counted failures
+            row["lease_expiries"] = 0
         return True
 
     def drop_checkpoints(self, principal_id: str, key: JobKey) -> int:

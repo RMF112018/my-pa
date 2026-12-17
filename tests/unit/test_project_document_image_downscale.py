@@ -263,11 +263,21 @@ class Ocr:
         return OcrPage("SHEET", 90.0)
 
 
-unit = 1 if sys.platform == "darwin" else 1024  # ru_maxrss: bytes on macOS, KiB on Linux
-before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit
+# This process's resident peak. On Linux `ru_maxrss` survives `execve` (it would
+# report the forking test worker's peak), so read `VmHWM` there instead.
+def high_water() -> int:
+    if sys.platform == "darwin":
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss  # bytes
+    for line in Path("/proc/self/status").read_text().splitlines():
+        if line.startswith("VmHWM:"):
+            return int(line.split()[1]) * 1024  # KiB
+    raise RuntimeError("no VmHWM")
+
+
+before = high_water()
 native = NativeExtractors(ocr=Ocr(), scratch=ProtectedScratch(work / "s"))
 result = native.extract(path, "image", limits, PassAllowance(10, 100))
-peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit
+peak = high_water()
 print(json.dumps({"status": result.status.value, "gaps": list(result.gaps),
                   "estimate": estimate, "budget": image_raster.MAX_RENDER_BYTES,
                   "before": before, "peak": peak}))
@@ -355,12 +365,22 @@ class Ocr:
         return OcrPage("SHEET", 90.0)
 
 
-unit = 1 if sys.platform == "darwin" else 1024  # ru_maxrss: bytes on macOS, KiB on Linux
-before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit
+# This process's resident peak. On Linux `ru_maxrss` survives `execve` (it would
+# report the forking test worker's peak), so read `VmHWM` there instead.
+def high_water() -> int:
+    if sys.platform == "darwin":
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss  # bytes
+    for line in Path("/proc/self/status").read_text().splitlines():
+        if line.startswith("VmHWM:"):
+            return int(line.split()[1]) * 1024  # KiB
+    raise RuntimeError("no VmHWM")
+
+
+before = high_water()
 ocr = Ocr()
 native = NativeExtractors(ocr=ocr, scratch=ProtectedScratch(work / "s"))
 result = native.extract(path, "image", ExtractionLimits(), PassAllowance(10, 100))
-peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit
+peak = high_water()
 print(json.dumps({"status": result.status.value, "gaps": list(result.gaps),
                   "tiles": ocr.sizes, "before": before, "peak": peak}))
 """

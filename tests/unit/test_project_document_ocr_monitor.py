@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Final
@@ -81,7 +81,7 @@ def test_a_slow_recognition_that_keeps_advancing_is_never_stopped() -> None:
     watch.start()
     for line in range(1, 18):
         clock.now += 100
-        assert watch.observe(line * 5, line) is None
+        assert watch.check(line * 5, line) is None
 
 
 def test_a_recognition_that_stops_advancing_is_stopped_after_the_stall_window() -> None:
@@ -89,16 +89,16 @@ def test_a_recognition_that_stops_advancing_is_stopped_after_the_stall_window() 
     watch = ProgressWatch(stall_seconds=120, ceiling_seconds=1800, clock=clock)
     watch.start()
     clock.now += 10
-    assert watch.observe(30, 4) is None
+    assert watch.check(30, 4) is None
     clock.now += 119
-    assert watch.observe(30, 4) is None  # 119 s without an advance
+    assert watch.check(30, 4) is None  # 119 s without an advance
     clock.now += 1
-    assert watch.observe(30, 4) == "ocr_stalled"
+    assert watch.check(30, 4) == "ocr_stalled"
     # Either count advancing is progress.
     watch.start()
     for step in range(1, 6):
         clock.now += 100
-        assert watch.observe(30, step) is None
+        assert watch.check(30, step) is None
 
 
 def test_the_ceiling_stops_even_a_recognition_that_advances() -> None:
@@ -107,9 +107,9 @@ def test_the_ceiling_stops_even_a_recognition_that_advances() -> None:
     watch.start()
     for line in range(1, 18):
         clock.now += 100
-        assert watch.observe(line, line) is None
+        assert watch.check(line, line) is None
     clock.now += 100
-    assert watch.observe(99, 99) == "ocr_timeout"
+    assert watch.check(99, 99) == "ocr_timeout"
 
 
 # --- the library engine over a fake library -------------------------------------------------
@@ -348,8 +348,11 @@ def test_each_recognition_is_journalled_before_it_starts_and_cleared_after(
     progress = PageProgress.from_json(journal["progress"])
     assert (journal["total"], progress.page, progress.stalled, progress.reads) == (9, 3, (0,), 1)
     assert progress.pending == (((0,), whole_tile(64, 64), 0),)
-    assert not (directory / heartbeat.JOURNAL_NAME).exists()
-    assert os.read(reader, 64)  # it beat
+    # After it, the journal names only the page (work outside any recognition).
+    after = json.loads((directory / heartbeat.JOURNAL_NAME).read_text())
+    assert (after["kind"], after["page"], journal["kind"]) == ("page", 3, "region")
+    beats = os.read(reader, 64)
+    assert beats.startswith(heartbeat.RECOGNITION) and beats.endswith(heartbeat.WORK)
 
 
 def test_a_stopped_childs_journal_resumes_its_page_with_the_region_split(
@@ -369,7 +372,7 @@ def test_a_stopped_childs_journal_resumes_its_page_with_the_region_split(
         0,
         3,
     )
-    assert result.progress == progress
+    assert result.progress == replace(progress, cause="ocr_stalled")
     assert _journal(directory, DEFAULTS, None) is None
     assert _journal(directory, DEFAULTS, (3, 3)) is None  # another window's page
     journal.write_text("{not json")
@@ -447,17 +450,17 @@ def _child(body: str) -> tuple[subprocess.Popen[bytes], int]:
     return process, reader
 
 
-def _watched(body: str, limits: ChildLimits) -> tuple[bool, float, int | None]:
+def _watched(body: str, limits: ChildLimits) -> tuple[str | None, float, int | None]:
     process, reader = _child(body)
     started = time.monotonic()
     try:
-        alive = _watch(process, b"{}", reader, limits)
+        stopped = _watch(process, b"{}", reader, limits)
     finally:
         os.close(reader)
         if process.returncode is None:
             process.kill()
             process.wait()
-    return alive, time.monotonic() - started, process.returncode
+    return stopped, time.monotonic() - started, process.returncode
 
 
 #: A child that beats every 0.1 s for 2 s, then exits 0.
@@ -466,33 +469,33 @@ _BEATING: Final = "for _ in range(20):\n    os.write(fd, b'.')\n    time.sleep(0
 
 def test_a_child_that_keeps_beating_runs_past_the_old_blanket_clock() -> None:
     limits = ChildLimits(seconds=0.5, stall_seconds=1.0, ocr_ceiling_seconds=30.0)
-    alive, took, code = _watched(_BEATING, limits)
-    assert (alive, code) == (True, 0) and took >= 1.9
+    stopped, took, code = _watched(_BEATING, limits)
+    assert (stopped, code) == (None, 0) and took >= 1.9
 
 
 def test_without_a_stall_window_the_child_is_stopped_at_its_seconds() -> None:
-    alive, took, _ = _watched(_BEATING, ChildLimits(seconds=0.5))
-    assert not alive and took < 1.5
+    stopped, took, _ = _watched(_BEATING, ChildLimits(seconds=0.5))
+    assert stopped == "ceiling" and took < 1.5
 
 
 def test_a_child_whose_heartbeats_stop_is_stopped_after_the_stall_window() -> None:
     body = "os.write(fd, b'.')\ntime.sleep(0.3)\nos.write(fd, b'.')\ntime.sleep(60)\n"
     limits = ChildLimits(seconds=0.5, stall_seconds=1.0, ocr_ceiling_seconds=30.0)
-    alive, took, _ = _watched(body, limits)
-    assert not alive and 1.2 <= took < 3.0
+    stopped, took, _ = _watched(body, limits)
+    assert stopped == "stalled" and 1.2 <= took < 3.0
 
 
 def test_the_ceiling_stops_a_child_that_beats_for_ever() -> None:
     body = "while True:\n    os.write(fd, b'.')\n    time.sleep(0.05)\n"
     limits = ChildLimits(seconds=0.5, stall_seconds=1.0, ocr_ceiling_seconds=1.0)
-    alive, took, _ = _watched(body, limits)
-    assert not alive and 1.4 <= took < 3.0
+    stopped, took, _ = _watched(body, limits)
+    assert stopped == "ceiling" and 1.4 <= took < 3.0
 
 
 def test_a_child_that_exits_without_beating_is_waited_for() -> None:
     limits = ChildLimits(seconds=0.5, stall_seconds=1.0, ocr_ceiling_seconds=30.0)
-    alive, _took, code = _watched("raise SystemExit(3)\n", limits)
-    assert (alive, code) == (True, 3)
+    stopped, _took, code = _watched("raise SystemExit(3)\n", limits)
+    assert (stopped, code) == (None, 3)
 
 
 def test_the_stall_window_must_cover_a_command_line_recognition(tmp_path: Path) -> None:
@@ -530,7 +533,7 @@ def test_a_stopped_child_inside_a_recognition_is_a_resumable_partial(tmp_path: P
         (directory / heartbeat.JOURNAL_NAME).write_text(
             json.dumps({"total": 7, "progress": progress.to_json()})
         )
-        return "extraction_timeout"
+        return "extraction_stalled"
 
     isolated._spawn = spawn  # type: ignore[method-assign]
     path = tmp_path / "s" / "capture-scan.pdf"
@@ -542,7 +545,7 @@ def test_a_stopped_child_inside_a_recognition_is_a_resumable_partial(tmp_path: P
         JobStatus.PARTIAL,
         "ocr_stalled",
         2,
-        progress,
+        replace(progress, cause="ocr_stalled"),
     )
 
     def dies(request: bytes) -> str:

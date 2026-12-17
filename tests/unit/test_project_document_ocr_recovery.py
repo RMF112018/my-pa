@@ -108,6 +108,10 @@ def _read_pgm(path: Path) -> tuple[int, int, bytes]:
     return columns, rows, body
 
 
+#: A failure the same content always repeats: settled as lost at the deepest level.
+UNREADABLE: Final = "ocr_output_too_large"
+
+
 @dataclass
 class MarkerOcr:
     """Reads markers from PGMs; slow or hanging where `BAD` pixels are (module docstring).
@@ -115,11 +119,15 @@ class MarkerOcr:
     `hang_over`: a region holding a `BAD` pixel hangs when its area is over this
     (pattern a); otherwise it runs at `SLOW_RATE` (pattern b). `whole_file`: the
     code a direct file recognition fails with (`None`: it is refused as unreadable).
+    `code`: what a region over its time fails with (`UNREADABLE` for content the
+    engine can never read, which is settled as lost at the deepest level; a
+    timeout is only ever deferred there).
     """
 
     clock: Clock
     hang_over: int | None = None
     whole_file: str = "ocr_timeout"
+    code: str = "ocr_timeout"
     unavailable_after: int | None = None
     calls: list[tuple[int, int, float | None]] = field(default_factory=list)
 
@@ -150,7 +158,7 @@ class MarkerOcr:
             seconds = columns * rows / 1e6 * (SLOW_RATE if bad else NORMAL_RATE)
         if seconds > limit:
             self.clock.now += limit
-            raise OcrFailedError("ocr_timeout")
+            raise OcrFailedError(self.code)
         self.clock.now += seconds
         words: list[OcrWord] = []
         for found in re.finditer(rb"[^\xff]", body):
@@ -300,10 +308,10 @@ def test_sub_tile_timeouts_scale_with_area_within_their_bounds() -> None:
 
 
 def test_split_depth_and_size_are_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A hanging region is split twice and no further, then lost alone."""
+    """An unreadable region is split twice and no further, then lost alone."""
     monkeypatch.setattr(raster, "MIN_SIDE", 64)
     pixels, names = _raster(bad=(300, 300))
-    ocr = MarkerOcr(Clock(), hang_over=0)
+    ocr = MarkerOcr(Clock(), hang_over=0, code=UNREADABLE)
     read, _ = _recover(ocr, tmp_path, pixels)
     events = dict(read.events)
     # 4 planned + 16 at depth 1 + 4 at depth 2; the hanging 2 x 2 child is not split again.
@@ -318,7 +326,7 @@ def test_split_depth_and_size_are_bounded(tmp_path: Path, monkeypatch: pytest.Mo
 def test_no_sub_tile_core_is_cut_below_the_minimum_side(tmp_path: Path) -> None:
     """At the default `MIN_SIDE` (256) a 1024 core splits into 256 cores and stops there."""
     pixels, _ = _raster(bad=(300, 300))
-    ocr = MarkerOcr(Clock(), hang_over=0)
+    ocr = MarkerOcr(Clock(), hang_over=0, code=UNREADABLE)
     read, _ = _recover(ocr, tmp_path, pixels)
     events = dict(read.events)
     assert len(ocr.calls) == 4 + 16
@@ -339,7 +347,7 @@ def test_breadth_first_reads_every_clean_sibling_before_a_dense_spot(
     """
     monkeypatch.setattr(raster, "MIN_SIDE", 64)
     pixels, _ = _raster(bad=(100, 100))
-    ocr = MarkerOcr(Clock(), hang_over=0)
+    ocr = MarkerOcr(Clock(), hang_over=0, code=UNREADABLE)
     with pytest.raises(PageUnfinishedError) as stopped:
         _recover(ocr, tmp_path, pixels, deadline=ocr.clock.now + 95)
     progress = stopped.value.progress
@@ -351,9 +359,9 @@ def test_breadth_first_reads_every_clean_sibling_before_a_dense_spot(
 
 
 def test_words_outside_a_lost_region_are_kept(tmp_path: Path) -> None:
-    """The hanging 256 x 256 core [0, 256) loses its four markers; the other 140 stay."""
+    """The unreadable 256 x 256 core [0, 256) loses its four markers; the other 140 stay."""
     pixels, names = _raster(bad=(100, 100))
-    ocr = MarkerOcr(Clock(), hang_over=0)
+    ocr = MarkerOcr(Clock(), hang_over=0, code=UNREADABLE)
     read, _ = _recover(ocr, tmp_path, pixels)
     assert read.lost_pixels == 256 * 256
     assert sorted(_words(read.page)) == sorted(set(names) - {"w1", "w2", "w13", "w14"})
@@ -387,7 +395,7 @@ def test_a_page_deferred_pass_after_pass_keeps_every_read_and_settles(tmp_path: 
     deferred on every attempt. Now each pass adds reads (monotonic) and the page
     settles with every word but the four lost 256 x 256 cores' markers.
     """
-    ocr = MarkerOcr(Clock(), hang_over=0)
+    ocr = MarkerOcr(Clock(), hang_over=0, code=UNREADABLE)
     read, deferred = _passes(ocr, tmp_path, _all_tiles_hang(), seconds=200)
     reads = [progress.reads for progress in deferred]
     assert reads == sorted(set(reads)) and reads[0] == 4  # pass 1: four timeouts
@@ -494,6 +502,7 @@ class DarkOcr:
     """Fails a whole file; reads a PGM as one word, and hangs on any holding a dark pixel."""
 
     clock: Clock
+    code: str = "ocr_timeout"
     calls: list[tuple[int, int, float | None]] = field(default_factory=list)
 
     @property
@@ -516,7 +525,7 @@ class DarkOcr:
         self.calls.append((columns, rows, timeout))
         if min(body) < 128:
             self.clock.now += limit
-            raise OcrFailedError("ocr_timeout")
+            raise OcrFailedError(self.code)
         self.clock.now += 1.0
         word = OcrWord(f"r{len(self.calls)}", columns // 2, rows // 2, 2, 2, (1, 1, 1), 90.0)
         return OcrPage(word.text, 90.0, (word,))
@@ -556,7 +565,7 @@ def test_an_image_keeps_its_text_around_a_lost_region(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path, clock, scratch = _image(tmp_path, monkeypatch, (400, 400, 20))
-    ocr = DarkOcr(clock)
+    ocr = DarkOcr(clock, UNREADABLE)
     result = extract_image(
         path,
         IMAGE_LIMITS,
@@ -631,7 +640,7 @@ def test_a_pdf_page_failing_whole_is_recovered_or_settled_with_its_text(passes: 
     """In process (no timeouts): a page whose raster fails is read in sub-tiles."""
     key = passes.add("A/scan.pdf", scanned_pdf(WIDTHS[:2]))
     width = int(WIDTHS[1] * 200 / 72) + 1
-    passes.ocr = FailingOcr({width, width - 1})  # the page, and every sub-tile of it
+    passes.ocr = FailingOcr({width, width - 1}, UNREADABLE)  # the page and every sub-tile
     counts = passes.run(max_seconds=100.0, checkpoint_pages=25)
     row = passes.store.rows[key]
     assert (row["status"], row["reason"], row["gaps"]) == (
@@ -639,7 +648,7 @@ def test_a_pdf_page_failing_whole_is_recovered_or_settled_with_its_text(passes: 
         OCR_REGION_FAILED,
         ["pages 2: ocr_region_failed"],
     )
-    assert counts["ocr_failed_ocr_timeout"] >= 1 and counts["ocr_region_lost"] >= 1
+    assert counts["ocr_failed_ocr_output_too_large"] >= 1 and counts["ocr_region_lost"] >= 1
     assert counts["ocr_region_lost_pixels"] > 0 and counts["ocr_split"] >= 1
 
 
@@ -677,7 +686,7 @@ def test_a_legacy_ocr_failed_pdf_is_read_once_more_and_staged(passes: Passes) ->
 def test_a_legacy_ocr_failed_pdf_still_failing_is_settled_after_one_retry(passes: Passes) -> None:
     key = _legacy_ocr_failed(passes)
     width = int(WIDTHS[1] * 200 / 72) + 1
-    passes.ocr = FailingOcr({width, width - 1})
+    passes.ocr = FailingOcr({width, width - 1}, UNREADABLE)
     passes.run(max_seconds=100.0, checkpoint_pages=25)
     row = passes.store.rows[key]
     assert (row["status"], row["reason"], row["attempts"]) == ("partial", OCR_REGION_FAILED, 1)
@@ -931,7 +940,7 @@ def test_a_region_gap_names_only_a_page_that_was_settled(tmp_path: Path) -> None
     limits = replace(DEFAULTS, max_passages=1)
     allowance = PassAllowance(pages=10, ocr_pages=10)
     result = pdf_module.extract_pdf(
-        path, limits, allowance, DarkOcr(Clock()), scratch, None, (1, 2)
+        path, limits, allowance, DarkOcr(Clock(), UNREADABLE), scratch, None, (1, 2)
     )
     assert (result.done_through, result.gaps) == (1, ("pages 1: ocr_region_failed",))
 

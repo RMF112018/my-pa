@@ -89,8 +89,9 @@ _CANCEL = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_int)
 class ProgressWatch:
     """Decides, at each monitor callback, whether a recognition goes on.
 
-    `observe(progress, lines)` is called by the engine with the monitor's
-    percentage and its count; any change of either is progress. It returns
+    `check(progress, words)` is called by the engine with the monitor's
+    percentage and the word count it passes the cancel function (in practice
+    once per text line); any change of either is progress. It returns
     `None` to go on, `"ocr_stalled"` when nothing advanced for `stall_seconds`,
     `"ocr_timeout"` past `ceiling_seconds` from `start()`.
     """
@@ -108,11 +109,11 @@ class ProgressWatch:
         self.seen = None
         self.observed = 0
 
-    def observe(self, progress: int, lines: int) -> str | None:
+    def check(self, progress: int, words: int) -> str | None:
         now = self.clock()
         self.observed += 1
-        if (progress, lines) != self.seen:
-            self.seen = (progress, lines)
+        if (progress, words) != self.seen:
+            self.seen = (progress, words)
             self.advanced = now
             heartbeat.beat()
         if now - self.started >= self.ceiling_seconds:
@@ -198,9 +199,9 @@ class _CApi:
             tess.TessBaseAPISetImage2(handle, pix)
             stopped = [False]
 
-            def on_line(_this: object, lines: int) -> bool:
+            def on_line(_this: object, words: int) -> bool:
                 try:
-                    stop = cancel(tess.TessMonitorGetProgress(monitor), lines)
+                    stop = cancel(tess.TessMonitorGetProgress(monitor), words)
                 except Exception:
                     stop = True
                 stopped[0] = stopped[0] or stop
@@ -293,8 +294,8 @@ class LibTesseractOcr:
         watch.start()
         verdict: list[str] = []
 
-        def cancel(progress: int, lines: int) -> bool:
-            code = watch.observe(progress, lines)
+        def cancel(progress: int, words: int) -> bool:
+            code = watch.check(progress, words)
             if code is not None:
                 verdict.append(code)
             return code is not None

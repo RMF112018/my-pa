@@ -1268,13 +1268,15 @@ class Settings(StrictModel):
     #: `MY_PA_PDI_EXTRACTION_OCR_TIMEOUT_SECONDS`: one page's OCR process timeout.
     pdi_extraction_ocr_timeout_seconds: int = Field(default=60, ge=5, le=600)
     #: `MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS`: one document's hard wall clock (its
-    #: child process is killed on expiry: `extraction_timeout`, a counted failure).
+    #: child process is killed on expiry: `extraction_timeout`, deferred and, since
+    #: WP-PDI-20d, never counted).
     #: Must exceed the OCR timeout plus `CHILD_MARGIN_SECONDS`: no OCR page starts
     #: later than that before the wall clock. WP-PDI-20: a page tiled into `n`
     #: recognitions starts only with `(n - 1)` more OCR timeouts to spare, so the
     #: default (480) fits the 7 tiles of the largest page at the default limits
     #: (6 x 60 s < 480 - 60 - 2); a page that could never fit is an
-    #: `ocr_time_limit` gap.
+    #: `ocr_time_limit` gap (until WP-PDI-20d: such a page now resumes across
+    #: children).
     pdi_extraction_document_seconds: int = Field(default=480, ge=5, le=3600)
     #: `MY_PA_PDI_EXTRACTION_OCR_STALL_SECONDS` (WP-PDI-20d B): a recognition (in
     #: libtesseract, progress-monitored) is stopped, split and retried only when it
@@ -1287,6 +1289,12 @@ class Settings(StrictModel):
     #: the command line and its blanket OCR timeout. Each extraction lease covers
     #: the document seconds plus this ceiling.
     pdi_extraction_ocr_ceiling_seconds: int = Field(default=1800, ge=0, le=14_400)
+    #: `MY_PA_PDI_EXTRACTION_WORK_STALL_SECONDS` (WP-PDI-20d corrective): the child's
+    #: heartbeat stall window outside any recognition (a page's text, plan, render
+    #: or decode beat once per stage). Not below `OCR_STALL_SECONDS`; the default
+    #: is the old blanket document clock. A stop here is an uncounted deferral that
+    #: resumes from the page it stopped on.
+    pdi_extraction_work_stall_seconds: int = Field(default=480, ge=60, le=14_400)
     #: `MY_PA_PDI_EXTRACTION_CHILD_MEMORY_MB`: one document's child process address
     #: space (`RLIMIT_AS`; enforced on Linux).
     pdi_extraction_child_memory_mb: int = Field(default=2048, ge=256, le=65_536)
@@ -1994,6 +2002,11 @@ class Settings(StrictModel):
                 "MY_PA_PDI_EXTRACTION_OCR_STALL_SECONDS must exceed "
                 "MY_PA_PDI_EXTRACTION_OCR_TIMEOUT_SECONDS plus "
                 f"{CHILD_MARGIN_SECONDS:g} s (a command-line recognition does not beat)"
+            )
+        if self.pdi_extraction_work_stall_seconds < self.pdi_extraction_ocr_stall_seconds:
+            raise SettingsError(
+                "MY_PA_PDI_EXTRACTION_WORK_STALL_SECONDS must not be below "
+                "MY_PA_PDI_EXTRACTION_OCR_STALL_SECONDS (a render may beat less often)"
             )
         try:
             parse_automated_senders(self.communications_automated_senders)

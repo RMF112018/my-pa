@@ -552,3 +552,50 @@ def test_a_page_read_in_part_round_trips_and_is_never_a_settled_range(rworld: RW
         (document,) = writer.resumable_documents(PRINCIPAL, job.project_id)
     assert document.ranges == ((1, 2), (3, 3))
     assert _status(rworld) == before
+
+
+def test_pending_pages_skip_legacy_rows_and_count_a_progress_only_job(rworld: RWorld) -> None:
+    """WP-PDI-20d corrective: a checkpoint holding a legacy `ocr_failed` (or limit) gap is
+    read again, so it is not a settled range; a job holding only a page's progress row
+    still has every page pending (never 0)."""
+    rworld.run()
+    assert _status(rworld) == (1, 4)
+    with rworld.engine.begin() as connection:
+        connection.execute(
+            update(checkpoints)
+            .where(checkpoints.c.first_page == 3)
+            .values(gaps=["pages 3: ocr_failed"])
+        )
+    assert _status(rworld) == (1, 5)
+    with rworld.engine.begin() as connection:
+        connection.execute(
+            update(checkpoints)
+            .where(checkpoints.c.first_page == 3)
+            .values(gaps=["pages 3: ocr_time_limit"])
+        )
+    assert _status(rworld) == (1, 5)
+    held = rworld.world.clock.now + timedelta(hours=2)
+    with rworld.engine.begin() as connection:
+        connection.execute(
+            update(jobs)
+            .where(jobs.c.extractor_id == "pdf", jobs.c.total_units == 7)
+            .values(status="extracting", claimed_from="partial", lease_until=held)
+        )
+    job = rworld.job()
+    key = (job.project_id, job.sha256, job.extractor_id, job.extractor_version)
+    sessions = extraction_sessions(rworld.engine)
+    with sessions() as store:
+        source, _checkpoint = store.checkpoints(PRINCIPAL, key)[-1]
+    with rworld.engine.begin() as connection:
+        connection.execute(checkpoints.delete())
+    tile = Tile(0, 0, 0, 0, 900, 1100, 0, 0, 900, 1100)
+    with sessions() as store:
+        assert store.save_checkpoint(
+            PRINCIPAL,
+            key,
+            source,
+            progress_checkpoint(PageProgress(page=1, pending=(((0,), tile, 0),), reads=2), 7),
+            rworld.world.clock.now,
+            lease_until=held,
+        )
+    assert _status(rworld) == (1, 7)

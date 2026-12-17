@@ -74,6 +74,10 @@ COPY alembic.ini ./
 RUN pip install --no-cache-dir --disable-pip-version-check \
       --constraint ops/docker/python-runtime.lock . \
  && pip check
+# WP-PDI-20d: the extraction child reads with libtesseract through ctypes and
+# falls back to the CLI only when the library does not load; the image must
+# never ship that fallback silently.
+RUN python -c "import sys; from my_pa.infrastructure.document_extraction.libtesseract import load_api; sys.exit(0 if load_api() is not None else 'libtesseract or leptonica did not load')"
 
 RUN addgroup --system --gid 10001 my-pa \
  && adduser --system --uid 10001 --ingroup my-pa --home /nonexistent --no-create-home my-pa

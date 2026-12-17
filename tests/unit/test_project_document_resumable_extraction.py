@@ -54,6 +54,7 @@ from my_pa.domain.project_documents.extraction import (
     assemble,
     checkpoint_profile,
     contiguous,
+    holds_legacy_ocr_failure,
     is_progress,
     merge_tiles,
     ocr_cost,
@@ -648,7 +649,9 @@ class MemoryStore:
                     ResumableDocument(
                         gaps=tuple(row["gaps"]),
                         ranges=tuple(
-                            (c.first_page, c.last_page) for c in held if not is_progress(c)
+                            (c.first_page, c.last_page)
+                            for c in held
+                            if not is_progress(c) and not holds_legacy_ocr_failure(c)
                         ),
                         total_pages=held[0].total_pages if held else None,
                     )
@@ -1032,31 +1035,31 @@ def test_a_page_starts_while_one_recognition_fits_and_keeps_what_it_read(
     assert result.progress is not None and result.progress.reads == 1
 
 
-def test_a_page_that_never_fits_a_child_is_a_settled_gap(
+def test_a_page_longer_than_a_child_is_read_across_children_never_a_gap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    limits = replace(TILED, ocr_window_seconds=30)  # 3 x 10 s to spare is not < 30
+    """WP-PDI-20d corrective: no `ocr_time_limit` gap; the page goes on in the next child."""
+    limits = replace(TILED, ocr_window_seconds=30)  # four 10 s tiles do not fit one child
     result, ocr, _allowance = _tiled_window(
         tmp_path, monkeypatch, lambda clock: SlowOcr(clock, 10), limits, hard_after=30
     )
-    assert ocr.calls == 0
-    assert (result.done_through, result.gaps) == (3, ("pages 1-3: ocr_time_limit",))
-    assert (result.status, result.reason, result.retry) == (
-        JobStatus.PARTIAL,
-        "ocr_time_limit",
-        False,
-    )
+    assert (result.status, result.gaps, result.done_through) == (JobStatus.PARTIAL, (), 0)
+    # Three tiles start in this child; the fourth waits for the next.
+    assert result.progress is not None
+    assert (ocr.calls, result.progress.reads, len(result.progress.pending)) == (3, 3, 1)
 
 
-def test_a_page_costing_more_than_a_document_may_spend_is_a_settled_gap(
+def test_a_page_costing_more_than_a_document_may_spend_is_read_and_charged_the_cap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """WP-PDI-20d corrective: never an `ocr_tile_limit` gap; charged the cap (3 of 4)."""
     limits = replace(TILED, max_document_ocr_pages=3)  # four tiles a page
-    result, ocr, _allowance = _tiled_window(
+    result, ocr, allowance = _tiled_window(
         tmp_path, monkeypatch, lambda clock: SlowOcr(clock, 10), limits, hard_after=None
     )
-    assert ocr.calls == 0
-    assert (result.done_through, result.gaps) == (3, ("pages 1-3: ocr_tile_limit",))
+    assert ocr.calls == 12
+    assert (result.done_through, result.gaps, result.status) == (3, (), JobStatus.STAGED)
+    assert allowance.used_ocr_pages == 9
 
 
 def test_contiguity_is_one_definition_for_resume_and_assembly() -> None:
@@ -1091,20 +1094,23 @@ class FailingOcr(PageOcr):
     """Fails the pages whose raster width is listed, and every sub-tile of them.
 
     Since WP-PDI-20d a failed page is re-read in sub-tiles (`raster`); those are
-    narrower than any page here (under `SUBTILE_WIDTH`), so they fail too and the
-    page is a settled `ocr_region_failed` gap.
+    narrower than any page here (under `SUBTILE_WIDTH`), so they fail too. With
+    `code` a timeout (the default) the deepest regions are held and the page
+    deferred; with `ocr_output_too_large` (unreadable content) it is a settled
+    `ocr_region_failed` gap.
     """
 
     SUBTILE_WIDTH: Final = 700
 
-    def __init__(self, failing: set[int]) -> None:
+    def __init__(self, failing: set[int], code: str = "ocr_timeout") -> None:
         super().__init__()
         self.failing = failing
+        self.code = code
 
     def recognize(self, image: Path, *, page: int | None = None) -> OcrPage:
         width = _pgm_size(image)[0]
         if width in self.failing or width < self.SUBTILE_WIDTH:
-            raise OcrFailedError("ocr_timeout")
+            raise OcrFailedError(self.code)
         return super().recognize(image, page=page)
 
 
@@ -1144,7 +1150,7 @@ def test_a_kept_result_with_every_page_settled_is_parked(passes: Passes) -> None
     """
     key, legacy = _legacy(passes, 5, ["pages 6-7: pass_deadline"])
     widths = [int(width * 200 / 72) + 1 for width in WIDTHS[1:5]]
-    passes.ocr = FailingOcr({*widths, *(w - 1 for w in widths)})
+    passes.ocr = FailingOcr({*widths, *(w - 1 for w in widths)}, "ocr_output_too_large")
     counts = passes.run(max_seconds=100.0, checkpoint_pages=25)
     row = passes.store.rows[key]
     assert (counts["kept_more_complete_passages"], counts["kept_settled_parked"]) == (1, 1)
@@ -1254,23 +1260,24 @@ def test_the_child_measures_its_deadlines_from_the_parents_spawn() -> None:
     assert deadlines({"seconds_left": None}, 0, 7.0) == (None, None)
 
 
-def test_a_page_no_pass_share_could_afford_is_a_settled_gap(passes: Passes) -> None:
+def test_a_page_no_pass_share_could_afford_is_read_at_the_cap_over_passes(
+    passes: Passes,
+) -> None:
     """Five OCR units a pass: a resumable document's share is at most 3, a page costs 4.
 
-    Every page is an `ocr_tile_limit` gap at once (no OCR), never a page that
-    waits for a share no pass can give.
+    WP-PDI-20d corrective: never an `ocr_tile_limit` gap. Each page is charged
+    the most a document may spend (3) and every page is read, a page a pass.
     """
     key = passes.add("A/scan.pdf", scanned_pdf(WIDTHS))
     limits = replace(TILED, ocr_seconds=0, ocr_window_seconds=0)
-    passes.run(max_ocr_pages=5, max_seconds=100.0, limits=limits)
+    for _ in range(12):
+        passes.run(max_ocr_pages=5, max_seconds=100.0, limits=limits)
+        if passes.store.rows[key]["status"] == "staged":
+            break
+        passes.now += timedelta(hours=1)
     row = passes.store.rows[key]
-    assert (row["status"], row["reason"], row["next_attempt_at"]) == (
-        "partial",
-        "ocr_tile_limit",
-        None,
-    )
-    assert row["gaps"] == ["pages 1-7: ocr_tile_limit"]
-    assert passes.ocr.calls == []
+    assert (row["status"], row["gaps"]) == ("staged", [])
+    assert len(passes.ocr.calls) == 4 * len(WIDTHS)
 
 
 # --- WP-PDI-20b: legacy page_too_large images and the status counts ----------------------

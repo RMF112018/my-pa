@@ -25,10 +25,18 @@ pace work, they never drop it).
   region read, every region still queued -- and a later window resumes it from
   there. Every attempt that starts adds at least one read, so a page always
   settles in the end. The engine going away mid-page defers it the same way.
-- *Lost only when unreadable.* A region that still fails at the deepest level
-  (or cannot be split further) is lost: the page keeps every word read
-  elsewhere and records a settled `ocr_region_failed` gap; the lost area is
-  counted (`region_lost_pixels` against `page_pixels`).
+- *Lost only when unreadable.* At the deepest level (or when it cannot be
+  split further) a region is lost only for a failure the same content would
+  repeat: oversized output at once (`SETTLE_AT_ONCE`), a stall or an engine
+  crash only when the same region already failed so in an earlier child
+  (`SETTLE_ON_REPEAT`, `PageProgress.strikes`). A timeout (the command line's,
+  or the library's ceiling) or an interruption of the child (a resource limit,
+  a crash, its ceiling: `ocr_interrupted`) is never settled: the region is
+  held, the rest of the page read, and the page deferred
+  (`ocr_regions_deferred`) for a later pass to read it again with the engine's
+  own full timeout. A lost region leaves the page's other words and a settled
+  `ocr_region_failed` gap; the lost area is counted (`region_lost_pixels`
+  against `page_pixels`).
 - A sub-tile's timeout is in proportion to its area, at least a third of the
   OCR timeout (`sub_timeout`). Sub-tiles are charged to the pass's OCR
   allowance by area (one unit per `ocr_tile_pixels` read), never waited on.
@@ -60,9 +68,14 @@ from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
 from my_pa.infrastructure.document_extraction.tesseract import OcrFailedError
 
 __all__ = [
+    "HELD_DEPTH",
+    "INTERRUPTED",
     "MAX_DEPTH",
     "MIN_SIDE",
     "RECOVERABLE",
+    "REGIONS_DEFERRED",
+    "SETTLE_AT_ONCE",
+    "SETTLE_ON_REPEAT",
     "SPLIT",
     "STALLED",
     "SUB_SPLIT",
@@ -88,12 +101,22 @@ RECOVERABLE: Final = frozenset(
 )
 #: The code of a region whose recognition never returned (`PageProgress.stalled`).
 STALLED: Final = "ocr_stalled"
+#: A child ended inside a recognition other than by a heartbeat stall.
+INTERRUPTED: Final = "ocr_interrupted"
+#: At the deepest level: failures settled as lost at once, or on a repeat in a
+#: later child; every other failure (a timeout, an interruption) is deferred.
+SETTLE_AT_ONCE: Final = frozenset({"ocr_output_too_large"})
+SETTLE_ON_REPEAT: Final = frozenset({STALLED, "ocr_engine_error"})
+#: The reason a page is left with only held regions to read again.
+REGIONS_DEFERRED: Final = "ocr_regions_deferred"
 #: A failed planned tile is read again as a SPLIT x SPLIT grid: a 15 MP tile
 #: becomes sixteen of about 1 MP. A failed sub-tile is read as 2 x 2.
 SPLIT: Final = 4
 SUB_SPLIT: Final = 2
 #: Levels of splitting below a planned tile.
 MAX_DEPTH: Final = 2
+#: The depth recorded for a held region (`PageProgress.pending`): never split again.
+HELD_DEPTH: Final = MAX_DEPTH + 1
 #: No sub-tile core narrower or shorter than this (a line or two of text at 300 dpi).
 MIN_SIDE: Final = 256
 #: A sub-tile's timeout: `TIMEOUT_SLACK` times its planned tile's per-pixel
@@ -108,7 +131,8 @@ class PageUnfinishedError(Exception):
 
     `progress` is what the page has read so far and what is still queued (`None`
     when nothing was read yet); `reason` is `ocr_engine_unavailable` when the
-    engine went away, else `None` (out of pass time or child window). The window
+    engine went away, `ocr_regions_deferred` when only held regions are left
+    (`SETTLE_ON_REPEAT`), else `None` (out of pass time or child window). The window
     stops there, keeps the pages it settled, and a later window resumes this one.
     """
 
@@ -359,6 +383,14 @@ def recognize_raster(
     lost: list[tuple[tuple[int, ...], Tile]] = []
     queue: deque[tuple[tuple[int, ...], Tile, int]] = deque()
     reads = 0
+    held: list[tuple[tuple[int, ...], Tile, int]] = []
+    strikes: set[tuple[int, ...]] = set()
+    if progress is not None and progress.fresh:
+        if progress.page != page:
+            raise ValueError("progress_of_another_page")
+        events["restarted"] += 1
+        reads = progress.reads
+        progress = None  # a page a child was stopped on outside a recognition
     if progress is not None:
         if progress.page != page:
             raise ValueError("progress_of_another_page")
@@ -369,25 +401,42 @@ def recognize_raster(
         lost.extend(progress.lost)
         queue.extend(progress.pending)
         reads = progress.reads
+        strikes.update(progress.strikes)
         events["resumed"] += 1
     else:
         queue.extend(((index,), tile, 0) for index, tile in enumerate(planned))
     half = overlap // 2
 
-    def state() -> PageProgress:
-        return PageProgress(page, tuple(read), tuple(queue), tuple(lost), reads)
+    def state(stalled: tuple[int, ...] | None = None, extra: int = 0) -> PageProgress:
+        return PageProgress(
+            page,
+            tuple(read),
+            (*queue, *held),
+            tuple(lost),
+            reads + extra,
+            stalled,
+            None,
+            tuple(sorted(strikes)),
+        )
 
     def fail(path: tuple[int, ...], tile: Tile, depth: int, code: str) -> None:
         events[f"failed_{code}"] += 1
         parts = SPLIT if depth == 0 else SUB_SPLIT
         subs = _split(tile, parts, half, columns, rows) if depth < MAX_DEPTH else []
-        if not subs:
+        if subs:
+            events["split"] += 1
+            queue.extend(((*path, index), sub, depth + 1) for index, sub in enumerate(subs))
+            return
+        if code in SETTLE_AT_ONCE or (code in SETTLE_ON_REPEAT and path in strikes):
             lost.append((path, tile))
             events["region_lost"] += 1
             events["lost_depth" if depth >= MAX_DEPTH else "lost_size"] += 1
             return
-        events["split"] += 1
-        queue.extend(((*path, index), sub, depth + 1) for index, sub in enumerate(subs))
+        # Not (yet) shown unreadable: held for a later child, never lost.
+        if code in SETTLE_ON_REPEAT:
+            strikes.add(path)
+        held.append((path, tile, HELD_DEPTH))
+        events["region_held"] += 1
 
     if whole_failed is not None and progress is None:
         if recovery is None or tiles:
@@ -401,21 +450,20 @@ def recognize_raster(
         if not queue or queue[0][0] != progress.stalled:
             raise ValueError("stalled_region_not_next")
         path, tile, depth = queue.popleft()
-        fail(path, tile, depth, STALLED)
+        fail(path, tile, depth, progress.cause or STALLED)
     while queue:
         path, tile, depth = queue[0]
         if may_start is not None and not may_start(1):
             events["deferred"] += 1
             raise PageUnfinishedError(state())
         timeout = None
-        if depth and recovery is not None:
+        # A held region is read again with the engine's own full timeout.
+        if depth and recovery is not None and depth != HELD_DEPTH:
             timeout = sub_timeout(
                 recovery.timeout, _core_pixels(tile), _core_pixels(planned[path[0]])
             )
             recovery.spend(tile.pixels)
-        heartbeat.before(
-            PageProgress(page, tuple(read), tuple(queue), tuple(lost), reads + 1, path)
-        )
+        heartbeat.before(state(path, 1))
         try:
             found = _attempt(columns, pixels, tile, ocr, scratch, timeout)
         except OcrFailedError as error:
@@ -436,6 +484,9 @@ def recognize_raster(
         read.append((path, tile, found))
         if depth:
             events["subtile_read"] += 1
+    if held:
+        events["deferred"] += 1
+        raise PageUnfinishedError(state(), REGIONS_DEFERRED)
     lost_pixels = sum(_core_pixels(tile) for _, tile in lost)
     if lost_pixels:
         events["region_lost_pixels"] += lost_pixels

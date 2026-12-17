@@ -31,13 +31,14 @@ or balloons in memory cannot stall the cycles plane or the pass:
   `partial` with a retryable `pass_deadline` gap and keeps the pages it
   recognised, instead of being killed on every attempt. A tiled page (WP-PDI-20)
   of `n` recognitions starts only with `(n - 1)` more OCR timeouts to spare,
-  every tile is gated on the child's clock, and a page that could never fit a
-  child is a settled `ocr_time_limit` gap (the limits carry `ocr_seconds` and
-  `ocr_window_seconds` to the child);
+  every tile is gated on the child's clock, and a page longer than one child
+  is read on across children (WP-PDI-20d: never an `ocr_time_limit` gap);
 * a child that cannot be started, or whose result cannot be read (`OSError`),
-  is `extractor_error`;
-* both are counted failures (`COUNTED_FAILURES`): retried with backoff, then
-  `failed` (`retries_exhausted`) at `MAX_FAILURES`.
+  is `extractor_error`, a counted failure (`COUNTED_FAILURES`): retried with
+  backoff, then `failed` (`retries_exhausted`) at `MAX_FAILURES`;
+* a limit (`extraction_timeout`, `extraction_stalled`, `resource_limit`:
+  `LIMIT_DEFERRALS`) only defers, with backoff, never counted (WP-PDI-20d
+  corrective), and with a journal (`_journal`) resumes the page it was on.
 
 The request (a few hundred bytes of JSON: the scratch copy's path, the extractor
 id and profile limits, the pass allowance already used, the seconds left in the
@@ -122,6 +123,9 @@ class ChildLimits:
     #: WP-PDI-20d B: stop a child whose heartbeats stopped this long (`None`: at
     #: `seconds`, the blanket clock before B).
     stall_seconds: float | None = None
+    #: The stall window outside any recognition (a render, a decode, text): `None`
+    #: uses `stall_seconds`.
+    work_stall_seconds: float | None = None
     #: The in-process monitor's stall window (`libtesseract.ProgressWatch`).
     ocr_stall_seconds: float = 120.0
     #: The most one monitored recognition may take however it advances; `0`
@@ -139,6 +143,14 @@ class ChildLimits:
         if window <= 0:
             raise ValueError("document seconds must exceed the OCR timeout plus the margin")
         return window
+
+    def stall_for(self, mode: bytes) -> float | None:
+        """The heartbeat stall window while the child does `mode` (`heartbeat`)."""
+        if self.stall_seconds is None or mode == heartbeat.RECOGNITION:
+            return self.stall_seconds
+        if self.work_stall_seconds is None:
+            return self.stall_seconds
+        return max(self.stall_seconds, self.work_stall_seconds)  # never the shorter window
 
     @property
     def ceiling(self) -> float:
@@ -307,7 +319,7 @@ class IsolatedExtractors:
         }
         outcome = self._spawn(json.dumps(request).encode("utf-8"))
         if outcome is not None:
-            stopped = _journal(directory, limits, window)
+            stopped = _journal(directory, limits, window, allowance, outcome)
             if stopped is not None:
                 return stopped
             return ExtractionResult(JobStatus.DEFERRED, outcome)
@@ -338,9 +350,10 @@ class IsolatedExtractors:
         finally:
             os.close(writer)
         try:
-            if not _watch(process, request, reader, self._child):
+            stopped = _watch(process, request, reader, self._child)
+            if stopped is not None:
                 _kill_group(process)
-                return "extraction_timeout"
+                return "extraction_stalled" if stopped == "stalled" else "extraction_timeout"
         finally:
             os.close(reader)
             if process.returncode is None:
@@ -352,15 +365,19 @@ class IsolatedExtractors:
 
 def _watch(
     process: subprocess.Popen[bytes], request: bytes, beats: int, child: ChildLimits
-) -> bool:
-    """Feed the child its request and wait for it; `False` when it must be stopped.
+) -> str | None:
+    """Feed the child its request and wait for it; why it must be stopped, else `None`.
 
-    Every byte on `beats` is a heartbeat. The child is stopped when none came
-    for `stall_seconds` or at its `ceiling`; without `stall_seconds`, at
-    `seconds` (the blanket clock before WP-PDI-20d B).
+    Every byte on `beats` is a heartbeat naming what the child is doing
+    (`heartbeat.RECOGNITION` or `heartbeat.WORK`). The child is stopped
+    (`"stalled"`) when none came for the stall window of what it was last doing
+    (`stall_seconds` in a recognition, `work_stall_seconds` otherwise), or at
+    its `ceiling` (`"ceiling"`); without `stall_seconds`, at `seconds` (the
+    blanket clock before WP-PDI-20d B).
     """
     started = last = time.monotonic()
     ceiling = child.ceiling if child.stall_seconds is not None else child.seconds
+    mode = heartbeat.WORK
     if process.stdin is not None:
         with contextlib.suppress(BrokenPipeError):
             process.stdin.write(request)
@@ -370,16 +387,20 @@ def _watch(
     while True:
         now = time.monotonic()
         left = ceiling - (now - started)
-        if child.stall_seconds is not None:
-            left = min(left, child.stall_seconds - (now - last))
+        cause = "ceiling"
+        stall = child.stall_for(mode)
+        if stall is not None and stall - (now - last) < left:
+            left, cause = stall - (now - last), "stalled"
         if left <= 0:
-            return False
+            return cause
         if listening:
             ready, _, _ = select.select([beats], [], [], left)
             if not ready:
                 continue
-            if os.read(beats, 4096):
+            data = os.read(beats, 4096)
+            if data:
                 last = time.monotonic()
+                mode = data[-1:]
                 continue
             listening = False  # the child closed its end: it is exiting
             continue
@@ -387,18 +408,32 @@ def _watch(
             process.wait(timeout=min(left, 1.0))
         except subprocess.TimeoutExpired:
             continue
-        return True
+        return None
+
+
+#: Child outcomes after which the page it was on resumes, uncounted (a limit or a
+#: stall, never the content's own failure: `extractor_error` stays counted).
+_PAGE_RESUMES: Final = frozenset({"extraction_stalled", "extraction_timeout", "resource_limit"})
 
 
 def _journal(
-    directory: Path, limits: ExtractionLimits, window: tuple[int, int] | None
+    directory: Path,
+    limits: ExtractionLimits,
+    window: tuple[int, int] | None,
+    allowance: PassAllowance | None = None,
+    outcome: str = "extraction_stalled",
 ) -> ExtractionResult | None:
-    """A stopped child's page progress up to the recognition that never returned.
+    """A stopped child's journal as a resumable result, or `None` (its failure stands).
 
-    `None` without a window, a journal, or one that does not validate: the
-    child's failure stands. Pages the child settled before it are not in the
-    journal; the next window reads them again (`application`: a window ends
-    before a page read in part).
+    The OCR it spent is charged to the allowance first, whatever follows. Inside a
+    recognition (`kind: region`) the page's progress resumes with that region
+    split: `ocr_stalled` only when the parent stopped it for silent heartbeats
+    (`extraction_stalled`), `ocr_interrupted` for any other end (a resource
+    limit, a crash, the ceiling), which is never settled as lost. Outside one
+    (`kind: page`), after a stall or a limit, the page resumes read fresh
+    (`work_stalled`, uncounted). Pages the child settled before it are not in
+    the journal; the next window reads them again (`application`: a window ends
+    before a page read in part). `None` without a window or a valid journal.
     """
     journal = directory / heartbeat.JOURNAL_NAME
     if window is None or not journal.is_file():
@@ -409,18 +444,36 @@ def _journal(
             return None
         document = json.loads(journal.read_bytes())
         total = int(document["total"])
-        progress = PageProgress.from_json(document["progress"])
+        used = document.get("used")
+        if allowance is not None and isinstance(used, list) and len(used) == 2:
+            # Only the OCR it spent: its pages were granted up front, and those it
+            # did not settle are read (and charged) again by the next window.
+            ocr_pages = int(used[1])
+            allowance.used_ocr_pages = min(
+                allowance.ocr_pages, max(allowance.used_ocr_pages, ocr_pages)
+            )
+        if document.get("kind") == "page":
+            progress = PageProgress(page=int(document["page"]))
+            reason = "work_stalled"
+            if outcome not in _PAGE_RESUMES:
+                return None
+        else:
+            progress = PageProgress.from_json(document["progress"])
+            reason = "ocr_stalled" if outcome == "extraction_stalled" else "ocr_interrupted"
+            if progress.stalled is None:
+                return None
+            progress = replace(progress, cause=reason)
     except (OSError, ValueError, KeyError, TypeError):
         return None
-    if progress.stalled is None or not window[0] <= progress.page <= min(window[1], total):
+    if not 1 <= window[0] <= progress.page <= min(window[1], total):
         return None
     return ExtractionResult(
         JobStatus.PARTIAL,
-        "ocr_stalled",
+        reason,
         total_units=total,
         retry=True,
         done_through=window[0] - 1,
-        ocr_events=(("child_stopped", 1),),
+        ocr_events=(("child_stopped", 1), (f"child_{outcome}", 1)),
         progress=progress,
     )
 

@@ -20,7 +20,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Final
 
-from sqlalchemy import and_, delete, exists, func, or_, select, tuple_, update
+from sqlalchemy import Text, and_, cast, delete, exists, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection, Row
 from sqlalchemy.sql.elements import ColumnElement
@@ -28,6 +28,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from my_pa.domain.project_documents.extraction import (
     COVERAGE_METADATA_ONLY,
     COVERAGE_UNAVAILABLE,
+    LEGACY_GAP_PATTERN,
     LEGACY_RESUMABLE,
     MAX_FAILURES,
     PAGES_PENDING,
@@ -841,20 +842,23 @@ def resumable_documents(
             checkpoints.c.first_page,
             checkpoints.c.last_page,
             checkpoints.c.total_pages,
+            # A page read in part is not a settled range (WP-PDI-20d, `progress_checkpoint`),
+            # nor is a range holding a legacy gap a later pass reads again
+            # (`holds_legacy_ocr_failure`); both still carry the page count.
+            func.coalesce(
+                func.jsonb_extract_path_text(checkpoints.c.units, "0", "0") == PROGRESS_LOCATOR,
+                False,
+            ).label("in_part"),
+            cast(checkpoints.c.gaps, Text).op("~")(LEGACY_GAP_PATTERN).label("legacy"),
         )
         .select_from(checkpoints.join(jobs, current))
-        .where(
-            job_scope,
-            # A page read in part is not a settled range (WP-PDI-20d, `progress_checkpoint`).
-            func.jsonb_extract_path_text(checkpoints.c.units, "0", "0").is_distinct_from(
-                PROGRESS_LOCATOR
-            ),
-        )
+        .where(job_scope)
         .order_by(checkpoints.c.first_page)
     ):
         key = _key_of(row)
-        ranges[key].append((row.first_page, row.last_page))
         totals[key] = row.total_pages
+        if not row.in_part and not row.legacy:
+            ranges[key].append((row.first_page, row.last_page))
     return [
         ResumableDocument(
             gaps=tuple(str(gap) for gap in row.gaps or ()),

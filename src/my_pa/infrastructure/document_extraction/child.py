@@ -111,7 +111,28 @@ def _limit(memory_bytes: int, cpu_seconds: int, file_bytes: int) -> None:
             continue
 
 
+def _die_with_parent() -> None:
+    """Linux: SIGKILL this child if the pass process dies (`PR_SET_PDEATHSIG`).
+
+    A child is otherwise bounded only by its parent's watchdog and its own CPU
+    limit (the ceiling); an orphan would run on that long.
+    """
+    if not str(sys.platform).startswith("linux"):  # not narrowed per platform by mypy
+        return
+    import ctypes
+    import signal
+
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl(1, int(signal.SIGKILL), 0, 0, 0)  # PR_SET_PDEATHSIG
+    except (OSError, AttributeError):
+        return
+    if os.getppid() == 1:  # the parent was already gone before the call
+        raise SystemExit(_RESOURCE_EXIT)
+
+
 def main() -> int:
+    _die_with_parent()
     started = time.monotonic()
     request = json.loads(sys.stdin.buffer.read(_MAX_REQUEST + 1)[:_MAX_REQUEST])
     request["child_started"] = started

@@ -36,14 +36,14 @@ real parser here gets an `unsupported` job with its reason and is never read.
    Each document runs in its own child process with a hard wall clock and
    memory and CPU limits (`isolated.IsolatedExtractors`): a document that
    overruns is killed and `deferred` (`extraction_timeout`, `resource_limit`),
-   a counted failure. Every byte read counts against the byte budget whatever
-   the outcome; a PDF or image is not read once the pass's page or OCR
-   allowance is spent; the pass deadline is checked between documents and
-   between OCR pages (the rest of a document's pages are a retryable
-   `pass_deadline` gap). Once a job is started its outcome is always recorded:
-   anything that raises (extractor, staging, recording) is a counted
-   `extractor_error`. A scratch directory that cannot be made or is not private
-   stops the pass (`scratch_unavailable`).
+   never a counted failure (WP-PDI-20d: a limit only defers). Every byte
+   read counts against the byte budget whatever the outcome; a PDF or image
+   is not read once the pass's page or OCR allowance is spent; the pass
+   deadline is checked between documents and between OCR pages (the rest of
+   a document's pages are a retryable `pass_deadline` gap). Once a job is
+   started its outcome is always recorded: anything that raises (extractor,
+   staging, recording) is a counted `extractor_error`. A scratch directory
+   that cannot be made or is not private stops the pass (`scratch_unavailable`).
 5. *Release* the claims the pass did not start (still `queued`) to the status
    each was claimed from (a `partial` or `deferred` job stays so).
 
@@ -73,6 +73,7 @@ extracted, with the budgets; it writes nothing and reads no file.
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 from collections import Counter
@@ -142,6 +143,9 @@ CURRENT_PROFILES: Final = tuple(
 )
 #: How long a claimed job is leased beyond the pass budget (a document overruns by one).
 LEASE_MARGIN: Final = timedelta(minutes=30)
+#: Window results after which the document waits for a later pass (WP-PDI-20d).
+_LATER_PASS: Final = frozenset({"ocr_interrupted", "ocr_regions_deferred", "work_stalled"})
+_LOGGER: Final = logging.getLogger("my_pa.pdi.extraction")
 #: A job too large for any pass waits here until the limits change.
 OVER_LIMIT: Final = "exceeds_file_byte_limit"
 #: A store refusal that means the observed bytes are no longer at the path.
@@ -187,7 +191,7 @@ class ExtractionSettings:
 
         The OCR cap is also never above what a resumable document's share of a
         whole pass can afford (`resumable_ocr_share`), so a page whose tiles cost
-        more is a settled `ocr_tile_limit` gap, not a page no pass can ever pay.
+        more is charged that cap and paced (WP-PDI-20d: never a limit gap).
         """
         share = max(1, math.ceil(self.resumable_ocr_share * self.max_ocr_pages))
         return replace(
@@ -904,6 +908,13 @@ class ProjectDocumentExtraction:
                 if result.reason == "ocr_engine_unavailable":
                     stopped = result.reason
                     break
+                if result.reason in _LATER_PASS:
+                    # Only a later pass reads this page on (an interrupted child,
+                    # regions held for a retry, a page a child stalled on): never a
+                    # tight loop of children inside one pass. Nothing settled yet:
+                    # an uncounted deferral with this reason (never a failure).
+                    stopped = result.reason
+                    break
                 settled_all = checkpoint is not None and checkpoint.last_page >= min(
                     window[1], total or 0
                 )
@@ -938,11 +949,17 @@ class ProjectDocumentExtraction:
         range, so a later window or pass resumes it with every read kept. A
         settled range starting at that page replaces the row.
         """
-        progress = result.progress
-        if progress is None or total is None:
+        if result.progress is None or total is None:
             return False
+        progress: PageProgress = result.progress  # typed: `.page` is its field
         before = partial.get(progress.page)
-        if before is not None and progress.reads <= before.reads:
+        if progress.fresh:
+            # A page a child was stopped on outside any recognition: remembered so
+            # the next window ends before it and then reads it fresh, but never
+            # over a row that holds reads.
+            if before is not None:
+                return False
+        elif progress.reads <= 0 or (before is not None and progress.reads <= before.reads):
             return False
         with self._sessions() as session:
             if not session.save_checkpoint(
@@ -956,7 +973,7 @@ class ProjectDocumentExtraction:
                 raise _ClaimLostError
         partial[progress.page] = progress
         report.counts["pages_saved_in_part"] += 1
-        return progress.reads > 0
+        return not progress.fresh
 
 
 def _key(candidate: Candidate) -> JobKey:
@@ -977,6 +994,12 @@ def _count_ocr(report: ExtractionReport, result: ExtractionResult) -> None:
     """
     for name, count in result.ocr_events:
         report.counts[f"ocr_{name}"] += count
+        if name == "engine_cli" and count:
+            _LOGGER.warning(
+                "PDI extraction read with the tesseract command line, not libtesseract: "
+                "OCR runs under blanket timeouts (the library did not load in the "
+                "extraction child, or MY_PA_PDI_EXTRACTION_OCR_CEILING_SECONDS is 0)"
+            )
 
 
 def _out_of_pages(candidate: Candidate, allowance: PassAllowance) -> bool:

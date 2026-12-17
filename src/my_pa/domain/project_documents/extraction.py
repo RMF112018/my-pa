@@ -59,7 +59,10 @@ __all__ = [
     "EXTRACTORS",
     "IMAGE_UNDECODABLE",
     "IMAGE_UNRENDERABLE",
+    "LEGACY_GAP_CODES",
+    "LEGACY_GAP_PATTERN",
     "LEGACY_RESUMABLE",
+    "LIMIT_DEFERRALS",
     "MAX_FAILURES",
     "MAX_TILES",
     "NO_EXTRACTOR",
@@ -78,6 +81,7 @@ __all__ = [
     "PROGRESS_METHOD",
     "SETTLED",
     "SOURCE_RETRY",
+    "STOP_CAUSES",
     "BudgetWaitError",
     "Candidate",
     "CheckpointSource",
@@ -147,16 +151,19 @@ COVERAGE_UNAVAILABLE: Final = "unavailable"
 BACKOFF_BASE: Final = timedelta(minutes=15)
 BACKOFF_CAP: Final = timedelta(hours=24)
 #: Counted failures before a job is `failed` (`retries_exhausted`). A counted
-#: failure is one of `COUNTED_FAILURES` (the document's child process timed out
-#: or hit a resource limit, the extractor or the pass raised after `start`) or a
+#: failure is one of `COUNTED_FAILURES` (the extractor or the pass raised after
+#: `start`; never a limit, `LIMIT_DEFERRALS`) or a
 #: lease that expired while `extracting`; each defers the job with `backoff`, and
 #: the `MAX_FAILURES`-th makes it `failed`. Deterministic refusals (`malformed`,
 #: `encrypted`, ...) are `failed` or `unsupported` at once and never retried.
 MAX_FAILURES: Final = 4
 #: The deferral reasons that count towards `MAX_FAILURES`.
-COUNTED_FAILURES: Final = frozenset(
-    {"extraction_timeout", "resource_limit", "extractor_error", "lease_expired"}
-)
+#: WP-PDI-20d: a limit (`extraction_timeout`, `resource_limit`) only defers, with
+#: backoff: it never counts, so it can never make a job `failed` and drop its
+#: checkpoints.
+COUNTED_FAILURES: Final = frozenset({"extractor_error", "lease_expired"})
+#: Deferrals caused by a limit: retried with backoff, never counted.
+LIMIT_DEFERRALS: Final = frozenset({"extraction_timeout", "extraction_stalled", "resource_limit"})
 #: A `bytes_changed` or `source_unavailable` deferral is retried after this.
 SOURCE_RETRY: Final = timedelta(minutes=15)
 
@@ -564,9 +571,12 @@ IMAGE_UNRENDERABLE: Final = "image_unrenderable"
 #: pdfium refuses, or a degenerate size. Settled: the same bytes would fail the
 #: same way again, so it must never join `LEGACY_RESUMABLE`.
 IMAGE_UNDECODABLE: Final = "image_undecodable"
-#: A page whose recognitions could never finish in one extraction child.
+#: A page whose recognitions could never finish in one extraction child. No longer
+#: recorded (WP-PDI-20d corrective: a limit only defers; such a page is read on
+#: across children); a `partial` job holding it is legacy-resumable.
 OCR_TIME_LIMIT: Final = "ocr_time_limit"
-#: A page whose recognitions cost more than one document may spend in a pass.
+#: A page whose recognitions cost more than one document may spend in a pass. No
+#: longer recorded (it is charged that most and paced); legacy-resumable.
 OCR_TILE_LIMIT: Final = "ocr_tile_limit"
 #: A page whose recognition failed before WP-PDI-20d: one failed tile discarded
 #: the whole page. No longer recorded; a `partial` job with it is legacy-resumable
@@ -814,8 +824,14 @@ class PageProgress:
     regions no recognition could read at the deepest split (settled). `reads`
     counts recognitions over every attempt, so progress is visibly monotonic.
     `stalled` names the pending region whose recognition never returned (the
-    extraction child was stopped in it, B: its journal): the resume splits it
-    as a failed region instead of reading it again whole.
+    extraction child was stopped in it, B: its journal), and `cause` why:
+    `ocr_stalled` (its heartbeats stopped) or `ocr_interrupted` (any other end:
+    a resource limit, a crash, the ceiling). The resume splits that region
+    instead of reading it whole again; at the deepest level it is never lost
+    for an interruption, and for a stall only once it stalled before
+    (`strikes`: regions that already failed once at the deepest level and wait
+    to be read again by a later child). A progress with no region at all marks
+    a page a child was stopped on outside any recognition: it is read fresh.
     """
 
     page: int
@@ -824,6 +840,13 @@ class PageProgress:
     lost: tuple[Region, ...] = ()
     reads: int = 0
     stalled: tuple[int, ...] | None = None
+    cause: str | None = None
+    strikes: tuple[tuple[int, ...], ...] = ()
+
+    @property
+    def fresh(self) -> bool:
+        """No region read, queued or lost: the page is read from the start."""
+        return not (self.read or self.pending or self.lost)
 
     def to_json(self) -> dict[str, object]:
         """A JSON-ready form (the extraction child's result, the checkpoint row)."""
@@ -838,6 +861,8 @@ class PageProgress:
             "lost": [[list(path), _tile_json(tile)] for path, tile in self.lost],
             "reads": self.reads,
             "stalled": None if self.stalled is None else list(self.stalled),
+            "cause": self.cause,
+            "strikes": [list(path) for path in self.strikes],
         }
 
     @staticmethod
@@ -859,9 +884,23 @@ class PageProgress:
                 reads=_int(value["reads"], 0),
                 # Absent in a row written before the journal (no region stalled).
                 stalled=None if value.get("stalled") is None else _path(value["stalled"]),
+                cause=_cause(value.get("cause")),
+                strikes=tuple(_path(path) for path in value.get("strikes", ())),
             )
         except (KeyError, TypeError) as error:
             raise ValueError("progress") from error
+
+
+#: Why a child stopped inside a recognition (`PageProgress.cause`).
+STOP_CAUSES: Final = frozenset({"ocr_stalled", "ocr_interrupted"})
+
+
+def _cause(value: object) -> str | None:
+    if value is None:
+        return None
+    if value not in STOP_CAUSES:
+        raise ValueError("progress")
+    return str(value)
 
 
 def _int(value: object, least: int) -> int:
@@ -1008,9 +1047,18 @@ def split_progress(
 
 #: A checkpoint gap code recorded before WP-PDI-20d (`OCR_FAILED`): such a
 #: checkpoint's range is extracted again (once: its successor codes are settled).
+#: Gap codes a checkpoint may hold from before WP-PDI-20d that are no longer
+#: settled: the OCR gave up on the page (`ocr_failed`) or a limit made it a gap
+#: (`ocr_time_limit`, `ocr_tile_limit`; pages now resume across children and
+#: passes instead). Such a checkpoint's range is read again, once.
+LEGACY_GAP_CODES: Final = frozenset({OCR_FAILED, OCR_TIME_LIMIT, OCR_TILE_LIMIT})
+#: The same, as a regular expression over a checkpoint's gaps as JSON text (SQL).
+LEGACY_GAP_PATTERN: Final = ": (" + "|".join(sorted(LEGACY_GAP_CODES)) + ')"'
+
+
 def holds_legacy_ocr_failure(checkpoint: PageCheckpoint) -> bool:
-    """Whether a checkpoint records a page the pre-WP-PDI-20d OCR gave up on."""
-    return any(gap.endswith(f": {OCR_FAILED}") for gap in checkpoint.gaps)
+    """Whether a checkpoint records a page by a code that is no longer settled."""
+    return any(gap.rsplit(": ", 1)[-1] in LEGACY_GAP_CODES for gap in checkpoint.gaps)
 
 
 # --- resumable page-range extraction (WP-PDI-20) -----------------------------------
@@ -1039,6 +1087,9 @@ LEGACY_RESUMABLE: Final = frozenset(
         PAGE_TOO_LARGE,
         IMAGE_UNRENDERABLE,
         OCR_FAILED,
+        # WP-PDI-20d corrective: limit gaps are no longer settled (pages resume).
+        OCR_TIME_LIMIT,
+        OCR_TILE_LIMIT,
     }
 )
 #: The digest revision of `checkpoint_profile` per paged extractor: raised when
@@ -1222,7 +1273,9 @@ def pending_of(document: ResumableDocument) -> int:
     extracted). Without: the pages its gaps list as `pending` or by a legacy
     resumable code (`unsettled_pages`).
     """
-    if document.ranges and document.total_pages is not None:
+    if document.total_pages is not None:
+        # Known from any checkpoint row (a page read in part, a legacy range):
+        # only settled ranges count; with none, every page is still to extract.
         reached = settled_through(
             PageCheckpoint(first, last, document.total_pages, (), 0, 0)
             for first, last in document.ranges

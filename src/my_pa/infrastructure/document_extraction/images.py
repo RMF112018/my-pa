@@ -42,8 +42,6 @@ from my_pa.domain.project_documents.extraction import (
     IMAGE_UNDECODABLE,
     OCR_METHOD,
     OCR_REGION_FAILED,
-    OCR_TILE_LIMIT,
-    OCR_TIME_LIMIT,
     ExtractionLimits,
     ExtractionResult,
     JobStatus,
@@ -53,7 +51,6 @@ from my_pa.domain.project_documents.extraction import (
     Tile,
     UnitCollector,
     ocr_cost,
-    ocr_fits_child,
     ocr_plan,
     page_ranges,
     partial_reason,
@@ -254,7 +251,7 @@ def _recognize(
     """
     scale, tiles = plan
     whole_failed: str | None = None
-    if scale == 1.0 and not tiles and progress is None:
+    if scale == 1.0 and not tiles and (progress is None or progress.fresh):
         if may_start is not None and not may_start(1):
             raise PageUnfinishedError
         # Journalled as the page's one region (`heartbeat`): a child stopped in it
@@ -282,6 +279,7 @@ def _recognize(
     # it reads any data when the decode and its copies would not fit the rest.
     target = _scaled(*size, scale)
     output = render_cost(0, 0, math.prod(target))
+    heartbeat.beat()  # a decode beats before and after (`heartbeat.WORK`)
     wrapped = wrap_outcome(path, kind, number - 1, budget=MAX_RENDER_BYTES - output)
     if wrapped == "cost":
         raise _UndecodableError
@@ -299,6 +297,7 @@ def _recognize(
             columns, rows, pixels = render_image(wrapped.document, *size, scale=scale)
         except ValueError:
             raise _UndecodableError from None
+    heartbeat.beat()
     if scale == 1.0:
         if (columns, rows) != size:
             raise _UndecodableError
@@ -456,14 +455,12 @@ def _extract_window(
     returned as `progress` and resumed from it (`raster`).
     """
     total = len(pages)
-    heartbeat.total(total)
+    heartbeat.total(total, allowance)
     first = max(1, window[0])
     last = min(window[1], total)
     collector = UnitCollector(limits)
     undecodable: list[int] = []
     failed: list[int] = []
-    slow: list[int] = []
-    costly: list[int] = []
     done = first - 1
     recognised = 0
     stopped: str | None = None
@@ -471,25 +468,19 @@ def _extract_window(
     events: Counter[str] = Counter()
     may_start = recognition_gate(deadline, hard_deadline, limits, lambda: time.monotonic())
     for number in range(first, last + 1):
+        heartbeat.stage(number)
         size = pages[number - 1]
         plan = image_plan(*size, limits)
         if plan is None:
             undecodable.append(number)
             done = number
             continue
-        cost = ocr_cost(plan[1], limits)
-        if cost > limits.max_document_ocr_pages:
-            costly.append(number)
-            done = number
-            continue
-        if not ocr_fits_child(cost, limits):
-            slow.append(number)
-            done = number
-            continue
+        # WP-PDI-20d corrective: never a limit gap (`pdf._extract_window`).
+        cost = min(ocr_cost(plan[1], limits), max(1, limits.max_document_ocr_pages))
         if deadline is not None and time.monotonic() >= deadline:
             break
         resumed = progress if progress is not None and progress.page == number else None
-        charge = 1 if resumed is not None else cost
+        charge = 1 if resumed is not None and not resumed.fresh else cost
         if not allowance.take_ocr(charge):
             break
         recovery = _recovery(limits, allowance)
@@ -526,8 +517,6 @@ def _extract_window(
         for numbers, code in (
             (undecodable, IMAGE_UNDECODABLE),
             (failed, OCR_REGION_FAILED),
-            (slow, OCR_TIME_LIMIT),
-            (costly, OCR_TILE_LIMIT),
         )
         if numbers
     ]

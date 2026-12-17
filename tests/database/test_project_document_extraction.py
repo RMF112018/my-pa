@@ -531,7 +531,7 @@ def _job(xworld: XWorld, extractor: str) -> Any:  # noqa: ANN401
         ).one()
 
 
-@pytest.mark.parametrize("outcome", [None, "extraction_timeout", "resource_limit"])
+@pytest.mark.parametrize("outcome", [None, "extractor_error"])
 def test_a_failure_after_start_is_counted_then_failed(xworld: XWorld, outcome: str | None) -> None:
     xworld.wrap = lambda native: _Failing(native, outcome)
     expected = outcome or "extractor_error"
@@ -548,6 +548,19 @@ def test_a_failure_after_start_is_counted_then_failed(xworld: XWorld, outcome: s
             assert (row.status, row.reason) == ("failed", "retries_exhausted")
     xworld.run()
     assert _job(xworld, "xlsx").attempts == domain.MAX_FAILURES
+
+
+@pytest.mark.parametrize("outcome", ["extraction_timeout", "extraction_stalled", "resource_limit"])
+def test_a_limit_after_start_only_defers_and_never_fails(xworld: XWorld, outcome: str) -> None:
+    """WP-PDI-20d corrective: a limit is never a counted failure, so it can never make a
+    job `failed` (`retries_exhausted`) and drop its checkpoints."""
+    xworld.wrap = lambda native: _Failing(native, outcome)
+    for attempt in range(1, domain.MAX_FAILURES + 3):
+        xworld.run()
+        row = _job(xworld, "xlsx")
+        assert (row.status, row.reason, row.failures) == ("deferred", outcome, 0)
+        assert row.attempts == attempt and row.next_attempt_at > xworld.world.clock.now
+        _due_now(xworld, "xlsx")
 
 
 @pytest.mark.parametrize("where", ["stage", "finish"])

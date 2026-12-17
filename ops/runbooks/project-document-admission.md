@@ -65,6 +65,8 @@ Only `current_content` and `current_path_fallback` enrichment rows reach
 | `MY_PA_PDI_ADMISSION_MAX_UNITS` | `20` | (project, kind) units per pass |
 | `MY_PA_PDI_ADMISSION_MAX_ARTIFACT_BYTES` | `134217728` | the largest single artifact read |
 | `MY_PA_PDI_ADMISSION_MAX_UNIT_BYTES` | `536870912` | bytes one unit reads per pass (1 MiB..8 GiB); a CONTENT chain over it is admitted as its oldest prefix that fits |
+| `MY_PA_PDI_ADMISSION_MAX_PASSAGE_ROWS` | `1000000` | passages one CONTENT object may hold (1..1000000, the table ceiling); the writer refuses a larger object before building it (`item_failed_contract_content_too_large`) |
+| `MY_PA_PDI_ADMISSION_MAX_DECOMPRESSED_BYTES` | `536870912` | bytes one object's passages may decompress to (1 MiB..1 GiB). Admission parses an object streamed but holds its passages, about 1.3x this, with the rest of its unit inside the cycle scheduler's 3 GiB; at the default artifact cap a real document compresses about 4x, so 512 MiB is the most a 128 MiB artifact carries. The writer refuses past it as above |
 | `MY_PA_PDI_ADMISSION_MAX_CHAIN_DEPTH` | `1024` | unadmitted CONTENT generations one chain walk resolves (1..100000) |
 | `MY_PA_PDI_ADMISSION_CONTENT_GENERATIONS_PER_PASS` | `16` | CONTENT generations one pass admits (1..1000); a longer pending chain converges over several passes (`content_advanced`) |
 
@@ -915,6 +917,31 @@ is settled, and only for the page or region it affects.
     never holds the whole document. `units N+: pending` counts as one
     pending item in `pending_pages`, and the CONTENT writer throttles such a
     document like a paged one, by the units it holds.
+  - **Paged documents staged the same way** (corrective 2): a PDF or image
+    resumes from its checkpoints' metadata only (no settled page's text is
+    read), and is staged on its first pass, every 10th attempt and when it
+    completes (`paged_restaged`, `paged_restage_deferred`). A paged pass reads
+    many windows, so its cadence counts passes, not windows. The staging
+    streams the stored checkpoints one at a time, with each held page's
+    placeholder in page order. Measured on a synthetic 5000-page text-layer
+    PDF: the parent's Python peak stays about 8 MiB at every restage
+    (before: it grew with the document, to 16 MiB at 5000 pages).
+  - **Progress between restage points** (corrective 2): a pass that is not a
+    restage point still records its gaps and `inspected_units`/`total_units`
+    on the job (the staged passages are kept), so `pages N-M: pending` and
+    `units N+: pending` move on every pass.
+  - **Chain changed** (corrective 2): when a stored checkpoint is dropped or
+    replaced while a staging streams it (a concurrent writer), the staging
+    rolls back and the job is `deferred` `chain_changed`, due at the next pass
+    and never counted toward `MAX_FAILURES` (`chain_changed`).
+  - **Source copied once per job** (corrective 2): the source is copied to
+    the scratch on the job's first pass and reused on later ones
+    (`scratch_copied`, `scratch_reused`). The copy is named by opaque job and
+    version tokens, never by path. It is kept only if it hashed to the job's
+    digest. It is removed when the job settles, when its source changes (a new
+    version), when another document needs the room (oldest first), or after
+    24 hours untouched. The 256 MiB headroom check counts a job's own kept
+    copy as already in place.
   - **Fair share.** A document that already holds content takes at most the
     resumable share (`MY_PA_PDI_EXTRACTION_RESUMABLE_OCR_SHARE`) of the pass's
     pages left, as for OCR. Documents with no content are scheduled first.
@@ -937,6 +964,15 @@ is settled, and only for the page or region it affects.
     bytes) are never published short: the item fails
     `contract_content_too_large` (`item_failed_contract_content_too_large`,
     and `failed:contract_content_too_large` in the writer's `items` status).
+    Corrective 2: the bounds are the admission's settings
+    (`MY_PA_PDI_ADMISSION_MAX_PASSAGE_ROWS`, `..._MAX_DECOMPRESSED_BYTES`).
+    The writer refuses from the staged counts before it reads the text, and
+    again, exactly, as it encodes. Admission parses an object streamed. On a
+    synthetic 100 MiB document the writer's peak is about 300 MiB (its staged
+    text about 110 MiB plus the build and its own check about 195 MiB), and
+    admission parses the object in about 130 MiB plus the artifact. A
+    document past 1,000,000 passages cannot be published: that needs a
+    multi-part object, which is not built.
   - **Other bounds:** the TIFF page count has no cap. A page recognised below
     full resolution carries the method `ocr_tesseract@NNdpi` (PDF) or
     `ocr_tesseract@NNpct` (image; `page_ocr_reduced_dpi`,
@@ -955,7 +991,9 @@ is settled, and only for the page or region it affects.
   `image_over_budget_held`, `image_over_budget_elevated_settled`,
   `page_plan_reduced_scale`, `page_plan_held`, `image_plan_held`, `held_plan`,
   `unit_restage_deferred`, `archive_elevated_retry`, `archive_held`,
-  `deferred_scratch_headroom`, and `held_memory_pages` in `status`.
+  `deferred_scratch_headroom`, `paged_restage_deferred`, `chain_changed`,
+  `scratch_reused`, `texts_token_truncated` (the embedding sweep), and
+  `held_memory_pages` in `status`.
 `status` (extraction and CONTENT writer alike) reports `resumable_documents`
 (per extracted document: every job not `failed` or `unsupported` holding
 checkpoints of its current source (and, for the extraction status, profile),

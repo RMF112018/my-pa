@@ -73,6 +73,7 @@ extracted, with the budgets; it writes nothing and reads no file.
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import logging
 import math
@@ -91,6 +92,7 @@ from my_pa.domain.files.errors import FilesDomainError, FilesRefusal
 from my_pa.domain.files.vocabulary import FilesReason
 from my_pa.domain.project_documents.extraction import (
     ARCHIVE_LIMITS_EXCEEDED,
+    CHAIN_CHANGED,
     COUNTED_FAILURES,
     COVERAGE_PARTIAL,
     EXTRACTION_GAPS,
@@ -106,6 +108,7 @@ from my_pa.domain.project_documents.extraction import (
     PAGES_PENDING,
     PENDING,
     SOURCE_RETRY,
+    AssemblyPlan,
     BudgetWaitError,
     Candidate,
     CheckpointSource,
@@ -125,7 +128,6 @@ from my_pa.domain.project_documents.extraction import (
     StagedDocument,
     StreamedStaging,
     Unit,
-    assemble,
     backoff,
     checkpoint_of,
     checkpoint_profile,
@@ -133,7 +135,9 @@ from my_pa.domain.project_documents.extraction import (
     due,
     elevated_archive_limits,
     holds_legacy_ocr_failure,
+    interleave,
     partial_reason,
+    plan_assembly,
     progress_checkpoint,
     resumable_counts,
     schedule,
@@ -350,6 +354,27 @@ class ScratchSpace(Protocol):
         """The bytes free where copies are made (`None`: unknown)."""
         ...
 
+    def ensure_room(self, job: str, version: str, size: int, headroom: int) -> bool:
+        """Whether the job's copy fits with `headroom` (its kept copy needs none)."""
+        ...
+
+    def kept(
+        self,
+        job: str,
+        version: str,
+        chunks: Iterable[bytes],
+        *,
+        max_bytes: int,
+        size: int,
+        sha256: str,
+    ) -> AbstractContextManager[CapturedFile]:
+        """The job's copy, made once and kept across its passes (corrective 2)."""
+        ...
+
+    def release(self, job: str) -> None:
+        """Remove the job's kept copy."""
+        ...
+
 
 class DocumentExtractors(Protocol):
     """The native extractors (`infrastructure.document_extraction.extractors`)."""
@@ -382,6 +407,10 @@ class ExtractionReport:
     counts: Counter[str] = field(default_factory=Counter)
     plan: list[dict[str, object]] = field(default_factory=list)
     budgets: dict[str, object] = field(default_factory=dict)
+
+
+class _ChainChangedError(Exception):
+    """A streamed staging found the checkpoint chain changed (`CHAIN_CHANGED`)."""
 
 
 class _ChangedError(Exception):
@@ -689,6 +718,7 @@ class ProjectDocumentExtraction:
             failure: bool = False,
             result: ExtractionResult | None = None,
             staged: StagedDocument | StreamedStaging | None = None,
+            progress: bool = False,
         ) -> None:
             finished = self._clock()
             outcome = JobOutcome(
@@ -699,6 +729,7 @@ class ProjectDocumentExtraction:
                 result=result,
                 staged=staged,
                 bytes_read=read["bytes"],
+                progress=progress,
                 engine_version=engine,
                 started_at=started,
                 finished_at=max(finished, started),
@@ -706,6 +737,10 @@ class ProjectDocumentExtraction:
             )
             with self._sessions() as session:
                 session.finish(principal_id, key, candidate, outcome)
+            if _settles(status, reason, next_attempt_at):
+                # Corrective 2: the copy kept across passes goes with the job's last
+                # pass, or with its source.
+                self._scratch.release(_kept_tokens(principal_id, candidate)[0])
             report.counts[f"job_{status.value}"] += 1
             if reason:
                 report.counts[f"reason_{reason}"] += 1
@@ -713,9 +748,10 @@ class ProjectDocumentExtraction:
         if candidate.size > self._settings.file_limit_for(candidate.extractor_id):
             finish(JobStatus.DEFERRED, OVER_LIMIT)
             return
-        free = self._scratch.free_bytes()
-        if free is not None and free < candidate.size + SCRATCH_HEADROOM_BYTES:
-            # Corrective 1: never a copy the scratch cannot hold with room to work.
+        job, version = _kept_tokens(principal_id, candidate)
+        if not self._scratch.ensure_room(job, version, candidate.size, SCRATCH_HEADROOM_BYTES):
+            # Corrective 1: never a copy the scratch cannot hold with room to work
+            # (corrective 2: its own kept copy needs none; others' make way first).
             report.counts["deferred_scratch_headroom"] += 1
             finish(JobStatus.DEFERRED, SCRATCH_HEADROOM, next_attempt_at=started + SOURCE_RETRY)
             return
@@ -742,6 +778,11 @@ class ProjectDocumentExtraction:
             raise
         except _ClaimLostError:
             report.counts["claim_lost"] += 1
+        except _ChainChangedError:
+            # Corrective 2: the checkpoints changed under the streamed staging (its
+            # transaction rolled back); read again at the next pass, never counted.
+            report.counts[CHAIN_CHANGED] += 1
+            finish(JobStatus.DEFERRED, CHAIN_CHANGED, next_attempt_at=started)
         except Exception:
             # The extractor, staging or recording raised after `start`: a counted failure.
             report.counts["extractor_raised"] += 1
@@ -776,26 +817,26 @@ class ProjectDocumentExtraction:
         if candidate.extractor_id not in PAGED_EXTRACTORS or not self._exhausts(candidate):
             return False
         try:
+            key = _key(candidate)
             with self._sessions() as session:
-                stored = session.checkpoints(principal_id, _key(candidate))
+                stored = session.checkpoints(principal_id, key, units=False)
             settled, partial = split_progress(checkpoint for _source, checkpoint in stored)
             kept = [c for c in settled if not holds_legacy_ocr_failure(c)]
             held = {page for page, progress in partial.items() if progress.held is not None}
             if not stored or not (kept or held):
                 return False
-            assembled = assemble(
+            plan = plan_assembly(
                 kept,
                 total=stored[0][1].total_pages,
-                limits=self._settings.document_limits,
                 stopped="retries_exhausted",
                 holes=held,
                 memory=_held_memory(partial, held),
                 plans=_held_for(partial, held, HELD_PLAN),
             )
             result = replace(
-                assembled, status=JobStatus.PARTIAL, reason="retries_exhausted", retry=False
+                plan.result, status=JobStatus.PARTIAL, reason="retries_exhausted", retry=False
             )
-            staged = stage(result, self._settings.document_limits)
+            staged = self._stream_plan(principal_id, key, plan, report)
             finish(
                 JobStatus.PARTIAL,
                 "retries_exhausted",
@@ -803,6 +844,11 @@ class ProjectDocumentExtraction:
                 staged=staged,
                 failure=True,
             )
+        except _ChainChangedError:
+            # Corrective 2: changed under the staging (rolled back): read again, uncounted.
+            report.counts[CHAIN_CHANGED] += 1
+            finish(JobStatus.DEFERRED, CHAIN_CHANGED, next_attempt_at=self._clock())
+            return True
         except Exception:
             return False
         report.counts["kept_checkpoints_on_failure"] += 1
@@ -826,9 +872,18 @@ class ProjectDocumentExtraction:
             finish(JobStatus.DEFERRED, "source_unavailable", next_attempt_at=started + SOURCE_RETRY)
             return
         try:
-            with self._scratch.capture(
-                _counted(_chunks(store, candidate), read), max_bytes=candidate.size
+            job, version = _kept_tokens(principal_id, candidate)
+            with self._scratch.kept(
+                job,
+                version,
+                _counted(_chunks(store, candidate), read),
+                max_bytes=candidate.size,
+                size=candidate.size,
+                sha256=candidate.sha256,
             ) as captured:
+                # Corrective 2: the source is read once per job, not once per pass.
+                copied = read["bytes"] > 0 or candidate.size == 0
+                report.counts["scratch_copied" if copied else "scratch_reused"] += 1
                 if (
                     captured.size != candidate.size
                     or captured.sha256 != candidate.sha256
@@ -922,6 +977,9 @@ class ProjectDocumentExtraction:
                 result=result,
                 staged=staged,
                 failure=outcome.failure,
+                # A deferred restage still records how far it read (corrective 2),
+                # unless it is kept on more complete legacy passages.
+                progress=staged is None and not outcome.restage and not kept,
             )
             if not result.retry and not outcome.keep:
                 # Settled: the staged passages hold everything the checkpoints did
@@ -1103,11 +1161,26 @@ class ProjectDocumentExtraction:
         chain: Sequence[PageCheckpoint],
         report: ExtractionReport,
     ) -> Iterator[Unit]:
-        """The units of the settled `chain`, read back `UNIT_STAGE_BATCH` checkpoints
-        at a time (corrective 1): only one batch is ever held (`unit_stage_batches`).
+        """The units of the settled `chain`, in order (`_chain`)."""
+        for checkpoint in self._chain(principal_id, key, chain, report):
+            yield from checkpoint.units
 
-        A checkpoint that is not the chain's next (dropped or replaced meanwhile)
-        raises, so the staging is rolled back rather than written with a hole.
+    def _chain(
+        self,
+        principal_id: str,
+        key: JobKey,
+        chain: Sequence[PageCheckpoint],
+        report: ExtractionReport,
+    ) -> Iterator[PageCheckpoint]:
+        """The settled `chain`'s checkpoints with their units, read back
+        `UNIT_STAGE_BATCH` at a time (corrective 1): only one batch is ever held
+        (`unit_stage_batches`). Rows outside the chain (a held page's progress, a
+        legacy range read again) are stepped over.
+
+        Corrective 2: a chain checkpoint missing or changed meanwhile (a
+        concurrent drop) raises `_ChainChangedError`, so the staging is rolled
+        back and the job deferred uncounted (`chain_changed`), never written
+        with a hole.
         """
         expected = [(c.first_page, c.last_page) for c in chain]
         at = 0
@@ -1117,14 +1190,16 @@ class ProjectDocumentExtraction:
                 batch = session.checkpoints(principal_id, key, after=after, limit=UNIT_STAGE_BATCH)
             report.counts["unit_stage_batches"] += 1
             if not batch:
-                raise ValueError("unit_checkpoint_missing")
+                raise _ChainChangedError
             for _source, checkpoint in batch:
                 if at == len(expected):
                     return
+                if checkpoint.first_page < expected[at][0]:
+                    continue  # not part of the chain
                 if (checkpoint.first_page, checkpoint.last_page) != expected[at]:
-                    raise ValueError("unit_checkpoint_missing")
+                    raise _ChainChangedError
                 at += 1
-                yield from checkpoint.units
+                yield checkpoint
             after = batch[-1][1].first_page
 
     def _page_share(self, candidate: Candidate, allowance: PassAllowance) -> int:
@@ -1181,7 +1256,9 @@ class ProjectDocumentExtraction:
             checkpoint_profile(limits, candidate.extractor_id),
         )
         with self._sessions() as session:
-            stored = session.checkpoints(principal_id, key)
+            # Corrective 2: no settled page's text is read here (progress rows
+            # keep their regions); the units are streamed when the document is staged.
+            stored = session.checkpoints(principal_id, key, units=False)
         if any(found != source for found, _checkpoint in stored):
             with self._sessions() as session:
                 session.drop_checkpoints(principal_id, key)
@@ -1367,10 +1444,9 @@ class ProjectDocumentExtraction:
             if stopped is not None:
                 return _Paged(ExtractionResult(JobStatus.DEFERRED, stopped, retry=True), False)
             raise BudgetWaitError
-        assembled = assemble(
+        plan = plan_assembly(
             checkpoints,
             total=total,
-            limits=limits,
             stopped=stopped,
             holes=held,
             memory=memory,
@@ -1382,10 +1458,38 @@ class ProjectDocumentExtraction:
             report.counts["documents_paced"] += 1
             report.counts["pages_pending_paced"] += total - frontier
         only_held = bool(held) and frontier >= total
-        return _Paged(
-            replace(assembled, pages=state.pages, ocr_pages=state.ocr_pages),
-            state.pages > 0 or state.advanced,
-            retry_at if only_held else None,
+        result = replace(plan.result, pages=state.pages, ocr_pages=state.ocr_pages)
+        progressed = state.pages > 0 or state.advanced
+        retry_at = retry_at if only_held else None
+        # Corrective 2: staged as a document of units is -- on its first pass
+        # (no content yet), every `UNIT_RESTAGE_WINDOWS`-th attempt, and when it
+        # is settled -- streamed from the checkpoints; between those points only
+        # how far it read is recorded. A unit document reads one window a pass;
+        # a paged pass reads many (`checkpoint_pages` each), so its cadence
+        # counts passes, never windows (which would restage on nearly every pass).
+        if (
+            result.retry
+            and candidate.has_content
+            and (candidate.attempts + 1) % UNIT_RESTAGE_WINDOWS
+        ):
+            report.counts["paged_restage_deferred"] += 1
+            return _Paged(result, progressed, retry_at, restage=False)
+        report.counts["paged_restaged"] += 1
+        staged = self._stream_plan(principal_id, key, plan, report)
+        return _Paged(result, progressed, retry_at, staged=staged)
+
+    def _stream_plan(
+        self, principal_id: str, key: JobKey, plan: AssemblyPlan, report: ExtractionReport
+    ) -> StreamedStaging:
+        """A paged document's staging, streamed from its stored chain (corrective 2):
+        each checkpoint's units are read when the store writes them, merged in page
+        order with the held pages' placeholders (`interleave`)."""
+        chain = self._chain(principal_id, key, plan.ordered, report)
+        return stage_stream(
+            interleave(chain, plan.waiting),
+            plan.result.gaps,
+            partial=plan.result.status is JobStatus.PARTIAL,
+            limits=self._settings.document_limits,
         )
 
     def _window(
@@ -1444,7 +1548,9 @@ class ProjectDocumentExtraction:
         if checkpoint is None:
             return None
         self._save(state, checkpoint, progressed=True)
-        state.checkpoints.append(checkpoint)
+        # Only its metadata is kept for the pass (corrective 2): staging streams
+        # the units back from the store.
+        state.checkpoints.append(replace(checkpoint, units=()))
         state.pages += checkpoint.last_page - checkpoint.first_page + 1
         state.ocr_pages += checkpoint.ocr_pages
         state.units += len(checkpoint.units)
@@ -1600,10 +1706,9 @@ class ProjectDocumentExtraction:
         if not ending or total is None or not (state.checkpoints or state.held):
             return _Paged(result, False)
         reason = "retries_exhausted" if exhausting else result.reason or "extractor_error"
-        assembled = assemble(
+        plan = plan_assembly(
             state.checkpoints,
             total=total,
-            limits=self._settings.document_limits,
             stopped=reason,
             holes=state.held,
             memory=_held_memory(state.partial, state.held),
@@ -1612,7 +1717,7 @@ class ProjectDocumentExtraction:
         state.report.counts["kept_checkpoints_on_failure"] += 1
         return _Paged(
             replace(
-                assembled,
+                plan.result,
                 status=JobStatus.PARTIAL,
                 reason=reason,
                 retry=False,
@@ -1622,6 +1727,7 @@ class ProjectDocumentExtraction:
             False,
             keep=True,
             failure=counted or result.status is JobStatus.FAILED,
+            staged=self._stream_plan(state.principal, state.key, plan, state.report),
         )
 
     def _keep_progress(
@@ -1765,6 +1871,26 @@ def _held_memory(partial: Mapping[int, PageProgress], held: Iterable[int]) -> se
 def _held_for(partial: Mapping[int, PageProgress], held: Iterable[int], reason: str) -> set[int]:
     """The held pages held for `reason`."""
     return {page for page in held if page in partial and partial[page].held == reason}
+
+
+def _kept_tokens(principal_id: str, candidate: Candidate) -> tuple[str, str]:
+    """Opaque names of a job's kept copy: the job, and its source's version and size."""
+    job = hashlib.sha256("\0".join((principal_id, *_key(candidate))).encode()).hexdigest()
+    version = hashlib.sha256(f"{candidate.version}\0{candidate.size}".encode()).hexdigest()
+    return job[:40], version[:40]
+
+
+#: Deferrals that mean the copy no longer stands for the source.
+_SOURCE_GONE: Final = frozenset({"bytes_changed", "source_unavailable"})
+
+
+def _settles(status: JobStatus, reason: str | None, retry: datetime | None) -> bool:
+    """Whether a finish ends the job's passes over these bytes (its kept copy goes)."""
+    if status is JobStatus.DEFERRED:
+        return reason in _SOURCE_GONE
+    if status is JobStatus.PARTIAL:
+        return retry is None
+    return True
 
 
 def _key(candidate: Candidate) -> JobKey:

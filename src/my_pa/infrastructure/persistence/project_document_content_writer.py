@@ -570,6 +570,8 @@ class SqlProjectDocumentContentWriterStore(SqlProjectDocumentReads):
                 extraction.c.gaps,
                 extraction.c.truncated,
                 extraction.c.staged_attempt,
+                extraction.c.passages,
+                extraction.c.chars,
                 marker,
             )
             .select_from(eligible)
@@ -606,6 +608,8 @@ class SqlProjectDocumentContentWriterStore(SqlProjectDocumentReads):
                     truncated=bool(row.truncated),
                     staged_attempt=row.staged_attempt,
                     classification_marker=row.classification_marker,
+                    passages=row.passages,
+                    chars=row.chars or 0,
                 )
             )
         return found

@@ -55,6 +55,9 @@ from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceSto
 from my_pa.infrastructure.persistence.project_document_content_writer import (
     SqlProjectDocumentContentWriterStore,
 )
+from my_pa.infrastructure.persistence.project_document_extraction import (
+    SqlProjectDocumentExtractionStore,
+)
 from my_pa.infrastructure.persistence.tables import (
     project_document_extraction_checkpoints,
     project_document_extraction_jobs,
@@ -991,21 +994,71 @@ def test_a_long_unit_document_is_restaged_only_at_its_restage_points(uworld: RWo
     the stored checkpoints, never rewritten whole on every pass."""
     pace = {"limits": ExtractionLimits(max_passages=1, target_passage_chars=10)}
     staged: list[int] = []
+    inspected: list[int] = []
     for _ in range(14):
         uworld.run(max_seconds=100.0, **pace)
         row = _unit_rows(uworld)["text"]
         staged.append(row.passages)
+        inspected.append(row.inspected_units)
         if row.status == "staged":
             break
         assert row.reason == "pages_pending"
+        # Corrective 2: a deferred restage records how far it read.
+        assert list(row.gaps) == [f"units {row.inspected_units + 1}+: pending"]
         uworld.world.clock.tick()
     assert staged == [1] * 9 + [10, 10, 12]
+    assert inspected == list(range(1, 13))
     with uworld.engine.connect() as connection:
         texts = connection.execute(
             select(passages.c.text).where(passages.c.extractor_id == "text")
         ).scalars()
         text = "\n".join(texts)
     assert all(f"synthetic text row {n:02d}" in text for n in range(1, 13))
+
+
+def test_a_chain_dropped_under_the_staging_rolls_back_and_defers_uncounted(
+    uworld: RWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WP-PDI-20e corrective 2: a checkpoint dropped by another writer while a
+    streamed staging reads it back: the staging's transaction rolls back (the
+    staged passages stand), the job is deferred `chain_changed`, never counted."""
+    pace = {"limits": ExtractionLimits(max_passages=1, target_passage_chars=10)}
+    for _ in range(9):  # to the pass before the tenth window's restage
+        uworld.run(max_seconds=100.0, **pace)
+        uworld.world.clock.tick()
+    before = _unit_rows(uworld)["text"]
+    with uworld.engine.connect() as connection:
+        kept = connection.execute(
+            select(passages.c.text).where(passages.c.sha256 == before.sha256)
+        ).scalars()
+        staged_before = sorted(kept)
+    original = SqlProjectDocumentExtractionStore.checkpoints
+
+    def dropped(self: Any, principal_id: str, key: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        if kwargs.get("limit") is not None and key[1] == before.sha256:
+            with uworld.engine.begin() as connection:  # another writer, committed
+                connection.execute(checkpoints.delete().where(checkpoints.c.sha256 == key[1]))
+        return original(self, principal_id, key, **kwargs)
+
+    monkeypatch.setattr(SqlProjectDocumentExtractionStore, "checkpoints", dropped)
+    counts = uworld.run(max_seconds=100.0, **pace)
+    row = _unit_rows(uworld)["text"]
+    assert counts["chain_changed"] == 1
+    assert (row.status, row.reason, row.failures) == ("deferred", "chain_changed", 0)
+    assert (row.passages, row.staged_attempt) == (before.passages, before.staged_attempt)
+    with uworld.engine.connect() as connection:
+        after = connection.execute(
+            select(passages.c.text).where(passages.c.sha256 == before.sha256)
+        ).scalars()
+        assert sorted(after) == staged_before
+    monkeypatch.setattr(SqlProjectDocumentExtractionStore, "checkpoints", original)
+    for _ in range(14):  # read again from the start, never counted
+        uworld.world.clock.tick()
+        uworld.run(max_seconds=100.0, **pace)
+        if _unit_rows(uworld)["text"].status == "staged":
+            break
+    row = _unit_rows(uworld)["text"]
+    assert (row.status, row.failures, row.passages) == ("staged", 0, 12)
 
 
 def test_an_archive_past_its_bounds_waits_visibly_and_a_failed_one_is_reopened(

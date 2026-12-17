@@ -87,6 +87,7 @@ from my_pa.domain.project_documents.extraction import (
     PENDING,
     page_ranges,
     pending_gap_pages,
+    pending_pages,
     placeholder_page,
 )
 
@@ -118,11 +119,13 @@ __all__ = [
     "classification_document",
     "compact",
     "deterministic_gzip",
+    "deterministic_gzip_stream",
     "document_bytes",
     "fold",
     "format_utc",
     "more_complete",
     "object_coverage",
+    "over_content_limits",
     "pointer_bytes",
     "strict_binding_violation",
 ]
@@ -160,11 +163,31 @@ def document_bytes(document: object) -> bytes:
 
 def deterministic_gzip(data: bytes) -> bytes:
     """A single-member gzip whose bytes depend on `data` only (module docstring)."""
+    return deterministic_gzip_stream((data,), max_bytes=None)
+
+
+def deterministic_gzip_stream(chunks: Iterable[bytes], *, max_bytes: int | None) -> bytes:
+    """`deterministic_gzip` of the chunks joined, compressed as they come.
+
+    WP-PDI-20e corrective 2: byte-identical to `deterministic_gzip(b"".join(chunks))`
+    (deflate output does not depend on how its input is split), without the
+    joined input ever being held. Past `max_bytes` of input it refuses
+    (`content_too_large`) at once, before the rest is produced.
+    """
     compressor = zlib.compressobj(9, zlib.DEFLATED, -15, 9)
-    body = compressor.compress(data) + compressor.flush()
+    body: list[bytes] = []
+    crc = 0
+    size = 0
+    for chunk in chunks:
+        size += len(chunk)
+        if max_bytes is not None and size > max_bytes:
+            raise ContractError(contract.ContractFailure.CONTENT_TOO_LARGE)
+        crc = zlib.crc32(chunk, crc)
+        body.append(compressor.compress(chunk))
+    body.append(compressor.flush())
     header = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff"
-    trailer = struct.pack("<II", zlib.crc32(data) & 0xFFFFFFFF, len(data) & 0xFFFFFFFF)
-    return header + body + trailer
+    trailer = struct.pack("<II", crc & 0xFFFFFFFF, size & 0xFFFFFFFF)
+    return header + b"".join(body) + trailer
 
 
 # --- inputs ----------------------------------------------------------------------------
@@ -340,6 +363,42 @@ def object_coverage(staged: StagedExtraction) -> tuple[str, tuple[str, ...]]:
     return coverage, tuple(gaps)
 
 
+#: The fewest bytes a placeholder (a held page, never published) may stand for.
+_PLACEHOLDER_CHARS: Final = 64
+
+
+def over_content_limits(candidate: Candidate, limits: content.ContentLimits) -> bool:
+    """Whether the candidate's object is surely past the admission's bounds.
+
+    WP-PDI-20e corrective 2: decided from the staged counts alone, before the
+    text is read. Lower bounds only (a pending page may be a placeholder that is
+    never published; each row's fixed fields and its text in UTF-8 are at
+    least their characters), so a refusal here is one `build_object` would make
+    too; what passes is checked exactly while it is built.
+    """
+    pending = pending_pages(candidate.gaps)
+    rows = max(0, candidate.passages - pending)
+    if rows > min(limits.max_passage_rows, content.MAX_ROWS_PER_TABLE):
+        return True
+    fixed = len(
+        canonical_json(
+            {
+                "drive_id": candidate.drive_id,
+                "item_id": candidate.item_id,
+                "source_etag": candidate.source_etag,
+                "source_sha256": candidate.sha256,
+                "locator": "",
+                "text": "",
+                "extractor_version": "",
+                "extraction_method": "",
+                "coverage": "",
+            }
+        )
+    )
+    least = max(0, candidate.chars - pending * _PLACEHOLDER_CHARS) + rows * (fixed + 1)
+    return least > limits.max_decompressed_bytes
+
+
 def build_object(
     registry: Registry,
     source: SourceVersion,
@@ -349,12 +408,17 @@ def build_object(
     recorded_verified_utc: datetime | None = None,
     recorded_web_url: str | None = None,
     reuse_recorded: bool = False,
+    limits: content.ContentLimits | None = None,
 ) -> BuiltObject:
     """The exact bytes of one object (module docstring), validated before return.
 
     `recorded_*` (with `reuse_recorded`) are the values this version key was
     first written with: metadata is rebuilt byte-identical, never re-stamped.
+    WP-PDI-20e corrective 2: the passages are encoded and compressed one at a
+    time, and an object past the admission's `limits` (rows, decompressed
+    bytes) is refused (`content_too_large`) as soon as it passes them.
     """
+    bounds = limits or content.ContentLimits()
     if (
         source.binding_status != _VERIFIED
         or source.binding_etag != source.source_etag
@@ -368,22 +432,28 @@ def build_object(
         raise ContractError(contract.ContractFailure.PASSAGE_INVALID)
     coverage, gaps = object_coverage(staged)
     extractor = staged.extractor_version
-    records = [
-        {
-            "drive_id": source.drive_id,
-            "item_id": source.item_id,
-            "source_etag": source.source_etag,
-            "source_sha256": source.source_sha256,
-            "locator": passage.locator,
-            "text": passage.text,
-            "extractor_version": extractor,
-            "extraction_method": passage.extraction_method,
-            "coverage": passage.coverage,
-        }
+    rows = len(staged.passages)
+    if rows > min(bounds.max_passage_rows, content.MAX_ROWS_PER_TABLE):
+        raise ContractError(contract.ContractFailure.CONTENT_TOO_LARGE)
+    lines = (
+        canonical_json(
+            {
+                "drive_id": source.drive_id,
+                "item_id": source.item_id,
+                "source_etag": source.source_etag,
+                "source_sha256": source.source_sha256,
+                "locator": passage.locator,
+                "text": passage.text,
+                "extractor_version": extractor,
+                "extraction_method": passage.extraction_method,
+                "coverage": passage.coverage,
+            }
+        )
+        + b"\n"
         for passage in staged.passages
-    ]
-    stream = deterministic_gzip(b"".join(canonical_json(record) + b"\n" for record in records))
-    payload: dict[str, tuple[bytes, int | None]] = {content.PASSAGES: (stream, len(records))}
+    )
+    stream = deterministic_gzip_stream(lines, max_bytes=bounds.max_decompressed_bytes)
+    payload: dict[str, tuple[bytes, int | None]] = {content.PASSAGES: (stream, rows)}
     labelled = classification_document(source, staged, classification)
     if labelled is not None:
         payload[content.CLASSIFICATION] = (document_bytes(labelled), None)
@@ -457,14 +527,14 @@ def build_object(
         version_key=key,
         directory=directory,
         coverage=coverage,
-        passages=len(records),
+        passages=rows,
         files=files,
         verified_utc=verified,
         web_url=web_url,
         inspected_units=staged.inspected_units,
         locators=tuple(passage.locator for passage in staged.passages),
     )
-    validate_object(registry, built)
+    validate_object(registry, built, bounds)
     return built
 
 
@@ -1035,6 +1105,10 @@ class Candidate:
     classification_marker: str
     #: An item with no valid object of ours at all (new or changed, before rebuilds).
     fresh: bool = True
+    #: The staged passages and their characters (WP-PDI-20e corrective 2): what
+    #: the writer checks against the admission's bounds before reading the text.
+    passages: int = 0
+    chars: int = 0
 
     @property
     def build_key(self) -> str:

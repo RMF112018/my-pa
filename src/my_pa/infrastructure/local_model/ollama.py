@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     from my_pa.infrastructure.local_model.ollama_stock import StockOllamaTransport
 
 __all__ = [
+    "DEFAULT_EMBED_NUM_CTX",
     "DEFAULT_MAX_EMBED_CHARS",
     "DEFAULT_PROBE_TTL_S",
     "OllamaLocalModel",
@@ -93,6 +94,11 @@ __all__ = [
 
 #: The longest text sent for one vector, in code points (well inside the model's window).
 DEFAULT_MAX_EMBED_CHARS: Final = 8000
+#: The context, in tokens, every unrouted embedding call asks for (`num_ctx`,
+#: WP-PDI-20e corrective 2): at least `DEFAULT_MAX_EMBED_CHARS` dense characters
+#: (a byte-fallback character is at most 4 tokens of a 2000-character chunk), so
+#: the runtime's own smaller default never cuts a chunk silently.
+DEFAULT_EMBED_NUM_CTX: Final = 8192
 #: How long a probe answer, up or down, is trusted.
 DEFAULT_PROBE_TTL_S: Final = 60.0
 #: The probe never waits longer than this, whatever the call timeout.
@@ -167,6 +173,19 @@ def _default_opener() -> OpenerDirector:
     return build_opener(_RefuseRedirect())
 
 
+def _token_truncated(evaluated: object, num_ctx: int, texts: int) -> int:
+    """The most texts the runtime may have cut to its context (corrective 2).
+
+    `/api/embed` reports only the batch's total `prompt_eval_count`; a text cut
+    to the context counts exactly `num_ctx` of it, so at most `total // num_ctx`
+    texts were cut, and none when the total stays under one context. An upper
+    bound, 0 when the runtime does not report the count.
+    """
+    if type(evaluated) is not int or evaluated < num_ctx:
+        return 0
+    return min(texts, evaluated // num_ctx)
+
+
 class OllamaLocalModel:
     """The owner's Ollama runtime as a `LocalModelPort`."""
 
@@ -179,6 +198,7 @@ class OllamaLocalModel:
         timeout_s: float,
         judge_think: str = "low",
         max_embed_chars: int = DEFAULT_MAX_EMBED_CHARS,
+        embed_num_ctx: int = DEFAULT_EMBED_NUM_CTX,
         probe_ttl_s: float = DEFAULT_PROBE_TTL_S,
         opener: OpenerDirector | None = None,
         clock: Callable[[], float] = time.monotonic,
@@ -187,7 +207,7 @@ class OllamaLocalModel:
         pin_model: PinOllamaModel | None = None,
         stock_transport: StockOllamaTransport | None = None,
     ) -> None:
-        if timeout_s <= 0 or max_embed_chars < 1 or probe_ttl_s < 0:
+        if timeout_s <= 0 or max_embed_chars < 1 or probe_ttl_s < 0 or embed_num_ctx < 1:
             raise ValueError("timeouts and bounds must be positive")
         if urlsplit(base_url).scheme not in ("http", "https"):
             raise ValueError("the runtime base URL must be http or https")
@@ -200,6 +220,7 @@ class OllamaLocalModel:
         self._think: bool | str = False if judge_think == "off" else judge_think
         self._timeout = timeout_s
         self._max_embed_chars = max_embed_chars
+        self._embed_num_ctx = embed_num_ctx
         self._probe_ttl = probe_ttl_s
         self._opener = opener or _default_opener()
         self._clock = clock
@@ -249,10 +270,18 @@ class OllamaLocalModel:
         # A caller's shorter budget bounds this call (WP-PDI-13), never a longer one.
         capped = request.timeout_s is not None and request.timeout_s < self._timeout
         timeout = self._timeout if not capped or request.timeout_s is None else request.timeout_s
+        # The context is asked for explicitly, as the routed path does (WP-PDI-20e
+        # corrective 2); `truncate` stays the safety net, and what it may have cut
+        # is counted (`token_truncated`), never silent.
         answer = self._call(
             "POST",
             "/api/embed",
-            {"model": self.embed_model, "input": inputs, "truncate": True},
+            {
+                "model": self.embed_model,
+                "input": inputs,
+                "truncate": True,
+                "options": {"num_ctx": self._embed_num_ctx},
+            },
             timeout=timeout,
             capped=capped,
         )
@@ -263,6 +292,9 @@ class OllamaLocalModel:
             dims=len(vectors[0]),
             truncated=truncated,
             runtime_version=self._runtime_version,
+            token_truncated=_token_truncated(
+                answer.get("prompt_eval_count"), self._embed_num_ctx, len(inputs)
+            ),
         )
 
     def judge(self, request: JudgeRequest) -> JudgeResult:

@@ -2011,20 +2011,45 @@ def test_a_growing_unit_document_is_throttled_and_counted_pending(wworld: WWorld
     assert (state["resumable_documents"], state["pending_pages"]) == (1, 1)
 
 
-def test_an_object_over_the_content_bounds_is_a_visible_item_failure(
-    wworld: WWorld, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_an_object_over_the_content_bounds_is_a_visible_item_failure(wworld: WWorld) -> None:
     """An object the consumer would refuse (`content_too_large`) is never published
     silently short: the item fails with that code, counted and in the status."""
-    from functools import partial
-
-    from my_pa.domain.project_documents import content as content_module
-
     stager = Restager(wworld)
     assert stager.full >= 2
-    monkeypatch.setattr(content_module, "ContentLimits", partial(ContentLimits, max_passage_rows=1))
-    counts = wworld.run()
+    # WP-PDI-20e corrective 2: the admission's bounds reach the writer as settings.
+    counts = wworld.run(content_limits=ContentLimits(max_passage_rows=1))
     code = "contract_content_too_large"
     assert counts.get(f"item_failed_{code}", 0) >= 1, counts
     state = _status(wworld)
     assert state["items"].get(f"failed:{code}", 0) >= 1, state["items"]
+
+
+def test_an_object_only_its_build_can_judge_is_refused_by_the_same_bounds(
+    wworld: WWorld,
+) -> None:
+    """A bound the staged counts cannot show (the decompression ratio) is checked
+    when the object is built, with the admission's bounds: refused the same way."""
+    counts = wworld.run(content_limits=ContentLimits(max_ratio=1, ratio_floor_bytes=1))
+    assert counts["item_failed_contract_content_too_large"] >= 1, counts
+    assert "published" not in counts
+
+
+def test_an_object_past_the_admission_bounds_is_refused_before_its_text_is_read(
+    wworld: WWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WP-PDI-20e corrective 2: refused visibly at the writer, from the staged counts."""
+
+    def never(*_args: Any, **_kwargs: Any) -> None:  # noqa: ANN401
+        raise AssertionError("the staged text was read")
+
+    monkeypatch.setattr(SqlProjectDocumentContentWriterStore, "staged_text", never)
+    counts = wworld.run(content_limits=ContentLimits(max_decompressed_bytes=10))
+    refused = counts["item_failed_contract_content_too_large"]
+    assert refused >= 1 and "published" not in counts
+    with wworld.engine.connect() as connection:
+        reasons = connection.execute(
+            select(project_document_content_writer_items.c.reason).where(
+                project_document_content_writer_items.c.status == "failed"
+            )
+        ).scalars()
+        assert set(reasons) == {"contract_content_too_large"}

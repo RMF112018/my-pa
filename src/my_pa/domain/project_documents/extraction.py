@@ -55,6 +55,7 @@ from my_pa.domain.project_documents.content import MAX_LOCATOR, MAX_TEXT, split_
 __all__ = [
     "ARCHIVE_ELEVATION",
     "ARCHIVE_LIMITS_EXCEEDED",
+    "CHAIN_CHANGED",
     "CHILD_MARGIN_SECONDS",
     "COUNTED_FAILURES",
     "COVERAGE_COMPLETE",
@@ -98,6 +99,7 @@ __all__ = [
     "SOURCE_RETRY",
     "STOP_CAUSES",
     "UNIT_SEGMENTATION",
+    "AssemblyPlan",
     "BudgetWaitError",
     "Candidate",
     "CheckpointSource",
@@ -137,6 +139,7 @@ __all__ = [
     "due",
     "elevated_archive_limits",
     "holds_legacy_ocr_failure",
+    "interleave",
     "is_progress",
     "merge_tiles",
     "ocr_cost",
@@ -150,6 +153,8 @@ __all__ = [
     "pending_pages",
     "pending_units_from",
     "placeholder_page",
+    "placeholder_unit",
+    "plan_assembly",
     "plan_tiles",
     "progress_checkpoint",
     "reduced_ocr_method",
@@ -199,8 +204,13 @@ LIMIT_DEFERRALS: Final = frozenset(
         "lease_expired",
         # WP-PDI-20e: an archive past its safety bounds waits, never `failed`.
         "archive_limits_exceeded",
+        # Corrective 2: the checkpoints changed under a streamed staging (a
+        # concurrent drop): rolled back, read again at the next pass.
+        "chain_changed",
     }
 )
+#: A streamed staging found the checkpoint chain changed under it (`LIMIT_DEFERRALS`).
+CHAIN_CHANGED: Final = "chain_changed"
 #: An OOXML package past its archive safety bounds (entries, bytes, part size,
 #: compression ratio): a `LIMIT_DEFERRALS` deferral, never `failed`.
 ARCHIVE_LIMITS_EXCEEDED: Final = "archive_limits_exceeded"
@@ -1636,6 +1646,101 @@ def resumable_counts(documents: Sequence[ResumableDocument]) -> dict[str, int]:
     }
 
 
+@dataclass(frozen=True, slots=True)
+class AssemblyPlan:
+    """A paged document's result from its checkpoints' metadata (WP-PDI-20e corrective 2).
+
+    `result` is `assemble`'s without its units; `ordered` the settled chain in
+    page order and `waiting` the held pages a placeholder stands for. The units
+    are read from the stored checkpoints one batch at a time and merged with
+    the placeholders in page order (`interleave`), never held whole.
+    """
+
+    result: ExtractionResult
+    ordered: tuple[PageCheckpoint, ...]
+    waiting: tuple[int, ...]
+
+
+def placeholder_unit(page: int) -> Unit:
+    """A held page's placeholder in the staged text (`PAGE_PENDING_METHOD`)."""
+    return Unit(f"page {page}", f"[page {page}: not yet extracted]", PAGE_PENDING_METHOD, None)
+
+
+def interleave(checkpoints: Iterable[PageCheckpoint], waiting: Sequence[int]) -> Iterator[Unit]:
+    """The chain's units with the held pages' placeholders, in page order (lazily).
+
+    `checkpoints` is the chain in page order (each with its units); a held page
+    is never inside a chain checkpoint, so each placeholder goes before the first
+    checkpoint after it. The same order as sorting every unit by its page.
+    """
+    pending = sorted(waiting)
+    at = 0
+    for checkpoint in checkpoints:
+        while at < len(pending) and pending[at] < checkpoint.first_page:
+            yield placeholder_unit(pending[at])
+            at += 1
+        yield from sorted(checkpoint.units, key=lambda u: unit_page(u.locator))
+    for page in pending[at:]:
+        yield placeholder_unit(page)
+
+
+def plan_assembly(
+    checkpoints: Sequence[PageCheckpoint],
+    *,
+    total: int,
+    stopped: str | None = None,
+    holes: Iterable[int] = (),
+    memory: Iterable[int] = (),
+    plans: Iterable[int] = (),
+) -> AssemblyPlan:
+    """`assemble` from the checkpoints' metadata alone (their units are not read)."""
+    held = frozenset(holes)
+    ordered = contiguous(checkpoints, held)
+    reached = settled_through(checkpoints, held)
+    covered = {
+        page
+        for checkpoint in ordered
+        for page in range(checkpoint.first_page, checkpoint.last_page + 1)
+    }
+    waiting = sorted(page for page in held if page <= reached and page not in covered)
+    by_code: dict[str, list[int]] = {}
+    for checkpoint in ordered:
+        for gap in checkpoint.gaps:
+            found = _GAP.match(gap)
+            if found is not None:
+                by_code.setdefault(found.group(2), []).extend(_pages_of(found.group(1)))
+    gaps = [f"pages {page_ranges(pages)}: {code}" for code, pages in by_code.items()]
+    if waiting:
+        gaps.append(f"pages {page_ranges(waiting)}: {PENDING}")
+        starved = sorted(set(waiting) & set(memory))
+        if starved:
+            gaps.append(f"pages {page_ranges(starved)}: {HELD_MEMORY}")
+        unplanned = sorted(set(waiting) & set(plans))
+        if unplanned:
+            gaps.append(f"pages {page_ranges(unplanned)}: {HELD_PLAN}")
+    pending = bool(waiting)
+    reason: str | None = PAGES_PENDING if waiting else None
+    if reached < total:
+        code = stopped or PENDING
+        gaps.append(f"pages {page_ranges(range(reached + 1, total + 1))}: {code}")
+        pending = True
+        reason = PAGES_PENDING if stopped is None else stopped
+    partial = bool(gaps)
+    result = ExtractionResult(
+        status=JobStatus.PARTIAL if partial else JobStatus.STAGED,
+        reason=reason or partial_reason(gaps),
+        units=(),
+        total_units=total,
+        inspected_units=sum(c.inspected for c in ordered),
+        gaps=tuple(gaps),
+        pages=len(covered),
+        ocr_pages=sum(c.ocr_pages for c in ordered),
+        retry=pending,
+        done_through=reached,
+    )
+    return AssemblyPlan(result, tuple(ordered), tuple(waiting))
+
+
 def assemble(
     checkpoints: Sequence[PageCheckpoint],
     *,
@@ -1665,61 +1770,11 @@ def assemble(
     With nothing pending the result is `staged` (`complete_for_profile`) or a
     settled `partial`.
     """
-    held = frozenset(holes)
-    ordered = contiguous(checkpoints, held)
-    reached = settled_through(checkpoints, held)
-    covered = {
-        page
-        for checkpoint in ordered
-        for page in range(checkpoint.first_page, checkpoint.last_page + 1)
-    }
-    waiting = sorted(page for page in held if page <= reached and page not in covered)
-    placeholders = [
-        Unit(f"page {page}", f"[page {page}: not yet extracted]", PAGE_PENDING_METHOD, None)
-        for page in waiting
-    ]
-    units = tuple(
-        sorted(
-            (*(unit for checkpoint in ordered for unit in checkpoint.units), *placeholders),
-            key=lambda u: unit_page(u.locator),
-        )
-    )
-    by_code: dict[str, list[int]] = {}
-    for checkpoint in ordered:
-        for gap in checkpoint.gaps:
-            found = _GAP.match(gap)
-            if found is not None:
-                by_code.setdefault(found.group(2), []).extend(_pages_of(found.group(1)))
-    gaps = [f"pages {page_ranges(pages)}: {code}" for code, pages in by_code.items()]
-    if waiting:
-        gaps.append(f"pages {page_ranges(waiting)}: {PENDING}")
-        starved = sorted(set(waiting) & set(memory))
-        if starved:
-            gaps.append(f"pages {page_ranges(starved)}: {HELD_MEMORY}")
-        unplanned = sorted(set(waiting) & set(plans))
-        if unplanned:
-            gaps.append(f"pages {page_ranges(unplanned)}: {HELD_PLAN}")
     del limits  # WP-PDI-20e: the caps pace the passes, they never shape the result
-    pending = bool(waiting)
-    reason: str | None = PAGES_PENDING if waiting else None
-    if reached < total:
-        code = stopped or PENDING
-        gaps.append(f"pages {page_ranges(range(reached + 1, total + 1))}: {code}")
-        pending = True
-        reason = PAGES_PENDING if stopped is None else stopped
-    partial = bool(gaps)
-    return ExtractionResult(
-        status=JobStatus.PARTIAL if partial else JobStatus.STAGED,
-        reason=reason or partial_reason(gaps),
-        units=units,
-        total_units=total,
-        inspected_units=sum(c.inspected for c in ordered),
-        gaps=tuple(gaps),
-        pages=len(covered),
-        ocr_pages=sum(c.ocr_pages for c in ordered),
-        retry=pending,
-        done_through=reached,
+    plan = plan_assembly(
+        checkpoints, total=total, stopped=stopped, holes=holes, memory=memory, plans=plans
     )
+    return replace(plan.result, units=tuple(interleave(plan.ordered, plan.waiting)))
 
 
 # --- staging ----------------------------------------------------------------------
@@ -1933,6 +1988,10 @@ class JobOutcome:
     started_at: datetime
     finished_at: datetime
     duration_ms: int
+    #: WP-PDI-20e corrective 2: no staging (`staged` is `None`), but the attempt
+    #: read on (a deferred restage): its gaps and unit counts are recorded on the
+    #: job, the staged passages kept as they are.
+    progress: bool = False
 
 
 # --- retry ------------------------------------------------------------------------

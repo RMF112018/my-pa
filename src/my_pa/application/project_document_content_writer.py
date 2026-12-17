@@ -148,6 +148,7 @@ from my_pa.domain.project_documents.content_writer import (
     build_object,
     fold,
     more_complete,
+    over_content_limits,
     pointer_bytes,
     strict_binding_violation,
     validate_generation,
@@ -433,6 +434,9 @@ class ContentWriterSettings:
     #: extraction) replaces the valid object of its own source version only once
     #: this many more units are inspected; its completion always does.
     partial_republish_pages: int = 100
+    #: The admission's object bounds (WP-PDI-20e corrective 2): an object past
+    #: them is refused here (`contract_content_too_large`), before it is built.
+    content_limits: content.ContentLimits = field(default_factory=content.ContentLimits)
 
     def __post_init__(self) -> None:
         if not 1 <= self.max_rows < self.max_delta_rows:
@@ -1299,10 +1303,46 @@ class ProjectDocumentContentWriter:
             raise _RefusedError("publication_too_large")
         return generation
 
+    def _refuse_build(
+        self,
+        context: _Context,
+        candidate: Candidate,
+        report: WriterReport,
+        dry_run: bool,
+        code: str,
+    ) -> None:
+        """A build refused (`item_failed_{code}`), recorded failed with its backoff."""
+        report.counts[f"item_failed_{code}"[:64]] += 1
+        if dry_run:
+            return
+        principal, project = context.principal, context.project_id
+        with self._sessions() as session:
+            failures = session.items(principal, project, [candidate.build_key])
+            prior = failures.get(candidate.build_key)
+            delay = _backoff(
+                self._settings.retry_base_seconds,
+                self._settings.retry_max_seconds,
+                0 if prior is None else prior.failures,
+            )
+            session.record_item(
+                principal,
+                project,
+                candidate,
+                status="failed",
+                reason=code,
+                now=context.now,
+                next_attempt_at=context.now + timedelta(seconds=delay),
+            )
+
     def _build(
         self, context: _Context, candidate: Candidate, report: WriterReport, dry_run: bool
     ) -> BuiltObject | None:
         principal, project = context.principal, context.project_id
+        limits = self._settings.content_limits
+        if over_content_limits(candidate, limits):
+            # Corrective 2: refused visibly before its text is read or built.
+            self._refuse_build(context, candidate, report, dry_run, "contract_content_too_large")
+            return None
         with self._sessions() as session:
             passages = session.staged_text(principal, project, candidate)
             values = session.classification_values(principal, project, candidate)
@@ -1328,7 +1368,7 @@ class ProjectDocumentContentWriter:
         )
         started = self._monotonic()
         try:
-            obj = build_object(context.registry, candidate.source(), staged, values)
+            obj = build_object(context.registry, candidate.source(), staged, values, limits=limits)
             with self._sessions() as session:
                 recorded = session.recorded_object(principal, project, obj.version_key)
                 stored = session.stored_objects(principal, project, [obj.version_key])
@@ -1344,6 +1384,7 @@ class ProjectDocumentContentWriter:
                     recorded_verified_utc=recorded.verified_utc,
                     recorded_web_url=recorded.web_url,
                     reuse_recorded=True,
+                    limits=limits,
                 )
             if obj.version_key not in stored:
                 # Not in the catalog: its write-once folder may still be on disk
@@ -1373,25 +1414,7 @@ class ProjectDocumentContentWriter:
                     else "build_invalid"
                 )
             )
-            report.counts[f"item_failed_{code}"[:64]] += 1
-            if not dry_run:
-                with self._sessions() as session:
-                    failures = session.items(principal, project, [candidate.build_key])
-                    prior = failures.get(candidate.build_key)
-                    delay = _backoff(
-                        self._settings.retry_base_seconds,
-                        self._settings.retry_max_seconds,
-                        0 if prior is None else prior.failures,
-                    )
-                    session.record_item(
-                        principal,
-                        project,
-                        candidate,
-                        status="failed",
-                        reason=code,
-                        now=context.now,
-                        next_attempt_at=context.now + timedelta(seconds=delay),
-                    )
+            self._refuse_build(context, candidate, report, dry_run, code)
             return None
         elapsed = int((self._monotonic() - started) * 1000)
         report.counts["item_built"] += 1

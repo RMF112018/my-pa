@@ -797,6 +797,11 @@ class Settings(StrictModel):
     #: `http://<mac-tailnet-address>:11434`. `http` or `https`, a host, no path,
     #: query or credentials. Required when `local_model_enabled` is on.
     local_model_url: str = Field(default="", repr=False)
+    #: The token context every embedding call asks for, env
+    #: `MY_PA_LOCAL_MODEL_EMBED_NUM_CTX` (WP-PDI-20e corrective 2), 512..131072,
+    #: default 8192: a dense 2000-character chunk is never cut by the runtime's
+    #: smaller default context.
+    local_model_embed_num_ctx: int = Field(default=8192, ge=512, le=131_072)
     #: The vector model's name in the runtime, env `MY_PA_LOCAL_MODEL_EMBED_MODEL`.
     #: Stored on every indexed chunk; changing it indexes everything again under
     #: the new name, and every pass deletes the rows of any other name (`nearest`
@@ -1213,6 +1218,17 @@ class Settings(StrictModel):
     #: `MY_PA_PDI_ADMISSION_MAX_CHAIN_DEPTH`: the most unadmitted CONTENT
     #: generations one chain walk resolves (envelopes only).
     pdi_admission_max_chain_depth: int = Field(default=1024, ge=1, le=100_000)
+    #: `MY_PA_PDI_ADMISSION_MAX_PASSAGE_ROWS` (WP-PDI-20e corrective 2): the most
+    #: passages one CONTENT object may hold, up to the table ceiling (1,000,000).
+    #: The writer refuses a larger object before building it.
+    pdi_admission_max_passage_rows: int = Field(default=1_000_000, ge=1, le=1_000_000)
+    #: `MY_PA_PDI_ADMISSION_MAX_DECOMPRESSED_BYTES` (corrective 2): the most bytes
+    #: one object's passages decompress to. Admission parses an object streamed
+    #: but holds its passages (about 1.3x this) with the rest of its unit, inside
+    #: the cycle scheduler's 3 GiB: 512 MiB by default, 1 GiB at most.
+    pdi_admission_max_decompressed_bytes: int = Field(
+        default=512 * 1024 * 1024, ge=1024 * 1024, le=1024 * 1024 * 1024
+    )
     #: `MY_PA_PDI_ADMISSION_CONTENT_GENERATIONS_PER_PASS`: the most CONTENT
     #: generations one pass admits (the oldest pending prefix).
     pdi_admission_content_generations_per_pass: int = Field(default=16, ge=1, le=1000)

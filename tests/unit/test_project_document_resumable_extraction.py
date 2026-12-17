@@ -491,6 +491,8 @@ class MemoryStore:
     reads: list[tuple[JobKey, bool, int | None]] = field(default_factory=list)
     #: The type of each staging written (a streamed one is consumed once).
     stagings: list[type] = field(default_factory=list)
+    #: The checkpoints vanish for the batched reads of a staging (`chain_changed`).
+    drop_on_batch: str = ""
 
     def recover_leases(self, principal_id: str, now: datetime) -> Counter[str]:
         recovered: Counter[str] = Counter()
@@ -585,6 +587,13 @@ class MemoryStore:
         self, principal_id: str, key: JobKey, source: Candidate | None, outcome: JobOutcome
     ) -> None:
         row = self.rows[key]
+        # Consumed first, as the SQL store's transaction: a staging that raises
+        # midway (`chain_changed`) changes nothing.
+        staged_passages = (
+            None
+            if outcome.staged is None
+            else [(p.locator, p.text) for p in outcome.staged.passages]
+        )
         row.update(
             status=outcome.status.value,
             reason=outcome.reason,
@@ -599,11 +608,17 @@ class MemoryStore:
             row.update(status="failed", reason="retries_exhausted", next_attempt_at=None)
         if outcome.staged is not None and outcome.result is not None:
             self.stagings.append(type(outcome.staged))
-            row["passages"] = [(p.locator, p.text) for p in outcome.staged.passages]
+            row["passages"] = staged_passages
             row["inspected_units"] = outcome.result.inspected_units
             row["gaps"] = list(outcome.staged.gaps)
             row["coverage"] = outcome.staged.coverage
             row["staged_attempt"] = row["attempts"]
+        elif outcome.progress and outcome.result is not None:
+            # As the SQL store (corrective 2): a deferred restage records how far
+            # it read; the staged passages stay.
+            row["inspected_units"] = outcome.result.inspected_units
+            row["total_units"] = outcome.result.total_units
+            row["gaps"] = list(outcome.result.gaps)
         elif outcome.result is not None and not row.get("passages"):
             # As the SQL store: a job with nothing staged shows the attempt's gaps.
             row["gaps"] = list(outcome.result.gaps)
@@ -636,13 +651,25 @@ class MemoryStore:
     ) -> list[tuple[CheckpointSource, PageCheckpoint]]:
         # As the SQL store: `units=False` reads no units; `after`/`limit` batch.
         self.reads.append((key, units, limit))
+        if limit is not None and self.drop_on_batch == "drop":
+            return []  # dropped meanwhile (a concurrent writer, corrective 2)
         found = [
             self.saved[key][first] for first in sorted(self.saved.get(key, {})) if first > after
         ]
         if limit is not None:
             found = found[:limit]
+        if limit is not None and self.drop_on_batch == "replace":
+            # Replaced meanwhile by a wider range from the same page (corrective 2).
+            found = [
+                (source, replace(checkpoint, last_page=checkpoint.last_page + 1))
+                for source, checkpoint in found
+            ]
         if not units:
-            found = [(source, replace(checkpoint, units=())) for source, checkpoint in found]
+            # A progress row keeps its one unit (its regions, corrective 2).
+            found = [
+                (source, checkpoint if is_progress(checkpoint) else replace(checkpoint, units=()))
+                for source, checkpoint in found
+            ]
         return found
 
     def save_checkpoint(
@@ -920,8 +947,15 @@ def test_a_resumed_extraction_never_shrinks_the_staged_passages(passes: Passes) 
     row = passes.store.rows[key]
     assert counts["kept_more_complete_passages"] == 1
     assert (row["status"], row["reason"], row["passages"]) == ("partial", "pages_pending", legacy)
-    passes.run(**THREE_PAGES)
+    counts = passes.run(**THREE_PAGES)
+    # WP-PDI-20e corrective 2: a restage between cadence points is deferred, but
+    # how far the attempt read is recorded on the job.
+    assert counts["paged_restage_deferred"] == 1
     assert passes.store.rows[key]["inspected_units"] == 6
+    assert passes.store.rows[key]["gaps"] == ["pages 7: pending"]
+    assert passes.store.rows[key]["passages"] == legacy
+    passes.run(**THREE_PAGES)
+    assert passes.store.rows[key]["inspected_units"] == 7
     assert passes.store.rows[key]["passages"] != legacy
 
 

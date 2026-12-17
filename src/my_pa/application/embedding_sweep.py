@@ -521,6 +521,7 @@ class IndexSweep:
                     raise _PassEndedError("budget_exhausted") from None
                 raise
             counts["texts_truncated"] += sum(result.truncated)
+            counts["texts_token_truncated"] += result.token_truncated
             vectors.extend(result.vectors)
         return vectors
 

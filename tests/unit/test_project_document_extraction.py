@@ -1146,6 +1146,7 @@ def test_a_child_failure_maps_to_a_counted_code() -> None:
         "extraction_stalled",
         "lease_expired",
         "archive_limits_exceeded",  # WP-PDI-20e
+        "chain_changed",  # WP-PDI-20e corrective 2
     } == LIMIT_DEFERRALS
     assert not LIMIT_DEFERRALS & COUNTED_FAILURES
 

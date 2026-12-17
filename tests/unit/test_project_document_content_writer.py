@@ -707,3 +707,105 @@ def test_a_candidate_conflicts_exactly_when_the_admission_would_refuse_it() -> N
     assert not _same_version_conflict(candidate(etag="e2"), {same: {other}}, {})
     assert _same_version_conflict(candidate(), {}, {same: other})
     assert not _same_version_conflict(candidate(), {}, {same: SHA})
+
+
+# --- WP-PDI-20e corrective 2: the admission's object bounds, at the producer ------------------
+
+
+def test_the_streamed_gzip_is_byte_identical_and_refuses_past_its_bound() -> None:
+    rng = random.Random(3)  # noqa: S311 - a reproducible test seed
+    data = bytes(rng.randrange(97, 123) for _ in range(300_000))
+    chunks = [data[i : i + 7_001] for i in range(0, len(data), 7_001)]
+    assert w.deterministic_gzip_stream(chunks, max_bytes=None) == w.deterministic_gzip(data)
+    assert w.deterministic_gzip_stream(chunks, max_bytes=len(data)) == w.deterministic_gzip(data)
+    with pytest.raises(ContractError) as refused:
+        w.deterministic_gzip_stream(iter(chunks), max_bytes=len(data) - 1)
+    assert refused.value.code is ContractFailure.CONTENT_TOO_LARGE
+
+
+def test_an_object_past_the_admission_bounds_is_refused_as_it_is_built(
+    registry: contract.Registry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    built = w.build_object(registry, source(), staged())
+    raw = gzip.decompress(built.files[content.PASSAGES])
+    exact = content.ContentLimits(max_decompressed_bytes=len(raw), max_passage_rows=2)
+    assert w.build_object(registry, source(), staged(), limits=exact) == built
+    # The consumer's own check runs with the same bounds (a ratio only it sees).
+    with pytest.raises(ContractError) as refused:
+        w.build_object(
+            registry,
+            source(),
+            staged(),
+            limits=content.ContentLimits(max_ratio=1, ratio_floor_bytes=1),
+        )
+    assert refused.value.code is ContractFailure.CONTENT_TOO_LARGE
+    # Refused while encoding, before the object is whole (never joined, never validated).
+    monkeypatch.setattr(w, "validate_object", lambda *_args: None)
+    monkeypatch.setattr(w, "deterministic_gzip", None)
+    for limits in (
+        content.ContentLimits(max_decompressed_bytes=len(raw) - 1),
+        content.ContentLimits(max_passage_rows=1),
+    ):
+        with pytest.raises(ContractError) as refused:
+            w.build_object(registry, source(), staged(), limits=limits)
+        assert refused.value.code is ContractFailure.CONTENT_TOO_LARGE
+
+
+def _bounded(passages: int, chars: int, gaps: tuple[str, ...] = ()) -> w.Candidate:
+    return w.Candidate(
+        "Team", "d1", "i1", ETAG, None, SHA, "verified", ETAG, SHA, T0, "pdf", "pdi-pdf-v1",
+        None, "complete_for_profile", passages, passages, gaps, False, 1, "none",
+        passages=passages, chars=chars,
+    )  # fmt: skip
+
+
+def test_the_writer_refuses_only_an_object_surely_past_the_bounds(
+    registry: contract.Registry,
+) -> None:
+    rows = content.ContentLimits(max_passage_rows=10)
+    assert not w.over_content_limits(_bounded(10, 100), rows)
+    assert w.over_content_limits(_bounded(11, 100), rows)
+    # Pending pages may be placeholders that are never published: not counted.
+    assert not w.over_content_limits(_bounded(12, 100, ("pages 3-4: pending",)), rows)
+    built = w.build_object(registry, source(), staged())
+    raw = gzip.decompress(built.files[content.PASSAGES])
+    chars = sum(len(p.text) for p in staged().passages)
+    # The lower bound never passes what the built object holds.
+    exact = content.ContentLimits(max_decompressed_bytes=len(raw))
+    candidate = replace(_bounded(2, chars), drive_id=DRIVES["Team"], item_id="01SYNTHETICITEM0001")
+    assert not w.over_content_limits(candidate, exact)
+    assert w.over_content_limits(replace(candidate, chars=len(raw)), exact)
+
+
+def test_the_consumer_parses_an_object_streamed_with_the_same_verdicts(
+    registry: contract.Registry,
+) -> None:
+    built = w.build_object(registry, source(), staged())
+    meta = content.metadata(built.files[content.METADATA], registry, directory=built.directory)
+    gz = built.files[content.PASSAGES]
+    raw = gzip.decompress(gz)
+    limits = content.ContentLimits()
+    expected = content.passages_from_jsonl(raw, meta, limits)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(content, "gunzip_bounded", None)  # never decompressed whole
+        assert content.passages(gz, meta, limits) == expected
+    assert list(content.gunzip_lines(gz, limits)) == raw.split(b"\n")[:-1]
+    one_row = content.ContentLimits(max_passage_rows=1)
+    for data, bounds, code in (
+        (gz, one_row, ContractFailure.CONTENT_TOO_LARGE),
+        (gz, content.ContentLimits(max_decompressed_bytes=len(raw) - 1, ratio_floor_bytes=1),
+         ContractFailure.CONTENT_TOO_LARGE),
+        (gz + b"x", limits, ContractFailure.GZIP_INVALID),
+        (gz[:-9], limits, ContractFailure.GZIP_INVALID),
+        (w.deterministic_gzip(raw + b"\n"), limits, ContractFailure.PASSAGE_INVALID),
+    ):  # fmt: skip
+        with pytest.raises(ContractError) as refused:
+            content.passages(data, meta, bounds)
+        assert refused.value.code is code
+    # The verdicts come in the order of the whole-document parse: rows are
+    # counted (a last line without its newline included) before any is parsed.
+    for tail in (b"\n", b""):
+        two = w.deterministic_gzip(b'{"not":"a passage"}\n{"nor":"this"}' + tail)
+        with pytest.raises(ContractError) as refused:
+            content.passages(two, meta, one_row)
+        assert refused.value.code is ContractFailure.CONTENT_TOO_LARGE

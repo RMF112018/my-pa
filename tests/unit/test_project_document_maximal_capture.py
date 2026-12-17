@@ -783,3 +783,302 @@ def test_the_gaps_of_earlier_windows_stay_on_the_document(passes: Passes) -> Non
     row = passes.store.rows[key]
     assert (row["status"], row["reason"]) == ("partial", "synthetic_gap")
     assert row["gaps"] == ["lines 1: synthetic_gap"] and len(row["passages"]) == 40
+
+
+# --- WP-PDI-20e corrective 2 ------------------------------------------------------------------
+
+
+def _embedder(**overrides: Any) -> tuple[Any, list[dict[str, Any]], dict[str, Any]]:  # noqa: ANN401
+    from my_pa.infrastructure.local_model.ollama import OllamaLocalModel
+
+    model = OllamaLocalModel(
+        base_url="http://127.0.0.1:9", embed_model="m", judge_model="j", timeout_s=1.0, **overrides
+    )
+    sent: list[dict[str, Any]] = []
+    answer: dict[str, Any] = {}
+
+    def call(_method: str, _path: str, payload: dict[str, Any], **_kwargs: Any) -> Any:  # noqa: ANN401
+        sent.append(payload)
+        return {"embeddings": [[0.5, 0.5]] * len(payload["input"]), **answer}
+
+    model._call = call
+    return model, sent, answer
+
+
+def test_an_embedding_call_asks_for_its_token_context() -> None:
+    from my_pa.contracts.local_model import EmbedRequest
+    from my_pa.infrastructure.local_model.ollama import DEFAULT_EMBED_NUM_CTX
+
+    model, sent, _answer = _embedder()
+    model.embed(EmbedRequest(texts=("a", "b"), purpose="pdi_passages"))
+    assert DEFAULT_EMBED_NUM_CTX == 8192
+    assert sent[0]["options"] == {"num_ctx": 8192} and sent[0]["truncate"] is True
+    model, sent, _answer = _embedder(embed_num_ctx=16_384)
+    model.embed(EmbedRequest(texts=("a",), purpose="pdi_passages"))
+    assert sent[0]["options"] == {"num_ctx": 16_384}
+    with pytest.raises(ValueError, match="positive"):
+        _embedder(embed_num_ctx=0)
+
+
+def test_a_runtime_token_cut_is_counted_never_silent() -> None:
+    from my_pa.contracts.local_model import EmbedRequest
+
+    model, _sent, answer = _embedder(embed_num_ctx=1000)
+    texts = ("a", "b", "c")
+    assert model.embed(EmbedRequest(texts=texts, purpose="p")).token_truncated == 0
+    answer["prompt_eval_count"] = 999
+    assert model.embed(EmbedRequest(texts=texts, purpose="p")).token_truncated == 0
+    answer["prompt_eval_count"] = 2100  # at most two texts filled a whole context
+    assert model.embed(EmbedRequest(texts=texts, purpose="p")).token_truncated == 2
+    answer["prompt_eval_count"] = 10_000
+    assert model.embed(EmbedRequest(texts=texts, purpose="p")).token_truncated == 3
+
+
+def test_the_embedding_context_setting_is_bounded_and_wired() -> None:
+    from pydantic import ValidationError
+
+    from my_pa.bootstrap.local_model import local_model
+    from my_pa.bootstrap.settings import Settings
+
+    fields = Settings.model_fields
+    assert fields["local_model_embed_num_ctx"].default == 8192
+    with pytest.raises(ValidationError):
+        Settings(database_url="postgresql+psycopg://x@localhost/x", local_model_embed_num_ctx=100)
+    settings = Settings(
+        database_url="postgresql+psycopg://x@localhost/x",
+        local_model_enabled=True,
+        local_model_url="http://127.0.0.1:9",
+        local_model_embed_num_ctx=4096,
+    )
+    built = local_model(settings)
+    assert built is not None and built._embed_num_ctx == 4096
+
+
+def _until_staged(passes: Passes, key: JobKey, settings: dict[str, Any], most: int) -> list[Any]:
+    """Runs passes until the job is staged; each pass's counts."""
+    runs: list[Any] = []
+    for _ in range(most):
+        runs.append(passes.run(**settings))
+        row = passes.store.rows[key]
+        if row["status"] == "staged":
+            break
+        passes.now = row["next_attempt_at"]
+    return runs
+
+
+#: One page a pass: one window a pass.
+ONE_PAGE: dict[str, Any] = {
+    "limits": replace(DEFAULTS, max_document_pages=1),
+    "checkpoint_pages": 1,
+    "max_seconds": 100.0,
+}
+
+
+def test_a_paged_document_is_restaged_only_at_its_restage_points(passes: Passes) -> None:
+    """Corrective 2: the paged path stages as the unit path does, streamed."""
+    from my_pa.application.project_document_extraction import UNIT_STAGE_BATCH
+    from my_pa.domain.project_documents.extraction import StreamedStaging
+
+    data = scanned_pdf([300.0 + 5 * n for n in range(22)])
+    key = passes.add("A/scan.pdf", data)
+    staged_counts: list[int] = []
+    inspected: list[int] = []
+    runs = []
+    for _ in range(25):
+        runs.append(passes.run(**ONE_PAGE))
+        row = passes.store.rows[key]
+        staged_counts.append(len(row["passages"]))
+        inspected.append(row["inspected_units"])
+        if row["status"] == "staged":
+            break
+        passes.now = row["next_attempt_at"]
+    row = passes.store.rows[key]
+    assert row["status"] == "staged" and len(runs) == 22
+    assert [run["paged_restaged"] for run in runs] == [1] + [0] * 8 + [1] + [0] * 9 + [1, 0, 1]
+    assert staged_counts[:21] == [1] * 9 + [10] * 10 + [20] * 2
+    assert row["passages"] == _unbounded(passes.tmp, data)
+    # Each deferred restage still recorded how far it read (corrective 2).
+    assert inspected == list(range(1, 23))
+    # Never materialised whole: no read of every checkpoint with its units.
+    with_units = [limit for read, units, limit in passes.store.reads if read == key and units]
+    assert with_units and all(limit == UNIT_STAGE_BATCH for limit in with_units)
+    assert set(passes.store.stagings) == {StreamedStaging}
+
+
+def test_a_deferred_paged_restage_records_its_gaps_and_keeps_the_passages(
+    passes: Passes,
+) -> None:
+    data = scanned_pdf(WIDTHS)
+    key = passes.add("A/scan.pdf", data)
+    passes.run(**ONE_PAGE)
+    first = passes.store.rows[key]["passages"]
+    assert passes.store.rows[key]["gaps"] == ["pages 2-7: pending"]
+    passes.now = passes.store.rows[key]["next_attempt_at"]
+    counts = passes.run(**ONE_PAGE)
+    row = passes.store.rows[key]
+    assert counts["paged_restage_deferred"] == 1
+    assert (row["gaps"], row["inspected_units"], row["passages"]) == (
+        ["pages 3-7: pending"],
+        2,
+        first,
+    )
+
+
+def test_a_deferred_unit_restage_records_how_far_it_read(passes: Passes) -> None:
+    key = _text_job(passes, "A/rows.txt", LINES)
+    passes.run(**TWO_A_PASS)
+    passes.now = passes.store.rows[key]["next_attempt_at"]
+    counts = passes.run(**TWO_A_PASS)
+    row = passes.store.rows[key]
+    assert counts["unit_restage_deferred"] == 1
+    assert (row["gaps"], row["inspected_units"], len(row["passages"])) == (
+        ["units 5+: pending"],
+        4,
+        2,
+    )
+
+
+def test_held_pages_stream_in_page_order() -> None:
+    from my_pa.domain.project_documents.extraction import PageCheckpoint, Unit, interleave
+
+    def window(first: int, last: int) -> PageCheckpoint:
+        units = tuple(Unit(f"page {p}", f"text {p}", "native") for p in range(last, first - 1, -1))
+        return PageCheckpoint(first, last, 9, units, last - first + 1, 0, ())
+
+    stream = interleave(iter([window(1, 2), window(5, 6), window(8, 8)]), [3, 4, 7, 9])
+    assert [unit.locator for unit in stream] == [f"page {p}" for p in range(1, 10)]
+
+
+@pytest.mark.parametrize("change", ["drop", "replace"])
+@pytest.mark.parametrize("kind", ["paged", "units"])
+def test_a_chain_changed_under_the_staging_defers_uncounted(
+    passes: Passes, kind: str, change: str
+) -> None:
+    """Corrective 2: a checkpoint dropped under the stream rolls the staging back."""
+    if kind == "paged":
+        key = passes.add("A/scan.pdf", scanned_pdf([300.0 + 5 * n for n in range(12)]))
+        settings = ONE_PAGE
+    else:
+        key = _text_job(passes, "A/rows.txt", LINES)
+        settings = TWO_A_PASS
+    passes.run(**settings)
+    before = dict(passes.store.rows[key])
+    for _ in range(8):  # to the pass before the next restage point
+        passes.now = passes.store.rows[key]["next_attempt_at"]
+        passes.run(**settings)
+    passes.store.drop_on_batch = change
+    passes.now = passes.store.rows[key]["next_attempt_at"]
+    counts = passes.run(**settings)
+    row = passes.store.rows[key]
+    assert counts["chain_changed"] == 1
+    assert (row["status"], row["reason"], row["failures"]) == ("deferred", "chain_changed", 0)
+    assert row["passages"] == before["passages"]
+    passes.store.drop_on_batch = ""
+    passes.now = row["next_attempt_at"]
+    counts = passes.run(**settings)
+    assert counts.get("chain_changed", 0) == 0
+    assert passes.store.rows[key]["failures"] == 0
+
+
+# --- the source copied once per job (corrective 2) ---------------------------------------------
+
+
+def _kept_files(passes: Passes) -> list[str]:
+    return sorted(p.name for p in (passes.tmp / "s").iterdir() if p.name.startswith("kept-"))
+
+
+def test_a_paged_document_is_copied_once_and_its_copy_goes_when_it_settles(
+    passes: Passes,
+) -> None:
+    data = scanned_pdf(WIDTHS)
+    key = passes.add("A/scan.pdf", data)
+    runs = _until_staged(passes, key, ONE_PAGE, 10)
+    assert passes.store.rows[key]["status"] == "staged" and len(runs) == 7
+    assert [run["scratch_copied"] for run in runs] == [1] + [0] * 6
+    assert [run["scratch_reused"] for run in runs] == [0] + [1] * 6
+    assert _kept_files(passes) == []  # settled: the copy is gone
+
+
+def test_a_kept_copy_is_replaced_when_the_source_changes(passes: Passes) -> None:
+    key = passes.add("A/scan.pdf", scanned_pdf(WIDTHS))
+    passes.run(**ONE_PAGE)
+    (first,) = _kept_files(passes)
+    # The same bytes at a new version: the old copy never stands for it.
+    passes.add("A/scan.pdf", scanned_pdf(WIDTHS), tag="v2")
+    passes.now = passes.store.rows[key]["next_attempt_at"]
+    counts = passes.run(**ONE_PAGE)
+    assert counts["scratch_copied"] == 1
+    (second,) = _kept_files(passes)
+    assert second != first and second.split("-")[1] == first.split("-")[1]
+
+
+def test_a_copy_that_does_not_hash_to_the_job_is_never_kept(tmp_path: Path) -> None:
+    from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
+
+    scratch = ProtectedScratch(tmp_path / "s")
+    data = b"synthetic bytes"
+    with scratch.kept("job", "v1", [data], max_bytes=99, size=len(data), sha256="0" * 64) as got:
+        assert got.sha256 != "0" * 64  # the caller sees the change
+    assert not any(p.name.startswith("kept-") for p in (tmp_path / "s").iterdir())
+    sha = hashlib.sha256(data).hexdigest()
+    with scratch.kept("job", "v1", [data], max_bytes=99, size=len(data), sha256=sha) as got:
+        assert got.path.read_bytes() == data
+    with scratch.kept("job", "v1", iter(()), max_bytes=99, size=len(data), sha256=sha) as got:
+        assert got.path.read_bytes() == data  # reused: the source is not read again
+    assert (scratch.copied, scratch.reused) == (1, 1)
+    # The source changed (a new version): the old copy never stays beside the new.
+    with scratch.kept("job", "v2", [data], max_bytes=99, size=len(data), sha256=sha):
+        pass
+    assert _names(tmp_path) == ["kept-job-v2"]
+    assert scratch.ensure_room("job", "v3", len(data), 0)
+    assert _names(tmp_path) == []  # its own old copy goes first, whatever the room
+    with scratch.kept("job", "v2", [data], max_bytes=99, size=len(data), sha256=sha):
+        pass
+    scratch.release("job")
+    assert not any(p.name.startswith("kept-") for p in (tmp_path / "s").iterdir())
+
+
+def test_kept_copies_make_room_oldest_first_and_expire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from my_pa.infrastructure.document_extraction import scratch as scratch_module
+
+    scratch = scratch_module.ProtectedScratch(tmp_path / "s")
+    for n, job in enumerate(("aaa", "bbb", "ccc")):
+        data = job.encode() * 10
+        sha = hashlib.sha256(data).hexdigest()
+        with scratch.kept(job, "v1", [data], max_bytes=99, size=30, sha256=sha):
+            pass
+        os.utime(tmp_path / "s" / f"kept-{job}-v1", (1e9 + n, 1e9 + n))
+    room = {"free": 50}
+
+    def free(_self: Any) -> int:  # noqa: ANN401
+        kept = len([p for p in (tmp_path / "s").iterdir() if p.name.startswith("kept-")])
+        return room["free"] + 30 * (3 - kept)
+
+    monkeypatch.setattr(scratch_module.ProtectedScratch, "free_bytes", free)
+    monkeypatch.setattr(scratch_module.time, "time", lambda: 1e9 + 10)
+    # Its own copy needs no room; another job's makes way, oldest first.
+    assert scratch.ensure_room("ccc", "v1", 30, 1000)
+    assert scratch.ensure_room("ddd", "v1", 30, 40)
+    assert _names(tmp_path) == ["kept-bbb-v1", "kept-ccc-v1"]
+    assert not scratch.ensure_room("ddd", "v1", 30, 10_000)
+    assert _names(tmp_path) == []
+    with scratch.kept("eee", "v1", [b"x"], max_bytes=9, size=1, sha256=_sha(b"x")):
+        pass
+    os.utime(tmp_path / "s" / "kept-eee-v1", (1e9 + 20, 1e9 + 20))
+    monkeypatch.setattr(
+        scratch_module.time, "time", lambda: 1e9 + 20 + scratch_module.KEPT_MAX_AGE_SECONDS * 2
+    )
+    assert scratch.ensure_room("fff", "v1", 1, 0)
+    assert _names(tmp_path) == []  # untouched past the age bound
+
+
+def _names(tmp_path: Path) -> list[str]:
+    return sorted(p.name for p in (tmp_path / "s").iterdir() if p.name.startswith("kept-"))
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()

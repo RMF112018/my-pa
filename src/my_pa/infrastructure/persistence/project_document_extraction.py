@@ -29,6 +29,7 @@ from sqlalchemy import (
     delete,
     exists,
     func,
+    literal,
     or_,
     select,
     tuple_,
@@ -477,7 +478,7 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                 source_path=source.path,
                 source_version=source.version,
             )
-        if result is not None and (staged is not None or row.passages == 0):
+        if result is not None and (staged is not None or row.passages == 0 or outcome.progress):
             values.update(
                 total_units=result.total_units,
                 inspected_units=result.inspected_units,
@@ -529,6 +530,10 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                 staged_at=outcome.finished_at,
                 staged_attempt=attempt,
             )
+        elif outcome.progress and result is not None:
+            # A deferred restage (WP-PDI-20e corrective 2): the job's gaps say how
+            # far the attempt read; the staged passages stay as they are.
+            values.update(gaps=list(staged_gaps(result.gaps)))
         elif row.passages == 0:
             values.update(
                 coverage=(
@@ -695,8 +700,21 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
         (each checkpoint's `units` is empty), so a pass learns where it resumes
         without loading the text; `after` (a `first_page`) and `limit` read the
         checkpoints in bounded batches, to stage a long document from them.
+        Corrective 2: a page's progress row (`progress_checkpoint`, one
+        `PROGRESS_LOCATOR` unit: its read regions, never text) keeps its unit,
+        so a paged document resumes its held pages from the light read too.
         """
-        columns = [c for c in checkpoints.c if units or c.name != "units"]
+        progress_only = case(
+            (
+                and_(
+                    func.jsonb_array_length(checkpoints.c.units) == 1,
+                    checkpoints.c.units.op("->")(0).op("->>")(0) == PROGRESS_LOCATOR,
+                ),
+                checkpoints.c.units,
+            ),
+            else_=cast(literal("[]"), JSONB),
+        ).label("units")
+        columns = [c if units or c.name != "units" else progress_only for c in checkpoints.c]
         statement = (
             select(*columns)
             .where(self._checkpoints_of(principal_id, key), checkpoints.c.first_page > after)
@@ -721,7 +739,7 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                             str(method),
                             None if score is None else float(score),
                         )
-                        for locator, text, method, score in (row.units if units else ())
+                        for locator, text, method, score in row.units
                     ),
                     inspected=row.inspected,
                     ocr_pages=row.ocr_pages,

@@ -1125,7 +1125,18 @@ def test_a_child_failure_maps_to_a_counted_code() -> None:
     assert child_failure(3) == "resource_limit"
     assert child_failure(1) == "extractor_error"
     assert child_failure(-signal.SIGSEGV) == "extractor_error"
-    assert {"resource_limit", "extractor_error", "extraction_timeout"} <= COUNTED_FAILURES
+    # WP-PDI-20d corrective: a limit only defers; it never counts towards `failed`.
+    from my_pa.domain.project_documents.extraction import LIMIT_DEFERRALS
+
+    # Corrective 2: a lease that ran out (a restart) is infrastructure too.
+    assert {"extractor_error"} == COUNTED_FAILURES
+    assert {
+        "resource_limit",
+        "extraction_timeout",
+        "extraction_stalled",
+        "lease_expired",
+    } == LIMIT_DEFERRALS
+    assert not LIMIT_DEFERRALS & COUNTED_FAILURES
 
 
 def _isolated(

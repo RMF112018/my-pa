@@ -4,9 +4,10 @@
 (`domain.project_documents.extraction.EXTRACTORS`). Every parser here is
 bounded by `ExtractionLimits`; any unexpected parser error is `deferred`
 (`extractor_error`, or `resource_limit` for memory or recursion) with no
-exception text kept, since a parser message can quote document content. Both
-are counted failures (`COUNTED_FAILURES`): retried with backoff, then
-`failed`. `BudgetWaitError` passes through: the document waits for a later
+exception text kept, since a parser message can quote document content. The
+first is a counted failure (`COUNTED_FAILURES`): retried with backoff, then
+`failed`; a limit only defers, never counted (`LIMIT_DEFERRALS`,
+WP-PDI-20d). `BudgetWaitError` passes through: the document waits for a later
 pass. In production this runs inside the per-document child process
 (`isolated.IsolatedExtractors`).
 """
@@ -22,6 +23,7 @@ from my_pa.domain.project_documents.extraction import (
     ExtractionResult,
     JobStatus,
     OcrEngine,
+    PageProgress,
     PassAllowance,
 )
 from my_pa.infrastructure.document_extraction import images, ooxml, pdf, textfiles
@@ -37,9 +39,13 @@ __all__ = ["NativeExtractors"]
 class NativeExtractors:
     """PDF, OOXML, text, e-mail and image extraction over one OCR engine and scratch."""
 
-    def __init__(self, *, ocr: OcrEngine, scratch: ProtectedScratch) -> None:
+    def __init__(
+        self, *, ocr: OcrEngine, scratch: ProtectedScratch, elevated_render_bytes: int = 0
+    ) -> None:
         self._ocr = ocr
         self._scratch = scratch
+        #: An elevated extraction's image decode budget (`0`: none; corrective 5).
+        self._elevated_render = elevated_render_bytes
 
     @property
     def ocr_available(self) -> bool:
@@ -66,8 +72,14 @@ class NativeExtractors:
         deadline: float | None = None,
         window: tuple[int, int] | None = None,
         hard_deadline: float | None = None,
+        *,
+        progress: PageProgress | None = None,
+        elevated: bool = False,
     ) -> ExtractionResult:
         """One file; `window` (paged extractors) extracts only those pages, resumably.
+
+        `progress` (WP-PDI-20d) is the window's first page as a previous window
+        left it unfinished: resumed from there, never read again from the start.
 
         `hard_deadline` (an extraction child's) is the last moment any single
         recognition may start; a page's tiles are gated against it one by one.
@@ -83,6 +95,7 @@ class NativeExtractors:
                     deadline,
                     window,
                     hard_deadline,
+                    progress,
                 )
             if extractor_id == "docx":
                 return ooxml.extract_docx(path, limits)
@@ -104,6 +117,8 @@ class NativeExtractors:
                     self._scratch,
                     window,
                     hard_deadline,
+                    progress,
+                    render_bytes=self._elevated_render if elevated else None,
                 )
         except (BudgetWaitError, ScratchUnavailableError):
             raise

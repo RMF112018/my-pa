@@ -65,7 +65,7 @@ from my_pa.domain.project_documents.content_writer import (
     WriterState,
 )
 from my_pa.domain.project_documents.contract import PublicationKind
-from my_pa.domain.project_documents.extraction import ResumableDocument
+from my_pa.domain.project_documents.extraction import PAGE_PENDING_METHOD, ResumableDocument
 from my_pa.domain.project_documents.mirror import BindingStatus
 from my_pa.domain.project_documents.mirror_sync import LocalState
 from my_pa.infrastructure.persistence.file_workspace import SqlFileWorkspaceRepository
@@ -631,6 +631,8 @@ class SqlProjectDocumentContentWriterStore(SqlProjectDocumentReads):
                 passages.c.sha256 == candidate.sha256,
                 passages.c.extractor_id == candidate.extractor_id,
                 passages.c.extractor_version == candidate.profile,
+                # A held page's placeholder is a marker, never content (corrective 4).
+                passages.c.extraction_method != PAGE_PENDING_METHOD,
             )
             .order_by(passages.c.ordinal)
         ).all()

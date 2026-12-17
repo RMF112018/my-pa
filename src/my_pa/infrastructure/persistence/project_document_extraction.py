@@ -20,7 +20,20 @@ from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Final
 
-from sqlalchemy import and_, delete, exists, func, or_, select, tuple_, update
+from sqlalchemy import (
+    Text,
+    and_,
+    case,
+    cast,
+    delete,
+    exists,
+    func,
+    or_,
+    select,
+    tuple_,
+    update,
+)
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection, Row
 from sqlalchemy.sql.elements import ColumnElement
@@ -28,9 +41,14 @@ from sqlalchemy.sql.elements import ColumnElement
 from my_pa.domain.project_documents.extraction import (
     COVERAGE_METADATA_ONLY,
     COVERAGE_UNAVAILABLE,
+    HELD_MEMORY,
+    LEASE_SUSPECTED,
+    LEGACY_GAP_PATTERN,
     LEGACY_RESUMABLE,
     MAX_FAILURES,
+    PAGE_PENDING_METHOD,
     PAGES_PENDING,
+    PROGRESS_LOCATOR,
     Candidate,
     CheckpointSource,
     JobKey,
@@ -202,6 +220,8 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                 passages=row.passages,
                 staged_attempt=row.staged_attempt,
                 inspected_units=row.inspected_units,
+                gaps=tuple(str(gap) for gap in row.gaps or ()),
+                lease_expiries=row.lease_expiries,
             )
             for row in rows
         }
@@ -340,11 +360,15 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
         ).all()
         context = capture_context(principal_id)
         for row in stuck:
-            failures = row.failures + 1
-            exhausted = failures >= MAX_FAILURES
-            status = JobStatus.FAILED if exhausted else JobStatus.DEFERRED
-            reason = "retries_exhausted" if exhausted else "lease_expired"
+            # WP-PDI-20d corrective 2: a lease that ran out (a restart, a deploy, the
+            # pass process killed) is infrastructure, never a counted failure: the
+            # job is deferred with its checkpoints kept, never `failed`. Corrective
+            # 3: its expiries in a row back it off (capped at `BACKOFF_CAP`), so a
+            # document that kills the pass process is not retried every pass.
+            status = JobStatus.DEFERRED
+            reason = "lease_expired"
             key = _key_of(row)
+            expiries = row.lease_expiries + 1
             self._connection.execute(
                 update(jobs)
                 .where(self._job(principal_id, key))
@@ -352,8 +376,8 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                     status=status.value,
                     reason=reason,
                     attempts=row.attempts + 1,
-                    failures=failures,
-                    next_attempt_at=None if exhausted else backoff(failures, now),
+                    lease_expiries=expiries,
+                    next_attempt_at=backoff(expiries, now),
                     lease_until=None,
                     claimed_from=None,
                     coverage=COVERAGE_UNAVAILABLE if row.coverage is None else row.coverage,
@@ -387,9 +411,9 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                     )
                 )
             )
-            if exhausted:
-                self.drop_checkpoints(principal_id, key)
             recovered[f"lease_{reason}"] += 1
+            if expiries >= LEASE_SUSPECTED:
+                recovered["lease_expired_suspected"] += 1
         return recovered
 
     def finish(
@@ -401,8 +425,10 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
         earlier attempt staged, with that attempt's coverage, counts and gaps:
         `staged_attempt` (below `attempts`) marks them as from the earlier attempt.
         A counted failure that is the `MAX_FAILURES`-th becomes `failed`
-        (`retries_exhausted`). A job that ends `failed` or `unsupported` drops its
-        checkpoints (WP-PDI-20b): no later pass resumes it.
+        (`retries_exhausted`). A job that ends `failed` or `unsupported` by a
+        refusal of its bytes drops its checkpoints (WP-PDI-20b): no later pass
+        resumes it. One that ran out of retries keeps them (WP-PDI-20d corrective
+        2): settled pages are never discarded for a failure.
         """
         context = capture_context(principal_id)
         row = self._connection.execute(
@@ -423,6 +449,7 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
             "reason": reason,
             "attempts": attempt,
             "failures": failures,
+            "lease_expiries": 0,  # finished: no lease ran out
             "next_attempt_at": retry_at,
             "lease_until": None,
             "claimed_from": None,
@@ -470,7 +497,11 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                 self._connection.execute(passages.insert(), list(batch))
             values.update(
                 coverage=staged.coverage,
-                passages=len(staged.passages),
+                # Held pages' placeholders are staged as markers, never content
+                # (corrective 4): a job of placeholders alone has no passages.
+                passages=sum(
+                    1 for p in staged.passages if p.extraction_method != PAGE_PENDING_METHOD
+                ),
                 chars=staged.chars,
                 truncated=staged.truncated,
                 gaps=list(staged.gaps),
@@ -487,7 +518,7 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                 gaps=list(result.gaps) if result is not None else [],
             )
         self._connection.execute(update(jobs).where(self._job(principal_id, key)).values(values))
-        if status.value in _TERMINAL:
+        if status.value in _TERMINAL and reason != "retries_exhausted":
             # Never resumed: a later version or extractor is another job.
             self.drop_checkpoints(principal_id, key)
         self._connection.execute(
@@ -608,7 +639,10 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
     ) -> list[dict[str, object]]:  # used by tests and WP-PDI-12
         rows = self._connection.execute(
             select(passages)
-            .where(self._passages_of(principal_id, key))
+            .where(
+                self._passages_of(principal_id, key),
+                passages.c.extraction_method != PAGE_PENDING_METHOD,
+            )
             .order_by(passages.c.ordinal)
         ).all()
         return [dict(row._mapping) for row in rows]
@@ -669,13 +703,17 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
         now: datetime,
         *,
         lease_until: datetime,
+        progressed: bool = True,
     ) -> bool:
         """Persist one settled range while this attempt holds the job.
 
         The attempt is named by its lease (`start` set `lease_until`, distinct per
         pass). `False` (nothing written) when the job is no longer `extracting` or
         is held under another lease: its lease was recovered and another attempt
-        owns it, so a stale writer never adds a range.
+        owns it, so a stale writer never adds a range. A row that records progress
+        (`progressed`: settled pages or more reads, not only a held page's retry
+        state) resets the job's counted failures (WP-PDI-20d corrective 2): its
+        content is readable, so earlier crashes never add up to `failed`.
         """
         held = self._connection.execute(
             select(jobs.c.status)
@@ -726,6 +764,14 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                 },
             )
         )
+        if progressed:
+            # Progress resets the counted failures, never the lease expiries
+            # (corrective 4): a document that reads a page and then kills the pass
+            # process each time must still be backed off and scheduled last; only
+            # a finished attempt (`finish`) resets them.
+            self._connection.execute(
+                update(jobs).where(self._job(principal_id, key)).values(failures=0)
+            )
         return True
 
     def drop_checkpoints(self, principal_id: str, key: JobKey) -> int:
@@ -830,6 +876,8 @@ def resumable_documents(
         )
     ).all()
     ranges: dict[JobKey, list[tuple[int, int]]] = defaultdict(list)
+    held: dict[JobKey, list[int]] = defaultdict(list)
+    memory: dict[JobKey, list[int]] = defaultdict(list)
     totals: dict[JobKey, int] = {}
     for row in connection.execute(
         select(
@@ -840,19 +888,57 @@ def resumable_documents(
             checkpoints.c.first_page,
             checkpoints.c.last_page,
             checkpoints.c.total_pages,
+            # A page read in part is not a settled range (WP-PDI-20d, `progress_checkpoint`),
+            # nor is a range holding a legacy gap a later pass reads again
+            # (`holds_legacy_ocr_failure`); both still carry the page count.
+            func.coalesce(
+                func.jsonb_extract_path_text(checkpoints.c.units, "0", "0") == PROGRESS_LOCATOR,
+                False,
+            ).label("in_part"),
+            cast(checkpoints.c.gaps, Text).op("~")(LEGACY_GAP_PATTERN).label("legacy"),
+            # A page held for a later attempt (corrective 2): its progress JSON names
+            # why (`held`); the settled chain steps over it. Parsed only for a
+            # progress row (`CASE` evaluates the chosen branch alone): a settled
+            # range's first unit is page text, not JSON.
+            case(
+                (
+                    func.jsonb_extract_path_text(checkpoints.c.units, "0", "0") == PROGRESS_LOCATOR,
+                    cast(func.jsonb_extract_path_text(checkpoints.c.units, "0", "1"), JSONB)
+                    .op("->>")("held")
+                    .is_not(None),
+                ),
+                else_=False,
+            ).label("held"),
+            # Why it is held (`HELD_MEMORY` is shown on its own, corrective 4).
+            case(
+                (
+                    func.jsonb_extract_path_text(checkpoints.c.units, "0", "0") == PROGRESS_LOCATOR,
+                    cast(func.jsonb_extract_path_text(checkpoints.c.units, "0", "1"), JSONB).op(
+                        "->>"
+                    )("held"),
+                ),
+                else_=None,
+            ).label("held_why"),
         )
         .select_from(checkpoints.join(jobs, current))
         .where(job_scope)
         .order_by(checkpoints.c.first_page)
     ):
         key = _key_of(row)
-        ranges[key].append((row.first_page, row.last_page))
         totals[key] = row.total_pages
+        if not row.in_part and not row.legacy:
+            ranges[key].append((row.first_page, row.last_page))
+        elif row.in_part and row.held:
+            held[key].append(row.first_page)
+            if row.held_why == HELD_MEMORY:
+                memory[key].append(row.first_page)
     return [
         ResumableDocument(
             gaps=tuple(str(gap) for gap in row.gaps or ()),
             ranges=tuple(ranges.get(_key_of(row), ())),
             total_pages=totals.get(_key_of(row)),
+            held=tuple(held.get(_key_of(row), ())),
+            held_memory=tuple(memory.get(_key_of(row), ())),
         )
         for row in rows
     ]

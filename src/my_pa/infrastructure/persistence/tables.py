@@ -28351,6 +28351,9 @@ project_document_extraction_jobs = Table(
     Column("staged_at", DateTime(timezone=True)),
     Column("claimed_from", Text),
     Column("staged_attempt", Integer),
+    #: WP-PDI-20d corrective 3 (revision 20899a0c4773): lease expiries in a row,
+    #: reset only when an attempt finishes (corrective 4); never a failure.
+    Column("lease_expiries", Integer, nullable=False, server_default="0"),
     PrimaryKeyConstraint(*_EXTRACTION_JOB_KEY, name="project_document_extraction_jobs_pkey"),
     _is_identifier("principal_id", IdKind.PRINCIPAL),
 )

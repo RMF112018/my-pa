@@ -53,6 +53,7 @@ from my_pa.infrastructure.persistence.tables import (
     project_document_classification_values,
     project_document_enrichment_rows,
     project_document_extraction_jobs,
+    project_document_extraction_passages,
     project_document_mirror_bindings,
 )
 from tests.database.test_project_document_extraction import XWorld
@@ -231,6 +232,41 @@ def test_the_report_is_classified_from_its_staged_text_with_located_evidence(
             assert ref["quote"]
     # Every value carries its provenance; nothing is a model value with the model off.
     assert all(v["method"] != "local_model" for v in cworld.values())
+
+
+def test_a_held_pages_placeholder_is_never_read_as_text_to_classify(cworld: CWorld) -> None:
+    """WP-PDI-20d corrective 4: a `page_pending` placeholder is a marker, not text."""
+    passages = project_document_extraction_passages
+    with cworld.engine.begin() as connection:
+        last = connection.execute(
+            select(passages)
+            .where(passages.c.extractor_id == "pdf")
+            .order_by(passages.c.ordinal.desc())
+            .limit(1)
+        ).one()
+        marker = "[page 999: not yet extracted]"
+        connection.execute(
+            passages.insert().values(
+                {
+                    **last._mapping,
+                    "ordinal": last.ordinal + 1,
+                    "locator": "page 999",
+                    "text": marker,
+                    "char_count": len(marker),
+                    "char_start": 0,
+                    "extraction_method": "page_pending",
+                    "coverage": "partial",
+                    "truncated": False,
+                    "ocr_confidence": None,
+                }
+            )
+        )
+    key = (last.project_id, last.sha256, last.extractor_id, last.extractor_version)
+    with classification_sessions(cworld.engine)() as store:
+        read = store.passages(PRINCIPAL, key, 10_000_000)
+    assert read, "the job's real passages are read"
+    assert all(p.locator != "page 999" for p in read)
+    assert all("not yet extracted" not in p.text for p in read)
 
 
 def test_unchanged_bytes_are_classified_once(cworld: CWorld) -> None:

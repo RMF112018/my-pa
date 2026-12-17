@@ -53,7 +53,11 @@ from my_pa.bootstrap.settings import Settings, load_settings
 from my_pa.domain.common.time import utc_now
 from my_pa.domain.project_documents.extraction import ExtractionLimits
 from my_pa.infrastructure.database.engine import create_database_engine
-from my_pa.infrastructure.document_extraction.isolated import ChildLimits, IsolatedExtractors
+from my_pa.infrastructure.document_extraction.isolated import (
+    CHILD_STALL_MARGIN_SECONDS,
+    ChildLimits,
+    IsolatedExtractors,
+)
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
 from my_pa.infrastructure.document_extraction.tesseract import TesseractOcr
 from my_pa.infrastructure.jobs.cycle_scheduler import advisory_lock_key, single_flight
@@ -64,6 +68,7 @@ from my_pa.infrastructure.persistence.project_document_extraction import (
 __all__ = [
     "PDI_EXTRACTION_LOCK_KEY",
     "ExtractionStoreError",
+    "child_limits",
     "extraction_sessions",
     "extraction_settings",
     "main",
@@ -103,6 +108,7 @@ def extraction_settings(settings: Settings) -> ExtractionSettings:
         max_seconds=float(settings.pdi_extraction_max_seconds),
         max_file_bytes=settings.pdi_extraction_max_file_bytes,
         checkpoint_pages=settings.pdi_extraction_checkpoint_pages,
+        child_ceiling_seconds=child_limits(settings).ceiling,
         resumable_ocr_share=settings.pdi_extraction_resumable_ocr_share,
         limits=ExtractionLimits(
             max_document_pages=settings.pdi_extraction_max_document_pages,
@@ -130,10 +136,22 @@ def native_extractors(settings: Settings, scratch: ProtectedScratch) -> Isolated
         tesseract=settings.pdi_extraction_tesseract,
         ocr_timeout_seconds=timeout,
         scratch=scratch,
-        child=ChildLimits(
-            seconds=float(settings.pdi_extraction_document_seconds),
-            memory_bytes=settings.pdi_extraction_child_memory_mb * 1024 * 1024,
-        ),
+        child=child_limits(settings),
+    )
+
+
+def child_limits(settings: Settings) -> ChildLimits:
+    """The extraction child's bounds: its OCR window, memory, and watchdog (WP-PDI-20d B)."""
+    stall = float(settings.pdi_extraction_ocr_stall_seconds)
+    return ChildLimits(
+        seconds=float(settings.pdi_extraction_document_seconds),
+        memory_bytes=settings.pdi_extraction_child_memory_mb * 1024 * 1024,
+        stall_seconds=stall + CHILD_STALL_MARGIN_SECONDS,
+        work_stall_seconds=float(settings.pdi_extraction_work_stall_seconds),
+        ocr_stall_seconds=stall,
+        ocr_ceiling_seconds=float(settings.pdi_extraction_ocr_ceiling_seconds),
+        elevated_memory_bytes=settings.pdi_extraction_elevated_memory_mb * 1024 * 1024,
+        elevated_render_bytes=settings.pdi_extraction_elevated_render_mb * 1024 * 1024,
     )
 
 

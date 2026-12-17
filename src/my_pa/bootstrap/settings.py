@@ -137,6 +137,9 @@ DATABASE_URL_SCHEME: Final = "postgresql+psycopg"
 #: extraction bound moves, this moves with it, and the two cannot drift into
 #: disagreeing about what a readable document can be.
 MAX_FETCH_BYTES_CEILING: Final = MAX_EXTRACTED_CHARACTERS * 4
+#: The normal image decode budget in MiB (`image_raster.MAX_RENDER_BYTES`, pinned
+#: by a test): an elevated budget is none (`0`) or at least this.
+_NORMAL_RENDER_MB: Final = 1024
 
 
 class Environment(StrEnum):
@@ -1268,17 +1271,47 @@ class Settings(StrictModel):
     #: `MY_PA_PDI_EXTRACTION_OCR_TIMEOUT_SECONDS`: one page's OCR process timeout.
     pdi_extraction_ocr_timeout_seconds: int = Field(default=60, ge=5, le=600)
     #: `MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS`: one document's hard wall clock (its
-    #: child process is killed on expiry: `extraction_timeout`, a counted failure).
+    #: child process is killed on expiry: `extraction_timeout`, deferred and, since
+    #: WP-PDI-20d, never counted).
     #: Must exceed the OCR timeout plus `CHILD_MARGIN_SECONDS`: no OCR page starts
     #: later than that before the wall clock. WP-PDI-20: a page tiled into `n`
     #: recognitions starts only with `(n - 1)` more OCR timeouts to spare, so the
     #: default (480) fits the 7 tiles of the largest page at the default limits
     #: (6 x 60 s < 480 - 60 - 2); a page that could never fit is an
-    #: `ocr_time_limit` gap.
+    #: `ocr_time_limit` gap (until WP-PDI-20d: such a page now resumes across
+    #: children).
     pdi_extraction_document_seconds: int = Field(default=480, ge=5, le=3600)
+    #: `MY_PA_PDI_EXTRACTION_OCR_STALL_SECONDS` (WP-PDI-20d B): a recognition (in
+    #: libtesseract, progress-monitored) is stopped, split and retried only when it
+    #: has not advanced this long; the child is stopped when its heartbeats stop
+    #: this long plus `CHILD_STALL_MARGIN_SECONDS`. Must exceed the OCR timeout plus
+    #: `CHILD_MARGIN_SECONDS` (a command-line recognition does not beat).
+    pdi_extraction_ocr_stall_seconds: int = Field(default=120, ge=10, le=3600)
+    #: `MY_PA_PDI_EXTRACTION_OCR_CEILING_SECONDS` (WP-PDI-20d B): the most one
+    #: monitored recognition may take however it advances (a backstop); `0` keeps
+    #: the command line and its blanket OCR timeout. Each extraction lease covers
+    #: the document seconds plus this ceiling.
+    pdi_extraction_ocr_ceiling_seconds: int = Field(default=1800, ge=0, le=14_400)
+    #: `MY_PA_PDI_EXTRACTION_WORK_STALL_SECONDS` (WP-PDI-20d corrective): the child's
+    #: heartbeat stall window outside any recognition (a page's text, plan, render
+    #: or decode beat once per stage). Not below `OCR_STALL_SECONDS`; the default
+    #: is the old blanket document clock. A stop here is an uncounted deferral that
+    #: resumes from the page it stopped on.
+    pdi_extraction_work_stall_seconds: int = Field(default=480, ge=60, le=14_400)
     #: `MY_PA_PDI_EXTRACTION_CHILD_MEMORY_MB`: one document's child process address
     #: space (`RLIMIT_AS`; enforced on Linux).
     pdi_extraction_child_memory_mb: int = Field(default=2048, ge=256, le=65_536)
+    #: `MY_PA_PDI_EXTRACTION_ELEVATED_MEMORY_MB` (WP-PDI-20d corrective 3): the
+    #: `RLIMIT_AS` of a page's one-page retry after it crashed twice, before it may
+    #: be settled as `page_render_failed`; at least `CHILD_MEMORY_MB`, or `0` for
+    #: no address-space limit (the container's cgroup still bounds it). Corrective
+    #: 4: `0` by default; the cgroup is the real bound.
+    pdi_extraction_elevated_memory_mb: int = Field(default=0, ge=0, le=131_072)
+    #: `MY_PA_PDI_EXTRACTION_ELEVATED_RENDER_MB` (WP-PDI-20d corrective 5): the
+    #: image decode budget of an elevated retry, for a page held over the normal
+    #: budget (1024 MiB); `0` (the default) for none, the container's cgroup
+    #: bounding it; otherwise at least 1024.
+    pdi_extraction_elevated_render_mb: int = Field(default=0, ge=0, le=131_072)
     #: `MY_PA_PDI_EXTRACTION_OCR_DPI`: the PDF page rendering resolution for OCR.
     pdi_extraction_ocr_dpi: int = Field(default=200, ge=72, le=600)
     #: `MY_PA_PDI_EXTRACTION_MAX_PAGE_PIXELS` (WP-PDI-20): the most pixels one page
@@ -1974,6 +2007,33 @@ class Settings(StrictModel):
                 "MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS must exceed "
                 "MY_PA_PDI_EXTRACTION_OCR_TIMEOUT_SECONDS plus "
                 f"{CHILD_MARGIN_SECONDS:g} s (the last OCR page must end inside it)"
+            )
+        if (
+            self.pdi_extraction_ocr_stall_seconds
+            <= self.pdi_extraction_ocr_timeout_seconds + CHILD_MARGIN_SECONDS
+        ):
+            raise SettingsError(
+                "MY_PA_PDI_EXTRACTION_OCR_STALL_SECONDS must exceed "
+                "MY_PA_PDI_EXTRACTION_OCR_TIMEOUT_SECONDS plus "
+                f"{CHILD_MARGIN_SECONDS:g} s (a command-line recognition does not beat)"
+            )
+        if (
+            self.pdi_extraction_elevated_memory_mb
+            and self.pdi_extraction_elevated_memory_mb < self.pdi_extraction_child_memory_mb
+        ):
+            raise SettingsError(
+                "MY_PA_PDI_EXTRACTION_ELEVATED_MEMORY_MB must be 0 (no limit) or at least "
+                "MY_PA_PDI_EXTRACTION_CHILD_MEMORY_MB"
+            )
+        if 0 < self.pdi_extraction_elevated_render_mb < _NORMAL_RENDER_MB:
+            raise SettingsError(
+                "MY_PA_PDI_EXTRACTION_ELEVATED_RENDER_MB must be 0 (no cap) or at least "
+                f"{_NORMAL_RENDER_MB} (the normal image decode budget)"
+            )
+        if self.pdi_extraction_work_stall_seconds < self.pdi_extraction_ocr_stall_seconds:
+            raise SettingsError(
+                "MY_PA_PDI_EXTRACTION_WORK_STALL_SECONDS must not be below "
+                "MY_PA_PDI_EXTRACTION_OCR_STALL_SECONDS (a render may beat less often)"
             )
         try:
             parse_automated_senders(self.communications_automated_senders)

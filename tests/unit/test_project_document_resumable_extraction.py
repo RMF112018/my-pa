@@ -35,6 +35,7 @@ from my_pa.application.project_document_extraction import (
 from my_pa.domain.project_documents.extraction import (
     COVERAGE_COMPLETE,
     LEGACY_RESUMABLE,
+    MAX_FAILURES,
     Candidate,
     CheckpointSource,
     ExtractionLimits,
@@ -52,8 +53,11 @@ from my_pa.domain.project_documents.extraction import (
     Tile,
     Unit,
     assemble,
+    backoff,
     checkpoint_profile,
     contiguous,
+    holds_legacy_ocr_failure,
+    is_progress,
     merge_tiles,
     ocr_cost,
     ocr_plan,
@@ -63,6 +67,7 @@ from my_pa.domain.project_documents.extraction import (
     resumable_counts,
     schedule,
     settled_through,
+    split_progress,
     unsettled_pages,
 )
 from my_pa.infrastructure.document_extraction import images as images_module
@@ -482,10 +487,12 @@ class MemoryStore:
         recovered: Counter[str] = Counter()
         for row in self.rows.values():
             if row["status"] == "extracting" and row["lease_until"] < now:
+                # As the SQL store (corrective 2): never counted, never `failed`;
+                # backed off by its expiries in a row (corrective 3).
                 row.update(status="deferred", reason="lease_expired", lease_until=None)
-                row["failures"] += 1
                 row["attempts"] += 1
-                row["next_attempt_at"] = now + timedelta(minutes=15)
+                row["lease_expiries"] = row.get("lease_expiries", 0) + 1
+                row["next_attempt_at"] = backoff(row["lease_expiries"], now)
                 recovered["lease_lease_expired"] += 1
         return recovered
 
@@ -502,8 +509,14 @@ class MemoryStore:
                 row["next_attempt_at"],
                 row["attempts"],
                 row["failures"],
-                passages=len(row["passages"]),
+                # As the SQL store: a held page's placeholder is never a passage.
+                passages=sum(
+                    1 for loc, text in row["passages"] if text != f"[{loc}: not yet extracted]"
+                ),
+                staged_attempt=row.get("staged_attempt"),
                 inspected_units=row["inspected_units"],
+                gaps=tuple(row["gaps"]),
+                lease_expiries=row.get("lease_expiries", 0),
             )
             for key, row in self.rows.items()
         }
@@ -567,14 +580,18 @@ class MemoryStore:
             claimed_from=None,
         )
         row["attempts"] += 1
+        row["lease_expiries"] = 0
         row["failures"] += 1 if outcome.failure else 0
+        if outcome.failure and row["status"] == "deferred" and row["failures"] >= MAX_FAILURES:
+            row.update(status="failed", reason="retries_exhausted", next_attempt_at=None)
         if outcome.staged is not None and outcome.result is not None:
             row["passages"] = [(p.locator, p.text) for p in outcome.staged.passages]
             row["inspected_units"] = outcome.result.inspected_units
             row["gaps"] = list(outcome.staged.gaps)
             row["coverage"] = outcome.staged.coverage
+            row["staged_attempt"] = row["attempts"]
         self.inspected.setdefault(key, []).append(row["inspected_units"])
-        if row["status"] in ("failed", "unsupported"):
+        if row["status"] in ("failed", "unsupported") and row["reason"] != "retries_exhausted":
             self.saved.pop(key, None)
 
     def release(self, principal_id: str, keys: Sequence[JobKey], now: datetime) -> int:
@@ -605,11 +622,16 @@ class MemoryStore:
         now: datetime,
         *,
         lease_until: datetime,
+        progressed: bool = True,
     ) -> bool:
         row = self.rows[key]
         if row["status"] != "extracting" or row["lease_until"] != lease_until:
             return False
         self.saved.setdefault(key, {})[checkpoint.first_page] = (source, checkpoint)
+        if progressed:
+            # As the SQL store: progress resets counted failures, never the lease
+            # expiries (corrective 4: only a finish does).
+            row["failures"] = 0
         return True
 
     def drop_checkpoints(self, principal_id: str, key: JobKey) -> int:
@@ -646,7 +668,21 @@ class MemoryStore:
                 found.append(
                     ResumableDocument(
                         gaps=tuple(row["gaps"]),
-                        ranges=tuple((c.first_page, c.last_page) for c in held),
+                        ranges=tuple(
+                            (c.first_page, c.last_page)
+                            for c in held
+                            if not is_progress(c) and not holds_legacy_ocr_failure(c)
+                        ),
+                        held=tuple(
+                            page
+                            for page, progress in split_progress(held)[1].items()
+                            if progress.held is not None
+                        ),
+                        held_memory=tuple(
+                            page
+                            for page, progress in split_progress(held)[1].items()
+                            if progress.held == "held_memory"
+                        ),
                         total_pages=held[0].total_pages if held else None,
                     )
                 )
@@ -773,11 +809,11 @@ def test_a_crash_between_batches_resumes_after_the_last_checkpoint(passes: Passe
         def __getattr__(self, name: str) -> Any:  # noqa: ANN401
             return getattr(self.native, name)
 
-        def extract(self, *args: Any) -> Any:  # noqa: ANN401
+        def extract(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
             self.calls += 1
             if self.calls == 2:
                 raise _CrashError
-            return self.native.extract(*args)
+            return self.native.extract(*args, **kwargs)
 
     passes.wrap = Crashing
     with pytest.raises(_CrashError):
@@ -993,7 +1029,10 @@ def _tiled_window(
 def test_a_slow_tile_stops_the_window_before_the_child_clock_and_keeps_settled_pages(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Page 2's first tile takes 45 s: three more could not start in time, so it stops."""
+    """Page 2's first tile takes 45 s: its fourth could not start in time, so it stops.
+
+    Since WP-PDI-20d the three tiles read are kept (`progress`), never thrown away.
+    """
     result, ocr, allowance = _tiled_window(
         tmp_path,
         monkeypatch,
@@ -1001,51 +1040,56 @@ def test_a_slow_tile_stops_the_window_before_the_child_clock_and_keeps_settled_p
         TILED,
         hard_after=100,
     )
-    assert ocr.calls == 5  # page 1's four tiles, then page 2's first only
+    assert ocr.calls == 7  # page 1's four tiles, then page 2's first three (85 s, 95 s)
     assert (result.done_through, result.gaps, result.ocr_pages) == (1, (), 1)
     assert [unit.locator for unit in result.units] == ["page 1"]
-    assert allowance.used_ocr_pages == 4  # page 2's units are given back
+    assert result.progress is not None
+    assert (result.progress.page, result.progress.reads) == (2, 3)
+    assert len(result.progress.read) == 3 and len(result.progress.pending) == 1
+    assert allowance.used_ocr_pages == 8  # page 2 read in part: its units are spent
 
 
-def test_a_page_starts_only_with_time_for_all_its_tiles(
+def test_a_page_starts_while_one_recognition_fits_and_keeps_what_it_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """45 s of start window: page 1 (4 tiles, 3 x 10 s to spare) runs; page 2 does not.
+    """45 s of start window: page 1 runs; page 2 reads one tile (at 40 s) and is kept.
 
-    At 40 s one recognition could still start, but not all four of page 2's.
+    Before WP-PDI-20d page 2 started only with time for all four tiles; it now
+    resumes where it stopped, so one recognition that fits is never wasted.
     """
     result, ocr, _allowance = _tiled_window(
         tmp_path, monkeypatch, lambda clock: SlowOcr(clock, 10), TILED, hard_after=45
     )
-    assert ocr.calls == 4
+    assert ocr.calls == 5
     assert (result.done_through, result.gaps) == (1, ())
+    assert result.progress is not None and result.progress.reads == 1
 
 
-def test_a_page_that_never_fits_a_child_is_a_settled_gap(
+def test_a_page_longer_than_a_child_is_read_across_children_never_a_gap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    limits = replace(TILED, ocr_window_seconds=30)  # 3 x 10 s to spare is not < 30
+    """WP-PDI-20d corrective: no `ocr_time_limit` gap; the page goes on in the next child."""
+    limits = replace(TILED, ocr_window_seconds=30)  # four 10 s tiles do not fit one child
     result, ocr, _allowance = _tiled_window(
         tmp_path, monkeypatch, lambda clock: SlowOcr(clock, 10), limits, hard_after=30
     )
-    assert ocr.calls == 0
-    assert (result.done_through, result.gaps) == (3, ("pages 1-3: ocr_time_limit",))
-    assert (result.status, result.reason, result.retry) == (
-        JobStatus.PARTIAL,
-        "ocr_time_limit",
-        False,
-    )
+    assert (result.status, result.gaps, result.done_through) == (JobStatus.PARTIAL, (), 0)
+    # Three tiles start in this child; the fourth waits for the next.
+    assert result.progress is not None
+    assert (ocr.calls, result.progress.reads, len(result.progress.pending)) == (3, 3, 1)
 
 
-def test_a_page_costing_more_than_a_document_may_spend_is_a_settled_gap(
+def test_a_page_costing_more_than_a_document_may_spend_is_read_and_charged_the_cap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """WP-PDI-20d corrective: never an `ocr_tile_limit` gap; charged the cap (3 of 4)."""
     limits = replace(TILED, max_document_ocr_pages=3)  # four tiles a page
-    result, ocr, _allowance = _tiled_window(
+    result, ocr, allowance = _tiled_window(
         tmp_path, monkeypatch, lambda clock: SlowOcr(clock, 10), limits, hard_after=None
     )
-    assert ocr.calls == 0
-    assert (result.done_through, result.gaps) == (3, ("pages 1-3: ocr_tile_limit",))
+    assert ocr.calls == 12
+    assert (result.done_through, result.gaps, result.status) == (3, (), JobStatus.STAGED)
+    assert allowance.used_ocr_pages == 9
 
 
 def test_contiguity_is_one_definition_for_resume_and_assembly() -> None:
@@ -1077,15 +1121,26 @@ def test_a_stale_writer_cannot_add_a_checkpoint(passes: Passes) -> None:
 
 
 class FailingOcr(PageOcr):
-    """Fails the pages whose raster width is listed (a transient engine failure)."""
+    """Fails the pages whose raster width is listed, and every sub-tile of them.
 
-    def __init__(self, failing: set[int]) -> None:
+    Since WP-PDI-20d a failed page is re-read in sub-tiles (`raster`); those are
+    narrower than any page here (under `SUBTILE_WIDTH`), so they fail too. With
+    `code` a timeout (the default) the deepest regions are held and the page
+    deferred; with `ocr_output_too_large` (unreadable content) it is a settled
+    `ocr_region_failed` gap.
+    """
+
+    SUBTILE_WIDTH: Final = 700
+
+    def __init__(self, failing: set[int], code: str = "ocr_timeout") -> None:
         super().__init__()
         self.failing = failing
+        self.code = code
 
     def recognize(self, image: Path, *, page: int | None = None) -> OcrPage:
-        if _pgm_size(image)[0] in self.failing:
-            raise OcrFailedError("ocr_timeout")
+        width = _pgm_size(image)[0]
+        if width in self.failing or width < self.SUBTILE_WIDTH:
+            raise OcrFailedError(self.code)
         return super().recognize(image, page=page)
 
 
@@ -1125,7 +1180,7 @@ def test_a_kept_result_with_every_page_settled_is_parked(passes: Passes) -> None
     """
     key, legacy = _legacy(passes, 5, ["pages 6-7: pass_deadline"])
     widths = [int(width * 200 / 72) + 1 for width in WIDTHS[1:5]]
-    passes.ocr = FailingOcr({*widths, *(w - 1 for w in widths)})
+    passes.ocr = FailingOcr({*widths, *(w - 1 for w in widths)}, "ocr_output_too_large")
     counts = passes.run(max_seconds=100.0, checkpoint_pages=25)
     row = passes.store.rows[key]
     assert (counts["kept_more_complete_passages"], counts["kept_settled_parked"]) == (1, 1)
@@ -1218,7 +1273,9 @@ def test_no_tile_starts_after_the_pass_deadline(
     assert ocr.calls == 2
     assert ocr.clock.now - (started[0] + 15) <= TILED.ocr_seconds
     assert (result.done_through, result.gaps, result.units) == (0, (), ())
-    assert allowance.used_ocr_pages == 0
+    # The two tiles read are kept for the next pass, and their units are spent.
+    assert result.progress is not None and result.progress.reads == 2
+    assert allowance.used_ocr_pages == 4
 
 
 def test_the_child_measures_its_deadlines_from_the_parents_spawn() -> None:
@@ -1233,23 +1290,24 @@ def test_the_child_measures_its_deadlines_from_the_parents_spawn() -> None:
     assert deadlines({"seconds_left": None}, 0, 7.0) == (None, None)
 
 
-def test_a_page_no_pass_share_could_afford_is_a_settled_gap(passes: Passes) -> None:
+def test_a_page_no_pass_share_could_afford_is_read_at_the_cap_over_passes(
+    passes: Passes,
+) -> None:
     """Five OCR units a pass: a resumable document's share is at most 3, a page costs 4.
 
-    Every page is an `ocr_tile_limit` gap at once (no OCR), never a page that
-    waits for a share no pass can give.
+    WP-PDI-20d corrective: never an `ocr_tile_limit` gap. Each page is charged
+    the most a document may spend (3) and every page is read, a page a pass.
     """
     key = passes.add("A/scan.pdf", scanned_pdf(WIDTHS))
     limits = replace(TILED, ocr_seconds=0, ocr_window_seconds=0)
-    passes.run(max_ocr_pages=5, max_seconds=100.0, limits=limits)
+    for _ in range(12):
+        passes.run(max_ocr_pages=5, max_seconds=100.0, limits=limits)
+        if passes.store.rows[key]["status"] == "staged":
+            break
+        passes.now += timedelta(hours=1)
     row = passes.store.rows[key]
-    assert (row["status"], row["reason"], row["next_attempt_at"]) == (
-        "partial",
-        "ocr_tile_limit",
-        None,
-    )
-    assert row["gaps"] == ["pages 1-7: ocr_tile_limit"]
-    assert passes.ocr.calls == []
+    assert (row["status"], row["gaps"]) == ("staged", [])
+    assert len(passes.ocr.calls) == 4 * len(WIDTHS)
 
 
 # --- WP-PDI-20b: legacy page_too_large images and the status counts ----------------------
@@ -1365,7 +1423,7 @@ def test_status_counts_documents_mid_resume_and_legacy_partials(passes: Passes) 
         [
             ("image_too_large", ["pages 1: image_too_large"]),
             ("pass_deadline", ["pages 4-9: pass_deadline"]),
-            ("ocr_failed", ["pages 2: ocr_failed"]),  # settled: not counted
+            ("ocr_region_failed", ["pages 2: ocr_region_failed"]),  # settled: not counted
         ]
     ):
         legacy: JobKey = (PROJECT, f"{number:064x}", "pdf", "pdi-pdf-v1")
@@ -1386,6 +1444,7 @@ def test_the_pending_pages_of_a_resumable_document() -> None:
     assert resumable_counts([held, capped, ResumableDocument(())]) == {
         "resumable_documents": 3,
         "pending_pages": 120,
+        "held_memory_pages": 0,
     }
 
 
@@ -1393,6 +1452,7 @@ def test_checkpoints_written_before_images_were_scaled_down_are_discarded() -> N
     """WP-PDI-20b changed the units of images over the page cap: their profile moved on.
 
     A PDF's units did not change: its profile, and so its checkpoints, are kept.
+    WP-PDI-20d moves neither (only `ocr_failed` checkpoints are read again).
     """
     fields = (
         "min_page_text_chars",

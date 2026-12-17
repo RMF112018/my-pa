@@ -396,10 +396,12 @@ def test_an_ocr_engine_installed_later_picks_up_the_deferred_image(xworld: XWorl
     assert xworld.passages("image") == [("image", "ocr_tesseract", "SCANNED SYNTHETIC TEXT")]
 
 
-def test_a_crashed_extraction_is_recovered_and_retries_are_bounded(xworld: XWorld) -> None:
+def test_a_crashed_extraction_is_recovered_and_never_counted(xworld: XWorld) -> None:
+    """WP-PDI-20d corrective 2: a lease that ran out (a restart, a deploy, the pass
+    process killed) is infrastructure: deferred however often, never `failed`."""
     xworld.run()
     key = project_document_extraction_jobs.c.extractor_id == "xlsx"
-    for attempt in range(1, domain.MAX_FAILURES + 1):
+    for _attempt in range(1, domain.MAX_FAILURES + 2):
         with xworld.engine.begin() as connection:
             connection.execute(
                 update(project_document_extraction_jobs)
@@ -411,19 +413,21 @@ def test_a_crashed_extraction_is_recovered_and_retries_are_bounded(xworld: XWorl
                 )
             )
         counts = xworld.run(max_files=1)
-        assert sum(v for k, v in counts.items() if k.startswith("lease_")) == 1
+        assert counts.get("lease_lease_expired") == 1
         status, reason, _ = xworld.jobs()[(_sha(SHEET), "xlsx")]
-        if attempt < domain.MAX_FAILURES:
-            assert (status, reason) == ("deferred", "lease_expired")
-        else:
-            assert (status, reason) == ("failed", "retries_exhausted")
+        assert (status, reason) == ("deferred", "lease_expired")
     with xworld.engine.connect() as connection:
         reasons = connection.execute(
             select(project_document_extraction_attempts.c.reason).where(
                 project_document_extraction_attempts.c.extractor_id == "xlsx"
             )
         ).scalars()
-        assert sorted(r or "" for r in reasons).count("lease_expired") == domain.MAX_FAILURES - 1
+        assert sorted(r or "" for r in reasons).count("lease_expired") == domain.MAX_FAILURES + 1
+    with xworld.engine.connect() as connection:
+        failures = connection.execute(
+            select(project_document_extraction_jobs.c.failures).where(key)
+        ).scalar_one()
+    assert failures == 0
 
 
 def test_an_operator_pass_refuses_while_the_step_holds_the_lock(xworld: XWorld) -> None:
@@ -504,9 +508,9 @@ class _Failing:
     def __getattr__(self, name: str) -> Any:  # noqa: ANN401
         return getattr(self._native, name)
 
-    def extract(self, path: Path, extractor_id: str, *args: Any) -> Any:  # noqa: ANN401
+    def extract(self, path: Path, extractor_id: str, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         if extractor_id != "xlsx":
-            return self._native.extract(path, extractor_id, *args)
+            return self._native.extract(path, extractor_id, *args, **kwargs)
         self.calls += 1
         if self._outcome is None:
             raise RuntimeError("synthetic extractor crash")
@@ -531,7 +535,7 @@ def _job(xworld: XWorld, extractor: str) -> Any:  # noqa: ANN401
         ).one()
 
 
-@pytest.mark.parametrize("outcome", [None, "extraction_timeout", "resource_limit"])
+@pytest.mark.parametrize("outcome", [None, "extractor_error"])
 def test_a_failure_after_start_is_counted_then_failed(xworld: XWorld, outcome: str | None) -> None:
     xworld.wrap = lambda native: _Failing(native, outcome)
     expected = outcome or "extractor_error"
@@ -548,6 +552,19 @@ def test_a_failure_after_start_is_counted_then_failed(xworld: XWorld, outcome: s
             assert (row.status, row.reason) == ("failed", "retries_exhausted")
     xworld.run()
     assert _job(xworld, "xlsx").attempts == domain.MAX_FAILURES
+
+
+@pytest.mark.parametrize("outcome", ["extraction_timeout", "extraction_stalled", "resource_limit"])
+def test_a_limit_after_start_only_defers_and_never_fails(xworld: XWorld, outcome: str) -> None:
+    """WP-PDI-20d corrective: a limit is never a counted failure, so it can never make a
+    job `failed` (`retries_exhausted`) and drop its checkpoints."""
+    xworld.wrap = lambda native: _Failing(native, outcome)
+    for attempt in range(1, domain.MAX_FAILURES + 3):
+        xworld.run()
+        row = _job(xworld, "xlsx")
+        assert (row.status, row.reason, row.failures) == ("deferred", outcome, 0)
+        assert row.attempts == attempt and row.next_attempt_at > xworld.world.clock.now
+        _due_now(xworld, "xlsx")
 
 
 @pytest.mark.parametrize("where", ["stage", "finish"])

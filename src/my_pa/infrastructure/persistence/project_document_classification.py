@@ -67,6 +67,7 @@ from my_pa.domain.project_documents.classification import (
 )
 from my_pa.domain.project_documents.extraction import (
     EXTRACTORS,
+    PAGE_PENDING_METHOD,
     JobKey,
     ObservedFile,
     select_extractor,
@@ -254,6 +255,9 @@ class SqlProjectDocumentClassificationStore(SqlProjectDocumentStore):
                 passages.c.sha256 == sha,
                 passages.c.extractor_id == extractor,
                 passages.c.extractor_version == version,
+                # A held page's placeholder is a marker, never text to classify
+                # (WP-PDI-20d corrective 4).
+                passages.c.extraction_method != PAGE_PENDING_METHOD,
             )
             .subquery("scanned")
         )

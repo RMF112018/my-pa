@@ -19,14 +19,28 @@ extractor works the window's pages strictly in order and reports the last one
 settled (`done_through`): it never waits on the pass budget (it takes what is
 left) and stops, rather than recording a gap, at the pass deadline, at the end
 of the OCR allowance, or (`ocr_engine_unavailable`) at a page that needs an
-absent engine. Only settled gaps (`ocr_failed`) are reported for a window; the
-application checkpoints the settled range and resumes after it.
+absent engine. Only settled gaps (`ocr_region_failed`, `page_render_failed`,
+...) are reported for a window; the application checkpoints the settled range
+and resumes after it.
+
+WP-PDI-20d. A page whose recognition (whole or a tile) fails is re-read in
+sub-tiles (`raster` module docstring); a region that still fails leaves the
+rest of the page's text kept and a settled `ocr_region_failed` gap, and a page
+pdfium cannot render or plan a settled `page_render_failed` gap. Neither is
+`ocr_failed` any more. What recovery did is reported in `ocr_events`.
+
+WP-PDI-20d corrective 5: a page no tile grid fits (`plan_tiles` already tries
+strips along the long axis: one column, or one row, of up to `MAX_TILES`; an
+extreme aspect ratio can need more) is planned again at a reduced scale, down
+to `MIN_LEGIBLE_DPI` (`page_plan_reduced_scale`); a page no plan fits even then
+is held (`held_plan`, a visible gap), never settled.
 """
 
 from __future__ import annotations
 
 import math
 import time
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Final
@@ -36,26 +50,30 @@ import pypdfium2.raw as pdfium_c  # type: ignore[import-untyped]
 
 from my_pa.domain.project_documents.extraction import (
     EXTRACTORS,
+    HELD_PLAN,
     OCR_METHOD,
-    OCR_TILE_LIMIT,
-    OCR_TIME_LIMIT,
+    OCR_REGION_FAILED,
+    PAGE_RENDER_FAILED,
     BudgetWaitError,
     ExtractionLimits,
     ExtractionResult,
     JobStatus,
     OcrEngine,
-    OcrPage,
+    PageProgress,
     PassAllowance,
     Tile,
     UnitCollector,
     ocr_cost,
-    ocr_fits_child,
     ocr_plan,
     page_ranges,
     partial_reason,
 )
+from my_pa.infrastructure.document_extraction import heartbeat
 from my_pa.infrastructure.document_extraction.raster import (
+    PageRecovery,
     PageUnfinishedError,
+    RasterText,
+    page_recovery,
     pgm,
     recognition_gate,
     recognize_raster,
@@ -64,7 +82,14 @@ from my_pa.infrastructure.document_extraction.raster import (
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
 from my_pa.infrastructure.document_extraction.tesseract import OcrFailedError
 
-__all__ = ["ENGINE_VERSION", "extract_pdf", "has_pdf_magic", "page_plan", "render_pgm"]
+__all__ = [
+    "ENGINE_VERSION",
+    "MIN_LEGIBLE_DPI",
+    "extract_pdf",
+    "has_pdf_magic",
+    "page_plan",
+    "render_pgm",
+]
 
 ENGINE_VERSION: Final = (
     f"pypdfium2 {pdfium.version.PYPDFIUM_INFO}; pdfium {pdfium.version.PDFIUM_INFO}"
@@ -72,6 +97,11 @@ ENGINE_VERSION: Final = (
 _ENCRYPTED: Final = frozenset({pdfium_c.FPDF_ERR_PASSWORD, pdfium_c.FPDF_ERR_SECURITY})
 _PRIMER: Final = b"%PDF-"
 _METHOD: Final = EXTRACTORS["pdf"].method
+#: Tesseract's least credible resolution (`kMinCredibleResolution`, 70 dpi): a page
+#: is never planned for OCR below it (corrective 5).
+MIN_LEGIBLE_DPI: Final = 70
+#: Each step of a reduced-scale plan (corrective 5).
+_REDUCE_STEP: Final = 0.9
 
 
 def has_pdf_magic(path: Path) -> bool:
@@ -101,15 +131,23 @@ def _page_text(document: Any, index: int) -> str:  # noqa: ANN401 - a pdfium doc
         page.close()
 
 
+class _UnplannedError(ValueError):
+    """No OCR plan fits the page, even at `MIN_LEGIBLE_DPI`: held (`held_plan`)."""
+
+
 def page_plan(
     document: Any,  # noqa: ANN401 - a pdfium document
     index: int,
     limits: ExtractionLimits,
+    events: Counter[str] | None = None,
 ) -> tuple[float, tuple[Tile, ...]]:
     """`(scale, tiles)` for OCR of page `index`: `()` tiles means whole (`ocr_plan`).
 
     At `ocr_dpi` when the page fits `max_page_pixels`, else scaled down to it (a
-    PDF page is never refused for its size).
+    PDF page is never refused for its size). Corrective 5: when no grid fits
+    (`ocr_plan` is `None`), the scale is reduced step by step, never below
+    `MIN_LEGIBLE_DPI` (`page_plan_reduced_scale` in `events`); then
+    `_UnplannedError` (the page is held, never settled).
     """
     page = document[index]
     try:
@@ -121,11 +159,17 @@ def page_plan(
     scale = limits.ocr_dpi / 72.0
     if width * height * scale * scale > limits.max_page_pixels:
         scale = math.sqrt(limits.max_page_pixels / (width * height)) * 0.999
-    columns, rows = math.ceil(width * scale), math.ceil(height * scale)
-    tiles = ocr_plan(columns, rows, limits)
-    if tiles is None:
-        raise ValueError("page_too_large")
-    return scale, tiles
+    floor = MIN_LEGIBLE_DPI / 72.0
+    while True:
+        columns, rows = math.ceil(width * scale), math.ceil(height * scale)
+        tiles = ocr_plan(columns, rows, limits)
+        if tiles is not None:
+            return scale, tiles
+        if scale <= floor:
+            raise _UnplannedError
+        scale = max(floor, scale * _REDUCE_STEP)
+        if events is not None:
+            events["page_plan_reduced_scale"] += 1
 
 
 def render_pgm(document: Any, index: int, limits: ExtractionLimits) -> bytes:  # noqa: ANN401
@@ -138,9 +182,12 @@ def render_pgm(document: Any, index: int, limits: ExtractionLimits) -> bytes:  #
         scale = limits.ocr_dpi / 72.0
         if width * height * scale * scale > limits.max_ocr_pixels:
             scale = math.sqrt(limits.max_ocr_pixels / (width * height))
+        heartbeat.beat()
         columns, rows, pixels = render_gray(page, scale)
     finally:
         page.close()
+        heartbeat.beat()
+    heartbeat.measure()  # the render's peak, journalled (corrective 4)
     return pgm(columns, rows, pixels)
 
 
@@ -153,19 +200,57 @@ def _recognize_page(
     ocr: OcrEngine,
     scratch: ProtectedScratch,
     may_start: Callable[[int], bool] | None = None,
-) -> OcrPage:
+    recovery: PageRecovery | None = None,
+    progress: PageProgress | None = None,
+) -> RasterText:
+    """Page `index` rendered and recognised; `_RenderError` when pdfium cannot render or plan.
+
+    Only the render and its plan raise `_RenderError` (a settled
+    `page_render_failed`); a failure of the recognition is never counted as one.
+    """
     page = document[index]
+    heartbeat.beat()  # a render beats before and after (`heartbeat.WORK`)
     try:
         columns, rows, pixels = render_gray(page, scale)
+    except (ValueError, pdfium.PdfiumError):
+        raise _RenderError from None
     finally:
         page.close()
+        heartbeat.beat()
+    heartbeat.measure()  # the render's peak, journalled (corrective 4)
     if tiles:
         # Re-planned on the rendered size (pdfium rounds); same grid in practice.
         planned = ocr_plan(columns, rows, limits)
         if planned is None:
-            raise ValueError("page_too_large")
+            raise _UnplannedError  # held, never settled (corrective 5)
         tiles = planned or tiles
-    return recognize_raster(columns, rows, pixels, tiles, ocr, scratch, may_start)
+    return recognize_raster(
+        columns,
+        rows,
+        pixels,
+        tiles,
+        ocr,
+        scratch,
+        may_start,
+        recovery=recovery,
+        overlap=limits.ocr_tile_overlap,
+        progress=progress,
+        page=index + 1,
+    )
+
+
+class _RenderError(Exception):
+    """pdfium could not render a page, or its render could not be planned for OCR."""
+
+
+def _progress_of(progress: PageProgress | None, number: int) -> PageProgress:
+    """The page's progress so far when it is the one resumed, else a fresh page."""
+    return progress if progress is not None and progress.page == number else PageProgress(number)
+
+
+def _recovery(limits: ExtractionLimits, allowance: PassAllowance) -> PageRecovery:
+    """A page attempt's sub-tile recovery (`raster.page_recovery`), charged to `allowance`."""
+    return page_recovery(limits, allowance.spend_ocr)
 
 
 def extract_pdf(
@@ -177,6 +262,7 @@ def extract_pdf(
     deadline: float | None = None,
     window: tuple[int, int] | None = None,
     hard_deadline: float | None = None,
+    progress: PageProgress | None = None,
 ) -> ExtractionResult:
     """One captured PDF (module docstring); `deadline` is the pass's, in `time.monotonic`.
 
@@ -198,11 +284,21 @@ def extract_pdf(
             return ExtractionResult(JobStatus.UNSUPPORTED, "encrypted")
         if window is not None:
             return _extract_window(
-                document, window, limits, allowance, ocr, scratch, deadline, hard_deadline
+                document,
+                window,
+                limits,
+                allowance,
+                ocr,
+                scratch,
+                deadline,
+                hard_deadline,
+                progress,
             )
         return _extract_whole(document, limits, allowance, ocr, scratch, deadline)
     finally:
-        document.close()
+        # In a child, closed only after its result is written (`heartbeat.release`):
+        # an abort in `FPDF_CloseDocument` must not strike the last page read.
+        heartbeat.release(document.close)
 
 
 def _visible(text: str) -> int:
@@ -235,10 +331,20 @@ def _extract_whole(
     if granted < total:
         gaps.append(f"pages {page_ranges(range(granted + 1, total + 1))}: page_limit")
     ocr_done, retry, reason = 0, False, None
+    events: Counter[str] = Counter()
     if needs_ocr and not collector.full:
         try:
             ocr_done, retry, reason = _ocr_pages(
-                document, needs_ocr, limits, allowance, ocr, scratch, collector, gaps, deadline
+                document,
+                needs_ocr,
+                limits,
+                allowance,
+                ocr,
+                scratch,
+                collector,
+                gaps,
+                deadline,
+                events,
             )
         except BudgetWaitError:
             # The text pages are not spent: the whole document waits for a later pass.
@@ -258,6 +364,7 @@ def _extract_whole(
         pages=granted,
         ocr_pages=ocr_done,
         retry=retry,
+        ocr_events=tuple(sorted(events.items())),
     )
 
 
@@ -271,6 +378,7 @@ def _ocr_pages(
     collector: UnitCollector,
     gaps: list[str],
     deadline: float | None = None,
+    events: Counter[str] | None = None,
 ) -> tuple[int, bool, str | None]:
     """OCR the pages without a text layer; `(pages recognised, retry, reason)`.
 
@@ -296,8 +404,11 @@ def _ocr_pages(
         gaps.append(f"pages {page_ranges(numbers[count:])}: ocr_page_limit")
     done = 0
     used = 0
+    unrendered: list[int] = []
     failed: list[int] = []
     late: list[int] = []
+    absent: list[int] = []
+    counts: Counter[str] = Counter() if events is None else events
     for position, index in enumerate(pages[:count]):
         if deadline is not None and time.monotonic() >= deadline:
             late = [page + 1 for page in pages[position:count]]
@@ -305,23 +416,42 @@ def _ocr_pages(
         plan = plans[position]
         used += costs[position]
         if plan is None:
-            failed.append(index + 1)
+            unrendered.append(index + 1)
             continue
+        recovery = _recovery(limits, allowance)
         try:
-            result = _recognize_page(document, index, *plan, limits, ocr, scratch)
-        except (ValueError, pdfium.PdfiumError, OcrFailedError):
+            read = _recognize_page(document, index, *plan, limits, ocr, scratch, None, recovery)
+        except (_RenderError, _UnplannedError):  # whole-document reads (no window) only
+            unrendered.append(index + 1)
+            continue
+        except (OcrFailedError, PageUnfinishedError):
+            # The engine went away (`ocr_engine_unavailable`), or regions are held
+            # for a retry (`ocr_regions_deferred`): the page is read again later.
+            absent = [page + 1 for page in pages[position:count]]
+            used -= costs[position]
+            break
+        finally:
+            counts.update(recovery.events)
+        if not read.page.text.strip() and read.lost_pixels:
             failed.append(index + 1)
             continue
-        done += 1
-        if not collector.add(f"page {index + 1}", result.text, OCR_METHOD, result.confidence):
+        if not collector.add(f"page {index + 1}", read.page.text, OCR_METHOD, read.page.confidence):
             break
+        done += 1
+        if read.lost_pixels:
+            failed.append(index + 1)
     allowance.refund_ocr_pages(units - used)
+    if unrendered:
+        gaps.append(f"pages {page_ranges(unrendered)}: {PAGE_RENDER_FAILED}")
     if failed:
-        gaps.append(f"pages {page_ranges(failed)}: ocr_failed")
+        gaps.append(f"pages {page_ranges(sorted(failed))}: {OCR_REGION_FAILED}")
     if late:
         # Out of pass time: the rest is a retryable gap, picked up by a later pass.
         gaps.append(f"pages {page_ranges(late)}: pass_deadline")
         return done, True, "pass_deadline"
+    if absent:
+        gaps.append(f"pages {page_ranges(absent)}: ocr_engine_unavailable")
+        return done, True, "ocr_engine_unavailable"
     return done, False, None
 
 
@@ -334,6 +464,7 @@ def _extract_window(
     scratch: ProtectedScratch,
     deadline: float | None,
     hard_deadline: float | None = None,
+    progress: PageProgress | None = None,
 ) -> ExtractionResult:
     """Pages `window` in order, stopping (never a gap) where a later pass must go on.
 
@@ -344,24 +475,30 @@ def _extract_window(
     most one OCR timeout) and while all those left could still start before the
     child's `hard_deadline` (`ocr_may_start`), so a slow tile stops the window
     before the pass runs long or the child is killed; its settled pages are kept.
-    A page that could never fit a child (`ocr_fits_child`) or costs more OCR
-    than a document may spend in a pass is a settled gap, never retried for ever.
+    WP-PDI-20d corrective: no page is a limit gap any more. A page of more
+    recognitions than one child can run is read across children (its progress
+    resumed); one costing more OCR than a document may spend in a pass is
+    charged that most (`max_document_ocr_pages`) and paced by the gate.
     """
     total = len(document)
+    heartbeat.total(total, allowance)
     first = max(1, window[0])
     last = min(window[1], total, limits.max_document_pages)
     granted = allowance.grant_pages_upto(max(0, last - first + 1))
     last = first + granted - 1
     collector = UnitCollector(limits)
+    unrendered: list[int] = []
     failed: list[int] = []
-    slow: list[int] = []
-    costly: list[int] = []
+    events: Counter[str] = Counter()
     inspected = ocr_done = 0
     done = first - 1
     stopped: str | None = None
+    unfinished_page: PageProgress | None = None
     for number in range(first, last + 1):
         index = number - 1
+        heartbeat.stage(number)
         text = _page_text(document, index)
+        heartbeat.beat()
         if _visible(text) >= limits.min_page_text_chars:
             if not collector.add(f"page {number}", text, _METHOD):
                 break
@@ -374,24 +511,23 @@ def _extract_window(
         if deadline is not None and time.monotonic() >= deadline:
             break
         try:
-            plan = page_plan(document, index, limits)
-        except (ValueError, pdfium.PdfiumError):
-            failed.append(number)
-            done = number
-            continue
-        cost = ocr_cost(plan[1], limits)
-        if cost > limits.max_document_ocr_pages:
-            costly.append(number)
-            done = number
-            continue
-        if not ocr_fits_child(cost, limits):
-            slow.append(number)
-            done = number
-            continue
-        if not allowance.take_ocr(cost):
+            plan = page_plan(document, index, limits, events)
+        except _UnplannedError:
+            events["page_plan_held"] += 1
+            stopped, unfinished_page = HELD_PLAN, _progress_of(progress, number)
             break
+        except (ValueError, pdfium.PdfiumError):
+            unrendered.append(number)
+            done = number
+            continue
+        cost = min(ocr_cost(plan[1], limits), max(1, limits.max_document_ocr_pages))
+        resumed = progress if progress is not None and progress.page == number else None
+        charge = 1 if resumed is not None and not resumed.fresh else cost
+        if not allowance.take_ocr(charge):
+            break
+        recovery = _recovery(limits, allowance)
         try:
-            result = _recognize_page(
+            read = _recognize_page(
                 document,
                 index,
                 *plan,
@@ -399,27 +535,46 @@ def _extract_window(
                 ocr,
                 scratch,
                 recognition_gate(deadline, hard_deadline, limits, lambda: time.monotonic()),
+                recovery,
+                resumed,
             )
-        except PageUnfinishedError:
-            allowance.refund_ocr_pages(cost)
+        except PageUnfinishedError as unfinished:
+            left = unfinished.progress or resumed
+            if left is None or left.reads == (resumed.reads if resumed is not None else 0):
+                allowance.refund_ocr_pages(charge)  # nothing read in this attempt
+            unfinished_page = left
+            stopped = unfinished.reason
             break
-        except (ValueError, pdfium.PdfiumError, OcrFailedError):
+        except _UnplannedError:
+            allowance.refund_ocr_pages(charge)
+            events["page_plan_held"] += 1
+            stopped, unfinished_page = HELD_PLAN, _progress_of(progress, number)
+            break
+        except _RenderError:
+            unrendered.append(number)
+            done = number
+            continue
+        finally:
+            events.update(recovery.events)
+        if not read.page.text.strip() and read.lost_pixels:
             failed.append(number)
             done = number
             continue
-        if not collector.add(f"page {number}", result.text, OCR_METHOD, result.confidence):
+        if not collector.add(f"page {number}", read.page.text, OCR_METHOD, read.page.confidence):
             break
+        if read.lost_pixels:
+            failed.append(number)
         ocr_done += 1
         inspected += 1
         done = number
+    heartbeat.done()  # no page is blamed for a death from here (teardown, result write)
     # Pages granted but not settled are read again by the pass that settles them.
     allowance.refund_pages(last - done)
     gaps = tuple(
         f"pages {page_ranges(pages)}: {code}"
         for pages, code in (
-            (failed, "ocr_failed"),
-            (slow, OCR_TIME_LIMIT),
-            (costly, OCR_TILE_LIMIT),
+            (unrendered, PAGE_RENDER_FAILED),
+            (failed, OCR_REGION_FAILED),
         )
         if pages
     )
@@ -436,4 +591,6 @@ def _extract_window(
         ocr_pages=ocr_done,
         retry=stopped is not None,
         done_through=done,
+        ocr_events=tuple(sorted(events.items())),
+        progress=unfinished_page,
     )

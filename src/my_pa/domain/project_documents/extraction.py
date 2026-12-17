@@ -37,6 +37,7 @@ untrusted evidence: it is stored, never interpreted.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
@@ -56,21 +57,37 @@ __all__ = [
     "COVERAGE_PARTIAL",
     "COVERAGE_UNAVAILABLE",
     "EXTRACTORS",
+    "HELD_MEMORY",
+    "HELD_PLAN",
+    "HOLD_REASONS",
     "IMAGE_UNDECODABLE",
     "IMAGE_UNRENDERABLE",
+    "LEASE_SUSPECTED",
+    "LEGACY_GAP_CODES",
+    "LEGACY_GAP_PATTERN",
     "LEGACY_RESUMABLE",
+    "LIMIT_DEFERRALS",
     "MAX_FAILURES",
     "MAX_TILES",
     "NO_EXTRACTOR",
+    "OCR_FAILED",
+    "OCR_IN_PROGRESS",
     "OCR_METHOD",
+    "OCR_REGION_FAILED",
     "OCR_TILE_LIMIT",
     "OCR_TIME_LIMIT",
     "PAGED_EXTRACTORS",
     "PAGES_PENDING",
+    "PAGE_CRASHED",
+    "PAGE_PENDING_METHOD",
+    "PAGE_RENDER_FAILED",
     "PAGE_TOO_LARGE",
     "PENDING",
+    "PROGRESS_LOCATOR",
+    "PROGRESS_METHOD",
     "SETTLED",
     "SOURCE_RETRY",
+    "STOP_CAUSES",
     "BudgetWaitError",
     "Candidate",
     "CheckpointSource",
@@ -87,12 +104,15 @@ __all__ = [
     "OcrPage",
     "OcrWord",
     "PageCheckpoint",
+    "PageProgress",
     "PassAllowance",
+    "Region",
     "ResumableDocument",
     "ScratchUnavailableError",
     "StagedDocument",
     "StagedPassage",
     "Tile",
+    "TimedOcrEngine",
     "UndecodableError",
     "Unit",
     "UnitCollector",
@@ -104,6 +124,8 @@ __all__ = [
     "contiguous",
     "decode_text",
     "due",
+    "holds_legacy_ocr_failure",
+    "is_progress",
     "merge_tiles",
     "ocr_cost",
     "ocr_fits_child",
@@ -111,13 +133,17 @@ __all__ = [
     "ocr_plan",
     "page_ranges",
     "partial_reason",
+    "pending_gap_pages",
     "pending_of",
     "pending_pages",
+    "placeholder_page",
     "plan_tiles",
+    "progress_checkpoint",
     "resumable_counts",
     "schedule",
     "select_extractor",
     "settled_through",
+    "split_progress",
     "stage",
     "unit_page",
     "unsettled_pages",
@@ -132,21 +158,30 @@ COVERAGE_UNAVAILABLE: Final = "unavailable"
 #: A retry waits `BACKOFF_BASE * 2**(n-1)`, at most `BACKOFF_CAP`.
 BACKOFF_BASE: Final = timedelta(minutes=15)
 BACKOFF_CAP: Final = timedelta(hours=24)
+#: Lease expiries in a row after which a job is suspected of killing the pass
+#: process: scheduled after every other due job of a pass (WP-PDI-20d corrective 3).
+LEASE_SUSPECTED: Final = 2
 #: Counted failures before a job is `failed` (`retries_exhausted`). A counted
-#: failure is one of `COUNTED_FAILURES` (the document's child process timed out
-#: or hit a resource limit, the extractor or the pass raised after `start`) or a
+#: failure is one of `COUNTED_FAILURES` (the extractor or the pass raised after
+#: `start`; never a limit, `LIMIT_DEFERRALS`) or a
 #: lease that expired while `extracting`; each defers the job with `backoff`, and
 #: the `MAX_FAILURES`-th makes it `failed`. Deterministic refusals (`malformed`,
 #: `encrypted`, ...) are `failed` or `unsupported` at once and never retried.
 MAX_FAILURES: Final = 4
 #: The deferral reasons that count towards `MAX_FAILURES`.
-COUNTED_FAILURES: Final = frozenset(
-    {"extraction_timeout", "resource_limit", "extractor_error", "lease_expired"}
+#: WP-PDI-20d: a limit (`extraction_timeout`, `resource_limit`) only defers, with
+#: backoff: it never counts, so it can never make a job `failed` and drop its
+#: checkpoints.
+COUNTED_FAILURES: Final = frozenset({"extractor_error"})
+#: Deferrals caused by a limit: retried with backoff, never counted.
+LIMIT_DEFERRALS: Final = frozenset(
+    {"extraction_timeout", "extraction_stalled", "resource_limit", "lease_expired"}
 )
 #: A `bytes_changed` or `source_unavailable` deferral is retried after this.
 SOURCE_RETRY: Final = timedelta(minutes=15)
 
 _CONTROL: Final = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_PLACEHOLDER: Final = re.compile(r"page ([1-9][0-9]{0,6})")
 
 
 class JobStatus(StrEnum):
@@ -296,6 +331,20 @@ class OcrEngine(Protocol):
     def recognize(self, image: Path, *, page: int | None = None) -> OcrPage: ...
 
 
+class TimedOcrEngine(OcrEngine, Protocol):
+    """An engine that bounds each recognition (WP-PDI-20d; `TesseractOcr`).
+
+    `timeout` shortens one recognition's limit (a sub-tile's, `raster.sub_timeout`).
+    It is passed only where recognitions are bounded (`ocr_seconds > 0`: in the
+    extraction child, whose engine is `TesseractOcr`), so an in-process engine
+    that bounds nothing need not accept it.
+    """
+
+    def recognize(
+        self, image: Path, *, page: int | None = None, timeout: float | None = None
+    ) -> OcrPage: ...
+
+
 @dataclass(frozen=True, slots=True)
 class ExtractionLimits:
     """Per-document bounds (`MY_PA_PDI_EXTRACTION_*`, and fixed parser bounds)."""
@@ -359,6 +408,14 @@ class ExtractionResult:
     #: page from the window's first to here extracted or a settled gap (`None`
     #: when not windowed). Pages after it are not checkpointed.
     done_through: int | None = None
+    #: What OCR recovery did (WP-PDI-20d, `raster.RasterText.events`): counts by
+    #: name, such as `failed_ocr_timeout`, `split`, `region_lost`; the service
+    #: adds them to its run counts as `ocr_<name>`.
+    ocr_events: tuple[tuple[str, int], ...] = ()
+    #: A page whose OCR was left unfinished (WP-PDI-20d): what was read of it and
+    #: what is still to read, resumed by a later window (`PageProgress`). Its page
+    #: is `done_through + 1`.
+    progress: PageProgress | None = None
 
 
 #: Seconds a document's child keeps in hand beyond its last OCR page: the child
@@ -416,6 +473,12 @@ class PassAllowance:
             return False
         self.used_ocr_pages += units
         return True
+
+    def spend_ocr(self, units: int) -> int:
+        """Spend up to `units` OCR units, never waiting; the number spent (WP-PDI-20d)."""
+        spent = max(0, min(units, self.ocr_pages - self.used_ocr_pages))
+        self.used_ocr_pages += spent
+        return spent
 
     def refund_ocr_pages(self, unused: int) -> None:
         self.used_ocr_pages = max(0, self.used_ocr_pages - unused)
@@ -522,10 +585,23 @@ IMAGE_UNRENDERABLE: Final = "image_unrenderable"
 #: pdfium refuses, or a degenerate size. Settled: the same bytes would fail the
 #: same way again, so it must never join `LEGACY_RESUMABLE`.
 IMAGE_UNDECODABLE: Final = "image_undecodable"
-#: A page whose recognitions could never finish in one extraction child.
+#: A page whose recognitions could never finish in one extraction child. No longer
+#: recorded (WP-PDI-20d corrective: a limit only defers; such a page is read on
+#: across children); a `partial` job holding it is legacy-resumable.
 OCR_TIME_LIMIT: Final = "ocr_time_limit"
-#: A page whose recognitions cost more than one document may spend in a pass.
+#: A page whose recognitions cost more than one document may spend in a pass. No
+#: longer recorded (it is charged that most and paced); legacy-resumable.
 OCR_TILE_LIMIT: Final = "ocr_tile_limit"
+#: A page whose recognition failed before WP-PDI-20d: one failed tile discarded
+#: the whole page. No longer recorded; a `partial` job with it is legacy-resumable
+#: (`LEGACY_RESUMABLE`), so it is read once more by the sub-tile recovery.
+OCR_FAILED: Final = "ocr_failed"
+#: A page with a region no recognition could read even in sub-tiles (WP-PDI-20d,
+#: `raster.recognize_raster`): every word read elsewhere on it is kept. Settled.
+OCR_REGION_FAILED: Final = "ocr_region_failed"
+#: A PDF page pdfium could not render or plan for OCR (WP-PDI-20d; recorded as
+#: `ocr_failed` before). Settled: the same bytes render the same way.
+PAGE_RENDER_FAILED: Final = "page_render_failed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -742,6 +818,339 @@ def merge_tiles(pieces: Sequence[tuple[Tile, OcrPage]]) -> OcrPage:
     return OcrPage(text="\n\n".join(texts), confidence=mean, words=tuple(kept_words))
 
 
+# --- a page read in part (WP-PDI-20d) --------------------------------------------------
+
+#: A region of a page's raster: its path (the planned tile's index, then each
+#: sub-tile's index in its parent's grid, which orders regions in reading order),
+#: and the tile itself, in page-raster pixels.
+Region = tuple[tuple[int, ...], Tile]
+
+
+@dataclass(frozen=True, slots=True)
+class PageProgress:
+    """One page's OCR so far: every region read, every region still to read, and lost.
+
+    A page's regions are its planned tiles and, for a tile whose recognition
+    failed, the sub-tiles it was split into (`raster`). A page left unfinished
+    (out of pass time, child window or engine) keeps everything read, and a
+    later window resumes it from `pending` (breadth first, in order): a page's
+    reads are never thrown away and every attempt adds to them. `lost` are
+    regions no recognition could read at the deepest split (settled). `reads`
+    counts recognitions over every attempt, so progress is visibly monotonic.
+    `stalled` names the pending region whose recognition never returned (the
+    extraction child was stopped in it, B: its journal), and `cause` why:
+    `ocr_stalled` (its heartbeats stopped) or `ocr_interrupted` (any other end:
+    a resource limit, a crash, the ceiling). The resume splits that region
+    instead of reading it whole again; at the deepest level it is never lost
+    for an interruption, and for a stall only once it stalled before
+    (`strikes`: regions that already failed once at the deepest level and wait
+    to be read again by a later child). A progress with no region at all marks
+    a page a child was stopped on outside any recognition: it is read fresh.
+
+    WP-PDI-20d corrective 2: a page whose attempt ended in a way only a later
+    attempt can fix is *held* (`held`, one of `HOLD_REASONS`): the document's
+    other pages are read past it and it is retried on its own, not before
+    `not_before`; `idle` counts its attempts in a row that read nothing more (the
+    backoff), `crashes` the children that died on it outside any recognition (a
+    second settles it alone as `page_render_failed`).
+
+    Corrective 5: `elevate` marks a page a normal child ran out of memory on
+    (`held_memory`): every later attempt on it runs alone in an elevated child.
+    """
+
+    page: int
+    read: tuple[tuple[tuple[int, ...], Tile, OcrPage], ...] = ()
+    pending: tuple[tuple[tuple[int, ...], Tile, int], ...] = ()
+    lost: tuple[Region, ...] = ()
+    reads: int = 0
+    stalled: tuple[int, ...] | None = None
+    cause: str | None = None
+    strikes: tuple[tuple[int, ...], ...] = ()
+    held: str | None = None
+    idle: int = 0
+    crashes: int = 0
+    not_before: datetime | None = None
+    elevate: bool = False
+
+    @property
+    def fresh(self) -> bool:
+        """No region read, queued or lost: the page is read from the start."""
+        return not (self.read or self.pending or self.lost)
+
+    def to_json(self) -> dict[str, object]:
+        """A JSON-ready form (the extraction child's result, the checkpoint row)."""
+        return {
+            "page": self.page,
+            "read": [
+                [list(path), _tile_json(tile), _page_json(page)] for path, tile, page in self.read
+            ],
+            "pending": [
+                [list(path), _tile_json(tile), depth] for path, tile, depth in self.pending
+            ],
+            "lost": [[list(path), _tile_json(tile)] for path, tile in self.lost],
+            "reads": self.reads,
+            "stalled": None if self.stalled is None else list(self.stalled),
+            "cause": self.cause,
+            "strikes": [list(path) for path in self.strikes],
+            "held": self.held,
+            "idle": self.idle,
+            "crashes": self.crashes,
+            "not_before": None if self.not_before is None else self.not_before.isoformat(),
+            "elevate": self.elevate,
+        }
+
+    @staticmethod
+    def from_json(value: object) -> PageProgress:
+        """The inverse of `to_json`; `ValueError` on anything malformed."""
+        if not isinstance(value, dict):
+            raise ValueError("progress")
+        try:
+            return PageProgress(
+                page=_int(value["page"], 1),
+                read=tuple(
+                    (_path(path), _tile(tile), _page(page)) for path, tile, page in value["read"]
+                ),
+                pending=tuple(
+                    (_path(path), _tile(tile), _int(depth, 0))
+                    for path, tile, depth in value["pending"]
+                ),
+                lost=tuple((_path(path), _tile(tile)) for path, tile in value["lost"]),
+                reads=_int(value["reads"], 0),
+                # Absent in a row written before the journal (no region stalled).
+                stalled=None if value.get("stalled") is None else _path(value["stalled"]),
+                cause=_cause(value.get("cause")),
+                strikes=tuple(_path(path) for path in value.get("strikes", ())),
+                held=_held(value.get("held")),
+                idle=_int(value.get("idle", 0), 0),
+                crashes=_int(value.get("crashes", 0), 0),
+                not_before=_instant(value.get("not_before")),
+                elevate=_flag(value.get("elevate", False)),
+            )
+        except (KeyError, TypeError) as error:
+            raise ValueError("progress") from error
+
+
+#: Why a child stopped inside a recognition (`PageProgress.cause`).
+STOP_CAUSES: Final = frozenset({"ocr_stalled", "ocr_interrupted"})
+
+
+#: Why a page is held for a later attempt while the rest of its document is read
+#: (`PageProgress.held`): a child interrupted in a recognition, regions held at
+#: the deepest level, a child stopped outside any recognition, a child that died
+#: on the page outside any recognition (`page_crashed`, settled on a repeat), a
+#: child that ran out of memory on it (`held_memory`, WP-PDI-20d corrective 4:
+#: a cgroup OOM kill, a `MemoryError`, or a crash that may have been a failed
+#: allocation; held, never settled, listed as a `held_memory` gap).
+PAGE_CRASHED: Final = "page_crashed"
+HELD_MEMORY: Final = "held_memory"
+#: Corrective 5: a page no OCR plan fits (no tile grid within `MAX_TILES`, even
+#: at the engine's least legible resolution): held, never settled.
+HELD_PLAN: Final = "held_plan"
+HOLD_REASONS: Final = frozenset(
+    {
+        "ocr_interrupted",
+        "ocr_regions_deferred",
+        "work_stalled",
+        PAGE_CRASHED,
+        HELD_MEMORY,
+        HELD_PLAN,
+    }
+)
+#: The method of the placeholder unit that marks a held page in staged text.
+PAGE_PENDING_METHOD: Final = "page_pending"
+
+
+def _held(value: object) -> str | None:
+    if value is None:
+        return None
+    if value not in HOLD_REASONS:
+        raise ValueError("progress")
+    return str(value)
+
+
+def _instant(value: object) -> datetime | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("progress")
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        raise ValueError("progress")
+    return parsed
+
+
+def _cause(value: object) -> str | None:
+    if value is None:
+        return None
+    if value not in STOP_CAUSES:
+        raise ValueError("progress")
+    return str(value)
+
+
+def _flag(value: object) -> bool:
+    if type(value) is not bool:
+        raise ValueError("progress")
+    return value
+
+
+def _int(value: object, least: int) -> int:
+    if type(value) is not int or value < least:
+        raise ValueError("progress")
+    return value
+
+
+def _path(value: object) -> tuple[int, ...]:
+    if not isinstance(value, list) or not 1 <= len(value) <= 8:
+        raise ValueError("progress")
+    return tuple(_int(part, 0) for part in value)
+
+
+def _tile_json(tile: Tile) -> list[int]:
+    return [
+        tile.row,
+        tile.column,
+        tile.left,
+        tile.top,
+        tile.right,
+        tile.bottom,
+        tile.core_left,
+        tile.core_top,
+        tile.core_right,
+        tile.core_bottom,
+    ]
+
+
+def _tile(value: object) -> Tile:
+    if not isinstance(value, list) or len(value) != 10:
+        raise ValueError("progress")
+    tile = Tile(*(_int(part, 0) for part in value))
+    if not (
+        tile.left <= tile.core_left < tile.core_right <= tile.right
+        and tile.top <= tile.core_top < tile.core_bottom <= tile.bottom
+    ):
+        raise ValueError("progress")
+    return tile
+
+
+def _page_json(page: OcrPage) -> list[object]:
+    return [
+        page.text,
+        page.confidence,
+        [
+            [w.text, w.left, w.top, w.width, w.height, list(w.line), w.confidence]
+            for w in page.words
+        ],
+    ]
+
+
+def _score(value: object) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError("progress")
+    return float(value)
+
+
+def _page(value: object) -> OcrPage:
+    if not isinstance(value, list) or len(value) != 3 or not isinstance(value[0], str):
+        raise ValueError("progress")
+    text, confidence, words = value
+    if not isinstance(words, list):
+        raise ValueError("progress")
+    parsed = []
+    for word in words:
+        if not isinstance(word, list) or len(word) != 7 or not isinstance(word[0], str):
+            raise ValueError("progress")
+        label, left, top, width, height, line, score = word
+        if not isinstance(line, list) or len(line) != 3:
+            raise ValueError("progress")
+        parsed.append(
+            OcrWord(
+                label,
+                _int(left, -(2**31)),
+                _int(top, -(2**31)),
+                _int(width, 0),
+                _int(height, 0),
+                (_int(line[0], -(2**31)), _int(line[1], -(2**31)), _int(line[2], -(2**31))),
+                _score(score),
+            )
+        )
+    return OcrPage(text, _score(confidence), tuple(parsed))
+
+
+#: The locator and method of a page-progress checkpoint's one unit (its JSON),
+#: and its gap code: a row of the checkpoint table holding a page read in part.
+PROGRESS_LOCATOR: Final = "ocr progress"
+PROGRESS_METHOD: Final = "ocr_progress"
+OCR_IN_PROGRESS: Final = "ocr_in_progress"
+
+
+def progress_checkpoint(progress: PageProgress, total_pages: int) -> PageCheckpoint:
+    """A page read in part, stored as a checkpoint row of its page (WP-PDI-20d).
+
+    The checkpoint table already holds one row per resumed range, keyed by its
+    first page; a page's progress row is keyed by that page, carries its
+    `PageProgress` as one unit (`PROGRESS_LOCATOR`) and an `ocr_in_progress`
+    gap, and is never resumed as settled (`split_progress`). The range that
+    later settles the page starts at the same page and replaces it.
+    """
+    page = progress.page
+    return PageCheckpoint(
+        first_page=page,
+        last_page=page,
+        total_pages=total_pages,
+        units=(
+            Unit(
+                PROGRESS_LOCATOR,
+                json.dumps(progress.to_json(), separators=(",", ":")),
+                PROGRESS_METHOD,
+            ),
+        ),
+        inspected=0,
+        ocr_pages=0,
+        gaps=(f"pages {page}: {OCR_IN_PROGRESS}",),
+    )
+
+
+def is_progress(checkpoint: PageCheckpoint) -> bool:
+    return len(checkpoint.units) == 1 and checkpoint.units[0].locator == PROGRESS_LOCATOR
+
+
+def split_progress(
+    checkpoints: Iterable[PageCheckpoint],
+) -> tuple[list[PageCheckpoint], dict[int, PageProgress]]:
+    """Settled checkpoints, and the pages read in part by page (unreadable ones dropped)."""
+    settled: list[PageCheckpoint] = []
+    partial: dict[int, PageProgress] = {}
+    for checkpoint in checkpoints:
+        if not is_progress(checkpoint):
+            settled.append(checkpoint)
+            continue
+        try:
+            progress = PageProgress.from_json(json.loads(checkpoint.units[0].text))
+        except ValueError:
+            continue
+        if progress.page == checkpoint.first_page:
+            partial[progress.page] = progress
+    return settled, partial
+
+
+#: A checkpoint gap code recorded before WP-PDI-20d (`OCR_FAILED`): such a
+#: checkpoint's range is extracted again (once: its successor codes are settled).
+#: Gap codes a checkpoint may hold from before WP-PDI-20d that are no longer
+#: settled: the OCR gave up on the page (`ocr_failed`) or a limit made it a gap
+#: (`ocr_time_limit`, `ocr_tile_limit`; pages now resume across children and
+#: passes instead). Such a checkpoint's range is read again, once.
+LEGACY_GAP_CODES: Final = frozenset({OCR_FAILED, OCR_TIME_LIMIT, OCR_TILE_LIMIT})
+#: The same, as a regular expression over a checkpoint's gaps as JSON text (SQL).
+LEGACY_GAP_PATTERN: Final = ": (" + "|".join(sorted(LEGACY_GAP_CODES)) + ')"'
+
+
+def holds_legacy_ocr_failure(checkpoint: PageCheckpoint) -> bool:
+    """Whether a checkpoint records a page by a code that is no longer settled."""
+    return any(gap.rsplit(": ", 1)[-1] in LEGACY_GAP_CODES for gap in checkpoint.gaps)
+
+
 # --- resumable page-range extraction (WP-PDI-20) -----------------------------------
 
 #: The paged extractors: resumed from page-range checkpoints.
@@ -756,9 +1165,22 @@ PAGES_PENDING: Final = "pages_pending"
 #: and the code is never recorded again (`IMAGE_UNRENDERABLE` replaced it), so a
 #: job is due on it only until it is re-extracted. `image_unrenderable` joined in
 #: WP-PDI-20c the same way: the layouts it was recorded for are now decoded by
-#: Pillow, and its successor `IMAGE_UNDECODABLE` is settled.
+#: Pillow, and its successor `IMAGE_UNDECODABLE` is settled. `ocr_failed` joined
+#: in WP-PDI-20d: a failed tile is re-read in sub-tiles and what still fails is
+#: the settled `OCR_REGION_FAILED` (`PAGE_RENDER_FAILED` for a PDF page pdfium
+#: refuses), so each such job is read once more and never again.
 LEGACY_RESUMABLE: Final = frozenset(
-    {"pass_deadline", "image_too_large", "ocr_page_limit", PAGE_TOO_LARGE, IMAGE_UNRENDERABLE}
+    {
+        "pass_deadline",
+        "image_too_large",
+        "ocr_page_limit",
+        PAGE_TOO_LARGE,
+        IMAGE_UNRENDERABLE,
+        OCR_FAILED,
+        # WP-PDI-20d corrective: limit gaps are no longer settled (pages resume).
+        OCR_TIME_LIMIT,
+        OCR_TILE_LIMIT,
+    }
 )
 #: The digest revision of `checkpoint_profile` per paged extractor: raised when
 #: the units it extracts under the same limits change, so its older checkpoints
@@ -766,7 +1188,9 @@ LEGACY_RESUMABLE: Final = frozenset(
 #: scaled down, no longer a settled `page_too_large` gap), 3 since WP-PDI-20c (a
 #: page the wrapper refused, an `image_unrenderable` gap, is decoded by Pillow; a
 #: checkpoint still holding that legacy gap would otherwise be resumed as settled);
-#: PDF units did not change, so a PDF's checkpoints are kept.
+#: PDF units did not change, so a PDF's checkpoints are kept. WP-PDI-20d moves
+#: neither: only checkpoints holding an `ocr_failed` page are read again
+#: (`holds_legacy_ocr_failure`), so a PDF mid-resume keeps its other ranges.
 _PROFILE_REVISIONS: Final = {"pdf": 1, "image": 3}
 #: The extraction parameters a checkpoint's units depend on (`checkpoint_profile`).
 _PROFILE_FIELDS: Final = (
@@ -785,7 +1209,7 @@ class PageCheckpoint:
     """One settled page range of a paged document (`..._extraction_checkpoints`).
 
     Every page from `first_page` to `last_page` was extracted (its units) or is a
-    settled gap (`ocr_failed`, `page_too_large`, in `gaps`). Keyed, with the
+    settled gap (`ocr_region_failed`, `image_undecodable`, in `gaps`). Keyed, with the
     job, by its source (drive, path, local version) and `checkpoint_profile`: a
     checkpoint of another source version or profile is never resumed from.
     Units keep their `page N` (`image page N`) locators, so a later profile can
@@ -851,30 +1275,42 @@ def checkpoint_of(result: ExtractionResult, first_page: int) -> PageCheckpoint |
     )
 
 
-def contiguous(checkpoints: Iterable[PageCheckpoint]) -> list[PageCheckpoint]:
+def contiguous(
+    checkpoints: Iterable[PageCheckpoint], holes: Iterable[int] = ()
+) -> list[PageCheckpoint]:
     """The chain of checkpoints from page 1, each starting where the last one ended.
 
     The one definition of what is settled (`settled_through`, `assemble`). A
     checkpoint that overlaps the chain (a stale writer's) is not part of it; the
     next window starts after the chain and replaces nothing it holds.
+    WP-PDI-20d corrective 2: a held page (`holes`, `PageProgress.held`) is
+    stepped over, so the pages after it are part of the chain and settle on.
     """
     by_first: dict[int, PageCheckpoint] = {}
     for held in checkpoints:
         by_first.setdefault(held.first_page, held)
+    skipped = frozenset(holes)
     chain: list[PageCheckpoint] = []
     reached = 0
-    while (checkpoint := by_first.get(reached + 1)) is not None:
-        if checkpoint.last_page <= reached:
-            break
-        chain.append(checkpoint)
-        reached = checkpoint.last_page
-    return chain
+    while True:
+        checkpoint = by_first.get(reached + 1)
+        if checkpoint is not None and checkpoint.last_page > reached:
+            chain.append(checkpoint)
+            reached = checkpoint.last_page
+        elif reached + 1 in skipped:
+            reached += 1
+        else:
+            return chain
 
 
-def settled_through(checkpoints: Iterable[PageCheckpoint]) -> int:
-    """The last page settled contiguously from page 1 (0 when none; `contiguous`)."""
-    chain = contiguous(checkpoints)
-    return chain[-1].last_page if chain else 0
+def settled_through(checkpoints: Iterable[PageCheckpoint], holes: Iterable[int] = ()) -> int:
+    """The frontier: the last page settled or held from page 1 (0 when none; `contiguous`)."""
+    held = frozenset(holes)
+    chain = contiguous(checkpoints, held)
+    reached = chain[-1].last_page if chain else 0
+    while reached + 1 in held:
+        reached += 1
+    return reached
 
 
 def _pages_of(text: str) -> list[int]:
@@ -886,6 +1322,19 @@ def _pages_of(text: str) -> list[int]:
         else:
             pages.extend(range(int(bounds[0]), int(bounds[1]) + 1))
     return pages
+
+
+def placeholder_page(locator: str, method: str) -> int | None:
+    """The page a held page's placeholder stands for (`assemble`), else `None`."""
+    if method != PAGE_PENDING_METHOD:
+        return None
+    found = _PLACEHOLDER.fullmatch(locator)
+    return None if found is None else int(found.group(1))
+
+
+def pending_gap_pages(gaps: Iterable[str]) -> set[int]:
+    """The pages the gaps list as `pending`."""
+    return set(_coded(gaps, {PENDING}))
 
 
 def pending_pages(gaps: Iterable[str]) -> int:
@@ -923,12 +1372,16 @@ class ResumableDocument:
     stored checkpoint, and the document's `total_pages`), whatever its status
     (`extracting` mid-resume, `partial`, `deferred` on the page budget), or it is
     `partial` with pages pending or a legacy-resumable reason (`LEGACY_RESUMABLE`).
-    `gaps` are the job's recorded gaps.
+    `gaps` are the job's recorded gaps; `held` the pages held for a later
+    attempt (`PageProgress.held`), stepped over by the settled chain;
+    `held_memory` those of them held for memory (`HELD_MEMORY`, corrective 4).
     """
 
     gaps: tuple[str, ...]
     ranges: tuple[tuple[int, int], ...] = ()
     total_pages: int | None = None
+    held: tuple[int, ...] = ()
+    held_memory: tuple[int, ...] = ()
 
 
 def pending_of(document: ResumableDocument) -> int:
@@ -939,21 +1392,36 @@ def pending_of(document: ResumableDocument) -> int:
     extracted). Without: the pages its gaps list as `pending` or by a legacy
     resumable code (`unsettled_pages`).
     """
-    if document.ranges and document.total_pages is not None:
-        reached = settled_through(
-            PageCheckpoint(first, last, document.total_pages, (), 0, 0)
-            for first, last in document.ranges
+    if document.total_pages is not None:
+        # Known from any checkpoint row (a page read in part, a legacy range):
+        # only settled ranges count (after a held page too, WP-PDI-20d corrective
+        # 2); with none, every page is still to extract.
+        total = document.total_pages
+        chain = contiguous(
+            (PageCheckpoint(first, last, total, (), 0, 0) for first, last in document.ranges),
+            document.held,
         )
-        limited = {page for page in _coded(document.gaps, {"page_limit"}) if page > reached}
-        return max(0, document.total_pages - reached - len(limited))
+        settled = {
+            page
+            for checkpoint in chain
+            for page in range(checkpoint.first_page, min(checkpoint.last_page, total) + 1)
+        }
+        limited = {page for page in _coded(document.gaps, {"page_limit"}) if page <= total}
+        return max(0, total - len(settled | limited))
     return unsettled_pages(document.gaps)
 
 
 def resumable_counts(documents: Sequence[ResumableDocument]) -> dict[str, int]:
-    """`resumable_documents` and `pending_pages` for the status of both CLIs."""
+    """`resumable_documents` and `pending_pages` for the status of both CLIs.
+
+    `held_memory_pages` (corrective 4): pages held because a child ran out of
+    memory on them, every attempt (`HELD_MEMORY`): pending until the container
+    can afford them, shown so they are never silently waiting.
+    """
     return {
         "resumable_documents": len(documents),
         "pending_pages": sum(pending_of(document) for document in documents),
+        "held_memory_pages": sum(len(set(document.held_memory)) for document in documents),
     }
 
 
@@ -963,8 +1431,19 @@ def assemble(
     total: int,
     limits: ExtractionLimits,
     stopped: str | None = None,
+    holes: Iterable[int] = (),
+    memory: Iterable[int] = (),
+    plans: Iterable[int] = (),
 ) -> ExtractionResult:
     """A paged document's result from its checkpoints (monotonic, WP-PDI-20).
+
+    WP-PDI-20d corrective 2: a held page (`holes`) is stepped over; the pages
+    settled after it are staged, the page itself is `pending` and marked in the
+    text by a placeholder unit (`PAGE_PENDING_METHOD`), never joined across.
+    Corrective 4: a held page also in `memory` (held because a child ran out of
+    memory on it, `HELD_MEMORY`) is listed again as a `pages N: held_memory` gap,
+    so why it waits is visible on the job and the version; one in `plans` (no
+    OCR plan fits it, `HELD_PLAN`, corrective 5) as `pages N: held_plan`.
 
     Units are every contiguous checkpoint's, in page order; settled gaps are
     merged by code; the pages not yet settled are one `pages N-M: pending` gap
@@ -975,12 +1454,24 @@ def assemble(
     nothing pending the result is `staged` (`complete_for_profile`) or a settled
     `partial`.
     """
-    ordered = contiguous(checkpoints)
-    reached = ordered[-1].last_page if ordered else 0
-    units = tuple(
-        unit
+    held = frozenset(holes)
+    ordered = contiguous(checkpoints, held)
+    reached = settled_through(checkpoints, held)
+    covered = {
+        page
         for checkpoint in ordered
-        for unit in sorted(checkpoint.units, key=lambda u: unit_page(u.locator))
+        for page in range(checkpoint.first_page, checkpoint.last_page + 1)
+    }
+    waiting = sorted(page for page in held if page <= reached and page not in covered)
+    placeholders = [
+        Unit(f"page {page}", f"[page {page}: not yet extracted]", PAGE_PENDING_METHOD, None)
+        for page in waiting
+    ]
+    units = tuple(
+        sorted(
+            (*(unit for checkpoint in ordered for unit in checkpoint.units), *placeholders),
+            key=lambda u: unit_page(u.locator),
+        )
     )
     by_code: dict[str, list[int]] = {}
     for checkpoint in ordered:
@@ -989,15 +1480,24 @@ def assemble(
             if found is not None:
                 by_code.setdefault(found.group(2), []).extend(_pages_of(found.group(1)))
     gaps = [f"pages {page_ranges(pages)}: {code}" for code, pages in by_code.items()]
-    chars = sum(len(unit.text) for unit in units)
+    if waiting:
+        gaps.append(f"pages {page_ranges(waiting)}: {PENDING}")
+        starved = sorted(set(waiting) & set(memory))
+        if starved:
+            gaps.append(f"pages {page_ranges(starved)}: {HELD_MEMORY}")
+        unplanned = sorted(set(waiting) & set(plans))
+        if unplanned:
+            gaps.append(f"pages {page_ranges(unplanned)}: {HELD_PLAN}")
+    chars = sum(len(unit.text) for unit in units if unit.method != PAGE_PENDING_METHOD)
     full = (
         any(c.truncated for c in ordered)
-        or len(units) >= limits.max_passages
+        # A held page's placeholder is a marker, never content (corrective 3).
+        or sum(1 for unit in units if unit.method != PAGE_PENDING_METHOD) >= limits.max_passages
         or chars >= limits.max_document_chars
     )
     cap = min(total, limits.max_document_pages)
-    pending = False
-    reason: str | None = None
+    pending = bool(waiting)
+    reason: str | None = PAGES_PENDING if waiting else None
     if reached < cap:
         if full:
             gaps.append(f"pages {page_ranges(range(reached + 1, cap + 1))}: document_limit")
@@ -1016,7 +1516,7 @@ def assemble(
         total_units=total,
         inspected_units=sum(c.inspected for c in ordered),
         gaps=tuple(gaps),
-        pages=reached,
+        pages=len(covered),
         ocr_pages=sum(c.ocr_pages for c in ordered),
         retry=pending,
         done_through=reached,
@@ -1065,11 +1565,31 @@ def stage(result: ExtractionResult, limits: ExtractionLimits) -> StagedDocument:
     truncated = False
     partial = result.status is JobStatus.PARTIAL or bool(result.gaps)
     seen: set[str] = set()
+    markers = 0  # held pages' placeholders: never counted against the limits
     for unit in result.units:
         text = clean_text(unit.text)
+        if unit.method == PAGE_PENDING_METHOD and text:
+            locator = _bounded_locator(unit.locator)
+            if locator in seen:
+                raise ValueError("duplicate_locator")
+            seen.add(locator)
+            markers += 1
+            passages.append(
+                StagedPassage(
+                    ordinal=len(passages) + 1,
+                    locator=locator,
+                    text=text,
+                    extraction_method=unit.method,
+                    coverage=COVERAGE_PARTIAL,
+                    char_start=0,
+                    truncated=False,
+                    confidence=None,
+                )
+            )
+            continue
         spans = split_passage(text, width) if text else ()
         for part, (start, end) in enumerate(spans, start=1):
-            if len(passages) >= limits.max_passages or chars >= limits.max_document_chars:
+            if len(passages) - markers >= limits.max_passages or chars >= limits.max_document_chars:
                 truncated = True
                 break
             piece = text[start:end]
@@ -1146,6 +1666,10 @@ class JobRow:
     staged_attempt: int | None = None
     #: The units inspected by the staged passages (monotonic for paged extraction).
     inspected_units: int | None = None
+    #: Its recorded gaps (`due`: a legacy-resumable gap reopens a `partial` job).
+    gaps: tuple[str, ...] = ()
+    #: Its lease expiries in a row (`LEASE_SUSPECTED`).
+    lease_expiries: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -1190,11 +1714,19 @@ def due(
     *,
     now: datetime,
     ocr_available: bool,
+    gaps: Iterable[str] = (),
 ) -> bool:
-    """Whether a job may be picked now."""
+    """Whether a job may be picked now.
+
+    A `partial` job is reopened once when its reason, or any of its gaps
+    (WP-PDI-20d corrective 2), is legacy-resumable: a settled job whose chosen
+    reason is another code may still list `ocr_time_limit` pages.
+    """
     if status in (JobStatus.ELIGIBLE, JobStatus.QUEUED):
         return True
-    if status is JobStatus.PARTIAL and reason in LEGACY_RESUMABLE:
+    if status is JobStatus.PARTIAL and (
+        reason in LEGACY_RESUMABLE or _coded(gaps, set(LEGACY_RESUMABLE))
+    ):
         # A gap recorded before resumable extraction (WP-PDI-20): resumed once, now.
         return True
     if status not in (JobStatus.DEFERRED, JobStatus.PARTIAL) or next_attempt_at is None:
@@ -1236,6 +1768,8 @@ class Candidate:
     has_content: bool = False
     #: The units its staged passages inspected (`JobRow.inspected_units`).
     inspected_units: int | None = None
+    #: Its lease expiries in a row (`JobRow.lease_expiries`).
+    lease_expiries: int = 0
 
     @property
     def library(self) -> tuple[str, str]:
@@ -1246,9 +1780,14 @@ class Candidate:
         return self.status in (JobStatus.DEFERRED, JobStatus.PARTIAL)
 
     @property
-    def tier(self) -> tuple[int, int, int, int]:
-        """Documents with no content at all first (WP-PDI-20), then as before."""
+    def tier(self) -> tuple[int, int, int, int, int]:
+        """Documents with no content at all first (WP-PDI-20), then as before.
+
+        A job whose lease ran out `LEASE_SUSPECTED` times in a row (it may kill
+        the pass process) comes after every other (WP-PDI-20d corrective 3).
+        """
         return (
+            1 if self.lease_expiries >= LEASE_SUSPECTED else 0,
             1 if self.has_content else 0,
             0 if self.verified else 1,
             0 if self.fresh else 1,
@@ -1263,7 +1802,7 @@ def schedule(candidates: Sequence[Candidate]) -> list[Candidate]:
     resumable one (`Candidate.tier`), so one large drawing set cannot starve the
     small documents behind it.
     """
-    tiers: dict[tuple[int, int, int, int], OrderedDict[tuple[str, str], list[Candidate]]] = {}
+    tiers: dict[tuple[int, int, int, int, int], OrderedDict[tuple[str, str], list[Candidate]]] = {}
     for candidate in sorted(
         candidates, key=lambda c: (c.tier, c.library, c.seen_at, c.path, c.sha256)
     ):

@@ -479,8 +479,14 @@ never see it. A later publication step promotes staged passages.
 What a pass does, under its own advisory lock (`my-pa-pdi-extraction`):
 
 1. Recovers expired leases: `queued` → the status it was claimed from;
-   `extracting` → `deferred` `lease_expired` (a counted failure; the 4th makes
-   it `failed` `retries_exhausted`).
+   `extracting` → `deferred` `lease_expired` (WP-PDI-20d corrective 2: never
+   counted — a restart, a deploy or the pass process killed is infrastructure;
+   its checkpoints are kept). Corrective 3: the job counts its lease expiries
+   in a row (`lease_expiries`, revision `20899a0c4773`; reset only when an
+   attempt finishes, corrective 4: a checkpoint saved before the pass process
+   dies does not reset it), backs off by them (15 min doubling, capped at 24 h) and,
+   from 2 (`lease_expired_suspected`, `scheduled_last_lease_suspected`), is
+   scheduled after every other due job of its pass.
 2. Enqueues one job per (Principal, project, SHA-256, extractor, profile
    version) for every `hashed` mirror observation under an **enabled** root.
    The same bytes under a new path, a new eTag or a duplicate item reuse the
@@ -497,8 +503,9 @@ What a pass does, under its own advisory lock (`my-pa-pdi-extraction`):
    file. Any mismatch is `deferred` `bytes_changed` (retried with backoff),
    never staged. The workspace is never written.
    Each document is extracted in its **own child process** (`python -I`, its
-   own process group) with a hard wall clock
-   (`MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS`), `RLIMIT_AS`
+   own process group) under a heartbeat watchdog (WP-PDI-20d B: stopped
+   when its heartbeats stop, or at `MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS`
+   plus `MY_PA_PDI_EXTRACTION_OCR_CEILING_SECONDS`), `RLIMIT_AS`
    (`MY_PA_PDI_EXTRACTION_CHILD_MEMORY_MB`), `RLIMIT_CPU` and `RLIMIT_FSIZE`
    (the result plus one page image plus 1 MiB; `tesseract` inherits it). The
    child works in its own private `capture-doc-*` directory, which the parent
@@ -519,9 +526,10 @@ What a pass does, under its own advisory lock (`my-pa-pdi-extraction`):
    On expiry the group (with any `tesseract`) is killed: `deferred`
    `extraction_timeout`; a memory, CPU or file-size kill is `resource_limit`;
    a child that cannot be started, and anything else that raises after the job
-   started (the extractor, staging, recording), is `extractor_error`. All
-   three are **counted** failures: backoff, and the 4th is `failed`
-   `retries_exhausted`. Start-up costs about 0.1–0.3 s per document.
+   started (the extractor, staging, recording), is `extractor_error`. Only
+   `extractor_error` is counted (WP-PDI-20d corrective: the limits only
+   defer); with a page journal it is a strike on that page (corrective 2,
+   below). Start-up costs about 0.1–0.3 s per document.
    Every byte read counts against `MAX_BYTES` whatever the outcome; a PDF or
    image is not read at all once the pass's page or OCR allowance is spent.
    The pass deadline is checked between documents and between OCR pages; the
@@ -584,12 +592,17 @@ size, compression ratio), `xml_dtd_refused`, `content_type_mismatch`,
 | `MY_PA_PDI_EXTRACTION_MAX_SECONDS` | `120` | Wall clock; no file starts after it (one file may overrun to its own caps) |
 | `MY_PA_PDI_EXTRACTION_MAX_FILE_BYTES` | `268435456` | Larger files are `deferred` `exceeds_file_byte_limit` |
 | `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_PAGES` | `2000` | Per document (clamped to the pass cap); the rest is a `page_limit` gap |
-| `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_OCR_PAGES` | `50` | OCR units per document per pass (one unit per tile), clamped to `MAX_OCR_PAGES` and to a resumable document's share of a whole pass (`ceil(RESUMABLE_OCR_SHARE x MAX_OCR_PAGES)`); a resumable document's other pages wait for a later pass, and a single page whose tiles cost more than the clamped cap is an `ocr_tile_limit` gap at once |
+| `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_OCR_PAGES` | `50` | OCR units per document per pass (one unit per tile), clamped to `MAX_OCR_PAGES` and to a resumable document's share of a whole pass (`ceil(RESUMABLE_OCR_SHARE x MAX_OCR_PAGES)`); a resumable document's other pages wait for a later pass, and a single page whose tiles cost more than the clamped cap is charged that cap and read (WP-PDI-20d corrective: never an `ocr_tile_limit` gap) |
 | `MY_PA_PDI_EXTRACTION_MAX_PASSAGES` | `5000` | Passages per document |
 | `MY_PA_PDI_EXTRACTION_MAX_PASSAGE_CHARS` | `20000` | 100..20000 (the CONTENT contract's limit) |
 | `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_CHARS` | `2000000` | Characters per document; beyond it `partial` `document_limit` |
-| `MY_PA_PDI_EXTRACTION_OCR_TIMEOUT_SECONDS` | `60` | Per OCR page |
-| `MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS` | `480` | Per document (one page window): its child process is killed after this (`extraction_timeout`, counted); must exceed `OCR_TIMEOUT_SECONDS` + 2. A page of `n` OCR tiles starts only with `(n - 1) x OCR_TIMEOUT_SECONDS` to spare; at 480 s and the default limits every tiled page (at most 7 tiles) fits, and a page that could never fit is an `ocr_time_limit` gap. That gap is settled under the value in force when the page was reached: raising `DOCUMENT_SECONDS` later does not reopen it (only new bytes or a new extractor profile re-extract the document) |
+| `MY_PA_PDI_EXTRACTION_OCR_TIMEOUT_SECONDS` | `60` | Per OCR page, command-line engine only (the library engine is progress-monitored) |
+| `MY_PA_PDI_EXTRACTION_OCR_STALL_SECONDS` | `120` | WP-PDI-20d B: a library recognition is stopped (split, retried) only after this long without progress; a child whose heartbeats stop for this plus 30 s is stopped and its page resumed from its journal; must exceed `OCR_TIMEOUT_SECONDS` + 2 |
+| `MY_PA_PDI_EXTRACTION_OCR_CEILING_SECONDS` | `1800` | WP-PDI-20d B: the most one library recognition may take however it advances; the child's absolute ceiling is `DOCUMENT_SECONDS` plus this, and every lease covers it; `0` keeps the command line |
+| `MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS` | `480` | Per document (one page window): no recognition starts after this less one OCR timeout and 2 s (since WP-PDI-20d B the child is killed only by its heartbeat watchdog, or at this plus `OCR_CEILING_SECONDS`; with `OCR_CEILING_SECONDS=0`, after this: `extraction_timeout`, deferred and never counted); must exceed `OCR_TIMEOUT_SECONDS` + 2. A page of `n` OCR tiles starts only with `(n - 1) x OCR_TIMEOUT_SECONDS` to spare; a page that does not fit one child is read on across children (WP-PDI-20d corrective: never an `ocr_time_limit` gap; old ones are legacy-resumable) |
+| `MY_PA_PDI_EXTRACTION_ELEVATED_RENDER_MB` | `0` | WP-PDI-20d corrective 5: the image decode budget of an elevated retry, for an image page held over the normal budget (`MAX_RENDER_BYTES`, 1024 MiB); `0` sets none (the container's cgroup bounds it), otherwise at least 1024 |
+| `MY_PA_PDI_EXTRACTION_ELEVATED_MEMORY_MB` | `0` | WP-PDI-20d corrective 3: `RLIMIT_AS` of a page's one-page retry after it crashed twice, before it may be settled `page_render_failed`; `0` (corrective 4: the default) sets no limit, the container's cgroup bounds it; otherwise at least `CHILD_MEMORY_MB` |
+| `MY_PA_PDI_EXTRACTION_WORK_STALL_SECONDS` | `480` | WP-PDI-20d corrective: the child's heartbeat stall window outside a recognition (a page's text, plan, render or decode, which beat per page and around each step); at least `OCR_STALL_SECONDS`. A stop there is an uncounted deferral (`work_stalled`) that resumes from the page it stopped on |
 | `MY_PA_PDI_EXTRACTION_CHILD_MEMORY_MB` | `2048` | Per document: the child's `RLIMIT_AS` (Linux enforces it) |
 | `MY_PA_PDI_EXTRACTION_OCR_DPI` | `200` | Render resolution (lowered to stay under 40 MP) |
 | `MY_PA_PDI_EXTRACTION_MAX_PAGE_PIXELS` | `100000000` | Largest page raster OCR'd (as tiles); a larger PDF page or image is rendered scaled down to just under it (WP-PDI-20b) |
@@ -660,6 +673,231 @@ over the budget, a raster pdfium refuses, or one no scale fits) is an
 records then is settled, so it is not retried again. The image checkpoint
 profile moved to `cp3-` (checkpoints holding `image_unrenderable` gaps are
 discarded once, never resumed as settled).
+
+WP-PDI-20d. A failed recognition no longer fails its page, and no limit drops
+work: time, memory and pass limits only pace it. When a tile (or a whole image
+or page) times out, crashes the engine or writes too much output, it is read
+again as a 4 x 4 grid of sub-tiles (the same 128-pixel overlap band and core
+ownership), a sub-tile that fails too as 2 x 2, and no further (two levels,
+cores of at least 256 pixels a side). Regions are read breadth first: every
+planned tile, then every sub-tile of the first level, then the second, so one
+dense spot never starves its clean neighbours. A 4600 x 3304 tile (15.2 MP,
+27-33 s when normal) becomes sixteen of about 1.2 MP with their bands: about
+2.5 s each when normal, about 14 s at the slowest rate production showed
+(177.5 s for one tile), each under its own timeout of a third of
+`OCR_TIMEOUT_SECONDS` (20 s; in proportion to its area when that is larger,
+never above the timeout). Sub-tiles are charged to the pass's OCR allowance by
+area (one unit per `ocr_tile_pixels`), never waiting on it. A recognition
+starts only while the pass deadline and the child's window allow it; when they
+do not, or the engine disappears, the page is left unfinished but nothing it
+read is lost: its words read so far, its regions still queued and its lost
+regions are saved at once as a progress row of that page (a checkpoint row of
+one page whose one unit, `ocr progress`, holds them; gap `ocr_in_progress`,
+never counted as settled or as staged text), and the next window or pass
+resumes the page from it, so every pass that reads anything makes progress and
+the page settles. A child that read something goes on in a fresh child while
+the pass deadline allows. Only a region that still fails at the deepest level
+(or that cannot be split) is lost (narrowed by the corrective below): every word read elsewhere on the page is
+kept, and the page records a settled `ocr_region_failed` gap and the lost area.
+A PDF page pdfium cannot render or plan is a settled `page_render_failed` gap
+(a failure of the recognition is never counted as one). The run counts say why
+and what was done (`ocr_failed_ocr_timeout`, `ocr_failed_ocr_engine_error`,
+`ocr_failed_ocr_output_too_large`, `ocr_split`, `ocr_subtile_read`,
+`ocr_region_lost` with `ocr_lost_depth` / `ocr_lost_size`,
+`ocr_region_lost_pixels` against `ocr_page_pixels`, `ocr_deferred`,
+`ocr_resumed`, `pages_saved_in_part`, `pages_resumed_in_part`). `ocr_failed`
+is no longer recorded and is now legacy-resumable: each job left `partial` /
+`ocr_failed` is due once more and what it records then is settled. No
+checkpoint profile moved: only a checkpoint whose gaps hold `ocr_failed` is
+set aside, so its range is read again (`checkpoints_legacy_ocr_failed`); a PDF
+mid-resume keeps every other range.
+
+WP-PDI-20d B. OCR is stopped only when it stops advancing, never on a blanket
+clock. The extraction child reads with libtesseract in its own process through
+`ctypes` (production's `libtesseract5` 5.3.0 and `liblept5`; no `tesserocr`),
+running exactly what `tesseract <image> stdout -l eng --psm 3 tsv` runs (same
+words, boxes and confidences: tested equal on synthetic images where the
+library is installed; CI installs no tesseract and skips those tests). Its
+progress monitor cancels a recognition only when neither its percentage nor
+its line count has advanced for `MY_PA_PDI_EXTRACTION_OCR_STALL_SECONDS`
+(default `120`; `ocr_stalled`) or, however it advances, at
+`MY_PA_PDI_EXTRACTION_OCR_CEILING_SECONDS` (default `1800`; `ocr_timeout`);
+both split the region and read it again, as above. A slow region that keeps
+advancing (177.5 s for production's slowest tile) is read whole. When the
+library cannot be loaded the child uses the command line, with its blanket
+`OCR_TIMEOUT_SECONDS`; `OCR_CEILING_SECONDS=0` forces the command line. The run
+counts say which engine read (`ocr_engine_library`, `ocr_engine_cli`).
+
+The parent no longer kills a child at `DOCUMENT_SECONDS`: the child beats on a
+pipe before and after each recognition and as a monitored one advances, and is
+killed only when its beats stop for the stall window plus 30 s, or at its
+absolute ceiling (`DOCUMENT_SECONDS` plus `OCR_CEILING_SECONDS`, 2280 s by
+default). `DOCUMENT_SECONDS` still paces it: no recognition starts after its
+window. Before each recognition the child journals its page (what is read and
+queued, with that region named); a child stopped or crashed inside a
+recognition (layout analysis, which the monitor cannot cancel, or a native
+crash) leaves that journal, and the window ends `partial` with the page's
+progress (`ocr_child_stopped`, not a counted failure); the next window resumes
+the page with that region split (`ocr_failed_ocr_stalled`), so a hang moves the
+page forward and drops nothing. A window ends before a page read in part, so
+pages ahead of it settle in their own child first. The child's `RLIMIT_AS` now
+bounds the engine too; its `RLIMIT_CPU` is its ceiling. Each lease covers the
+pass budget plus the child ceiling plus 30 minutes, so a pass may overrun its
+deadline by one child's ceiling while that child makes progress.
+`OCR_STALL_SECONDS` must exceed `OCR_TIMEOUT_SECONDS` plus 2 s (a command-line
+recognition does not beat).
+
+WP-PDI-20d corrective. Owner policy: a time, memory, pass or resource limit
+may only defer; a gap is settled only for content that is truly unreadable.
+At the deepest level (or for a region too small to split) a region is lost at
+once only when its output is too large; after a stall (`ocr_stalled`) or an
+engine crash only when the same region already failed so in an earlier child
+(its strikes are kept in the page's progress row). A timeout (the command
+line's sub-tile timeout, the library's ceiling) or a child that ended inside a
+recognition for any other reason than silent heartbeats (a resource limit, a
+crash, its ceiling: `ocr_interrupted`) splits the region above the deepest
+level and is never settled at it: the region is held, the rest of the page
+read, and the page saved and deferred (`ocr_regions_deferred`) for a later
+pass, which reads the held region again with the engine's full timeout. Only a
+heartbeat stall is journalled as a stall. Outside a recognition the child
+beats per page and around every text, render and decode step, under
+`WORK_STALL_SECONDS` (the OCR window applies only inside a recognition); a
+child stopped there, or killed by a limit, resumes from that page read fresh
+(`work_stalled`, uncounted). `extraction_timeout`, `extraction_stalled` and
+`resource_limit` are no longer counted failures, so no limit can make a job
+`failed` and drop its checkpoints; `extractor_error` (a crash outside any
+recognition) still counts. The journal carries the OCR a child spent, so a
+stopped child's OCR is charged to the pass. Each of these ends the document's
+pass (no tight loop of children; corrective 2 replaces this, below). `ocr_time_limit` and `ocr_tile_limit` are no
+longer recorded: a page longer than one child goes on in the next, a page
+costing more than a document's share is charged that share; both old gaps are
+legacy-resumable (their checkpoints are read again and are not counted as
+settled in `pending_pages`). A pass on the command-line fallback logs a
+warning, and the image build fails if the library does not load. On Linux the
+child dies with the pass process (`PR_SET_PDEATHSIG`). (Corrective 2: a held page
+no longer holds back the document's later pages; see below.) Measured (macOS, Homebrew libtesseract 5.5.2): the child reading a
+synthetic 9072 x 6480 RGBA TIFF (ExtraSamples, four 16 MP tiles, dense text)
+peaked at 595 MiB resident against the 2048 MiB `RLIMIT_AS`; address space
+(`VmPeak`) was not measurable there.
+
+WP-PDI-20d corrective 2. Rule: a document's settled pages are never discarded
+for a failure on one page or for infrastructure; only truly unreadable content
+is settled, and only for the page or region it affects.
+
+- **A page a child dies on.** A child that dies on a page outside any
+  recognition (a pdfium abort or segfault, an allocation failure under
+  `RLIMIT_AS`) is a strike on that page (`page_crashed`), never a job failure:
+  the page is held and the document reads on. A second death on the same page,
+  in a later child, settles that page alone as a `page_render_failed` gap.
+  Counts: `page_render_failed_strike`, `page_render_failed_settled`.
+- **Held pages are stepped over.** A page held for a later attempt
+  (`ocr_interrupted`, `ocr_regions_deferred`, `work_stalled`, `page_crashed`)
+  no longer stops the document: the next window starts after it, and the
+  staged text marks it (`[page N: not yet extracted]`, gap `pages N:
+  pending`), never joining across it. Each held page is retried on its own,
+  once a pass, when due; its backoff counts the attempts in a row that read
+  nothing more on it (reset by any progress), never the job's lifetime
+  attempts. Counts: `pages_held`, `pages_held_retried`, `pages_held_settled`
+  and the reason itself (`work_stalled`, `ocr_interrupted`, ...).
+  `pending_pages` counts a held page as pending and the pages settled after it
+  as settled.
+- **Failures.** Saving a checkpoint or a page's progress that read more resets
+  the job's counted failures. The only counted failure is `extractor_error`
+  with no page to blame (no journal). When the `MAX_FAILURES`-th would make a
+  job holding settled pages `failed`, they are staged `partial`
+  `retries_exhausted` and the checkpoints kept; a job that ends
+  `retries_exhausted` never drops its checkpoints. A `failed` or `unsupported`
+  window after pages settled stages those pages the same way.
+- A settled job is reopened when any of its latest gaps is legacy-resumable
+  (`ocr_time_limit`, `ocr_tile_limit`, ...), not only its chosen reason.
+- The command-line engine killed by a signal (the OOM killer, an abort) is
+  `ocr_interrupted` (split, then held), never `ocr_engine_error`.
+- The image build runs `libtesseract.smoke()`: the library loads and an engine
+  initialises for English (`TessBaseAPIInit3`) and is ended and deleted.
+- Corrective 3:
+  - **Elevated retry.** A page's second crash in a normal child holds it and
+    retries it at once, alone, in a child whose `RLIMIT_AS` is
+    `MY_PA_PDI_EXTRACTION_ELEVATED_MEMORY_MB` (default `0` since corrective 4:
+    none, the container's cgroup is the bound; otherwise at least
+    `CHILD_MEMORY_MB`): `page_crash_elevated_retry`. Only a crash there settles
+    the page (`page_render_failed`); a resource signal there (the cgroup's OOM
+    kill, `SIGXCPU`, `SIGXFSZ`) or a death with no journal holds it.
+  - **Memory suspicion.** On Linux each page stage journals the child's
+    `VmPeak`; a crash with `VmPeak` within 10% of the child's limit is held
+    like `resource_limit` (`page_crash_resource_suspected`), never a strike.
+  - **Teardown.** After a window's pages the child journals `kind: done`; a
+    pdfium document is closed only after the result is written. A death from
+    there keeps a complete result, or re-runs the window uncounted
+    (`child_teardown`); either way `child_teardown_crashed`, never a strike.
+  - **Open failures.** A PDF pdfium cannot open is no verdict on a job holding
+    checkpoints or a page's progress: an uncounted `resource_limit` deferral
+    (`pdf_open_failed_deferred`). A job with none is deferred once
+    (`pdf_open_failed`) and judged `malformed` only when the next attempt
+    fails to open it too.
+  - **Placeholders.** A held page's placeholder never counts against the
+    passage or character limits, and the CONTENT writer never publishes it:
+    the version lists the page as a `pending` gap and stays `partial`
+    (`item_only_pending_pages` when nothing else is staged).
+- Corrective 4 (the cgroup, not `RLIMIT_AS`, is the bound: the
+  cycle-scheduler container's `mem_limit` must leave room for a child's peak
+  plus the pass process):
+  - **OOM.** Every extraction child writes `1000` to
+    `/proc/self/oom_score_adj` at start (Linux; a refusal is ignored), so a
+    cgroup OOM kill takes the child, never the pass. A child killed by
+    `SIGKILL` or out of memory (`MemoryError`) on a page holds it as
+    `held_memory`; `SIGXCPU`/`SIGXFSZ` there is `work_stalled`.
+  - **Elevated verdict.** An elevated child's crash settles the page
+    (`page_crash_elevated_settled`, `page_render_failed`) only for `SIGSEGV`,
+    `SIGBUS` or `SIGFPE` (corrective 5: `SIGABRT`, `SIGILL` and `SIGTRAP` are
+    `held_memory` whatever the peak) with the last journalled
+    `VmPeak` under 50% of the cgroup limit (`/sys/fs/cgroup/memory.max`, else
+    v1 `memory.limit_in_bytes`). An unreadable or unlimited cgroup, no peak,
+    any other exit or a resource signal holds it as `held_memory`
+    (`page_crash_elevated_held_memory`). `VmPeak` is journalled at each page
+    stage, after each render or decode and after each recognition.
+  - **Held for memory is visible.** The job lists such a page as both
+    `pages N: pending` and `pages N: held_memory`; `status` reports
+    `held_memory_pages`; each pass counts `pages_held_memory` for the jobs it
+    touched. Such a page is retried with backoff forever; it clears once the
+    container affords it (raise `mem_limit`).
+  - **Lease expiries** are reset only when an attempt finishes, never by a
+    checkpoint saved mid-attempt.
+  - **Placeholders** are filtered out of every staged-passage read
+    (classification, the CONTENT writer, `staged_passages`) and never counted
+    in `jobs.passages`: a placeholder-only job has no content.
+  - **Open failures.** The repeat open of a fresh PDF runs in an elevated child
+    (`pdf_open_elevated_retry`); only a clean `malformed` there fails the job.
+- Corrective 5 (a limit never settles a gap):
+  - **Memory holds go elevated.** A page a normal child ends `held_memory` is
+    flagged (`PageProgress.elevate`) and retried alone in an elevated child at
+    once (`held_memory_elevated_retry`), and every later attempt on it is
+    elevated. Only an elevated attempt that ends `held_memory` too backs off
+    (idle backoff, capped at 24 h).
+  - **Image decode budget.** An image page over the decode budget (the
+    wrapper's or Pillow's `cost`) is held `held_memory`
+    (`image_over_budget_held`), never `image_undecodable`; its elevated retry
+    decodes with `MY_PA_PDI_EXTRACTION_ELEVATED_RENDER_MB` (default none). Only
+    a decode error that is not about the budget, or the elevated budget refused
+    too (`image_over_budget_elevated_settled`), settles `image_undecodable`.
+  - **Plans.** A page no tile grid fits (strips along the long axis included)
+    is planned again at a reduced scale, never below 70 dpi (`MIN_LEGIBLE_DPI`,
+    tesseract's least credible resolution; `page_plan_reduced_scale`); a page no
+    plan fits even then is held `held_plan` (`page_plan_held`,
+    `image_plan_held`; gaps `pages N: pending` and `pages N: held_plan`), never
+    settled `page_render_failed`.
+  - The whole-document reads (no window: not the pass, which always reads in
+    windows) still settle these as before.
+- Watch after a deploy: `ocr_child_extraction_timeout`,
+  `ocr_child_resource_limit`, `ocr_interrupted`, `ocr_region_held`,
+  `work_stalled`, `page_render_failed_strike`, `page_render_failed_settled`,
+  `page_crash_elevated_retry`, `page_crash_resource_suspected`,
+  `child_teardown_crashed`, `pdf_open_failed_deferred`, `lease_expired_suspected`,
+  `scheduled_last_lease_suspected`, `page_crash_elevated_settled`,
+  `page_crash_elevated_held_memory`, `held_memory`, `pages_held_memory`,
+  `pdf_open_elevated_retry`, `held_memory_elevated_retry`,
+  `image_over_budget_held`, `image_over_budget_elevated_settled`,
+  `page_plan_reduced_scale`, `page_plan_held`, `image_plan_held`, `held_plan`,
+  and `held_memory_pages` in `status`.
 `status` (extraction and CONTENT writer alike) reports `resumable_documents`
 (per extracted document: every job not `failed` or `unsupported` holding
 checkpoints of its current source (and, for the extraction status, profile),

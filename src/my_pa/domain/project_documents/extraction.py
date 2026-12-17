@@ -37,6 +37,7 @@ untrusted evidence: it is stored, never interpreted.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
@@ -63,6 +64,7 @@ __all__ = [
     "MAX_TILES",
     "NO_EXTRACTOR",
     "OCR_FAILED",
+    "OCR_IN_PROGRESS",
     "OCR_METHOD",
     "OCR_REGION_FAILED",
     "OCR_TILE_LIMIT",
@@ -72,6 +74,8 @@ __all__ = [
     "PAGE_RENDER_FAILED",
     "PAGE_TOO_LARGE",
     "PENDING",
+    "PROGRESS_LOCATOR",
+    "PROGRESS_METHOD",
     "SETTLED",
     "SOURCE_RETRY",
     "BudgetWaitError",
@@ -90,7 +94,9 @@ __all__ = [
     "OcrPage",
     "OcrWord",
     "PageCheckpoint",
+    "PageProgress",
     "PassAllowance",
+    "Region",
     "ResumableDocument",
     "ScratchUnavailableError",
     "StagedDocument",
@@ -108,6 +114,8 @@ __all__ = [
     "contiguous",
     "decode_text",
     "due",
+    "holds_legacy_ocr_failure",
+    "is_progress",
     "merge_tiles",
     "ocr_cost",
     "ocr_fits_child",
@@ -118,10 +126,12 @@ __all__ = [
     "pending_of",
     "pending_pages",
     "plan_tiles",
+    "progress_checkpoint",
     "resumable_counts",
     "schedule",
     "select_extractor",
     "settled_through",
+    "split_progress",
     "stage",
     "unit_page",
     "unsettled_pages",
@@ -381,6 +391,10 @@ class ExtractionResult:
     #: name, such as `failed_ocr_timeout`, `split`, `region_lost`; the service
     #: adds them to its run counts as `ocr_<name>`.
     ocr_events: tuple[tuple[str, int], ...] = ()
+    #: A page whose OCR was left unfinished (WP-PDI-20d): what was read of it and
+    #: what is still to read, resumed by a later window (`PageProgress`). Its page
+    #: is `done_through + 1`.
+    progress: PageProgress | None = None
 
 
 #: Seconds a document's child keeps in hand beyond its last OCR page: the child
@@ -780,6 +794,218 @@ def merge_tiles(pieces: Sequence[tuple[Tile, OcrPage]]) -> OcrPage:
     return OcrPage(text="\n\n".join(texts), confidence=mean, words=tuple(kept_words))
 
 
+# --- a page read in part (WP-PDI-20d) --------------------------------------------------
+
+#: A region of a page's raster: its path (the planned tile's index, then each
+#: sub-tile's index in its parent's grid, which orders regions in reading order),
+#: and the tile itself, in page-raster pixels.
+Region = tuple[tuple[int, ...], Tile]
+
+
+@dataclass(frozen=True, slots=True)
+class PageProgress:
+    """One page's OCR so far: every region read, every region still to read, and lost.
+
+    A page's regions are its planned tiles and, for a tile whose recognition
+    failed, the sub-tiles it was split into (`raster`). A page left unfinished
+    (out of pass time, child window or engine) keeps everything read, and a
+    later window resumes it from `pending` (breadth first, in order): a page's
+    reads are never thrown away and every attempt adds to them. `lost` are
+    regions no recognition could read at the deepest split (settled). `reads`
+    counts recognitions over every attempt, so progress is visibly monotonic.
+    """
+
+    page: int
+    read: tuple[tuple[tuple[int, ...], Tile, OcrPage], ...] = ()
+    pending: tuple[tuple[tuple[int, ...], Tile, int], ...] = ()
+    lost: tuple[Region, ...] = ()
+    reads: int = 0
+
+    def to_json(self) -> dict[str, object]:
+        """A JSON-ready form (the extraction child's result, the checkpoint row)."""
+        return {
+            "page": self.page,
+            "read": [
+                [list(path), _tile_json(tile), _page_json(page)] for path, tile, page in self.read
+            ],
+            "pending": [
+                [list(path), _tile_json(tile), depth] for path, tile, depth in self.pending
+            ],
+            "lost": [[list(path), _tile_json(tile)] for path, tile in self.lost],
+            "reads": self.reads,
+        }
+
+    @staticmethod
+    def from_json(value: object) -> PageProgress:
+        """The inverse of `to_json`; `ValueError` on anything malformed."""
+        if not isinstance(value, dict):
+            raise ValueError("progress")
+        try:
+            return PageProgress(
+                page=_int(value["page"], 1),
+                read=tuple(
+                    (_path(path), _tile(tile), _page(page)) for path, tile, page in value["read"]
+                ),
+                pending=tuple(
+                    (_path(path), _tile(tile), _int(depth, 0))
+                    for path, tile, depth in value["pending"]
+                ),
+                lost=tuple((_path(path), _tile(tile)) for path, tile in value["lost"]),
+                reads=_int(value["reads"], 0),
+            )
+        except (KeyError, TypeError) as error:
+            raise ValueError("progress") from error
+
+
+def _int(value: object, least: int) -> int:
+    if type(value) is not int or value < least:
+        raise ValueError("progress")
+    return value
+
+
+def _path(value: object) -> tuple[int, ...]:
+    if not isinstance(value, list) or not 1 <= len(value) <= 8:
+        raise ValueError("progress")
+    return tuple(_int(part, 0) for part in value)
+
+
+def _tile_json(tile: Tile) -> list[int]:
+    return [
+        tile.row,
+        tile.column,
+        tile.left,
+        tile.top,
+        tile.right,
+        tile.bottom,
+        tile.core_left,
+        tile.core_top,
+        tile.core_right,
+        tile.core_bottom,
+    ]
+
+
+def _tile(value: object) -> Tile:
+    if not isinstance(value, list) or len(value) != 10:
+        raise ValueError("progress")
+    tile = Tile(*(_int(part, 0) for part in value))
+    if not (
+        tile.left <= tile.core_left < tile.core_right <= tile.right
+        and tile.top <= tile.core_top < tile.core_bottom <= tile.bottom
+    ):
+        raise ValueError("progress")
+    return tile
+
+
+def _page_json(page: OcrPage) -> list[object]:
+    return [
+        page.text,
+        page.confidence,
+        [
+            [w.text, w.left, w.top, w.width, w.height, list(w.line), w.confidence]
+            for w in page.words
+        ],
+    ]
+
+
+def _score(value: object) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError("progress")
+    return float(value)
+
+
+def _page(value: object) -> OcrPage:
+    if not isinstance(value, list) or len(value) != 3 or not isinstance(value[0], str):
+        raise ValueError("progress")
+    text, confidence, words = value
+    if not isinstance(words, list):
+        raise ValueError("progress")
+    parsed = []
+    for word in words:
+        if not isinstance(word, list) or len(word) != 7 or not isinstance(word[0], str):
+            raise ValueError("progress")
+        label, left, top, width, height, line, score = word
+        if not isinstance(line, list) or len(line) != 3:
+            raise ValueError("progress")
+        parsed.append(
+            OcrWord(
+                label,
+                _int(left, -(2**31)),
+                _int(top, -(2**31)),
+                _int(width, 0),
+                _int(height, 0),
+                (_int(line[0], -(2**31)), _int(line[1], -(2**31)), _int(line[2], -(2**31))),
+                _score(score),
+            )
+        )
+    return OcrPage(text, _score(confidence), tuple(parsed))
+
+
+#: The locator and method of a page-progress checkpoint's one unit (its JSON),
+#: and its gap code: a row of the checkpoint table holding a page read in part.
+PROGRESS_LOCATOR: Final = "ocr progress"
+PROGRESS_METHOD: Final = "ocr_progress"
+OCR_IN_PROGRESS: Final = "ocr_in_progress"
+
+
+def progress_checkpoint(progress: PageProgress, total_pages: int) -> PageCheckpoint:
+    """A page read in part, stored as a checkpoint row of its page (WP-PDI-20d).
+
+    The checkpoint table already holds one row per resumed range, keyed by its
+    first page; a page's progress row is keyed by that page, carries its
+    `PageProgress` as one unit (`PROGRESS_LOCATOR`) and an `ocr_in_progress`
+    gap, and is never resumed as settled (`split_progress`). The range that
+    later settles the page starts at the same page and replaces it.
+    """
+    page = progress.page
+    return PageCheckpoint(
+        first_page=page,
+        last_page=page,
+        total_pages=total_pages,
+        units=(
+            Unit(
+                PROGRESS_LOCATOR,
+                json.dumps(progress.to_json(), separators=(",", ":")),
+                PROGRESS_METHOD,
+            ),
+        ),
+        inspected=0,
+        ocr_pages=0,
+        gaps=(f"pages {page}: {OCR_IN_PROGRESS}",),
+    )
+
+
+def is_progress(checkpoint: PageCheckpoint) -> bool:
+    return len(checkpoint.units) == 1 and checkpoint.units[0].locator == PROGRESS_LOCATOR
+
+
+def split_progress(
+    checkpoints: Iterable[PageCheckpoint],
+) -> tuple[list[PageCheckpoint], dict[int, PageProgress]]:
+    """Settled checkpoints, and the pages read in part by page (unreadable ones dropped)."""
+    settled: list[PageCheckpoint] = []
+    partial: dict[int, PageProgress] = {}
+    for checkpoint in checkpoints:
+        if not is_progress(checkpoint):
+            settled.append(checkpoint)
+            continue
+        try:
+            progress = PageProgress.from_json(json.loads(checkpoint.units[0].text))
+        except ValueError:
+            continue
+        if progress.page == checkpoint.first_page:
+            partial[progress.page] = progress
+    return settled, partial
+
+
+#: A checkpoint gap code recorded before WP-PDI-20d (`OCR_FAILED`): such a
+#: checkpoint's range is extracted again (once: its successor codes are settled).
+def holds_legacy_ocr_failure(checkpoint: PageCheckpoint) -> bool:
+    """Whether a checkpoint records a page the pre-WP-PDI-20d OCR gave up on."""
+    return any(gap.endswith(f": {OCR_FAILED}") for gap in checkpoint.gaps)
+
+
 # --- resumable page-range extraction (WP-PDI-20) -----------------------------------
 
 #: The paged extractors: resumed from page-range checkpoints.
@@ -813,11 +1039,11 @@ LEGACY_RESUMABLE: Final = frozenset(
 #: are dropped. `image` is 2 since WP-PDI-20b (images over `max_page_pixels` are
 #: scaled down, no longer a settled `page_too_large` gap), 3 since WP-PDI-20c (a
 #: page the wrapper refused, an `image_unrenderable` gap, is decoded by Pillow; a
-#: checkpoint still holding that legacy gap would otherwise be resumed as settled),
-#: 4 since WP-PDI-20d, when `pdf` moved to 2: a failed tile is re-read in
-#: sub-tiles, so a checkpoint holding an `ocr_failed` page (now legacy-resumable)
-#: must not be resumed as settled, or the job would end on that reason again.
-_PROFILE_REVISIONS: Final = {"pdf": 2, "image": 4}
+#: checkpoint still holding that legacy gap would otherwise be resumed as settled);
+#: PDF units did not change, so a PDF's checkpoints are kept. WP-PDI-20d moves
+#: neither: only checkpoints holding an `ocr_failed` page are read again
+#: (`holds_legacy_ocr_failure`), so a PDF mid-resume keeps its other ranges.
+_PROFILE_REVISIONS: Final = {"pdf": 1, "image": 3}
 #: The extraction parameters a checkpoint's units depend on (`checkpoint_profile`).
 _PROFILE_FIELDS: Final = (
     "min_page_text_chars",

@@ -54,6 +54,7 @@ from my_pa.domain.project_documents.extraction import (
     assemble,
     checkpoint_profile,
     contiguous,
+    is_progress,
     merge_tiles,
     ocr_cost,
     ocr_plan,
@@ -646,7 +647,9 @@ class MemoryStore:
                 found.append(
                     ResumableDocument(
                         gaps=tuple(row["gaps"]),
-                        ranges=tuple((c.first_page, c.last_page) for c in held),
+                        ranges=tuple(
+                            (c.first_page, c.last_page) for c in held if not is_progress(c)
+                        ),
                         total_pages=held[0].total_pages if held else None,
                     )
                 )
@@ -773,11 +776,11 @@ def test_a_crash_between_batches_resumes_after_the_last_checkpoint(passes: Passe
         def __getattr__(self, name: str) -> Any:  # noqa: ANN401
             return getattr(self.native, name)
 
-        def extract(self, *args: Any) -> Any:  # noqa: ANN401
+        def extract(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
             self.calls += 1
             if self.calls == 2:
                 raise _CrashError
-            return self.native.extract(*args)
+            return self.native.extract(*args, **kwargs)
 
     passes.wrap = Crashing
     with pytest.raises(_CrashError):
@@ -993,7 +996,10 @@ def _tiled_window(
 def test_a_slow_tile_stops_the_window_before_the_child_clock_and_keeps_settled_pages(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Page 2's first tile takes 45 s: three more could not start in time, so it stops."""
+    """Page 2's first tile takes 45 s: its fourth could not start in time, so it stops.
+
+    Since WP-PDI-20d the three tiles read are kept (`progress`), never thrown away.
+    """
     result, ocr, allowance = _tiled_window(
         tmp_path,
         monkeypatch,
@@ -1001,24 +1007,29 @@ def test_a_slow_tile_stops_the_window_before_the_child_clock_and_keeps_settled_p
         TILED,
         hard_after=100,
     )
-    assert ocr.calls == 5  # page 1's four tiles, then page 2's first only
+    assert ocr.calls == 7  # page 1's four tiles, then page 2's first three (85 s, 95 s)
     assert (result.done_through, result.gaps, result.ocr_pages) == (1, (), 1)
     assert [unit.locator for unit in result.units] == ["page 1"]
-    assert allowance.used_ocr_pages == 4  # page 2's units are given back
+    assert result.progress is not None
+    assert (result.progress.page, result.progress.reads) == (2, 3)
+    assert len(result.progress.read) == 3 and len(result.progress.pending) == 1
+    assert allowance.used_ocr_pages == 8  # page 2 read in part: its units are spent
 
 
-def test_a_page_starts_only_with_time_for_all_its_tiles(
+def test_a_page_starts_while_one_recognition_fits_and_keeps_what_it_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """45 s of start window: page 1 (4 tiles, 3 x 10 s to spare) runs; page 2 does not.
+    """45 s of start window: page 1 runs; page 2 reads one tile (at 40 s) and is kept.
 
-    At 40 s one recognition could still start, but not all four of page 2's.
+    Before WP-PDI-20d page 2 started only with time for all four tiles; it now
+    resumes where it stopped, so one recognition that fits is never wasted.
     """
     result, ocr, _allowance = _tiled_window(
         tmp_path, monkeypatch, lambda clock: SlowOcr(clock, 10), TILED, hard_after=45
     )
-    assert ocr.calls == 4
+    assert ocr.calls == 5
     assert (result.done_through, result.gaps) == (1, ())
+    assert result.progress is not None and result.progress.reads == 1
 
 
 def test_a_page_that_never_fits_a_child_is_a_settled_gap(
@@ -1226,7 +1237,9 @@ def test_no_tile_starts_after_the_pass_deadline(
     assert ocr.calls == 2
     assert ocr.clock.now - (started[0] + 15) <= TILED.ocr_seconds
     assert (result.done_through, result.gaps, result.units) == (0, (), ())
-    assert allowance.used_ocr_pages == 0
+    # The two tiles read are kept for the next pass, and their units are spent.
+    assert result.progress is not None and result.progress.reads == 2
+    assert allowance.used_ocr_pages == 4
 
 
 def test_the_child_measures_its_deadlines_from_the_parents_spawn() -> None:
@@ -1400,8 +1413,8 @@ def test_the_pending_pages_of_a_resumable_document() -> None:
 def test_checkpoints_written_before_images_were_scaled_down_are_discarded() -> None:
     """WP-PDI-20b changed the units of images over the page cap: their profile moved on.
 
-    A PDF's units did not change then; since WP-PDI-20d (sub-tile recovery) both
-    profiles moved on, so no checkpoint holding an `ocr_failed` page is resumed.
+    A PDF's units did not change: its profile, and so its checkpoints, are kept.
+    WP-PDI-20d moves neither (only `ocr_failed` checkpoints are read again).
     """
     fields = (
         "min_page_text_chars",
@@ -1415,7 +1428,6 @@ def test_checkpoints_written_before_images_were_scaled_down_are_discarded() -> N
     earlier = "cp1-" + hashlib.sha256(values.encode("ascii")).hexdigest()[:16]
     image = checkpoint_profile(DEFAULTS, "image")
     assert image != earlier
-    # cp2 since WP-PDI-20b (scaled down), cp3 since WP-PDI-20c (Pillow fallback),
-    # cp4 since WP-PDI-20d (sub-tile recovery); the PDF's cp2 since WP-PDI-20d.
-    assert image.startswith("cp4-") and image[4:] == earlier[4:]
-    assert checkpoint_profile(DEFAULTS, "pdf") == "cp2-" + earlier[4:]
+    # cp2 since WP-PDI-20b (scaled down), cp3 since WP-PDI-20c (Pillow fallback).
+    assert image.startswith("cp3-") and image[4:] == earlier[4:]
+    assert checkpoint_profile(DEFAULTS, "pdf") == earlier

@@ -95,6 +95,7 @@ def _extract(request: dict[str, object]) -> int:
     from my_pa.domain.project_documents.extraction import (
         BudgetWaitError,
         ExtractionLimits,
+        PageProgress,
         PassAllowance,
     )
     from my_pa.infrastructure.document_extraction.extractors import NativeExtractors
@@ -128,6 +129,8 @@ def _extract(request: dict[str, object]) -> int:
     window = None
     if isinstance(pages, list) and len(pages) == 2:
         window = (int(pages[0]), int(pages[1]))
+    stored = request.get("progress")
+    progress = None if stored is None else PageProgress.from_json(stored)
     native = NativeExtractors(
         ocr=ocr, scratch=ProtectedScratch(Path(str(request["scratch"])), purge=False)
     )
@@ -140,6 +143,7 @@ def _extract(request: dict[str, object]) -> int:
             deadline,
             window,
             hard_deadline,
+            progress=progress,
         )
     except BudgetWaitError:
         document: dict[str, object] = {"wait": True}
@@ -150,6 +154,7 @@ def _extract(request: dict[str, object]) -> int:
             "units": [
                 [unit.locator, unit.text, unit.method, unit.confidence] for unit in result.units
             ],
+            "progress": None if result.progress is None else result.progress.to_json(),
             "used_pages": allowance.used_pages,
             "used_ocr_pages": allowance.used_ocr_pages,
         }

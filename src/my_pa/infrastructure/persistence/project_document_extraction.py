@@ -31,6 +31,7 @@ from my_pa.domain.project_documents.extraction import (
     LEGACY_RESUMABLE,
     MAX_FAILURES,
     PAGES_PENDING,
+    PROGRESS_LOCATOR,
     Candidate,
     CheckpointSource,
     JobKey,
@@ -842,7 +843,13 @@ def resumable_documents(
             checkpoints.c.total_pages,
         )
         .select_from(checkpoints.join(jobs, current))
-        .where(job_scope)
+        .where(
+            job_scope,
+            # A page read in part is not a settled range (WP-PDI-20d, `progress_checkpoint`).
+            func.jsonb_extract_path_text(checkpoints.c.units, "0", "0").is_distinct_from(
+                PROGRESS_LOCATOR
+            ),
+        )
         .order_by(checkpoints.c.first_page)
     ):
         key = _key_of(row)

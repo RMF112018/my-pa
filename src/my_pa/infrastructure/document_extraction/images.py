@@ -48,6 +48,7 @@ from my_pa.domain.project_documents.extraction import (
     ExtractionResult,
     JobStatus,
     OcrEngine,
+    PageProgress,
     PassAllowance,
     Tile,
     UnitCollector,
@@ -241,23 +242,28 @@ def _recognize(
     scratch: ProtectedScratch | None,
     may_start: Callable[[int], bool] | None = None,
     recovery: PageRecovery | None = None,
+    progress: PageProgress | None = None,
 ) -> RasterText:
     """Page `number` (1-based): the file itself when whole, else wrapped, rendered, tiled.
 
     A whole file whose recognition fails recoverably is decoded and re-read in
-    sub-tiles (`raster.recognize_raster`, WP-PDI-20d) when a scratch is there.
+    sub-tiles (`raster.recognize_raster`, WP-PDI-20d) when a scratch is there;
+    `progress` resumes a page left unfinished (the file itself is not read again).
     """
     scale, tiles = plan
     whole_failed: str | None = None
-    if scale == 1.0 and not tiles:
+    if scale == 1.0 and not tiles and progress is None:
         if may_start is not None and not may_start(1):
             raise PageUnfinishedError
         try:
             page = ocr.recognize(path, page=number - 1 if kind == "tiff" else None)
         except OcrFailedError as error:
-            if recovery is not None and error.code not in RECOVERABLE:
+            if recovery is None:
+                raise
+            if error.code not in RECOVERABLE:
                 recovery.events[f"failed_{error.code}"] += 1
-            if recovery is None or scratch is None or error.code not in RECOVERABLE:
+                raise PageUnfinishedError(None, error.code) from None
+            if scratch is None:
                 raise
             whole_failed = error.code
         else:
@@ -305,25 +311,14 @@ def _recognize(
         recovery=recovery,
         overlap=limits.ocr_tile_overlap,
         whole_failed=whole_failed,
+        progress=progress,
+        page=number,
     )
 
 
-def _recovery(
-    limits: ExtractionLimits,
-    cost: int,
-    allowance: PassAllowance,
-    deadline: float | None = None,
-    hard_deadline: float | None = None,
-) -> PageRecovery:
-    """A page's sub-tile recovery (`raster.page_recovery`), charged to `allowance`."""
-    return page_recovery(
-        limits,
-        cost,
-        lambda: time.monotonic(),
-        deadline=deadline,
-        hard_deadline=hard_deadline,
-        charge=allowance.spend_ocr,
-    )
+def _recovery(limits: ExtractionLimits, allowance: PassAllowance) -> PageRecovery:
+    """A page attempt's sub-tile recovery (`raster.page_recovery`), charged to `allowance`."""
+    return page_recovery(limits, allowance.spend_ocr)
 
 
 def extract_image(
@@ -335,6 +330,7 @@ def extract_image(
     scratch: ProtectedScratch | None = None,
     window: tuple[int, int] | None = None,
     hard_deadline: float | None = None,
+    progress: PageProgress | None = None,
 ) -> ExtractionResult:
     """One captured image, OCR'd page by page (module docstring)."""
     found = image_pages(path)
@@ -347,7 +343,17 @@ def extract_image(
         )
     if window is not None:
         return _extract_window(
-            path, kind, pages, window, limits, allowance, ocr, deadline, scratch, hard_deadline
+            path,
+            kind,
+            pages,
+            window,
+            limits,
+            allowance,
+            ocr,
+            deadline,
+            scratch,
+            hard_deadline,
+            progress,
         )
     plans = [image_plan(width, height, limits) for width, height in pages]
     costs = [1 if plan is None else ocr_cost(plan[1], limits) for plan in plans]
@@ -375,27 +381,29 @@ def extract_image(
             undecodable.append(number)
             continue
         used += costs[number - 1]
-        recovery = _recovery(limits, costs[number - 1], allowance)
+        recovery = _recovery(limits, allowance)
         try:
             read = _recognize(path, kind, number, size, plan, limits, ocr, scratch, None, recovery)
         except _UndecodableError:
             undecodable.append(number)
             continue
-        except OcrFailedError:
+        except (OcrFailedError, PageUnfinishedError):
             # The engine went away (`ocr_engine_unavailable`): retried once it is back.
+            # (In process nothing else leaves a page unfinished: no gate is asked.)
             absent = list(range(number, granted + 1))
             used -= costs[number - 1]
             break
         finally:
             events.update(recovery.events)
-        if read.lost_pixels:
+        if not read.page.text.strip() and read.lost_pixels:
             failed.append(number)
-            if not read.page.text.strip():
-                continue
-        done += 1
+            continue
         locator = f"image page {number}" if kind == "tiff" else "image"
         if not collector.add(locator, read.page.text, OCR_METHOD, read.page.confidence):
             break
+        done += 1
+        if read.lost_pixels:
+            failed.append(number)
     allowance.refund_ocr_pages(units - used)
     if undecodable:
         gaps.append(f"pages {page_ranges(undecodable)}: {IMAGE_UNDECODABLE}")
@@ -431,11 +439,13 @@ def _extract_window(
     deadline: float | None,
     scratch: ProtectedScratch | None,
     hard_deadline: float | None = None,
+    progress: PageProgress | None = None,
 ) -> ExtractionResult:
     """Pages `window` in order, stopping where a later pass must go on (as for a PDF).
 
     Only settled pages are counted, and a page's recognitions are gated and
-    bounded as `pdf._extract_window` describes.
+    bounded as `pdf._extract_window` describes; a page left unfinished is
+    returned as `progress` and resumed from it (`raster`).
     """
     total = len(pages)
     first = max(1, window[0])
@@ -448,6 +458,7 @@ def _extract_window(
     done = first - 1
     recognised = 0
     stopped: str | None = None
+    unfinished_page: PageProgress | None = None
     events: Counter[str] = Counter()
     may_start = recognition_gate(deadline, hard_deadline, limits, lambda: time.monotonic())
     for number in range(first, last + 1):
@@ -468,36 +479,37 @@ def _extract_window(
             continue
         if deadline is not None and time.monotonic() >= deadline:
             break
-        if not allowance.take_ocr(cost):
+        resumed = progress if progress is not None and progress.page == number else None
+        charge = 1 if resumed is not None else cost
+        if not allowance.take_ocr(charge):
             break
-        recovery = _recovery(limits, cost, allowance, deadline, hard_deadline)
+        recovery = _recovery(limits, allowance)
         try:
             read = _recognize(
-                path, kind, number, size, plan, limits, ocr, scratch, may_start, recovery
+                path, kind, number, size, plan, limits, ocr, scratch, may_start, recovery, resumed
             )
-        except PageUnfinishedError:
-            # Recovery never begins and then stops (`raster`): no sub-tile was charged.
-            allowance.refund_ocr_pages(cost)
+        except PageUnfinishedError as unfinished:
+            left = unfinished.progress or resumed
+            if left is None or left.reads == (resumed.reads if resumed is not None else 0):
+                allowance.refund_ocr_pages(charge)  # nothing read in this attempt
+            unfinished_page = left
+            stopped = unfinished.reason
             break
         except _UndecodableError:
             undecodable.append(number)
             done = number
             continue
-        except OcrFailedError:
-            # The engine went away: the page is not settled; a later pass goes on.
-            allowance.refund_ocr_pages(cost + recovery.spent_units)
-            stopped = "ocr_engine_unavailable"
-            break
         finally:
             events.update(recovery.events)
-        if read.lost_pixels:
+        if not read.page.text.strip() and read.lost_pixels:
             failed.append(number)
-            if not read.page.text.strip():
-                done = number
-                continue
+            done = number
+            continue
         locator = f"image page {number}" if kind == "tiff" else "image"
         if not collector.add(locator, read.page.text, OCR_METHOD, read.page.confidence):
             break
+        if read.lost_pixels:
+            failed.append(number)
         recognised += 1
         done = number
     gaps = [
@@ -523,4 +535,5 @@ def _extract_window(
         retry=stopped is not None,
         done_through=done,
         ocr_events=tuple(sorted(events.items())),
+        progress=unfinished_page,
     )

@@ -504,9 +504,9 @@ class _Failing:
     def __getattr__(self, name: str) -> Any:  # noqa: ANN401
         return getattr(self._native, name)
 
-    def extract(self, path: Path, extractor_id: str, *args: Any) -> Any:  # noqa: ANN401
+    def extract(self, path: Path, extractor_id: str, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         if extractor_id != "xlsx":
-            return self._native.extract(path, extractor_id, *args)
+            return self._native.extract(path, extractor_id, *args, **kwargs)
         self.calls += 1
         if self._outcome is None:
             raise RuntimeError("synthetic extractor crash")

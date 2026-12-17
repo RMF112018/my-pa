@@ -18,7 +18,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Final
+from typing import Any, Final
 
 import pytest
 
@@ -34,10 +34,12 @@ from my_pa.domain.project_documents.extraction import (
     NewJob,
     OcrPage,
     OcrWord,
+    PageProgress,
     PassAllowance,
     Tile,
     checkpoint_profile,
     due,
+    is_progress,
     plan_tiles,
 )
 from my_pa.infrastructure.document_extraction import images as images_module
@@ -61,8 +63,10 @@ from tests.unit.test_project_document_resumable_extraction import (
     PRINCIPAL,
     WIDTHS,
     FailingOcr,
+    PageOcr,
     Passes,
     TileOcr,
+    _pgm_size,
     scanned_pdf,
 )
 
@@ -197,62 +201,91 @@ def _recover(
     deadline: float | None = None,
     hard_deadline: float | None = None,
     allowance: PassAllowance | None = None,
+    progress: PageProgress | None = None,
 ) -> tuple[raster.RasterText, PageRecovery]:
     tiles = _tiles()
     clock = ocr.clock
-    recovery = page_recovery(
-        limits,
-        len(tiles),
-        clock.monotonic,
-        deadline=deadline,
-        hard_deadline=hard_deadline,
-        charge=None if allowance is None else allowance.spend_ocr,
-    )
+    recovery = page_recovery(limits, None if allowance is None else allowance.spend_ocr)
     gate = recognition_gate(deadline, hard_deadline, limits, clock.monotonic)
     scratch = ProtectedScratch(tmp / "s")
     scratch.prepare()
     read = recognize_raster(
-        SIDE, SIDE, pixels, tiles, ocr, scratch, gate, recovery=recovery, overlap=OVERLAP
+        SIDE,
+        SIDE,
+        pixels,
+        tiles,
+        ocr,
+        scratch,
+        gate,
+        recovery=recovery,
+        overlap=OVERLAP,
+        progress=progress,
     )
     return read, recovery
 
 
-# --- split and retry ------------------------------------------------------------------
+def _passes(
+    ocr: MarkerOcr, tmp: Path, pixels: bytes, seconds: float, limit: int = 20
+) -> tuple[raster.RasterText, list[PageProgress]]:
+    """Pass after pass of `seconds` each, resuming the page, until it settles."""
+    left: list[PageProgress] = []
+    progress = None
+    for _ in range(limit):
+        try:
+            read, _ = _recover(
+                ocr, tmp, pixels, deadline=ocr.clock.now + seconds, progress=progress
+            )
+        except PageUnfinishedError as unfinished:
+            assert unfinished.progress is not None
+            progress = unfinished.progress
+            left.append(progress)
+            continue
+        return read, left
+    raise AssertionError("the page never settled")
+
+
+# --- split and retry, breadth first -----------------------------------------------------
 
 
 def test_a_slow_region_is_split_and_every_word_is_read(tmp_path: Path) -> None:
     """A tile that times out whole is read in full as sixteen sub-tiles.
 
     The fake hangs on a region over 0.6 MP holding the bad pixel, so the planned
-    tile times out and its sixteenth (~0.09 MP) reads, each under its own timeout.
+    tile times out and its sixteenths (~0.09 MP) read, each under its own timeout.
     """
     clean, names = _raster()
     pixels, _ = _raster(bad=(300, 300))
-    ocr = MarkerOcr(Clock())
     ocr_slow = MarkerOcr(Clock(), hang_over=600_000)
-    read, recovery = _recover(ocr_slow, tmp_path, pixels)
-    whole, _ = _recover(ocr, tmp_path, clean)
+    read, _ = _recover(ocr_slow, tmp_path, pixels)
+    whole, _ = _recover(MarkerOcr(Clock()), tmp_path, clean)
     assert sorted(_words(read.page)) == sorted(names) == sorted(_words(whole.page))
     assert len(_words(read.page)) == len(set(_words(read.page)))
     assert read.lost_pixels == 0
     events = dict(read.events)
-    assert events["failed_ocr_timeout"] == 1
-    assert (events["split"], events["subtile_read"], events["region_recovered"]) == (1, 16, 1)
+    assert (events["failed_ocr_timeout"], events["split"], events["subtile_read"]) == (1, 1, 16)
     assert "region_lost" not in events
     # Planned tiles run at the engine's own timeout; sub-tiles at their own, shorter one.
     assert [timeout for *_, timeout in ocr_slow.calls[:4]] == [None] * 4
     assert {timeout for *_, timeout in ocr_slow.calls[4:]} == {T0 / 3}
-    assert recovery.recognitions == 16
 
 
-def test_a_recovered_tiles_lines_stay_in_its_own_place_in_reading_order(tmp_path: Path) -> None:
-    """Each word's line is keyed by the planned tile that owns it, recovered or not."""
+def test_words_come_in_reading_order_tile_by_tile_whatever_their_level(tmp_path: Path) -> None:
+    """Planned tile 0's sub-tiles come before tile 1's words, in their own grid order."""
     pixels, _ = _raster(bad=(300, 300))
     read, _ = _recover(MarkerOcr(Clock(), hang_over=600_000), tmp_path, pixels)
-    tiles = sorted(_tiles(), key=lambda tile: (tile.row, tile.column))
-    for word in read.page.words:
-        owner = next(n for n, tile in enumerate(tiles) if tile.owns(word.left, word.top))
-        assert word.line[0] // 1_000_000 == owner, word
+    tiles = _tiles()
+    owners = [
+        next(n for n, tile in enumerate(tiles) if tile.owns(word.left, word.top))
+        for word in read.page.words
+    ]
+    assert owners == sorted(owners)
+    # Within tile 0, the sixteen sub-tiles in row-major order: lines keyed in that order.
+    keys = [word.line[0] // 1_000_000 for word in read.page.words]
+    assert keys == sorted(keys)
+    first = [word for word in read.page.words if word.line[0] // 1_000_000 < 16]
+    assert [(w.top // 256, w.left // 256) for w in first] == sorted(
+        (w.top // 256, w.left // 256) for w in first
+    )
 
 
 def test_sub_tile_timeouts_scale_with_area_within_their_bounds() -> None:
@@ -267,7 +300,7 @@ def test_sub_tile_timeouts_scale_with_area_within_their_bounds() -> None:
 
 
 def test_split_depth_and_size_are_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Pattern a: a hanging region is split twice and no further, then lost alone."""
+    """A hanging region is split twice and no further, then lost alone."""
     monkeypatch.setattr(raster, "MIN_SIDE", 64)
     pixels, names = _raster(bad=(300, 300))
     ocr = MarkerOcr(Clock(), hang_over=0)
@@ -276,12 +309,10 @@ def test_split_depth_and_size_are_bounded(tmp_path: Path, monkeypatch: pytest.Mo
     # 4 planned + 16 at depth 1 + 4 at depth 2; the hanging 2 x 2 child is not split again.
     assert len(ocr.calls) == 4 + 16 + 4
     assert (events["split"], events["lost_depth"], events["region_lost"]) == (2, 1, 1)
-    core = 1024 // 4 // 2
-    assert read.lost_pixels == core * core
+    assert read.lost_pixels == 128 * 128
     # Only the marker in the lost 128 x 128 core [256, 384) is missing: (380, 380), w27.
     assert sorted(_words(read.page)) == sorted(set(names) - {"w27"})
-    sides = [min(columns, rows) for columns, rows, _ in ocr.calls[4:]]
-    assert min(sides) >= 64
+    assert min(min(columns, rows) for columns, rows, _ in ocr.calls[4:]) >= 64
 
 
 def test_no_sub_tile_core_is_cut_below_the_minimum_side(tmp_path: Path) -> None:
@@ -291,11 +322,32 @@ def test_no_sub_tile_core_is_cut_below_the_minimum_side(tmp_path: Path) -> None:
     read, _ = _recover(ocr, tmp_path, pixels)
     events = dict(read.events)
     assert len(ocr.calls) == 4 + 16
-    assert (events["split"], events["lost_depth"]) == (1, 1)
+    assert (events["split"], events["lost_size"]) == (1, 1)
     assert read.lost_pixels == 256 * 256
 
 
-# --- keep what was read -----------------------------------------------------------------
+def test_breadth_first_reads_every_clean_sibling_before_a_dense_spot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One hanging spot in tile 0 does not starve its fifteen clean siblings.
+
+    Planned tiles take 60 s (tile 0 times out) + 3 x ~2.4 s; the first level 20 s
+    (the dense sub-tile) + 15 x ~0.2 s, to ~90 s; the pass ends at 95 s, during
+    the second level. Every clean sibling is read; only the dense spot's own
+    children wait. Depth first would have spent 20 s on each of those children
+    before any sibling, and been cut off with fifteen siblings unread.
+    """
+    monkeypatch.setattr(raster, "MIN_SIDE", 64)
+    pixels, _ = _raster(bad=(100, 100))
+    ocr = MarkerOcr(Clock(), hang_over=0)
+    with pytest.raises(PageUnfinishedError) as stopped:
+        _recover(ocr, tmp_path, pixels, deadline=ocr.clock.now + 95)
+    progress = stopped.value.progress
+    assert progress is not None
+    depths = sorted(len(path) - 1 for path, _, _ in progress.read)
+    assert depths == [0, 0, 0] + [1] * 15
+    assert [len(path) - 1 for path, _, _ in progress.pending] == [2, 2, 2]
+    assert [len(path) - 1 for path, _ in progress.lost] == [2]  # the dense grandchild
 
 
 def test_words_outside_a_lost_region_are_kept(tmp_path: Path) -> None:
@@ -317,76 +369,91 @@ def test_without_recovery_a_failed_tile_still_fails_the_raster(tmp_path: Path) -
         recognize_raster(SIDE, SIDE, pixels, _tiles(), MarkerOcr(Clock(), hang_over=0), scratch)
 
 
-# --- budgets and deadlines --------------------------------------------------------------
-
-
-def test_the_recovery_budget_bounds_the_page(tmp_path: Path) -> None:
-    """Two OCR timeouts at most, and never more than the window leaves after the plan."""
-    assert page_recovery(CHILD, 4, Clock().monotonic).budget == 2 * T0
-    tight = replace(CHILD, ocr_window_seconds=300)
-    assert page_recovery(tight, 4, Clock().monotonic).budget == 300 - 4 * T0
-    assert page_recovery(replace(CHILD, ocr_window_seconds=200), 4, Clock().monotonic).budget == 0
-    assert page_recovery(DEFAULTS, 4, Clock().monotonic).budget == math.inf
-    # Every sub-tile hangs (a bad pixel in each): 20 s each, so six fit 120 s.
-    pixels = bytearray(_raster()[0])
-    for row in range(4):
-        for column in range(4):
-            pixels[(100 + row * 256) * SIDE + 100 + column * 256] = BAD
-    ocr = MarkerOcr(Clock(), hang_over=0)
-    read, recovery = _recover(ocr, tmp_path, bytes(pixels))
-    events = dict(read.events)
-    assert recovery.recognitions == 6
-    assert events["lost_budget"] == 10
-    assert ocr.clock.now - recovery.began <= 2 * T0  # type: ignore[operator]
-
-
-def test_recovery_waits_for_a_later_pass_after_the_pass_deadline(tmp_path: Path) -> None:
-    """The last planned tile times out past the pass deadline: no sub-tile starts."""
-    pixels, _ = _raster(bad=(1800, 1800))
-    clock = Clock()
-    ocr = MarkerOcr(clock, hang_over=600_000)
-    # Three tiles of ~2.4 s, then the fourth times out at 60 s: 30 s is long past.
-    with pytest.raises(PageUnfinishedError):
-        _recover(ocr, tmp_path, pixels, deadline=clock.now + 30)
-    assert len(ocr.calls) == 4
+# --- defer, never drop -------------------------------------------------------------------
 
 
 def _all_tiles_hang() -> bytes:
     pixels = bytearray(_raster()[0])
-    for x, y in ((300, 300), (1800, 300), (300, 1800), (1800, 1800)):
+    # Each in the middle of one sub-tile's core, outside its neighbours' bands.
+    for x, y in ((384, 384), (1408, 384), (384, 1408), (1408, 1408)):
         pixels[y * SIDE + x] = BAD
     return bytes(pixels)
 
 
-def test_recovery_needs_its_whole_budget_inside_the_child(tmp_path: Path) -> None:
-    """Planned tiles may start (`ocr_may_start`), but 4 x 60 s + 120 s would overrun the child."""
-    clock = Clock()
-    ocr = MarkerOcr(clock, hang_over=600_000)
-    with pytest.raises(PageUnfinishedError):
-        _recover(ocr, tmp_path, _all_tiles_hang(), hard_deadline=clock.now + 181)
-    assert len(ocr.calls) == 4
-    clock.now = 1000.0
-    ocr = MarkerOcr(clock, hang_over=600_000)
-    _recover(ocr, tmp_path, _all_tiles_hang(), hard_deadline=clock.now + 418)
-    assert len(ocr.calls) > 4
+def test_a_page_deferred_pass_after_pass_keeps_every_read_and_settles(tmp_path: Path) -> None:
+    """Four hanging tiles in 200 s passes: never thrown away, and settled in the second.
+
+    Before, the planned reads were discarded at the deadline and the page was
+    deferred on every attempt. Now each pass adds reads (monotonic) and the page
+    settles with every word but the four lost 256 x 256 cores' markers.
+    """
+    ocr = MarkerOcr(Clock(), hang_over=0)
+    read, deferred = _passes(ocr, tmp_path, _all_tiles_hang(), seconds=200)
+    reads = [progress.reads for progress in deferred]
+    assert reads == sorted(set(reads)) and reads[0] == 4  # pass 1: four timeouts
+    assert len(ocr.calls) == 4 + 4 * 16  # no region is read twice
+    assert read.lost_pixels == 4 * 256 * 256
+    assert len(_words(read.page)) == 144 - 4  # four lost cores, one marker each
+    assert dict(read.events)["resumed"] == 1
 
 
-def test_once_begun_recovery_is_not_cut_by_the_pass_deadline(tmp_path: Path) -> None:
-    """The page settles: a page cut mid-recovery would be read again for ever."""
+def test_a_page_left_at_the_child_window_keeps_its_reads(tmp_path: Path) -> None:
     pixels, names = _raster(bad=(300, 300))
-    clock = Clock()
-    ocr = MarkerOcr(clock, hang_over=600_000)
-    # The deadline falls just after the planned tiles, inside the recovery.
-    planned = 3 * 1.0961 * 1.0961 * NORMAL_RATE + T0
-    read, _ = _recover(ocr, tmp_path, pixels, deadline=clock.now + planned + 1)
-    assert clock.now > 1000.0 + planned + 1
+    ocr = MarkerOcr(Clock(), hang_over=600_000)
+    with pytest.raises(PageUnfinishedError) as stopped:
+        _recover(ocr, tmp_path, pixels, hard_deadline=ocr.clock.now + 65)
+    progress = stopped.value.progress
+    # Tile 0 timed out (60 s), tiles 1-3 started before 65 s; its sub-tiles wait.
+    assert progress is not None and (progress.reads, len(progress.pending)) == (4, 16)
+    read, _ = _recover(ocr, tmp_path, pixels, progress=progress)
     assert sorted(_words(read.page)) == sorted(names)
+    assert len(ocr.calls) == 4 + 16
+
+
+def test_the_engine_going_away_defers_the_page_with_its_reads(tmp_path: Path) -> None:
+    pixels, _ = _raster(bad=(300, 300))
+    ocr = MarkerOcr(Clock(), hang_over=600_000, unavailable_after=6)
+    with pytest.raises(PageUnfinishedError) as stopped:
+        _recover(ocr, tmp_path, pixels)
+    assert stopped.value.reason == "ocr_engine_unavailable"
+    assert stopped.value.progress is not None and stopped.value.progress.reads == 6
+
+
+def test_a_page_resumes_only_its_own_progress(tmp_path: Path) -> None:
+    pixels, _ = _raster()
+    with pytest.raises(ValueError, match="another_page"):
+        _recover(MarkerOcr(Clock()), tmp_path, pixels, progress=PageProgress(page=2))
+
+
+def test_page_progress_round_trips_and_refuses_anything_malformed(tmp_path: Path) -> None:
+    pixels, _ = _raster(bad=(300, 300))
+    with pytest.raises(PageUnfinishedError) as stopped:
+        _recover(
+            MarkerOcr(Clock(), hang_over=600_000),
+            tmp_path,
+            pixels,
+            deadline=Clock().now + 70,
+        )
+    progress = stopped.value.progress
+    assert progress is not None and progress.read and progress.pending
+    assert PageProgress.from_json(json.loads(json.dumps(progress.to_json()))) == progress
+    good = progress.to_json()
+    for bad in (
+        {**good, "page": 0},
+        {**good, "reads": -1},
+        {**good, "pending": [[[0], [0, 0, 0, 0, 10, 10, 5, 5, 4, 4], 1]]},  # core outside
+        {**good, "read": [[[], good["read"][0][1], good["read"][0][2]]]},  # type: ignore[index]
+        {key: value for key, value in good.items() if key != "lost"},
+        [good],
+    ):
+        with pytest.raises(ValueError, match="progress"):
+            PageProgress.from_json(bad)
 
 
 def test_sub_tiles_are_charged_to_the_allowance_by_area_and_never_wait(tmp_path: Path) -> None:
     pixels, _ = _raster(bad=(300, 300))
     allowance = PassAllowance(pages=0, ocr_pages=10)
-    read, recovery = _recover(
+    _, recovery = _recover(
         MarkerOcr(Clock(), hang_over=600_000), tmp_path, pixels, allowance=allowance
     )
     # Sixteen sub-tiles with their bands (~1.4 MP in all) are two units of 1.2 MP.
@@ -511,22 +578,33 @@ def test_an_image_keeps_its_text_around_a_lost_region(
 def test_an_unfinished_image_resumes_in_a_later_pass_and_settles(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The whole-file read times out past the pass deadline: kept, then resumed in sub-tiles."""
     path, clock, scratch = _image(tmp_path, monkeypatch, None)
     allowance = PassAllowance(pages=0, ocr_pages=10)
-    # The whole-file recognition runs to the pass deadline: recovery waits.
     first = extract_image(
         path, IMAGE_LIMITS, allowance, DarkOcr(clock), clock.now + 30, scratch, (1, 1)
     )
     assert (first.done_through, first.status, allowance.used_ocr_pages) == (
         0,
         JobStatus.PARTIAL,
-        0,
+        1,
     )
-    assert dict(first.ocr_events)["recovery_deferred"] == 1
+    assert first.progress is not None
+    assert (first.progress.reads, len(first.progress.pending)) == (1, 16)
+    assert dict(first.ocr_events)["deferred"] == 1
+    again = DarkOcr(clock)
     later = extract_image(
-        path, IMAGE_LIMITS, allowance, DarkOcr(clock), clock.now + 600, scratch, (1, 1)
+        path,
+        IMAGE_LIMITS,
+        allowance,
+        again,
+        clock.now + 600,
+        scratch,
+        (1, 1),
+        progress=first.progress,
     )
-    assert (later.done_through, later.status) == (1, JobStatus.STAGED)
+    assert (later.done_through, later.status, later.progress) == (1, JobStatus.STAGED, None)
+    assert len(again.calls) == 16 and (0, 0, None) not in again.calls  # the file is not re-read
 
 
 def test_the_engine_going_away_mid_recovery_stops_the_window_for_a_retry(
@@ -544,7 +622,9 @@ def test_the_engine_going_away_mid_recovery_stops_the_window_for_a_retry(
         path, IMAGE_LIMITS, allowance, ocr, clock.now + 600, scratch, (1, 1), clock.now + 418
     )
     assert (result.reason, result.retry, result.done_through) == ("ocr_engine_unavailable", True, 0)
-    assert allowance.used_ocr_pages == 0
+    # The whole file and two sub-tiles were read: kept for when the engine is back.
+    assert result.progress is not None and result.progress.reads == 3
+    assert allowance.used_ocr_pages == 2  # the page, and its sub-tiles' first unit
 
 
 def test_a_pdf_page_failing_whole_is_recovered_or_settled_with_its_text(passes: Passes) -> None:
@@ -572,8 +652,9 @@ def test_ocr_failed_is_legacy_and_its_successors_are_settled() -> None:
     for code in (OCR_REGION_FAILED, PAGE_RENDER_FAILED):
         assert code not in LEGACY_RESUMABLE
         assert not due(JobStatus.PARTIAL, None, code, now=NOW, ocr_available=True)
-    assert checkpoint_profile(DEFAULTS, "image").startswith("cp4-")
-    assert checkpoint_profile(DEFAULTS, "pdf").startswith("cp2-")
+    # Not by a profile bump: only checkpoints holding `ocr_failed` are read again.
+    assert checkpoint_profile(DEFAULTS, "image").startswith("cp3-")
+    assert checkpoint_profile(DEFAULTS, "pdf").startswith("cp1-")
 
 
 def _legacy_ocr_failed(passes: Passes) -> JobKey:
@@ -723,4 +804,144 @@ def test_the_engine_going_away_mid_recovery_stops_a_pdf_window_for_a_retry(
     result = pdf_module.extract_pdf(path, CHILD, allowance, ocr, scratch, None, (1, 2))
     assert (result.reason, result.retry, result.done_through) == ("ocr_engine_unavailable", True, 0)
     assert ocr.calls == 2  # the page, then its first sub-tile
-    assert allowance.used_ocr_pages == 0  # the page and its sub-tile's unit, refunded
+    # The page's timeout split it: its sixteen sub-tiles wait for the engine.
+    assert result.progress is not None
+    assert (result.progress.page, result.progress.reads, len(result.progress.pending)) == (
+        1,
+        1,
+        12,
+    )
+
+
+# --- the service: a page read in part is kept and resumed (WP-PDI-20d) --------------------
+
+
+class WholePageFails(PageOcr):
+    """Page 2's whole raster times out; each of its sub-tiles reads, one second each."""
+
+    def __init__(self, clock: Any, page_width: int) -> None:  # noqa: ANN401
+        super().__init__(clock)
+        self.page_width = page_width
+        self.sub_tiles: list[tuple[int, int, int, int]] = []
+
+    def recognize(
+        self, image: Path, *, page: int | None = None, timeout: float | None = None
+    ) -> OcrPage:
+        width = _pgm_size(image)[0]
+        if width == self.page_width:
+            self.clock.now += 1.0
+            raise OcrFailedError("ocr_timeout")
+        if width >= FailingOcr.SUBTILE_WIDTH:
+            return super().recognize(image, page=page)
+        self.clock.now += 1.0
+        self.calls.append((width, _pgm_size(image)[1]))
+        self.sub_tiles.append((*_pgm_size(image), len(self.sub_tiles), page or 0))
+        return OcrPage(f"SUB {len(self.sub_tiles)}", 90.0)
+
+
+def test_a_page_read_in_part_is_kept_across_passes_and_settles(passes: Passes) -> None:
+    """Each pass reads two sub-tiles of page 2; no sub-tile is read twice; it settles staged."""
+    key = passes.add("A/scan.pdf", scanned_pdf(WIDTHS[:2]))
+    width = int(WIDTHS[1] * 200 / 72) + 1
+    ocr = WholePageFails(passes.clock, width)
+    passes.ocr = ocr
+    states = []
+    saved = resumed = 0
+    for _ in range(12):
+        counts = passes.run(max_seconds=3.5, checkpoint_pages=25)
+        saved += counts["pages_saved_in_part"]
+        resumed += counts["pages_resumed_in_part"]
+        row = passes.store.rows[key]
+        states.append((row["status"], tuple(row["gaps"])))
+        if row["status"] == "staged":
+            break
+        held = passes.store.saved.get(key, {})
+        assert any(is_progress(c) for _source, c in held.values())
+    assert states[0] == ("partial", ("pages 2: pending",))
+    assert states[-1] == ("staged", ())
+    assert len(states) >= 3 and saved >= 2 and resumed == saved, (states, saved, resumed)
+    assert len(ocr.sub_tiles) >= 4
+    # Every sub-tile read exactly once, and all of them are in the page's text.
+    sizes = [(w, h, n) for w, h, n, _ in ocr.sub_tiles]
+    assert len({n for *_, n in sizes}) == len(sizes)
+    row = passes.store.rows[key]
+    assert [locator for locator, _text in row["passages"]] == ["page 1", "page 2"]
+    text = " ".join(text for _locator, text in row["passages"])
+    assert all(f"SUB {n + 1}" in text for n in range(len(sizes)))
+    assert key not in passes.store.saved  # the progress row went with the job's checkpoints
+
+
+def test_a_resumable_documents_ranges_never_count_a_page_read_in_part(passes: Passes) -> None:
+    key = passes.add("A/scan.pdf", scanned_pdf(WIDTHS[:2]))
+    passes.ocr = WholePageFails(passes.clock, int(WIDTHS[1] * 200 / 72) + 1)
+    passes.run(max_seconds=3.5, checkpoint_pages=25)
+    assert any(is_progress(c) for _source, c in passes.store.saved[key].values())
+    (document,) = passes.store.resumable_documents(PRINCIPAL, [], None)
+    assert document.ranges == ((1, 1),)
+
+
+def test_only_checkpoints_holding_ocr_failed_are_read_again(passes: Passes) -> None:
+    """A PDF mid-resume keeps its clean range; its legacy `ocr_failed` range is re-read."""
+    data = scanned_pdf(WIDTHS[:4])
+    key = passes.add("A/scan.pdf", data)
+    passes.run(max_seconds=1.5, checkpoint_pages=2)  # pages 1-2 settled, pending 3-4
+    source, clean = passes.store.saved[key][1]
+    legacy = replace(clean, gaps=("pages 2: ocr_failed",))
+    passes.store.saved[key][1] = (source, legacy)
+    before = len(passes.ocr.calls)
+    counts = passes.run(max_seconds=100.0, checkpoint_pages=2)
+    assert counts["checkpoints_legacy_ocr_failed"] == 1
+    assert len(passes.ocr.calls) - before == 4  # pages 1-2 again, then 3-4
+    assert passes.store.rows[key]["status"] == "staged"
+    # A clean range is kept: only pages 3-4 are read in the next case.
+    key2 = passes.add("B/scan.pdf", scanned_pdf(WIDTHS[2:6]), tag="v2")
+    passes.run(max_seconds=1.5, checkpoint_pages=2)
+    before = len(passes.ocr.calls)
+    counts = passes.run(max_seconds=100.0, checkpoint_pages=2)
+    assert counts["checkpoints_legacy_ocr_failed"] == 0
+    assert len(passes.ocr.calls) - before == 2
+    assert passes.store.rows[key2]["status"] == "staged"
+
+
+def test_the_childs_page_progress_crosses_to_the_parent_validated() -> None:
+    tile = plan_tiles(1024, 1024, tile_pixels=1_200_000, overlap=0)[0]
+    progress = PageProgress(
+        page=3,
+        read=(((0,), tile, OcrPage("w", 90.0)),),
+        pending=(((1,), tile, 1),),
+        lost=(),
+        reads=1,
+    )
+    result = ExtractionResult(JobStatus.PARTIAL, "pages_pending", progress=progress)
+    allowance = PassAllowance(pages=1, ocr_pages=1)
+    payload = _payload(result, progress=progress.to_json())
+    assert isolated_module._decode(payload, allowance).progress == progress
+    broken = {**progress.to_json(), "page": "3"}
+    decoded = isolated_module._decode(_payload(result, progress=broken), allowance)
+    assert (decoded.status, decoded.reason) == (JobStatus.DEFERRED, "extractor_error")
+
+
+def test_a_region_gap_names_only_a_page_that_was_settled(tmp_path: Path) -> None:
+    """Both pages lose the region of their dark box; page 2 is past the passage limit.
+
+    Its `ocr_region_failed` would name a page never settled (it is read again
+    later): only page 1's is a gap, and page 2 is left for the next window.
+    """
+    path, scratch = _pdf(tmp_path)
+    limits = replace(DEFAULTS, max_passages=1)
+    allowance = PassAllowance(pages=10, ocr_pages=10)
+    result = pdf_module.extract_pdf(
+        path, limits, allowance, DarkOcr(Clock()), scratch, None, (1, 2)
+    )
+    assert (result.done_through, result.gaps) == (1, ("pages 1: ocr_region_failed",))
+
+
+def test_a_recognition_value_error_is_never_a_render_gap(tmp_path: Path) -> None:
+    class Broken(TileOcr):
+        def recognize(self, image: Path, *, page: int | None = None) -> OcrPage:
+            raise ValueError("engine bug")
+
+    path, scratch = _pdf(tmp_path)
+    allowance = PassAllowance(pages=10, ocr_pages=10)
+    with pytest.raises(ValueError, match="engine bug"):
+        pdf_module.extract_pdf(path, DEFAULTS, allowance, Broken(), scratch, None, (1, 2))

@@ -33,8 +33,13 @@ from my_pa.domain.project_documents.extraction import (
     ExtractionLimits,
     JobOutcome,
     JobStatus,
+    OcrPage,
+    PageProgress,
+    Tile,
     checkpoint_profile,
+    progress_checkpoint,
     resumable_counts,
+    split_progress,
 )
 from my_pa.infrastructure.document_extraction import pdf as pdf_module
 from my_pa.infrastructure.document_extraction.extractors import NativeExtractors
@@ -502,3 +507,48 @@ def test_only_current_checkpoints_count(rworld: RWorld) -> None:
 def _current_pdf_profile() -> str:
     limits = ExtractionSettings(**THREE_PAGES).document_limits
     return checkpoint_profile(limits, "pdf")
+
+
+def test_a_page_read_in_part_round_trips_and_is_never_a_settled_range(rworld: RWorld) -> None:
+    """WP-PDI-20d: a page's progress is a checkpoint row of its own page; SQL never
+    counts it as settled (the pending pages are unchanged), and it loads back whole."""
+    rworld.run()
+    before = _status(rworld)
+    held = rworld.world.clock.now + timedelta(hours=2)
+    with rworld.engine.begin() as connection:
+        connection.execute(
+            update(jobs)
+            .where(jobs.c.extractor_id == "pdf", jobs.c.total_units == 7)
+            .values(status="extracting", claimed_from="partial", lease_until=held)
+        )
+    job = rworld.job()
+    key = (job.project_id, job.sha256, job.extractor_id, job.extractor_version)
+    tile = Tile(0, 0, 0, 0, 900, 1100, 0, 0, 900, 1100)
+    progress = PageProgress(
+        page=4,
+        read=(((0, 0), tile, OcrPage("kept words", 91.5)),),
+        pending=(((0, 1), tile, 1),),
+        lost=(((0, 2), tile),),
+        reads=3,
+    )
+    sessions = extraction_sessions(rworld.engine)
+    with sessions() as store:
+        source, _checkpoint = store.checkpoints(PRINCIPAL, key)[-1]
+        assert store.save_checkpoint(
+            PRINCIPAL,
+            key,
+            source,
+            progress_checkpoint(progress, 7),
+            rworld.world.clock.now,
+            lease_until=held,
+        )
+    assert rworld.ranges() == [(1, 2), (3, 3), (4, 4)]
+    with sessions() as store:
+        settled, partial = split_progress(c for _s, c in store.checkpoints(PRINCIPAL, key))
+    assert [(c.first_page, c.last_page) for c in settled] == [(1, 2), (3, 3)]
+    assert partial == {4: progress}
+    with rworld.engine.connect() as connection:
+        writer = SqlProjectDocumentContentWriterStore(connection)
+        (document,) = writer.resumable_documents(PRINCIPAL, job.project_id)
+    assert document.ranges == ((1, 2), (3, 3))
+    assert _status(rworld) == before

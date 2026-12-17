@@ -104,6 +104,7 @@ from my_pa.domain.project_documents.extraction import (
     NewJob,
     ObservedFile,
     PageCheckpoint,
+    PageProgress,
     PassAllowance,
     ResumableDocument,
     ScratchUnavailableError,
@@ -113,10 +114,13 @@ from my_pa.domain.project_documents.extraction import (
     checkpoint_of,
     checkpoint_profile,
     due,
+    holds_legacy_ocr_failure,
+    progress_checkpoint,
     resumable_counts,
     schedule,
     select_extractor,
     settled_through,
+    split_progress,
     stage,
 )
 
@@ -301,6 +305,8 @@ class DocumentExtractors(Protocol):
         allowance: PassAllowance,
         deadline: float | None = None,
         window: tuple[int, int] | None = None,
+        *,
+        progress: PageProgress | None = None,
     ) -> ExtractionResult: ...
 
 
@@ -811,11 +817,17 @@ class ProjectDocumentExtraction:
                 session.drop_checkpoints(principal_id, key)
             report.counts["checkpoints_invalidated"] += 1
             stored = []
-        checkpoints = [checkpoint for _source, checkpoint in stored]
-        total = checkpoints[0].total_pages if checkpoints else None
+        settled, partial = split_progress(checkpoint for _source, checkpoint in stored)
+        # Pages the OCR before WP-PDI-20d gave up on (`ocr_failed`) are read again,
+        # once: their range is resumed from (its successor codes are settled).
+        checkpoints = [c for c in settled if not holds_legacy_ocr_failure(c)]
+        if len(checkpoints) < len(settled):
+            report.counts["checkpoints_legacy_ocr_failed"] += len(settled) - len(checkpoints)
+        total = stored[0][1].total_pages if stored else None
         share = self._ocr_share(candidate, allowance)
         mine = PassAllowance(pages=allowance.pages_left, ocr_pages=share)
         pages = ocr_pages = 0
+        advanced = False
         stopped: str | None = None
         try:
             while True:
@@ -826,7 +838,11 @@ class ProjectDocumentExtraction:
                 chars = sum(len(u.text) for c in checkpoints for u in c.units)
                 if units >= limits.max_passages or chars >= limits.max_document_chars:
                     break
-                if checkpoints and deadline is not None and time.monotonic() >= deadline:
+                if (
+                    (checkpoints or advanced)
+                    and deadline is not None
+                    and time.monotonic() >= deadline
+                ):
                     break
                 window = (first, first + self._settings.checkpoint_pages - 1)
                 bounded = replace(
@@ -834,9 +850,22 @@ class ProjectDocumentExtraction:
                     max_passages=limits.max_passages - units,
                     max_document_chars=limits.max_document_chars - chars,
                 )
-                result = self._extractors.extract(
-                    path, candidate.extractor_id, bounded, mine, deadline, window
-                )
+                resumed = partial.get(first)
+                if resumed is None:
+                    result = self._extractors.extract(
+                        path, candidate.extractor_id, bounded, mine, deadline, window
+                    )
+                else:
+                    report.counts["pages_resumed_in_part"] += 1
+                    result = self._extractors.extract(
+                        path,
+                        candidate.extractor_id,
+                        bounded,
+                        mine,
+                        deadline,
+                        window,
+                        progress=resumed,
+                    )
                 _count_ocr(report, result)
                 if result.done_through is None:
                     return result, False
@@ -852,22 +881,66 @@ class ProjectDocumentExtraction:
                     pages += checkpoint.last_page - checkpoint.first_page + 1
                     ocr_pages += checkpoint.ocr_pages
                     report.counts["checkpoints_saved"] += 1
+                moved = self._keep_progress(
+                    principal_id, key, source, result, partial, total, lease, report
+                )
+                advanced = advanced or moved
                 if result.reason == "ocr_engine_unavailable":
                     stopped = result.reason
                     break
-                if checkpoint is None or checkpoint.last_page < min(window[1], total or 0):
+                settled_all = checkpoint is not None and checkpoint.last_page >= min(
+                    window[1], total or 0
+                )
+                if not settled_all and not moved:
                     break  # deadline, allowance or document limit: a later pass goes on
         finally:
             allowance.used_pages = min(allowance.pages, allowance.used_pages + mine.used_pages)
             allowance.used_ocr_pages = min(
                 allowance.ocr_pages, allowance.used_ocr_pages + mine.used_ocr_pages
             )
-        if total is None or (not checkpoints and total > 0):
+        if total is None or (not checkpoints and total > 0 and not advanced):
             if stopped is not None:
                 return ExtractionResult(JobStatus.DEFERRED, stopped, retry=True), False
             raise BudgetWaitError
         assembled = assemble(checkpoints, total=total, limits=limits, stopped=stopped)
-        return replace(assembled, pages=pages, ocr_pages=ocr_pages), pages > 0
+        return replace(assembled, pages=pages, ocr_pages=ocr_pages), pages > 0 or advanced
+
+    def _keep_progress(
+        self,
+        principal_id: str,
+        key: JobKey,
+        source: CheckpointSource,
+        result: ExtractionResult,
+        partial: dict[int, PageProgress],
+        total: int | None,
+        lease: datetime,
+        report: ExtractionReport,
+    ) -> bool:
+        """Persist a page left unfinished (WP-PDI-20d); whether it read more than before.
+
+        Its progress row (`progress_checkpoint`) is saved at once, like a settled
+        range, so a later window or pass resumes it with every read kept. A
+        settled range starting at that page replaces the row.
+        """
+        progress = result.progress
+        if progress is None or total is None:
+            return False
+        before = partial.get(progress.page)
+        if before is not None and progress.reads <= before.reads:
+            return False
+        with self._sessions() as session:
+            if not session.save_checkpoint(
+                principal_id,
+                key,
+                source,
+                progress_checkpoint(progress, total),
+                self._clock(),
+                lease_until=lease,
+            ):
+                raise _ClaimLostError
+        partial[progress.page] = progress
+        report.counts["pages_saved_in_part"] += 1
+        return progress.reads > 0
 
 
 def _key(candidate: Candidate) -> JobKey:

@@ -54,6 +54,7 @@ from my_pa.domain.project_documents.extraction import (
     ExtractionResult,
     JobStatus,
     OcrEngine,
+    PageProgress,
     PassAllowance,
     Tile,
     UnitCollector,
@@ -166,17 +167,25 @@ def _recognize_page(
     scratch: ProtectedScratch,
     may_start: Callable[[int], bool] | None = None,
     recovery: PageRecovery | None = None,
+    progress: PageProgress | None = None,
 ) -> RasterText:
+    """Page `index` rendered and recognised; `_RenderError` when pdfium cannot render or plan.
+
+    Only the render and its plan raise `_RenderError` (a settled
+    `page_render_failed`); a failure of the recognition is never counted as one.
+    """
     page = document[index]
     try:
         columns, rows, pixels = render_gray(page, scale)
+    except (ValueError, pdfium.PdfiumError):
+        raise _RenderError from None
     finally:
         page.close()
     if tiles:
         # Re-planned on the rendered size (pdfium rounds); same grid in practice.
         planned = ocr_plan(columns, rows, limits)
         if planned is None:
-            raise ValueError("page_too_large")
+            raise _RenderError
         tiles = planned or tiles
     return recognize_raster(
         columns,
@@ -188,25 +197,18 @@ def _recognize_page(
         may_start,
         recovery=recovery,
         overlap=limits.ocr_tile_overlap,
+        progress=progress,
+        page=index + 1,
     )
 
 
-def _recovery(
-    limits: ExtractionLimits,
-    cost: int,
-    allowance: PassAllowance,
-    deadline: float | None = None,
-    hard_deadline: float | None = None,
-) -> PageRecovery:
-    """A page's sub-tile recovery (`raster.page_recovery`), charged to `allowance`."""
-    return page_recovery(
-        limits,
-        cost,
-        lambda: time.monotonic(),
-        deadline=deadline,
-        hard_deadline=hard_deadline,
-        charge=allowance.spend_ocr,
-    )
+class _RenderError(Exception):
+    """pdfium could not render a page, or its render could not be planned for OCR."""
+
+
+def _recovery(limits: ExtractionLimits, allowance: PassAllowance) -> PageRecovery:
+    """A page attempt's sub-tile recovery (`raster.page_recovery`), charged to `allowance`."""
+    return page_recovery(limits, allowance.spend_ocr)
 
 
 def extract_pdf(
@@ -218,6 +220,7 @@ def extract_pdf(
     deadline: float | None = None,
     window: tuple[int, int] | None = None,
     hard_deadline: float | None = None,
+    progress: PageProgress | None = None,
 ) -> ExtractionResult:
     """One captured PDF (module docstring); `deadline` is the pass's, in `time.monotonic`.
 
@@ -239,7 +242,15 @@ def extract_pdf(
             return ExtractionResult(JobStatus.UNSUPPORTED, "encrypted")
         if window is not None:
             return _extract_window(
-                document, window, limits, allowance, ocr, scratch, deadline, hard_deadline
+                document,
+                window,
+                limits,
+                allowance,
+                ocr,
+                scratch,
+                deadline,
+                hard_deadline,
+                progress,
             )
         return _extract_whole(document, limits, allowance, ocr, scratch, deadline)
     finally:
@@ -363,26 +374,28 @@ def _ocr_pages(
         if plan is None:
             unrendered.append(index + 1)
             continue
-        recovery = _recovery(limits, costs[position], allowance)
+        recovery = _recovery(limits, allowance)
         try:
             read = _recognize_page(document, index, *plan, limits, ocr, scratch, None, recovery)
-        except (ValueError, pdfium.PdfiumError):
+        except _RenderError:
             unrendered.append(index + 1)
             continue
-        except OcrFailedError:
+        except (OcrFailedError, PageUnfinishedError):
             # The engine went away (`ocr_engine_unavailable`): retried once it is back.
+            # (In process nothing else leaves a page unfinished: no gate is asked.)
             absent = [page + 1 for page in pages[position:count]]
             used -= costs[position]
             break
         finally:
             counts.update(recovery.events)
-        if read.lost_pixels:
+        if not read.page.text.strip() and read.lost_pixels:
             failed.append(index + 1)
-            if not read.page.text.strip():
-                continue
-        done += 1
+            continue
         if not collector.add(f"page {index + 1}", read.page.text, OCR_METHOD, read.page.confidence):
             break
+        done += 1
+        if read.lost_pixels:
+            failed.append(index + 1)
     allowance.refund_ocr_pages(units - used)
     if unrendered:
         gaps.append(f"pages {page_ranges(unrendered)}: {PAGE_RENDER_FAILED}")
@@ -407,6 +420,7 @@ def _extract_window(
     scratch: ProtectedScratch,
     deadline: float | None,
     hard_deadline: float | None = None,
+    progress: PageProgress | None = None,
 ) -> ExtractionResult:
     """Pages `window` in order, stopping (never a gap) where a later pass must go on.
 
@@ -434,6 +448,7 @@ def _extract_window(
     inspected = ocr_done = 0
     done = first - 1
     stopped: str | None = None
+    unfinished_page: PageProgress | None = None
     for number in range(first, last + 1):
         index = number - 1
         text = _page_text(document, index)
@@ -463,9 +478,11 @@ def _extract_window(
             slow.append(number)
             done = number
             continue
-        if not allowance.take_ocr(cost):
+        resumed = progress if progress is not None and progress.page == number else None
+        charge = 1 if resumed is not None else cost
+        if not allowance.take_ocr(charge):
             break
-        recovery = _recovery(limits, cost, allowance, deadline, hard_deadline)
+        recovery = _recovery(limits, allowance)
         try:
             read = _recognize_page(
                 document,
@@ -476,29 +493,29 @@ def _extract_window(
                 scratch,
                 recognition_gate(deadline, hard_deadline, limits, lambda: time.monotonic()),
                 recovery,
+                resumed,
             )
-        except PageUnfinishedError:
-            # Recovery never begins and then stops (`raster`): no sub-tile was charged.
-            allowance.refund_ocr_pages(cost)
+        except PageUnfinishedError as unfinished:
+            left = unfinished.progress or resumed
+            if left is None or left.reads == (resumed.reads if resumed is not None else 0):
+                allowance.refund_ocr_pages(charge)  # nothing read in this attempt
+            unfinished_page = left
+            stopped = unfinished.reason
             break
-        except (ValueError, pdfium.PdfiumError):
+        except _RenderError:
             unrendered.append(number)
             done = number
             continue
-        except OcrFailedError:
-            # The engine went away: the page is not settled; a later pass goes on.
-            allowance.refund_ocr_pages(cost + recovery.spent_units)
-            stopped = "ocr_engine_unavailable"
-            break
         finally:
             events.update(recovery.events)
-        if read.lost_pixels:
+        if not read.page.text.strip() and read.lost_pixels:
             failed.append(number)
-            if not read.page.text.strip():
-                done = number
-                continue
+            done = number
+            continue
         if not collector.add(f"page {number}", read.page.text, OCR_METHOD, read.page.confidence):
             break
+        if read.lost_pixels:
+            failed.append(number)
         ocr_done += 1
         inspected += 1
         done = number
@@ -528,4 +545,5 @@ def _extract_window(
         retry=stopped is not None,
         done_through=done,
         ocr_events=tuple(sorted(events.items())),
+        progress=unfinished_page,
     )

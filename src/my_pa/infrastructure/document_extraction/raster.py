@@ -7,36 +7,40 @@ a PGM to private scratch, recognised by the OCR port and removed, and the tiles'
 words are merged in reading order with the overlap band kept once
 (`merge_tiles`).
 
-WP-PDI-20d: a tile (or a whole raster) whose recognition fails with a timeout,
-an engine error or oversized output (`RECOVERABLE`) no longer fails the page.
-Once the page's planned tiles are read, each failed one is read again as a
-`SPLIT x SPLIT` grid of sub-tiles (the same overlap band and core ownership as
-`plan_tiles`), and a sub-tile that fails too as a `SUB_SPLIT x SUB_SPLIT` grid,
-to `MAX_DEPTH` levels and cores of at least `MIN_SIDE` pixels a side. A
-sub-tile's timeout is in proportion to its area, at least `1/TIMEOUT_FLOOR_SHARE`
-of the OCR timeout (`sub_timeout`). The page's recovery runs for at most
-`RECOVERY_TIMEOUTS` OCR timeouts of wall clock, and never longer than the
-child's window leaves after the page's planned tiles (`page_recovery`), so it is
-always over before the child's kill timer. A region still unread then is lost:
-the page keeps every word read elsewhere and the caller records a settled
-`ocr_region_failed` gap. `RasterText.lost_pixels` is the area lost and
-`RasterText.events` counts what happened (`failed_ocr_timeout`, `split`,
-`subtile_read`, `region_lost`, ...).
+WP-PDI-20d. A failed recognition no longer fails its page, and no read is ever
+thrown away (operator policy, 2026-12-17: completeness before speed; limits
+pace work, they never drop it).
 
-Recovery begins only before the pass deadline and when its whole budget fits
-the child's window; otherwise the page is unfinished (`PageUnfinishedError`)
-and a later pass reads it again, first in its child, where it fits. Once begun
-it is not cut by the pass deadline (the pass overruns by at most one OCR timeout
-plus the budget): a page that reaches recovery always settles, so no page is
-resumed for ever. Sub-tiles are charged to the pass's OCR allowance by area (one
-unit per `ocr_tile_pixels` read), which they never wait on.
+- *Split and retry, breadth first.* A region (a planned tile, or the whole
+  raster) whose recognition fails with a timeout, an engine error or oversized
+  output (`RECOVERABLE`) is split into a `SPLIT x SPLIT` grid of sub-tiles, the
+  same overlap band and core ownership as `plan_tiles`; a failing sub-tile into
+  `SUB_SPLIT x SUB_SPLIT`, down to `MAX_DEPTH` levels and cores of at least
+  `MIN_SIDE` pixels. Regions are read in one queue, level by level: every
+  planned tile, then every sub-tile of every failed one, then the next level,
+  so one dense spot cannot starve its clean neighbours.
+- *Defer, never drop.* Before each recognition the gate (`recognition_gate`)
+  is asked: past the pass deadline or the child's window the page is left
+  unfinished (`PageUnfinishedError`) carrying its `PageProgress` -- every
+  region read, every region still queued -- and a later window resumes it from
+  there. Every attempt that starts adds at least one read, so a page always
+  settles in the end. The engine going away mid-page defers it the same way.
+- *Lost only when unreadable.* A region that still fails at the deepest level
+  (or cannot be split further) is lost: the page keeps every word read
+  elsewhere and records a settled `ocr_region_failed` gap; the lost area is
+  counted (`region_lost_pixels` against `page_pixels`).
+- A sub-tile's timeout is in proportion to its area, at least a third of the
+  OCR timeout (`sub_timeout`). Sub-tiles are charged to the pass's OCR
+  allowance by area (one unit per `ocr_tile_pixels` read), never waited on.
+
+`RasterText.events` counts what happened (`failed_ocr_timeout`, `split`,
+`subtile_read`, `region_lost`, `deferred`, ...).
 """
 
 from __future__ import annotations
 
-import math
 import os
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Final, cast
@@ -45,6 +49,7 @@ from my_pa.domain.project_documents.extraction import (
     ExtractionLimits,
     OcrEngine,
     OcrPage,
+    PageProgress,
     Tile,
     TimedOcrEngine,
     merge_tiles,
@@ -57,8 +62,8 @@ __all__ = [
     "MAX_DEPTH",
     "MIN_SIDE",
     "RECOVERABLE",
-    "RECOVERY_TIMEOUTS",
     "SPLIT",
+    "SUB_SPLIT",
     "PageRecovery",
     "PageUnfinishedError",
     "RasterText",
@@ -72,21 +77,17 @@ __all__ = [
 
 #: Failures a smaller region may not repeat: the engine ran out of time, crashed
 #: on the content, or wrote more than the port reads. (`ocr_engine_unavailable`
-#: is not: no region would do better.)
+#: is not: no region would do better; the page is deferred until it is back.)
 RECOVERABLE: Final = frozenset({"ocr_timeout", "ocr_engine_error", "ocr_output_too_large"})
-#: A failed tile is read again as a SPLIT x SPLIT grid: a 16 MP tile becomes
-#: sixteen of about 1 MP. A failed sub-tile is read as 2 x 2.
+#: A failed planned tile is read again as a SPLIT x SPLIT grid: a 15 MP tile
+#: becomes sixteen of about 1 MP. A failed sub-tile is read as 2 x 2.
 SPLIT: Final = 4
 SUB_SPLIT: Final = 2
-#: Levels of splitting below the failed tile.
+#: Levels of splitting below a planned tile.
 MAX_DEPTH: Final = 2
 #: No sub-tile core narrower or shorter than this (a line or two of text at 300 dpi).
 MIN_SIDE: Final = 256
-#: The most sub-tile recognitions one page runs (16 + 16 x 4 would be 80).
-MAX_RECOVERY_RECOGNITIONS: Final = 32
-#: A page's recovery runs at most this many OCR timeouts of wall clock.
-RECOVERY_TIMEOUTS: Final = 2
-#: A sub-tile's timeout: `TIMEOUT_SLACK` times the failed tile's per-pixel
+#: A sub-tile's timeout: `TIMEOUT_SLACK` times its planned tile's per-pixel
 #: allowance, at least `1/TIMEOUT_FLOOR_SHARE` of the OCR timeout (engine start-up
 #: and dense regions dominate small tiles), at most the OCR timeout.
 TIMEOUT_SLACK: Final = 2
@@ -94,11 +95,18 @@ TIMEOUT_FLOOR_SHARE: Final = 3
 
 
 class PageUnfinishedError(Exception):
-    """A page's next recognition may not start (`may_start`): the page is not settled.
+    """A page's next recognition may not start: the page is not settled, nothing is lost.
 
-    Raised before any recognition that could not finish in time; the window stops
-    there and keeps the pages it settled, and a later pass recognises this one.
+    `progress` is what the page has read so far and what is still queued (`None`
+    when nothing was read yet); `reason` is `ocr_engine_unavailable` when the
+    engine went away, else `None` (out of pass time or child window). The window
+    stops there, keeps the pages it settled, and a later window resumes this one.
     """
+
+    def __init__(self, progress: PageProgress | None = None, reason: str | None = None) -> None:
+        super().__init__(reason or "page_unfinished")
+        self.progress = progress
+        self.reason = reason
 
 
 def recognition_gate(
@@ -110,8 +118,9 @@ def recognition_gate(
     """The gate asked before each recognition of a page (`recognize_raster`'s `may_start`).
 
     A recognition starts only before the pass `deadline` (so a pass overruns it
-    by at most one OCR timeout), and only while all of the page's remaining ones
-    could still start before the child's `hard_deadline` (`ocr_may_start`).
+    by at most one OCR timeout) and while `remaining` recognitions could still
+    start before the child's `hard_deadline` (`ocr_may_start`; `recognize_raster`
+    asks for one at a time, since a page now resumes where it stopped).
     """
     if deadline is None and hard_deadline is None:
         return None
@@ -188,7 +197,7 @@ def _recognize(
 
 @dataclass(frozen=True, slots=True)
 class RasterText:
-    """A raster's text, the area of the regions no recognition could read, and events."""
+    """A raster's text, the area no recognition could read, and what happened."""
 
     page: OcrPage
     lost_pixels: int = 0
@@ -197,49 +206,18 @@ class RasterText:
 
 @dataclass(slots=True)
 class PageRecovery:
-    """One page's recovery bounds and what it spent (`page_recovery`)."""
+    """One page attempt's OCR bounds and what it spent (`page_recovery`)."""
 
-    #: The OCR timeout (`ocr_seconds`); 0 in process (no timeouts, no clock budget).
+    #: The OCR timeout (`ocr_seconds`); 0 in process (no timeouts).
     timeout: float
-    #: Seconds of wall clock the page's recovery may run, from its first sub-tile.
-    budget: float
-    clock: Callable[[], float]
-    #: The pass deadline and the child's last OCR start (`recognition_gate`).
-    deadline: float | None = None
-    hard_deadline: float | None = None
-    #: Spends OCR allowance units, returning those spent (it never waits: the
-    #: budget bounds the time).
+    #: Spends OCR allowance units, returning those spent (never waits).
     charge: Callable[[int], int] | None = None
     unit_pixels: int = 16_000_000
-    began: float | None = None
-    recognitions: int = 0
     charged: int = 0
     units: int = 0
-    #: Units the allowance actually gave (`charge`): what an unfinished page refunds.
+    #: Units the allowance actually gave (`charge`).
     spent_units: int = 0
     events: Counter[str] = field(default_factory=Counter)
-
-    def begin(self) -> None:
-        """Start the page's recovery, or leave the page to a later pass (module docstring)."""
-        if self.began is not None:
-            return
-        now = self.clock()
-        if self.deadline is not None and now >= self.deadline:
-            self.events["recovery_deferred"] += 1
-            raise PageUnfinishedError
-        if (
-            self.hard_deadline is not None
-            and self.budget > 0
-            and now + self.budget > self.hard_deadline + self.timeout
-        ):
-            self.events["recovery_deferred"] += 1
-            raise PageUnfinishedError
-        self.began = now
-
-    def left(self) -> float:
-        if self.began is None:
-            return self.budget
-        return self.budget - (self.clock() - self.began)
 
     def spend(self, pixels: int) -> None:
         """Charge `pixels` more read in sub-tiles: one unit per `unit_pixels` begun."""
@@ -252,37 +230,18 @@ class PageRecovery:
 
 
 def page_recovery(
-    limits: ExtractionLimits,
-    recognitions: int,
-    clock: Callable[[], float],
-    *,
-    deadline: float | None = None,
-    hard_deadline: float | None = None,
-    charge: Callable[[int], int] | None = None,
+    limits: ExtractionLimits, charge: Callable[[int], int] | None = None
 ) -> PageRecovery:
-    """The recovery a page of `recognitions` planned recognitions may run.
-
-    In a child (`ocr_seconds > 0`): `RECOVERY_TIMEOUTS` OCR timeouts, at most
-    what the child's window (`ocr_window_seconds`) leaves after the page's
-    planned recognitions each took the whole timeout -- deterministic from the
-    plan, so a page reads the same regions whenever it runs. In process: bounded
-    by `MAX_RECOVERY_RECOGNITIONS` and depth only.
-    """
+    """A page attempt's recovery: the OCR timeout and the allowance its sub-tiles spend."""
     unit = max(1, min(limits.ocr_tile_pixels, limits.max_ocr_pixels))
-    seconds = float(limits.ocr_seconds)
-    if seconds <= 0:
-        return PageRecovery(0.0, math.inf, clock, deadline, hard_deadline, charge, unit)
-    budget = RECOVERY_TIMEOUTS * seconds
-    if limits.ocr_window_seconds > 0:
-        budget = min(budget, limits.ocr_window_seconds - recognitions * seconds)
-    return PageRecovery(seconds, max(0.0, budget), clock, deadline, hard_deadline, charge, unit)
+    return PageRecovery(float(max(0, limits.ocr_seconds)), charge, unit)
 
 
-def sub_timeout(timeout: float, pixels: int, failed_pixels: int) -> float | None:
-    """A sub-tile's OCR timeout: in proportion to its share of the failed tile (module doc)."""
+def sub_timeout(timeout: float, pixels: int, planned_pixels: int) -> float | None:
+    """A sub-tile's OCR timeout: in proportion to its share of its planned tile."""
     if timeout <= 0:
         return None
-    share = TIMEOUT_SLACK * timeout * pixels / max(1, failed_pixels)
+    share = TIMEOUT_SLACK * timeout * pixels / max(1, planned_pixels)
     return min(timeout, max(timeout / TIMEOUT_FLOOR_SHARE, share))
 
 
@@ -292,12 +251,12 @@ def _whole(columns: int, rows: int) -> Tile:
 
 def _split(core: Tile, parts: int, half: int, columns: int, rows: int) -> list[Tile]:
     """`core` cut into at most `parts x parts` sub-cores of at least `MIN_SIDE`, grown by `half`."""
-    across = max(1, min(parts, (core.core_right - core.core_left) // MIN_SIDE))
-    down = max(1, min(parts, (core.core_bottom - core.core_top) // MIN_SIDE))
-    if across * down == 1:
-        return []
     width = core.core_right - core.core_left
     height = core.core_bottom - core.core_top
+    across = max(1, min(parts, width // MIN_SIDE))
+    down = max(1, min(parts, height // MIN_SIDE))
+    if across * down == 1:
+        return []
     xs = [core.core_left + width * k // across for k in range(across + 1)]
     ys = [core.core_top + height * k // down for k in range(down + 1)]
     return [
@@ -337,94 +296,19 @@ def _attempt(
     return _recognize(image, ocr, scratch, timeout)
 
 
-class _Region:
-    """Re-reads one failed tile (or whole raster) as sub-tiles (module docstring)."""
-
-    def __init__(
-        self,
-        columns: int,
-        rows: int,
-        pixels: bytes,
-        ocr: OcrEngine,
-        scratch: ProtectedScratch,
-        recovery: PageRecovery,
-        half: int,
-        failed: Tile,
-    ) -> None:
-        self.columns, self.rows, self.pixels = columns, rows, pixels
-        self.ocr, self.scratch, self.recovery, self.half = ocr, scratch, recovery, half
-        self.failed_pixels = _core_pixels(failed)
-        self.pieces: list[tuple[Tile, OcrPage]] = []
-        self.lost = 0
-
-    def read(self, tile: Tile, depth: int) -> None:
-        parts = SPLIT if depth == 1 else SUB_SPLIT
-        subs = _split(tile, parts, self.half, self.columns, self.rows) if depth <= MAX_DEPTH else []
-        if not subs:
-            self._lose(tile, "lost_depth")
-            return
-        self.recovery.events["split"] += 1
-        for sub in subs:
-            self._one(sub, depth)
-
-    def _lose(self, tile: Tile, why: str) -> None:
-        self.lost += _core_pixels(tile)
-        self.recovery.events[why] += 1
-        self.recovery.events["region_lost"] += 1
-
-    def _one(self, sub: Tile, depth: int) -> None:
-        recovery, events = self.recovery, self.recovery.events
-        timeout = sub_timeout(recovery.timeout, _core_pixels(sub), self.failed_pixels)
-        if recovery.recognitions >= MAX_RECOVERY_RECOGNITIONS:
-            self._lose(sub, "lost_count")
-            return
-        if timeout is not None and timeout > recovery.left():
-            self._lose(sub, "lost_budget")
-            return
-        recovery.recognitions += 1
-        recovery.spend(sub.pixels)
-        try:
-            page = _attempt(self.columns, self.pixels, sub, self.ocr, self.scratch, timeout)
-        except OcrFailedError as error:
-            events[f"failed_{error.code}"] += 1
-            if error.code not in RECOVERABLE:
-                raise  # the engine is gone: no region would do better
-            self.read(sub, depth + 1)
-            return
-        events["subtile_read"] += 1
-        self.pieces.append((sub, page))
-
-    def text(self, origin: Tile) -> OcrPage | None:
-        """The sub-tiles' words merged, in `origin`'s coordinates, or `None` if none was read."""
-        if not self.pieces:
-            return None
-        lefts = sorted({tile.core_left for tile, _ in self.pieces})
-        tops = sorted({tile.core_top for tile, _ in self.pieces})
-        merged = merge_tiles(
-            [
-                (
-                    replace(
-                        tile, row=tops.index(tile.core_top), column=lefts.index(tile.core_left)
-                    ),
-                    page,
-                )
-                for tile, page in self.pieces
-            ]
-        )
-        # In the failed tile's coordinates, as its own recognition would have been,
-        # and its lines' blocks renumbered from 0 (`merge_tiles` keys them by tile
-        # again, so they must stay below its stride).
-        rank = {block: n for n, block in enumerate(sorted({w.line[0] for w in merged.words}))}
-        words = tuple(
-            replace(
-                word,
-                left=word.left - origin.left,
-                top=word.top - origin.top,
-                line=(rank[word.line[0]], word.line[1], word.line[2]),
-            )
-            for word in merged.words
-        )
-        return OcrPage(merged.text, merged.confidence, words)
+def _merged(read: Sequence[tuple[tuple[int, ...], Tile, OcrPage]], whole: bool) -> OcrPage:
+    """Every region's words in reading order: planned tile by tile, sub-tiles in grid order."""
+    if not read:
+        return OcrPage("", None)
+    if whole and len(read) == 1 and read[0][0] == (0,):
+        return read[0][2]  # the whole raster, read at once: the engine's own text
+    ordered = sorted(read, key=lambda piece: piece[0])
+    return merge_tiles(
+        [
+            (replace(tile, row=index, column=0), page)
+            for index, (_, tile, page) in enumerate(ordered)
+        ]
+    )
 
 
 def recognize_raster(
@@ -439,62 +323,95 @@ def recognize_raster(
     recovery: PageRecovery | None = None,
     overlap: int = 0,
     whole_failed: str | None = None,
+    progress: PageProgress | None = None,
+    page: int = 1,
 ) -> RasterText:
     """The raster's text: whole when `tiles` is empty, else tile by tile, merged.
 
-    `may_start(remaining)` is asked before each planned recognition, with the
-    number of this page's planned recognitions still to run; `False` raises
-    `PageUnfinishedError`. Without `recovery` a failed recognition raises
-    `OcrFailedError`, as before WP-PDI-20d; with it a `RECOVERABLE` failure is
-    re-read in sub-tiles once the planned tiles are read (module docstring), and
-    any other (`ocr_engine_unavailable`) still raises. `whole_failed` is the code
-    of a whole-file recognition that already failed (`images`): the raster goes
-    straight to recovery.
+    `may_start(1)` is asked before each recognition; `False` raises
+    `PageUnfinishedError` with the page's `PageProgress`. Without `recovery` a
+    failed recognition raises `OcrFailedError`, as before WP-PDI-20d; with it a
+    `RECOVERABLE` failure is split and its sub-tiles queued (module docstring),
+    and `ocr_engine_unavailable` defers the page. `whole_failed` is the code of a
+    whole-file recognition that already failed (`images`); `progress` resumes a
+    page a previous attempt left unfinished (its `pending` regions, in order).
     """
     planned = list(tiles) or [_whole(columns, rows)]
     for tile in planned:
         if tile.right > columns or tile.bottom > rows:
             raise ValueError("tile_outside_raster")
     events: Counter[str] = recovery.events if recovery is not None else Counter()
-    pieces: list[tuple[Tile, OcrPage]] = []
-    failed: list[Tile] = []
-    for index, tile in enumerate(planned):
-        if whole_failed is not None and not tiles:
-            if recovery is None:
-                raise ValueError("whole_failed_needs_recovery")
-            events[f"failed_{whole_failed}"] += 1
-            failed.append(tile)
-            continue
-        if may_start is not None and not may_start(len(planned) - index):
-            raise PageUnfinishedError
+    read: list[tuple[tuple[int, ...], Tile, OcrPage]] = []
+    lost: list[tuple[tuple[int, ...], Tile]] = []
+    queue: deque[tuple[tuple[int, ...], Tile, int]] = deque()
+    reads = 0
+    if progress is not None:
+        if progress.page != page:
+            raise ValueError("progress_of_another_page")
+        for _, tile, _ in (*progress.read, *progress.pending):
+            if tile.right > columns or tile.bottom > rows:
+                raise ValueError("tile_outside_raster")
+        read.extend(progress.read)
+        lost.extend(progress.lost)
+        queue.extend(progress.pending)
+        reads = progress.reads
+        events["resumed"] += 1
+    else:
+        queue.extend(((index,), tile, 0) for index, tile in enumerate(planned))
+    half = overlap // 2
+
+    def state() -> PageProgress:
+        return PageProgress(page, tuple(read), tuple(queue), tuple(lost), reads)
+
+    def fail(path: tuple[int, ...], tile: Tile, depth: int, code: str) -> None:
+        events[f"failed_{code}"] += 1
+        parts = SPLIT if depth == 0 else SUB_SPLIT
+        subs = _split(tile, parts, half, columns, rows) if depth < MAX_DEPTH else []
+        if not subs:
+            lost.append((path, tile))
+            events["region_lost"] += 1
+            events["lost_depth" if depth >= MAX_DEPTH else "lost_size"] += 1
+            return
+        events["split"] += 1
+        queue.extend(((*path, index), sub, depth + 1) for index, sub in enumerate(subs))
+
+    if whole_failed is not None and progress is None:
+        if recovery is None or tiles:
+            raise ValueError("whole_failed_needs_recovery")
+        path, tile, depth = queue.popleft()
+        reads += 1
+        fail(path, tile, depth, whole_failed)
+    while queue:
+        path, tile, depth = queue[0]
+        if may_start is not None and not may_start(1):
+            events["deferred"] += 1
+            raise PageUnfinishedError(state())
+        timeout = None
+        if depth and recovery is not None:
+            timeout = sub_timeout(
+                recovery.timeout, _core_pixels(tile), _core_pixels(planned[path[0]])
+            )
+            recovery.spend(tile.pixels)
         try:
-            pieces.append((tile, _attempt(columns, pixels, tile, ocr, scratch, None)))
+            found = _attempt(columns, pixels, tile, ocr, scratch, timeout)
         except OcrFailedError as error:
             if recovery is None:
                 raise
-            events[f"failed_{error.code}"] += 1
             if error.code not in RECOVERABLE:
-                raise
-            failed.append(tile)
-    lost = 0
-    if failed and recovery is not None:
-        recovery.begin()
-        for tile in failed:
-            region = _Region(columns, rows, pixels, ocr, scratch, recovery, overlap // 2, tile)
-            region.read(tile, 1)
-            lost += region.lost
-            text = region.text(tile)
-            if text is not None:
-                pieces.append((tile, text))
-            if not region.lost:
-                events["region_recovered"] += 1
-    if lost:
-        events["region_lost_pixels"] += lost
+                events[f"failed_{error.code}"] += 1
+                events["deferred"] += 1
+                raise PageUnfinishedError(state(), error.code) from None
+            queue.popleft()
+            reads += 1
+            fail(path, tile, depth, error.code)
+            continue
+        queue.popleft()
+        reads += 1
+        read.append((path, tile, found))
+        if depth:
+            events["subtile_read"] += 1
+    lost_pixels = sum(_core_pixels(tile) for _, tile in lost)
+    if lost_pixels:
+        events["region_lost_pixels"] += lost_pixels
         events["page_pixels"] += columns * rows
-    if not pieces:
-        page = OcrPage("", None)
-    elif not tiles:
-        page = pieces[0][1]  # the whole raster, read at once or in sub-tiles
-    else:
-        page = merge_tiles(pieces)
-    return RasterText(page, lost, tuple(sorted(events.items())))
+    return RasterText(_merged(read, not tiles), lost_pixels, tuple(sorted(events.items())))

@@ -22,6 +22,7 @@ from my_pa.domain.project_documents.extraction import (
     ExtractionResult,
     JobStatus,
     OcrEngine,
+    PageProgress,
     PassAllowance,
 )
 from my_pa.infrastructure.document_extraction import images, ooxml, pdf, textfiles
@@ -66,8 +67,13 @@ class NativeExtractors:
         deadline: float | None = None,
         window: tuple[int, int] | None = None,
         hard_deadline: float | None = None,
+        *,
+        progress: PageProgress | None = None,
     ) -> ExtractionResult:
         """One file; `window` (paged extractors) extracts only those pages, resumably.
+
+        `progress` (WP-PDI-20d) is the window's first page as a previous window
+        left it unfinished: resumed from there, never read again from the start.
 
         `hard_deadline` (an extraction child's) is the last moment any single
         recognition may start; a page's tiles are gated against it one by one.
@@ -83,6 +89,7 @@ class NativeExtractors:
                     deadline,
                     window,
                     hard_deadline,
+                    progress,
                 )
             if extractor_id == "docx":
                 return ooxml.extract_docx(path, limits)
@@ -104,6 +111,7 @@ class NativeExtractors:
                     self._scratch,
                     window,
                     hard_deadline,
+                    progress,
                 )
         except (BudgetWaitError, ScratchUnavailableError):
             raise

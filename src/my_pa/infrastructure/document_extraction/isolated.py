@@ -70,6 +70,7 @@ from my_pa.domain.project_documents.extraction import (
     ExtractionLimits,
     ExtractionResult,
     JobStatus,
+    PageProgress,
     PassAllowance,
     Unit,
 )
@@ -200,6 +201,8 @@ class IsolatedExtractors:
         allowance: PassAllowance,
         deadline: float | None = None,
         window: tuple[int, int] | None = None,
+        *,
+        progress: PageProgress | None = None,
     ) -> ExtractionResult:
         """One document (or page `window`) in a child, in its own scratch directory, removed.
 
@@ -220,7 +223,9 @@ class IsolatedExtractors:
         )
         with self._scratch.document_directory() as directory:
             try:
-                return self._run(path, extractor_id, limits, allowance, left, directory, window)
+                return self._run(
+                    path, extractor_id, limits, allowance, left, directory, window, progress
+                )
             except OSError:
                 return ExtractionResult(JobStatus.DEFERRED, "extractor_error")
 
@@ -233,6 +238,7 @@ class IsolatedExtractors:
         seconds_left: float,
         directory: Path,
         window: tuple[int, int] | None = None,
+        progress: PageProgress | None = None,
     ) -> ExtractionResult:
         result = directory / "result.json"
         os.close(create_private_file(result))
@@ -251,6 +257,7 @@ class IsolatedExtractors:
             # (the kill timer starts with the process, just after this).
             "spawned_at": time.monotonic(),
             "window": None if window is None else [window[0], window[1]],
+            "progress": None if progress is None else progress.to_json(),
             "scratch": str(directory),
             "result": str(result),
             "tesseract": self._tesseract,
@@ -329,6 +336,7 @@ def _decode(payload: bytes, allowance: PassAllowance) -> ExtractionResult:
             retry=bool(document["retry"]),
             done_through=_optional_int(document.get("done_through")),
             ocr_events=_events(document.get("ocr_events", ())),
+            progress=_progress(document.get("progress")),
         )
     except BudgetWaitError:
         raise
@@ -352,6 +360,11 @@ def _events(value: object) -> tuple[tuple[str, int], ...]:
             raise ValueError
         events.append((name, count))
     return tuple(events)
+
+
+def _progress(value: object) -> PageProgress | None:
+    """A page the child left unfinished (WP-PDI-20d), validated (`PageProgress.from_json`)."""
+    return None if value is None else PageProgress.from_json(value)
 
 
 def _optional_int(value: object) -> int | None:

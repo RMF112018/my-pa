@@ -71,9 +71,11 @@ from my_pa.infrastructure.persistence.tables import (
     project_document_heads,
     project_document_kind_states,
     project_document_mirror_bindings,
+    project_document_mirror_observations,
 )
 from tests.database.test_project_document_classification import CWorld
 from tests.database.test_project_document_classification import cworld as cworld
+from tests.database.test_project_document_extraction import TEAM_ITEMS as EXTRACTION_TEAM_ITEMS
 from tests.database.test_project_document_extraction import xworld as xworld
 from tests.database.test_project_document_semantic import MODEL as SEMANTIC_MODEL
 from tests.database.test_project_document_semantic import (
@@ -1688,3 +1690,241 @@ def test_writer_status_counts_resumable_documents_and_pending_pages(wworld: WWor
     assert isinstance(projects, list)
     assert stager.shared > 1
     assert (projects[0]["resumable_documents"], projects[0]["pending_pages"]) == (1, 7)
+
+
+# --- WP-PDI-21: new bytes under the same source version are set aside ---------------------
+
+SAME_VERSION = "source_bytes_changed_same_version"
+SET_ASIDE = f"item_set_aside_{SAME_VERSION}"
+
+
+def _status(wworld: WWorld) -> dict[str, Any]:
+    """The writer status of the one claimed project."""
+    projects = wworld.writer().status(PRINCIPAL)["projects"]
+    assert isinstance(projects, list) and len(projects) == 1
+    return dict(projects[0])
+
+
+def _sha_of(wworld: WWorld, item: str) -> str:
+    table = project_document_mirror_bindings
+    with wworld.engine.connect() as connection:
+        return str(
+            connection.execute(select(table.c.sha256).where(table.c.item_id == item)).scalar_one()
+        )
+
+
+def _rewrite_in_place(wworld: WWorld, item: str, donor: str) -> str:
+    """SharePoint rewrote `item` without a new eTag: the mirror now holds other bytes.
+
+    A synthetic stand-in for the production Precon workbooks: the item's
+    binding stays `verified` at the same eTag, over the bytes of `donor`
+    (bytes that are already hashed and staged), so the current eTag carries a
+    new SHA-256 while the catalog holds an object of the old one. Returns the
+    new SHA-256.
+    """
+    new = _sha_of(wworld, donor)
+    assert new != _sha_of(wworld, item)
+    bindings, mirror = project_document_mirror_bindings, project_document_mirror_observations
+    with wworld.engine.begin() as connection:
+        path, version = connection.execute(
+            select(bindings.c.mirror_path, bindings.c.local_version).where(
+                bindings.c.item_id == item
+            )
+        ).one()
+        connection.execute(update(bindings).where(bindings.c.item_id == item).values(sha256=new))
+        connection.execute(
+            update(mirror)
+            .where(mirror.c.path == path, mirror.c.version == version)
+            .values(sha256=new)
+        )
+    return new
+
+
+def _new_etag(wworld: WWorld, item: str) -> str:
+    """The item's next version: a new INDEX admitted, and its binding verified at the new eTag."""
+    etags = {i.item_id: i.etag for i in EXTRACTION_TEAM_ITEMS}
+    guid, version = etags[item].rsplit(",", 1)
+    etag = f"{guid},{int(version) + 1}"
+    wworld.c.x.world.admit(
+        tuple(replace(i, etag=etag) if i.item_id == item else i for i in EXTRACTION_TEAM_ITEMS)
+    )
+    table = project_document_mirror_bindings
+    with wworld.engine.begin() as connection:  # the mirror's receipt of the new version
+        connection.execute(
+            update(table).where(table.c.item_id == item).values(source_etag=etag, receipt_etag=etag)
+        )
+    return etag
+
+
+def _set_aside_items(wworld: WWorld) -> dict[str, tuple[str, str | None, int]]:
+    """`item -> (status, reason, failures)` of every build record set aside."""
+    table = project_document_content_writer_items
+    with wworld.engine.connect() as connection:
+        rows = connection.execute(
+            select(table.c.item_id, table.c.status, table.c.reason, table.c.failures).where(
+                table.c.reason == SAME_VERSION
+            )
+        ).all()
+    return {row.item_id: (row.status, row.reason, row.failures) for row in rows}
+
+
+def _stored_shas(wworld: WWorld, item: str) -> set[str]:
+    table = project_document_content_objects
+    with wworld.engine.connect() as connection:
+        return set(
+            connection.execute(
+                select(table.c.source_sha256).where(table.c.item_id == item)
+            ).scalars()
+        )
+
+
+#: The synthetic workbook rewritten in place, and the staged bytes it is rewritten to.
+REWRITTEN, DONOR = "X-1", "R-1"
+
+
+def _published_one_then_rewrite(wworld: WWorld) -> tuple[str, str, str]:
+    """The workbook published alone (its object stored), then rewritten in place.
+
+    Every other item waits (its binding held out for the first pass), as the
+    ~100 documents behind the production stall did. Returns the item, its old
+    and its new SHA-256.
+    """
+    with content_writer_sessions(wworld.engine)() as session:
+        staged = {c.item_id for c in session.candidates(PRINCIPAL, wworld.project_id)}
+    assert {REWRITTEN, DONOR} <= staged
+    others = sorted(staged - {REWRITTEN})
+    for other in others:
+        wworld.set_binding(other, "conflict")
+    assert wworld.run().get("published") == 1
+    assert wworld.items() == [REWRITTEN]
+    for other in others:
+        wworld.set_binding(other, "verified")
+    old = _sha_of(wworld, REWRITTEN)
+    new = _rewrite_in_place(wworld, REWRITTEN, DONOR)
+    assert _stored_shas(wworld, REWRITTEN) == {old}
+    return REWRITTEN, old, new
+
+
+def test_new_bytes_under_the_same_version_are_set_aside_and_the_rest_publishes(
+    wworld: WWorld,
+) -> None:
+    """WP-PDI-21: the production stall (two Precon workbooks) never blocks a generation."""
+    item, old, new = _published_one_then_rewrite(wworld)
+    first = wworld.head()
+    counts = wworld.run()
+    assert counts.get("published") == 1 and counts.get(SET_ASIDE) == 1, counts
+    assert "source_version_conflict" not in counts
+    head = wworld.head()
+    assert head != first and wworld.pointer()["publication_id"] == head  # type: ignore[index]
+    assert set(wworld.generations().values()) == {"admitted"}
+    states = wworld.valid()
+    # Every other item is now valid; the item's old object is withdrawn (its
+    # binding no longer verifies those bytes) and no object of the new bytes exists.
+    assert {i for i, s in states.values() if s == "valid"} == set(wworld.items()) - {item}
+    assert dict(states.values())[item] == "invalidated"
+    assert _stored_shas(wworld, item) == {old}
+    assert _set_aside_items(wworld) == {item: ("failed", SAME_VERSION, 1)}
+    state = _status(wworld)
+    assert (state["failures"], state["failure_code"], state["next_attempt_at"]) == (0, None, None)
+    assert state["items_set_aside"] == {SAME_VERSION: 1}
+    assert state["items"][f"failed:{SAME_VERSION}"] == 1
+    # Settled: the next pass sets it aside again without a write, a failure or a backoff.
+    again = wworld.run()
+    assert again == {SET_ASIDE: 1, "idle": 1}, again
+    assert _set_aside_items(wworld) == {item: ("failed", SAME_VERSION, 1)}
+    # A new eTag is a new source version: the item is eligible again and published.
+    _new_etag(wworld, item)
+    counts = wworld.run()
+    assert counts.get("published") == 1 and SET_ASIDE not in counts, counts
+    assert _stored_shas(wworld, item) == {old, new}
+    assert dict(wworld.valid().values()).get(item) is not None
+    valid_items = {i for i, s in wworld.valid().values() if s == "valid"}
+    assert item in valid_items
+    assert _set_aside_items(wworld) == {}
+    state = _status(wworld)
+    assert state["items_set_aside"] == {}
+    assert set(wworld.generations().values()) == {"admitted"}
+
+
+def test_a_dry_run_counts_a_set_aside_item_and_records_nothing(wworld: WWorld) -> None:
+    item, _, _ = _published_one_then_rewrite(wworld)
+    report = wworld.writer().run(PRINCIPAL, dry_run=True, project_id=wworld.project_id)
+    assert report.counts[SET_ASIDE] == 1 and report.counts["would_publish"] == 1, report.counts
+    assert _set_aside_items(wworld) == {}
+    assert item not in {i for i, s in wworld.valid().values() if s == "invalidated"}
+
+
+@pytest.mark.parametrize("trigger", ["operator_run_once", "backoff_due"])
+def test_the_stalled_production_state_recovers_on_the_next_pass(
+    wworld: WWorld, monkeypatch: pytest.MonkeyPatch, trigger: str
+) -> None:
+    """WP-PDI-21 recovery: refused generations, a committed-but-refused pointer, a backoff.
+
+    The writer before WP-PDI-21 (no set-aside, forced here) committed a
+    generation carrying the rewritten item; admission refused it
+    `source_version_conflict`, and every later pass (other work arriving)
+    abandoned it and committed the next, refused again. The first pass of the
+    fixed writer abandons the committed one, sets the item aside and publishes
+    the rest over the last admitted head.
+    """
+    import my_pa.application.project_document_content_writer as module
+
+    item, _, _ = _published_one_then_rewrite(wworld)
+    head = wworld.head()
+    assert head is not None
+    monkeypatch.setattr(module, "_same_version_conflict", lambda *args: False)
+    counts = wworld.run()
+    assert counts.get("source_version_conflict") == 1, counts
+    first = wworld.pointer()["publication_id"]  # type: ignore[index]
+    assert wworld.generations()[first] == "committed" and wworld.head() == head
+    other = next(i for i in wworld.items() if i != item)
+    wworld.set_binding(other, "conflict")  # other work arrives: a different generation
+    counts = wworld.run()
+    assert counts.get("head_abandoned") == 1, counts
+    assert counts.get("source_version_conflict") == 1, counts
+    stuck = wworld.pointer()["publication_id"]  # type: ignore[index]
+    assert stuck != first
+    assert wworld.generations()[first] == "refused"
+    assert wworld.generations()[stuck] == "committed" and wworld.head() == head
+    monkeypatch.undo()  # deploy
+    writer = wworld.writer()
+    state = _status(wworld)
+    assert (state["failures"], state["failure_code"]) == (2, "source_version_conflict")
+    due = state["next_attempt_at"]
+    assert due is not None
+    # The scheduled pass honours the backoff the stall left behind.
+    assert dict(writer.run(PRINCIPAL).counts) == {"retry_wait": 1}
+    dry = writer.run(PRINCIPAL, dry_run=True, project_id=wworld.project_id)
+    assert dry.counts["would_abandon"] == 1 and dry.counts[SET_ASIDE] == 1, dry.counts
+    (plan,) = dry.plan
+    assert (plan["predecessor"], plan["abandoned"]) == (head, [stuck])
+    if trigger == "operator_run_once":
+        counts = dict(writer.run_exclusive(PRINCIPAL, wworld.project_id).counts)
+    else:
+        clock = wworld.c.x.world.clock
+        clock.tick(int((due - clock.now).total_seconds()) + 1)
+        counts = dict(writer.run(PRINCIPAL).counts)
+    assert counts.get("recovery_source_version_conflict") == 1, counts
+    assert counts.get("head_abandoned") == 1 and counts.get("published") == 1, counts
+    assert counts.get(SET_ASIDE) == 1, counts
+    new = wworld.head()
+    assert new is not None and new == plan["publication_id"]
+    assert new not in (head, first, stuck)
+    pointer = wworld.pointer()
+    assert pointer is not None
+    assert (pointer["publication_id"], pointer["previous_publication_id"]) == (new, head)
+    generations = wworld.generations()
+    assert (generations[first], generations[stuck], generations[new]) == (
+        "refused",
+        "refused",
+        "admitted",
+    )
+    # Everything else published; the other item's binding broke, so it waits.
+    states = dict(wworld.valid().values())
+    assert states[item] == "invalidated" and other not in states
+    assert {i for i, s in states.items() if s == "valid"} == set(wworld.items()) - {item, other}
+    state = _status(wworld)
+    assert (state["failures"], state["failure_code"], state["next_attempt_at"]) == (0, None, None)
+    assert state["items_set_aside"] == {SAME_VERSION: 1}
+    again = wworld.run()
+    assert again == {SET_ASIDE: 1, "idle": 1}, again

@@ -1223,6 +1223,47 @@ record exists. A release older than WP-PDI-19 forgets an unreached `refused`
 record (its audit is then only the preserved pointer preimage) and, on its
 next refusal of this kind, stalls again.
 
+### New bytes under the same source version (WP-PDI-21)
+
+SharePoint can change a file's bytes without a new eTag (Excel co-authoring
+and metadata rewrites do). The admission refuses any CONTENT object whose
+exact source version (drive, item, eTag) already has a stored object of other
+source bytes (`source_version_conflict`), and before WP-PDI-21 such an item
+was rebuilt into every generation, so every generation was refused and the
+whole writer stalled (production, 2026-12-16 13:59 UTC onward: two Precon
+workbooks blocked about a hundred other documents).
+
+The writer now runs the admission's rule before building. Such a candidate is
+**set aside**: recorded `failed` with reason `source_bytes_changed_same_version`
+and no retry time (no item or writer backoff), left out of the generation, and
+counted `item_set_aside_source_bytes_changed_same_version` in the pass log;
+`status` shows it under `items` (`failed:source_bytes_changed_same_version`)
+and `items_set_aside`. Everything else publishes. The item's old object is
+invalidated as usual (`binding_bytes_changed`: its binding no longer verifies
+those bytes), so stale content is not served. The check runs every pass: the
+item publishes by itself once its eTag changes (the next SharePoint edit; a new
+build key, and the stale set-aside record is forgotten) or once nothing stored
+conflicts. The admission rule is unchanged and still refuses such an object.
+Nothing needs an operator; to republish such an item sooner, make a real
+change to it in SharePoint (a new eTag).
+
+**Recovering the stall after deploying WP-PDI-21.** The stalled project holds
+`refused` generations, one `committed` generation the admission refused (the
+pointer names it) and a backed-off writer state (`failures` and
+`next_attempt_at` up to `retry_max_seconds`, 24 h, ahead). The next pass
+re-runs the recovery admission of the committed generation (refused again,
+`recovery_source_version_conflict`), abandons it (`head_abandoned`; it is
+marked `refused`), sets the items aside, publishes the rest over the last
+admitted head and admits it (`published`); `failures` resets to 0. No row is
+edited by hand. The scheduled worker takes that pass only once
+`next_attempt_at` is due; to recover at once:
+
+```sh
+$X run-once --dry-run --project-id prj_...     # expect would_abandon, item_set_aside_*, predecessor = active head
+$X run-once --project-id prj_... --expected-database my_pa   # bypasses the backoff
+$X status --project-id prj_...                 # failures 0, items_set_aside, one more refused generation
+```
+
 ### Enable and rollback
 
 1. Apply `9c2e7a4d1b58` (operator authority). 2. Confirm the project's CONTENT

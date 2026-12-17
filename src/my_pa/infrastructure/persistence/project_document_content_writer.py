@@ -838,6 +838,26 @@ class SqlProjectDocumentContentWriterStore(SqlProjectDocumentReads):
             .values(publication_id=publication)
         )
 
+    def release_set_aside(
+        self, principal_id: str, project_id: str, reasons: Sequence[str], keep: Sequence[str]
+    ) -> None:
+        """Forget `failed` records set aside for `reasons` whose build key is not in `keep`.
+
+        WP-PDI-21: a set-aside record no current candidate is set aside for is
+        history (a new eTag is a new build key); forgetting it keeps the status
+        counts current. A record of any other reason is never touched.
+        """
+        if not reasons:
+            return
+        query = delete(items).where(
+            self._mine(items, principal_id, project_id),
+            items.c.status == "failed",
+            items.c.reason.in_(list(reasons)),
+        )
+        if keep:
+            query = query.where(items.c.build_key.not_in(list(keep)))
+        self._connection.execute(query)
+
     # --- generations ------------------------------------------------------------------
 
     def generations(

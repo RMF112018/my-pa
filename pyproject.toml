@@ -244,10 +244,11 @@ classifiers = [
 #                     already requires it, so it was in every environment; it
 #                     is declared now that it is imported. pdfium decodes only
 #                     what a PDF image XObject can express and the standard
-#                     library decodes no LZW or CCITT. Floor 10.2: the first
-#                     release measured to write the tests' synthetic TIFFs in
-#                     the requested 14-row strips (10.1 ignores RowsPerStrip);
-#                     the decode itself passed at 10.1 too. Ceiling at the next
+#                     library decodes no LZW or CCITT. Floor 11.0: the first
+#                     release whose own type hints pass this repository's
+#                     strict mypy (10.2 ships no py.typed; 10.3 and 10.4 leave
+#                     `Image.load` untyped, no-untyped-call); the image tests
+#                     pass at 11.0 as well. Ceiling at the next
 #                     major after the measured 13. Security surface: it parses
 #                     admitted image bytes in the extraction child only, after
 #                     a header cost check, with its decompression-bomb limit
@@ -274,7 +275,7 @@ dependencies = [
   # `infrastructure/meeting_notebooks` only. See the reportlab note above.
   "reportlab>=4.4,<6",
   # WP-PDI-20c: decodes image layouts pdfium is not handed. See the pillow note above.
-  "pillow>=10.2,<14",
+  "pillow>=11.0,<14",
   "webauthn>=2.8,<3",
 ]
 

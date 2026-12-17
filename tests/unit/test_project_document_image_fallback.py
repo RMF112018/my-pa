@@ -285,8 +285,8 @@ def test_the_orientation_tag_is_ignored_as_the_wrapper_ignores_it(
 ) -> None:
     """Stored order at the header size, on every supported Pillow (no transpose, no copy).
 
-    Pillow 13 reports a 5-8 orientation's swapped size at open; 10.2 transposes in
-    `load`. Either would turn the ink block's corner or squash the page.
+    Pillow 11+ reports a 5-8 orientation's swapped size at open; older releases
+    transpose in `load`. Either would turn the ink block's corner or squash the page.
     """
     path = tmp_path / "turned.tif"
     _sheet("RGBA", (700, 400), (255, 255, 255, 255), (0, 0, 0, 255)).save(

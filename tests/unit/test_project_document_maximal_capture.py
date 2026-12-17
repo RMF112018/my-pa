@@ -852,6 +852,20 @@ def test_the_embedding_context_setting_is_bounded_and_wired() -> None:
     )
     built = local_model(settings)
     assert built is not None and built._embed_num_ctx == 4096
+    # Corrective 3: 0 sends no context, the payload exactly as before.
+    unset = local_model(settings.model_copy(update={"local_model_embed_num_ctx": 0}))
+    assert unset._embed_num_ctx is None
+    Settings(database_url="postgresql+psycopg://x@localhost/x", local_model_embed_num_ctx=0)
+
+
+def test_no_context_setting_sends_the_payload_as_before() -> None:
+    from my_pa.contracts.local_model import EmbedRequest
+
+    model, sent, answer = _embedder(embed_num_ctx=None)
+    answer["prompt_eval_count"] = 10**6
+    result = model.embed(EmbedRequest(texts=("a",), purpose="p"))
+    assert sent[0] == {"model": "m", "input": ["a"], "truncate": True}
+    assert result.token_truncated == 0
 
 
 def _until_staged(passes: Passes, key: JobKey, settings: dict[str, Any], most: int) -> list[Any]:
@@ -894,8 +908,9 @@ def test_a_paged_document_is_restaged_only_at_its_restage_points(passes: Passes)
         passes.now = row["next_attempt_at"]
     row = passes.store.rows[key]
     assert row["status"] == "staged" and len(runs) == 22
-    assert [run["paged_restaged"] for run in runs] == [1] + [0] * 8 + [1] + [0] * 9 + [1, 0, 1]
-    assert staged_counts[:21] == [1] * 9 + [10] * 10 + [20] * 2
+    # Corrective 3: ten attempts after the one that last staged it.
+    assert [run["paged_restaged"] for run in runs] == [1] + [0] * 9 + [1] + [0] * 9 + [1, 1]
+    assert staged_counts[:21] == [1] * 10 + [11] * 10 + [21]
     assert row["passages"] == _unbounded(passes.tmp, data)
     # Each deferred restage still recorded how far it read (corrective 2).
     assert inspected == list(range(1, 23))
@@ -956,14 +971,14 @@ def test_a_chain_changed_under_the_staging_defers_uncounted(
 ) -> None:
     """Corrective 2: a checkpoint dropped under the stream rolls the staging back."""
     if kind == "paged":
-        key = passes.add("A/scan.pdf", scanned_pdf([300.0 + 5 * n for n in range(12)]))
+        key = passes.add("A/scan.pdf", scanned_pdf([300.0 + 5 * n for n in range(14)]))
         settings = ONE_PAGE
     else:
         key = _text_job(passes, "A/rows.txt", LINES)
         settings = TWO_A_PASS
     passes.run(**settings)
     before = dict(passes.store.rows[key])
-    for _ in range(8):  # to the pass before the next restage point
+    for _ in range(9 if kind == "paged" else 8):  # to the pass before the next restage
         passes.now = passes.store.rows[key]["next_attempt_at"]
         passes.run(**settings)
     passes.store.drop_on_batch = change
@@ -984,7 +999,11 @@ def test_a_chain_changed_under_the_staging_defers_uncounted(
 
 
 def _kept_files(passes: Passes) -> list[str]:
-    return sorted(p.name for p in (passes.tmp / "s").iterdir() if p.name.startswith("kept-"))
+    return sorted(
+        p.name
+        for p in (passes.tmp / "s").iterdir()
+        if p.name.startswith("kept-") and not p.name.endswith(".meta")
+    )
 
 
 def test_a_paged_document_is_copied_once_and_its_copy_goes_when_it_settles(
@@ -1051,11 +1070,11 @@ def test_kept_copies_make_room_oldest_first_and_expire(
         sha = hashlib.sha256(data).hexdigest()
         with scratch.kept(job, "v1", [data], max_bytes=99, size=30, sha256=sha):
             pass
-        os.utime(tmp_path / "s" / f"kept-{job}-v1", (1e9 + n, 1e9 + n))
+        os.utime(tmp_path / "s" / f"kept-{job}-v1.meta", (1e9 + n, 1e9 + n))
     room = {"free": 50}
 
     def free(_self: Any) -> int:  # noqa: ANN401
-        kept = len([p for p in (tmp_path / "s").iterdir() if p.name.startswith("kept-")])
+        kept = len(_names(tmp_path))
         return room["free"] + 30 * (3 - kept)
 
     monkeypatch.setattr(scratch_module.ProtectedScratch, "free_bytes", free)
@@ -1068,7 +1087,7 @@ def test_kept_copies_make_room_oldest_first_and_expire(
     assert _names(tmp_path) == []
     with scratch.kept("eee", "v1", [b"x"], max_bytes=9, size=1, sha256=_sha(b"x")):
         pass
-    os.utime(tmp_path / "s" / "kept-eee-v1", (1e9 + 20, 1e9 + 20))
+    os.utime(tmp_path / "s" / "kept-eee-v1.meta", (1e9 + 20, 1e9 + 20))
     monkeypatch.setattr(
         scratch_module.time, "time", lambda: 1e9 + 20 + scratch_module.KEPT_MAX_AGE_SECONDS * 2
     )
@@ -1077,8 +1096,182 @@ def test_kept_copies_make_room_oldest_first_and_expire(
 
 
 def _names(tmp_path: Path) -> list[str]:
-    return sorted(p.name for p in (tmp_path / "s").iterdir() if p.name.startswith("kept-"))
+    return sorted(
+        p.name
+        for p in (tmp_path / "s").iterdir()
+        if p.name.startswith("kept-") and not p.name.endswith(".meta")
+    )
 
 
 def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def test_deferrals_between_paged_passes_never_skip_a_restage(passes: Passes) -> None:
+    """Corrective 3: a deferred attempt between every two passes (here over the
+    file limit) delays the restage by those attempts but never skips it."""
+    key = passes.add("A/scan.pdf", scanned_pdf([300.0 + 5 * n for n in range(14)]))
+    restaged: list[int] = []
+    staged_counts: list[int] = []
+    for _ in range(13):
+        counts = passes.run(**ONE_PAGE)
+        restaged.append(counts["paged_restaged"])
+        staged_counts.append(len(passes.store.rows[key]["passages"]))
+        passes.now = passes.store.rows[key]["next_attempt_at"]
+        deferred = passes.run(**ONE_PAGE, paged_max_file_bytes=1)
+        assert passes.store.rows[key]["reason"] == "exceeds_file_byte_limit", deferred
+    # Real passes are attempts 1, 3, 5, ...: restaged at attempt 1 and attempt 11.
+    assert restaged == [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0]
+    assert staged_counts[5] == 6 and staged_counts[10] == 11
+
+
+# --- corrective 3: kept copies released, swept and verified; a scratch in memory ------------
+
+
+def _all_kept(passes: Passes) -> list[str]:
+    return sorted(p.name for p in (passes.tmp / "s").iterdir() if p.name.startswith("kept-"))
+
+
+def test_a_job_failed_by_its_last_counted_failure_releases_its_copy(passes: Passes) -> None:
+    from my_pa.domain.project_documents.extraction import MAX_FAILURES
+
+    key = _text_job(passes, "A/rows.txt", LINES)
+    passes.run(**TWO_A_PASS)
+    assert _kept_files(passes)
+    passes.store.rows[key]["failures"] = MAX_FAILURES - 1
+
+    def broken(native: Any) -> Any:  # noqa: ANN401
+        def extract(*_args: Any, **_kwargs: Any) -> Any:  # noqa: ANN401
+            raise RuntimeError("synthetic extractor failure")
+
+        native.extract = extract
+        return native
+
+    passes.wrap = broken
+    passes.now = passes.store.rows[key]["next_attempt_at"]
+    counts = passes.run(**TWO_A_PASS)
+    row = passes.store.rows[key]
+    assert counts["extractor_raised"] == 1
+    assert (row["status"], row["reason"]) == ("failed", "retries_exhausted")
+    assert _all_kept(passes) == []
+
+
+@pytest.mark.parametrize("lost_at", ["start", "save_checkpoint"])
+def test_a_lost_claim_releases_the_copy(
+    passes: Passes, monkeypatch: pytest.MonkeyPatch, lost_at: str
+) -> None:
+    key = _text_job(passes, "A/rows.txt", LINES)
+    passes.run(**TWO_A_PASS)
+    assert _kept_files(passes)
+    monkeypatch.setattr(type(passes.store), lost_at, lambda *_args, **_kwargs: False)
+    passes.now = passes.store.rows[key]["next_attempt_at"]
+    counts = passes.run(**TWO_A_PASS)
+    assert counts["claim_lost"] == 1
+    assert _all_kept(passes) == []
+
+
+def test_kept_copies_of_jobs_no_longer_due_or_bound_are_swept(passes: Passes) -> None:
+    rows_key = _text_job(passes, "A/rows.txt", LINES)
+    pdf_key = passes.add("A/scan.pdf", scanned_pdf([300.0 + 5 * n for n in range(12)]))
+    passes.run(**TWO_A_PASS, **{k: v for k, v in ONE_PAGE.items() if k != "limits"})
+    assert len(_kept_files(passes)) == 2
+    # Another principal's copy is never this pass's to sweep.
+    other = passes.tmp / "s" / ("kept-" + "f" * 40 + "-" + "e" * 40)
+    other.write_bytes(b"synthetic")
+    # One job failed meanwhile (recorded elsewhere); the other lost its observation.
+    passes.store.rows[rows_key].update(status="failed", reason="synthetic", next_attempt_at=None)
+    passes.store.observed = [o for o in passes.store.observed if o.path != "A/scan.pdf"]
+    counts = passes.run(**TWO_A_PASS)
+    assert counts["scratch_kept_swept"] == 2
+    assert _kept_files(passes) == [other.name]
+    assert pdf_key in passes.store.rows
+
+
+def _kept_job(tmp_path: Path, data: bytes) -> tuple[Any, Path, str]:
+    from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
+
+    scratch = ProtectedScratch(tmp_path / "s")
+    sha = _sha(data)
+    with scratch.kept("job", "v1", [data], max_bytes=99, size=len(data), sha256=sha) as got:
+        path = got.path
+    return scratch, path, sha
+
+
+def test_a_kept_copy_is_reused_only_while_it_is_still_the_job_s_bytes(tmp_path: Path) -> None:
+    """Corrective 3: a record (digest, size, mtime, inode) beside the copy; a copy
+    that no longer matches it is hashed again, and copied again unless it hashes."""
+    import os
+
+    data = b"synthetic kept bytes"
+    scratch, path, sha = _kept_job(tmp_path, data)
+
+    def again(source: bytes = data) -> bytes:
+        with scratch.kept("job", "v1", [source], max_bytes=99, size=len(data), sha256=sha) as got:
+            return got.path.read_bytes()
+
+    assert again(b"") == data and (scratch.reused, scratch.rehashed) == (1, 0)  # trusted
+    path.write_bytes(data[:-3])  # truncated
+    assert again() == data and scratch.copied == 2
+    path.write_bytes(b"X" * len(data))  # replaced, same size
+    assert again() == data and scratch.copied == 3 and scratch.rehashed == 1
+    path.write_bytes(data)  # rewritten with the same bytes: hashed, then trusted again
+    os.utime(path, (1e9, 1e9))
+    assert again(b"") == data and (scratch.copied, scratch.rehashed) == (3, 2)
+    assert again(b"") == data and scratch.rehashed == 2
+
+
+def test_the_mount_of_the_scratch_is_read_from_mountinfo() -> None:
+    from my_pa.infrastructure.document_extraction.scratch import mount_fstype
+
+    mountinfo = (
+        "22 1 0:21 / / ro,relatime - overlay overlay rw\n"
+        "30 22 0:25 / /scratch rw,nosuid - tmpfs tmpfs rw,size=16384k\n"
+        "31 22 0:26 / /run/my-pa-notebooks rw - tmpfs tmpfs rw,size=262144k\n"
+        "32 22 8:1 /scratch /var/my\\040pdi rw - ext4 /dev/sda1 rw\n"
+        # A shallower mount listed after the deeper one: the deepest still wins.
+        "33 22 8:2 / /var rw - xfs /dev/sdb1 rw\n"
+    )
+    assert mount_fstype(Path("/run/my-pa-notebooks/my-pa-pdi-extraction"), mountinfo) == "tmpfs"
+    assert mount_fstype(Path("/scratch"), mountinfo) == "tmpfs"
+    assert mount_fstype(Path("/scratchy/a"), mountinfo) == "overlay"
+    assert mount_fstype(Path("/var/my pdi/x"), mountinfo) == "ext4"
+    assert mount_fstype(Path("/var/other"), mountinfo) == "xfs"
+    assert mount_fstype(Path("/x"), "garbage\n") is None
+
+
+def test_a_scratch_in_memory_caps_the_files_read() -> None:
+    from my_pa.domain.project_documents.extraction import memory_file_cap
+
+    mib, gib = 1024**2, 1024**3
+    assert memory_file_cap("ext4", 10 * gib, 3 * gib, 256 * mib) is None
+    assert memory_file_cap("tmpfs", 256 * mib, 3 * gib, 256 * mib) == 0
+    assert memory_file_cap("tmpfs", 2 * gib, 3 * gib, 256 * mib) == 1536 * mib
+    assert memory_file_cap("tmpfs", 8 * gib, 3 * gib, 256 * mib) == 1536 * mib
+    assert memory_file_cap("ramfs", 1 * gib, None, 256 * mib) == 768 * mib
+    assert memory_file_cap("tmpfs", None, 2 * gib, 256 * mib) == gib
+
+
+def test_a_document_over_the_memory_cap_waits_visibly(
+    passes: Passes, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
+
+    data = scanned_pdf(WIDTHS)
+    key = passes.add("A/scan.pdf", data)
+    mib = 1024**2
+    # A 256 MiB tmpfs (no room past the headroom) in a 3 GiB container.
+    monkeypatch.setattr(
+        ProtectedScratch, "memory_backed", lambda _self: ("tmpfs", 256 * mib, 3 * 1024 * mib)
+    )
+    with caplog.at_level("WARNING"):
+        counts = passes.run(**ONE_PAGE)
+    row = passes.store.rows[key]
+    assert (row["status"], row["reason"]) == ("deferred", "exceeds_file_byte_limit")
+    assert counts["pdi_scratch_on_tmpfs"] == 1
+    assert "pdi_scratch_on_tmpfs" in caplog.text
+    # Room on the tmpfs: read, the cap past the file.
+    monkeypatch.setattr(
+        ProtectedScratch, "memory_backed", lambda _self: ("tmpfs", 512 * mib, 3 * 1024 * mib)
+    )
+    passes.run(**ONE_PAGE)
+    assert passes.store.rows[key]["reason"] != "exceeds_file_byte_limit"

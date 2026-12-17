@@ -919,9 +919,12 @@ is settled, and only for the page or region it affects.
     document like a paged one, by the units it holds.
   - **Paged documents staged the same way** (corrective 2): a PDF or image
     resumes from its checkpoints' metadata only (no settled page's text is
-    read), and is staged on its first pass, every 10th attempt and when it
-    completes (`paged_restaged`, `paged_restage_deferred`). A paged pass reads
-    many windows, so its cadence counts passes, not windows. The staging
+    read), and is staged on its first pass, once 10 attempts have passed
+    since the attempt that last staged it, and when it completes
+    (`paged_restaged`, `paged_restage_deferred`). A paged pass reads many
+    windows, so its cadence counts attempts, not windows (corrective 3: from
+    the last staging, so deferrals between passes delay a restage, never
+    skip it). The staging
     streams the stored checkpoints one at a time, with each held page's
     placeholder in page order. Measured on a synthetic 5000-page text-layer
     PDF: the parent's Python peak stays about 8 MiB at every restage
@@ -941,7 +944,19 @@ is settled, and only for the page or region it affects.
     digest. It is removed when the job settles, when its source changes (a new
     version), when another document needs the room (oldest first), or after
     24 hours untouched. The 256 MiB headroom check counts a job's own kept
-    copy as already in place.
+    copy as already in place. Corrective 3: also when the job fails on its
+    last counted failure (`retries_exhausted`) or loses its claim, and each
+    pass sweeps the principal's copies whose job is settled, failed, no
+    longer observed or over the file limit (`scratch_kept_swept`). A record
+    beside each copy (`.meta`: digest, size, mtime, inode) lets a pass trust
+    an unchanged copy; a changed one is hashed again and copied anew unless
+    it is still the job's bytes.
+  - **Scratch in memory** (corrective 3): when the scratch directory is on
+    `tmpfs`/`ramfs` (from `/proc/self/mountinfo`), files larger than the
+    file system less 256 MiB, or than half the container's cgroup memory,
+    wait `deferred` `exceeds_file_byte_limit`; each pass logs the WARNING
+    `pdi_scratch_on_tmpfs` and counts it. Set
+    `MY_PA_PDI_EXTRACTION_SCRATCH_DIR` to a disk-backed volume to lift it.
   - **Fair share.** A document that already holds content takes at most the
     resumable share (`MY_PA_PDI_EXTRACTION_RESUMABLE_OCR_SHARE`) of the pass's
     pages left, as for OCR. Documents with no content are scheduled first.
@@ -992,7 +1007,7 @@ is settled, and only for the page or region it affects.
   `page_plan_reduced_scale`, `page_plan_held`, `image_plan_held`, `held_plan`,
   `unit_restage_deferred`, `archive_elevated_retry`, `archive_held`,
   `deferred_scratch_headroom`, `paged_restage_deferred`, `chain_changed`,
-  `scratch_reused`, `texts_token_truncated` (the embedding sweep), and
+  `scratch_reused`, `scratch_kept_swept`, `pdi_scratch_on_tmpfs`, `texts_token_truncated` (the embedding sweep), and
   `held_memory_pages` in `status`.
 `status` (extraction and CONTENT writer alike) reports `resumable_documents`
 (per extracted document: every job not `failed` or `unsupported` holding

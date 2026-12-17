@@ -79,6 +79,7 @@ __all__ = [
     "MAX_FAILURES",
     "MAX_TILES",
     "MAX_UNIT_CHARS",
+    "MEMORY_FILESYSTEMS",
     "NO_EXTRACTOR",
     "OCR_FAILED",
     "OCR_IN_PROGRESS",
@@ -141,6 +142,7 @@ __all__ = [
     "holds_legacy_ocr_failure",
     "interleave",
     "is_progress",
+    "memory_file_cap",
     "merge_tiles",
     "ocr_cost",
     "ocr_fits_child",
@@ -209,6 +211,27 @@ LIMIT_DEFERRALS: Final = frozenset(
         "chain_changed",
     }
 )
+#: File systems whose bytes are memory, charged to the container's cgroup.
+MEMORY_FILESYSTEMS: Final = frozenset({"tmpfs", "ramfs"})
+
+
+def memory_file_cap(
+    fstype: str | None, fs_bytes: int | None, cgroup_bytes: int | None, headroom: int
+) -> int | None:
+    """The largest file a scratch in memory can take a copy of, else `None`.
+
+    On `tmpfs`/`ramfs` a copy is memory: at most the file system's size less
+    `headroom` (the child's renders and result) and half the container's
+    memory limit, never below 0. `None` (no cap) on a disk-backed scratch.
+    """
+    if fstype not in MEMORY_FILESYSTEMS:
+        return None
+    caps = [max(0, fs_bytes - headroom)] if fs_bytes is not None else []
+    if cgroup_bytes is not None:
+        caps.append(cgroup_bytes // 2)
+    return min(caps) if caps else None
+
+
 #: A streamed staging found the checkpoint chain changed under it (`LIMIT_DEFERRALS`).
 CHAIN_CHANGED: Final = "chain_changed"
 #: An OOXML package past its archive safety bounds (entries, bytes, part size,
@@ -2077,6 +2100,9 @@ class Candidate:
     inspected_units: int | None = None
     #: Its lease expiries in a row (`JobRow.lease_expiries`).
     lease_expiries: int = 0
+    #: The attempt that staged its passages (`JobRow.staged_attempt`; WP-PDI-20e
+    #: corrective 3: the paged restage cadence counts attempts from it).
+    staged_attempt: int | None = None
 
     @property
     def library(self) -> tuple[str, str]:

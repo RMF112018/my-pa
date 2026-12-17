@@ -800,8 +800,10 @@ class Settings(StrictModel):
     #: The token context every embedding call asks for, env
     #: `MY_PA_LOCAL_MODEL_EMBED_NUM_CTX` (WP-PDI-20e corrective 2), 512..131072,
     #: default 8192: a dense 2000-character chunk is never cut by the runtime's
-    #: smaller default context.
-    local_model_embed_num_ctx: int = Field(default=8192, ge=512, le=131_072)
+    #: smaller default context. Every embedding caller of the model sends the
+    #: same value (a different one per caller would reload the runner); 0 sends
+    #: none, the payload as it was before (corrective 3).
+    local_model_embed_num_ctx: int = Field(default=8192, ge=0, le=131_072)
     #: The vector model's name in the runtime, env `MY_PA_LOCAL_MODEL_EMBED_MODEL`.
     #: Stored on every indexed chunk; changing it indexes everything again under
     #: the new name, and every pass deletes the rows of any other name (`nearest`
@@ -1984,6 +1986,13 @@ class Settings(StrictModel):
         }
         if not set(apply_roots) <= approval:
             raise SettingsError("MY_PA_FILES_APPLY_ROOTS names only approval workspaces")
+
+    @field_validator("local_model_embed_num_ctx")
+    @classmethod
+    def _check_embed_num_ctx(cls, value: int) -> int:
+        if 0 < value < 512:
+            raise ValueError("MY_PA_LOCAL_MODEL_EMBED_NUM_CTX is 0 (none sent) or 512..131072")
+        return value
 
     @field_validator("local_model_url", mode="before")
     @classmethod

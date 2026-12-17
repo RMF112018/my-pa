@@ -198,7 +198,7 @@ class OllamaLocalModel:
         timeout_s: float,
         judge_think: str = "low",
         max_embed_chars: int = DEFAULT_MAX_EMBED_CHARS,
-        embed_num_ctx: int = DEFAULT_EMBED_NUM_CTX,
+        embed_num_ctx: int | None = DEFAULT_EMBED_NUM_CTX,
         probe_ttl_s: float = DEFAULT_PROBE_TTL_S,
         opener: OpenerDirector | None = None,
         clock: Callable[[], float] = time.monotonic,
@@ -207,7 +207,12 @@ class OllamaLocalModel:
         pin_model: PinOllamaModel | None = None,
         stock_transport: StockOllamaTransport | None = None,
     ) -> None:
-        if timeout_s <= 0 or max_embed_chars < 1 or probe_ttl_s < 0 or embed_num_ctx < 1:
+        if (
+            timeout_s <= 0
+            or max_embed_chars < 1
+            or probe_ttl_s < 0
+            or (embed_num_ctx is not None and embed_num_ctx < 1)
+        ):
             raise ValueError("timeouts and bounds must be positive")
         if urlsplit(base_url).scheme not in ("http", "https"):
             raise ValueError("the runtime base URL must be http or https")
@@ -273,18 +278,10 @@ class OllamaLocalModel:
         # The context is asked for explicitly, as the routed path does (WP-PDI-20e
         # corrective 2); `truncate` stays the safety net, and what it may have cut
         # is counted (`token_truncated`), never silent.
-        answer = self._call(
-            "POST",
-            "/api/embed",
-            {
-                "model": self.embed_model,
-                "input": inputs,
-                "truncate": True,
-                "options": {"num_ctx": self._embed_num_ctx},
-            },
-            timeout=timeout,
-            capped=capped,
-        )
+        payload: dict[str, object] = {"model": self.embed_model, "input": inputs, "truncate": True}
+        if self._embed_num_ctx is not None:  # `None`: the payload as before (corrective 3)
+            payload["options"] = {"num_ctx": self._embed_num_ctx}
+        answer = self._call("POST", "/api/embed", payload, timeout=timeout, capped=capped)
         vectors = _vectors(answer.get("embeddings"), expected=len(inputs))
         return EmbedResult(
             vectors=vectors,
@@ -292,7 +289,9 @@ class OllamaLocalModel:
             dims=len(vectors[0]),
             truncated=truncated,
             runtime_version=self._runtime_version,
-            token_truncated=_token_truncated(
+            token_truncated=0
+            if self._embed_num_ctx is None
+            else _token_truncated(
                 answer.get("prompt_eval_count"), self._embed_num_ctx, len(inputs)
             ),
         )

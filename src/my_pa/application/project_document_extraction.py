@@ -136,6 +136,7 @@ from my_pa.domain.project_documents.extraction import (
     elevated_archive_limits,
     holds_legacy_ocr_failure,
     interleave,
+    memory_file_cap,
     partial_reason,
     plan_assembly,
     progress_checkpoint,
@@ -375,6 +376,14 @@ class ScratchSpace(Protocol):
         """Remove the job's kept copy."""
         ...
 
+    def sweep(self, prefix: str, live: Iterable[str]) -> int:
+        """Remove the kept copies under `prefix` whose job is not `live`; how many."""
+        ...
+
+    def memory_backed(self) -> tuple[str, int | None, int | None] | None:
+        """`(fstype, file system bytes, cgroup memory bytes)` when in memory, else `None`."""
+        ...
+
 
 class DocumentExtractors(Protocol):
     """The native extractors (`infrastructure.document_extraction.extractors`)."""
@@ -446,6 +455,8 @@ class ProjectDocumentExtraction:
         # judged from the reset count (WP-PDI-20d corrective 2).
         self._saved_progress = False
         self._lock = lock if lock is not None else (lambda: nullcontext(True))
+        #: The largest file a scratch in memory can take (`_probe_scratch`).
+        self._file_cap: int | None = None
 
     # --- reporting ----------------------------------------------------------------
 
@@ -520,6 +531,35 @@ class ProjectDocumentExtraction:
         """
         return self._pass(principal_id, dry_run=dry_run)
 
+    def _probe_scratch(self, report: ExtractionReport) -> None:
+        """Cap the files read when the scratch is in memory (WP-PDI-20e corrective 3).
+
+        On `tmpfs` a copy is container memory: a file larger than the file system
+        less `SCRATCH_HEADROOM_BYTES`, or than half the cgroup's memory, waits
+        `deferred` `exceeds_file_byte_limit` instead of the worker being killed.
+        A disk-backed scratch (`MY_PA_PDI_EXTRACTION_SCRATCH_DIR`) has no cap.
+        """
+        memory = self._scratch.memory_backed()
+        if memory is None:
+            self._file_cap = None
+            return
+        fstype, size, cgroup = memory
+        self._file_cap = memory_file_cap(fstype, size, cgroup, SCRATCH_HEADROOM_BYTES)
+        report.counts["pdi_scratch_on_tmpfs"] += 1
+        _LOGGER.warning(
+            "pdi_scratch_on_tmpfs: the PDI scratch is on %s (%s bytes; cgroup memory %s): "
+            "files over %s bytes wait; set MY_PA_PDI_EXTRACTION_SCRATCH_DIR to a disk",
+            fstype,
+            size,
+            cgroup,
+            self._file_cap,
+        )
+
+    def _file_limit(self, extractor_id: str) -> int:
+        """The largest file read: the setting, capped by a scratch in memory."""
+        limit = self._settings.file_limit_for(extractor_id)
+        return limit if self._file_cap is None else min(limit, self._file_cap)
+
     def run_exclusive(self, principal_id: str) -> ExtractionReport:
         """One pass under the step's lock (the operator CLI); `ExtractionLockedError` if held."""
         with self._lock() as held:
@@ -530,6 +570,7 @@ class ProjectDocumentExtraction:
     def _pass(self, principal_id: str, *, dry_run: bool) -> ExtractionReport:
         report = ExtractionReport(budgets=self.budgets())
         settings = self._settings
+        self._probe_scratch(report)
         deadline = time.monotonic() + settings.max_seconds
         now = self._clock()
         ocr = self._extractors.ocr_available
@@ -550,6 +591,18 @@ class ProjectDocumentExtraction:
                 report.counts["checkpoints_pruned"] += pruned
         for job in new:
             jobs.setdefault(job.key, JobRow(job.key, job.size, job.status, job.reason, None, 0, 0))
+        if not dry_run:
+            # Corrective 3: kept copies of jobs that settled, failed, lost their
+            # observation or wait over the file limit (a copy a pass did not
+            # release: a crash, a lost claim, a failure recorded by the store).
+            live = [
+                _job_token(principal_id, key)
+                for key, job in jobs.items()
+                if key in groups and _kept_live(job, self._file_limit(key[2]))
+            ]
+            swept = self._scratch.sweep(_principal_token(principal_id), live)
+            if swept:
+                report.counts["scratch_kept_swept"] += swept
         ordered = self._candidates(jobs, groups, now, ocr, report)
         picked = ordered[: settings.max_files]
         report.counts["due"] += len(ordered)
@@ -578,7 +631,7 @@ class ProjectDocumentExtraction:
                     report.counts["deferred_deadline"] += 1
                     continue
                 alone = bytes_left == settings.max_bytes and candidate.size <= (
-                    settings.file_limit_for(candidate.extractor_id)
+                    self._file_limit(candidate.extractor_id)
                 )
                 if candidate.size > bytes_left and not alone:
                     # A paged file over the whole budget is read by a pass that has
@@ -639,7 +692,7 @@ class ProjectDocumentExtraction:
         for key, job in jobs.items():
             over_limit = job.reason == OVER_LIMIT and job.status is JobStatus.DEFERRED
             if over_limit:
-                if job.size > self._settings.file_limit_for(key[2]):
+                if job.size > self._file_limit(key[2]):
                     continue
             elif not due(
                 job.status,
@@ -680,6 +733,7 @@ class ProjectDocumentExtraction:
                     has_content=job.passages > 0,
                     inspected_units=job.inspected_units,
                     lease_expiries=job.lease_expiries,
+                    staged_attempt=job.staged_attempt,
                 )
             )
             if job.lease_expiries >= LEASE_SUSPECTED:
@@ -737,15 +791,17 @@ class ProjectDocumentExtraction:
             )
             with self._sessions() as session:
                 session.finish(principal_id, key, candidate, outcome)
-            if _settles(status, reason, next_attempt_at):
+            exhausted = failure and status is JobStatus.DEFERRED and self._exhausts(candidate)
+            if _settles(status, reason, next_attempt_at) or exhausted:
                 # Corrective 2: the copy kept across passes goes with the job's last
-                # pass, or with its source.
+                # pass, or with its source. Corrective 3: and with a counted failure
+                # the store makes `failed` (`retries_exhausted`).
                 self._scratch.release(_kept_tokens(principal_id, candidate)[0])
             report.counts[f"job_{status.value}"] += 1
             if reason:
                 report.counts[f"reason_{reason}"] += 1
 
-        if candidate.size > self._settings.file_limit_for(candidate.extractor_id):
+        if candidate.size > self._file_limit(candidate.extractor_id):
             finish(JobStatus.DEFERRED, OVER_LIMIT)
             return
         job, version = _kept_tokens(principal_id, candidate)
@@ -765,6 +821,7 @@ class ProjectDocumentExtraction:
         with self._sessions() as session:
             if not session.start(principal_id, key, candidate, lease_until=lease, now=started):
                 report.counts["claim_lost"] += 1
+                self._scratch.release(job)  # corrective 3: another pass owns the job now
                 return
         self._saved_progress = False
         try:
@@ -778,6 +835,7 @@ class ProjectDocumentExtraction:
             raise
         except _ClaimLostError:
             report.counts["claim_lost"] += 1
+            self._scratch.release(job)  # corrective 3: another pass owns the job now
         except _ChainChangedError:
             # Corrective 2: the checkpoints changed under the streamed staging (its
             # transaction rolled back); read again at the next pass, never counted.
@@ -1462,16 +1520,16 @@ class ProjectDocumentExtraction:
         progressed = state.pages > 0 or state.advanced
         retry_at = retry_at if only_held else None
         # Corrective 2: staged as a document of units is -- on its first pass
-        # (no content yet), every `UNIT_RESTAGE_WINDOWS`-th attempt, and when it
-        # is settled -- streamed from the checkpoints; between those points only
-        # how far it read is recorded. A unit document reads one window a pass;
-        # a paged pass reads many (`checkpoint_pages` each), so its cadence
-        # counts passes, never windows (which would restage on nearly every pass).
-        if (
-            result.retry
-            and candidate.has_content
-            and (candidate.attempts + 1) % UNIT_RESTAGE_WINDOWS
-        ):
+        # (no content yet), once `UNIT_RESTAGE_WINDOWS` attempts have passed
+        # since its last staging, and when it is settled -- streamed from the
+        # checkpoints; between those points only how far it read is recorded.
+        # A unit document reads one window a pass; a paged pass reads many
+        # (`checkpoint_pages` each), so its cadence counts attempts, never
+        # windows. Corrective 3: counted from the attempt that last staged it
+        # (`staged_attempt`), so deferrals between passes can delay a restage
+        # by at most that many attempts, never skip it.
+        since = candidate.attempts + 1 - (candidate.staged_attempt or 0)
+        if result.retry and candidate.has_content and since < UNIT_RESTAGE_WINDOWS:
             report.counts["paged_restage_deferred"] += 1
             return _Paged(result, progressed, retry_at, restage=False)
         report.counts["paged_restaged"] += 1
@@ -1873,11 +1931,30 @@ def _held_for(partial: Mapping[int, PageProgress], held: Iterable[int], reason: 
     return {page for page in held if page in partial and partial[page].held == reason}
 
 
+def _principal_token(principal_id: str) -> str:
+    """The opaque prefix of one principal's kept copies (`ScratchSpace.sweep`)."""
+    return hashlib.sha256(f"kept\0{principal_id}".encode()).hexdigest()[:12]
+
+
+def _job_token(principal_id: str, key: JobKey) -> str:
+    """A job's kept-copy token: its principal's prefix, then the job's own digest."""
+    digest = hashlib.sha256("\0".join((principal_id, *key)).encode()).hexdigest()
+    return _principal_token(principal_id) + digest[:28]
+
+
 def _kept_tokens(principal_id: str, candidate: Candidate) -> tuple[str, str]:
     """Opaque names of a job's kept copy: the job, and its source's version and size."""
-    job = hashlib.sha256("\0".join((principal_id, *_key(candidate))).encode()).hexdigest()
     version = hashlib.sha256(f"{candidate.version}\0{candidate.size}".encode()).hexdigest()
-    return job[:40], version[:40]
+    return _job_token(principal_id, _key(candidate)), version[:40]
+
+
+def _kept_live(job: JobRow, limit: int) -> bool:
+    """Whether a job may still be read again (its kept copy stays; corrective 3)."""
+    if job.status in (JobStatus.STAGED, JobStatus.FAILED, JobStatus.UNSUPPORTED):
+        return False
+    if job.status is JobStatus.PARTIAL and job.next_attempt_at is None:
+        return False
+    return not (job.status is JobStatus.DEFERRED and job.reason == OVER_LIMIT and job.size > limit)
 
 
 #: Deferrals that mean the copy no longer stands for the source.

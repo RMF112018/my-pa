@@ -132,8 +132,9 @@ def build_fixture() -> Fixture:
 
     # The chunk map of the filler transcript; every line is one length, so
     # replacing content never moves a boundary.
-    chunks, truncated = grading_chunks(render())
-    assert not truncated
+    cut = grading_chunks(render())
+    chunks = cut.chunks
+    assert not cut.truncated and cut.utterances_split == cut.chars_cut == 0
     bounds: list[tuple[int, int]] = []
     first = 0
     for chunk in chunks:
@@ -230,7 +231,7 @@ def build_fixture() -> Fixture:
             contents[start + offset] = content
             unplanned.setdefault(marker, set()).add((start + offset) * STEP_SECONDS)
     text = render()
-    assert grading_chunks(text)[0] == grading_chunks(render())[0]
+    assert grading_chunks(text).chunks == grading_chunks(render()).chunks
     return Fixture(
         text=text,
         chunk_lines=tuple(bounds),
@@ -363,7 +364,9 @@ class _Uow:
         self.meetings = SimpleNamespace(
             read_record_heads=lambda *_a, **_k: (
                 SimpleNamespace(
-                    transcript=SimpleNamespace(transcript_id="mtr_syntheticeval0001"),
+                    transcript=SimpleNamespace(
+                        transcript_id="mtr_syntheticeval0001", character_count=len(store.text)
+                    ),
                     transcript_text=store.text,
                 ),
             )
@@ -471,9 +474,11 @@ V1_BASELINE: Final = {"calls": 15, "recall": 0.4444, "fpr": 0.6667, "mislabels":
 
 
 def test_v2_recovers_brief_and_split_items_and_drops_collisions() -> None:
-    """Gates B-D together: the figures the report quotes."""
+    """Gates B-D together: the figures the report quotes. JUDGEFIX2: unchanged
+    under `prep-grade-v3` (no utterance here is longer than a chunk)."""
     result = run_eval(build_fixture())
-    assert result.record.prompt_version == GRADE_PROMPT_VERSION == "prep-grade-v2"
+    assert result.record.prompt_version == GRADE_PROMPT_VERSION == "prep-grade-v3"
+    assert result.counts["utterances_split"] == result.counts["chars_cut"] == 0
     # B: five second looks (the five items the map left not_covered with a
     # supporting line), within the eight reserved: 20 calls, not 15 x n.
     assert result.calls == 20

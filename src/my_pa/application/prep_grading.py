@@ -3,7 +3,7 @@
 One bounded pass. It finds the record-ready, gradable runs that are not closed
 (`PrepReviews`' rule: no grade older than `MY_PA_PREP_REVIEW_DEADLINE_HOURS`)
 and have no local grade under the ledger key (run, current transcript version,
-judge model, `prep-grade-v2`), oldest Meeting first, and grades each against its
+judge model, `prep-grade-v3`), oldest Meeting first, and grades each against its
 transcript (Amendment LM: the local judge is my-pa's grader).
 
 **Map-reduce.** The transcript is cut on utterance boundaries into chunks of at
@@ -53,6 +53,18 @@ groups, plus the second looks it reserves, `second_look_allowance`):
 
 Every pass stops at `MY_PA_PREP_GRADING_MAX_SECONDS`.
 
+**prep-grade-v3 (JUDGEFIX2).** An utterance longer than the chunk bound (one
+stamp over a long block of text) is split into overlapping parts on sentence
+boundaries, each a chunk of its own headed by the utterance's stamp
+(`grading_chunks`), so the judge and the second look see all of it and a stamp
+cited from any part stays valid; v2 cut it at the bound and showed nothing past
+it. The support check reads the lines the judgement was shown. Whatever the
+judge is still not shown -- chunks past `MAX_GRADE_CHUNKS`, or the transcript
+past the read of `MAX_GRADE_CHUNKS` x `MAX_GRADE_CHUNK_CHARACTERS` code points
+-- is counted: `truncated` 1 and `chars_cut` its code points, beside
+`utterances_split`. Split parts are chunks, so they cost calls like any other
+and the budget rules below apply unchanged.
+
 **Order.** The candidate read leaves out, before its limit, every run already
 graded or given up under the ledger key (B-3); untried runs come before runs
 with counted failures (fewest first), oldest Meeting first.
@@ -85,8 +97,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from datetime import time as day_time
@@ -127,6 +140,8 @@ from my_pa.domain.meeting.prep_review import (
     parse_grade_output,
     reduce_local_grade,
     second_looks,
+    split_utterance,
+    terms_by_stamp,
     terms_of,
 )
 from my_pa.domain.search.semantic_sources import chunk_transcript
@@ -136,6 +151,7 @@ __all__ = [
     "DEFAULT_GRADING_MAX_ATTEMPTS",
     "MAX_RUNS_PER_PASS",
     "SYSTEMIC_FAILURE_RUNS",
+    "GradingCut",
     "PrepGradingBudget",
     "PrepGradingReport",
     "PrepGradingSweep",
@@ -193,6 +209,30 @@ class _Chunk:
 
 
 @dataclass(frozen=True, slots=True)
+class GradingCut:
+    """The transcript as the judge is shown it, and what it is not shown.
+
+    `truncated`: chunks past `MAX_GRADE_CHUNKS` were left out (or, set by the
+    sweep, the transcript read stopped short of its end); `utterances_split`:
+    utterances longer than the chunk bound, each shown in parts;
+    `chars_cut`: the transcript's code points no chunk shows (0 unless
+    truncated).
+    """
+
+    chunks: tuple[_Chunk, ...]
+    truncated: bool
+    utterances_split: int
+    chars_cut: int
+
+
+#: A split utterance's stamp, as written at its start (`chunk_transcript` slices
+#: an utterance from its stamp).
+_HEAD_STAMP = re.compile(r"\[[0-9:]+\]")
+#: What heads every part of a split utterance after the first.
+_CONTINUED = " (continued) "
+
+
+@dataclass(frozen=True, slots=True)
 class _Judgement:
     """One judge call of a run: a (chunk, item group) of the map, or a second look."""
 
@@ -202,6 +242,8 @@ class _Judgement:
     utterances: frozenset[int]
     chunk: int
     second_look: bool
+    #: The terms of the lines shown, by stamp (the support check reads these).
+    line_terms: Mapping[int, Terms]
 
 
 def second_look_allowance(map_calls: int, items: int, largest_allowance: int) -> int:
@@ -211,20 +253,47 @@ def second_look_allowance(map_calls: int, items: int, largest_allowance: int) ->
     return max(0, min(SECOND_LOOK_MAX_CALLS, items, largest_allowance - map_calls))
 
 
-def grading_chunks(text: str) -> tuple[tuple[_Chunk, ...], bool]:
-    """The transcript cut for grading, and whether chunks past `MAX_GRADE_CHUNKS` were cut.
+def grading_chunks(text: str) -> GradingCut:
+    """The transcript cut for grading (module doc), and what the cut leaves out.
 
-    One utterance longer than the chunk bound is cut at the bound (its stamp is
-    at its start, so the cut keeps it).
+    `prep-grade-v3` (JUDGEFIX2): an utterance longer than the chunk bound (a
+    chunk of its own) is split by `split_utterance` into overlapping parts,
+    each within the bound, the first as written and every later one headed by
+    the utterance's own stamp and `(continued)`, so each part is a chunk whose
+    one utterance is that stamp: a stamp the judge cites from any part is a
+    valid span. (`prep-grade-v2` cut it at the bound and never showed the rest.)
+    The chunks past `MAX_GRADE_CHUNKS` are left out and their code points
+    counted (`chars_cut`).
     """
     chunks: list[_Chunk] = []
-    for excerpt, _locator in chunk_transcript(text, limit=MAX_GRADE_CHUNK_CHARACTERS):
-        piece = excerpt[:MAX_GRADE_CHUNK_CHARACTERS]
-        stamps = frozenset(
-            int(str(inner["start_seconds"])) for _t, inner in chunk_transcript(piece, limit=1)
-        )
-        chunks.append(_Chunk(piece, stamps))
-    return tuple(chunks[:MAX_GRADE_CHUNKS]), len(chunks) > MAX_GRADE_CHUNKS
+    fresh: list[int] = []  # each chunk's code points no earlier chunk showed
+    split = 0
+    for excerpt, locator in chunk_transcript(text, limit=MAX_GRADE_CHUNK_CHARACTERS):
+        if len(excerpt) <= MAX_GRADE_CHUNK_CHARACTERS:
+            stamps = frozenset(
+                int(str(inner["start_seconds"])) for _t, inner in chunk_transcript(excerpt, limit=1)
+            )
+            chunks.append(_Chunk(excerpt, stamps))
+            fresh.append(len(excerpt))
+            continue
+        split += 1
+        head = _HEAD_STAMP.match(excerpt)
+        prefix = (head.group(0) if head is not None else "") + _CONTINUED
+        utterance = frozenset({int(str(locator["start_seconds"]))})
+        shown = 0
+        for index, (start, end) in enumerate(
+            split_utterance(excerpt, MAX_GRADE_CHUNK_CHARACTERS - len(prefix))
+        ):
+            part = excerpt[start:end]
+            chunks.append(_Chunk(part if index == 0 else prefix + part.lstrip(), utterance))
+            fresh.append(end - max(start, shown))
+            shown = end
+    return GradingCut(
+        tuple(chunks[:MAX_GRADE_CHUNKS]),
+        len(chunks) > MAX_GRADE_CHUNKS,
+        split,
+        sum(fresh[MAX_GRADE_CHUNKS:]),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,10 +366,14 @@ class PrepGradingSweep:
                 if inputs is None:
                     report.add("runs_gone")
                     continue
-                items, titles, text = inputs
-                chunks, truncated = grading_chunks(text)
+                items, titles, text, unread = inputs
+                cut = grading_chunks(text)
+                if unread:
+                    # The read stops at `MAX_GRADE_CHUNKS` chunks' worth: the rest
+                    # is never shown either, and counted.
+                    cut = GradingCut(cut.chunks, True, cut.utterances_split, cut.chars_cut + unread)
                 groups = group_items(titles)
-                map_calls = len(chunks) * len(groups)
+                map_calls = len(cut.chunks) * len(groups)
                 looks = second_look_allowance(map_calls, len(items), budget.largest_allowance)
                 calls = map_calls + looks
                 if calls > budget.largest_allowance:
@@ -317,9 +390,7 @@ class PrepGradingSweep:
                     # B-1: skip it, not the pass: a smaller run behind may still fit.
                     report.add("budget_exhausted")
                     continue
-                self._grade(
-                    principal_id, item, items, groups, chunks, truncated, looks, report, state
-                )
+                self._grade(principal_id, item, items, groups, cut, looks, report, state)
         except _PassEnded:
             pass
         if state.deferred and not state.systemic:
@@ -379,7 +450,9 @@ class PrepGradingSweep:
 
     def _inputs(
         self, principal_id: str, candidate: PrepReviewCandidate
-    ) -> tuple[list[ItemRef], list[tuple[int, str, str]], str] | None:
+    ) -> tuple[list[ItemRef], list[tuple[int, str, str]], str, int] | None:
+        """The run's items, their titles, the transcript text read, and the code
+        points of the transcript past the read (never shown to the judge)."""
         with self._unit_of_work() as uow:
             records = uow.meeting_prep.list_items(principal_id, [candidate.run_id])
             heads = uow.meetings.read_record_heads(
@@ -393,7 +466,8 @@ class PrepGradingSweep:
             return None
         items = [ItemRef(r.item_id, r.ordinal, r.expected_discussion) for r in records]
         titles = [(r.ordinal, r.kind, r.title) for r in records]
-        return items, titles, heads[0].transcript_text
+        text = heads[0].transcript_text
+        return items, titles, text, max(0, transcript.character_count - len(text))
 
     # ---------------------------------------------------------------- grading
 
@@ -403,13 +477,13 @@ class PrepGradingSweep:
         item: _Work,
         items: list[ItemRef],
         groups: tuple[tuple[tuple[int, str, str], ...], ...],
-        chunks: tuple[_Chunk, ...],
-        truncated: bool,
+        cut: GradingCut,
         looks: int,
         report: PrepGradingReport,
         state: _Pass,
     ) -> None:
         candidate = item.candidate
+        chunks = cut.chunks
         lines = [
             (int(str(locator["start_seconds"])), line.rstrip("\n"))
             for chunk in chunks
@@ -434,6 +508,7 @@ class PrepGradingSweep:
 
         def judgements() -> Iterator[_Judgement]:
             for chunk_index, chunk in enumerate(chunks):
+                seen = terms_by_stamp(chunk.text)
                 for group in groups:
                     yield _Judgement(
                         grade_items_prompt(group),
@@ -442,6 +517,7 @@ class PrepGradingSweep:
                         chunk.utterances,
                         chunk_index,
                         second_look=False,
+                        line_terms=seen,
                     )
             # Computed once the map is folded: the items it left not_covered.
             for look in second_looks(draft, lines, limit=looks):
@@ -452,6 +528,7 @@ class PrepGradingSweep:
                     look.utterances,
                     -1,
                     second_look=True,
+                    line_terms=terms_by_stamp(look.excerpt),
                 )
 
         started = False
@@ -516,6 +593,7 @@ class PrepGradingSweep:
                 utterances=judgement.utterances,
                 with_topics=not judgement.second_look,
                 chunk=judgement.chunk,
+                line_terms=judgement.line_terms,
             )
         if answered == 0:
             self._fail(principal_id, candidate, "all_chunks_bad", report)
@@ -557,7 +635,9 @@ class PrepGradingSweep:
                 "bad_output_calls": bad,
                 "spans_dropped": draft.spans_dropped,
                 "unsupported_verdicts": draft.unsupported_verdicts,
-                "truncated": int(truncated),
+                "truncated": int(cut.truncated),
+                "utterances_split": cut.utterances_split,
+                "chars_cut": cut.chars_cut,
                 "second_look_calls": second,
                 "support_failed": draft.support_failed,
                 "spans_unsupported": draft.spans_unsupported,
@@ -571,6 +651,8 @@ class PrepGradingSweep:
         report.add("spans_dropped", draft.spans_dropped)
         report.add("support_failed", draft.support_failed)
         report.add("topics_matched_to_items", draft.topics_matched_to_items)
+        report.add("utterances_split", cut.utterances_split)
+        report.add("chars_cut", cut.chars_cut)
 
     def _answered(self, principal_id: str, state: _Pass, report: PrepGradingReport) -> None:
         """A judge call answered (usable or not): the judge works; count held failures."""

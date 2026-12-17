@@ -51,7 +51,7 @@ from my_pa.domain.identity.operation import Capability
 from my_pa.domain.identity.operator_surface import OperatorSurface
 from my_pa.domain.identity.principal import Principal, PrincipalKind
 from my_pa.domain.meeting.prep import PrepPlatform
-from my_pa.domain.meeting.prep_review import GRADE_TASK, transcript_stamps
+from my_pa.domain.meeting.prep_review import GRADE_PROMPT_VERSION, GRADE_TASK, transcript_stamps
 from my_pa.domain.reports.creator import CreatorKind, derive_creator
 from my_pa.domain.reports.transfer import client_ref_of
 from my_pa.domain.source.registry import issue_identifier
@@ -101,7 +101,8 @@ STAMP: Final = re.compile(r"^\[(\d\d:\d\d:\d\d)\] ")
 class GradeModel(PrepModel):
     """`PrepModel`, plus a grading judge that cites the lines naming each item.
 
-    An item is covered when an excerpt line holds its title's first two words;
+    An item is covered when an excerpt line holds its title's first two words
+    (unless the title holds a word of `miss`: then never);
     item 1 also cites an invented stamp (`09:09:09`), which the step must drop.
     The topics are the `budget` lines (unanticipated) and the `crane` lines
     (matched to the item about the crane pad).
@@ -138,6 +139,8 @@ class GradeModel(PrepModel):
             ordinal, title = int(found.group(1)), found.group(2).lower()
             key = " ".join(title.split()[:2])
             stamps = [stamp for stamp, text in lines if key in text]
+            if any(word in title for word in getattr(self, "miss", ())):
+                stamps = []
             if "crane" in title:
                 crane = ordinal
             if ordinal == 1:
@@ -423,7 +426,7 @@ def test_the_local_judge_grades_a_ready_run_and_drops_invented_spans(world: Grad
     assert (grade["model"], grade["runtime_version"], grade["prompt_version"]) == (
         JUDGE,
         "runtime-test",
-        "prep-grade-v2",
+        "prep-grade-v3",
     )
     assert grade["writer_ref"] == "my_pa:prep_grading"
     stamps = transcript_stamps(TRANSCRIPT)
@@ -436,11 +439,26 @@ def test_the_local_judge_grades_a_ready_run_and_drops_invented_spans(world: Grad
     # The crane topic matched an item; the budget topic is the miss.
     assert [u["topic"] for u in grade["unanticipated"]] == ["Budget overrun"]
     assert grade["counts"]["spans_dropped"] == 1
-    # prep-grade-v2's counts: nothing failed support, no second look was needed.
+    # prep-grade-v2's counts: nothing failed support, no second look was needed;
+    # v3's: nothing split, nothing cut.
     assert {
         name: grade["counts"][name]
-        for name in ("second_look_calls", "support_failed", "topics_matched_to_items")
-    } == {"second_look_calls": 0, "support_failed": 0, "topics_matched_to_items": 0}
+        for name in (
+            "second_look_calls",
+            "support_failed",
+            "topics_matched_to_items",
+            "utterances_split",
+            "chars_cut",
+            "truncated",
+        )
+    } == {
+        "second_look_calls": 0,
+        "support_failed": 0,
+        "topics_matched_to_items": 0,
+        "utterances_split": 0,
+        "chars_cut": 0,
+        "truncated": 0,
+    }
     # precision 1.0, recall 2/3: 1 + floor(4 x 0.8333 + 0.5) = 4.
     assert grade["useful"] == 4
     # The ledger key holds: the same pass again makes no call.
@@ -464,15 +482,15 @@ def test_the_ledger_key_includes_the_prompt_version_and_the_model(
 ) -> None:
     world.ready("2026-12-01T15:00:00Z")
     world.grade()
-    monkeypatch.setattr(prep_grading_module, "GRADE_PROMPT_VERSION", "prep-grade-v3")
+    monkeypatch.setattr(prep_grading_module, "GRADE_PROMPT_VERSION", "prep-grade-v4")
     assert world.grade()["runs_graded"] == 1
     world.judge_model = "judge:other"
     assert world.grade()["runs_graded"] == 1
     keys = {(g["model"], g["prompt_version"]) for g in world.grades()}
     assert keys == {
-        (JUDGE, "prep-grade-v2"),
         (JUDGE, "prep-grade-v3"),
-        ("judge:other", "prep-grade-v3"),
+        (JUDGE, "prep-grade-v4"),
+        ("judge:other", "prep-grade-v4"),
     }
 
 
@@ -521,7 +539,7 @@ def test_a_call_that_fails_while_the_model_answers_is_counted_once_the_judge_ans
 def test_a_run_failing_late_never_blocks_the_healthy_run_behind_it(world: GradeWorld) -> None:
     """B-1, the reviewer's scenario: 59 chunks poisoned at chunk 58, ahead of a 36-chunk run."""
     long_poisoned = _long_transcript(59, mark={58: "POISON"})
-    assert len(prep_grading_module.grading_chunks(long_poisoned)[0]) == 59
+    assert len(prep_grading_module.grading_chunks(long_poisoned).chunks) == 59
     poisoned = world.ready("2026-12-01T15:00:00Z", transcript=long_poisoned)
     healthy = world.ready("2026-12-02T15:00:00Z", transcript=_long_transcript(36))
     world.model.poison = ("POISON",)
@@ -1086,6 +1104,105 @@ def test_a_disputed_run_stays_disputed_when_its_transcript_is_reversioned(
         }
     )
     assert (ruled["outcome"], ruled["settled_by"]) == ("ruled", "operator_ruling")
+
+
+def _grade_as(
+    world: GradeWorld, monkeypatch: pytest.MonkeyPatch, version: str, *, miss: tuple[str, ...]
+) -> dict[str, int]:
+    """One grading pass under prompt `version`, the judge missing items naming `miss`."""
+    monkeypatch.setattr(prep_grading_module, "GRADE_PROMPT_VERSION", version)
+    world.model.miss = miss  # type: ignore[attr-defined]
+    try:
+        return world.grade()
+    finally:
+        monkeypatch.setattr(prep_grading_module, "GRADE_PROMPT_VERSION", GRADE_PROMPT_VERSION)
+        world.model.miss = ()  # type: ignore[attr-defined]
+
+
+def test_the_newest_local_grade_is_the_one_reconciled_and_read(
+    world: GradeWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """JUDGEFIX2 D: a run graded under v2, not yet paired, is graded again under
+    v3 (a new ledger key); both rows stay, and reconciliation, `prep.review.read`
+    and the disputes read compare the newest local grade (`_newest`: created_at,
+    then grade id), under the existing rules."""
+    run_id = world.ready("2026-12-01T15:00:00Z")
+    assert _grade_as(world, monkeypatch, "prep-grade-v2", miss=("crane",))["runs_graded"] == 1
+    world.now = NOW + timedelta(hours=1)
+    assert world.grade()["runs_graded"] == 1  # v3: the run was unpaired and open
+    old, new = world.grades()
+    assert (old["prompt_version"], new["prompt_version"]) == ("prep-grade-v2", GRADE_PROMPT_VERSION)
+    assert [v["verdict"] for v in old["verdicts"]] == ["covered", "not_covered", "not_covered"]
+    assert [v["verdict"] for v in new["verdicts"]] == ["covered", "covered", "not_covered"]
+    assert world.grade().get("judge_calls", 0) == 0  # graded under v3: left out
+    assert _review(world, run_id)["state"] == "sealed"  # one kind graded, deadline ahead
+    lease_id = _lease(world, CHATGPT_CLIENT)["lease"]["lease_id"]
+    items = world.items(run_id)
+    _submit(world, CHATGPT_CLIENT, lease_id, _client_grade(items))  # crane covered
+    review = _review(world, run_id)
+    # The v3 grade agrees with the client; v2 (crane not_covered) would dispute.
+    assert (review["state"], review["settled_by"]) == ("settled", "agreement")
+    assert [e["local_verdict"] for e in review["agreement"]["items"]] == [
+        "covered",
+        "covered",
+        "not_covered",
+    ]
+    assert "evidence" not in review
+    # The read lists every stored grade; the older local one is kept, not rewritten.
+    assert sorted((g["grader_kind"], g["prompt_version"]) for g in review["grades"]) == [
+        ("client", "client-grade-v1"),
+        ("local_judge", "prep-grade-v2"),
+        ("local_judge", GRADE_PROMPT_VERSION),
+    ]
+    assert world.ok("prep.review.disputes", {}, client=CHATGPT_CLIENT)["disputes"] == []
+
+
+def test_a_disputed_v2_pair_is_never_regraded_under_v3(
+    world: GradeWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """JUDGEFIX2 D: an already paired run follows the existing rule (D-1): a new
+    prompt version never displaces a disputed pair; it stays disputed on v2."""
+    run_id = world.ready("2026-12-01T15:00:00Z")
+    _grade_as(world, monkeypatch, "prep-grade-v2", miss=("crane",))
+    lease_id = _lease(world, CHATGPT_CLIENT)["lease"]["lease_id"]
+    items = world.items(run_id)
+    _submit(world, CHATGPT_CLIENT, lease_id, _client_grade(items))
+    assert _review(world, run_id)["state"] == "disputed"
+    world.now = NOW + timedelta(hours=1)
+    assert world.grade().get("judge_calls", 0) == 0  # paired: never regraded
+    assert {g["prompt_version"] for g in world.grades() if g["grader_kind"] == "local_judge"} == {
+        "prep-grade-v2"
+    }
+    review = _review(world, run_id)
+    assert review["state"] == "disputed"
+    (evidence,) = review["evidence"]
+    assert (evidence["local"]["verdict"], evidence["client"]["verdict"]) == (
+        "not_covered",
+        "covered",
+    )
+
+
+def test_a_long_single_stamp_utterance_is_graded_whole(world: GradeWorld) -> None:
+    """JUDGEFIX2: through the real read (its `character_count`, code points),
+    a ~20,000-code-point utterance on one stamp is split, not cut, and the item
+    discussed at its end is credited to that stamp."""
+    filler = "Synthetic filler sentence número uno for the long block. " * 340
+    transcript = (
+        TRANSCRIPT + f"[00:12:31] Speaker C: {filler}The crane pad decision is final now.\n"
+    ).replace("[00:02:20] Speaker A: the crane pad decision is pending\n", "")
+    run_id = world.ready("2026-12-01T15:00:00Z", transcript=transcript)
+    counts = world.grade()
+    assert counts["runs_graded"] == 1
+    (grade,) = world.grades()
+    assert grade["run_id"] == run_id
+    assert (
+        grade["counts"]["utterances_split"],
+        grade["counts"]["chars_cut"],
+        grade["counts"]["truncated"],
+    ) == (1, 0, 0)
+    crane = grade["verdicts"][1]
+    assert crane["verdict"] == "covered"
+    assert [s["start_seconds"] for s in crane["spans"]] == [12 * 60 + 31]
 
 
 def test_an_agreeing_run_cannot_be_ruled(world: GradeWorld) -> None:

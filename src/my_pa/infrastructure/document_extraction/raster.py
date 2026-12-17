@@ -97,7 +97,14 @@ __all__ = [
 #: than the port reads. (`ocr_engine_unavailable` is not: no region would do
 #: better; the page is deferred until it is back.)
 RECOVERABLE: Final = frozenset(
-    {"ocr_timeout", "ocr_stalled", "ocr_engine_error", "ocr_output_too_large"}
+    {
+        "ocr_timeout",
+        "ocr_stalled",
+        "ocr_engine_error",
+        "ocr_output_too_large",
+        # WP-PDI-20d corrective 2: the command-line engine killed by a signal.
+        "ocr_interrupted",
+    }
 )
 #: The code of a region whose recognition never returned (`PageProgress.stalled`).
 STALLED: Final = "ocr_stalled"

@@ -396,10 +396,12 @@ def test_an_ocr_engine_installed_later_picks_up_the_deferred_image(xworld: XWorl
     assert xworld.passages("image") == [("image", "ocr_tesseract", "SCANNED SYNTHETIC TEXT")]
 
 
-def test_a_crashed_extraction_is_recovered_and_retries_are_bounded(xworld: XWorld) -> None:
+def test_a_crashed_extraction_is_recovered_and_never_counted(xworld: XWorld) -> None:
+    """WP-PDI-20d corrective 2: a lease that ran out (a restart, a deploy, the pass
+    process killed) is infrastructure: deferred however often, never `failed`."""
     xworld.run()
     key = project_document_extraction_jobs.c.extractor_id == "xlsx"
-    for attempt in range(1, domain.MAX_FAILURES + 1):
+    for _attempt in range(1, domain.MAX_FAILURES + 2):
         with xworld.engine.begin() as connection:
             connection.execute(
                 update(project_document_extraction_jobs)
@@ -413,17 +415,19 @@ def test_a_crashed_extraction_is_recovered_and_retries_are_bounded(xworld: XWorl
         counts = xworld.run(max_files=1)
         assert sum(v for k, v in counts.items() if k.startswith("lease_")) == 1
         status, reason, _ = xworld.jobs()[(_sha(SHEET), "xlsx")]
-        if attempt < domain.MAX_FAILURES:
-            assert (status, reason) == ("deferred", "lease_expired")
-        else:
-            assert (status, reason) == ("failed", "retries_exhausted")
+        assert (status, reason) == ("deferred", "lease_expired")
     with xworld.engine.connect() as connection:
         reasons = connection.execute(
             select(project_document_extraction_attempts.c.reason).where(
                 project_document_extraction_attempts.c.extractor_id == "xlsx"
             )
         ).scalars()
-        assert sorted(r or "" for r in reasons).count("lease_expired") == domain.MAX_FAILURES - 1
+        assert sorted(r or "" for r in reasons).count("lease_expired") == domain.MAX_FAILURES + 1
+    with xworld.engine.connect() as connection:
+        failures = connection.execute(
+            select(project_document_extraction_jobs.c.failures).where(key)
+        ).scalar_one()
+    assert failures == 0
 
 
 def test_an_operator_pass_refuses_while_the_step_holds_the_lock(xworld: XWorld) -> None:

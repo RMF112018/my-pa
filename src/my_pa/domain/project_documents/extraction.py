@@ -57,6 +57,7 @@ __all__ = [
     "COVERAGE_PARTIAL",
     "COVERAGE_UNAVAILABLE",
     "EXTRACTORS",
+    "HOLD_REASONS",
     "IMAGE_UNDECODABLE",
     "IMAGE_UNRENDERABLE",
     "LEGACY_GAP_CODES",
@@ -74,6 +75,8 @@ __all__ = [
     "OCR_TIME_LIMIT",
     "PAGED_EXTRACTORS",
     "PAGES_PENDING",
+    "PAGE_CRASHED",
+    "PAGE_PENDING_METHOD",
     "PAGE_RENDER_FAILED",
     "PAGE_TOO_LARGE",
     "PENDING",
@@ -161,9 +164,11 @@ MAX_FAILURES: Final = 4
 #: WP-PDI-20d: a limit (`extraction_timeout`, `resource_limit`) only defers, with
 #: backoff: it never counts, so it can never make a job `failed` and drop its
 #: checkpoints.
-COUNTED_FAILURES: Final = frozenset({"extractor_error", "lease_expired"})
+COUNTED_FAILURES: Final = frozenset({"extractor_error"})
 #: Deferrals caused by a limit: retried with backoff, never counted.
-LIMIT_DEFERRALS: Final = frozenset({"extraction_timeout", "extraction_stalled", "resource_limit"})
+LIMIT_DEFERRALS: Final = frozenset(
+    {"extraction_timeout", "extraction_stalled", "resource_limit", "lease_expired"}
+)
 #: A `bytes_changed` or `source_unavailable` deferral is retried after this.
 SOURCE_RETRY: Final = timedelta(minutes=15)
 
@@ -832,6 +837,13 @@ class PageProgress:
     (`strikes`: regions that already failed once at the deepest level and wait
     to be read again by a later child). A progress with no region at all marks
     a page a child was stopped on outside any recognition: it is read fresh.
+
+    WP-PDI-20d corrective 2: a page whose attempt ended in a way only a later
+    attempt can fix is *held* (`held`, one of `HOLD_REASONS`): the document's
+    other pages are read past it and it is retried on its own, not before
+    `not_before`; `idle` counts its attempts in a row that read nothing more (the
+    backoff), `crashes` the children that died on it outside any recognition (a
+    second settles it alone as `page_render_failed`).
     """
 
     page: int
@@ -842,6 +854,10 @@ class PageProgress:
     stalled: tuple[int, ...] | None = None
     cause: str | None = None
     strikes: tuple[tuple[int, ...], ...] = ()
+    held: str | None = None
+    idle: int = 0
+    crashes: int = 0
+    not_before: datetime | None = None
 
     @property
     def fresh(self) -> bool:
@@ -863,6 +879,10 @@ class PageProgress:
             "stalled": None if self.stalled is None else list(self.stalled),
             "cause": self.cause,
             "strikes": [list(path) for path in self.strikes],
+            "held": self.held,
+            "idle": self.idle,
+            "crashes": self.crashes,
+            "not_before": None if self.not_before is None else self.not_before.isoformat(),
         }
 
     @staticmethod
@@ -886,6 +906,10 @@ class PageProgress:
                 stalled=None if value.get("stalled") is None else _path(value["stalled"]),
                 cause=_cause(value.get("cause")),
                 strikes=tuple(_path(path) for path in value.get("strikes", ())),
+                held=_held(value.get("held")),
+                idle=_int(value.get("idle", 0), 0),
+                crashes=_int(value.get("crashes", 0), 0),
+                not_before=_instant(value.get("not_before")),
             )
         except (KeyError, TypeError) as error:
             raise ValueError("progress") from error
@@ -893,6 +917,37 @@ class PageProgress:
 
 #: Why a child stopped inside a recognition (`PageProgress.cause`).
 STOP_CAUSES: Final = frozenset({"ocr_stalled", "ocr_interrupted"})
+
+
+#: Why a page is held for a later attempt while the rest of its document is read
+#: (`PageProgress.held`): a child interrupted in a recognition, regions held at
+#: the deepest level, a child stopped outside any recognition, a child that died
+#: on the page outside any recognition (`page_crashed`, settled on a repeat).
+PAGE_CRASHED: Final = "page_crashed"
+HOLD_REASONS: Final = frozenset(
+    {"ocr_interrupted", "ocr_regions_deferred", "work_stalled", PAGE_CRASHED}
+)
+#: The method of the placeholder unit that marks a held page in staged text.
+PAGE_PENDING_METHOD: Final = "page_pending"
+
+
+def _held(value: object) -> str | None:
+    if value is None:
+        return None
+    if value not in HOLD_REASONS:
+        raise ValueError("progress")
+    return str(value)
+
+
+def _instant(value: object) -> datetime | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("progress")
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        raise ValueError("progress")
+    return parsed
 
 
 def _cause(value: object) -> str | None:
@@ -1185,30 +1240,42 @@ def checkpoint_of(result: ExtractionResult, first_page: int) -> PageCheckpoint |
     )
 
 
-def contiguous(checkpoints: Iterable[PageCheckpoint]) -> list[PageCheckpoint]:
+def contiguous(
+    checkpoints: Iterable[PageCheckpoint], holes: Iterable[int] = ()
+) -> list[PageCheckpoint]:
     """The chain of checkpoints from page 1, each starting where the last one ended.
 
     The one definition of what is settled (`settled_through`, `assemble`). A
     checkpoint that overlaps the chain (a stale writer's) is not part of it; the
     next window starts after the chain and replaces nothing it holds.
+    WP-PDI-20d corrective 2: a held page (`holes`, `PageProgress.held`) is
+    stepped over, so the pages after it are part of the chain and settle on.
     """
     by_first: dict[int, PageCheckpoint] = {}
     for held in checkpoints:
         by_first.setdefault(held.first_page, held)
+    skipped = frozenset(holes)
     chain: list[PageCheckpoint] = []
     reached = 0
-    while (checkpoint := by_first.get(reached + 1)) is not None:
-        if checkpoint.last_page <= reached:
-            break
-        chain.append(checkpoint)
-        reached = checkpoint.last_page
-    return chain
+    while True:
+        checkpoint = by_first.get(reached + 1)
+        if checkpoint is not None and checkpoint.last_page > reached:
+            chain.append(checkpoint)
+            reached = checkpoint.last_page
+        elif reached + 1 in skipped:
+            reached += 1
+        else:
+            return chain
 
 
-def settled_through(checkpoints: Iterable[PageCheckpoint]) -> int:
-    """The last page settled contiguously from page 1 (0 when none; `contiguous`)."""
-    chain = contiguous(checkpoints)
-    return chain[-1].last_page if chain else 0
+def settled_through(checkpoints: Iterable[PageCheckpoint], holes: Iterable[int] = ()) -> int:
+    """The frontier: the last page settled or held from page 1 (0 when none; `contiguous`)."""
+    held = frozenset(holes)
+    chain = contiguous(checkpoints, held)
+    reached = chain[-1].last_page if chain else 0
+    while reached + 1 in held:
+        reached += 1
+    return reached
 
 
 def _pages_of(text: str) -> list[int]:
@@ -1257,12 +1324,14 @@ class ResumableDocument:
     stored checkpoint, and the document's `total_pages`), whatever its status
     (`extracting` mid-resume, `partial`, `deferred` on the page budget), or it is
     `partial` with pages pending or a legacy-resumable reason (`LEGACY_RESUMABLE`).
-    `gaps` are the job's recorded gaps.
+    `gaps` are the job's recorded gaps; `held` the pages held for a later
+    attempt (`PageProgress.held`), stepped over by the settled chain.
     """
 
     gaps: tuple[str, ...]
     ranges: tuple[tuple[int, int], ...] = ()
     total_pages: int | None = None
+    held: tuple[int, ...] = ()
 
 
 def pending_of(document: ResumableDocument) -> int:
@@ -1275,13 +1344,20 @@ def pending_of(document: ResumableDocument) -> int:
     """
     if document.total_pages is not None:
         # Known from any checkpoint row (a page read in part, a legacy range):
-        # only settled ranges count; with none, every page is still to extract.
-        reached = settled_through(
-            PageCheckpoint(first, last, document.total_pages, (), 0, 0)
-            for first, last in document.ranges
+        # only settled ranges count (after a held page too, WP-PDI-20d corrective
+        # 2); with none, every page is still to extract.
+        total = document.total_pages
+        chain = contiguous(
+            (PageCheckpoint(first, last, total, (), 0, 0) for first, last in document.ranges),
+            document.held,
         )
-        limited = {page for page in _coded(document.gaps, {"page_limit"}) if page > reached}
-        return max(0, document.total_pages - reached - len(limited))
+        settled = {
+            page
+            for checkpoint in chain
+            for page in range(checkpoint.first_page, min(checkpoint.last_page, total) + 1)
+        }
+        limited = {page for page in _coded(document.gaps, {"page_limit"}) if page <= total}
+        return max(0, total - len(settled | limited))
     return unsettled_pages(document.gaps)
 
 
@@ -1299,8 +1375,13 @@ def assemble(
     total: int,
     limits: ExtractionLimits,
     stopped: str | None = None,
+    holes: Iterable[int] = (),
 ) -> ExtractionResult:
     """A paged document's result from its checkpoints (monotonic, WP-PDI-20).
+
+    WP-PDI-20d corrective 2: a held page (`holes`) is stepped over; the pages
+    settled after it are staged, the page itself is `pending` and marked in the
+    text by a placeholder unit (`PAGE_PENDING_METHOD`), never joined across.
 
     Units are every contiguous checkpoint's, in page order; settled gaps are
     merged by code; the pages not yet settled are one `pages N-M: pending` gap
@@ -1311,12 +1392,24 @@ def assemble(
     nothing pending the result is `staged` (`complete_for_profile`) or a settled
     `partial`.
     """
-    ordered = contiguous(checkpoints)
-    reached = ordered[-1].last_page if ordered else 0
-    units = tuple(
-        unit
+    held = frozenset(holes)
+    ordered = contiguous(checkpoints, held)
+    reached = settled_through(checkpoints, held)
+    covered = {
+        page
         for checkpoint in ordered
-        for unit in sorted(checkpoint.units, key=lambda u: unit_page(u.locator))
+        for page in range(checkpoint.first_page, checkpoint.last_page + 1)
+    }
+    waiting = sorted(page for page in held if page <= reached and page not in covered)
+    placeholders = [
+        Unit(f"page {page}", f"[page {page}: not yet extracted]", PAGE_PENDING_METHOD, None)
+        for page in waiting
+    ]
+    units = tuple(
+        sorted(
+            (*(unit for checkpoint in ordered for unit in checkpoint.units), *placeholders),
+            key=lambda u: unit_page(u.locator),
+        )
     )
     by_code: dict[str, list[int]] = {}
     for checkpoint in ordered:
@@ -1325,15 +1418,17 @@ def assemble(
             if found is not None:
                 by_code.setdefault(found.group(2), []).extend(_pages_of(found.group(1)))
     gaps = [f"pages {page_ranges(pages)}: {code}" for code, pages in by_code.items()]
-    chars = sum(len(unit.text) for unit in units)
+    if waiting:
+        gaps.append(f"pages {page_ranges(waiting)}: {PENDING}")
+    chars = sum(len(unit.text) for unit in units if unit.method != PAGE_PENDING_METHOD)
     full = (
         any(c.truncated for c in ordered)
         or len(units) >= limits.max_passages
         or chars >= limits.max_document_chars
     )
     cap = min(total, limits.max_document_pages)
-    pending = False
-    reason: str | None = None
+    pending = bool(waiting)
+    reason: str | None = PAGES_PENDING if waiting else None
     if reached < cap:
         if full:
             gaps.append(f"pages {page_ranges(range(reached + 1, cap + 1))}: document_limit")
@@ -1352,7 +1447,7 @@ def assemble(
         total_units=total,
         inspected_units=sum(c.inspected for c in ordered),
         gaps=tuple(gaps),
-        pages=reached,
+        pages=len(covered),
         ocr_pages=sum(c.ocr_pages for c in ordered),
         retry=pending,
         done_through=reached,
@@ -1482,6 +1577,8 @@ class JobRow:
     staged_attempt: int | None = None
     #: The units inspected by the staged passages (monotonic for paged extraction).
     inspected_units: int | None = None
+    #: Its recorded gaps (`due`: a legacy-resumable gap reopens a `partial` job).
+    gaps: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1526,11 +1623,19 @@ def due(
     *,
     now: datetime,
     ocr_available: bool,
+    gaps: Iterable[str] = (),
 ) -> bool:
-    """Whether a job may be picked now."""
+    """Whether a job may be picked now.
+
+    A `partial` job is reopened once when its reason, or any of its gaps
+    (WP-PDI-20d corrective 2), is legacy-resumable: a settled job whose chosen
+    reason is another code may still list `ocr_time_limit` pages.
+    """
     if status in (JobStatus.ELIGIBLE, JobStatus.QUEUED):
         return True
-    if status is JobStatus.PARTIAL and reason in LEGACY_RESUMABLE:
+    if status is JobStatus.PARTIAL and (
+        reason in LEGACY_RESUMABLE or _coded(gaps, set(LEGACY_RESUMABLE))
+    ):
         # A gap recorded before resumable extraction (WP-PDI-20): resumed once, now.
         return True
     if status not in (JobStatus.DEFERRED, JobStatus.PARTIAL) or next_attempt_at is None:

@@ -91,6 +91,10 @@ from my_pa.domain.files.vocabulary import FilesReason
 from my_pa.domain.project_documents.extraction import (
     COUNTED_FAILURES,
     EXTRACTORS,
+    HOLD_REASONS,
+    MAX_FAILURES,
+    PAGE_CRASHED,
+    PAGE_RENDER_FAILED,
     PAGED_EXTRACTORS,
     SOURCE_RETRY,
     BudgetWaitError,
@@ -143,8 +147,6 @@ CURRENT_PROFILES: Final = tuple(
 )
 #: How long a claimed job is leased beyond the pass budget (a document overruns by one).
 LEASE_MARGIN: Final = timedelta(minutes=30)
-#: Window results after which the document waits for a later pass (WP-PDI-20d).
-_LATER_PASS: Final = frozenset({"ocr_interrupted", "ocr_regions_deferred", "work_stalled"})
 _LOGGER: Final = logging.getLogger("my_pa.pdi.extraction")
 #: A job too large for any pass waits here until the limits change.
 OVER_LIMIT: Final = "exceeds_file_byte_limit"
@@ -257,6 +259,7 @@ class ExtractionStore(Protocol):
         now: datetime,
         *,
         lease_until: datetime,
+        progressed: bool = True,
     ) -> bool: ...
 
     def drop_checkpoints(self, principal_id: str, key: JobKey) -> int: ...
@@ -357,6 +360,10 @@ class ProjectDocumentExtraction:
         self._scratch = scratch
         self._settings = settings
         self._clock = clock
+        # Whether the attempt under way saved progress, which resets the job's
+        # counted failures in the store (`save_checkpoint`): its exhaustion is
+        # judged from the reset count (WP-PDI-20d corrective 2).
+        self._saved_progress = False
         self._lock = lock if lock is not None else (lambda: nullcontext(True))
 
     # --- reporting ----------------------------------------------------------------
@@ -547,7 +554,16 @@ class ProjectDocumentExtraction:
             if over_limit:
                 if job.size > self._settings.file_byte_limit:
                     continue
-            elif not due(job.status, job.next_attempt_at, job.reason, now=now, ocr_available=ocr):
+            elif not due(
+                job.status,
+                job.next_attempt_at,
+                job.reason,
+                now=now,
+                ocr_available=ocr,
+                # Only gaps its latest attempt recorded: a job kept on older passages
+                # (`kept_more_complete_passages`) is never reopened by them again.
+                gaps=job.gaps if job.staged_attempt == job.attempts else (),
+            ):
                 if job.reason == "ocr_engine_unavailable" and not ocr:
                     report.counts["waiting_for_ocr_engine"] += 1
                 continue
@@ -647,6 +663,7 @@ class ProjectDocumentExtraction:
             if not session.start(principal_id, key, candidate, lease_until=lease, now=started):
                 report.counts["claim_lost"] += 1
                 return
+        self._saved_progress = False
         try:
             self._started(
                 principal_id, candidate, allowance, report, read, deadline, started, finish, lease
@@ -661,12 +678,66 @@ class ProjectDocumentExtraction:
         except Exception:
             # The extractor, staging or recording raised after `start`: a counted failure.
             report.counts["extractor_raised"] += 1
+            if self._stage_settled_on_exhaustion(principal_id, candidate, finish, report):
+                return
             finish(
                 JobStatus.DEFERRED,
                 "extractor_error",
                 next_attempt_at=backoff(candidate.failures + 1, started),
                 failure=True,
             )
+
+    def _exhausts(self, candidate: Candidate) -> bool:
+        """Whether one more counted failure is the job's `MAX_FAILURES`-th."""
+        failures = 0 if self._saved_progress else candidate.failures
+        return failures + 1 >= MAX_FAILURES
+
+    def _stage_settled_on_exhaustion(
+        self,
+        principal_id: str,
+        candidate: Candidate,
+        finish: Callable[..., None],
+        report: ExtractionReport,
+    ) -> bool:
+        """The `MAX_FAILURES`-th counted failure of a paged job holding settled pages.
+
+        WP-PDI-20d corrective 2: staged `partial` (`retries_exhausted`) from its
+        checkpoints, which are kept, instead of `failed` with them dropped. `False`
+        (the failure is recorded as before; the store keeps the checkpoints of a
+        `retries_exhausted` job) when there is nothing settled or this raises too.
+        """
+        if candidate.extractor_id not in PAGED_EXTRACTORS or not self._exhausts(candidate):
+            return False
+        try:
+            with self._sessions() as session:
+                stored = session.checkpoints(principal_id, _key(candidate))
+            settled, partial = split_progress(checkpoint for _source, checkpoint in stored)
+            kept = [c for c in settled if not holds_legacy_ocr_failure(c)]
+            held = {page for page, progress in partial.items() if progress.held is not None}
+            if not stored or not (kept or held):
+                return False
+            assembled = assemble(
+                kept,
+                total=stored[0][1].total_pages,
+                limits=self._settings.document_limits,
+                stopped="retries_exhausted",
+                holes=held,
+            )
+            result = replace(
+                assembled, status=JobStatus.PARTIAL, reason="retries_exhausted", retry=False
+            )
+            staged = stage(result, self._settings.document_limits)
+            finish(
+                JobStatus.PARTIAL,
+                "retries_exhausted",
+                result=result,
+                staged=staged,
+                failure=True,
+            )
+        except Exception:
+            return False
+        report.counts["kept_checkpoints_on_failure"] += 1
+        return True
 
     def _started(
         self,
@@ -696,10 +767,10 @@ class ProjectDocumentExtraction:
                 ):
                     raise _ChangedError
                 limits = self._settings.document_limits
-                progressed = False
+                outcome = _Paged(ExtractionResult(JobStatus.DEFERRED, None), False)
                 try:
                     if candidate.extractor_id in PAGED_EXTRACTORS:
-                        result, progressed = self._paged(
+                        outcome = self._paged(
                             principal_id,
                             candidate,
                             captured.path,
@@ -708,10 +779,13 @@ class ProjectDocumentExtraction:
                             deadline,
                             lease,
                         )
+                        result, progressed = outcome.result, outcome.progressed
                     else:
                         result = self._extractors.extract(
                             captured.path, candidate.extractor_id, limits, allowance, deadline
                         )
+                        _count_ocr(report, result)  # `ocr_child_*` of an image's child too
+                        progressed = False
                 except BudgetWaitError:
                     # Started, so not released: deferred (uncounted), due at the next pass.
                     report.counts["deferred_page_budget"] += 1
@@ -742,6 +816,10 @@ class ProjectDocumentExtraction:
             if paged and result.retry and result.reason == "pages_pending":
                 # Resumable: due at the next pass, or a little later if this one made no way.
                 retry = started if progressed else started + SOURCE_RETRY
+                if outcome.retry_at is not None:
+                    # Only held pages are left: due when the first of them is (its own
+                    # backoff, by attempts in a row that read nothing more).
+                    retry = max(started, outcome.retry_at)
             reason = result.reason if status is JobStatus.PARTIAL else None
             if status is JobStatus.PARTIAL and reason is None:
                 reason = "document_limit"
@@ -762,8 +840,15 @@ class ProjectDocumentExtraction:
                 reason = reason or "document_limit"
                 if not result.retry:
                     report.counts["kept_settled_parked"] += 1
-            finish(status, reason, next_attempt_at=retry, result=result, staged=staged)
-            if paged and not result.retry:
+            finish(
+                status,
+                reason,
+                next_attempt_at=retry,
+                result=result,
+                staged=staged,
+                failure=outcome.failure,
+            )
+            if paged and not result.retry and not outcome.keep:
                 # Settled: the staged passages hold everything the checkpoints did
                 # (or, kept, more than the settled checkpoints ever will).
                 with self._sessions() as session:
@@ -772,10 +857,13 @@ class ProjectDocumentExtraction:
         if result.status is JobStatus.DEFERRED:
             counted = result.reason in COUNTED_FAILURES
             failures = candidate.failures + 1 if counted else candidate.attempts + 1
+            retry_at = backoff(failures, started)
+            if outcome.retry_at is not None:
+                retry_at = max(started, outcome.retry_at)  # only held pages: their own backoff
             finish(
                 JobStatus.DEFERRED,
                 result.reason,
-                next_attempt_at=backoff(failures, started),
+                next_attempt_at=retry_at,
                 failure=counted,
                 result=result,
             )
@@ -806,15 +894,18 @@ class ProjectDocumentExtraction:
         report: ExtractionReport,
         deadline: float | None,
         lease: datetime,
-    ) -> tuple[ExtractionResult, bool]:
-        """A paged document resumed window by window; `(assembled result, progressed)`.
+    ) -> _Paged:
+        """A paged document resumed window by window (`_Paged`).
 
         Each settled window is checkpointed in its own transaction before the next
         starts. A window that is not extracted (a counted failure, `failed`,
         `unsupported`) ends the attempt with that result; its earlier windows are
-        kept while the job may be resumed (a `failed` or `unsupported` job's
-        checkpoints are dropped by the store). `BudgetWaitError` when nothing was
-        ever settled and nothing could be.
+        kept (WP-PDI-20d corrective 2: when settled pages are held, the attempt
+        stages them `partial` and keeps them, never `failed` with them dropped).
+        A page held for a later attempt (`HOLD_REASONS`) is stepped over: the
+        pages after it are read on (forward), then each held page that is due is
+        retried on its own, once a pass. `BudgetWaitError` when nothing was ever
+        settled and nothing could be.
         """
         key = _key(candidate)
         limits = self._settings.document_limits
@@ -837,15 +928,17 @@ class ProjectDocumentExtraction:
         checkpoints = [c for c in settled if not holds_legacy_ocr_failure(c)]
         if len(checkpoints) < len(settled):
             report.counts["checkpoints_legacy_ocr_failed"] += len(settled) - len(checkpoints)
+        held = {page for page, progress in partial.items() if progress.held is not None}
         total = stored[0][1].total_pages if stored else None
         share = self._ocr_share(candidate, allowance)
         mine = PassAllowance(pages=allowance.pages_left, ocr_pages=share)
-        pages = ocr_pages = 0
-        advanced = False
+        state = _PagedState(principal_id, key, source, lease, report, checkpoints, partial, held)
         stopped: str | None = None
+        tried: set[int] = set()
         try:
+            # Forward: the pages after the frontier, stepping over held pages.
             while True:
-                first = settled_through(checkpoints) + 1
+                first = settled_through(checkpoints, held) + 1
                 if total is not None and first > min(total, limits.max_document_pages):
                     break
                 units = sum(len(c.units) for c in checkpoints)
@@ -853,7 +946,7 @@ class ProjectDocumentExtraction:
                 if units >= limits.max_passages or chars >= limits.max_document_chars:
                     break
                 if (
-                    (checkpoints or advanced)
+                    (checkpoints or state.advanced or tried)
                     and deadline is not None
                     and time.monotonic() >= deadline
                 ):
@@ -870,49 +963,23 @@ class ProjectDocumentExtraction:
                     max_passages=limits.max_passages - units,
                     max_document_chars=limits.max_document_chars - chars,
                 )
-                resumed = partial.get(first)
-                if resumed is None:
-                    result = self._extractors.extract(
-                        path, candidate.extractor_id, bounded, mine, deadline, window
-                    )
-                else:
-                    report.counts["pages_resumed_in_part"] += 1
-                    result = self._extractors.extract(
-                        path,
-                        candidate.extractor_id,
-                        bounded,
-                        mine,
-                        deadline,
-                        window,
-                        progress=resumed,
-                    )
-                _count_ocr(report, result)
+                result = self._window(
+                    path, candidate, bounded, mine, deadline, window, partial, report
+                )
                 if result.done_through is None:
-                    return result, False
+                    return self._unextracted(candidate, result, state, total)
                 total = result.total_units
-                checkpoint = checkpoint_of(result, first)
-                if checkpoint is not None:
-                    with self._sessions() as session:
-                        if not session.save_checkpoint(
-                            principal_id, key, source, checkpoint, self._clock(), lease_until=lease
-                        ):
-                            raise _ClaimLostError
-                    checkpoints.append(checkpoint)
-                    pages += checkpoint.last_page - checkpoint.first_page + 1
-                    ocr_pages += checkpoint.ocr_pages
-                    report.counts["checkpoints_saved"] += 1
+                checkpoint = self._settle(state, result, first)
+                stopped_in: PageProgress | None = result.progress  # typed: `.page`
+                if result.reason in HOLD_REASONS and stopped_in is not None:
+                    tried.add(stopped_in.page)
+                    self._hold(state, result, total)
+                    continue  # the pages after it are read on
                 moved = self._keep_progress(
                     principal_id, key, source, result, partial, total, lease, report
                 )
-                advanced = advanced or moved
+                state.advanced = state.advanced or moved
                 if result.reason == "ocr_engine_unavailable":
-                    stopped = result.reason
-                    break
-                if result.reason in _LATER_PASS:
-                    # Only a later pass reads this page on (an interrupted child,
-                    # regions held for a retry, a page a child stalled on): never a
-                    # tight loop of children inside one pass. Nothing settled yet:
-                    # an uncounted deferral with this reason (never a failure).
                     stopped = result.reason
                     break
                 settled_all = checkpoint is not None and checkpoint.last_page >= min(
@@ -920,17 +987,234 @@ class ProjectDocumentExtraction:
                 )
                 if not settled_all and not moved:
                     break  # deadline, allowance or document limit: a later pass goes on
+            # Then each held page that is due, on its own, once a pass.
+            for page in sorted(held - tried):
+                progress = partial[page]
+                if stopped is not None or total is None:
+                    break
+                if progress.not_before is not None and progress.not_before > self._clock():
+                    continue
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                tried.add(page)
+                report.counts["pages_held_retried"] += 1
+                result = self._window(
+                    path, candidate, limits, mine, deadline, (page, page), partial, report
+                )
+                if result.done_through is None:
+                    return self._unextracted(candidate, result, state, total)
+                total = result.total_units
+                if self._settle(state, result, page) is not None:
+                    held.discard(page)
+                    report.counts["pages_held_settled"] += 1
+                    continue
+                if result.reason in HOLD_REASONS and result.progress is not None:
+                    self._hold(state, result, total)
+                    continue
+                if result.reason == "ocr_engine_unavailable":
+                    stopped = result.reason
+                    break
+                # Stopped by the deadline or the allowance with more read: still held.
+                again: PageProgress | None = result.progress  # typed: `.page` is its field
+                if again is not None and again.page == page:
+                    self._hold(state, result, total, attempt=False)
         finally:
             allowance.used_pages = min(allowance.pages, allowance.used_pages + mine.used_pages)
             allowance.used_ocr_pages = min(
                 allowance.ocr_pages, allowance.used_ocr_pages + mine.used_ocr_pages
             )
-        if total is None or (not checkpoints and total > 0 and not advanced):
+        retry_at = _held_retry(partial, held, self._clock())
+        if total is None or (not checkpoints and total > 0 and not state.advanced):
+            if held and total is not None:
+                # Nothing settled, only held pages: deferred (never counted) until the
+                # first of them is due.
+                reason = partial[min(held)].held or PAGES_HELD
+                return _Paged(
+                    ExtractionResult(JobStatus.DEFERRED, reason, retry=True), False, retry_at
+                )
             if stopped is not None:
-                return ExtractionResult(JobStatus.DEFERRED, stopped, retry=True), False
+                return _Paged(ExtractionResult(JobStatus.DEFERRED, stopped, retry=True), False)
             raise BudgetWaitError
-        assembled = assemble(checkpoints, total=total, limits=limits, stopped=stopped)
-        return replace(assembled, pages=pages, ocr_pages=ocr_pages), pages > 0 or advanced
+        assembled = assemble(checkpoints, total=total, limits=limits, stopped=stopped, holes=held)
+        frontier = settled_through(checkpoints, held)
+        only_held = bool(held) and frontier >= min(total, limits.max_document_pages)
+        return _Paged(
+            replace(assembled, pages=state.pages, ocr_pages=state.ocr_pages),
+            state.pages > 0 or state.advanced,
+            retry_at if only_held else None,
+        )
+
+    def _window(
+        self,
+        path: Path,
+        candidate: Candidate,
+        limits: ExtractionLimits,
+        allowance: PassAllowance,
+        deadline: float | None,
+        window: tuple[int, int],
+        partial: dict[int, PageProgress],
+        report: ExtractionReport,
+    ) -> ExtractionResult:
+        """One window in its child, resuming its first page when it was read in part."""
+        resumed = partial.get(window[0])
+        if resumed is None:
+            result = self._extractors.extract(
+                path, candidate.extractor_id, limits, allowance, deadline, window
+            )
+        else:
+            report.counts["pages_resumed_in_part"] += 1
+            result = self._extractors.extract(
+                path,
+                candidate.extractor_id,
+                limits,
+                allowance,
+                deadline,
+                window,
+                progress=resumed,
+            )
+        _count_ocr(report, result)
+        return result
+
+    def _settle(
+        self, state: _PagedState, result: ExtractionResult, first: int
+    ) -> PageCheckpoint | None:
+        """Save the window's settled pages, if any (`checkpoint_of`)."""
+        checkpoint = checkpoint_of(result, first)
+        if checkpoint is None:
+            return None
+        self._save(state, checkpoint, progressed=True)
+        state.checkpoints.append(checkpoint)
+        state.pages += checkpoint.last_page - checkpoint.first_page + 1
+        state.ocr_pages += checkpoint.ocr_pages
+        state.report.counts["checkpoints_saved"] += 1
+        for page in range(checkpoint.first_page, checkpoint.last_page + 1):
+            state.partial.pop(page, None)
+            state.held.discard(page)
+        return checkpoint
+
+    def _save(self, state: _PagedState, checkpoint: PageCheckpoint, *, progressed: bool) -> None:
+        with self._sessions() as session:
+            if not session.save_checkpoint(
+                state.principal,
+                state.key,
+                state.source,
+                checkpoint,
+                self._clock(),
+                lease_until=state.lease,
+                progressed=progressed,
+            ):
+                raise _ClaimLostError
+        self._saved_progress = self._saved_progress or progressed
+
+    def _hold(
+        self,
+        state: _PagedState,
+        result: ExtractionResult,
+        total: int | None,
+        *,
+        attempt: bool = True,
+    ) -> None:
+        """Hold a page for a later attempt, or settle it alone after a repeated crash.
+
+        WP-PDI-20d corrective 2. The page keeps every region it read (a stop
+        outside any recognition keeps the earlier row's reads), counts the
+        attempts in a row that settled no more regions (`idle`, the backoff) and
+        the children that died on it outside any recognition (`crashes`): the
+        second is settled as a `page_render_failed` gap of that page alone; the
+        document's other pages are never affected. `attempt=False`: a held page
+        stopped by the deadline or the allowance keeps its reason, uncounted.
+        """
+        found: PageProgress | None = result.progress  # typed: `.page` is its field
+        if found is None or total is None or result.reason is None:
+            return
+        page, reason, report = found.page, result.reason, state.report
+        prior = state.partial.get(page)
+        newer = not found.fresh and (prior is None or found.reads >= prior.reads)
+        base = found if newer or prior is None else prior
+        progressed = _regions(base) > (0 if prior is None else _regions(prior))
+        crashes = 0 if prior is None else prior.crashes
+        if not attempt:
+            reason = (prior.held if prior is not None else None) or reason
+        else:
+            report.counts[reason] += 1
+        if attempt and reason == PAGE_CRASHED:
+            crashes += 1
+            report.counts["page_render_failed_strike"] += 1
+            if crashes >= PAGE_CRASH_SETTLES:
+                gone = PageCheckpoint(
+                    first_page=page,
+                    last_page=page,
+                    total_pages=total,
+                    units=(),
+                    inspected=0,
+                    ocr_pages=0,
+                    gaps=(f"pages {page}: {PAGE_RENDER_FAILED}",),
+                )
+                self._save(state, gone, progressed=False)
+                state.checkpoints.append(gone)
+                state.partial.pop(page, None)
+                state.held.discard(page)
+                report.counts["page_render_failed_settled"] += 1
+                return
+        if not attempt and not progressed:
+            return  # nothing more read and no attempt made: the row stands
+        idle = 0 if progressed else (0 if prior is None else prior.idle) + 1
+        kept = replace(
+            base,
+            held=reason,
+            idle=idle,
+            crashes=crashes,
+            not_before=None if progressed else backoff(idle, self._clock()),
+        )
+        self._save(state, progress_checkpoint(kept, total), progressed=progressed)
+        state.partial[page] = kept
+        state.held.add(page)
+        state.advanced = state.advanced or progressed
+        if attempt:
+            report.counts["pages_held"] += 1
+
+    def _unextracted(
+        self,
+        candidate: Candidate,
+        result: ExtractionResult,
+        state: _PagedState,
+        total: int | None,
+    ) -> _Paged:
+        """A window that was not extracted, as the attempt's outcome.
+
+        With nothing settled it stands (a counted failure, a limit, `failed`,
+        `unsupported`). With settled or held pages, a document-level end that
+        would make the job `failed` (a refusal, or the `MAX_FAILURES`-th counted
+        failure) stages what was read `partial` and keeps the checkpoints
+        (WP-PDI-20d corrective 2): settled pages are never discarded.
+        """
+        counted = result.status is JobStatus.DEFERRED and result.reason in COUNTED_FAILURES
+        exhausting = counted and self._exhausts(candidate)
+        ending = result.status in (JobStatus.FAILED, JobStatus.UNSUPPORTED) or exhausting
+        if not ending or total is None or not (state.checkpoints or state.held):
+            return _Paged(result, False)
+        reason = "retries_exhausted" if exhausting else result.reason or "extractor_error"
+        assembled = assemble(
+            state.checkpoints,
+            total=total,
+            limits=self._settings.document_limits,
+            stopped=reason,
+            holes=state.held,
+        )
+        state.report.counts["kept_checkpoints_on_failure"] += 1
+        return _Paged(
+            replace(
+                assembled,
+                status=JobStatus.PARTIAL,
+                reason=reason,
+                retry=False,
+                pages=state.pages,
+                ocr_pages=state.ocr_pages,
+            ),
+            False,
+            keep=True,
+            failure=counted or result.status is JobStatus.FAILED,
+        )
 
     def _keep_progress(
         self,
@@ -969,11 +1253,71 @@ class ProjectDocumentExtraction:
                 progress_checkpoint(progress, total),
                 self._clock(),
                 lease_until=lease,
+                # More regions settled (read or lost), not only more attempts.
+                progressed=(
+                    progressed := _regions(progress) > (0 if before is None else _regions(before))
+                ),
             ):
                 raise _ClaimLostError
+        self._saved_progress = self._saved_progress or progressed
         partial[progress.page] = progress
         report.counts["pages_saved_in_part"] += 1
         return not progress.fresh
+
+
+#: A page a child died on outside any recognition this many times is settled alone.
+PAGE_CRASH_SETTLES: Final = 2
+#: The deferral reason of a document whose only unfinished pages are held.
+PAGES_HELD: Final = "pages_held"
+
+
+@dataclass(slots=True)
+class _PagedState:
+    """One attempt's paged bookkeeping, shared by its windows (`_paged`).
+
+    `principal`: the server-resolved Principal the pass runs as (never caller-stated).
+    """
+
+    principal: str
+    key: JobKey
+    source: CheckpointSource
+    lease: datetime
+    report: ExtractionReport
+    checkpoints: list[PageCheckpoint]
+    partial: dict[int, PageProgress]
+    held: set[int]
+    pages: int = 0
+    ocr_pages: int = 0
+    advanced: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _Paged:
+    """An attempt's outcome: its result, whether it progressed, and how it is recorded.
+
+    `retry_at`: when only held pages are left, the first of them is due then.
+    `keep`: settled checkpoints are kept though the result is settled (a
+    document-level failure with pages settled). `failure`: a counted failure.
+    """
+
+    result: ExtractionResult
+    progressed: bool
+    retry_at: datetime | None = None
+    keep: bool = False
+    failure: bool = False
+
+
+def _regions(progress: PageProgress) -> int:
+    """The regions a page has settled (read or lost): its progress, not its attempts."""
+    return len(progress.read) + len(progress.lost)
+
+
+def _held_retry(
+    partial: Mapping[int, PageProgress], held: Iterable[int], now: datetime
+) -> datetime | None:
+    """When the first held page is due again (now when one is due already)."""
+    times = [partial[page].not_before or now for page in held if page in partial]
+    return min(times) if times else None
 
 
 def _key(candidate: Candidate) -> JobKey:

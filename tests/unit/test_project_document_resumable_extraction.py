@@ -35,6 +35,7 @@ from my_pa.application.project_document_extraction import (
 from my_pa.domain.project_documents.extraction import (
     COVERAGE_COMPLETE,
     LEGACY_RESUMABLE,
+    MAX_FAILURES,
     Candidate,
     CheckpointSource,
     ExtractionLimits,
@@ -65,6 +66,7 @@ from my_pa.domain.project_documents.extraction import (
     resumable_counts,
     schedule,
     settled_through,
+    split_progress,
     unsettled_pages,
 )
 from my_pa.infrastructure.document_extraction import images as images_module
@@ -484,8 +486,8 @@ class MemoryStore:
         recovered: Counter[str] = Counter()
         for row in self.rows.values():
             if row["status"] == "extracting" and row["lease_until"] < now:
+                # As the SQL store (corrective 2): never counted, never `failed`.
                 row.update(status="deferred", reason="lease_expired", lease_until=None)
-                row["failures"] += 1
                 row["attempts"] += 1
                 row["next_attempt_at"] = now + timedelta(minutes=15)
                 recovered["lease_lease_expired"] += 1
@@ -505,7 +507,9 @@ class MemoryStore:
                 row["attempts"],
                 row["failures"],
                 passages=len(row["passages"]),
+                staged_attempt=row.get("staged_attempt"),
                 inspected_units=row["inspected_units"],
+                gaps=tuple(row["gaps"]),
             )
             for key, row in self.rows.items()
         }
@@ -570,13 +574,16 @@ class MemoryStore:
         )
         row["attempts"] += 1
         row["failures"] += 1 if outcome.failure else 0
+        if outcome.failure and row["status"] == "deferred" and row["failures"] >= MAX_FAILURES:
+            row.update(status="failed", reason="retries_exhausted", next_attempt_at=None)
         if outcome.staged is not None and outcome.result is not None:
             row["passages"] = [(p.locator, p.text) for p in outcome.staged.passages]
             row["inspected_units"] = outcome.result.inspected_units
             row["gaps"] = list(outcome.staged.gaps)
             row["coverage"] = outcome.staged.coverage
+            row["staged_attempt"] = row["attempts"]
         self.inspected.setdefault(key, []).append(row["inspected_units"])
-        if row["status"] in ("failed", "unsupported"):
+        if row["status"] in ("failed", "unsupported") and row["reason"] != "retries_exhausted":
             self.saved.pop(key, None)
 
     def release(self, principal_id: str, keys: Sequence[JobKey], now: datetime) -> int:
@@ -607,11 +614,14 @@ class MemoryStore:
         now: datetime,
         *,
         lease_until: datetime,
+        progressed: bool = True,
     ) -> bool:
         row = self.rows[key]
         if row["status"] != "extracting" or row["lease_until"] != lease_until:
             return False
         self.saved.setdefault(key, {})[checkpoint.first_page] = (source, checkpoint)
+        if progressed:
+            row["failures"] = 0  # as the SQL store: progress resets counted failures
         return True
 
     def drop_checkpoints(self, principal_id: str, key: JobKey) -> int:
@@ -652,6 +662,11 @@ class MemoryStore:
                             (c.first_page, c.last_page)
                             for c in held
                             if not is_progress(c) and not holds_legacy_ocr_failure(c)
+                        ),
+                        held=tuple(
+                            page
+                            for page, progress in split_progress(held)[1].items()
+                            if progress.held is not None
                         ),
                         total_pages=held[0].total_pages if held else None,
                     )

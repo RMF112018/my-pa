@@ -479,8 +479,9 @@ never see it. A later publication step promotes staged passages.
 What a pass does, under its own advisory lock (`my-pa-pdi-extraction`):
 
 1. Recovers expired leases: `queued` → the status it was claimed from;
-   `extracting` → `deferred` `lease_expired` (a counted failure; the 4th makes
-   it `failed` `retries_exhausted`).
+   `extracting` → `deferred` `lease_expired` (WP-PDI-20d corrective 2: never
+   counted — a restart, a deploy or the pass process killed is infrastructure;
+   its checkpoints are kept).
 2. Enqueues one job per (Principal, project, SHA-256, extractor, profile
    version) for every `hashed` mirror observation under an **enabled** root.
    The same bytes under a new path, a new eTag or a duplicate item reuse the
@@ -520,9 +521,10 @@ What a pass does, under its own advisory lock (`my-pa-pdi-extraction`):
    On expiry the group (with any `tesseract`) is killed: `deferred`
    `extraction_timeout`; a memory, CPU or file-size kill is `resource_limit`;
    a child that cannot be started, and anything else that raises after the job
-   started (the extractor, staging, recording), is `extractor_error`. All
-   three are **counted** failures: backoff, and the 4th is `failed`
-   `retries_exhausted`. Start-up costs about 0.1–0.3 s per document.
+   started (the extractor, staging, recording), is `extractor_error`. Only
+   `extractor_error` is counted (WP-PDI-20d corrective: the limits only
+   defer); with a page journal it is a strike on that page (corrective 2,
+   below). Start-up costs about 0.1–0.3 s per document.
    Every byte read counts against `MAX_BYTES` whatever the outcome; a PDF or
    image is not read at all once the pass's page or OCR allowance is spent.
    The pass deadline is checked between documents and between OCR pages; the
@@ -759,18 +761,55 @@ child stopped there, or killed by a limit, resumes from that page read fresh
 `failed` and drop its checkpoints; `extractor_error` (a crash outside any
 recognition) still counts. The journal carries the OCR a child spent, so a
 stopped child's OCR is charged to the pass. Each of these ends the document's
-pass (no tight loop of children). `ocr_time_limit` and `ocr_tile_limit` are no
+pass (no tight loop of children; corrective 2 replaces this, below). `ocr_time_limit` and `ocr_tile_limit` are no
 longer recorded: a page longer than one child goes on in the next, a page
 costing more than a document's share is charged that share; both old gaps are
 legacy-resumable (their checkpoints are read again and are not counted as
 settled in `pending_pages`). A pass on the command-line fallback logs a
 warning, and the image build fails if the library does not load. On Linux the
-child dies with the pass process (`PR_SET_PDEATHSIG`). Trade-off: a page with
-a region that keeps timing out holds back the document's later pages until it
-reads. Measured (macOS, Homebrew libtesseract 5.5.2): the child reading a
+child dies with the pass process (`PR_SET_PDEATHSIG`). (Corrective 2: a held page
+no longer holds back the document's later pages; see below.) Measured (macOS, Homebrew libtesseract 5.5.2): the child reading a
 synthetic 9072 x 6480 RGBA TIFF (ExtraSamples, four 16 MP tiles, dense text)
 peaked at 595 MiB resident against the 2048 MiB `RLIMIT_AS`; address space
 (`VmPeak`) was not measurable there.
+
+WP-PDI-20d corrective 2. Rule: a document's settled pages are never discarded
+for a failure on one page or for infrastructure; only truly unreadable content
+is settled, and only for the page or region it affects.
+
+- **A page a child dies on.** A child that dies on a page outside any
+  recognition (a pdfium abort or segfault, an allocation failure under
+  `RLIMIT_AS`) is a strike on that page (`page_crashed`), never a job failure:
+  the page is held and the document reads on. A second death on the same page,
+  in a later child, settles that page alone as a `page_render_failed` gap.
+  Counts: `page_render_failed_strike`, `page_render_failed_settled`.
+- **Held pages are stepped over.** A page held for a later attempt
+  (`ocr_interrupted`, `ocr_regions_deferred`, `work_stalled`, `page_crashed`)
+  no longer stops the document: the next window starts after it, and the
+  staged text marks it (`[page N: not yet extracted]`, gap `pages N:
+  pending`), never joining across it. Each held page is retried on its own,
+  once a pass, when due; its backoff counts the attempts in a row that read
+  nothing more on it (reset by any progress), never the job's lifetime
+  attempts. Counts: `pages_held`, `pages_held_retried`, `pages_held_settled`
+  and the reason itself (`work_stalled`, `ocr_interrupted`, ...).
+  `pending_pages` counts a held page as pending and the pages settled after it
+  as settled.
+- **Failures.** Saving a checkpoint or a page's progress that read more resets
+  the job's counted failures. The only counted failure is `extractor_error`
+  with no page to blame (no journal). When the `MAX_FAILURES`-th would make a
+  job holding settled pages `failed`, they are staged `partial`
+  `retries_exhausted` and the checkpoints kept; a job that ends
+  `retries_exhausted` never drops its checkpoints. A `failed` or `unsupported`
+  window after pages settled stages those pages the same way.
+- A settled job is reopened when any of its latest gaps is legacy-resumable
+  (`ocr_time_limit`, `ocr_tile_limit`, ...), not only its chosen reason.
+- The command-line engine killed by a signal (the OOM killer, an abort) is
+  `ocr_interrupted` (split, then held), never `ocr_engine_error`.
+- The image build runs `libtesseract.smoke()`: the library loads and an engine
+  initialises for English (`TessBaseAPIInit3`) and is ended and deleted.
+- Watch after a deploy: `ocr_child_extraction_timeout`,
+  `ocr_child_resource_limit`, `ocr_interrupted`, `ocr_region_held`,
+  `work_stalled`, `page_render_failed_strike`, `page_render_failed_settled`.
 `status` (extraction and CONTENT writer alike) reports `resumable_documents`
 (per extracted document: every job not `failed` or `unsupported` holding
 checkpoints of its current source (and, for the extraction status, profile),

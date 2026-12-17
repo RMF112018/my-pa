@@ -160,6 +160,12 @@ class TesseractOcr:
                     raise OcrFailedError("ocr_engine_error") from None
                 if completed.returncode in _LIMIT_SIGNALS:
                     raise OcrResourceLimitError
+                if completed.returncode < 0:
+                    # Killed by a signal (the kernel's OOM killer, an abort on a failed
+                    # allocation under the child's `RLIMIT_AS`): a limit, not the
+                    # content, so held and read again, never settled (WP-PDI-20d
+                    # corrective 2; `raster.INTERRUPTED`).
+                    raise OcrFailedError("ocr_interrupted")
                 if completed.returncode != 0:
                     raise OcrFailedError("ocr_engine_error")
                 if os.fstat(handle.fileno()).st_size > MAX_OUTPUT_BYTES:

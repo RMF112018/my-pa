@@ -263,8 +263,15 @@ def test_a_child_stopped_outside_a_recognition_resumes_the_page_fresh(tmp_path: 
             1,
         )
         assert result.progress == PageProgress(page=3) and result.progress.fresh
-    # The content's own crash outside a recognition stays a counted failure.
-    assert _journal(directory, DEFAULTS, (2, 5), None, "extractor_error") is None
+    # Corrective 2: any other death there is a strike on that page alone, never a
+    # failure of the document.
+    crashed = _journal(directory, DEFAULTS, (2, 5), None, "extractor_error")
+    assert crashed is not None and crashed.progress == PageProgress(page=3)
+    assert (crashed.status, crashed.reason, crashed.retry) == (
+        JobStatus.PARTIAL,
+        "page_crashed",
+        True,
+    )
     assert _journal(directory, DEFAULTS, (4, 5), None, "resource_limit") is None
 
 
@@ -510,8 +517,14 @@ def test_a_work_stall_resumes_from_its_page_and_never_counts(
     try:
         first = passes.run(max_seconds=100.0, checkpoint_pages=25)
         row = passes.store.rows[key]
-        assert (row["status"], row["reason"], row["failures"]) == ("deferred", "work_stalled", 0)
-        assert first["pages_saved_in_part"] == 1  # the marker of page 2
+        # Corrective 2: page 2 is held; pages 1 and 3 are read on and staged, page 2
+        # marked in the text, never joined across.
+        assert (row["status"], row["reason"], row["failures"]) == ("partial", "pages_pending", 0)
+        assert (first["work_stalled"], first["pages_held"]) == (1, 1)
+        assert [locator for locator, _ in row["passages"]] == ["page 1", "page 2", "page 3"]
+        assert row["passages"][1][1] == "[page 2: not yet extracted]"
+        assert row["gaps"] == ["pages 2: pending"]
+        assert row["next_attempt_at"] > passes.now  # page 2's own backoff
         for _ in range(4):
             passes.now = passes.store.rows[key]["next_attempt_at"] or passes.now
             passes.run(max_seconds=100.0, checkpoint_pages=25)
@@ -528,7 +541,12 @@ def test_a_work_stall_resumes_from_its_page_and_never_counts(
 
 def test_no_limit_is_a_counted_failure() -> None:
     assert not LIMIT_DEFERRALS & COUNTED_FAILURES
-    assert {"resource_limit", "extraction_timeout", "extraction_stalled"} == LIMIT_DEFERRALS
+    assert {
+        "resource_limit",
+        "extraction_timeout",
+        "extraction_stalled",
+        "lease_expired",
+    } == LIMIT_DEFERRALS
 
 
 def test_repeated_limit_kills_never_fail_the_job_or_drop_its_checkpoints(
@@ -623,11 +641,49 @@ def test_a_pass_on_the_command_line_fallback_logs_a_warning(
 
 
 def test_the_image_build_fails_without_the_library() -> None:
+    """The build runs `smoke`: the library loads and an engine opens English."""
     dockerfile = (Path(SRC).parent / "ops" / "docker" / "app.Dockerfile").read_text()
     assert (
-        "from my_pa.infrastructure.document_extraction.libtesseract import load_api" in dockerfile
-    )
-    assert "load_api() is not None" in dockerfile
+        'RUN python -c "import sys; from my_pa.infrastructure.document_extraction.libtesseract'
+        ' import smoke; sys.exit(smoke())"'
+    ) in dockerfile.splitlines()
+
+
+def test_the_smoke_check_initialises_ends_and_deletes_an_engine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from my_pa.infrastructure.document_extraction import libtesseract
+
+    calls: list[str] = []
+
+    class Tess:
+        def __init__(self, init: int) -> None:
+            self.init = init
+
+        def TessBaseAPICreate(self) -> int:  # noqa: N802 - the C name
+            calls.append("create")
+            return 7
+
+        def TessBaseAPIInit3(self, handle: int, path: object, language: bytes) -> int:  # noqa: N802
+            calls.append(f"init {language.decode()}")
+            return self.init
+
+        def TessBaseAPIEnd(self, handle: int) -> None:  # noqa: N802
+            calls.append("end")
+
+        def TessBaseAPIDelete(self, handle: int) -> None:  # noqa: N802
+            calls.append("delete")
+
+    api = object.__new__(libtesseract._CApi)
+    for init, expected in ((0, None), (-1, "language data")):
+        api._tess = Tess(init)  # type: ignore[assignment]
+        monkeypatch.setattr(libtesseract, "load_api", lambda: api)
+        calls.clear()
+        outcome = libtesseract.smoke()
+        assert outcome is None if expected is None else expected in (outcome or "")
+        assert calls == ["create", "init eng", "end", "delete"]
+    monkeypatch.setattr(libtesseract, "load_api", lambda: None)
+    assert libtesseract.smoke() == "libtesseract or leptonica did not load"
 
 
 def test_the_work_stall_setting_reaches_the_watchdog_and_is_validated() -> None:

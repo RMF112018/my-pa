@@ -56,6 +56,7 @@ __all__ = [
     "ProgressWatch",
     "TesseractApi",
     "load_api",
+    "smoke",
 ]
 
 #: The defaults of `MY_PA_PDI_EXTRACTION_OCR_STALL_SECONDS` / `..._CEILING_SECONDS`.
@@ -140,6 +141,10 @@ class TesseractApi(Protocol):
         """
         ...
 
+    def opens_language(self) -> bool:
+        """Whether a fresh engine initialises for English (`smoke`)."""
+        ...
+
 
 class _CApi:
     """libtesseract and leptonica through `ctypes`, typed once at load."""
@@ -181,6 +186,17 @@ class _CApi:
     @property
     def version(self) -> str:
         return self._version
+
+    def opens_language(self) -> bool:
+        tess = self._tess
+        handle = tess.TessBaseAPICreate()
+        if not handle:
+            return False
+        try:
+            return bool(tess.TessBaseAPIInit3(handle, None, LANGUAGE.encode()) == 0)
+        finally:
+            tess.TessBaseAPIEnd(handle)
+            tess.TessBaseAPIDelete(handle)
 
     def recognize(
         self, image: Path, page: int | None, cancel: Callable[[int, int], bool]
@@ -237,6 +253,20 @@ def _open(names: Sequence[str], found: str | None) -> ctypes.CDLL | None:
             return ctypes.CDLL(name)
         except OSError:
             continue
+    return None
+
+
+def smoke() -> str | None:
+    """Why the library engine cannot run here, or `None` when it can (the image build).
+
+    Loads libtesseract and leptonica, then creates an engine, initialises it for
+    English (`TessBaseAPIInit3`: the language data opens) and ends and deletes it.
+    """
+    api = load_api()
+    if api is None:
+        return "libtesseract or leptonica did not load"
+    if not api.opens_language():
+        return f"libtesseract did not initialise for {LANGUAGE!r} (its language data)"
     return None
 
 

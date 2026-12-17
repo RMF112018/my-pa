@@ -75,6 +75,7 @@ from typing import Final
 import my_pa
 from my_pa.domain.project_documents.extraction import (
     CHILD_MARGIN_SECONDS,
+    PAGE_CRASHED,
     BudgetWaitError,
     ExtractionLimits,
     ExtractionResult,
@@ -322,7 +323,9 @@ class IsolatedExtractors:
             stopped = _journal(directory, limits, window, allowance, outcome)
             if stopped is not None:
                 return stopped
-            return ExtractionResult(JobStatus.DEFERRED, outcome)
+            return ExtractionResult(
+                JobStatus.DEFERRED, outcome, ocr_events=((f"child_{outcome}", 1),)
+            )
         size = result.stat().st_size
         if size == 0 or size > _result_bound(limits):
             return ExtractionResult(JobStatus.DEFERRED, "extractor_error")
@@ -412,7 +415,9 @@ def _watch(
 
 
 #: Child outcomes after which the page it was on resumes, uncounted (a limit or a
-#: stall, never the content's own failure: `extractor_error` stays counted).
+#: stall). Any other death outside a recognition (`extractor_error`: a crash, a
+#: signal, an abort under `RLIMIT_AS`) is a strike on that page alone
+#: (`PAGE_CRASHED`, WP-PDI-20d corrective 2), never a failure of the document.
 _PAGE_RESUMES: Final = frozenset({"extraction_stalled", "extraction_timeout", "resource_limit"})
 
 
@@ -431,7 +436,9 @@ def _journal(
     (`extraction_stalled`), `ocr_interrupted` for any other end (a resource
     limit, a crash, the ceiling), which is never settled as lost. Outside one
     (`kind: page`), after a stall or a limit, the page resumes read fresh
-    (`work_stalled`, uncounted). Pages the child settled before it are not in
+    (`work_stalled`, uncounted); after any other death it is a strike on that
+    page (`page_crashed`: the application holds the page, and settles it alone
+    as `page_render_failed` on a repeat). Pages the child settled before it are not in
     the journal; the next window reads them again (`application`: a window ends
     before a page read in part). `None` without a window or a valid journal.
     """
@@ -454,9 +461,7 @@ def _journal(
             )
         if document.get("kind") == "page":
             progress = PageProgress(page=int(document["page"]))
-            reason = "work_stalled"
-            if outcome not in _PAGE_RESUMES:
-                return None
+            reason = "work_stalled" if outcome in _PAGE_RESUMES else PAGE_CRASHED
         else:
             progress = PageProgress.from_json(document["progress"])
             reason = "ocr_stalled" if outcome == "extraction_stalled" else "ocr_interrupted"

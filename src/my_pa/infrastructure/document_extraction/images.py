@@ -58,6 +58,7 @@ from my_pa.domain.project_documents.extraction import (
     page_ranges,
     partial_reason,
 )
+from my_pa.infrastructure.document_extraction import heartbeat
 from my_pa.infrastructure.document_extraction.image_pillow import PillowRefusal, pillow_gray
 from my_pa.infrastructure.document_extraction.image_raster import (
     MAX_RENDER_BYTES,
@@ -73,6 +74,7 @@ from my_pa.infrastructure.document_extraction.raster import (
     page_recovery,
     recognition_gate,
     recognize_raster,
+    whole_tile,
 )
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
 from my_pa.infrastructure.document_extraction.tesseract import OcrFailedError
@@ -255,9 +257,14 @@ def _recognize(
     if scale == 1.0 and not tiles and progress is None:
         if may_start is not None and not may_start(1):
             raise PageUnfinishedError
+        # Journalled as the page's one region (`heartbeat`): a child stopped in it
+        # resumes the page in sub-tiles from a decoded raster.
+        whole = ((0,), whole_tile(*size), 0)
+        heartbeat.before(PageProgress(number, (), (whole,), (), 1, (0,)))
         try:
             page = ocr.recognize(path, page=number - 1 if kind == "tiff" else None)
         except OcrFailedError as error:
+            heartbeat.after()
             if recovery is None:
                 raise
             if error.code not in RECOVERABLE:
@@ -267,6 +274,7 @@ def _recognize(
                 raise
             whole_failed = error.code
         else:
+            heartbeat.after()
             return RasterText(page)
     if scratch is None:
         raise _UndecodableError
@@ -448,6 +456,7 @@ def _extract_window(
     returned as `progress` and resumed from it (`raster`).
     """
     total = len(pages)
+    heartbeat.total(total)
     first = max(1, window[0])
     last = min(window[1], total)
     collector = UnitCollector(limits)

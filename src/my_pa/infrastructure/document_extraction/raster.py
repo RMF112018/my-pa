@@ -55,6 +55,7 @@ from my_pa.domain.project_documents.extraction import (
     merge_tiles,
     ocr_may_start,
 )
+from my_pa.infrastructure.document_extraction import heartbeat
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
 from my_pa.infrastructure.document_extraction.tesseract import OcrFailedError
 
@@ -63,6 +64,7 @@ __all__ = [
     "MIN_SIDE",
     "RECOVERABLE",
     "SPLIT",
+    "STALLED",
     "SUB_SPLIT",
     "PageRecovery",
     "PageUnfinishedError",
@@ -73,12 +75,19 @@ __all__ = [
     "recognize_raster",
     "render_gray",
     "sub_timeout",
+    "whole_tile",
 ]
 
-#: Failures a smaller region may not repeat: the engine ran out of time, crashed
-#: on the content, or wrote more than the port reads. (`ocr_engine_unavailable`
-#: is not: no region would do better; the page is deferred until it is back.)
-RECOVERABLE: Final = frozenset({"ocr_timeout", "ocr_engine_error", "ocr_output_too_large"})
+#: Failures a smaller region may not repeat: the engine ran out of time (its
+#: ceiling), stopped advancing (`ocr_stalled`, the progress monitor, or a child
+#: stopped mid-recognition: `heartbeat`), crashed on the content, or wrote more
+#: than the port reads. (`ocr_engine_unavailable` is not: no region would do
+#: better; the page is deferred until it is back.)
+RECOVERABLE: Final = frozenset(
+    {"ocr_timeout", "ocr_stalled", "ocr_engine_error", "ocr_output_too_large"}
+)
+#: The code of a region whose recognition never returned (`PageProgress.stalled`).
+STALLED: Final = "ocr_stalled"
 #: A failed planned tile is read again as a SPLIT x SPLIT grid: a 15 MP tile
 #: becomes sixteen of about 1 MP. A failed sub-tile is read as 2 x 2.
 SPLIT: Final = 4
@@ -277,6 +286,11 @@ def _split(core: Tile, parts: int, half: int, columns: int, rows: int) -> list[T
     ]
 
 
+def whole_tile(columns: int, rows: int) -> Tile:
+    """The one region of a raster read at once (a page or image not tiled)."""
+    return Tile(0, 0, 0, 0, columns, rows, 0, 0, columns, rows)
+
+
 def _core_pixels(tile: Tile) -> int:
     return (tile.core_right - tile.core_left) * (tile.core_bottom - tile.core_top)
 
@@ -381,6 +395,13 @@ def recognize_raster(
         path, tile, depth = queue.popleft()
         reads += 1
         fail(path, tile, depth, whole_failed)
+    if progress is not None and progress.stalled is not None:
+        # The child was stopped in this region (its journal): split, never re-read
+        # whole; it was counted as read when journalled.
+        if not queue or queue[0][0] != progress.stalled:
+            raise ValueError("stalled_region_not_next")
+        path, tile, depth = queue.popleft()
+        fail(path, tile, depth, STALLED)
     while queue:
         path, tile, depth = queue[0]
         if may_start is not None and not may_start(1):
@@ -392,9 +413,13 @@ def recognize_raster(
                 recovery.timeout, _core_pixels(tile), _core_pixels(planned[path[0]])
             )
             recovery.spend(tile.pixels)
+        heartbeat.before(
+            PageProgress(page, tuple(read), tuple(queue), tuple(lost), reads + 1, path)
+        )
         try:
             found = _attempt(columns, pixels, tile, ocr, scratch, timeout)
         except OcrFailedError as error:
+            heartbeat.after()
             if recovery is None:
                 raise
             if error.code not in RECOVERABLE:
@@ -405,6 +430,7 @@ def recognize_raster(
             reads += 1
             fail(path, tile, depth, error.code)
             continue
+        heartbeat.after()
         queue.popleft()
         reads += 1
         read.append((path, tile, found))

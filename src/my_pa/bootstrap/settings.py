@@ -1276,6 +1276,17 @@ class Settings(StrictModel):
     #: (6 x 60 s < 480 - 60 - 2); a page that could never fit is an
     #: `ocr_time_limit` gap.
     pdi_extraction_document_seconds: int = Field(default=480, ge=5, le=3600)
+    #: `MY_PA_PDI_EXTRACTION_OCR_STALL_SECONDS` (WP-PDI-20d B): a recognition (in
+    #: libtesseract, progress-monitored) is stopped, split and retried only when it
+    #: has not advanced this long; the child is stopped when its heartbeats stop
+    #: this long plus `CHILD_STALL_MARGIN_SECONDS`. Must exceed the OCR timeout plus
+    #: `CHILD_MARGIN_SECONDS` (a command-line recognition does not beat).
+    pdi_extraction_ocr_stall_seconds: int = Field(default=120, ge=10, le=3600)
+    #: `MY_PA_PDI_EXTRACTION_OCR_CEILING_SECONDS` (WP-PDI-20d B): the most one
+    #: monitored recognition may take however it advances (a backstop); `0` keeps
+    #: the command line and its blanket OCR timeout. Each extraction lease covers
+    #: the document seconds plus this ceiling.
+    pdi_extraction_ocr_ceiling_seconds: int = Field(default=1800, ge=0, le=14_400)
     #: `MY_PA_PDI_EXTRACTION_CHILD_MEMORY_MB`: one document's child process address
     #: space (`RLIMIT_AS`; enforced on Linux).
     pdi_extraction_child_memory_mb: int = Field(default=2048, ge=256, le=65_536)
@@ -1974,6 +1985,15 @@ class Settings(StrictModel):
                 "MY_PA_PDI_EXTRACTION_DOCUMENT_SECONDS must exceed "
                 "MY_PA_PDI_EXTRACTION_OCR_TIMEOUT_SECONDS plus "
                 f"{CHILD_MARGIN_SECONDS:g} s (the last OCR page must end inside it)"
+            )
+        if (
+            self.pdi_extraction_ocr_stall_seconds
+            <= self.pdi_extraction_ocr_timeout_seconds + CHILD_MARGIN_SECONDS
+        ):
+            raise SettingsError(
+                "MY_PA_PDI_EXTRACTION_OCR_STALL_SECONDS must exceed "
+                "MY_PA_PDI_EXTRACTION_OCR_TIMEOUT_SECONDS plus "
+                f"{CHILD_MARGIN_SECONDS:g} s (a command-line recognition does not beat)"
             )
         try:
             parse_automated_senders(self.communications_automated_senders)

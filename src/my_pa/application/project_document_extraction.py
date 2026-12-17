@@ -168,12 +168,18 @@ class ExtractionSettings:
     checkpoint_pages: int = 25
     #: The most of the OCR allowance left that one resumable document may take.
     resumable_ocr_share: float = 0.5
+    #: WP-PDI-20d B: the longest one extraction child may run once started (its
+    #: watchdog's absolute ceiling): a pass may overrun its deadline by that
+    #: much, so every lease covers it.
+    child_ceiling_seconds: float = 0.0
 
     def __post_init__(self) -> None:
         if self.checkpoint_pages < 1:
             raise ValueError("checkpoint_pages must be positive")
         if not 0.0 < self.resumable_ocr_share <= 1.0:
             raise ValueError("resumable_ocr_share must be in (0, 1]")
+        if self.child_ceiling_seconds < 0:
+            raise ValueError("child_ceiling_seconds must not be negative")
 
     @property
     def document_limits(self) -> ExtractionLimits:
@@ -459,7 +465,11 @@ class ProjectDocumentExtraction:
             return report
         if not picked:
             return report
-        lease = now + timedelta(seconds=settings.max_seconds) + LEASE_MARGIN
+        lease = (
+            now
+            + timedelta(seconds=settings.max_seconds + settings.child_ceiling_seconds)
+            + LEASE_MARGIN
+        )
         with self._sessions() as session:
             claimed = session.claim(
                 principal_id, [_key(c) for c in picked], lease_until=lease, now=now
@@ -845,6 +855,12 @@ class ProjectDocumentExtraction:
                 ):
                     break
                 window = (first, first + self._settings.checkpoint_pages - 1)
+                later = [page for page in partial if first < page <= window[1]]
+                if later:
+                    # A page read in part ends the window before it: the pages ahead
+                    # settle in their own child (a child stopped in that page loses
+                    # nothing settled, `isolated._journal`), then it resumes first.
+                    window = (first, min(later) - 1)
                 bounded = replace(
                     limits,
                     max_passages=limits.max_passages - units,

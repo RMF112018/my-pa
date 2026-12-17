@@ -64,6 +64,7 @@ from my_pa.domain.project_documents.extraction import (
     page_ranges,
     partial_reason,
 )
+from my_pa.infrastructure.document_extraction import heartbeat
 from my_pa.infrastructure.document_extraction.raster import (
     PageRecovery,
     PageUnfinishedError,
@@ -435,6 +436,7 @@ def _extract_window(
     than a document may spend in a pass is a settled gap, never retried for ever.
     """
     total = len(document)
+    heartbeat.total(total)
     first = max(1, window[0])
     last = min(window[1], total, limits.max_document_pages)
     granted = allowance.grant_pages_upto(max(0, last - first + 1))

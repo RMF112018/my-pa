@@ -8,9 +8,16 @@ or balloons in memory cannot stall the cycles plane or the pass:
 * each document's child works in its own private scratch directory
   (`ProtectedScratch.document_directory`), removed by the parent whatever the
   outcome, so a killed child leaves no page image or OCR output behind;
-* a hard wall clock per document (`seconds`): on expiry the child's whole
-  process group (the child and any `tesseract` it started) is killed with
-  `SIGKILL` and the job is `deferred` (`extraction_timeout`);
+* a watchdog per document (WP-PDI-20d B): the child beats on a pipe before and
+  after every recognition and while a monitored recognition advances
+  (`heartbeat`); when its beats stop for `stall_seconds`, or at its absolute
+  ceiling (`seconds` plus one recognition's `ocr_ceiling_seconds`), the child's
+  whole process group (the child and any `tesseract` it started) is killed
+  with `SIGKILL`. If it was stopped (or crashed) inside a recognition, its
+  journal resumes the page with that region split (`ocr_stalled`: the window
+  is `partial` with the page's progress, not a failure); otherwise the job is
+  `deferred` (`extraction_timeout`). Without `stall_seconds` the child is
+  killed at `seconds`, as before;
 * `RLIMIT_AS` (memory) and `RLIMIT_CPU` set by the child on itself before it
   imports any parser, inherited by the OCR engine it starts; a child killed by
   `SIGXCPU`/`SIGKILL`, or reporting `MemoryError`, is `deferred`
@@ -54,6 +61,7 @@ import json
 import math
 import os
 import re
+import select
 import signal
 import subprocess
 import sys
@@ -74,17 +82,22 @@ from my_pa.domain.project_documents.extraction import (
     PassAllowance,
     Unit,
 )
-from my_pa.infrastructure.document_extraction import pdf
+from my_pa.infrastructure.document_extraction import heartbeat, pdf
 from my_pa.infrastructure.document_extraction.scratch import (
     ProtectedScratch,
     create_private_file,
 )
 from my_pa.infrastructure.document_extraction.tesseract import TesseractOcr
 
-__all__ = ["ChildLimits", "IsolatedExtractors", "child_failure"]
+__all__ = ["CHILD_STALL_MARGIN_SECONDS", "ChildLimits", "IsolatedExtractors", "child_failure"]
 
+#: The child watchdog's stall window beyond the engine's own (`ocr_stall_seconds`):
+#: a monitored recognition is cancelled cleanly first; only one stuck where it
+#: cannot be (layout analysis, a native crash loop) makes the parent stop it.
+CHILD_STALL_MARGIN_SECONDS: Final = 30.0
 #: The child's exit status when it ran out of memory outside an extractor.
 EXIT_RESOURCE: Final = 3
+#: argv: the package root, then the heartbeat pipe's descriptor (`heartbeat`).
 _BOOT: Final = (
     "import sys; sys.path.insert(0, sys.argv[1]); "
     "from my_pa.infrastructure.document_extraction.child import main; "
@@ -106,6 +119,14 @@ class ChildLimits:
 
     seconds: float = 120.0
     memory_bytes: int = 2048 * 1024 * 1024
+    #: WP-PDI-20d B: stop a child whose heartbeats stopped this long (`None`: at
+    #: `seconds`, the blanket clock before B).
+    stall_seconds: float | None = None
+    #: The in-process monitor's stall window (`libtesseract.ProgressWatch`).
+    ocr_stall_seconds: float = 120.0
+    #: The most one monitored recognition may take however it advances; `0`
+    #: keeps the command line (and the blanket clock's ceiling, `seconds`).
+    ocr_ceiling_seconds: float = 0.0
 
     def ocr_window(self, ocr_timeout_seconds: float) -> float:
         """Seconds after the child starts in which it may still begin an OCR page.
@@ -120,8 +141,17 @@ class ChildLimits:
         return window
 
     @property
+    def ceiling(self) -> float:
+        """The child's absolute wall clock: its OCR window, then one recognition at most."""
+        return self.seconds + self.ocr_ceiling_seconds
+
+    @property
+    def library(self) -> bool:
+        return self.ocr_ceiling_seconds > 0
+
+    @property
     def cpu_seconds(self) -> int:
-        return int(self.seconds) + 1
+        return int(self.ceiling) + 1
 
 
 def child_failure(returncode: int) -> str:
@@ -177,6 +207,11 @@ class IsolatedExtractors:
         self._child = child
         self._python = python or sys.executable
         self._window = child.ocr_window(ocr_timeout_seconds)
+        if child.stall_seconds is not None and (
+            child.stall_seconds <= ocr_timeout_seconds + CHILD_MARGIN_SECONDS
+        ):
+            # A command-line recognition does not beat: it must fit the stall window.
+            raise ValueError("the stall window must exceed the OCR timeout plus the margin")
 
     @property
     def ocr_available(self) -> bool:
@@ -263,12 +298,18 @@ class IsolatedExtractors:
             "tesseract": self._tesseract,
             "ocr_version": self._ocr.version,
             "ocr_timeout": self._ocr_timeout,
+            "ocr_library": self._child.library,
+            "ocr_stall_seconds": self._child.ocr_stall_seconds,
+            "ocr_ceiling_seconds": self._child.ocr_ceiling_seconds,
             "memory_bytes": self._child.memory_bytes,
             "cpu_seconds": self._child.cpu_seconds,
             "file_bytes": file_size_limit(limits),
         }
         outcome = self._spawn(json.dumps(request).encode("utf-8"))
         if outcome is not None:
+            stopped = _journal(directory, limits, window)
+            if stopped is not None:
+                return stopped
             return ExtractionResult(JobStatus.DEFERRED, outcome)
         size = result.stat().st_size
         if size == 0 or size > _result_bound(limits):
@@ -278,27 +319,110 @@ class IsolatedExtractors:
         return _decode(payload, allowance)
 
     def _spawn(self, request: bytes) -> str | None:
-        """Run the child; `None` when it exited cleanly, else the counted failure."""
-        process = subprocess.Popen(  # noqa: S603 - fixed argument vector, no shell
-            [self._python, "-I", "-c", _BOOT, _package_root()],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=_environment(),
-            start_new_session=True,
-            close_fds=True,
-        )
+        """Run the child under the watchdog; `None` when it exited cleanly, else the failure."""
+        reader, writer = os.pipe()
         try:
-            process.communicate(request, timeout=self._child.seconds)
-        except subprocess.TimeoutExpired:
-            _kill_group(process)
-            return "extraction_timeout"
+            process = subprocess.Popen(  # noqa: S603 - fixed argument vector, no shell
+                [self._python, "-I", "-c", _BOOT, _package_root(), str(writer)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=_environment(),
+                start_new_session=True,
+                close_fds=True,
+                pass_fds=(writer,),
+            )
+        except BaseException:
+            os.close(reader)
+            raise
         finally:
+            os.close(writer)
+        try:
+            if not _watch(process, request, reader, self._child):
+                _kill_group(process)
+                return "extraction_timeout"
+        finally:
+            os.close(reader)
             if process.returncode is None:
                 _kill_group(process)
         if process.returncode != 0:
             return child_failure(process.returncode)
         return None
+
+
+def _watch(
+    process: subprocess.Popen[bytes], request: bytes, beats: int, child: ChildLimits
+) -> bool:
+    """Feed the child its request and wait for it; `False` when it must be stopped.
+
+    Every byte on `beats` is a heartbeat. The child is stopped when none came
+    for `stall_seconds` or at its `ceiling`; without `stall_seconds`, at
+    `seconds` (the blanket clock before WP-PDI-20d B).
+    """
+    started = last = time.monotonic()
+    ceiling = child.ceiling if child.stall_seconds is not None else child.seconds
+    if process.stdin is not None:
+        with contextlib.suppress(BrokenPipeError):
+            process.stdin.write(request)
+        with contextlib.suppress(BrokenPipeError):
+            process.stdin.close()
+    listening = True
+    while True:
+        now = time.monotonic()
+        left = ceiling - (now - started)
+        if child.stall_seconds is not None:
+            left = min(left, child.stall_seconds - (now - last))
+        if left <= 0:
+            return False
+        if listening:
+            ready, _, _ = select.select([beats], [], [], left)
+            if not ready:
+                continue
+            if os.read(beats, 4096):
+                last = time.monotonic()
+                continue
+            listening = False  # the child closed its end: it is exiting
+            continue
+        try:
+            process.wait(timeout=min(left, 1.0))
+        except subprocess.TimeoutExpired:
+            continue
+        return True
+
+
+def _journal(
+    directory: Path, limits: ExtractionLimits, window: tuple[int, int] | None
+) -> ExtractionResult | None:
+    """A stopped child's page progress up to the recognition that never returned.
+
+    `None` without a window, a journal, or one that does not validate: the
+    child's failure stands. Pages the child settled before it are not in the
+    journal; the next window reads them again (`application`: a window ends
+    before a page read in part).
+    """
+    journal = directory / heartbeat.JOURNAL_NAME
+    if window is None or not journal.is_file():
+        return None
+    try:
+        size = journal.stat().st_size
+        if size == 0 or size > _result_bound(limits):
+            return None
+        document = json.loads(journal.read_bytes())
+        total = int(document["total"])
+        progress = PageProgress.from_json(document["progress"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if progress.stalled is None or not window[0] <= progress.page <= min(window[1], total):
+        return None
+    return ExtractionResult(
+        JobStatus.PARTIAL,
+        "ocr_stalled",
+        total_units=total,
+        retry=True,
+        done_through=window[0] - 1,
+        ocr_events=(("child_stopped", 1),),
+        progress=progress,
+    )
 
 
 def _kill_group(process: subprocess.Popen[bytes]) -> None:

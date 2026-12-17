@@ -242,6 +242,13 @@ REGISTERED_WRITERS: Final[dict[str, str]] = {
         "to an extractor and deletes it; it also purges copies a crash left behind. No "
         "workspace, managed or source bytes: the workspace is read only."
     ),
+    "src/my_pa/infrastructure/document_extraction/heartbeat.py": (
+        "WP-PDI-20d B extraction child journal: before each recognition writes the "
+        "page's OCR progress (JSON) to a staging file in the child's private "
+        "extraction scratch directory (0600, O_NOFOLLOW), renames it into place and "
+        "deletes it when the recognition returns; beats on the parent's pipe. No "
+        "workspace, managed or source bytes."
+    ),
     "src/my_pa/infrastructure/document_extraction/raster.py": (
         "WP-PDI-20 page raster OCR: writes one rendered page image, or one tile of a "
         "page over the OCR pixel limit (a grayscale PGM), to a scratch work file the "

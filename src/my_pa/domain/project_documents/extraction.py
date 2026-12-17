@@ -813,6 +813,9 @@ class PageProgress:
     reads are never thrown away and every attempt adds to them. `lost` are
     regions no recognition could read at the deepest split (settled). `reads`
     counts recognitions over every attempt, so progress is visibly monotonic.
+    `stalled` names the pending region whose recognition never returned (the
+    extraction child was stopped in it, B: its journal): the resume splits it
+    as a failed region instead of reading it again whole.
     """
 
     page: int
@@ -820,6 +823,7 @@ class PageProgress:
     pending: tuple[tuple[tuple[int, ...], Tile, int], ...] = ()
     lost: tuple[Region, ...] = ()
     reads: int = 0
+    stalled: tuple[int, ...] | None = None
 
     def to_json(self) -> dict[str, object]:
         """A JSON-ready form (the extraction child's result, the checkpoint row)."""
@@ -833,6 +837,7 @@ class PageProgress:
             ],
             "lost": [[list(path), _tile_json(tile)] for path, tile in self.lost],
             "reads": self.reads,
+            "stalled": None if self.stalled is None else list(self.stalled),
         }
 
     @staticmethod
@@ -852,6 +857,8 @@ class PageProgress:
                 ),
                 lost=tuple((_path(path), _tile(tile)) for path, tile in value["lost"]),
                 reads=_int(value["reads"], 0),
+                # Absent in a row written before the journal (no region stalled).
+                stalled=None if value.get("stalled") is None else _path(value["stalled"]),
             )
         except (KeyError, TypeError) as error:
             raise ValueError("progress") from error

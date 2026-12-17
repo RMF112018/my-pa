@@ -635,3 +635,56 @@ def test_metadata_of_another_object_is_never_adopted(registry: contract.Registry
     assert refused.value.code in (ContractFailure.OBJECT_MISMATCH, ContractFailure.METADATA_INVALID)
     with pytest.raises(ContractError):
         w.adopt_metadata(registry, built, b"not metadata\n")
+
+
+# --- WP-PDI-21: new bytes under the same source version ----------------------------------
+
+
+def test_a_candidate_conflicts_exactly_when_the_admission_would_refuse_it() -> None:
+    """The writer's pre-build check is the admission's `source_version_conflict` rule.
+
+    Stored objects of other bytes at the same drive, item and eTag conflict; an
+    earlier candidate of the same generation does too; the same bytes, or the
+    same item at another eTag, never do.
+    """
+    from my_pa.application.project_document_content_writer import (
+        _identity,
+        _same_version_conflict,
+    )
+    from my_pa.domain.project_documents.content import ObjectIdentity
+
+    other = "9" * 64
+
+    def candidate(etag: str = "e", sha: str = SHA) -> w.Candidate:
+        return w.Candidate(
+            "Precon",
+            "d1",
+            "wb",
+            etag,
+            None,
+            sha,
+            "verified",
+            etag,
+            sha,
+            T0,
+            "xlsx",
+            "pdi-xlsx-v1",
+            None,
+            "complete_for_profile",
+            1,
+            1,
+            (),
+            False,
+            1,
+            "none",
+        )
+
+    same = ObjectIdentity("d1", "wb", "e")
+    assert _identity(candidate()) == same
+    assert _same_version_conflict(candidate(), {same: {other}}, {})
+    assert _same_version_conflict(candidate(), {same: {SHA, other}}, {})
+    assert not _same_version_conflict(candidate(), {same: {SHA}}, {})
+    assert not _same_version_conflict(candidate(), {}, {})
+    assert not _same_version_conflict(candidate(etag="e2"), {same: {other}}, {})
+    assert _same_version_conflict(candidate(), {}, {same: other})
+    assert not _same_version_conflict(candidate(), {}, {same: SHA})

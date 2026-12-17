@@ -104,7 +104,13 @@ def test_embed_batches_normalises_and_reports_truncation(runtime: tuple[_Runtime
     assert result.vectors == ((0.6, 0.8), (0.6, 0.8))
     [(path, body)] = state.requests
     assert path == "/api/embed"
-    assert body == {"model": "embedder:test", "input": ["short", "much "], "truncate": True}
+    # WP-PDI-20e corrective 2: the token context is asked for explicitly.
+    assert body == {
+        "model": "embedder:test",
+        "input": ["short", "much "],
+        "truncate": True,
+        "options": {"num_ctx": 8192},
+    }
 
 
 @pytest.mark.parametrize(

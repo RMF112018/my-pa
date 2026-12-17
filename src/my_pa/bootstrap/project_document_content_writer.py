@@ -119,6 +119,7 @@ def content_writer_settings(settings: Settings) -> ContentWriterSettings:
         max_unit_bytes=admission.max_unit_bytes,
         max_generations=admission.content.generations_per_pass,
         max_delta_rows=admission.content.max_delta_rows,
+        content_limits=admission.content,
     )
 
 

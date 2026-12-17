@@ -65,6 +65,8 @@ Only `current_content` and `current_path_fallback` enrichment rows reach
 | `MY_PA_PDI_ADMISSION_MAX_UNITS` | `20` | (project, kind) units per pass |
 | `MY_PA_PDI_ADMISSION_MAX_ARTIFACT_BYTES` | `134217728` | the largest single artifact read |
 | `MY_PA_PDI_ADMISSION_MAX_UNIT_BYTES` | `536870912` | bytes one unit reads per pass (1 MiB..8 GiB); a CONTENT chain over it is admitted as its oldest prefix that fits |
+| `MY_PA_PDI_ADMISSION_MAX_PASSAGE_ROWS` | `1000000` | passages one CONTENT object may hold (1..1000000, the table ceiling); the writer refuses a larger object before building it (`item_failed_contract_content_too_large`) |
+| `MY_PA_PDI_ADMISSION_MAX_DECOMPRESSED_BYTES` | `536870912` | bytes one object's passages may decompress to (1 MiB..1 GiB). Admission parses an object streamed but holds its passages, about 1.3x this, with the rest of its unit inside the cycle scheduler's 3 GiB; at the default artifact cap a real document compresses about 4x, so 512 MiB is the most a 128 MiB artifact carries. The writer refuses past it as above |
 | `MY_PA_PDI_ADMISSION_MAX_CHAIN_DEPTH` | `1024` | unadmitted CONTENT generations one chain walk resolves (1..100000) |
 | `MY_PA_PDI_ADMISSION_CONTENT_GENERATIONS_PER_PASS` | `16` | CONTENT generations one pass admits (1..1000); a longer pending chain converges over several passes (`content_advanced`) |
 
@@ -590,12 +592,13 @@ size, compression ratio), `xml_dtd_refused`, `content_type_mismatch`,
 | `MY_PA_PDI_EXTRACTION_MAX_PAGES` | `2000` | PDF pages per pass |
 | `MY_PA_PDI_EXTRACTION_MAX_OCR_PAGES` | `100` | OCR pages per pass |
 | `MY_PA_PDI_EXTRACTION_MAX_SECONDS` | `120` | Wall clock; no file starts after it (one file may overrun to its own caps) |
-| `MY_PA_PDI_EXTRACTION_MAX_FILE_BYTES` | `268435456` | Larger files are `deferred` `exceeds_file_byte_limit` |
-| `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_PAGES` | `2000` | Per document (clamped to the pass cap); the rest is a `page_limit` gap |
+| `MY_PA_PDI_EXTRACTION_MAX_FILE_BYTES` | `268435456` | Larger files are `deferred` `exceeds_file_byte_limit` (documents of units; PDF and image files use the paged limit) |
+| `MY_PA_PDI_EXTRACTION_PAGED_MAX_FILE_BYTES` | `4294967296` | WP-PDI-20e corrective 1: the largest PDF or image read (a pass reads only a window of its pages); larger ones are `deferred` `exceeds_file_byte_limit`. One over `MAX_BYTES` is read alone, by a pass that has read nothing else yet |
+| `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_PAGES` | `2000` | Pages of one document read in one pass (clamped to the pass cap); WP-PDI-20e: pacing, the rest is `pending` and read by later passes, never a gap |
 | `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_OCR_PAGES` | `50` | OCR units per document per pass (one unit per tile), clamped to `MAX_OCR_PAGES` and to a resumable document's share of a whole pass (`ceil(RESUMABLE_OCR_SHARE x MAX_OCR_PAGES)`); a resumable document's other pages wait for a later pass, and a single page whose tiles cost more than the clamped cap is charged that cap and read (WP-PDI-20d corrective: never an `ocr_tile_limit` gap) |
-| `MY_PA_PDI_EXTRACTION_MAX_PASSAGES` | `5000` | Passages per document |
+| `MY_PA_PDI_EXTRACTION_MAX_PASSAGES` | `5000` | Units of one document read in one pass (WP-PDI-20e: pacing; every unit is staged in the end) |
 | `MY_PA_PDI_EXTRACTION_MAX_PASSAGE_CHARS` | `20000` | 100..20000 (the CONTENT contract's limit) |
-| `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_CHARS` | `2000000` | Characters per document; beyond it `partial` `document_limit` |
+| `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_CHARS` | `2000000` | Characters of one document read in one pass (WP-PDI-20e: pacing, never a cut) |
 | `MY_PA_PDI_EXTRACTION_OCR_TIMEOUT_SECONDS` | `60` | Per OCR page, command-line engine only (the library engine is progress-monitored) |
 | `MY_PA_PDI_EXTRACTION_OCR_STALL_SECONDS` | `120` | WP-PDI-20d B: a library recognition is stopped (split, retried) only after this long without progress; a child whose heartbeats stop for this plus 30 s is stopped and its page resumed from its journal; must exceed `OCR_TIMEOUT_SECONDS` + 2 |
 | `MY_PA_PDI_EXTRACTION_OCR_CEILING_SECONDS` | `1800` | WP-PDI-20d B: the most one library recognition may take however it advances; the child's absolute ceiling is `DOCUMENT_SECONDS` plus this, and every lease covers it; `0` keeps the command line |
@@ -887,6 +890,111 @@ is settled, and only for the page or region it affects.
     settled `page_render_failed`.
   - The whole-document reads (no window: not the pass, which always reads in
     windows) still settle these as before.
+- WP-PDI-20e (maximal capture; revision `7e3c5a91d2f4`): a cap, truncation or
+  limit only paces work across passes; it never cuts content.
+  - **Caps pace.** `MAX_DOCUMENT_PAGES`, `MAX_PASSAGES` and
+    `MAX_DOCUMENT_CHARS` bound what one pass reads of one document. The rest
+    is `pages N-M: pending` (paged) or `units N+: pending` (documents of
+    units), reason `pages_pending`, due at the next pass; what is read is
+    staged at once, and the final staged result holds everything. Staging
+    never truncates. Counts: `documents_paced`, `pages_pending_paced`,
+    `units_paced`.
+  - **Documents of units** (`docx`, `xlsx`, `pptx`, `text`, `eml`) are read
+    in unit windows and checkpointed by unit ordinals in the checkpoints table
+    (the revision widens its CHECK; a window's `inspected` is its own units).
+    Each window parses the document from the start and skips the units
+    already read, beating the child's heartbeat as it goes (every chunk of a
+    part, every 4096 lines, every unit offered), so a long parse is never
+    taken for a stall. A unit over 16 Mi characters is kept as consecutive
+    units, `(part N)`, never cut. The unit profile names each extractor's
+    segmentation version: a change to how units are numbered invalidates the
+    old unit checkpoints (`checkpoints_invalidated`).
+  - **Staged at restage points only** (corrective 1): a document of units is
+    staged on its first window, every 10 windows (`unit_restaged`) and when
+    it completes; between those points a pass only checkpoints its window and
+    keeps the earlier passages (`unit_restage_deferred`). Staging streams the
+    stored checkpoints back one at a time (`unit_stage_batches`), so a pass
+    never holds the whole document. `units N+: pending` counts as one
+    pending item in `pending_pages`, and the CONTENT writer throttles such a
+    document like a paged one, by the units it holds.
+  - **Paged documents staged the same way** (corrective 2): a PDF or image
+    resumes from its checkpoints' metadata only (no settled page's text is
+    read), and is staged on its first pass, once 10 attempts have passed
+    since the attempt that last staged it, and when it completes
+    (`paged_restaged`, `paged_restage_deferred`). A paged pass reads many
+    windows, so its cadence counts attempts, not windows (corrective 3: from
+    the last staging, so deferrals between passes delay a restage, never
+    skip it). The staging
+    streams the stored checkpoints one at a time, with each held page's
+    placeholder in page order. Measured on a synthetic 5000-page text-layer
+    PDF: the parent's Python peak stays about 8 MiB at every restage
+    (before: it grew with the document, to 16 MiB at 5000 pages).
+  - **Progress between restage points** (corrective 2): a pass that is not a
+    restage point still records its gaps and `inspected_units`/`total_units`
+    on the job (the staged passages are kept), so `pages N-M: pending` and
+    `units N+: pending` move on every pass.
+  - **Chain changed** (corrective 2): when a stored checkpoint is dropped or
+    replaced while a staging streams it (a concurrent writer), the staging
+    rolls back and the job is `deferred` `chain_changed`, due at the next pass
+    and never counted toward `MAX_FAILURES` (`chain_changed`).
+  - **Source copied once per job** (corrective 2): the source is copied to
+    the scratch on the job's first pass and reused on later ones
+    (`scratch_copied`, `scratch_reused`). The copy is named by opaque job and
+    version tokens, never by path. It is kept only if it hashed to the job's
+    digest. It is removed when the job settles, when its source changes (a new
+    version), when another document needs the room (oldest first), or after
+    24 hours untouched. The 256 MiB headroom check counts a job's own kept
+    copy as already in place. Corrective 3: also when the job fails on its
+    last counted failure (`retries_exhausted`) or loses its claim, and each
+    pass sweeps the principal's copies whose job is settled, failed, no
+    longer observed or over the file limit (`scratch_kept_swept`). A record
+    beside each copy (`.meta`: digest, size, mtime, inode) lets a pass trust
+    an unchanged copy; a changed one is hashed again and copied anew unless
+    it is still the job's bytes.
+  - **Scratch in memory** (corrective 3): when the scratch directory is on
+    `tmpfs`/`ramfs` (from `/proc/self/mountinfo`), files larger than the
+    file system less 256 MiB, or than half the container's cgroup memory,
+    wait `deferred` `exceeds_file_byte_limit`; each pass logs the WARNING
+    `pdi_scratch_on_tmpfs` and counts it. Set
+    `MY_PA_PDI_EXTRACTION_SCRATCH_DIR` to a disk-backed volume to lift it.
+  - **Fair share.** A document that already holds content takes at most the
+    resumable share (`MY_PA_PDI_EXTRACTION_RESUMABLE_OCR_SHARE`) of the pass's
+    pages left, as for OCR. Documents with no content are scheduled first.
+  - **Reopened once:** a `partial` job a cap cut before (reason `page_limit` or
+    `document_limit`, a `pages N: page_limit` gap, or the staging's
+    `document_limit: ...` gap) is read on to the end.
+  - **Archive bounds** (entries, bytes, part size, compression ratio, shared
+    strings) are `deferred` `archive_limits_exceeded`: retried with backoff,
+    never counted and never `failed`. Corrective 1: such a package is first
+    retried once in an elevated child with the bounds 8 times larger and a
+    compression ratio of 1000 (`archive_elevated_retry`); still past them it
+    is held `deferred` with the gap `archive: archive_limits_exceeded`
+    (`archive_held`). Jobs that failed on them before are reopened (claimed as
+    `deferred`).
+  - **Scratch headroom** (corrective 1): a document is read only when the
+    scratch file system has its size plus 256 MiB free; otherwise it is
+    `deferred` `scratch_headroom` (`deferred_scratch_headroom`) and retried
+    after 15 minutes.
+  - **Content objects** over the consumer's bounds (rows or decompressed
+    bytes) are never published short: the item fails
+    `contract_content_too_large` (`item_failed_contract_content_too_large`,
+    and `failed:contract_content_too_large` in the writer's `items` status).
+    Corrective 2: the bounds are the admission's settings
+    (`MY_PA_PDI_ADMISSION_MAX_PASSAGE_ROWS`, `..._MAX_DECOMPRESSED_BYTES`).
+    The writer refuses from the staged counts before it reads the text, and
+    again, exactly, as it encodes. Admission parses an object streamed. On a
+    synthetic 100 MiB document the writer's peak is about 300 MiB (its staged
+    text about 110 MiB plus the build and its own check about 195 MiB), and
+    admission parses the object in about 130 MiB plus the artifact. A
+    document past 1,000,000 passages cannot be published: that needs a
+    multi-part object, which is not built.
+  - **Other bounds:** the TIFF page count has no cap. A page recognised below
+    full resolution carries the method `ocr_tesseract@NNdpi` (PDF) or
+    `ocr_tesseract@NNpct` (image; `page_ocr_reduced_dpi`,
+    `page_ocr_reduced_scale`). An image over an elevated render cap above 0
+    is held again (`image_over_budget_elevated_held`), never settled.
+  - **Downgrade** of `7e3c5a91d2f4` refuses (`restrict_violation`) while any
+    unit checkpoint exists. It never discards read progress.
 - Watch after a deploy: `ocr_child_extraction_timeout`,
   `ocr_child_resource_limit`, `ocr_interrupted`, `ocr_region_held`,
   `work_stalled`, `page_render_failed_strike`, `page_render_failed_settled`,
@@ -897,7 +1005,10 @@ is settled, and only for the page or region it affects.
   `pdf_open_elevated_retry`, `held_memory_elevated_retry`,
   `image_over_budget_held`, `image_over_budget_elevated_settled`,
   `page_plan_reduced_scale`, `page_plan_held`, `image_plan_held`, `held_plan`,
-  and `held_memory_pages` in `status`.
+  `unit_restage_deferred`, `archive_elevated_retry`, `archive_held`,
+  `deferred_scratch_headroom`, `paged_restage_deferred`, `chain_changed`,
+  `scratch_reused`, `scratch_kept_swept`, `pdi_scratch_on_tmpfs`, `texts_token_truncated` (the embedding sweep), and
+  `held_memory_pages` in `status`.
 `status` (extraction and CONTENT writer alike) reports `resumable_documents`
 (per extracted document: every job not `failed` or `unsupported` holding
 checkpoints of its current source (and, for the extraction status, profile),

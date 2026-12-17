@@ -107,6 +107,7 @@ def extraction_settings(settings: Settings) -> ExtractionSettings:
         max_ocr_pages=settings.pdi_extraction_max_ocr_pages,
         max_seconds=float(settings.pdi_extraction_max_seconds),
         max_file_bytes=settings.pdi_extraction_max_file_bytes,
+        paged_max_file_bytes=settings.pdi_extraction_paged_max_file_bytes,
         checkpoint_pages=settings.pdi_extraction_checkpoint_pages,
         child_ceiling_seconds=child_limits(settings).ceiling,
         resumable_ocr_share=settings.pdi_extraction_resumable_ocr_share,

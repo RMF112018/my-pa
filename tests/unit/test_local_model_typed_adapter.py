@@ -511,7 +511,15 @@ def test_legacy_default_wire_and_envelopes_are_unchanged_without_routed_provider
     assert judge.model == _JUDGE.tag and judge.runtime_version == _RUNTIME
     assert judge.output == {"status": "observed", "ref": "ref:bound"}
     assert fake.requested == [
-        (f"{_ORIGIN}/api/embed", {"model": _EMBEDDER.tag, "input": ["legacy"], "truncate": True}),
+        (
+            f"{_ORIGIN}/api/embed",
+            {
+                "model": _EMBEDDER.tag,
+                "input": ["legacy"],
+                "truncate": True,
+                "options": {"num_ctx": 8192},  # WP-PDI-20e corrective 2
+            },
+        ),
         (
             f"{_ORIGIN}/api/chat",
             {

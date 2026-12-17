@@ -46,7 +46,7 @@ active head, refusing a fork, a cycle or an unbounded walk.
 from __future__ import annotations
 
 import zlib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -94,6 +94,8 @@ __all__ = [
     "classification",
     "delta_rows",
     "gunzip_bounded",
+    "gunzip_lines",
+    "gzip_rows",
     "metadata",
     "passages",
     "passages_from_jsonl",
@@ -276,16 +278,24 @@ def _jsonl(data: bytes, code: ContractFailure, max_rows: int) -> list[object]:
     if lines and lines[-1] == b"":
         lines.pop()
     _require(len(lines) <= min(max_rows, MAX_ROWS_PER_TABLE), ContractFailure.CONTENT_TOO_LARGE)
-    records: list[object] = []
+    return [_jsonl_record(line, code) for line in lines]
+
+
+def _jsonl_record(line: bytes, code: ContractFailure) -> object:
+    _require(bool(line.strip()), code)
+    try:
+        line.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ContractError(code) from None
+    _require(not line.startswith(b"\xef\xbb\xbf"), code)
+    return load_json(line, failure=code)
+
+
+def _jsonl_stream(lines: Iterable[bytes], code: ContractFailure) -> Iterator[object]:
+    """`_jsonl`'s records over lines produced one at a time (WP-PDI-20e corrective 2);
+    the caller has bounded the rows already (`gzip_rows`)."""
     for line in lines:
-        _require(bool(line.strip()), code)
-        try:
-            line.decode("utf-8")
-        except UnicodeDecodeError:
-            raise ContractError(code) from None
-        _require(not line.startswith(b"\xef\xbb\xbf"), code)
-        records.append(load_json(line, failure=code))
-    return records
+        yield _jsonl_record(line, code)
 
 
 # --- limits --------------------------------------------------------------------------
@@ -295,10 +305,12 @@ def _jsonl(data: bytes, code: ContractFailure, max_rows: int) -> list[object]:
 class ContentLimits:
     """Explicit bounds on one CONTENT publication (all refusals are closed codes)."""
 
-    #: The most bytes one `passages.jsonl.gz` may decompress to.
-    max_decompressed_bytes: int = 64 * 1024 * 1024
-    #: The most passages one object may hold.
-    max_passage_rows: int = 50_000
+    #: The most bytes one `passages.jsonl.gz` may decompress to (WP-PDI-20e
+    #: corrective 2: was 64 MiB; `MY_PA_PDI_ADMISSION_MAX_DECOMPRESSED_BYTES`).
+    max_decompressed_bytes: int = 512 * 1024 * 1024
+    #: The most passages one object may hold (corrective 2: was 50,000; the
+    #: table ceiling, `MY_PA_PDI_ADMISSION_MAX_PASSAGE_ROWS`).
+    max_passage_rows: int = MAX_ROWS_PER_TABLE
     #: Decompressed size may exceed `max_ratio` x compressed size only below the floor.
     max_ratio: int = 100
     ratio_floor_bytes: int = 1024 * 1024
@@ -343,6 +355,64 @@ def gunzip_bounded(data: bytes, limits: ContentLimits) -> bytes:
         raise ContractError(ContractFailure.GZIP_INVALID) from None
     _require(not stream.unused_data, ContractFailure.GZIP_INVALID)
     return b"".join(out)
+
+
+def _gunzip_chunks(data: bytes, limits: ContentLimits) -> Iterator[bytes]:
+    """`gunzip_bounded`'s checks, its output produced a bounded chunk at a time."""
+    _require(len(data) >= 18 and data[:3] == b"\x1f\x8b\x08", ContractFailure.GZIP_INVALID)
+    _require(data[4:8] == b"\x00\x00\x00\x00", ContractFailure.GZIP_INVALID)
+    ceiling = min(
+        limits.max_decompressed_bytes,
+        max(limits.ratio_floor_bytes, limits.max_ratio * len(data)),
+    )
+    stream = zlib.decompressobj(wbits=31)
+    pending = data
+    total = 0
+    try:
+        while True:
+            chunk = stream.decompress(pending, _CHUNK)
+            total += len(chunk)
+            _require(total <= ceiling, ContractFailure.CONTENT_TOO_LARGE)
+            pending = stream.unconsumed_tail
+            if chunk:
+                yield chunk
+            if stream.eof:
+                break
+            _require(bool(pending) or bool(chunk), ContractFailure.GZIP_INVALID)
+    except zlib.error:
+        raise ContractError(ContractFailure.GZIP_INVALID) from None
+    _require(not stream.unused_data, ContractFailure.GZIP_INVALID)
+
+
+def gzip_rows(data: bytes, limits: ContentLimits) -> int:
+    """The JSONL rows of a gzip stream, checked whole as `gunzip_bounded` checks it.
+
+    WP-PDI-20e corrective 2: one pass that holds a chunk at a time, so a stream
+    is judged (`gzip_invalid`, `content_too_large`) before any row is parsed,
+    exactly as when it was decompressed whole.
+    """
+    rows = 0
+    last = b"\n"
+    for chunk in _gunzip_chunks(data, limits):
+        rows += chunk.count(b"\n")
+        last = chunk[-1:]
+    return rows + (last != b"\n")
+
+
+def gunzip_lines(data: bytes, limits: ContentLimits) -> Iterator[bytes]:
+    """`gunzip_bounded`'s output as its JSONL lines, produced a chunk at a time.
+
+    Only the line being completed is buffered, never the whole document. An
+    empty final line (a trailing newline) is dropped, as `_jsonl` does; a blank
+    line in the middle is yielded (and refused there).
+    """
+    partial = b""
+    for chunk in _gunzip_chunks(data, limits):
+        lines = (partial + chunk).split(b"\n")
+        partial = lines.pop()
+        yield from lines
+    if partial:
+        yield partial
 
 
 # --- delta ---------------------------------------------------------------------------
@@ -590,8 +660,17 @@ class Passage:
 
 
 def passages(data: bytes, meta: ContentMetadata, limits: ContentLimits) -> tuple[Passage, ...]:
-    """Decompress (bounded) and validate one object's passages against its metadata."""
-    return passages_from_jsonl(gunzip_bounded(data, limits), meta, limits)
+    """Decompress (bounded) and validate one object's passages against its metadata.
+
+    WP-PDI-20e corrective 2: streamed (`gunzip_lines`), so the decompressed
+    document is never held whole beside the passages parsed from it.
+    """
+    rows = gzip_rows(data, limits)
+    _require(
+        rows <= min(limits.max_passage_rows, MAX_ROWS_PER_TABLE), ContractFailure.CONTENT_TOO_LARGE
+    )
+    code = ContractFailure.PASSAGE_INVALID
+    return _passages(_jsonl_stream(gunzip_lines(data, limits), code), meta)
 
 
 def passages_from_jsonl(
@@ -599,9 +678,14 @@ def passages_from_jsonl(
 ) -> tuple[Passage, ...]:
     """Validate already (boundedly) decompressed passages JSONL against its metadata."""
     code = ContractFailure.PASSAGE_INVALID
+    return _passages(_jsonl(raw, code, limits.max_passage_rows), meta)
+
+
+def _passages(records: Iterable[object], meta: ContentMetadata) -> tuple[Passage, ...]:
+    code = ContractFailure.PASSAGE_INVALID
     found: list[Passage] = []
     locators: set[str] = set()
-    for number, record in enumerate(_jsonl(raw, code, limits.max_passage_rows), start=1):
+    for number, record in enumerate(records, start=1):
         row = _obj(record, _PASSAGE_KEYS, code)
         _require(
             (row["drive_id"], row["item_id"], row["source_etag"], row["source_sha256"])

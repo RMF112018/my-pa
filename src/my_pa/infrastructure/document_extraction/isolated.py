@@ -76,6 +76,7 @@ import my_pa
 from my_pa.domain.project_documents.extraction import (
     CHILD_MARGIN_SECONDS,
     HELD_MEMORY,
+    MAX_UNIT_CHARS,
     PAGE_CRASHED,
     BudgetWaitError,
     ExtractionLimits,
@@ -239,8 +240,14 @@ def _environment() -> dict[str, str]:
 
 
 def _result_bound(limits: ExtractionLimits) -> int:
-    """The largest result file a well-behaved child can write for these limits."""
-    return limits.max_document_chars * 4 + limits.max_passages * 2048 + 1024 * 1024
+    """The largest result file a well-behaved child can write for these limits.
+
+    A pass keeps its share (`max_passages` units, `max_document_chars`
+    characters) and at most one unit more, of at most `MAX_UNIT_CHARS`
+    (WP-PDI-20e: the share is checked before a unit, never cutting one).
+    """
+    chars = limits.max_document_chars + MAX_UNIT_CHARS
+    return chars * 4 + (limits.max_passages + 1) * 2048 + 1024 * 1024
 
 
 def file_size_limit(limits: ExtractionLimits) -> int:

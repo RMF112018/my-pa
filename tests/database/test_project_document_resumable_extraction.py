@@ -55,6 +55,9 @@ from my_pa.infrastructure.file_workspace.store import FilesystemFileWorkspaceSto
 from my_pa.infrastructure.persistence.project_document_content_writer import (
     SqlProjectDocumentContentWriterStore,
 )
+from my_pa.infrastructure.persistence.project_document_extraction import (
+    SqlProjectDocumentExtractionStore,
+)
 from my_pa.infrastructure.persistence.tables import (
     project_document_extraction_checkpoints,
     project_document_extraction_jobs,
@@ -129,6 +132,15 @@ class RWorld:
             ).all()
         return [(row.first_page, row.last_page) for row in rows]
 
+    def ranges_of(self, extractors: list[str]) -> list[tuple[int, int]]:
+        with self.engine.connect() as connection:
+            rows = connection.execute(
+                select(checkpoints.c.first_page, checkpoints.c.last_page).where(
+                    checkpoints.c.extractor_id.in_(extractors)
+                )
+            ).all()
+        return [(row.first_page, row.last_page) for row in rows]
+
     def widths(self) -> list[int]:
         return [size[0] for size in self.ocr.calls]
 
@@ -137,15 +149,24 @@ class RWorld:
 def rworld(
     migrated_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[RWorld]:
-    mcp = tmp_path / "mcp"
-    work = tmp_path / "work"
-    mcp.mkdir()
-    work.mkdir()
     team: dict[str, tuple[bytes | None, str | None, bytes | None]] = {
         **TEAM,
         "A/report.pdf": (SCANNED, g(21, 1), SCANNED),
         "B/copy.pdf": (SCANNED, g(24, 1), SCANNED),
     }
+    yield _rworld(migrated_engine, tmp_path, monkeypatch, team)
+
+
+def _rworld(
+    migrated_engine: Engine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    team: dict[str, tuple[bytes | None, str | None, bytes | None]],
+) -> RWorld:
+    mcp = tmp_path / "mcp"
+    work = tmp_path / "work"
+    mcp.mkdir()
+    work.mkdir()
     project = SyntheticProject(mcp, _project(migrated_engine))
     mcp_store = _CountingStore(FilesystemFileWorkspaceStore(mcp, disk_reserve_bytes=0))
     work_store = _CountingStore(FilesystemFileWorkspaceStore(work, disk_reserve_bytes=0))
@@ -165,7 +186,7 @@ def rworld(
     monkeypatch.setattr(service_module, "time", namespace)
     monkeypatch.setattr(pdf_module, "time", namespace)
     ocr = PageOcr(fake)
-    yield RWorld(world, ProtectedScratch(tmp_path / "scratch"), fake, ocr)
+    return RWorld(world, ProtectedScratch(tmp_path / "scratch"), fake, ocr)
 
 
 def test_passes_resume_from_persisted_checkpoints_and_complete(rworld: RWorld) -> None:
@@ -250,25 +271,91 @@ def test_a_new_version_invalidates_and_new_bytes_prune_checkpoints(rworld: RWorl
     assert rworld.ranges() == []
 
 
-def test_a_window_truncated_mid_way_checkpoints_and_stages_its_settled_pages(
+def test_a_window_paced_mid_way_checkpoints_and_stages_its_settled_pages(
     rworld: RWorld,
 ) -> None:
-    """Two passages at most, four-page windows: page 3 is recognised but not settled.
+    """Two passages a pass, four-page windows (WP-PDI-20e): pages 3-7 are pending.
 
-    The checkpoint's OCR pages stay within its range (the table's CHECK), and the
-    truncated document is staged `partial` `document_limit` at once.
+    The checkpoint's OCR pages stay within its range (the table's CHECK); what is
+    read is staged at once and the rest is read by the next passes, never cut.
     """
-    counts = rworld.run(
-        max_seconds=100.0,
-        checkpoint_pages=4,
-        limits=dc_replace(ExtractionLimits(), max_passages=2),
-    )
+    paced: dict[str, Any] = {
+        "max_seconds": 100.0,
+        "checkpoint_pages": 4,
+        "limits": dc_replace(ExtractionLimits(), max_passages=2),
+    }
+    counts = rworld.run(**paced)
     assert counts.get("extractor_raised") is None, counts
+    assert counts["pages_pending_paced"] >= 5
     job = rworld.job()
-    assert (job.status, job.reason, job.failures) == ("partial", "document_limit", 0)
+    assert (job.status, job.reason, job.failures) == ("partial", "pages_pending", 0)
     assert (job.passages, job.inspected_units) == (2, 2)
-    assert list(job.gaps) == ["pages 3-7: document_limit"]
-    assert rworld.ranges() == []  # settled: the staged passages hold them
+    assert list(job.gaps) == ["pages 3-7: pending"]
+    assert (1, 2) in rworld.ranges()
+    for _ in range(6):
+        if rworld.job().status == "staged":
+            break
+        rworld.world.clock.now = rworld.job().next_attempt_at
+        rworld.run(**paced)
+    job = rworld.job()
+    assert (job.status, job.passages, list(job.gaps)) == ("staged", 7, [])
+
+
+def test_a_document_of_units_resumes_from_its_stored_unit_checkpoint(
+    rworld: RWorld,
+) -> None:
+    """WP-PDI-20e: a `docx` checkpoint by unit ordinals is resumed past, then dropped.
+
+    The letter's one unit is stored as a checkpoint (ordinals 1-1) holding a
+    marker text; the next pass skips ordinal 1 (already read) and stages the
+    checkpoint's unit, so the staged text is the checkpoint's, then settles.
+    """
+    rworld.run(max_seconds=100.0)
+    with rworld.engine.begin() as connection:
+        job = connection.execute(select(jobs).where(jobs.c.extractor_id == "docx")).one()
+        connection.execute(
+            update(jobs)
+            .where(jobs.c.extractor_id == "docx")
+            .values(
+                status="partial",
+                reason="pages_pending",
+                next_attempt_at=rworld.world.clock.now,
+            )
+        )
+        connection.execute(
+            checkpoints.insert().values(
+                principal_id=job.principal_id,
+                project_id=job.project_id,
+                sha256=job.sha256,
+                extractor_id="docx",
+                extractor_version=job.extractor_version,
+                first_page=1,
+                last_page=1,
+                total_pages=1,
+                source_drive_id=job.source_drive_id,
+                source_path=job.source_path,
+                source_version=job.source_version,
+                profile=checkpoint_profile(ExtractionLimits(), "docx"),
+                units=[["paragraph 1", "SYNTHETIC CHECKPOINTED UNIT", "docx_paragraphs", None]],
+                inspected=1,
+                ocr_pages=0,
+                gaps=[],
+                truncated=False,
+                created_at=rworld.world.clock.now,
+            )
+        )
+    assert rworld.ranges_of(["docx"]) == [(1, 1)]
+    rworld.run(max_seconds=100.0)
+    with rworld.engine.connect() as connection:
+        after = connection.execute(select(jobs).where(jobs.c.extractor_id == "docx")).one()
+        texts = (
+            connection.execute(select(passages.c.text).where(passages.c.extractor_id == "docx"))
+            .scalars()
+            .all()
+        )
+    assert (after.status, list(after.gaps)) == ("staged", [])
+    assert texts == ["SYNTHETIC CHECKPOINTED UNIT"]
+    assert rworld.ranges_of(["docx"]) == []  # settled: checkpoints dropped
 
 
 def test_only_the_attempt_holding_the_lease_writes_a_checkpoint(rworld: RWorld) -> None:
@@ -807,3 +894,221 @@ def test_pending_pages_skip_legacy_rows_and_count_a_progress_only_job(rworld: RW
             lease_until=held,
         )
     assert _status(rworld) == (1, 7)
+
+
+# --- WP-PDI-20e corrective 1: real unit windows through the table's CHECKs -------------------
+
+#: One unit per line, paragraph or row (`target_passage_chars` 10), three a pass.
+UNIT_PACE: Final = {"limits": ExtractionLimits(max_passages=3, target_passage_chars=10)}
+ROWS: Final = "".join(f"synthetic text row {n:02d}\n" for n in range(1, 13)).encode()
+MAIL: Final = (
+    b"From: synthetic@example.invalid\r\nTo: team@example.invalid\r\n"
+    b"Subject: Synthetic weekly note\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"
+    + b"".join(f"synthetic mail line {n:02d}\r\n".encode() for n in range(1, 10))
+)
+
+
+def _unit_team() -> dict[str, tuple[bytes | None, str | None, bytes | None]]:
+    from tests.unit.test_project_document_extraction import docx, para, xlsx
+
+    long_docx = docx("".join(para(f"synthetic paragraph {n:02d}") for n in range(1, 13)))
+    sheet = xlsx(
+        "".join(
+            f'<row r="{n}"><c r="A{n}" t="inlineStr"><is><t>synthetic cell {n:02d}</t></is>'
+            "</c></row>"
+            for n in range(1, 13)
+        )
+    )
+    return {
+        **TEAM,
+        "A/bid.xlsx": (sheet, g(22, 1), sheet),
+        "B/letter.docx": (long_docx, None, None),
+        "B/rows.txt": (ROWS, None, None),
+        "B/mail.eml": (MAIL, None, None),
+    }
+
+
+@pytest.fixture
+def uworld(
+    migrated_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[RWorld]:
+    yield _rworld(migrated_engine, tmp_path, monkeypatch, _unit_team())
+
+
+UNIT_EXTRACTORS: Final = ("text", "eml", "docx", "xlsx")
+
+
+def _unit_rows(uworld: RWorld) -> dict[str, Any]:
+    with uworld.engine.connect() as connection:
+        rows = connection.execute(select(jobs).where(jobs.c.extractor_id.in_(UNIT_EXTRACTORS)))
+        return {row.extractor_id: row for row in rows}
+
+
+def test_real_unit_windows_are_checkpointed_and_read_to_the_end(uworld: RWorld) -> None:
+    """A real text, e-mail, Word and Excel window each saved through the table's
+    CHECKs (`inspected` within its range), resumed pass after pass to the end."""
+    seen: dict[str, set[tuple[int, int, int]]] = {name: set() for name in UNIT_EXTRACTORS}
+    for _ in range(8):
+        counts = uworld.run(max_seconds=100.0, **UNIT_PACE)
+        assert counts.get("extractor_raised", 0) == 0, counts
+        with uworld.engine.connect() as connection:
+            for row in connection.execute(
+                select(
+                    checkpoints.c.extractor_id,
+                    checkpoints.c.first_page,
+                    checkpoints.c.last_page,
+                    checkpoints.c.inspected,
+                ).where(checkpoints.c.extractor_id.in_(UNIT_EXTRACTORS))
+            ):
+                assert row.inspected == row.last_page - row.first_page + 1
+                seen[row.extractor_id].add((row.first_page, row.last_page, row.inspected))
+        if all(row.status == "staged" for row in _unit_rows(uworld).values()):
+            break
+        uworld.world.clock.tick()
+    rows = _unit_rows(uworld)
+    assert {name: row.status for name, row in rows.items()} == dict.fromkeys(
+        UNIT_EXTRACTORS, "staged"
+    )
+    assert all((1, 3, 3) in found for found in seen.values()), seen
+    assert all(len(found) >= 3 for found in seen.values()), seen
+    assert uworld.ranges_of(list(UNIT_EXTRACTORS)) == []  # settled: dropped
+    with uworld.engine.connect() as connection:
+        texts = {
+            name: "\n".join(
+                connection.execute(
+                    select(passages.c.text)
+                    .where(passages.c.extractor_id == name)
+                    .order_by(passages.c.ordinal)
+                ).scalars()
+            )
+            for name in UNIT_EXTRACTORS
+        }
+    for name, word in (("text", "text row"), ("docx", "paragraph"), ("xlsx", "cell")):
+        assert all(f"synthetic {word} {n:02d}" in texts[name] for n in range(1, 13)), name
+    assert all(f"synthetic mail line {n:02d}" in texts["eml"] for n in range(1, 10))
+    assert "Synthetic weekly note" in texts["eml"]
+
+
+def test_a_long_unit_document_is_restaged_only_at_its_restage_points(uworld: RWorld) -> None:
+    """Twelve windows: staged on the first, the tenth and the last, streamed from
+    the stored checkpoints, never rewritten whole on every pass."""
+    pace = {"limits": ExtractionLimits(max_passages=1, target_passage_chars=10)}
+    staged: list[int] = []
+    inspected: list[int] = []
+    for _ in range(14):
+        uworld.run(max_seconds=100.0, **pace)
+        row = _unit_rows(uworld)["text"]
+        staged.append(row.passages)
+        inspected.append(row.inspected_units)
+        if row.status == "staged":
+            break
+        assert row.reason == "pages_pending"
+        # Corrective 2: a deferred restage records how far it read.
+        assert list(row.gaps) == [f"units {row.inspected_units + 1}+: pending"]
+        uworld.world.clock.tick()
+    assert staged == [1] * 9 + [10, 10, 12]
+    assert inspected == list(range(1, 13))
+    with uworld.engine.connect() as connection:
+        texts = connection.execute(
+            select(passages.c.text).where(passages.c.extractor_id == "text")
+        ).scalars()
+        text = "\n".join(texts)
+    assert all(f"synthetic text row {n:02d}" in text for n in range(1, 13))
+
+
+def test_a_chain_dropped_under_the_staging_rolls_back_and_defers_uncounted(
+    uworld: RWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WP-PDI-20e corrective 2: a checkpoint dropped by another writer while a
+    streamed staging reads it back: the staging's transaction rolls back (the
+    staged passages stand), the job is deferred `chain_changed`, never counted."""
+    pace = {"limits": ExtractionLimits(max_passages=1, target_passage_chars=10)}
+    for _ in range(9):  # to the pass before the tenth window's restage
+        uworld.run(max_seconds=100.0, **pace)
+        uworld.world.clock.tick()
+    before = _unit_rows(uworld)["text"]
+    with uworld.engine.connect() as connection:
+        kept = connection.execute(
+            select(passages.c.text).where(passages.c.sha256 == before.sha256)
+        ).scalars()
+        staged_before = sorted(kept)
+    original = SqlProjectDocumentExtractionStore.checkpoints
+
+    def dropped(self: Any, principal_id: str, key: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        if kwargs.get("limit") is not None and key[1] == before.sha256:
+            with uworld.engine.begin() as connection:  # another writer, committed
+                connection.execute(checkpoints.delete().where(checkpoints.c.sha256 == key[1]))
+        return original(self, principal_id, key, **kwargs)
+
+    monkeypatch.setattr(SqlProjectDocumentExtractionStore, "checkpoints", dropped)
+    counts = uworld.run(max_seconds=100.0, **pace)
+    row = _unit_rows(uworld)["text"]
+    assert counts["chain_changed"] == 1
+    assert (row.status, row.reason, row.failures) == ("deferred", "chain_changed", 0)
+    assert (row.passages, row.staged_attempt) == (before.passages, before.staged_attempt)
+    with uworld.engine.connect() as connection:
+        after = connection.execute(
+            select(passages.c.text).where(passages.c.sha256 == before.sha256)
+        ).scalars()
+        assert sorted(after) == staged_before
+    monkeypatch.setattr(SqlProjectDocumentExtractionStore, "checkpoints", original)
+    for _ in range(14):  # read again from the start, never counted
+        uworld.world.clock.tick()
+        uworld.run(max_seconds=100.0, **pace)
+        if _unit_rows(uworld)["text"].status == "staged":
+            break
+    row = _unit_rows(uworld)["text"]
+    assert (row.status, row.failures, row.passages) == ("staged", 0, 12)
+
+
+def test_an_archive_past_its_bounds_waits_visibly_and_a_failed_one_is_reopened(
+    uworld: RWorld,
+) -> None:
+    bounded = {"limits": ExtractionLimits(max_archive_bytes=16)}
+    uworld.run(max_seconds=100.0, **bounded)
+    row = _unit_rows(uworld)["xlsx"]
+    assert (row.status, row.reason) == ("deferred", "archive_limits_exceeded")
+    assert list(row.gaps) == ["archive: archive_limits_exceeded"]
+    with uworld.engine.begin() as connection:
+        connection.execute(
+            update(jobs)
+            .where(jobs.c.extractor_id == "xlsx")
+            .values(status="failed", reason="archive_limits_exceeded", next_attempt_at=None)
+        )
+    counts = uworld.run(max_seconds=100.0)
+    assert counts.get("archive_elevated_retry", 0) == 0  # within the default bounds now
+    assert _unit_rows(uworld)["xlsx"].status == "staged"
+
+
+def test_a_document_the_scratch_cannot_hold_waits_visibly(
+    uworld: RWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ProtectedScratch, "free_bytes", lambda _self: 0)
+    counts = uworld.run(max_seconds=100.0)
+    assert counts.get("deferred_scratch_headroom", 0) >= 4
+    rows = _unit_rows(uworld)
+    assert {row.reason for row in rows.values()} == {"scratch_headroom"}
+    assert all(row.status == "deferred" for row in rows.values())
+
+
+def test_an_unstaged_result_records_at_most_the_table_s_thousand_gaps(uworld: RWorld) -> None:
+    """A job with nothing staged shows its attempt's gaps, bounded as a staging's
+    (the jobs table admits 1000; the last one says how many more)."""
+    uworld.run(max_seconds=100.0)
+    with uworld.engine.begin() as connection:  # the text job, back to nothing staged
+        job = connection.execute(select(jobs).where(jobs.c.extractor_id == "text")).one()
+        connection.execute(passages.delete().where(passages.c.sha256 == job.sha256))
+        connection.execute(update(jobs).where(jobs.c.sha256 == job.sha256).values(passages=0))
+    key = (job.project_id, job.sha256, job.extractor_id, job.extractor_version)
+    now = uworld.world.clock.now
+    gaps = tuple(f"part {n}: synthetic_gap" for n in range(1, 1502))
+    result = ExtractionResult(JobStatus.DEFERRED, "extraction_timeout", gaps=gaps)
+    outcome = JobOutcome(
+        JobStatus.DEFERRED, "extraction_timeout", now, False, result, None, 0, None, now, now, 0
+    )
+    with extraction_sessions(uworld.engine)() as store:
+        store.finish(PRINCIPAL, key, None, outcome)
+    with uworld.engine.connect() as connection:
+        recorded = connection.execute(select(jobs.c.gaps).where(jobs.c.sha256 == job.sha256))
+        (found,) = recorded.scalars().all()
+    assert len(found) == 1000 and found[-1] == "gaps_truncated: 502 more"

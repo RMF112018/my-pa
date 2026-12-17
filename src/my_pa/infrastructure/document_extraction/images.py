@@ -30,8 +30,10 @@ WP-PDI-20d corrective 5: a limit never settles a page of a window. A page over
 the decode budget (the wrapper's or Pillow's `cost`) is held (`held_memory`)
 and decoded again in an elevated child with the budget lifted (`render_bytes`:
 `MY_PA_PDI_EXTRACTION_ELEVATED_RENDER_MB`, `0` for none, the cgroup bounding
-it); only there, or for a decode error that is not about the budget, is it
-settled `image_undecodable`. A page no OCR plan fits is held (`held_plan`).
+it); only a decode error that is not about the budget is settled
+`image_undecodable` (WP-PDI-20e: a page over an elevated cap set above `0` is
+held again, `image_over_budget_elevated_held`, never settled). A page no OCR
+plan fits is held (`held_plan`).
 Locators: `image` for a single image, `image page N` for a TIFF page.
 """
 
@@ -51,6 +53,8 @@ from my_pa.domain.project_documents.extraction import (
     IMAGE_UNDECODABLE,
     OCR_METHOD,
     OCR_REGION_FAILED,
+    PAGES_PENDING,
+    PENDING,
     ExtractionLimits,
     ExtractionResult,
     JobStatus,
@@ -63,6 +67,7 @@ from my_pa.domain.project_documents.extraction import (
     ocr_plan,
     page_ranges,
     partial_reason,
+    reduced_ocr_method,
 )
 from my_pa.infrastructure.document_extraction import heartbeat
 from my_pa.infrastructure.document_extraction.image_pillow import PillowRefusal, pillow_gray
@@ -87,7 +92,6 @@ from my_pa.infrastructure.document_extraction.tesseract import OcrFailedError
 
 __all__ = ["extract_image", "image_pages", "image_plan", "image_scale"]
 
-MAX_TIFF_PAGES: Final = 2048
 _SOF: Final = frozenset(range(0xC0, 0xD0)) - {0xC4, 0xC8, 0xCC}
 
 
@@ -137,7 +141,10 @@ def _tiff(handle: BinaryIO, order: str) -> list[tuple[int, int]]:
     (offset,) = struct.unpack(f"{order}I", handle.read(4))
     pages: list[tuple[int, int]] = []
     visited: set[int] = set()
-    while offset and len(pages) < MAX_TIFF_PAGES:
+    # Every page (WP-PDI-20e: no page count cap; a TIFF of more pages than a pass
+    # reads is paced in windows). The walk ends at the last directory, and a
+    # directory seen twice (a loop) refuses the file.
+    while offset:
         if offset in visited:
             raise _NotAnImageError
         visited.add(offset)
@@ -417,7 +424,8 @@ def extract_image(
     collector = UnitCollector(limits)
     gaps: list[str] = []
     if granted < len(pages):
-        gaps.append(f"pages {page_ranges(range(granted + 1, len(pages) + 1))}: ocr_page_limit")
+        # WP-PDI-20e: `pending`, never a limit gap (the service reads in windows).
+        gaps.append(f"pages {page_ranges(range(granted + 1, len(pages) + 1))}: {PENDING}")
     undecodable: list[int] = []
     failed: list[int] = []
     late: list[int] = []
@@ -465,11 +473,20 @@ def extract_image(
         gaps.append(f"pages {page_ranges(late)}: pass_deadline")
     if absent:
         gaps.append(f"pages {page_ranges(absent)}: ocr_engine_unavailable")
-    partial = bool(gaps) or collector.truncated
-    retried = "pass_deadline" if late else "ocr_engine_unavailable" if absent else None
+    paced = collector.more or granted < len(pages)
+    partial = bool(gaps) or paced
+    retried = (
+        "pass_deadline"
+        if late
+        else "ocr_engine_unavailable"
+        if absent
+        else PAGES_PENDING
+        if paced
+        else None
+    )
     return ExtractionResult(
         status=JobStatus.PARTIAL if partial else JobStatus.STAGED,
-        reason=retried or partial_reason(gaps, truncated=collector.truncated),
+        reason=retried or partial_reason(gaps),
         retry=retried is not None,
         units=tuple(collector.units),
         total_units=len(pages),
@@ -498,8 +515,8 @@ def _extract_window(
 
     Corrective 5: a page over the normal decode budget, or one no OCR plan fits,
     stops the window as a hold (`held_memory`, `held_plan`), never a gap; in an
-    elevated extraction (`render_bytes` set) a page over even its budget is
-    settled `image_undecodable`.
+    elevated extraction a page over its cap (`render_bytes` > 0) is held too
+    (WP-PDI-20e), and only one over no cap at all (`0`) is `image_undecodable`.
 
     Only settled pages are counted, and a page's recognitions are gated and
     bounded as `pdf._extract_window` describes; a page left unfinished is
@@ -509,7 +526,7 @@ def _extract_window(
     heartbeat.total(total, allowance)
     first = max(1, window[0])
     last = min(window[1], total)
-    collector = UnitCollector(limits)
+    collector = UnitCollector(limits, gate=False)  # pages never cut (WP-PDI-20e)
     undecodable: list[int] = []
     failed: list[int] = []
     done = first - 1
@@ -519,6 +536,8 @@ def _extract_window(
     events: Counter[str] = Counter()
     may_start = recognition_gate(deadline, hard_deadline, limits, lambda: time.monotonic())
     for number in range(first, last + 1):
+        if collector.full:
+            break  # the pass's share is read (WP-PDI-20e): a later pass reads on
         heartbeat.stage(number)
         size = pages[number - 1]
         plan = image_plan(*size, limits)
@@ -562,13 +581,21 @@ def _extract_window(
             stopped = unfinished.reason
             break
         except _OverBudgetError:
-            if render_bytes is not None:
+            if render_bytes == 0:
+                # No cap at all (`NO_RENDER_CAP`, 2**50 bytes): no real image costs
+                # that, so this is what the file claims, not a budget: undecodable.
                 events["image_over_budget_elevated_settled"] += 1
-                undecodable.append(number)  # over even the elevated budget
+                undecodable.append(number)
                 done = number
                 continue
             allowance.refund_ocr_pages(charge)
-            events["image_over_budget_held"] += 1
+            if render_bytes is not None:
+                # Over an operator's elevated cap (`ELEVATED_RENDER_MB` > 0,
+                # WP-PDI-20e): held for memory, never settled; it waits (backoff)
+                # for the cap to be raised.
+                events["image_over_budget_elevated_held"] += 1
+            else:
+                events["image_over_budget_held"] += 1
             stopped, unfinished_page = HELD_MEMORY, resumed or PageProgress(page=number)
             break
         except _UnplannedError:
@@ -587,8 +614,11 @@ def _extract_window(
             done = number
             continue
         locator = f"image page {number}" if kind == "tiff" else "image"
-        if not collector.add(locator, read.page.text, OCR_METHOD, read.page.confidence):
-            break
+        method = OCR_METHOD
+        if plan[0] < 1.0:
+            method = reduced_ocr_method(percent=max(1, math.floor(plan[0] * 100)))
+            events["page_ocr_reduced_scale"] += 1
+        collector.add(locator, read.page.text, method, read.page.confidence)
         if read.lost_pixels:
             failed.append(number)
         recognised += 1
@@ -601,11 +631,11 @@ def _extract_window(
         )
         if numbers
     ]
-    partial = bool(gaps) or collector.truncated or done < last or stopped is not None
-    reason = stopped or ("document_limit" if collector.truncated else None)
+    partial = bool(gaps) or done < last or stopped is not None
+    reason = stopped
     return ExtractionResult(
         status=JobStatus.PARTIAL if partial else JobStatus.STAGED,
-        reason=reason or partial_reason(gaps, truncated=False),
+        reason=reason or partial_reason(gaps),
         units=tuple(collector.units),
         total_units=total,
         inspected_units=recognised,

@@ -127,6 +127,8 @@ class _Model:
         #: Texts the runtime answers with an HTTP error while it stays up.
         self.erroring_texts: set[str] = set()
         self.fresh_probes = 0
+        #: Texts the runtime reports it may have cut to its context (per call).
+        self.token_truncated = 0
 
     def available(self, *, fresh: bool = False) -> bool:
         self.fresh_probes += fresh
@@ -146,6 +148,7 @@ class _Model:
             model=MODEL,
             dims=2,
             truncated=tuple(False for _ in request.texts),
+            token_truncated=self.token_truncated,
         )
 
     def judge(self, request: JudgeRequest) -> JudgeResult:  # pragma: no cover - unused
@@ -171,6 +174,15 @@ def _sweep(
 
 def _tasks(count: int, prefix: str = "t") -> dict[str, tuple[str, str]]:
     return {f"{prefix}{n:04d}": ("1", f"Task text {n}") for n in range(count)}
+
+
+def test_a_runtime_token_cut_is_counted() -> None:
+    """WP-PDI-20e corrective 2: what the runtime may have cut is never silent."""
+    repository = _Repository({SemanticSourceKind.TASK: _tasks(3)})
+    model = _Model()
+    model.token_truncated = 1
+    report = _sweep(repository, model).sweep(PRINCIPAL)
+    assert report.counts["texts_token_truncated"] == model.calls >= 1
 
 
 def test_an_asleep_model_is_a_counted_skip_that_embeds_nothing() -> None:

@@ -91,6 +91,9 @@ def test_the_settings_default_off_at_a_fifteen_minute_poll() -> None:
     assert fields["pdi_admission_max_unit_bytes"].default == 512 * 1024 * 1024
     assert fields["pdi_admission_max_chain_depth"].default == 1024
     assert fields["pdi_admission_content_generations_per_pass"].default == 16
+    # WP-PDI-20e corrective 2: the object bounds are settings, raised.
+    assert fields["pdi_admission_max_passage_rows"].default == 1_000_000
+    assert fields["pdi_admission_max_decompressed_bytes"].default == 512 * 1024 * 1024
 
 
 def test_the_content_bounds_reach_the_admission_service() -> None:
@@ -99,10 +102,22 @@ def test_the_content_bounds_reach_the_admission_service() -> None:
         pdi_admission_max_unit_bytes=2 * 1024 * 1024,
         pdi_admission_max_chain_depth=7,
         pdi_admission_content_generations_per_pass=3,
+        pdi_admission_max_passage_rows=1234,
+        pdi_admission_max_decompressed_bytes=3 * 1024 * 1024,
     )
     built = admission_settings(settings)
     assert built.max_unit_bytes == 2 * 1024 * 1024
     assert (built.content.max_chain_depth, built.content.generations_per_pass) == (7, 3)
+    assert (built.content.max_passage_rows, built.content.max_decompressed_bytes) == (
+        1234,
+        3 * 1024 * 1024,
+    )
+    # The writer refuses by the same bounds before it builds (corrective 2).
+    from my_pa.bootstrap.project_document_content_writer import content_writer_settings
+
+    wide = settings.model_copy(update={"pdi_admission_max_unit_bytes": 512 * 1024 * 1024})
+    assert content_writer_settings(wide).content_limits == admission_settings(wide).content
+    assert content_writer_settings(wide).content_limits.max_passage_rows == 1234
 
 
 @pytest.mark.parametrize(
@@ -114,6 +129,8 @@ def test_the_content_bounds_reach_the_admission_service() -> None:
         {"pdi_admission_max_unit_bytes": 10},
         {"pdi_admission_max_chain_depth": 0},
         {"pdi_admission_content_generations_per_pass": 0},
+        {"pdi_admission_max_passage_rows": 1_000_001},
+        {"pdi_admission_max_decompressed_bytes": 2 * 1024**3},
     ],
 )
 def test_bad_settings_are_refused(values: dict[str, object]) -> None:

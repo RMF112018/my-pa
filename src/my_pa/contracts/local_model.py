@@ -93,6 +93,9 @@ class EmbedResult:
     dims: int
     truncated: tuple[bool, ...]
     runtime_version: str = ""
+    #: The most texts the runtime may have cut to its token context (WP-PDI-20e
+    #: corrective 2; an upper bound from its reported token count, 0 if none).
+    token_truncated: int = 0
 
 
 @dataclass(frozen=True, slots=True)

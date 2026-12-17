@@ -246,8 +246,9 @@ def test_assembly_is_monotonic_and_lists_the_pending_pages() -> None:
     assert [u.locator for u in done.units] == [f"page {n}" for n in range(1, 11)]
     # A range after a hole is not resumed from.
     assert settled_through([_checkpoint(1, 2), _checkpoint(5, 6)]) == 2
+    # WP-PDI-20e: a cap paces; the pages past it are pending, never `page_limit`.
     capped = assemble([_checkpoint(1, 4)], total=10, limits=replace(DEFAULTS, max_document_pages=4))
-    assert capped.gaps == ("pages 5-10: page_limit",) and not capped.retry
+    assert capped.gaps == ("pages 5-10: pending",) and capped.retry
 
 
 def test_the_checkpoint_profile_changes_with_what_the_units_depend_on() -> None:
@@ -472,6 +473,10 @@ def _version(tag: str) -> str:
     return "fv1_" + hashlib.sha256(tag.encode()).hexdigest()
 
 
+class CheckViolationError(Exception):
+    """The fake store refused a row the table's CHECK refuses."""
+
+
 @dataclass
 class MemoryStore:
     """The `ExtractionStore` protocol over dictionaries (one shared state)."""
@@ -482,6 +487,12 @@ class MemoryStore:
         default_factory=dict
     )
     inspected: dict[JobKey, list[int | None]] = field(default_factory=dict)
+    #: Every checkpoint read: `(key, with units, batch limit)` (corrective 1).
+    reads: list[tuple[JobKey, bool, int | None]] = field(default_factory=list)
+    #: The type of each staging written (a streamed one is consumed once).
+    stagings: list[type] = field(default_factory=list)
+    #: The checkpoints vanish for the batched reads of a staging (`chain_changed`).
+    drop_on_batch: str = ""
 
     def recover_leases(self, principal_id: str, now: datetime) -> Counter[str]:
         recovered: Counter[str] = Counter()
@@ -551,6 +562,10 @@ class MemoryStore:
             if row["status"] in ("eligible", "deferred", "partial"):
                 row.update(claimed_from=row["status"], status="queued", lease_until=lease_until)
                 claimed.add(key)
+            elif (row["status"], row["reason"]) == ("failed", "archive_limits_exceeded"):
+                # As the SQL store (corrective 1): reopened as `deferred`.
+                row.update(claimed_from="deferred", status="queued", lease_until=lease_until)
+                claimed.add(key)
         return claimed
 
     def start(
@@ -572,6 +587,13 @@ class MemoryStore:
         self, principal_id: str, key: JobKey, source: Candidate | None, outcome: JobOutcome
     ) -> None:
         row = self.rows[key]
+        # Consumed first, as the SQL store's transaction: a staging that raises
+        # midway (`chain_changed`) changes nothing.
+        staged_passages = (
+            None
+            if outcome.staged is None
+            else [(p.locator, p.text) for p in outcome.staged.passages]
+        )
         row.update(
             status=outcome.status.value,
             reason=outcome.reason,
@@ -585,11 +607,21 @@ class MemoryStore:
         if outcome.failure and row["status"] == "deferred" and row["failures"] >= MAX_FAILURES:
             row.update(status="failed", reason="retries_exhausted", next_attempt_at=None)
         if outcome.staged is not None and outcome.result is not None:
-            row["passages"] = [(p.locator, p.text) for p in outcome.staged.passages]
+            self.stagings.append(type(outcome.staged))
+            row["passages"] = staged_passages
             row["inspected_units"] = outcome.result.inspected_units
             row["gaps"] = list(outcome.staged.gaps)
             row["coverage"] = outcome.staged.coverage
             row["staged_attempt"] = row["attempts"]
+        elif outcome.progress and outcome.result is not None:
+            # As the SQL store (corrective 2): a deferred restage records how far
+            # it read; the staged passages stay.
+            row["inspected_units"] = outcome.result.inspected_units
+            row["total_units"] = outcome.result.total_units
+            row["gaps"] = list(outcome.result.gaps)
+        elif outcome.result is not None and not row.get("passages"):
+            # As the SQL store: a job with nothing staged shows the attempt's gaps.
+            row["gaps"] = list(outcome.result.gaps)
         self.inspected.setdefault(key, []).append(row["inspected_units"])
         if row["status"] in ("failed", "unsupported") and row["reason"] != "retries_exhausted":
             self.saved.pop(key, None)
@@ -609,9 +641,36 @@ class MemoryStore:
         return []
 
     def checkpoints(
-        self, principal_id: str, key: JobKey
+        self,
+        principal_id: str,
+        key: JobKey,
+        *,
+        units: bool = True,
+        after: int = 0,
+        limit: int | None = None,
     ) -> list[tuple[CheckpointSource, PageCheckpoint]]:
-        return [self.saved[key][first] for first in sorted(self.saved.get(key, {}))]
+        # As the SQL store: `units=False` reads no units; `after`/`limit` batch.
+        self.reads.append((key, units, limit))
+        if limit is not None and self.drop_on_batch == "drop":
+            return []  # dropped meanwhile (a concurrent writer, corrective 2)
+        found = [
+            self.saved[key][first] for first in sorted(self.saved.get(key, {})) if first > after
+        ]
+        if limit is not None:
+            found = found[:limit]
+        if limit is not None and self.drop_on_batch == "replace":
+            # Replaced meanwhile by a wider range from the same page (corrective 2).
+            found = [
+                (source, replace(checkpoint, last_page=checkpoint.last_page + 1))
+                for source, checkpoint in found
+            ]
+        if not units:
+            # A progress row keeps its one unit (its regions, corrective 2).
+            found = [
+                (source, checkpoint if is_progress(checkpoint) else replace(checkpoint, units=()))
+                for source, checkpoint in found
+            ]
+        return found
 
     def save_checkpoint(
         self,
@@ -627,6 +686,20 @@ class MemoryStore:
         row = self.rows[key]
         if row["status"] != "extracting" or row["lease_until"] != lease_until:
             return False
+        # The table's CHECKs (`a_pdi_extraction_checkpoint_range_is_ordered`,
+        # `..._lists_are_lists`), enforced here as the database does (WP-PDI-20e
+        # corrective 1): a fake that admits what the table refuses hid a
+        # unit window saved with the extractor's own line count as `inspected`.
+        span = checkpoint.last_page - checkpoint.first_page + 1
+        if not (
+            checkpoint.first_page >= 1
+            and checkpoint.last_page >= checkpoint.first_page
+            and checkpoint.total_pages >= checkpoint.last_page
+            and 0 <= checkpoint.inspected <= span
+            and 0 <= checkpoint.ocr_pages <= span
+            and len(checkpoint.gaps) <= 1000
+        ):
+            raise CheckViolationError("a_pdi_extraction_checkpoint_range_is_ordered")
         self.saved.setdefault(key, {})[checkpoint.first_page] = (source, checkpoint)
         if progressed:
             # As the SQL store: progress resets counted failures, never the lease
@@ -874,8 +947,15 @@ def test_a_resumed_extraction_never_shrinks_the_staged_passages(passes: Passes) 
     row = passes.store.rows[key]
     assert counts["kept_more_complete_passages"] == 1
     assert (row["status"], row["reason"], row["passages"]) == ("partial", "pages_pending", legacy)
-    passes.run(**THREE_PAGES)
+    counts = passes.run(**THREE_PAGES)
+    # WP-PDI-20e corrective 2: a restage between cadence points is deferred, but
+    # how far the attempt read is recorded on the job.
+    assert counts["paged_restage_deferred"] == 1
     assert passes.store.rows[key]["inspected_units"] == 6
+    assert passes.store.rows[key]["gaps"] == ["pages 7: pending"]
+    assert passes.store.rows[key]["passages"] == legacy
+    passes.run(**THREE_PAGES)
+    assert passes.store.rows[key]["inspected_units"] == 7
     assert passes.store.rows[key]["passages"] != legacy
 
 
@@ -948,17 +1028,17 @@ def test_tiles_are_named_by_their_place() -> None:
 # --- review fixes: settled counts, tile timing, kept legacy coverage, contiguity ----------
 
 
-def test_a_window_truncated_by_the_document_limits_counts_only_its_settled_pages(
+def test_a_window_paced_by_the_document_limits_stops_before_its_next_page(
     tmp_path: Path,
 ) -> None:
-    """Page 3 is recognised but refused (two passages at most): not settled, not counted."""
+    """Two passages a pass (WP-PDI-20e): page 3 is not read, never refused or cut."""
     path = tmp_path / "scan.pdf"
     path.write_bytes(scanned_pdf(WIDTHS))
     native = NativeExtractors(ocr=PageOcr(), scratch=ProtectedScratch(tmp_path / "s"))
     limits = replace(DEFAULTS, max_passages=2)
     result = native.extract(path, "pdf", limits, PassAllowance(100, 100), None, (1, 4))
     assert (result.done_through, result.inspected_units, result.ocr_pages) == (2, 2, 2)
-    assert (result.status, result.reason) == (JobStatus.PARTIAL, "document_limit")
+    assert (result.status, result.reason, result.gaps) == (JobStatus.PARTIAL, None, ())
     checkpoint = checkpoint_of_window(result, 1)
     assert checkpoint.ocr_pages <= checkpoint.last_page - checkpoint.first_page + 1
 
@@ -1111,7 +1191,8 @@ def test_a_stale_writer_cannot_add_a_checkpoint(passes: Passes) -> None:
     row = passes.store.rows[key]
     row.update(status="extracting", lease_until=NOW + timedelta(hours=2))
     source, checkpoint = passes.store.checkpoints(PRINCIPAL, key)[0]
-    late = replace(checkpoint, first_page=4, last_page=4)
+    # A one-page range the table admits (`inspected`, `ocr_pages` within it).
+    late = replace(checkpoint, first_page=4, last_page=4, inspected=1, ocr_pages=1)
     assert not passes.store.save_checkpoint(
         PRINCIPAL, key, source, late, NOW, lease_until=NOW + timedelta(hours=1)
     )
@@ -1209,8 +1290,8 @@ def test_status_counts_the_pages_a_kept_legacy_partial_still_extracts(passes: Pa
     assert unsettled_pages(["pages 6-7: pass_deadline", "pages 9: pending"]) == 3
 
 
-def test_an_image_refused_by_the_document_limits_is_not_counted(tmp_path: Path) -> None:
-    """The collector is already full: the image is recognised but not settled."""
+def test_a_pass_reads_at_least_one_page_whatever_its_share(tmp_path: Path) -> None:
+    """WP-PDI-20e: a share of nothing still reads one page, so every pass makes way."""
     path = tmp_path / "scan.png"
     path.write_bytes(gray_png(40, 30))
     ocr = SlowOcr(FakeMonotonic(), 1)
@@ -1218,7 +1299,8 @@ def test_an_image_refused_by_the_document_limits_is_not_counted(tmp_path: Path) 
     native = NativeExtractors(ocr=ocr, scratch=ProtectedScratch(tmp_path / "s"))
     limits = replace(DEFAULTS, max_document_chars=0)
     result = native.extract(path, "image", limits, PassAllowance(10, 10), None, (1, 1))
-    assert (result.done_through, result.inspected_units, result.ocr_pages) == (0, 0, 0)
+    assert (result.done_through, result.inspected_units, result.ocr_pages) == (1, 1, 1)
+    assert result.status is JobStatus.STAGED
 
 
 def test_the_child_is_told_its_ocr_time_bounds(tmp_path: Path) -> None:
@@ -1438,12 +1520,13 @@ def test_the_pending_pages_of_a_resumable_document() -> None:
     # Checkpoints are the truth once held: the pages after the contiguous chain.
     held = ResumableDocument((), ((1, 25), (26, 50), (76, 100)), 120)
     assert pending_of(held) == 70
-    # Pages listed as never extracted (`page_limit`) are not pending.
+    # WP-PDI-20e: pages a cap left (`page_limit`) are read now: pending too.
     capped = ResumableDocument(("pages 101-120: page_limit",), ((1, 50),), 120)
-    assert pending_of(capped) == 50
+    assert pending_of(capped) == 70
+    assert pending_of(ResumableDocument(("pages 101-120: page_limit",))) == 20
     assert resumable_counts([held, capped, ResumableDocument(())]) == {
         "resumable_documents": 3,
-        "pending_pages": 120,
+        "pending_pages": 140,
         "held_memory_pages": 0,
     }
 

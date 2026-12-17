@@ -54,11 +54,18 @@ from collections.abc import Mapping
 from datetime import time
 from enum import StrEnum
 from itertools import pairwise
-from typing import Final, Literal
+from typing import Annotated, Final, Literal
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, PrivateAttr, ValidationError, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    Field,
+    PrivateAttr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 
@@ -367,6 +374,13 @@ PREP_JUDGE_CALLS_PER_HOUR_CAP: Final = 500
 #: slice; it makes no judge calls). Worst case in all: judge 500 + index ~240 +
 #: lessons 40 (defaults) = 780, under the ~800/h the local model is sized for.
 PREP_LESSON_EMBEDS_PER_HOUR_CAP: Final = 60
+
+
+def _runtime_context(value: int) -> int:
+    """The runtime context a vector call asks for: 0 (none sent) or 512..131072."""
+    if 0 < value < 512:
+        raise ValueError("the runtime context is 0 (none sent) or 512..131072")
+    return value
 
 
 class Settings(StrictModel):
@@ -797,6 +811,15 @@ class Settings(StrictModel):
     #: `http://<mac-tailnet-address>:11434`. `http` or `https`, a host, no path,
     #: query or credentials. Required when `local_model_enabled` is on.
     local_model_url: str = Field(default="", repr=False)
+    #: The token context every embedding call asks for, env
+    #: `MY_PA_LOCAL_MODEL_EMBED_NUM_CTX` (WP-PDI-20e corrective 2), 512..131072,
+    #: default 8192: a dense 2000-character chunk is never cut by the runtime's
+    #: smaller default context. Every embedding caller of the model sends the
+    #: same value (a different one per caller would reload the runner); 0 sends
+    #: none, the payload as it was before (corrective 3).
+    local_model_embed_num_ctx: Annotated[int, AfterValidator(_runtime_context)] = Field(
+        default=8192, ge=0, le=131_072
+    )
     #: The vector model's name in the runtime, env `MY_PA_LOCAL_MODEL_EMBED_MODEL`.
     #: Stored on every indexed chunk; changing it indexes everything again under
     #: the new name, and every pass deletes the rows of any other name (`nearest`
@@ -1213,6 +1236,17 @@ class Settings(StrictModel):
     #: `MY_PA_PDI_ADMISSION_MAX_CHAIN_DEPTH`: the most unadmitted CONTENT
     #: generations one chain walk resolves (envelopes only).
     pdi_admission_max_chain_depth: int = Field(default=1024, ge=1, le=100_000)
+    #: `MY_PA_PDI_ADMISSION_MAX_PASSAGE_ROWS` (WP-PDI-20e corrective 2): the most
+    #: passages one CONTENT object may hold, up to the table ceiling (1,000,000).
+    #: The writer refuses a larger object before building it.
+    pdi_admission_max_passage_rows: int = Field(default=1_000_000, ge=1, le=1_000_000)
+    #: `MY_PA_PDI_ADMISSION_MAX_DECOMPRESSED_BYTES` (corrective 2): the most bytes
+    #: one object's passages decompress to. Admission parses an object streamed
+    #: but holds its passages (about 1.3x this) with the rest of its unit, inside
+    #: the cycle scheduler's 3 GiB: 512 MiB by default, 1 GiB at most.
+    pdi_admission_max_decompressed_bytes: int = Field(
+        default=512 * 1024 * 1024, ge=1024 * 1024, le=1024 * 1024 * 1024
+    )
     #: `MY_PA_PDI_ADMISSION_CONTENT_GENERATIONS_PER_PASS`: the most CONTENT
     #: generations one pass admits (the oldest pending prefix).
     pdi_admission_content_generations_per_pass: int = Field(default=16, ge=1, le=1000)
@@ -1258,15 +1292,25 @@ class Settings(StrictModel):
     pdi_extraction_max_seconds: int = Field(default=120, ge=5, le=3600)
     #: `MY_PA_PDI_EXTRACTION_MAX_FILE_BYTES`: a larger file waits (`exceeds_file_byte_limit`).
     pdi_extraction_max_file_bytes: int = Field(default=256 * 1024**2, ge=1024 * 1024, le=1024**4)
-    #: `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_PAGES`: pages read per PDF (the rest are a gap).
+    #: `MY_PA_PDI_EXTRACTION_PAGED_MAX_FILE_BYTES`: the largest PDF or image read
+    #: (WP-PDI-20e corrective 1; a pass reads a window of its pages, so the file
+    #: size never sizes the work); a larger one waits (`exceeds_file_byte_limit`).
+    pdi_extraction_paged_max_file_bytes: int = Field(
+        default=4 * 1024**3, ge=1024 * 1024, le=1024**4
+    )
+    #: `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_PAGES`: pages of one paged document read in
+    #: one pass (WP-PDI-20e: pacing; the rest are `pending`, read by later passes).
     pdi_extraction_max_document_pages: int = Field(default=2000, ge=1, le=1_000_000)
-    #: `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_OCR_PAGES`: pages OCR'd per document.
+    #: `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_OCR_PAGES`: OCR units one document spends in
+    #: one pass (pacing since WP-PDI-20d).
     pdi_extraction_max_document_ocr_pages: int = Field(default=50, ge=0, le=100_000)
-    #: `MY_PA_PDI_EXTRACTION_MAX_PASSAGES`: staged passages per document.
+    #: `MY_PA_PDI_EXTRACTION_MAX_PASSAGES`: units of one document read in one pass
+    #: (WP-PDI-20e: pacing, never a cut; every unit is staged in the end).
     pdi_extraction_max_passages: int = Field(default=5000, ge=1, le=1_000_000)
     #: `MY_PA_PDI_EXTRACTION_MAX_PASSAGE_CHARS`: characters per passage (longer units split).
     pdi_extraction_max_passage_chars: int = Field(default=20_000, ge=100, le=20_000)
-    #: `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_CHARS`: staged characters per document.
+    #: `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_CHARS`: characters of one document read in
+    #: one pass (WP-PDI-20e: pacing, never a cut).
     pdi_extraction_max_document_chars: int = Field(default=2_000_000, ge=1000, le=100_000_000)
     #: `MY_PA_PDI_EXTRACTION_OCR_TIMEOUT_SECONDS`: one page's OCR process timeout.
     pdi_extraction_ocr_timeout_seconds: int = Field(default=60, ge=5, le=600)

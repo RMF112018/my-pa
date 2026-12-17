@@ -20,7 +20,6 @@ import pytest
 from my_pa.domain.project_documents.extraction import (
     HELD_MEMORY,
     HELD_PLAN,
-    IMAGE_UNDECODABLE,
     ExtractionLimits,
     ExtractionResult,
     JobStatus,
@@ -179,10 +178,11 @@ def test_an_image_over_the_budget_is_held_and_decoded_with_it_lifted(
     assert ("image_over_budget_held", 1) in held.ocr_events
     lifted = _window(path, tmp_path, 0)  # elevated, no cap
     assert (lifted.status, lifted.gaps) == (JobStatus.STAGED, ())
-    # Over even an elevated cap: settled, and only there.
+    # Over even an elevated cap above 0 (WP-PDI-20e): held again, never settled.
     capped = _window(path, tmp_path, 1)
-    assert capped.gaps == (f"pages 1: {IMAGE_UNDECODABLE}",)
-    assert ("image_over_budget_elevated_settled", 1) in capped.ocr_events
+    assert (capped.reason, capped.gaps, capped.done_through) == (HELD_MEMORY, (), 0)
+    assert capped.progress == PageProgress(page=1) and capped.retry
+    assert ("image_over_budget_elevated_held", 1) in capped.ocr_events
 
 
 def test_an_elevated_extraction_carries_the_lifted_budget(
@@ -199,8 +199,8 @@ def test_an_elevated_extraction_carries_the_lifted_budget(
     capped = NativeExtractors(
         ocr=GrayOcr(), scratch=ProtectedScratch(tmp_path / "s"), elevated_render_bytes=1
     )
-    settled = capped.extract(path, "image", TILED, allowance, None, (1, 1), elevated=True)
-    assert settled.gaps == (f"pages 1: {IMAGE_UNDECODABLE}",)
+    held = capped.extract(path, "image", TILED, allowance, None, (1, 1), elevated=True)
+    assert (held.reason, held.gaps) == (HELD_MEMORY, ())
 
 
 def test_the_child_request_names_the_elevation_and_its_render_budget(

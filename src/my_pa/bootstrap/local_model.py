@@ -78,6 +78,7 @@ def local_model(settings: Settings, *, for_queries: bool = False) -> OllamaLocal
         judge_model=settings.local_model_judge_model,
         judge_think=settings.local_model_judge_think,
         timeout_s=float(timeout),
+        embed_num_ctx=settings.local_model_embed_num_ctx or None,
     )
 
 

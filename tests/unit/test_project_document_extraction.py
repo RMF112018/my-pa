@@ -22,7 +22,6 @@ import pytest
 
 from my_pa.domain.project_documents.extraction import (
     COVERAGE_COMPLETE,
-    COVERAGE_PARTIAL,
     EXTRACTORS,
     BudgetWaitError,
     Candidate,
@@ -347,23 +346,28 @@ def test_a_malformed_or_mislabelled_pdf_fails(extract: Extract) -> None:
     assert (mismatch.status, mismatch.reason) == (JobStatus.FAILED, "content_type_mismatch")
 
 
-def test_pages_beyond_the_document_cap_are_a_gap(extract: Extract) -> None:
+def test_pages_beyond_the_document_cap_are_pending_never_a_limit_gap(extract: Extract) -> None:
+    """WP-PDI-20e: the cap paces (the rest is for a later pass), it never cuts."""
     pages: list[str | None] = [f"Synthetic body text page {n}" for n in range(1, 6)]
     result = extract("a.pdf", pdf_bytes(pages), limits=ExtractionLimits(max_document_pages=3))
-    assert result.status is JobStatus.PARTIAL
-    assert result.gaps == ("pages 4-5: page_limit",)
+    assert (result.status, result.reason, result.retry) == (
+        JobStatus.PARTIAL,
+        "pages_pending",
+        True,
+    )
+    assert result.gaps == ("pages 4-5: pending",)
     assert len(result.units) == 3
 
 
-def test_ocr_pages_beyond_the_document_ocr_cap_are_a_gap(extract: Extract) -> None:
+def test_ocr_pages_beyond_the_document_ocr_cap_are_pending(extract: Extract) -> None:
     result = extract(
         "a.pdf",
         pdf_bytes([None, None, None]),
         ocr=FakeOcr(),
         limits=ExtractionLimits(max_document_ocr_pages=1),
     )
-    assert result.status is JobStatus.PARTIAL
-    assert result.gaps == ("pages 2-3: ocr_page_limit",)
+    assert (result.status, result.reason) == (JobStatus.PARTIAL, "pages_pending")
+    assert result.gaps == ("pages 2-3: pending",)
 
 
 def test_a_document_that_fits_a_later_pass_waits(extract: Extract) -> None:
@@ -409,13 +413,14 @@ def test_a_zip_bomb_is_refused_before_it_is_inflated(extract: Extract) -> None:
     )
     assert len(bomb) < 1024 * 1024
     result = extract("a.docx", bomb)
-    assert (result.status, result.reason) == (JobStatus.FAILED, "archive_limits_exceeded")
+    # WP-PDI-20e: a bound, not the content: deferred (retried, never counted), never failed.
+    assert (result.status, result.reason) == (JobStatus.DEFERRED, "archive_limits_exceeded")
 
 
 def test_too_many_entries_is_refused(extract: Extract) -> None:
     parts: dict[str, str | bytes] = {f"x/{n}": b"" for n in range(30)}
     result = extract("a.docx", package(parts), limits=ExtractionLimits(max_archive_entries=10))
-    assert result.reason == "archive_limits_exceeded"
+    assert (result.status, result.reason) == (JobStatus.DEFERRED, "archive_limits_exceeded")
 
 
 def test_an_encrypted_or_legacy_office_container_is_unsupported(extract: Extract) -> None:
@@ -454,15 +459,18 @@ def test_xlsx_cached_values_and_formulas_are_recorded_never_evaluated(extract: E
     ]
 
 
-def test_a_huge_sheet_stops_at_the_document_limits(extract: Extract) -> None:
+def test_a_huge_sheet_is_paced_by_the_document_limits(extract: Extract) -> None:
     rows = "".join(
         f'<row r="{n}"><c r="A{n}" t="inlineStr"><is><t>row {n} synthetic text</t></is></c></row>'
         for n in range(1, 20_001)
     )
     limits = ExtractionLimits(max_passages=3, target_passage_chars=200)
     result = extract("a.xlsx", xlsx(rows), limits=limits)
-    assert result.status is JobStatus.PARTIAL
-    assert result.reason == "document_limit"
+    assert (result.status, result.reason, result.retry) == (
+        JobStatus.PARTIAL,
+        "pages_pending",
+        True,
+    )
     assert len(result.units) == 3
     assert result.units[0].locator.startswith("'Bid Level'!A1:A")
 
@@ -561,19 +569,14 @@ def test_a_long_unit_splits_at_stable_offsets_with_suffixed_locators() -> None:
     assert staged.coverage == COVERAGE_COMPLETE
 
 
-def test_the_document_limits_truncate_and_say_so() -> None:
+def test_staging_never_truncates_whatever_the_document_limits() -> None:
+    """WP-PDI-20e: the caps pace the passes that read units; staging keeps them all."""
     units = tuple(Unit(f"page {n}", "x" * 50, "pdf_text_layer") for n in range(1, 5))
-    staged = stage(
-        ExtractionResult(JobStatus.STAGED, units=units), ExtractionLimits(max_document_chars=120)
-    )
-    assert [len(p.text) for p in staged.passages] == [50, 50, 20]
-    assert staged.passages[-1].truncated is True
-    assert staged.truncated is True
-    assert staged.coverage == COVERAGE_PARTIAL
-    capped = stage(
-        ExtractionResult(JobStatus.STAGED, units=units), ExtractionLimits(max_passages=2)
-    )
-    assert len(capped.passages) == 2 and capped.coverage == COVERAGE_PARTIAL
+    for limits in (ExtractionLimits(max_document_chars=120), ExtractionLimits(max_passages=2)):
+        staged = stage(ExtractionResult(JobStatus.STAGED, units=units), limits)
+        assert [len(p.text) for p in staged.passages] == [50, 50, 50, 50]
+        assert not staged.truncated and not any(p.truncated for p in staged.passages)
+        assert (staged.coverage, staged.gaps) == (COVERAGE_COMPLETE, ())
 
 
 def test_control_characters_and_nul_never_reach_a_passage() -> None:
@@ -667,7 +670,14 @@ def test_what_is_due() -> None:
     assert due(JobStatus.DEFERRED, NOW, "bytes_changed", now=NOW, ocr_available=True)
     assert due(JobStatus.PARTIAL, later, "ocr_engine_unavailable", now=NOW, ocr_available=True)
     assert not due(JobStatus.PARTIAL, NOW, "ocr_engine_unavailable", now=NOW, ocr_available=False)
-    assert not due(JobStatus.PARTIAL, None, "document_limit", now=NOW, ocr_available=True)
+    # WP-PDI-20e: a job a cap cut is reopened once (its reason, or either gap form).
+    assert due(JobStatus.PARTIAL, None, "document_limit", now=NOW, ocr_available=True)
+    assert due(JobStatus.PARTIAL, None, "page_limit", now=NOW, ocr_available=True)
+    for gap in ("pages 4-9: page_limit", "document_limit: passages or characters beyond"):
+        assert due(
+            JobStatus.PARTIAL, None, "ocr_region_failed", now=NOW, ocr_available=True, gaps=(gap,)
+        )
+    assert not due(JobStatus.PARTIAL, None, "extraction_gaps", now=NOW, ocr_available=True)
     # WP-PDI-20: a gap recorded before resumable extraction is resumed at once.
     legacy_codes = (
         "ocr_page_limit",
@@ -1135,6 +1145,8 @@ def test_a_child_failure_maps_to_a_counted_code() -> None:
         "extraction_timeout",
         "extraction_stalled",
         "lease_expired",
+        "archive_limits_exceeded",  # WP-PDI-20e
+        "chain_changed",  # WP-PDI-20e corrective 2
     } == LIMIT_DEFERRALS
     assert not LIMIT_DEFERRALS & COUNTED_FAILURES
 

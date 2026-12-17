@@ -142,6 +142,8 @@ def admission_settings(settings: Settings) -> AdmissionSettings:
         max_units=settings.pdi_admission_max_units,
         retry_base_seconds=settings.pdi_admission_poll_seconds,
         content=ContentLimits(
+            max_decompressed_bytes=settings.pdi_admission_max_decompressed_bytes,
+            max_passage_rows=settings.pdi_admission_max_passage_rows,
             max_chain_depth=settings.pdi_admission_max_chain_depth,
             generations_per_pass=settings.pdi_admission_content_generations_per_pass,
         ),

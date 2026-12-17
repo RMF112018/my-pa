@@ -88,6 +88,9 @@ def test_the_settings_default_off_and_bounded() -> None:
     assert fields["pdi_extraction_max_ocr_pages"].default == 100
     assert fields["pdi_extraction_max_seconds"].default == 120
     assert fields["pdi_extraction_max_file_bytes"].default == 256 * 1024**2
+    assert fields["pdi_extraction_paged_max_file_bytes"].default == 4 * 1024**3
+    with pytest.raises(ValidationError):
+        Settings(database_url=DATABASE, pdi_extraction_paged_max_file_bytes=1024)
     assert fields["pdi_extraction_max_passage_chars"].default == 20_000
     with pytest.raises(ValidationError):
         Settings(database_url=DATABASE, pdi_extraction_max_passage_chars=20_001)
@@ -104,9 +107,11 @@ def test_the_budgets_reach_the_service_and_document_caps_never_exceed_the_pass()
         pdi_extraction_max_document_pages=100,
         pdi_extraction_max_document_ocr_pages=50,
         pdi_extraction_max_passages=7,
+        pdi_extraction_paged_max_file_bytes=8 * 1024**2,
     )
     built = extraction_settings(settings)
     assert (built.max_files, built.max_pages, built.max_ocr_pages) == (3, 40, 5)
+    assert built.file_limit_for("pdf") == 8 * 1024**2
     limits = built.document_limits
     # OCR: never above a resumable document's share of a whole pass (ceil(0.5 * 5)).
     assert (limits.max_document_pages, limits.max_document_ocr_pages) == (40, 3)

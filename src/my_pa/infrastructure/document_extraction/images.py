@@ -256,7 +256,7 @@ def _recognize(
         # Pillow decodes it when its own estimate fits the same budget.
         try:
             columns, rows, pixels = pillow_gray(
-                path, number - 1 if kind == "tiff" else 0, size, target, MAX_RENDER_BYTES
+                path, kind, number - 1 if kind == "tiff" else 0, size, target, MAX_RENDER_BYTES
             )
         except PillowRefusal:
             raise _UndecodableError from None

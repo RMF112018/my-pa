@@ -39,6 +39,7 @@ from my_pa.infrastructure.document_extraction.extractors import NativeExtractors
 from my_pa.infrastructure.document_extraction.image_pillow import (
     PillowRefusal,
     bomb_limit,
+    decode_buffer,
     pillow_cost,
     pillow_gray,
 )
@@ -206,7 +207,7 @@ def test_every_extra_sample_kind_is_decoded(tmp_path: Path, extra: int, ink: int
     )
     _patch_short(path, 338, extra)
     assert image_raster.wrap_outcome(path, "tiff", 0) == "layout"
-    _, _, pixels = pillow_gray(path, 0, (300, 200), (300, 200), 1 << 30)
+    _, _, pixels = pillow_gray(path, "tiff", 0, (300, 200), (300, 200), 1 << 30)
     assert set(pixels) == {ink}
 
 
@@ -274,8 +275,100 @@ def test_a_layout_pillow_cannot_decode_stays_a_settled_gap(tmp_path: Path) -> No
 def test_a_frame_of_another_size_than_its_header_declared_is_refused(tmp_path: Path) -> None:
     path = _rgba_tiff(tmp_path / "sheet.tif", (300, 200))
     with pytest.raises(PillowRefusal) as refused:
-        pillow_gray(path, 0, (300, 201), (300, 201), 1 << 30)
+        pillow_gray(path, "tiff", 0, (300, 201), (300, 201), 1 << 30)
     assert refused.value.reason == "layout"
+
+
+@pytest.mark.parametrize("orientation", [3, 6])
+def test_the_orientation_tag_is_ignored_as_the_wrapper_ignores_it(
+    tmp_path: Path, orientation: int
+) -> None:
+    """Stored order at the header size, on every supported Pillow (no transpose, no copy).
+
+    Pillow 13 reports a 5-8 orientation's swapped size at open; 10.2 transposes in
+    `load`. Either would turn the ink block's corner or squash the page.
+    """
+    path = tmp_path / "turned.tif"
+    _sheet("RGBA", (700, 400), (255, 255, 255, 255), (0, 0, 0, 255)).save(
+        path, compression="tiff_lzw", tiffinfo={274: orientation, 278: 14}
+    )
+    with Image.open(path) as written:
+        assert written.tag_v2[274] == orientation  # type: ignore[attr-defined]
+    assert image_raster.wrap_outcome(path, "tiff", 0) == "layout"
+    columns, rows, pixels = pillow_gray(path, "tiff", 0, (700, 400), (700, 400), 1 << 30)
+    assert (columns, rows) == (700, 400)
+    # The ink block (10-60, 10-40) stays top-left; turned, it would be bottom-right.
+    assert (pixels[20 * 700 + 20], pixels[380 * 700 + 680]) == (0, 255)
+    result, _ = _extract(path, TILED, tmp_path)
+    assert (result.status, result.gaps) == (JobStatus.STAGED, ())
+
+
+def test_the_wrapper_path_also_draws_a_turned_tiff_in_stored_order(tmp_path: Path) -> None:
+    path = tmp_path / "turned.tif"
+    _sheet("1", (304, 200), 1, 0).save(path, compression="group4", tiffinfo={274: 6})
+    wrapped = image_raster.wrap_outcome(path, "tiff", 0)
+    assert isinstance(wrapped, image_raster.WrappedImage)
+    columns, rows, pixels = image_raster.render_image(wrapped.document, 304, 200)
+    assert (columns, rows) == (304, 200)
+    assert (pixels[20 * 304 + 20], pixels[180 * 304 + 284]) == (0, 255)
+
+
+def test_a_16_bit_white_is_zero_page_is_inverted(tmp_path: Path) -> None:
+    """Pillow leaves 16-bit `WhiteIsZero` samples as stored; they are inverted here."""
+    path = _tiled_tiff(tmp_path / "tiled.tif", (300, 200), 64, struct.pack("<H", 0x1000), depth=16)
+    _patch_short(path, 262, 0)
+    _, _, pixels = pillow_gray(path, "tiff", 0, (300, 200), (300, 200), 1 << 30)
+    assert set(pixels) == {255 - 0x10}
+
+
+def test_a_malformed_tiff_that_makes_pillow_raise_anything_is_a_layout_refusal(
+    tmp_path: Path,
+) -> None:
+    """StripOffsets typed ASCII: Pillow raises `TypeError`, not `OSError`."""
+    path = _tiled_tiff(tmp_path / "tiled.tif", (300, 200), 64, b"\x10")
+    data = bytearray(path.read_bytes())
+    (ifd,) = struct.unpack_from("<I", data, 4)
+    (count,) = struct.unpack_from("<H", data, ifd)
+    for index in range(count):
+        at = ifd + 2 + 12 * index
+        if struct.unpack_from("<H", data, at)[0] == 324:
+            struct.pack_into("<H", data, at + 2, 2)  # ASCII
+    path.write_bytes(bytes(data))
+    with pytest.raises(TypeError), Image.open(path) as raw:
+        raw.load()
+    with pytest.raises(PillowRefusal) as refused:
+        pillow_gray(path, "tiff", 0, (300, 200), (300, 200), 1 << 30)
+    assert refused.value.reason == "layout"
+
+
+@pytest.mark.parametrize("kind", ["tiff", "png", "jpeg", "bmp"])
+def test_only_the_plugin_the_magic_bytes_named_is_tried(tmp_path: Path, kind: str) -> None:
+    """A TGA (which Pillow opens when any plugin may be probed) is never decoded."""
+    path = tmp_path / "sheet.tga"
+    Image.new("L", (300, 200), 90).save(path, format="TGA")
+    with Image.open(path) as probed:
+        assert probed.format == "TGA"
+    with pytest.raises(PillowRefusal) as refused:
+        pillow_gray(path, kind, 0, (300, 200), (300, 200), 1 << 30)
+    assert refused.value.reason == "layout"
+
+
+def test_libtiffs_strip_or_tile_buffer_is_costed_at_the_source_depth() -> None:
+    """One whole strip (or tile) is decoded at a time, at the source's bits a pixel."""
+    rgba = {277: 4, 258: (8, 8, 8, 8)}
+    assert decode_buffer({**rgba, 278: 6000}, 6000, 6000) == 6000 * 6000 * 4
+    assert decode_buffer({**rgba, 278: 14}, 9072, 6480) == 14 * 9072 * 4
+    assert decode_buffer(rgba, 6000, 6000) == 6000 * 6000 * 4  # no RowsPerStrip: one strip
+    assert decode_buffer({**rgba, 322: 256, 323: 256}, 6000, 6000) == 256 * 256 * 4
+    assert decode_buffer({277: 1, 258: 1, 278: 64}, 1001, 900) == 64 * 126
+    # A 16-bit CMYK single strip of 134 MP: under the budget without the strip, over with it.
+    cmyk16 = decode_buffer({277: 4, 258: (16, 16, 16, 16)}, 11_600, 11_600)
+    assert cmyk16 == 11_600 * 11_600 * 8
+    pixels = 11_600 * 11_600
+    without = pillow_cost("CMYK", pixels, 99_000_000)
+    with_strip = pillow_cost("CMYK", pixels, 99_000_000, 0, cmyk16)
+    assert without is not None and with_strip is not None
+    assert without < image_raster.MAX_RENDER_BYTES < with_strip
 
 
 # --- the cost guard and Pillow's bomb limit ---------------------------------------------
@@ -285,8 +378,9 @@ def test_the_fallback_is_refused_when_its_estimate_exceeds_the_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = _rgba_tiff(tmp_path / "sheet.tif", (700, 400))
-    cost = pillow_cost("RGBA", 700 * 400, 700 * 400, path.stat().st_size)
-    assert cost == 700 * 400 * (4 + 3) + path.stat().st_size + 4 * 700 * 400
+    strip = 14 * 700 * 4  # libtiff's buffer: one 14-row strip at 4 x 8 bits a pixel
+    cost = pillow_cost("RGBA", 700 * 400, 700 * 400, path.stat().st_size, strip)
+    assert cost == 700 * 400 * (4 + 3) + path.stat().st_size + strip + 4 * 700 * 400
     seen: list[int] = []
     load = Image.Image.load
 
@@ -317,7 +411,7 @@ def test_pillows_bomb_limit_is_set_from_the_budget_for_each_call_and_restored(
 
     monkeypatch.setattr(Image, "open", spying)
     before = Image.MAX_IMAGE_PIXELS
-    pillow_gray(path, 0, (300, 200), (300, 200), 1 << 30)
+    pillow_gray(path, "tiff", 0, (300, 200), (300, 200), 1 << 30)
     assert limits == [bomb_limit(1 << 30)] == [(1 << 30) // 2]
     assert before == Image.MAX_IMAGE_PIXELS
 
@@ -330,9 +424,9 @@ def test_pillows_bomb_limit_refuses_a_frame_even_without_the_cost_estimate(
     monkeypatch.setattr(image_pillow, "pillow_cost", lambda *args: 0)
     budget = 2 * 300 * 200 - 2  # one pixel under the cheapest decode of 60 000 pixels
     with pytest.raises(PillowRefusal) as refused:
-        pillow_gray(path, 0, (300, 200), (300, 200), budget)
+        pillow_gray(path, "tiff", 0, (300, 200), (300, 200), budget)
     assert refused.value.reason == "cost"
-    assert pillow_gray(path, 0, (300, 200), (300, 200), budget + 2)[:2] == (300, 200)
+    assert pillow_gray(path, "tiff", 0, (300, 200), (300, 200), budget + 2)[:2] == (300, 200)
 
 
 def test_a_wrapper_cost_refusal_is_not_retried_with_pillow(
@@ -381,8 +475,20 @@ for y in range(0, HEIGHT, 101):
 image.save(sys.argv[1], compression="tiff_lzw", tiffinfo={278: 14})
 """
 
+_MAKE_SINGLE_STRIP: Final = r"""
+import sys
+from PIL import Image, ImageDraw
+SIDE = 6000  # 36 MP RGBA, LZW, one strip: libtiff decodes all of it at once
+image = Image.new("RGBA", (SIDE, SIDE), (255, 255, 255, 0))
+draw = ImageDraw.Draw(image)
+for x in range(0, SIDE, 97):
+    draw.line([(x, 0), (x, SIDE)], fill=(20, 20, 20, 255), width=1)
+image.save(sys.argv[1], compression="tiff_lzw", tiffinfo={278: SIDE})
+"""
+
 _MEASURE: Final = r"""
 import json, resource, sys
+from dataclasses import replace
 from pathlib import Path
 from my_pa.domain.project_documents.extraction import ExtractionLimits, OcrPage, PassAllowance
 from my_pa.infrastructure.document_extraction.extractors import NativeExtractors
@@ -400,11 +506,14 @@ class Ocr:
 
 
 path = Path(sys.argv[1])
+limits = ExtractionLimits()
+if len(sys.argv) > 2:
+    limits = replace(limits, max_page_pixels=int(sys.argv[2]))
 unit = 1 if sys.platform == "darwin" else 1024  # ru_maxrss: bytes on macOS, KiB on Linux
 before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit
 ocr = Ocr()
 native = NativeExtractors(ocr=ocr, scratch=ProtectedScratch(path.parent / "s"))
-result = native.extract(path, "image", ExtractionLimits(), PassAllowance(10, 100))
+result = native.extract(path, "image", limits, PassAllowance(10, 100))
 peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit
 print(json.dumps({"status": result.status.value, "gaps": list(result.gaps),
                   "tiles": ocr.sizes, "before": before, "peak": peak}))
@@ -446,3 +555,25 @@ def test_a_59_megapixel_rgba_scan_is_ocred_within_its_estimate(tmp_path: Path) -
         f"estimate {estimate / 2**20:.0f} MiB"
     )
     assert added < estimate, (added, estimate)
+
+
+def test_a_single_strip_rgba_scan_scaled_down_stays_within_its_estimate(tmp_path: Path) -> None:
+    """The strip buffer is the whole page here: without it the estimate is under the peak."""
+    path = tmp_path / "sheet.tif"
+    _child(_MAKE_SINGLE_STRIP, str(path))
+    with Image.open(path) as written:
+        tags = written.tag_v2  # type: ignore[attr-defined]
+        assert (len(tags[273]), tags[278], written.mode) == (1, 6000, "RGBA")
+    cap = 9_000_000  # scaled to about half each way
+    measured = json.loads(_child(_MEASURE, str(path), str(cap)).strip().splitlines()[-1])
+    assert (measured["status"], measured["gaps"]) == ("staged", [])
+    limits = replace(ExtractionLimits(), max_page_pixels=cap)
+    scale = images.image_scale(6000, 6000, limits)
+    assert scale is not None and scale < 0.6
+    columns, rows = images._scaled(6000, 6000, scale)
+    buffer = decode_buffer(tags, 6000, 6000)
+    estimate = pillow_cost("RGBA", 6000 * 6000, columns * rows, path.stat().st_size, buffer)
+    assert estimate is not None
+    added = measured["peak"] - measured["before"]
+    print(f"added {added / 2**20:.0f} MiB, estimate {estimate / 2**20:.0f} MiB")
+    assert estimate - buffer < added < estimate, (added, estimate, buffer)

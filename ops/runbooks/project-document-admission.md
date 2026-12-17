@@ -637,12 +637,19 @@ WP-PDI-20c. A page whose layout the wrapper does not carry (RGB with an alpha or
 extra sample -- production's 59 MP RGBA LZW TIFFs in 14-row strips -- CCITT
 Group 3, tiled TIFFs, 16-bit samples, CMYK, PNG with alpha) is decoded by Pillow
 instead (`image_pillow`; `pillow` is now a declared dependency, already
-installed through reportlab): its mode and size are read first and the decode
-is refused unless its estimate (the decoded page and its gray conversion by bytes
-a pixel, the file's size, and the output raster) fits the same 1 GiB budget;
-Pillow's decompression-bomb limit is set per call from that budget. Alpha is
-composited on white; a page over the cap is shrunk with a box filter after the
-decode. A synthetic 59 MP RGBA LZW TIFF in that layout adds about 525 MiB to the
+installed through reportlab), opened only by the plugin the file's magic bytes
+named (TIFF, PNG or JPEG): its mode, size and strip or tile layout are read
+first and the decode is refused unless its estimate (the decoded page and its
+gray conversion by bytes a pixel, the file's size, libtiff's buffer for one
+whole strip or tile at the source's bits a pixel, and the output raster) fits
+the same 1 GiB budget; Pillow's decompression-bomb limit is set per call from
+that budget. Whatever else Pillow raises on a malformed file (except
+`MemoryError`) refuses the page. Alpha is composited on white; 16-bit samples
+keep their high byte (inverted for `WhiteIsZero`); a page over the cap is shrunk
+with a box filter after the decode. The TIFF Orientation tag is ignored on both
+paths, as the wrapper always has: a page is read in stored order at its header
+size. A single-strip 36 MP RGBA LZW TIFF scaled to half adds about 390 MiB
+against an estimate of 413 MiB. A synthetic 59 MP RGBA LZW TIFF in that layout adds about 525 MiB to the
 child against an estimate of 619 MiB; RGBA pages over about 90 MP that must be
 scaled exceed the budget and stay gaps. A wrapper refusal for cost is never
 retried with Pillow. A page neither decodes (a layout Pillow refuses too, a cost

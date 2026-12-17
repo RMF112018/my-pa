@@ -626,13 +626,33 @@ render's working set (the decode of its largest image strip, by bytes a sample,
 the wrapper's copies of the compressed data and the output raster) and refuses
 one over 1 GiB, half the child's 2 GiB `RLIMIT_AS`: at the default cap that
 admits single-strip RGB up to about 110 MP and bilevel well past 280 MP;
-measured peaks stay at or below the estimate. A refused image, one the wrapper
-cannot carry, or one no scale fits is an `image_unrenderable` gap, settled.
-Jobs left `partial` with `page_too_large` by WP-PDI-20 are legacy-resumable,
-like `image_too_large`: due at once and re-extracted. The image extractor's
-checkpoint profile moved to `cp2-`, so image checkpoints written before are
-discarded once (`checkpoints_invalidated`); PDF checkpoints are kept. A job
-that ends `failed` or `unsupported` drops its checkpoints.
+measured peaks stay at or below the estimate. Jobs left `partial` with
+`page_too_large` by WP-PDI-20 are legacy-resumable, like `image_too_large`: due
+at once and re-extracted. The image extractor's checkpoint profile moved to
+`cp2-`, so image checkpoints written before are discarded once
+(`checkpoints_invalidated`); PDF checkpoints are kept. A job that ends `failed`
+or `unsupported` drops its checkpoints.
+
+WP-PDI-20c. A page whose layout the wrapper does not carry (RGB with an alpha or
+extra sample -- production's 59 MP RGBA LZW TIFFs in 14-row strips -- CCITT
+Group 3, tiled TIFFs, 16-bit samples, CMYK, PNG with alpha) is decoded by Pillow
+instead (`image_pillow`; `pillow` is now a declared dependency, already
+installed through reportlab): its mode and size are read first and the decode
+is refused unless its estimate (the decoded page and its gray conversion by bytes
+a pixel, the file's size, and the output raster) fits the same 1 GiB budget;
+Pillow's decompression-bomb limit is set per call from that budget. Alpha is
+composited on white; a page over the cap is shrunk with a box filter after the
+decode. A synthetic 59 MP RGBA LZW TIFF in that layout adds about 525 MiB to the
+child against an estimate of 619 MiB; RGBA pages over about 90 MP that must be
+scaled exceed the budget and stay gaps. A wrapper refusal for cost is never
+retried with Pillow. A page neither decodes (a layout Pillow refuses too, a cost
+over the budget, a raster pdfium refuses, or one no scale fits) is an
+`image_undecodable` gap, settled. `image_undecodable` replaced
+`image_unrenderable`, which is now legacy-resumable: each job WP-PDI-20b left
+`partial` / `image_unrenderable` is due once more and re-extracted, and what it
+records then is settled, so it is not retried again. The image checkpoint
+profile moved to `cp3-` (checkpoints holding `image_unrenderable` gaps are
+discarded once, never resumed as settled).
 `status` (extraction and CONTENT writer alike) reports `resumable_documents`
 (per extracted document: every job not `failed` or `unsupported` holding
 checkpoints of its current source (and, for the extraction status, profile),

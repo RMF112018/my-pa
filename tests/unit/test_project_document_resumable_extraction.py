@@ -310,7 +310,7 @@ def test_a_large_image_is_tiled_and_one_over_the_page_cap_is_scaled_down(tmp_pat
     claimed = tmp_path / "claimed.png"
     claimed.write_bytes(png(11_000, 10_000)[:33] + b"\x00\x00\x00\x00IEND\xaeB`\x82")
     refused = native.extract(claimed, "image", DEFAULTS, PassAllowance(10, 100))
-    assert refused.gaps == ("pages 1: image_unrenderable",)
+    assert refused.gaps == ("pages 1: image_undecodable",)
 
 
 def tiff(
@@ -1284,6 +1284,76 @@ def test_a_legacy_page_too_large_image_is_due_again_and_ocred_scaled_down(
     assert (status["resumable_documents"], status["pending_pages"]) == (0, 0)
 
 
+# --- WP-PDI-20c: legacy image_unrenderable images are retried once ----------------------
+
+
+def _rgba_tiff_bytes(tmp: Path, size: tuple[int, int]) -> bytes:
+    """RGB plus alpha, LZW, 14-row strips: the layout the PDF wrapper refused."""
+    from PIL import Image
+
+    path = tmp / "rgba.tif"
+    Image.new("RGBA", size, (0, 0, 0, 255)).save(path, compression="tiff_lzw", tiffinfo={278: 14})
+    return path.read_bytes()
+
+
+def _legacy_unrenderable(passes: Passes, name: str, data: bytes) -> JobKey:
+    passes.add(name, data)
+    key: JobKey = (PROJECT, hashlib.sha256(data).hexdigest(), "image", "pdi-image-v1")
+    passes.store.insert_jobs(PRINCIPAL, [NewJob(key, len(data), JobStatus.ELIGIBLE, None)], NOW)
+    passes.store.rows[key].update(
+        status="partial", reason="image_unrenderable", gaps=["pages 1: image_unrenderable"]
+    )
+    return key
+
+
+def _image_pass(passes: Passes) -> None:
+    passes.ocr = TileOcr()  # type: ignore[assignment]
+    passes.monkeypatch.setattr(
+        images_module, "time", SimpleNamespace(monotonic=passes.clock.monotonic)
+    )
+    passes.run(
+        limits=replace(
+            DEFAULTS, max_ocr_pixels=100_000, ocr_tile_pixels=60_000, max_page_pixels=400_000
+        )
+    )
+
+
+def test_a_legacy_unrenderable_image_is_due_again_once_and_decoded_by_pillow(
+    passes: Passes,
+) -> None:
+    """A job WP-PDI-20b settled as `image_unrenderable` (alpha) is re-extracted, then done."""
+    key = _legacy_unrenderable(passes, "A/scan.tif", _rgba_tiff_bytes(passes.tmp, (700, 400)))
+    status = passes.service().status(PRINCIPAL)
+    assert (status["resumable_documents"], status["pending_pages"]) == (1, 1)
+    _image_pass(passes)
+    row = passes.store.rows[key]
+    assert (row["status"], row["reason"], row["gaps"], row["attempts"]) == ("staged", None, [], 1)
+    _image_pass(passes)
+    assert passes.store.rows[key]["attempts"] == 1
+    status = passes.service().status(PRINCIPAL)
+    assert (status["resumable_documents"], status["pending_pages"]) == (0, 0)
+
+
+def test_a_legacy_unrenderable_image_still_undecodable_is_settled_after_one_retry(
+    passes: Passes,
+) -> None:
+    """No loop: the retry writes `image_undecodable`, which is never due again."""
+    # JPEG 2000 strips (compression 34712): neither the wrapper nor Pillow decodes them.
+    broken = tiff(700, 400, [bytes(700)] * 400, compression=34712, rows_per_strip=64)
+    key = _legacy_unrenderable(passes, "A/broken.tif", broken)
+    for _ in range(3):
+        _image_pass(passes)
+    row = passes.store.rows[key]
+    assert (row["status"], row["reason"], row["gaps"]) == (
+        "partial",
+        "image_undecodable",
+        ["pages 1: image_undecodable"],
+    )
+    assert row["attempts"] == 1
+    status = passes.service().status(PRINCIPAL)
+    assert (status["resumable_documents"], status["pending_pages"]) == (0, 0)
+
+
 def test_status_counts_documents_mid_resume_and_legacy_partials(passes: Passes) -> None:
     """Checkpoints count whatever the job's status; so do legacy-resumable partials."""
     key = passes.add("A/scan.pdf", scanned_pdf(WIDTHS))
@@ -1336,5 +1406,6 @@ def test_checkpoints_written_before_images_were_scaled_down_are_discarded() -> N
     earlier = "cp1-" + hashlib.sha256(values.encode("ascii")).hexdigest()[:16]
     image = checkpoint_profile(DEFAULTS, "image")
     assert image != earlier
-    assert image.startswith("cp2-") and image[4:] == earlier[4:]
+    # cp2 since WP-PDI-20b (scaled down), cp3 since WP-PDI-20c (Pillow fallback).
+    assert image.startswith("cp3-") and image[4:] == earlier[4:]
     assert checkpoint_profile(DEFAULTS, "pdf") == earlier

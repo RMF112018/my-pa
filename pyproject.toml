@@ -227,11 +227,33 @@ classifiers = [
 #                     `pdfmetrics.TTFont` subsetting behave identically from it
 #                     up, and the floor job runs the renderer tests against it.
 #                     It brings `pillow` and `charset-normalizer` transitively;
-#                     neither is imported here. Maintenance cost: one pure
+#                     `pillow` is declared and used below (WP-PDI-20c),
+#                     `charset-normalizer` is not imported. Maintenance cost: one pure
 #                     Python wheel. Security surface: it writes PDFs from
 #                     my-pa's own text; it parses nothing untrusted and opens no
 #                     socket. Removal path: a hand-written PDF writer (fonts are
 #                     the hard part) or another authoring library.
+#   pillow            WP-PDI-20c: decodes the large image pages (PNG, JPEG,
+#                     TIFF) the PDF wrapper in
+#                     `infrastructure/document_extraction/image_raster.py`
+#                     cannot hand to pdfium -- RGB with an alpha or extra
+#                     sample, CCITT Group 3, tiled, 16-bit, CMYK -- to 8-bit
+#                     gray for tiled OCR, in
+#                     `infrastructure/document_extraction/image_pillow.py`
+#                     only (architecture tests). Not a new install: reportlab
+#                     already requires it, so it was in every environment; it
+#                     is declared now that it is imported. pdfium decodes only
+#                     what a PDF image XObject can express and the standard
+#                     library decodes no LZW or CCITT. Floor 10.2: the first
+#                     release measured to write the tests' synthetic TIFFs in
+#                     the requested 14-row strips (10.1 ignores RowsPerStrip);
+#                     the decode itself passed at 10.1 too. Ceiling at the next
+#                     major after the measured 13. Security surface: it parses
+#                     admitted image bytes in the extraction child only, after
+#                     a header cost check, with its decompression-bomb limit
+#                     set per call from the same render budget; it opens no
+#                     socket and reads no credential. Removal path: refuse
+#                     those layouts again (`image_undecodable`).
 dependencies = [
   "pydantic>=2.12,<3",
   "PyJWT[crypto]>=2.10.1,<3",
@@ -251,6 +273,8 @@ dependencies = [
   # with embedded DejaVu TrueType subsets) in
   # `infrastructure/meeting_notebooks` only. See the reportlab note above.
   "reportlab>=4.4,<6",
+  # WP-PDI-20c: decodes image layouts pdfium is not handed. See the pillow note above.
+  "pillow>=10.2,<14",
   "webauthn>=2.8,<3",
 ]
 

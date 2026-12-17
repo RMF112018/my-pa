@@ -108,7 +108,7 @@ def _write(path: Path, data: bytes) -> Path:
     return path
 
 
-def test_an_image_too_costly_to_render_stays_unrenderable(
+def test_an_image_too_costly_to_render_stays_undecodable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = _write(tmp_path / "sheet.png", gray_png(900, 700))
@@ -124,7 +124,7 @@ def test_an_image_too_costly_to_render_stays_unrenderable(
     refused = native.extract(path, "image", SMALL, PassAllowance(10, 100))
     assert (refused.status, refused.gaps) == (
         JobStatus.PARTIAL,
-        ("pages 1: image_unrenderable",),
+        ("pages 1: image_undecodable",),
     )
     monkeypatch.setattr(images, "MAX_RENDER_BYTES", cost)
     assert native.extract(path, "image", SMALL, PassAllowance(10, 100)).status is (JobStatus.STAGED)
@@ -215,7 +215,7 @@ def test_an_uncompressed_tiff_too_large_to_wrap_is_refused_before_it_is_read(
     refused = native.extract(path, "image", ExtractionLimits(), PassAllowance(10, 100))
     assert (refused.status, refused.gaps) == (
         JobStatus.PARTIAL,
-        ("pages 1: image_unrenderable",),
+        ("pages 1: image_undecodable",),
     )
 
 
@@ -403,4 +403,4 @@ def test_an_image_no_scale_can_fit_under_the_cap_has_no_scale(tmp_path: Path) ->
     path = _write(tmp_path / "sliver.png", gray_png(1, 5000))
     native = NativeExtractors(ocr=TileOcr(), scratch=ProtectedScratch(tmp_path / "s"))
     refused = native.extract(path, "image", tiny, PassAllowance(10, 100))
-    assert refused.gaps == ("pages 1: image_unrenderable",)
+    assert refused.gaps == ("pages 1: image_undecodable",)

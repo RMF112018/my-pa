@@ -56,6 +56,7 @@ __all__ = [
     "COVERAGE_PARTIAL",
     "COVERAGE_UNAVAILABLE",
     "EXTRACTORS",
+    "IMAGE_UNDECODABLE",
     "IMAGE_UNRENDERABLE",
     "LEGACY_RESUMABLE",
     "MAX_FAILURES",
@@ -510,10 +511,17 @@ MAX_TILES: Final = 256
 #: and one that cannot be rendered is `image_unrenderable`. A `partial` job with
 #: this reason is legacy-resumable (`LEGACY_RESUMABLE`).
 PAGE_TOO_LARGE: Final = "page_too_large"
-#: An image page that cannot be rendered for OCR: an encoding the wrapper does
-#: not carry (`image_raster`), a raster pdfium refuses, or a degenerate size.
-#: Settled: the same bytes would fail the same way again.
+#: An image page WP-PDI-20b could not render for OCR (a layout its PDF wrapper
+#: does not carry, such as alpha). No longer recorded: since WP-PDI-20c such a
+#: layout is decoded by Pillow, and a page neither can decode is
+#: `image_undecodable`. A `partial` job with this reason is legacy-resumable
+#: (`LEGACY_RESUMABLE`), so each is tried once more.
 IMAGE_UNRENDERABLE: Final = "image_unrenderable"
+#: An image page that cannot be decoded for OCR (WP-PDI-20c): a layout neither the
+#: PDF wrapper nor Pillow decodes, a decode over the render budget, a raster
+#: pdfium refuses, or a degenerate size. Settled: the same bytes would fail the
+#: same way again, so it must never join `LEGACY_RESUMABLE`.
+IMAGE_UNDECODABLE: Final = "image_undecodable"
 #: A page whose recognitions could never finish in one extraction child.
 OCR_TIME_LIMIT: Final = "ocr_time_limit"
 #: A page whose recognitions cost more than one document may spend in a pass.
@@ -746,16 +754,20 @@ PAGES_PENDING: Final = "pages_pending"
 #: `partial` job is due again once, and resumes (`due`). `page_too_large` joined
 #: in WP-PDI-20b: images over `max_page_pixels` are now scaled down and OCR'd,
 #: and the code is never recorded again (`IMAGE_UNRENDERABLE` replaced it), so a
-#: job is due on it only until it is re-extracted.
+#: job is due on it only until it is re-extracted. `image_unrenderable` joined in
+#: WP-PDI-20c the same way: the layouts it was recorded for are now decoded by
+#: Pillow, and its successor `IMAGE_UNDECODABLE` is settled.
 LEGACY_RESUMABLE: Final = frozenset(
-    {"pass_deadline", "image_too_large", "ocr_page_limit", PAGE_TOO_LARGE}
+    {"pass_deadline", "image_too_large", "ocr_page_limit", PAGE_TOO_LARGE, IMAGE_UNRENDERABLE}
 )
 #: The digest revision of `checkpoint_profile` per paged extractor: raised when
 #: the units it extracts under the same limits change, so its older checkpoints
 #: are dropped. `image` is 2 since WP-PDI-20b (images over `max_page_pixels` are
-#: scaled down, no longer a settled `page_too_large` gap); PDF units did not
-#: change, so a PDF's checkpoints are kept.
-_PROFILE_REVISIONS: Final = {"pdf": 1, "image": 2}
+#: scaled down, no longer a settled `page_too_large` gap), 3 since WP-PDI-20c (a
+#: page the wrapper refused, an `image_unrenderable` gap, is decoded by Pillow; a
+#: checkpoint still holding that legacy gap would otherwise be resumed as settled);
+#: PDF units did not change, so a PDF's checkpoints are kept.
+_PROFILE_REVISIONS: Final = {"pdf": 1, "image": 3}
 #: The extraction parameters a checkpoint's units depend on (`checkpoint_profile`).
 _PROFILE_FIELDS: Final = (
     "min_page_text_chars",

@@ -350,6 +350,38 @@ def test_both_statuses_count_documents_mid_resume_and_legacy_partials(rworld: RW
         }
 
 
+def test_a_legacy_image_unrenderable_partial_counts_and_its_successor_does_not(
+    rworld: RWorld,
+) -> None:
+    """WP-PDI-20c: `image_unrenderable` is legacy-resumable in SQL too (due once, counted
+    as pending); `image_undecodable`, which replaced it, is settled and not counted."""
+    rworld.run()
+    documents, pages = _status(rworld)
+    with rworld.engine.begin() as connection:
+        # Two settled (`staged`) jobs, neither counted yet, recorded as image gaps.
+        two = list(
+            connection.execute(
+                select(jobs.c.sha256)
+                .where(jobs.c.status == "staged")
+                .order_by(jobs.c.sha256)
+                .limit(2)
+            ).scalars()
+        )
+        for sha, code in zip(two, ["image_unrenderable", "image_undecodable"], strict=True):
+            connection.execute(
+                update(jobs)
+                .where(jobs.c.sha256 == sha)
+                .values(
+                    status="partial",
+                    reason=code,
+                    gaps=[f"pages 1: {code}"],
+                    coverage="partial",
+                    staged_at=rworld.world.clock.now,
+                )
+            )
+    assert _status(rworld) == (documents + 1, pages + 1)
+
+
 def _status(rworld: RWorld) -> tuple[int, int]:
     service = ProjectDocumentExtraction(
         stores=rworld.world.stores,

@@ -108,7 +108,7 @@ def _write(path: Path, data: bytes) -> Path:
     return path
 
 
-def test_an_image_too_costly_to_render_stays_unrenderable(
+def test_an_image_too_costly_to_render_stays_undecodable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = _write(tmp_path / "sheet.png", gray_png(900, 700))
@@ -124,7 +124,7 @@ def test_an_image_too_costly_to_render_stays_unrenderable(
     refused = native.extract(path, "image", SMALL, PassAllowance(10, 100))
     assert (refused.status, refused.gaps) == (
         JobStatus.PARTIAL,
-        ("pages 1: image_unrenderable",),
+        ("pages 1: image_undecodable",),
     )
     monkeypatch.setattr(images, "MAX_RENDER_BYTES", cost)
     assert native.extract(path, "image", SMALL, PassAllowance(10, 100)).status is (JobStatus.STAGED)
@@ -215,7 +215,7 @@ def test_an_uncompressed_tiff_too_large_to_wrap_is_refused_before_it_is_read(
     refused = native.extract(path, "image", ExtractionLimits(), PassAllowance(10, 100))
     assert (refused.status, refused.gaps) == (
         JobStatus.PARTIAL,
-        ("pages 1: image_unrenderable",),
+        ("pages 1: image_undecodable",),
     )
 
 
@@ -263,11 +263,21 @@ class Ocr:
         return OcrPage("SHEET", 90.0)
 
 
-unit = 1 if sys.platform == "darwin" else 1024  # ru_maxrss: bytes on macOS, KiB on Linux
-before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit
+# This process's resident peak. On Linux `ru_maxrss` survives `execve` (it would
+# report the forking test worker's peak), so read `VmHWM` there instead.
+def high_water() -> int:
+    if sys.platform == "darwin":
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss  # bytes
+    for line in Path("/proc/self/status").read_text().splitlines():
+        if line.startswith("VmHWM:"):
+            return int(line.split()[1]) * 1024  # KiB
+    raise RuntimeError("no VmHWM")
+
+
+before = high_water()
 native = NativeExtractors(ocr=Ocr(), scratch=ProtectedScratch(work / "s"))
 result = native.extract(path, "image", limits, PassAllowance(10, 100))
-peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit
+peak = high_water()
 print(json.dumps({"status": result.status.value, "gaps": list(result.gaps),
                   "estimate": estimate, "budget": image_raster.MAX_RENDER_BYTES,
                   "before": before, "peak": peak}))
@@ -355,12 +365,22 @@ class Ocr:
         return OcrPage("SHEET", 90.0)
 
 
-unit = 1 if sys.platform == "darwin" else 1024  # ru_maxrss: bytes on macOS, KiB on Linux
-before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit
+# This process's resident peak. On Linux `ru_maxrss` survives `execve` (it would
+# report the forking test worker's peak), so read `VmHWM` there instead.
+def high_water() -> int:
+    if sys.platform == "darwin":
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss  # bytes
+    for line in Path("/proc/self/status").read_text().splitlines():
+        if line.startswith("VmHWM:"):
+            return int(line.split()[1]) * 1024  # KiB
+    raise RuntimeError("no VmHWM")
+
+
+before = high_water()
 ocr = Ocr()
 native = NativeExtractors(ocr=ocr, scratch=ProtectedScratch(work / "s"))
 result = native.extract(path, "image", ExtractionLimits(), PassAllowance(10, 100))
-peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit
+peak = high_water()
 print(json.dumps({"status": result.status.value, "gaps": list(result.gaps),
                   "tiles": ocr.sizes, "before": before, "peak": peak}))
 """
@@ -403,4 +423,4 @@ def test_an_image_no_scale_can_fit_under_the_cap_has_no_scale(tmp_path: Path) ->
     path = _write(tmp_path / "sliver.png", gray_png(1, 5000))
     native = NativeExtractors(ocr=TileOcr(), scratch=ProtectedScratch(tmp_path / "s"))
     refused = native.extract(path, "image", tiny, PassAllowance(10, 100))
-    assert refused.gaps == ("pages 1: image_unrenderable",)
+    assert refused.gaps == ("pages 1: image_undecodable",)

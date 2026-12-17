@@ -16,8 +16,10 @@ it to 8-bit grayscale at exactly the image's pixel size:
   grayscale (`WhiteIsZero` inverted by `/Decode`), RGB and palette images.
 
 Any other layout (tiled TIFF, planar, Group 3, old-style JPEG, alpha, a fill
-order other than 1) is `None`: the caller keeps the page a gap
-(`image_unrenderable`), never guesses. Every read is bounded by the file's own size.
+order other than 1) is `None` (`wrap_outcome`: `layout`): never guessed. Since
+WP-PDI-20c the caller then decodes the page with Pillow (`image_pillow`) when its
+cost fits; one neither can decode is a gap (`image_undecodable`). Every read is
+bounded by the file's own size.
 
 `render_image` renders at the image's own size or, for an image over
 `max_page_pixels` (WP-PDI-20b), straight at a reduced `scale`: pdfium shrinks the
@@ -29,8 +31,9 @@ one by one; the one image XObject that must be decoded whole bounds the memory a
 render needs. `render_cost` estimates a render's whole working set -- that
 decode, the wrapper's copies of the compressed data and the output raster --
 and `wrap_image` refuses (`None`) before it reads any image data when the
-estimate exceeds the caller's budget (`MAX_RENDER_BYTES`), so an image too
-large for the extraction child is a settled gap, never an out-of-memory kill.
+estimate exceeds the caller's budget (`MAX_RENDER_BYTES`; `wrap_outcome`: `cost`),
+so an image too large for the extraction child is a settled gap, never an
+out-of-memory kill.
 """
 
 from __future__ import annotations
@@ -38,7 +41,7 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Final
+from typing import BinaryIO, Final, Literal
 
 import pypdfium2 as pdfium  # type: ignore[import-untyped]
 
@@ -51,6 +54,7 @@ __all__ = [
     "render_cost",
     "render_image",
     "wrap_image",
+    "wrap_outcome",
 ]
 
 #: The most strips (image XObjects) one wrapped TIFF page may have.
@@ -439,6 +443,19 @@ def wrap_image(
     `None` also when its decode and wrapper copies (`render_cost` without the
     output) would exceed `budget`: refused before any image data is read.
     """
+    wrapped = wrap_outcome(path, kind, page, budget=budget)
+    return wrapped if isinstance(wrapped, WrappedImage) else None
+
+
+def wrap_outcome(
+    path: Path, kind: str, page: int, *, budget: int | None = None
+) -> WrappedImage | Literal["layout", "cost"]:
+    """`wrap_image`, or why it refused: `cost` (over `budget`) or `layout` (anything else).
+
+    `layout` is a page the wrapper does not carry (alpha or extra samples, CCITT
+    Group 3, tiles, 16-bit or CMYK TIFF samples, ...) or cannot parse; a decoder
+    other than pdfium may still read it (`image_pillow`, WP-PDI-20c).
+    """
     try:
         size = path.stat().st_size
         with path.open("rb") as handle:
@@ -450,9 +467,11 @@ def wrap_image(
             if kind == "tiff":
                 order = "<" if head.startswith(b"II") else ">"
                 return _tiff(handle, size, order, page, budget)
-    except (_UnsupportedError, _TooCostlyError, struct.error, OSError, KeyError, IndexError):
-        return None
-    return None
+    except _TooCostlyError:
+        return "cost"
+    except (_UnsupportedError, struct.error, OSError, KeyError, IndexError):
+        return "layout"
+    return "layout"
 
 
 def render_image(

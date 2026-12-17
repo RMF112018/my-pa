@@ -296,7 +296,17 @@ TRANSPORT_ROOTS = frozenset(
 #: Modules whose names mean "a concrete implementation of a port". An application
 #: module that imports one has taken the composition root's decision.
 PROVIDER_AND_PARSER_ROOTS = frozenset(
-    {"boto3", "fitz", "paramiko", "pdfminer", "pypdf", "pypdfium2", "reportlab", "smbclient"}
+    {
+        "PIL",
+        "boto3",
+        "fitz",
+        "paramiko",
+        "pdfminer",
+        "pypdf",
+        "pypdfium2",
+        "reportlab",
+        "smbclient",
+    }
 )
 
 
@@ -658,6 +668,7 @@ PLANTED_IMPORTS = [
     ("import alembic", "DATABASE_AND_FRAMEWORK_ROOTS"),
     ("import pypdf", "PROVIDER_AND_PARSER_ROOTS"),
     ("import pypdfium2", "PROVIDER_AND_PARSER_ROOTS"),
+    ("from PIL import Image", "PROVIDER_AND_PARSER_ROOTS"),
     ("import paramiko", "PROVIDER_AND_PARSER_ROOTS"),
 ]
 

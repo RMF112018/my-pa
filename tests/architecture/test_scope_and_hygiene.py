@@ -270,6 +270,9 @@ CONFINED_IMPORT_ROOTS: dict[str, str | tuple[str, ...]] = {
         "infrastructure/document_extraction/image_raster.py",
     ),
     "reportlab": "infrastructure/meeting_notebooks",
+    # WP-PDI-20c: Pillow decodes the image pages the PDF wrapper refuses for their
+    # layout (alpha, Group 3, tiles, 16-bit, CMYK), in this one module.
+    "PIL": "infrastructure/document_extraction/image_pillow.py",
     "webauthn": "infrastructure/security",
 }
 
@@ -366,6 +369,7 @@ def test_the_derivation_prohibits_nothing_the_package_legitimately_uses() -> Non
         "either the import is wrong or the root belongs in SDK_EXEMPT_ROOTS with a reason"
     )
     assert third_party == {
+        "PIL",
         "jwt",
         "mcp",
         "psycopg",
@@ -445,6 +449,7 @@ def test_declared_runtime_dependencies_are_the_agreed_set() -> None:
         "pyjwt",
         "pypdfium2",
         "reportlab",
+        "pillow",
         "webauthn",
     }
 

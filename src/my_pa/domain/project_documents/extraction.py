@@ -58,6 +58,7 @@ __all__ = [
     "COVERAGE_UNAVAILABLE",
     "EXTRACTORS",
     "HELD_MEMORY",
+    "HELD_PLAN",
     "HOLD_REASONS",
     "IMAGE_UNDECODABLE",
     "IMAGE_UNRENDERABLE",
@@ -852,6 +853,9 @@ class PageProgress:
     `not_before`; `idle` counts its attempts in a row that read nothing more (the
     backoff), `crashes` the children that died on it outside any recognition (a
     second settles it alone as `page_render_failed`).
+
+    Corrective 5: `elevate` marks a page a normal child ran out of memory on
+    (`held_memory`): every later attempt on it runs alone in an elevated child.
     """
 
     page: int
@@ -866,6 +870,7 @@ class PageProgress:
     idle: int = 0
     crashes: int = 0
     not_before: datetime | None = None
+    elevate: bool = False
 
     @property
     def fresh(self) -> bool:
@@ -891,6 +896,7 @@ class PageProgress:
             "idle": self.idle,
             "crashes": self.crashes,
             "not_before": None if self.not_before is None else self.not_before.isoformat(),
+            "elevate": self.elevate,
         }
 
     @staticmethod
@@ -918,6 +924,7 @@ class PageProgress:
                 idle=_int(value.get("idle", 0), 0),
                 crashes=_int(value.get("crashes", 0), 0),
                 not_before=_instant(value.get("not_before")),
+                elevate=_flag(value.get("elevate", False)),
             )
         except (KeyError, TypeError) as error:
             raise ValueError("progress") from error
@@ -936,8 +943,18 @@ STOP_CAUSES: Final = frozenset({"ocr_stalled", "ocr_interrupted"})
 #: allocation; held, never settled, listed as a `held_memory` gap).
 PAGE_CRASHED: Final = "page_crashed"
 HELD_MEMORY: Final = "held_memory"
+#: Corrective 5: a page no OCR plan fits (no tile grid within `MAX_TILES`, even
+#: at the engine's least legible resolution): held, never settled.
+HELD_PLAN: Final = "held_plan"
 HOLD_REASONS: Final = frozenset(
-    {"ocr_interrupted", "ocr_regions_deferred", "work_stalled", PAGE_CRASHED, HELD_MEMORY}
+    {
+        "ocr_interrupted",
+        "ocr_regions_deferred",
+        "work_stalled",
+        PAGE_CRASHED,
+        HELD_MEMORY,
+        HELD_PLAN,
+    }
 )
 #: The method of the placeholder unit that marks a held page in staged text.
 PAGE_PENDING_METHOD: Final = "page_pending"
@@ -968,6 +985,12 @@ def _cause(value: object) -> str | None:
     if value not in STOP_CAUSES:
         raise ValueError("progress")
     return str(value)
+
+
+def _flag(value: object) -> bool:
+    if type(value) is not bool:
+        raise ValueError("progress")
+    return value
 
 
 def _int(value: object, least: int) -> int:
@@ -1410,6 +1433,7 @@ def assemble(
     stopped: str | None = None,
     holes: Iterable[int] = (),
     memory: Iterable[int] = (),
+    plans: Iterable[int] = (),
 ) -> ExtractionResult:
     """A paged document's result from its checkpoints (monotonic, WP-PDI-20).
 
@@ -1418,7 +1442,8 @@ def assemble(
     text by a placeholder unit (`PAGE_PENDING_METHOD`), never joined across.
     Corrective 4: a held page also in `memory` (held because a child ran out of
     memory on it, `HELD_MEMORY`) is listed again as a `pages N: held_memory` gap,
-    so why it waits is visible on the job and the version.
+    so why it waits is visible on the job and the version; one in `plans` (no
+    OCR plan fits it, `HELD_PLAN`, corrective 5) as `pages N: held_plan`.
 
     Units are every contiguous checkpoint's, in page order; settled gaps are
     merged by code; the pages not yet settled are one `pages N-M: pending` gap
@@ -1460,6 +1485,9 @@ def assemble(
         starved = sorted(set(waiting) & set(memory))
         if starved:
             gaps.append(f"pages {page_ranges(starved)}: {HELD_MEMORY}")
+        unplanned = sorted(set(waiting) & set(plans))
+        if unplanned:
+            gaps.append(f"pages {page_ranges(unplanned)}: {HELD_PLAN}")
     chars = sum(len(unit.text) for unit in units if unit.method != PAGE_PENDING_METHOD)
     full = (
         any(c.truncated for c in ordered)

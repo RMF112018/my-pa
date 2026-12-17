@@ -117,10 +117,10 @@ _RESOURCE_SIGNALS: Final = frozenset(
     {signal.SIGKILL, signal.SIGXCPU, getattr(signal, "SIGXFSZ", signal.SIGKILL)}
 )
 #: The faults a page itself can cause (corrective 4): an elevated child's crash is
-#: settled only on one of these, never on a kill or a limit's signal.
-_FAULT_SIGNALS: Final = frozenset(
-    {signal.SIGSEGV, signal.SIGABRT, signal.SIGBUS, signal.SIGILL, signal.SIGFPE}
-)
+#: settled only on one of these, never on a kill or a limit's signal. Corrective
+#: 5: never `SIGABRT`, `SIGILL` or `SIGTRAP` either (a C++ `bad_alloc`, pdfium's
+#: out-of-memory terminate): those are `held_memory` whatever the peak.
+_FAULT_SIGNALS: Final = frozenset({signal.SIGSEGV, signal.SIGBUS, signal.SIGFPE})
 #: The container's memory limit (cgroup v2, then v1), read by the pass process,
 #: which shares the extraction child's cgroup.
 _CGROUP_LIMITS: Final = (
@@ -157,6 +157,10 @@ class ChildLimits:
     #: container's cgroup bounds it, and an OOM kill there takes the child
     #: (`oom_score_adj`), never the pass.
     elevated_memory_bytes: int = 0
+    #: Corrective 5: an elevated child's image decode budget (`0`: none, the
+    #: cgroup bounds it), for a page held for the normal budget
+    #: (`image_raster.MAX_RENDER_BYTES`).
+    elevated_render_bytes: int = 0
 
     def memory_for(self, *, elevated: bool) -> int:
         """The child's `RLIMIT_AS` (`0`: none set)."""
@@ -382,6 +386,8 @@ class IsolatedExtractors:
             "ocr_stall_seconds": self._child.ocr_stall_seconds,
             "ocr_ceiling_seconds": self._child.ocr_ceiling_seconds,
             "memory_bytes": memory,
+            "elevated": elevated,
+            "elevated_render_bytes": self._child.elevated_render_bytes,
             "cpu_seconds": self._child.cpu_seconds,
             "file_bytes": file_size_limit(limits),
         }

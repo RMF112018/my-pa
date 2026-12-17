@@ -151,6 +151,7 @@ def child_limits(settings: Settings) -> ChildLimits:
         ocr_stall_seconds=stall,
         ocr_ceiling_seconds=float(settings.pdi_extraction_ocr_ceiling_seconds),
         elevated_memory_bytes=settings.pdi_extraction_elevated_memory_mb * 1024 * 1024,
+        elevated_render_bytes=settings.pdi_extraction_elevated_render_mb * 1024 * 1024,
     )
 
 

@@ -215,7 +215,9 @@ def _extract(request: dict[str, object]) -> int:
     stored = request.get("progress")
     progress = None if stored is None else PageProgress.from_json(stored)
     native = NativeExtractors(
-        ocr=ocr, scratch=ProtectedScratch(Path(str(request["scratch"])), purge=False)
+        ocr=ocr,
+        scratch=ProtectedScratch(Path(str(request["scratch"])), purge=False),
+        elevated_render_bytes=int(str(request.get("elevated_render_bytes", 0))),
     )
     try:
         result = native.extract(
@@ -227,6 +229,7 @@ def _extract(request: dict[str, object]) -> int:
             window,
             hard_deadline,
             progress=progress,
+            elevated=request.get("elevated") is True,
         )
     except BudgetWaitError:
         document: dict[str, object] = {"wait": True}

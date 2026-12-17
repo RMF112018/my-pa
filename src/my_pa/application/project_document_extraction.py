@@ -92,6 +92,7 @@ from my_pa.domain.project_documents.extraction import (
     COUNTED_FAILURES,
     EXTRACTORS,
     HELD_MEMORY,
+    HELD_PLAN,
     HOLD_REASONS,
     LEASE_SUSPECTED,
     MAX_FAILURES,
@@ -729,6 +730,7 @@ class ProjectDocumentExtraction:
                 stopped="retries_exhausted",
                 holes=held,
                 memory=_held_memory(partial, held),
+                plans=_held_for(partial, held, HELD_PLAN),
             )
             result = replace(
                 assembled, status=JobStatus.PARTIAL, reason="retries_exhausted", retry=False
@@ -1028,11 +1030,17 @@ class ProjectDocumentExtraction:
                     continue
                 if deadline is not None and time.monotonic() >= deadline:
                     break
-                elevated = progress.crashes >= PAGE_CRASH_SETTLES
+                crashed = progress.crashes >= PAGE_CRASH_SETTLES
+                # A page a normal child ran out of memory on (`elevate`, corrective
+                # 5) is retried elevated too.
+                elevated = crashed or progress.elevate
                 tried.add(page)
-                report.counts[
-                    "page_crash_elevated_retry" if elevated else "pages_held_retried"
-                ] += 1
+                if crashed:
+                    report.counts["page_crash_elevated_retry"] += 1
+                elif elevated:
+                    report.counts["held_memory_elevated_retry"] += 1
+                else:
+                    report.counts["pages_held_retried"] += 1
                 result = self._window(
                     path,
                     candidate,
@@ -1055,7 +1063,7 @@ class ProjectDocumentExtraction:
                     continue
                 if result.reason in HOLD_REASONS and result.progress is not None:
                     if self._hold(state, result, total, elevated=elevated):
-                        queue.append(page)  # its second crash: now the elevated retry
+                        queue.append(page)  # now its elevated retry
                     continue
                 if result.reason == "ocr_engine_unavailable":
                     stopped = result.reason
@@ -1087,7 +1095,13 @@ class ProjectDocumentExtraction:
                 return _Paged(ExtractionResult(JobStatus.DEFERRED, stopped, retry=True), False)
             raise BudgetWaitError
         assembled = assemble(
-            checkpoints, total=total, limits=limits, stopped=stopped, holes=held, memory=memory
+            checkpoints,
+            total=total,
+            limits=limits,
+            stopped=stopped,
+            holes=held,
+            memory=memory,
+            plans=_held_for(partial, held, HELD_PLAN),
         )
         frontier = settled_through(checkpoints, held)
         only_held = bool(held) and frontier >= min(total, limits.max_document_pages)
@@ -1241,14 +1255,21 @@ class ProjectDocumentExtraction:
         if not attempt and not progressed:
             return False  # nothing more read and no attempt made: the row stands
         idle = 0 if progressed else (0 if prior is None else prior.idle) + 1
-        # A second crash outside the elevated child: due at once, retried elevated.
-        elevate = attempt and reason == PAGE_CRASHED and crashes >= PAGE_CRASH_SETTLES
+        # A second crash, or (corrective 5) running out of memory, outside the
+        # elevated child: due at once, retried elevated, and from then on always
+        # elevated after memory (`elevate`). Only once an elevated attempt ends
+        # `held_memory` too does the idle backoff apply.
+        memory = attempt and reason == HELD_MEMORY
+        elevate = (attempt and reason == PAGE_CRASHED and crashes >= PAGE_CRASH_SETTLES) or memory
+        flag = (prior is not None and prior.elevate) or base.elevate or memory
+        now_due = elevate and not elevated
         kept = replace(
             base,
             held=reason,
             idle=idle,
             crashes=crashes,
-            not_before=None if progressed or elevate else backoff(idle, self._clock()),
+            not_before=None if progressed or now_due else backoff(idle, self._clock()),
+            elevate=flag,
         )
         self._save(state, progress_checkpoint(kept, total), progressed=progressed)
         state.partial[page] = kept
@@ -1256,7 +1277,7 @@ class ProjectDocumentExtraction:
         state.advanced = state.advanced or progressed
         if attempt:
             report.counts["pages_held"] += 1
-        return elevate and not elevated
+        return now_due
 
     def _unextracted(
         self,
@@ -1307,6 +1328,7 @@ class ProjectDocumentExtraction:
             stopped=reason,
             holes=state.held,
             memory=_held_memory(state.partial, state.held),
+            plans=_held_for(state.partial, state.held, HELD_PLAN),
         )
         state.report.counts["kept_checkpoints_on_failure"] += 1
         return _Paged(
@@ -1382,6 +1404,12 @@ _BARE_EVENTS: Final = frozenset(
         "page_crash_resource_suspected",
         "page_crash_elevated_held_memory",
         "child_teardown_crashed",
+        # Corrective 5.
+        "image_over_budget_held",
+        "image_over_budget_elevated_settled",
+        "page_plan_reduced_scale",
+        "page_plan_held",
+        "image_plan_held",
     }
 )
 #: A PDF pdfium could not open, deferred once before it is judged `malformed`.
@@ -1441,7 +1469,12 @@ def _held_retry(
 
 def _held_memory(partial: Mapping[int, PageProgress], held: Iterable[int]) -> set[int]:
     """The held pages a child ran out of memory on (`HELD_MEMORY`, corrective 4)."""
-    return {page for page in held if page in partial and partial[page].held == HELD_MEMORY}
+    return _held_for(partial, held, HELD_MEMORY)
+
+
+def _held_for(partial: Mapping[int, PageProgress], held: Iterable[int], reason: str) -> set[int]:
+    """The held pages held for `reason`."""
+    return {page for page in held if page in partial and partial[page].held == reason}
 
 
 def _key(candidate: Candidate) -> JobKey:

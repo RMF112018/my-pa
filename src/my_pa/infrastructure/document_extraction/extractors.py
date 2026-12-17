@@ -39,9 +39,13 @@ __all__ = ["NativeExtractors"]
 class NativeExtractors:
     """PDF, OOXML, text, e-mail and image extraction over one OCR engine and scratch."""
 
-    def __init__(self, *, ocr: OcrEngine, scratch: ProtectedScratch) -> None:
+    def __init__(
+        self, *, ocr: OcrEngine, scratch: ProtectedScratch, elevated_render_bytes: int = 0
+    ) -> None:
         self._ocr = ocr
         self._scratch = scratch
+        #: An elevated extraction's image decode budget (`0`: none; corrective 5).
+        self._elevated_render = elevated_render_bytes
 
     @property
     def ocr_available(self) -> bool:
@@ -114,6 +118,7 @@ class NativeExtractors:
                     window,
                     hard_deadline,
                     progress,
+                    render_bytes=self._elevated_render if elevated else None,
                 )
         except (BudgetWaitError, ScratchUnavailableError):
             raise

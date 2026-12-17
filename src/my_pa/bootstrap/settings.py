@@ -137,6 +137,9 @@ DATABASE_URL_SCHEME: Final = "postgresql+psycopg"
 #: extraction bound moves, this moves with it, and the two cannot drift into
 #: disagreeing about what a readable document can be.
 MAX_FETCH_BYTES_CEILING: Final = MAX_EXTRACTED_CHARACTERS * 4
+#: The normal image decode budget in MiB (`image_raster.MAX_RENDER_BYTES`, pinned
+#: by a test): an elevated budget is none (`0`) or at least this.
+_NORMAL_RENDER_MB: Final = 1024
 
 
 class Environment(StrEnum):
@@ -1304,6 +1307,11 @@ class Settings(StrictModel):
     #: no address-space limit (the container's cgroup still bounds it). Corrective
     #: 4: `0` by default; the cgroup is the real bound.
     pdi_extraction_elevated_memory_mb: int = Field(default=0, ge=0, le=131_072)
+    #: `MY_PA_PDI_EXTRACTION_ELEVATED_RENDER_MB` (WP-PDI-20d corrective 5): the
+    #: image decode budget of an elevated retry, for a page held over the normal
+    #: budget (1024 MiB); `0` (the default) for none, the container's cgroup
+    #: bounding it; otherwise at least 1024.
+    pdi_extraction_elevated_render_mb: int = Field(default=0, ge=0, le=131_072)
     #: `MY_PA_PDI_EXTRACTION_OCR_DPI`: the PDF page rendering resolution for OCR.
     pdi_extraction_ocr_dpi: int = Field(default=200, ge=72, le=600)
     #: `MY_PA_PDI_EXTRACTION_MAX_PAGE_PIXELS` (WP-PDI-20): the most pixels one page
@@ -2016,6 +2024,11 @@ class Settings(StrictModel):
             raise SettingsError(
                 "MY_PA_PDI_EXTRACTION_ELEVATED_MEMORY_MB must be 0 (no limit) or at least "
                 "MY_PA_PDI_EXTRACTION_CHILD_MEMORY_MB"
+            )
+        if 0 < self.pdi_extraction_elevated_render_mb < _NORMAL_RENDER_MB:
+            raise SettingsError(
+                "MY_PA_PDI_EXTRACTION_ELEVATED_RENDER_MB must be 0 (no cap) or at least "
+                f"{_NORMAL_RENDER_MB} (the normal image decode budget)"
             )
         if self.pdi_extraction_work_stall_seconds < self.pdi_extraction_ocr_stall_seconds:
             raise SettingsError(

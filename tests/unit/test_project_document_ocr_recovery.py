@@ -789,10 +789,10 @@ def test_a_pdf_page_pdfium_cannot_plan_is_a_settled_render_gap(
     path, scratch = _pdf(tmp_path)
     real = pdf_module.page_plan
 
-    def plan(document: object, index: int, limits: ExtractionLimits) -> object:
+    def plan(document: object, index: int, limits: ExtractionLimits, *args: object) -> object:
         if index == 1:
             raise ValueError("unrenderable")
-        return real(document, index, limits)
+        return real(document, index, limits, *args)  # type: ignore[arg-type]
 
     monkeypatch.setattr(pdf_module, "page_plan", plan)
     allowance = PassAllowance(pages=10, ocr_pages=10)

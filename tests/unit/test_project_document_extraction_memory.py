@@ -109,7 +109,12 @@ def test_the_cgroup_limit_is_read_from_v2_then_v1(
     ("outcome", "returncode", "peak", "limit", "reason"),
     [
         ("extractor_error", -signal.SIGSEGV, 100 * MIB, "805306368", "page_crashed"),
-        ("extractor_error", -signal.SIGABRT, 100 * MIB, "805306368", "page_crashed"),
+        # Corrective 5: an abort, an illegal instruction or a trap is memory's
+        # (a C++ `bad_alloc`, pdfium's out-of-memory terminate), whatever the peak.
+        ("extractor_error", -signal.SIGABRT, 100 * MIB, "805306368", HELD_MEMORY),
+        ("extractor_error", -signal.SIGILL, 100 * MIB, "805306368", HELD_MEMORY),
+        ("extractor_error", -signal.SIGTRAP, 100 * MIB, "805306368", HELD_MEMORY),
+        ("extractor_error", -signal.SIGFPE, 100 * MIB, "805306368", "page_crashed"),
         ("extractor_error", -signal.SIGBUS, 383 * MIB, "805306368", "page_crashed"),
         # At half the container's memory or more: a failed allocation, held.
         ("extractor_error", -signal.SIGABRT, 384 * MIB, "805306368", HELD_MEMORY),

@@ -25,6 +25,13 @@ refuses too, a raster pdfium refuses, a cost over the budget, a degenerate size
 or one that cannot be fitted under the cap) is a gap, `image_undecodable`, which
 replaced `image_unrenderable` (now legacy-resumable, so every page recorded with
 it is tried once more by this revision).
+
+WP-PDI-20d corrective 5: a limit never settles a page of a window. A page over
+the decode budget (the wrapper's or Pillow's `cost`) is held (`held_memory`)
+and decoded again in an elevated child with the budget lifted (`render_bytes`:
+`MY_PA_PDI_EXTRACTION_ELEVATED_RENDER_MB`, `0` for none, the cgroup bounding
+it); only there, or for a decode error that is not about the budget, is it
+settled `image_undecodable`. A page no OCR plan fits is held (`held_plan`).
 Locators: `image` for a single image, `image page N` for a TIFF page.
 """
 
@@ -39,6 +46,8 @@ from pathlib import Path
 from typing import BinaryIO, Final
 
 from my_pa.domain.project_documents.extraction import (
+    HELD_MEMORY,
+    HELD_PLAN,
     IMAGE_UNDECODABLE,
     OCR_METHOD,
     OCR_REGION_FAILED,
@@ -185,6 +194,25 @@ class _UndecodableError(ValueError):
     """The page cannot be decoded for recognition (`image_undecodable`)."""
 
 
+class _OverBudgetError(_UndecodableError):
+    """The page's decode would exceed the budget: held, then retried elevated (corrective 5)."""
+
+
+class _UnplannedError(_UndecodableError):
+    """No OCR plan fits the decoded raster: held (`held_plan`, corrective 5)."""
+
+
+#: An elevated decode's budget when none is set (`render_bytes == 0`): the cgroup
+#: bounds it.
+NO_RENDER_CAP: Final = 1 << 50
+
+
+def _budget(render_bytes: int | None) -> int:
+    if render_bytes is None:
+        return MAX_RENDER_BYTES
+    return render_bytes or NO_RENDER_CAP
+
+
 def image_scale(width: int, height: int, limits: ExtractionLimits) -> float | None:
     """The factor a `width x height` image is rendered at: 1, just under `max_page_pixels`,
     or `None` when no factor tried fits it (`image_undecodable`).
@@ -242,8 +270,13 @@ def _recognize(
     may_start: Callable[[int], bool] | None = None,
     recovery: PageRecovery | None = None,
     progress: PageProgress | None = None,
+    *,
+    budget: int | None = None,
 ) -> RasterText:
     """Page `number` (1-based): the file itself when whole, else wrapped, rendered, tiled.
+
+    `budget` bounds the decode (`render_cost`, `pillow_cost`): a page over it is
+    `_OverBudgetError`; a raster no OCR plan fits, `_UnplannedError`.
 
     A whole file whose recognition fails recoverably is decoded and re-read in
     sub-tiles (`raster.recognize_raster`, WP-PDI-20d) when a scratch is there;
@@ -280,17 +313,21 @@ def _recognize(
     target = _scaled(*size, scale)
     output = render_cost(0, 0, math.prod(target))
     heartbeat.beat()  # a decode beats before and after (`heartbeat.WORK`)
-    wrapped = wrap_outcome(path, kind, number - 1, budget=MAX_RENDER_BYTES - output)
+    if budget is None:
+        budget = MAX_RENDER_BYTES
+    wrapped = wrap_outcome(path, kind, number - 1, budget=budget - output)
     if wrapped == "cost":
-        raise _UndecodableError
+        raise _OverBudgetError
     if wrapped == "layout":
         # A layout pdfium is not handed (alpha, Group 3, tiles, 16-bit, CMYK):
         # Pillow decodes it when its own estimate fits the same budget.
         try:
             columns, rows, pixels = pillow_gray(
-                path, kind, number - 1 if kind == "tiff" else 0, size, target, MAX_RENDER_BYTES
+                path, kind, number - 1 if kind == "tiff" else 0, size, target, budget
             )
-        except PillowRefusal:
+        except PillowRefusal as refusal:
+            if refusal.reason == "cost":
+                raise _OverBudgetError from None
             raise _UndecodableError from None
     else:
         try:
@@ -306,7 +343,7 @@ def _recognize(
         # Scaled: pdfium rounds the raster's size; re-planned on it (same grid in practice).
         replanned = ocr_plan(columns, rows, limits)
         if replanned is None:
-            raise _UndecodableError
+            raise _UnplannedError
         tiles = replanned
     return recognize_raster(
         columns,
@@ -339,8 +376,14 @@ def extract_image(
     window: tuple[int, int] | None = None,
     hard_deadline: float | None = None,
     progress: PageProgress | None = None,
+    *,
+    render_bytes: int | None = None,
 ) -> ExtractionResult:
-    """One captured image, OCR'd page by page (module docstring)."""
+    """One captured image, OCR'd page by page (module docstring).
+
+    `render_bytes`: an elevated extraction's decode budget (`0`: none); `None`
+    is the normal budget, over which a window's page is held (corrective 5).
+    """
     found = image_pages(path)
     if found is None:
         return ExtractionResult(JobStatus.FAILED, "content_type_mismatch")
@@ -362,6 +405,7 @@ def extract_image(
             scratch,
             hard_deadline,
             progress,
+            render_bytes,
         )
     plans = [image_plan(width, height, limits) for width, height in pages]
     costs = [1 if plan is None else ocr_cost(plan[1], limits) for plan in plans]
@@ -448,8 +492,14 @@ def _extract_window(
     scratch: ProtectedScratch | None,
     hard_deadline: float | None = None,
     progress: PageProgress | None = None,
+    render_bytes: int | None = None,
 ) -> ExtractionResult:
     """Pages `window` in order, stopping where a later pass must go on (as for a PDF).
+
+    Corrective 5: a page over the normal decode budget, or one no OCR plan fits,
+    stops the window as a hold (`held_memory`, `held_plan`), never a gap; in an
+    elevated extraction (`render_bytes` set) a page over even its budget is
+    settled `image_undecodable`.
 
     Only settled pages are counted, and a page's recognitions are gated and
     bounded as `pdf._extract_window` describes; a page left unfinished is
@@ -473,9 +523,13 @@ def _extract_window(
         size = pages[number - 1]
         plan = image_plan(*size, limits)
         if plan is None:
-            undecodable.append(number)
-            done = number
-            continue
+            if size[0] < 1 or size[1] < 1:
+                undecodable.append(number)  # a degenerate size: no budget makes it readable
+                done = number
+                continue
+            events["image_plan_held"] += 1
+            stopped, unfinished_page = HELD_PLAN, PageProgress(page=number)
+            break
         # WP-PDI-20d corrective: never a limit gap (`pdf._extract_window`).
         cost = min(ocr_cost(plan[1], limits), max(1, limits.max_document_ocr_pages))
         if deadline is not None and time.monotonic() >= deadline:
@@ -487,7 +541,18 @@ def _extract_window(
         recovery = _recovery(limits, allowance)
         try:
             read = _recognize(
-                path, kind, number, size, plan, limits, ocr, scratch, may_start, recovery, resumed
+                path,
+                kind,
+                number,
+                size,
+                plan,
+                limits,
+                ocr,
+                scratch,
+                may_start,
+                recovery,
+                resumed,
+                budget=_budget(render_bytes),
             )
         except PageUnfinishedError as unfinished:
             left = unfinished.progress or resumed
@@ -495,6 +560,21 @@ def _extract_window(
                 allowance.refund_ocr_pages(charge)  # nothing read in this attempt
             unfinished_page = left
             stopped = unfinished.reason
+            break
+        except _OverBudgetError:
+            if render_bytes is not None:
+                events["image_over_budget_elevated_settled"] += 1
+                undecodable.append(number)  # over even the elevated budget
+                done = number
+                continue
+            allowance.refund_ocr_pages(charge)
+            events["image_over_budget_held"] += 1
+            stopped, unfinished_page = HELD_MEMORY, resumed or PageProgress(page=number)
+            break
+        except _UnplannedError:
+            allowance.refund_ocr_pages(charge)
+            events["image_plan_held"] += 1
+            stopped, unfinished_page = HELD_PLAN, resumed or PageProgress(page=number)
             break
         except _UndecodableError:
             undecodable.append(number)

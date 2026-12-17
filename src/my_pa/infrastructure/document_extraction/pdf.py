@@ -28,6 +28,12 @@ sub-tiles (`raster` module docstring); a region that still fails leaves the
 rest of the page's text kept and a settled `ocr_region_failed` gap, and a page
 pdfium cannot render or plan a settled `page_render_failed` gap. Neither is
 `ocr_failed` any more. What recovery did is reported in `ocr_events`.
+
+WP-PDI-20d corrective 5: a page no tile grid fits (`plan_tiles` already tries
+strips along the long axis: one column, or one row, of up to `MAX_TILES`; an
+extreme aspect ratio can need more) is planned again at a reduced scale, down
+to `MIN_LEGIBLE_DPI` (`page_plan_reduced_scale`); a page no plan fits even then
+is held (`held_plan`, a visible gap), never settled.
 """
 
 from __future__ import annotations
@@ -44,6 +50,7 @@ import pypdfium2.raw as pdfium_c  # type: ignore[import-untyped]
 
 from my_pa.domain.project_documents.extraction import (
     EXTRACTORS,
+    HELD_PLAN,
     OCR_METHOD,
     OCR_REGION_FAILED,
     PAGE_RENDER_FAILED,
@@ -75,7 +82,14 @@ from my_pa.infrastructure.document_extraction.raster import (
 from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
 from my_pa.infrastructure.document_extraction.tesseract import OcrFailedError
 
-__all__ = ["ENGINE_VERSION", "extract_pdf", "has_pdf_magic", "page_plan", "render_pgm"]
+__all__ = [
+    "ENGINE_VERSION",
+    "MIN_LEGIBLE_DPI",
+    "extract_pdf",
+    "has_pdf_magic",
+    "page_plan",
+    "render_pgm",
+]
 
 ENGINE_VERSION: Final = (
     f"pypdfium2 {pdfium.version.PYPDFIUM_INFO}; pdfium {pdfium.version.PDFIUM_INFO}"
@@ -83,6 +97,11 @@ ENGINE_VERSION: Final = (
 _ENCRYPTED: Final = frozenset({pdfium_c.FPDF_ERR_PASSWORD, pdfium_c.FPDF_ERR_SECURITY})
 _PRIMER: Final = b"%PDF-"
 _METHOD: Final = EXTRACTORS["pdf"].method
+#: Tesseract's least credible resolution (`kMinCredibleResolution`, 70 dpi): a page
+#: is never planned for OCR below it (corrective 5).
+MIN_LEGIBLE_DPI: Final = 70
+#: Each step of a reduced-scale plan (corrective 5).
+_REDUCE_STEP: Final = 0.9
 
 
 def has_pdf_magic(path: Path) -> bool:
@@ -112,15 +131,23 @@ def _page_text(document: Any, index: int) -> str:  # noqa: ANN401 - a pdfium doc
         page.close()
 
 
+class _UnplannedError(ValueError):
+    """No OCR plan fits the page, even at `MIN_LEGIBLE_DPI`: held (`held_plan`)."""
+
+
 def page_plan(
     document: Any,  # noqa: ANN401 - a pdfium document
     index: int,
     limits: ExtractionLimits,
+    events: Counter[str] | None = None,
 ) -> tuple[float, tuple[Tile, ...]]:
     """`(scale, tiles)` for OCR of page `index`: `()` tiles means whole (`ocr_plan`).
 
     At `ocr_dpi` when the page fits `max_page_pixels`, else scaled down to it (a
-    PDF page is never refused for its size).
+    PDF page is never refused for its size). Corrective 5: when no grid fits
+    (`ocr_plan` is `None`), the scale is reduced step by step, never below
+    `MIN_LEGIBLE_DPI` (`page_plan_reduced_scale` in `events`); then
+    `_UnplannedError` (the page is held, never settled).
     """
     page = document[index]
     try:
@@ -132,11 +159,17 @@ def page_plan(
     scale = limits.ocr_dpi / 72.0
     if width * height * scale * scale > limits.max_page_pixels:
         scale = math.sqrt(limits.max_page_pixels / (width * height)) * 0.999
-    columns, rows = math.ceil(width * scale), math.ceil(height * scale)
-    tiles = ocr_plan(columns, rows, limits)
-    if tiles is None:
-        raise ValueError("page_too_large")
-    return scale, tiles
+    floor = MIN_LEGIBLE_DPI / 72.0
+    while True:
+        columns, rows = math.ceil(width * scale), math.ceil(height * scale)
+        tiles = ocr_plan(columns, rows, limits)
+        if tiles is not None:
+            return scale, tiles
+        if scale <= floor:
+            raise _UnplannedError
+        scale = max(floor, scale * _REDUCE_STEP)
+        if events is not None:
+            events["page_plan_reduced_scale"] += 1
 
 
 def render_pgm(document: Any, index: int, limits: ExtractionLimits) -> bytes:  # noqa: ANN401
@@ -189,7 +222,7 @@ def _recognize_page(
         # Re-planned on the rendered size (pdfium rounds); same grid in practice.
         planned = ocr_plan(columns, rows, limits)
         if planned is None:
-            raise _RenderError
+            raise _UnplannedError  # held, never settled (corrective 5)
         tiles = planned or tiles
     return recognize_raster(
         columns,
@@ -208,6 +241,11 @@ def _recognize_page(
 
 class _RenderError(Exception):
     """pdfium could not render a page, or its render could not be planned for OCR."""
+
+
+def _progress_of(progress: PageProgress | None, number: int) -> PageProgress:
+    """The page's progress so far when it is the one resumed, else a fresh page."""
+    return progress if progress is not None and progress.page == number else PageProgress(number)
 
 
 def _recovery(limits: ExtractionLimits, allowance: PassAllowance) -> PageRecovery:
@@ -383,7 +421,7 @@ def _ocr_pages(
         recovery = _recovery(limits, allowance)
         try:
             read = _recognize_page(document, index, *plan, limits, ocr, scratch, None, recovery)
-        except _RenderError:
+        except (_RenderError, _UnplannedError):  # whole-document reads (no window) only
             unrendered.append(index + 1)
             continue
         except (OcrFailedError, PageUnfinishedError):
@@ -473,7 +511,11 @@ def _extract_window(
         if deadline is not None and time.monotonic() >= deadline:
             break
         try:
-            plan = page_plan(document, index, limits)
+            plan = page_plan(document, index, limits, events)
+        except _UnplannedError:
+            events["page_plan_held"] += 1
+            stopped, unfinished_page = HELD_PLAN, _progress_of(progress, number)
+            break
         except (ValueError, pdfium.PdfiumError):
             unrendered.append(number)
             done = number
@@ -502,6 +544,11 @@ def _extract_window(
                 allowance.refund_ocr_pages(charge)  # nothing read in this attempt
             unfinished_page = left
             stopped = unfinished.reason
+            break
+        except _UnplannedError:
+            allowance.refund_ocr_pages(charge)
+            events["page_plan_held"] += 1
+            stopped, unfinished_page = HELD_PLAN, _progress_of(progress, number)
             break
         except _RenderError:
             unrendered.append(number)

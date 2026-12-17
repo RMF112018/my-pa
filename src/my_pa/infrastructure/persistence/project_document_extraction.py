@@ -15,6 +15,7 @@ the project, or directly for the Principal's whole queue), joins through
 
 from __future__ import annotations
 
+import itertools
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
@@ -39,6 +40,7 @@ from sqlalchemy.engine import Connection, Row
 from sqlalchemy.sql.elements import ColumnElement
 
 from my_pa.domain.project_documents.extraction import (
+    ARCHIVE_LIMITS_EXCEEDED,
     COVERAGE_METADATA_ONLY,
     COVERAGE_UNAVAILABLE,
     HELD_MEMORY,
@@ -62,6 +64,7 @@ from my_pa.domain.project_documents.extraction import (
     Unit,
     backoff,
     select_extractor,
+    staged_gaps,
 )
 from my_pa.domain.project_documents.mirror import BindingStatus
 from my_pa.domain.project_documents.mirror_sync import LocalState
@@ -269,15 +272,27 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
     def claim(
         self, principal_id: str, keys: Sequence[JobKey], *, lease_until: datetime, now: datetime
     ) -> set[JobKey]:
-        """Lease the picked jobs (`queued`, remembering the status each was claimed from)."""
+        """Lease the picked jobs (`queued`, remembering the status each was claimed from).
+
+        WP-PDI-20e corrective 1: a job `failed` on `archive_limits_exceeded` (before
+        an archive bound only deferred) is claimable too, reopened as `deferred`
+        (`claimed_from`), so a released claim leaves it waiting, never failed.
+        """
         claimed: set[JobKey] = set()
+        reopened = and_(
+            jobs.c.status == JobStatus.FAILED.value,
+            jobs.c.reason == ARCHIVE_LIMITS_EXCEEDED,
+        )
         for key in keys:
             row = self._connection.execute(
                 update(jobs)
-                .where(self._job(principal_id, key), jobs.c.status.in_(_CLAIMABLE))
+                .where(self._job(principal_id, key), or_(jobs.c.status.in_(_CLAIMABLE), reopened))
                 .values(
                     status=JobStatus.QUEUED.value,
-                    claimed_from=jobs.c.status,
+                    claimed_from=case(
+                        (jobs.c.status == JobStatus.FAILED.value, JobStatus.DEFERRED.value),
+                        else_=jobs.c.status,
+                    ),
                     lease_until=lease_until,
                     updated_at=now,
                 )
@@ -471,7 +486,11 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
             )
         if staged is not None:
             self._connection.execute(delete(passages).where(self._passages_of(principal_id, key)))
-            rows = [
+            # Written in bounded batches as they are produced (WP-PDI-20e corrective
+            # 1): a streamed staging (`StreamedStaging`) is never held whole; the
+            # passage count and characters are counted as they are written.
+            written = chars = 0
+            rows = (
                 principal_bound_values(
                     {
                         "project_id": key[0],
@@ -492,17 +511,19 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                     context,
                 )
                 for passage in staged.passages
-            ]
-            for batch in _batches(rows):
+            )
+            for batch in itertools.batched(rows, _BATCH):
                 self._connection.execute(passages.insert(), list(batch))
+                for staged_row in batch:
+                    if staged_row["extraction_method"] != PAGE_PENDING_METHOD:
+                        # Held pages' placeholders are staged as markers, never
+                        # content (corrective 4): a job of them alone has no passages.
+                        written += 1
+                        chars += int(str(staged_row["char_count"]))
             values.update(
                 coverage=staged.coverage,
-                # Held pages' placeholders are staged as markers, never content
-                # (corrective 4): a job of placeholders alone has no passages.
-                passages=sum(
-                    1 for p in staged.passages if p.extraction_method != PAGE_PENDING_METHOD
-                ),
-                chars=staged.chars,
+                passages=written,
+                chars=chars,
                 truncated=staged.truncated,
                 gaps=list(staged.gaps),
                 staged_at=outcome.finished_at,
@@ -515,7 +536,8 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                     if outcome.status is JobStatus.UNSUPPORTED
                     else COVERAGE_UNAVAILABLE
                 ),
-                gaps=list(result.gaps) if result is not None else [],
+                # Bounded as a staging's (`staged_gaps`): the table admits 1000.
+                gaps=list(staged_gaps(result.gaps)) if result is not None else [],
             )
         self._connection.execute(update(jobs).where(self._job(principal_id, key)).values(values))
         if status.value in _TERMINAL and reason != "retries_exhausted":
@@ -659,14 +681,30 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
         )
 
     def checkpoints(
-        self, principal_id: str, key: JobKey
+        self,
+        principal_id: str,
+        key: JobKey,
+        *,
+        units: bool = True,
+        after: int = 0,
+        limit: int | None = None,
     ) -> list[tuple[CheckpointSource, PageCheckpoint]]:
-        """The job's checkpoints in page order, each with the source it was read from."""
-        rows = self._connection.execute(
-            select(checkpoints)
-            .where(self._checkpoints_of(principal_id, key))
+        """The job's checkpoints in page order, each with the source it was read from.
+
+        WP-PDI-20e corrective 1: `units=False` reads every column but the units
+        (each checkpoint's `units` is empty), so a pass learns where it resumes
+        without loading the text; `after` (a `first_page`) and `limit` read the
+        checkpoints in bounded batches, to stage a long document from them.
+        """
+        columns = [c for c in checkpoints.c if units or c.name != "units"]
+        statement = (
+            select(*columns)
+            .where(self._checkpoints_of(principal_id, key), checkpoints.c.first_page > after)
             .order_by(checkpoints.c.first_page)
-        ).all()
+        )
+        if limit is not None:
+            statement = statement.limit(limit)
+        rows = self._connection.execute(statement).all()
         return [
             (
                 CheckpointSource(
@@ -683,7 +721,7 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                             str(method),
                             None if score is None else float(score),
                         )
-                        for locator, text, method, score in row.units
+                        for locator, text, method, score in (row.units if units else ())
                     ),
                     inspected=row.inspected,
                     ocr_pages=row.ocr_pages,

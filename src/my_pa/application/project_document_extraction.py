@@ -73,6 +73,7 @@ extracted, with the budgets; it writes nothing and reads no file.
 
 from __future__ import annotations
 
+import itertools
 import logging
 import math
 import time
@@ -89,7 +90,9 @@ from my_pa.domain.common.time import utc_now
 from my_pa.domain.files.errors import FilesDomainError, FilesRefusal
 from my_pa.domain.files.vocabulary import FilesReason
 from my_pa.domain.project_documents.extraction import (
+    ARCHIVE_LIMITS_EXCEEDED,
     COUNTED_FAILURES,
+    COVERAGE_PARTIAL,
     EXTRACTION_GAPS,
     EXTRACTORS,
     HELD_MEMORY,
@@ -120,13 +123,17 @@ from my_pa.domain.project_documents.extraction import (
     ResumableDocument,
     ScratchUnavailableError,
     StagedDocument,
+    StreamedStaging,
+    Unit,
     assemble,
     backoff,
     checkpoint_of,
     checkpoint_profile,
     contiguous,
     due,
+    elevated_archive_limits,
     holds_legacy_ocr_failure,
+    partial_reason,
     progress_checkpoint,
     resumable_counts,
     schedule,
@@ -134,6 +141,7 @@ from my_pa.domain.project_documents.extraction import (
     settled_through,
     split_progress,
     stage,
+    stage_stream,
 )
 
 __all__ = [
@@ -157,6 +165,19 @@ LEASE_MARGIN: Final = timedelta(minutes=30)
 _LOGGER: Final = logging.getLogger("my_pa.pdi.extraction")
 #: A job too large for any pass waits here until the limits change.
 OVER_LIMIT: Final = "exceeds_file_byte_limit"
+#: A document of units read over passes is staged again at most every this many
+#: windows (and when it completes, or on its first window when it holds no
+#: content yet), WP-PDI-20e corrective 1: between those points a pass only
+#: checkpoints its window, so a long document is never rewritten whole each pass.
+UNIT_RESTAGE_WINDOWS: Final = 10
+#: Scratch space kept free beyond a document's own copy (its child's renders,
+#: decodes and result): a document that would leave less waits, visibly
+#: (`scratch_headroom`), corrective 1.
+SCRATCH_HEADROOM_BYTES: Final = 256 * 1024**2
+SCRATCH_HEADROOM: Final = "scratch_headroom"
+#: Checkpoints read per batch when a document of units is staged from them (each
+#: is one window: at most the pass's share of units and characters).
+UNIT_STAGE_BATCH: Final = 1
 #: A store refusal that means the observed bytes are no longer at the path.
 _CHANGED: Final = frozenset({FilesReason.EXTERNAL_CHANGE_DETECTED, FilesReason.NOT_FOUND})
 
@@ -175,6 +196,11 @@ class ExtractionSettings:
     max_ocr_pages: int = 100
     max_seconds: float = 120.0
     max_file_bytes: int = 256 * 1024**2
+    #: WP-PDI-20e corrective 1: the largest PDF or image file read (paged: a pass
+    #: reads only its window of pages, so the file size never sizes the work). A
+    #: larger one waits (`exceeds_file_byte_limit`); one over the pass byte budget
+    #: is read alone, by a pass that has read nothing else yet.
+    paged_max_file_bytes: int = 4 * 1024**3
     max_enqueue: int = 20_000
     limits: ExtractionLimits = field(default_factory=ExtractionLimits)
     #: Pages per checkpoint window of a paged document (WP-PDI-20).
@@ -193,6 +219,8 @@ class ExtractionSettings:
             raise ValueError("resumable_ocr_share must be in (0, 1]")
         if self.child_ceiling_seconds < 0:
             raise ValueError("child_ceiling_seconds must not be negative")
+        if self.paged_max_file_bytes < 1:
+            raise ValueError("paged_max_file_bytes must be positive")
 
     @property
     def document_limits(self) -> ExtractionLimits:
@@ -214,6 +242,12 @@ class ExtractionSettings:
     @property
     def file_byte_limit(self) -> int:
         return min(self.max_file_bytes, self.max_bytes)
+
+    def file_limit_for(self, extractor_id: str) -> int:
+        """The largest file this extractor reads (`paged_max_file_bytes` for paged)."""
+        if extractor_id in PAGED_EXTRACTORS:
+            return self.paged_max_file_bytes
+        return self.file_byte_limit
 
 
 class ExtractionStore(Protocol):
@@ -254,7 +288,13 @@ class ExtractionStore(Protocol):
     ) -> list[dict[str, object]]: ...
 
     def checkpoints(
-        self, principal_id: str, key: JobKey
+        self,
+        principal_id: str,
+        key: JobKey,
+        *,
+        units: bool = True,
+        after: int = 0,
+        limit: int | None = None,
     ) -> list[tuple[CheckpointSource, PageCheckpoint]]: ...
 
     def save_checkpoint(
@@ -305,6 +345,10 @@ class ScratchSpace(Protocol):
     def capture(
         self, chunks: Iterable[bytes], *, max_bytes: int
     ) -> AbstractContextManager[CapturedFile]: ...
+
+    def free_bytes(self) -> int | None:
+        """The bytes free where copies are made (`None`: unknown)."""
+        ...
 
 
 class DocumentExtractors(Protocol):
@@ -387,6 +431,7 @@ class ProjectDocumentExtraction:
             "max_ocr_pages": settings.max_ocr_pages,
             "max_seconds": settings.max_seconds,
             "max_file_bytes": settings.file_byte_limit,
+            "paged_max_file_bytes": settings.paged_max_file_bytes,
             "max_document_pages": limits.max_document_pages,
             "max_document_ocr_pages": limits.max_document_ocr_pages,
             "max_passages": limits.max_passages,
@@ -503,7 +548,12 @@ class ProjectDocumentExtraction:
                 if time.monotonic() >= deadline:
                     report.counts["deferred_deadline"] += 1
                     continue
-                if candidate.size > bytes_left:
+                alone = bytes_left == settings.max_bytes and candidate.size <= (
+                    settings.file_limit_for(candidate.extractor_id)
+                )
+                if candidate.size > bytes_left and not alone:
+                    # A paged file over the whole budget is read by a pass that has
+                    # read nothing else yet (`paged_max_file_bytes`, corrective 1).
                     report.counts["deferred_byte_budget"] += 1
                     continue
                 if _out_of_pages(candidate, allowance):
@@ -560,7 +610,7 @@ class ProjectDocumentExtraction:
         for key, job in jobs.items():
             over_limit = job.reason == OVER_LIMIT and job.status is JobStatus.DEFERRED
             if over_limit:
-                if job.size > self._settings.file_byte_limit:
+                if job.size > self._settings.file_limit_for(key[2]):
                     continue
             elif not due(
                 job.status,
@@ -638,7 +688,7 @@ class ProjectDocumentExtraction:
             next_attempt_at: datetime | None = None,
             failure: bool = False,
             result: ExtractionResult | None = None,
-            staged: StagedDocument | None = None,
+            staged: StagedDocument | StreamedStaging | None = None,
         ) -> None:
             finished = self._clock()
             outcome = JobOutcome(
@@ -660,8 +710,14 @@ class ProjectDocumentExtraction:
             if reason:
                 report.counts[f"reason_{reason}"] += 1
 
-        if candidate.size > self._settings.file_byte_limit:
+        if candidate.size > self._settings.file_limit_for(candidate.extractor_id):
             finish(JobStatus.DEFERRED, OVER_LIMIT)
+            return
+        free = self._scratch.free_bytes()
+        if free is not None and free < candidate.size + SCRATCH_HEADROOM_BYTES:
+            # Corrective 1: never a copy the scratch cannot hold with room to work.
+            report.counts["deferred_scratch_headroom"] += 1
+            finish(JobStatus.DEFERRED, SCRATCH_HEADROOM, next_attempt_at=started + SOURCE_RETRY)
             return
         if candidate.extractor_id == "image" and not self._extractors.ocr_available:
             finish(
@@ -825,9 +881,11 @@ class ProjectDocumentExtraction:
             finish(JobStatus.DEFERRED, "bytes_changed", next_attempt_at=started + SOURCE_RETRY)
             return
         if result.status in (JobStatus.STAGED, JobStatus.PARTIAL):
-            built = stage(result, self._settings.document_limits)
-            staged: StagedDocument | None = built
-            status = JobStatus.PARTIAL if built.coverage == "partial" else JobStatus.STAGED
+            staged: StagedDocument | StreamedStaging | None = outcome.staged
+            if staged is None and outcome.restage:
+                staged = stage(result, self._settings.document_limits)
+            coverage = COVERAGE_PARTIAL if staged is None else staged.coverage
+            status = JobStatus.PARTIAL if coverage == COVERAGE_PARTIAL else JobStatus.STAGED
             retry = backoff(candidate.attempts + 1, started) if result.retry else None
             paged = candidate.extractor_id in PAGED_EXTRACTORS
             if result.retry and result.reason == PAGES_PENDING:
@@ -908,13 +966,20 @@ class ProjectDocumentExtraction:
         WP-PDI-20e: a pass reads one window -- the units after those already
         settled, up to the pass's share (`max_passages` units,
         `max_document_chars` characters) -- in one child, and checkpoints it
-        (ordinals as the checkpoint's range); the result is every settled unit,
-        so what is read is staged while the rest is `pending` (`units N+:
-        pending`, `pages_pending`, due at the next pass). The units before the
-        window are parsed again and skipped (`UnitCollector`), so the gaps of
-        the latest window cover the whole document read so far. A result that is
-        not extracted (`failed`, `unsupported`, `deferred`) is recorded as before,
-        the checkpoints kept for a later attempt.
+        (ordinals as the checkpoint's range, its units as `inspected`); what is
+        left is `pending` (`units N+: pending`, `pages_pending`, due at the
+        next pass). The units before the window are parsed again and skipped
+        (`UnitCollector`, beating the heartbeat). A result that is not extracted
+        (`failed`, `unsupported`, `deferred`) is recorded as before, the
+        checkpoints kept for a later attempt.
+
+        Corrective 1: the pass reads where it resumes without loading any
+        checkpoint's units; it stages the document only on its first window
+        (no content yet), every `UNIT_RESTAGE_WINDOWS` windows and when it
+        completes -- then streamed from the checkpoints in bounded batches
+        (`UNIT_STAGE_BATCH`, `stage_stream`), never assembled whole. Between
+        those points the job is recorded `partial` on its earlier passages
+        (`unit_restage_deferred`).
         """
         key = _key(candidate)
         limits = self._settings.document_limits
@@ -925,14 +990,14 @@ class ProjectDocumentExtraction:
             checkpoint_profile(limits, candidate.extractor_id),
         )
         with self._sessions() as session:
-            stored = session.checkpoints(principal_id, key)
+            stored = session.checkpoints(principal_id, key, units=False)
         if any(found != source for found, _checkpoint in stored):
             with self._sessions() as session:
                 session.drop_checkpoints(principal_id, key)
             report.counts["checkpoints_invalidated"] += 1
             stored = []
-        checkpoints = contiguous(checkpoint for _source, checkpoint in stored)
-        start = checkpoints[-1].last_page + 1 if checkpoints else 1
+        chain = contiguous(checkpoint for _source, checkpoint in stored)
+        start = chain[-1].last_page + 1 if chain else 1
         result = self._extractors.extract(
             path,
             candidate.extractor_id,
@@ -941,22 +1006,53 @@ class ProjectDocumentExtraction:
             deadline,
             (start, start + limits.max_passages - 1),
         )
+        if result.status is JobStatus.DEFERRED and result.reason == ARCHIVE_LIMITS_EXCEEDED:
+            # Corrective 1: once more in an elevated child, bounds raised
+            # (`elevated_archive_limits`); still past them, held visibly.
+            report.counts["archive_elevated_retry"] += 1
+            result = self._extractors.extract(
+                path,
+                candidate.extractor_id,
+                elevated_archive_limits(limits),
+                allowance,
+                deadline,
+                (start, start + limits.max_passages - 1),
+                elevated=True,
+            )
+            if result.status is JobStatus.DEFERRED and result.reason == ARCHIVE_LIMITS_EXCEEDED:
+                report.counts["archive_held"] += 1
+                gap = f"archive: {ARCHIVE_LIMITS_EXCEEDED}"
+                return _Paged(replace(result, gaps=(*result.gaps, gap)), False)
         _count_ocr(report, result)
         if result.status not in (JobStatus.STAGED, JobStatus.PARTIAL):
             return _Paged(result, False)
         done = result.done_through if result.done_through is not None else start - 1
         progressed = done >= start
-        units = (*(unit for checkpoint in checkpoints for unit in checkpoint.units), *result.units)
+        # A window's gaps are the document's so far; earlier windows' are kept too.
+        gaps = tuple(dict.fromkeys((*(g for c in chain for g in c.gaps), *result.gaps)))
         if not result.retry:
             # Read to the end: staged whole now, so nothing more is checkpointed.
-            return _Paged(replace(result, units=units, done_through=None), progressed)
-        if done >= start:
+            final = replace(result, gaps=gaps, done_through=None)
+            if gaps:
+                final = replace(final, status=JobStatus.PARTIAL, reason=partial_reason(gaps))
+            if not chain:
+                return _Paged(final, progressed)
+            units = itertools.chain(
+                self._settled_units(principal_id, key, chain, report), result.units
+            )
+            partial = result.status is JobStatus.PARTIAL
+            streamed = stage_stream(units, gaps, partial=partial, limits=limits)
+            return _Paged(replace(final, units=()), progressed, staged=streamed)
+        windows = len(chain)
+        if progressed:
             checkpoint = PageCheckpoint(
                 first_page=start,
                 last_page=done,
                 total_pages=done,  # never pages: `pending_of` counts none of a unit range
                 units=result.units,
-                inspected=result.inspected_units or 0,
+                # The units of the window: the ordered-range CHECK bounds `inspected`
+                # by the range (corrective 1; never the extractor's own count).
+                inspected=len(result.units),
                 ocr_pages=0,
                 gaps=result.gaps,
             )
@@ -973,21 +1069,63 @@ class ProjectDocumentExtraction:
                     raise _ClaimLostError
             self._saved_progress = True
             report.counts["checkpoints_saved"] += 1
+            windows += 1
+            chain = [*chain, replace(checkpoint, units=())]
         report.counts["documents_paced"] += 1
         report.counts["units_paced"] += len(result.units)
-        pending = f"units {done + 1}+: {PENDING}"
-        return _Paged(
-            replace(
-                result,
-                status=JobStatus.PARTIAL,
-                reason=PAGES_PENDING,
-                units=units,
-                gaps=(*result.gaps, pending),
-                inspected_units=None,
-                done_through=None,
-            ),
-            progressed,
+        pending = replace(
+            result,
+            status=JobStatus.PARTIAL,
+            reason=PAGES_PENDING,
+            units=(),
+            gaps=(*gaps, f"units {done + 1}+: {PENDING}"),
+            # The units settled so far: the content writer's republish throttle
+            # measures a growing unit document by them (corrective 1).
+            inspected_units=done,
+            done_through=None,
         )
+        if candidate.has_content and windows % UNIT_RESTAGE_WINDOWS:
+            report.counts["unit_restage_deferred"] += 1
+            return _Paged(pending, progressed, restage=False)
+        report.counts["unit_restaged"] += 1
+        streamed = stage_stream(
+            self._settled_units(principal_id, key, chain, report),
+            pending.gaps,
+            partial=True,
+            limits=limits,
+        )
+        return _Paged(pending, progressed, staged=streamed)
+
+    def _settled_units(
+        self,
+        principal_id: str,
+        key: JobKey,
+        chain: Sequence[PageCheckpoint],
+        report: ExtractionReport,
+    ) -> Iterator[Unit]:
+        """The units of the settled `chain`, read back `UNIT_STAGE_BATCH` checkpoints
+        at a time (corrective 1): only one batch is ever held (`unit_stage_batches`).
+
+        A checkpoint that is not the chain's next (dropped or replaced meanwhile)
+        raises, so the staging is rolled back rather than written with a hole.
+        """
+        expected = [(c.first_page, c.last_page) for c in chain]
+        at = 0
+        after = 0
+        while at < len(expected):
+            with self._sessions() as session:
+                batch = session.checkpoints(principal_id, key, after=after, limit=UNIT_STAGE_BATCH)
+            report.counts["unit_stage_batches"] += 1
+            if not batch:
+                raise ValueError("unit_checkpoint_missing")
+            for _source, checkpoint in batch:
+                if at == len(expected):
+                    return
+                if (checkpoint.first_page, checkpoint.last_page) != expected[at]:
+                    raise ValueError("unit_checkpoint_missing")
+                at += 1
+                yield from checkpoint.units
+            after = batch[-1][1].first_page
 
     def _page_share(self, candidate: Candidate, allowance: PassAllowance) -> int:
         """The pages this document may read in this pass (fair scheduling, WP-PDI-20e).
@@ -1600,6 +1738,10 @@ class _Paged:
     retry_at: datetime | None = None
     keep: bool = False
     failure: bool = False
+    #: Passages staged already (streamed from the checkpoints, corrective 1).
+    staged: StreamedStaging | None = None
+    #: `False`: record the result but keep the staged passages (no restage).
+    restage: bool = True
 
 
 def _regions(progress: PageProgress) -> int:

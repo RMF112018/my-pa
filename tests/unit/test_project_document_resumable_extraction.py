@@ -473,6 +473,10 @@ def _version(tag: str) -> str:
     return "fv1_" + hashlib.sha256(tag.encode()).hexdigest()
 
 
+class CheckViolationError(Exception):
+    """The fake store refused a row the table's CHECK refuses."""
+
+
 @dataclass
 class MemoryStore:
     """The `ExtractionStore` protocol over dictionaries (one shared state)."""
@@ -483,6 +487,10 @@ class MemoryStore:
         default_factory=dict
     )
     inspected: dict[JobKey, list[int | None]] = field(default_factory=dict)
+    #: Every checkpoint read: `(key, with units, batch limit)` (corrective 1).
+    reads: list[tuple[JobKey, bool, int | None]] = field(default_factory=list)
+    #: The type of each staging written (a streamed one is consumed once).
+    stagings: list[type] = field(default_factory=list)
 
     def recover_leases(self, principal_id: str, now: datetime) -> Counter[str]:
         recovered: Counter[str] = Counter()
@@ -552,6 +560,10 @@ class MemoryStore:
             if row["status"] in ("eligible", "deferred", "partial"):
                 row.update(claimed_from=row["status"], status="queued", lease_until=lease_until)
                 claimed.add(key)
+            elif (row["status"], row["reason"]) == ("failed", "archive_limits_exceeded"):
+                # As the SQL store (corrective 1): reopened as `deferred`.
+                row.update(claimed_from="deferred", status="queued", lease_until=lease_until)
+                claimed.add(key)
         return claimed
 
     def start(
@@ -586,11 +598,15 @@ class MemoryStore:
         if outcome.failure and row["status"] == "deferred" and row["failures"] >= MAX_FAILURES:
             row.update(status="failed", reason="retries_exhausted", next_attempt_at=None)
         if outcome.staged is not None and outcome.result is not None:
+            self.stagings.append(type(outcome.staged))
             row["passages"] = [(p.locator, p.text) for p in outcome.staged.passages]
             row["inspected_units"] = outcome.result.inspected_units
             row["gaps"] = list(outcome.staged.gaps)
             row["coverage"] = outcome.staged.coverage
             row["staged_attempt"] = row["attempts"]
+        elif outcome.result is not None and not row.get("passages"):
+            # As the SQL store: a job with nothing staged shows the attempt's gaps.
+            row["gaps"] = list(outcome.result.gaps)
         self.inspected.setdefault(key, []).append(row["inspected_units"])
         if row["status"] in ("failed", "unsupported") and row["reason"] != "retries_exhausted":
             self.saved.pop(key, None)
@@ -610,9 +626,24 @@ class MemoryStore:
         return []
 
     def checkpoints(
-        self, principal_id: str, key: JobKey
+        self,
+        principal_id: str,
+        key: JobKey,
+        *,
+        units: bool = True,
+        after: int = 0,
+        limit: int | None = None,
     ) -> list[tuple[CheckpointSource, PageCheckpoint]]:
-        return [self.saved[key][first] for first in sorted(self.saved.get(key, {}))]
+        # As the SQL store: `units=False` reads no units; `after`/`limit` batch.
+        self.reads.append((key, units, limit))
+        found = [
+            self.saved[key][first] for first in sorted(self.saved.get(key, {})) if first > after
+        ]
+        if limit is not None:
+            found = found[:limit]
+        if not units:
+            found = [(source, replace(checkpoint, units=())) for source, checkpoint in found]
+        return found
 
     def save_checkpoint(
         self,
@@ -628,6 +659,20 @@ class MemoryStore:
         row = self.rows[key]
         if row["status"] != "extracting" or row["lease_until"] != lease_until:
             return False
+        # The table's CHECKs (`a_pdi_extraction_checkpoint_range_is_ordered`,
+        # `..._lists_are_lists`), enforced here as the database does (WP-PDI-20e
+        # corrective 1): a fake that admits what the table refuses hid a
+        # unit window saved with the extractor's own line count as `inspected`.
+        span = checkpoint.last_page - checkpoint.first_page + 1
+        if not (
+            checkpoint.first_page >= 1
+            and checkpoint.last_page >= checkpoint.first_page
+            and checkpoint.total_pages >= checkpoint.last_page
+            and 0 <= checkpoint.inspected <= span
+            and 0 <= checkpoint.ocr_pages <= span
+            and len(checkpoint.gaps) <= 1000
+        ):
+            raise CheckViolationError("a_pdi_extraction_checkpoint_range_is_ordered")
         self.saved.setdefault(key, {})[checkpoint.first_page] = (source, checkpoint)
         if progressed:
             # As the SQL store: progress resets counted failures, never the lease
@@ -1112,7 +1157,8 @@ def test_a_stale_writer_cannot_add_a_checkpoint(passes: Passes) -> None:
     row = passes.store.rows[key]
     row.update(status="extracting", lease_until=NOW + timedelta(hours=2))
     source, checkpoint = passes.store.checkpoints(PRINCIPAL, key)[0]
-    late = replace(checkpoint, first_page=4, last_page=4)
+    # A one-page range the table admits (`inspected`, `ocr_pages` within it).
+    late = replace(checkpoint, first_page=4, last_page=4, inspected=1, ocr_pages=1)
     assert not passes.store.save_checkpoint(
         PRINCIPAL, key, source, late, NOW, lease_until=NOW + timedelta(hours=1)
     )

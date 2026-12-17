@@ -58,6 +58,7 @@ from typing import IO, Final
 from xml.parsers import expat
 
 from my_pa.domain.project_documents.extraction import (
+    ARCHIVE_LIMITS_EXCEEDED,
     EXTRACTORS,
     ExtractionLimits,
     ExtractionResult,
@@ -66,6 +67,7 @@ from my_pa.domain.project_documents.extraction import (
     page_ranges,
     partial_reason,
 )
+from my_pa.infrastructure.document_extraction import heartbeat
 
 __all__ = ["extract_docx", "extract_pptx", "extract_xlsx"]
 
@@ -73,8 +75,9 @@ _OLE: Final = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _ZIP: Final = b"PK\x03\x04"
 _CHUNK: Final = 64 * 1024
 _RATIO_FLOOR: Final = 1024 * 1024
-#: At most this many gap descriptions per document (the rest are summarised).
-_MAX_GAPS: Final = 100
+#: At most this many gap descriptions per document (the rest are summarised;
+#: WP-PDI-20e corrective 1: 1000, the staged list's own bound).
+_MAX_GAPS: Final = 1000
 
 W: Final = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 S: Final = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -103,7 +106,7 @@ _CELL_REFERENCE: Final = re.compile(r"([A-Z]{1,3})([0-9]{1,7})")
 #: ratio, shared strings). WP-PDI-20e: a bound, not the content, so `deferred`
 #: (retried with backoff, never counted, `LIMIT_DEFERRALS`), never settled
 #: `failed`: the document waits, visibly, for the bounds to change.
-ARCHIVE_LIMITS: Final = "archive_limits_exceeded"
+ARCHIVE_LIMITS: Final = ARCHIVE_LIMITS_EXCEEDED
 
 
 class _RefusedError(Exception):
@@ -272,6 +275,10 @@ def parse(
     parser.buffer_text = True
     try:
         for chunk in chunks:
+            # Every chunk beats (throttled, `heartbeat`; corrective 1): a long part --
+            # a huge sheet, or units an earlier window read and this one skips --
+            # is never taken for a stalled child.
+            heartbeat.beat()
             parser.Parse(chunk, False)
         parser.Parse(b"", True)
     except expat.ExpatError:
@@ -365,7 +372,7 @@ def _run(
     body: Callable[[_Package, UnitCollector, _Gaps], int],
     window: tuple[int, int] | None = None,
 ) -> ExtractionResult:
-    collector = UnitCollector.of(limits, window)
+    collector = UnitCollector.of(limits, window, heartbeat.beat)
     gaps = _Gaps()
     try:
         package = _Package(path, limits)

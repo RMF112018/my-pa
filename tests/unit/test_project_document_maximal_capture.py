@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import math
 import struct
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -431,3 +432,354 @@ def test_an_image_window_stops_between_pages_at_the_pass_share(tmp_path: Path) -
     )
     assert (result.done_through, len(result.units), result.status) == (1, 1, JobStatus.PARTIAL)
     assert result.gaps == ()
+
+
+# --- WP-PDI-20e corrective 1 ------------------------------------------------------------------
+
+LINES = "".join(f"synthetic row {n:03d}\n" for n in range(1, 41)).encode()
+#: One line per unit, two units a pass: twenty windows.
+TWO_A_PASS: dict[str, Any] = {"limits": replace(DEFAULTS, max_passages=2, target_passage_chars=10)}
+
+
+def test_a_unit_window_checkpoint_counts_its_own_units_as_inspected(passes: Passes) -> None:
+    """The ordered-range CHECK bounds `inspected` by the window (the fake enforces it)."""
+    key = _text_job(passes, "A/register.txt", TEXT)
+    passes.run(**PACED)
+    ((_source, checkpoint),) = passes.store.checkpoints(PRINCIPAL, key)
+    assert (checkpoint.first_page, checkpoint.last_page) == (1, 3)
+    assert checkpoint.inspected == len(checkpoint.units) == 3
+
+
+def test_a_unit_document_is_restaged_only_at_its_restage_points(passes: Passes) -> None:
+    from my_pa.application.project_document_extraction import (
+        UNIT_RESTAGE_WINDOWS,
+        UNIT_STAGE_BATCH,
+    )
+    from my_pa.domain.project_documents.extraction import StreamedStaging
+
+    key = _text_job(passes, "A/rows.txt", LINES)
+    staged_counts: list[int] = []
+    restaged: list[int] = []
+    for _ in range(30):
+        counts = passes.run(**TWO_A_PASS)
+        row = passes.store.rows[key]
+        staged_counts.append(len(row["passages"]))
+        restaged.append(counts["unit_restaged"])
+        if row["status"] == "staged":
+            break
+        passes.now = row["next_attempt_at"]
+    row = passes.store.rows[key]
+    assert row["status"] == "staged" and len(staged_counts) == 20
+    # Staged on the first window, every `UNIT_RESTAGE_WINDOWS` windows and at the end.
+    assert UNIT_RESTAGE_WINDOWS == 10
+    assert restaged[:19] == [1] + [0] * 8 + [1] + [0] * 9
+    assert staged_counts[:19] == [2] * 9 + [20] * 10
+    assert staged_counts[19] == 40
+    text = "\n".join(passage for _locator, passage in row["passages"])
+    assert all(f"synthetic row {n:03d}" in text for n in range(1, 41))
+    # Never materialised whole: every read of units is one bounded batch, and
+    # every staging after the first window is streamed from the checkpoints.
+    with_units = [limit for read, units, limit in passes.store.reads if read == key and units]
+    assert with_units and all(limit == UNIT_STAGE_BATCH for limit in with_units)
+    assert passes.store.stagings[1:] == [StreamedStaging, StreamedStaging]
+
+
+def test_a_restaged_unit_document_records_the_units_it_holds(passes: Passes) -> None:
+    key = _text_job(passes, "A/rows.txt", LINES)
+    passes.run(**TWO_A_PASS)
+    row = passes.store.rows[key]
+    assert row["gaps"] == ["units 3+: pending"] and row["inspected_units"] == 2
+
+
+def test_a_unit_document_pending_is_counted_and_read_by_the_writer_throttle() -> None:
+    from my_pa.domain.project_documents.extraction import (
+        ResumableDocument,
+        pending_of,
+        pending_pages,
+        pending_units_from,
+        units_pending,
+        unsettled_pages,
+    )
+
+    gaps = ("chart: chart_not_extracted", "units 21+: pending")
+    assert units_pending(gaps) == 1 and pending_units_from(gaps) == 21
+    assert pending_pages(gaps) == 1 and unsettled_pages(gaps) == 1
+    assert pending_pages(("pages 3-4: pending", *gaps)) == 3
+    held = ResumableDocument(gaps=gaps, ranges=((1, 10), (11, 20)), total_pages=20)
+    assert pending_of(held) == 1
+    assert pending_of(ResumableDocument(gaps=(), ranges=((1, 20),), total_pages=20)) == 0
+
+
+class _Beats:
+    """A heartbeat whose clock always moves past its throttle: every call writes."""
+
+    def __init__(self, tmp: Path) -> None:
+        import os
+
+        from my_pa.infrastructure.document_extraction import heartbeat
+
+        self.read_end, write_end = os.pipe()
+        os.set_blocking(self.read_end, False)
+        ticks = iter(range(0, 10**9, 1000))
+        self.beat = heartbeat.Heartbeat(write_end, tmp, clock=lambda: float(next(ticks)))
+
+    def count(self) -> int:
+        import os
+
+        total = 0
+        while True:
+            try:
+                chunk = os.read(self.read_end, 65536)
+            except BlockingIOError:
+                return total
+            if not chunk:
+                return total
+            total += len(chunk)
+
+
+@pytest.fixture
+def beats(tmp_path: Path) -> Iterator[_Beats]:
+    from my_pa.infrastructure.document_extraction import heartbeat
+
+    found = _Beats(tmp_path)
+    heartbeat.install(found.beat)
+    try:
+        yield found
+    finally:
+        heartbeat.install(None)
+
+
+def test_a_text_window_beats_while_it_skips_the_units_read_before(
+    beats: _Beats, tmp_path: Path
+) -> None:
+    data = "".join(f"synthetic row {n:05d}\n" for n in range(1, 20_001)).encode()
+    path = _write(tmp_path / "t.txt", data)
+    limits = replace(DEFAULTS, max_passages=1, target_passage_chars=10)
+    result = textfiles.extract_text(path, limits, (19_999, 19_999))
+    assert [unit.locator for unit in result.units] == ["line 19999"]
+    # Every skipped unit offered pulses (`UnitCollector`), the line loop beats too.
+    assert beats.count() >= 19_998
+
+
+def test_an_xlsx_window_beats_while_it_skips_the_rows_read_before(
+    beats: _Beats, tmp_path: Path
+) -> None:
+    rows = "".join(
+        f'<row r="{n}"><c r="A{n}" t="inlineStr"><is><t>row {n} synthetic</t></is></c></row>'
+        for n in range(1, 401)
+    )
+    path = _write(tmp_path / "s.xlsx", xlsx(rows))
+    limits = replace(DEFAULTS, max_passages=1, target_passage_chars=10)
+    result = ooxml.extract_xlsx(path, limits, (390, 390))
+    assert len(result.units) == 1
+    assert beats.count() >= 389
+
+
+def test_the_unit_profile_names_the_segmentation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from my_pa.domain.project_documents.extraction import UNIT_SEGMENTATION
+
+    before = {name: checkpoint_profile(DEFAULTS, name) for name in UNIT_SEGMENTATION}
+    paged = checkpoint_profile(DEFAULTS, "pdf")
+    monkeypatch.setitem(UNIT_SEGMENTATION, "xlsx", UNIT_SEGMENTATION["xlsx"] + 1)
+    assert checkpoint_profile(DEFAULTS, "xlsx") != before["xlsx"]
+    assert checkpoint_profile(DEFAULTS, "docx") == before["docx"]
+    assert checkpoint_profile(DEFAULTS, "pdf") == paged
+    monkeypatch.setattr(extraction_module, "MAX_UNIT_CHARS", 1024)
+    assert checkpoint_profile(DEFAULTS, "docx") != before["docx"]
+
+
+def test_a_new_segmentation_drops_the_unit_checkpoints_of_the_old(
+    passes: Passes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from my_pa.domain.project_documents.extraction import UNIT_SEGMENTATION
+
+    key = _text_job(passes, "A/rows.txt", LINES)
+    passes.run(**TWO_A_PASS)
+    passes.now = passes.store.rows[key]["next_attempt_at"]
+    monkeypatch.setitem(UNIT_SEGMENTATION, "text", UNIT_SEGMENTATION["text"] + 1)
+    counts = passes.run(**TWO_A_PASS)
+    assert counts["checkpoints_invalidated"] == 1
+    ((_source, checkpoint),) = passes.store.checkpoints(PRINCIPAL, key)
+    assert (checkpoint.first_page, checkpoint.last_page) == (1, 2)  # read again from 1
+
+
+def test_an_ooxml_document_lists_a_thousand_gaps() -> None:
+    gaps = ooxml._Gaps()
+    for number in range(1, 1501):
+        gaps.add(f"sheet {number}", "chart_not_extracted")
+    rendered = gaps.render()
+    assert len(rendered) == 1000 and rendered[-1] == "more gaps: gaps_truncated"
+    assert rendered[998] == "sheet 999: chart_not_extracted"
+
+
+def test_a_paged_file_has_its_own_size_limit() -> None:
+    settings = ExtractionSettings()
+    assert settings.file_limit_for("pdf") == settings.file_limit_for("image") == 4 * 1024**3
+    assert settings.file_limit_for("text") == settings.file_byte_limit == 256 * 1024**2
+    with pytest.raises(ValueError, match="paged_max_file_bytes"):
+        ExtractionSettings(paged_max_file_bytes=0)
+
+
+def test_a_pdf_over_the_unit_file_limit_and_the_pass_budget_is_read_alone(
+    passes: Passes,
+) -> None:
+    data = scanned_pdf(WIDTHS[:2])
+    key = passes.add("A/scan.pdf", data)
+    # Over the (unit) file limit and the whole pass byte budget: read, alone.
+    counts = passes.run(max_file_bytes=len(data) - 1, max_bytes=len(data) - 1, max_seconds=100.0)
+    assert passes.store.rows[key]["status"] == "staged"
+    assert counts["deferred_byte_budget"] == 0
+
+
+def test_a_pdf_over_the_paged_file_limit_waits(passes: Passes) -> None:
+    data = scanned_pdf(WIDTHS[:2])
+    key = passes.add("A/scan.pdf", data)
+    passes.run(paged_max_file_bytes=len(data) - 1, max_seconds=100.0)
+    row = passes.store.rows[key]
+    assert (row["status"], row["reason"]) == ("deferred", "exceeds_file_byte_limit")
+
+
+def test_a_document_the_scratch_cannot_hold_waits_visibly(
+    passes: Passes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from my_pa.infrastructure.document_extraction.scratch import ProtectedScratch
+
+    key = _text_job(passes, "A/rows.txt", LINES)
+    monkeypatch.setattr(ProtectedScratch, "free_bytes", lambda _self: 1024)
+    counts = passes.run()
+    row = passes.store.rows[key]
+    assert (row["status"], row["reason"]) == ("deferred", "scratch_headroom")
+    assert counts["deferred_scratch_headroom"] == 1
+    assert row["next_attempt_at"] > passes.now
+
+
+def _wide_xlsx() -> bytes:
+    rows = "".join(
+        f'<row r="{n}"><c r="A{n}" t="inlineStr"><is><t>row {n} synthetic</t></is></c></row>'
+        for n in range(1, 6)
+    )
+    return xlsx(rows)
+
+
+def _xlsx_job(passes: Passes, name: str, data: bytes) -> JobKey:
+    passes.add(name, data)
+    return (PROJECT, hashlib.sha256(data).hexdigest(), "xlsx", EXTRACTORS["xlsx"].version)
+
+
+def test_an_archive_past_its_bounds_is_retried_elevated(passes: Passes) -> None:
+    key = _xlsx_job(passes, "A/book.xlsx", _wide_xlsx())
+    elevated: list[bool] = []
+
+    class Recording:
+        def __init__(self, inner: Any) -> None:  # noqa: ANN401
+            self.inner = inner
+
+        def __getattr__(self, name: str) -> Any:  # noqa: ANN401
+            return getattr(self.inner, name)
+
+        def extract(self, *args: Any, **kwargs: Any) -> ExtractionResult:  # noqa: ANN401
+            elevated.append(bool(kwargs.get("elevated")))
+            return self.inner.extract(*args, **kwargs)
+
+    passes.wrap = Recording
+    # Five entries in the package: past 1, within the elevated 8.
+    counts = passes.run(limits=replace(DEFAULTS, max_archive_entries=1))
+    row = passes.store.rows[key]
+    assert row["status"] == "staged" and elevated == [False, True]
+    assert counts["archive_elevated_retry"] == 1 and counts["archive_held"] == 0
+    assert "row 5 synthetic" in "\n".join(text for _locator, text in row["passages"])
+
+
+def test_an_archive_past_its_elevated_bounds_is_held_visibly_never_failed(
+    passes: Passes,
+) -> None:
+    from my_pa.domain.project_documents.extraction import elevated_archive_limits
+
+    key = _xlsx_job(passes, "A/book.xlsx", _wide_xlsx())
+    limits = replace(DEFAULTS, max_archive_bytes=16)
+    assert elevated_archive_limits(limits).max_archive_bytes == 128
+    assert elevated_archive_limits(limits).max_compression_ratio == 1000
+    counts = passes.run(limits=limits)
+    row = passes.store.rows[key]
+    assert (row["status"], row["reason"]) == ("deferred", "archive_limits_exceeded")
+    assert row["gaps"] == ["archive: archive_limits_exceeded"]
+    assert counts["archive_held"] == 1 and row["failures"] == 0
+    assert row["next_attempt_at"] is not None and row["next_attempt_at"] > passes.now
+
+
+def test_a_job_failed_on_archive_bounds_is_reopened() -> None:
+    from my_pa.domain.project_documents.extraction import due
+
+    reopened = due(JobStatus.FAILED, None, "archive_limits_exceeded", now=NOW, ocr_available=True)
+    assert reopened
+    assert not due(JobStatus.FAILED, None, "malformed", now=NOW, ocr_available=True)
+
+
+def test_no_embedding_chunk_of_dense_text_is_ever_reported_truncated() -> None:
+    """`texts_truncated` stays 0: every chunk is under the adapter's character bound."""
+    from my_pa.contracts.local_model import EmbedRequest
+    from my_pa.domain.search.semantic_sources import (
+        MAX_CHUNK_CHARS,
+        SemanticSourceKind,
+        SourceDocument,
+        document_chunks,
+    )
+    from my_pa.infrastructure.local_model.ollama import OllamaLocalModel
+
+    body = "".join(chr(0x4E00 + (n % 20_000)) for n in range(25_000))  # dense CJK, no spaces
+    chunks = document_chunks(
+        SourceDocument(
+            kind=SemanticSourceKind.PROJECT_DOCUMENT_PASSAGE,
+            source_id="pas_synthetic",
+            source_version="v1",
+            title=None,
+            body=body,
+            derived=False,
+        )
+    )
+    assert max(len(chunk.text) for chunk in chunks) <= MAX_CHUNK_CHARS
+    model = OllamaLocalModel(
+        base_url="http://127.0.0.1:9", embed_model="m", judge_model="j", timeout_s=1.0
+    )
+    texts = tuple(chunk.text for chunk in chunks)
+    model._call = lambda *_a, **_k: {"embeddings": [[0.5, 0.5]] * len(texts)}  # type: ignore[method-assign]
+    result = model.embed(EmbedRequest(texts=texts, purpose="pdi_passages"))
+    assert sum(result.truncated) == 0
+
+
+def test_a_job_failed_on_archive_bounds_is_claimed_as_deferred_and_read(passes: Passes) -> None:
+    data = _wide_xlsx()
+    key = _xlsx_job(passes, "A/book.xlsx", data)
+    passes.store.insert_jobs(PRINCIPAL, [NewJob(key, len(data), JobStatus.ELIGIBLE, None)], NOW)
+    passes.store.rows[key].update(status="failed", reason="archive_limits_exceeded")
+    counts = passes.run()
+    assert counts["due"] == 1 and passes.store.rows[key]["status"] == "staged"
+
+
+def test_an_ooxml_part_beats_for_every_chunk_parsed(beats: _Beats) -> None:
+    chunks = iter([b"<a>", *([b"<b>synthetic</b>" * 4096] * 40), b"</a>"])
+    ooxml.parse(chunks, lambda _tag, _attrs: None, lambda _tag: None, lambda _text: None)
+    assert beats.count() >= 40
+
+
+def test_packing_lines_beats_without_any_unit_kept(beats: _Beats) -> None:
+    from my_pa.infrastructure.document_extraction.textfiles import _BEAT_LINES
+
+    collector = UnitCollector(replace(DEFAULTS, max_passages=1, target_passage_chars=10**6))
+    textfiles.pack_lines(collector, "x\n" * (_BEAT_LINES * 5), "text_decode")
+    assert beats.count() >= 5
+
+
+def test_the_gaps_of_earlier_windows_stay_on_the_document(passes: Passes) -> None:
+    key = _text_job(passes, "A/rows.txt", LINES)
+    passes.run(**TWO_A_PASS)
+    ((source, first),) = passes.store.checkpoints(PRINCIPAL, key)
+    passes.store.saved[key][1] = (source, replace(first, gaps=("lines 1: synthetic_gap",)))
+    for _ in range(30):
+        if passes.store.rows[key]["reason"] != "pages_pending":
+            break
+        passes.now = passes.store.rows[key]["next_attempt_at"]
+        passes.run(**TWO_A_PASS)
+    row = passes.store.rows[key]
+    assert (row["status"], row["reason"]) == ("partial", "synthetic_gap")
+    assert row["gaps"] == ["lines 1: synthetic_gap"] and len(row["passages"]) == 40

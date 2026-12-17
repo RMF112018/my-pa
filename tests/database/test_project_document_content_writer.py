@@ -1986,3 +1986,45 @@ def test_a_held_pages_placeholder_is_never_published_as_a_passage(wworld: WWorld
     assert len(records) == stager.full
     assert all(r["extraction_method"] != "page_pending" for r in records)
     assert all(marker not in r["text"] for r in records)
+
+
+# --- WP-PDI-20e corrective 1 ---------------------------------------------------------------
+
+
+def test_a_growing_unit_document_is_throttled_and_counted_pending(wworld: WWorld) -> None:
+    """`units N+: pending` is a pending gap: republished only K units on, counted pending."""
+    stager = Restager(wworld)
+    every = 5
+    stager.stage(stager.full - 1, gaps=("units 3+: pending",), inspected=2)
+    assert wworld.run(partial_republish_pages=every).get("published") == 1
+    (first,) = stager.valid()
+    stager.stage(stager.full, gaps=("units 5+: pending",), inspected=4)
+    counts = wworld.run(partial_republish_pages=every)
+    assert counts.get("item_republish_throttled") == stager.shared, counts
+    assert stager.valid() == [first]
+    jobs = project_document_extraction_jobs
+    with wworld.engine.begin() as connection:
+        connection.execute(
+            update(jobs).where(*stager._key(jobs)).values(status="partial", reason="pages_pending")
+        )
+    state = _status(wworld)
+    assert (state["resumable_documents"], state["pending_pages"]) == (1, 1)
+
+
+def test_an_object_over_the_content_bounds_is_a_visible_item_failure(
+    wworld: WWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An object the consumer would refuse (`content_too_large`) is never published
+    silently short: the item fails with that code, counted and in the status."""
+    from functools import partial
+
+    from my_pa.domain.project_documents import content as content_module
+
+    stager = Restager(wworld)
+    assert stager.full >= 2
+    monkeypatch.setattr(content_module, "ContentLimits", partial(ContentLimits, max_passage_rows=1))
+    counts = wworld.run()
+    code = "contract_content_too_large"
+    assert counts.get(f"item_failed_{code}", 0) >= 1, counts
+    state = _status(wworld)
+    assert state["items"].get(f"failed:{code}", 0) >= 1, state["items"]

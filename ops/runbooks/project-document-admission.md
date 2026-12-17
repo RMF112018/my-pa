@@ -590,7 +590,8 @@ size, compression ratio), `xml_dtd_refused`, `content_type_mismatch`,
 | `MY_PA_PDI_EXTRACTION_MAX_PAGES` | `2000` | PDF pages per pass |
 | `MY_PA_PDI_EXTRACTION_MAX_OCR_PAGES` | `100` | OCR pages per pass |
 | `MY_PA_PDI_EXTRACTION_MAX_SECONDS` | `120` | Wall clock; no file starts after it (one file may overrun to its own caps) |
-| `MY_PA_PDI_EXTRACTION_MAX_FILE_BYTES` | `268435456` | Larger files are `deferred` `exceeds_file_byte_limit` |
+| `MY_PA_PDI_EXTRACTION_MAX_FILE_BYTES` | `268435456` | Larger files are `deferred` `exceeds_file_byte_limit` (documents of units; PDF and image files use the paged limit) |
+| `MY_PA_PDI_EXTRACTION_PAGED_MAX_FILE_BYTES` | `4294967296` | WP-PDI-20e corrective 1: the largest PDF or image read (a pass reads only a window of its pages); larger ones are `deferred` `exceeds_file_byte_limit`. One over `MAX_BYTES` is read alone, by a pass that has read nothing else yet |
 | `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_PAGES` | `2000` | Pages of one document read in one pass (clamped to the pass cap); WP-PDI-20e: pacing, the rest is `pending` and read by later passes, never a gap |
 | `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_OCR_PAGES` | `50` | OCR units per document per pass (one unit per tile), clamped to `MAX_OCR_PAGES` and to a resumable document's share of a whole pass (`ceil(RESUMABLE_OCR_SHARE x MAX_OCR_PAGES)`); a resumable document's other pages wait for a later pass, and a single page whose tiles cost more than the clamped cap is charged that cap and read (WP-PDI-20d corrective: never an `ocr_tile_limit` gap) |
 | `MY_PA_PDI_EXTRACTION_MAX_PASSAGES` | `5000` | Units of one document read in one pass (WP-PDI-20e: pacing; every unit is staged in the end) |
@@ -898,9 +899,22 @@ is settled, and only for the page or region it affects.
     `units_paced`.
   - **Documents of units** (`docx`, `xlsx`, `pptx`, `text`, `eml`) are read
     in unit windows and checkpointed by unit ordinals in the checkpoints table
-    (the revision widens its CHECK). Each window parses the document from the
-    start and skips the units already read. A unit over 16 Mi characters is
-    kept as consecutive units, `(part N)`, never cut.
+    (the revision widens its CHECK; a window's `inspected` is its own units).
+    Each window parses the document from the start and skips the units
+    already read, beating the child's heartbeat as it goes (every chunk of a
+    part, every 4096 lines, every unit offered), so a long parse is never
+    taken for a stall. A unit over 16 Mi characters is kept as consecutive
+    units, `(part N)`, never cut. The unit profile names each extractor's
+    segmentation version: a change to how units are numbered invalidates the
+    old unit checkpoints (`checkpoints_invalidated`).
+  - **Staged at restage points only** (corrective 1): a document of units is
+    staged on its first window, every 10 windows (`unit_restaged`) and when
+    it completes; between those points a pass only checkpoints its window and
+    keeps the earlier passages (`unit_restage_deferred`). Staging streams the
+    stored checkpoints back one at a time (`unit_stage_batches`), so a pass
+    never holds the whole document. `units N+: pending` counts as one
+    pending item in `pending_pages`, and the CONTENT writer throttles such a
+    document like a paged one, by the units it holds.
   - **Fair share.** A document that already holds content takes at most the
     resumable share (`MY_PA_PDI_EXTRACTION_RESUMABLE_OCR_SHARE`) of the pass's
     pages left, as for OCR. Documents with no content are scheduled first.
@@ -909,8 +923,20 @@ is settled, and only for the page or region it affects.
     `document_limit: ...` gap) is read on to the end.
   - **Archive bounds** (entries, bytes, part size, compression ratio, shared
     strings) are `deferred` `archive_limits_exceeded`: retried with backoff,
-    never counted and never `failed`. Jobs that failed on them before this
-    revision are not reopened.
+    never counted and never `failed`. Corrective 1: such a package is first
+    retried once in an elevated child with the bounds 8 times larger and a
+    compression ratio of 1000 (`archive_elevated_retry`); still past them it
+    is held `deferred` with the gap `archive: archive_limits_exceeded`
+    (`archive_held`). Jobs that failed on them before are reopened (claimed as
+    `deferred`).
+  - **Scratch headroom** (corrective 1): a document is read only when the
+    scratch file system has its size plus 256 MiB free; otherwise it is
+    `deferred` `scratch_headroom` (`deferred_scratch_headroom`) and retried
+    after 15 minutes.
+  - **Content objects** over the consumer's bounds (rows or decompressed
+    bytes) are never published short: the item fails
+    `contract_content_too_large` (`item_failed_contract_content_too_large`,
+    and `failed:contract_content_too_large` in the writer's `items` status).
   - **Other bounds:** the TIFF page count has no cap. A page recognised below
     full resolution carries the method `ocr_tesseract@NNdpi` (PDF) or
     `ocr_tesseract@NNpct` (image; `page_ocr_reduced_dpi`,
@@ -928,7 +954,8 @@ is settled, and only for the page or region it affects.
   `pdf_open_elevated_retry`, `held_memory_elevated_retry`,
   `image_over_budget_held`, `image_over_budget_elevated_settled`,
   `page_plan_reduced_scale`, `page_plan_held`, `image_plan_held`, `held_plan`,
-  and `held_memory_pages` in `status`.
+  `unit_restage_deferred`, `archive_elevated_retry`, `archive_held`,
+  `deferred_scratch_headroom`, and `held_memory_pages` in `status`.
 `status` (extraction and CONTENT writer alike) reports `resumable_documents`
 (per extracted document: every job not `failed` or `unsupported` holding
 checkpoints of its current source (and, for the extraction status, profile),

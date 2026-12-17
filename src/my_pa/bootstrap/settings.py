@@ -1258,6 +1258,12 @@ class Settings(StrictModel):
     pdi_extraction_max_seconds: int = Field(default=120, ge=5, le=3600)
     #: `MY_PA_PDI_EXTRACTION_MAX_FILE_BYTES`: a larger file waits (`exceeds_file_byte_limit`).
     pdi_extraction_max_file_bytes: int = Field(default=256 * 1024**2, ge=1024 * 1024, le=1024**4)
+    #: `MY_PA_PDI_EXTRACTION_PAGED_MAX_FILE_BYTES`: the largest PDF or image read
+    #: (WP-PDI-20e corrective 1; a pass reads a window of its pages, so the file
+    #: size never sizes the work); a larger one waits (`exceeds_file_byte_limit`).
+    pdi_extraction_paged_max_file_bytes: int = Field(
+        default=4 * 1024**3, ge=1024 * 1024, le=1024**4
+    )
     #: `MY_PA_PDI_EXTRACTION_MAX_DOCUMENT_PAGES`: pages of one paged document read in
     #: one pass (WP-PDI-20e: pacing; the rest are `pending`, read by later passes).
     pdi_extraction_max_document_pages: int = Field(default=2000, ge=1, le=1_000_000)

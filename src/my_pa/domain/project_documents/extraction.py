@@ -43,8 +43,8 @@ import hashlib
 import json
 import re
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
@@ -53,12 +53,15 @@ from typing import Final, Protocol
 from my_pa.domain.project_documents.content import MAX_LOCATOR, MAX_TEXT, split_passage
 
 __all__ = [
+    "ARCHIVE_ELEVATION",
+    "ARCHIVE_LIMITS_EXCEEDED",
     "CHILD_MARGIN_SECONDS",
     "COUNTED_FAILURES",
     "COVERAGE_COMPLETE",
     "COVERAGE_METADATA_ONLY",
     "COVERAGE_PARTIAL",
     "COVERAGE_UNAVAILABLE",
+    "ELEVATED_COMPRESSION_RATIO",
     "EXTRACTION_GAPS",
     "EXTRACTORS",
     "HELD_MEMORY",
@@ -94,6 +97,7 @@ __all__ = [
     "SETTLED",
     "SOURCE_RETRY",
     "STOP_CAUSES",
+    "UNIT_SEGMENTATION",
     "BudgetWaitError",
     "Candidate",
     "CheckpointSource",
@@ -117,6 +121,7 @@ __all__ = [
     "ScratchUnavailableError",
     "StagedDocument",
     "StagedPassage",
+    "StreamedStaging",
     "Tile",
     "TimedOcrEngine",
     "UndecodableError",
@@ -130,6 +135,7 @@ __all__ = [
     "contiguous",
     "decode_text",
     "due",
+    "elevated_archive_limits",
     "holds_legacy_ocr_failure",
     "is_progress",
     "merge_tiles",
@@ -142,6 +148,7 @@ __all__ = [
     "pending_gap_pages",
     "pending_of",
     "pending_pages",
+    "pending_units_from",
     "placeholder_page",
     "plan_tiles",
     "progress_checkpoint",
@@ -152,7 +159,10 @@ __all__ = [
     "settled_through",
     "split_progress",
     "stage",
+    "stage_stream",
+    "staged_gaps",
     "unit_page",
+    "units_pending",
     "unsettled_pages",
     "words_text",
 ]
@@ -191,6 +201,15 @@ LIMIT_DEFERRALS: Final = frozenset(
         "archive_limits_exceeded",
     }
 )
+#: An OOXML package past its archive safety bounds (entries, bytes, part size,
+#: compression ratio): a `LIMIT_DEFERRALS` deferral, never `failed`.
+ARCHIVE_LIMITS_EXCEEDED: Final = "archive_limits_exceeded"
+#: WP-PDI-20e corrective 1: a package past its bounds is retried once in an
+#: elevated child with the bounds this many times larger
+#: (`elevated_archive_limits`); the child's memory limit is the backstop.
+ARCHIVE_ELEVATION: Final = 8
+#: The compression ratio such a retry admits.
+ELEVATED_COMPRESSION_RATIO: Final = 1000
 #: A `bytes_changed` or `source_unavailable` deferral is retried after this.
 SOURCE_RETRY: Final = timedelta(minutes=15)
 
@@ -555,6 +574,11 @@ class UnitCollector:
     unit is always kept, so every pass makes way. A paged extractor's window
     (`gate=False`) never stops inside a page: `add` keeps every unit, and the
     window asks `full` between pages, before reading the next.
+
+    `pulse` (corrective 1) is called for every unit offered, skipped ones too:
+    an extractor in a child passes its heartbeat (throttled there), so a long
+    parse -- even of units an earlier pass already read -- is never taken for
+    a stalled child.
     """
 
     def __init__(
@@ -564,6 +588,7 @@ class UnitCollector:
         start: int = 1,
         end: int | None = None,
         gate: bool = True,
+        pulse: Callable[[], None] | None = None,
     ) -> None:
         if start < 1 or (end is not None and end < start):
             raise ValueError("a unit window starts at 1 or later and ends at or after its start")
@@ -575,15 +600,21 @@ class UnitCollector:
         self.end = end
         self.windowed = start > 1 or end is not None
         self.gate = gate
+        self.pulse = pulse
         self._ordinal = 0
         self._locators: set[str] = set()
 
     @classmethod
-    def of(cls, limits: ExtractionLimits, window: tuple[int, int] | None) -> UnitCollector:
+    def of(
+        cls,
+        limits: ExtractionLimits,
+        window: tuple[int, int] | None,
+        pulse: Callable[[], None] | None = None,
+    ) -> UnitCollector:
         """A collector of the unit `window` (`(first, last)` ordinals), or unwindowed."""
         if window is None:
-            return cls(limits)
-        return cls(limits, start=window[0], end=window[1])
+            return cls(limits, pulse=pulse)
+        return cls(limits, start=window[0], end=window[1], pulse=pulse)
 
     @property
     def full(self) -> bool:
@@ -600,6 +631,8 @@ class UnitCollector:
         return self.start - 1 + len(self.units) if self.windowed else None
 
     def add(self, locator: str, text: str, method: str, confidence: float | None = None) -> bool:
+        if self.pulse is not None:
+            self.pulse()
         cleaned = clean_text(text)
         if not cleaned.strip():
             return True
@@ -618,6 +651,22 @@ class UnitCollector:
             self.units.append(Unit(name, piece, method, confidence))
             self.chars += len(piece)
         return True
+
+
+def elevated_archive_limits(limits: ExtractionLimits) -> ExtractionLimits:
+    """`limits` with the archive bounds of an elevated retry (corrective 1).
+
+    Entries, declared bytes and part size `ARCHIVE_ELEVATION` times larger and
+    the compression ratio `ELEVATED_COMPRESSION_RATIO` (never lower than it
+    was): a package still past these is held, deferred with a visible gap.
+    """
+    return replace(
+        limits,
+        max_archive_entries=limits.max_archive_entries * ARCHIVE_ELEVATION,
+        max_archive_bytes=limits.max_archive_bytes * ARCHIVE_ELEVATION,
+        max_part_bytes=limits.max_part_bytes * ARCHIVE_ELEVATION,
+        max_compression_ratio=max(limits.max_compression_ratio, ELEVATED_COMPRESSION_RATIO),
+    )
 
 
 def partial_reason(gaps: Sequence[str], *, more: bool = False) -> str | None:
@@ -1302,6 +1351,13 @@ _PROFILE_FIELDS: Final = (
 #: What the units of an extractor read in unit windows (WP-PDI-20e: `docx`, `xlsx`,
 #: `pptx`, `text`, `eml`) depend on: how they are packed and the archive bounds.
 #: Never a pacing setting, so a unit's ordinal is the same whatever a pass reads.
+#: The unit segmentation of each extractor that reads unit windows (WP-PDI-20e
+#: corrective 1): part of its `checkpoint_profile`, so any change to how an
+#: extractor numbers or packs its units (lines per block, cells per block, the
+#: order parts are read, `MAX_UNIT_CHARS`) -- bump it -- invalidates every unit
+#: checkpoint stored under the old segmentation rather than resuming at an
+#: ordinal that now names another unit.
+UNIT_SEGMENTATION: Final = {"docx": 1, "xlsx": 1, "pptx": 1, "text": 1, "eml": 1}
 _UNIT_PROFILE_FIELDS: Final = (
     "target_passage_chars",
     "max_block_units",
@@ -1355,9 +1411,17 @@ class CheckpointSource:
 
 
 def checkpoint_profile(limits: ExtractionLimits, extractor_id: str) -> str:
-    """A digest of the parameters a checkpoint's units depend on, for one paged extractor."""
+    """A digest of the parameters a checkpoint's units depend on, for one extractor.
+
+    A unit extractor's also names its segmentation (`UNIT_SEGMENTATION`) and
+    `MAX_UNIT_CHARS` (corrective 1): ordinals mean nothing across either.
+    """
     fields = _PROFILE_FIELDS if extractor_id in PAGED_EXTRACTORS else _UNIT_PROFILE_FIELDS
     values = ",".join(f"{name}={getattr(limits, name)}" for name in fields)
+    if extractor_id not in PAGED_EXTRACTORS:
+        segmentation = UNIT_SEGMENTATION.get(extractor_id, 0)
+        values += f",segmentation={segmentation},unit_chars={MAX_UNIT_CHARS}"
+
     digest = hashlib.sha256(values.encode("ascii")).hexdigest()[:16]
     return f"cp{_PROFILE_REVISIONS.get(extractor_id, 1)}-{digest}"
 
@@ -1454,18 +1518,47 @@ def pending_gap_pages(gaps: Iterable[str]) -> set[int]:
     return set(_coded(gaps, {PENDING}))
 
 
+#: A unit document's open-ended pending gap (`units N+: pending`, WP-PDI-20e).
+_UNITS_PENDING: Final = re.compile(r"^units ([0-9]+)\+: pending$")
+
+
+def units_pending(gaps: Iterable[str]) -> int:
+    """The unit documents' `units N+: pending` gaps among `gaps` (0 or 1 for one job).
+
+    The count of units still to read is unknown until a pass reaches the end,
+    so such a gap counts as one pending item (corrective 1): never zero while
+    a later pass still reads on.
+    """
+    return sum(1 for gap in gaps if _UNITS_PENDING.match(gap))
+
+
+def pending_units_from(gaps: Iterable[str]) -> int | None:
+    """The first unit ordinal a `units N+: pending` gap leaves to a later pass."""
+    for gap in gaps:
+        found = _UNITS_PENDING.match(gap)
+        if found is not None:
+            return int(found.group(1))
+    return None
+
+
 def pending_pages(gaps: Iterable[str]) -> int:
-    """How many pages the gaps list as `pending` (a later pass extracts them)."""
-    return _pages_coded(gaps, {PENDING})
+    """How many pages the gaps list as `pending` (a later pass extracts them).
+
+    A unit document's `units N+: pending` counts as one (`units_pending`).
+    """
+    gaps = tuple(gaps)
+    return _pages_coded(gaps, {PENDING}) + units_pending(gaps)
 
 
 def unsettled_pages(gaps: Iterable[str]) -> int:
     """Pages a later pass still extracts: `pending`, or a pre-WP-PDI-20 resumable gap.
 
     A job kept on its more complete legacy passages (`kept_more_complete_passages`)
-    still lists them by their legacy code (`pass_deadline`, ...).
+    still lists them by their legacy code (`pass_deadline`, ...). A unit
+    document's `units N+: pending` counts as one (`units_pending`).
     """
-    return _pages_coded(gaps, {PENDING, *LEGACY_RESUMABLE})
+    gaps = tuple(gaps)
+    return _pages_coded(gaps, {PENDING, *LEGACY_RESUMABLE}) + units_pending(gaps)
 
 
 def _pages_coded(gaps: Iterable[str], codes: set[str]) -> int:
@@ -1523,7 +1616,9 @@ def pending_of(document: ResumableDocument) -> int:
             for checkpoint in chain
             for page in range(checkpoint.first_page, min(checkpoint.last_page, total) + 1)
         }
-        return max(0, total - len(settled))
+        # A unit document's checkpoints are ordinals, never pages: what is left
+        # is its open `units N+: pending` gap (corrective 1).
+        return max(0, total - len(settled)) + units_pending(document.gaps)
     return unsettled_pages(document.gaps)
 
 
@@ -1666,38 +1761,43 @@ def _bounded_locator(locator: str) -> str:
     return f"{locator[: MAX_LOCATOR - 14]}~{digest}"
 
 
-def stage(result: ExtractionResult, limits: ExtractionLimits) -> StagedDocument:
-    """The passages of an extraction result, every unit whole (module docstring).
+@dataclass(frozen=True, slots=True)
+class StreamedStaging:
+    """A document's passages staged as they are produced (WP-PDI-20e corrective 1).
 
-    WP-PDI-20e: nothing is truncated (`truncated` is always `False`): the
-    per-document caps pace the passes that read the units, they never drop one
-    here. A unit is split into passages of at most `max_passage_chars` (and
-    the contract's `MAX_TEXT`); a gap list past `MAX_STAGED_GAPS` is listed to
-    that many with a closing `gaps_truncated: N more` (visible, never silent).
+    `passages` is consumed once, in order, by the store that writes them in
+    bounded batches (`stage_stream`); the passage count and characters are
+    counted as they are written, so the whole document is never held at once.
     """
+
+    passages: Iterable[StagedPassage]
+    coverage: str
+    gaps: tuple[str, ...]
+    truncated: bool = False
+
+
+def _staged_passages(units: Iterable[Unit], limits: ExtractionLimits) -> Iterator[StagedPassage]:
+    """Every unit's passages, in order (`stage`): nothing is truncated or dropped."""
     width = max(1, min(limits.max_passage_chars, MAX_TEXT))
-    passages: list[StagedPassage] = []
-    chars = 0
-    partial = result.status is JobStatus.PARTIAL or bool(result.gaps)
+    ordinal = 0
     seen: set[str] = set()
-    for unit in result.units:
+    for unit in units:
         text = clean_text(unit.text)
         if unit.method == PAGE_PENDING_METHOD and text:
             locator = _bounded_locator(unit.locator)
             if locator in seen:
                 raise ValueError("duplicate_locator")
             seen.add(locator)
-            passages.append(
-                StagedPassage(
-                    ordinal=len(passages) + 1,
-                    locator=locator,
-                    text=text,
-                    extraction_method=unit.method,
-                    coverage=COVERAGE_PARTIAL,
-                    char_start=0,
-                    truncated=False,
-                    confidence=None,
-                )
+            ordinal += 1
+            yield StagedPassage(
+                ordinal=ordinal,
+                locator=locator,
+                text=text,
+                extraction_method=unit.method,
+                coverage=COVERAGE_PARTIAL,
+                char_start=0,
+                truncated=False,
+                confidence=None,
             )
             continue
         spans = split_passage(text, width) if text else ()
@@ -1709,25 +1809,56 @@ def stage(result: ExtractionResult, limits: ExtractionLimits) -> StagedDocument:
             if locator in seen:
                 raise ValueError("duplicate_locator")
             seen.add(locator)
-            passages.append(
-                StagedPassage(
-                    ordinal=len(passages) + 1,
-                    locator=locator,
-                    text=piece,
-                    extraction_method=unit.method,
-                    coverage=COVERAGE_COMPLETE,
-                    char_start=start,
-                    truncated=False,
-                    confidence=unit.confidence,
-                )
+            ordinal += 1
+            yield StagedPassage(
+                ordinal=ordinal,
+                locator=locator,
+                text=piece,
+                extraction_method=unit.method,
+                coverage=COVERAGE_COMPLETE,
+                char_start=start,
+                truncated=False,
+                confidence=unit.confidence,
             )
-            chars += len(piece)
-    gaps = list(result.gaps)
-    if len(gaps) > MAX_STAGED_GAPS:
-        dropped = len(gaps) - (MAX_STAGED_GAPS - 1)
-        gaps = [*gaps[: MAX_STAGED_GAPS - 1], f"gaps_truncated: {dropped} more"]
+
+
+def staged_gaps(gaps: Iterable[str]) -> tuple[str, ...]:
+    """`gaps` as staged: past `MAX_STAGED_GAPS` the last one says how many more."""
+    listed = list(gaps)
+    if len(listed) > MAX_STAGED_GAPS:
+        dropped = len(listed) - (MAX_STAGED_GAPS - 1)
+        listed = [*listed[: MAX_STAGED_GAPS - 1], f"gaps_truncated: {dropped} more"]
+    return tuple(listed)
+
+
+def stage(result: ExtractionResult, limits: ExtractionLimits) -> StagedDocument:
+    """The passages of an extraction result, every unit whole (module docstring).
+
+    WP-PDI-20e: nothing is truncated (`truncated` is always `False`): the
+    per-document caps pace the passes that read the units, they never drop one
+    here. A unit is split into passages of at most `max_passage_chars` (and
+    the contract's `MAX_TEXT`); a gap list past `MAX_STAGED_GAPS` is listed to
+    that many with a closing `gaps_truncated: N more` (visible, never silent).
+    """
+    passages = tuple(_staged_passages(result.units, limits))
+    chars = sum(
+        len(passage.text)
+        for passage in passages
+        if passage.extraction_method != PAGE_PENDING_METHOD
+    )
+    partial = result.status is JobStatus.PARTIAL or bool(result.gaps)
     coverage = COVERAGE_PARTIAL if partial else COVERAGE_COMPLETE
-    return StagedDocument(tuple(passages), chars, False, coverage, tuple(gaps))
+    return StagedDocument(passages, chars, False, coverage, staged_gaps(result.gaps))
+
+
+def stage_stream(
+    units: Iterable[Unit], gaps: Sequence[str], *, partial: bool, limits: ExtractionLimits
+) -> StreamedStaging:
+    """`stage`, streamed: `units` (any iterable, read once, lazily) become passages
+    only as the store writes them (corrective 1: a document read over many passes is
+    staged from its checkpoints in bounded batches, never materialised whole)."""
+    coverage = COVERAGE_PARTIAL if partial or bool(gaps) else COVERAGE_COMPLETE
+    return StreamedStaging(_staged_passages(units, limits), coverage, staged_gaps(gaps))
 
 
 # --- the queue records ------------------------------------------------------------
@@ -1794,7 +1925,9 @@ class JobOutcome:
     next_attempt_at: datetime | None
     failure: bool
     result: ExtractionResult | None
-    staged: StagedDocument | None
+    #: A streamed staging (`StreamedStaging`, WP-PDI-20e corrective 1) is
+    #: consumed once, by the store, as it writes the passages.
+    staged: StagedDocument | StreamedStaging | None
     bytes_read: int
     engine_version: str | None
     started_at: datetime
@@ -1828,8 +1961,14 @@ def due(
     reason is another code may still list `ocr_time_limit` pages. WP-PDI-20e:
     so is one a cap cut (`LIMIT_CUT_CODES`), by its reason, a `pages N:
     page_limit` gap or the staging's own `document_limit: ...` gap.
+    Corrective 1: a job `failed` on `archive_limits_exceeded` is reopened.
     """
     if status in (JobStatus.ELIGIBLE, JobStatus.QUEUED):
+        return True
+    if status is JobStatus.FAILED and reason == ARCHIVE_LIMITS_EXCEEDED:
+        # Corrective 1: settled `failed` before an archive bound only deferred;
+        # reopened (once: it is never `failed` for it again), so it is retried
+        # elevated and, if still past the bounds, held visibly as `deferred`.
         return True
     if status is JobStatus.PARTIAL and (
         reason in LEGACY_RESUMABLE

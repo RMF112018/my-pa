@@ -108,6 +108,13 @@ class ProtectedScratch:
             raise ScratchUnavailableError from None
         self._prepared = True
 
+    def free_bytes(self) -> int | None:
+        """The bytes free on the scratch's file system (`None` when it cannot be read)."""
+        try:
+            return shutil.disk_usage(self._directory).free
+        except OSError:
+            return None
+
     @contextmanager
     def capture(self, chunks: Iterable[bytes], *, max_bytes: int) -> Iterator[Captured]:
         self.prepare()

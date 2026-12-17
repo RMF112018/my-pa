@@ -18,9 +18,15 @@ revision widens it to every extractor that stages text. In order it:
    `55P03` and leaves the database at `20899a0c4773`;
 2. drops the CHECK and adds it again, under the same name, over
    `docx`, `eml`, `image`, `pdf`, `pptx`, `text` and `xlsx`, as `NOT VALID`
-   (no scan under the `ACCESS EXCLUSIVE` lock the `ALTER` takes);
-3. validates it (`VALIDATE CONSTRAINT`, a scan under a `SHARE UPDATE
-   EXCLUSIVE` lock that does not block reads or writes).
+   (the `ALTER` takes an `ACCESS EXCLUSIVE` lock on the table, held to the
+   end of this revision's transaction);
+3. validates it (`VALIDATE CONSTRAINT`, a scan of the table). On its own that
+   statement takes only a `SHARE UPDATE EXCLUSIVE` lock, but here it runs in
+   the same transaction as step 2, so the `ACCESS EXCLUSIVE` lock is still
+   held: reads and writes of the checkpoints table wait for the scan and the
+   commit. `NOT VALID` then `VALIDATE` keeps the steps separate; it does not
+   make the revision non-blocking. The table is small (one row per settled
+   window of a document still being extracted), so the scan is short.
 
 No column, no index, no data change, no `GRANT`, no `REVOKE`. It imports
 nothing from the live domain.

@@ -54,6 +54,16 @@ CONTENT head), in queue order (due first, least recently passed first):
    withholds the item (they are not `WITHHOLDING_REASONS`). A generation
    carries at most `max_rows` delta rows, invalidations first; the rest waits.
    Its bytes stay within half the admission unit budget.
+   **Set aside** (WP-PDI-21): before anything is built, a candidate whose exact
+   source version (drive, item, eTag) already has a stored object of other
+   source bytes (SharePoint rewrote the file without a new eTag) is recorded
+   `failed` / `source_bytes_changed_same_version` with no retry time and left
+   out of the generation: the admission refuses any generation introducing it
+   (`source_version_conflict`, still enforced there), and the item would be
+   rebuilt into every generation. Counted `item_set_aside_<reason>`; re-checked
+   every pass and eligible again once its eTag changes (a new build key; the
+   stale record is forgotten) or nothing stored conflicts. Its old object is
+   invalidated as usual (`binding_bytes_changed`).
 5. **Build** (`domain.project_documents.content_writer`): staged passages and
    the eligible native classification only -- never a re-sync, re-extraction
    or re-classification. Same input, same bytes.
@@ -114,6 +124,7 @@ from my_pa.domain.files.errors import FilesDomainError, FilesRefusal
 from my_pa.domain.files.vocabulary import FilesReason
 from my_pa.domain.project_documents import content, contract
 from my_pa.domain.project_documents.catalog import KindState
+from my_pa.domain.project_documents.content import ObjectIdentity
 from my_pa.domain.project_documents.content_writer import (
     PRODUCER_NAME,
     BindingFact,
@@ -154,6 +165,8 @@ __all__ = [
     "KEPT_REASON",
     "MAX_ROWS",
     "POINTER_CAUSE",
+    "SAME_VERSION_REASON",
+    "SET_ASIDE_REASONS",
     "TAIL_FILES",
     "WRITE_SHARE",
     "ContentWriterLockedError",
@@ -209,6 +222,18 @@ ABANDONABLE_REFUSALS: Final = frozenset(
 #: The item reason of a build kept out of the delta: not more complete than the
 #: valid object of the same source version (WP-PDI-19).
 KEPT_REASON: Final = "kept_not_more_complete"
+#: WP-PDI-21: the item reason of a candidate set aside before it is built: its exact
+#: source version (drive, item, eTag) already has a stored object of other bytes
+#: (SharePoint changed the file without a new eTag). The admission refuses any
+#: generation introducing it (`source_version_conflict`), and the item would be
+#: rebuilt into every generation, so it is kept out instead; it is eligible again
+#: once its eTag changes (a new source version) or no stored object conflicts.
+SAME_VERSION_REASON: Final = "source_bytes_changed_same_version"
+#: The settled per-item reasons a candidate is set aside for (recorded `failed`
+#: with no retry time: re-checked every pass, never backed off, never retried on
+#: a timer). A per-item cause of an admission refusal the writer can detect
+#: before building belongs here, never in a whole-writer backoff.
+SET_ASIDE_REASONS: Final = frozenset({SAME_VERSION_REASON})
 
 
 class ContentWriterLockedError(Exception):
@@ -329,6 +354,12 @@ class ContentWriterStore(ProjectDocumentStore, Protocol):
     def mark_published(
         self, principal_id: str, project_id: str, version_keys: Sequence[str], publication: str
     ) -> None: ...
+
+    def release_set_aside(
+        self, principal_id: str, project_id: str, reasons: Sequence[str], keep: Sequence[str]
+    ) -> None:
+        """Forget `failed` records with one of `reasons` whose build key is not in `keep`."""
+        ...
 
     def generations(
         self, principal_id: str, project_id: str, states_: Sequence[str] | None = None
@@ -526,6 +557,7 @@ class ProjectDocumentContentWriter:
                 if project_id is not None and state.project_id != project_id:
                     continue
                 head = session.head(principal_id, state.project_id, PublicationKind.CONTENT)
+                counts = session.writer_counts(principal_id, state.project_id)
                 projects.append(
                     {
                         "project_id": state.project_id,
@@ -540,7 +572,8 @@ class ProjectDocumentContentWriter:
                         "active_content_publication_id": (
                             None if head is None else head.active_publication_id
                         ),
-                        **session.writer_counts(principal_id, state.project_id),
+                        **counts,
+                        "items_set_aside": _set_aside_counts(counts),
                         **resumable_counts(
                             session.resumable_documents(principal_id, state.project_id)
                         ),
@@ -975,6 +1008,11 @@ class ProjectDocumentContentWriter:
             valid = fold(admitted, pending_ops, known)
             candidates = [] if corrective else session.candidates(principal, project)
             records = session.items(principal, project, [c.build_key for c in candidates])
+            # WP-PDI-21: the source hashes stored objects record for each candidate's
+            # exact source version (the admission's own `source_version_conflict` input).
+            stored_hashes = session.content_source_hashes(
+                principal, project, [_identity(c) for c in candidates]
+            )
             facts = session.binding_facts(
                 principal, project, sorted({(o.drive_id, o.item_id) for o in valid.values()})
             )
@@ -1001,8 +1039,17 @@ class ProjectDocumentContentWriter:
         published = self._published_units(principal, project, candidates, valid)
         queue: dict[str, list[Candidate]] = defaultdict(list)
         reuse: list[Candidate] = []
+        planned_hashes: dict[ObjectIdentity, str] = {}
+        set_aside: list[str] = []
         for candidate in candidates:
             record = records.get(candidate.build_key)
+            if _same_version_conflict(candidate, stored_hashes, planned_hashes):
+                # Same source version, other bytes: the admission refuses any
+                # generation introducing it, so it is set aside, never built.
+                self._set_aside(context, candidate, record, SAME_VERSION_REASON, report, dry_run)
+                set_aside.append(candidate.build_key)
+                continue
+            planned_hashes[_identity(candidate)] = candidate.sha256
             if record is not None and record.status == "built" and record.version_key in valid:
                 continue
             if (
@@ -1036,6 +1083,14 @@ class ProjectDocumentContentWriter:
                 reuse.append(candidate)  # built earlier, not yet valid: same bytes again
                 continue
             queue[candidate.drive_id].append(candidate)
+        if not dry_run and not corrective:
+            # A set-aside record no candidate is set aside for any more (a new eTag
+            # is a new build key; the item left the index) is history: forgotten,
+            # so the status counts only what is set aside now.
+            with self._sessions() as session:
+                session.release_set_aside(
+                    principal, project, sorted(SET_ASIDE_REASONS), sorted(set_aside)
+                )
         ordered = reuse + _round_robin(queue, has_valid)
         built: list[BuiltObject] = []
         sources: dict[str, Candidate] = {}
@@ -1136,6 +1191,40 @@ class ProjectDocumentContentWriter:
             groups=tuple(groups),
         )
         return planned
+
+    def _set_aside(
+        self,
+        context: _Context,
+        candidate: Candidate,
+        record: ItemRecord | None,
+        reason: str,
+        report: WriterReport,
+        dry_run: bool,
+    ) -> None:
+        """Keep one candidate out of every generation with a settled reason (WP-PDI-21).
+
+        Recorded `failed` with the reason and no retry time (so no item or writer
+        backoff); recorded once, not on every pass. Re-checked each pass: once
+        the cause is gone the record is no barrier and the item is built.
+        """
+        report.counts[f"item_set_aside_{reason}"[:64]] += 1
+        if dry_run or (
+            record is not None
+            and record.status == "failed"
+            and record.reason == reason
+            and record.next_attempt_at is None
+        ):
+            return
+        with self._sessions() as session:
+            session.record_item(
+                context.principal,
+                context.project_id,
+                candidate,
+                status="failed",
+                reason=reason,
+                now=context.now,
+                next_attempt_at=None,
+            )
 
     def _published_units(
         self,
@@ -1642,6 +1731,41 @@ class ProjectDocumentContentWriter:
             if check(obj, fact) is not None:
                 return _POLICY_REFUSAL
         return None
+
+
+def _set_aside_counts(counts: Mapping[str, object]) -> dict[str, int]:
+    """`reason -> items` set aside (WP-PDI-21), from the writer's item counts."""
+    found: dict[str, int] = {}
+    items = counts.get("items")
+    if isinstance(items, Mapping):
+        for key, value in items.items():
+            status, _, reason = str(key).partition(":")
+            if status == "failed" and reason in SET_ASIDE_REASONS and isinstance(value, int):
+                found[reason] = found.get(reason, 0) + value
+    return found
+
+
+def _identity(candidate: Candidate) -> ObjectIdentity:
+    """The exact source version the admission keys stored source hashes by."""
+    return ObjectIdentity(candidate.drive_id, candidate.item_id, candidate.source_etag)
+
+
+def _same_version_conflict(
+    candidate: Candidate,
+    stored: Mapping[ObjectIdentity, set[str]],
+    planned: Mapping[ObjectIdentity, str],
+) -> bool:
+    """Whether the admission would refuse this candidate's object `source_version_conflict`.
+
+    The admission's own rule (`ProjectDocumentAdmission`, CONTENT objects): an
+    exact source version (drive, item, eTag) whose stored objects, or an earlier
+    object of the same generation, record other source bytes is refused.
+    """
+    identity = _identity(candidate)
+    hashes = set(stored.get(identity, set()))
+    if identity in planned:
+        hashes.add(planned[identity])
+    return bool(hashes - {candidate.sha256})
 
 
 def _upserted(ops: Sequence[DeltaOp]) -> set[str]:

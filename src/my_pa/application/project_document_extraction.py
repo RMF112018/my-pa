@@ -837,6 +837,7 @@ class ProjectDocumentExtraction:
                 result = self._extractors.extract(
                     path, candidate.extractor_id, bounded, mine, deadline, window
                 )
+                _count_ocr(report, result)
                 if result.done_through is None:
                     return result, False
                 total = result.total_units
@@ -876,6 +877,17 @@ def _key(candidate: Candidate) -> JobKey:
         candidate.extractor_id,
         candidate.extractor_version,
     )
+
+
+def _count_ocr(report: ExtractionReport, result: ExtractionResult) -> None:
+    """What OCR recovery did, as run counts (`ocr_failed_ocr_timeout`, `ocr_split`, ...).
+
+    WP-PDI-20d: why a recognition failed (timeout, engine error, output too
+    large), how often a region was split and re-read, and the area lost, so a
+    `partial` page is diagnosable from the pass's log without re-running it.
+    """
+    for name, count in result.ocr_events:
+        report.counts[f"ocr_{name}"] += count
 
 
 def _out_of_pages(candidate: Candidate, allowance: PassAllowance) -> bool:

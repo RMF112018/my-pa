@@ -315,7 +315,7 @@ def test_both_statuses_count_documents_mid_resume_and_legacy_partials(rworld: RW
             [
                 ("page_too_large", ["pages 1: page_too_large"]),
                 ("pass_deadline", ["pages 4-9: pass_deadline"]),
-                ("ocr_failed", ["pages 2: ocr_failed"]),
+                ("ocr_region_failed", ["pages 2: ocr_region_failed"]),
             ],
             strict=True,
         ):
@@ -368,6 +368,35 @@ def test_a_legacy_image_unrenderable_partial_counts_and_its_successor_does_not(
             ).scalars()
         )
         for sha, code in zip(two, ["image_unrenderable", "image_undecodable"], strict=True):
+            connection.execute(
+                update(jobs)
+                .where(jobs.c.sha256 == sha)
+                .values(
+                    status="partial",
+                    reason=code,
+                    gaps=[f"pages 1: {code}"],
+                    coverage="partial",
+                    staged_at=rworld.world.clock.now,
+                )
+            )
+    assert _status(rworld) == (documents + 1, pages + 1)
+
+
+def test_a_legacy_ocr_failed_partial_counts_and_its_successors_do_not(rworld: RWorld) -> None:
+    """WP-PDI-20d: `ocr_failed` is legacy-resumable in SQL too; `ocr_region_failed`, which
+    replaced it, is settled and not counted (as is `page_render_failed`, unit-tested)."""
+    rworld.run()
+    documents, pages = _status(rworld)
+    with rworld.engine.begin() as connection:
+        two = list(
+            connection.execute(
+                select(jobs.c.sha256)
+                .where(jobs.c.status == "staged")
+                .order_by(jobs.c.sha256)
+                .limit(2)
+            ).scalars()
+        )
+        for sha, code in zip(two, ["ocr_failed", "ocr_region_failed"], strict=True):
             connection.execute(
                 update(jobs)
                 .where(jobs.c.sha256 == sha)

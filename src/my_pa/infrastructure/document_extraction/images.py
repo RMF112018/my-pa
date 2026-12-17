@@ -33,6 +33,7 @@ from __future__ import annotations
 import math
 import struct
 import time
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import BinaryIO, Final
@@ -40,13 +41,13 @@ from typing import BinaryIO, Final
 from my_pa.domain.project_documents.extraction import (
     IMAGE_UNDECODABLE,
     OCR_METHOD,
+    OCR_REGION_FAILED,
     OCR_TILE_LIMIT,
     OCR_TIME_LIMIT,
     ExtractionLimits,
     ExtractionResult,
     JobStatus,
     OcrEngine,
-    OcrPage,
     PassAllowance,
     Tile,
     UnitCollector,
@@ -64,7 +65,11 @@ from my_pa.infrastructure.document_extraction.image_raster import (
     wrap_outcome,
 )
 from my_pa.infrastructure.document_extraction.raster import (
+    RECOVERABLE,
+    PageRecovery,
     PageUnfinishedError,
+    RasterText,
+    page_recovery,
     recognition_gate,
     recognize_raster,
 )
@@ -235,13 +240,28 @@ def _recognize(
     ocr: OcrEngine,
     scratch: ProtectedScratch | None,
     may_start: Callable[[int], bool] | None = None,
-) -> OcrPage:
-    """Page `number` (1-based): the file itself when whole, else wrapped, rendered, tiled."""
+    recovery: PageRecovery | None = None,
+) -> RasterText:
+    """Page `number` (1-based): the file itself when whole, else wrapped, rendered, tiled.
+
+    A whole file whose recognition fails recoverably is decoded and re-read in
+    sub-tiles (`raster.recognize_raster`, WP-PDI-20d) when a scratch is there.
+    """
     scale, tiles = plan
+    whole_failed: str | None = None
     if scale == 1.0 and not tiles:
         if may_start is not None and not may_start(1):
             raise PageUnfinishedError
-        return ocr.recognize(path, page=number - 1 if kind == "tiff" else None)
+        try:
+            page = ocr.recognize(path, page=number - 1 if kind == "tiff" else None)
+        except OcrFailedError as error:
+            if recovery is not None and error.code not in RECOVERABLE:
+                recovery.events[f"failed_{error.code}"] += 1
+            if recovery is None or scratch is None or error.code not in RECOVERABLE:
+                raise
+            whole_failed = error.code
+        else:
+            return RasterText(page)
     if scratch is None:
         raise _UndecodableError
     # The output raster's share of the budget first; the wrapper refuses before
@@ -274,7 +294,36 @@ def _recognize(
         if replanned is None:
             raise _UndecodableError
         tiles = replanned
-    return recognize_raster(columns, rows, pixels, tiles, ocr, scratch, may_start)
+    return recognize_raster(
+        columns,
+        rows,
+        pixels,
+        tiles,
+        ocr,
+        scratch,
+        may_start,
+        recovery=recovery,
+        overlap=limits.ocr_tile_overlap,
+        whole_failed=whole_failed,
+    )
+
+
+def _recovery(
+    limits: ExtractionLimits,
+    cost: int,
+    allowance: PassAllowance,
+    deadline: float | None = None,
+    hard_deadline: float | None = None,
+) -> PageRecovery:
+    """A page's sub-tile recovery (`raster.page_recovery`), charged to `allowance`."""
+    return page_recovery(
+        limits,
+        cost,
+        lambda: time.monotonic(),
+        deadline=deadline,
+        hard_deadline=hard_deadline,
+        charge=allowance.spend_ocr,
+    )
 
 
 def extract_image(
@@ -314,6 +363,8 @@ def extract_image(
     undecodable: list[int] = []
     failed: list[int] = []
     late: list[int] = []
+    absent: list[int] = []
+    events: Counter[str] = Counter()
     done = used = 0
     for number, size in enumerate(pages[:granted], start=1):
         if deadline is not None and time.monotonic() >= deadline:
@@ -324,35 +375,48 @@ def extract_image(
             undecodable.append(number)
             continue
         used += costs[number - 1]
+        recovery = _recovery(limits, costs[number - 1], allowance)
         try:
-            result = _recognize(path, kind, number, size, plan, limits, ocr, scratch)
+            read = _recognize(path, kind, number, size, plan, limits, ocr, scratch, None, recovery)
         except _UndecodableError:
             undecodable.append(number)
             continue
         except OcrFailedError:
+            # The engine went away (`ocr_engine_unavailable`): retried once it is back.
+            absent = list(range(number, granted + 1))
+            used -= costs[number - 1]
+            break
+        finally:
+            events.update(recovery.events)
+        if read.lost_pixels:
             failed.append(number)
-            continue
+            if not read.page.text.strip():
+                continue
         done += 1
         locator = f"image page {number}" if kind == "tiff" else "image"
-        if not collector.add(locator, result.text, OCR_METHOD, result.confidence):
+        if not collector.add(locator, read.page.text, OCR_METHOD, read.page.confidence):
             break
     allowance.refund_ocr_pages(units - used)
     if undecodable:
         gaps.append(f"pages {page_ranges(undecodable)}: {IMAGE_UNDECODABLE}")
     if failed:
-        gaps.append(f"pages {page_ranges(failed)}: ocr_failed")
+        gaps.append(f"pages {page_ranges(failed)}: {OCR_REGION_FAILED}")
     if late:
         gaps.append(f"pages {page_ranges(late)}: pass_deadline")
+    if absent:
+        gaps.append(f"pages {page_ranges(absent)}: ocr_engine_unavailable")
     partial = bool(gaps) or collector.truncated
+    retried = "pass_deadline" if late else "ocr_engine_unavailable" if absent else None
     return ExtractionResult(
         status=JobStatus.PARTIAL if partial else JobStatus.STAGED,
-        reason="pass_deadline" if late else partial_reason(gaps, truncated=collector.truncated),
-        retry=bool(late),
+        reason=retried or partial_reason(gaps, truncated=collector.truncated),
+        retry=retried is not None,
         units=tuple(collector.units),
         total_units=len(pages),
         inspected_units=done,
         gaps=tuple(gaps),
         ocr_pages=done,
+        ocr_events=tuple(sorted(events.items())),
     )
 
 
@@ -383,6 +447,8 @@ def _extract_window(
     costly: list[int] = []
     done = first - 1
     recognised = 0
+    stopped: str | None = None
+    events: Counter[str] = Counter()
     may_start = recognition_gate(deadline, hard_deadline, limits, lambda: time.monotonic())
     for number in range(first, last + 1):
         size = pages[number - 1]
@@ -404,9 +470,13 @@ def _extract_window(
             break
         if not allowance.take_ocr(cost):
             break
+        recovery = _recovery(limits, cost, allowance, deadline, hard_deadline)
         try:
-            result = _recognize(path, kind, number, size, plan, limits, ocr, scratch, may_start)
+            read = _recognize(
+                path, kind, number, size, plan, limits, ocr, scratch, may_start, recovery
+            )
         except PageUnfinishedError:
+            # Recovery never begins and then stops (`raster`): no sub-tile was charged.
             allowance.refund_ocr_pages(cost)
             break
         except _UndecodableError:
@@ -414,11 +484,19 @@ def _extract_window(
             done = number
             continue
         except OcrFailedError:
+            # The engine went away: the page is not settled; a later pass goes on.
+            allowance.refund_ocr_pages(cost + recovery.spent_units)
+            stopped = "ocr_engine_unavailable"
+            break
+        finally:
+            events.update(recovery.events)
+        if read.lost_pixels:
             failed.append(number)
-            done = number
-            continue
+            if not read.page.text.strip():
+                done = number
+                continue
         locator = f"image page {number}" if kind == "tiff" else "image"
-        if not collector.add(locator, result.text, OCR_METHOD, result.confidence):
+        if not collector.add(locator, read.page.text, OCR_METHOD, read.page.confidence):
             break
         recognised += 1
         done = number
@@ -426,20 +504,23 @@ def _extract_window(
         f"pages {page_ranges(numbers)}: {code}"
         for numbers, code in (
             (undecodable, IMAGE_UNDECODABLE),
-            (failed, "ocr_failed"),
+            (failed, OCR_REGION_FAILED),
             (slow, OCR_TIME_LIMIT),
             (costly, OCR_TILE_LIMIT),
         )
         if numbers
     ]
-    partial = bool(gaps) or collector.truncated or done < last
+    partial = bool(gaps) or collector.truncated or done < last or stopped is not None
+    reason = stopped or ("document_limit" if collector.truncated else None)
     return ExtractionResult(
         status=JobStatus.PARTIAL if partial else JobStatus.STAGED,
-        reason="document_limit" if collector.truncated else partial_reason(gaps, truncated=False),
+        reason=reason or partial_reason(gaps, truncated=False),
         units=tuple(collector.units),
         total_units=total,
         inspected_units=recognised,
         gaps=tuple(gaps),
         ocr_pages=recognised,
+        retry=stopped is not None,
         done_through=done,
+        ocr_events=tuple(sorted(events.items())),
     )

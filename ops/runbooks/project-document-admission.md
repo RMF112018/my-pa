@@ -660,6 +660,39 @@ over the budget, a raster pdfium refuses, or one no scale fits) is an
 records then is settled, so it is not retried again. The image checkpoint
 profile moved to `cp3-` (checkpoints holding `image_unrenderable` gaps are
 discarded once, never resumed as settled).
+
+WP-PDI-20d. A failed recognition no longer fails its page. When a tile (or a
+whole image or page) times out, crashes the engine or writes too much output,
+the page's other tiles are read first, then the failed one is read again as a
+4 x 4 grid of sub-tiles (the same 128-pixel overlap band and core ownership), a
+sub-tile that fails too as 2 x 2, and no further (two levels, cores of at least
+256 pixels a side). A 4600 x 3304 tile (15.2 MP, 27-33 s when normal) becomes
+sixteen of about 1.2 MP with their bands: about 2.5 s each when normal, about
+14 s at the slowest rate production showed (177.5 s for one tile), each under
+its own timeout of a third of `OCR_TIMEOUT_SECONDS` (20 s; in proportion to its
+area when that is larger, never above the timeout). A page's recovery runs at
+most two OCR timeouts (120 s) of wall clock, and never more than the child's
+window leaves after the page's planned tiles each took the full timeout (178 s
+for a 4-tile page at 480 s), so a page with four tiles takes at most 360 s and
+in practice about 250 s. Recovery begins only before the pass deadline and when
+its budget fits the child; otherwise the page is left to a later pass, where it
+is first in its child. Once begun it finishes (a pass overruns by at most one
+timeout plus the budget), so no page is resumed for ever. Sub-tiles are charged
+to the pass's OCR allowance by area (one unit per `ocr_tile_pixels`), never
+waiting on it. A region still unread is lost: every word read elsewhere on the
+page is kept, and the page records a settled `ocr_region_failed` gap; a PDF page
+pdfium cannot render or plan is a settled `page_render_failed` gap. If the
+engine disappears mid-page the window stops (`ocr_engine_unavailable`, retried).
+The run counts say why and what was done (`ocr_failed_ocr_timeout`,
+`ocr_failed_ocr_engine_error`, `ocr_failed_ocr_output_too_large`, `ocr_split`,
+`ocr_subtile_read`, `ocr_region_recovered`, `ocr_region_lost` with
+`ocr_lost_budget` / `ocr_lost_depth` / `ocr_lost_count`,
+`ocr_region_lost_pixels` against `ocr_page_pixels`, `ocr_recovery_deferred`).
+`ocr_failed` is no longer recorded and is now legacy-resumable: each job left
+`partial` / `ocr_failed` is due once more and what it records then is settled.
+The image checkpoint profile moved to `cp4-` and the PDF profile to `cp2-`, so
+every checkpoint written before is discarded once (`checkpoints_invalidated`):
+a PDF mid-resume restarts from page 1 once.
 `status` (extraction and CONTENT writer alike) reports `resumable_documents`
 (per extracted document: every job not `failed` or `unsupported` holding
 checkpoints of its current source (and, for the extraction status, profile),

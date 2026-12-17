@@ -1077,14 +1077,22 @@ def test_a_stale_writer_cannot_add_a_checkpoint(passes: Passes) -> None:
 
 
 class FailingOcr(PageOcr):
-    """Fails the pages whose raster width is listed (a transient engine failure)."""
+    """Fails the pages whose raster width is listed, and every sub-tile of them.
+
+    Since WP-PDI-20d a failed page is re-read in sub-tiles (`raster`); those are
+    narrower than any page here (under `SUBTILE_WIDTH`), so they fail too and the
+    page is a settled `ocr_region_failed` gap.
+    """
+
+    SUBTILE_WIDTH: Final = 700
 
     def __init__(self, failing: set[int]) -> None:
         super().__init__()
         self.failing = failing
 
     def recognize(self, image: Path, *, page: int | None = None) -> OcrPage:
-        if _pgm_size(image)[0] in self.failing:
+        width = _pgm_size(image)[0]
+        if width in self.failing or width < self.SUBTILE_WIDTH:
             raise OcrFailedError("ocr_timeout")
         return super().recognize(image, page=page)
 
@@ -1365,7 +1373,7 @@ def test_status_counts_documents_mid_resume_and_legacy_partials(passes: Passes) 
         [
             ("image_too_large", ["pages 1: image_too_large"]),
             ("pass_deadline", ["pages 4-9: pass_deadline"]),
-            ("ocr_failed", ["pages 2: ocr_failed"]),  # settled: not counted
+            ("ocr_region_failed", ["pages 2: ocr_region_failed"]),  # settled: not counted
         ]
     ):
         legacy: JobKey = (PROJECT, f"{number:064x}", "pdf", "pdi-pdf-v1")
@@ -1392,7 +1400,8 @@ def test_the_pending_pages_of_a_resumable_document() -> None:
 def test_checkpoints_written_before_images_were_scaled_down_are_discarded() -> None:
     """WP-PDI-20b changed the units of images over the page cap: their profile moved on.
 
-    A PDF's units did not change: its profile, and so its checkpoints, are kept.
+    A PDF's units did not change then; since WP-PDI-20d (sub-tile recovery) both
+    profiles moved on, so no checkpoint holding an `ocr_failed` page is resumed.
     """
     fields = (
         "min_page_text_chars",
@@ -1406,6 +1415,7 @@ def test_checkpoints_written_before_images_were_scaled_down_are_discarded() -> N
     earlier = "cp1-" + hashlib.sha256(values.encode("ascii")).hexdigest()[:16]
     image = checkpoint_profile(DEFAULTS, "image")
     assert image != earlier
-    # cp2 since WP-PDI-20b (scaled down), cp3 since WP-PDI-20c (Pillow fallback).
-    assert image.startswith("cp3-") and image[4:] == earlier[4:]
-    assert checkpoint_profile(DEFAULTS, "pdf") == earlier
+    # cp2 since WP-PDI-20b (scaled down), cp3 since WP-PDI-20c (Pillow fallback),
+    # cp4 since WP-PDI-20d (sub-tile recovery); the PDF's cp2 since WP-PDI-20d.
+    assert image.startswith("cp4-") and image[4:] == earlier[4:]
+    assert checkpoint_profile(DEFAULTS, "pdf") == "cp2-" + earlier[4:]

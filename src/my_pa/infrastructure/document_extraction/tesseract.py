@@ -122,8 +122,14 @@ class TesseractOcr:
         self._probe()
         return self._version
 
-    def recognize(self, image: Path, *, page: int | None = None) -> OcrPage:
-        """The text of `image` (one page of a multi-page TIFF when `page` is given, 0-based)."""
+    def recognize(
+        self, image: Path, *, page: int | None = None, timeout: float | None = None
+    ) -> OcrPage:
+        """The text of `image` (one page of a multi-page TIFF when `page` is given, 0-based).
+
+        `timeout` (WP-PDI-20d) shortens this one recognition's limit below the
+        engine's (a sub-tile's, `raster.sub_timeout`); it never lengthens it.
+        """
         if not self.available or self._binary is None:
             raise OcrFailedError("ocr_engine_unavailable")
         command = [self._binary, str(image), "stdout", "-l", LANGUAGE, "--psm", PAGE_SEGMENTATION]
@@ -143,7 +149,7 @@ class TesseractOcr:
                         command,
                         stdout=handle,
                         stderr=subprocess.DEVNULL,
-                        timeout=self._timeout,
+                        timeout=self._timeout if timeout is None else min(self._timeout, timeout),
                         check=False,
                         stdin=subprocess.DEVNULL,
                         env=_environment(),

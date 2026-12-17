@@ -62,11 +62,14 @@ __all__ = [
     "MAX_FAILURES",
     "MAX_TILES",
     "NO_EXTRACTOR",
+    "OCR_FAILED",
     "OCR_METHOD",
+    "OCR_REGION_FAILED",
     "OCR_TILE_LIMIT",
     "OCR_TIME_LIMIT",
     "PAGED_EXTRACTORS",
     "PAGES_PENDING",
+    "PAGE_RENDER_FAILED",
     "PAGE_TOO_LARGE",
     "PENDING",
     "SETTLED",
@@ -93,6 +96,7 @@ __all__ = [
     "StagedDocument",
     "StagedPassage",
     "Tile",
+    "TimedOcrEngine",
     "UndecodableError",
     "Unit",
     "UnitCollector",
@@ -296,6 +300,20 @@ class OcrEngine(Protocol):
     def recognize(self, image: Path, *, page: int | None = None) -> OcrPage: ...
 
 
+class TimedOcrEngine(OcrEngine, Protocol):
+    """An engine that bounds each recognition (WP-PDI-20d; `TesseractOcr`).
+
+    `timeout` shortens one recognition's limit (a sub-tile's, `raster.sub_timeout`).
+    It is passed only where recognitions are bounded (`ocr_seconds > 0`: in the
+    extraction child, whose engine is `TesseractOcr`), so an in-process engine
+    that bounds nothing need not accept it.
+    """
+
+    def recognize(
+        self, image: Path, *, page: int | None = None, timeout: float | None = None
+    ) -> OcrPage: ...
+
+
 @dataclass(frozen=True, slots=True)
 class ExtractionLimits:
     """Per-document bounds (`MY_PA_PDI_EXTRACTION_*`, and fixed parser bounds)."""
@@ -359,6 +377,10 @@ class ExtractionResult:
     #: page from the window's first to here extracted or a settled gap (`None`
     #: when not windowed). Pages after it are not checkpointed.
     done_through: int | None = None
+    #: What OCR recovery did (WP-PDI-20d, `raster.RasterText.events`): counts by
+    #: name, such as `failed_ocr_timeout`, `split`, `region_lost`; the service
+    #: adds them to its run counts as `ocr_<name>`.
+    ocr_events: tuple[tuple[str, int], ...] = ()
 
 
 #: Seconds a document's child keeps in hand beyond its last OCR page: the child
@@ -416,6 +438,12 @@ class PassAllowance:
             return False
         self.used_ocr_pages += units
         return True
+
+    def spend_ocr(self, units: int) -> int:
+        """Spend up to `units` OCR units, never waiting; the number spent (WP-PDI-20d)."""
+        spent = max(0, min(units, self.ocr_pages - self.used_ocr_pages))
+        self.used_ocr_pages += spent
+        return spent
 
     def refund_ocr_pages(self, unused: int) -> None:
         self.used_ocr_pages = max(0, self.used_ocr_pages - unused)
@@ -526,6 +554,16 @@ IMAGE_UNDECODABLE: Final = "image_undecodable"
 OCR_TIME_LIMIT: Final = "ocr_time_limit"
 #: A page whose recognitions cost more than one document may spend in a pass.
 OCR_TILE_LIMIT: Final = "ocr_tile_limit"
+#: A page whose recognition failed before WP-PDI-20d: one failed tile discarded
+#: the whole page. No longer recorded; a `partial` job with it is legacy-resumable
+#: (`LEGACY_RESUMABLE`), so it is read once more by the sub-tile recovery.
+OCR_FAILED: Final = "ocr_failed"
+#: A page with a region no recognition could read even in sub-tiles (WP-PDI-20d,
+#: `raster.recognize_raster`): every word read elsewhere on it is kept. Settled.
+OCR_REGION_FAILED: Final = "ocr_region_failed"
+#: A PDF page pdfium could not render or plan for OCR (WP-PDI-20d; recorded as
+#: `ocr_failed` before). Settled: the same bytes render the same way.
+PAGE_RENDER_FAILED: Final = "page_render_failed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -756,18 +794,30 @@ PAGES_PENDING: Final = "pages_pending"
 #: and the code is never recorded again (`IMAGE_UNRENDERABLE` replaced it), so a
 #: job is due on it only until it is re-extracted. `image_unrenderable` joined in
 #: WP-PDI-20c the same way: the layouts it was recorded for are now decoded by
-#: Pillow, and its successor `IMAGE_UNDECODABLE` is settled.
+#: Pillow, and its successor `IMAGE_UNDECODABLE` is settled. `ocr_failed` joined
+#: in WP-PDI-20d: a failed tile is re-read in sub-tiles and what still fails is
+#: the settled `OCR_REGION_FAILED` (`PAGE_RENDER_FAILED` for a PDF page pdfium
+#: refuses), so each such job is read once more and never again.
 LEGACY_RESUMABLE: Final = frozenset(
-    {"pass_deadline", "image_too_large", "ocr_page_limit", PAGE_TOO_LARGE, IMAGE_UNRENDERABLE}
+    {
+        "pass_deadline",
+        "image_too_large",
+        "ocr_page_limit",
+        PAGE_TOO_LARGE,
+        IMAGE_UNRENDERABLE,
+        OCR_FAILED,
+    }
 )
 #: The digest revision of `checkpoint_profile` per paged extractor: raised when
 #: the units it extracts under the same limits change, so its older checkpoints
 #: are dropped. `image` is 2 since WP-PDI-20b (images over `max_page_pixels` are
 #: scaled down, no longer a settled `page_too_large` gap), 3 since WP-PDI-20c (a
 #: page the wrapper refused, an `image_unrenderable` gap, is decoded by Pillow; a
-#: checkpoint still holding that legacy gap would otherwise be resumed as settled);
-#: PDF units did not change, so a PDF's checkpoints are kept.
-_PROFILE_REVISIONS: Final = {"pdf": 1, "image": 3}
+#: checkpoint still holding that legacy gap would otherwise be resumed as settled),
+#: 4 since WP-PDI-20d, when `pdf` moved to 2: a failed tile is re-read in
+#: sub-tiles, so a checkpoint holding an `ocr_failed` page (now legacy-resumable)
+#: must not be resumed as settled, or the job would end on that reason again.
+_PROFILE_REVISIONS: Final = {"pdf": 2, "image": 4}
 #: The extraction parameters a checkpoint's units depend on (`checkpoint_profile`).
 _PROFILE_FIELDS: Final = (
     "min_page_text_chars",
@@ -785,7 +835,7 @@ class PageCheckpoint:
     """One settled page range of a paged document (`..._extraction_checkpoints`).
 
     Every page from `first_page` to `last_page` was extracted (its units) or is a
-    settled gap (`ocr_failed`, `page_too_large`, in `gaps`). Keyed, with the
+    settled gap (`ocr_region_failed`, `image_undecodable`, in `gaps`). Keyed, with the
     job, by its source (drive, path, local version) and `checkpoint_profile`: a
     checkpoint of another source version or profile is never resumed from.
     Units keep their `page N` (`image page N`) locators, so a later profile can

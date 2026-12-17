@@ -53,6 +53,7 @@ import contextlib
 import json
 import math
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -93,6 +94,9 @@ _RESOURCE_SIGNALS: Final = frozenset(
     {signal.SIGKILL, signal.SIGXCPU, getattr(signal, "SIGXFSZ", signal.SIGKILL)}
 )
 _CODE: Final = 64
+#: OCR recovery counts a child may report (`ExtractionResult.ocr_events`).
+_MAX_EVENTS: Final = 64
+_EVENT: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,6 +328,7 @@ def _decode(payload: bytes, allowance: PassAllowance) -> ExtractionResult:
             ocr_pages=int(document["ocr_pages"]),
             retry=bool(document["retry"]),
             done_through=_optional_int(document.get("done_through")),
+            ocr_events=_events(document.get("ocr_events", ())),
         )
     except BudgetWaitError:
         raise
@@ -333,6 +338,20 @@ def _decode(payload: bytes, allowance: PassAllowance) -> ExtractionResult:
     allowance.used_pages = min(allowance.pages, max(allowance.used_pages, used_pages))
     allowance.used_ocr_pages = min(allowance.ocr_pages, max(allowance.used_ocr_pages, used_ocr))
     return result
+
+
+def _events(value: object) -> tuple[tuple[str, int], ...]:
+    """The child's OCR recovery counts (WP-PDI-20d): short codes, non-negative counts."""
+    if not isinstance(value, list | tuple) or len(value) > _MAX_EVENTS:
+        raise ValueError
+    events: list[tuple[str, int]] = []
+    for name, count in value:
+        if not isinstance(name, str) or not _EVENT.fullmatch(name) or type(count) is not int:
+            raise ValueError
+        if count < 0:
+            raise ValueError
+        events.append((name, count))
+    return tuple(events)
 
 
 def _optional_int(value: object) -> int | None:

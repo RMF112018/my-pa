@@ -54,11 +54,18 @@ from collections.abc import Mapping
 from datetime import time
 from enum import StrEnum
 from itertools import pairwise
-from typing import Final, Literal
+from typing import Annotated, Final, Literal
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, PrivateAttr, ValidationError, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    Field,
+    PrivateAttr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 
@@ -367,6 +374,13 @@ PREP_JUDGE_CALLS_PER_HOUR_CAP: Final = 500
 #: slice; it makes no judge calls). Worst case in all: judge 500 + index ~240 +
 #: lessons 40 (defaults) = 780, under the ~800/h the local model is sized for.
 PREP_LESSON_EMBEDS_PER_HOUR_CAP: Final = 60
+
+
+def _runtime_context(value: int) -> int:
+    """The runtime context a vector call asks for: 0 (none sent) or 512..131072."""
+    if 0 < value < 512:
+        raise ValueError("the runtime context is 0 (none sent) or 512..131072")
+    return value
 
 
 class Settings(StrictModel):
@@ -803,7 +817,9 @@ class Settings(StrictModel):
     #: smaller default context. Every embedding caller of the model sends the
     #: same value (a different one per caller would reload the runner); 0 sends
     #: none, the payload as it was before (corrective 3).
-    local_model_embed_num_ctx: int = Field(default=8192, ge=0, le=131_072)
+    local_model_embed_num_ctx: Annotated[int, AfterValidator(_runtime_context)] = Field(
+        default=8192, ge=0, le=131_072
+    )
     #: The vector model's name in the runtime, env `MY_PA_LOCAL_MODEL_EMBED_MODEL`.
     #: Stored on every indexed chunk; changing it indexes everything again under
     #: the new name, and every pass deletes the rows of any other name (`nearest`
@@ -1986,13 +2002,6 @@ class Settings(StrictModel):
         }
         if not set(apply_roots) <= approval:
             raise SettingsError("MY_PA_FILES_APPLY_ROOTS names only approval workspaces")
-
-    @field_validator("local_model_embed_num_ctx")
-    @classmethod
-    def _check_embed_num_ctx(cls, value: int) -> int:
-        if 0 < value < 512:
-            raise ValueError("MY_PA_LOCAL_MODEL_EMBED_NUM_CTX is 0 (none sent) or 512..131072")
-        return value
 
     @field_validator("local_model_url", mode="before")
     @classmethod

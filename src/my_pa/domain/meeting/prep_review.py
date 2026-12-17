@@ -6,7 +6,7 @@ the grading step (`application.prep_grading`) calls the local judge.
 
 **Two graders** (Amendment LM, operator ruling 2026-12-05). my-pa's own grade
 comes from the local judge (`GraderKind.LOCAL_JUDGE`, task `prep_grade_judge`,
-prompt `prep-grade-v2` since JUDGEFIX; `prep-grade-v1` grades are kept); the
+prompt `prep-grade-v3` since JUDGEFIX2; `prep-grade-v1` and `-v2` grades are kept); the
 second opinion is one connected client's grade (`GraderKind.CLIENT`), from a
 platform other than the one that wrote the prep (Q-2: `reviewer_platform !=
 prep_platform`, enforced by the server). A grade
@@ -76,6 +76,8 @@ __all__ = [
     "RECONCILE_RULE",
     "REVIEWER_PLATFORMS",
     "SECOND_LOOK_MAX_CALLS",
+    "SPLIT_OVERLAP_MAX_CHARACTERS",
+    "SPLIT_OVERLAP_SEGMENTS",
     "SUPPORT_RULE",
     "TERM_PATTERN",
     "USEFUL_RULE",
@@ -111,8 +113,10 @@ __all__ = [
     "reduce_local_grade",
     "ruling_verdicts",
     "second_looks",
+    "split_utterance",
     "stamp_of",
     "supports",
+    "terms_by_stamp",
     "terms_of",
     "transcript_stamps",
     "valid_term",
@@ -121,9 +125,12 @@ __all__ = [
 #: The judge's task label and prompt version (WP-LMR: the caller owns both).
 GRADE_TASK: Final = "prep_grade_judge"
 #: `prep-grade-v2` (JUDGEFIX): v1's map-reduce plus the item-aware second look,
-#: the support check and topic matching by item text. A new version is a new
-#: ledger key: v1 grades are kept, never rewritten.
-GRADE_PROMPT_VERSION: Final = "prep-grade-v2"
+#: the support check and topic matching by item text. `prep-grade-v3`
+#: (JUDGEFIX2): v2 with an oversized utterance split into stamped, overlapping
+#: parts instead of cut at the chunk bound, the support check read against the
+#: lines the judgement was shown, and the loss counted. A new version is a new
+#: ledger key: earlier grades are kept, never rewritten.
+GRADE_PROMPT_VERSION: Final = "prep-grade-v3"
 #: The deterministic rule a cited line must meet to support a covered or partial verdict.
 SUPPORT_RULE: Final = "prep_grade_support_v1"
 #: The deterministic usefulness rule of a local grade.
@@ -161,6 +168,11 @@ MAX_GRADE_CHUNKS: Final = 60
 #: neighbouring lines kept on either side of a supporting line.
 SECOND_LOOK_MAX_CALLS: Final = 8
 SECOND_LOOK_NEIGHBOURS: Final = 1
+#: `prep-grade-v3` (JUDGEFIX2): the segments (sentences, or lines) one part of a
+#: split utterance repeats from the end of the part before it, and the most code
+#: points that overlap may take (so every part still moves the text forward).
+SPLIT_OVERLAP_SEGMENTS: Final = 2
+SPLIT_OVERLAP_MAX_CHARACTERS: Final = MAX_GRADE_CHUNK_CHARACTERS // 5
 #: The whole prompt (system, items, framing and chunk), in code points.
 MAX_GRADE_INPUT_CHARACTERS: Final = 8000
 #: The items block of one judgement, in code points (items are split into groups).
@@ -1003,6 +1015,77 @@ def group_items(
     return tuple(tuple(group) for group in groups)
 
 
+#: `split_utterance`'s cut points, finest last: after a line break, after a
+#: sentence's end (with any closing quote or bracket), after a run of spaces.
+_SPLIT_LEVELS: Final = (
+    re.compile(r"\r\n|\n|\r"),
+    re.compile(r"[.!?]+[\"')\]]*\s+"),
+    re.compile(r"\s+"),
+)
+#: The levels always cut (lines, sentences): a segment is at most one sentence.
+_SENTENCE_LEVELS: Final = 2
+
+
+def _segments(text: str, start: int, end: int, room: int, level: int) -> list[tuple[int, int]]:
+    """`text[start:end]` as its sentences (cut after every line break and
+    sentence end), a sentence longer than `room` cut between words, and past
+    the last level a single word longer than `room` cut at `room`."""
+    if end - start <= room and level >= _SENTENCE_LEVELS:
+        return [(start, end)]
+    if level == len(_SPLIT_LEVELS):
+        return [(at, min(at + room, end)) for at in range(start, end, room)]
+    cuts = [m.end() for m in _SPLIT_LEVELS[level].finditer(text, start, end) if m.end() < end]
+    spans: list[tuple[int, int]] = []
+    for left, right in zip([start, *cuts], [*cuts, end], strict=True):
+        if right > left:
+            spans.extend(_segments(text, left, right, room, level + 1))
+    return spans
+
+
+def split_utterance(text: str, room: int) -> tuple[tuple[int, int], ...]:
+    """`prep-grade-v3` (JUDGEFIX2): one oversized utterance cut into parts.
+
+    Each part is a span `(start, end)` of `text` of at most `room` code points,
+    cut on a line break or a sentence's end, else between words (never inside
+    a word, unless one word alone is longer than `room`). Every part after the
+    first starts with the last `SPLIT_OVERLAP_SEGMENTS` sentences of the part
+    before it, at most `SPLIT_OVERLAP_MAX_CHARACTERS` of them, so a subject cut
+    at a part's end is read whole in the next. The parts cover `text`
+    completely, in order; a text within `room` is one part.
+    """
+    if room < 1:
+        raise ValueError("room must be positive")
+    segments = _segments(text, 0, len(text), room, 0)
+    parts: list[tuple[int, int]] = []
+    held: list[tuple[int, int]] = []
+    for segment in segments:
+        if held and segment[1] - held[0][0] > room:
+            parts.append((held[0][0], held[-1][1]))
+            overlap = held[-SPLIT_OVERLAP_SEGMENTS:]
+            while overlap and (
+                overlap[-1][1] - overlap[0][0] > SPLIT_OVERLAP_MAX_CHARACTERS
+                or segment[1] - overlap[0][0] > room
+            ):
+                overlap = overlap[1:]
+            held = list(overlap)
+        held.append(segment)
+    if held:
+        parts.append((held[0][0], held[-1][1]))
+    return tuple(parts)
+
+
+def terms_by_stamp(text: str) -> dict[int, Terms]:
+    """The terms of a text's utterance lines, by stamp (two lines on one stamp: the union)."""
+    found: dict[int, Terms] = {}
+    for line, locator in chunk_transcript(text, limit=1):
+        seconds = int(str(locator["start_seconds"]))
+        terms, held = terms_of(line), found.get(seconds)
+        found[seconds] = (
+            terms if held is None else Terms(held.words | terms.words, held.anchors | terms.anchors)
+        )
+    return found
+
+
 def item_groups_fit() -> bool:
     """The prompt bound holds for any group and chunk (a static check the tests pin)."""
     framing = len(grade_user_prompt("x" * 200, "", ""))
@@ -1060,6 +1143,7 @@ def parse_grade_output(
     utterances: frozenset[int],
     with_topics: bool,
     chunk: int = 0,
+    line_terms: Mapping[int, Terms] | None = None,
 ) -> None:
     """Fold one judgement into `draft`; an invented stamp is dropped and counted.
 
@@ -1072,8 +1156,15 @@ def parse_grade_output(
     stamps (seconds) of the chunk's utterance lines, `chunk` the chunk's index
     (B-2: a topic one item group matched is anticipated in every group's answer
     for that chunk).
+
+    `line_terms` (`prep-grade-v3`) is the terms of the lines the judgement was
+    shown, by stamp (`terms_by_stamp` of its excerpt): a cited stamp is checked
+    against what the judge saw under it, not every line of the transcript on
+    that stamp (one long utterance split into parts holds every part's terms).
+    `None` checks against `draft.line_terms`.
     """
     asked = set(group)
+    seen = draft.line_terms if line_terms is None else line_terms
     raw_items = output.get("items")
     for raw in raw_items if isinstance(raw_items, list) else []:
         if not isinstance(raw, Mapping):
@@ -1100,9 +1191,7 @@ def parse_grade_output(
         if item is not None and verdict is not Verdict.NOT_COVERED:
             # `prep_grade_support_v1`: a cited line must be about the item.
             kept = [
-                span
-                for span in spans
-                if supports(item, draft.line_terms.get(span.start_seconds, _NO_TERMS))
+                span for span in spans if supports(item, seen.get(span.start_seconds, _NO_TERMS))
             ]
             if not kept:
                 draft.support_failed += 1
@@ -1241,28 +1330,29 @@ class SecondLook:
 def second_looks(
     draft: LocalGradeDraft, lines: Sequence[tuple[int, str]], *, limit: int
 ) -> tuple[SecondLook, ...]:
-    """`prep-grade-v2`'s second look at the items the map left `not_covered`.
+    """`prep-grade-v2`'s second look (v3's below) at the items the map left `not_covered`.
 
     `lines` is every graded utterance line, `(seconds, text)`, in transcript
-    order. An item gets one when some line supports it (`supports`): its
-    excerpt is those lines, each with its neighbour on either side, gathered
-    from the whole transcript (so evidence on both sides of a chunk boundary
-    is read together), in order, cut at `MAX_GRADE_CHUNK_CHARACTERS`. The
-    items with the most supporting lines come first; at most `limit`.
+    order. An item gets one when some line supports it (`supports`, on the
+    line's own terms): its excerpt is those lines, each with its neighbour on
+    either side, gathered from the whole transcript (so evidence on both sides
+    of a chunk boundary is read together), in order, within
+    `MAX_GRADE_CHUNK_CHARACTERS`. `prep-grade-v3`: the supporting lines are
+    kept first and the neighbours after them as room allows (a part of a split
+    utterance is a line of up to the chunk bound, so a neighbour must never
+    crowd out the line that supports the item). The items with the most
+    supporting lines come first; at most `limit`.
     """
+    own = [terms_of(text) for _seconds, text in lines]
     found: list[tuple[int, int, SecondLook]] = []
     for ordinal, item in sorted(draft.item_terms.items()):
         answer = draft.answers.get(ordinal)
         if answer is not None and answer.rank > _RANK[Verdict.NOT_COVERED]:
             continue
-        hits = [
-            index
-            for index, (seconds, _text) in enumerate(lines)
-            if supports(item, draft.line_terms.get(seconds, _NO_TERMS))
-        ]
+        hits = [index for index in range(len(lines)) if supports(item, own[index])]
         if not hits:
             continue
-        wanted = sorted(
+        neighbours = sorted(
             {
                 near
                 for index in hits
@@ -1271,15 +1361,18 @@ def second_looks(
                 )
                 if 0 <= near < len(lines)
             }
+            - set(hits)
         )
-        kept: list[int] = []
+        chosen: set[int] = set()
         size = 0
-        for index in wanted:
-            line = len(lines[index][1]) + 1
-            if size + line > MAX_GRADE_CHUNK_CHARACTERS:
-                break
-            kept.append(index)
-            size += line
+        for wanted in (hits, neighbours):
+            for index in wanted:
+                line = len(lines[index][1]) + 1
+                if size + line > MAX_GRADE_CHUNK_CHARACTERS:
+                    break
+                chosen.add(index)
+                size += line
+        kept = sorted(chosen)
         if not kept:
             continue
         look = SecondLook(

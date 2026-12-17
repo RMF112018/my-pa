@@ -79,8 +79,10 @@ One bounded pass per interval, under its own advisory lock
 1. **Eligible runs:** record-ready, gradable (the run's prep is still the
    Meeting's current prep), not closed (no grade older than the deadline), no
    local grade under the ledger key (run, current transcript version, judge
-   model, `prep-grade-v2`; `prep-grade-v1` grades are kept, and a run graded
-   only under v1 is graded again under v2 while it is not closed), not given up, and not already paired or ruled: a
+   model, `prep-grade-v3`; `prep-grade-v1` and `-v2` grades are kept, and a run
+   graded only under an earlier version is graded again under v3 while it is
+   not closed and not paired or ruled; its newest local grade is the one
+   reconciliation, `prep.review.read` and `prep.review.disputes` compare), not given up, and not already paired or ruled: a
    run with a local and a client grade on one transcript version, or with an
    operator ruling, is never regraded, so a new transcript version (or a new
    model or prompt) never displaces a settled or disputed pair. These exclusions are applied in the
@@ -89,10 +91,24 @@ One bounded pass per interval, under its own advisory lock
    failures first). At most 40 runs a pass.
 2. **Map-reduce per run.** The transcript is cut on utterance boundaries into
    chunks of at most 4,500 code points (at most 60; past that the grade's
-   `counts.truncated` is 1) and the items into groups whose block fits 2,000
+   `counts.truncated` is 1). **Long utterances** (v3, JUDGEFIX2): an utterance
+   longer than 4,500 code points (one stamp over a long block, as some sources
+   stamp a closing segment once) is split into parts on line and sentence ends
+   (between words only for a sentence longer than a part; never inside a word),
+   each within the bound, each part after the first headed by the utterance's
+   own stamp and `(continued)` and repeating the last two sentences of the part
+   before it (at most 900 code points), so a subject cut at a part's end is
+   read whole. Each part is a chunk whose one valid stamp is the utterance's,
+   so a stamp cited from any part is a valid span. v2 cut such an utterance at
+   4,500 code points and never showed the rest to the judge or the second
+   look, uncounted. The grade's counts carry `utterances_split` (utterances
+   shown in parts) and `chars_cut` (the transcript's code points no chunk
+   shows: those of chunks past the 60th, plus any of the transcript past the
+   read of 60 x 4,500 code points; either sets `truncated` to 1; it is 0 for
+   any transcript that fits). The items are cut into groups whose block fits 2,000
    code points, so every prompt fits the 8,000-code-point judge input. Each
    (chunk, group) is one judge call, task `prep_grade_judge`, prompt
-   `prep-grade-v2` (v1's prompts, unchanged): a verdict per item with the `[hh:mm:ss]` stamps that show it,
+   `prep-grade-v3` (v1's prompts, unchanged): a verdict per item with the `[hh:mm:ss]` stamps that show it,
    and, from every group, the chunk's topics. The reduce keeps each item's best
    verdict over the chunks; a topic is anticipated (dropped from the
    unanticipated list) when any group matched it to an item, when another group
@@ -107,7 +123,9 @@ One bounded pass per interval, under its own advisory lock
    `not_covered` that some graded line supports (same rule) gets one more call
    with that item alone and an excerpt of its supporting lines, each with one
    neighbour either side, gathered across the whole transcript (so evidence on
-   both sides of a chunk boundary is read together), at most 4,500 code points;
+   both sides of a chunk boundary is read together), at most 4,500 code points
+   (v3: the supporting lines first, then neighbours as room allows, a line
+   supporting by its own words; a part of a split utterance is a line);
    the items with the most supporting lines first, at most 8 a run
    (`second_look_calls`). An item no line supports gets none. `useful` is
    `prep_grade_useful_v1`: 1 + 4 x the mean of precision and recall, rounded half
@@ -120,7 +138,10 @@ One bounded pass per interval, under its own advisory lock
    two of its title's words (all when it has fewer); dropped stamps are counted
    (`spans_unsupported`), and a verdict left with none becomes `not_covered`
    (`support_failed`), so a line that shares one word of an item never credits
-   it.
+   it. v3 checks a cited stamp against the lines that judgement was shown on
+   it, not every line of the transcript on that stamp (a split utterance's
+   parts share one stamp; the union of all of them would support nearly any
+   item).
 4. **Failure** (the extraction step's held-failure pattern). On
    `LocalModelUnavailable` the run in hand stays ungraded; a fresh availability
    check ends the pass when the model is down (`model_unavailable`, nothing
@@ -273,7 +294,8 @@ lease expires in 45 minutes and the run returns to the queue.
 4. Turn on the step: `MY_PA_PREP_GRADING_ENABLED=true` (with the local model on)
    on the cycles plane; restart it; watch `prep_grading.sweep` (`runs_graded`,
    `spans_dropped`, `support_failed`, `topics_matched_to_items`,
-   `second_look_calls`, `model_unavailable`, `runs_failed`).
+   `second_look_calls`, `utterances_split`, `chars_cut` (expect 0),
+   `model_unavailable`, `runs_failed`).
 5. Verify: `prep.review.read` on a graded run answers `sealed`; a client on
    another platform sees it in `prep.reviews.due`, leases it, reads the packet
    and submits; `prep.review.read` then answers `settled` or `disputed`.
@@ -283,6 +305,21 @@ grade, lease, ruling, failure or audit event of the new names exists,
 `alembic downgrade 9f3c7d2e5a18` (it refuses otherwise and deletes nothing).
 
 ## 9. Known limitations
+
+- A long single-stamp utterance's parts share one stamp, so every span cited
+  inside it is that one stamp: the grade cannot say where in the block an item
+  was discussed, and a topic on that stamp is anticipated whenever any item
+  covered there cites it (the reduce's shared-stamp rule).
+- Split parts are chunks and cost calls like any other: a run's map is about
+  (transcript code points / ~4,400) x item groups. A three-hour meeting
+  (~160,000 code points) is ~37 chunks: ~45 calls with one item group, ~82
+  with two (second looks included), within the default 90. Past ~60 chunks
+  (~260,000 code points, about five hours) the rest is cut and counted
+  (`truncated`, `chars_cut`).
+- When a run holds a superseded local grade (v2, then v3 on the same
+  transcript), reconciliation and the reads compare the newest, but the
+  lessons' gap subjects (`gap_subjects`) read every grade of the reconciled
+  version, the older local one included (JUDGEFIX2 D: reported, not changed).
 
 - A topic matched to an item by no group, on a stamp no item cites, whose text
   shares no identifier and fewer than two title words with any item, stays

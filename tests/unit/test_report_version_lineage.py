@@ -26,7 +26,7 @@ class TestReportLink(TestCase):
                 report_id="r", version_id="v1", manifest_sha256="a" * 64, content_id="c"
             ),
             content_id="c",
-            content=SimpleNamespace(decoded_sha256="b" * 64),
+            content=SimpleNamespace(decoded_sha256="b" * 64, materialized=True),
             associations=(self.link,),
         )
         self.store.read_version.return_value = self.row
@@ -51,6 +51,11 @@ class TestReportLink(TestCase):
         self.store.resolve_association_targets.assert_called_once_with(
             (self.target,), principal_id="p"
         )
+
+    def test_unverified_blob(self) -> None:
+        self.row.content.materialized = False
+        self.assertFalse(self.check())
+        self.store.resolve_association_targets.assert_not_called()
 
     def test_no_default_or_negative_ordinal(self) -> None:
         self.assertFalse(self.check(version=""))

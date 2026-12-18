@@ -24,7 +24,7 @@ def matches_report_association(
 ) -> bool:
     """Check an exact stored link and current target membership in one authorized transaction.
 
-    The read port verifies manifest and content integrity. Its errors propagate.
+    Require materialized content verified by the read port. Its errors propagate.
     A target version reference is compared as recorded, not independently verified.
     False means insufficient evidence, never historical absence. This is not a grant.
     """
@@ -48,6 +48,7 @@ def matches_report_association(
         or stored.version.version_id != version_id
         or stored.version.content_id != stored.content_id
         or stored.version.manifest_sha256 != manifest_sha256
+        or not stored.content.materialized
         or stored.content.decoded_sha256 != decoded_sha256
         or ordinal >= len(stored.associations)
         or stored.associations[ordinal] != association

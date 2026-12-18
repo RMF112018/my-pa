@@ -50,6 +50,7 @@ from tests.schema.project_report_change_events_vocabulary_contract import (
     WP4P2_RESTATED,
     WP4P2_VIEWS,
 )
+from tests.schema.project_report_register_views_contract import REGISTER_PAIRS, REGISTER_VIEWS
 from tests.schema.test_project_report_evidence_migration import SHA_C, _Seed
 
 from my_pa.domain.project_reports import model
@@ -160,9 +161,22 @@ def test_before_texts_are_the_evidence_revisions_texts() -> None:
         assert f"CONSTRAINT {name} CHECK ({before})" in evidence, name
 
 
+_REGISTER_VIEW_CHECKS: Final = frozenset(
+    {
+        "a_derivation_view_is_known",
+        "a_derivation_view_belongs_to_its_family",
+        "a_report_line_view_is_known",
+    }
+)
+
+
 def test_at_texts_are_exactly_what_tables_py_declares() -> None:
     for table, name, _before, at in _restated():
-        assert at == _declared(table, name), name
+        declared = _declared(table, name)
+        if name in _REGISTER_VIEW_CHECKS:
+            assert _literals(at) == _literals(declared) - REGISTER_VIEWS, name
+        else:
+            assert at == declared, name
 
 
 def test_at_sets_admit_exactly_the_wp4p_2_names() -> None:
@@ -181,14 +195,16 @@ def test_at_sets_admit_exactly_the_wp4p_2_names() -> None:
     assert _literals(by_name["a_derivation_family_is_known"]) == {
         m.value for m in model.RecordFamily
     }
-    assert _literals(by_name["a_report_line_view_is_known"]) == {m.value for m in model.FamilyView}
+    assert _literals(by_name["a_report_line_view_is_known"]) == {
+        m.value for m in model.FamilyView
+    } - REGISTER_VIEWS
     assert _literals(by_name["a_report_line_kind_is_known"]) == {m.value for m in model.LineKind}
     pairs = set(
         re.findall(
             r"\('([a-z_]+)', '([a-z_]+)'\)", by_name["a_derivation_view_belongs_to_its_family"]
         )
     )
-    assert pairs == {(f.value, v.value) for v, f in model.FAMILY_OF_VIEW.items()}
+    assert pairs == {(f.value, v.value) for v, f in model.FAMILY_OF_VIEW.items()} - REGISTER_PAIRS
     assert pairs >= WP4P2_PAIRS
 
 
@@ -398,9 +414,18 @@ def test_the_new_names_are_refused_before_and_admitted_at_head(engine: Engine) -
 
 @pytest.mark.database
 def test_the_server_renders_each_restated_check_as_tables_py(engine: Engine) -> None:
+    """Unchanged CHECKs still match `tables.py`. View CHECKs match this revision's AT text.
+
+    `c3a91e7b4d20` widened the view and pair CHECKs after this revision, so those
+    three no longer equal the live declarations.
+    """
+    at = {name: expression for _table, name, _before, expression in _restated()}
     declared = {
-        f"{table}.{name}": _declared(table, name) for table, name in (*WP4P2_RESTATED, WP4P2_ADDED)
+        f"{table}.{name}": at[name] if name in _REGISTER_VIEW_CHECKS else _declared(table, name)
+        for table, name in WP4P2_RESTATED
     }
+    added_table, added_name = WP4P2_ADDED
+    declared[f"{added_table}.{added_name}"] = _declared(added_table, added_name)
     assert _checks(engine) == _rendered(engine, declared)
 
 

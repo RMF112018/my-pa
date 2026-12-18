@@ -321,6 +321,10 @@ def prepare_export(data: bytes) -> LayerAPlan:
 # --------------------------------------------------------------------------
 
 _DATE: Final = re.compile(r"([0-9]{1,2})/([0-9]{1,2})/([0-9]{4})")
+#: Calendar date only. A time, when present, is `HH:MM:SS` after a space or `T`.
+_DATE_ISO: Final = re.compile(
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})(?:[ T]([0-9]{2}):([0-9]{2}):([0-9]{2}))?"
+)
 _BOOLEAN: Final = MappingProxyType({"Yes": True, "No": False})
 
 type CellValue = Decimal | date | bool | str | None
@@ -337,6 +341,22 @@ class TypedValue:
     reason: RowReason | None = None
 
 
+def _parse_date(raw: str) -> tuple[date | None, RowReason | None]:
+    """`M/D/YYYY` first, then `YYYY-MM-DD` with an optional time. The calendar date is stored."""
+    slash = _DATE.fullmatch(raw)
+    if slash is not None:
+        year, month, day = int(slash.group(3)), int(slash.group(1)), int(slash.group(2))
+    else:
+        iso = _DATE_ISO.fullmatch(raw)
+        if iso is None:
+            return None, RowReason.TYPE_ERROR
+        year, month, day = int(iso.group(1)), int(iso.group(2)), int(iso.group(3))
+    try:
+        return date(year, month, day), None
+    except ValueError:
+        return None, RowReason.TYPE_ERROR
+
+
 def _type_cell(kind: ValueKind, raw: str) -> tuple[CellValue, RowReason | None]:
     if raw == "":
         return None, None
@@ -348,13 +368,7 @@ def _type_cell(kind: ValueKind, raw: str) -> tuple[CellValue, RowReason | None]:
     except AmountRefusedError as refused:
         return None, refused.reason
     if kind is ValueKind.DATE:
-        match = _DATE.fullmatch(raw)
-        if match is None:
-            return None, RowReason.TYPE_ERROR
-        try:
-            return date(int(match.group(3)), int(match.group(1)), int(match.group(2))), None
-        except ValueError:
-            return None, RowReason.TYPE_ERROR
+        return _parse_date(raw)
     if kind is ValueKind.BOOLEAN:
         if raw not in _BOOLEAN:
             return None, RowReason.TYPE_ERROR
@@ -453,6 +467,23 @@ _NON = Additivity.NON_ADDITIVE
 
 #: Status maps (`status_map_v1`): only observed or exporter-defined values; the rest is `unknown`.
 _OPEN_CLOSED: Final = MappingProxyType({"Open": StatusClass.OPEN, "Closed": StatusClass.CLOSED})
+#: Flat RFI register only. Recycled and Draft stay unknown.
+_RFI_REGISTER_STATUS: Final = MappingProxyType(
+    {
+        "Open": StatusClass.OPEN,
+        "Closed": StatusClass.CLOSED,
+        "Closed - Revised": StatusClass.CLOSED,
+    }
+)
+#: Flat observation register only. The grouped PULSE views keep `_OPEN_CLOSED`.
+_OBSERVATION_REGISTER_STATUS: Final = MappingProxyType(
+    {
+        "Open": StatusClass.OPEN,
+        "Initiated": StatusClass.OPEN,
+        "Closed": StatusClass.CLOSED,
+        "Ready For Review": StatusClass.PENDING,
+    }
+)
 _APPROVAL: Final = MappingProxyType({"Approved": StatusClass.APPROVED, "Void": StatusClass.VOID})
 _APPROVAL_PREFIXES: Final = MappingProxyType({"Pending": StatusClass.PENDING})
 #: WP4P-2 ruling P2-3: the change-event statuses, exact; anything else is `unknown`.
@@ -1051,6 +1082,82 @@ _ADAPTERS: Final = (
         line_kinds=(LineKind.WEATHER,),
         line_kind=_constant(LineKind.WEATHER),
         identity=_identified(RecordKeyKind.WEATHER, 0),
+    ),
+    FamilyAdapter(
+        view=FamilyView.RFI_REGISTER,
+        fields=_fields(
+            ("Assignees", "rfi.assignees", _TEXT),
+            ("Ball In Court", "rfi.ball_in_court", _TEXT),
+            ("Closed Date", "rfi.date_closed", _DATE_KIND),
+            ("Cost Impact", "rfi.cost_impact", _TEXT),
+            ("Cost Impact Amount", "rfi.cost_impact_amount", _TEXT),
+            ("Created By", "rfi.created_by", _TEXT),
+            ("Created Date", "rfi.date_created", _DATE_KIND),
+            ("Current Revision", "rfi.current_revision", _TEXT),
+            ("Date Initiated", "rfi.date_initiated", _DATE_KIND),
+            ("Due Date Variance", "rfi.due_date_variance_days", _NUM, _NON),
+            ("Response Dates", "rfi.response_dates", _TEXT),
+            ("Status", "rfi.status", _TEXT),
+            ("Schedule Impact Amount", "rfi.schedule_impact_amount", _TEXT),
+            ("Schedule Impact", "rfi.schedule_impact", _TEXT),
+            ("Rfis Id", "rfi.tool_id", _ID),
+            ("Rfi Stage", "rfi.stage", _TEXT),
+            ("Rfi Priority", "rfi.priority", _TEXT),
+            ("Rfi Manager", "rfi.manager", _TEXT),
+            ("Rfi #", "rfi.number", _ID),
+            ("Reference", "rfi.reference", _TEXT),
+            ("Responses", "rfi.responses", _TEXT),
+            ("Prefix", "rfi.prefix", _TEXT),
+            ("Overdue", "rfi.overdue", _TEXT),
+            ("Official Responses", "rfi.official_responses", _TEXT),
+            ("Official Responders", "rfi.official_responders", _TEXT),
+            ("Location", "rfi.location", _TEXT),
+            ("Linked Change Events", "rfi.linked_change_events", _TEXT),
+            ("Drawing Number", "rfi.drawing_number", _ID),
+            ("Due Date", "rfi.due_date", _DATE_KIND),
+        ),
+        keys=GroupKeys(),
+        line_kinds=(LineKind.RFI_ROW,),
+        line_kind=_constant(LineKind.RFI_ROW),
+        identity=_identified(RecordKeyKind.RFI, 18),
+        status=_status_column(11),
+        status_exact=_RFI_REGISTER_STATUS,
+    ),
+    FamilyAdapter(
+        view=FamilyView.OBSERVATION_REGISTER,
+        fields=_fields(
+            ("#", "observation.number", _ID),
+            ("Assignee's Company", "observation.assignee_vendor", _TEXT),
+            ("Assignees", "observation.assignees", _TEXT),
+            ("Category", "observation.category", _TEXT),
+            ("Comments", "observation.comments", _TEXT),
+            ("Created By", "observation.created_by", _TEXT),
+            ("Title", "observation.title", _TEXT),
+            ("Trade", "observation.trade", _TEXT),
+            ("Type", "observation.type", _TEXT),
+            ("Due Date", "observation.due_date", _DATE_KIND),
+            ("Status", "observation.status", _TEXT),
+            ("Priority", "observation.priority", _TEXT),
+            ("Overdue", "observation.overdue", _TEXT),
+            ("Origin Tool", "observation.origin_tool", _TEXT),
+            ("Origin Title", "observation.origin_title", _TEXT),
+            ("Observations Id", "observation.tool_id", _ID),
+            ("Location", "observation.location", _TEXT),
+            ("Hazard", "observation.hazard", _TEXT),
+            ("Description", "observation.description", _TEXT),
+            ("Date Of Response", "observation.date_of_response", _DATE_KIND),
+            ("Date Notified", "observation.date_notified", _DATE_KIND),
+            ("Date Created", "observation.date_created", _DATE_KIND),
+            ("Date Closed", "observation.date_closed", _DATE_KIND),
+            ("Contributing Condition", "observation.contributing_condition", _TEXT),
+            ("Contributing Behavior", "observation.contributing_behavior", _TEXT),
+        ),
+        keys=GroupKeys(),
+        line_kinds=(LineKind.OBSERVATION,),
+        line_kind=_constant(LineKind.OBSERVATION),
+        identity=_identified(RecordKeyKind.OBSERVATION, 0),
+        status=_status_column(10),
+        status_exact=_OBSERVATION_REGISTER_STATUS,
     ),
 )
 

@@ -11186,6 +11186,13 @@ class ConstraintManagementRepository(ABC):
         foreign Entity is never named.
         """
 
+    def confirms_revision_receipt(self, principal_id: str, revision: ConstraintRevision) -> bool:
+        """Whether the scoped revision has its exact applied, version-advancing receipt.
+
+        A repository without this lookup cannot corroborate a revision.
+        """
+        return False
+
     @abstractmethod
     def list_history(
         self,

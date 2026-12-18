@@ -2189,6 +2189,28 @@ class SqlConstraintManagementRepository(ConstraintManagementRepository):
         ).all()
         return {row._mapping["entity_id"]: row._mapping["display_name"] for row in rows}
 
+    def confirms_revision_receipt(self, principal_id: str, revision: ConstraintRevision) -> bool:
+        """Look up the immutable receipt without projecting private mutation details."""
+        if revision.principal_id != principal_id or not revision.project_id:
+            return False
+        receipt = project_constraint_history.c
+        row = self._connection.execute(
+            principal_scoped(
+                select(receipt.history_id),
+                project_constraint_history,
+                capture_context(principal_id),
+            ).where(
+                receipt.history_id == revision.history_id,
+                receipt.constraint_id == revision.constraint_id,
+                receipt.project_id == revision.project_id,
+                receipt.revision_id == revision.revision_id,
+                receipt.outcome == ConstraintMutationOutcome.APPLIED.value,
+                receipt.after_version == revision.version,
+                receipt.before_version < receipt.after_version,
+            )
+        ).one_or_none()
+        return row is not None
+
     def list_history(
         self,
         principal_id: str,

@@ -156,7 +156,9 @@ def test_wrong_scope_history_or_missing_revision_withholds_the_pin(db_engine: En
         assert _verify(repository, replace(corrected, version=99)) is None
 
 
-def _legacy_snapshot(engine: Engine, *, applied: bool) -> ConstraintRevision:
+def _legacy_snapshot(
+    engine: Engine, *, applied: bool, receipt_project: str | None = PROJECT_A
+) -> ConstraintRevision:
     seed(engine)
     revision = ConstraintRevision(
         revision_id=issue_identifier(IdKind.PROJECT_CONSTRAINT_REVISION),
@@ -186,7 +188,7 @@ def _legacy_snapshot(engine: Engine, *, applied: bool) -> ConstraintRevision:
             ConstraintHistoryEntry(
                 history_id=revision.history_id,
                 principal_id=PRINCIPAL_A,
-                project_id=PROJECT_A,
+                project_id=receipt_project,
                 constraint_id=revision.constraint_id,
                 operation=ConstraintMutationOperation.CREATE,
                 actor=ConstraintMutationActor.SYSTEM,
@@ -222,3 +224,28 @@ def test_persisted_but_unapplied_receipt_cannot_corroborate_the_pin(db_engine: E
     with _snapshot(db_engine) as repository:
         assert repository.get_revision(PRINCIPAL_A, revision.constraint_id, 1) == revision
         assert _verify(repository, revision) is None
+
+
+@pytest.mark.parametrize("receipt_project", [None, "prj_bbbbbbbb"])
+def test_mismatched_receipt_project_withholds_an_otherwise_valid_pin(
+    db_engine: Engine, receipt_project: str | None
+) -> None:
+    assert receipt_project != PROJECT_A
+    revision = _legacy_snapshot(db_engine, applied=True, receipt_project=receipt_project)
+    with _snapshot(db_engine) as repository:
+        assert repository.get_revision(PRINCIPAL_A, revision.constraint_id, 1) == revision
+        assert _verify(repository, revision) is None
+
+
+def test_receipt_lookup_binds_the_exact_version_and_both_ids(db_engine: Engine) -> None:
+    prior, corrected = _published_and_corrected(db_engine)
+    with _snapshot(db_engine) as repository:
+        assert repository.confirms_revision_receipt(PRINCIPAL_A, corrected)
+        assert not repository.confirms_revision_receipt(PRINCIPAL_B, corrected)
+        for other in (
+            replace(corrected, history_id=prior.history_id),
+            replace(corrected, revision_id=prior.revision_id),
+            replace(corrected, version=prior.version),
+            replace(corrected, constraint_id=issue_identifier(IdKind.PROJECT_CONSTRAINT)),
+        ):
+            assert not repository.confirms_revision_receipt(PRINCIPAL_A, other)

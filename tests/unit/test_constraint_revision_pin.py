@@ -10,24 +10,14 @@ from my_pa.application.constraint_revision_pin import (
     ConstraintRevisionMetadata,
     verify_constraint_revision_pin,
 )
-from my_pa.application.constraints import MAX_HISTORY_PAGE_SIZE
 from my_pa.contracts.ports import ConstraintManagementRepository
 from my_pa.domain.project_controls.constraint import (
     ConstraintLifecycleState,
     ConstraintOrigin,
     ConstraintRecordQuality,
 )
-from my_pa.domain.project_controls.history import (
-    ConstraintMutationActor,
-    ConstraintMutationOperation,
-    ConstraintMutationOutcome,
-)
 from my_pa.domain.project_controls.party import PartyKind, PartyRef
-from my_pa.domain.project_controls.read_models import (
-    ConstraintHistoryPosition,
-    ConstraintHistoryRow,
-    PersistedConstraintRecord,
-)
+from my_pa.domain.project_controls.read_models import PersistedConstraintRecord
 from my_pa.domain.project_controls.revision import ConstraintRevision
 
 OWNER = "prn_aaaaaaaa"
@@ -64,18 +54,6 @@ SNAPSHOT = ConstraintRevision(
     recorded_at=WHEN,
     bic=BIC,
 )
-RECEIPT = ConstraintHistoryRow(
-    history_id=HISTORY,
-    constraint_id=CONSTRAINT,
-    operation=ConstraintMutationOperation.UPDATE,
-    actor=ConstraintMutationActor.PRINCIPAL,
-    outcome=ConstraintMutationOutcome.APPLIED,
-    before_version=1,
-    after_version=2,
-    occurred_at=WHEN,
-    revision_id=REVISION,
-    safe_failure_reason=None,
-)
 
 
 @pytest.fixture
@@ -83,15 +61,12 @@ def repository() -> Mock:
     result = Mock(spec_set=ConstraintManagementRepository)
     result.read_constraint.return_value = ROOT
     result.get_revision.return_value = SNAPSHOT
-    result.list_history.return_value = (RECEIPT,)
+    result.confirms_revision_receipt.return_value = True
     return result
 
 
 def _verify(
-    repository: ConstraintManagementRepository,
-    *,
-    version: int = 2,
-    history_after: ConstraintHistoryPosition | None = None,
+    repository: ConstraintManagementRepository, *, version: int = 2
 ) -> ConstraintRevisionMetadata | None:
     return verify_constraint_revision_pin(
         repository,
@@ -103,21 +78,18 @@ def _verify(
         history_id=HISTORY,
         expected_bic=BIC,
         expected_responsible=(),
-        history_after=history_after,
     )
 
 
-def test_exact_legacy_snapshot_consumes_one_bounded_history_page(repository: Mock) -> None:
-    position = ConstraintHistoryPosition(WHEN, "chst_bbbbbbbb")
-    assert _verify(repository, history_after=position) == ConstraintRevisionMetadata(
+def test_exact_legacy_snapshot_checks_the_specific_receipt(repository: Mock) -> None:
+    assert _verify(repository) == ConstraintRevisionMetadata(
         PROJECT, CONSTRAINT, 2, REVISION, HISTORY
     )
     repository.read_constraint.assert_called_once_with(OWNER, CONSTRAINT)
     repository.get_revision.assert_called_once_with(OWNER, CONSTRAINT, 2)
-    repository.list_history.assert_called_once_with(
-        OWNER, CONSTRAINT, limit=MAX_HISTORY_PAGE_SIZE, after=position
-    )
+    repository.confirms_revision_receipt.assert_called_once_with(OWNER, SNAPSHOT)
     repository.get.assert_not_called()
+    repository.list_history.assert_not_called()
 
 
 @pytest.mark.parametrize("version", [0, -1, True])
@@ -163,29 +135,15 @@ def test_wrong_snapshot_or_party_order_blocks_receipt_lookup(
 ) -> None:
     repository.get_revision.return_value = revision
     assert _verify(repository) is None
-    repository.list_history.assert_not_called()
+    repository.confirms_revision_receipt.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "receipt",
-    [
-        None,
-        replace(RECEIPT, history_id="chst_bbbbbbbb"),
-        replace(RECEIPT, constraint_id="cst_bbbbbbbb"),
-        replace(RECEIPT, revision_id="crev_bbbbbbbb"),
-        replace(RECEIPT, after_version=3),
-        replace(RECEIPT, before_version=2),
-        replace(RECEIPT, outcome=ConstraintMutationOutcome.NO_OP),
-    ],
-)
-def test_absent_or_inconsistent_owning_receipt_is_unavailable(
-    repository: Mock, receipt: ConstraintHistoryRow | None
-) -> None:
-    repository.list_history.return_value = () if receipt is None else (receipt,)
+def test_missing_receipt_withholds_the_pin(repository: Mock) -> None:
+    repository.confirms_revision_receipt.return_value = False
     assert _verify(repository) is None
 
 
 def test_store_error_propagates(repository: Mock) -> None:
-    repository.list_history.side_effect = RuntimeError("repository unavailable")
+    repository.confirms_revision_receipt.side_effect = RuntimeError("repository unavailable")
     with pytest.raises(RuntimeError, match="repository unavailable"):
         _verify(repository)

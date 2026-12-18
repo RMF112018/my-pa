@@ -5,13 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from my_pa.application.constraints import MAX_HISTORY_PAGE_SIZE
-from my_pa.domain.project_controls.history import ConstraintMutationOutcome
-
 if TYPE_CHECKING:
     from my_pa.contracts.ports import ConstraintManagementRepository
     from my_pa.domain.project_controls.party import PartyRef
-    from my_pa.domain.project_controls.read_models import ConstraintHistoryPosition
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,14 +32,12 @@ def verify_constraint_revision_pin(
     history_id: str,
     expected_bic: tuple[PartyRef, ...],
     expected_responsible: tuple[PartyRef, ...],
-    history_after: ConstraintHistoryPosition | None = None,
 ) -> ConstraintRevisionMetadata | None:
     """Check the pin in one caller-authorized snapshot of the Project.
 
-    Check the current root and both ordered party collections, then verify the
-    applied receipt from one native history page. Use a native keyset position
-    to check an older page. An absent or inconsistent pin or receipt yields
-    None. No aggregate is reconstructed or substituted for the stored snapshot.
+    Check the current root, ordered party collections and exact applied
+    receipt in the same project. Missing or inconsistent proof yields None.
+    Never reconstruct a legacy aggregate or infer absence from missing proof.
     """
     if (
         type(version) is not int
@@ -76,19 +70,6 @@ def verify_constraint_revision_pin(
     ):
         return None
 
-    receipts = constraints.list_history(
-        principal_id, constraint_id, limit=MAX_HISTORY_PAGE_SIZE, after=history_after
-    )
-    for receipt in receipts:
-        if receipt.history_id == history_id:
-            if (
-                receipt.constraint_id == constraint_id
-                and receipt.revision_id == revision_id
-                and receipt.outcome is ConstraintMutationOutcome.APPLIED
-                and receipt.before_version < receipt.after_version == version
-            ):
-                return ConstraintRevisionMetadata(
-                    project_id, constraint_id, version, revision_id, history_id
-                )
-            return None
-    return None
+    if not constraints.confirms_revision_receipt(principal_id, revision):
+        return None
+    return ConstraintRevisionMetadata(project_id, constraint_id, version, revision_id, history_id)

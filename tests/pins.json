@@ -193,14 +193,14 @@
     "revision_files": 185
   },
   "census": {
-    "architecture": 13404,
-    "database": 9381,
+    "architecture": 13418,
+    "database": 9384,
     "evaluation": 58,
-    "fast_collected": 72658,
+    "fast_collected": 72680,
     "fast_skipped": 142,
-    "mypy_files": 1112,
-    "src_modules": 861,
-    "test_modules": 1423
+    "mypy_files": 1113,
+    "src_modules": 862,
+    "test_modules": 1425
   },
   "chatllm": {
     "classes": {

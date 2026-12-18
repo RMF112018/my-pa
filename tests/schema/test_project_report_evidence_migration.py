@@ -64,6 +64,7 @@ from tests.schema.project_report_change_events_vocabulary_contract import (
     WP4P2_RESTATED,
     WP4P2_VIEWS,
 )
+from tests.schema.project_report_register_views_contract import REGISTER_PAIRS, REGISTER_VIEWS
 
 from my_pa.domain.project_reports import model
 from my_pa.domain.project_reports.reconciliation import CROSS_CHECK_KIND
@@ -254,14 +255,14 @@ _FROZEN_SETS: Final = (
     ("a_derivation_state_is_known", _values(model.DerivationState)),
     ("a_derivation_quarantine_reason_is_known", _values(model.QuarantineReason)),
     ("a_derivation_family_is_known", _values(model.RecordFamily) - WP4P2_FAMILIES),
-    ("a_derivation_view_is_known", _values(model.FamilyView) - WP4P2_VIEWS),
+    ("a_derivation_view_is_known", _values(model.FamilyView) - WP4P2_VIEWS - REGISTER_VIEWS),
     ("a_derivation_completeness_is_known", _values(model.CompletenessClass)),
     ("a_derivation_trigger_is_known", _values(model.DerivationTrigger)),
     ("a_row_role_is_known", _values(model.RowRole)),
     ("a_report_record_family_is_known", _values(model.RecordFamily) - WP4P2_FAMILIES),
     ("a_report_record_identity_basis_is_known", _values(model.IdentityBasis)),
     ("a_report_line_family_is_known", _values(model.RecordFamily) - WP4P2_FAMILIES),
-    ("a_report_line_view_is_known", _values(model.FamilyView) - WP4P2_VIEWS),
+    ("a_report_line_view_is_known", _values(model.FamilyView) - WP4P2_VIEWS - REGISTER_VIEWS),
     ("a_report_line_kind_is_known", _values(model.LineKind) - WP4P2_LINE_KINDS),
     ("a_report_line_identity_state_is_known", _values(model.IdentityState)),
     ("a_report_line_observation_state_is_known", _values(model.ObservationState)),
@@ -288,7 +289,8 @@ def test_the_frozen_literals() -> None:
     # The view pairs are exactly the domain's view-to-family map.
     pairs = set(re.findall(r"\('([a-z_]+)', '([a-z_]+)'\)", flat))
     live = {(f.value, v.value) for v, f in model.FAMILY_OF_VIEW.items()}
-    assert live - WP4P2_PAIRS <= pairs and not WP4P2_PAIRS & pairs
+    later = WP4P2_PAIRS | REGISTER_PAIRS
+    assert live - later <= pairs and not later & pairs
     # Money and numbers at four decimal places.
     assert flat.count("NUMERIC(20, 4)") == 5
     # The cross-check role guard names the kind and the two views by their values.

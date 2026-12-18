@@ -115,6 +115,7 @@ FROZEN_MEASURES: Final = (
     "manpower.manpower.total_hours",
     "manpower.manpower.workers",
     "oac.record_count",
+    "observation_register.record_count",
     "open_by_vendor.record_count",
     "open_outstanding.record_count",
     "open_outstanding.row_count",
@@ -125,6 +126,8 @@ FROZEN_MEASURES: Final = (
     # WP4P-2 ruling P2-4: the same measures as `reconciliation`.
     "reconciliation_with_ids.commitment_co_line.amount",
     "reconciliation_with_ids.prime_co_line.amount",
+    "rfi_register.record_count",
+    "rfi_register.row_count",
     "with_date_closed.record_count",
 )
 

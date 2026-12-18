@@ -98,6 +98,7 @@ def test_no_measure_reads_a_non_additive_or_unknown_column() -> None:
     assert not refused & set(MEASURES)
     for name in (
         "open_outstanding.rfi.due_date_variance_days",
+        "rfi_register.rfi.due_date_variance_days",
         "recently_closed.rfi.count",
         "linked_to_drawings.drawing_link.count",
         "with_date_closed.observation.count",
@@ -139,6 +140,8 @@ def test_the_measure_set_per_family_is_closed() -> None:
         "open_outstanding.row_count",
         "recently_closed.record_count",
         "recently_closed.row_count",
+        "rfi_register.record_count",
+        "rfi_register.row_count",
     )
     assert len(measure_names(RecordFamily.BUYOUT)) == 5
     assert measure_names(RecordFamily.DAILY_LOG) == (
@@ -159,6 +162,7 @@ def test_the_measure_set_per_family_is_closed() -> None:
 def test_dates_text_and_identifier_kinds_come_from_the_catalogue() -> None:
     assert date_fields(RecordFamily.RFIS) == (
         "rfi.date_closed",
+        "rfi.date_created",
         "rfi.date_initiated",
         "rfi.due_date",
     )

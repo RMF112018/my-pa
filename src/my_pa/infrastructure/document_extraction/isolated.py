@@ -42,7 +42,8 @@ or balloons in memory cannot stall the cycles plane or the pass:
 
 The request (a few hundred bytes of JSON: the scratch copy's path, the extractor
 id and profile limits, the pass allowance already used, the seconds left in the
-pass, the OCR engine's path and version) goes to the child's stdin; the result
+pass, the OCR engine's path and version, and the owner's password file's path,
+never a password: WP-PDI-22) goes to the child's stdin; the result
 comes back in a new private file in the same scratch directory (created
 exclusively, 0600), whose size is checked against a bound derived from the
 document limits before it is read. The child's stdout and stderr are discarded
@@ -271,8 +272,11 @@ class IsolatedExtractors:
         scratch: ProtectedScratch,
         child: ChildLimits,
         python: str | None = None,
+        password_file: Path | None = None,
     ) -> None:
         self._ocr = ocr
+        #: WP-PDI-22: the child reads the owner's passwords from here itself.
+        self._password_file = password_file
         self._tesseract = tesseract
         self._ocr_timeout = ocr_timeout_seconds
         self._scratch = scratch
@@ -397,6 +401,7 @@ class IsolatedExtractors:
             "elevated_render_bytes": self._child.elevated_render_bytes,
             "cpu_seconds": self._child.cpu_seconds,
             "file_bytes": file_size_limit(limits),
+            "password_file": None if self._password_file is None else str(self._password_file),
         }
         self._exit = None
         outcome = self._spawn(json.dumps(request).encode("utf-8"))

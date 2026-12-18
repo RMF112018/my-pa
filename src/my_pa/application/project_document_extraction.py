@@ -67,6 +67,15 @@ first (`Candidate.tier`); a resumable document then gets at most
 `resumable_ocr_share` of the OCR allowance left when it starts (and never more
 than `max_document_ocr_pages`). A tiled page costs one unit per tile.
 
+**Encrypted documents** (WP-PDI-22). An extractor decrypts with the owner's
+candidate passwords (`MY_PA_PDI_EXTRACTION_PASSWORD_FILE`, read in the child).
+A document none opens is `deferred` `password_required`: never final, never a
+counted failure, its kept scratch copy released. The pass reads the password
+set's non-secret fingerprint once (`password_set`, a digest of the file's
+metadata, never of a password) and records it on the job; the job is due again
+only when the fingerprint differs (`extraction.due`), so it is tried once per
+change of the set and otherwise waits, visibly (`waiting_for_password`).
+
 `run(dry_run=True)` reads the queue and prints what would be enqueued and
 extracted, with the budgets; it writes nothing and reads no file.
 """
@@ -106,6 +115,7 @@ from my_pa.domain.project_documents.extraction import (
     PAGE_RENDER_FAILED,
     PAGED_EXTRACTORS,
     PAGES_PENDING,
+    PASSWORD_REQUIRED,
     PENDING,
     SOURCE_RETRY,
     AssemblyPlan,
@@ -443,6 +453,7 @@ class ProjectDocumentExtraction:
         settings: ExtractionSettings,
         clock: Callable[[], datetime] = utc_now,
         lock: Callable[[], AbstractContextManager[bool]] | None = None,
+        password_set: Callable[[], str | None] | None = None,
     ) -> None:
         self._stores = stores
         self._sessions = sessions
@@ -457,6 +468,10 @@ class ProjectDocumentExtraction:
         self._lock = lock if lock is not None else (lambda: nullcontext(True))
         #: The largest file a scratch in memory can take (`_probe_scratch`).
         self._file_cap: int | None = None
+        #: WP-PDI-22: the owner's password set's fingerprint now (`None`: no usable
+        #: file), and as read at the start of the pass under way.
+        self._password_set = password_set if password_set is not None else (lambda: None)
+        self._passwords: str | None = None
 
     # --- reporting ----------------------------------------------------------------
 
@@ -574,6 +589,9 @@ class ProjectDocumentExtraction:
         deadline = time.monotonic() + settings.max_seconds
         now = self._clock()
         ocr = self._extractors.ocr_available
+        # Read before any child reads the file: a set changed during the pass is
+        # recorded as the older one and so tried again by the next pass.
+        self._passwords = self._password_set()
         with self._sessions() as session:
             if not dry_run:
                 report.counts.update(session.recover_leases(principal_id, now))
@@ -703,9 +721,13 @@ class ProjectDocumentExtraction:
                 # Only gaps its latest attempt recorded: a job kept on older passages
                 # (`kept_more_complete_passages`) is never reopened by them again.
                 gaps=job.gaps if job.staged_attempt == job.attempts else (),
+                password_set=self._passwords,
+                tried_password_set=job.password_set,
             ):
                 if job.reason == "ocr_engine_unavailable" and not ocr:
                     report.counts["waiting_for_ocr_engine"] += 1
+                if job.reason == PASSWORD_REQUIRED:
+                    report.counts["waiting_for_password"] += 1
                 continue
             files = groups.get(key)
             if not files:
@@ -788,6 +810,7 @@ class ProjectDocumentExtraction:
                 started_at=started,
                 finished_at=max(finished, started),
                 duration_ms=int((time.monotonic() - clock) * 1000),
+                password_set=self._passwords,
             )
             with self._sessions() as session:
                 session.finish(principal_id, key, candidate, outcome)
@@ -1045,6 +1068,12 @@ class ProjectDocumentExtraction:
                 # extractor checkpoints since WP-PDI-20e (unit windows).
                 with self._sessions() as session:
                     session.drop_checkpoints(principal_id, _key(candidate))
+            return
+        if result.status is JobStatus.DEFERRED and result.reason == PASSWORD_REQUIRED:
+            # WP-PDI-22: no candidate opened it. Never counted, never final, no retry
+            # time: due again only when the password set changes (`due`).
+            report.counts["password_required"] += 1
+            finish(JobStatus.DEFERRED, PASSWORD_REQUIRED, result=result)
             return
         if result.status is JobStatus.DEFERRED:
             counted = result.reason in COUNTED_FAILURES
@@ -1954,11 +1983,14 @@ def _kept_live(job: JobRow, limit: int) -> bool:
         return False
     if job.status is JobStatus.PARTIAL and job.next_attempt_at is None:
         return False
+    if job.status is JobStatus.DEFERRED and job.reason == PASSWORD_REQUIRED:
+        return False  # WP-PDI-22: it may wait long; read again when the set changes
     return not (job.status is JobStatus.DEFERRED and job.reason == OVER_LIMIT and job.size > limit)
 
 
-#: Deferrals that mean the copy no longer stands for the source.
-_SOURCE_GONE: Final = frozenset({"bytes_changed", "source_unavailable"})
+#: Deferrals that mean the copy no longer stands for the source, or (WP-PDI-22)
+#: that it waits for the owner rather than for a later pass.
+_SOURCE_GONE: Final = frozenset({"bytes_changed", "source_unavailable", PASSWORD_REQUIRED})
 
 
 def _settles(status: JobStatus, reason: str | None, retry: datetime | None) -> bool:

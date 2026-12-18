@@ -10,11 +10,20 @@ member whose real size exceeds its declared size is refused by `zipfile`
 itself (it never yields more than the declared size, then fails the CRC:
 `malformed`), so no per-part streaming counter is kept; one archive-wide
 counter of bytes actually read remains, because a package can make one part be
-read many times (a presentation listing the same slide again and again). An
-encrypted package (an OLE compound file, which is how Office stores a
-password-protected OOXML file, or an encrypted zip member) is `unsupported`
-(`encrypted`). Nothing is executed: no macro, formula, field, link or embedded
-object.
+read many times (a presentation listing the same slide again and again).
+Nothing is executed: no macro, formula, field, link or embedded object.
+
+Encryption (WP-PDI-22). A password-protected package (an OLE compound file,
+which is how Office stores a password-protected OOXML file) is decrypted in
+memory with the owner's candidate passwords (`encrypted.decrypt_ooxml`) and the
+plain package read exactly as an unencrypted one; a zip whose members are
+encrypted with the zip format's own (ZipCrypto) scheme is read with the
+candidate that opens them. Every unit then carries `..._decrypted` as its
+method (`decrypted_method`). With no candidate that opens it the document is
+`deferred` (`password_required`), never final; an encryption no password opens
+here (an "extensible" Office encryption, an AES zip member) is `unsupported`
+(`unsupported_encryption`); an OLE file that is not encrypted OOXML is a legacy
+binary file under an OOXML name (`unsupported`, `legacy_binary_format`).
 
 Markup compatibility: of each `mc:AlternateContent`, only the first branch
 (`mc:Choice`) is read and every other branch (`mc:Fallback`, further
@@ -49,10 +58,13 @@ Locators:
 from __future__ import annotations
 
 import contextlib
+import io
 import posixpath
 import re
 import zipfile
-from collections.abc import Callable, Iterator
+import zlib
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import IO, Final
 from xml.parsers import expat
@@ -60,14 +72,17 @@ from xml.parsers import expat
 from my_pa.domain.project_documents.extraction import (
     ARCHIVE_LIMITS_EXCEEDED,
     EXTRACTORS,
+    PASSWORD_REQUIRED,
+    UNSUPPORTED_ENCRYPTION,
     ExtractionLimits,
     ExtractionResult,
     JobStatus,
     UnitCollector,
+    decrypted_method,
     page_ranges,
     partial_reason,
 )
-from my_pa.infrastructure.document_extraction import heartbeat
+from my_pa.infrastructure.document_extraction import encrypted, heartbeat
 
 __all__ = ["extract_docx", "extract_pptx", "extract_xlsx"]
 
@@ -107,6 +122,12 @@ _CELL_REFERENCE: Final = re.compile(r"([A-Z]{1,3})([0-9]{1,7})")
 #: (retried with backoff, never counted, `LIMIT_DEFERRALS`), never settled
 #: `failed`: the document waits, visibly, for the bounds to change.
 ARCHIVE_LIMITS: Final = ARCHIVE_LIMITS_EXCEEDED
+#: The owner's candidate passwords, read only when a package is encrypted.
+Passwords = Callable[[], Sequence[str]]
+#: A zip member compressed with WinZip AES (the standard library cannot decrypt it).
+_AES_COMPRESSION: Final = 99
+#: An encrypted zip member's flag bit.
+_ENCRYPTED_MEMBER: Final = 0x1
 
 
 class _RefusedError(Exception):
@@ -125,18 +146,46 @@ class _EnoughError(Exception):
 # --- the archive ------------------------------------------------------------------
 
 
+def _no_passwords() -> Sequence[str]:
+    return ()
+
+
+def _decrypted(path: Path, passwords: Passwords) -> io.BytesIO:
+    """The plain package of an OLE-wrapped (password-protected) one, in memory."""
+    plain = encrypted.decrypt_ooxml(path, passwords())
+    if isinstance(plain, bytes):
+        if not plain.startswith(_ZIP):
+            raise _RefusedError("malformed")
+        return io.BytesIO(plain)
+    if plain is encrypted.Refusal.NO_PASSWORD:
+        raise _RefusedError(PASSWORD_REQUIRED, JobStatus.DEFERRED)
+    if plain is encrypted.Refusal.UNSUPPORTED:
+        raise _RefusedError(UNSUPPORTED_ENCRYPTION, JobStatus.UNSUPPORTED)
+    if plain is encrypted.Refusal.NOT_ENCRYPTED_OOXML:
+        raise _RefusedError("legacy_binary_format", JobStatus.UNSUPPORTED)
+    raise _RefusedError("malformed")
+
+
 class _Package:
     """A bounded zip package (module docstring)."""
 
-    def __init__(self, path: Path, limits: ExtractionLimits) -> None:
+    def __init__(
+        self, path: Path, limits: ExtractionLimits, passwords: Passwords = _no_passwords
+    ) -> None:
         with path.open("rb") as handle:
             head = handle.read(8)
+        source: Path | io.BytesIO = path
+        #: Read through a password (WP-PDI-22): every unit's method says so.
+        self.decrypted = False
+        #: The ZipCrypto password of encrypted members (`_member_password`).
+        self._password: bytes | None = None
         if head.startswith(_OLE):
-            raise _RefusedError("encrypted", JobStatus.UNSUPPORTED)
-        if not head.startswith(_ZIP):
+            source = _decrypted(path, passwords)
+            self.decrypted = True
+        elif not head.startswith(_ZIP):
             raise _RefusedError("content_type_mismatch")
         try:
-            self._zip = zipfile.ZipFile(path)
+            self._zip = zipfile.ZipFile(source)
         except (zipfile.BadZipFile, OSError, ValueError):
             raise _RefusedError("malformed") from None
         self._limits = limits
@@ -146,10 +195,10 @@ class _Package:
             raise _RefusedError(ARCHIVE_LIMITS, JobStatus.DEFERRED)
         declared = 0
         self._infos: dict[str, zipfile.ZipInfo] = {}
+        locked: list[zipfile.ZipInfo] = []
         for info in infos:
-            if info.flag_bits & 0x1:
-                self.close()
-                raise _RefusedError("encrypted", JobStatus.UNSUPPORTED)
+            if info.flag_bits & _ENCRYPTED_MEMBER:
+                locked.append(info)
             declared += info.file_size
             ratio_bad = (
                 info.file_size > _RATIO_FLOOR
@@ -162,6 +211,13 @@ class _Package:
         if declared > limits.max_archive_bytes:
             self.close()
             raise _RefusedError(ARCHIVE_LIMITS, JobStatus.DEFERRED)
+        if locked:
+            try:
+                self._password = _member_password(self._zip, locked, passwords)
+            except _RefusedError:
+                self.close()
+                raise
+            self.decrypted = True
         #: Bytes actually read across every part and every re-read of a part.
         self.read_bytes = 0
 
@@ -177,15 +233,42 @@ class _Package:
         if info is None:
             raise _RefusedError("malformed")
         try:
-            with self._zip.open(info) as member:
+            with self._zip.open(info, pwd=self._password) as member:
                 stream: IO[bytes] = member
                 while chunk := stream.read(_CHUNK):
                     self.read_bytes += len(chunk)
                     if self.read_bytes > self._limits.max_archive_bytes:
                         raise _RefusedError(ARCHIVE_LIMITS, JobStatus.DEFERRED)
                     yield chunk
-        except (zipfile.BadZipFile, OSError, EOFError, RuntimeError):
+        except (zipfile.BadZipFile, OSError, EOFError, RuntimeError, zlib.error):
             raise _RefusedError("malformed") from None
+
+
+def _member_password(
+    archive: zipfile.ZipFile, locked: list[zipfile.ZipInfo], passwords: Passwords
+) -> bytes:
+    """The candidate that opens the encrypted (ZipCrypto) members (WP-PDI-22).
+
+    A candidate is accepted only when the smallest encrypted member reads whole
+    with it, its CRC checked (the scheme's own one-byte check passes a wrong
+    password 1 time in 256). AES members cannot be read by the standard library:
+    `unsupported_encryption`.
+    """
+    if any(info.compress_type == _AES_COMPRESSION for info in locked):
+        raise _RefusedError(UNSUPPORTED_ENCRYPTION, JobStatus.UNSUPPORTED)
+    probe = min(locked, key=lambda info: info.file_size)
+    for candidate in passwords():
+        password = candidate.encode("utf-8")
+        try:
+            with archive.open(probe, pwd=password) as member:
+                while member.read(_CHUNK):
+                    pass
+        except (RuntimeError, zipfile.BadZipFile, zlib.error, EOFError, ValueError, OSError):
+            continue  # a wrong password; nothing of it is kept
+        except NotImplementedError:
+            raise _RefusedError(UNSUPPORTED_ENCRYPTION, JobStatus.UNSUPPORTED) from None
+        return password
+    raise _RefusedError(PASSWORD_REQUIRED, JobStatus.DEFERRED)
 
 
 # --- XML ----------------------------------------------------------------------------
@@ -371,11 +454,12 @@ def _run(
     limits: ExtractionLimits,
     body: Callable[[_Package, UnitCollector, _Gaps], int],
     window: tuple[int, int] | None = None,
+    passwords: Passwords = _no_passwords,
 ) -> ExtractionResult:
     collector = UnitCollector.of(limits, window, heartbeat.beat)
     gaps = _Gaps()
     try:
-        package = _Package(path, limits)
+        package = _Package(path, limits, passwords)
     except _RefusedError as refused:
         return ExtractionResult(refused.status, refused.code)
     try:
@@ -389,10 +473,13 @@ def _run(
     more = collector.more
     rendered = tuple(gaps.render())
     partial = more or bool(rendered)
+    units = tuple(collector.units)
+    if package.decrypted:
+        units = tuple(replace(unit, method=decrypted_method(unit.method)) for unit in units)
     return ExtractionResult(
         status=JobStatus.PARTIAL if partial else JobStatus.STAGED,
         reason=partial_reason(rendered, more=more),
-        units=tuple(collector.units),
+        units=units,
         total_units=total,
         inspected_units=None if more else total,
         gaps=rendered,
@@ -461,9 +548,12 @@ def _run_markup(tag: str, paragraphs: _Paragraphs) -> None:
 
 
 def extract_docx(
-    path: Path, limits: ExtractionLimits, window: tuple[int, int] | None = None
+    path: Path,
+    limits: ExtractionLimits,
+    window: tuple[int, int] | None = None,
+    passwords: Passwords = _no_passwords,
 ) -> ExtractionResult:
-    return _run(path, limits, _docx, window)
+    return _run(path, limits, _docx, window, passwords)
 
 
 def _docx(package: _Package, collector: UnitCollector, gaps: _Gaps) -> int:
@@ -658,9 +748,12 @@ def _quoted(sheet: str) -> str:
 
 
 def extract_xlsx(
-    path: Path, limits: ExtractionLimits, window: tuple[int, int] | None = None
+    path: Path,
+    limits: ExtractionLimits,
+    window: tuple[int, int] | None = None,
+    passwords: Passwords = _no_passwords,
 ) -> ExtractionResult:
-    return _run(path, limits, _xlsx, window)
+    return _run(path, limits, _xlsx, window, passwords)
 
 
 def _shared_strings(package: _Package, part: str, collector: UnitCollector) -> list[str]:
@@ -972,9 +1065,12 @@ def _cell_line(cell: dict[str, str | None], reference: str, strings: list[str]) 
 
 
 def extract_pptx(
-    path: Path, limits: ExtractionLimits, window: tuple[int, int] | None = None
+    path: Path,
+    limits: ExtractionLimits,
+    window: tuple[int, int] | None = None,
+    passwords: Passwords = _no_passwords,
 ) -> ExtractionResult:
-    return _run(path, limits, _pptx, window)
+    return _run(path, limits, _pptx, window, passwords)
 
 
 def _slide_text(package: _Package, part: str) -> str:

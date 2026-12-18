@@ -180,11 +180,15 @@ def test_status_reports_extraction_and_classification_progress_apart(
     before = _status(engine, project_id, now=world.clock.now)["consumers"]
     extraction = before["extraction"]
     # Jobs, not files: two files with identical bytes share one extraction job.
-    assert extraction["by_status"] == {"deferred": 1, "staged": 4, "unsupported": 2}
-    # The deferred job waits for an OCR engine no retry installs: blocked, never
-    # pending forever and never ready.
+    # WP-PDI-22: the locked PDF waits for a password (deferred), never unsupported.
+    assert extraction["by_status"] == {"deferred": 2, "staged": 4, "unsupported": 1}
+    # The deferred jobs wait for an OCR engine and a password no retry supplies:
+    # blocked, never pending forever and never ready.
     assert extraction["readiness"] == "blocked", extraction
-    assert extraction["blocked_by_reason"] == {"ocr_engine_unavailable": 1}
+    assert extraction["blocked_by_reason"] == {
+        "ocr_engine_unavailable": 1,
+        "password_required": 1,
+    }
     assert sum(extraction["reasons"].values()) == 3
     assert all(code == code.lower() and " " not in code for code in extraction["reasons"])
     assert extraction["last_attempt_utc"] is not None
@@ -240,7 +244,7 @@ def test_status_reports_extraction_and_classification_progress_apart(
         )
     degraded = _status(engine, project_id, now=world.clock.now)["consumers"]["extraction"]
     assert degraded["readiness"] == "degraded"
-    assert degraded["reasons"]["retries_exhausted"] == 1
+    assert degraded["reasons"]["retries_exhausted"] == 2  # both deferred jobs (WP-PDI-22)
 
     # The figures are the project's and the Principal's own.
     with engine.begin() as connection:

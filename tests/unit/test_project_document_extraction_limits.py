@@ -238,8 +238,16 @@ def test_the_child_hands_the_elevation_and_budget_to_its_extractors(
     calls: list[tuple[int, bool]] = []
 
     class Recording:
-        def __init__(self, *, ocr: object, scratch: object, elevated_render_bytes: int) -> None:
+        def __init__(
+            self,
+            *,
+            ocr: object,
+            scratch: object,
+            elevated_render_bytes: int,
+            passwords: object = None,
+        ) -> None:
             self.render = elevated_render_bytes
+            assert passwords is None  # WP-PDI-22: no password file in the request
 
         def extract(self, *args: object, elevated: bool = False, **kwargs: object) -> object:
             calls.append((self.render, elevated))

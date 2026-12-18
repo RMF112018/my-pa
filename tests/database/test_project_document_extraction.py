@@ -209,7 +209,8 @@ def test_one_pass_stages_every_supported_file_once_and_reads_only(xworld: XWorld
     assert jobs[(_sha(LETTER), "docx")] == ("staged", None, 1)
     assert jobs[(_sha(SHARED_PDF), "pdf")] == ("staged", None, 1)
     assert jobs[(_sha(SCAN), "image")] == ("deferred", "ocr_engine_unavailable", 0)
-    assert jobs[(_sha(LOCKED), "pdf")] == ("unsupported", "encrypted", 0)
+    # WP-PDI-22: no password file configured, so it waits (never final).
+    assert jobs[(_sha(LOCKED), "pdf")] == ("deferred", "password_required", 0)
     assert jobs[(_sha(b"AC1032 synthetic drawing"), "none")] == (
         "unsupported",
         "drawing_format",
@@ -459,11 +460,12 @@ def test_status_counts_files_by_job_status_per_library(xworld: XWorld) -> None:
     xworld.run()
     status = xworld.service().status(PRINCIPAL)
     by_status = status["by_status"]
-    assert by_status == {"deferred": 1, "staged": 5, "unsupported": 2}
+    # WP-PDI-22: the locked PDF waits (`password_required`), never `unsupported`.
+    assert by_status == {"deferred": 2, "staged": 5, "unsupported": 1}
     libraries = status["libraries"]
     assert isinstance(libraries, list) and len(libraries) == 2
     team = next(entry for entry in libraries if entry["files"] == 7)
-    assert team["by_status"] == {"deferred": 1, "staged": 4, "unsupported": 2}
+    assert team["by_status"] == {"deferred": 2, "staged": 4, "unsupported": 1}
     assert team["awaiting_stable_hash"] == 0
 
 

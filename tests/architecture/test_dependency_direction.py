@@ -300,6 +300,7 @@ PROVIDER_AND_PARSER_ROOTS = frozenset(
         "PIL",
         "boto3",
         "fitz",
+        "msoffcrypto",
         "paramiko",
         "pdfminer",
         "pypdf",

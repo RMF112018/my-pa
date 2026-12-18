@@ -255,6 +255,33 @@ classifiers = [
 #                     set per call from the same render budget; it opens no
 #                     socket and reads no credential. Removal path: refuse
 #                     those layouts again (`image_undecodable`).
+#   msoffcrypto-tool  WP-PDI-22: decrypts password-protected Office Open XML
+#                     packages (`.docx`, `.xlsx`, `.pptx` stored by Office as
+#                     an OLE compound file with ECMA-376 agile or standard
+#                     encryption) with the owner's passwords, in
+#                     `infrastructure/document_extraction/encrypted.py` only
+#                     (architecture tests); the plain package goes to the
+#                     unchanged standard-library OOXML reader. Only
+#                     `OOXMLFile` is used: its legacy `.doc`/`.xls`/`.ppt`
+#                     decryptors are not. The standard library has neither an
+#                     OLE compound-file reader nor AES, and ECMA-376 key
+#                     derivation plus segment decryption is not worth owning
+#                     here. It brings `olefile` (pure Python) and needs
+#                     `cryptography`, already installed through
+#                     `PyJWT[crypto]`; neither is imported here. Floor 6.1.1:
+#                     `load_key(verify_password=True)` and `decrypt` behave
+#                     the same from 5.x up (6.0.0 decrypts 6.1.2's output),
+#                     but `OOXMLFile.encrypt`, which the tests build their
+#                     encrypted fixtures with, writes packages its own
+#                     `decrypt` rejects before 6.1.1 (measured: 5.4.2, 6.0.0
+#                     and 6.1.0 fail the encrypted-extraction tests, 6.1.1
+#                     passes them); ceiling at the next major after the
+#                     measured 6.1.2. Security surface: it parses admitted encrypted
+#                     packages in the extraction child only, under its memory
+#                     and CPU limits, and holds the owner's passwords in memory
+#                     for one attempt; it logs no key material, opens no socket
+#                     and writes no file. Removal path: encrypted packages
+#                     wait `deferred` (`password_required`) again.
 dependencies = [
   "pydantic>=2.12,<3",
   "PyJWT[crypto]>=2.10.1,<3",
@@ -276,6 +303,8 @@ dependencies = [
   "reportlab>=4.4,<6",
   # WP-PDI-20c: decodes image layouts pdfium is not handed. See the pillow note above.
   "pillow>=11.0,<14",
+  # WP-PDI-22: decrypts password-protected OOXML packages. See the note above.
+  "msoffcrypto-tool>=6.1.1,<7",
   "webauthn>=2.8,<3",
 ]
 

@@ -226,6 +226,7 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
                 inspected_units=row.inspected_units,
                 gaps=tuple(str(gap) for gap in row.gaps or ()),
                 lease_expiries=row.lease_expiries,
+                password_set=row.password_set,
             )
             for row in rows
         }
@@ -471,6 +472,8 @@ class SqlProjectDocumentExtractionStore(SqlProjectDocumentStore):
             "claimed_from": None,
             "engine_version": outcome.engine_version,
             "updated_at": outcome.finished_at,
+            # WP-PDI-22: which password set (its metadata fingerprint) was tried.
+            "password_set": outcome.password_set,
         }
         if source is not None:
             values.update(

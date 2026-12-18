@@ -62,6 +62,7 @@ __all__ = [
     "COVERAGE_METADATA_ONLY",
     "COVERAGE_PARTIAL",
     "COVERAGE_UNAVAILABLE",
+    "DECRYPTED_SUFFIX",
     "ELEVATED_COMPRESSION_RATIO",
     "EXTRACTION_GAPS",
     "EXTRACTORS",
@@ -93,6 +94,7 @@ __all__ = [
     "PAGE_PENDING_METHOD",
     "PAGE_RENDER_FAILED",
     "PAGE_TOO_LARGE",
+    "PASSWORD_REQUIRED",
     "PENDING",
     "PROGRESS_LOCATOR",
     "PROGRESS_METHOD",
@@ -100,6 +102,7 @@ __all__ = [
     "SOURCE_RETRY",
     "STOP_CAUSES",
     "UNIT_SEGMENTATION",
+    "UNSUPPORTED_ENCRYPTION",
     "AssemblyPlan",
     "BudgetWaitError",
     "Candidate",
@@ -137,6 +140,7 @@ __all__ = [
     "clean_text",
     "contiguous",
     "decode_text",
+    "decrypted_method",
     "due",
     "elevated_archive_limits",
     "holds_legacy_ocr_failure",
@@ -190,7 +194,9 @@ LEASE_SUSPECTED: Final = 2
 #: `start`; never a limit, `LIMIT_DEFERRALS`) or a
 #: lease that expired while `extracting`; each defers the job with `backoff`, and
 #: the `MAX_FAILURES`-th makes it `failed`. Deterministic refusals (`malformed`,
-#: `encrypted`, ...) are `failed` or `unsupported` at once and never retried.
+#: `unsupported_encryption`, ...) are `failed` or `unsupported` at once and never
+#: retried. WP-PDI-22: a file that needs a password is never one of them
+#: (`PASSWORD_REQUIRED`).
 MAX_FAILURES: Final = 4
 #: The deferral reasons that count towards `MAX_FAILURES`.
 #: WP-PDI-20d: a limit (`extraction_timeout`, `resource_limit`) only defers, with
@@ -245,6 +251,25 @@ ARCHIVE_ELEVATION: Final = 8
 ELEVATED_COMPRESSION_RATIO: Final = 1000
 #: A `bytes_changed` or `source_unavailable` deferral is retried after this.
 SOURCE_RETRY: Final = timedelta(minutes=15)
+#: WP-PDI-22: an encrypted file no configured password opens (or with no password
+#: file configured). Never final, never counted: `deferred`, it waits for the
+#: owner's password set to change (`due`, by the set's non-secret fingerprint),
+#: then is tried again. A password is never recorded anywhere; only which set was
+#: tried (`JobRow.password_set`).
+PASSWORD_REQUIRED: Final = "password_required"  # noqa: S105 - a reason code, not a password
+#: WP-PDI-22: an encryption no password can open here (a PDF security handler
+#: pdfium does not implement, an Office "extensible" encryption, an AES zip
+#: member): `unsupported`, final -- the only encrypted content that is.
+UNSUPPORTED_ENCRYPTION: Final = "unsupported_encryption"
+#: WP-PDI-22: appended to the method of every unit read from a decrypted file
+#: (`decrypted_method`): non-secret provenance, never which password opened it.
+DECRYPTED_SUFFIX: Final = "_decrypted"
+
+
+def decrypted_method(method: str) -> str:
+    """The method of a unit read from a decrypted file (`DECRYPTED_SUFFIX`, once)."""
+    return method if method.endswith(DECRYPTED_SUFFIX) else method + DECRYPTED_SUFFIX
+
 
 _CONTROL: Final = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 _PLACEHOLDER: Final = re.compile(r"page ([1-9][0-9]{0,6})")
@@ -263,7 +288,9 @@ class JobStatus(StrEnum):
     STAGED = "staged"
     #: Some units extracted, some not (limits, OCR unavailable, pages beyond a cap).
     PARTIAL = "partial"
-    #: No real parser for this format, or the file refuses one (encrypted).
+    #: No real parser for this format, or an encryption no password opens here
+    #: (`unsupported_encryption`; WP-PDI-22: a file that needs a password waits,
+    #: `deferred` `password_required`).
     UNSUPPORTED = "unsupported"
     #: Not extracted yet for a reason that may pass (bytes changed, OCR engine absent).
     DEFERRED = "deferred"
@@ -1984,6 +2011,9 @@ class JobRow:
     gaps: tuple[str, ...] = ()
     #: Its lease expiries in a row (`LEASE_SUSPECTED`).
     lease_expiries: int = 0
+    #: WP-PDI-22: the fingerprint of the password set its last attempt tried (a
+    #: `password_required` job is due again only when the set differs).
+    password_set: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2015,6 +2045,9 @@ class JobOutcome:
     #: read on (a deferred restage): its gaps and unit counts are recorded on the
     #: job, the staged passages kept as they are.
     progress: bool = False
+    #: WP-PDI-22: the fingerprint of the password set this attempt could use
+    #: (`None`: none configured or usable). Never a password or a digest of one.
+    password_set: str | None = None
 
 
 # --- retry ------------------------------------------------------------------------
@@ -2035,6 +2068,8 @@ def due(
     now: datetime,
     ocr_available: bool,
     gaps: Iterable[str] = (),
+    password_set: str | None = None,
+    tried_password_set: str | None = None,
 ) -> bool:
     """Whether a job may be picked now.
 
@@ -2044,9 +2079,14 @@ def due(
     so is one a cap cut (`LIMIT_CUT_CODES`), by its reason, a `pages N:
     page_limit` gap or the staging's own `document_limit: ...` gap.
     Corrective 1: a job `failed` on `archive_limits_exceeded` is reopened.
+    WP-PDI-22: a `password_required` job waits on the owner's password set, not
+    on time: due exactly when a usable set (`password_set`, its fingerprint now)
+    differs from the one its last attempt tried (`tried_password_set`).
     """
     if status in (JobStatus.ELIGIBLE, JobStatus.QUEUED):
         return True
+    if status is JobStatus.DEFERRED and reason == PASSWORD_REQUIRED:
+        return password_set is not None and password_set != tried_password_set
     if status is JobStatus.FAILED and reason == ARCHIVE_LIMITS_EXCEEDED:
         # Corrective 1: settled `failed` before an archive bound only deferred;
         # reopened (once: it is never `failed` for it again), so it is retried

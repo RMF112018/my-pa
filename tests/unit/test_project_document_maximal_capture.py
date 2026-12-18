@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import struct
 from collections.abc import Iterator
 from dataclasses import replace
@@ -35,6 +36,7 @@ from my_pa.domain.project_documents.extraction import (
     Unit,
     UnitCollector,
     checkpoint_profile,
+    reduced_ocr_method,
     stage,
     unit_page,
 )
@@ -325,10 +327,10 @@ def test_a_page_read_at_a_reduced_scale_says_so_in_its_method(tmp_path: Path) ->
     from tests.unit.test_project_document_extraction_limits import STRIPS, _narrow
 
     result, _ocr = _narrow(tmp_path, STRIPS)
-    assert [unit.method for unit in result.units] == ["ocr_tesseract@180dpi"]
+    assert [unit.method for unit in result.units] == ["ocr_tesseract_at_180dpi"]
     assert ("page_ocr_reduced_dpi", 1) in result.ocr_events
     staged = stage(result, STRIPS)
-    assert {p.extraction_method for p in staged.passages} == {"ocr_tesseract@180dpi"}
+    assert {p.extraction_method for p in staged.passages} == {"ocr_tesseract_at_180dpi"}
     full, _ = _narrow(tmp_path / "full", DEFAULTS)
     assert [unit.method for unit in full.units] == ["ocr_tesseract"]
 
@@ -348,7 +350,7 @@ def test_an_image_scaled_down_to_fit_says_so_in_its_method(tmp_path: Path) -> No
         (1, 1),
     )
     method = result.units[0].method
-    assert method.startswith("ocr_tesseract@") and method.endswith("pct")
+    assert method.startswith("ocr_tesseract_at_") and method.endswith("pct")
     assert ("page_ocr_reduced_scale", 1) in result.ocr_events
     assert _window(path, tmp_path, None).units[0].method == "ocr_tesseract"
 
@@ -1275,3 +1277,16 @@ def test_a_document_over_the_memory_cap_waits_visibly(
     )
     passes.run(**ONE_PAGE)
     assert passes.store.rows[key]["reason"] != "exceeds_file_byte_limit"
+
+
+def test_reduced_ocr_methods_are_database_method_codes() -> None:
+    """Every reduced-OCR method satisfies the passages/units method CHECK (6a1d0c3e9b47)."""
+    code = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+    for method in (
+        reduced_ocr_method(dpi=1),
+        reduced_ocr_method(dpi=180),
+        reduced_ocr_method(dpi=299),
+        reduced_ocr_method(percent=1),
+        reduced_ocr_method(percent=99),
+    ):
+        assert code.fullmatch(method), method

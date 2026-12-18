@@ -62,7 +62,7 @@ LOCK_CALL: Final = "with_for_update"
 LOCKERS: Final = frozenset({"get_for_update", "get_category_for_update"})
 
 #: Every method on the repository that answers a question without changing a row.
-#: The ten WP03 additions (plan §G, P1-P10) and the five reads that predate them.
+#: WP03 (plan §G, P1-P10), the earlier reads and the exact revision receipt check.
 #: Spelled out rather than derived from a name pattern, because a pattern would
 #: quietly stop covering a method the moment someone named one differently.
 READ_METHODS: Final = frozenset(
@@ -74,6 +74,7 @@ READ_METHODS: Final = frozenset(
         "parties_for",
         "entity_labels",
         "list_history",
+        "confirms_revision_receipt",
         "relationships_for",
         "evidence_links_for",
         "sync_summary",

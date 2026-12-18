@@ -195,9 +195,10 @@ def test_at_sets_admit_exactly_the_wp4p_2_names() -> None:
     assert _literals(by_name["a_derivation_family_is_known"]) == {
         m.value for m in model.RecordFamily
     }
-    assert _literals(by_name["a_report_line_view_is_known"]) == {
-        m.value for m in model.FamilyView
-    } - REGISTER_VIEWS
+    assert (
+        _literals(by_name["a_report_line_view_is_known"])
+        == {m.value for m in model.FamilyView} - REGISTER_VIEWS
+    )
     assert _literals(by_name["a_report_line_kind_is_known"]) == {m.value for m in model.LineKind}
     pairs = set(
         re.findall(

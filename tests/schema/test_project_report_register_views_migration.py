@@ -80,9 +80,7 @@ def test_at_texts_match_tables_py_and_before_texts_match_the_previous_revision()
         assert before == previous[name], name
     refusal = str(_namespace()["_REFUSE_DOWNGRADE"])
     named = {
-        literal
-        for literal in set(re.findall(r"'([^']+)'", refusal))
-        if literal in REGISTER_VIEWS
+        literal for literal in set(re.findall(r"'([^']+)'", refusal)) if literal in REGISTER_VIEWS
     }
     assert named == REGISTER_VIEWS
     pairs = set(re.findall(r"\('([a-z_]+)', '([a-z_]+)'\)", restated[1][3]))

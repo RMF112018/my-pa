@@ -231,6 +231,14 @@ class _Window:
     skipped: bool = False
 
 
+class _HeadsStoreWideError(RuntimeError):
+    """More heads failed than bad rows explain: a store-wide fault (fails the pass)."""
+
+    def __init__(self, held: tuple[str, ...]) -> None:
+        super().__init__("heads_unreadable")
+        self.held = held
+
+
 class _UnitReadError(Exception):
     """A store or stream error raised while one unit's own text was being read."""
 
@@ -416,6 +424,8 @@ class ProjectDocumentRelationPass:
             "unit_failures": code.unit_failures,
             "stuck_at": None,
             "units_unreadable": code.unreadable + code.heads_unreadable,
+            # A failed pass that carries held heads failed for a store-wide head fault.
+            "heads_store_wide": code.base == FAILED and code.heads_unreadable > 0,
         }
         if code.unit is None or not code.unit_failures:
             return found
@@ -474,6 +484,12 @@ class ProjectDocumentRelationPass:
                 )
             except Exception as error:
                 outcome, found = FAILED, Counter({"failed": 1})
+                store_wide = error if isinstance(error, _HeadsStoreWideError) else None
+                if store_wide is not None:
+                    # Its own cause: counted, and the first held versions named by id.
+                    found["heads_store_wide"] = 1
+                    found["heads_held"] = len(store_wide.held)
+                    unreadable[project] = store_wide.held[:MAX_HELD_HEADS]
                 if not dry_run:
                     with self._session() as store:
                         before = store.relation_state(principal_id, project)
@@ -481,6 +497,9 @@ class ProjectDocumentRelationPass:
                             StoredOutcome.parse(None if before is None else before.last_outcome),
                             error.unit if isinstance(error, _UnitReadError) else None,
                         )
+                        if store_wide is not None:
+                            # `failed_..._e<n>`: a failed pass that held heads.
+                            code = replace(code, heads_unreadable=len(store_wide.held))
                         found["unit_failures"] = code.unit_failures
                         store.record_pass(
                             principal_id,
@@ -587,7 +606,11 @@ class ProjectDocumentRelationPass:
             deadline,
             len(probe.documents),
         )
-        held_tag = min((unit_hash(_head_unit(d)) for d in held), default=None)
+        # One tag for the whole held set: a version newly held changes it, so every
+        # held version gets its retry sweep before the gap is final.
+        held_tag = (
+            unit_hash("\x1f".join(sorted(unit_hash(_head_unit(d)) for d in held))) if held else None
+        )
         if held_tag is not None and held_tag != prior.held:
             # A head lost to a store fault is read again by the next sweep; lost
             # again there (the same version), the gap is final until inputs change.
@@ -650,16 +673,8 @@ class ProjectDocumentRelationPass:
                 window,
                 heads_unreadable=len(heads_unreadable),
             )
-            if held_tag is not None:
-                code = replace(code, held=held_tag)
-            elif prior.held is not None and prior.held in {
-                unit_hash(_head_unit(document))
-                for document in probe.documents
-                if document.key in heads
-            }:
-                code = replace(code, held=None)
-            else:
-                code = replace(code, held=prior.held)
+            # Every head read this pass, the memory is cleared.
+            code = replace(code, held=held_tag)
             if dry_run:
                 return outcome, found
             now = self._clock()
@@ -743,7 +758,9 @@ class ProjectDocumentRelationPass:
             if len(documents) == 1:
                 held.append(documents[0])
                 if _store_wide(len(held), total):
-                    raise RuntimeError("heads_unreadable") from None
+                    raise _HeadsStoreWideError(
+                        tuple(f"{d.drive_id}/{d.item_id}" for d in held)
+                    ) from None
                 return 1
             middle = len(documents) // 2
             return sum(

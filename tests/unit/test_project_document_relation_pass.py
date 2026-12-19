@@ -1149,3 +1149,56 @@ def test_a_skipped_unit_and_a_held_head_both_settle() -> None:
     assert outcomes[-3:] == ["unchanged"] * 3, outcomes
     code = StoredOutcome.parse(store.state and store.state.last_outcome)
     assert code.skipped is not None and code.held is not None
+
+
+# --- review round 6 (store-wide heads visible, held-set memory) -----------------------------
+
+
+def test_a_store_wide_head_fault_is_visible_as_its_own_cause() -> None:
+    """Review round 6 (1): 3 of 5 heads failing is named, counted and in status."""
+    store = _bad_heads("A", "C", "E")
+    service = _pass(store)
+    report = service.run(PRINCIPAL)
+    assert report.outcomes == {PROJECT: "failed"}
+    assert report.counts["heads_store_wide"] == 1
+    assert report.project_counts[PROJECT]["heads_held"] == 3
+    assert set(report.unreadable[PROJECT]) == {f"{TEAM}/A", f"{TEAM}/C", f"{TEAM}/E"}
+    (status,) = service.status(PRINCIPAL)
+    assert status["heads_store_wide"] is True
+    assert StoredOutcome.parse(str(status["last_outcome"])).heads_unreadable == 3
+
+
+def test_nine_bad_heads_name_at_most_eight() -> None:
+    documents, natives = _deep_corpus()
+    store = BadHeads(documents, natives)
+    store.bad = frozenset(d.item_id for d in documents[:9])
+    service = _pass(store)
+    report = service.run(PRINCIPAL)
+    assert report.outcomes == {PROJECT: "failed"}
+    assert report.project_counts[PROJECT]["heads_held"] == 9
+    assert len(report.unreadable[PROJECT]) == application.MAX_HELD_HEADS
+    (status,) = service.status(PRINCIPAL)
+    assert status["heads_store_wide"] is True
+
+
+def test_an_ordinary_failure_is_not_a_store_wide_head_fault() -> None:
+    store = Failing(*corpus())
+    service = _pass(store)
+    assert service.run(PRINCIPAL).outcomes == {PROJECT: "failed"}
+    (status,) = service.status(PRINCIPAL)
+    assert status["heads_store_wide"] is False
+
+
+def test_a_newly_held_head_gets_its_retry_sweep() -> None:
+    """Review round 6 (3): {A} settled, then {A, B}: dirty first, final after."""
+    store = _bad_heads("A")
+    service = _pass(store)
+    assert [service.run(PRINCIPAL).outcomes[PROJECT] for _ in range(3)] == [
+        "derived",
+        "derived",
+        "unchanged",
+    ]
+    store.bad = frozenset({"A", "B"})
+    store.documents.append(doc("Z", "Team/Later/Memo.pdf", "Later memo"))
+    outcomes = [service.run(PRINCIPAL).outcomes[PROJECT] for _ in range(3)]
+    assert outcomes == ["derived", "derived", "unchanged"], outcomes

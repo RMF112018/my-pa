@@ -1868,8 +1868,8 @@ A store or stream error while content is read fails the whole pass (`failed`,
 cursor kept). It counts toward a unit only when it was raised while that unit's
 text was read; a probe or write failure never does. The stored outcome code
 carries the count and an opaque 10-hex tag of the unit (`failed_u<n>_<tag>`,
-plus `_s<tag>` the unit a sweep last skipped, `_h<tag>` the version whose head
-a sweep last held, `_r<k>` units unreadable this sweep and `_e<m>` heads the
+plus `_s<tag>` the unit a sweep last skipped, `_h<tag>` one tag for the set of
+versions whose heads a sweep last held, `_r<k>` units unreadable this sweep and `_e<m>` heads the
 last pass could not read; at most 60 characters). The skip and the held head
 are remembered separately, so one never makes the other re-sweep forever.
 While a tagged unit lies ahead, passes read one unit per stream, so a failure a
@@ -1894,13 +1894,18 @@ Each is *held*: its head is left out of that pass (named, counted in `_e<m>`),
 every stored row and membership with it at either end keeps its state (neither
 refreshed nor made stale: the layout ran without that head), its content is
 still read, and the sweep is recorded dirty so the next sweep reads its head
-again; lost again by that sweep (the same version: the lowest tag of those
-held), the gap is final until the inputs change, like a skipped unit. A sweep
+again; lost again by that sweep (the same set of versions: the tag covers the
+whole held set, so a version newly held gets its own retry sweep), the gap is
+final until the inputs change, like a skipped unit. A sweep
 that fits in one pass therefore goes final after two consecutive passes that
 hold the same head. More held heads than bad rows explain (over 8, or 3 or
 more that are over half the project's versions), or a pass out of time while
-halving, is a store-wide fault: the pass fails (`failed`, no unit counted,
-nothing staled, cursor kept) after a bounded number of reads. A project of one
+halving, is a store-wide fault: the pass fails (no unit counted, nothing
+staled, cursor kept) after a bounded number of reads. It shows as its own
+cause: the code is `failed_..._e<n>` (`n` heads held when the pass gave up),
+`status` says `heads_store_wide: true`, and the pass report and
+`pdi_relations.run` line count `heads_store_wide` and `heads_held` and name the
+first 8 held versions by id. A project of one
 or two versions cannot tell a bad row from a store fault: its failing heads are
 held. A layout failure that no single version explains, or a store failure
 outside any unit (the probe, the activity or party reads, the write), is

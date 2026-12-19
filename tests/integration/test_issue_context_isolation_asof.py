@@ -21,7 +21,7 @@ from tests.database.lineage_s2_harness import assertion
 from tests.database.lineage_s3_harness import GATEWAY
 from tests.database.lineage_s3_read_harness import S3ReadRuntime, horizon, node_set, union
 
-pytestmark = pytest.mark.database
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("frozen_lineage_deadline")]
 
 
 @pytest.fixture

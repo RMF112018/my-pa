@@ -69,7 +69,7 @@ from my_pa.domain.lineage.model import RecordRef
 from my_pa.domain.lineage.vocabulary import RecordFamily
 from my_pa.domain.task.lifecycle import TaskLifecycleState
 
-pytestmark = pytest.mark.database
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("frozen_lineage_deadline")]
 
 #: Every family read and the lineage read itself.
 _ALL: Final = (

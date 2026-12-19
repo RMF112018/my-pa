@@ -36,7 +36,7 @@ from tests.database.lineage_s3_harness import corroborates
 from tests.database.lineage_s3_read_harness import grant, horizon
 from tests.database.lineage_s31_harness import GATEWAY, S31Runtime, client_grants
 
-pytestmark = pytest.mark.database
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("frozen_lineage_deadline")]
 
 _RELATED: Final = Capability.RECORDS_LINEAGE_RELATED
 #: The read stamps `related_sha256` excludes (section 7.4 step 8).

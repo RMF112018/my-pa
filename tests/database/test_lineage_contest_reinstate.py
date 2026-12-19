@@ -46,7 +46,7 @@ from tests.database.lineage_s3_harness import (
     statements,
 )
 
-pytestmark = pytest.mark.database
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("frozen_lineage_deadline")]
 
 
 @pytest.fixture

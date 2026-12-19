@@ -28354,6 +28354,10 @@ project_document_extraction_jobs = Table(
     #: WP-PDI-20d corrective 3 (revision 20899a0c4773): lease expiries in a row,
     #: reset only when an attempt finishes (corrective 4); never a failure.
     Column("lease_expiries", Integer, nullable=False, server_default="0"),
+    #: WP-PDI-22 (revision 36fbb2ff93b7): the fingerprint of the owner's password set
+    #: (a digest of the password file's metadata, never of a password) the last
+    #: attempt could use; a `password_required` job is due when the set differs.
+    Column("password_set", Text),
     PrimaryKeyConstraint(*_EXTRACTION_JOB_KEY, name="project_document_extraction_jobs_pkey"),
     _is_identifier("principal_id", IdKind.PRINCIPAL),
 )

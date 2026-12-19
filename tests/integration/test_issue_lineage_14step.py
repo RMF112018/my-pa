@@ -81,7 +81,7 @@ from tests.database.lineage_s2_harness import (
 )
 from tests.database.test_commitment_entity_counterparty import seed_counterparty_entity
 
-pytestmark = pytest.mark.database
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("frozen_lineage_deadline")]
 
 _STARTS: Final = datetime(2026, 10, 3, 15, tzinfo=UTC)
 #: M4's note: a reported resolution, in words only.

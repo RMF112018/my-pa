@@ -543,7 +543,17 @@ def test_a_failed_or_unsupported_job_drops_its_checkpoints_and_is_not_resumable(
         connection.execute(update(jobs).where(jobs.c.sha256 == job.sha256).values(status="partial"))
     now = rworld.world.clock.now
     outcome = JobOutcome(
-        JobStatus.UNSUPPORTED, "encrypted", None, False, None, None, 0, None, now, now, 0
+        JobStatus.UNSUPPORTED,
+        "unsupported_encryption",
+        None,
+        False,
+        None,
+        None,
+        0,
+        None,
+        now,
+        now,
+        0,
     )
     with extraction_sessions(rworld.engine)() as store:
         store.finish(PRINCIPAL, key, None, outcome)

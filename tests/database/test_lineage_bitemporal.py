@@ -54,7 +54,7 @@ from tests.database.lineage_s3_read_harness import (
     virtual_set,
 )
 
-pytestmark = pytest.mark.database
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("frozen_lineage_deadline")]
 
 
 @pytest.fixture

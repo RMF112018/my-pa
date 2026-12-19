@@ -14983,3 +14983,19 @@ def staged_goodnotes_raster(scene: Scene) -> GoodNotesPageRaster:
 @pytest.fixture
 def scene(world: World, fixture_root: Path) -> Scene:
     return Scene(world, fixture_root)
+
+
+@pytest.fixture
+def frozen_lineage_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Freeze the clock the lineage per-page deadline reads (S3 section 7.2 step 5).
+
+    `LINEAGE_DEADLINE_SECONDS` is wall time: on a loaded CI runner a page of a
+    small synthetic graph can take longer than it, and the read answers
+    `truncated_budget` with nodes and edges cut. A test that asserts an exact
+    (`complete`) answer opts in with `pytest.mark.usefixtures`; the deadline
+    itself is proven in `tests/database/test_lineage_bounds.py`, whose own
+    `monkeypatch` of the clock wins over this one.
+    """
+    from my_pa.application import record_lineage
+
+    monkeypatch.setattr(record_lineage, "_monotonic", lambda: 0.0)

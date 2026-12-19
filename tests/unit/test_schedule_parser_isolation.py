@@ -303,27 +303,24 @@ def test_bounds_maximal_synthetic_is_at_or_near_every_production_cap() -> None:
 #: as production applies it: the address-space cap, the in-child deadline at
 #: wall - 1 s, `RLIMIT_CPU` at ceil(wall) + 1 s and the parent kill at wall + 2 s.
 PRODUCTION_WALL: Final = process._MAX_WALL_SECONDS
-#: The child's CPU budget: a regression bound of about 3x the measured CPU of
-#: the bounds-maximal parse (12.0 s unloaded, 12.1 s and 12.3 s under load, on
-#: the implementation host; the serial CI shards spend 18-31 s of *wall* on it,
-#: an upper bound on their CPU). It is not the production ceiling: production's
-#: wall is min(150 s, remaining - 60 s) with a 15 s floor
-#: (`jobs/schedule.py`), and that ceiling is guarded here by the 150 s wall plus
-#: the required `ParsedResult`. `child CPU seconds` is printed so CI logs carry
-#: the measured margin; tighten or loosen this from those figures.
+#: The child's CPU budget: two thirds of the CPU ceiling production enforces
+#: (`RLIMIT_CPU` at ceil(150 s) + 1 = 151 s), so a parse that would come near the
+#: production kill fails here first, with a third of the ceiling to spare.
 #:
 #: **Why CPU and not the wall** (WP-CIREL). These rows used `WALL` (60 s), so the
 #: child's own deadline fell at 59 s of *wall* time. In the advisory xdist lane
-#: (`-n auto` on a 4-vCPU runner) the child shares its CPU with four workers and
-#: their children, and the bounds-maximal row failed 26 of the last 50 failed PR
-#: runs (2026-12-05 to 12-18): 23 times `FAILED` at 59.3-59.9 s (the in-child
-#: deadline) and 3 times `processing_budget_exceeded` at 62.1 s (the parent kill).
-#: The same parse took 18-31 s of wall in the serial shards (the headroom row's
-#: duration), and locally 12.0 s CPU / 17.3 s wall unloaded but 4.5 s CPU and
-#: `FAILED` at a 30 s wall under 90 busy processes: the wall measured the
-#: runner's load, not the parser. CPU time does not move with load (12.1 s and
-#: 12.3 s under 56 and 90 busy processes), so it is the budget asserted.
-CHILD_CPU_BUDGET_SECONDS: Final = 36.0
+#: (`-n auto` on a 4-vCPU runner) the bounds-maximal row failed 26 of the last 50
+#: failed PR runs (2026-12-05 to 12-18) at the in-child deadline or the parent
+#: kill: the wall measured the runner's load, not the parser.
+#:
+#: **Why not tighter.** CPU time is steadier than wall time but not load-free on
+#: shared runners: the bounds-maximal parse measured 12.0-12.3 s locally (idle
+#: and loaded, Apple silicon), but 50.7 s and 58.0 s of child CPU in the xdist
+#: lane on 2026-12-19 (PR #503, main 63ee1fac), where SMT siblings and shared
+#: caches slow every instruction. A 36 s bound (3x the local figure) failed
+#: there; this bound keeps about 1.7x over the worst CI figure. `child CPU
+#: seconds` is printed so CI logs carry the measured margin.
+CHILD_CPU_BUDGET_SECONDS: Final = 100.0
 
 
 def _children_cpu_seconds() -> float:

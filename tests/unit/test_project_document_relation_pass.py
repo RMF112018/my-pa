@@ -213,7 +213,7 @@ class FakeStore:
             if relation_id in derived or row.status not in ("candidate", "verified"):
                 continue
             if (
-                coverage.answers_for(row.source, row.method)
+                coverage.answers_for_row(row.source, row.target, row.method)
                 or not coverage.current(row.source)
                 or not coverage.current(row.target)
             ):
@@ -223,7 +223,7 @@ class FakeStore:
             for m in derivation.members
         }
         for key in self.members:
-            if key not in members:
+            if key not in members and not coverage.holds(key[1], key[2]):
                 self.members[key] = "stale"
         self.members.update(members)
         return Counter(
@@ -920,3 +920,134 @@ def test_a_mended_unit_that_breaks_again_is_retried_before_its_gap_is_final() ->
     assert _until_derived(service)[-1].outcomes == {PROJECT: "derived"}
     # Skipped once again after being read: retried by one more sweep, not final.
     assert service.run(PRINCIPAL).outcomes[PROJECT] != "unchanged"
+
+
+# --- review round 4 (heads lost to the store) ----------------------------------------------
+
+
+class HeadBlips(FakeStore):
+    """Any head read that includes version C fails while `down`."""
+
+    down = False
+    head_reads = 0
+
+    def head_passages(
+        self,
+        principal_id: str,
+        project_id: str,
+        documents: Sequence[DocumentVersion],
+        *,
+        content_keys: frozenset[tuple[str, str, str]],
+    ) -> Generator[tuple[tuple[str, str], tuple[Passage, ...]]]:
+        self.head_reads += 1
+        if self.down and any(d.item_id == "C" for d in documents):
+            raise RuntimeError("head blip")
+        yield from super().head_passages(
+            principal_id, project_id, documents, content_keys=content_keys
+        )
+
+
+def _statuses(store: FakeStore) -> dict[str, str]:
+    """Live or stale per stored row (and membership)."""
+    found = {key: "stale" if row.status == "stale" else "live" for key, row in store.rows.items()}
+    found.update({str(key): status for key, status in store.members.items()})
+    return found
+
+
+def test_a_head_lost_on_a_final_pass_is_read_again_and_keeps_its_rows() -> None:
+    """Review round 4 (1): a held head neither stales its version's rows nor
+    settles the sweep; the next pass reads it again."""
+    store = HeadBlips(*corpus())
+    service = _pass(store)
+    assert service.run(PRINCIPAL).outcomes == {PROJECT: "derived"}
+    before = _statuses(store)
+    touching_c = {
+        key
+        for key, row in store.rows.items()
+        if (TEAM, "C") in {(e.drive_id, e.item_id) for e in (row.source, row.target)}
+    }
+    assert touching_c
+    store.down = True
+    assert service.run(PRINCIPAL, force=True).outcomes == {PROJECT: "derived"}
+    assert _statuses(store) == before  # nothing staled for the lost head
+    store.down = False
+    outcomes = [service.run(PRINCIPAL).outcomes[PROJECT] for _ in range(2)]
+    assert outcomes[0] == "derived", outcomes  # the head is read again
+    assert outcomes[1] == "unchanged"
+    assert {k: v for k, v in _statuses(store).items() if k in touching_c} == {
+        k: before[k] for k in touching_c
+    }
+    code = StoredOutcome.parse(store.state and store.state.last_outcome)
+    assert code.heads_unreadable == 0
+    assert code.skipped is None  # read again: a later loss is retried once more
+
+
+def test_a_head_lost_by_two_sweeps_is_a_final_gap() -> None:
+    store = HeadBlips(*corpus())
+    store.down = True
+    service = _pass(store)
+    outcomes = [service.run(PRINCIPAL).outcomes[PROJECT] for _ in range(4)]
+    assert outcomes == ["derived", "derived", "unchanged", "unchanged"]
+    (status,) = service.status(PRINCIPAL)
+    assert status["units_unreadable"] == 1
+
+
+def test_a_store_wide_head_failure_fails_the_pass_and_keeps_everything() -> None:
+    """Review round 4 (2): no pass without heads; nothing staled; cursor kept."""
+
+    class NoHeads(FakeStore):
+        head_reads = 0
+
+        def head_passages(
+            self,
+            principal_id: str,
+            project_id: str,
+            documents: Sequence[DocumentVersion],
+            *,
+            content_keys: frozenset[tuple[str, str, str]],
+        ) -> Generator[tuple[tuple[str, str], tuple[Passage, ...]]]:
+            self.head_reads += 1
+            raise RuntimeError("the store is down")
+            yield from ()
+
+    documents, natives = _deep_corpus()
+    healthy = FakeStore(documents, natives)
+    _pass(healthy, max_documents=10).run(PRINCIPAL)
+    store = NoHeads(documents, natives)
+    store.rows, store.members, store.state = healthy.rows, healthy.members, healthy.state
+    before, cursor = _statuses(store), store.state and store.state.documents
+    report = _pass(store, max_documents=10).run(PRINCIPAL)
+    assert report.outcomes == {PROJECT: "failed"}
+    assert _statuses(store) == before
+    assert store.state is not None and store.state.documents == cursor
+    # Halving stops at the first split whose halves both fail: about log2(n) reads.
+    assert store.head_reads <= 2 + len(documents).bit_length()
+
+
+def test_halving_heads_stops_when_the_pass_is_out_of_time() -> None:
+    store = HeadBlips(*corpus())
+    store.down = True
+    # Started at 0, the deadline is 300: the first head read is already past it.
+    report = _pass(store, clock=iter([0.0, 0.0, 0.0, 500.0, 500.0, 500.0, 500.0])).run(PRINCIPAL)
+    assert report.outcomes == {PROJECT: "failed"}
+    assert store.head_reads == 1
+
+
+def test_the_fake_store_keeps_a_held_versions_memberships() -> None:
+    """The fake mirrors the real store's rule (the database tier proves the SQL)."""
+    store = FakeStore(*corpus())
+    _pass(store).run(PRINCIPAL)
+    before = dict(store.members)
+    assert any(key[2] == "A" for key in before)
+    keys = frozenset(d.key for d in store.documents)
+    store.apply(
+        PRINCIPAL,
+        PROJECT,
+        Derivation(relations=(), members=(), counts={}),
+        NOW,
+        coverage=Coverage(documents=keys, scanned_documents=keys, held=frozenset({(TEAM, "A")})),
+    )
+    assert {k: v for k, v in store.members.items() if k[2] == "A"} == {
+        k: v for k, v in before.items() if k[2] == "A"
+    }
+    assert all(v == "stale" for k, v in store.members.items() if k[2] != "A")

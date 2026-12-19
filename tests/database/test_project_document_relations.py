@@ -973,3 +973,50 @@ def test_unit_failures_are_recorded_and_shown(scene: Scene) -> None:
     assert status["last_outcome"] == code and status["unit_failures"] == 99
     assert status["stuck_at"] == unit and status["truncated"] is True
     assert status["units_unreadable"] == 9999 + 9999
+
+
+def test_a_held_version_keeps_its_rows_and_memberships(scene: Scene) -> None:
+    """WP-PDI-24 (review round 4): a version whose head a pass could not read for a
+    store fault is not answered for: every row and membership with it keeps state."""
+    _ready(scene)
+    _pass(scene.engine).run(PRINCIPAL)
+    r, m = project_document_relations, project_document_family_members
+    with scene.engine.connect() as connection:
+        drive, item = connection.execute(
+            select(m.c.drive_id, m.c.item_id).where(m.c.status.in_(("candidate", "verified")))
+        ).first() or ("", "")
+        assert item, "the scene lays out at least one family"
+        touching = {
+            row.relation_id: row.status
+            for row in connection.execute(
+                select(r).where((r.c.source_item_id == item) | (r.c.target_item_id == item))
+            )
+        }
+        members = {
+            row.family_id: row.status
+            for row in connection.execute(select(m).where(m.c.item_id == item))
+        }
+    assert touching and members
+    with scene.engine.begin() as connection:
+        store = SqlProjectDocumentRelations(connection)
+        probe = store.probe(PRINCIPAL, scene.project_id, window="t")
+        keys = frozenset(d.key for d in probe.documents)
+        coverage = Coverage(
+            documents=keys,
+            natives=frozenset((n.kind, n.record_id or "") for n in probe.natives),
+            scanned_documents=keys,
+            held=frozenset({(drive, item)}),
+        )
+        empty = Derivation(relations=(), members=(), counts={})
+        store.apply(PRINCIPAL, scene.project_id, empty, NOW, coverage=coverage)
+    with scene.engine.connect() as connection:
+        after = {
+            row.relation_id: row.status
+            for row in connection.execute(select(r).where(r.c.relation_id.in_(list(touching))))
+        }
+        kept = {
+            row.family_id: row.status
+            for row in connection.execute(select(m).where(m.c.item_id == item))
+        }
+    assert after == touching
+    assert kept == members

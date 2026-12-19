@@ -1887,13 +1887,18 @@ pass reports and logs, not stored: the state row has no column for them.
 
 Heads are read in their own transactions. Should the store fail on them, the
 pass reads each half again in its own transaction down to the single version
-it fails on; that version's head is left out of that pass (named, counted in
-`_e<m>`) and read again by the next pass that reads heads. Its content is still
-read. A layout failure that no single version explains, or a store failure
-outside any unit (the probe, the activity or party reads, the write), is
-store-wide: every pass fails (`failed`, no unit counted, cursor kept) until
-the store is mended; `pdi_relations.run` and `status` (`last_outcome`,
-`failures`) show it, and it needs an operator.
+it fails on. That version is *held*: its head is left out of that pass (named,
+counted in `_e<m>`), every stored row and membership with it at either end
+keeps its state (the pass does not answer for it), its content is still read,
+and the sweep is recorded dirty so the next sweep reads its head again; lost
+again by that sweep (the same version), the gap is final until the inputs
+change, like a skipped unit. If both halves of a split fail whole, or the pass
+runs out of time while halving, the fault is store-wide: the pass fails
+(`failed`, no unit counted, nothing staled, cursor kept). So is a layout
+failure that no single version explains, or a store failure outside any unit
+(the probe, the activity or party reads, the write): every pass fails until the
+store is mended; `pdi_relations.run` and `status` (`last_outcome`, `failures`)
+show it, and it needs an operator.
 
 Progress is visible: each pass counts `documents_scanned`,
 `native_records_scanned`, `documents_settled`, `documents_remaining`,

@@ -781,7 +781,7 @@ class SqlProjectDocumentRelations(SqlProjectDocumentReads, ProjectDocumentRelati
             source = _endpoint(row._mapping, "source")
             target = _endpoint(row._mapping, "target")
             if (
-                coverage.answers_for(source, row.method)
+                coverage.answers_for_row(source, target, row.method)
                 or not coverage.current(source)
                 or not coverage.current(target)
             ):
@@ -803,7 +803,7 @@ class SqlProjectDocumentRelations(SqlProjectDocumentReads, ProjectDocumentRelati
                 )
             )
             counts["relations_made_stale"] += result.rowcount
-        counts.update(self._apply_members(principal_id, project_id, derivation, now))
+        counts.update(self._apply_members(principal_id, project_id, derivation, now, coverage))
         counts["relations_live"] = self._live(r, principal_id, project_id)
         counts["memberships_live"] = self._live(members_, principal_id, project_id)
         return counts
@@ -823,8 +823,10 @@ class SqlProjectDocumentRelations(SqlProjectDocumentReads, ProjectDocumentRelati
         project_id: str,
         derivation: Derivation,
         now: datetime,
+        coverage: Coverage,
     ) -> Counter[str]:
-        """Every pass derives every membership (the layout): a full diff."""
+        """Every pass derives every membership (the layout): a full diff, except for
+        versions the pass held (their memberships keep their state)."""
         counts: Counter[str] = Counter()
         context = capture_context(principal_id)
         m = members_
@@ -894,7 +896,11 @@ class SqlProjectDocumentRelations(SqlProjectDocumentReads, ProjectDocumentRelati
             )
             counts["memberships_refreshed"] += 1
         gone = [
-            found for found, row in stored.items() if found not in derived and row.status in _LIVE
+            found
+            for found, row in stored.items()
+            if found not in derived
+            and row.status in _LIVE
+            and not coverage.holds(row.drive_id, row.item_id)
         ]
         for stale_keys in _batches(gone):
             result = self._connection.execute(

@@ -455,12 +455,29 @@ class Coverage:
     for it (`answers_for`: its source is in the layout or in the window), or when
     an endpoint of it is no longer current (`current`). Any other row keeps its
     stored state until the window that reads its source; nothing is read in part.
+    A version whose head the pass could not read for a store fault (`held`) was
+    not laid out in full: no row with it at either end is answered for.
     """
 
     documents: frozenset[tuple[str, str]] = frozenset()
     natives: frozenset[tuple[EndpointKind, str]] = frozenset()
     scanned_documents: frozenset[tuple[str, str]] = frozenset()
     scanned_natives: frozenset[tuple[EndpointKind, str]] = frozenset()
+    held: frozenset[tuple[str, str]] = frozenset()
+
+    def answers_for_row(self, source: Endpoint, target: Endpoint, method: str) -> bool:
+        """`answers_for`, unless either end is a version this pass held."""
+        for end in (source, target):
+            if (
+                end.kind is EndpointKind.DOCUMENT
+                and (end.drive_id or "", end.item_id or "") in self.held
+            ):
+                return False
+        return self.answers_for(source, method)
+
+    def holds(self, drive_id: str, item_id: str) -> bool:
+        """Whether the pass held this version (its memberships keep their state)."""
+        return (drive_id, item_id) in self.held
 
     def current(self, endpoint: Endpoint) -> bool:
         """Whether the endpoint's item or record is still a current input."""

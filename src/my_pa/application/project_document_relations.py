@@ -569,7 +569,23 @@ class ProjectDocumentRelationPass:
         # version's head is found (by halving) and named, never failing the pass.
         heads: dict[tuple[str, str], DocumentHead] = {}
         heads_unreadable: list[str] = []
-        self._heads(principal_id, project_id, probe, list(probe.documents), heads, heads_unreadable)
+        held: list[DocumentVersion] = []
+        self._heads(
+            principal_id,
+            project_id,
+            probe,
+            list(probe.documents),
+            heads,
+            heads_unreadable,
+            held,
+            deadline,
+        )
+        held_tags = [unit_hash(_head_unit(d)) for d in held]
+        if held and held_tags[0] != prior.skipped:
+            # A head lost to a store fault is read again by the next sweep; lost
+            # again there (the same version), the gap is final until inputs change.
+            sweep = _dirty(sweep)
+        heads_unreadable.extend(f"{d.drive_id}/{d.item_id}" for d in held)
         with self._session() as store:
             found_layout = _isolated_layout(
                 project_id,
@@ -621,12 +637,18 @@ class ProjectDocumentRelationPass:
             outcome = DERIVED if complete else RESUMING
             code = _success(
                 outcome,
-                StoredOutcome.parse(None if state is None else state.last_outcome),
+                prior,
                 start,
                 probe,
                 window,
                 heads_unreadable=len(heads_unreadable),
             )
+            if held:
+                code = replace(code, skipped=held_tags[0])
+            elif code.skipped is not None and code.skipped in {
+                unit_hash(_head_unit(by_key)) for by_key in probe.documents if by_key.key in heads
+            }:
+                code = replace(code, skipped=None)
             if dry_run:
                 return outcome, found
             now = self._clock()
@@ -637,6 +659,7 @@ class ProjectDocumentRelationPass:
                 ),
                 scanned_documents=frozenset(window.documents),
                 scanned_natives=frozenset(window.natives),
+                held=frozenset(document.key for document in held),
             )
             applied = store.apply(principal_id, project_id, derivation, now, coverage=coverage)
             found.update(applied)
@@ -666,12 +689,20 @@ class ProjectDocumentRelationPass:
         documents: list[DocumentVersion],
         heads: dict[tuple[str, str], DocumentHead],
         unreadable: list[str],
-    ) -> None:
+        held: list[DocumentVersion],
+        deadline: float,
+    ) -> int:
         """Read `documents`' heads in one transaction; should the store fail, read
-        each half in its own, down to the single version it fails on (named, its
-        head left out for this pass; the next pass reads it again)."""
+        each half in its own, down to the single version it fails on (`held`: its
+        head is left out of this pass and its rows keep their state). A rule error
+        in one head is named in `unreadable`. Returns how many versions were held.
+
+        A failure no single version explains (both halves of a split fail whole),
+        or a pass out of time while halving, fails the pass (untagged): a
+        store-wide fault never turns into a pass without heads.
+        """
         if not documents:
-            return
+            return 0
         found: dict[tuple[str, str], DocumentHead] = {}
         broken: list[str] = []
         by_key = {document.key: document for document in documents}
@@ -691,15 +722,25 @@ class ProjectDocumentRelationPass:
                         except Exception:
                             broken.append(f"{key[0]}/{key[1]}")
         except Exception:
+            if self._monotonic() >= deadline:
+                raise
             if len(documents) == 1:
-                unreadable.append(f"{documents[0].drive_id}/{documents[0].item_id}")
-                return
+                held.append(documents[0])
+                return 1
             middle = len(documents) // 2
-            for half in (documents[:middle], documents[middle:]):
-                self._heads(principal_id, project_id, probe, half, heads, unreadable)
-            return
+            first, second = documents[:middle], documents[middle:]
+            lost = self._heads(
+                principal_id, project_id, probe, first, heads, unreadable, held, deadline
+            )
+            more = self._heads(
+                principal_id, project_id, probe, second, heads, unreadable, held, deadline
+            )
+            if lost == len(first) and more == len(second):
+                raise RuntimeError("heads_unreadable") from None
+            return lost + more
         heads.update(found)
         unreadable.extend(broken)
+        return 0
 
     def _spent(self, window: _Window, deadline: float, *, documents: int, natives: int) -> bool:
         """Whether the pass's pacing is spent (never before one unit is scanned)."""
@@ -944,6 +985,11 @@ def _resume(state: RelationState | None, probe: InputProbe, *, force: bool) -> _
     if start.resuming and at == cursor:
         return replace(start, skip=prior.unit_failures > MAX_UNIT_FAILURES)
     return replace(start, stop_at=at)
+
+
+def _head_unit(document: DocumentVersion) -> str:
+    """The unit a version's head is tagged as (distinct from its content's tag)."""
+    return f"head\x1e{document.drive_id}/{document.item_id}"
 
 
 def _position(probe: InputProbe, documents: int, natives: int) -> int:
